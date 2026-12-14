@@ -1,11 +1,12 @@
 # Core time-series data contract
 
 This document is the normative data contract for `time-series-wasm-v3`.
-Every exported function — the original placeholder exports and the
+Every exported function — the original placeholder exports, the
 contract primitives (`largest_gap_ms`, `count_gaps_over_ms`,
-`rolling_mean_series`, `downsample_series`, `upsample_series_linear`) —
-implements exactly the rules below, and the follow-up analytics pillars
-must build on the same validation instead of inventing their own. The
+`rolling_mean_series`, `downsample_series`, `upsample_series_linear`),
+and the analytics exports (descriptive statistics, rolling std,
+ACF/PACF, ADF, seasonal decomposition; §10.1) — implements exactly
+the rules below, on the same validation instead of inventing its own. The
 rules are implemented in `src/lib.rs` (canonical validation in
 `validate_series` / `validate_timestamps` / `validate_window`) and
 exercised by the native and `#[wasm_bindgen_test]` suites; the static
@@ -61,7 +62,8 @@ first stage in this order determines the error:
 1. **Series structure** — length mismatch, then empty input, then
    timestamp order (duplicate vs unsorted, §4), then finite values.
 2. **Scalar parameters** — window bounds, bucket width, grid step,
-   `max_gap_ms`, rolling window, gap threshold, aggregation string.
+   `max_gap_ms`, rolling window, gap threshold, aggregation string,
+   lag/period counts, ADF regression string, seasonal model string.
 3. **Per-window/range computation** — empty bucket/window, grid point
    out of range, gap too large to bridge, arithmetic overflow,
    non-finite result.
@@ -255,6 +257,77 @@ grid of §8.2.
 | `rolling_mean_series` | `(timestamps_ms, values, window_ms) => Float64Array` | one value per input sample (§7) |
 | `downsample_series` | `(timestamps_ms, values, start_ms, end_ms, bucket_ms, aggregation) => Float64Array` | one value per bucket; bucket `k` starts at `start_ms + k·bucket_ms` |
 | `upsample_series_linear` | `(timestamps_ms, values, grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms) => Float64Array` | one value per grid point; point `k` is `grid_start_ms + k·grid_step_ms` |
+| `descriptive_stats_series` | `(timestamps_ms, values) => Float64Array` | fixed order `[count, sum, min, max, mean, std, skew, kurtosis_excess]` (population moments, §10.1) |
+| `rolling_std_series` | `(timestamps_ms, values, window_ms) => Float64Array` | one population std per input sample (§7 window) |
+| `autocorrelation_series` | `(timestamps_ms, values, max_lag) => Float64Array` | lags `0..=max_lag` in observations; lag 0 = 1 |
+| `partial_autocorrelation_series` | `(timestamps_ms, values, max_lag) => Float64Array` | lags `0..=max_lag` in observations; lag 0 = 1 |
+| `augmented_dickey_fuller_series` | `(timestamps_ms, values, max_lag, regression) => Float64Array` | `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct]` |
+| `seasonal_decompose_series` | `(timestamps_ms, values, period, model) => Float64Array` | flat `[seasonal (n), trend (m), resid (m)]`, `m = n - filter_len + 1` |
+
+### 10.1 Analytics exports: observation-order semantics
+
+The analytics exports (`descriptive_stats_series`,
+`rolling_std_series`, `autocorrelation_series`,
+`partial_autocorrelation_series`, `augmented_dickey_fuller_series`,
+`seasonal_decompose_series`) reuse `validate_series` unchanged, then
+apply the following fixed conventions — each option statsmodels or
+SciPy exposes is fixed to one documented value rather than passed
+through (§11 tabulates the deviations):
+
+- **Lags and periods count observations, not milliseconds.**
+  `max_lag` and `period` are counts of samples in series order, the
+  statsmodels convention. Timestamps are validated (strictly
+  increasing, finite values) but their millisecond spacing never
+  becomes a lag or a period, and no cadence is inferred (§1): a
+  monthly series has period 12 whatever its month lengths in ms.
+  Callers must supply one row per expected sample; a missing sample
+  is a gap in the axis (§4), which these observation-order statistics
+  do not detect or bridge — they operate on the rows as given.
+- **Descriptive moments are population moments.**
+  `std` is `ddof=0`; `skew`/`kurtosis_excess` match SciPy's
+  `scipy.stats.skew`/`kurtosis` defaults (`bias=True`, Fisher excess
+  kurtosis). A constant (or single-point) series has undefined
+  skew/kurtosis: SciPy returns NaN, this contract raises
+  `ZeroVariance`. `rolling_std_series` is the same population std
+  over the §7 trailing window, so an anchor-only window yields `0`.
+- **ACF** is statsmodels `acf(adjusted=False)` (direct formula equal
+  to its FFT path); `max_lag = 0` returns `[1.0]` for any valid
+  series, otherwise `max_lag < n` is required — statsmodels silently
+  truncates oversized `nlags`, this contract errors (`LagTooLarge`).
+- **PACF** is statsmodels' default `ywadjusted` (Levinson-Durbin on
+  the adjusted autocovariances, equal to its Yule-Walker solver).
+  `max_lag = 0` returns `[1.0]` (statsmodels coerces `nlags=0` to 1;
+  this contract does not), otherwise `max_lag <= n/2`, statsmodels'
+  domain.
+- **ADF** always takes an explicit `max_lag` and `regression`
+  (`"c"`/`"ct"`/`"ctt"`/`"n"`, trimmed, case-sensitive); there is no
+  `autolag` search and no inferred `maxlag`. The domain matches
+  statsmodels (`max_lag <= n/2 - ntrend - 1`, more regression
+  observations than parameters, non-constant series). The
+  t-statistic comes from a Householder-QR least-squares solve; the
+  p-value and 1%/5%/10% critical values are MacKinnon's
+  response-surface approximations exactly as in statsmodels
+  (`mackinnonp`/`mackinnoncrit`, sample size = regression
+  observations). Singular designs and perfect fits error
+  (`SingularDesign`/`ZeroResidualVariance`) where statsmodels falls
+  back to a pseudo-inverse. The returned p-value tests the
+  unit-root null: above the chosen level, the null cannot be
+  rejected.
+- **Seasonal decomposition** is statsmodels'
+  `seasonal_decompose` with its centred two-sided filter and
+  `model` fixed per call (`"additive"`/`"multiplicative"`, trimmed,
+  case-sensitive, no empty default). `period >= 2` with at least two
+  complete cycles is required (`InvalidPeriod`); multiplicative
+  requires strictly positive values (`NonPositiveValue`). Only
+  trend-valid indices are returned: trend/resid start at
+  `filter_len / 2` (`filter_len = period + 1` even, `period` odd)
+  where statsmodels reports NaN at the edges — this contract omits
+  the edges so every returned value is finite. Seasonal indices are
+  per-phase means of the detrended valid slice, centred (additive:
+  subtract the phase mean; multiplicative: divide by it), tiled to
+  full length. Reconstruction at valid indices:
+  `observed = trend + seasonal + resid` (additive) or
+  `trend · seasonal · resid` (multiplicative).
 
 Resampling wrappers return values only, because bucket/grid
 timestamps are deterministic functions of the arguments (§7/§8
@@ -285,6 +358,14 @@ contract cannot drift per call site.
 | Output values | Guaranteed finite or the call errors (§9). | NaN/∞ propagate through reductions, rolling, and resampling routinely. | JS callers receiving a bare `number` cannot distinguish a NaN result from a bug; finite-or-error is checkable at the boundary. |
 | Labelled results | Flat arrays aligned by deterministic index rules (§10); internal timestamps asserted in native tests. | Returns labelled `Series`/`DataFrame` carrying the index with every result. | The `wasm-bindgen` surface is deliberately flat typed arrays/strings with private internal types; alignment is contractual instead of carried. A future ticket may add a labelled export without changing these rules. |
 | Summary `end_ms` naming | Legacy placeholder field = last sample (inclusive); documented, not renamed. | (No analogue; pandas windows/resample ends are exclusive labels.) | Renaming would break the scaffold API for cosmetics; the trap is documented here and in `placeholder_summary`'s docs instead. |
+| Descriptive moments | Population (`ddof=0`, `bias=True`) std/skew/kurtosis fixed; constant series is a `ZeroVariance` error. | SciPy defaults are the same population moments, but constant/single inputs return NaN (verified); pandas `std`/`skew` use sample (`ddof=1`) variants. | Matching SciPy's *values* while replacing its NaN sentinel with an error keeps the finite-output guarantee (§9) without changing any finite result. |
+| Rolling std | Population std over the §7 time window; anchor-only window = 0. | pandas `rolling.std` defaults to sample `ddof=1` (NaN for one-observation windows). | One std convention (`ddof=0`) across descriptive and rolling statistics, defined on every trailing window the contract admits. |
+| ACF lags/domain | Observation lags; `adjusted=False` fixed; `max_lag = 0 → [1.0]`; `max_lag >= n` errors. | statsmodels `acf` counts lags in observations (matching), defaults `adjusted=False` with an FFT path (same values), truncates `nlags >= n`, and returns NaN for a constant series (verified). | The statistic matches where defined; truncating or NaN-ing silently would hide a caller bug and break finite outputs. |
+| PACF method/domain | `ywadjusted` fixed (Levinson-Durbin on adjusted autocovariances); `max_lag = 0 → [1.0]`; `max_lag <= n/2` required. | statsmodels `pacf` defaults to `ywadjusted` (matching) but coerces `nlags=0` to 1 and pseudo-inverts singular constant inputs to 0 (verified). | Fixing the default method makes Rust/statsmodels comparable by construction; explicit 0 and domain errors beat silent coercion. |
+| ADF lag/regression selection | Explicit `max_lag` + `regression` always; no `autolag`, no inferred `maxlag`. | statsmodels `adfuller` defaults to `autolag="AIC"` over a Schwert-rule `maxlag` range, selecting the lag by information criterion. | Lag choice is a modelling decision with inferential consequences; auto-selection would hide it inside a flat WASM call. The regression itself and MacKinnon surfaces match statsmodels exactly at fixed lag. |
+| ADF singular/perfect fits | `SingularDesign` / `ZeroResidualVariance` errors (rank cut-off relative to each column's scale). | statsmodels OLS falls back to a pseudo-inverse (`pinv`) and reports a statistic for singular/perfect-fit designs. | A pseudo-inverse t-statistic for an unidentifiable regression is not a meaningful number to hand a JS caller; an error is. |
+| Seasonal decomposition edges | Trend/resid omit the `filter_len/2` edge indices where the centred filter is undefined; every output finite. | statsmodels `seasonal_decompose` (two-sided default) reports NaN trend/resid at those edges (verified) and offers `extrapolate_trend` fills. | Omitting undefined indices (with the documented start offset) preserves every defined statsmodels value exactly, invents none, and keeps outputs finite. |
+| Seasonal period/counting | `period` counts observations; at least two complete cycles required; two-sided filter and model fixed per call. | statsmodels likewise counts observations and requires two cycles (matching), but infers `period` from an index frequency when omitted and offers one-sided filters/`extrapolate_trend`. | No frequency is ever inferred in this contract (§1); the centred filter is the documented default fixed, not an option. |
 
 Things that deliberately *match* common conventions: half-open
 partitioning (the only scheme where adjacent windows tile the axis),
@@ -300,8 +381,11 @@ bucket, extrapolation, gap-too-large interpolation) after which
 execution continues:
 
 ```js
-const { downsample_series, upsample_series_linear, rolling_mean_series } =
-  require("../pkg/time_series_wasm_v3.js");
+const {
+  augmented_dickey_fuller_series, autocorrelation_series, downsample_series,
+  partial_autocorrelation_series, seasonal_decompose_series,
+  upsample_series_linear, rolling_mean_series, descriptive_stats_series,
+} = require("../pkg/time_series_wasm_v3.js");
 
 const ts = [0n, 1000n, 2000n];
 const vs = [1.0, 2.0, 3.0];
@@ -310,7 +394,16 @@ rolling_mean_series(ts, vs, 2000n);                          // [1, 1.5, 2.5]
 upsample_series_linear(ts, vs, 0n, 2001n, 1000n, 2000n);     // [1, 2, 3] (explicit)
 upsample_series_linear([0n, 2000n], [1.0, 3.0], 0n, 2001n, 1000n, 1000n);
 // throws: 2000 ms gap > max_gap_ms 1000 (refuses to bridge it)
+descriptive_stats_series(ts, vs);                            // [3, 6, 1, 3, 2, std, 0, kurt]
+autocorrelation_series(ts, vs, 1);                           // [1, 0] for [1, 2, 3]
+partial_autocorrelation_series(ts, vs, 1);                   // [1, 0]
+augmented_dickey_fuller_series(ts, vs, 0, "c");              // throws: lag domain
+seasonal_decompose_series(ts, vs, 2, "additive");            // throws: < 2 cycles
 ```
+
+The full runnable example (`examples/node_placeholder.cjs`) calls
+every export, including the analytics functions above on series
+where they are defined.
 
 ## 13. Conformance for follow-up pillars
 
@@ -329,3 +422,8 @@ Future analytics built on this crate must:
 4. Update this document, `README.md`, and
    `verification/test_data_contract.py` in the same change whenever
    the contract moves.
+5. For sequence statistics (lags, periods, regressions), state
+   whether counts are observations or milliseconds (§10.1) and fix —
+   do not expose — library options whose alternatives would silently
+   change the statistic; verify finite outputs against the pinned
+   SciPy/statsmodels harness (`docs/verification-harness.md`).

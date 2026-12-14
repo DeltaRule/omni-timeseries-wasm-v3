@@ -19,10 +19,13 @@ Each dataset produces a pair of files under ``verification/fixtures/``:
   per-dataset ``timestamp_rule`` in the JSON).
 * ``<id>.json`` -- recorded provenance and licence, the SHA-256 of the
   CSV, the comparison tolerances, and the golden cases. Every
-  ``expected`` value is computed here with NumPy from the CSV data,
-  implementing the contract semantics of ``docs/data-contract.md``
-  (half-open windows, trailing ``(t - window, t]`` rolling means,
-  aggregate-only downsampling, explicit linear upsampling). The Rust
+  ``expected`` value is computed here from the CSV data (NumPy
+  explicit formulas, SciPy ``stats`` moments, statsmodels
+  ``adfuller``), implementing the contract semantics of
+  ``docs/data-contract.md`` (half-open windows, trailing
+  ``(t - window, t]`` rolling statistics, aggregate-only
+  downsampling, explicit linear upsampling, observation-lag ACF/PACF
+  and seasonal decomposition). The Rust
   suites and ``verification/test_golden_fixtures.py`` are independent
   implementations that compare against these numbers.
 """
@@ -39,7 +42,9 @@ import numpy as np
 import pandas as pd
 import statsmodels
 import statsmodels.api as sm
+from scipy import stats as scipy_stats
 from statsmodels.datasets.sunspots import data as sunspots_data
+from statsmodels.tsa.stattools import adfuller
 
 SEED = 42
 DAY_MS = 86_400_000
@@ -165,6 +170,147 @@ def reference_downsample(
     return starts, aggregated
 
 
+def reference_descriptive(values: np.ndarray) -> dict:
+    """Population moments matching ``scipy.stats`` defaults.
+
+    ``std`` is the population (``ddof=0``) standard deviation and
+    ``skew``/``kurtosis`` use SciPy's biased estimators (``bias=True``,
+    Fisher excess kurtosis) — the Rust contract's fixed choices.
+    """
+    return {
+        "count": int(len(values)),
+        "sum": float(np.sum(values)),
+        "min": float(np.min(values)),
+        "max": float(np.max(values)),
+        "mean": float(np.mean(values)),
+        "std": float(np.std(values)),
+        "skew": float(scipy_stats.skew(values)),
+        "kurtosis_excess": float(scipy_stats.kurtosis(values)),
+    }
+
+
+def reference_rolling_std(
+    timestamps_ms: np.ndarray, values: np.ndarray, window_ms: int
+) -> list[float]:
+    """Population std over ``(t - window_ms, t]`` for every sample."""
+    output = []
+    for index, anchor in enumerate(timestamps_ms):
+        lo = int(np.searchsorted(timestamps_ms, anchor - window_ms, side="right"))
+        output.append(float(np.std(values[lo : index + 1])))
+    return output
+
+
+def reference_acf(values: np.ndarray, nlags: int) -> list[float]:
+    """ACF with ``adjusted=False`` (statsmodels' default denominator)."""
+    centred = values - np.mean(values)
+    denominator = float(np.sum(centred * centred))
+    return [
+        float(np.sum(centred[: len(values) - lag] * centred[lag:]) / denominator)
+        for lag in range(nlags + 1)
+    ]
+
+
+def reference_pacf(values: np.ndarray, nlags: int) -> list[float]:
+    """PACF via Levinson-Durbin on adjusted autocovariances.
+
+    This is the recursion behind statsmodels' default
+    ``pacf(method="ywadjusted")`` (its Yule-Walker solver solves the
+    same Toeplitz systems order by order); ``test_golden_fixtures.py``
+    recomputes with statsmodels itself.
+    """
+    centred = values - np.mean(values)
+    n = len(values)
+    gamma = np.array(
+        [
+            float(np.sum(centred[: n - lag] * centred[lag:]) / (n - lag))
+            for lag in range(nlags + 1)
+        ]
+    )
+    output = [1.0]
+    if nlags == 0:
+        return output
+    coefficients = np.array([gamma[1] / gamma[0]])
+    output.append(float(coefficients[0]))
+    sigma = gamma[0] - coefficients[0] * gamma[1]
+    for order in range(2, nlags + 1):
+        phi_kk = (
+            gamma[order] - float(np.dot(coefficients, gamma[order - 1 : 0 : -1]))
+        ) / sigma
+        updated = np.empty(order)
+        updated[: order - 1] = coefficients - phi_kk * coefficients[::-1]
+        updated[order - 1] = phi_kk
+        coefficients = updated
+        sigma *= 1.0 - phi_kk * phi_kk
+        output.append(float(phi_kk))
+    return output
+
+
+def reference_adf(values: np.ndarray, maxlag: int, regression: str) -> dict:
+    """ADF statistic/p-value/critical values via statsmodels."""
+    statistic, p_value, _used_lag, n_observations, critical = adfuller(
+        values, maxlag=maxlag, regression=regression, autolag=None
+    )
+    return {
+        "statistic": float(statistic),
+        "p_value": float(p_value),
+        "critical_1pct": float(critical["1%"]),
+        "critical_5pct": float(critical["5%"]),
+        "critical_10pct": float(critical["10%"]),
+        "n_observations": int(n_observations),
+    }
+
+
+def reference_seasonal_decompose(values: np.ndarray, period: int, model: str) -> dict:
+    """Classical decomposition, centred filter, edge indices omitted.
+
+    Mirrors statsmodels ``seasonal_decompose`` (two-sided default)
+    but drops the NaN edge indices statsmodels reports: trend/resid
+    start at ``filter_len // 2`` with ``n - filter_len + 1`` entries.
+    """
+    n = len(values)
+    require(period >= 2 and n >= 2 * period, "invalid seasonal period")
+    if period % 2 == 0:
+        filt = np.array([0.5] + [1.0] * (period - 1) + [0.5]) / period
+    else:
+        filt = np.repeat(1.0 / period, period)
+    filter_len = len(filt)
+    start = filter_len // 2
+    count = n - filter_len + 1
+    trend = np.array(
+        [
+            float(np.dot(filt, values[i - start : i - start + filter_len]))
+            for i in range(start, start + count)
+        ]
+    )
+    indices = np.arange(start, start + count)
+    if model == "multiplicative":
+        require(bool(np.all(values > 0)), "multiplicative needs positive values")
+        detrended = values[indices] / trend
+    else:
+        detrended = values[indices] - trend
+    phases = np.array(
+        [
+            float(np.mean(detrended[indices % period == phase]))
+            for phase in range(period)
+        ]
+    )
+    if model == "multiplicative":
+        phases = phases / np.mean(phases)
+    else:
+        phases = phases - np.mean(phases)
+    seasonal = np.array([phases[i % period] for i in range(n)])
+    if model == "multiplicative":
+        resid = values[indices] / seasonal[indices] / trend
+    else:
+        resid = values[indices] - trend - seasonal[indices]
+    return {
+        "seasonal": [float(v) for v in seasonal],
+        "trend": [float(v) for v in trend],
+        "resid": [float(v) for v in resid],
+        "trend_start_index": int(start),
+    }
+
+
 def reference_upsample(
     timestamps_ms: np.ndarray,
     values: np.ndarray,
@@ -284,6 +430,66 @@ def synthetic_series() -> tuple[np.ndarray, np.ndarray]:
 # ---------------------------------------------------------------------------
 
 
+def analytic_cases(
+    timestamps_ms: np.ndarray,
+    values: np.ndarray,
+    *,
+    rolling_window_ms: int,
+    acf_nlags: int,
+    pacf_nlags: int,
+    adf_maxlag: int,
+    adf_regression: str,
+    seasonal_period: int,
+    seasonal_models: list[str],
+) -> list[dict]:
+    """SciPy/statsmodels-verified analytics cases (observation lags)."""
+    cases: list[dict] = [
+        {
+            "id": "descriptive_stats",
+            "operation": "descriptive_stats",
+            "expected": reference_descriptive(values),
+        },
+        {
+            "id": "rolling_std",
+            "operation": "rolling_std",
+            "window_ms": int(rolling_window_ms),
+            "expected": reference_rolling_std(timestamps_ms, values, rolling_window_ms),
+        },
+        {
+            "id": "acf",
+            "operation": "acf",
+            "nlags": int(acf_nlags),
+            "expected": reference_acf(values, acf_nlags),
+        },
+        {
+            "id": "pacf",
+            "operation": "pacf",
+            "nlags": int(pacf_nlags),
+            "expected": reference_pacf(values, pacf_nlags),
+        },
+        {
+            "id": "adf",
+            "operation": "adf",
+            "maxlag": int(adf_maxlag),
+            "regression": adf_regression,
+            "expected": reference_adf(values, adf_maxlag, adf_regression),
+        },
+    ]
+    for model in seasonal_models:
+        cases.append(
+            {
+                "id": f"seasonal_decompose_{model}",
+                "operation": "seasonal_decompose",
+                "period": int(seasonal_period),
+                "model": model,
+                "expected": reference_seasonal_decompose(
+                    values, seasonal_period, model
+                ),
+            }
+        )
+    return cases
+
+
 def success_cases(
     timestamps_ms: np.ndarray,
     values: np.ndarray,
@@ -293,6 +499,12 @@ def success_cases(
     gap_threshold_ms: int,
     downsamples: list[tuple[int, int, int, list[str]]],
     upsample: tuple[int, int, int, int],
+    acf_nlags: int,
+    pacf_nlags: int,
+    adf_maxlag: int,
+    adf_regression: str,
+    seasonal_period: int,
+    seasonal_models: list[str],
 ) -> list[dict]:
     cases: list[dict] = [
         {"id": "mean", "operation": "mean", "expected": float(np.mean(values))},
@@ -363,6 +575,19 @@ def success_cases(
             "expected": interpolated,
         }
     )
+    cases.extend(
+        analytic_cases(
+            timestamps_ms,
+            values,
+            rolling_window_ms=rolling_window_ms,
+            acf_nlags=acf_nlags,
+            pacf_nlags=pacf_nlags,
+            adf_maxlag=adf_maxlag,
+            adf_regression=adf_regression,
+            seasonal_period=seasonal_period,
+            seasonal_models=seasonal_models,
+        )
+    )
     cases.extend(error_cases(timestamps_ms, upsample))
     return cases
 
@@ -403,6 +628,19 @@ def error_cases(
             "grid_step_ms": int(min(step_ms, max(1, first_gap // 2))),
             "max_gap_ms": int(first_gap - 1),
             "expect_error": "exceeds max_gap_ms",
+        },
+        {
+            "id": "acf_lag_too_large_error",
+            "operation": "acf",
+            "nlags": int(len(timestamps_ms)),
+            "expect_error": "exceeds the maximum allowed lag",
+        },
+        {
+            "id": "seasonal_period_too_large_error",
+            "operation": "seasonal_decompose",
+            "period": int(len(timestamps_ms) // 2 + 1),
+            "model": "additive",
+            "expect_error": "invalid period",
         },
     ]
 
@@ -498,6 +736,12 @@ def build_fixtures(output_dir: Path) -> None:
                 15 * DAY_MS,
                 32 * DAY_MS,
             ),
+            acf_nlags=12,
+            pacf_nlags=12,
+            adf_maxlag=4,
+            adf_regression="c",
+            seasonal_period=12,
+            seasonal_models=["additive", "multiplicative"],
         ),
     }
     write_fixture(output_dir, dataset, ts, values)
@@ -553,6 +797,12 @@ def build_fixtures(output_dir: Path) -> None:
                 15 * DAY_MS,
                 32 * DAY_MS,
             ),
+            acf_nlags=12,
+            pacf_nlags=12,
+            adf_maxlag=4,
+            adf_regression="ct",
+            seasonal_period=12,
+            seasonal_models=["additive", "multiplicative"],
         ),
     }
     write_fixture(output_dir, dataset, ts, values)
@@ -601,6 +851,12 @@ def build_fixtures(output_dir: Path) -> None:
                 182 * DAY_MS,
                 366 * DAY_MS,
             ),
+            acf_nlags=10,
+            pacf_nlags=10,
+            adf_maxlag=2,
+            adf_regression="n",
+            seasonal_period=11,
+            seasonal_models=["additive"],
         ),
     }
     write_fixture(output_dir, dataset, ts, values)
@@ -641,6 +897,12 @@ def build_fixtures(output_dir: Path) -> None:
             gap_threshold_ms=2000,
             downsamples=[(synth_start, int(ts[9]) + 1, 2000, ["mean", "count"])],
             upsample=(synth_start, int(ts[5]) + 1, 500, 2000),
+            acf_nlags=5,
+            pacf_nlags=5,
+            adf_maxlag=2,
+            adf_regression="ctt",
+            seasonal_period=4,
+            seasonal_models=["additive", "multiplicative"],
         ),
     }
     write_fixture(output_dir, dataset, ts, values)

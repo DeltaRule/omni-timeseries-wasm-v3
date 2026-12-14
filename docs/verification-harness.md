@@ -18,11 +18,11 @@ outputs); see `docs/project-skills.md`.
 | Path | Role |
 | --- | --- |
 | `requirements-verification.txt` | Pinned Python environment (harness only; never a runtime dependency of the crate). Every direct and transitive package is `==`-pinned for CPython 3.13. Direct stack: NumPy, SciPy, pandas, scikit-learn, statsmodels (plus matplotlib/requests/pytest used by the Docker `verify` smoke check). |
-| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value with NumPy from the dataset CSVs it writes. |
+| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments and statsmodels `adfuller` where those libraries define the reference statistic. |
 | `verification/fixtures/<id>.csv` | Dataset on the contract axis: `timestamp_ms,value` rows, period-start UTC epoch ms. |
 | `verification/fixtures/<id>.json` | Provenance/licence manifest, CSV SHA-256, tolerances, and golden cases. |
 | `src/golden_tests.rs` | Rust tests (`#[cfg(test)]`, native **and** `#[wasm_bindgen_test]`): embed the fixtures with `include_str!` and compare every case against the Rust implementations. |
-| `verification/test_golden_fixtures.py` | Pytest integrity checks plus a fully independent recomputation of every case (pandas time-based rolling/`resample`, SciPy `interp1d`, NumPy reductions). |
+| `verification/test_golden_fixtures.py` | Pytest integrity checks plus a fully independent recomputation of every case (pandas time-based rolling/`resample`, SciPy `interp1d`/`stats`, statsmodels `acf`/`pacf`/`adfuller`/`seasonal_decompose`, NumPy reductions). |
 
 Three independent implementations must agree: the generator's explicit
 NumPy reference, the pytest recomputation (different library paths:
@@ -84,11 +84,20 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `mean`, `summary` (`count/start_ms/end_ms/mean/min/max`),
   `count_in_window`, `largest_gap_ms`, `count_gaps_over_ms`,
   `rolling_mean`, `downsample` (with `expected_bucket_starts_ms`),
-  `upsample_linear` (with `expected_grid_ms`). Error paths carry
+  `upsample_linear` (with `expected_grid_ms`),
+  `descriptive_stats` (expected object
+  `count/sum/min/max/mean/std/skew/kurtosis_excess`), `rolling_std`
+  (with `window_ms`), `acf`/`pacf` (with `nlags`), `adf` (with
+  `maxlag`/`regression`; expected object
+  `statistic/p_value/critical_1pct/critical_5pct/critical_10pct/n_observations`),
+  and `seasonal_decompose` (with `period`/`model`; expected object
+  `seasonal` (full length), `trend`/`resid` (valid slice only), and
+  `trend_start_index`). Error paths carry
   `expect_error` instead of `expected` and must fail with an error
   containing that substring (empty bucket, extrapolation outside the
-  observed range, gap exceeding `max_gap_ms`). Expected floats are
-  stored at full `repr` precision — never rounded.
+  observed range, gap exceeding `max_gap_ms`, ACF lag at/over the
+  sample size, seasonal period without two complete cycles).
+  Expected floats are stored at full `repr` precision — never rounded.
 
 Comparison rule everywhere (Rust and pytest):  
 `|actual - expected| <= absolute + relative * |expected|`, with
@@ -123,12 +132,27 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   for upsampling. The downsample recomputation restricts the series
   to `[start, end)` first, because pandas resampling alone would let
   the final truncated bucket absorb samples at/after `end`.
+- Generator (analytics): SciPy `stats.skew`/`kurtosis` (defaults) for
+  descriptive moments; direct NumPy formulas for ACF
+  (`adjusted=False`), rolling population std, and seasonal
+  decomposition (explicit centred-filter convolution); a
+  Levinson-Durbin recursion on adjusted autocovariances for PACF;
+  statsmodels `adfuller(autolag=None)` for ADF (the MacKinnon
+  surfaces are library-defined reference data).
+- Pytest recomputation (independent paths, analytics): pandas
+  `rolling(...).std(ddof=0)`; SciPy `stats.skew`/`kurtosis`; and
+  statsmodels itself — `acf` (FFT path, against the generator's
+  direct formula), `pacf` (default `ywadjusted` Yule-Walker solver,
+  against the generator's Levinson-Durbin recursion), `adfuller`,
+  and `seasonal_decompose` (whose NaN trend/resid edges are sliced
+  to the contract's valid indices before comparison). Rust is the
+  third implementation: direct formulas, a Householder-QR ADF solve
+  with ported MacKinnon tables, and a normal CDF via the incomplete
+  gamma function.
 - statsmodels is used at generation time for the two dataset loaders
-  (`get_rdataset`, bundled `sunspots`). SciPy/scikit-learn are pinned
-  now and exercised through `interp1d` (SciPy); scikit-learn and the
-  rest of statsmodels become the reference for the pillars that add
-  corresponding exports (e.g. forecasting/decomposition) — adding
-  unused computations now would be dead fixtures.
+  (`get_rdataset`, bundled `sunspots`). scikit-learn remains pinned
+  for later pillars (e.g. forecasting) — adding unused computations
+  now would be dead fixtures.
 
 ## Commands (expected runtime, local machine)
 

@@ -11,8 +11,11 @@ For every dataset they assert:
 * every golden case is reproduced by an *independent* Python
   recomputation written differently from the generator: pandas
   time-based rolling and ``resample`` for rolling/downsampling, SciPy
-  ``interp1d`` for upsampling, NumPy reductions/searchsorted for the
-  rest (the generator itself uses explicit NumPy loops/searchsorted);
+  ``interp1d`` for upsampling and ``scipy.stats`` moments for
+  descriptive statistics, statsmodels ``acf``/``pacf``/``adfuller``/
+  ``seasonal_decompose`` for the analytics cases, NumPy
+  reductions/searchsorted for the rest (the generator itself uses
+  explicit NumPy loops/searchsorted and direct formulas);
 * the synthetic fixture is exactly the seeded series it claims to be;
 * the Rust golden tests use no network APIs, and this file imports
   only the pinned stack plus the standard library.
@@ -29,7 +32,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats as scipy_stats
 from scipy.interpolate import interp1d
+from statsmodels.tsa.seasonal import seasonal_decompose
+from statsmodels.tsa.stattools import acf as sm_acf
+from statsmodels.tsa.stattools import adfuller, pacf as sm_pacf
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = ROOT / "verification" / "fixtures"
@@ -43,6 +50,12 @@ REQUIRED_OPERATIONS = {
     "rolling_mean",
     "downsample",
     "upsample_linear",
+    "descriptive_stats",
+    "rolling_std",
+    "acf",
+    "pacf",
+    "adf",
+    "seasonal_decompose",
 }
 RECOMPUTE_TOLERANCE = 1e-9
 
@@ -231,6 +244,68 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             bounds_error=True,
         )
         assert_close_list(interpolator(grid.astype(float)), case["expected"], context)
+    elif operation == "descriptive_stats":
+        expected = case["expected"]
+        assert expected["count"] == len(values), context
+        assert_close(float(np.sum(values)), expected["sum"], context)
+        assert_close(float(np.min(values)), expected["min"], context)
+        assert_close(float(np.max(values)), expected["max"], context)
+        assert_close(float(np.mean(values)), expected["mean"], context)
+        # Population moments: NumPy std (ddof=0), SciPy skew/kurtosis defaults.
+        assert_close(float(np.std(values)), expected["std"], context)
+        assert_close(float(scipy_stats.skew(values)), expected["skew"], context)
+        assert_close(
+            float(scipy_stats.kurtosis(values)), expected["kurtosis_excess"], context
+        )
+    elif operation == "rolling_std":
+        # pandas time-based rolling with ddof=0 (the contract's choice;
+        # pandas defaults to the sample std ddof=1).
+        series = pandas_series(fixture)
+        result = (
+            series.rolling(
+                window=pd.Timedelta(milliseconds=case["window_ms"]), min_periods=1
+            )
+            .std(ddof=0)
+            .to_numpy()
+        )
+        assert_close_list(result, case["expected"], context)
+    elif operation == "acf":
+        # statsmodels acf (fft path by default) vs the generator's
+        # direct adjusted=False formula.
+        assert_close_list(
+            sm_acf(values, nlags=case["nlags"]), case["expected"], context
+        )
+    elif operation == "pacf":
+        # statsmodels pacf default method="ywadjusted" vs the
+        # generator's Levinson-Durbin recursion on adjusted acovf.
+        assert_close_list(
+            sm_pacf(values, nlags=case["nlags"]), case["expected"], context
+        )
+    elif operation == "adf":
+        expected = case["expected"]
+        statistic, p_value, _used_lag, n_observations, critical = adfuller(
+            values,
+            maxlag=case["maxlag"],
+            regression=case["regression"],
+            autolag=None,
+        )
+        assert n_observations == expected["n_observations"], context
+        assert_close(float(statistic), expected["statistic"], context)
+        assert_close(float(p_value), expected["p_value"], context)
+        assert_close(float(critical["1%"]), expected["critical_1pct"], context)
+        assert_close(float(critical["5%"]), expected["critical_5pct"], context)
+        assert_close(float(critical["10%"]), expected["critical_10pct"], context)
+    elif operation == "seasonal_decompose":
+        expected = case["expected"]
+        result = seasonal_decompose(values, model=case["model"], period=case["period"])
+        trend = np.asarray(result.trend, dtype=float)
+        valid = ~np.isnan(trend)
+        assert int(np.argmax(valid)) == expected["trend_start_index"], context
+        assert_close_list(result.seasonal, expected["seasonal"], context)
+        assert_close_list(trend[valid], expected["trend"], context)
+        assert_close_list(
+            np.asarray(result.resid, dtype=float)[valid], expected["resid"], context
+        )
     else:  # pragma: no cover - a new operation must extend this recomputation
         raise AssertionError(f"{context}: unknown operation {operation!r}")
 
@@ -270,6 +345,14 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
             assert outside, f"{context}: grid is not outside the data"
         else:
             assert gap_too_large, f"{context}: no bracketing gap exceeds max_gap_ms"
+    elif case["operation"] == "acf":
+        # Rust errors for nlags >= n (statsmodels would truncate).
+        assert case["nlags"] >= len(timestamps), f"{context}: lag is within domain"
+    elif case["operation"] == "seasonal_decompose":
+        # Rust (and statsmodels) require two complete cycles.
+        assert 2 * case["period"] > len(timestamps), (
+            f"{context}: period has two complete cycles"
+        )
     else:  # pragma: no cover
         raise AssertionError(f"{context}: error case for unknown operation")
 
@@ -331,5 +414,6 @@ def test_this_test_file_imports_only_the_pinned_stack_and_stdlib():
         "pandas",
         "pytest",
         "scipy",
+        "statsmodels",
     }
     assert imported <= allowed, imported - allowed
