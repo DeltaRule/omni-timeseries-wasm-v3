@@ -58,6 +58,16 @@ def test_exports_are_the_small_typed_flat_surface():
         "pub fn upsample_series_linear(",
         "aggregation: &str",
         "max_gap_ms: i64",
+        "pub fn descriptive_stats_series(",
+        "pub fn rolling_std_series(",
+        "pub fn autocorrelation_series(",
+        "pub fn partial_autocorrelation_series(",
+        "pub fn augmented_dickey_fuller_series(",
+        "pub fn seasonal_decompose_series(",
+        "max_lag: u32",
+        "period: u32",
+        "regression: &str",
+        "model: &str",
     ]:
         assert signature in LIB_RS, f"exported signature missing: {signature}"
     # Every fallible export returns Result at the boundary.
@@ -70,11 +80,17 @@ def test_exports_are_the_small_typed_flat_surface():
         "rolling_mean_series",
         "downsample_series",
         "upsample_series_linear",
+        "descriptive_stats_series",
+        "rolling_std_series",
+        "autocorrelation_series",
+        "partial_autocorrelation_series",
+        "augmented_dickey_fuller_series",
+        "seasonal_decompose_series",
     ]
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", LIB_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 9
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 15
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -89,6 +105,12 @@ def test_internal_types_stay_private_and_boundary_never_panics():
         "SummaryMode",
         "Aggregation",
         "ResampledSeries",
+        "DescriptiveStats",
+        "PopulationMoments",
+        "AdfRegression",
+        "AdfResult",
+        "SeasonalModel",
+        "SeasonalDecomposition",
     ]:
         assert f"enum {internal}" in code or f"struct {internal}" in code
     # Non-panicking boundary: no unwrap/expect/panic macros in production code.
@@ -109,6 +131,12 @@ def test_js_example_calls_exports_end_to_end():
         "rolling_mean_series",
         "downsample_series",
         "upsample_series_linear",
+        "descriptive_stats_series",
+        "rolling_std_series",
+        "autocorrelation_series",
+        "partial_autocorrelation_series",
+        "augmented_dickey_fuller_series",
+        "seasonal_decompose_series",
     ]:
         assert name in script, name
     # i64 epoch-ms values must cross the JS boundary as bigint.
@@ -132,5 +160,5 @@ def test_readme_documents_pipelines_and_release_size():
     # Release artefact size is recorded (value itself is re-measured
     # per README instructions, so only its presence/shape is pinned here).
     assert re.search(r"time_series_wasm_v3_bg\.wasm` is \*\*\d[\d,]* bytes\*\*", README)
-    assert "65,761 bytes" in README
+    assert "89,477 bytes" in README
     assert "BigInt64Array" in README

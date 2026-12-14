@@ -117,6 +117,16 @@ def test_implementation_enforces_the_contract():
         "fn compute_rolling_mean(",
         "fn compute_downsample(",
         "fn compute_upsample_linear(",
+        "fn compute_descriptive_stats(",
+        "fn compute_population_moments(",
+        "fn compute_rolling_std(",
+        "fn compute_autocorrelation(",
+        "fn compute_partial_autocorrelation(",
+        "fn compute_augmented_dickey_fuller(",
+        "fn compute_seasonal_decomposition(",
+        "ZeroVariance",
+        "LagTooLarge",
+        "InvalidPeriod",
         "EmptyBucket",
         "GridPointOutOfRange",
         "GapTooLarge",
@@ -141,6 +151,19 @@ def test_rust_tests_cover_the_named_edge_cases():
         "upsample_opposite_extremes_stay_finite",
         "mean_from_sum_guards_division_by_zero",
         "compute_summary_single_point",
+        "descriptive_stats_match_scipy_population_moments",
+        "descriptive_stats_reject_constant_single_and_invalid",
+        "rolling_std_is_population_std_over_trailing_window",
+        "autocorrelation_matches_statsmodels_adjusted_false",
+        "autocorrelation_edge_cases_and_lag_domain",
+        "pacf_matches_statsmodels_ywadjusted_default",
+        "pacf_edge_cases_and_lag_domain",
+        "adf_matches_statsmodels_for_each_regression",
+        "adf_rejects_constant_singular_perfect_and_invalid",
+        "seasonal_decomposition_additive_matches_statsmodels",
+        "seasonal_decomposition_multiplicative_matches_statsmodels",
+        "seasonal_decomposition_rejects_invalid_period_model_and_values",
+        "normal_cdf_matches_known_values",
     ]:
         assert test_name in LIB_RS, f"edge-case test missing: {test_name}"
 
@@ -153,8 +176,36 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "rolling_mean_series",
         "downsample_series",
         "upsample_series_linear",
+        "descriptive_stats_series",
+        "rolling_std_series",
+        "autocorrelation_series",
+        "partial_autocorrelation_series",
+        "augmented_dickey_fuller_series",
+        "seasonal_decompose_series",
         "duplicate timestamp",
         "empty bucket",
         "max_gap_ms",
+        "zero variance",
     ]:
         assert name in NODE_EXAMPLE, f"node example missing: {name}"
+
+
+def test_contract_defines_analytics_observation_order_rules():
+    text = contract()
+    for phrase in [
+        "Analytics exports: observation-order semantics",
+        "count observations, not milliseconds",
+        "population",
+        "bias=True",
+        "ZeroVariance",
+        "adjusted=False",
+        "ywadjusted",
+        "Levinson-Durbin",
+        "MacKinnon",
+        "autolag",
+        "at least two",
+        "complete cycles",
+        "edge indices",
+        "filter_len / 2",
+    ]:
+        assert phrase in text, f"contract missing analytics phrase: {phrase!r}"

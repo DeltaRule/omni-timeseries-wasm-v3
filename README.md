@@ -5,10 +5,12 @@ Time series analyser in rust wasm
 Rust/WASM crate (`src/lib.rs`): a small typed `wasm-bindgen` surface over
 flat inputs with private internal types and `Result` (never a panic/abort)
 at the boundary. The placeholder exports prove the end-to-end pipeline
-(Rust -> WASM -> JS call), and the core time-series data contract
+(Rust -> WASM -> JS call), the core time-series data contract
 ([`docs/data-contract.md`](docs/data-contract.md)) defines the validated
-axis, gap/duplicate policy, and rolling/resampling primitives that the
-follow-up analytics pillars build on. The only runtime dependency is
+axis, gap/duplicate policy, and rolling/resampling primitives, and the
+analytics exports (descriptive statistics, rolling std, ACF/PACF, ADF,
+seasonal decomposition) build on that contract, verified against
+SciPy/statsmodels/pandas golden fixtures. The only runtime dependency is
 `wasm-bindgen = "=0.2.130"` — no heavy dependencies are pulled in.
 
 ## Core time-series data contract
@@ -47,6 +49,12 @@ the `rlib`.
 | `rolling_mean_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` |
 | `downsample_series` | `fn(&[i64], &[f64], i64, i64, i64, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, start_ms: bigint, end_ms: bigint, bucket_ms: bigint, aggregation: string): Float64Array` |
 | `upsample_series_linear` | `fn(&[i64], &[f64], i64, i64, i64, i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, grid_start_ms: bigint, grid_end_ms: bigint, grid_step_ms: bigint, max_gap_ms: bigint): Float64Array` |
+| `descriptive_stats_series` | `fn(&[i64], &[f64]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values): Float64Array` — `[count, sum, min, max, mean, std, skew, kurtosis_excess]` |
+| `rolling_std_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` |
+| `autocorrelation_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` |
+| `partial_autocorrelation_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` |
+| `augmented_dickey_fuller_series` | `fn(&[i64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, regression: string): Float64Array` — `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct]` |
+| `seasonal_decompose_series` | `fn(&[i64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, model: string): Float64Array` — `[seasonal (n), trend (m), resid (m)]` |
 
 Contract of the placeholder exports (the data-contract exports implement
 `docs/data-contract.md` directly):
@@ -77,9 +85,26 @@ Contract of the placeholder exports (the data-contract exports implement
   call only, no extrapolation, refuses gaps over `max_gap_ms`). Resampled
   outputs align deterministically with bucket/grid indices derived from
   the arguments; see `docs/data-contract.md` §10.
+- Analytics exports (all lags/periods count *observations*, never
+  milliseconds — see `docs/data-contract.md` §10.1):
+  `descriptive_stats_series` returns population moments matching SciPy
+  defaults (constant series = `zero variance` error, not NaN);
+  `rolling_std_series` is the population std over the same trailing
+  window as the rolling mean; `autocorrelation_series` is statsmodels
+  `acf(adjusted=False)` and `partial_autocorrelation_series` its
+  default `ywadjusted` PACF (lags `0..=max_lag`, lag 0 = 1);
+  `augmented_dickey_fuller_series` takes an explicit lag and regression
+  (`"c"`/`"ct"`/`"ctt"`/`"n"`) and returns MacKinnon's statistic,
+  p-value, and 1%/5%/10% critical values; and
+  `seasonal_decompose_series` (`"additive"`/`"multiplicative"`,
+  >= 2 cycles) returns `[seasonal, trend, resid]` with the trend/resid
+  edge indices omitted where statsmodels reports NaN, so every output
+  is finite.
 - Internal types (`SeriesError`, `SeriesSummary`, `Aggregation`,
-  `ResampledSeries`, option parsing) are private and never appear in the
-  generated `.d.ts`; callers only see flat inputs and `Result`.
+  `ResampledSeries`, `DescriptiveStats`, `AdfRegression`, `AdfResult`,
+  `SeasonalModel`, `SeasonalDecomposition`, option parsing) are private
+  and never appear in the generated `.d.ts`; callers only see flat
+  inputs and `Result`.
 
 ### JS call example (Rust -> WASM -> JS)
 
@@ -105,13 +130,15 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **65,761 bytes** (SHA-256
-`eb42caa91b550b96585cab4565c0032c2ef8743a2cfd80b1aa5e3140c81bd850`; the
+`time_series_wasm_v3_bg.wasm` is **89,477 bytes** (SHA-256
+`f166fa65921c589bb9b3a7b52a300fa674f37beccac33dbc3ce2a541f44aa459`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
-`crate_version`-only scaffold was 13,747 bytes and the placeholder-only
-surface was 53,703 bytes; the increase to the current figure is the
-data-contract validation/rolling/resampling code and its error messages
-in `src/lib.rs`, with still only the single `wasm-bindgen` dependency.
+`crate_version`-only scaffold was 13,747 bytes, the placeholder-only
+surface was 53,703 bytes, and the data-contract surface was 65,761
+bytes; the increase to the current figure is the analytics code
+(descriptive moments, ACF/PACF, the ADF QR solve with MacKinnon
+tables, seasonal decomposition) and its error messages in
+`src/lib.rs`, with still only the single `wasm-bindgen` dependency.
 Re-record this figure (and `DOCKER.md`) whenever the exports or pins change.
 
 Agent skills for this project (found via `omni-skill-search`, with the
@@ -162,11 +189,14 @@ export against Python library computations on real data:
 Loa monthly CO2 in ppm (1959–1997, NOAA GML), yearly sunspots
 (1700–2008, via statsmodels), plus a seeded (`seed=42`) synthetic
 irregular series for the gap paths — each JSON recording provenance,
-licence, CSV SHA-256, and golden cases computed with NumPy.
+licence, CSV SHA-256, and golden cases computed with NumPy plus
+SciPy/statsmodels references for the analytics exports (descriptive
+moments vs `scipy.stats`, ACF/PACF/ADF/seasonal decomposition vs
+`statsmodels.tsa`, rolling std vs pandas `rolling(std, ddof=0)`).
 `src/golden_tests.rs` embeds the fixtures (`include_str!`) and compares
 the Rust implementations within **1e-8** natively and **1e-6** under
 WASM; `verification/test_golden_fixtures.py` independently recomputes
-every case with pandas/SciPy and checks fixture integrity. The pinned
+every case with pandas/SciPy/statsmodels and checks fixture integrity. The pinned
 harness environment (NumPy/SciPy/statsmodels/scikit-learn/pandas,
 exact versions) is `requirements-verification.txt` — harness only,
 never a crate dependency (`serde_json` is a test-only dev-dependency

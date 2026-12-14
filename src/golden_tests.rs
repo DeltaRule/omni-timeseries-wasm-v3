@@ -2,7 +2,9 @@
 //!
 //! The fixtures under `verification/fixtures/` are generated from real
 //! datasets by `verification/generate_fixtures.py` (NumPy reference
-//! computations; see `docs/verification-harness.md`). They are embedded
+//! computations, with SciPy `stats` moments and statsmodels
+//! `adfuller` for the analytics cases; see
+//! `docs/verification-harness.md`). They are embedded
 //! here with `include_str!`, so neither the native nor the WASM test
 //! run touches the filesystem or the network.
 //!
@@ -126,6 +128,11 @@ fn fixtures() -> Vec<Fixture> {
     ]
 }
 
+fn required_u32(case: &Value, key: &str, context: &str) -> u32 {
+    u32::try_from(required_i64(case, key, context))
+        .unwrap_or_else(|_| panic!("{context}: field {key} does not fit in u32"))
+}
+
 fn required_i64(case: &Value, key: &str, context: &str) -> i64 {
     case.get(key)
         .and_then(Value::as_i64)
@@ -210,6 +217,21 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
             required_i64(case, "grid_end_ms", context),
             required_i64(case, "grid_step_ms", context),
             required_i64(case, "max_gap_ms", context),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("acf") => {
+            compute_autocorrelation(timestamps, values, required_u32(case, "nlags", context))
+                .unwrap_err()
+                .to_string()
+        }
+        Some("seasonal_decompose") => compute_seasonal_decomposition(
+            timestamps,
+            values,
+            required_u32(case, "period", context),
+            case.get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing model")),
         )
         .unwrap_err()
         .to_string(),
@@ -372,6 +394,145 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 tolerance,
                 &context,
             );
+        }
+        Some("descriptive_stats") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected descriptive stats"));
+            let actual = compute_descriptive_stats(timestamps, values)
+                .unwrap_or_else(|error| panic!("{context}: descriptive stats failed: {error}"));
+            assert_eq!(
+                actual.count as i64,
+                required_i64(expected, "count", &context),
+                "{context}: count"
+            );
+            for (actual_value, key) in [
+                (actual.sum, "sum"),
+                (actual.min, "min"),
+                (actual.max, "max"),
+                (actual.mean, "mean"),
+                (actual.std, "std"),
+                (actual.skew, "skew"),
+                (actual.kurtosis_excess, "kurtosis_excess"),
+            ] {
+                let expected_value = expected
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{context}: expected {key} not numeric"));
+                assert_close(
+                    actual_value,
+                    expected_value,
+                    tolerance,
+                    &format!("{context} {key}"),
+                );
+            }
+        }
+        Some("rolling_std") => {
+            let actual = compute_rolling_std(
+                timestamps,
+                values,
+                required_i64(case, "window_ms", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: rolling std failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("acf") => {
+            let actual =
+                compute_autocorrelation(timestamps, values, required_u32(case, "nlags", &context))
+                    .unwrap_or_else(|error| panic!("{context}: acf failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("pacf") => {
+            let actual = compute_partial_autocorrelation(
+                timestamps,
+                values,
+                required_u32(case, "nlags", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: pacf failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("adf") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected ADF result"));
+            let actual = compute_augmented_dickey_fuller(
+                timestamps,
+                values,
+                required_u32(case, "maxlag", &context),
+                case.get("regression")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing regression")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: ADF failed: {error}"));
+            assert_eq!(
+                actual.observations as i64,
+                required_i64(expected, "n_observations", &context),
+                "{context}: ADF n_observations"
+            );
+            for (actual_value, key) in [
+                (actual.statistic, "statistic"),
+                (actual.p_value, "p_value"),
+                (actual.critical_1pct, "critical_1pct"),
+                (actual.critical_5pct, "critical_5pct"),
+                (actual.critical_10pct, "critical_10pct"),
+            ] {
+                let expected_value = expected
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{context}: expected {key} not numeric"));
+                assert_close(
+                    actual_value,
+                    expected_value,
+                    tolerance,
+                    &format!("{context} {key}"),
+                );
+            }
+        }
+        Some("seasonal_decompose") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected decomposition"));
+            let actual = compute_seasonal_decomposition(
+                timestamps,
+                values,
+                required_u32(case, "period", &context),
+                case.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing model")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: seasonal decompose failed: {error}"));
+            assert_eq!(
+                actual.trend_start_index as i64,
+                required_i64(expected, "trend_start_index", &context),
+                "{context}: trend_start_index"
+            );
+            for (actual_values, key) in [
+                (&actual.seasonal, "seasonal"),
+                (&actual.trend, "trend"),
+                (&actual.resid, "resid"),
+            ] {
+                assert_close_slice(
+                    actual_values,
+                    &required_f64_array(expected, key, &context),
+                    tolerance,
+                    &format!("{context} {key}"),
+                );
+            }
         }
         other => panic!("{context}: unsupported operation {other:?}"),
     }

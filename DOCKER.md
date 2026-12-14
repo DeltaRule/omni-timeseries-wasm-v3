@@ -127,13 +127,15 @@ pull; "uncompressed" is what `docker images` reports as `SIZE`.
 
 For comparison, the release artefact measured from a native
 `wasm-pack build --release --locked --target web` with the same pinned
-versions (wasm-pack 0.15.1, re-measured 2026-12-14 after the data-contract
+versions (wasm-pack 0.15.1, re-measured 2026-12-14 after the analytics
 exports landed — see `README.md` "Exported API"):
-`time_series_wasm_v3_bg.wasm` is **65,761 bytes** (SHA-256
-`eb42caa91b550b96585cab4565c0032c2ef8743a2cfd80b1aa5e3140c81bd850`).
-The earlier `crate_version`-only scaffold measured 13,747 bytes and the
-placeholder-only surface 53,703 bytes; the data-contract
-validation/rolling/resampling code accounts for the increase.
+`time_series_wasm_v3_bg.wasm` is **89,477 bytes** (SHA-256
+`f166fa65921c589bb9b3a7b52a300fa674f37beccac33dbc3ce2a541f44aa459`).
+The earlier `crate_version`-only scaffold measured 13,747 bytes, the
+placeholder-only surface 53,703 bytes, and the data-contract surface
+65,761 bytes; the analytics code (descriptive moments, ACF/PACF, ADF
+QR solve with MacKinnon tables, seasonal decomposition) accounts for
+the latest increase.
 
 How these were recorded: the authoring environment for this change has no
 Docker daemon (unprivileged sandbox, no container runtime socket), so the
