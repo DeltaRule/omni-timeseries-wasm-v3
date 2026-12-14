@@ -1,1 +1,96 @@
-repos: []
+# Local-only pre-commit configuration.
+#
+# This file is deliberately NOT CI/CD: there is no hosted workflow
+# (.github/workflows/ or similar) running these checks. They run only on
+# a developer's machine, via the git hooks installed by
+# `pre-commit install` (see "Pre-commit (local only)" in README.md).
+#
+# Fast hooks (stage `pre-commit`, the default on every commit) are quick
+# format/lint/unit-test checks. Slow hooks (stage `pre-push`) run the
+# WASM test and the Python verification suite, so a normal commit stays
+# fast; run them by hand with:
+#
+#   pre-commit run --hook-stage pre-push --all-files
+#
+# Remote repositories below are pinned to exact versions (`rev:`);
+# bump them deliberately (e.g. `pre-commit autoupdate`) and re-run
+# `pre-commit run --all-files` before committing the bump. The cargo
+# and wasm-pack hooks use the host toolchain (`language: system`) pinned
+# by rust-toolchain.toml, so they are `repo: local` hooks.
+
+minimum_pre_commit_version: "4.0.0"
+default_install_hook_types: [pre-commit, pre-push]
+
+repos:
+  # Fast: whitespace hygiene and config-file syntax (pure Python, pinned).
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-toml
+
+  # Fast: Python lint + format for the verification harness
+  # (verification/). Settings live in pyproject.toml ([tool.ruff]);
+  # ruff itself is pinned here, not in requirements-verification.txt,
+  # because it is a local development tool, not a runtime dependency.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.7
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+
+  # Local host-toolchain hooks. `pass_filenames: false` because
+  # fmt/clippy/test operate on the whole workspace, not on the staged
+  # filenames pre-commit would otherwise pass to them. The `files:`
+  # filter keeps these from running on unrelated (e.g. docs-only)
+  # commits.
+  - repo: local
+    hooks:
+      # --- Fast hooks: run on every relevant commit -------------------
+      - id: cargo-fmt
+        name: cargo fmt --all --check
+        entry: cargo fmt --all --check
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^(src/|tests/|benches/|examples/|build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
+
+      - id: cargo-clippy
+        name: cargo clippy --all-targets -- -D warnings
+        entry: cargo clippy --all-targets -- -D warnings
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^(src/|tests/|benches/|examples/|build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
+
+      - id: cargo-test
+        name: cargo test (native)
+        entry: cargo test
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^(src/|tests/|benches/|examples/|build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
+
+      # --- Slow hooks: pre-push only, never on commit -----------------
+      # WASM test under Node (needs node + wasm-pack; see rust-wasm
+      # commands in README.md) and the Python verification suite.
+      # The future WASM/Python parity harness should extend the
+      # verification hook here rather than the fast stage above.
+      - id: wasm-pack-test
+        name: wasm-pack test --node (slow, pre-push)
+        entry: wasm-pack test --node
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: verification-pytest
+        name: python verification tests (slow, pre-push)
+        entry: python3 -m pytest verification/ -q
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
