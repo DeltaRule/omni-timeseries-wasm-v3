@@ -54,7 +54,7 @@ RUN mkdir -p src \
 COPY src ./src
 
 # Release artifact. Record its size after building (rust-wasm skill check):
-# in the scaffold this is a 53,703-byte .wasm file; see DOCKER.md/README.md.
+# in the scaffold this is a 65,761-byte .wasm file; see DOCKER.md/README.md.
 RUN wasm-pack build --release --locked --target web --out-dir /out/pkg \
  && ls -lh /out/pkg \
  && sha256sum /out/pkg/*.wasm

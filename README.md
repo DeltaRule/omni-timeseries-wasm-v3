@@ -2,14 +2,35 @@
 
 Time series analyser in rust wasm
 
-Rust/WASM crate scaffold (`src/lib.rs`): a small typed `wasm-bindgen`
-surface over flat inputs with private internal types and `Result` (never a
-panic/abort) at the boundary, so the build/test pipeline is verified
-end-to-end (Rust -> WASM -> JS call) before the real time-series API lands
-in follow-up tickets. The only runtime dependency is
+Rust/WASM crate (`src/lib.rs`): a small typed `wasm-bindgen` surface over
+flat inputs with private internal types and `Result` (never a panic/abort)
+at the boundary. The placeholder exports prove the end-to-end pipeline
+(Rust -> WASM -> JS call), and the core time-series data contract
+([`docs/data-contract.md`](docs/data-contract.md)) defines the validated
+axis, gap/duplicate policy, and rolling/resampling primitives that the
+follow-up analytics pillars build on. The only runtime dependency is
 `wasm-bindgen = "=0.2.130"` — no heavy dependencies are pulled in.
 
-## Exported API (placeholder surface)
+## Core time-series data contract
+
+Normative contract: [`docs/data-contract.md`](docs/data-contract.md).
+In short: timestamps are UTC epoch milliseconds (`i64`; `bigint` in JS);
+windows are half-open `[start_ms, end_ms)` (inclusive start, exclusive
+end); a valid series is non-empty, strictly increasing (duplicates and
+unsorted input are distinct errors; all-equal timestamps are duplicates),
+and finite-valued (NaN is an error, never a missing-sample marker);
+missing samples are gaps that are reported (`largest_gap_ms`,
+`count_gaps_over_ms`) but never filled; downsampling only aggregates
+observed samples per bucket (empty bucket = atomic error, never NaN);
+upsampling interpolates linearly only when `upsample_series_linear` is
+called explicitly, never extrapolates, and refuses to bridge a gap larger
+than the caller's `max_gap_ms`; every float output is finite-checked and
+every division is zero-guarded. Deviations from pandas/statsmodels
+conventions (duplicate handling, NaN/empty-bucket semantics, count-based
+rolling, interpolation chaining, frequency inference) are tabulated in
+the contract document's research note.
+
+## Exported API
 
 `[lib] crate-type = ["cdylib", "rlib"]` in `Cargo.toml`: `wasm-pack` builds
 the `cdylib` for WebAssembly while native unit tests keep working through
@@ -21,8 +42,14 @@ the `rlib`.
 | `placeholder_summary` | `fn(&[i64], &[f64], &str) -> Result<String, JsValue>` | `(timestamps_ms: BigInt64Array \| bigint[], values: Float64Array \| number[], options: string): string` |
 | `placeholder_mean` | `fn(Vec<f64>) -> Result<f64, JsValue>` | `(values: Float64Array \| number[]): number` |
 | `placeholder_count_in_window` | `fn(&[i64], i64, i64) -> Result<u32, JsValue>` | `(timestamps_ms: BigInt64Array \| bigint[], start_ms: bigint, end_ms: bigint): number` |
+| `largest_gap_ms` | `fn(&[i64]) -> Result<i64, JsValue>` | `(timestamps_ms: BigInt64Array \| bigint[]): bigint` |
+| `count_gaps_over_ms` | `fn(&[i64], i64) -> Result<u32, JsValue>` | `(timestamps_ms: BigInt64Array \| bigint[], threshold_ms: bigint): number` |
+| `rolling_mean_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` |
+| `downsample_series` | `fn(&[i64], &[f64], i64, i64, i64, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, start_ms: bigint, end_ms: bigint, bucket_ms: bigint, aggregation: string): Float64Array` |
+| `upsample_series_linear` | `fn(&[i64], &[f64], i64, i64, i64, i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, grid_start_ms: bigint, grid_end_ms: bigint, grid_step_ms: bigint, max_gap_ms: bigint): Float64Array` |
 
-Contract of the placeholder exports:
+Contract of the placeholder exports (the data-contract exports implement
+`docs/data-contract.md` directly):
 
 - Timestamps are UTC epoch milliseconds (`i64`). In JS that is `bigint`
   (`1700000000000n`) or a `BigInt64Array`; plain JS numbers throw before
@@ -36,11 +63,23 @@ Contract of the placeholder exports:
   sample exactly at `end_ms` belongs to the next window.
 - Validation (all returned as catchable JS errors, never panics/aborts):
   non-empty input, timestamps/values same length, timestamps strictly
-  increasing (duplicates are an error), finite values, `start_ms < end_ms`
-  for windows, and a finite (non-overflowed) sum for means/summaries.
-- Internal types (`SeriesError`, `SeriesSummary`, option parsing) are
-  private and never appear in the generated `.d.ts`; callers only see
-  flat inputs and `Result`.
+  increasing (duplicates and decreases are distinct errors), finite
+  values, `start_ms < end_ms` for windows, and a finite
+  (non-overflowed) sum for means/summaries.
+- Data-contract exports: `largest_gap_ms` is `0` for a single point;
+  `count_gaps_over_ms` counts gaps *strictly greater* than its threshold;
+  `rolling_mean_series` returns one mean per sample over the trailing
+  `(t - window_ms, t]` window (time-based, never count-based);
+  `downsample_series` aggregates (`"mean"`/`"sum"`/`"min"`/`"max"`/
+  `"count"`, explicit — no empty default) per half-open bucket labelled by
+  bucket start, erroring atomically on any empty bucket; and
+  `upsample_series_linear` is the only interpolating export (explicit
+  call only, no extrapolation, refuses gaps over `max_gap_ms`). Resampled
+  outputs align deterministically with bucket/grid indices derived from
+  the arguments; see `docs/data-contract.md` §10.
+- Internal types (`SeriesError`, `SeriesSummary`, `Aggregation`,
+  `ResampledSeries`, option parsing) are private and never appear in the
+  generated `.d.ts`; callers only see flat inputs and `Result`.
 
 ### JS call example (Rust -> WASM -> JS)
 
@@ -49,8 +88,9 @@ wasm-pack build --release --locked --target nodejs --out-dir pkg
 node examples/node_placeholder.cjs
 ```
 
-`examples/node_placeholder.cjs` calls every export from Node, including a
-caught empty-input error after which execution continues — proving
+`examples/node_placeholder.cjs` calls every export from Node, including
+caught empty-input, duplicate-timestamp, empty-bucket, and
+gap/extrapolation errors after which execution continues — proving
 fallible operations return `Result` at the boundary instead of aborting.
 (The `--target web` package built for Docker instead needs the ESM
 `init()` loader; see generated `pkg/time_series_wasm_v3.d.ts` types.)
@@ -65,13 +105,14 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **53,703 bytes** (SHA-256
-`e19a3b1172c07a362bf2b0d00192806ea675da5faf9d3510d9295bbfa18d48b9`; the
+`time_series_wasm_v3_bg.wasm` is **65,761 bytes** (SHA-256
+`eb42caa91b550b96585cab4565c0032c2ef8743a2cfd80b1aa5e3140c81bd850`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
-`crate_version`-only scaffold was 13,747 bytes; the increase is the
-placeholder string formatting/error messages in `src/lib.rs`, with still
-only the single `wasm-bindgen` dependency. Re-record this figure (and
-`DOCKER.md`) whenever the exports or pins change.
+`crate_version`-only scaffold was 13,747 bytes and the placeholder-only
+surface was 53,703 bytes; the increase to the current figure is the
+data-contract validation/rolling/resampling code and its error messages
+in `src/lib.rs`, with still only the single `wasm-bindgen` dependency.
+Re-record this figure (and `DOCKER.md`) whenever the exports or pins change.
 
 Agent skills for this project (found via `omni-skill-search`, with the
 re-search procedure for future topics) are recorded in

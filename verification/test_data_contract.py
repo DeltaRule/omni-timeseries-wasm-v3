@@ -1,0 +1,160 @@
+"""Static checks for the core time-series data contract.
+
+These tests need no Rust/WASM toolchain: they assert that
+``docs/data-contract.md`` explicitly defines the UTC epoch-ms axis,
+half-open windows, and the deterministic policies for missing samples,
+duplicate/unsorted/all-equal timestamps, large gaps, single-point and
+empty series; that it states the rolling/resampling rules (downsample
+= aggregate, upsample = interpolate only when explicitly requested,
+never silently invent data, no extrapolation); that it guarantees
+finite outputs with division-by-zero guards; and that it documents
+deviations from pandas/statsmodels conventions. They also assert the
+contract is wired to ``src/lib.rs`` (canonical validation + primitives),
+the README, and the Node example, and that the Rust test suite names
+the edge cases.
+Run with:  python3 -m pytest verification/test_data_contract.py
+"""
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "docs" / "data-contract.md"
+LIB_RS = (ROOT / "src" / "lib.rs").read_text()
+README = (ROOT / "README.md").read_text()
+NODE_EXAMPLE = (ROOT / "examples" / "node_placeholder.cjs").read_text()
+
+
+def contract() -> str:
+    assert CONTRACT.is_file(), "docs/data-contract.md is missing"
+    # Collapse line wraps so phrase checks do not depend on wrapping.
+    return " ".join(CONTRACT.read_text().split())
+
+
+def test_contract_defines_time_axis_and_half_open_windows():
+    text = contract()
+    for phrase in [
+        "UTC epoch milliseconds",
+        "inclusive start, exclusive end",
+        "[start_ms, end_ms)",
+        "half-open",
+        "No frequency/cadence is inferred",
+    ]:
+        assert phrase in text, f"contract missing: {phrase!r}"
+
+
+def test_contract_defines_edge_case_policies():
+    text = contract()
+    for phrase in [
+        "Empty series",
+        "Single point",
+        "Duplicate timestamps",
+        "All-equal timestamps",
+        "Unsorted input",
+        "Missing samples",
+        "Large gaps",
+        "Length mismatch",
+        "NaN",
+        "Empty or reversed window",
+        "`gap > threshold`",
+    ]:
+        assert phrase in text, f"edge-case policy missing: {phrase!r}"
+
+
+def test_contract_defines_rolling_and_resampling_rules():
+    text = contract()
+    for phrase in [
+        "Rolling rules",
+        "(t_i - window_ms, t_i]",
+        "never count-based",
+        "Downsample = aggregate",
+        "Upsample = interpolate only when explicitly requested",
+        "No extrapolation",
+        "max_gap_ms",
+        "Never silently invent data",
+        "labelled by its start",
+    ]:
+        assert phrase in text, f"rolling/resampling rule missing: {phrase!r}"
+
+
+def test_contract_guarantees_finite_outputs_and_guards_division():
+    text = contract()
+    for phrase in [
+        "Finite outputs, division by zero, overflow",
+        "ZeroDivisor",
+        "ZeroDuration",
+        "before* any division happens",
+        "non-finite result",
+        "ArithmeticOverflow",
+    ]:
+        assert phrase in text, f"finite/division guarantee missing: {phrase!r}"
+
+
+def test_contract_documents_pandas_statsmodels_deviations():
+    text = contract()
+    assert "deviations from pandas / statsmodels" in text.lower()
+    for phrase in [
+        "Duplicate timestamps",
+        "Unsorted input",
+        "Missing values",
+        "Empty buckets/windows",
+        "Empty series",
+        "Rolling windows",
+        "Upsampling/interpolation",
+        "Frequency inference",
+    ]:
+        assert phrase in text, f"deviation row missing: {phrase!r}"
+
+
+def test_implementation_enforces_the_contract():
+    for name in [
+        "fn validate_series(",
+        "fn validate_timestamps(",
+        "fn validate_window(",
+        "DuplicateTimestamp",
+        "UnsortedTimestamp",
+        "fn compute_largest_gap_ms(",
+        "fn compute_gap_count_over(",
+        "fn compute_rolling_mean(",
+        "fn compute_downsample(",
+        "fn compute_upsample_linear(",
+        "EmptyBucket",
+        "GridPointOutOfRange",
+        "GapTooLarge",
+        "ZeroDivisor",
+        "ZeroDuration",
+        "MAX_RESAMPLED_POINTS",
+    ]:
+        assert name in LIB_RS, f"implementation missing: {name}"
+
+
+def test_rust_tests_cover_the_named_edge_cases():
+    for test_name in [
+        "duplicate_and_unsorted_timestamps_are_distinct_errors",
+        "count_in_window_is_half_open",
+        "largest_gap_reports_intervals_and_single_point_zero",
+        "gap_count_over_threshold_is_strict",
+        "rolling_mean_trailing_window_excludes_exact_lower_bound",
+        "downsample_aggregates_per_half_open_bucket",
+        "downsample_empty_bucket_is_atomic_error_not_nan",
+        "upsample_interpolates_only_between_samples",
+        "upsample_never_extrapolates_and_never_bridges_large_gaps",
+        "upsample_opposite_extremes_stay_finite",
+        "mean_from_sum_guards_division_by_zero",
+        "compute_summary_single_point",
+    ]:
+        assert test_name in LIB_RS, f"edge-case test missing: {test_name}"
+
+
+def test_readme_and_node_example_are_wired_to_the_contract():
+    assert "docs/data-contract.md" in README
+    for name in [
+        "largest_gap_ms",
+        "count_gaps_over_ms",
+        "rolling_mean_series",
+        "downsample_series",
+        "upsample_series_linear",
+        "duplicate timestamp",
+        "empty bucket",
+        "max_gap_ms",
+    ]:
+        assert name in NODE_EXAMPLE, f"node example missing: {name}"

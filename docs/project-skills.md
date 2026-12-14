@@ -30,9 +30,11 @@ Build, export, and test Rust code compiled to WebAssembly with
   `src/lib.rs` are the placeholder `crate_version` plus
   `placeholder_summary` (`&[i64]`, `&[f64]`, `&str`),
   `placeholder_mean` (`Vec<f64>`), and `placeholder_count_in_window`
-  (`&[i64]`, scalar `i64` bounds) — all returning `Result` at the
-  boundary, with internal types private; the real time-series functions
-  are added alongside them.
+  (`&[i64]`, scalar `i64` bounds), plus the data-contract primitives
+  `largest_gap_ms`, `count_gaps_over_ms`, `rolling_mean_series`,
+  `downsample_series`, and `upsample_series_linear` (flat slices,
+  scalar `i64` bounds, `&str` aggregation) — all returning `Result` at
+  the boundary, with internal types private.
 - **cdylib+rlib** — `[lib] crate-type = ["cdylib", "rlib"]` in
   `Cargo.toml`: `wasm-pack` builds the `cdylib` for WebAssembly while
   native unit tests keep working through the `rlib` type.
@@ -42,7 +44,7 @@ Build, export, and test Rust code compiled to WebAssembly with
 - **size budget** — check the release artefact size with
   `wasm-pack build --release --locked --target web` and avoid pulling
   heavy dependencies into the crate (currently only
-  `wasm-bindgen = "=0.2.130"`). The recorded baseline (53,703 B
+  `wasm-bindgen = "=0.2.130"`). The recorded baseline (65,761 B
   for `time_series_wasm_v3_bg.wasm`, measured 2026-12-14) and how to
   re-record it are in [`DOCKER.md`](../DOCKER.md) and `README.md`.
 - Keep panics at the boundary: fallible operations return `Result`
@@ -69,7 +71,16 @@ handling. Applied to the time-series API as follows:
 
 The API contract (input shape, window rule, gap policy) and these
 edge-case tests are documented and asserted in the change that
-implements each function.
+implements each function. The canonical contract is
+[`docs/data-contract.md`](data-contract.md): UTC epoch-ms axis,
+half-open `[start, end)` partition windows (trailing rolling windows
+anchored `(t - window, t]` as the one documented exception),
+reject-on-duplicate/unsorted with distinct errors, gaps reported but
+never filled, downsample=aggregate with atomic empty-bucket errors,
+upsample=explicit linear interpolation only with a `max_gap_ms` gate
+and no extrapolation, finite-or-error outputs with explicit
+division-by-zero guards, and a research note tabulating deviations
+from pandas/statsmodels conventions.
 
 ## `rust-code-quality`
 
