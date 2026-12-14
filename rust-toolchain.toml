@@ -1,0 +1,6 @@
+# Pinned toolchain: matches the Rust version pinned (by tag and digest) in
+# the Dockerfile's wasm-builder stage. `rustup` installs the channel and the
+# WebAssembly target automatically on first use.
+[toolchain]
+channel = "1.100.1"
+targets = ["wasm32-unknown-unknown"]

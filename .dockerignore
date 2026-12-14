@@ -1,0 +1,28 @@
+# Build context exclusions: keep the context small and reproducible.
+# Anything listed here is NOT available inside the image build, so do not
+# add paths the Dockerfile COPYs (Cargo.toml, Cargo.lock, src/,
+# requirements-verification.txt, verification/smoke_check.py).
+
+# VCS and harness/tooling state
+.git
+.github
+.omni
+
+# Rust build output (regenerated in the wasm-builder stage)
+target
+pkg
+out
+
+# Python caches and local environments
+__pycache__
+*.py[cod]
+.pytest_cache
+.venv
+venv
+
+# Local secrets / environment and stray artefacts
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
