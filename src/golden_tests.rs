@@ -12,7 +12,12 @@
 //! relative); the WASM test compares the same cases within 1e-6. Both
 //! read the tolerances from the fixture JSON and assert they equal
 //! those stated here, so a regenerated fixture cannot silently loosen
-//! them.
+//! them. Forecast cases (AirPassengers/CO2 only) carry documented
+//! per-case relative tolerances instead — exact for seasonal-naive,
+//! 1e-6 for OLS AR, and 6%/15% forecast/metric tolerances for the
+//! optimised smoothers, whose Rust optimiser is not statsmodels'
+//! (see `docs/data-contract.md` §10.3) — and always fit on the
+//! case's training slice only (strict split, no leakage).
 
 use serde_json::Value;
 use wasm_bindgen_test::wasm_bindgen_test;
@@ -172,6 +177,37 @@ fn assert_close(actual: f64, expected: f64, tolerance: f64, context: &str) {
     );
 }
 
+/// Pure-relative comparison for forecast cases whose reference is an
+/// optimised statsmodels fit (see `docs/data-contract.md` §10.3): the
+/// case carries its own documented relative tolerance instead of the
+/// global 1e-8/1e-6 golden tolerance.
+fn assert_close_rel(actual: f64, expected: f64, relative: f64, context: &str) {
+    let allowed = relative * expected.abs() + 1e-12;
+    assert!(
+        (actual - expected).abs() <= allowed,
+        "{context}: actual {actual} differs from Python expected {expected} \
+         by more than relative tolerance {relative}"
+    );
+}
+
+fn assert_close_rel_slice(actual: &[f64], expected: &[f64], relative: f64, context: &str) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: length {} != expected {}",
+        actual.len(),
+        expected.len()
+    );
+    for (index, (actual_value, expected_value)) in actual.iter().zip(expected).enumerate() {
+        assert_close_rel(
+            *actual_value,
+            *expected_value,
+            relative,
+            &format!("{context}[{index}]"),
+        );
+    }
+}
+
 fn assert_close_slice(actual: &[f64], expected: &[f64], tolerance: f64, context: &str) {
     assert_eq!(
         actual.len(),
@@ -188,6 +224,13 @@ fn assert_close_slice(actual: &[f64], expected: &[f64], tolerance: f64, context:
             &format!("{context}[{index}]"),
         );
     }
+}
+
+/// Training-slice length of a forecast case (strict train/test split).
+fn train_length(case: &Value, context: &str) -> usize {
+    let train_n = required_i64(case, "train_n", context);
+    usize::try_from(train_n)
+        .unwrap_or_else(|_| panic!("{context}: train_n {train_n} does not fit in usize"))
 }
 
 fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
@@ -245,12 +288,93 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
                 .unwrap_err()
                 .to_string()
         }
+        Some("forecast_seasonal_naive") => {
+            // Strict split: the model only ever sees the training
+            // slice (no leakage from the held-out tail).
+            let train_n = train_length(case, context);
+            compute_seasonal_naive_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "period", context),
+                required_u32(case, "horizon", context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
+        Some("forecast_ar") => {
+            let train_n = train_length(case, context);
+            compute_ar_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "order", context),
+                required_u32(case, "horizon", context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
         other => panic!("{context}: error case for unsupported operation {other:?}"),
     };
     assert!(
         message.contains(expected_error),
         "{context}: error {message:?} does not contain {expected_error:?}"
     );
+}
+
+/// Assert one forecast result against a golden case. Cases without
+/// per-case relative tolerances (seasonal-naive) use the global
+/// native/WASM tolerance; optimised-smoother cases carry documented
+/// `forecast_relative_tolerance` / `metric_relative_tolerance`
+/// fields (comparison against statsmodels is by metrics/forecast
+/// closeness, not exact optimiser parity — see §10.3).
+fn assert_forecast_result(result: &ForecastResult, case: &Value, tolerance: f64, context: &str) {
+    let expected = case
+        .get("expected")
+        .unwrap_or_else(|| panic!("{context}: missing expected forecast"));
+    let expected_forecasts = required_f64_array(expected, "forecasts", context);
+    match case
+        .get("forecast_relative_tolerance")
+        .and_then(Value::as_f64)
+    {
+        Some(relative) => assert_close_rel_slice(
+            &result.forecasts,
+            &expected_forecasts,
+            relative,
+            &format!("{context} forecasts"),
+        ),
+        None => assert_close_slice(
+            &result.forecasts,
+            &expected_forecasts,
+            tolerance,
+            &format!("{context} forecasts"),
+        ),
+    }
+    for (actual_value, key) in [
+        (result.mae, "mae"),
+        (result.rmse, "rmse"),
+        (result.mape, "mape"),
+    ] {
+        let expected_value = expected
+            .get(key)
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| panic!("{context}: expected {key} not numeric"));
+        match case
+            .get("metric_relative_tolerance")
+            .and_then(Value::as_f64)
+        {
+            Some(relative) => assert_close_rel(
+                actual_value,
+                expected_value,
+                relative,
+                &format!("{context} {key}"),
+            ),
+            None => assert_close(
+                actual_value,
+                expected_value,
+                tolerance,
+                &format!("{context} {key}"),
+            ),
+        }
+    }
 }
 
 fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
@@ -641,6 +765,62 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 required_i64_array(expected, "ranking", &context),
                 "{context}: ranking"
             );
+        }
+        Some("forecast_seasonal_naive") => {
+            let train_n = train_length(case, &context);
+            let result = compute_seasonal_naive_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "period", &context),
+                required_u32(case, "horizon", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: seasonal naive failed: {error}"));
+            assert_forecast_result(&result, case, tolerance, &context);
+        }
+        Some("forecast_ses") => {
+            let train_n = train_length(case, &context);
+            let result = compute_simple_exponential_smoothing_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "horizon", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: ses failed: {error}"));
+            assert_forecast_result(&result, case, tolerance, &context);
+        }
+        Some("forecast_holt") => {
+            let train_n = train_length(case, &context);
+            let result = compute_holt_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "horizon", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: holt failed: {error}"));
+            assert_forecast_result(&result, case, tolerance, &context);
+        }
+        Some("forecast_holt_winters") => {
+            let train_n = train_length(case, &context);
+            let result = compute_holt_winters_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "period", &context),
+                required_u32(case, "horizon", &context),
+                case.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing model")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: holt-winters failed: {error}"));
+            assert_forecast_result(&result, case, tolerance, &context);
+        }
+        Some("forecast_ar") => {
+            let train_n = train_length(case, &context);
+            let result = compute_ar_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "order", &context),
+                required_u32(case, "horizon", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: ar failed: {error}"));
+            assert_forecast_result(&result, case, tolerance, &context);
         }
         other => panic!("{context}: unsupported operation {other:?}"),
     }

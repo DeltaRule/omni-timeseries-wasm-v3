@@ -5,9 +5,11 @@ Every exported function — the original placeholder exports, the
 contract primitives (`largest_gap_ms`, `count_gaps_over_ms`,
 `rolling_mean_series`, `downsample_series`, `upsample_series_linear`),
 the analytics exports (descriptive statistics, rolling std,
-ACF/PACF, ADF, seasonal decomposition; §10.1), and the feature
+ACF/PACF, ADF, seasonal decomposition; §10.1), the feature
 exports (lag features, rolling features, differencing, dominant FFT,
-feature selection; §10.2) — implements exactly
+feature selection; §10.2), and the prediction exports (seasonal-naive,
+simple exponential smoothing, Holt linear trend, Holt-Winters, AR(p);
+§10.3) — implements exactly
 the rules below, on the same validation instead of inventing its own. The
 rules are implemented in `src/lib.rs` (canonical validation in
 `validate_series` / `validate_timestamps` / `validate_window`) and
@@ -67,7 +69,8 @@ first stage in this order determines the error:
    `max_gap_ms`, rolling window, gap threshold, aggregation string,
    lag/period counts, ADF regression string, seasonal model string,
    feature/difference lags, feature-matrix shape, selection method
-   string.
+   string, forecast horizon (`InvalidHorizon`/`TooManyForecasts`),
+   and AR order.
 3. **Per-window/range computation** — empty bucket/window, grid point
    out of range, gap too large to bridge, arithmetic overflow,
    non-finite result.
@@ -272,6 +275,11 @@ grid of §8.2.
 | `rolling_features_series` | `(timestamps_ms, values, window_ms) => Float64Array` | flat `n × 7` row-major, `[mean, std, min, max, median, slope, autocorr_lag1]` per sample (§7 window) |
 | `dominant_fft_series` | `(timestamps_ms, values) => Float64Array` | `[period_samples, power, bin_index, frequency]` |
 | `feature_selection_series` | `(features, target, n_features, method) => Float64Array` | flat `[scores (n_features), ranking (n_features)]` over the row-major matrix |
+| `seasonal_naive_forecast_series` | `(timestamps_ms, values, period, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = period` (§10.3) |
+| `simple_exponential_smoothing_forecast_series` | `(timestamps_ms, values, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 1` (§10.3) |
+| `holt_forecast_series` | `(timestamps_ms, values, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 1` (§10.3) |
+| `holt_winters_forecast_series` | `(timestamps_ms, values, period, horizon, model) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 0` (§10.3) |
+| `ar_forecast_series` | `(timestamps_ms, values, order, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = order` (§10.3) |
 
 ### 10.1 Analytics exports: observation-order semantics
 
@@ -449,11 +457,138 @@ then independently in Rust and in the pytest recomputation.
   (`ranking[..k]`); see §11 for sklearn's tie handling difference.
   Scores are returned for all features (no hidden `k`).
 
+### 10.3 Prediction exports: fitted-window and leakage semantics
+
+The prediction exports fit a model on the validated series *as
+given* — observation order, never millisecond spacing (§10.1) — and
+return one flat array per call,
+`[forecasts (horizon), mae, rmse, mape]`: point forecasts for steps
+`1..=horizon` after the last training observation, plus training
+metrics over the model's documented fitted window. A horizon step
+is one observation, whatever the timestamp spacing (no cadence is
+inferred, §1): callers pass one row per expected sample and are
+responsible for a regular training slice. `horizon = 0` is
+`InvalidHorizon`; `horizon > MAX_FORECAST_POINTS` (1,000,000, checked
+before allocating) is `TooManyForecasts`. Metrics are
+`MAE = mean|e_t|`, `RMSE = sqrt(mean e_t²)`, and
+`MAPE = 100 · mean|e_t / y_t|` (percent) over the fitted window; a
+zero actual inside the window is a `ZeroActualValue` error, never a
+NaN/∞ MAPE. Validation order extends §3: series structure, then
+horizon, then the model parameter (period / order / seasonal-model
+string), then the model's sample domain, then fitting.
+
+- **Leakage and scaling.** An export can only fit what it is given,
+  so an honest evaluation passes a *training slice only* and scores
+  the returned forecasts against the held-out tail outside the
+  call. Splits must be by time, never shuffled (the overlapping-row
+  warning of §10.2 applies with full force). No scaling is done
+  inside these models — seasonal-naive, the exponential smoothers,
+  and AR-by-OLS on raw levels need none — and no fitted quantity
+  ever reads a sample after the training slice. A caller who scales
+  externally must fit any scaler on the training slice only and
+  invert the forecasts with that same scaler; fitting a scaler (or
+  a seasonal period, AR order, or smoothing parameter) on the full
+  series before splitting leaks the tail into every forecast. The
+  golden forecast cases (§10.3 verification below) use strict
+  temporal splits with the test slice used only to record
+  test-side metrics beside the reference forecasts.
+- **Seasonal-naive** (`period >= 1`, `period < n` required): step
+  `h` repeats the last cycle, `y_{n-period+((h-1) mod period)}`;
+  fitted `y_{t-period}`, window from `t = period`. `period = 1` is
+  the plain naive forecast. This is a deterministic formula, exact
+  at the global golden tolerances.
+- **Simple exponential smoothing (SES).** Level before the first
+  observation is `y_0`; fitted is the pre-observation level, then
+  `level += alpha · (y_t − level)`. `alpha ∈ [0, 1]` is optimised
+  for SSE over the metric window `t = 1..n−1` (the `t = 0` fitted
+  value is `y_0` itself, a trivially zero error, so it is excluded,
+  as in statsmodels' fitted-value alignment after the initial
+  level). Every forecast step is the final level. Requires `n >= 2`.
+- **Holt linear trend.** Initial state before the first observation
+  is the OLS line of value on `u = 1..=k` over the first
+  `k = min(n, 10)` observations (intercept = level, slope = trend;
+  the Hyndman-style heuristic statsmodels documents for
+  `initialization_method="heuristic"`). Fitted `l + b`; level moves
+  `alpha` toward `y_t`, trend moves `beta` of the level change.
+  Forecast step `h` is `level + h · trend` — undamped (there is no
+  damping option in this contract). `alpha`/`beta` are optimised
+  for SSE over `t = 1..n−1`. Requires `n >= 2`.
+- **Holt-Winters** (additive trend always; `model` additive or
+  multiplicative, trimmed/case-sensitive, no empty default;
+  `period >= 2` with at least two full cycles, as in §10.1).
+  Initialisation from the first two periods: trend is the per-step
+  difference of the two period means, the pre-first level is placed
+  so the deseasonalised first period centres on the first period
+  mean, and each seasonal index is the first period's deviation
+  from (additive) or ratio to (multiplicative) that trend line,
+  centred to mean 0 (additive) or 1 (multiplicative, level rescaled
+  so first-period fitted values are unchanged). Updates, with
+  `base = l + b` and phase seasonal `s`: additive fitted `base + s`,
+  level `alpha·(y − s) + (1−alpha)·base`, seasonal
+  `gamma·(y − base) + (1−gamma)·s`; multiplicative fitted
+  `base·s`, level `alpha·(y/s) + (1−alpha)·base`, seasonal
+  `gamma·(y/base) + (1−gamma)·s`; trend
+  `beta·(new_level − level) + (1−beta)·b` in both. Forecast step
+  `h` combines `level + h·trend` with the stored seasonal index for
+  phase `(n−1+h) mod period` (added, or multiplied). Metrics cover
+  all observations from `t = 0`. Multiplicative requires strictly
+  positive values (`NonPositiveValue`) and errors if any fitted
+  base/seasonal state leaves the positive domain during a run.
+- **Optimiser (SES/Holt/Holt-Winters).** Smoothing parameters are
+  fitted by deterministic multi-start Nelder-Mead in logit space
+  (step 0.5 per coordinate, simplex-value tolerance 1e-12 relative,
+  budgets 500/1,000/2,000 evaluations per start for SES/Holt/
+  Holt-Winters; starts SES `{0.1, 0.5, 0.9}`, Holt
+  `{(0.5,0.1), (0.9,0.5), (0.1,0.05), (0.8,0.1)}`, Holt-Winters
+  `{(0.5,0.1,0.1), (0.1,0.1,0.5), (0.9,0.3,0.1), (0.3,0.05,0.3)}`;
+  best SSE wins, first start wins exact ties). Invalid states
+  during the search score `+∞` SSE, never NaN. This is *not*
+  statsmodels' optimiser (L-BFGS-B jointly over smoothing
+  parameters and estimated initial states, or over smoothers only
+  with heuristic/known initialisation), and Nelder-Mead is not a
+  global optimiser — exact parameter/forecast parity is therefore
+  **not** expected for the optimised smoothers. Verification is by
+  metrics/forecast closeness instead: the golden cases on
+  AirPassengers (train 120, horizon 24) and CO2 (train 444, horizon
+  24) compare Rust against statsmodels `ExponentialSmoothing`
+  with heuristic initialisation at per-case relative tolerances
+  (forecasts 6%, metrics 15%), and the measured outcome was:
+  SES/Holt forecasts and train RMSEs identical to statsmodels'
+  heuristic fit to <0.01% on both series (boundary optima
+  `alpha ≈ 1`); Holt-Winters forecasts within 3.6% (AirPassengers
+  additive, the largest deviation) and 1.6% elsewhere, train RMSEs
+  within −6.4%…+2.1% of the heuristic fit and within
+  −3.2%…+8.9% of statsmodels' default *estimated*-initialisation
+  fit — i.e. the Rust optimiser reaches essentially the same
+  optimum through a different search (see
+  `docs/verification-harness.md` for the full measured table).
+  Cost is `O(starts · evaluations · n)` per fit.
+- **AR(p) by conditional OLS** (`order >= 1` selectable; more
+  regression observations than the `p + 1` parameters required,
+  design capped at `MAX_DESIGN_ENTRIES`): regress `y_t` on
+  `[1, y_{t-1}, …, y_{t-p}]` for `t = p..n−1` via the Householder-QR
+  solver of §10.1 (singular designs error; perfect fits are
+  accepted — a forecast needs no residual variance, unlike the ADF
+  statistic), then forecast recursively feeding predictions back as
+  lags. Metrics cover the regression window `t = p..n−1`. This is
+  exactly statsmodels `AutoReg(trend="c")`'s estimator (golden
+  cases: tight 1e-6 relative tolerance for QR-vs-SVD rounding), and
+  it differs from statsmodels `ARIMA(p, 0, 0)` maximum likelihood
+  (Kalman filter, diffuse initialisation, likelihood over all
+  observations including the first `p`): on the golden splits the
+  OLS train RMSE is within 0.2% of ARIMA's on both series, while
+  24-step forecasts deviate by up to 7.8% (AirPassengers AR(3),
+  where mean reversion compounds) and 0.5% (CO2) — metric
+  comparability, not exact parity, is the ARIMA claim (see §11).
+
 Resampling wrappers return values only, because bucket/grid
 timestamps are deterministic functions of the arguments (§7/§8
 alignment column) and the flat WASM surface keeps internal types
 private; the internal `ResampledSeries` carries both arrays and is
-asserted directly in the native tests.
+asserted directly in the native tests. Forecast wrappers are the
+same shape: the flat `[forecasts, mae, rmse, mape]` array is the
+whole boundary result, while the internal `ForecastResult`
+(fitted window, parameters) is asserted in the native tests.
 
 ## 11. Research note: deviations from pandas / statsmodels
 
@@ -495,6 +630,13 @@ contract cannot drift per call site.
 | MI jitter and duplicate radii | The `1e-10` jitter is reproduced exactly (legacy MT19937 polar Gaussian, seed 42, row-major then target draws) so jittered neighbour counts match scikit-learn; exact-duplicate joint points use the strict-`<` count definition (`n_x = 0` at radius 0). | scikit-learn adds the same jitter from its `RandomState` and counts via KD-tree `nextafter(radius, 0)` queries (whose radius-0 edge is implementation-defined). | Matches scikit-learn to 1e-8 on the golden real series, where the jitter alone moves MI by ~1e-2 on quantised data; the strict-count definition only differs at exact triple-duplicate points, where the KD-tree edge has no stable mathematical meaning. |
 | Selection ranking ties | Criterion-descending, exact ties to the lower feature index (documented, deterministic); top-k is the ranking prefix. | scikit-learn `SelectKBest` picks top-k via `argpartition`, whose tie handling is unspecified (verified behaviour varies with k/ordering). | A flat WASM ranking must be reproducible call-to-call; deterministic index tie-breaking is the only stable contract, and it agrees with SelectKBest whenever the criterion has no exact tie at the cut. |
 
+| Smoother optimisation | Deterministic multi-start Nelder-Mead over the smoothing parameters only, from fixed heuristic initial states (SES level `y_0`; Holt OLS-on-first-10 state; Holt-Winters two-period-means state), minimising SSE over the documented metric window. | statsmodels `ExponentialSmoothing.fit(optimized=True)` uses L-BFGS-B, by default jointly over smoothers *and* estimated initial states/level/seasonals (`initialization_method="estimated"`), or smoothers only with its heuristic/known initialisation. | Different search + different (fixed) initial states cannot reproduce statsmodels' parameters exactly, and Nelder-Mead has no global guarantee; the contract therefore verifies by metrics/forecast closeness (per-case 6%/15% relative tolerances against the heuristic-init fit, measured ≤3.6% forecast deviation on the golden series — §10.3), not exact parity. |
+| Holt-Winters initial seasonals | One seasonal index per phase from the first period only, detrended by the two-period-means trend line. | statsmodels' heuristic averages detrended values over up to five cycles under a centred moving average; its estimated init fits them jointly. | The two-period rule is the documented Hyndman "simple" initialisation, needs only the contract's two-cycle domain, and is reproducible without a centred-MA edge policy; on long training slices the first-cycle indices wash out within a few periods. |
+| Smoother metric windows | SES/Holt metrics start at `t = 1` (the `t = 0` fitted value is the initial state itself); Holt-Winters starts at `t = 0`; AR/seasonal-naive at their first predictable index. | statsmodels returns a length-`n` `fittedvalues` array (including an initial-state fitted value at `t = 0`, and for ARIMA Kalman-smoothed early values) whose naive all-rows metrics include those convention-dependent edges. | A metric window must be a documented set of one-step errors; including a trivially-zero SES first error (or an ARIMA diffuse-init residual) would make MAE/RMSE incomparable across models. Windows are per-model constants of the contract (§10.3). |
+| AR estimation | Conditional OLS on `[1, lags]` (statsmodels `AutoReg`'s estimator), Householder QR, perfect fits accepted, singular designs error. | statsmodels `ARIMA(p, 0, 0, trend="c")` maximises the Kalman-filter likelihood with diffuse initialisation over all observations, and its OLS/pinv fallbacks report statistics for singular designs. | Conditional OLS is a closed-form, exactly reproducible estimator — the same one verified at 1e-6 against `AutoReg` — while ARIMA-MLE parity is only metric-level (train RMSE within 0.2% on the golden splits, forecasts up to 7.8% apart at horizon 24; §10.3). A pseudo-inverse AR fit for collinear lags would be a meaningless forecast handed to JS. |
+| Forecast MAPE at zero actuals | A zero actual anywhere in the metric window errors the whole call (`ZeroActualValue`). | Library MAPE recipes divide by the actual and produce `inf`/`NaN` terms that then poison the mean silently. | Same finite-or-error rule as everywhere (§9): a MAPE that is undefined at one index is an error the caller can catch, not a sentinel in a flat array. |
+| Damped trend / Box-Cox / scaling | Not offered: Holt/Holt-Winters trends are undamped, seasonal forms are additive/multiplicative on raw values, and no scaling is performed inside any forecast export. | statsmodels exposes `damped_trend`, `use_boxcox`, and user-side transforms. | Each option is a modelling choice with leakage and back-transform consequences that belong in the caller (fit any scaler on the training slice only — §10.3); fixing their absence keeps every export's equation (§10.3) the whole story. |
+
 Things that deliberately *match* common conventions: half-open
 partitioning (the only scheme where adjacent windows tile the axis),
 left-labelled buckets when the origin is explicit, trailing rolling
@@ -515,6 +657,8 @@ const {
   upsample_series_linear, rolling_mean_series, descriptive_stats_series,
   lag_features_series, rolling_features_series, differenced_series,
   dominant_fft_series, feature_selection_series,
+  seasonal_naive_forecast_series, simple_exponential_smoothing_forecast_series,
+  holt_forecast_series, holt_winters_forecast_series, ar_forecast_series,
 } = require("../pkg/time_series_wasm_v3.js");
 
 const ts = [0n, 1000n, 2000n];
@@ -534,6 +678,14 @@ differenced_series(ts, vs, 1);                               // [1, 1]
 rolling_features_series(ts, vs, 2000n);                      // 3 rows x 7 cols (§10.2)
 dominant_fft_series(ts, vs);                                 // [period 3, power 3, bin 1, freq 1/3]
 feature_selection_series([1, 2, 3, 4], [1, 2, 3, 4], 1, "pearson"); // [1, ranking 0]
+seasonal_naive_forecast_series(ts, vs, 2, 2);          // [2, 3, mae, rmse, mape] (period 2)
+simple_exponential_smoothing_forecast_series(ts, vs, 2); // [level, level, mae, rmse, mape]
+holt_forecast_series(ts, vs, 2);                        // [4, 5, ~0, ~0, ~0] on [1, 2, 3]
+// Holt-Winters needs >= 2 cycles and AR(p) needs n - p > p + 1
+// observations, so those two are called on longer series in the
+// runnable example: holt_winters_forecast_series(ts16, vs16, 4, 2, "additive")
+// and ar_forecast_series(ts10, vs10, 2, 2), each returning
+// [forecasts (horizon), mae, rmse, mape].
 ```
 
 The full runnable example (`examples/node_placeholder.cjs`) calls

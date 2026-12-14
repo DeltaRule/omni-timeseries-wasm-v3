@@ -30,6 +30,7 @@ Run with:  python3 -m pytest verification/test_golden_fixtures.py
 import ast
 import hashlib
 import json
+import warnings
 from datetime import date
 from pathlib import Path
 
@@ -44,6 +45,9 @@ from sklearn.feature_selection import (
     f_regression,
     mutual_info_regression,
 )
+from statsmodels.tsa.ar_model import AutoReg
+from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.stattools import acf as sm_acf
 from statsmodels.tsa.stattools import adfuller, pacf as sm_pacf
@@ -73,6 +77,19 @@ REQUIRED_OPERATIONS = {
     "feature_selection",
 }
 RECOMPUTE_TOLERANCE = 1e-9
+# Iteratively optimised statsmodels fits (L-BFGS-B) can drift at this
+# level across BLAS builds; the fixture values were generated with
+# the same pinned stack, so 1e-6 still pins them tightly while
+# remaining portable. The Rust-vs-statsmodels comparisons use the
+# much looser per-case tolerances recorded in the fixtures.
+STATSMODELS_TOLERANCE = 1e-6
+FORECAST_OPERATIONS = {
+    "forecast_seasonal_naive",
+    "forecast_ses",
+    "forecast_holt",
+    "forecast_holt_winters",
+    "forecast_ar",
+}
 
 
 def load_fixture(fixture_id: str) -> dict:
@@ -107,6 +124,41 @@ def assert_close_list(actual, expected, context: str) -> None:
     )
     for index, (got, want) in enumerate(zip(actual, expected, strict=True)):
         assert_close(float(got), float(want), f"{context}[{index}]")
+
+
+def assert_close_tol(
+    actual: float, expected: float, context: str, tolerance: float
+) -> None:
+    allowed = tolerance + tolerance * abs(expected)
+    assert abs(actual - expected) <= allowed, (
+        f"{context}: {actual!r} differs from fixture {expected!r} "
+        f"by more than {tolerance}"
+    )
+
+
+def assert_close_list_tol(actual, expected, context: str, tolerance: float) -> None:
+    assert len(actual) == len(expected), (
+        f"{context}: length {len(actual)} != fixture {len(expected)}"
+    )
+    for index, (got, want) in enumerate(zip(actual, expected, strict=True)):
+        assert_close_tol(float(got), float(want), f"{context}[{index}]", tolerance)
+
+
+def metric_dict(actual, fitted) -> dict:
+    errors = np.asarray(actual, dtype=float) - np.asarray(fitted, dtype=float)
+    actual_arr = np.asarray(actual, dtype=float)
+    return {
+        "mae": float(np.mean(np.abs(errors))),
+        "rmse": float(np.sqrt(np.mean(errors * errors))),
+        "mape": float(100.0 * np.mean(np.abs(errors / actual_arr))),
+    }
+
+
+def assert_metrics_close(
+    actual: dict, expected: dict, context: str, tolerance: float
+) -> None:
+    for key in ["mae", "rmse", "mape"]:
+        assert_close_tol(actual[key], expected[key], f"{context} {key}", tolerance)
 
 
 def pandas_series(fixture: dict) -> pd.Series:
@@ -182,6 +234,38 @@ def test_downsample_aggregations_cover_all_five_across_fixtures():
             if case["operation"] == "downsample" and "expected" in case:
                 aggregations.add(case["aggregation"])
     assert aggregations == {"mean", "sum", "min", "max", "count"}
+
+
+def test_air_and_co2_fixtures_cover_every_forecast_model():
+    # Prediction cases live on these two real monthly series only
+    # (strict temporal splits); the other fixtures keep the common
+    # REQUIRED_OPERATIONS coverage above.
+    for fixture_id in ["air_passengers", "mauna_loa_co2"]:
+        fixture = load_fixture(fixture_id)
+        cases = [
+            case
+            for case in fixture["cases"]
+            if case["operation"].startswith("forecast_") and "expected" in case
+        ]
+        operations = {case["operation"] for case in cases}
+        assert FORECAST_OPERATIONS <= operations, (
+            f"{fixture_id}: missing forecast operations {FORECAST_OPERATIONS - operations}"
+        )
+        hw_models = {
+            case["model"]
+            for case in cases
+            if case["operation"] == "forecast_holt_winters"
+        }
+        assert hw_models == {"additive", "multiplicative"}, fixture_id
+        for case in cases:
+            # Strict split with no leakage: fit slice + horizon is
+            # exactly the held-out slice, inside the fixture data.
+            assert case["train_n"] + case["horizon"] <= len(fixture["_values"]), (
+                f"{fixture_id} case {case['id']}: horizon exceeds held-out slice"
+            )
+            assert case["train_n"] > 2 * case.get("period", 1), (
+                f"{fixture_id} case {case['id']}: training slice too short"
+            )
 
 
 def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
@@ -425,6 +509,151 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close_list(scores, expected["scores"], context)
         ranking = sorted(range(max_lag), key=lambda j: (-criterion[j], j))
         assert ranking == expected["ranking"], context
+    elif operation.startswith("forecast_"):
+        # Strict temporal split: every fit below sees the training
+        # slice only; the held-out slice is used solely to recompute
+        # the recorded test metrics from the reference forecasts.
+        train_n = case["train_n"]
+        horizon = case["horizon"]
+        train = values[:train_n]
+        test = values[train_n : train_n + horizon]
+        assert len(test) == horizon, context
+        expected = case["expected"]
+        if operation == "forecast_seasonal_naive":
+            period = case["period"]
+            forecasts = [
+                float(train[-period + (step % period)]) for step in range(horizon)
+            ]
+            assert_close_list(forecasts, expected["forecasts"], context)
+            assert_metrics_close(
+                metric_dict(train[period:], train[:-period]),
+                expected,
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+            assert_metrics_close(
+                metric_dict(test, forecasts),
+                case["test_metrics"],
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+        elif operation == "forecast_ar":
+            order = case["order"]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                # Conditional OLS via AutoReg (pinv path) vs the
+                # generator's lstsq reference: independent solvers,
+                # same estimator, tight tolerance.
+                autoreg = AutoReg(train, lags=order, trend="c").fit()
+                fitted = np.asarray(autoreg.fittedvalues, dtype=float)
+                forecasts = np.asarray(autoreg.forecast(horizon), dtype=float)
+                # ARIMA(p, 0, 0) by Kalman-filter maximum likelihood
+                # is a different estimator (diffuse initialisation,
+                # likelihood over all observations): only loose
+                # metric/forecast comparability is expected.
+                arima = ARIMA(train, order=(order, 0, 0), trend="c").fit()
+                arima_fitted = np.asarray(arima.fittedvalues, dtype=float)[order:]
+                arima_forecasts = np.asarray(arima.forecast(horizon), dtype=float)
+            assert_close_list(forecasts, expected["forecasts"], context)
+            assert_metrics_close(
+                metric_dict(train[order:], fitted),
+                expected,
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+            assert_metrics_close(
+                metric_dict(test, forecasts),
+                case["test_metrics"],
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+            arima_rmse = metric_dict(train[order:], arima_fitted)["rmse"]
+            assert expected["rmse"] <= 1.10 * arima_rmse, (
+                f"{context}: OLS train RMSE {expected['rmse']} is more than "
+                f"10% above ARIMA({order},0,0) RMSE {arima_rmse}"
+            )
+            max_rel = float(
+                np.max(np.abs(forecasts - arima_forecasts) / np.abs(arima_forecasts))
+            )
+            # `forecasts` here is AutoReg's; compare the fixture
+            # forecasts against ARIMA with the documented 15% bound.
+            fixture_max_rel = float(
+                np.max(
+                    np.abs(
+                        np.asarray(expected["forecasts"], dtype=float) - arima_forecasts
+                    )
+                    / np.abs(arima_forecasts)
+                )
+            )
+            assert fixture_max_rel <= 0.15, (
+                f"{context}: max forecast deviation from ARIMA is "
+                f"{fixture_max_rel:.3f} (AutoReg path {max_rel:.3f}), bound 0.15"
+            )
+        else:
+            # SES / Holt / Holt-Winters: statsmodels heuristic-init
+            # fit (the generator's reference). The Rust optimiser
+            # differs (fixed heuristic inits, Nelder-Mead over the
+            # smoothing parameters only), so Rust is checked against
+            # these values with the per-case 6%/15% tolerances; here
+            # we pin the statsmodels reference itself and bound its
+            # distance to statsmodels' default estimated-init fit.
+            if operation == "forecast_ses":
+                trend, seasonal, fitted_start = None, None, 1
+            elif operation == "forecast_holt":
+                trend, seasonal, fitted_start = "add", None, 1
+            else:
+                trend = "add"
+                seasonal = "add" if case["model"] == "additive" else "mul"
+                fitted_start = 0
+            kwargs = {"trend": trend, "seasonal": seasonal}
+            if seasonal is not None:
+                kwargs["seasonal_periods"] = case["period"]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                fit = ExponentialSmoothing(
+                    train, initialization_method="heuristic", **kwargs
+                ).fit(optimized=True)
+                fitted = np.asarray(fit.fittedvalues, dtype=float)
+                forecasts = np.asarray(fit.forecast(horizon), dtype=float)
+                estimated = ExponentialSmoothing(
+                    train, initialization_method="estimated", **kwargs
+                ).fit(optimized=True)
+                est_fitted = np.asarray(estimated.fittedvalues, dtype=float)
+                est_forecasts = np.asarray(estimated.forecast(horizon), dtype=float)
+            assert_close_list_tol(
+                forecasts, expected["forecasts"], context, STATSMODELS_TOLERANCE
+            )
+            assert_metrics_close(
+                metric_dict(train[fitted_start:], fitted[fitted_start:]),
+                expected,
+                context,
+                STATSMODELS_TOLERANCE,
+            )
+            assert_metrics_close(
+                metric_dict(test, forecasts),
+                case["test_metrics"],
+                context,
+                STATSMODELS_TOLERANCE,
+            )
+            est_rmse = metric_dict(train[fitted_start:], est_fitted[fitted_start:])[
+                "rmse"
+            ]
+            assert expected["rmse"] <= 1.10 * est_rmse, (
+                f"{context}: heuristic-init train RMSE {expected['rmse']} is "
+                f"more than 10% above the estimated-init fit {est_rmse}"
+            )
+            fixture_max_rel = float(
+                np.max(
+                    np.abs(
+                        np.asarray(expected["forecasts"], dtype=float) - est_forecasts
+                    )
+                    / np.abs(est_forecasts)
+                )
+            )
+            assert fixture_max_rel <= 0.10, (
+                f"{context}: max forecast deviation from the estimated-init "
+                f"fit is {fixture_max_rel:.3f}, bound 0.10"
+            )
     else:  # pragma: no cover - a new operation must extend this recomputation
         raise AssertionError(f"{context}: unknown operation {operation!r}")
 
@@ -477,6 +706,13 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
         assert case["max_lag"] >= len(timestamps), f"{context}: lag is within domain"
     elif case["operation"] == "differenced":
         assert case["lag"] >= len(timestamps), f"{context}: lag is within domain"
+    elif case["operation"] == "forecast_seasonal_naive":
+        assert case["horizon"] == 0, f"{context}: horizon is within domain"
+    elif case["operation"] == "forecast_ar":
+        # Rust requires more regression observations than parameters.
+        assert case["train_n"] - case["order"] <= case["order"] + 1, (
+            f"{context}: AR order is within domain"
+        )
     else:  # pragma: no cover
         raise AssertionError(f"{context}: error case for unknown operation")
 
@@ -532,6 +768,7 @@ def test_this_test_file_imports_only_the_pinned_stack_and_stdlib():
         "ast",
         "hashlib",
         "json",
+        "warnings",
         "datetime",
         "pathlib",
         "numpy",

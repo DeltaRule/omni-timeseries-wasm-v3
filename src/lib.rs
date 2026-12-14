@@ -42,6 +42,13 @@
 //!   counts are observations, rolling feature rows reuse the §7
 //!   trailing time window, and every leakage/alignment rule is
 //!   documented in `docs/data-contract.md` §10.2.
+//! * The prediction exports (seasonal-naive, simple exponential
+//!   smoothing, Holt linear trend, Holt-Winters additive/
+//!   multiplicative, and OLS AR(p)) fit on the validated series as
+//!   given (observation order; no cadence inferred, no scaling) and
+//!   return a flat `[forecasts (horizon), mae, rmse, mape]` array:
+//!   point forecasts plus training metrics over a documented fitted
+//!   window (see `docs/data-contract.md` §10.3).
 //! * Deterministic validation order: series structure (length, emptiness,
 //!   timestamp order, finite values), then scalar parameters, then
 //!   per-window/range computation.
@@ -82,6 +89,11 @@ const MAX_DESIGN_ENTRIES: usize = 1_000_000;
 /// lag/series combination fails with `TooManyFeatures` instead of
 /// exhausting WASM memory.
 const MAX_FEATURE_ENTRIES: usize = 1_000_000;
+
+/// Upper bound on forecast horizon points produced by one call. Checked
+/// before allocating (and before recursive AR forecasting) so an absurd
+/// horizon fails with `TooManyForecasts` instead of exhausting memory.
+const MAX_FORECAST_POINTS: usize = 1_000_000;
 
 /// Fixed neighbour count for the mutual-information estimator
 /// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
@@ -212,6 +224,18 @@ enum SeriesError {
     InsufficientSamples { required: usize, actual: usize },
     /// A feature matrix exceeded the safety cap on entries.
     TooManyFeatures { count: u128, limit: usize },
+    /// Forecast horizon was zero.
+    InvalidHorizon { horizon: u32 },
+    /// Forecast horizon exceeded the safety cap on forecast points.
+    TooManyForecasts { horizon: u32, limit: usize },
+    /// AR order was zero (an AR(p) forecast here has p >= 1).
+    InvalidOrder { order: u32 },
+    /// Seasonal-naive period was zero or left no fitted observation
+    /// (period must be at least 1 and less than the observation count).
+    InvalidForecastPeriod { period: u32, observations: usize },
+    /// A training actual value in the metric window was zero, so MAPE
+    /// (a mean of |error / actual| terms) is undefined at that index.
+    ZeroActualValue { index: usize },
 }
 
 impl fmt::Display for SeriesError {
@@ -380,7 +404,7 @@ impl fmt::Display for SeriesError {
             ),
             Self::DesignTooLarge { entries, limit } => write!(
                 f,
-                "ADF design too large: {entries} entries requested, limit is {limit}"
+                "design too large: {entries} entries requested, limit is {limit}"
             ),
             Self::InvalidLag { lag } => {
                 write!(f, "invalid lag {lag}: lag must be at least 1 observation")
@@ -406,6 +430,31 @@ impl fmt::Display for SeriesError {
             Self::TooManyFeatures { count, limit } => write!(
                 f,
                 "too many feature entries: {count} requested, limit is {limit}"
+            ),
+            Self::InvalidHorizon { horizon } => write!(
+                f,
+                "invalid horizon {horizon}: horizon must be at least 1 forecast step"
+            ),
+            Self::TooManyForecasts { horizon, limit } => write!(
+                f,
+                "too many forecast points: {horizon} requested, limit is {limit}"
+            ),
+            Self::InvalidOrder { order } => {
+                write!(f, "invalid AR order {order}: order must be at least 1 lag")
+            }
+            Self::InvalidForecastPeriod {
+                period,
+                observations,
+            } => write!(
+                f,
+                "invalid seasonal-naive period {period} for {observations} \
+                 observations: period must be at least 1 and less than the \
+                 observation count"
+            ),
+            Self::ZeroActualValue { index } => write!(
+                f,
+                "zero actual value at index {index}: MAPE is undefined for a \
+                 zero actual (training metrics are an error, never NaN)"
             ),
         }
     }
@@ -658,6 +707,39 @@ struct DominantFft {
 struct FeatureSelection {
     scores: Vec<f64>,
     ranking: Vec<usize>,
+}
+
+/// Point-forecast result computed internally; never exposed as a struct.
+///
+/// `forecasts` has exactly `horizon` entries (steps 1..=horizon after
+/// the last training observation). `fitted` holds the one-step training
+/// predictions over the model's documented metric window
+/// (`values[fitted_start_index..]`), and `mae`/`rmse`/`mape` summarize
+/// `values - fitted` over that window (`mape` in percent). The flat
+/// export is `[forecasts, mae, rmse, mape]`. `parameters` is internal
+/// only and model-specific: seasonal-naive `[]`, SES `[alpha]`, Holt
+/// `[alpha, beta]`, Holt-Winters `[alpha, beta, gamma]`, AR(p)
+/// `[intercept, phi_1, .., phi_p]`.
+#[derive(Debug, PartialEq)]
+struct ForecastResult {
+    forecasts: Vec<f64>,
+    fitted: Vec<f64>,
+    fitted_start_index: usize,
+    mae: f64,
+    rmse: f64,
+    mape: f64,
+    parameters: Vec<f64>,
+}
+
+impl ForecastResult {
+    /// Flatten to the boundary layout `[forecasts, mae, rmse, mape]`.
+    fn into_flat(self) -> Vec<f64> {
+        let mut output = self.forecasts;
+        output.push(self.mae);
+        output.push(self.rmse);
+        output.push(self.mape);
+        output
+    }
 }
 
 /// Require a non-empty, strictly increasing timestamp axis.
@@ -1704,10 +1786,14 @@ fn mackinnon_critical_values(
 /// `(0, 0)` entry of `(X^T X)^-1` recovered from the R factor as the
 /// squared norm of the first row of `R^-1`. A zero pivot is a
 /// `SingularDesign` error (statsmodels would pseudo-invert instead).
+/// A mathematically perfect fit is a `ZeroResidualVariance` error only
+/// when `reject_perfect_fit` is set (the ADF t-statistic needs a
+/// positive residual variance; an AR forecast does not).
 fn least_squares_qr(
     augmented: &mut [f64],
     rows: usize,
     params: usize,
+    reject_perfect_fit: bool,
 ) -> Result<(Vec<f64>, f64, f64), SeriesError> {
     let stride = params + 1;
     // Original column norms and response energy, for rank/perfect-fit
@@ -1814,7 +1900,7 @@ fn least_squares_qr(
     // A mathematically perfect fit leaves only rounding-level residuals
     // after the orthogonal transformations; treat that as zero residual
     // variance rather than emitting an enormous, meaningless t-statistic.
-    if response_energy > 0.0 && ssr <= 1e-24 * response_energy {
+    if reject_perfect_fit && response_energy > 0.0 && ssr <= 1e-24 * response_energy {
         return Err(SeriesError::ZeroResidualVariance);
     }
     Ok((beta, ssr, xtx_inv_00))
@@ -1917,7 +2003,7 @@ fn compute_augmented_dickey_fuller(
         }
         check_entry(parameters, values[t] - values[t - 1])?;
     }
-    let (beta, ssr, xtx_inv_00) = least_squares_qr(&mut augmented, observations, parameters)?;
+    let (beta, ssr, xtx_inv_00) = least_squares_qr(&mut augmented, observations, parameters, true)?;
     let degrees_of_freedom = observations - parameters;
     #[allow(
         clippy::cast_precision_loss,
@@ -2724,6 +2810,815 @@ fn compute_feature_selection(
     Ok(FeatureSelection { scores, ranking })
 }
 
+/// Validate a forecast horizon: at least one step, at most
+/// `MAX_FORECAST_POINTS` steps (checked before allocating).
+fn validate_forecast_horizon(horizon: u32) -> Result<usize, SeriesError> {
+    if horizon == 0 {
+        return Err(SeriesError::InvalidHorizon { horizon });
+    }
+    if usize::try_from(horizon).map_or(true, |value| value > MAX_FORECAST_POINTS) {
+        return Err(SeriesError::TooManyForecasts {
+            horizon,
+            limit: MAX_FORECAST_POINTS,
+        });
+    }
+    usize::try_from(horizon).map_err(|_| SeriesError::TooManyForecasts {
+        horizon,
+        limit: MAX_FORECAST_POINTS,
+    })
+}
+
+/// Training metrics over one fitted window: MAE, RMSE, and MAPE
+/// (percent, `100 * mean |error / actual|`) of `actual - fitted`.
+///
+/// `window_start_index` is the original series index of
+/// `actual[0]` (used only for the zero-actual error). A zero actual
+/// makes its MAPE term undefined: the whole call errors
+/// (`ZeroActualValue`) instead of emitting NaN/infinity. Sums are
+/// finite-checked per term.
+fn compute_training_metrics(
+    actual: &[f64],
+    fitted: &[f64],
+    window_start_index: usize,
+) -> Result<(f64, f64, f64), SeriesError> {
+    if actual.len() != fitted.len() {
+        return Err(SeriesError::ArithmeticOverflow);
+    }
+    if actual.is_empty() {
+        return Err(SeriesError::EmptyInput);
+    }
+    let (mut abs_sum, mut sq_sum, mut mape_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (offset, (&actual_value, &fitted_value)) in actual.iter().zip(fitted).enumerate() {
+        if actual_value == 0.0 {
+            return Err(SeriesError::ZeroActualValue {
+                index: window_start_index + offset,
+            });
+        }
+        let error = finite_checked(actual_value - fitted_value)?;
+        let abs_error = error.abs();
+        abs_sum = finite_checked(abs_sum + abs_error)?;
+        sq_sum = finite_checked(sq_sum + error * error)?;
+        mape_sum = finite_checked(mape_sum + finite_checked(abs_error / actual_value.abs())?)?;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let count = actual.len() as f64;
+    let mae = finite_checked(abs_sum / count)?;
+    let rmse = finite_checked((sq_sum / count).sqrt())?;
+    let mape = finite_checked(100.0 * (mape_sum / count))?;
+    Ok((mae, rmse, mape))
+}
+
+/// Logistic map `1 / (1 + exp(-x))`, evaluated stably in both tails.
+/// Maps the unconstrained Nelder-Mead coordinates onto smoothing
+/// parameters in `[0, 1]` (exactly `0`/`1` only after saturation).
+fn smoothing_sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+/// Inverse logistic for the fixed interior multi-start values in
+/// `(0, 1)` used by the optimiser drivers below.
+fn smoothing_logit(parameter: f64) -> f64 {
+    (parameter / (1.0 - parameter)).ln()
+}
+
+/// Deterministic Nelder-Mead simplex minimisation (standard
+/// reflect/expand/contract/shrink coefficients 1/2/0.5/0.5), with a
+/// fixed starting simplex (`start` plus `step` on each coordinate),
+/// no randomness, and termination when the simplex values agree to
+/// `1e-12` relative or `max_evals` objective evaluations are spent.
+/// The objective must never return NaN (callers map invalid states to
+/// `f64::INFINITY`, which the simplex simply avoids or shrinks away
+/// from); this is not a global optimiser, so drivers run it from
+/// several fixed starts and keep the best result.
+fn nelder_mead<F>(objective: &F, start: &[f64], step: f64, max_evals: usize) -> (Vec<f64>, f64)
+where
+    F: Fn(&[f64]) -> f64,
+{
+    let n = start.len();
+    if n == 0 {
+        return (Vec::new(), objective(start));
+    }
+    let mut simplex: Vec<Vec<f64>> = Vec::with_capacity(n + 1);
+    simplex.push(start.to_vec());
+    for dim in 0..n {
+        let mut point = start.to_vec();
+        point[dim] += step;
+        simplex.push(point);
+    }
+    let mut values: Vec<f64> = simplex.iter().map(|point| objective(point)).collect();
+    let mut evals = n + 1;
+    while evals < max_evals {
+        let mut order: Vec<usize> = (0..=n).collect();
+        order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+        simplex = order.iter().map(|&index| simplex[index].clone()).collect();
+        values = order.iter().map(|&index| values[index]).collect();
+        let best_value = values[0];
+        let converged = (1..=n)
+            .all(|index| (values[index] - best_value).abs() <= 1e-12 * (1.0 + best_value.abs()));
+        if converged {
+            break;
+        }
+        let worst = simplex[n].clone();
+        let mut centroid = vec![0.0_f64; n];
+        for point in &simplex[..n] {
+            for (slot, &coordinate) in centroid.iter_mut().zip(point) {
+                *slot += coordinate;
+            }
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "simplex dimension is a tiny fixed count far below 2^53"
+        )]
+        let divisor = n as f64;
+        for slot in &mut centroid {
+            *slot /= divisor;
+        }
+        let reflected: Vec<f64> = centroid
+            .iter()
+            .zip(&worst)
+            .map(|(&centre, &endpoint)| centre + (centre - endpoint))
+            .collect();
+        let reflected_value = objective(&reflected);
+        evals += 1;
+        if reflected_value < values[0] {
+            let expanded: Vec<f64> = centroid
+                .iter()
+                .zip(&worst)
+                .map(|(&centre, &endpoint)| centre + 2.0 * (centre - endpoint))
+                .collect();
+            let expanded_value = objective(&expanded);
+            evals += 1;
+            if expanded_value < reflected_value {
+                simplex[n] = expanded;
+                values[n] = expanded_value;
+            } else {
+                simplex[n] = reflected;
+                values[n] = reflected_value;
+            }
+        } else if reflected_value < values[n - 1] {
+            simplex[n] = reflected;
+            values[n] = reflected_value;
+        } else {
+            let outside = reflected_value < values[n];
+            let contracted: Vec<f64> = if outside {
+                centroid
+                    .iter()
+                    .zip(&reflected)
+                    .map(|(&centre, &candidate)| centre + 0.5 * (candidate - centre))
+                    .collect()
+            } else {
+                centroid
+                    .iter()
+                    .zip(&worst)
+                    .map(|(&centre, &endpoint)| centre + 0.5 * (endpoint - centre))
+                    .collect()
+            };
+            let contracted_value = objective(&contracted);
+            evals += 1;
+            let accept = if outside {
+                contracted_value <= reflected_value
+            } else {
+                contracted_value < values[n]
+            };
+            if accept {
+                simplex[n] = contracted;
+                values[n] = contracted_value;
+            } else {
+                let best_point = simplex[0].clone();
+                for index in 1..=n {
+                    let shrunk: Vec<f64> = best_point
+                        .iter()
+                        .zip(&simplex[index])
+                        .map(|(&best, &point)| best + 0.5 * (point - best))
+                        .collect();
+                    simplex[index] = shrunk;
+                    values[index] = objective(&simplex[index]);
+                    evals += 1;
+                }
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..=n).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    let best_index = order[0];
+    (simplex[best_index].clone(), values[best_index])
+}
+
+/// Sum of squared one-step errors, or `f64::INFINITY` when the fitted
+/// slice does not align or any term overflows (the optimiser's
+/// objective surface: invalid regions are simply very bad, never NaN).
+fn sse_of_fitted(values: &[f64], fitted: &[f64]) -> f64 {
+    if values.len() != fitted.len() {
+        return f64::INFINITY;
+    }
+    let mut total = 0.0_f64;
+    for (&actual, &prediction) in values.iter().zip(fitted) {
+        let error = actual - prediction;
+        if !error.is_finite() {
+            return f64::INFINITY;
+        }
+        total += error * error;
+        if !total.is_finite() {
+            return f64::INFINITY;
+        }
+    }
+    total
+}
+
+/// Multi-start smoothing-parameter optimisation: run Nelder-Mead in
+/// logit space from each fixed start (parameters in `(0, 1)`), keep
+/// the lowest SSE (first start wins exact ties). Returns the fitted
+/// parameters in `[0, 1]`; a non-finite best SSE is an error.
+fn optimise_smoothing_parameters<F>(
+    starts: &[&[f64]],
+    max_evals_per_start: usize,
+    objective: F,
+) -> Result<(Vec<f64>, f64), SeriesError>
+where
+    F: Fn(&[f64]) -> f64,
+{
+    let mut best: Option<(Vec<f64>, f64)> = None;
+    for start in starts {
+        let x0: Vec<f64> = start
+            .iter()
+            .map(|&parameter| smoothing_logit(parameter))
+            .collect();
+        let transformed = |x: &[f64]| {
+            let parameters: Vec<f64> = x.iter().map(|&value| smoothing_sigmoid(value)).collect();
+            objective(&parameters)
+        };
+        let (x, fx) = nelder_mead(&transformed, &x0, 0.5, max_evals_per_start);
+        let parameters: Vec<f64> = x.iter().map(|&value| smoothing_sigmoid(value)).collect();
+        if best.as_ref().is_none_or(|(_, best_fx)| fx < *best_fx) {
+            best = Some((parameters, fx));
+        }
+    }
+    match best {
+        Some((parameters, fx)) if fx.is_finite() => Ok((parameters, fx)),
+        _ => Err(SeriesError::NonFiniteResult),
+    }
+}
+
+/// Seasonal-naive forecast: step `h` repeats the last observed cycle,
+/// `y_{n-m+((h-1) mod m)}`. Fitted values are `y_{t-m}` for
+/// `t = m..n-1`, so the metric window starts at index `period`.
+/// Requires `1 <= period < n` (at least one fitted observation).
+fn compute_seasonal_naive_forecast(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+) -> Result<ForecastResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    let period_usize = usize::try_from(period).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let n = values.len();
+    if period == 0 || period_usize >= n {
+        return Err(SeriesError::InvalidForecastPeriod {
+            period,
+            observations: n,
+        });
+    }
+    let mut forecasts = Vec::with_capacity(horizon_usize);
+    for step in 0..horizon_usize {
+        forecasts.push(values[n - period_usize + (step % period_usize)]);
+    }
+    // Both indices are in range: t - period < n - period + 1 <= n.
+    let fitted: Vec<f64> = (period_usize..n)
+        .map(|t| values[t - period_usize])
+        .collect();
+    let actual_window = &values[period_usize..];
+    let (mae, rmse, mape) = compute_training_metrics(actual_window, &fitted, period_usize)?;
+    Ok(ForecastResult {
+        forecasts,
+        fitted,
+        fitted_start_index: period_usize,
+        mae,
+        rmse,
+        mape,
+        parameters: Vec::new(),
+    })
+}
+
+/// Simple exponential smoothing recursion at a fixed `alpha`:
+/// the level before the first observation is `y_0`, the one-step
+/// fitted value at `t` is the level before `t`, and the level then
+/// moves `alpha` of the way to `y_t`. Returns the fitted values and
+/// the final level (the constant forecast at every horizon).
+fn ses_run(values: &[f64], alpha: f64) -> Result<(Vec<f64>, f64), SeriesError> {
+    let mut level = *values.first().ok_or(SeriesError::EmptyInput)?;
+    let mut fitted = Vec::with_capacity(values.len());
+    for &value in values {
+        fitted.push(level);
+        let error = finite_checked(value - level)?;
+        level = finite_checked(level + alpha * error)?;
+    }
+    Ok((fitted, level))
+}
+
+/// SES fit with `alpha` optimised for training SSE (deterministic
+/// multi-start Nelder-Mead; level initialised at `y_0`). Metrics
+/// start at `t = 1`: the fitted value at `t = 0` is the initial level
+/// `y_0` itself, a trivially zero first error. Requires `n >= 2`.
+fn compute_simple_exponential_smoothing_forecast(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<ForecastResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    if values.len() < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: values.len(),
+        });
+    }
+    let starts: &[&[f64]] = &[&[0.1], &[0.5], &[0.9]];
+    let objective = |parameters: &[f64]| match ses_run(values, parameters[0]) {
+        Ok((fitted, _)) => sse_of_fitted(&values[1..], &fitted[1..]),
+        Err(_) => f64::INFINITY,
+    };
+    let (parameters, _) = optimise_smoothing_parameters(starts, 500, objective)?;
+    let alpha = parameters[0];
+    let (fitted_all, level) = ses_run(values, alpha)?;
+    let fitted = fitted_all[1..].to_vec();
+    let (mae, rmse, mape) = compute_training_metrics(&values[1..], &fitted, 1)?;
+    Ok(ForecastResult {
+        forecasts: vec![level; horizon_usize],
+        fitted,
+        fitted_start_index: 1,
+        mae,
+        rmse,
+        mape,
+        parameters,
+    })
+}
+
+/// Holt initial level/trend (the state before the first observation):
+/// the OLS line of value on `u = 1..=k` over the first
+/// `k = min(n, 10)` observations, intercept and slope respectively —
+/// the Hyndman-style heuristic statsmodels uses for
+/// `initialization_method="heuristic"`. Requires `n >= 2`.
+fn holt_initial_state(values: &[f64]) -> Result<(f64, f64), SeriesError> {
+    let n = values.len();
+    if n < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: n,
+        });
+    }
+    let k = n.min(10);
+    let window = values.get(..k).ok_or(SeriesError::ArithmeticOverflow)?;
+    let mean_y = compute_mean(window)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the first-10 window count is far below 2^53, so f64 is exact here"
+    )]
+    let count = k as f64;
+    let mean_u = (count + 1.0) / 2.0;
+    let (mut numerator, mut denominator) = (0.0_f64, 0.0_f64);
+    for (index, &value) in window.iter().enumerate() {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "regressor positions in a window of at most 10 are far below 2^53"
+        )]
+        let u = (index + 1) as f64;
+        let centred_u = u - mean_u;
+        let centred_y = finite_checked(value - mean_y)?;
+        numerator = finite_checked(numerator + centred_u * centred_y)?;
+        denominator = finite_checked(denominator + centred_u * centred_u)?;
+    }
+    if denominator == 0.0 {
+        return Err(SeriesError::ZeroDivisor);
+    }
+    let slope = finite_checked(numerator / denominator)?;
+    let intercept = finite_checked(mean_y - slope * mean_u)?;
+    Ok((intercept, slope))
+}
+
+/// Holt linear-trend recursion at fixed `alpha`/`beta` from the given
+/// initial level/trend state: fitted `l + b`, level moves `alpha`
+/// toward the observation, trend moves `beta` of the level change.
+/// Returns fitted values and the final level/trend state.
+fn holt_run(
+    values: &[f64],
+    alpha: f64,
+    beta: f64,
+    initial_level: f64,
+    initial_trend: f64,
+) -> Result<(Vec<f64>, f64, f64), SeriesError> {
+    let (mut level, mut trend) = (initial_level, initial_trend);
+    let mut fitted = Vec::with_capacity(values.len());
+    for &value in values {
+        let prediction = finite_checked(level + trend)?;
+        fitted.push(prediction);
+        let new_level = finite_checked(alpha * value + (1.0 - alpha) * prediction)?;
+        let new_trend = finite_checked(beta * (new_level - level) + (1.0 - beta) * trend)?;
+        level = new_level;
+        trend = new_trend;
+    }
+    Ok((fitted, level, trend))
+}
+
+/// Holt linear-trend fit with `alpha`/`beta` optimised for training
+/// SSE (deterministic multi-start Nelder-Mead; initial state from
+/// [`holt_initial_state`]). Forecast step `h` is `level + h * trend`
+/// (undamped). Metrics start at `t = 1`, as for SES. Requires `n >= 2`.
+fn compute_holt_forecast(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<ForecastResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    if values.len() < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: values.len(),
+        });
+    }
+    let (initial_level, initial_trend) = holt_initial_state(values)?;
+    let starts: &[&[f64]] = &[&[0.5, 0.1], &[0.9, 0.5], &[0.1, 0.05], &[0.8, 0.1]];
+    let objective = |parameters: &[f64]| match holt_run(
+        values,
+        parameters[0],
+        parameters[1],
+        initial_level,
+        initial_trend,
+    ) {
+        Ok((fitted, _, _)) => sse_of_fitted(&values[1..], &fitted[1..]),
+        Err(_) => f64::INFINITY,
+    };
+    let (parameters, _) = optimise_smoothing_parameters(starts, 1_000, objective)?;
+    let (fitted_all, level, trend) = holt_run(
+        values,
+        parameters[0],
+        parameters[1],
+        initial_level,
+        initial_trend,
+    )?;
+    let fitted = fitted_all[1..].to_vec();
+    let (mae, rmse, mape) = compute_training_metrics(&values[1..], &fitted, 1)?;
+    let mut forecasts = Vec::with_capacity(horizon_usize);
+    for step in 1..=horizon_usize {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "horizon is capped at 1,000,000, far below 2^53"
+        )]
+        let step_f = step as f64;
+        forecasts.push(finite_checked(level + step_f * trend)?);
+    }
+    Ok(ForecastResult {
+        forecasts,
+        fitted,
+        fitted_start_index: 1,
+        mae,
+        rmse,
+        mape,
+        parameters,
+    })
+}
+
+/// Holt-Winters initial state: level/trend before the first
+/// observation plus one seasonal index per phase (private).
+#[derive(Debug, PartialEq)]
+struct HoltWintersInitialState {
+    level: f64,
+    trend: f64,
+    seasonal: Vec<f64>,
+}
+
+/// Holt-Winters initial state (level/trend before the first
+/// observation plus one seasonal index per phase), from the first
+/// two periods: trend is the per-step difference of the first two
+/// period means, the level is placed so the deseasonalised first
+/// period is centred on the first period mean, and each seasonal
+/// index is the first period's deviation from that trend line,
+/// centred (additive: mean 0; multiplicative: mean 1, with the level
+/// rescaled so first-period fitted values are unchanged). Requires
+/// at least two full periods.
+fn holt_winters_initial_state(
+    values: &[f64],
+    period: usize,
+    model: SeasonalModel,
+) -> Result<HoltWintersInitialState, SeriesError> {
+    let first = values
+        .get(..period)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let second = values
+        .get(period..2 * period)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let first_mean = compute_mean(first)?;
+    let second_mean = compute_mean(second)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "period is far below 2^53 for any series that fits in memory here"
+    )]
+    let period_f = period as f64;
+    let trend = finite_checked((second_mean - first_mean) / period_f)?;
+    let mut level = finite_checked(first_mean - trend * ((period_f + 1.0) / 2.0))?;
+    let mut seasonal = Vec::with_capacity(period);
+    for (index, &index_value) in values.iter().enumerate().take(period) {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "phase index is far below 2^53 for any series that fits in memory here"
+        )]
+        let step = (index + 1) as f64;
+        let base = finite_checked(level + trend * step)?;
+        let index_value = finite_checked(index_value)?;
+        let seasonal_value = match model {
+            SeasonalModel::Additive => finite_checked(index_value - base)?,
+            SeasonalModel::Multiplicative => {
+                if base == 0.0 {
+                    return Err(SeriesError::ZeroDivisor);
+                }
+                finite_checked(index_value / base)?
+            }
+        };
+        seasonal.push(seasonal_value);
+    }
+    let seasonal_mean = compute_mean(&seasonal)?;
+    match model {
+        SeasonalModel::Additive => {
+            for value in &mut seasonal {
+                *value = finite_checked(*value - seasonal_mean)?;
+            }
+            level = finite_checked(level + seasonal_mean)?;
+        }
+        SeasonalModel::Multiplicative => {
+            if seasonal_mean == 0.0 {
+                return Err(SeriesError::ZeroDivisor);
+            }
+            for value in &mut seasonal {
+                *value = finite_checked(*value / seasonal_mean)?;
+            }
+            level = finite_checked(level * seasonal_mean)?;
+        }
+    }
+    Ok(HoltWintersInitialState {
+        level,
+        trend,
+        seasonal,
+    })
+}
+
+/// Holt-Winters recursion at fixed smoothing parameters from the
+/// given initial state, additive trend always: additive seasonal
+/// fitted `l + b + s`, multiplicative fitted `(l + b) * s`, with the
+/// corresponding level/trend/seasonal updates. Multiplicative runs
+/// error (`NonFiniteResult`) when a base or seasonal index leaves the
+/// positive domain. Returns fitted values and the final state.
+fn holt_winters_run(
+    values: &[f64],
+    period: usize,
+    model: SeasonalModel,
+    alpha: f64,
+    beta: f64,
+    gamma: f64,
+    initial: &HoltWintersInitialState,
+) -> Result<(Vec<f64>, f64, f64, Vec<f64>), SeriesError> {
+    let (mut level, mut trend) = (initial.level, initial.trend);
+    let mut seasonal = initial.seasonal.clone();
+    let mut fitted = Vec::with_capacity(values.len());
+    for (index, &value) in values.iter().enumerate() {
+        let phase = index % period;
+        let seasonal_value = *seasonal.get(phase).ok_or(SeriesError::ArithmeticOverflow)?;
+        let base = finite_checked(level + trend)?;
+        if model == SeasonalModel::Multiplicative && (base <= 0.0 || seasonal_value <= 0.0) {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        let prediction = match model {
+            SeasonalModel::Additive => finite_checked(base + seasonal_value)?,
+            SeasonalModel::Multiplicative => finite_checked(base * seasonal_value)?,
+        };
+        fitted.push(prediction);
+        let new_level = match model {
+            SeasonalModel::Additive => {
+                finite_checked(alpha * (value - seasonal_value) + (1.0 - alpha) * base)?
+            }
+            SeasonalModel::Multiplicative => {
+                if seasonal_value == 0.0 {
+                    return Err(SeriesError::ZeroDivisor);
+                }
+                finite_checked(alpha * (value / seasonal_value) + (1.0 - alpha) * base)?
+            }
+        };
+        let new_trend = finite_checked(beta * (new_level - level) + (1.0 - beta) * trend)?;
+        let new_seasonal = match model {
+            SeasonalModel::Additive => {
+                finite_checked(gamma * (value - base) + (1.0 - gamma) * seasonal_value)?
+            }
+            SeasonalModel::Multiplicative => {
+                if base == 0.0 {
+                    return Err(SeriesError::ZeroDivisor);
+                }
+                finite_checked(gamma * (value / base) + (1.0 - gamma) * seasonal_value)?
+            }
+        };
+        if model == SeasonalModel::Multiplicative {
+            let new_base = finite_checked(new_level + new_trend)?;
+            if new_seasonal <= 0.0 || new_base <= 0.0 {
+                return Err(SeriesError::NonFiniteResult);
+            }
+        }
+        if let Some(slot) = seasonal.get_mut(phase) {
+            *slot = new_seasonal;
+        } else {
+            return Err(SeriesError::ArithmeticOverflow);
+        }
+        level = new_level;
+        trend = new_trend;
+    }
+    Ok((fitted, level, trend, seasonal))
+}
+
+/// Holt-Winters fit (additive trend; additive or multiplicative
+/// seasonal per `model`) with `alpha`/`beta`/`gamma` optimised for
+/// training SSE (deterministic multi-start Nelder-Mead; initial
+/// state from [`holt_winters_initial_state`]). Metrics cover all
+/// observations from `t = 0`. Requires `period >= 2`, at least two
+/// full periods, and (multiplicative) strictly positive values.
+fn compute_holt_winters_forecast(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    model: &str,
+) -> Result<ForecastResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    let model = parse_seasonal_model(model)?;
+    let period_usize = usize::try_from(period).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let n = values.len();
+    if period < 2 || (n as u128) < 2 * u128::from(period) {
+        return Err(SeriesError::InvalidPeriod {
+            period,
+            observations: n,
+        });
+    }
+    if model == SeasonalModel::Multiplicative {
+        for (index, &value) in values.iter().enumerate() {
+            if value <= 0.0 {
+                return Err(SeriesError::NonPositiveValue { index });
+            }
+        }
+    }
+    let initial = holt_winters_initial_state(values, period_usize, model)?;
+    let starts: &[&[f64]] = &[
+        &[0.5, 0.1, 0.1],
+        &[0.1, 0.1, 0.5],
+        &[0.9, 0.3, 0.1],
+        &[0.3, 0.05, 0.3],
+    ];
+    let objective = |parameters: &[f64]| match holt_winters_run(
+        values,
+        period_usize,
+        model,
+        parameters[0],
+        parameters[1],
+        parameters[2],
+        &initial,
+    ) {
+        Ok((fitted, _, _, _)) => sse_of_fitted(values, &fitted),
+        Err(_) => f64::INFINITY,
+    };
+    let (parameters, _) = optimise_smoothing_parameters(starts, 2_000, objective)?;
+    let (fitted, level, trend, seasonal) = holt_winters_run(
+        values,
+        period_usize,
+        model,
+        parameters[0],
+        parameters[1],
+        parameters[2],
+        &initial,
+    )?;
+    let (mae, rmse, mape) = compute_training_metrics(values, &fitted, 0)?;
+    let mut forecasts = Vec::with_capacity(horizon_usize);
+    for step in 1..=horizon_usize {
+        let phase = (n - 1 + step) % period_usize;
+        let seasonal_value = *seasonal.get(phase).ok_or(SeriesError::ArithmeticOverflow)?;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "horizon is capped at 1,000,000, far below 2^53"
+        )]
+        let step_f = step as f64;
+        let base = finite_checked(level + step_f * trend)?;
+        let prediction = match model {
+            SeasonalModel::Additive => finite_checked(base + seasonal_value)?,
+            SeasonalModel::Multiplicative => finite_checked(base * seasonal_value)?,
+        };
+        forecasts.push(prediction);
+    }
+    Ok(ForecastResult {
+        forecasts,
+        fitted,
+        fitted_start_index: 0,
+        mae,
+        rmse,
+        mape,
+        parameters,
+    })
+}
+
+/// AR(p) forecast by conditional OLS: regress `y_t` on
+/// `[1, y_{t-1}, .., y_{t-p}]` for `t = p..n-1` (Householder QR via
+/// [`least_squares_qr`], perfect fits allowed), then forecast
+/// recursively, feeding predictions back as lags. Metrics cover the
+/// regression window `t = p..n-1`. Requires `p >= 1` and more
+/// regression observations than parameters (`n - p > p + 1`).
+fn compute_ar_forecast(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    order: u32,
+    horizon: u32,
+) -> Result<ForecastResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    if order == 0 {
+        return Err(SeriesError::InvalidOrder { order });
+    }
+    let p = usize::try_from(order).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let parameters = p.checked_add(1).ok_or(SeriesError::ArithmeticOverflow)?;
+    let n = values.len();
+    let observations = n
+        .checked_sub(p)
+        .ok_or(SeriesError::InsufficientObservations {
+            observations: 0,
+            parameters,
+        })?;
+    if observations <= parameters {
+        return Err(SeriesError::InsufficientObservations {
+            observations,
+            parameters,
+        });
+    }
+    let entries = observations as u128 * parameters as u128;
+    if entries > MAX_DESIGN_ENTRIES as u128 {
+        return Err(SeriesError::DesignTooLarge {
+            entries,
+            limit: MAX_DESIGN_ENTRIES,
+        });
+    }
+    let stride = parameters + 1;
+    let mut augmented = vec![0.0_f64; observations * stride];
+    for (row, t) in (p..n).enumerate() {
+        let base = row * stride;
+        augmented[base] = 1.0;
+        for lag in 1..=p {
+            augmented[base + lag] = finite_checked(values[t - lag])?;
+        }
+        augmented[base + parameters] = finite_checked(values[t])?;
+    }
+    let (beta, _, _) = least_squares_qr(&mut augmented, observations, parameters, false)?;
+    let predict = |history: &[f64]| -> Result<f64, SeriesError> {
+        if history.len() < p {
+            return Err(SeriesError::ArithmeticOverflow);
+        }
+        let mut total = *beta.first().ok_or(SeriesError::ArithmeticOverflow)?;
+        for lag in 1..=p {
+            let coefficient = *beta.get(lag).ok_or(SeriesError::ArithmeticOverflow)?;
+            let lagged = *history
+                .get(history.len() - lag)
+                .ok_or(SeriesError::ArithmeticOverflow)?;
+            total = finite_checked(total + finite_checked(coefficient * lagged)?)?;
+        }
+        Ok(total)
+    };
+    let mut fitted = Vec::with_capacity(observations);
+    for t in p..n {
+        // The history slice is the series prefix ending at `t - 1`:
+        // lag `k` reads index `t - k`, all inside the prefix.
+        let window_end = t;
+        let prediction = predict(&values[..window_end])?;
+        fitted.push(prediction);
+    }
+    let (mae, rmse, mape) = compute_training_metrics(&values[p..], &fitted, p)?;
+    let mut history = values.to_vec();
+    let mut forecasts = Vec::with_capacity(horizon_usize);
+    for _ in 0..horizon_usize {
+        let prediction = predict(&history)?;
+        forecasts.push(prediction);
+        history.push(prediction);
+    }
+    Ok(ForecastResult {
+        forecasts,
+        fitted,
+        fitted_start_index: p,
+        mae,
+        rmse,
+        mape,
+        parameters: beta,
+    })
+}
+
 /// Return the crate version (`CARGO_PKG_VERSION`).
 ///
 /// Exported alongside the time-series functions to prove the
@@ -3155,6 +4050,112 @@ pub fn feature_selection_series(
         output.push(value);
     }
     Ok(output)
+}
+
+/// Seasonal-naive point forecasts plus training metrics.
+///
+/// JS inputs: series as above, `period: number` (observations per
+/// seasonal cycle, at least 1 and less than the observation count)
+/// and `horizon: number` (forecast steps, at least 1). Returns the
+/// flat array `[forecasts (horizon), mae, rmse, mape]`: step `h`
+/// repeats `y_{n-period+((h-1) mod period)}`, and the metrics are
+/// over the fitted window `t = period..n-1` against `y_{t-period}`
+/// (MAPE in percent; a zero actual in the window is an error).
+/// Periods/horizons count observations/steps, never milliseconds;
+/// fit the model on the training slice only (see
+/// `docs/data-contract.md` §10.3 for the leakage rules).
+#[wasm_bindgen]
+pub fn seasonal_naive_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_seasonal_naive_forecast(timestamps_ms, values, period, horizon)
+        .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Simple exponential smoothing point forecasts plus training
+/// metrics, with the smoothing level optimised for training SSE.
+///
+/// JS inputs: series as above (at least 2 observations) and
+/// `horizon: number`. Returns `[forecasts (horizon), mae, rmse,
+/// mape]`: the forecast is the final smoothed level at every step,
+/// and the metrics cover `t = 1..n-1` (see `seasonal_naive_forecast_series`
+/// for the flat layout and leakage rules; §10.3 documents the
+/// optimisation/initialisation differences from statsmodels).
+#[wasm_bindgen]
+pub fn simple_exponential_smoothing_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_simple_exponential_smoothing_forecast(timestamps_ms, values, horizon)
+        .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Holt linear-trend point forecasts plus training metrics, with
+/// the level/trend smoothing parameters optimised for training SSE.
+///
+/// JS inputs: series as above (at least 2 observations) and
+/// `horizon: number`. Returns `[forecasts (horizon), mae, rmse,
+/// mape]`: step `h` is `level + h * trend` (undamped), and the
+/// metrics cover `t = 1..n-1` (§10.3 documents the initialisation
+/// and optimisation differences from statsmodels).
+#[wasm_bindgen]
+pub fn holt_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_holt_forecast(timestamps_ms, values, horizon).map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Holt-Winters point forecasts plus training metrics (additive
+/// trend; additive or multiplicative seasonal), with level/trend/
+/// seasonal smoothing parameters optimised for training SSE.
+///
+/// JS inputs: series as above, `period: number` (observations per
+/// cycle, at least 2, at least two full cycles required), `horizon:
+/// number`, and `model: string` (trimmed, case-sensitive:
+/// `"additive"` or `"multiplicative"`; multiplicative requires
+/// strictly positive values). Returns `[forecasts (horizon), mae,
+/// rmse, mape]` with metrics over all training observations
+/// (`t = 0..n-1`; §10.3 documents the differences from statsmodels).
+#[wasm_bindgen]
+pub fn holt_winters_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    model: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_holt_winters_forecast(timestamps_ms, values, period, horizon, model)
+        .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Autoregressive AR(p) point forecasts plus training metrics by
+/// conditional OLS (`order` selectable), forecast recursively.
+///
+/// JS inputs: series as above, `order: number` (AR lag order
+/// `p >= 1`; more regression observations than the `p + 1`
+/// parameters are required) and `horizon: number`. Returns
+/// `[forecasts (horizon), mae, rmse, mape]` with metrics over the
+/// regression window `t = p..n-1` (§10.3 documents how conditional
+/// OLS differs from statsmodels ARIMA(p, 0, 0) maximum likelihood).
+#[wasm_bindgen]
+pub fn ar_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    order: u32,
+    horizon: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_ar_forecast(timestamps_ms, values, order, horizon).map_err(to_js_value)?;
+    Ok(result.into_flat())
 }
 
 #[cfg(test)]
@@ -4642,6 +5643,359 @@ mod tests {
             Err(SeriesError::NonFiniteResult)
         );
     }
+
+    #[test]
+    fn seasonal_naive_forecast_repeats_last_cycle_and_scores_window() {
+        let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+        let values = [10.0, 20.0, 30.0, 40.0, 11.0, 21.0, 31.0, 41.0, 12.0, 22.0];
+        let result = compute_seasonal_naive_forecast(&timestamps, &values, 4, 5).unwrap();
+        assert_eq!(result.forecasts, vec![31.0, 41.0, 12.0, 22.0, 31.0]);
+        assert_eq!(result.fitted, vec![10.0, 20.0, 30.0, 40.0, 11.0, 21.0]);
+        assert_eq!(result.fitted_start_index, 4);
+        assert!(result.parameters.is_empty());
+        // Every fitted error is exactly 1.
+        assert_eq!(result.mae, 1.0);
+        assert_eq!(result.rmse, 1.0);
+        let expected_mape = 100.0
+            * [11.0, 21.0, 31.0, 41.0, 12.0, 22.0]
+                .iter()
+                .map(|actual| 1.0 / actual)
+                .sum::<f64>()
+            / 6.0;
+        assert_close(result.mape, expected_mape, 1e-12, "seasonal naive mape");
+        // Period 1 is the plain naive forecast (last value repeated).
+        let naive = compute_seasonal_naive_forecast(&timestamps, &values, 1, 3).unwrap();
+        assert_eq!(naive.forecasts, vec![22.0, 22.0, 22.0]);
+    }
+
+    #[test]
+    fn seasonal_naive_forecast_rejects_invalid_period_and_horizon() {
+        let timestamps = [0_i64, 1_000, 2_000];
+        let values = [1.0, 2.0, 3.0];
+        assert_eq!(
+            compute_seasonal_naive_forecast(&timestamps, &values, 0, 2),
+            Err(SeriesError::InvalidForecastPeriod {
+                period: 0,
+                observations: 3
+            })
+        );
+        // Period == n would leave no fitted observation.
+        assert_eq!(
+            compute_seasonal_naive_forecast(&timestamps, &values, 3, 2),
+            Err(SeriesError::InvalidForecastPeriod {
+                period: 3,
+                observations: 3
+            })
+        );
+        assert_eq!(
+            compute_seasonal_naive_forecast(&timestamps, &values, 2, 0),
+            Err(SeriesError::InvalidHorizon { horizon: 0 })
+        );
+        assert_eq!(
+            compute_seasonal_naive_forecast(
+                &timestamps,
+                &values,
+                2,
+                MAX_FORECAST_POINTS as u32 + 1
+            ),
+            Err(SeriesError::TooManyForecasts {
+                horizon: MAX_FORECAST_POINTS as u32 + 1,
+                limit: MAX_FORECAST_POINTS
+            })
+        );
+        // A zero actual inside the metric window makes MAPE undefined.
+        assert_eq!(
+            compute_seasonal_naive_forecast(&[0, 1, 2, 3], &[1.0, 2.0, 0.0, 4.0], 2, 1),
+            Err(SeriesError::ZeroActualValue { index: 2 })
+        );
+        assert_eq!(
+            compute_seasonal_naive_forecast(&[0, 0, 1], &values, 1, 1),
+            Err(SeriesError::DuplicateTimestamp {
+                index: 1,
+                timestamp_ms: 0
+            })
+        );
+    }
+
+    #[test]
+    fn forecast_training_metrics_match_definitions_and_reject_zero_actual() {
+        // Errors [1, -1, 2] on actuals [4, 2, 8].
+        let (mae, rmse, mape) =
+            compute_training_metrics(&[4.0, 2.0, 8.0], &[3.0, 3.0, 6.0], 5).unwrap();
+        assert_close(mae, 4.0 / 3.0, 1e-12, "mae");
+        assert_close(rmse, (2.0_f64).sqrt(), 1e-12, "rmse");
+        assert_close(mape, 100.0 * (0.25 + 0.5 + 0.25) / 3.0, 1e-12, "mape");
+        assert_eq!(
+            compute_training_metrics(&[4.0, 0.0], &[4.0, 1.0], 5),
+            Err(SeriesError::ZeroActualValue { index: 6 })
+        );
+        assert_eq!(
+            compute_training_metrics(&[], &[], 0),
+            Err(SeriesError::EmptyInput)
+        );
+    }
+
+    #[test]
+    fn nelder_mead_minimises_quadratic_and_sigmoid_logit_roundtrip() {
+        for parameter in [0.1, 0.5, 0.9] {
+            assert_close(
+                smoothing_sigmoid(smoothing_logit(parameter)),
+                parameter,
+                1e-12,
+                "sigmoid(logit(p))",
+            );
+        }
+        let objective = |x: &[f64]| (x[0] - 1.0).powi(2) + (x[1] + 2.0).powi(2);
+        let (point, value) = nelder_mead(&objective, &[0.0, 0.0], 0.5, 1_000);
+        assert_close(point[0], 1.0, 1e-6, "nm x");
+        assert_close(point[1], -2.0, 1e-6, "nm y");
+        assert!(value < 1e-12, "nm objective {value}");
+    }
+
+    #[test]
+    fn simple_exponential_smoothing_forecasts_constant_and_linear_series() {
+        let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+        let constant =
+            compute_simple_exponential_smoothing_forecast(&timestamps, &[7.0; 8], 3).unwrap();
+        assert_eq!(constant.forecasts, vec![7.0, 7.0, 7.0]);
+        assert_eq!(
+            (constant.mae, constant.rmse, constant.mape),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(constant.parameters.len(), 1);
+        assert!(
+            (0.0..=1.0).contains(&constant.parameters[0]),
+            "alpha in [0, 1]: {}",
+            constant.parameters[0]
+        );
+        // On a perfect ramp the optimiser drives alpha to ~1 (the
+        // naive level), so forecasts sit at the last observation.
+        let linear: Vec<f64> = (1..=8).map(f64::from).collect();
+        let ramp = compute_simple_exponential_smoothing_forecast(&timestamps, &linear, 2).unwrap();
+        assert_close_slice(&ramp.forecasts, &[8.0, 8.0], 1e-3, "ses ramp forecasts");
+        assert_close(ramp.mae, 1.0, 1e-3, "ses ramp mae");
+        assert_eq!(ramp.fitted_start_index, 1);
+        assert_eq!(
+            compute_simple_exponential_smoothing_forecast(&[0], &[1.0], 1),
+            Err(SeriesError::InsufficientSamples {
+                required: 2,
+                actual: 1
+            })
+        );
+    }
+
+    #[test]
+    fn ses_run_matches_recursion_at_fixed_alpha() {
+        // alpha = 0.5 from level y0 = 2: fitted [2,2,3], level stays 3.
+        let (fitted, level) = ses_run(&[2.0, 4.0, 3.0], 0.5).unwrap();
+        assert_eq!(fitted, vec![2.0, 2.0, 3.0]);
+        assert_eq!(level, 3.0);
+    }
+
+    #[test]
+    fn holt_forecast_matches_perfect_linear_series() {
+        let timestamps: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+        let values: Vec<f64> = (1..=12).map(f64::from).collect();
+        // OLS over the first 10 points of y = u is intercept 0, slope 1.
+        assert_eq!(holt_initial_state(&values).unwrap(), (0.0, 1.0));
+        let result = compute_holt_forecast(&timestamps, &values, 3).unwrap();
+        assert_close_slice(
+            &result.forecasts,
+            &[13.0, 14.0, 15.0],
+            1e-6,
+            "holt forecasts",
+        );
+        assert!(
+            result.mae < 1e-9 && result.rmse < 1e-9,
+            "holt perfect-fit metrics"
+        );
+        assert_eq!(result.parameters.len(), 2);
+        let flat = result.into_flat();
+        assert_eq!(flat.len(), 6);
+    }
+
+    #[test]
+    fn holt_winters_additive_forecasts_exact_seasonal_pattern() {
+        // y_t = (20 + t) + s_{t mod 4}, s = [-3, -1, 1, 3]: the
+        // two-period heuristic initialisation is exact, so every
+        // parameter leaves the recursion perfect.
+        let seasonal = [-3.0, -1.0, 1.0, 3.0];
+        let values: Vec<f64> = (0..16).map(|t| 20.0 + t as f64 + seasonal[t % 4]).collect();
+        let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+        let result = compute_holt_winters_forecast(&timestamps, &values, 4, 4, "additive").unwrap();
+        assert_close_slice(
+            &result.forecasts,
+            &[33.0, 36.0, 39.0, 42.0],
+            1e-6,
+            "hw additive forecasts",
+        );
+        assert!(
+            result.rmse < 1e-9,
+            "hw additive perfect fit: {}",
+            result.rmse
+        );
+        assert_eq!(result.fitted_start_index, 0);
+        assert_eq!(result.parameters.len(), 3);
+    }
+
+    #[test]
+    fn holt_winters_multiplicative_forecasts_exact_seasonal_pattern_and_rejects_nonpositive() {
+        // Constant level 20 with factors [0.8, 1.0, 1.2, 1.0].
+        let pattern = [16.0, 20.0, 24.0, 20.0];
+        let values: Vec<f64> = (0..16).map(|t| pattern[t % 4]).collect();
+        let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+        let result =
+            compute_holt_winters_forecast(&timestamps, &values, 4, 4, "multiplicative").unwrap();
+        assert_close_slice(
+            &result.forecasts,
+            &[16.0, 20.0, 24.0, 20.0],
+            1e-6,
+            "hw multiplicative forecasts",
+        );
+        assert!(
+            result.rmse < 1e-9,
+            "hw multiplicative perfect fit: {}",
+            result.rmse
+        );
+        // Non-positive values and invalid periods are errors.
+        let mut with_zero = values.clone();
+        with_zero[3] = 0.0;
+        assert_eq!(
+            compute_holt_winters_forecast(&timestamps, &with_zero, 4, 1, "multiplicative"),
+            Err(SeriesError::NonPositiveValue { index: 3 })
+        );
+        assert_eq!(
+            compute_holt_winters_forecast(&timestamps, &values, 1, 1, "additive"),
+            Err(SeriesError::InvalidPeriod {
+                period: 1,
+                observations: 16
+            })
+        );
+        assert_eq!(
+            compute_holt_winters_forecast(&timestamps, &values, 9, 1, "additive"),
+            Err(SeriesError::InvalidPeriod {
+                period: 9,
+                observations: 16
+            })
+        );
+        assert_eq!(
+            compute_holt_winters_forecast(&timestamps, &values, 4, 1, "geometric"),
+            Err(SeriesError::UnknownSeasonalModel("geometric".to_owned()))
+        );
+    }
+
+    #[test]
+    fn ar_forecast_recovers_perfect_ar2_recurrence() {
+        // y_t = 1 + 0.5 y_{t-1} - 0.25 y_{t-2}: OLS must recover the
+        // coefficients (a perfect fit is allowed for forecasting).
+        let mut values = vec![2.0, 3.0];
+        while values.len() < 12 {
+            let next = 1.0 + 0.5 * values[values.len() - 1] - 0.25 * values[values.len() - 2];
+            values.push(next);
+        }
+        let timestamps: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+        let result = compute_ar_forecast(&timestamps, &values, 2, 3).unwrap();
+        assert_close_slice(
+            &result.parameters,
+            &[1.0, 0.5, -0.25],
+            1e-9,
+            "ar2 coefficients",
+        );
+        assert!(result.rmse < 1e-9, "ar2 perfect fit: {}", result.rmse);
+        let mut expected = Vec::new();
+        let mut history = values.clone();
+        for _ in 0..3 {
+            let next = 1.0 + 0.5 * history[history.len() - 1] - 0.25 * history[history.len() - 2];
+            expected.push(next);
+            history.push(next);
+        }
+        assert_close_slice(&result.forecasts, &expected, 1e-9, "ar2 forecasts");
+        assert_eq!(result.fitted_start_index, 2);
+    }
+
+    #[test]
+    fn ar_forecast_matches_ols_on_literal_series() {
+        // NumPy lstsq reference for AR(2) on [3,5,4,7,6,9,8,11,10,13]:
+        // beta = [1.3619..., 0.00952..., 1.0666...] (see harness).
+        let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+        let values = [3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0];
+        let result = compute_ar_forecast(&timestamps, &values, 2, 3).unwrap();
+        assert_close_slice(
+            &result.parameters,
+            &[
+                1.361_904_761_904_762,
+                0.009_523_809_523_809_524,
+                1.066_666_666_666_666_7,
+            ],
+            1e-9,
+            "ar ols coefficients",
+        );
+        assert_close_slice(
+            &result.forecasts,
+            &[
+                12.152_380_952_380_953,
+                15.344_308_390_022_683,
+                14.470_580_714_825_617,
+            ],
+            1e-9,
+            "ar ols forecasts",
+        );
+        assert_close(result.mae, 0.209_523_809_523_809_58, 1e-9, "ar mae");
+        assert_close(result.rmse, 0.276_026_223_736_941_6, 1e-9, "ar rmse");
+        assert_close(result.mape, 3.639_138_639_138_638_4, 1e-9, "ar mape");
+    }
+
+    #[test]
+    fn forecast_exports_reject_invalid_horizon_order_and_series() {
+        let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+        let values: Vec<f64> = (1..=10).map(f64::from).collect();
+        assert_eq!(
+            compute_simple_exponential_smoothing_forecast(&timestamps, &values, 0),
+            Err(SeriesError::InvalidHorizon { horizon: 0 })
+        );
+        assert_eq!(
+            compute_holt_forecast(&timestamps, &values, 0),
+            Err(SeriesError::InvalidHorizon { horizon: 0 })
+        );
+        assert_eq!(
+            compute_holt_winters_forecast(&timestamps, &values, 2, 0, "additive"),
+            Err(SeriesError::InvalidHorizon { horizon: 0 })
+        );
+        assert_eq!(
+            compute_ar_forecast(&timestamps, &values, 2, 0),
+            Err(SeriesError::InvalidHorizon { horizon: 0 })
+        );
+        assert_eq!(
+            compute_ar_forecast(&timestamps, &values, 0, 1),
+            Err(SeriesError::InvalidOrder { order: 0 })
+        );
+        // n=10, p=5: 5 regression observations for 6 parameters.
+        assert_eq!(
+            compute_ar_forecast(&timestamps, &values, 5, 1),
+            Err(SeriesError::InsufficientObservations {
+                observations: 5,
+                parameters: 6
+            })
+        );
+        // A constant series has collinear AR regressors.
+        let constant_timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+        assert_eq!(
+            compute_ar_forecast(&constant_timestamps, &[4.0; 8], 1, 1),
+            Err(SeriesError::SingularDesign)
+        );
+        // Series structure wins over horizon (validation order).
+        assert_eq!(
+            compute_holt_forecast(&[0, 0], &[1.0, 2.0], 0),
+            Err(SeriesError::DuplicateTimestamp {
+                index: 1,
+                timestamp_ms: 0
+            })
+        );
+        assert_eq!(
+            compute_seasonal_naive_forecast(&[], &[], 1, 0),
+            Err(SeriesError::EmptyInput)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4866,6 +6220,67 @@ mod wasm_tests {
         assert_eq!(selection.len(), 6);
         assert!((selection[0] - 0.996_902_831_533_563_5).abs() < 1e-12);
         assert_eq!(&selection[3..], &[1.0, 0.0, 2.0]);
+    }
+
+    #[wasm_bindgen_test]
+    fn prediction_exports_end_to_end() {
+        let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+        let values: Vec<f64> = (1..=16).map(f64::from).collect();
+        // Flat layout everywhere: [forecasts (horizon), mae, rmse, mape].
+        let naive = seasonal_naive_forecast_series(&timestamps[..12], &values[..12], 4, 3)
+            .unwrap_or_else(|err| panic!("seasonal naive failed: {err:?}"));
+        assert_eq!(&naive[..3], &[9.0, 10.0, 11.0]);
+        assert_eq!(naive.len(), 3 + 3);
+        let ses = simple_exponential_smoothing_forecast_series(&timestamps[..8], &values[..8], 2)
+            .unwrap_or_else(|err| panic!("ses failed: {err:?}"));
+        assert_eq!(ses.len(), 2 + 3);
+        assert!(ses.iter().all(|v| v.is_finite()));
+        let holt = holt_forecast_series(&timestamps[..12], &values[..12], 3)
+            .unwrap_or_else(|err| panic!("holt failed: {err:?}"));
+        assert!((holt[0] - 13.0).abs() < 1e-6, "holt forecast: {}", holt[0]);
+        assert_eq!(holt.len(), 3 + 3);
+        let seasonal = [-3.0, -1.0, 1.0, 3.0];
+        let hw_values: Vec<f64> = (0..16).map(|t| 20.0 + t as f64 + seasonal[t % 4]).collect();
+        let hw = holt_winters_forecast_series(&timestamps, &hw_values, 4, 2, "additive")
+            .unwrap_or_else(|err| panic!("holt-winters failed: {err:?}"));
+        assert!((hw[0] - 33.0).abs() < 1e-6, "hw forecast: {}", hw[0]);
+        let ar = ar_forecast_series(
+            &timestamps[..10],
+            &[3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0],
+            2,
+            2,
+        )
+        .unwrap_or_else(|err| panic!("ar failed: {err:?}"));
+        assert!(
+            (ar[0] - 12.152_380_952_380_953).abs() < 1e-9,
+            "ar forecast: {}",
+            ar[0]
+        );
+        assert_eq!(ar.len(), 2 + 3);
+    }
+
+    #[wasm_bindgen_test]
+    fn prediction_errors_are_returned_not_panics() {
+        let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+        let values: Vec<f64> = (1..=8).map(f64::from).collect();
+        for error in [
+            seasonal_naive_forecast_series(&timestamps, &values, 0, 1).unwrap_err(),
+            seasonal_naive_forecast_series(&timestamps, &values, 2, 0).unwrap_err(),
+            simple_exponential_smoothing_forecast_series(&timestamps[..1], &values[..1], 1)
+                .unwrap_err(),
+            holt_forecast_series(&timestamps, &values, 0).unwrap_err(),
+            holt_winters_forecast_series(&timestamps, &values, 9, 1, "additive").unwrap_err(),
+            holt_winters_forecast_series(&timestamps, &values, 2, 1, "geometric").unwrap_err(),
+            ar_forecast_series(&timestamps, &values, 0, 1).unwrap_err(),
+            ar_forecast_series(&timestamps, &values, 2, 0).unwrap_err(),
+        ] {
+            assert!(error.as_string().is_some(), "error should be a message");
+        }
+        let mut with_zero = values.clone();
+        with_zero[2] = 0.0;
+        assert!(
+            holt_winters_forecast_series(&timestamps, &with_zero, 2, 1, "multiplicative").is_err()
+        );
     }
 
     #[wasm_bindgen_test]

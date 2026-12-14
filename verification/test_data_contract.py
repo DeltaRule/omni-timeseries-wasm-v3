@@ -129,6 +129,14 @@ def test_implementation_enforces_the_contract():
         "fn compute_rolling_features(",
         "fn compute_dominant_fft(",
         "fn compute_feature_selection(",
+        "fn compute_seasonal_naive_forecast(",
+        "fn compute_simple_exponential_smoothing_forecast(",
+        "fn compute_holt_forecast(",
+        "fn compute_holt_winters_forecast(",
+        "fn compute_ar_forecast(",
+        "fn compute_training_metrics(",
+        "fn validate_forecast_horizon(",
+        "fn nelder_mead<F>(",
         "fn parse_selection_method(",
         "struct Mt19937",
         "MAX_FEATURE_ENTRIES",
@@ -143,6 +151,13 @@ def test_implementation_enforces_the_contract():
         "ZeroDivisor",
         "ZeroDuration",
         "MAX_RESAMPLED_POINTS",
+        "MAX_FORECAST_POINTS",
+        "InvalidHorizon",
+        "TooManyForecasts",
+        "InvalidOrder",
+        "InvalidForecastPeriod",
+        "ZeroActualValue",
+        "ForecastResult",
     ]:
         assert name in LIB_RS, f"implementation missing: {name}"
 
@@ -185,6 +200,17 @@ def test_rust_tests_cover_the_named_edge_cases():
         "feature_selection_matches_scipy_and_sklearn_scores",
         "feature_selection_ranking_tie_breaks_by_lower_index",
         "feature_selection_rejects_shape_method_and_constant_inputs",
+        "seasonal_naive_forecast_repeats_last_cycle_and_scores_window",
+        "seasonal_naive_forecast_rejects_invalid_period_and_horizon",
+        "forecast_training_metrics_match_definitions_and_reject_zero_actual",
+        "nelder_mead_minimises_quadratic_and_sigmoid_logit_roundtrip",
+        "simple_exponential_smoothing_forecasts_constant_and_linear_series",
+        "holt_forecast_matches_perfect_linear_series",
+        "holt_winters_additive_forecasts_exact_seasonal_pattern",
+        "holt_winters_multiplicative_forecasts_exact_seasonal_pattern_and_rejects_nonpositive",
+        "ar_forecast_recovers_perfect_ar2_recurrence",
+        "ar_forecast_matches_ols_on_literal_series",
+        "forecast_exports_reject_invalid_horizon_order_and_series",
     ]:
         assert test_name in LIB_RS, f"edge-case test missing: {test_name}"
 
@@ -208,6 +234,11 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "rolling_features_series",
         "dominant_fft_series",
         "feature_selection_series",
+        "seasonal_naive_forecast_series",
+        "simple_exponential_smoothing_forecast_series",
+        "holt_forecast_series",
+        "holt_winters_forecast_series",
+        "ar_forecast_series",
         "duplicate timestamp",
         "empty bucket",
         "max_gap_ms",
@@ -260,3 +291,26 @@ def test_contract_defines_feature_extraction_and_selection_rules():
         "InvalidFeatureShape",
     ]:
         assert phrase in text, f"contract missing feature phrase: {phrase!r}"
+
+
+def test_contract_defines_prediction_rules():
+    text = contract()
+    for phrase in [
+        "Prediction exports: fitted-window and leakage semantics",
+        "seasonal-naive",
+        "simple exponential smoothing",
+        "Holt-Winters",
+        "conditional OLS",
+        "Nelder-Mead",
+        "L-BFGS-B",
+        "training slice only",
+        "never shuffled",
+        "MAPE",
+        "ZeroActualValue",
+        "InvalidHorizon",
+        "MAX_FORECAST_POINTS",
+        "AutoReg",
+        "ARIMA(p, 0, 0)",
+        "ExponentialSmoothing",
+    ]:
+        assert phrase in text, f"contract missing prediction phrase: {phrase!r}"

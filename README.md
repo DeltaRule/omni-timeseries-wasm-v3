@@ -9,11 +9,13 @@ at the boundary. The placeholder exports prove the end-to-end pipeline
 ([`docs/data-contract.md`](docs/data-contract.md)) defines the validated
 axis, gap/duplicate policy, and rolling/resampling primitives, the
 analytics exports (descriptive statistics, rolling std, ACF/PACF, ADF,
-seasonal decomposition) build on that contract, and the feature exports
+seasonal decomposition) build on that contract, the feature exports
 (past-only lag features, rolling feature rows, differencing, dominant
-FFT period/power, and univariate feature selection) complete the
-verified surface — all checked against SciPy/statsmodels/pandas/
-scikit-learn golden fixtures. The only runtime dependency is
+FFT period/power, and univariate feature selection) extend it, and the
+prediction exports (seasonal-naive, simple exponential smoothing,
+Holt linear trend, Holt-Winters additive/multiplicative, and OLS
+AR(p)) complete the verified surface — all checked against
+SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependency is
 `wasm-bindgen = "=0.2.130"` — no heavy dependencies are pulled in.
 
 ## Core time-series data contract
@@ -63,6 +65,11 @@ the `rlib`.
 | `rolling_features_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` — flat `n × 7` `[mean, std, min, max, median, slope, autocorr_lag1]` |
 | `dominant_fft_series` | `fn(&[i64], &[f64]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values): Float64Array` — `[period_samples, power, bin_index, frequency]` |
 | `feature_selection_series` | `fn(&[f64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(features, target, n_features: number, method: string): Float64Array` — `[scores, ranking]` over the row-major matrix |
+| `seasonal_naive_forecast_series` | `fn(&[i64], &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
+| `simple_exponential_smoothing_forecast_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
+| `holt_forecast_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
+| `holt_winters_forecast_series` | `fn(&[i64], &[f64], u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, model: string): Float64Array` — `[forecasts, mae, rmse, mape]` |
+| `ar_forecast_series` | `fn(&[i64], &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, order: number, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
 
 Contract of the placeholder exports (the data-contract exports implement
 `docs/data-contract.md` directly):
@@ -126,10 +133,28 @@ Contract of the placeholder exports (the data-contract exports implement
   returning `[scores, ranking]` with criterion-descending order and
   ties broken by the lower feature index. Constant columns/targets
   and perfect-correlation F-statistics are errors, never NaN/∞.
+- Prediction exports (§10.3 of the contract): every forecast export
+  returns `[forecasts (horizon), mae, rmse, mape]` fitted on the
+  series as given — seasonal-naive repeats the last cycle; SES/Holt/
+  Holt-Winters (additive, and multiplicative seasonal) optimise
+  smoothing parameters by deterministic multi-start Nelder-Mead from
+  documented heuristic initial states (undamped trend); AR(p) is
+  conditional OLS (order selectable) forecast recursively. Training
+  metrics cover each model's documented fitted window (MAPE in
+  percent; a zero actual is an error). Fit on a training slice only
+  — splits by time, never shuffled; no scaling is done inside these
+  models (any caller scaler must be fit on the training slice only).
+  Optimisation differs from statsmodels' L-BFGS-B/estimated
+  initialisation, so smoother parity is asserted by metrics/forecast
+  closeness (per-case 6%/15% tolerances, measured ≤3.6% forecast
+  deviation) rather than exact equality; AR-OLS matches statsmodels
+  `AutoReg` exactly and `ARIMA(p,0,0)` by metrics within 0.2% train
+  RMSE on the golden splits (see `docs/verification-harness.md`).
 - Internal types (`SeriesError`, `SeriesSummary`, `Aggregation`,
   `ResampledSeries`, `DescriptiveStats`, `AdfRegression`, `AdfResult`,
   `SeasonalModel`, `SeasonalDecomposition`, `SelectionMethod`,
-  `FeatureSelection`, `DominantFft`, `Mt19937`, option parsing) are private
+  `FeatureSelection`, `DominantFft`, `ForecastResult`,
+  `HoltWintersInitialState`, `Mt19937`, option parsing) are private
   and never appear in the generated `.d.ts`; callers only see flat
   inputs and `Result`.
 
@@ -157,17 +182,19 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **144,254 bytes** (SHA-256
-`828cf739ef4663cedda91f9ce9df2236244e6abdb7476840be336f987ec6c80d`; the
+`time_series_wasm_v3_bg.wasm` is **214,087 bytes** (SHA-256
+`33b38e200b225f19691937494dd8e6525a6f142798cc1354ec77fe26955600f3`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
 bytes; the increase to the current figure is the analytics code
 (descriptive moments, ACF/PACF, the ADF QR solve with MacKinnon
-tables, seasonal decomposition) and the feature code (lag/rolling
+tables, seasonal decomposition), the feature code (lag/rolling
 matrices, direct DFT, Pearson/Spearman/F scores, the Kraskov MI
-estimator with its MT19937 jitter replication) and its error
-messages in `src/lib.rs`, with still only the single `wasm-bindgen`
+estimator with its MT19937 jitter replication), and the prediction
+code (seasonal-naive, the exponential-smoothing recursions with the
+Nelder-Mead optimiser, and the OLS AR(p) recursions)
+and its error messages in `src/lib.rs`, with still only the single `wasm-bindgen`
 dependency. Re-record this figure (and `DOCKER.md`) whenever the
 exports or pins change.
 
@@ -225,10 +252,17 @@ feature exports (descriptive moments and Pearson/Spearman
 correlations vs `scipy.stats`, ACF/PACF/ADF/seasonal decomposition vs
 `statsmodels.tsa`, rolling std vs pandas `rolling(std, ddof=0)`,
 dominant FFT vs `numpy.fft.rfft`, F/MI selection scores vs
-`sklearn.feature_selection`).
+`sklearn.feature_selection`, and — on AirPassengers/CO2 strict
+train/test splits — forecasts vs statsmodels `ExponentialSmoothing`
+(heuristic initialisation; AR vs NumPy OLS/`AutoReg`, with loose
+comparisons against estimated-init smoothers and `ARIMA(p,0,0)`,
+since the Rust optimiser is not statsmodels' optimiser: per-case
+6%/15% relative tolerances for the smoothers, exact for
+seasonal-naive, 1e-6 for AR).
 `src/golden_tests.rs` embeds the fixtures (`include_str!`) and compares
 the Rust implementations within **1e-8** natively and **1e-6** under
-WASM; `verification/test_golden_fixtures.py` independently recomputes
+WASM (forecast cases per their per-case tolerances above);
+`verification/test_golden_fixtures.py` independently recomputes
 every case with pandas/SciPy/statsmodels/scikit-learn (including
 `scipy.fft.rfft`, `polyfit` slopes, and per-window statsmodels ACF for
 the feature cases) and checks fixture integrity. The pinned
