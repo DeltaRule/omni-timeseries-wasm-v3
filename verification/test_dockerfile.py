@@ -43,7 +43,7 @@ def test_every_base_image_is_pinned_by_tag_and_digest():
 
 def test_wasm_builder_stage_builds_release_artefact_with_locked_deps():
     body = stage_body("wasm-builder")
-    assert 'WASM_PACK_VERSION=0.15.1' in body
+    assert "WASM_PACK_VERSION=0.15.1" in body
     assert "cargo install --locked wasm-pack" in body
     assert "cargo fetch --locked --target wasm32-unknown-unknown" in body
     assert "wasm-pack build --release --locked --target web" in body
@@ -94,8 +94,16 @@ def test_python_verification_requirements_are_fully_pinned():
     assert lines, "no requirements parsed"
     for line in lines:
         assert re.fullmatch(r"[A-Za-z0-9_.-]+==[0-9][A-Za-z0-9.+!]*", line), line
-    direct = {"numpy", "scipy", "pandas", "scikit-learn", "statsmodels",
-              "matplotlib", "requests", "pytest"}
+    direct = {
+        "numpy",
+        "scipy",
+        "pandas",
+        "scikit-learn",
+        "statsmodels",
+        "matplotlib",
+        "requests",
+        "pytest",
+    }
     pinned = {line.split("==")[0].lower() for line in lines}
     assert direct <= pinned
 

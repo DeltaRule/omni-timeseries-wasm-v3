@@ -1,0 +1,21 @@
+# Ruff configuration for the Python verification harness
+# (verification/, plus any future harness code).
+#
+# Ruff is run locally via the pinned pre-commit hook in
+# .pre-commit-config.yaml; it is a development tool only and is
+# deliberately not part of the pinned runtime stack in
+# requirements-verification.txt. This project has no buildable Python
+# package yet, so there is intentionally no [build-system]/[project]
+# table here -- add one when the harness becomes importable.
+
+[tool.ruff]
+# Match the pinned verification interpreter (CPython 3.13.5, see
+# DOCKER.md) so newer syntax is accepted and older syntax is flagged.
+target-version = "py313"
+line-length = 88
+
+[tool.ruff.lint]
+# Keep the default rule families, stated explicitly so future edits
+# are deliberate. E501 (line length) stays off, as in Ruff's defaults:
+# `ruff format` owns line wrapping for code.
+select = ["E4", "E7", "E9", "F"]

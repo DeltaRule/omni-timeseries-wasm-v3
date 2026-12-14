@@ -1,0 +1,112 @@
+"""Static checks for the local-only pre-commit configuration.
+
+These tests need no network, Docker daemon, or installed pre-commit:
+they assert that ``.pre-commit-config.yaml`` runs the documented fast
+checks (cargo fmt/clippy/test, trailing-whitespace/end-of-file, and
+Ruff lint/format) by default, keeps the slow WASM/Python checks in
+the separate ``pre-push`` stage, pins every remote hook repository,
+and is local-only (no CI workflows). PyYAML is not part of the pinned
+verification stack, so the config is checked textually, like
+``test_dockerfile.py`` checks the Dockerfile. Run with:
+python3 -m pytest verification/test_precommit_config.py
+"""
+
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG = (ROOT / ".pre-commit-config.yaml").read_text()
+PYPROJECT = (ROOT / "pyproject.toml").read_text()
+README = (ROOT / "README.md").read_text()
+HOOK_HEADERS = list(re.finditer(r"(?m)^\s*- id: (\S+)\s*$", CONFIG))
+
+
+def hook_block(hook_id: str) -> str:
+    """Config text from a hook's ``- id:`` line to the next hook/EOF."""
+    for index, match in enumerate(HOOK_HEADERS):
+        if match.group(1) == hook_id:
+            end = (
+                HOOK_HEADERS[index + 1].start()
+                if index + 1 < len(HOOK_HEADERS)
+                else len(CONFIG)
+            )
+            return CONFIG[match.start() : end]
+    raise AssertionError(f"hook not found in pre-commit config: {hook_id}")
+
+
+def hook_stages(hook_id: str) -> list[str]:
+    match = re.search(r"(?m)^\s*stages:\s*\[([^\]]*)\]\s*$", hook_block(hook_id))
+    return [] if match is None else [s.strip() for s in match.group(1).split(",")]
+
+
+FAST_LOCAL_HOOKS = ["cargo-fmt", "cargo-clippy", "cargo-test"]
+SLOW_HOOKS = ["wasm-pack-test", "verification-pytest"]
+
+
+def test_config_is_local_only_and_not_ci():
+    assert "local-only" in CONFIG.lower()
+    assert "not ci/cd" in CONFIG.lower()
+    assert not (ROOT / ".github" / "workflows").exists()
+
+
+def test_every_remote_hook_repository_is_pinned():
+    assert "https://github.com/pre-commit/pre-commit-hooks" in CONFIG
+    assert "https://github.com/astral-sh/ruff-pre-commit" in CONFIG
+    revs = re.findall(r"(?m)^\s+rev:\s*(\S+)\s*$", CONFIG)
+    assert revs, "no pinned remote hook repositories found"
+    for rev in revs:
+        assert re.fullmatch(r"v\d+\.\d+\.\d+", rev), f"unpinned hook repo rev: {rev}"
+
+
+def test_fast_hooks_cover_rust_python_and_whitespace():
+    for hook_id in [
+        "trailing-whitespace",
+        "end-of-file-fixer",
+        "check-yaml",
+        "check-toml",
+        "ruff-check",
+        "ruff-format",
+        *FAST_LOCAL_HOOKS,
+    ]:
+        hook_block(hook_id)  # raises AssertionError if absent
+    assert "entry: cargo fmt --all --check" in hook_block("cargo-fmt")
+    assert "entry: cargo clippy --all-targets -- -D warnings" in hook_block(
+        "cargo-clippy"
+    )
+    assert "entry: cargo test\n" in hook_block("cargo-test")
+
+
+def test_fast_rust_hooks_run_on_the_whole_workspace_at_commit_stage():
+    for hook_id in FAST_LOCAL_HOOKS:
+        block = hook_block(hook_id)
+        assert "pass_filenames: false" in block, hook_id
+        assert hook_stages(hook_id) == ["pre-commit"], hook_id
+
+
+def test_slow_wasm_and_python_checks_stay_out_of_the_commit_stage():
+    assert "entry: wasm-pack test --node" in hook_block("wasm-pack-test")
+    assert "entry: python3 -m pytest verification/ -q" in hook_block(
+        "verification-pytest"
+    )
+    for hook_id in SLOW_HOOKS:
+        assert hook_stages(hook_id) == ["pre-push"], hook_id
+        assert "always_run: true" in hook_block(hook_id), hook_id
+    install = re.search(r"(?m)^default_install_hook_types:\s*\[([^\]]*)\]", CONFIG)
+    assert install, "default_install_hook_types not set"
+    assert "pre-commit" in install.group(1)
+    assert "pre-push" in install.group(1)
+
+
+def test_ruff_is_configured_for_the_verification_harness():
+    assert "[tool.ruff]" in PYPROJECT
+    assert 'target-version = "py313"' in PYPROJECT
+    requirements = (ROOT / "requirements-verification.txt").read_text().lower()
+    assert "ruff== " not in requirements and "ruff==" not in requirements
+
+
+def test_readme_documents_install_and_the_fast_slow_split():
+    assert "pre-commit install" in README
+    assert "run --hook-stage pre-push --all-files" in README
+    assert "cargo fmt --all --check" in README
+    assert "cargo clippy --all-targets -- -D warnings" in README
+    assert "not CI" in README or "no CI" in README
