@@ -152,6 +152,29 @@ node examples/node_placeholder.cjs   # Rust -> WASM -> JS end-to-end call
 python3 -m pytest verification/ -q
 ```
 
+## Python verification harness & golden fixtures
+
+Normative description: [`docs/verification-harness.md`](docs/verification-harness.md).
+Local scripts only (no CI/CD, no network at test time) verify every
+export against Python library computations on real data:
+`verification/generate_fixtures.py` builds committed fixtures under
+`verification/fixtures/` — AirPassengers (monthly, 1949–1960), Mauna
+Loa monthly CO2 in ppm (1959–1997, NOAA GML), yearly sunspots
+(1700–2008, via statsmodels), plus a seeded (`seed=42`) synthetic
+irregular series for the gap paths — each JSON recording provenance,
+licence, CSV SHA-256, and golden cases computed with NumPy.
+`src/golden_tests.rs` embeds the fixtures (`include_str!`) and compares
+the Rust implementations within **1e-8** natively and **1e-6** under
+WASM; `verification/test_golden_fixtures.py` independently recomputes
+every case with pandas/SciPy and checks fixture integrity. The pinned
+harness environment (NumPy/SciPy/statsmodels/scikit-learn/pandas,
+exact versions) is `requirements-verification.txt` — harness only,
+never a crate dependency (`serde_json` is a test-only dev-dependency
+used to parse the fixture JSON; the release WASM artefact is
+unaffected). Regenerate locally with
+`python3 verification/generate_fixtures.py` (network needed only
+there) and review the diff.
+
 ## Pre-commit (local only)
 
 `.pre-commit-config.yaml` runs local git hooks only. This is

@@ -14,6 +14,11 @@ wasm-bindgen = "=0.2.130"
 # Note: wasm-bindgen-test's version stream diverged from wasm-bindgen's;
 # 0.3.80 depends on wasm-bindgen =0.2.130 exactly.
 wasm-bindgen-test = "=0.3.80"
+# Test-only: parses the committed golden-fixture JSON in
+# src/golden_tests.rs. Never linked into the release WASM artefact
+# (the golden module is #[cfg(test)]), so [dependencies] stays
+# wasm-bindgen alone. Pinned exactly like the other dependencies.
+serde_json = "=1.0.149"
 
 # Size is a release-artifact concern for this crate (see DOCKER.md); keep the
 # release profile at the defaults so `wasm-pack test --node`/native tests keep

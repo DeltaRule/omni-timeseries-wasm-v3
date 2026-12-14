@@ -1,5 +1,7 @@
-# Pinned Python verification stack for the Docker `verify` target
-# (SciPy / statsmodels / scikit-learn harness against real time-series data).
+# Pinned Python verification stack: the Docker `verify` target and the
+# local golden-fixture harness (verification/generate_fixtures.py +
+# verification/test_golden_fixtures.py; see docs/verification-harness.md).
+# Harness only -- never a runtime dependency of the Rust crate.
 #
 # Every package, direct and transitive, is pinned to an exact version so the
 # verify image is reproducible. These are the same versions installed in the

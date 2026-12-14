@@ -2,10 +2,11 @@
 
 Imports the pinned SciPy/statsmodels/scikit-learn verification stack and
 checks that the ``wasm-pack`` output copied into the image is present and
-non-empty. The full comparison harness (running the WASM analyser against
-SciPy/statsmodels/scikit-learn on real time-series data) will extend this
-script/tests in a follow-up ticket; this check proves the environment and
-the built artefact are wired together correctly.
+non-empty. The full comparison harness lives in
+``verification/generate_fixtures.py`` + ``verification/fixtures/`` +
+``verification/test_golden_fixtures.py`` and ``src/golden_tests.rs``
+(see ``docs/verification-harness.md``); this check proves the Docker
+environment and the built artefact are wired together correctly.
 
 Usage:
     python3 verification/smoke_check.py [--pkg PATH]
