@@ -49,13 +49,18 @@ RUN mkdir -p src \
  && : > src/lib.rs \
  && cargo fetch --locked --target wasm32-unknown-unknown
 
-# Copy the crate source. If the crate later gains a build script or assets
-# outside src/, extend this COPY (and .dockerignore) accordingly.
+# Copy the crate source and the static browser demo (demo/). If the crate
+# later gains a build script or other assets outside src/, extend these
+# COPYs (and .dockerignore) accordingly.
 COPY src ./src
+COPY demo ./demo
 
 # Release artifact. Record its size after building (rust-wasm skill check):
 # in the scaffold this is a 65,761-byte .wasm file; see DOCKER.md/README.md.
+# The demo page is copied next to the WASM package so /out/pkg (and the
+# exported runtime artefact) can be served as-is; see demo/build.sh.
 RUN wasm-pack build --release --locked --target web --out-dir /out/pkg \
+ && cp demo/index.html demo/styles.css demo/demo.js demo/air_passengers.csv /out/pkg/ \
  && ls -lh /out/pkg \
  && sha256sum /out/pkg/*.wasm
 

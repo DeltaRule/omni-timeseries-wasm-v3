@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta
+      name="description"
+      content="Browser demo of the time-series-wasm-v3 Rust/WebAssembly exports on the bundled AirPassengers dataset: analysis, lag feature selection, and prediction, with catchable invalid-input errors."
+    >
+    <title>Time-series WASM demo — AirPassengers</title>
+    <link rel="stylesheet" href="./styles.css">
+  </head>
+  <body>
+    <header class="site-header">
+      <h1>Time-series analysis in your browser</h1>
+      <p class="lede">
+        One real dataset, three families of Rust/WebAssembly exports: descriptive
+        analysis and an ADF test, past-only lag feature selection, and a
+        time-split forecast. Everything below is computed locally by the WASM
+        module loaded by this page — no server round-trip, no chart library,
+        no framework.
+      </p>
+      <p id="demo-status" class="status" aria-live="polite">
+        Loading WebAssembly…
+      </p>
+    </header>
+
+    <main>
+      <section aria-labelledby="dataset-heading">
+        <h2 id="dataset-heading">Dataset and chart</h2>
+        <p>
+          The bundled dataset is <strong>AirPassengers</strong>: monthly totals
+          of international airline passengers (thousands of passengers per
+          month), January 1949 to December 1960 — the classic Box &amp;
+          Jenkins series G. The copy shipped with this page
+          (<code>air_passengers.csv</code>) is byte-identical to the canonical
+          fixture in <code>verification/fixtures/air_passengers.csv</code>,
+          whose provenance and licence are recorded in the companion JSON
+          fixture; the citation is Box, Jenkins &amp; Reinsel (1976),
+          <em>Time Series Analysis, Forecasting and Control</em>.
+        </p>
+        <p id="dataset-summary">The dataset loads in the browser.</p>
+        <figure class="chart-figure">
+          <div id="chart" class="chart">
+            <p class="placeholder">Chart appears after the WebAssembly module loads.</p>
+          </div>
+          <figcaption>
+            Solid line: observed values. Dashed line: the selected model's
+            24-month forecast, fitted on the first 120 months (1949–1958) only
+            and drawn over the held-out final 24 months (1959–1960) so it can
+            be compared with the observations. The vertical dotted line marks
+            the train/test split. The same values are in the prediction table
+            below; the chart is inline SVG drawn by this page, not a chart
+            library.
+          </figcaption>
+        </figure>
+      </section>
+
+      <section aria-labelledby="controls-heading">
+        <h2 id="controls-heading">Choose a method and a model</h2>
+        <form id="demo-controls" class="controls">
+          <div class="control">
+            <label for="feature-method">Feature-selection method</label>
+            <select id="feature-method" name="feature-method">
+              <option value="pearson" selected>Pearson correlation</option>
+              <option value="spearman">Spearman correlation</option>
+              <option value="f_regression">F regression</option>
+              <option value="mutual_info">Mutual information</option>
+            </select>
+          </div>
+          <div class="control">
+            <label for="prediction-model">Prediction model</label>
+            <select id="prediction-model" name="prediction-model">
+              <option value="holt-winters-additive" selected>
+                Holt-Winters, additive seasonal (period 12)
+              </option>
+              <option value="holt-winters-multiplicative">
+                Holt-Winters, multiplicative seasonal (period 12)
+              </option>
+              <option value="seasonal-naive">
+                Seasonal naive (period 12)
+              </option>
+              <option value="ar">AR(3) by OLS</option>
+              <option value="ses">Simple exponential smoothing</option>
+              <option value="holt">Holt linear trend</option>
+            </select>
+          </div>
+          <div class="control actions">
+            <button type="submit" id="run-demo">Run selected method and model</button>
+            <button type="button" id="run-invalid">
+              Run invalid-input checks
+            </button>
+          </div>
+        </form>
+        <p id="run-error" class="error" role="alert" hidden></p>
+        <p class="hint">
+          Splits are by time, never shuffled: the forecast models are fitted on
+          the 120-month training slice only (no scaling is done inside the
+          models), and the lag features are strictly past-only — row
+          <em>t</em> contains <em>x<sub>t-1</sub> … x<sub>t-12</sub></em>,
+          never <em>x<sub>t</sub></em> itself.
+        </p>
+      </section>
+
+      <section aria-labelledby="analysis-heading">
+        <h2 id="analysis-heading">Analysis</h2>
+        <p>
+          <code>descriptive_stats_series</code> returns population moments
+          (matching SciPy defaults) over all 144 observations, and
+          <code>augmented_dickey_fuller_series</code> (lag 4, regression
+          <code>"c"</code>) tests the series for a unit root.
+        </p>
+        <div class="table-scroll">
+          <table>
+            <caption>Descriptive statistics (<code>descriptive_stats_series</code>)</caption>
+            <thead>
+              <tr>
+                <th scope="col">Statistic</th>
+                <th scope="col">Value</th>
+              </tr>
+            </thead>
+            <tbody id="analysis-body">
+              <tr>
+                <td colspan="2">Waiting for WebAssembly…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <caption>Augmented Dickey-Fuller test, lag 4, regression "c"</caption>
+            <thead>
+              <tr>
+                <th scope="col">Quantity</th>
+                <th scope="col">Value</th>
+              </tr>
+            </thead>
+            <tbody id="adf-body">
+              <tr>
+                <td colspan="2">Waiting for WebAssembly…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="features-heading">
+        <h2 id="features-heading">Feature selection</h2>
+        <p>
+          <code>lag_features_series</code> builds the past-only lag matrix
+          (lags 1–12, 132 rows aligned to their target values), then
+          <code>feature_selection_series</code> scores every lag column
+          against its aligned target. Rows are best-first; ties favour the
+          lower feature index.
+        </p>
+        <div class="table-scroll">
+          <table>
+            <caption id="feature-caption">
+              Lag features ranked by Pearson correlation
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">Rank</th>
+                <th scope="col">Feature</th>
+                <th scope="col">Score</th>
+              </tr>
+            </thead>
+            <tbody id="feature-body">
+              <tr>
+                <td colspan="3">Waiting for WebAssembly…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="prediction-heading">
+        <h2 id="prediction-heading">Prediction</h2>
+        <p id="forecast-model-name">
+          Every forecast export returns a flat
+          <code>[forecasts, mae, rmse, mape]</code> over its fitted training
+          window. The held-out column is scored in this page (JavaScript) by
+          comparing those forecasts with the final 24 observed months, which
+          never entered the fit.
+        </p>
+        <div class="table-scroll">
+          <table>
+            <caption>Forecast accuracy: training metrics from WASM vs held-out months</caption>
+            <thead>
+              <tr>
+                <th scope="col">Metric</th>
+                <th scope="col">Training (from WASM)</th>
+                <th scope="col">Held-out 1959–1960 (from this page)</th>
+              </tr>
+            </thead>
+            <tbody id="forecast-body">
+              <tr>
+                <td colspan="3">Waiting for WebAssembly…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="errors-heading">
+        <h2 id="errors-heading">Invalid input is a catchable error, not a crash</h2>
+        <p>
+          Each row is a deliberately invalid call made by this page. The Rust
+          boundary returns <code>Result</code>, so every failure arrives as a
+          thrown JavaScript error that the page catches and displays — after
+          which the demo keeps running (use
+          <em>Run invalid-input checks</em> above to repeat them).
+        </p>
+        <div class="table-scroll">
+          <table>
+            <caption>Deliberately invalid calls and the errors caught from WASM</caption>
+            <thead>
+              <tr>
+                <th scope="col">Invalid call</th>
+                <th scope="col">Caught error</th>
+              </tr>
+            </thead>
+            <tbody id="error-body">
+              <tr>
+                <td colspan="2">Waiting for WebAssembly…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="artefact-heading">
+        <h2 id="artefact-heading">Artefact loaded by this page</h2>
+        <p>
+          Sizes below are measured in this browser from the bytes actually
+          fetched for the <code>wasm-bindgen</code> web target (compare the
+          recorded release figure in the project README).
+        </p>
+        <dl class="facts">
+          <dt>Crate version (<code>crate_version</code>)</dt>
+          <dd id="crate-version">Loading…</dd>
+          <dt>WASM module</dt>
+          <dd><code>time_series_wasm_v3_bg.wasm</code></dd>
+          <dt>WASM size in this browser</dt>
+          <dd id="artifact-size">Loading…</dd>
+          <dt>WASM SHA-256 in this browser</dt>
+          <dd id="artifact-sha" class="mono">Loading…</dd>
+          <dt>Bundled dataset</dt>
+          <dd><code>air_passengers.csv</code> (144 monthly observations)</dd>
+        </dl>
+      </section>
+
+      <noscript>
+        <section aria-labelledby="noscript-heading">
+          <h2 id="noscript-heading">JavaScript is required for the live demo</h2>
+          <p>
+            This page runs the Rust/WebAssembly exports in your browser, so it
+            needs JavaScript (and a local HTTP server — WebAssembly cannot be
+            fetched from <code>file://</code> pages). Without JavaScript, see
+            the exported-API table and build commands in the project README,
+            or the Node end-to-end example in
+            <code>examples/node_placeholder.cjs</code>.
+          </p>
+        </section>
+      </noscript>
+    </main>
+
+    <footer class="site-footer">
+      <p>
+        Static demo shipped from <code>demo/</code> and copied next to the
+        <code>wasm-pack --target web</code> output by <code>demo/build.sh</code>.
+        Plain HTML/CSS/JavaScript only: no framework, no external requests, no
+        chart library (inline SVG). Dataset: AirPassengers (Box, Jenkins &amp;
+        Reinsel 1976), bundled as <code>air_passengers.csv</code>.
+      </p>
+    </footer>
+
+    <script type="module" src="./demo.js"></script>
+  </body>
+</html>
