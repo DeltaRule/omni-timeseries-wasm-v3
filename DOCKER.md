@@ -1,0 +1,179 @@
+# Docker image for time-series-wasm-v3
+
+A pinned, reproducible, multi-stage `Dockerfile` (repo root) builds the
+Rust/WASM crate with `wasm-pack`, provides a separate Python target for the
+later SciPy/statsmodels/scikit-learn verification harness, and ships a
+minimal non-root runtime image containing only the built WASM package.
+No CI/CD service or GitHub Actions workflow is used or added; all commands
+below are run manually/locally.
+
+## Stages and targets
+
+| Stage | Base | Contents | Use |
+| --- | --- | --- | --- |
+| `wasm-builder` | `rust:1.100.1-slim-bookworm` | Rust 1.100.1, `wasm32-unknown-unknown` target, wasm-pack 0.15.1; runs `wasm-pack build --release` into `/out/pkg` | Builds the WASM crate |
+| `python-verify` | `python:3.13.5-slim-bookworm` | CPython 3.13.5, pip 25.1.1, fully pinned stack from `requirements-verification.txt` (NumPy, SciPy, pandas, scikit-learn, statsmodels, …), `libgomp1`, non-root user | Separate target: environment for the later verification harness |
+| `verify` | `python-verify` + WASM pkg | `python-verify` plus the `wasm-pack` output and `verification/smoke_check.py` | `docker run` executes the smoke check by default |
+| `runtime` (default) | `debian:bookworm-slim` | No toolchain, no Python, no packages installed; the `wasm-pack` output under `/app/pkg`, owned by non-root `appuser` (uid/gid 10001) | The deliverable image |
+
+## Pinned versions
+
+Every base image is pinned by **version tag and digest** (multi-arch index
+digest, so `--platform` still works), every Rust dependency by the committed
+`Cargo.lock` (`--locked` everywhere; `wasm-bindgen =0.2.130`,
+`wasm-bindgen-test =0.3.80` — the test crate's version stream diverged and
+0.3.80 depends on `wasm-bindgen =0.2.130` exactly), and every Python
+dependency, direct and transitive, in `requirements-verification.txt`.
+The Rust toolchain is additionally pinned in `rust-toolchain.toml`
+(channel 1.100.1, `wasm32-unknown-unknown` target).
+
+Digests below were verified against Docker Hub on 2026-12-14.
+
+| Image | Pin |
+| --- | --- |
+| `rust:1.100.1-slim-bookworm` | `sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc` |
+| `python:3.13.5-slim-bookworm` | `sha256:4c2cf9917bd1cbacc5e9b07320025bdb7cdf2df7b0ceaccb55e9dd7e30987419` |
+| `debian:bookworm-slim` | `sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
+| wasm-pack | `0.15.1` (`cargo install --locked wasm-pack --version 0.15.1`) |
+| pip | `25.1.1` |
+| Dockerfile frontend (`# syntax=`) | `docker/dockerfile:1.17@sha256:38387523653efa0039f8e1c89bb74a30504e76ee9f565e25c9a09841f9427b05` |
+
+## Build
+
+Prerequisite: Docker with BuildKit (default in current Docker).
+
+```sh
+# Default (runtime) image:
+docker build -t time-series-wasm-v3:0.1.0 .
+
+# Individual stages:
+docker build --target wasm-builder  -t time-series-wasm-v3-builder:0.1.0 .
+docker build --target python-verify -t time-series-wasm-v3-python:0.1.0 .
+docker build --target verify        -t time-series-wasm-v3-verify:0.1.0 .
+
+# Fully reproducible rebuild (ignore layer cache):
+docker build --no-cache -t time-series-wasm-v3:0.1.0 .
+```
+
+The builder stage fetches Rust dependencies from `Cargo.toml`/`Cargo.lock`
+as its own layer (stub `src/lib.rs`, `cargo fetch --locked`), then copies
+`src/` and runs `wasm-pack build --release --locked --target web`,
+printing the artefact sizes and SHA-256 as it goes. If the crate later
+gains a `build.rs` or assets outside `src/`, extend that `COPY` (and
+`.dockerignore`) accordingly.
+
+## Run / export the artefact
+
+The runtime image is a library artefact carrier (no server is bundled).
+Its default command lists the package and prints the `.wasm` checksum:
+
+```sh
+docker run --rm time-series-wasm-v3:0.1.0
+# ls -lh pkg && sha256sum pkg/*.wasm
+```
+
+Export the `wasm-pack` output to the host:
+
+```sh
+container=$(docker create time-series-wasm-v3:0.1.0)
+docker cp "$container:/app/pkg" ./pkg-out
+docker rm "$container"
+ls -lh pkg-out/
+```
+
+Use the Python environment interactively (separate target):
+
+```sh
+docker run --rm -it time-series-wasm-v3-python:0.1.0 python
+```
+
+## Test
+
+```sh
+# Rust: native unit test (through the rlib crate type)
+cargo test --locked
+
+# Rust: WebAssembly unit test under Node
+wasm-pack test --node
+
+# Release artefact + size check (rust-wasm skill)
+wasm-pack build --release --locked --target web
+ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
+
+# Python verification target: built artefact + pinned stack smoke check
+docker build --target verify -t time-series-wasm-v3-verify:0.1.0 .
+docker run --rm time-series-wasm-v3-verify:0.1.0
+
+# Same checks without Docker (pinned stack must be installed), plus the
+# static Dockerfile tests (pinning, stage layout, non-root runtime):
+python3 verification/smoke_check.py --pkg pkg
+python3 -m pytest verification/test_dockerfile.py -q
+
+# Format / lint (host toolchain):
+cargo fmt --check
+cargo clippy --locked --all-targets
+```
+
+## Image and artefact sizes (recorded 2026-12-14, linux/amd64)
+
+Recorded sizes. "Compressed" is the total size of the image layers you
+pull; "uncompressed" is what `docker images` reports as `SIZE`.
+
+| Image | Compressed | Uncompressed |
+| --- | --- | --- |
+| `runtime` (default, `:0.1.0`) | ≈ 28.26 MB (28,257,151 B) | ≈ 78.0 MB (77,987,840 B) |
+| `verify` (`--target verify`) | ≈ 202 MB | ≈ 657 MB |
+| `wasm-builder` base alone (`rust:1.100.1-slim-bookworm`, before wasm-pack/artefact layers) | 322.90 MB (322,903,844 B) | not recorded (build-only stage) |
+
+For comparison, the release artefact measured from a native
+`wasm-pack build --release --locked --target web` with the same pinned
+versions (wasm-pack 0.15.1): `time_series_wasm_v3_bg.wasm` is
+**13,747 bytes**, and the whole `pkg/` output is 21,632 bytes of files.
+
+How these were recorded: the authoring environment for this change has no
+Docker daemon (unprivileged sandbox, no container runtime socket), so the
+stages were verified natively with the pinned toolchains (Rust 1.100.1,
+wasm-pack 0.15.1, CPython 3.13.5 with the exact pinned Python stack), and
+image sizes were computed from the Docker Hub registry manifests for the
+pinned digests (amd64 layer sizes; base layer tar sizes measured by
+streaming the layers) plus the measured `pkg/` layer tar (40,960 B tar /
+9,191 B gzipped) and, for `verify`, a measured local install of the pinned
+Python stack (531,363,840 B tar / 157,014,598 B gzipped, plus ~1 MB for the
+`packaging` package pinned after a clean-venv install check). Small metadata
+layers (e.g. creating the `appuser` account, apt's `libgomp1`) are excluded
+and may add a few MB. Confirm/re-record on any Docker host with:
+
+```sh
+docker build -t time-series-wasm-v3:0.1.0 .
+docker images time-series-wasm-v3:0.1.0 --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+docker build --target verify -t time-series-wasm-v3-verify:0.1.0 .
+docker images time-series-wasm-v3-verify:0.1.0 --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+docker run --rm time-series-wasm-v3:0.1.0   # lists pkg + .wasm SHA-256
+```
+
+Then update the table above (and the date) with the measured values.
+
+## Updating pins
+
+1. Base images: look up the new tag's digest on Docker Hub, update tag
+   **and** digest together in the `Dockerfile`, rebuild every target.
+2. Rust: bump versions in `Cargo.toml`, run `cargo update -w`, commit the
+   new `Cargo.lock`; keep `rust-toolchain.toml` in sync with the Rust base
+   image version and re-check the release artefact size.
+3. Python: install the new direct versions into a CPython 3.13 venv, run
+   `pip freeze` into `requirements-verification.txt`, rebuild `--target verify`.
+4. Re-record the image-size table above.
+5. Re-run the test commands above, including
+   `python3 -m pytest verification/test_dockerfile.py -q`
+
+## Notes
+
+- `.dockerignore` excludes `.git`, `.omni`, `target/`, local `pkg/`
+  output, Python caches and local environments from the build context.
+  Paths the `Dockerfile` copies must never be added to it.
+- The runtime image runs as `appuser` (uid/gid 10001) and installs no
+  packages; `verify`/`python-verify` likewise run as `appuser`.
+  `docker cp` (above) is the supported way to export the artefact.
+- Size figures are for `linux/amd64`; other architectures differ.
+- `.omni/worker/Dockerfile` is harness infrastructure for the agent
+  worker image and is unrelated to this project image; do not merge the two.
