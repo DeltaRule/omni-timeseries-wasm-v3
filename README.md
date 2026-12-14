@@ -7,10 +7,13 @@ flat inputs with private internal types and `Result` (never a panic/abort)
 at the boundary. The placeholder exports prove the end-to-end pipeline
 (Rust -> WASM -> JS call), the core time-series data contract
 ([`docs/data-contract.md`](docs/data-contract.md)) defines the validated
-axis, gap/duplicate policy, and rolling/resampling primitives, and the
+axis, gap/duplicate policy, and rolling/resampling primitives, the
 analytics exports (descriptive statistics, rolling std, ACF/PACF, ADF,
-seasonal decomposition) build on that contract, verified against
-SciPy/statsmodels/pandas golden fixtures. The only runtime dependency is
+seasonal decomposition) build on that contract, and the feature exports
+(past-only lag features, rolling feature rows, differencing, dominant
+FFT period/power, and univariate feature selection) complete the
+verified surface — all checked against SciPy/statsmodels/pandas/
+scikit-learn golden fixtures. The only runtime dependency is
 `wasm-bindgen = "=0.2.130"` — no heavy dependencies are pulled in.
 
 ## Core time-series data contract
@@ -55,6 +58,11 @@ the `rlib`.
 | `partial_autocorrelation_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` |
 | `augmented_dickey_fuller_series` | `fn(&[i64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, regression: string): Float64Array` — `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct]` |
 | `seasonal_decompose_series` | `fn(&[i64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, model: string): Float64Array` — `[seasonal (n), trend (m), resid (m)]` |
+| `lag_features_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` — flat `(n-max_lag) × max_lag` past-only matrix |
+| `differenced_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lag: number): Float64Array` — `x_t - x_{t-lag}` |
+| `rolling_features_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` — flat `n × 7` `[mean, std, min, max, median, slope, autocorr_lag1]` |
+| `dominant_fft_series` | `fn(&[i64], &[f64]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values): Float64Array` — `[period_samples, power, bin_index, frequency]` |
+| `feature_selection_series` | `fn(&[f64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(features, target, n_features: number, method: string): Float64Array` — `[scores, ranking]` over the row-major matrix |
 
 Contract of the placeholder exports (the data-contract exports implement
 `docs/data-contract.md` directly):
@@ -100,9 +108,28 @@ Contract of the placeholder exports (the data-contract exports implement
   >= 2 cycles) returns `[seasonal, trend, resid]` with the trend/resid
   edge indices omitted where statsmodels reports NaN, so every output
   is finite.
+- Feature exports (§10.2 of the contract): `lag_features_series`
+  returns the strictly past-only `(n-max_lag) × max_lag` matrix
+  aligned to target `x_t` (leakage rules documented there — splits
+  must be by time); `rolling_features_series` returns one
+  `[mean, std, min, max, median, slope, autocorr_lag1]` row per
+  sample over the §7 trailing time window (population std, OLS slope
+  on timestamp-ms, window lag-1 autocorrelation, with defined `0.0`
+  slope/autocorr for one-sample or constant windows);
+  `differenced_series` returns `x_t - x_{t-lag}`;
+  `dominant_fft_series` returns `[period, power, bin, frequency]` for
+  the largest raw non-DC periodogram bin (ties to the smallest bin);
+  and `feature_selection_series` ranks a flat row-major feature
+  matrix against an aligned target by `"pearson"`/`"spearman"`
+  (SciPy correlations), `"f_regression"` (scikit-learn F), or
+  `"mutual_info"` (scikit-learn Kraskov MI, neighbours 3, seed 42),
+  returning `[scores, ranking]` with criterion-descending order and
+  ties broken by the lower feature index. Constant columns/targets
+  and perfect-correlation F-statistics are errors, never NaN/∞.
 - Internal types (`SeriesError`, `SeriesSummary`, `Aggregation`,
   `ResampledSeries`, `DescriptiveStats`, `AdfRegression`, `AdfResult`,
-  `SeasonalModel`, `SeasonalDecomposition`, option parsing) are private
+  `SeasonalModel`, `SeasonalDecomposition`, `SelectionMethod`,
+  `FeatureSelection`, `DominantFft`, `Mt19937`, option parsing) are private
   and never appear in the generated `.d.ts`; callers only see flat
   inputs and `Result`.
 
@@ -130,16 +157,19 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **89,477 bytes** (SHA-256
-`f166fa65921c589bb9b3a7b52a300fa674f37beccac33dbc3ce2a541f44aa459`; the
+`time_series_wasm_v3_bg.wasm` is **144,254 bytes** (SHA-256
+`828cf739ef4663cedda91f9ce9df2236244e6abdb7476840be336f987ec6c80d`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
 bytes; the increase to the current figure is the analytics code
 (descriptive moments, ACF/PACF, the ADF QR solve with MacKinnon
-tables, seasonal decomposition) and its error messages in
-`src/lib.rs`, with still only the single `wasm-bindgen` dependency.
-Re-record this figure (and `DOCKER.md`) whenever the exports or pins change.
+tables, seasonal decomposition) and the feature code (lag/rolling
+matrices, direct DFT, Pearson/Spearman/F scores, the Kraskov MI
+estimator with its MT19937 jitter replication) and its error
+messages in `src/lib.rs`, with still only the single `wasm-bindgen`
+dependency. Re-record this figure (and `DOCKER.md`) whenever the
+exports or pins change.
 
 Agent skills for this project (found via `omni-skill-search`, with the
 re-search procedure for future topics) are recorded in
@@ -190,13 +220,18 @@ Loa monthly CO2 in ppm (1959–1997, NOAA GML), yearly sunspots
 (1700–2008, via statsmodels), plus a seeded (`seed=42`) synthetic
 irregular series for the gap paths — each JSON recording provenance,
 licence, CSV SHA-256, and golden cases computed with NumPy plus
-SciPy/statsmodels references for the analytics exports (descriptive
-moments vs `scipy.stats`, ACF/PACF/ADF/seasonal decomposition vs
-`statsmodels.tsa`, rolling std vs pandas `rolling(std, ddof=0)`).
+SciPy/statsmodels/scikit-learn references for the analytics and
+feature exports (descriptive moments and Pearson/Spearman
+correlations vs `scipy.stats`, ACF/PACF/ADF/seasonal decomposition vs
+`statsmodels.tsa`, rolling std vs pandas `rolling(std, ddof=0)`,
+dominant FFT vs `numpy.fft.rfft`, F/MI selection scores vs
+`sklearn.feature_selection`).
 `src/golden_tests.rs` embeds the fixtures (`include_str!`) and compares
 the Rust implementations within **1e-8** natively and **1e-6** under
 WASM; `verification/test_golden_fixtures.py` independently recomputes
-every case with pandas/SciPy/statsmodels and checks fixture integrity. The pinned
+every case with pandas/SciPy/statsmodels/scikit-learn (including
+`scipy.fft.rfft`, `polyfit` slopes, and per-window statsmodels ACF for
+the feature cases) and checks fixture integrity. The pinned
 harness environment (NumPy/SciPy/statsmodels/scikit-learn/pandas,
 exact versions) is `requirements-verification.txt` — harness only,
 never a crate dependency (`serde_json` is a test-only dev-dependency

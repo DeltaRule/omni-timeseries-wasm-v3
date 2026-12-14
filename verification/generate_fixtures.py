@@ -20,14 +20,17 @@ Each dataset produces a pair of files under ``verification/fixtures/``:
 * ``<id>.json`` -- recorded provenance and licence, the SHA-256 of the
   CSV, the comparison tolerances, and the golden cases. Every
   ``expected`` value is computed here from the CSV data (NumPy
-  explicit formulas, SciPy ``stats`` moments, statsmodels
-  ``adfuller``), implementing the contract semantics of
+  explicit formulas, SciPy ``stats`` moments and correlations, SciPy
+  FFT, scikit-learn ``f_regression``/``mutual_info_regression``,
+  statsmodels ``adfuller``), implementing the contract semantics of
   ``docs/data-contract.md`` (half-open windows, trailing
   ``(t - window, t]`` rolling statistics, aggregate-only
   downsampling, explicit linear upsampling, observation-lag ACF/PACF
-  and seasonal decomposition). The Rust
-  suites and ``verification/test_golden_fixtures.py`` are independent
-  implementations that compare against these numbers.
+  and seasonal decomposition, past-only lag features, time-windowed
+  rolling feature rows, differencing, dominant FFT period/power, and
+  univariate feature-selection rankings against the current value).
+  The Rust suites and ``verification/test_golden_fixtures.py`` are
+  independent implementations that compare against these numbers.
 """
 
 import argparse
@@ -43,6 +46,7 @@ import pandas as pd
 import statsmodels
 import statsmodels.api as sm
 from scipy import stats as scipy_stats
+from sklearn.feature_selection import f_regression, mutual_info_regression
 from statsmodels.datasets.sunspots import data as sunspots_data
 from statsmodels.tsa.stattools import adfuller
 
@@ -311,6 +315,151 @@ def reference_seasonal_decompose(values: np.ndarray, period: int, model: str) ->
     }
 
 
+def reference_lag_features(values: np.ndarray, max_lag: int) -> list[float]:
+    """Past-only lag matrix, flattened row-major.
+
+    Row for target index ``t`` (``t = max_lag .. n-1``) is
+    ``[x_{t-1}, ..., x_{t-max_lag}]``: no row ever reads ``x_t`` or a
+    future sample (strictly past-only for prediction use).
+    """
+    require(1 <= max_lag < len(values), "invalid lag-features max_lag")
+    return [
+        float(values[t - lag])
+        for t in range(max_lag, len(values))
+        for lag in range(1, max_lag + 1)
+    ]
+
+
+def reference_rolling_features(
+    timestamps_ms: np.ndarray, values: np.ndarray, window_ms: int
+) -> list[float]:
+    """Rolling feature rows over ``(t - window_ms, t]``, flattened.
+
+    One row per sample, columns ``[mean, std, min, max, median, slope,
+    autocorr_lag1]`` (population std ``ddof=0``). ``slope`` is the OLS
+    slope of value on timestamp-ms within the window (0.0 for a
+    one-sample window); ``autocorr_lag1`` is the ``adjusted=False``
+    lag-1 autocorrelation of the window in observation order (0.0 for
+    windows with fewer than two samples or zero variance).
+    """
+    require(window_ms > 0, "invalid rolling-features window")
+    output: list[float] = []
+    for index, anchor in enumerate(timestamps_ms):
+        lo = int(np.searchsorted(timestamps_ms, anchor - window_ms, side="right"))
+        window = values[lo : index + 1]
+        times = (timestamps_ms[lo : index + 1] - anchor).astype(float)
+        mean = float(np.mean(window))
+        if len(window) < 2:
+            slope = 0.0
+            autocorr = 0.0
+        else:
+            centred_times = times - float(np.mean(times))
+            slope = float(
+                np.sum(centred_times * (window - mean))
+                / np.sum(centred_times * centred_times)
+            )
+            centred = window - mean
+            denominator = float(np.sum(centred * centred))
+            autocorr = (
+                0.0
+                if denominator == 0.0
+                else float(np.sum(centred[:-1] * centred[1:]) / denominator)
+            )
+        output.extend(
+            [
+                mean,
+                float(np.std(window)),
+                float(np.min(window)),
+                float(np.max(window)),
+                float(np.median(window)),
+                slope,
+                autocorr,
+            ]
+        )
+    return output
+
+
+def reference_differenced(values: np.ndarray, lag: int) -> list[float]:
+    """``x_t - x_{t-lag}`` for ``t = lag .. n-1`` (observation lag)."""
+    require(1 <= lag < len(values), "invalid differencing lag")
+    return [float(v) for v in values[lag:] - values[:-lag]]
+
+
+def reference_dominant_fft(values: np.ndarray) -> dict:
+    """Dominant non-DC periodogram bin of the centred series.
+
+    Raw (unnormalised) power ``|FFT(x - mean(x))_k|^2`` for
+    ``k = 1 .. floor(n/2)``; the dominant bin is the argmax, ties to
+    the smallest bin. Period is ``n / k`` in observations.
+    """
+    require(len(values) >= 2, "FFT needs at least two observations")
+    require(bool(np.any(values != values[0])), "FFT of a constant series")
+    n = len(values)
+    powers = np.abs(np.fft.rfft(values - np.mean(values))) ** 2
+    bin_index = 1 + int(np.argmax(powers[1:]))
+    return {
+        "period": float(n / bin_index),
+        "power": float(powers[bin_index]),
+        "bin": int(bin_index),
+        "frequency": float(bin_index / n),
+    }
+
+
+def lag_matrix(values: np.ndarray, max_lag: int) -> np.ndarray:
+    """Lag matrix ``X`` (rows ``t = max_lag..n-1``, cols lag 1..L)."""
+    n = len(values)
+    return np.column_stack(
+        [values[max_lag - lag : n - lag] for lag in range(1, max_lag + 1)]
+    )
+
+
+def reference_selection(values: np.ndarray, max_lag: int, method: str) -> dict:
+    """Univariate selection scores/ranking of lag features vs ``x_t``.
+
+    Scores are SciPy Pearson/Spearman correlations, scikit-learn
+    ``f_regression`` F-statistics, or scikit-learn
+    ``mutual_info_regression`` estimates (``n_neighbors=3``,
+    ``random_state=42`` — the Rust contract fixes the same seed).
+    Ranking is by descending criterion (absolute correlation for
+    Pearson/Spearman, the score itself otherwise) with ties broken by
+    the lower feature index.
+    """
+    require(1 <= max_lag < len(values), "invalid selection max_lag")
+    matrix = lag_matrix(values, max_lag)
+    target = values[max_lag:]
+    if method == "pearson":
+        scores = [
+            float(scipy_stats.pearsonr(matrix[:, j], target).statistic)
+            for j in range(max_lag)
+        ]
+        criterion = [abs(score) for score in scores]
+    elif method == "spearman":
+        scores = [
+            float(scipy_stats.spearmanr(matrix[:, j], target).statistic)
+            for j in range(max_lag)
+        ]
+        criterion = [abs(score) for score in scores]
+    elif method == "f_regression":
+        scores = [float(v) for v in f_regression(matrix, target)[0]]
+        criterion = list(scores)
+    elif method == "mutual_info":
+        scores = [
+            float(v)
+            for v in mutual_info_regression(
+                matrix, target, n_neighbors=3, random_state=42
+            )
+        ]
+        criterion = list(scores)
+    else:
+        raise ValueError(f"unknown selection method {method!r}")
+    require(all(np.isfinite(scores)), f"non-finite {method} scores")
+    ranking = sorted(range(max_lag), key=lambda j: (-criterion[j], j))
+    return {
+        "scores": scores,
+        "ranking": [int(j) for j in ranking],
+    }
+
+
 def reference_upsample(
     timestamps_ms: np.ndarray,
     values: np.ndarray,
@@ -490,6 +639,58 @@ def analytic_cases(
     return cases
 
 
+def feature_cases(
+    timestamps_ms: np.ndarray,
+    values: np.ndarray,
+    *,
+    rolling_window_ms: int,
+    feature_lag: int,
+    diff_lags: list[int],
+) -> list[dict]:
+    """Feature extraction/selection cases (SciPy/scikit-learn refs)."""
+    cases: list[dict] = [
+        {
+            "id": "lag_features",
+            "operation": "lag_features",
+            "max_lag": int(feature_lag),
+            "expected": reference_lag_features(values, feature_lag),
+        },
+        {
+            "id": "rolling_features",
+            "operation": "rolling_features",
+            "window_ms": int(rolling_window_ms),
+            "expected": reference_rolling_features(
+                timestamps_ms, values, rolling_window_ms
+            ),
+        },
+        {
+            "id": "dominant_fft",
+            "operation": "dominant_fft",
+            "expected": reference_dominant_fft(values),
+        },
+    ]
+    for lag in diff_lags:
+        cases.append(
+            {
+                "id": f"differenced_lag{lag}",
+                "operation": "differenced",
+                "lag": int(lag),
+                "expected": reference_differenced(values, lag),
+            }
+        )
+    for method in ["pearson", "spearman", "f_regression", "mutual_info"]:
+        cases.append(
+            {
+                "id": f"feature_selection_{method}",
+                "operation": "feature_selection",
+                "method": method,
+                "max_lag": int(feature_lag),
+                "expected": reference_selection(values, feature_lag, method),
+            }
+        )
+    return cases
+
+
 def success_cases(
     timestamps_ms: np.ndarray,
     values: np.ndarray,
@@ -505,6 +706,8 @@ def success_cases(
     adf_regression: str,
     seasonal_period: int,
     seasonal_models: list[str],
+    feature_lag: int,
+    diff_lags: list[int],
 ) -> list[dict]:
     cases: list[dict] = [
         {"id": "mean", "operation": "mean", "expected": float(np.mean(values))},
@@ -588,6 +791,15 @@ def success_cases(
             seasonal_models=seasonal_models,
         )
     )
+    cases.extend(
+        feature_cases(
+            timestamps_ms,
+            values,
+            rolling_window_ms=rolling_window_ms,
+            feature_lag=feature_lag,
+            diff_lags=diff_lags,
+        )
+    )
     cases.extend(error_cases(timestamps_ms, upsample))
     return cases
 
@@ -641,6 +853,18 @@ def error_cases(
             "period": int(len(timestamps_ms) // 2 + 1),
             "model": "additive",
             "expect_error": "invalid period",
+        },
+        {
+            "id": "lag_features_too_large_error",
+            "operation": "lag_features",
+            "max_lag": int(len(timestamps_ms)),
+            "expect_error": "exceeds the maximum allowed lag",
+        },
+        {
+            "id": "differenced_lag_too_large_error",
+            "operation": "differenced",
+            "lag": int(len(timestamps_ms)),
+            "expect_error": "exceeds the maximum allowed lag",
         },
     ]
 
@@ -742,6 +966,8 @@ def build_fixtures(output_dir: Path) -> None:
             adf_regression="c",
             seasonal_period=12,
             seasonal_models=["additive", "multiplicative"],
+            feature_lag=12,
+            diff_lags=[1, 12],
         ),
     }
     write_fixture(output_dir, dataset, ts, values)
@@ -803,6 +1029,8 @@ def build_fixtures(output_dir: Path) -> None:
             adf_regression="ct",
             seasonal_period=12,
             seasonal_models=["additive", "multiplicative"],
+            feature_lag=12,
+            diff_lags=[1, 12],
         ),
     }
     write_fixture(output_dir, dataset, ts, values)
@@ -857,6 +1085,8 @@ def build_fixtures(output_dir: Path) -> None:
             adf_regression="n",
             seasonal_period=11,
             seasonal_models=["additive"],
+            feature_lag=11,
+            diff_lags=[1, 11],
         ),
     }
     write_fixture(output_dir, dataset, ts, values)
@@ -903,6 +1133,8 @@ def build_fixtures(output_dir: Path) -> None:
             adf_regression="ctt",
             seasonal_period=4,
             seasonal_models=["additive", "multiplicative"],
+            feature_lag=4,
+            diff_lags=[1, 4],
         ),
     }
     write_fixture(output_dir, dataset, ts, values)

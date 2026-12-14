@@ -4,8 +4,10 @@ This document is the normative data contract for `time-series-wasm-v3`.
 Every exported function — the original placeholder exports, the
 contract primitives (`largest_gap_ms`, `count_gaps_over_ms`,
 `rolling_mean_series`, `downsample_series`, `upsample_series_linear`),
-and the analytics exports (descriptive statistics, rolling std,
-ACF/PACF, ADF, seasonal decomposition; §10.1) — implements exactly
+the analytics exports (descriptive statistics, rolling std,
+ACF/PACF, ADF, seasonal decomposition; §10.1), and the feature
+exports (lag features, rolling features, differencing, dominant FFT,
+feature selection; §10.2) — implements exactly
 the rules below, on the same validation instead of inventing its own. The
 rules are implemented in `src/lib.rs` (canonical validation in
 `validate_series` / `validate_timestamps` / `validate_window`) and
@@ -63,7 +65,9 @@ first stage in this order determines the error:
    timestamp order (duplicate vs unsorted, §4), then finite values.
 2. **Scalar parameters** — window bounds, bucket width, grid step,
    `max_gap_ms`, rolling window, gap threshold, aggregation string,
-   lag/period counts, ADF regression string, seasonal model string.
+   lag/period counts, ADF regression string, seasonal model string,
+   feature/difference lags, feature-matrix shape, selection method
+   string.
 3. **Per-window/range computation** — empty bucket/window, grid point
    out of range, gap too large to bridge, arithmetic overflow,
    non-finite result.
@@ -263,6 +267,11 @@ grid of §8.2.
 | `partial_autocorrelation_series` | `(timestamps_ms, values, max_lag) => Float64Array` | lags `0..=max_lag` in observations; lag 0 = 1 |
 | `augmented_dickey_fuller_series` | `(timestamps_ms, values, max_lag, regression) => Float64Array` | `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct]` |
 | `seasonal_decompose_series` | `(timestamps_ms, values, period, model) => Float64Array` | flat `[seasonal (n), trend (m), resid (m)]`, `m = n - filter_len + 1` |
+| `lag_features_series` | `(timestamps_ms, values, max_lag) => Float64Array` | flat `(n - max_lag) × max_lag` row-major, row `t` aligns to target `x_t` (§10.2) |
+| `differenced_series` | `(timestamps_ms, values, lag) => Float64Array` | `x_t - x_{t-lag}` for `t = lag..n-1` |
+| `rolling_features_series` | `(timestamps_ms, values, window_ms) => Float64Array` | flat `n × 7` row-major, `[mean, std, min, max, median, slope, autocorr_lag1]` per sample (§7 window) |
+| `dominant_fft_series` | `(timestamps_ms, values) => Float64Array` | `[period_samples, power, bin_index, frequency]` |
+| `feature_selection_series` | `(features, target, n_features, method) => Float64Array` | flat `[scores (n_features), ranking (n_features)]` over the row-major matrix |
 
 ### 10.1 Analytics exports: observation-order semantics
 
@@ -329,6 +338,117 @@ through (§11 tabulates the deviations):
   `observed = trend + seasonal + resid` (additive) or
   `trend · seasonal · resid` (multiplicative).
 
+### 10.2 Feature extraction and selection semantics
+
+The feature exports build model-ready matrices/scores from a
+validated series (`lag_features_series`, `rolling_features_series`,
+`differenced_series`, `dominant_fft_series`) or rank an arbitrary
+flat feature matrix (`feature_selection_series`). Every custom
+statistic here is defined mathematically below and implemented in
+the Python harness first (`verification/generate_fixtures.py`),
+then independently in Rust and in the pytest recomputation.
+
+- **Observation order vs time windows.** Lag counts, difference
+  lags, FFT bins/periods, and selection rows count *observations*
+  (§10.1): no cadence is inferred from millisecond spacing, so a
+  gap is simply absent rows. Rolling feature rows are the one
+  deliberate exception: they reuse the §7 trailing **time** window
+  `(t_i - window_ms, t_i]` (never a count window), so their `mean`
+  column is exactly `rolling_mean_series` and their `std` column
+  exactly `rolling_std_series` for the same `window_ms`.
+- **Lag features are strictly past-only.** For `max_lag >= 1`
+  (`max_lag < n`, else `InvalidLag`/`LagTooLarge`), output is the
+  flat row-major `(n - max_lag) × max_lag` matrix whose row for
+  target index `t` is `[x_{t-1}, ..., x_{t-max_lag}]`, aligned to
+  target `x_t`. No entry reads `x_t` or any later sample, so this
+  matrix is leak-free for predicting `x_t` (or any target depending
+  only on samples at/after `t`). Incomplete rows (`t < max_lag`)
+  are omitted, never zero-/NaN-filled. **Leakage warning (general):**
+  lag rows overlap — row `t`'s features are row `t+1`'s target — so
+  train/test splits must be by time, never shuffled/random; a
+  shuffled split leaks neighbouring targets through overlapping
+  windows regardless of the per-row past-only rule.
+- **Rolling feature rows.** One row per sample over the §7 window
+  (in-window samples `x_j`, times `t_j`, count `m`), columns
+  `[mean, std, min, max, median, slope, autocorr_lag1]`: population
+  mean/std (`ddof=0`), min, max, median (middle value, or mean of
+  the two middles for even `m`), OLS slope of value on
+  timestamp-ms, `slope = Σ(t_j − t̄)(x_j − x̄) / Σ(t_j − t̄)²`
+  (value/ms; `0.0` when `m = 1` or the window is constant — a single
+  point determines no slope), and lag-1 autocorrelation
+  `Σ c_j c_{j+1} / Σ c_j²` over centred window values
+  (`adjusted=False` restricted to the window; `0.0` when `m < 2` or
+  the window is constant, so every row stays finite). The call is
+  atomic like the rolling mean (an overflowing window sum errors
+  the whole call), and matrices are capped at
+  `MAX_FEATURE_ENTRIES` (1,000,000 entries, checked before
+  allocating; same for lag features).
+- **Differencing.** `differenced_series(ts, x, lag)` returns
+  `x_t − x_{t−lag}` for `t = lag..n−1` (`lag = 1`: ordinary first
+  difference), finite-checked per term (opposite extremes error).
+- **Alignment/leakage per feature kind.** Lag features pair with
+  target `x_t`. Rolling features and differences at index `t` use
+  `x_t` itself, so they are leak-free only for targets depending
+  strictly on later samples (e.g. predicting `x_{t+1}`) — pairing
+  them with target `x_t` leaks the anchor. `dominant_fft_series`
+  and `feature_selection_series` are whole-series/whole-matrix
+  statistics, not per-row features: a dominant period computed over
+  the full series, or a ranking fitted on all rows, must not be fed
+  back as a per-row predictor/validator for those same rows without
+  a walk-forward/time-split refit (selection bias is leakage too).
+- **Dominant FFT.** For `n >= 2` non-constant `x`, with centred
+  `c_t = x_t − mean(x)`, power is the raw (unnormalised)
+  periodogram `P_k = |Σ_t c_t·e^(−2πikt/n)|²` for
+  `k = 1..=⌊n/2⌋` (DC excluded; the NumPy/SciPy `rfft` scaling).
+  Output is `[period, power, bin, frequency]` for the maximising
+  bin — ties to the smallest bin (deterministic) — with
+  `period = n/k` observations and `frequency = k/n` cycles per
+  observation. Constant/single-point series error
+  (`ZeroVariance`/`InsufficientSamples`).
+- **Feature selection input.** `feature_selection_series(features,
+  target, n_features, method)` takes the flat row-major matrix
+  (`len(features) = len(target) × n_features`, else
+  `InvalidFeatureShape`) whose rows are already-aligned samples
+  (typically `lag_features_series` output with `target = x_t`
+  values). `method` is explicit and case-sensitive (trimmed):
+  `"pearson"`, `"spearman"`, `"f_regression"`, `"mutual_info"` —
+  no empty default. At least 3 rows are required (4 for MI), finite
+  entries/target are required, and a constant column or target is
+  a `ZeroVariance` error for every method (§11).
+- **Selection scores.** Pearson is SciPy `pearsonr`'s coefficient
+  `r = Σ(x−x̄)(y−ȳ) / √(Σ(x−x̄)²Σ(y−ȳ)²)` per column (clamped to
+  `[−1, 1]` against rounding). Spearman is the same formula on
+  average ranks (tied values share their mean rank, SciPy
+  `spearmanr`/`rankdata` default). F is scikit-learn
+  `f_regression`'s statistic converted from Pearson `r`:
+  `F = r²/(1−r²)·(n−2)` (perfect correlation diverges:
+  `NonFiniteResult` here instead of scikit-learn's `f64::MAX`
+  cap). MI is scikit-learn `mutual_info_regression` with its
+  defaults fixed: `n_neighbors = 3`, continuous features/target
+  only, Kraskov estimator
+  `MI = ψ(n) + ψ(3) − mean ψ(n_x+1) − mean ψ(n_y+1)` clamped at 0,
+  where radii are Chebyshev joint-space distances to the 3rd
+  nearest *other* point on population-std-scaled columns
+  (`scale(with_mean=False)`, no centring) and `n_x`/`n_y` count
+  marginal neighbours strictly inside the radius. The Rust code
+  evaluates the digammas through the integer identity
+  `ψ(m) = H_{m−1} − γ` (the Euler constant cancels) and reproduces
+  scikit-learn's `1e-10` jitter draws with a legacy MT19937 +
+  polar-Gaussian generator seeded `42` (`random_state=42`, the
+  harness's fixed choice): omitting the jitter changes boundary
+  counts on quantised real data and shifts MI by ~1e-2, far above
+  the golden tolerance, so the jitter is part of the fixed
+  estimator definition here.
+- **Ranking (deterministic tie-breaking).** Output is flat
+  `[scores (n_features), ranking (n_features as f64)]`: signed
+  scores in feature order (correlations stay signed), and
+  `ranking` lists feature indices best-first by descending
+  criterion — `|score|` for Pearson/Spearman, the score itself for
+  F/MI — with exact criterion ties broken by the lower feature
+  index. SelectKBest top-k selection is the ranking prefix
+  (`ranking[..k]`); see §11 for sklearn's tie handling difference.
+  Scores are returned for all features (no hidden `k`).
+
 Resampling wrappers return values only, because bucket/grid
 timestamps are deterministic functions of the arguments (§7/§8
 alignment column) and the flat WASM surface keeps internal types
@@ -367,6 +487,14 @@ contract cannot drift per call site.
 | Seasonal decomposition edges | Trend/resid omit the `filter_len/2` edge indices where the centred filter is undefined; every output finite. | statsmodels `seasonal_decompose` (two-sided default) reports NaN trend/resid at those edges (verified) and offers `extrapolate_trend` fills. | Omitting undefined indices (with the documented start offset) preserves every defined statsmodels value exactly, invents none, and keeps outputs finite. |
 | Seasonal period/counting | `period` counts observations; at least two complete cycles required; two-sided filter and model fixed per call. | statsmodels likewise counts observations and requires two cycles (matching), but infers `period` from an index frequency when omitted and offers one-sided filters/`extrapolate_trend`. | No frequency is ever inferred in this contract (§1); the centred filter is the documented default fixed, not an option. |
 
+| Lag feature rows | Rows for `t < max_lag` are omitted (output is the complete `(n−max_lag) × max_lag` matrix); strictly past-only columns. | pandas `shift` keeps NaN rows for the incomplete prefix (verified convention). | NaN would break the finite-output guarantee (§9); omitting the prefix rows is the same information with a documented alignment (row 0 ↔ target `x_{max_lag}`). Past-only is stricter than a generic shifted frame, which will happily shift by 0 or −1 into leakage. |
+| Rolling feature windows | §7 **time** windows reused (mean/std columns match the existing rolling exports exactly); `slope` is OLS on timestamp-ms and `autocorr_lag1` falls back to defined `0.0` for < 2-sample/constant windows. | ML feature recipes usually use count-based `rolling(window=N)`; pandas slope/autocorr recipes NaN on short/constant windows. | One rolling-window definition crate-wide (§7) beats a second count-based feature window; the slope definition handles irregular spacing that an observation-index slope would silently misstate. The `0.0` fallbacks are the documented feature definitions (§10.2), not sentinel NaNs. |
+| Differencing alignment | `x_t − x_{t−lag}` returned for `t = lag..n−1` only (no NaN prefix). | pandas `diff` keeps NaN for the first `lag` rows. | Same finite-or-omit rule as lag features, with the leakage alignment documented in §10.2. |
+| Dominant FFT | Raw periodogram power, period in observations, smallest-bin tie-break; constant series errors. | `numpy/scipy.fft.rfft` users must choose normalisation, DC handling, and argmax tie behaviour themselves; constant input gives an all-zero spectrum. | Fixing the scaling/bin/tie rules makes the flat output reproducible; an all-zero "dominant" bin would be a meaningless tie over every bin, so it errors like other zero-variance statistics. |
+| Selection constant/perfect cases | Constant column/target = `ZeroVariance` error for every method; perfect correlation under `f_regression` = `NonFiniteResult` error. | SciPy `pearsonr`/`spearmanr` return NaN for constant input (verified); scikit-learn `f_regression(force_finite=True)` (the default) returns `F=0` for constant and `F=f64::MAX` for perfect correlation. | The finite-or-error contract (§9) replaces both NaN sentinels and force-finite caps uniformly, as with descriptive moments and ACF; on every non-degenerate input the scores match the libraries exactly. |
+| MI jitter and duplicate radii | The `1e-10` jitter is reproduced exactly (legacy MT19937 polar Gaussian, seed 42, row-major then target draws) so jittered neighbour counts match scikit-learn; exact-duplicate joint points use the strict-`<` count definition (`n_x = 0` at radius 0). | scikit-learn adds the same jitter from its `RandomState` and counts via KD-tree `nextafter(radius, 0)` queries (whose radius-0 edge is implementation-defined). | Matches scikit-learn to 1e-8 on the golden real series, where the jitter alone moves MI by ~1e-2 on quantised data; the strict-count definition only differs at exact triple-duplicate points, where the KD-tree edge has no stable mathematical meaning. |
+| Selection ranking ties | Criterion-descending, exact ties to the lower feature index (documented, deterministic); top-k is the ranking prefix. | scikit-learn `SelectKBest` picks top-k via `argpartition`, whose tie handling is unspecified (verified behaviour varies with k/ordering). | A flat WASM ranking must be reproducible call-to-call; deterministic index tie-breaking is the only stable contract, and it agrees with SelectKBest whenever the criterion has no exact tie at the cut. |
+
 Things that deliberately *match* common conventions: half-open
 partitioning (the only scheme where adjacent windows tile the axis),
 left-labelled buckets when the origin is explicit, trailing rolling
@@ -385,6 +513,8 @@ const {
   augmented_dickey_fuller_series, autocorrelation_series, downsample_series,
   partial_autocorrelation_series, seasonal_decompose_series,
   upsample_series_linear, rolling_mean_series, descriptive_stats_series,
+  lag_features_series, rolling_features_series, differenced_series,
+  dominant_fft_series, feature_selection_series,
 } = require("../pkg/time_series_wasm_v3.js");
 
 const ts = [0n, 1000n, 2000n];
@@ -399,6 +529,11 @@ autocorrelation_series(ts, vs, 1);                           // [1, 0] for [1, 2
 partial_autocorrelation_series(ts, vs, 1);                   // [1, 0]
 augmented_dickey_fuller_series(ts, vs, 0, "c");              // throws: lag domain
 seasonal_decompose_series(ts, vs, 2, "additive");            // throws: < 2 cycles
+lag_features_series(ts, vs, 1);                              // [1, 2] (past-only rows)
+differenced_series(ts, vs, 1);                               // [1, 1]
+rolling_features_series(ts, vs, 2000n);                      // 3 rows x 7 cols (§10.2)
+dominant_fft_series(ts, vs);                                 // [period 3, power 3, bin 1, freq 1/3]
+feature_selection_series([1, 2, 3, 4], [1, 2, 3, 4], 1, "pearson"); // [1, ranking 0]
 ```
 
 The full runnable example (`examples/node_placeholder.cjs`) calls

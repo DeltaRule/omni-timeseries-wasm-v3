@@ -18,7 +18,7 @@ outputs); see `docs/project-skills.md`.
 | Path | Role |
 | --- | --- |
 | `requirements-verification.txt` | Pinned Python environment (harness only; never a runtime dependency of the crate). Every direct and transitive package is `==`-pinned for CPython 3.13. Direct stack: NumPy, SciPy, pandas, scikit-learn, statsmodels (plus matplotlib/requests/pytest used by the Docker `verify` smoke check). |
-| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments and statsmodels `adfuller` where those libraries define the reference statistic. |
+| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments/correlations and FFT, scikit-learn `f_regression`/`mutual_info_regression`, and statsmodels `adfuller` where those libraries define the reference statistic. |
 | `verification/fixtures/<id>.csv` | Dataset on the contract axis: `timestamp_ms,value` rows, period-start UTC epoch ms. |
 | `verification/fixtures/<id>.json` | Provenance/licence manifest, CSV SHA-256, tolerances, and golden cases. |
 | `src/golden_tests.rs` | Rust tests (`#[cfg(test)]`, native **and** `#[wasm_bindgen_test]`): embed the fixtures with `include_str!` and compare every case against the Rust implementations. |
@@ -90,9 +90,15 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   (with `window_ms`), `acf`/`pacf` (with `nlags`), `adf` (with
   `maxlag`/`regression`; expected object
   `statistic/p_value/critical_1pct/critical_5pct/critical_10pct/n_observations`),
-  and `seasonal_decompose` (with `period`/`model`; expected object
+  `seasonal_decompose` (with `period`/`model`; expected object
   `seasonal` (full length), `trend`/`resid` (valid slice only), and
-  `trend_start_index`). Error paths carry
+  `trend_start_index`), `lag_features` (with `max_lag`; expected flat
+  past-only matrix), `rolling_features` (with `window_ms`; expected
+  flat `n × 7` rows), `differenced` (with `lag`), `dominant_fft`
+  (expected object `period/power/bin/frequency`), and
+  `feature_selection` (with `method`/`max_lag`; the candidate matrix
+  is the past-only lag matrix and the target is the current value;
+  expected object `scores`/`ranking`). Error paths carry
   `expect_error` instead of `expected` and must fail with an error
   containing that substring (empty bucket, extrapolation outside the
   observed range, gap exceeding `max_gap_ms`, ACF lag at/over the
@@ -139,20 +145,37 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   Levinson-Durbin recursion on adjusted autocovariances for PACF;
   statsmodels `adfuller(autolag=None)` for ADF (the MacKinnon
   surfaces are library-defined reference data).
+- Generator (features): explicit NumPy loops for the past-only lag
+  matrix, rolling feature rows (direct centred slope/autocorrelation
+  formulas) and lagged differences; `numpy.fft.rfft` raw power for
+  the dominant FFT case; SciPy `pearsonr`/`spearmanr` and
+  scikit-learn `f_regression`/`mutual_info_regression`
+  (`n_neighbors=3`, `random_state=42`) for selection scores over the
+  lag matrix vs the current value, with the ranking derived by the
+  documented criterion/tie-break rule.
 - Pytest recomputation (independent paths, analytics): pandas
   `rolling(...).std(ddof=0)`; SciPy `stats.skew`/`kurtosis`; and
   statsmodels itself — `acf` (FFT path, against the generator's
   direct formula), `pacf` (default `ywadjusted` Yule-Walker solver,
   against the generator's Levinson-Durbin recursion), `adfuller`,
   and `seasonal_decompose` (whose NaN trend/resid edges are sliced
-  to the contract's valid indices before comparison). Rust is the
-  third implementation: direct formulas, a Householder-QR ADF solve
-  with ported MacKinnon tables, and a normal CDF via the incomplete
-  gamma function.
+  to the contract's valid indices before comparison).
+- Pytest recomputation (independent paths, features): column-sliced
+  lag matrices (against the generator's explicit walks), pandas
+  `diff` for differencing, pandas rolling aggregates +
+  `numpy.polyfit` slopes + per-window statsmodels ACF for rolling
+  feature rows, SciPy `rfft` (against the generator's `numpy.fft`)
+  for the dominant FFT case, and SciPy/`sklearn` scores recomputed
+  through fresh calls for selection. Rust is the third
+  implementation: direct formulas, a Householder-QR ADF solve
+  with ported MacKinnon tables, a normal CDF via the incomplete
+  gamma function, a direct DFT, and a Kraskov MI estimator that
+  replicates scikit-learn's `random_state=42` MT19937 jitter draws
+  (legacy polar Gaussian, row-major then target order) — without
+  the jitter the neighbour counts on quantised real series differ
+  and MI moves by ~1e-2, far above the 1e-8 golden tolerance.
 - statsmodels is used at generation time for the two dataset loaders
-  (`get_rdataset`, bundled `sunspots`). scikit-learn remains pinned
-  for later pillars (e.g. forecasting) — adding unused computations
-  now would be dead fixtures.
+  (`get_rdataset`, bundled `sunspots`).
 
 ## Commands (expected runtime, local machine)
 

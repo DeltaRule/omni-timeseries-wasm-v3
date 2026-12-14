@@ -26,12 +26,17 @@ const {
   count_gaps_over_ms,
   crate_version,
   descriptive_stats_series,
+  differenced_series,
+  dominant_fft_series,
   downsample_series,
+  feature_selection_series,
+  lag_features_series,
   largest_gap_ms,
   partial_autocorrelation_series,
   placeholder_count_in_window,
   placeholder_mean,
   placeholder_summary,
+  rolling_features_series,
   rolling_mean_series,
   rolling_std_series,
   seasonal_decompose_series,
@@ -170,6 +175,65 @@ assert.equal(decomposed.length, 16 + 12 + 12);
 assert.ok(Math.abs(decomposed[0] - -2.375) < 1e-12, "seasonal phase 0 vs statsmodels");
 assert.equal(decomposed[16], 14.875);
 
+// --- Feature extraction/selection exports (docs/data-contract.md §10.2) ---
+
+// Past-only lag matrix on the zig-zag series: row for target index t
+// is [x_{t-1}, x_{t-2}] — x_t itself never appears (leak-free for
+// predicting x_t; splits must still be by time, rows overlap).
+const zigzag = [1.0, 3.0, 2.0, 4.0, 3.0, 5.0, 4.0, 6.0];
+const zigTs = Array.from({ length: 8 }, (_, i) => BigInt(i * 1000));
+const lagMatrix = lag_features_series(zigTs, zigzag, 2);
+console.log(`lag_features_series(zigzag, 2) = ${lagMatrix}`);
+assert.deepEqual([...lagMatrix], [3, 1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5]);
+
+// Lag-2 differences are all +1 on this series.
+const diffs = differenced_series(zigTs, zigzag, 2);
+console.log(`differenced_series(zigzag, 2) = ${diffs}`);
+assert.deepEqual([...diffs], [1, 1, 1, 1, 1, 1]);
+
+// Rolling feature rows: 8 rows x 7 cols [mean, std, min, max, median,
+// slope, autocorr_lag1] over the trailing (t-2000, t] window. The
+// first row holds only its anchor sample.
+const rollingRows = rolling_features_series(zigTs, zigzag, 2000n);
+console.log(`rolling_features_series(zigzag, 2000n) length = ${rollingRows.length}`);
+assert.equal(rollingRows.length, 56);
+assert.deepEqual([...rollingRows.slice(0, 7)], [1, 0, 1, 1, 1, 0, 0]);
+
+// Dominant FFT of the zig-zag: period 2 samples, raw power 64.
+const dominant = dominant_fft_series(zigTs, zigzag);
+console.log(`dominant_fft_series(zigzag) = ${dominant}`);
+assert.equal(dominant[0], 2);
+assert.ok(Math.abs(dominant[1] - 64) < 1e-9, "dominant power");
+assert.equal(dominant[2], 4);
+assert.equal(dominant[3], 0.5);
+
+// Selection over the lag matrix against the current values (the
+// leak-free pairing): lag-2 (column 1) wins, ranking encoded as
+// numbers after the scores in the flat output.
+const selection = feature_selection_series(
+  [...lagMatrix],
+  [2.0, 4.0, 3.0, 5.0, 4.0, 6.0],
+  2,
+  "pearson",
+);
+console.log(`feature_selection_series(lagMatrix, target, "pearson") = ${selection}`);
+assert.ok(Math.abs(selection[0] - 0.1348399724926484) < 1e-12, "pearson lag1");
+assert.ok(Math.abs(selection[1] - 1.0) < 1e-12, "pearson lag2");
+assert.deepEqual([...selection.slice(2)], [1, 0]);
+
+// Mutual information (sklearn mutual_info_regression, seed 42)
+// on a small matrix; scores then ranking [1, 0, 2].
+const miSelection = feature_selection_series(
+  [1.1, 6.2, 2.0, 2.0, 4.9, 5.0, 2.9, 4.1, 1.0, 4.2, 2.8, 6.0, 4.8, 2.1, 3.0, 6.1, 0.9, 4.0],
+  [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+  3,
+  "mutual_info",
+);
+console.log(`feature_selection_series(..., "mutual_info") = ${miSelection}`);
+assert.ok(Math.abs(miSelection[0] - 0.40833333333333344) < 1e-12, "MI col0 vs sklearn");
+assert.ok(Math.abs(miSelection[1] - 0.45) < 1e-12, "MI col1 vs sklearn");
+assert.deepEqual([...miSelection.slice(3)], [1, 0, 2]);
+
 // Fallible boundary: an empty series is a catchable error, not an abort.
 assert.throws(
   () => placeholder_summary([], [], "summary"),
@@ -223,6 +287,20 @@ assert.throws(
   /invalid period/,
 );
 console.log("analytics exports threw catchably (zero variance/lag/regression/period)");
+
+// Feature failures are catchable too: invalid lag, constant FFT,
+// unknown selection method, and a shape-mismatched feature matrix.
+assert.throws(() => lag_features_series(tenTs, tenVs, 0), /invalid lag/);
+assert.throws(() => dominant_fft_series(tenTs, [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0]), /zero variance/);
+assert.throws(
+  () => feature_selection_series([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 1, "kendall"),
+  /unknown selection method/,
+);
+assert.throws(
+  () => feature_selection_series([1.0, 2.0], [1.0, 2.0, 3.0], 2, "pearson"),
+  /invalid feature matrix shape/,
+);
+console.log("feature exports threw catchably (lag/fft/method/shape)");
 
 // And execution demonstrably continues after the caught errors.
 assert.equal(placeholder_mean([4.0]), 4);

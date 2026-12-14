@@ -13,9 +13,13 @@ For every dataset they assert:
   time-based rolling and ``resample`` for rolling/downsampling, SciPy
   ``interp1d`` for upsampling and ``scipy.stats`` moments for
   descriptive statistics, statsmodels ``acf``/``pacf``/``adfuller``/
-  ``seasonal_decompose`` for the analytics cases, NumPy
-  reductions/searchsorted for the rest (the generator itself uses
-  explicit NumPy loops/searchsorted and direct formulas);
+  ``seasonal_decompose`` for the analytics cases, SciPy ``rfft`` and
+  ``pearsonr``/``spearmanr`` plus scikit-learn
+  ``f_regression``/``mutual_info_regression``, pandas rolling
+  aggregates, ``polyfit`` slopes and statsmodels window ACF for the
+  feature cases, NumPy reductions/searchsorted for the rest (the
+  generator itself uses explicit NumPy loops/searchsorted and direct
+  formulas, so Rust is the third implementation of every case);
 * the synthetic fixture is exactly the seeded series it claims to be;
 * the Rust golden tests use no network APIs, and this file imports
   only the pinned stack plus the standard library.
@@ -33,7 +37,13 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy import stats as scipy_stats
+from scipy.fft import rfft as scipy_rfft
 from scipy.interpolate import interp1d
+from sklearn.feature_selection import (
+    SelectKBest,
+    f_regression,
+    mutual_info_regression,
+)
 from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.stattools import acf as sm_acf
 from statsmodels.tsa.stattools import adfuller, pacf as sm_pacf
@@ -56,6 +66,11 @@ REQUIRED_OPERATIONS = {
     "pacf",
     "adf",
     "seasonal_decompose",
+    "lag_features",
+    "rolling_features",
+    "differenced",
+    "dominant_fft",
+    "feature_selection",
 }
 RECOMPUTE_TOLERANCE = 1e-9
 
@@ -306,6 +321,110 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close_list(
             np.asarray(result.resid, dtype=float)[valid], expected["resid"], context
         )
+    elif operation == "lag_features":
+        # Column-sliced lag matrix (generator walks t/lag explicitly).
+        max_lag = case["max_lag"]
+        matrix = np.column_stack(
+            [values[max_lag - lag : len(values) - lag] for lag in range(1, max_lag + 1)]
+        )
+        assert_close_list(matrix.ravel(), case["expected"], context)
+    elif operation == "rolling_features":
+        # pandas rolling aggregates for mean/std/min/max/median;
+        # polyfit (lstsq) for slope and statsmodels acf per window
+        # for autocorr — all different paths from the generator's
+        # direct centred formulas.
+        series = pandas_series(fixture)
+        timed = series.rolling(
+            window=pd.Timedelta(milliseconds=case["window_ms"]), min_periods=1
+        )
+        means = timed.mean().to_numpy()
+        stds = timed.std(ddof=0).to_numpy()
+        mins = timed.min().to_numpy()
+        maxs = timed.max().to_numpy()
+        medians = timed.median().to_numpy()
+        expected_rows: list[float] = []
+        for index, anchor in enumerate(timestamps):
+            lo = int(
+                np.searchsorted(timestamps, anchor - case["window_ms"], side="right")
+            )
+            window = values[lo : index + 1]
+            if len(window) < 2:
+                slope = 0.0
+                autocorr = 0.0
+            else:
+                times = (timestamps[lo : index + 1] - anchor).astype(float)
+                slope = float(np.polyfit(times, window, 1)[0])
+                if bool(np.all(window == window[0])):
+                    autocorr = 0.0
+                else:
+                    autocorr = float(sm_acf(window, nlags=1, adjusted=False)[1])
+            expected_rows.extend(
+                [
+                    float(means[index]),
+                    float(stds[index]),
+                    float(mins[index]),
+                    float(maxs[index]),
+                    float(medians[index]),
+                    slope,
+                    autocorr,
+                ]
+            )
+        assert_close_list(expected_rows, case["expected"], context)
+    elif operation == "differenced":
+        result = pd.Series(values).diff(periods=case["lag"]).dropna().to_numpy()
+        assert_close_list(result, case["expected"], context)
+    elif operation == "dominant_fft":
+        expected = case["expected"]
+        n = len(values)
+        # scipy.fft.rfft vs the generator's NumPy rfft.
+        powers = np.abs(scipy_rfft(values - np.mean(values))) ** 2
+        bin_index = 1 + int(np.argmax(powers[1:]))
+        assert bin_index == expected["bin"], context
+        assert_close(n / bin_index, expected["period"], context)
+        assert_close(float(powers[bin_index]), expected["power"], context)
+        assert_close(bin_index / n, expected["frequency"], context)
+    elif operation == "feature_selection":
+        expected = case["expected"]
+        max_lag = case["max_lag"]
+        matrix = np.column_stack(
+            [values[max_lag - lag : len(values) - lag] for lag in range(1, max_lag + 1)]
+        )
+        target = values[max_lag:]
+        method = case["method"]
+        if method == "pearson":
+            scores = [
+                float(scipy_stats.pearsonr(matrix[:, j], target).statistic)
+                for j in range(max_lag)
+            ]
+            criterion = [abs(score) for score in scores]
+        elif method == "spearman":
+            scores = [
+                float(scipy_stats.spearmanr(matrix[:, j], target).statistic)
+                for j in range(max_lag)
+            ]
+            criterion = [abs(score) for score in scores]
+        elif method == "f_regression":
+            scores = [float(v) for v in f_regression(matrix, target)[0]]
+            criterion = list(scores)
+            # The ranking prefix is SelectKBest(f_regression, k=1)'s
+            # support (unique maxima on these fixtures, wide margins).
+            selector = SelectKBest(f_regression, k=1).fit(matrix, target)
+            assert np.where(selector.get_support())[0].tolist() == [
+                int(np.argmax(criterion))
+            ], context
+        elif method == "mutual_info":
+            scores = [
+                float(v)
+                for v in mutual_info_regression(
+                    matrix, target, n_neighbors=3, random_state=42
+                )
+            ]
+            criterion = list(scores)
+        else:  # pragma: no cover
+            raise AssertionError(f"{context}: unknown method {method!r}")
+        assert_close_list(scores, expected["scores"], context)
+        ranking = sorted(range(max_lag), key=lambda j: (-criterion[j], j))
+        assert ranking == expected["ranking"], context
     else:  # pragma: no cover - a new operation must extend this recomputation
         raise AssertionError(f"{context}: unknown operation {operation!r}")
 
@@ -353,6 +472,11 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
         assert 2 * case["period"] > len(timestamps), (
             f"{context}: period has two complete cycles"
         )
+    elif case["operation"] == "lag_features":
+        # Rust requires max_lag < n (at least one complete row).
+        assert case["max_lag"] >= len(timestamps), f"{context}: lag is within domain"
+    elif case["operation"] == "differenced":
+        assert case["lag"] >= len(timestamps), f"{context}: lag is within domain"
     else:  # pragma: no cover
         raise AssertionError(f"{context}: error case for unknown operation")
 
@@ -414,6 +538,7 @@ def test_this_test_file_imports_only_the_pinned_stack_and_stdlib():
         "pandas",
         "pytest",
         "scipy",
+        "sklearn",
         "statsmodels",
     }
     assert imported <= allowed, imported - allowed

@@ -37,8 +37,13 @@ Build, export, and test Rust code compiled to WebAssembly with
   `descriptive_stats_series`, `rolling_std_series`,
   `autocorrelation_series`, `partial_autocorrelation_series`,
   `augmented_dickey_fuller_series`, and `seasonal_decompose_series`
-  (flat slices, `u32` lag/period counts, `&str` regression/model) —
-  all returning `Result` at the boundary, with internal types private.
+  (flat slices, `u32` lag/period counts, `&str` regression/model),
+  plus the feature exports `lag_features_series`,
+  `differenced_series`, `rolling_features_series`,
+  `dominant_fft_series`, and `feature_selection_series` (flat
+  slices/`Vec<f64>` matrix, `u32` lags/feature counts, `&str`
+  method) — all returning `Result` at the boundary, with internal
+  types private.
 - **cdylib+rlib** — `[lib] crate-type = ["cdylib", "rlib"]` in
   `Cargo.toml`: `wasm-pack` builds the `cdylib` for WebAssembly while
   native unit tests keep working through the `rlib` type.
@@ -48,7 +53,7 @@ Build, export, and test Rust code compiled to WebAssembly with
 - **size budget** — check the release artefact size with
   `wasm-pack build --release --locked --target web` and avoid pulling
   heavy dependencies into the crate (currently only
-  `wasm-bindgen = "=0.2.130"`). The recorded baseline (89,477 B
+  `wasm-bindgen = "=0.2.130"`). The recorded baseline (144,254 B
   for `time_series_wasm_v3_bg.wasm`, measured 2026-12-14) and how to
   re-record it are in [`DOCKER.md`](../DOCKER.md) and `README.md`.
 - Keep panics at the boundary: fallible operations return `Result`

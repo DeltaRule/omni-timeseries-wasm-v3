@@ -124,6 +124,16 @@ def test_implementation_enforces_the_contract():
         "fn compute_partial_autocorrelation(",
         "fn compute_augmented_dickey_fuller(",
         "fn compute_seasonal_decomposition(",
+        "fn compute_lag_features(",
+        "fn compute_differenced(",
+        "fn compute_rolling_features(",
+        "fn compute_dominant_fft(",
+        "fn compute_feature_selection(",
+        "fn parse_selection_method(",
+        "struct Mt19937",
+        "MAX_FEATURE_ENTRIES",
+        "InvalidLag",
+        "UnknownSelectionMethod",
         "ZeroVariance",
         "LagTooLarge",
         "InvalidPeriod",
@@ -164,6 +174,17 @@ def test_rust_tests_cover_the_named_edge_cases():
         "seasonal_decomposition_multiplicative_matches_statsmodels",
         "seasonal_decomposition_rejects_invalid_period_model_and_values",
         "normal_cdf_matches_known_values",
+        "lag_features_are_strictly_past_only",
+        "lag_features_reject_invalid_lag_and_series",
+        "differenced_series_matches_definition_and_rejects_overflow",
+        "rolling_features_match_definition_over_trailing_window",
+        "rolling_features_fallbacks_and_invalid_inputs",
+        "dominant_fft_matches_rfft_reference_cases",
+        "dominant_fft_rejects_constant_single_and_invalid",
+        "mt19937_matches_numpy_random_state42_gauss",
+        "feature_selection_matches_scipy_and_sklearn_scores",
+        "feature_selection_ranking_tie_breaks_by_lower_index",
+        "feature_selection_rejects_shape_method_and_constant_inputs",
     ]:
         assert test_name in LIB_RS, f"edge-case test missing: {test_name}"
 
@@ -182,6 +203,11 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "partial_autocorrelation_series",
         "augmented_dickey_fuller_series",
         "seasonal_decompose_series",
+        "lag_features_series",
+        "differenced_series",
+        "rolling_features_series",
+        "dominant_fft_series",
+        "feature_selection_series",
         "duplicate timestamp",
         "empty bucket",
         "max_gap_ms",
@@ -209,3 +235,28 @@ def test_contract_defines_analytics_observation_order_rules():
         "filter_len / 2",
     ]:
         assert phrase in text, f"contract missing analytics phrase: {phrase!r}"
+
+
+def test_contract_defines_feature_extraction_and_selection_rules():
+    text = contract()
+    for phrase in [
+        "Feature extraction and selection semantics",
+        "strictly past-only",
+        "Leakage warning",
+        "autocorr_lag1",
+        "median",
+        "dominant_fft_series",
+        "periodogram",
+        "pearsonr",
+        "spearmanr",
+        "f_regression",
+        "mutual_info_regression",
+        "Kraskov",
+        "random_state=42",
+        "MT19937",
+        "tie-breaking",
+        "SelectKBest",
+        "MAX_FEATURE_ENTRIES",
+        "InvalidFeatureShape",
+    ]:
+        assert phrase in text, f"contract missing feature phrase: {phrase!r}"

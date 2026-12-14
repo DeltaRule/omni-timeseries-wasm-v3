@@ -235,6 +235,16 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
         )
         .unwrap_err()
         .to_string(),
+        Some("lag_features") => {
+            compute_lag_features(timestamps, values, required_u32(case, "max_lag", context))
+                .unwrap_err()
+                .to_string()
+        }
+        Some("differenced") => {
+            compute_differenced(timestamps, values, required_u32(case, "lag", context))
+                .unwrap_err()
+                .to_string()
+        }
         other => panic!("{context}: error case for unsupported operation {other:?}"),
     };
     assert!(
@@ -533,6 +543,104 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                     &format!("{context} {key}"),
                 );
             }
+        }
+        Some("lag_features") => {
+            let actual =
+                compute_lag_features(timestamps, values, required_u32(case, "max_lag", &context))
+                    .unwrap_or_else(|error| panic!("{context}: lag features failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("rolling_features") => {
+            let actual = compute_rolling_features(
+                timestamps,
+                values,
+                required_i64(case, "window_ms", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: rolling features failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("differenced") => {
+            let actual =
+                compute_differenced(timestamps, values, required_u32(case, "lag", &context))
+                    .unwrap_or_else(|error| panic!("{context}: differenced failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("dominant_fft") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected FFT result"));
+            let actual = compute_dominant_fft(timestamps, values)
+                .unwrap_or_else(|error| panic!("{context}: dominant FFT failed: {error}"));
+            assert_eq!(
+                actual.bin_index as i64,
+                required_i64(expected, "bin", &context),
+                "{context}: FFT bin"
+            );
+            for (actual_value, key) in [
+                (actual.period_samples, "period"),
+                (actual.power, "power"),
+                (actual.frequency, "frequency"),
+            ] {
+                let expected_value = expected
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{context}: expected {key} not numeric"));
+                assert_close(
+                    actual_value,
+                    expected_value,
+                    tolerance,
+                    &format!("{context} {key}"),
+                );
+            }
+        }
+        Some("feature_selection") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected selection"));
+            let max_lag = required_u32(case, "max_lag", &context);
+            // The candidate matrix is the past-only lag matrix and
+            // the target is the current value: a leak-free pairing.
+            let matrix = compute_lag_features(timestamps, values, max_lag)
+                .unwrap_or_else(|error| panic!("{context}: lag matrix failed: {error}"));
+            let lag_usize = usize::try_from(max_lag).expect("max_lag fits in usize on this target");
+            let target = &values[lag_usize..];
+            let actual = compute_feature_selection(
+                &matrix,
+                target,
+                max_lag,
+                case.get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing method")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: feature selection failed: {error}"));
+            assert_close_slice(
+                &actual.scores,
+                &required_f64_array(expected, "scores", &context),
+                tolerance,
+                &format!("{context} scores"),
+            );
+            let actual_ranking: Vec<i64> =
+                actual.ranking.iter().map(|&index| index as i64).collect();
+            assert_eq!(
+                actual_ranking,
+                required_i64_array(expected, "ranking", &context),
+                "{context}: ranking"
+            );
         }
         other => panic!("{context}: unsupported operation {other:?}"),
     }
