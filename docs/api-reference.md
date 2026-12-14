@@ -50,6 +50,13 @@ Rules that apply to every export (contract §§1–9):
   points (`MAX_RESAMPLED_POINTS`), design entries
   (`MAX_DESIGN_ENTRIES`), feature entries (`MAX_FEATURE_ENTRIES`),
   and forecast points (`MAX_FORECAST_POINTS`).
+- **Work budgets (checked before heavy compute):** the super-linear
+  exports are additionally bounded by deterministic work budgets
+  that fail with `TooMuchWork` (see §2.6): dominant FFT input size,
+  rolling-feature total window samples, mutual-information pair
+  visits, and smoother-fit objective visits. WASM calls are
+  synchronous and uncancellable, so every budget is checked from
+  shape/window counts *before* the computation it bounds.
 
 ## 2. Exported functions
 
@@ -88,10 +95,10 @@ Rules that apply to every export (contract §§1–9):
 | Export | Inputs | Output | Alignment / leakage |
 | --- | --- | --- | --- |
 | `lag_features_series(ts, values, max_lag)` | series + `max_lag` (observations, `1 <= max_lag < n`) | Flat row-major `(n-max_lag) × max_lag` matrix | Row for target `x_t` is `[x_{t-1}, …, x_{t-max_lag}]` — **strictly past-only**; incomplete prefix rows omitted (never NaN); split by time, never shuffled |
-| `rolling_features_series(ts, values, window_ms)` | series + duration (ms) | Flat `n × 7` rows `[mean, std, min, max, median, slope, autocorr_lag1]` | §7 trailing **time** window; population std; OLS slope of value on timestamp-ms (`0.0` for 1-sample/constant windows); window lag-1 ACF (`0.0` for < 2/constant); uses anchor `x_t`, so target must be strictly later |
+| `rolling_features_series(ts, values, window_ms)` | series + duration (ms) | Flat `n × 7` rows `[mean, std, min, max, median, slope, autocorr_lag1]` | §7 trailing **time** window; population std; OLS slope of value on timestamp-ms (`0.0` for 1-sample/constant windows); window lag-1 ACF (`0.0` for < 2/constant); uses anchor `x_t`, so target must be strictly later; total-window-sample work budget (§2.6) |
 | `differenced_series(ts, values, lag)` | series + `lag` (observations) | `x_t - x_{t-lag}` for `t = lag..n-1` | Uses `x_t`: leak-free only for later targets |
-| `dominant_fft_series(ts, values)` | series (`n >= 2`, non-constant) | `[period_samples, power, bin_index, frequency]` | Raw (unnormalised) periodogram, non-DC bins `1..=⌊n/2⌋`, ties to smallest bin; period in observations, frequency in cycles/observation; no cadence inferred |
-| `feature_selection_series(features, target, n_features, method)` | Flat row-major matrix (`entries = rows × n_features`, rows = `len(target)`) + `n_features` + `"pearson"\|"spearman"\|"f_regression"\|"mutual_info"` | Flat `[scores (n_features), ranking (n_features as f64)]` | Scores in feature order (signed for correlations); ranking best-first by `\|score\|` (correlations) or score (F/MI), ties to lower index; top-k = ranking prefix; ≥ 3 rows (4 for MI); constant column/target → error |
+| `dominant_fft_series(ts, values)` | series (`n >= 2`, non-constant) | `[period_samples, power, bin_index, frequency]` | Raw (unnormalised) periodogram, non-DC bins `1..=⌊n/2⌋`, ties to smallest bin; period in observations, frequency in cycles/observation; no cadence inferred; Bluestein FFT above 1,024 samples, `n <= 1,000,000` (§2.6) |
+| `feature_selection_series(features, target, n_features, method)` | Flat row-major matrix (`entries = rows × n_features`, rows = `len(target)`) + `n_features` + `"pearson"\|"spearman"\|"f_regression"\|"mutual_info"` | Flat `[scores (n_features), ranking (n_features as f64)]` | Scores in feature order (signed for correlations); ranking best-first by `\|score\|` (correlations) or score (F/MI), ties to lower index; top-k = ranking prefix; ≥ 3 rows (4 for MI); constant column/target → error; MI pair-visit work budget (§2.6) |
 
 ### 2.5 Prediction exports (contract §10.3)
 
@@ -102,7 +109,8 @@ in the fitted window errors the whole call) over the model's fitted
 window. Fit on a **training slice only**; split by time, never shuffled;
 no internal scaling (an external scaler must be fit on the training
 slice only). `horizon = 0` errors; `horizon > 1,000,000` errors before
-allocating.
+allocating. The optimised smoothers additionally carry the
+fit-work budget of §2.6 (`TooMuchWork` before optimisation).
 
 | Export | Extra inputs | Model (fixed choices) | Fitted window for metrics |
 | --- | --- | --- | --- |
@@ -117,6 +125,50 @@ deterministic multi-start Nelder-Mead from fixed heuristic initial
 states — **not** statsmodels' L-BFGS-B over parameters plus estimated
 initial states. Exact parameter/forecast parity is therefore not
 claimed for them; verification is by metrics/forecast closeness (§3).
+
+### 2.6 Complexity and input-size limits
+
+WASM calls are synchronous and cannot be cancelled mid-call, so the
+cost of every export is bounded by its input shape. Limits below are
+checked *before* the heavy computation (input copies by
+`wasm-bindgen` itself excepted) and fail with a catchable
+`TooMuchWork` error naming the export; split or downsample the
+series upstream to fit. `n` = samples/observations, `w` = rolling
+window sizes, `R` = feature-matrix rows, `C` = features.
+
+| Export(s) | Complexity | Limit (constant) | Notes |
+| --- | --- | --- | --- |
+| `dominant_fft_series` | `O(n log n)` above 1,024 samples (Bluestein); direct `O(n^2)` DFT at or below | `n <= 1,000,000` (`MAX_FFT_POINTS`) | Same raw `rfft` power scaling and smallest-bin tie-break on both paths (1e-9 relative tie tolerance on the FFT path); convolution buffers are `O(n)` |
+| `rolling_features_series` | `O(sum w_i)` | `sum w_i <= 16,000,000` (`MAX_ROLLING_FEATURE_WINDOW_SAMPLES`) | Two-pointer pre-scan computes the exact total first; median by linear selection, stats without centred copies |
+| `feature_selection_series` (`"mutual_info"` only) | `O(C * R^2)` brute force (no KD-tree) | `C * R * R <= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) | Pair differences computed once and reused for radius + counts; other methods are `O(C * R)` with no work budget |
+| SES / Holt / Holt-Winters fits | `O(starts * evals * n)` worst case; objectives stream SSE with no fitted-vector allocation | `starts * evals * n <= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`) | Budgets: SES 3×500, Holt 4×1,000, Holt-Winters 4×2,000 evaluations; real fits converge far below the caps |
+| `rolling_mean_series`, `rolling_std_series` | `O(sum w_i)` per-window recomputation (no sliding state) | no explicit work budget (output is one value per input sample) | Keep `n * typical window` proportionate; the values are identical to the rolling-feature columns and evaluated allocation-free |
+| ACF/PACF, ADF, seasonal | `O(n * lag)` / QR `O(n * p^2)` / `O(n + n)` | existing domain + `MAX_DESIGN_ENTRIES` caps | Lags/periods are caller-chosen observation counts |
+| resampling / lag / differencing / seasonal-naive / AR | linear in input + output | `MAX_RESAMPLED_POINTS` / `MAX_FEATURE_ENTRIES` / `MAX_FORECAST_POINTS` / `MAX_DESIGN_ENTRIES` (1,000,000 each) | Checked before allocating |
+
+Measured timings (development machine, release builds, 2026-12-14;
+indicative single runs — re-measure locally with the ignored
+`scale_timing_report` test:
+`cargo test --release --locked scale_timing_report -- --ignored --nocapture`,
+plus a Node script over the `--target nodejs` package). Pre-change
+native baselines on the same harness were FFT 784 ms @8,000,
+rolling features 384 ms @4,000 full window, and MI 35/220 ms
+@1,600/4,000 rows; the post-change figures are:
+
+| Call | Native release | Node WASM (`--target nodejs`) |
+| --- | --- | --- |
+| `dominant_fft_series` n=1,000 / 8,000 / 100,007 / 262,144 | 11.8 ms / 2.1 ms / 33.9 ms / 80.4 ms (n=8,000 was 784 ms pre-change) | — / 3.8 ms / 44.9 ms @100,000 / — |
+| `rolling_features_series` n=4,000 full window (Σw≈8.0M) | 168 ms (384 ms pre-change) | 334 ms |
+| `rolling_features_series` n=100,000, ~100-sample windows (Σw≈10M) | 232 ms | 302 ms |
+| `feature_selection_series` MI 1,600×2 / 4,000×2 | 27 ms / 184 ms (35/220 ms pre-change) | 66 ms / 239 ms |
+| Holt-Winters n=444 / 2,000 / 5,000 (smooth series, early convergence) | 1.7 / 5.9 / 16.5 ms | 3.8 / 6.2 ms / — |
+
+At the budget caps the worst accepted calls are therefore on the
+order of a few hundred milliseconds in Node WASM on this machine
+(slower devices proportionally more); over-budget calls fail after
+an `O(n)` shape/window scan, not after the heavy computation. The
+golden fixtures (≤468 samples) are far below every budget and are
+unaffected.
 
 ## 3. Per-function Python reference and tolerances
 

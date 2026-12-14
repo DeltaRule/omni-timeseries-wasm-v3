@@ -199,7 +199,8 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   through fresh calls for selection. Rust is the third
   implementation: direct formulas, a Householder-QR ADF solve
   with ported MacKinnon tables, a normal CDF via the incomplete
-  gamma function, a direct DFT, and a Kraskov MI estimator that
+  gamma function, a DFT (direct at/below 1,024 samples, Bluestein
+  FFT above), and a Kraskov MI estimator that
   replicates scikit-learn's `random_state=42` MT19937 jitter draws
   (legacy polar Gaussian, row-major then target order) — without
   the jitter the neighbour counts on quantised real series differ

@@ -19,6 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONTRACT = ROOT / "docs" / "data-contract.md"
+API_REFERENCE = ROOT / "docs" / "api-reference.md"
 LIB_RS = (ROOT / "src" / "lib.rs").read_text()
 README = (ROOT / "README.md").read_text()
 NODE_EXAMPLE = (ROOT / "examples" / "node_placeholder.cjs").read_text()
@@ -158,6 +159,17 @@ def test_implementation_enforces_the_contract():
         "InvalidForecastPeriod",
         "ZeroActualValue",
         "ForecastResult",
+        "TooMuchWork",
+        "MAX_FFT_POINTS",
+        "MAX_ROLLING_FEATURE_WINDOW_SAMPLES",
+        "MAX_MUTUAL_INFO_PAIR_VISITS",
+        "MAX_FORECAST_FIT_SAMPLE_VISITS",
+        "fn checked_work(",
+        "fn checked_forecast_fit_work(",
+        "fn fft_power_spectrum(",
+        "fn ses_sse(",
+        "fn holt_sse(",
+        "fn holt_winters_sse(",
     ]:
         assert name in LIB_RS, f"implementation missing: {name}"
 
@@ -211,6 +223,16 @@ def test_rust_tests_cover_the_named_edge_cases():
         "ar_forecast_recovers_perfect_ar2_recurrence",
         "ar_forecast_matches_ols_on_literal_series",
         "forecast_exports_reject_invalid_horizon_order_and_series",
+        "fft_spectrum_matches_direct_dft_for_arbitrary_lengths",
+        "dominant_fft_large_inputs_use_fft_path_with_known_bins",
+        "dominant_fft_large_tie_breaks_to_smallest_bin",
+        "dominant_fft_rejects_inputs_over_point_cap",
+        "median_value_matches_sorted_definition",
+        "rolling_features_reject_window_samples_over_budget",
+        "mutual_info_rejects_pair_visits_over_budget",
+        "optimised_smoothers_reject_fit_work_over_budget",
+        "streaming_sse_matches_collecting_runners",
+        "scale_timing_report",
     ]:
         assert test_name in LIB_RS, f"edge-case test missing: {test_name}"
 
@@ -291,6 +313,40 @@ def test_contract_defines_feature_extraction_and_selection_rules():
         "InvalidFeatureShape",
     ]:
         assert phrase in text, f"contract missing feature phrase: {phrase!r}"
+
+
+def test_contract_defines_work_budgets_and_complexity_limits():
+    text = contract()
+    for phrase in [
+        "Work budgets for super-linear exports",
+        "TooMuchWork",
+        "MAX_FFT_POINTS",
+        "MAX_ROLLING_FEATURE_WINDOW_SAMPLES",
+        "MAX_MUTUAL_INFO_PAIR_VISITS",
+        "MAX_FORECAST_FIT_SAMPLE_VISITS",
+        "16,000,000",
+        "40,000,000",
+        "Bluestein",
+        "scale_timing_report",
+    ]:
+        assert phrase in text, f"contract missing work-budget phrase: {phrase!r}"
+    # The same limits are stated in the README and the API reference
+    # so the three documents cannot drift apart on the numbers.
+    for name, doc in [
+        ("README.md", " ".join(README.split())),
+        ("api-reference.md", " ".join(API_REFERENCE.read_text().split())),
+    ]:
+        for phrase in [
+            "TooMuchWork",
+            "MAX_FFT_POINTS",
+            "MAX_ROLLING_FEATURE_WINDOW_SAMPLES",
+            "MAX_MUTUAL_INFO_PAIR_VISITS",
+            "MAX_FORECAST_FIT_SAMPLE_VISITS",
+            "16,000,000",
+            "40,000,000",
+            "scale_timing_report",
+        ]:
+            assert phrase in doc, f"{name} missing work-budget phrase: {phrase!r}"
 
 
 def test_contract_defines_prediction_rules():

@@ -56,7 +56,10 @@ A series is two flat, equal-length arrays:
 (`downsample_series`, `upsample_series_linear`) allocates one output
 per bucket/grid point and rejects more than `MAX_RESAMPLED_POINTS`
 (1,000,000) points *before* allocating, so an absurd range is a
-catchable error rather than a memory abort (see §9).
+catchable error rather than a memory abort (see §9). The
+super-linear exports carry additional deterministic work budgets
+(§9), also checked before their heavy computation, because a WASM
+call cannot be cancelled once it starts.
 
 ## 3. Validation order and errors
 
@@ -70,7 +73,10 @@ first stage in this order determines the error:
    lag/period counts, ADF regression string, seasonal model string,
    feature/difference lags, feature-matrix shape, selection method
    string, forecast horizon (`InvalidHorizon`/`TooManyForecasts`),
-   and AR order.
+   AR order, and the §9 work budgets (`TooMuchWork`: FFT input size,
+   rolling-feature window samples, mutual-information pair visits,
+   smoother-fit objective visits), each derived from already-validated
+   shape/window counts before the computation it bounds.
 3. **Per-window/range computation** — empty bucket/window, grid point
    out of range, gap too large to bridge, arithmetic overflow,
    non-finite result.
@@ -99,6 +105,7 @@ NaN. Internal types (`SeriesError`, `Aggregation`, `ResampledSeries`,
 | Empty or reversed window (`start >= end`) | **Error** everywhere, including grids and buckets. | `[t, t)` is not a meaningful measurement window in this contract (see §11 for the mapping to library conventions). |
 | Empty window inside a valid series | `count_in_window` returns `0` (counting is defined); mean/min/max/sum/count *aggregates* over it are **errors** (`empty window` / `empty bucket`), never NaN or 0-by-default. | `0` samples is a correct count but an undefined mean; conflating the two would leak NaN-or-zero ambiguity into every output. |
 | Absurd resample size (> 1,000,000 buckets/points) | **Error** (`too many resampled points`) before allocating. | WASM linear-memory protection: a catchable error beats an abort. |
+| Absurd work size for a super-linear export (§9 budgets) | **Error** (`TooMuchWork`, naming the export) before the heavy computation: FFT `n > 1,000,000`, rolling-feature total window samples `> 16,000,000`, mutual-information pair visits `> 40,000,000`, smoother-fit visits `> 40,000,000`. | WASM calls are synchronous/uncancellable: an unbounded quadratic call freezes the page for seconds-to-minutes, while a pre-check turns it into a catchable error the caller can handle by splitting/downsampling upstream. |
 
 Two naming clarifications:
 
@@ -160,7 +167,9 @@ per input sample (same length, aligned with the input timestamps):
   call** with a non-finite-result error: output is all finite values
   or no output. Cost is O(log n) search plus the total window sizes —
   correctness and determinism over streaming cleverness for this core
-  primitive.
+  primitive. (`rolling_features_series` measures exactly that total
+  with an O(n) pre-scan and budgets it — §9/§10.2; the mean/std
+  primitives themselves carry no work budget.)
 
 This is deliberately *not* pandas-style count-based rolling (§11).
 
@@ -250,6 +259,41 @@ grid of §8.2.
   back with checked conversions. Gaps/counts returned to JS are
   checked through `u32` conversion. Nothing silently wraps, saturates,
   or truncates.
+
+### Work budgets for super-linear exports
+
+Four exports are super-linear in their input shape and are bounded
+by deterministic work budgets checked from shape/window counts
+*before* the heavy computation (`TooMuchWork { operation, work,
+limit }`, validation stage 2 in §3). The budgets exist because WASM
+calls run synchronously to completion — there is no cancellation —
+so an unbounded quadratic call is a frozen tab, not a slow answer.
+Budgets are work *units* in each operation's natural counting, not
+wall-clock guesses, and are identical on every platform:
+
+| Export / stage | Work units | Limit (constant) |
+| --- | --- | --- |
+| `dominant_fft_series` | input samples `n` | 1,000,000 (`MAX_FFT_POINTS`) |
+| `rolling_features_series` | `sum_i window_size_i` over all anchors | 16,000,000 (`MAX_ROLLING_FEATURE_WINDOW_SAMPLES`) |
+| `feature_selection_series` with `"mutual_info"` | `n_features * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
+| SES/Holt/Holt-Winters fits | `starts * evaluations_per_start * n` worst-case objective visits | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
+
+The implied per-model sample ceilings for the optimised smoothers
+are SES `n <= 26,666` (3 starts × 500 evaluations), Holt
+`n <= 10,000` (4 × 1,000), and Holt-Winters `n <= 5,000` (4 × 2,000);
+typical fits converge far below the evaluation caps, so the budget
+bounds the worst case, not the typical fit. Optimisations that keep
+these budgets honest without changing any result: the FFT is a
+Bluestein `O(n log n)` convolution above 1,024 samples (§10.2), the
+rolling median uses linear-time selection instead of sorting,
+mutual-information pair differences are computed once and reused,
+and the smoother objectives stream their SSE accumulations instead
+of allocating a fitted vector per evaluation (§10.3). Measured
+timings at scale (native release and Node WASM) are recorded in
+`docs/api-reference.md` §2.6, reproducible with the ignored local
+`scale_timing_report` test
+(`cargo test --release --locked scale_timing_report -- --ignored --nocapture`);
+there is deliberately no CI bench service (owner non-goal).
 
 ## 10. Exported API under this contract
 
@@ -388,9 +432,16 @@ then independently in Rust and in the pytest recomputation.
   (`adjusted=False` restricted to the window; `0.0` when `m < 2` or
   the window is constant, so every row stays finite). The call is
   atomic like the rolling mean (an overflowing window sum errors
-  the whole call), and matrices are capped at
+  the whole call), matrices are capped at
   `MAX_FEATURE_ENTRIES` (1,000,000 entries, checked before
-  allocating; same for lag features).
+  allocating; same for lag features), and the total window samples
+  over all anchors are budgeted at
+  `MAX_ROLLING_FEATURE_WINDOW_SAMPLES` (16,000,000; §9) from an
+  `O(n)` two-pointer pre-scan before any window is evaluated. The
+  median is found by linear-time selection (same middle value(s) as
+  sorting), and the std/slope/autocorrelation share one
+  shifted/scaled parameterisation per window without materialising
+  centred copies — identically valued, fewer passes.
 - **Differencing.** `differenced_series(ts, x, lag)` returns
   `x_t − x_{t−lag}` for `t = lag..n−1` (`lag = 1`: ordinary first
   difference), finite-checked per term (opposite extremes error).
@@ -404,7 +455,9 @@ then independently in Rust and in the pytest recomputation.
   the full series, or a ranking fitted on all rows, must not be fed
   back as a per-row predictor/validator for those same rows without
   a walk-forward/time-split refit (selection bias is leakage too).
-- **Dominant FFT.** For `n >= 2` non-constant `x`, with centred
+- **Dominant FFT.** For `2 <= n <= MAX_FFT_POINTS` (1,000,000;
+  above it `TooMuchWork` before allocating — §9) non-constant `x`,
+  with centred
   `c_t = x_t − mean(x)`, power is the raw (unnormalised)
   periodogram `P_k = |Σ_t c_t·e^(−2πikt/n)|²` for
   `k = 1..=⌊n/2⌋` (DC excluded; the NumPy/SciPy `rfft` scaling).
@@ -412,7 +465,15 @@ then independently in Rust and in the pytest recomputation.
   bin — ties to the smallest bin (deterministic) — with
   `period = n/k` observations and `frequency = k/n` cycles per
   observation. Constant/single-point series error
-  (`ZeroVariance`/`InsufficientSamples`).
+  (`ZeroVariance`/`InsufficientSamples`). Computation is the direct
+  DFT for `n <= 1,024` (historical arithmetic, bit-identical) and a
+  Bluestein chirp-convolution FFT (`O(n log n)`, arbitrary `n`)
+  above it — the same DFT, the same scaling and tie-break (on the
+  FFT path, powers within 1e-9 relative count as ties, so exact
+  mathematical ties still resolve to the smallest bin), verified
+  against the direct definition and the NumPy `rfft` golden
+  fixtures (FFT-path cases at n=10,000/10,007 plus an exact
+  two-component tie in the unit tests).
 - **Feature selection input.** `feature_selection_series(features,
   target, n_features, method)` takes the flat row-major matrix
   (`len(features) = len(target) × n_features`, else
@@ -446,7 +507,13 @@ then independently in Rust and in the pytest recomputation.
   harness's fixed choice): omitting the jitter changes boundary
   counts on quantised real data and shifts MI by ~1e-2, far above
   the golden tolerance, so the jitter is part of the fixed
-  estimator definition here.
+  estimator definition here. The brute-force estimator visits
+  `n_features * rows^2` ordered pairs, budgeted at
+  `MAX_MUTUAL_INFO_PAIR_VISITS` (40,000,000; §9) before any column
+  is copied or scored; the other three methods are linear and
+  unbudgeted. Pair differences are computed once per point and
+  reused for both the radius selection and the marginal counts
+  (identical differences and counts).
 - **Ranking (deterministic tie-breaking).** Output is flat
   `[scores (n_features), ranking (n_features as f64)]`: signed
   scores in feature order (correlations stay signed), and
@@ -562,7 +629,15 @@ string), then the model's sample domain, then fitting.
   fit — i.e. the Rust optimiser reaches essentially the same
   optimum through a different search (see
   `docs/verification-harness.md` for the full measured table).
-  Cost is `O(starts · evaluations · n)` per fit.
+  Cost is `O(starts · evaluations · n)` per fit, bounded before
+  optimisation by `MAX_FORECAST_FIT_SAMPLE_VISITS` (40,000,000
+  worst-case objective visits; §9 — SES `n <= 26,666`, Holt
+  `n <= 10,000`, Holt-Winters `n <= 5,000`). The objective
+  evaluations stream the SSE accumulation through the same
+  recurrences the fitted-value runners use (identical terms, order,
+  and invalid-state `+∞` mapping, pinned by an equivalence test)
+  instead of allocating a fitted vector — and, for Holt-Winters, a
+  seasonal clone — per evaluation.
 - **AR(p) by conditional OLS** (`order >= 1` selectable; more
   regression observations than the `p + 1` parameters required,
   design capped at `MAX_DESIGN_ENTRIES`): regress `y_t` on
