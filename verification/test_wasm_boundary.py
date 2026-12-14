@@ -3,7 +3,7 @@
 These tests need no Rust/WASM toolchain: they assert that ``Cargo.toml``
 declares the ``cdylib``+``rlib`` crate with only the pinned
 ``wasm-bindgen`` dependency, that ``src/lib.rs`` exports the small typed
-placeholder surface over flat inputs with private internal types and
+placeholder + data-contract surface over flat inputs with private internal types and
 ``Result`` at the boundary (and no ``unwrap``/panic outside tests), that
 a runnable JS example exercises the exports end-to-end, and that the
 README documents the native + ``--node`` pipelines and the recorded
@@ -49,6 +49,15 @@ def test_exports_are_the_small_typed_flat_surface():
         "pub fn placeholder_count_in_window(",
         "start_ms: i64",
         "end_ms: i64",
+        "pub fn largest_gap_ms(timestamps_ms: &[i64]) -> Result<i64, JsValue>",
+        "pub fn count_gaps_over_ms(",
+        "threshold_ms: i64",
+        "pub fn rolling_mean_series(",
+        "window_ms: i64",
+        "pub fn downsample_series(",
+        "pub fn upsample_series_linear(",
+        "aggregation: &str",
+        "max_gap_ms: i64",
     ]:
         assert signature in LIB_RS, f"exported signature missing: {signature}"
     # Every fallible export returns Result at the boundary.
@@ -56,11 +65,16 @@ def test_exports_are_the_small_typed_flat_surface():
         "placeholder_summary",
         "placeholder_mean",
         "placeholder_count_in_window",
+        "largest_gap_ms",
+        "count_gaps_over_ms",
+        "rolling_mean_series",
+        "downsample_series",
+        "upsample_series_linear",
     ]
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", LIB_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 4
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 9
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -69,7 +83,13 @@ def test_internal_types_stay_private_and_boundary_never_panics():
     assert "pub struct" not in code
     assert "pub enum" not in code
     assert "pub trait" not in code
-    for internal in ["SeriesError", "SeriesSummary", "SummaryMode"]:
+    for internal in [
+        "SeriesError",
+        "SeriesSummary",
+        "SummaryMode",
+        "Aggregation",
+        "ResampledSeries",
+    ]:
         assert f"enum {internal}" in code or f"struct {internal}" in code
     # Non-panicking boundary: no unwrap/expect/panic macros in production code.
     for forbidden in [".unwrap()", ".expect(", "panic!(", "todo!(", "unimplemented!("]:
@@ -84,6 +104,11 @@ def test_js_example_calls_exports_end_to_end():
         "placeholder_summary",
         "placeholder_mean",
         "placeholder_count_in_window",
+        "largest_gap_ms",
+        "count_gaps_over_ms",
+        "rolling_mean_series",
+        "downsample_series",
+        "upsample_series_linear",
     ]:
         assert name in script, name
     # i64 epoch-ms values must cross the JS boundary as bigint.
@@ -107,5 +132,5 @@ def test_readme_documents_pipelines_and_release_size():
     # Release artefact size is recorded (value itself is re-measured
     # per README instructions, so only its presence/shape is pinned here).
     assert re.search(r"time_series_wasm_v3_bg\.wasm` is \*\*\d[\d,]* bytes\*\*", README)
-    assert "53,703 bytes" in README
+    assert "65,761 bytes" in README
     assert "BigInt64Array" in README
