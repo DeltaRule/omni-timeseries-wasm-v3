@@ -198,6 +198,71 @@ and its error messages in `src/lib.rs`, with still only the single `wasm-bindgen
 dependency. Re-record this figure (and `DOCKER.md`) whenever the
 exports or pins change.
 
+## Browser demo
+
+A minimal, dependency-free static page (`demo/`: plain HTML/CSS/JS, no
+framework and no chart library) exercises the exported API end-to-end in a
+real browser, served from the WASM build output itself. Build it and serve
+the package over HTTP (WASM cannot be fetched from `file://` pages):
+
+```sh
+./demo/build.sh
+python3 -m http.server 8000 --directory pkg
+# then open http://localhost:8000/
+```
+
+`demo/build.sh` runs `wasm-pack build --release --locked --target web`
+into `pkg/` and copies `demo/index.html`, `demo/styles.css`,
+`demo/demo.js`, and `demo/air_passengers.csv` next to the generated
+`time_series_wasm_v3.js` / `time_series_wasm_v3_bg.wasm`, so `pkg/` is
+servable as-is (the Docker image's `pkg/` carries the same files; see
+`DOCKER.md`). The page loads one bundled real dataset —
+`demo/air_passengers.csv`, byte-identical to the canonical
+`verification/fixtures/air_passengers.csv` (AirPassengers monthly totals,
+1949–1960; provenance/licence in the fixture JSON) — and then runs, all
+locally in WASM:
+
+- **Analysis**: `descriptive_stats_series` (population moments) and
+  `augmented_dickey_fuller_series` (lag 4, regression `"c"`), rendered as
+  tables. Checkable anchors from the golden fixture: count 144, mean
+  280.30, ADF statistic −0.986.
+- **Feature selection**: `lag_features_series` (past-only lags 1–12) +
+  `feature_selection_series` with a method selector
+  (`pearson`/`spearman`/`f_regression`/`mutual_info`), ranked best-first
+  in a table (Pearson puts lag 12 first, score 0.991, as in the golden
+  fixture).
+- **Prediction**: a forecast export (selector: Holt-Winters
+  additive/multiplicative, seasonal-naive, AR(3), SES, Holt — the golden
+  parameters) fitted on the first 120 months only, mirroring the golden
+  train/test split. The chart is inline SVG drawn by `demo.js` (solid =
+  observed, dashed = forecast over the held-out 1959–1960 months, dotted =
+  train/test split; never colour alone), and the metrics table shows the
+  WASM training metrics from the flat `[forecasts, mae, rmse, mape]`
+  output alongside held-out metrics scored in the page, which never
+  entered the fit.
+- **Error handling**: a *Run invalid-input checks* button (also run on
+  load) makes deliberately invalid calls — empty input, duplicate
+  timestamps, a NaN value, selection method `"kendall"`, horizon 0 — and
+  displays each caught error verbatim; the page demonstrably keeps
+  running afterwards because the boundary returns `Result`, never aborts.
+- **Artefact size**: the page fetches the `.wasm` bytes itself, passes
+  them to the loader, and displays the measured size and SHA-256 (via
+  SubtleCrypto where the origin allows it, with a fallback label) next
+  to `crate_version()` — compare the recorded release figure above
+  (`time_series_wasm_v3_bg.wasm` is **214,087 bytes**).
+
+With JavaScript disabled the page still explains the demo and points at
+this README/`examples/node_placeholder.cjs`. Timestamps cross the
+boundary as `BigInt64Array` exactly as in the Node example.
+`demo/demo.js` keeps its pure logic (CSV parsing, time split, metrics,
+export wrappers, SVG builder) DOM-free behind an injected WASM module,
+so it is tested without a browser by `node --test demo/demo.test.mjs`
+(stub WASM, deterministic) and statically by
+`python3 -m pytest verification/test_browser_demo.py -q` (file/ID/export
+wiring, dataset-vs-fixture identity, build-script and Docker packaging,
+README commands). Serving the page and reading the rendered tables
+remains the manual real-browser check.
+
 Agent skills for this project (found via `omni-skill-search`, with the
 re-search procedure for future topics) are recorded in
 [docs/project-skills.md](docs/project-skills.md).
@@ -233,6 +298,8 @@ wasm-pack test --node
 wasm-pack build --release --locked --target web
 wasm-pack build --release --locked --target nodejs --out-dir pkg
 node examples/node_placeholder.cjs   # Rust -> WASM -> JS end-to-end call
+node --test demo/demo.test.mjs       # browser demo pure-logic tests (stub WASM)
+python3 -m pytest verification/test_browser_demo.py -q   # browser demo static checks
 python3 -m pytest verification/ -q
 ```
 

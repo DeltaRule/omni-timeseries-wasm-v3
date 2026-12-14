@@ -270,6 +270,8 @@ asserted beyond the loose pytest bounds.
 | `wasm-pack test --node` | WASM golden cases at 1e-6 (fixtures embedded, no network) | ~40 s first compile, seconds after |
 | `python3 -m pytest verification/test_golden_fixtures.py -q` | Fixture integrity, provenance, seeded-series pin, independent recomputation (incl. statsmodels smoother/ARIMA fits) | ~4 s |
 | `python3 -m pytest verification/ -q` | Whole Python suite (includes the above) — the pre-push hook | a few seconds |
+| `node --test demo/demo.test.mjs` | Browser-demo pure logic (CSV parsing, time split, metrics, export wrappers, SVG chart) against a stub WASM module; no build needed | <1 s |
+| `python3 -m pytest verification/test_browser_demo.py -q` | Browser-demo static wiring (HTML ids ↔ JS, exported API, dataset identity with the AirPassengers fixture, build/Docker packaging) plus the Node core tests above when Node is present | <1 s |
 | `.venv-verification/bin/python verification/generate_fixtures.py` | Regenerate fixtures (network; review the diff) | a few seconds |
 
 The fast `cargo-test` pre-commit hook already runs the native golden

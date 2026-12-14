@@ -17,6 +17,7 @@ that returned no match, so later tickets do not redo dead-end queries.
 | `timeseries-analysis` | `timeseries analysis` | The time axis, windowing, gap/duplicate policy, edge cases |
 | `rust-code-quality` | `rust code quality` | `Result` modelling, `unwrap` discipline, fmt/clippy baseline |
 | `automated-testing` | `automated testing` | Deterministic tests, happy/edge/failure paths |
+| `website-design` | `website design` | Accessible, responsive browser demo page wired to the real WASM exports |
 
 ## `rust-wasm`
 
@@ -137,6 +138,43 @@ pre-commit setup — there is intentionally no CI workflow, see
   `python3 -m pytest verification/ -q` for the verification harness.
   List the commands that run new tests and their expected runtime in
   the change that adds them.
+
+## `website-design`
+
+Design and build clear, accessible, responsive web pages and interactive
+demos for a project. Found by `omni-skill-search "website design"` for
+the browser-demo ticket and loaded before implementing the page in
+`demo/`. Applied to the demo as follows:
+
+- **user goal first** — one bundled real dataset (AirPassengers) and, in
+  under a minute, visible analysis, feature-selection, and prediction
+  results, plus the caught-error table and the measured artefact size.
+- **semantics first** — `header`/`main`/`footer` landmarks, a single
+  `h1` then `h2` sections, real `<select>`/`<button>` controls in a
+  `<form>`, tables with captions for every result set, and an
+  `aria-live` status region; the chart SVG carries `role="img"`, a
+  label, and a `<title>`, with the metrics also in a table.
+- **responsive, dependency-light** — plain HTML/CSS/JS with system
+  fonts, a fluid layout with horizontally scrolling tables and a
+  narrow-viewport breakpoint; no framework, CDN, or chart library
+  (inline SVG; actual vs forecast differ by dash pattern, not colour
+  alone), and strong `:focus-visible` outlines.
+- **progressive JavaScript** — with JS disabled/noscript the page still
+  explains the demo and points at the README/Node example; the live
+  results are wired to the real WASM exports and the sample dataset is
+  labelled with its provenance in the page.
+- **verification** — the pure demo logic is unit-tested under Node
+  (`demo/demo.test.mjs`), the HTML/JS wiring is checked statically
+  (`verification/test_browser_demo.py`, including an HTML-id ↔
+  `getElementById` cross-check), and the built page was exercised
+  end-to-end over a local HTTP server during development. A keyboard
+  pass uses native Tab/Enter/Space on the real controls.
+
+`omni-skill-search "ui design review"` also returns `ui-design-review`,
+but it was **not** adopted for this change: that skill reviews rendered
+UI from screenshots, and the demo ticket only calls for it "if a visual
+review is requested" — none was requested here, so no screenshot review
+was performed; `website-design` governed the build instead.
 
 ## Searches that returned no match
 
