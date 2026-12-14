@@ -1,0 +1,111 @@
+"""Static checks for the typed, non-panicking WASM boundary.
+
+These tests need no Rust/WASM toolchain: they assert that ``Cargo.toml``
+declares the ``cdylib``+``rlib`` crate with only the pinned
+``wasm-bindgen`` dependency, that ``src/lib.rs`` exports the small typed
+placeholder surface over flat inputs with private internal types and
+``Result`` at the boundary (and no ``unwrap``/panic outside tests), that
+a runnable JS example exercises the exports end-to-end, and that the
+README documents the native + ``--node`` pipelines and the recorded
+release artefact size.
+Run with:  python3 -m pytest verification/test_wasm_boundary.py
+"""
+
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CARGO_TOML = (ROOT / "Cargo.toml").read_text()
+LIB_RS = (ROOT / "src" / "lib.rs").read_text()
+README = (ROOT / "README.md").read_text()
+JS_EXAMPLE = ROOT / "examples" / "node_placeholder.cjs"
+
+
+def production_code() -> str:
+    """`src/lib.rs` with the `#[cfg(test)]` modules stripped off."""
+    return LIB_RS.split("#[cfg(test)]", 1)[0]
+
+
+def test_crate_types_and_single_pinned_dependency():
+    assert 'crate-type = ["cdylib", "rlib"]' in CARGO_TOML
+    deps = re.search(
+        r"(?m)^\[dependencies\]\n(?P<body>.*?)(?=^\[|\Z)", CARGO_TOML, re.S
+    )
+    assert deps, "[dependencies] section not found"
+    pinned = re.findall(r"(?m)^([A-Za-z0-9_-]+)\s*=", deps.group("body"))
+    # No heavy dependencies: the scaffold ships wasm-bindgen alone.
+    assert pinned == ["wasm-bindgen"], pinned
+    assert re.search(r'(?m)^wasm-bindgen = "=0\.2\.130"$', CARGO_TOML)
+
+
+def test_exports_are_the_small_typed_flat_surface():
+    for signature in [
+        "pub fn crate_version() -> String",
+        "pub fn placeholder_summary(",
+        "timestamps_ms: &[i64]",
+        "values: &[f64]",
+        "options: &str",
+        "pub fn placeholder_mean(values: Vec<f64>) -> Result<f64, JsValue>",
+        "pub fn placeholder_count_in_window(",
+        "start_ms: i64",
+        "end_ms: i64",
+    ]:
+        assert signature in LIB_RS, f"exported signature missing: {signature}"
+    # Every fallible export returns Result at the boundary.
+    fallible = [
+        "placeholder_summary",
+        "placeholder_mean",
+        "placeholder_count_in_window",
+    ]
+    for name in fallible:
+        assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", LIB_RS, re.S), name
+    # Anchored attribute lines only (the crate doc mentions the attribute).
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 4
+
+
+def test_internal_types_stay_private_and_boundary_never_panics():
+    code = production_code()
+    # No internal type is part of the public (native or JS) surface.
+    assert "pub struct" not in code
+    assert "pub enum" not in code
+    assert "pub trait" not in code
+    for internal in ["SeriesError", "SeriesSummary", "SummaryMode"]:
+        assert f"enum {internal}" in code or f"struct {internal}" in code
+    # Non-panicking boundary: no unwrap/expect/panic macros in production code.
+    for forbidden in [".unwrap()", ".expect(", "panic!(", "todo!(", "unimplemented!("]:
+        assert forbidden not in code, f"forbidden in production code: {forbidden}"
+
+
+def test_js_example_calls_exports_end_to_end():
+    assert JS_EXAMPLE.is_file(), "examples/node_placeholder.cjs is missing"
+    script = JS_EXAMPLE.read_text()
+    for name in [
+        "crate_version",
+        "placeholder_summary",
+        "placeholder_mean",
+        "placeholder_count_in_window",
+    ]:
+        assert name in script, name
+    # i64 epoch-ms values must cross the JS boundary as bigint.
+    assert "1700000000000n" in script
+    assert "BigInt64Array" in script
+    # The catchable-error path is demonstrated, not just the happy path.
+    assert "assert.throws" in script
+    assert "empty input" in script
+
+
+def test_readme_documents_pipelines_and_release_size():
+    for command in [
+        "cargo test --locked",
+        "cargo clippy --locked --all-targets -- -D warnings",
+        "wasm-pack test --node",
+        "wasm-pack build --release --locked --target web",
+        "wasm-pack build --release --locked --target nodejs",
+        "node examples/node_placeholder.cjs",
+    ]:
+        assert command in README, command
+    # Release artefact size is recorded (value itself is re-measured
+    # per README instructions, so only its presence/shape is pinned here).
+    assert re.search(r"time_series_wasm_v3_bg\.wasm` is \*\*\d[\d,]* bytes\*\*", README)
+    assert "53,703 bytes" in README
+    assert "BigInt64Array" in README

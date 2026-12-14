@@ -26,9 +26,13 @@ Build, export, and test Rust code compiled to WebAssembly with
 - **wasm-bindgen surface** — export a small, typed surface with
   `#[wasm_bindgen]` and keep internal types private. Accept flat,
   copyable inputs (`&[f64]`, `Vec<f64>`, `&str`) at the boundary where
-  practical and document allocations. The current export is only the
-  placeholder `crate_version` in `src/lib.rs`; the time-series functions
-  are added alongside it.
+  practical and document allocations. The current exports in
+  `src/lib.rs` are the placeholder `crate_version` plus
+  `placeholder_summary` (`&[i64]`, `&[f64]`, `&str`),
+  `placeholder_mean` (`Vec<f64>`), and `placeholder_count_in_window`
+  (`&[i64]`, scalar `i64` bounds) — all returning `Result` at the
+  boundary, with internal types private; the real time-series functions
+  are added alongside them.
 - **cdylib+rlib** — `[lib] crate-type = ["cdylib", "rlib"]` in
   `Cargo.toml`: `wasm-pack` builds the `cdylib` for WebAssembly while
   native unit tests keep working through the `rlib` type.
@@ -37,9 +41,10 @@ Build, export, and test Rust code compiled to WebAssembly with
   (`cargo test --locked`); test any browser glue manually.
 - **size budget** — check the release artefact size with
   `wasm-pack build --release --locked --target web` and avoid pulling
-  heavy dependencies into the crate. The recorded baseline (13,747 B
-  for `time_series_wasm_v3_bg.wasm`) and how to re-record it are in
-  [`DOCKER.md`](../DOCKER.md).
+  heavy dependencies into the crate (currently only
+  `wasm-bindgen = "=0.2.130"`). The recorded baseline (53,703 B
+  for `time_series_wasm_v3_bg.wasm`, measured 2026-12-14) and how to
+  re-record it are in [`DOCKER.md`](../DOCKER.md) and `README.md`.
 - Keep panics at the boundary: fallible operations return `Result`
   instead of aborting (see also `rust-code-quality` below).
 
