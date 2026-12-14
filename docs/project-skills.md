@@ -58,7 +58,7 @@ Build, export, and test Rust code compiled to WebAssembly with
 - **size budget** — check the release artefact size with
   `wasm-pack build --release --locked --target web` and avoid pulling
   heavy dependencies into the crate (currently only
-  `wasm-bindgen = "=0.2.130"`). The recorded baseline (214,087 B
+  `wasm-bindgen = "=0.2.130"`). The recorded baseline (214,104 B
   for `time_series_wasm_v3_bg.wasm`, measured 2026-12-14) and how to
   re-record it are in [`DOCKER.md`](../DOCKER.md) and `README.md`.
 - Keep panics at the boundary: fallible operations return `Result`

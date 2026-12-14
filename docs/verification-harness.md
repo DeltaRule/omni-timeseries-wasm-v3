@@ -121,7 +121,7 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   forecast horizon, AR order leaving no residual degrees of freedom).
   Expected floats are stored at full `repr` precision — never rounded.
 
-Comparison rule everywhere (Rust and pytest):  
+Comparison rule everywhere (Rust and pytest):
 `|actual - expected| <= absolute + relative * |expected|`, with
 `1e-8` for native Rust, `1e-6` for the WASM Rust test, and `1e-9`
 for the Python recomputation against the fixture (tighter, because

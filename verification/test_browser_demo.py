@@ -229,7 +229,7 @@ def test_readme_documents_how_to_build_serve_and_test_the_demo():
         "demo/air_passengers.csv",
         "node --test demo/demo.test.mjs",
         "python3 -m pytest verification/test_browser_demo.py",
-        "214,087 bytes",
+        "214,104 bytes",
     ]:
         assert snippet in README, snippet
 

@@ -3624,15 +3624,27 @@ fn compute_ar_forecast(
     if order == 0 {
         return Err(SeriesError::InvalidOrder { order });
     }
+    let n = values.len();
+    // Domain-check the order in u64 space before converting to usize:
+    // on wasm32 `usize` is 32-bit, so `order = u32::MAX` overflowed
+    // `p + 1` into a misleading ArithmeticOverflow instead of the
+    // insufficient-observations error every smaller oversized order
+    // (and the native 64-bit build) already returned. An order at or
+    // beyond the observation count leaves no regression rows at all.
+    let order_wide = u64::from(order);
+    let n_wide = u64::try_from(n).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    if order_wide >= n_wide {
+        return Err(SeriesError::InsufficientObservations {
+            observations: 0,
+            // Saturates at usize::MAX on 32-bit targets, where
+            // u32::MAX + 1 parameters cannot be represented.
+            parameters: usize::try_from(order_wide + 1).unwrap_or(usize::MAX),
+        });
+    }
+    // Now order < n, so both conversions below are exact on every target.
     let p = usize::try_from(order).map_err(|_| SeriesError::ArithmeticOverflow)?;
     let parameters = p.checked_add(1).ok_or(SeriesError::ArithmeticOverflow)?;
-    let n = values.len();
-    let observations = n
-        .checked_sub(p)
-        .ok_or(SeriesError::InsufficientObservations {
-            observations: 0,
-            parameters,
-        })?;
+    let observations = n - p;
     if observations <= parameters {
         return Err(SeriesError::InsufficientObservations {
             observations,
@@ -6091,6 +6103,25 @@ mod tests {
                 parameters: 6
             })
         );
+        // Orders at/past the series length leave no regression rows.
+        assert_eq!(
+            compute_ar_forecast(&timestamps, &values, 10, 1),
+            Err(SeriesError::InsufficientObservations {
+                observations: 0,
+                parameters: 11
+            })
+        );
+        // u32::MAX must give the same domain error, never an
+        // ArithmeticOverflow from `order + 1` on a 32-bit target
+        // (wasm32 `usize`); the reported parameter count saturates
+        // there because u32::MAX + 1 does not fit.
+        assert_eq!(
+            compute_ar_forecast(&timestamps, &values, u32::MAX, 1),
+            Err(SeriesError::InsufficientObservations {
+                observations: 0,
+                parameters: usize::try_from(u64::from(u32::MAX) + 1).unwrap_or(usize::MAX),
+            })
+        );
         // A constant series has collinear AR regressors.
         let constant_timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
         assert_eq!(
@@ -6108,6 +6139,148 @@ mod tests {
         assert_eq!(
             compute_seasonal_naive_forecast(&[], &[], 1, 0),
             Err(SeriesError::EmptyInput)
+        );
+    }
+
+    #[test]
+    fn extreme_u32_parameters_are_domain_errors_not_overflows() {
+        // Every u32 parameter at its maximum must be rejected by the
+        // operation's own domain check (before any allocation sized by
+        // it), identically on 64-bit native and 32-bit wasm targets —
+        // never an ArithmeticOverflow and never a panic/abort.
+        let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+        let values: Vec<f64> = (1..=8).map(f64::from).collect();
+        assert_eq!(
+            compute_autocorrelation(&timestamps, &values, u32::MAX),
+            Err(SeriesError::LagTooLarge {
+                max_lag: u32::MAX,
+                max_allowed: 7
+            })
+        );
+        assert_eq!(
+            compute_partial_autocorrelation(&timestamps, &values, u32::MAX),
+            Err(SeriesError::LagTooLarge {
+                max_lag: u32::MAX,
+                max_allowed: 4
+            })
+        );
+        assert_eq!(
+            compute_lag_features(&timestamps, &values, u32::MAX),
+            Err(SeriesError::LagTooLarge {
+                max_lag: u32::MAX,
+                max_allowed: 7
+            })
+        );
+        assert_eq!(
+            compute_differenced(&timestamps, &values, u32::MAX),
+            Err(SeriesError::LagTooLarge {
+                max_lag: u32::MAX,
+                max_allowed: 7
+            })
+        );
+        assert_eq!(
+            compute_augmented_dickey_fuller(&timestamps, &values, u32::MAX, "c"),
+            Err(SeriesError::LagTooLarge {
+                max_lag: u32::MAX,
+                max_allowed: 2
+            })
+        );
+        assert_eq!(
+            compute_seasonal_decomposition(&timestamps, &values, u32::MAX, "additive"),
+            Err(SeriesError::InvalidPeriod {
+                period: u32::MAX,
+                observations: 8
+            })
+        );
+        assert_eq!(
+            compute_seasonal_naive_forecast(&timestamps, &values, u32::MAX, 2),
+            Err(SeriesError::InvalidForecastPeriod {
+                period: u32::MAX,
+                observations: 8
+            })
+        );
+        assert_eq!(
+            compute_holt_winters_forecast(&timestamps, &values, u32::MAX, 2, "additive"),
+            Err(SeriesError::InvalidPeriod {
+                period: u32::MAX,
+                observations: 8
+            })
+        );
+        assert_eq!(
+            compute_simple_exponential_smoothing_forecast(&timestamps, &values, u32::MAX),
+            Err(SeriesError::TooManyForecasts {
+                horizon: u32::MAX,
+                limit: MAX_FORECAST_POINTS
+            })
+        );
+        assert_eq!(
+            compute_holt_forecast(&timestamps, &values, u32::MAX),
+            Err(SeriesError::TooManyForecasts {
+                horizon: u32::MAX,
+                limit: MAX_FORECAST_POINTS
+            })
+        );
+    }
+
+    #[test]
+    fn extreme_timestamps_and_values_error_or_stay_finite() {
+        // Full-range i64 anchors/windows are handled in i128: draining
+        // answers are errors or exact finite results, never wraps.
+        let timestamps = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
+        let values = [-1e308, 1e308, 0.0, 1.0, -1.0, 1e308, -1e308];
+        assert_eq!(
+            compute_largest_gap_ms(&[i64::MIN, i64::MAX]),
+            Err(SeriesError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            compute_downsample(&timestamps, &values, i64::MIN, i64::MAX, 1, "mean"),
+            Err(SeriesError::TooManyPoints {
+                count: u128::from(u64::MAX),
+                limit: MAX_RESAMPLED_POINTS
+            })
+        );
+        // Interpolating across the full-range span refuses the gap
+        // instead of wrapping the millisecond difference (the i128
+        // gap 2^64 - 1 is reported exactly).
+        assert_eq!(
+            compute_upsample_linear(
+                &[i64::MIN, i64::MAX],
+                &[-1e308, 1e308],
+                i64::MIN,
+                i64::MAX,
+                i64::MAX,
+                0
+            ),
+            Err(SeriesError::GapTooLarge {
+                index: 1,
+                gap_ms: u128::from(u64::MAX) as i128,
+                max_gap_ms: 0
+            })
+        );
+        // A trailing window anchored at i64::MIN with the widest
+        // window holds only its anchor (the i128 lower bound cannot
+        // underflow); the full extreme series stays finite for the
+        // mean but its rolling population moments overflow.
+        assert_eq!(
+            compute_rolling_mean(&timestamps[..1], &values[..1], i64::MAX),
+            Ok(vec![-1e308])
+        );
+        assert_eq!(
+            compute_rolling_std(&[i64::MIN, i64::MAX], &[-1e308, 1e308], i64::MAX),
+            Ok(vec![0.0, 0.0])
+        );
+        let means = compute_rolling_mean(&timestamps, &values, i64::MAX)
+            .unwrap_or_else(|err| panic!("rolling mean at extremes failed: {err}"));
+        assert_eq!(means.len(), timestamps.len());
+        assert!(means.iter().all(|value| value.is_finite()));
+        assert_eq!(means[0], -1e308);
+        assert_eq!(means[2], 5e307);
+        assert_eq!(means[6], 0.0);
+        // The population moments over opposite extremes overflow
+        // their centred-scaled sums and error atomically.
+        assert_eq!(
+            compute_rolling_std(&timestamps, &values, i64::MAX),
+            Err(SeriesError::NonFiniteResult)
         );
     }
 }
@@ -6394,6 +6567,18 @@ mod wasm_tests {
         with_zero[2] = 0.0;
         assert!(
             holt_winters_forecast_series(&timestamps, &with_zero, 2, 1, "multiplicative").is_err()
+        );
+        // Regression: order = u32::MAX overflowed `order + 1` in a
+        // 32-bit `usize` on this target and surfaced as a misleading
+        // ArithmeticOverflow; it must be the same domain error as
+        // every smaller oversized order (and as on 64-bit native).
+        let error = ar_forecast_series(&timestamps, &values, u32::MAX, 1).unwrap_err();
+        let message = error
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+        assert!(
+            message.starts_with("insufficient observations"),
+            "unexpected AR oversized-order error: {message}"
         );
     }
 
