@@ -1,0 +1,152 @@
+# Project skills
+
+This file is the canonical record of the agent skills chosen for this
+project and how each one applies here. The skills below were found by
+searching skills.sh with `omni-skill-search` during planning (the catalog
+is local to the agent environment; see "Re-search procedure" below for
+how to repeat a search). Load the matching skill before planning,
+implementing, or reviewing work in its area, and update this file in the
+same change whenever a new skill is adopted — including the searches
+that returned no match, so later tickets do not redo dead-end queries.
+
+## Chosen skills at a glance
+
+| Skill | Found by (`omni-skill-search`) | Governs |
+| --- | --- | --- |
+| `rust-wasm` | `rust wasm` | The `wasm-bindgen` surface, crate types, WASM testing, artefact size |
+| `timeseries-analysis` | `timeseries analysis` | The time axis, windowing, gap/duplicate policy, edge cases |
+| `rust-code-quality` | `rust code quality` | `Result` modelling, `unwrap` discipline, fmt/clippy baseline |
+| `automated-testing` | `automated testing` | Deterministic tests, happy/edge/failure paths |
+
+## `rust-wasm`
+
+Build, export, and test Rust code compiled to WebAssembly with
+`wasm-bindgen`. Applied to this crate as follows:
+
+- **wasm-bindgen surface** — export a small, typed surface with
+  `#[wasm_bindgen]` and keep internal types private. Accept flat,
+  copyable inputs (`&[f64]`, `Vec<f64>`, `&str`) at the boundary where
+  practical and document allocations. The current export is only the
+  placeholder `crate_version` in `src/lib.rs`; the time-series functions
+  are added alongside it.
+- **cdylib+rlib** — `[lib] crate-type = ["cdylib", "rlib"]` in
+  `Cargo.toml`: `wasm-pack` builds the `cdylib` for WebAssembly while
+  native unit tests keep working through the `rlib` type.
+- **`wasm-pack test --node`** — run the logic under Node
+  (`wasm-pack test --node`), plus the native equivalents
+  (`cargo test --locked`); test any browser glue manually.
+- **size budget** — check the release artefact size with
+  `wasm-pack build --release --locked --target web` and avoid pulling
+  heavy dependencies into the crate. The recorded baseline (13,747 B
+  for `time_series_wasm_v3_bg.wasm`) and how to re-record it are in
+  [`DOCKER.md`](../DOCKER.md).
+- Keep panics at the boundary: fallible operations return `Result`
+  instead of aborting (see also `rust-code-quality` below).
+
+## `timeseries-analysis`
+
+Design correct timeseries aggregation, windowing, resampling, and gap
+handling. Applied to the time-series API as follows:
+
+- **UTC epoch-ms axis** — define the time axis explicitly as UTC epoch
+  milliseconds (epoch-ms), with an inclusive start and an exclusive end.
+- **half-open windows** — implement windowing as half-open intervals
+  `[start, end)` and test the boundary windows (a sample exactly at
+  `end` belongs to the next window, not this one).
+- **gap/duplicate policy** — handle missing samples and duplicate
+  timestamps deterministically and document the policy. Aggregation is
+  pure per window (count, sum, min, max, mean, plus a documented gap
+  rule); resampling must state whether it aggregates (downsample) or
+  interpolates (upsample) and must never silently invent data.
+- **edge cases** — test with empty input, a single point, all-equal
+  timestamps, and large gaps. Keep floating-point outputs finite and
+  guard division by zero.
+
+The API contract (input shape, window rule, gap policy) and these
+edge-case tests are documented and asserted in the change that
+implements each function.
+
+## `rust-code-quality`
+
+Keep Rust code idiomatic, well-tested, and clean under rustfmt and
+clippy. Applied to every Rust change here:
+
+- **Result modelling** — model errors with `Result` and add context at
+  the source. Prefer clear ownership and borrowing over clones; do not
+  fight the borrow checker with `Rc<RefCell<_>>` unless shared mutation
+  is real. Keep public APIs small, document invariants, and avoid
+  leaking internal types.
+- **no unwrap outside tests** — avoid `unwrap`/`expect` outside tests
+  (and startup invariants).
+- **fmt/clippy baseline** — run `cargo fmt --all` and
+  `cargo clippy --all-targets -- -D warnings`, treating clippy as the
+  review baseline; report the fmt/clippy/test commands run and any
+  remaining warnings. The local pre-commit hooks in
+  `.pre-commit-config.yaml` encode this (`cargo-fmt`,
+  `cargo-clippy` with `-D warnings`).
+- No silent integer truncation: use checked/saturating arithmetic in
+  data paths. Keep modules focused, with many small, clearly named
+  functions over deep nesting.
+
+## `automated-testing`
+
+Add fast, deterministic tests and a check that fails loudly on
+regressions. Applied here as follows (adapted to this repo's local-only
+pre-commit setup — there is intentionally no CI workflow, see
+`README.md`):
+
+- **deterministic tests** — test behaviour and contracts, not private
+  implementation details. Keep tests deterministic: no wall-clock
+  sleeps, no network, no random seeds without a fixed seed. Make
+  failures explain themselves by asserting on the meaningful value.
+- **happy/edge/failure paths** — cover the happy path, each documented
+  edge case, and one failure path for every behaviour change. Prefer a
+  few integration tests over many duplicated unit tests when the
+  boundary is the contract.
+- Wire the suite into the project's existing commands so it runs before
+  merge: `cargo test`, the pre-push `wasm-pack test --node` hook, and
+  `python3 -m pytest verification/ -q` for the verification harness.
+  List the commands that run new tests and their expected runtime in
+  the change that adds them.
+
+## Searches that returned no match
+
+Compound queries can return no match even when a skill exists for each
+part of the topic separately. Recorded no-match searches from planning
+(0 results), and the fallback that worked instead:
+
+| Search | Result | Fallback |
+| --- | --- | --- |
+| `rust wasm time series` | no match (0 results) | Split the topic: `rust wasm` → `rust-wasm`, `timeseries analysis` → `timeseries-analysis` |
+| `docker pre-commit` | no match (0 results) | There is no dedicated Docker skill; `pre-commit` alone returns `automated-testing` (tagged `pre-commit`), and the Docker image is documented in [`DOCKER.md`](../DOCKER.md) |
+| `docker` | no match (0 results) | Re-checked when recording this file; rely on `DOCKER.md` and the pinned `Dockerfile` instead |
+
+A no-match result is not evidence that a topic needs no care — it means
+no catalogued skill covers it, so the ticket text plus the closest
+single-topic skills above govern the work.
+
+## Re-search procedure for future topics
+
+Before planning work on a genuinely new topic, and whenever this file
+does not name a skill for the area:
+
+1. Search the catalog from the shell:
+   `omni-skill-search "<topic>"` (add `--json` for machine-readable
+   output, `--limit N` to widen the result list).
+2. If a compound query returns no match, decompose it into single-topic
+   queries and retry each part (e.g. `rust wasm time series` failed,
+   but `rust wasm` and `timeseries analysis` each succeeded), and try
+   synonyms or tag words from the catalog descriptions.
+3. Load every matching skill that applies (the `skill` tool by skill
+   id) *before* planning, implementing, or reviewing, and follow its
+   checklist. Where a checklist item conflicts with an established repo
+   convention (for example, this repo's local-only pre-commit instead
+   of CI), follow the repo convention and note the adaptation below.
+4. Record the outcome in this file in the same change: the query used,
+   the chosen skill id, why it applies, the concrete rules taken from
+   it, and any no-match searches. Keep superseded entries visible or
+   summarise what replaced them — do not silently delete the record of
+   a dead-end search.
+5. Re-run the search rather than trusting this file blindly: the
+   catalog changes over time, so a topic with no match today may have
+   a skill later.

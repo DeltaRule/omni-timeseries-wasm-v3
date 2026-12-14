@@ -5,6 +5,10 @@ Time series analyser in rust wasm
 Minimal WASM crate scaffold (`src/lib.rs`, exporting `crate_version`) so the
 build pipeline can be verified end-to-end before the time-series API lands.
 
+Agent skills for this project (found via `omni-skill-search`, with the
+re-search procedure for future topics) are recorded in
+[docs/project-skills.md](docs/project-skills.md).
+
 ## Docker
 
 Pinned multi-stage `Dockerfile`: Rust + wasm-pack builder stage, separate
