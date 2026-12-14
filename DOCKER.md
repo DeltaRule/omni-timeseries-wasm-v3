@@ -141,8 +141,8 @@ For comparison, the release artefact measured from a native
 `wasm-pack build --release --locked --target web` with the same pinned
 versions (wasm-pack 0.15.1, re-measured 2026-12-14 after the feature
 exports landed — see `README.md` "Exported API"):
-`time_series_wasm_v3_bg.wasm` is **214,087 bytes** (SHA-256
-`6474d82026c0c881e9425f3f508975b2c02202b5e6da65f77cdc62d95de0a5c6`).
+`time_series_wasm_v3_bg.wasm` is **214,104 bytes** (SHA-256
+`508c1609eb9d21e3395aa014216807348f9f3c92af340d4520bf141b7ef0d8fd`).
 The earlier `crate_version`-only scaffold measured 13,747 bytes, the
 placeholder-only surface 53,703 bytes, and the data-contract surface
 65,761 bytes; the analytics code (descriptive moments, ACF/PACF, ADF
