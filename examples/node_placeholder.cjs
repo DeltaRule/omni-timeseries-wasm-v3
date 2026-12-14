@@ -36,10 +36,15 @@ const {
   placeholder_count_in_window,
   placeholder_mean,
   placeholder_summary,
+  ar_forecast_series,
+  holt_forecast_series,
+  holt_winters_forecast_series,
   rolling_features_series,
   rolling_mean_series,
   rolling_std_series,
   seasonal_decompose_series,
+  seasonal_naive_forecast_series,
+  simple_exponential_smoothing_forecast_series,
   upsample_series_linear,
 } = require("../pkg/time_series_wasm_v3.js");
 
@@ -234,6 +239,48 @@ assert.ok(Math.abs(miSelection[0] - 0.40833333333333344) < 1e-12, "MI col0 vs sk
 assert.ok(Math.abs(miSelection[1] - 0.45) < 1e-12, "MI col1 vs sklearn");
 assert.deepEqual([...miSelection.slice(3)], [1, 0, 2]);
 
+// --- Prediction exports (docs/data-contract.md §10.3) ---
+// Every forecast export returns the flat layout
+// [forecasts (horizon), mae, rmse, mape] with metrics over the
+// model's fitted training window. Fit on a training slice only:
+// the held-out tail must never enter the fit (no leakage, and no
+// scaling is done inside these models).
+const naiveForecast = seasonal_naive_forecast_series(zigTs, zigzag, 2, 4);
+console.log(`seasonal_naive_forecast_series(zigzag, 2, 4) = ${naiveForecast}`);
+assert.deepEqual([...naiveForecast.slice(0, 4)], [4, 6, 4, 6]);
+assert.equal(naiveForecast[4], 1); // mae: every lag-2 error is 1
+assert.equal(naiveForecast.length, 4 + 3);
+
+const sesForecast = simple_exponential_smoothing_forecast_series(tenTs.slice(0, 8), tenVs.slice(0, 8), 2);
+console.log(`simple_exponential_smoothing_forecast_series(1..8, 2) = ${sesForecast}`);
+assert.ok(Math.abs(sesForecast[0] - 8) < 1e-3, "ses ramp forecast at the last level");
+assert.equal(sesForecast.length, 2 + 3);
+
+const holtForecast = holt_forecast_series(tenTs, tenVs, 2);
+console.log(`holt_forecast_series(1..10, 2) = ${holtForecast}`);
+assert.ok(Math.abs(holtForecast[0] - 11) < 1e-6, "holt linear forecast");
+
+const hwSeries = Array.from({ length: 16 }, (_, t) => 20 + t + [-3, -1, 1, 3][t % 4]);
+const hwTs = Array.from({ length: 16 }, (_, i) => BigInt(i * 1000));
+const hwForecast = holt_winters_forecast_series(hwTs, hwSeries, 4, 2, "additive");
+console.log(`holt_winters_forecast_series(..., "additive") = ${hwForecast}`);
+assert.ok(Math.abs(hwForecast[0] - 33) < 1e-6, "holt-winters additive forecast");
+const hwMulTs = Array.from({ length: 16 }, (_, i) => BigInt(i * 1000));
+const hwMulSeries = Array.from({ length: 16 }, (_, t) => [16, 20, 24, 20][t % 4]);
+const hwMulForecast = holt_winters_forecast_series(hwMulTs, hwMulSeries, 4, 2, "multiplicative");
+console.log(`holt_winters_forecast_series(..., "multiplicative") = ${hwMulForecast}`);
+assert.ok(Math.abs(hwMulForecast[0] - 16) < 1e-6, "holt-winters multiplicative forecast");
+
+const arForecast = ar_forecast_series(
+  tenTs,
+  [3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0],
+  2,
+  2,
+);
+console.log(`ar_forecast_series(..., order 2, 2) = ${arForecast}`);
+assert.ok(Math.abs(arForecast[0] - 12.152380952380953) < 1e-9, "ar(2) OLS forecast vs numpy lstsq");
+assert.equal(arForecast.length, 2 + 3);
+
 // Fallible boundary: an empty series is a catchable error, not an abort.
 assert.throws(
   () => placeholder_summary([], [], "summary"),
@@ -301,6 +348,18 @@ assert.throws(
   /invalid feature matrix shape/,
 );
 console.log("feature exports threw catchably (lag/fft/method/shape)");
+
+// Prediction failures are catchable too: zero horizon, a single
+// point for SES, AR order 0, and a zero in a multiplicative
+// Holt-Winters series.
+assert.throws(() => seasonal_naive_forecast_series(tenTs, tenVs, 2, 0), /invalid horizon/);
+assert.throws(() => simple_exponential_smoothing_forecast_series([0n], [1.0], 1), /insufficient samples/);
+assert.throws(() => ar_forecast_series(tenTs, tenVs, 0, 1), /invalid AR order/);
+assert.throws(
+  () => holt_winters_forecast_series(hwTs, hwSeries.map((v, i) => (i === 3 ? 0 : v)), 4, 1, "multiplicative"),
+  /non-positive value/,
+);
+console.log("prediction exports threw catchably (horizon/samples/order/non-positive)");
 
 // And execution demonstrably continues after the caught errors.
 assert.equal(placeholder_mean([4.0]), 4);

@@ -18,7 +18,7 @@ outputs); see `docs/project-skills.md`.
 | Path | Role |
 | --- | --- |
 | `requirements-verification.txt` | Pinned Python environment (harness only; never a runtime dependency of the crate). Every direct and transitive package is `==`-pinned for CPython 3.13. Direct stack: NumPy, SciPy, pandas, scikit-learn, statsmodels (plus matplotlib/requests/pytest used by the Docker `verify` smoke check). |
-| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments/correlations and FFT, scikit-learn `f_regression`/`mutual_info_regression`, and statsmodels `adfuller` where those libraries define the reference statistic. |
+| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments/correlations and FFT, scikit-learn `f_regression`/`mutual_info_regression`, statsmodels `adfuller` where those libraries define the reference statistic, and statsmodels `ExponentialSmoothing` (heuristic initialisation) plus NumPy OLS for the prediction cases (contract §10.3). |
 | `verification/fixtures/<id>.csv` | Dataset on the contract axis: `timestamp_ms,value` rows, period-start UTC epoch ms. |
 | `verification/fixtures/<id>.json` | Provenance/licence manifest, CSV SHA-256, tolerances, and golden cases. |
 | `src/golden_tests.rs` | Rust tests (`#[cfg(test)]`, native **and** `#[wasm_bindgen_test]`): embed the fixtures with `include_str!` and compare every case against the Rust implementations. |
@@ -28,6 +28,12 @@ Three independent implementations must agree: the generator's explicit
 NumPy reference, the pytest recomputation (different library paths:
 pandas `rolling`/`resample` semantics and SciPy interpolation), and
 Rust. A drift in any one fails loudly with the dataset and case id.
+The prediction cases are the documented exception to *exact*
+three-way agreement for the optimised smoothers: the generator and
+pytest both use statsmodels (heuristic initialisation), Rust uses
+its own fixed-initialisation Nelder-Mead optimiser, and agreement is
+asserted by metrics/forecast closeness at per-case tolerances
+instead (contract §10.3, measured table below).
 
 ## Pinned environment (local)
 
@@ -98,11 +104,19 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   (expected object `period/power/bin/frequency`), and
   `feature_selection` (with `method`/`max_lag`; the candidate matrix
   is the past-only lag matrix and the target is the current value;
-  expected object `scores`/`ranking`). Error paths carry
+  expected object `scores`/`ranking`), and the prediction operations
+  `forecast_seasonal_naive` / `forecast_ses` / `forecast_holt` /
+  `forecast_holt_winters` / `forecast_ar` (AirPassengers and CO2
+  fixtures only; with `train_n`/`horizon` and `period`/`order`/
+  `model` as applicable; expected object
+  `forecasts`/`mae`/`rmse`/`mape` over the contract's fitted window,
+  plus top-level `test_metrics` scored against the held-out slice).
+  Error paths carry
   `expect_error` instead of `expected` and must fail with an error
   containing that substring (empty bucket, extrapolation outside the
   observed range, gap exceeding `max_gap_ms`, ACF lag at/over the
-  sample size, seasonal period without two complete cycles).
+  sample size, seasonal period without two complete cycles, invalid
+  forecast horizon, AR order leaving no residual degrees of freedom).
   Expected floats are stored at full `repr` precision — never rounded.
 
 Comparison rule everywhere (Rust and pytest):  
@@ -110,7 +124,21 @@ Comparison rule everywhere (Rust and pytest):
 `1e-8` for native Rust, `1e-6` for the WASM Rust test, and `1e-9`
 for the Python recomputation against the fixture (tighter, because
 both sides are float64 Python). Integer-valued results (counts, gaps,
-timestamps, bucket/grid starts) are compared exactly.
+timestamps, bucket/grid starts) are compared exactly. Forecast cases
+are the one exception, by design (contract §10.3): seasonal-naive
+uses the global rule above; AR cases carry per-case
+`forecast_relative_tolerance`/`metric_relative_tolerance` of `1e-6`
+(pure relative, for the QR-vs-SVD rounding gap); optimised-smoother
+cases carry `0.06`/`0.15`, because Rust's fixed-initialisation
+Nelder-Mead optimiser is not statsmodels' L-BFGS-B — those cases
+assert metric/forecast closeness to the statsmodels
+heuristic-initialisation reference, and pytest additionally bounds
+the reference against statsmodels' default estimated-initialisation
+fit (train RMSE within 10%, forecasts within 10%) and, for AR,
+against `ARIMA(p, 0, 0)` maximum likelihood (train RMSE within 10%,
+forecasts within 15%). The statsmodels-derived fixture values
+themselves are recomputed in pytest at `1e-6`, since iteratively
+optimised fits can drift at that level across BLAS builds.
 
 ## Datasets, provenance and licence
 
@@ -174,8 +202,65 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   (legacy polar Gaussian, row-major then target order) — without
   the jitter the neighbour counts on quantised real series differ
   and MI moves by ~1e-2, far above the 1e-8 golden tolerance.
+- Generator (prediction): explicit last-cycle repeat for
+  seasonal-naive; NumPy `lstsq` conditional OLS for AR(p) (recursive
+  forecasts); statsmodels
+  `ExponentialSmoothing(initialization_method="heuristic").fit(optimized=True)`
+  for SES/Holt/Holt-Winters, with train metrics sliced to the Rust
+  contract's fitted windows from its `fittedvalues`. All fits use
+  the training slice only (`values[:train_n]`); the held-out slice
+  contributes only the recorded `test_metrics`.
+- Pytest recomputation (independent paths, prediction): explicit
+  shift for seasonal-naive; statsmodels `AutoReg(trend="c")` (pinv
+  OLS, against the generator's `lstsq`) for AR, plus a loose
+  comparison against `ARIMA(p, 0, 0)` maximum likelihood;
+  statsmodels `ExponentialSmoothing` heuristic-init fits recomputed
+  through fresh calls for the smoothers, plus loose bounds against
+  the default estimated-init fit. Rust is the implementation under
+  test: fixed heuristic initial states with a deterministic
+  multi-start Nelder-Mead search over smoothing parameters only
+  (contract §10.3), and Householder-QR OLS for AR.
 - statsmodels is used at generation time for the two dataset loaders
   (`get_rdataset`, bundled `sunspots`).
+
+## Prediction verification results (measured 2026-12-14)
+
+Strict splits, no leakage (fits see the training slice only; no
+scaling is used by any model): AirPassengers train 120 / horizon 24
+(1959–1960 held out), CO2 train 444 / horizon 24 (1996–1997 held
+out), period 12, AR order 3. Train RMSEs are over each model's
+contract fitted window; "estimated" is statsmodels'
+`ExponentialSmoothing` default (`initialization_method="estimated"`)
+for the smoothers and `ARIMA(3, 0, 0)` MLE for AR; test RMSEs score
+the respective forecasts against the held-out slice.
+
+| Series | Model | Rust train RMSE | statsmodels heuristic train RMSE | statsmodels estimated / ARIMA train RMSE | Rust test RMSE | statsmodels estimated / ARIMA test RMSE |
+| --- | --- | --- | --- | --- | --- | --- |
+| AirPassengers | seasonal-naive | 32.506 | — (exact formula) | — | 76.995 | — |
+| AirPassengers | SES | 28.719 | 28.719 | 28.719 | 137.329 | 137.329 |
+| AirPassengers | Holt | 28.658 | 28.658 | 28.657 | 113.874 | 115.704 |
+| AirPassengers | Holt-Winters additive | 11.189 | 11.948 | 11.559 | 35.535 | 35.762 |
+| AirPassengers | Holt-Winters multiplicative | 9.699 | 9.795 | 9.471 | 35.424 | 32.489 |
+| AirPassengers | AR(3) OLS | 26.579 | 26.579 (AutoReg) | 26.634 (ARIMA) | 159.717 | 172.420 (ARIMA) |
+| CO2 | seasonal-naive | 1.400 | — (exact formula) | — | 2.440 | — |
+| CO2 | SES | 1.198 | 1.198 | 1.198 | 3.183 | 3.183 |
+| CO2 | Holt | 0.927 | 0.927 | 0.915 | 15.281 | 15.281 |
+| CO2 | Holt-Winters additive | 0.307 | 0.305 | 0.289 | 0.377 | 0.447 |
+| CO2 | Holt-Winters multiplicative | 0.304 | 0.298 | 0.280 | 0.376 | 0.410 |
+| CO2 | AR(3) OLS | 0.734 | 0.734 (AutoReg) | 0.736 (ARIMA) | 3.722 | 4.461 (ARIMA) |
+
+Reading: SES/Holt sit at the same (boundary) optimum as statsmodels
+on both series; Holt-Winters train RMSEs are within −6%…+9% of the
+estimated-init fit with point forecasts within 3.6% of the
+heuristic fit (largest: AirPassengers additive at horizon 24);
+AR-OLS train RMSEs are within 0.2% of ARIMA-MLE while 24-step
+forecasts differ by up to 7.8% (AirPassengers), the expected
+estimator difference, not an implementation error — the OLS values
+themselves are pinned exactly against `AutoReg`/`lstsq`. Test
+RMSEs are *not* optimised by either side and differ more (e.g.
+AirPassengers multiplicative Holt-Winters 35.4 Rust vs 32.5
+estimated-init statsmodels): they are reported for honesty, not
+asserted beyond the loose pytest bounds.
 
 ## Commands (expected runtime, local machine)
 
@@ -183,7 +268,7 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
 | --- | --- | --- |
 | `cargo test --locked` | Native golden cases at 1e-8 + provenance record | a few seconds after first build |
 | `wasm-pack test --node` | WASM golden cases at 1e-6 (fixtures embedded, no network) | ~40 s first compile, seconds after |
-| `python3 -m pytest verification/test_golden_fixtures.py -q` | Fixture integrity, provenance, seeded-series pin, independent recomputation | ~1 s |
+| `python3 -m pytest verification/test_golden_fixtures.py -q` | Fixture integrity, provenance, seeded-series pin, independent recomputation (incl. statsmodels smoother/ARIMA fits) | ~4 s |
 | `python3 -m pytest verification/ -q` | Whole Python suite (includes the above) — the pre-push hook | a few seconds |
 | `.venv-verification/bin/python verification/generate_fixtures.py` | Regenerate fixtures (network; review the diff) | a few seconds |
 

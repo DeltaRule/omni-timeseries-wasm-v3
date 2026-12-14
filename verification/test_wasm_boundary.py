@@ -69,12 +69,19 @@ def test_exports_are_the_small_typed_flat_surface():
         "pub fn rolling_features_series(",
         "pub fn dominant_fft_series(",
         "pub fn feature_selection_series(",
+        "pub fn seasonal_naive_forecast_series(",
+        "pub fn simple_exponential_smoothing_forecast_series(",
+        "pub fn holt_forecast_series(",
+        "pub fn holt_winters_forecast_series(",
+        "pub fn ar_forecast_series(",
         "features: &[f64]",
         "target: &[f64]",
         "max_lag: u32",
         "period: u32",
         "lag: u32",
         "n_features: u32",
+        "horizon: u32",
+        "order: u32",
         "regression: &str",
         "model: &str",
         "method: &str",
@@ -101,11 +108,16 @@ def test_exports_are_the_small_typed_flat_surface():
         "rolling_features_series",
         "dominant_fft_series",
         "feature_selection_series",
+        "seasonal_naive_forecast_series",
+        "simple_exponential_smoothing_forecast_series",
+        "holt_forecast_series",
+        "holt_winters_forecast_series",
+        "ar_forecast_series",
     ]
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", LIB_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 20
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 25
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -129,6 +141,8 @@ def test_internal_types_stay_private_and_boundary_never_panics():
         "SelectionMethod",
         "FeatureSelection",
         "DominantFft",
+        "ForecastResult",
+        "HoltWintersInitialState",
         "Mt19937",
     ]:
         assert f"enum {internal}" in code or f"struct {internal}" in code
@@ -161,6 +175,11 @@ def test_js_example_calls_exports_end_to_end():
         "rolling_features_series",
         "dominant_fft_series",
         "feature_selection_series",
+        "seasonal_naive_forecast_series",
+        "simple_exponential_smoothing_forecast_series",
+        "holt_forecast_series",
+        "holt_winters_forecast_series",
+        "ar_forecast_series",
     ]:
         assert name in script, name
     # i64 epoch-ms values must cross the JS boundary as bigint.
@@ -184,5 +203,5 @@ def test_readme_documents_pipelines_and_release_size():
     # Release artefact size is recorded (value itself is re-measured
     # per README instructions, so only its presence/shape is pinned here).
     assert re.search(r"time_series_wasm_v3_bg\.wasm` is \*\*\d[\d,]* bytes\*\*", README)
-    assert "144,254 bytes" in README
+    assert "214,087 bytes" in README
     assert "BigInt64Array" in README

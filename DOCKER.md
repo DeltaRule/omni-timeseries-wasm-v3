@@ -129,14 +129,19 @@ For comparison, the release artefact measured from a native
 `wasm-pack build --release --locked --target web` with the same pinned
 versions (wasm-pack 0.15.1, re-measured 2026-12-14 after the feature
 exports landed — see `README.md` "Exported API"):
-`time_series_wasm_v3_bg.wasm` is **144,254 bytes** (SHA-256
-`828cf739ef4663cedda91f9ce9df2236244e6abdb7476840be336f987ec6c80d`).
+`time_series_wasm_v3_bg.wasm` is **214,087 bytes** (SHA-256
+`33b38e200b225f19691937494dd8e6525a6f142798cc1354ec77fe26955600f3`).
 The earlier `crate_version`-only scaffold measured 13,747 bytes, the
 placeholder-only surface 53,703 bytes, and the data-contract surface
 65,761 bytes; the analytics code (descriptive moments, ACF/PACF, ADF
-QR solve with MacKinnon tables, seasonal decomposition) and the
+QR solve with MacKinnon tables, seasonal decomposition), the
 feature code (lag/rolling features, direct DFT, selection scores
-including the Kraskov MI estimator) account for the latest increases.
+including the Kraskov MI estimator), and the prediction code
+(seasonal-naive, exponential-smoothing recursions with the
+Nelder-Mead optimiser, OLS AR(p)) account for the latest increases.
+(The image-size table above predates the prediction exports; the
+shipped `.wasm` itself grows by ~70 KB, far below the table's MB
+rounding — re-record on a Docker host per the commands below.)
 
 How these were recorded: the authoring environment for this change has no
 Docker daemon (unprivileged sandbox, no container runtime socket), so the

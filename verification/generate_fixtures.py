@@ -38,6 +38,7 @@ import hashlib
 import json
 import sys
 import urllib.request
+import warnings
 from datetime import date
 from pathlib import Path
 
@@ -48,6 +49,7 @@ import statsmodels.api as sm
 from scipy import stats as scipy_stats
 from sklearn.feature_selection import f_regression, mutual_info_regression
 from statsmodels.datasets.sunspots import data as sunspots_data
+from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.stattools import adfuller
 
 SEED = 42
@@ -403,6 +405,224 @@ def reference_dominant_fft(values: np.ndarray) -> dict:
         "bin": int(bin_index),
         "frequency": float(bin_index / n),
     }
+
+
+def forecast_metric_dict(actual: np.ndarray, fitted: np.ndarray) -> dict:
+    """MAE/RMSE/MAPE (percent) of ``actual - fitted`` over one window."""
+    errors = np.asarray(actual, dtype=float) - np.asarray(fitted, dtype=float)
+    return {
+        "mae": float(np.mean(np.abs(errors))),
+        "rmse": float(np.sqrt(np.mean(errors * errors))),
+        "mape": float(
+            100.0 * np.mean(np.abs(errors / np.asarray(actual, dtype=float)))
+        ),
+    }
+
+
+def reference_seasonal_naive_forecast(
+    train: np.ndarray, period: int, horizon: int
+) -> dict:
+    """Seasonal-naive forecasts/metrics (explicit last-cycle repeat)."""
+    forecasts = [float(train[-period + (step % period)]) for step in range(horizon)]
+    metrics = forecast_metric_dict(train[period:], train[:-period])
+    return {"forecasts": forecasts, **metrics}
+
+
+def reference_ar_ols_forecast(train: np.ndarray, order: int, horizon: int) -> dict:
+    """AR(p) by conditional OLS (NumPy ``lstsq``), recursive forecasts.
+
+    Regressing ``y_t`` on ``[1, y_{t-1}, .., y_{t-p}]`` for
+    ``t = p..n-1`` is the Rust contract's estimator (statsmodels
+    ``AutoReg`` computes the same OLS; ``ARIMA(p, 0, 0)`` maximum
+    likelihood is a different, only approximately equal, fit — the
+    pytest recomputation compares against it with loose bounds).
+    """
+    p = order
+    design = np.column_stack(
+        [np.ones(len(train) - p)]
+        + [train[p - lag : len(train) - lag] for lag in range(1, p + 1)]
+    )
+    beta, *_ = np.linalg.lstsq(design, train[p:], rcond=None)
+    fitted = design @ beta
+    history = list(train)
+    forecasts = []
+    for _ in range(horizon):
+        value = float(
+            beta[0] + sum(beta[lag] * history[-lag] for lag in range(1, p + 1))
+        )
+        forecasts.append(value)
+        history.append(value)
+    metrics = forecast_metric_dict(train[p:], fitted)
+    return {"forecasts": forecasts, **metrics}
+
+
+def reference_statsmodels_smoother_forecast(
+    train: np.ndarray,
+    horizon: int,
+    *,
+    trend: str | None,
+    seasonal: str | None,
+    seasonal_periods: int | None = None,
+    fitted_start: int,
+) -> dict:
+    """SES/Holt/Holt-Winters via statsmodels ``ExponentialSmoothing``.
+
+    The fit uses statsmodels' heuristic initialisation with
+    smoothing parameters optimised by that library (L-BFGS-B over
+    initial states and smoothers jointly where estimated). The Rust
+    contract instead fixes heuristic-style initial states derived
+    from the training series and optimises only the smoothing
+    parameters (multi-start Nelder-Mead), so exact parity is not
+    expected: the golden cases carry per-case relative tolerances
+    and the comparisons are by forecasts/metrics (see
+    ``docs/data-contract.md`` §10.3). Metrics are taken over the
+    Rust contract's fitted window (``fitted_start`` onwards), using
+    statsmodels' one-step ``fittedvalues`` on that window.
+    """
+    kwargs: dict = {
+        "trend": trend,
+        "seasonal": seasonal,
+        "initialization_method": "heuristic",
+    }
+    if seasonal_periods is not None:
+        kwargs["seasonal_periods"] = seasonal_periods
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fit = ExponentialSmoothing(train, **kwargs).fit(optimized=True)
+    fitted = np.asarray(fit.fittedvalues, dtype=float)
+    metrics = forecast_metric_dict(train[fitted_start:], fitted[fitted_start:])
+    forecasts = [float(v) for v in np.asarray(fit.forecast(horizon), dtype=float)]
+    require(len(forecasts) == horizon, "statsmodels forecast length mismatch")
+    return {"forecasts": forecasts, **metrics}
+
+
+def forecast_cases(
+    values: np.ndarray,
+    *,
+    train_n: int,
+    horizon: int,
+    period: int,
+    ar_order: int,
+) -> list[dict]:
+    """Prediction cases on a strict temporal train/test split.
+
+    Every model is fit on ``values[:train_n]`` only (no scaling is
+    involved anywhere in these models; the Rust exports likewise
+    receive only the training slice in the golden dispatch). The
+    held-out slice ``values[train_n:train_n+horizon]`` is used only
+    to record ``test_metrics`` for the reference forecasts.
+    Optimised-smoother cases carry the documented per-case relative
+    tolerances (forecast 6%, metrics 15%) because the Rust optimiser
+    (fixed heuristic inits + Nelder-Mead over smoothers only) is not
+    statsmodels' optimiser (L-BFGS-B, estimated/heuristic inits);
+    seasonal-naive is exact and AR carries a tight 1e-6 tolerance for
+    the QR-vs-SVD rounding gap between Rust and NumPy OLS.
+    """
+    train = values[:train_n]
+    test = values[train_n : train_n + horizon]
+    require(len(test) == horizon, "forecast horizon exceeds the held-out slice")
+    smoother_tolerances = {
+        "forecast_relative_tolerance": 0.06,
+        "metric_relative_tolerance": 0.15,
+    }
+
+    def make(case_id, operation, expected, tolerances=None, **extra):
+        case = {
+            "id": case_id,
+            "operation": operation,
+            "train_n": int(train_n),
+            "horizon": int(horizon),
+            **extra,
+            "expected": expected,
+            "test_metrics": forecast_metric_dict(test, expected["forecasts"]),
+        }
+        if tolerances:
+            case.update(tolerances)
+        return case
+
+    return [
+        make(
+            "forecast_seasonal_naive",
+            "forecast_seasonal_naive",
+            reference_seasonal_naive_forecast(train, period, horizon),
+            period=int(period),
+        ),
+        make(
+            "forecast_ses",
+            "forecast_ses",
+            reference_statsmodels_smoother_forecast(
+                train, horizon, trend=None, seasonal=None, fitted_start=1
+            ),
+            smoother_tolerances,
+        ),
+        make(
+            "forecast_holt",
+            "forecast_holt",
+            reference_statsmodels_smoother_forecast(
+                train, horizon, trend="add", seasonal=None, fitted_start=1
+            ),
+            smoother_tolerances,
+        ),
+        make(
+            "forecast_holt_winters_additive",
+            "forecast_holt_winters",
+            reference_statsmodels_smoother_forecast(
+                train,
+                horizon,
+                trend="add",
+                seasonal="add",
+                seasonal_periods=period,
+                fitted_start=0,
+            ),
+            smoother_tolerances,
+            period=int(period),
+            model="additive",
+        ),
+        make(
+            "forecast_holt_winters_multiplicative",
+            "forecast_holt_winters",
+            reference_statsmodels_smoother_forecast(
+                train,
+                horizon,
+                trend="add",
+                seasonal="mul",
+                seasonal_periods=period,
+                fitted_start=0,
+            ),
+            smoother_tolerances,
+            period=int(period),
+            model="multiplicative",
+        ),
+        make(
+            "forecast_ar",
+            "forecast_ar",
+            reference_ar_ols_forecast(train, ar_order, horizon),
+            {"forecast_relative_tolerance": 1e-6, "metric_relative_tolerance": 1e-6},
+            order=int(ar_order),
+        ),
+    ]
+
+
+def forecast_error_cases(train_n: int, period: int) -> list[dict]:
+    """Forecast domain errors, on the same strict training slice."""
+    return [
+        {
+            "id": "forecast_seasonal_naive_horizon_zero_error",
+            "operation": "forecast_seasonal_naive",
+            "train_n": int(train_n),
+            "period": int(period),
+            "horizon": 0,
+            "expect_error": "invalid horizon",
+        },
+        {
+            "id": "forecast_ar_order_too_large_error",
+            "operation": "forecast_ar",
+            "train_n": int(train_n),
+            "order": int(train_n),
+            "horizon": 1,
+            "expect_error": "insufficient observations",
+        },
+    ]
 
 
 def lag_matrix(values: np.ndarray, max_lag: int) -> np.ndarray:
@@ -968,7 +1188,9 @@ def build_fixtures(output_dir: Path) -> None:
             seasonal_models=["additive", "multiplicative"],
             feature_lag=12,
             diff_lags=[1, 12],
-        ),
+        )
+        + forecast_cases(values, train_n=120, horizon=24, period=12, ar_order=3)
+        + forecast_error_cases(train_n=120, period=12),
     }
     write_fixture(output_dir, dataset, ts, values)
 
@@ -1031,7 +1253,9 @@ def build_fixtures(output_dir: Path) -> None:
             seasonal_models=["additive", "multiplicative"],
             feature_lag=12,
             diff_lags=[1, 12],
-        ),
+        )
+        + forecast_cases(values, train_n=444, horizon=24, period=12, ar_order=3)
+        + forecast_error_cases(train_n=444, period=12),
     }
     write_fixture(output_dir, dataset, ts, values)
 
