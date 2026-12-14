@@ -35,6 +35,13 @@
 //!   validated timestamp axis still establishes order/uniqueness/
 //!   finiteness, but no cadence is inferred from millisecond spacing
 //!   (see `docs/data-contract.md`).
+//! * The feature exports (past-only lag features, time-windowed
+//!   rolling feature rows, differencing, dominant FFT period/power,
+//!   and univariate feature selection over a flat feature matrix)
+//!   follow the same validated contract; lag/difference/FFT/selection
+//!   counts are observations, rolling feature rows reuse the §7
+//!   trailing time window, and every leakage/alignment rule is
+//!   documented in `docs/data-contract.md` §10.2.
 //! * Deterministic validation order: series structure (length, emptiness,
 //!   timestamp order, finite values), then scalar parameters, then
 //!   per-window/range computation.
@@ -69,6 +76,20 @@ const MAX_RESAMPLED_POINTS: usize = 1_000_000;
 /// combination fails with `DesignTooLarge` instead of exhausting WASM
 /// memory; the QR solve is also quadratic in the parameter count.
 const MAX_DESIGN_ENTRIES: usize = 1_000_000;
+
+/// Upper bound on feature-matrix entries (lag/rolling feature rows)
+/// produced by one call. Checked before allocating so an absurd
+/// lag/series combination fails with `TooManyFeatures` instead of
+/// exhausting WASM memory.
+const MAX_FEATURE_ENTRIES: usize = 1_000_000;
+
+/// Fixed neighbour count for the mutual-information estimator
+/// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
+const MI_N_NEIGHBORS: usize = 3;
+
+/// Fixed legacy-MT19937 seed for the mutual-information tie-breaking
+/// jitter (the harness calls scikit-learn with `random_state=42`).
+const MI_RANDOM_STATE_SEED: u32 = 42;
 
 /// Error type for the series operations.
 ///
@@ -177,6 +198,20 @@ enum SeriesError {
     NonPositiveValue { index: usize },
     /// An ADF design matrix exceeded the safety cap on entries.
     DesignTooLarge { entries: u128, limit: usize },
+    /// A feature/differencing lag was zero.
+    InvalidLag { lag: u32 },
+    /// Feature-selection method `&str` was not recognised.
+    UnknownSelectionMethod(String),
+    /// Flat feature matrix shape did not match rows x features.
+    InvalidFeatureShape {
+        entries: usize,
+        rows: usize,
+        n_features: u32,
+    },
+    /// Too few samples for the requested statistic.
+    InsufficientSamples { required: usize, actual: usize },
+    /// A feature matrix exceeded the safety cap on entries.
+    TooManyFeatures { count: u128, limit: usize },
 }
 
 impl fmt::Display for SeriesError {
@@ -346,6 +381,31 @@ impl fmt::Display for SeriesError {
             Self::DesignTooLarge { entries, limit } => write!(
                 f,
                 "ADF design too large: {entries} entries requested, limit is {limit}"
+            ),
+            Self::InvalidLag { lag } => {
+                write!(f, "invalid lag {lag}: lag must be at least 1 observation")
+            }
+            Self::UnknownSelectionMethod(method) => write!(
+                f,
+                "unknown selection method {method:?}: expected \"pearson\", \
+                 \"spearman\", \"f_regression\" or \"mutual_info\""
+            ),
+            Self::InvalidFeatureShape {
+                entries,
+                rows,
+                n_features,
+            } => write!(
+                f,
+                "invalid feature matrix shape: {entries} entries for {rows} \
+                 rows x {n_features} features (row-major)"
+            ),
+            Self::InsufficientSamples { required, actual } => write!(
+                f,
+                "insufficient samples: {actual} provided, at least {required} required"
+            ),
+            Self::TooManyFeatures { count, limit } => write!(
+                f,
+                "too many feature entries: {count} requested, limit is {limit}"
             ),
         }
     }
@@ -520,6 +580,30 @@ fn parse_seasonal_model(model: &str) -> Result<SeasonalModel, SeriesError> {
     }
 }
 
+/// Univariate feature-selection method (`&str` at the boundary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionMethod {
+    /// `"pearson"`: SciPy `pearsonr` correlation coefficient.
+    Pearson,
+    /// `"spearman"`: SciPy `spearmanr` rank correlation coefficient.
+    Spearman,
+    /// `"f_regression"`: scikit-learn univariate F-statistic.
+    FRegression,
+    /// `"mutual_info"`: scikit-learn `mutual_info_regression`.
+    MutualInfo,
+}
+
+/// Parse the feature-selection method argument (trimmed, case-sensitive).
+fn parse_selection_method(method: &str) -> Result<SelectionMethod, SeriesError> {
+    match method.trim() {
+        "pearson" => Ok(SelectionMethod::Pearson),
+        "spearman" => Ok(SelectionMethod::Spearman),
+        "f_regression" => Ok(SelectionMethod::FRegression),
+        "mutual_info" => Ok(SelectionMethod::MutualInfo),
+        other => Err(SeriesError::UnknownSelectionMethod(other.to_owned())),
+    }
+}
+
 /// ADF result computed internally; never exposed as a struct.
 ///
 /// `observations` is the regression sample size (`n - maxlag - 1`) that
@@ -549,6 +633,31 @@ struct SeasonalDecomposition {
     trend: Vec<f64>,
     resid: Vec<f64>,
     trend_start_index: usize,
+}
+
+/// Dominant FFT result computed internally; never exposed as a struct.
+#[derive(Debug, PartialEq)]
+struct DominantFft {
+    /// Dominant period in observations (`n / bin`).
+    period_samples: f64,
+    /// Raw (unnormalised) periodogram power at the dominant bin.
+    power: f64,
+    /// Dominant non-DC DFT bin index (1-based frequency bin).
+    bin_index: usize,
+    /// Dominant frequency in cycles per observation (`bin / n`).
+    frequency: f64,
+}
+
+/// Feature-selection result computed internally; never exposed as a struct.
+///
+/// `scores` are the per-feature method scores in feature order
+/// (signed correlations for Pearson/Spearman), and `ranking` lists
+/// feature indices best-first (criterion descending, ties by lower
+/// index). The flat export concatenates `[scores, ranking(as f64)]`.
+#[derive(Debug, PartialEq)]
+struct FeatureSelection {
+    scores: Vec<f64>,
+    ranking: Vec<usize>,
 }
 
 /// Require a non-empty, strictly increasing timestamp axis.
@@ -803,6 +912,13 @@ fn compute_population_moments(values: &[f64]) -> Result<PopulationMoments, Serie
 /// invariance of every autocorrelation), so all entries are bounded.
 /// A constant series is a `ZeroVariance` error.
 fn centred_scaled_values(values: &[f64]) -> Result<Vec<f64>, SeriesError> {
+    Ok(centred_scaled_with_scale(values)?.0)
+}
+
+/// [`centred_scaled_values`] plus its positive scale `M`, where the
+/// returned entries are `(x_i - mean(x)) / M`. Callers that need raw
+/// magnitudes back (FFT power) multiply by `M` again.
+fn centred_scaled_with_scale(values: &[f64]) -> Result<(Vec<f64>, f64), SeriesError> {
     let (scaled, scale) = shifted_scaled_values(values)?;
     if scale == 0.0 {
         return Err(SeriesError::ZeroVariance);
@@ -813,10 +929,11 @@ fn centred_scaled_values(values: &[f64]) -> Result<Vec<f64>, SeriesError> {
     )]
     let count = values.len() as f64;
     let mean_scaled = finite_checked(scaled.iter().sum::<f64>() / count)?;
-    scaled
+    let centred = scaled
         .iter()
         .map(|&u| finite_checked(u - mean_scaled))
-        .collect()
+        .collect::<Result<Vec<f64>, SeriesError>>()?;
+    Ok((centred, scale))
 }
 
 /// Aggregate a non-empty slice of a validated series over the half-open
@@ -1955,6 +2072,658 @@ fn compute_seasonal_decomposition(
     })
 }
 
+/// Checked feature-matrix entry count (`rows * cols`), rejected
+/// before allocating when it exceeds `MAX_FEATURE_ENTRIES`.
+fn checked_feature_entries(rows: usize, cols: usize) -> Result<usize, SeriesError> {
+    let count = rows as u128 * cols as u128;
+    if count > MAX_FEATURE_ENTRIES as u128 {
+        return Err(SeriesError::TooManyFeatures {
+            count,
+            limit: MAX_FEATURE_ENTRIES,
+        });
+    }
+    usize::try_from(count).map_err(|_| SeriesError::ArithmeticOverflow)
+}
+
+/// Median of a non-empty finite slice: the middle value, or the mean
+/// of the two middle values for an even count (the NumPy/pandas
+/// convention). Callers guarantee non-empty.
+fn median_value(values: &[f64]) -> Result<f64, SeriesError> {
+    let mut sorted: Vec<f64> = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let middle = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        let value = *sorted.get(middle).ok_or(SeriesError::EmptyInput)?;
+        finite_checked(value)
+    } else {
+        let lower = *sorted
+            .get(middle - 1)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        let upper = *sorted.get(middle).ok_or(SeriesError::ArithmeticOverflow)?;
+        finite_checked(lower / 2.0 + upper / 2.0)
+    }
+}
+
+/// OLS slope of value on timestamp-ms inside one trailing window:
+/// `sum((t-tbar)(x-xbar)) / sum((t-tbar)^2)` with times shifted to
+/// the window anchor (slope is shift-invariant). A one-sample or
+/// constant window has slope `0.0` by the feature definition.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "millisecond offsets inside a window are converted from exact i128 differences; sub-2^53 offsets are exact and larger ones only feed a finite-checked ratio"
+)]
+fn rolling_window_slope(
+    window_timestamps_ms: &[i64],
+    window_values: &[f64],
+) -> Result<f64, SeriesError> {
+    if window_values.len() < 2 {
+        return Ok(0.0);
+    }
+    let (centred, scale) = match centred_scaled_with_scale(window_values) {
+        Ok(pair) => pair,
+        Err(SeriesError::ZeroVariance) => return Ok(0.0),
+        Err(error) => return Err(error),
+    };
+    let anchor = *window_timestamps_ms
+        .last()
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let offsets: Vec<f64> = window_timestamps_ms
+        .iter()
+        .map(|&timestamp| (timestamp as i128 - anchor as i128) as f64)
+        .collect();
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let count = window_values.len() as f64;
+    let mean_offset = finite_checked(offsets.iter().sum::<f64>() / count)?;
+    let mut numerator = 0.0_f64;
+    let mut denominator = 0.0_f64;
+    for (&offset, &centred_value) in offsets.iter().zip(&centred) {
+        let centred_offset = offset - mean_offset;
+        numerator += centred_offset * centred_value;
+        denominator += centred_offset * centred_offset;
+    }
+    if denominator == 0.0 {
+        // Defensive: >= 2 distinct timestamps (validated axis) always
+        // give a positive denominator.
+        return Ok(0.0);
+    }
+    let slope_scaled = finite_checked(numerator / denominator)?;
+    finite_checked(slope_scaled * scale)
+}
+
+/// Lag-1 autocorrelation of one trailing window in observation order
+/// (the `adjusted=False` ACF formula restricted to the window).
+/// Windows with fewer than two samples or zero variance yield `0.0`
+/// by the feature definition, so a feature row is always finite.
+fn rolling_window_autocorrelation(window_values: &[f64]) -> Result<f64, SeriesError> {
+    if window_values.len() < 2 {
+        return Ok(0.0);
+    }
+    let centred = match centred_scaled_values(window_values) {
+        Ok(centred) => centred,
+        Err(SeriesError::ZeroVariance) => return Ok(0.0),
+        Err(error) => return Err(error),
+    };
+    let denominator: f64 = centred.iter().map(|&c| c * c).sum();
+    if denominator == 0.0 {
+        return Ok(0.0);
+    }
+    if !denominator.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    let mut numerator = 0.0_f64;
+    for pair in centred.windows(2) {
+        if let [a, b] = pair {
+            numerator += a * b;
+        }
+    }
+    finite_checked(numerator / denominator)
+}
+
+/// Past-only lag feature matrix, flattened row-major: rows are
+/// target indices `t = max_lag..n-1`, columns are lags `1..=max_lag`,
+/// so row `t - max_lag` is `[x_{t-1}, ..., x_{t-max_lag}]`. No entry
+/// reads `x_t` or later (strictly past-only; see the leakage rules in
+/// `docs/data-contract.md` §10.2). Lags count observations.
+fn compute_lag_features(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    max_lag: u32,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    if max_lag == 0 {
+        return Err(SeriesError::InvalidLag { lag: max_lag });
+    }
+    let lag = usize::try_from(max_lag).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let n = values.len();
+    if lag >= n {
+        return Err(SeriesError::LagTooLarge {
+            max_lag,
+            max_allowed: i64::try_from(n - 1).map_err(|_| SeriesError::ArithmeticOverflow)?,
+        });
+    }
+    let entries = checked_feature_entries(n - lag, lag)?;
+    let mut output = Vec::with_capacity(entries);
+    for t in lag..n {
+        for k in 1..=lag {
+            output.push(values[t - k]);
+        }
+    }
+    Ok(output)
+}
+
+/// Lagged first difference `x_t - x_{t-lag}` for `t = lag..n-1`
+/// (observation lag; `lag = 1` is the ordinary first difference).
+/// Each term uses the current sample, so as a feature it targets a
+/// strictly later sample (see §10.2 leakage rules).
+fn compute_differenced(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    lag: u32,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    if lag == 0 {
+        return Err(SeriesError::InvalidLag { lag });
+    }
+    let lag_usize = usize::try_from(lag).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let n = values.len();
+    if lag_usize >= n {
+        return Err(SeriesError::LagTooLarge {
+            max_lag: lag,
+            max_allowed: i64::try_from(n - 1).map_err(|_| SeriesError::ArithmeticOverflow)?,
+        });
+    }
+    let mut output = Vec::with_capacity(n - lag_usize);
+    for t in lag_usize..n {
+        output.push(finite_checked(values[t] - values[t - lag_usize])?);
+    }
+    Ok(output)
+}
+
+/// Rolling feature rows over the trailing time window
+/// `(t_i - window_ms, t_i]` (the §7 window), flattened row-major
+/// with `n` rows and seven columns per row:
+/// `[mean, std, min, max, median, slope, autocorr_lag1]`. `std` is
+/// the population (`ddof=0`) standard deviation; `slope` and
+/// `autocorr_lag1` are the custom helpers above. Atomic like the
+/// rolling mean: an overflowing window sum errors the whole call.
+fn compute_rolling_features(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    window_ms: i64,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    if window_ms <= 0 {
+        return Err(SeriesError::InvalidRollingWindow { window_ms });
+    }
+    let entries = checked_feature_entries(values.len(), 7)?;
+    let mut output = Vec::with_capacity(entries);
+    for index in 0..timestamps_ms.len() {
+        let (lo, hi) = trailing_window_range(timestamps_ms, index, window_ms)?;
+        let window_timestamps = timestamps_ms
+            .get(lo..hi)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        let window_values = values.get(lo..hi).ok_or(SeriesError::ArithmeticOverflow)?;
+        let mean = mean_from_sum(finite_sum(window_values)?, window_values.len())?;
+        let std = compute_population_moments(window_values)?.std;
+        output.push(mean);
+        output.push(std);
+        output.push(min_value(window_values)?);
+        output.push(max_value(window_values)?);
+        output.push(median_value(window_values)?);
+        output.push(rolling_window_slope(window_timestamps, window_values)?);
+        output.push(rolling_window_autocorrelation(window_values)?);
+    }
+    Ok(output)
+}
+
+/// Dominant non-DC periodogram bin of the centred series:
+/// `P_k = |sum_t c_t exp(-2 pi i k t / n)|^2` for
+/// `k = 1..=floor(n/2)` on the centred series `c` (raw power, no
+/// normalisation — the NumPy/SciPy `rfft` scaling). The dominant bin
+/// maximises `P_k` with ties to the smallest `k`; the period is
+/// `n / k` observations and the frequency `k / n` cycles/observation
+/// (observation-order semantics, §10.1; no cadence is inferred).
+/// The DFT is computed directly on the centred/scaled series and the
+/// power rescaled by the squared scale factor.
+fn compute_dominant_fft(timestamps_ms: &[i64], values: &[f64]) -> Result<DominantFft, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let n = values.len();
+    if n < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: n,
+        });
+    }
+    let (centred, scale) = centred_scaled_with_scale(values)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "slice-derived counts are far below 2^53 for any series that fits in memory here"
+    )]
+    let count = n as f64;
+    let mut best_bin = 1_usize;
+    let mut best_power_scaled: Option<f64> = None;
+    for bin in 1..=(n / 2) {
+        // Exact integer phase steps keep the trig arguments small.
+        let mut real = 0.0_f64;
+        let mut imag = 0.0_f64;
+        for (t, &centred_value) in centred.iter().enumerate() {
+            let steps = (bin as u128 * t as u128) % n as u128;
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "exact integer phase steps below n are far below 2^53"
+            )]
+            let angle = 2.0 * core::f64::consts::PI * steps as f64 / count;
+            let (sin, cos) = angle.sin_cos();
+            real += centred_value * cos;
+            imag -= centred_value * sin;
+        }
+        let power_scaled = finite_checked(real * real + imag * imag)?;
+        // Strict `>` keeps the smallest bin on ties (deterministic).
+        if best_power_scaled.is_none_or(|best| power_scaled > best) {
+            best_power_scaled = Some(power_scaled);
+            best_bin = bin;
+        }
+    }
+    let power_scaled = best_power_scaled.ok_or(SeriesError::ArithmeticOverflow)?;
+    let magnitude = finite_checked(power_scaled.sqrt() * scale)?;
+    let power = finite_checked(magnitude * magnitude)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "slice-derived counts are far below 2^53 for any series that fits in memory here"
+    )]
+    let bin = best_bin as f64;
+    Ok(DominantFft {
+        period_samples: finite_checked(count / bin)?,
+        power,
+        bin_index: best_bin,
+        frequency: finite_checked(bin / count)?,
+    })
+}
+
+/// Pearson correlation of two equal-length finite slices (SciPy
+/// `pearsonr`'s coefficient), computed on centred/scaled copies and
+/// clamped to `[-1, 1]` against rounding. A constant slice is a
+/// `ZeroVariance` error (SciPy returns NaN there).
+fn pearson_correlation(x: &[f64], y: &[f64]) -> Result<f64, SeriesError> {
+    let centred_x = centred_scaled_values(x)?;
+    let centred_y = centred_scaled_values(y)?;
+    let sxx: f64 = centred_x.iter().map(|&c| c * c).sum();
+    let syy: f64 = centred_y.iter().map(|&c| c * c).sum();
+    let mut sxy = 0.0_f64;
+    for (&a, &b) in centred_x.iter().zip(&centred_y) {
+        sxy += a * b;
+    }
+    if sxx == 0.0 || syy == 0.0 {
+        return Err(SeriesError::ZeroVariance);
+    }
+    if !sxx.is_finite() || !syy.is_finite() || !sxy.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    let correlation = finite_checked(sxy / (sxx.sqrt() * syy.sqrt()))?;
+    Ok(correlation.clamp(-1.0, 1.0))
+}
+
+/// Average ranks (1-based) with ties sharing their mean rank —
+// SciPy `rankdata`'s default `method="average"`, as used by
+/// `spearmanr`.
+fn average_ranks(values: &[f64]) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]).then_with(|| a.cmp(&b)));
+    let mut ranks = vec![0.0_f64; values.len()];
+    let mut start = 0_usize;
+    while start < order.len() {
+        let mut end = start + 1;
+        while end < order.len() && values[order[end]] == values[order[start]] {
+            end += 1;
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "rank positions in an in-memory slice are far below 2^53"
+        )]
+        let average_rank = (start + 1 + end) as f64 / 2.0;
+        for &index in &order[start..end] {
+            ranks[index] = average_rank;
+        }
+        start = end;
+    }
+    ranks
+}
+
+/// Legacy MT19937 with NumPy `RandomState`'s polar Gaussian — the
+/// exact generator scikit-learn's `check_random_state(42)` draws its
+/// mutual-information jitter from. Reproduced so the Rust estimator
+/// matches scikit-learn bit-for-bit on the jittered counts (the
+/// jitter only matters where boundary distances tie, which is common
+/// on quantised real data). Seeded once per selection call.
+struct Mt19937 {
+    state: [u32; 624],
+    index: usize,
+    has_gauss: bool,
+    gauss: f64,
+}
+
+impl Mt19937 {
+    fn new(seed: u32) -> Self {
+        let mut state = [0_u32; 624];
+        state[0] = seed;
+        for i in 1..624 {
+            let previous = state[i - 1];
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "loop counter fits u32 by construction (i < 624)"
+            )]
+            let offset = i as u32;
+            state[i] = 1812433253_u32
+                .wrapping_mul(previous ^ (previous >> 30))
+                .wrapping_add(offset);
+        }
+        Self {
+            state,
+            index: 624,
+            has_gauss: false,
+            gauss: 0.0,
+        }
+    }
+
+    fn twist(&mut self) {
+        for i in 0..624 {
+            let y = (self.state[i] & 0x8000_0000) | (self.state[(i + 1) % 624] & 0x7fff_ffff);
+            let mut value = self.state[(i + 397) % 624] ^ (y >> 1);
+            if y & 1 == 1 {
+                value ^= 0x9908_b0df;
+            }
+            self.state[i] = value;
+        }
+        self.index = 0;
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        if self.index >= 624 {
+            self.twist();
+        }
+        let mut y = self.state[self.index];
+        self.index += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c_5680;
+        y ^= (y << 15) & 0xefc6_0000;
+        y ^= y >> 18;
+        y
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "27-bit and 26-bit integers are exact in f64"
+    )]
+    fn next_double(&mut self) -> f64 {
+        let high = (self.next_u32() >> 5) as f64;
+        let low = (self.next_u32() >> 6) as f64;
+        (high * 67_108_864.0 + low) / 9_007_199_254_740_992.0
+    }
+
+    /// Next standard normal, NumPy legacy polar method: the pair is
+    /// generated together, `f*x2` returned first, `f*x1` cached.
+    fn next_standard_normal(&mut self) -> f64 {
+        if self.has_gauss {
+            self.has_gauss = false;
+            return self.gauss;
+        }
+        let (x1, x2) = loop {
+            let candidate1 = 2.0 * self.next_double() - 1.0;
+            let candidate2 = 2.0 * self.next_double() - 1.0;
+            let radius_sq = candidate1 * candidate1 + candidate2 * candidate2;
+            if radius_sq < 1.0 && radius_sq != 0.0 {
+                break (candidate1, candidate2);
+            }
+        };
+        let radius_sq = x1 * x1 + x2 * x2;
+        let factor = (-2.0 * radius_sq.ln() / radius_sq).sqrt();
+        self.gauss = factor * x1;
+        self.has_gauss = true;
+        factor * x2
+    }
+}
+
+/// Kraskov mutual-information scores exactly as scikit-learn
+/// `mutual_info_regression(n_neighbors=3, random_state=42)` computes
+/// them for dense continuous data: per-column population-std scaling
+/// (`scale(with_mean=False)`), `1e-10` MT19937 jitter in row-major
+/// then target order, Chebyshev joint-space radii to the 3rd nearest
+/// other point, marginal counts strictly inside the radius, and
+/// `MI = psi(n) + psi(3) - mean psi(nx+1) - mean psi(ny+1)` clamped
+/// at 0. For positive-integer arguments `psi(m) = H_{m-1} - gamma`,
+/// and the Euler constant cancels, leaving
+/// `H_{n-1} + 3/2 - mean H_{nx} - mean H_{ny}` (harmonic numbers).
+fn mutual_info_scores(columns: &[Vec<f64>], target: &[f64]) -> Result<Vec<f64>, SeriesError> {
+    let rows = target.len();
+    if min_value(target)? == max_value(target)? {
+        return Err(SeriesError::ZeroVariance);
+    }
+    // Scale by population std (sklearn `scale(with_mean=False)`),
+    // rejecting constant columns like every other method here.
+    let mut jittered_columns: Vec<Vec<f64>> = Vec::with_capacity(columns.len());
+    let mut amplitudes = Vec::with_capacity(columns.len());
+    for column in columns {
+        if min_value(column)? == max_value(column)? {
+            return Err(SeriesError::ZeroVariance);
+        }
+        let std = compute_population_moments(column)?.std;
+        let scaled: Vec<f64> = column
+            .iter()
+            .map(|&value| finite_checked(value / std))
+            .collect::<Result<Vec<f64>, SeriesError>>()?;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+        )]
+        let count = rows as f64;
+        let mean_abs = finite_checked(scaled.iter().map(|value| value.abs()).sum::<f64>() / count)?;
+        amplitudes.push(1e-10 * mean_abs.max(1.0));
+        jittered_columns.push(scaled);
+    }
+    let target_std = compute_population_moments(target)?.std;
+    let mut jittered_target: Vec<f64> = target
+        .iter()
+        .map(|&value| finite_checked(value / target_std))
+        .collect::<Result<Vec<f64>, SeriesError>>()?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let target_count = rows as f64;
+    let target_mean_abs = finite_checked(
+        jittered_target.iter().map(|value| value.abs()).sum::<f64>() / target_count,
+    )?;
+    let target_amplitude = 1e-10 * target_mean_abs.max(1.0);
+    // Jitter draws: feature matrix row-major, then the target
+    // (scikit-learn's draw order on its single RandomState).
+    let mut rng = Mt19937::new(MI_RANDOM_STATE_SEED);
+    for row in 0..rows {
+        for (column_index, column) in jittered_columns.iter_mut().enumerate() {
+            let noise = rng.next_standard_normal();
+            let entry = *column.get(row).ok_or(SeriesError::ArithmeticOverflow)?
+                + amplitudes[column_index] * noise;
+            *column.get_mut(row).ok_or(SeriesError::ArithmeticOverflow)? = finite_checked(entry)?;
+        }
+    }
+    for entry in &mut jittered_target {
+        let noise = rng.next_standard_normal();
+        *entry = finite_checked(*entry + target_amplitude * noise)?;
+    }
+    // Harmonic numbers H_0..H_{n-1} for the digamma identity above.
+    let mut harmonics = Vec::with_capacity(rows);
+    let mut harmonic = 0.0_f64;
+    harmonics.push(0.0);
+    for k in 1..rows {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "harmonic index is far below 2^53"
+        )]
+        let divisor = k as f64;
+        harmonic = finite_checked(harmonic + 1.0 / divisor)?;
+        harmonics.push(harmonic);
+    }
+    let mut scores = Vec::with_capacity(columns.len());
+    for column in &jittered_columns {
+        let mut nx_harmonic_sum = 0.0_f64;
+        let mut ny_harmonic_sum = 0.0_f64;
+        let mut distances: Vec<f64> = Vec::with_capacity(rows - 1);
+        for i in 0..rows {
+            distances.clear();
+            for j in 0..rows {
+                if j == i {
+                    continue;
+                }
+                let dx = finite_checked(column[j] - column[i])?.abs();
+                let dy = finite_checked(jittered_target[j] - jittered_target[i])?.abs();
+                distances.push(dx.max(dy));
+            }
+            // Radius: distance to the 3rd nearest *other* point
+            // (scikit-learn's `kneighbors` excludes the point itself).
+            let (_, kth, _) =
+                distances.select_nth_unstable_by(MI_N_NEIGHBORS - 1, |a, b| a.total_cmp(b));
+            let radius = *kth;
+            let mut nx = 0_usize;
+            let mut ny = 0_usize;
+            for j in 0..rows {
+                if j == i {
+                    continue;
+                }
+                if (column[j] - column[i]).abs() < radius {
+                    nx += 1;
+                }
+                if (jittered_target[j] - jittered_target[i]).abs() < radius {
+                    ny += 1;
+                }
+            }
+            nx_harmonic_sum += harmonics[nx];
+            ny_harmonic_sum += harmonics[ny];
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+        )]
+        let count = rows as f64;
+        let last_harmonic = *harmonics
+            .get(rows - 1)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        let raw = finite_checked(
+            last_harmonic + 1.5 - nx_harmonic_sum / count - ny_harmonic_sum / count,
+        )?;
+        scores.push(if raw > 0.0 { raw } else { 0.0 });
+    }
+    Ok(scores)
+}
+
+/// Univariate feature selection over a flat row-major feature matrix
+/// (`rows x n_features`, one row per sample) against an aligned
+/// target. Scores follow the named library statistic (see
+/// `SelectionMethod`); the ranking is criterion-descending with
+/// ties broken by the lower feature index (absolute correlation is
+/// the criterion for Pearson/Spearman, the score itself for
+/// F/MI). Validation order: matrix shape, finiteness, method string,
+/// sample-count domain (`>= 3` rows, `>= 4` for MI), then per-column
+/// computation (constant columns/targets are `ZeroVariance`).
+fn compute_feature_selection(
+    features: &[f64],
+    target: &[f64],
+    n_features: u32,
+    method: &str,
+) -> Result<FeatureSelection, SeriesError> {
+    if n_features == 0 {
+        return Err(SeriesError::InvalidFeatureShape {
+            entries: features.len(),
+            rows: target.len(),
+            n_features,
+        });
+    }
+    if target.is_empty() {
+        return Err(SeriesError::EmptyInput);
+    }
+    let rows = target.len();
+    let ncols = usize::try_from(n_features).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    if features.len() as u128 != rows as u128 * ncols as u128 {
+        return Err(SeriesError::InvalidFeatureShape {
+            entries: features.len(),
+            rows,
+            n_features,
+        });
+    }
+    validate_values(features)?;
+    validate_values(target)?;
+    let method = parse_selection_method(method)?;
+    let required = if method == SelectionMethod::MutualInfo {
+        MI_N_NEIGHBORS + 1
+    } else {
+        3
+    };
+    if rows < required {
+        return Err(SeriesError::InsufficientSamples {
+            required,
+            actual: rows,
+        });
+    }
+    let mut columns: Vec<Vec<f64>> = Vec::with_capacity(ncols);
+    for column_index in 0..ncols {
+        let mut column = Vec::with_capacity(rows);
+        for row in 0..rows {
+            column.push(features[row * ncols + column_index]);
+        }
+        columns.push(column);
+    }
+    let scores = match method {
+        SelectionMethod::Pearson => columns
+            .iter()
+            .map(|column| pearson_correlation(column, target))
+            .collect::<Result<Vec<f64>, SeriesError>>()?,
+        SelectionMethod::Spearman => {
+            let target_ranks = average_ranks(target);
+            columns
+                .iter()
+                .map(|column| pearson_correlation(&average_ranks(column), &target_ranks))
+                .collect::<Result<Vec<f64>, SeriesError>>()?
+        }
+        SelectionMethod::FRegression => {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+            )]
+            let degrees_of_freedom = (rows - 2) as f64;
+            let mut f_scores = Vec::with_capacity(ncols);
+            for column in &columns {
+                let correlation = pearson_correlation(column, target)?;
+                let squared = correlation * correlation;
+                if squared >= 1.0 {
+                    // Perfect (anti-)correlation: the F-statistic
+                    // diverges (scikit-learn caps it at f64::MAX with
+                    // force_finite; this contract errors instead).
+                    return Err(SeriesError::NonFiniteResult);
+                }
+                f_scores.push(finite_checked(
+                    squared / (1.0 - squared) * degrees_of_freedom,
+                )?);
+            }
+            f_scores
+        }
+        SelectionMethod::MutualInfo => mutual_info_scores(&columns, target)?,
+    };
+    let criterion: Vec<f64> = match method {
+        SelectionMethod::Pearson | SelectionMethod::Spearman => {
+            scores.iter().map(|score| score.abs()).collect()
+        }
+        SelectionMethod::FRegression | SelectionMethod::MutualInfo => scores.clone(),
+    };
+    let mut ranking: Vec<usize> = (0..ncols).collect();
+    ranking.sort_by(|&a, &b| {
+        criterion[b]
+            .total_cmp(&criterion[a])
+            .then_with(|| a.cmp(&b))
+    });
+    Ok(FeatureSelection { scores, ranking })
+}
+
 /// Return the crate version (`CARGO_PKG_VERSION`).
 ///
 /// Exported alongside the time-series functions to prove the
@@ -2269,6 +3038,122 @@ pub fn seasonal_decompose_series(
     output.extend(&decomposition.seasonal);
     output.extend(&decomposition.trend);
     output.extend(&decomposition.resid);
+    Ok(output)
+}
+
+/// Past-only lag feature matrix, flattened row-major.
+///
+/// JS inputs: series as above plus `max_lag: number` (>= 1, `< n`).
+/// Output has `(n - max_lag) * max_lag` entries: row for target index
+/// `t` is `[x_{t-1}, ..., x_{t-max_lag}]` and aligns to target `x_t`.
+/// Strictly past-only: no entry reads `x_t` or the future, so the
+/// matrix is leak-free for predicting `x_t`; overlapping rows still
+/// share samples across rows, so train/test splits must be by time,
+/// never shuffled (see `docs/data-contract.md` §10.2). Lags count
+/// observations.
+#[wasm_bindgen]
+pub fn lag_features_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    max_lag: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_lag_features(timestamps_ms, values, max_lag).map_err(to_js_value)
+}
+
+/// Lagged first differences, `x_t - x_{t-lag}` for `t = lag..n-1`.
+///
+/// JS inputs: series as above plus `lag: number` (>= 1, `< n`).
+/// Output length is `n - lag`, in target-index order. Each term uses
+/// the current sample `x_t`, so differenced features align to a
+/// target strictly after `t` (leakage rules in §10.2). Lags count
+/// observations.
+#[wasm_bindgen]
+pub fn differenced_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    lag: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_differenced(timestamps_ms, values, lag).map_err(to_js_value)
+}
+
+/// Rolling feature rows over the trailing `(t-window_ms, t]` window,
+/// flattened row-major (one row per sample, seven columns).
+///
+/// JS inputs as `rolling_mean_series`. Row `i` is
+/// `[mean, std, min, max, median, slope, autocorr_lag1]` over the
+/// window anchored at sample `i`: population std (`ddof=0`), median
+/// (mean of the two middles when even), OLS slope of value on
+/// timestamp-ms (0 for one-sample/constant windows), and lag-1
+/// `adjusted=False` autocorrelation of the window in observation
+/// order (0 for < 2 samples or constant windows). Features use the
+/// anchor sample, so they target a strictly later sample (§10.2).
+#[wasm_bindgen]
+pub fn rolling_features_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    window_ms: i64,
+) -> Result<Vec<f64>, JsValue> {
+    compute_rolling_features(timestamps_ms, values, window_ms).map_err(to_js_value)
+}
+
+/// Dominant FFT period/power of the centred series.
+///
+/// JS inputs: series as above (at least two samples, non-constant).
+/// Returns `[period_samples, power, bin_index, frequency]`: the
+/// largest raw periodogram power over non-DC bins `1..=floor(n/2)`
+/// (ties to the smallest bin), its period `n/bin` in observations,
+/// and its frequency `bin/n` cycles per observation. Periods count
+/// observations; no cadence is inferred from timestamps.
+#[wasm_bindgen]
+pub fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, JsValue> {
+    let dominant = compute_dominant_fft(timestamps_ms, values).map_err(to_js_value)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "bin index of an in-memory series is far below 2^53, so f64 is exact here"
+    )]
+    let bin = dominant.bin_index as f64;
+    Ok(vec![
+        dominant.period_samples,
+        dominant.power,
+        bin,
+        dominant.frequency,
+    ])
+}
+
+/// Univariate feature-selection scores and ranking over a flat
+/// row-major feature matrix.
+///
+/// JS inputs: `features: Float64Array | number[]` with
+/// `rows * n_features` entries (`n_features: number`, rows =
+/// `target.length`), `target: Float64Array | number[]` (aligned
+/// samples — the caller built the matrix, e.g. from
+/// `lag_features_series`), and `method: string` (trimmed,
+/// case-sensitive: `"pearson"`/`"spearman"` SciPy correlations,
+/// `"f_regression"` scikit-learn F-statistics, `"mutual_info"`
+/// scikit-learn Kraskov MI with `n_neighbors=3`, `random_state=42`).
+/// Returns `[scores (n_features), ranking (n_features, as numbers)]`:
+/// scores in feature order (signed for correlations), ranking
+/// best-first by descending criterion (absolute correlation, else
+/// the score) with exact ties broken by the lower feature index —
+/// SelectKBest top-k is the ranking prefix.
+#[wasm_bindgen]
+pub fn feature_selection_series(
+    features: &[f64],
+    target: &[f64],
+    n_features: u32,
+    method: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let selection =
+        compute_feature_selection(features, target, n_features, method).map_err(to_js_value)?;
+    let mut output = selection.scores;
+    for index in selection.ranking {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "feature index of an in-memory matrix is far below 2^53, so f64 is exact here"
+        )]
+        let value = index as f64;
+        output.push(value);
+    }
     Ok(output)
 }
 
@@ -3358,6 +4243,405 @@ mod tests {
             Err(SeriesError::EmptyInput)
         );
     }
+
+    #[test]
+    fn lag_features_are_strictly_past_only() {
+        let timestamps = [0, 1_000, 2_000, 3_000, 4_000];
+        let values = [10.0, 20.0, 30.0, 40.0, 50.0];
+        // Rows align to targets x_2, x_3, x_4; every entry is from a
+        // strictly earlier index than its row's target (x_t never used).
+        assert_eq!(
+            compute_lag_features(&timestamps, &values, 2),
+            Ok(vec![20.0, 10.0, 30.0, 20.0, 40.0, 30.0])
+        );
+        assert_eq!(
+            compute_lag_features(&timestamps, &values, 1),
+            Ok(vec![10.0, 20.0, 30.0, 40.0])
+        );
+        assert_eq!(
+            compute_lag_features(&timestamps, &values, 4),
+            Ok(vec![40.0, 30.0, 20.0, 10.0])
+        );
+    }
+
+    #[test]
+    fn lag_features_reject_invalid_lag_and_series() {
+        let timestamps = [0, 1_000, 2_000];
+        let values = [1.0, 2.0, 3.0];
+        assert_eq!(
+            compute_lag_features(&timestamps, &values, 0),
+            Err(SeriesError::InvalidLag { lag: 0 })
+        );
+        assert_eq!(
+            compute_lag_features(&timestamps, &values, 3),
+            Err(SeriesError::LagTooLarge {
+                max_lag: 3,
+                max_allowed: 2,
+            })
+        );
+        assert_eq!(
+            compute_lag_features(&[], &[], 1),
+            Err(SeriesError::EmptyInput)
+        );
+        assert_eq!(
+            compute_lag_features(&[0, 0], &[1.0, 2.0], 1),
+            Err(SeriesError::DuplicateTimestamp {
+                index: 1,
+                timestamp_ms: 0,
+            })
+        );
+        // The entry cap is checked before allocating the matrix.
+        let big_timestamps: Vec<i64> = (0..3_001).collect();
+        let big_values = vec![1.0_f64; 3_001];
+        assert_eq!(
+            compute_lag_features(&big_timestamps, &big_values, 2_000),
+            Err(SeriesError::TooManyFeatures {
+                count: 2_002_000,
+                limit: MAX_FEATURE_ENTRIES,
+            })
+        );
+    }
+
+    #[test]
+    fn differenced_series_matches_definition_and_rejects_overflow() {
+        let timestamps = [0, 1_000, 2_000, 3_000];
+        let values = [1.0, 4.0, 9.0, 16.0];
+        assert_eq!(
+            compute_differenced(&timestamps, &values, 1),
+            Ok(vec![3.0, 5.0, 7.0])
+        );
+        assert_eq!(
+            compute_differenced(&timestamps, &values, 2),
+            Ok(vec![8.0, 12.0])
+        );
+        assert_eq!(
+            compute_differenced(&timestamps, &values, 0),
+            Err(SeriesError::InvalidLag { lag: 0 })
+        );
+        assert_eq!(
+            compute_differenced(&timestamps, &values, 4),
+            Err(SeriesError::LagTooLarge {
+                max_lag: 4,
+                max_allowed: 3,
+            })
+        );
+        // Opposite extremes: the difference overflows f64 -> error.
+        assert_eq!(
+            compute_differenced(&[0, 1_000], &[-1.0e308, 1.0e308], 1),
+            Err(SeriesError::NonFiniteResult)
+        );
+        assert_eq!(
+            compute_differenced(&[0, 0], &[1.0, 2.0], 1),
+            Err(SeriesError::DuplicateTimestamp {
+                index: 1,
+                timestamp_ms: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn rolling_features_match_definition_over_trailing_window() {
+        let timestamps = [0, 1_000, 2_000, 3_000];
+        let values = [1.0, 2.0, 3.0, 4.0];
+        // Window (t-2000, t], columns [mean, std, min, max, median,
+        // slope, autocorr_lag1]; two-sample windows have slope
+        // 1/1000 per ms and lag-1 autocorrelation -1/2.
+        let actual = compute_rolling_features(&timestamps, &values, 2_000).unwrap();
+        assert_close_slice(
+            &actual,
+            &[
+                1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.5, 0.5, 1.0, 2.0, 1.5, 0.001, -0.5, 2.5, 0.5,
+                2.0, 3.0, 2.5, 0.001, -0.5, 3.5, 0.5, 3.0, 4.0, 3.5, 0.001, -0.5,
+            ],
+            1e-12,
+            "rolling features [1,2,3,4]",
+        );
+        // Odd-size median/slope/autocorr on a three-sample window.
+        let odd = compute_rolling_features(&[0, 1_000, 2_000], &[3.0, 1.0, 2.0], 10_000).unwrap();
+        assert_close_slice(
+            &odd[14..],
+            &[2.0, 0.816_496_580_927_726, 1.0, 3.0, 2.0, -0.000_5, -0.5],
+            1e-12,
+            "rolling features odd window last row",
+        );
+    }
+
+    #[test]
+    fn rolling_features_fallbacks_and_invalid_inputs() {
+        // Constant windows: slope/autocorr fall back to the defined 0.
+        assert_eq!(
+            compute_rolling_features(&[0, 1_000, 2_000], &[5.0, 5.0, 5.0], 10_000),
+            Ok(vec![
+                5.0, 0.0, 5.0, 5.0, 5.0, 0.0, 0.0, 5.0, 0.0, 5.0, 5.0, 5.0, 0.0, 0.0, 5.0, 0.0,
+                5.0, 5.0, 5.0, 0.0, 0.0,
+            ])
+        );
+        // Across a large gap each window holds only its anchor.
+        assert_eq!(
+            compute_rolling_features(&[0, 100_000], &[10.0, 20.0], 1_000),
+            Ok(vec![
+                10.0, 0.0, 10.0, 10.0, 10.0, 0.0, 0.0, 20.0, 0.0, 20.0, 20.0, 20.0, 0.0, 0.0,
+            ])
+        );
+        assert_eq!(
+            compute_rolling_features(&[0], &[1.0], 0),
+            Err(SeriesError::InvalidRollingWindow { window_ms: 0 })
+        );
+        assert_eq!(
+            compute_rolling_features(&[], &[], 1_000),
+            Err(SeriesError::EmptyInput)
+        );
+        assert_eq!(
+            compute_rolling_features(&[0, 0], &[1.0, 2.0], 1_000),
+            Err(SeriesError::DuplicateTimestamp {
+                index: 1,
+                timestamp_ms: 0,
+            })
+        );
+        // The mean column inherits rolling-mean overflow atomicity.
+        assert_eq!(
+            compute_rolling_features(&[0, 1], &[1.0e308, 1.0e308], 10),
+            Err(SeriesError::NonFiniteResult)
+        );
+    }
+
+    #[test]
+    fn dominant_fft_matches_rfft_reference_cases() {
+        // Period-4 cosine sampled 16 times: bin 4, raw power (n/2)^2.
+        let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+        let mut cosine = Vec::with_capacity(16);
+        for _ in 0..4 {
+            cosine.extend([1.0, 0.0, -1.0, 0.0]);
+        }
+        let dominant = compute_dominant_fft(&timestamps, &cosine).unwrap();
+        assert_eq!(dominant.bin_index, 4);
+        assert_close(dominant.period_samples, 4.0, 1e-12, "fft period");
+        assert_close(dominant.power, 64.0, 1e-12, "fft power");
+        assert_close(dominant.frequency, 0.25, 1e-12, "fft frequency");
+        // n = 2: the single non-DC bin is the Nyquist bin.
+        let two = compute_dominant_fft(&[0, 1_000], &[0.0, 2.0]).unwrap();
+        assert_eq!(two.bin_index, 1);
+        assert_close(two.period_samples, 2.0, 1e-12, "fft n=2 period");
+        assert_close(two.power, 4.0, 1e-12, "fft n=2 power");
+        // Irregular literal series (NumPy rfft reference values).
+        let timestamps8: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+        let dominant8 =
+            compute_dominant_fft(&timestamps8, &[3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0]).unwrap();
+        assert_eq!(dominant8.bin_index, 3);
+        assert_close(
+            dominant8.period_samples,
+            2.666_666_666_666_666_5,
+            1e-12,
+            "fft period n=8",
+        );
+        assert_close(
+            dominant8.power,
+            125.284_271_247_461_87,
+            1e-12,
+            "fft power n=8",
+        );
+        assert_close(dominant8.frequency, 0.375, 1e-12, "fft frequency n=8");
+    }
+
+    #[test]
+    fn dominant_fft_rejects_constant_single_and_invalid() {
+        assert_eq!(
+            compute_dominant_fft(&[0, 1, 2], &[7.0, 7.0, 7.0]),
+            Err(SeriesError::ZeroVariance)
+        );
+        assert_eq!(
+            compute_dominant_fft(&[1_700], &[42.0]),
+            Err(SeriesError::InsufficientSamples {
+                required: 2,
+                actual: 1,
+            })
+        );
+        assert_eq!(compute_dominant_fft(&[], &[]), Err(SeriesError::EmptyInput));
+        assert_eq!(
+            compute_dominant_fft(&[0, 0], &[1.0, 2.0]),
+            Err(SeriesError::DuplicateTimestamp {
+                index: 1,
+                timestamp_ms: 0,
+            })
+        );
+        assert_eq!(
+            compute_dominant_fft(&[0, 1], &[1.0, f64::NAN]),
+            Err(SeriesError::NonFiniteValue { index: 1 })
+        );
+    }
+
+    #[test]
+    fn mt19937_matches_numpy_random_state42_gauss() {
+        // numpy.random.RandomState(42).standard_normal(...) literals:
+        // the jitter sequence scikit-learn draws for MI at seed 42.
+        let mut rng = Mt19937::new(42);
+        let actual: Vec<f64> = (0..6).map(|_| rng.next_standard_normal()).collect();
+        assert_close_slice(
+            &actual,
+            &[
+                0.496_714_153_011_232_7,
+                -0.138_264_301_171_184_66,
+                0.647_688_538_100_692_5,
+                1.523_029_856_408_025_4,
+                -0.234_153_374_723_335_97,
+                -0.234_136_956_949_180_55,
+            ],
+            1e-15,
+            "MT19937 gauss",
+        );
+    }
+
+    #[test]
+    fn feature_selection_matches_scipy_and_sklearn_scores() {
+        assert_eq!(
+            parse_selection_method(" pearson "),
+            Ok(SelectionMethod::Pearson)
+        );
+        // Row-major 6 rows x 3 features; target 1..6. Expected values
+        // are scipy.stats.pearsonr/spearmanr, sklearn f_regression,
+        // and sklearn mutual_info_regression(random_state=42) on
+        // exactly this matrix (MI column 1 differs from the
+        // no-jitter estimator, pinning the jitter replication).
+        let features = [
+            1.1, 6.2, 2.0, 2.0, 4.9, 5.0, 2.9, 4.1, 1.0, 4.2, 2.8, 6.0, 4.8, 2.1, 3.0, 6.1, 0.9,
+            4.0,
+        ];
+        let target = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let pearson = compute_feature_selection(&features, &target, 3, "pearson").unwrap();
+        assert_close_slice(
+            &pearson.scores,
+            &[
+                0.996_902_831_533_563_5,
+                -0.997_354_935_093_488_4,
+                0.257_142_857_142_857_1,
+            ],
+            1e-12,
+            "pearson scores",
+        );
+        assert_eq!(pearson.ranking, vec![1, 0, 2]);
+        let spearman = compute_feature_selection(&features, &target, 3, "spearman").unwrap();
+        assert_close_slice(
+            &spearman.scores,
+            &[1.0, -1.0, 0.257_142_857_142_857_2],
+            1e-12,
+            "spearman scores",
+        );
+        // |rho| ties at 1.0: the lower index ranks first.
+        assert_eq!(spearman.ranking, vec![0, 1, 2]);
+        let f_scores = compute_feature_selection(&features, &target, 3, "f_regression").unwrap();
+        assert_close_slice(
+            &f_scores.scores,
+            &[
+                642.752_669_039_326_2,
+                753.126_436_781_599_2,
+                0.283_216_783_216_783_2,
+            ],
+            1e-12,
+            "f_regression scores",
+        );
+        assert_eq!(f_scores.ranking, vec![1, 0, 2]);
+        let mi = compute_feature_selection(&features, &target, 3, "mutual_info").unwrap();
+        assert_close_slice(
+            &mi.scores,
+            &[0.408_333_333_333_333_44, 0.45, 0.0],
+            1e-12,
+            "mutual_info scores",
+        );
+        assert_eq!(mi.ranking, vec![1, 0, 2]);
+        // Spearman with tied values uses average ranks (scipy).
+        let tied =
+            compute_feature_selection(&[1.0, 1.0, 2.0, 3.0, 3.0], &target[..5], 1, "spearman")
+                .unwrap();
+        assert_close_slice(
+            &tied.scores,
+            &[0.948_683_298_050_513_7],
+            1e-12,
+            "spearman ties",
+        );
+    }
+
+    #[test]
+    fn feature_selection_ranking_tie_breaks_by_lower_index() {
+        // Identical columns tie exactly: index order wins.
+        let identical = [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0];
+        let target = [1.0, 2.0, 3.0, 4.0];
+        let selection = compute_feature_selection(&identical, &target, 2, "pearson").unwrap();
+        assert_eq!(selection.ranking, vec![0, 1]);
+        // Perfect negative correlation ranks by |r|, tied with the
+        // perfect positive column, so index order still decides.
+        let opposed = [1.0, 4.0, 2.0, 3.0, 3.0, 2.0, 4.0, 1.0];
+        let selection = compute_feature_selection(&opposed, &target, 2, "pearson").unwrap();
+        assert_close_slice(&selection.scores, &[1.0, -1.0], 1e-12, "opposed scores");
+        assert_eq!(selection.ranking, vec![0, 1]);
+    }
+
+    #[test]
+    fn feature_selection_rejects_shape_method_and_constant_inputs() {
+        let target = [1.0, 2.0, 3.0, 4.0];
+        assert_eq!(
+            compute_feature_selection(&[1.0; 5], &target[..2], 2, "pearson"),
+            Err(SeriesError::InvalidFeatureShape {
+                entries: 5,
+                rows: 2,
+                n_features: 2,
+            })
+        );
+        assert_eq!(
+            compute_feature_selection(&target, &target, 0, "pearson"),
+            Err(SeriesError::InvalidFeatureShape {
+                entries: 4,
+                rows: 4,
+                n_features: 0,
+            })
+        );
+        assert_eq!(
+            compute_feature_selection(&[], &[], 1, "pearson"),
+            Err(SeriesError::EmptyInput)
+        );
+        assert_eq!(
+            compute_feature_selection(&[1.0, f64::NAN, 3.0, 4.0], &target, 1, "pearson"),
+            Err(SeriesError::NonFiniteValue { index: 1 })
+        );
+        assert_eq!(
+            compute_feature_selection(&target, &[1.0, 2.0, f64::INFINITY, 4.0], 1, "pearson"),
+            Err(SeriesError::NonFiniteValue { index: 2 })
+        );
+        assert_eq!(
+            compute_feature_selection(&target, &target, 1, "Pearson"),
+            Err(SeriesError::UnknownSelectionMethod("Pearson".to_owned()))
+        );
+        assert_eq!(
+            compute_feature_selection(&[1.0, 2.0], &target[..2], 1, "pearson"),
+            Err(SeriesError::InsufficientSamples {
+                required: 3,
+                actual: 2,
+            })
+        );
+        // MI needs at least 3 other points for its 3rd-neighbour radius.
+        assert_eq!(
+            compute_feature_selection(&[1.0, 2.0, 3.0], &target[..3], 1, "mutual_info"),
+            Err(SeriesError::InsufficientSamples {
+                required: 4,
+                actual: 3,
+            })
+        );
+        // Constant target / constant column (scipy NaN and sklearn
+        // force_finite 0/MAX conventions are errors in this contract).
+        assert_eq!(
+            compute_feature_selection(&target, &[7.0, 7.0, 7.0, 7.0], 1, "pearson"),
+            Err(SeriesError::ZeroVariance)
+        );
+        assert_eq!(
+            compute_feature_selection(&[3.0, 3.0, 3.0, 3.0], &target, 1, "mutual_info"),
+            Err(SeriesError::ZeroVariance)
+        );
+        // Perfect correlation: pearson is 1.0, but the F-statistic
+        // diverges, so f_regression errors instead of emitting inf.
+        assert_eq!(
+            compute_feature_selection(&target, &target, 1, "f_regression"),
+            Err(SeriesError::NonFiniteResult)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3540,5 +4824,64 @@ mod wasm_tests {
             autocorrelation_series(&timestamps, &values, 0),
             Ok(vec![1.0])
         );
+    }
+
+    #[wasm_bindgen_test]
+    fn feature_exports_end_to_end() {
+        let timestamps = [0_i64, 1_000, 2_000, 3_000];
+        let values = [10.0, 20.0, 30.0, 40.0];
+        assert_eq!(
+            lag_features_series(&timestamps, &values, 2),
+            Ok(vec![20.0, 10.0, 30.0, 20.0])
+        );
+        assert_eq!(
+            differenced_series(&timestamps, &values, 1),
+            Ok(vec![10.0, 10.0, 10.0])
+        );
+        // First rolling row is its anchor alone: [x, 0, x, x, x, 0, 0].
+        let rolling = rolling_features_series(&timestamps, &values, 2_000)
+            .unwrap_or_else(|err| panic!("rolling features failed: {err:?}"));
+        assert_eq!(rolling.len(), 28);
+        assert_eq!(&rolling[..7], &[10.0, 0.0, 10.0, 10.0, 10.0, 0.0, 0.0]);
+        // Period-4 cosine: [period, power, bin, frequency] = [4, 64, 4, 0.25].
+        let cos_ts: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+        let mut cosine = Vec::with_capacity(16);
+        for _ in 0..4 {
+            cosine.extend([1.0, 0.0, -1.0, 0.0]);
+        }
+        let dominant = dominant_fft_series(&cos_ts, &cosine)
+            .unwrap_or_else(|err| panic!("dominant fft failed: {err:?}"));
+        assert_eq!(dominant[0], 4.0);
+        assert!((dominant[1] - 64.0).abs() < 1e-9);
+        assert_eq!(dominant[2], 4.0);
+        assert_eq!(dominant[3], 0.25);
+        // Selection: [scores (3), ranking (3)] flat layout.
+        let features = [
+            1.1, 6.2, 2.0, 2.0, 4.9, 5.0, 2.9, 4.1, 1.0, 4.2, 2.8, 6.0, 4.8, 2.1, 3.0, 6.1, 0.9,
+            4.0,
+        ];
+        let target = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let selection = feature_selection_series(&features, &target, 3, "pearson")
+            .unwrap_or_else(|err| panic!("feature selection failed: {err:?}"));
+        assert_eq!(selection.len(), 6);
+        assert!((selection[0] - 0.996_902_831_533_563_5).abs() < 1e-12);
+        assert_eq!(&selection[3..], &[1.0, 0.0, 2.0]);
+    }
+
+    #[wasm_bindgen_test]
+    fn feature_errors_are_returned_not_panics() {
+        let timestamps = [0_i64, 1_000, 2_000];
+        let values = [1.0, 2.0, 3.0];
+        for error in [
+            lag_features_series(&timestamps, &values, 0).unwrap_err(),
+            lag_features_series(&timestamps, &values, 3).unwrap_err(),
+            differenced_series(&timestamps, &values, 0).unwrap_err(),
+            rolling_features_series(&timestamps, &values, 0).unwrap_err(),
+            dominant_fft_series(&timestamps, &[5.0, 5.0, 5.0]).unwrap_err(),
+            feature_selection_series(&[1.0, 2.0], &values, 1, "kendall").unwrap_err(),
+            feature_selection_series(&[1.0, 2.0], &values, 2, "pearson").unwrap_err(),
+        ] {
+            assert!(error.as_string().is_some(), "error should be a message");
+        }
     }
 }
