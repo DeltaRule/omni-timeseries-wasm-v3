@@ -19,6 +19,11 @@
 //! (see `docs/data-contract.md` §10.3) — and always fit on the
 //! case's training slice only (strict split, no leakage).
 
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::Path;
+
 use serde_json::Value;
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -35,6 +40,58 @@ const SUNSPOTS_JSON: &str = include_str!("../verification/fixtures/sunspots.json
 const SUNSPOTS_CSV: &str = include_str!("../verification/fixtures/sunspots.csv");
 const SYNTHETIC_JSON: &str = include_str!("../verification/fixtures/synthetic_seeded.json");
 const SYNTHETIC_CSV: &str = include_str!("../verification/fixtures/synthetic_seeded.csv");
+
+/// Committed generated parity report (`docs/parity-report.json`), embedded
+/// so the freshness test below can compare it against a fresh aggregation
+/// over the golden fixtures without touching the filesystem at test time.
+const PARITY_REPORT_JSON: &str = include_str!("../docs/parity-report.json");
+/// Committed generated parity report (`docs/parity-report.md`).
+const PARITY_REPORT_MD: &str = include_str!("../docs/parity-report.md");
+
+/// Recorded parity comparisons: `(operation, actual, expected)`.
+type ParityComparisons = Vec<(String, f64, f64)>;
+/// Per-operation case counts for the parity report.
+type ParityCounts = BTreeMap<String, usize>;
+
+thread_local! {
+    /// Whether the parity aggregator is recording comparisons.
+    static PARITY_RECORDING: Cell<bool> = const { Cell::new(false) };
+    /// Golden `operation` of the case currently running.
+    static PARITY_OPERATION: RefCell<String> = const { RefCell::new(String::new()) };
+    /// Recorded `(operation, actual, expected)` float comparisons.
+    static PARITY_ERRORS: RefCell<ParityComparisons> = const { RefCell::new(Vec::new()) };
+    /// Success-case counts per operation.
+    static PARITY_SUCCESS_CASES: RefCell<ParityCounts> =
+        const { RefCell::new(BTreeMap::new()) };
+    /// `expect_error`-case counts per operation.
+    static PARITY_ERROR_CASES: RefCell<ParityCounts> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Record one float comparison for the parity report, when recording.
+fn parity_record(actual: f64, expected: f64) {
+    if PARITY_RECORDING.with(Cell::get) {
+        let operation = PARITY_OPERATION.with(|current| current.borrow().clone());
+        PARITY_ERRORS.with(|errors| errors.borrow_mut().push((operation, actual, expected)));
+    }
+}
+
+/// Start recording a fresh parity aggregation.
+fn parity_begin() {
+    PARITY_RECORDING.with(|recording| recording.set(true));
+    PARITY_OPERATION.with(|current| current.borrow_mut().clear());
+    PARITY_ERRORS.with(|errors| errors.borrow_mut().clear());
+    PARITY_SUCCESS_CASES.with(|counts| counts.borrow_mut().clear());
+    PARITY_ERROR_CASES.with(|counts| counts.borrow_mut().clear());
+}
+
+/// Stop recording; return `(comparisons, success cases, error cases)`.
+fn parity_finish() -> (ParityComparisons, ParityCounts, ParityCounts) {
+    PARITY_RECORDING.with(|recording| recording.set(false));
+    let errors = PARITY_ERRORS.with(|errors| errors.borrow_mut().split_off(0));
+    let success_cases = PARITY_SUCCESS_CASES.with(|counts| counts.borrow_mut().clone());
+    let error_cases = PARITY_ERROR_CASES.with(|counts| counts.borrow_mut().clone());
+    (errors, success_cases, error_cases)
+}
 
 struct Fixture {
     id: String,
@@ -169,6 +226,7 @@ fn required_i64_array(case: &Value, key: &str, context: &str) -> Vec<i64> {
 }
 
 fn assert_close(actual: f64, expected: f64, tolerance: f64, context: &str) {
+    parity_record(actual, expected);
     let allowed = tolerance + tolerance * expected.abs();
     assert!(
         (actual - expected).abs() <= allowed,
@@ -182,6 +240,7 @@ fn assert_close(actual: f64, expected: f64, tolerance: f64, context: &str) {
 /// case carries its own documented relative tolerance instead of the
 /// global 1e-8/1e-6 golden tolerance.
 fn assert_close_rel(actual: f64, expected: f64, relative: f64, context: &str) {
+    parity_record(actual, expected);
     let allowed = relative * expected.abs() + 1e-12;
     assert!(
         (actual - expected).abs() <= allowed,
@@ -383,10 +442,22 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
         .and_then(Value::as_str)
         .unwrap_or("<missing id>");
     let context = format!("{} case {case_id}", fixture.id);
+    // Parity-report bookkeeping: remember the operation and count the
+    // case (success vs expected-error) for the aggregation. Counting is
+    // unconditional but only read back while recording (parity_begin
+    // clears both maps first), so normal test runs are unaffected.
+    let operation = case
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing operation>")
+        .to_owned();
+    PARITY_OPERATION.with(|current| *current.borrow_mut() = operation.clone());
     if case.get("expect_error").is_some() {
+        PARITY_ERROR_CASES.with(|counts| *counts.borrow_mut().entry(operation).or_default() += 1);
         run_error_case(fixture, case, &context);
         return;
     }
+    PARITY_SUCCESS_CASES.with(|counts| *counts.borrow_mut().entry(operation).or_default() += 1);
     let timestamps = &fixture.timestamps_ms;
     let values = &fixture.values;
     match case.get("operation").and_then(Value::as_str) {
@@ -936,4 +1007,375 @@ fn golden_fixtures_match_python_reference_native() {
 #[wasm_bindgen_test]
 fn golden_fixtures_match_python_reference_wasm() {
     run_all_cases(WASM_TOLERANCE);
+}
+
+/// Per-operation parity aggregate: native Rust actuals vs the
+/// Python-computed golden `expected` values, over every fixture case.
+struct ParityAggregate {
+    operation: String,
+    export: &'static str,
+    success_cases: usize,
+    error_cases: usize,
+    float_comparisons: usize,
+    max_abs_error: f64,
+    max_rel_error: Option<f64>,
+}
+
+/// Exported function a golden `operation` exercises (see
+/// `docs/api-reference.md` for the full operation-to-export mapping).
+fn export_for_operation(operation: &str) -> &'static str {
+    match operation {
+        "mean" => "placeholder_mean",
+        "summary" => "placeholder_summary",
+        "count_in_window" => "placeholder_count_in_window",
+        "largest_gap_ms" => "largest_gap_ms",
+        "count_gaps_over_ms" => "count_gaps_over_ms",
+        "rolling_mean" => "rolling_mean_series",
+        "downsample" => "downsample_series",
+        "upsample_linear" => "upsample_series_linear",
+        "descriptive_stats" => "descriptive_stats_series",
+        "rolling_std" => "rolling_std_series",
+        "acf" => "autocorrelation_series",
+        "pacf" => "partial_autocorrelation_series",
+        "adf" => "augmented_dickey_fuller_series",
+        "seasonal_decompose" => "seasonal_decompose_series",
+        "lag_features" => "lag_features_series",
+        "rolling_features" => "rolling_features_series",
+        "differenced" => "differenced_series",
+        "dominant_fft" => "dominant_fft_series",
+        "feature_selection" => "feature_selection_series",
+        "forecast_seasonal_naive" => "seasonal_naive_forecast_series",
+        "forecast_ses" => "simple_exponential_smoothing_forecast_series",
+        "forecast_holt" => "holt_forecast_series",
+        "forecast_holt_winters" => "holt_winters_forecast_series",
+        "forecast_ar" => "ar_forecast_series",
+        _ => "unknown",
+    }
+}
+
+/// Run every golden case at the native tolerance while recording each
+/// float comparison, then aggregate the maximum absolute/relative error
+/// per operation. Integer-valued results are asserted exactly by
+/// `run_case` and contribute no float comparisons (their max error is
+/// therefore `0` by construction when this returns). Relative error is
+/// `|actual - expected| / |expected|` over comparisons with a non-zero
+/// expected value (`None` when there are none).
+fn collect_parity_aggregates() -> Vec<ParityAggregate> {
+    parity_begin();
+    for fixture in fixtures() {
+        assert_stated_tolerances(&fixture);
+        for case in &fixture.cases {
+            run_case(&fixture, case, NATIVE_TOLERANCE);
+        }
+    }
+    let (comparisons, success_cases, error_cases) = parity_finish();
+    let mut aggregates: BTreeMap<String, ParityAggregate> = BTreeMap::new();
+    fn entry_for<'a>(
+        aggregates: &'a mut BTreeMap<String, ParityAggregate>,
+        operation: &str,
+    ) -> &'a mut ParityAggregate {
+        aggregates
+            .entry(operation.to_owned())
+            .or_insert_with(|| ParityAggregate {
+                operation: operation.to_owned(),
+                export: export_for_operation(operation),
+                success_cases: 0,
+                error_cases: 0,
+                float_comparisons: 0,
+                max_abs_error: 0.0,
+                max_rel_error: None,
+            })
+    }
+    for (operation, count) in &success_cases {
+        entry_for(&mut aggregates, operation).success_cases = *count;
+    }
+    for (operation, count) in &error_cases {
+        entry_for(&mut aggregates, operation).error_cases = *count;
+    }
+    for (operation, actual, expected) in &comparisons {
+        let aggregate = entry_for(&mut aggregates, operation);
+        aggregate.float_comparisons += 1;
+        let abs_error = (actual - expected).abs();
+        if abs_error > aggregate.max_abs_error {
+            aggregate.max_abs_error = abs_error;
+        }
+        if *expected != 0.0 {
+            let rel_error = abs_error / expected.abs();
+            aggregate.max_rel_error = Some(match aggregate.max_rel_error {
+                Some(current) if current >= rel_error => current,
+                _ => rel_error,
+            });
+        }
+    }
+    aggregates.into_values().collect()
+}
+
+/// Render the parity aggregates as the committed JSON report
+/// (`docs/parity-report.json`). Keys are sorted by `serde_json`'s
+/// default map ordering and operations by name, so regeneration is
+/// byte-stable for a given fixture set and implementation.
+fn parity_report_json(aggregates: &[ParityAggregate]) -> String {
+    let operations: Vec<Value> = aggregates
+        .iter()
+        .map(|aggregate| {
+            serde_json::json!({
+                "operation": aggregate.operation,
+                "export": aggregate.export,
+                "success_cases": aggregate.success_cases,
+                "error_cases": aggregate.error_cases,
+                "float_comparisons": aggregate.float_comparisons,
+                "max_abs_error": aggregate.max_abs_error,
+                "max_rel_error": aggregate.max_rel_error,
+            })
+        })
+        .collect();
+    let root = serde_json::json!({
+        "schema_version": 1,
+        "generated_by": "cargo test --locked generate_parity_report -- --ignored --nocapture (src/golden_tests.rs)",
+        "scope": "Native Rust (rlib) actuals vs Python-computed golden fixture expected values, over verification/fixtures/*.json",
+        "tolerances": {
+            "native": { "absolute": NATIVE_TOLERANCE, "relative": NATIVE_TOLERANCE },
+            "wasm": { "absolute": WASM_TOLERANCE, "relative": WASM_TOLERANCE },
+            "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3)"
+        },
+        "operations": operations,
+        "notes": [
+            "Integer-valued results (counts, gaps, timestamps, rankings, indices) are compared exactly in the golden tests and contribute no float comparisons; their recorded max_abs_error is 0 by construction.",
+            "Forecast rows pool the horizon forecasts and the mae/rmse/mape training metrics of that model over its golden cases.",
+            "crate_version has no golden case: it returns the exact CARGO_PKG_VERSION string, asserted by the native crate_version test.",
+            "Regenerate with the command in generated_by, review the diff, and commit the regenerated docs/parity-report.json and docs/parity-report.md together."
+        ],
+    });
+    let mut text = serde_json::to_string_pretty(&root).expect("parity report JSON must serialize");
+    text.push('\n');
+    text
+}
+
+/// Format a finite error magnitude for the Markdown table (full
+/// precision stays in the JSON report).
+fn format_error(error: f64) -> String {
+    if error == 0.0 {
+        "0".to_owned()
+    } else {
+        format!("{error:.6e}")
+    }
+}
+
+/// Render the parity aggregates as the committed Markdown report
+/// (`docs/parity-report.md`).
+fn parity_report_markdown(aggregates: &[ParityAggregate]) -> String {
+    let mut markdown = String::new();
+    markdown.push_str(
+        "# Parity / tolerance report (generated)\n\
+         \n\
+         GENERATED FILE — do not edit by hand. Regenerate with:\n\
+         \n\
+         ```sh\n\
+         cargo test --locked generate_parity_report -- --ignored --nocapture\n\
+         ```\n\
+         \n\
+         This writes `docs/parity-report.json` and this file from a native\n\
+         Rust run (`src/golden_tests.rs`) over every case in\n\
+         `verification/fixtures/*.json`: for each golden operation it\n\
+         summarises the maximum absolute error (and maximum relative error\n\
+         `|actual - expected| / |expected|` over non-zero expected values)\n\
+         between the Rust actuals and the Python-computed `expected` values.\n\
+         The `parity_report_matches_golden_fixtures` test fails if this\n\
+         report is stale, and `verification/test_documentation.py` checks\n\
+         the Markdown table against the JSON.\n\
+         \n\
+         ## How to read this report\n\
+         \n\
+         - **Tolerances.** Native golden comparisons use `1e-8` absolute +\n\
+         \x20 `1e-8` relative; the same cases under WASM (`wasm-pack test\n\
+         \x20 --node`) use `1e-6`. The one exception is forecasts (contract\n\
+         \x20 §10.3): seasonal-naive uses the global rule, AR uses a pure\n\
+         \x20 `1e-6` relative tolerance, and the optimised smoothers\n\
+         \x20 (SES/Holt/Holt-Winters) use per-case `0.06` (forecasts) / `0.15`\n\
+         \x20 (metrics) relative tolerances because the Rust Nelder-Mead\n\
+         \x20 optimiser is not statsmodels' L-BFGS-B — their rows below are\n\
+         \x20 therefore expected to show large max-abs/max-rel errors and are\n\
+         \x20 bounded by those per-case tolerances, not by `1e-8`.\n\
+         - **Integer-exact rows.** Counts, gaps, timestamps, bucket/grid\n\
+         \x20 starts, rankings, and indices are compared exactly and record\n\
+         \x20 no float comparisons; `max_abs_error = 0` there is by\n\
+         \x20 construction (the golden test would have failed otherwise).\n\
+         - **Forecast rows** pool the horizon forecasts and the\n\
+         \x20 `mae`/`rmse`/`mape` training metrics of that model across its\n\
+         \x20 golden cases (AirPassengers and CO2 strict train/test splits).\n\
+         - **`crate_version`** has no golden case: it returns the exact\n\
+         \x20 `CARGO_PKG_VERSION` string, asserted by a native unit test.\n\
+         - **Error cases** are the `expect_error` golden cases: the Rust\n\
+         \x20 call must fail with an error containing the recorded substring.\n\
+         \x20 They carry no numeric error.\n\
+         \n\
+         Full precision values live in `docs/parity-report.json`; the\n\
+         Markdown table below rounds to 7 significant figures. The\n\
+         freshness test compares regenerated values against the committed\n\
+         ones with a `1e-9` relative allowance, absorbing last-ulp\n\
+         codegen/layout variation (observed on the FFT power) without\n\
+         masking any material drift; case/comparison counts are exact.\n\
+         \n\
+         ## Max error per function\n\
+         \n\
+         | Golden operation | Exported function | Success cases | Error cases | Float comparisons | Max abs error | Max rel error |\n\
+         | --- | --- | ---: | ---: | ---: | ---: | ---: |\n",
+    );
+    for aggregate in aggregates {
+        let max_rel = aggregate
+            .max_rel_error
+            .map_or_else(|| "n/a".to_owned(), format_error);
+        // Writing to a String never fails; the result is ignored.
+        let _ = writeln!(
+            markdown,
+            "| `{}` | `{}` | {} | {} | {} | {} | {} |",
+            aggregate.operation,
+            aggregate.export,
+            aggregate.success_cases,
+            aggregate.error_cases,
+            aggregate.float_comparisons,
+            format_error(aggregate.max_abs_error),
+            max_rel,
+        );
+    }
+    markdown.push_str(
+        "\n\
+         ## Regeneration\n\
+         \n\
+         ```sh\n\
+         cargo test --locked generate_parity_report -- --ignored --nocapture\n\
+         git diff docs/parity-report.json docs/parity-report.md   # review\n\
+         ```\n\
+         \n\
+         Regeneration is deterministic for a given fixture set and\n\
+         implementation (operations sorted by name, no timestamps). Commit\n\
+         the regenerated pair together with any code/fixture change that\n\
+         moves the numbers; `cargo test --locked` (the local pre-commit\n\
+         `cargo-test` hook) fails while the committed report is stale.\n",
+    );
+    markdown
+}
+
+/// Generate `docs/parity-report.json` and `docs/parity-report.md`.
+///
+/// Ignored by default (it writes files); run explicitly:
+///
+/// `cargo test --locked generate_parity_report -- --ignored --nocapture`
+#[test]
+#[ignore = "writes docs/parity-report.json/.md; run with --ignored"]
+fn generate_parity_report() {
+    let aggregates = collect_parity_aggregates();
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    std::fs::write(
+        docs.join("parity-report.json"),
+        parity_report_json(&aggregates),
+    )
+    .expect("write docs/parity-report.json");
+    std::fs::write(
+        docs.join("parity-report.md"),
+        parity_report_markdown(&aggregates),
+    )
+    .expect("write docs/parity-report.md");
+}
+
+/// The committed parity report must match a fresh aggregation over the
+/// golden fixtures, so docs cannot silently drift from measured errors.
+#[test]
+fn parity_report_matches_golden_fixtures() {
+    let aggregates = collect_parity_aggregates();
+    let committed: Value =
+        serde_json::from_str(PARITY_REPORT_JSON).expect("committed parity-report.json parses");
+    assert_eq!(
+        committed.get("schema_version").and_then(Value::as_i64),
+        Some(1),
+        "parity report schema_version"
+    );
+    let tolerances = committed
+        .get("tolerances")
+        .and_then(|value| value.get("native"))
+        .expect("parity report native tolerances");
+    for kind in ["absolute", "relative"] {
+        let stated = tolerances
+            .get(kind)
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| panic!("parity report missing native.{kind}"));
+        assert_eq!(stated, NATIVE_TOLERANCE, "parity report native.{kind}");
+    }
+    let operations = committed
+        .get("operations")
+        .and_then(Value::as_array)
+        .expect("parity report operations array");
+    assert_eq!(
+        operations.len(),
+        aggregates.len(),
+        "parity report operation count (regenerate: cargo test --locked \
+         generate_parity_report -- --ignored --nocapture)"
+    );
+    for (row, aggregate) in operations.iter().zip(&aggregates) {
+        let context = format!("parity report operation {}", aggregate.operation);
+        assert_eq!(
+            row.get("operation").and_then(Value::as_str),
+            Some(aggregate.operation.as_str()),
+            "{context}: operation"
+        );
+        assert_eq!(
+            row.get("export").and_then(Value::as_str),
+            Some(aggregate.export),
+            "{context}: export"
+        );
+        for (key, actual) in [
+            ("success_cases", aggregate.success_cases),
+            ("error_cases", aggregate.error_cases),
+            ("float_comparisons", aggregate.float_comparisons),
+        ] {
+            assert_eq!(
+                row.get(key).and_then(Value::as_i64),
+                Some(i64::try_from(actual).expect("count fits in i64")),
+                "{context}: {key}"
+            );
+        }
+        let committed_max_abs = row
+            .get("max_abs_error")
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| panic!("{context}: missing max_abs_error"));
+        // Exact equality would be brittle: a 1-ulp codegen/layout shift
+        // (observed on the FFT power across recompiles) must not fail
+        // the freshness check, while any material drift must. Counts
+        // above stay exact; error magnitudes get a 1e-9 relative
+        // allowance (see the report's "How to read" section).
+        fn assert_parity_close(committed: f64, fresh: f64, context: &str, field: &str) {
+            let allowed = 1e-9 * committed.abs().max(fresh.abs());
+            assert!(
+                (committed - fresh).abs() <= allowed,
+                "{context}: {field} committed {committed} vs fresh {fresh} \
+                 (regenerate the parity report)"
+            );
+        }
+        assert_parity_close(
+            committed_max_abs,
+            aggregate.max_abs_error,
+            &context,
+            "max_abs_error",
+        );
+        match (row.get("max_rel_error"), aggregate.max_rel_error) {
+            (Some(Value::Null), None) => {}
+            (Some(value), Some(expected_rel)) => {
+                let committed_rel = value
+                    .as_f64()
+                    .unwrap_or_else(|| panic!("{context}: max_rel_error not numeric"));
+                assert_parity_close(committed_rel, expected_rel, &context, "max_rel_error");
+            }
+            (value, expected_rel) => {
+                panic!("{context}: max_rel_error {value:?} does not match fresh {expected_rel:?}")
+            }
+        }
+        assert!(
+            PARITY_REPORT_MD.contains(&format!("| `{}` |", aggregate.operation)),
+            "{context}: missing from parity-report.md"
+        );
+        assert!(
+            PARITY_REPORT_MD.contains(&format!("`{}`", aggregate.export)),
+            "{context}: export missing from parity-report.md"
+        );
+    }
 }

@@ -1,0 +1,306 @@
+# Exported API reference
+
+Complete reference for every function exported from
+`time-series-wasm-v3` (`src/lib.rs`, `#[wasm_bindgen]` surface).
+Normative rules live in [`docs/data-contract.md`](data-contract.md);
+this document is the per-function map onto that contract, the Python
+libraries each export is verified against, and the measured parity
+results in [`docs/parity-report.md`](parity-report.md) (generated;
+see [`docs/verification-harness.md`](verification-harness.md)).
+`README.md` summarises this document; if the two ever disagree, the
+data contract wins and this file is the next authority.
+
+## 1. Global input contract (all exports)
+
+| Input | Rust | JS / WASM | Unit / meaning |
+| --- | --- | --- | --- |
+| Timestamps | `&[i64]` | `BigInt64Array \| bigint[]` | UTC epoch **milliseconds**. Plain JS `number`s throw before entering WASM (epoch-ms exceeds the exactly-representable integer range of `number`). Negative (pre-1970) values are valid. |
+| Values | `&[f64]` (`Vec<f64>` for `placeholder_mean` only) | `Float64Array \| number[]` | The series' own unit (passengers, ppm, sunspots, …). Must be finite; NaN is an error, never a missing-sample marker. |
+| Window/bucket/grid bounds, durations | `i64` (`bigint` in JS) | `bigint` | Epoch-ms bounds, or a **duration in ms** (`window_ms`, `bucket_ms`, `grid_step_ms`, `max_gap_ms`, `threshold_ms`). |
+| Counts (lags, periods, orders, horizons, features) | `u32` (`number` in JS) | `number` | **Observations/steps**, never milliseconds (analytics/features/prediction). |
+| Options | `&str` | `string` | Trimmed, case-sensitive; no empty-string default except `placeholder_summary` (`""` = `"summary"`). |
+
+Rules that apply to every export (contract §§1–9):
+
+- **Shape:** a series is two flat, equal-length arrays. Empty series,
+  length mismatch, duplicate timestamps, decreasing timestamps, and
+  non-finite values are distinct catchable errors — never panics,
+  never NaN/∞ sentinels. Validation order is deterministic: series
+  structure, then scalar parameters (windows, strings, lags, shape),
+  then per-window computation. A single point is valid unless the
+  operation needs an interval/lag.
+- **Windows:** half-open `[start_ms, end_ms)` (inclusive start,
+  exclusive end) everywhere a window partitions time. The one
+  exception is trailing rolling windows anchored at a sample:
+  `(t - window_ms, t]` (open lower bound, anchor included).
+  `start_ms >= end_ms` is always an error.
+- **Gaps:** missing samples are gaps (absent timestamps), reported by
+  `largest_gap_ms` / `count_gaps_over_ms` (strict `gap > threshold`)
+  and never filled. Downsampling errors atomically on any empty
+  bucket; interpolating across a gap larger than `max_gap_ms` errors;
+  nothing extrapolates. Observation-order statistics (lags, periods,
+  FFT, forecasts) operate on the rows as given and do not detect or
+  bridge gaps.
+- **Outputs:** flat arrays/strings/numbers only (internal types stay
+  private). Every float output is finite or the whole call errors
+  atomically. Resampled/forecast timestamps are **not** returned:
+  bucket/grid/forecast alignment is a deterministic function of the
+  arguments (see per-export rows), so JS callers reconstruct it.
+- **Size caps (checked before allocating):** 1,000,000 resampled
+  points (`MAX_RESAMPLED_POINTS`), design entries
+  (`MAX_DESIGN_ENTRIES`), feature entries (`MAX_FEATURE_ENTRIES`),
+  and forecast points (`MAX_FORECAST_POINTS`).
+
+## 2. Exported functions
+
+### 2.1 Placeholder / scaffold exports
+
+| Export | Inputs | Output | Window / gap semantics |
+| --- | --- | --- | --- |
+| `crate_version()` | — | `string` (`CARGO_PKG_VERSION`) | — (exact string, no golden numeric case) |
+| `placeholder_summary(ts, values, options)` | series + `options: "" \| "summary" \| "mean"` | `string`: `count=..;start_ms=..;end_ms=..;mean=..;min=..;max=..`, or `mean=..` only | `end_ms` is the **last observed sample (inclusive)** — legacy naming, not an exclusive bound |
+| `placeholder_mean(values)` | owned `Vec<f64>` only (no timestamps) | `number` (mean) | Errors on empty/non-finite/overflowing sum |
+| `placeholder_count_in_window(ts, start_ms, end_ms)` | timestamps + half-open bounds | `number` count | Sample at `end_ms` excluded; `0` is a valid count over an empty slice of a valid series |
+
+### 2.2 Data-contract primitives
+
+| Export | Inputs | Output | Window / gap semantics |
+| --- | --- | --- | --- |
+| `largest_gap_ms(ts)` | timestamps | `bigint` ms | Max consecutive difference; `0` for a single point (documented sentinel); overflow past `i64` errors |
+| `count_gaps_over_ms(ts, threshold_ms)` | timestamps + `threshold_ms >= 0` (ms) | `number` | Counts gaps **strictly greater** than the threshold; single point → `0` |
+| `rolling_mean_series(ts, values, window_ms)` | series + duration `window_ms > 0` (ms) | `Float64Array`, one mean per sample | Trailing `(t-window_ms, t]` **time** window (never count-based); a sample exactly `window_ms` before the anchor is excluded |
+| `downsample_series(ts, values, start_ms, end_ms, bucket_ms, aggregation)` | series + `[start, end)` + `bucket_ms > 0` + `"mean"\|"sum"\|"min"\|"max"\|"count"` | `Float64Array`, one aggregate per bucket | Buckets `[start+k·bucket, start+(k+1)·bucket)` (last truncated), labelled by bucket start; boundary sample joins the bucket starting there; **any empty bucket errors the whole call** (never NaN/skipped); aggregates observed samples only, never interpolates |
+| `upsample_series_linear(ts, values, grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms)` | series + grid + `grid_step_ms > 0` + `max_gap_ms >= 0` (ms) | `Float64Array`, one value per grid point `grid_start + k·step < grid_end` | The **only** interpolating export (explicit call = opt-in); exact samples returned unchanged; grid points outside `[first, last]` error (no extrapolation); bracketing gap `> max_gap_ms` errors (no bridging); atomic |
+
+### 2.3 Analytics exports (lags/periods count observations, contract §10.1)
+
+| Export | Inputs | Output | Notes |
+| --- | --- | --- | --- |
+| `descriptive_stats_series(ts, values)` | series | `[count, sum, min, max, mean, std, skew, kurtosis_excess]` (population moments) | `ddof=0`, SciPy `bias=True`, Fisher excess kurtosis; constant/single-point → `zero variance` error (SciPy returns NaN) |
+| `rolling_std_series(ts, values, window_ms)` | series + duration (ms) | Population std per sample | Same `(t-window_ms, t]` window as the rolling mean; anchor-only window → `0.0` |
+| `autocorrelation_series(ts, values, max_lag)` | series + `max_lag` (observations) | ACF lags `0..=max_lag`, lag 0 = 1 | statsmodels `acf(adjusted=False)`; `max_lag=0 → [1.0]`; otherwise `max_lag < n`, non-constant |
+| `partial_autocorrelation_series(ts, values, max_lag)` | series + `max_lag` (observations) | PACF lags `0..=max_lag`, lag 0 = 1 | statsmodels default `ywadjusted`; `max_lag=0 → [1.0]`; otherwise `max_lag <= n/2`, non-constant |
+| `augmented_dickey_fuller_series(ts, values, max_lag, regression)` | series + explicit lag + `"c"\|"ct"\|"ctt"\|"n"` | `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct]` | statsmodels `adfuller(autolag=None)`; MacKinnon surfaces; **no autolag search**; singular/perfect fits error |
+| `seasonal_decompose_series(ts, values, period, model)` | series + `period` (observations/cycle) + `"additive"\|"multiplicative"` | Flat `[seasonal (n), trend (m), resid (m)]` | Centred two-sided filter; `period >= 2`, ≥ 2 complete cycles; trend/resid omit the `filter_len/2` NaN edges (start index documented in contract §10.1); multiplicative needs strictly positive values |
+
+### 2.4 Feature exports (contract §10.2)
+
+| Export | Inputs | Output | Alignment / leakage |
+| --- | --- | --- | --- |
+| `lag_features_series(ts, values, max_lag)` | series + `max_lag` (observations, `1 <= max_lag < n`) | Flat row-major `(n-max_lag) × max_lag` matrix | Row for target `x_t` is `[x_{t-1}, …, x_{t-max_lag}]` — **strictly past-only**; incomplete prefix rows omitted (never NaN); split by time, never shuffled |
+| `rolling_features_series(ts, values, window_ms)` | series + duration (ms) | Flat `n × 7` rows `[mean, std, min, max, median, slope, autocorr_lag1]` | §7 trailing **time** window; population std; OLS slope of value on timestamp-ms (`0.0` for 1-sample/constant windows); window lag-1 ACF (`0.0` for < 2/constant); uses anchor `x_t`, so target must be strictly later |
+| `differenced_series(ts, values, lag)` | series + `lag` (observations) | `x_t - x_{t-lag}` for `t = lag..n-1` | Uses `x_t`: leak-free only for later targets |
+| `dominant_fft_series(ts, values)` | series (`n >= 2`, non-constant) | `[period_samples, power, bin_index, frequency]` | Raw (unnormalised) periodogram, non-DC bins `1..=⌊n/2⌋`, ties to smallest bin; period in observations, frequency in cycles/observation; no cadence inferred |
+| `feature_selection_series(features, target, n_features, method)` | Flat row-major matrix (`entries = rows × n_features`, rows = `len(target)`) + `n_features` + `"pearson"\|"spearman"\|"f_regression"\|"mutual_info"` | Flat `[scores (n_features), ranking (n_features as f64)]` | Scores in feature order (signed for correlations); ranking best-first by `\|score\|` (correlations) or score (F/MI), ties to lower index; top-k = ranking prefix; ≥ 3 rows (4 for MI); constant column/target → error |
+
+### 2.5 Prediction exports (contract §10.3)
+
+Every forecast export returns flat `[forecasts (horizon), mae, rmse, mape]`:
+point forecasts for steps `1..=horizon` **observations** after the last
+training sample, plus training metrics (`MAPE` in percent; a zero actual
+in the fitted window errors the whole call) over the model's fitted
+window. Fit on a **training slice only**; split by time, never shuffled;
+no internal scaling (an external scaler must be fit on the training
+slice only). `horizon = 0` errors; `horizon > 1,000,000` errors before
+allocating.
+
+| Export | Extra inputs | Model (fixed choices) | Fitted window for metrics |
+| --- | --- | --- | --- |
+| `seasonal_naive_forecast_series(ts, values, period, horizon)` | `period` (observations/cycle, `1 <= period < n`) | Repeat last cycle: step `h` = `y_{n-period+((h-1) mod period)}` | `t = period..n-1` vs `y_{t-period}` |
+| `simple_exponential_smoothing_forecast_series(ts, values, horizon)` | `n >= 2` | Level-only SES, initial level `y_0`, `alpha` optimised for SSE; every step = final level | `t = 1..n-1` |
+| `holt_forecast_series(ts, values, horizon)` | `n >= 2` | Undamped Holt linear trend; OLS-on-first-`min(n,10)` initial state; `alpha`/`beta` optimised; step `h` = `level + h·trend` | `t = 1..n-1` |
+| `holt_winters_forecast_series(ts, values, period, horizon, model)` | `period >= 2`, ≥ 2 cycles, `model` additive/multiplicative seasonal | Additive trend always; two-period-means initialisation; `alpha`/`beta`/`gamma` optimised; undamped | `t = 0..n-1` |
+| `ar_forecast_series(ts, values, order, horizon)` | `order p >= 1` (observations) | Conditional OLS AR(p) with intercept, forecast recursively; perfect fits accepted, singular designs error | `t = p..n-1` (regression window) |
+
+Optimised smoothers (SES/Holt/Holt-Winters) fit smoothing parameters by
+deterministic multi-start Nelder-Mead from fixed heuristic initial
+states — **not** statsmodels' L-BFGS-B over parameters plus estimated
+initial states. Exact parameter/forecast parity is therefore not
+claimed for them; verification is by metrics/forecast closeness (§3).
+
+## 3. Per-function Python reference and tolerances
+
+Golden fixtures (`verification/fixtures/`) store Python-computed
+`expected` values. Three implementations must agree: the fixture
+generator, the independent pytest recomputation, and Rust
+(`docs/verification-harness.md`). Unless a row says otherwise, golden
+comparison is `|actual - expected| <= absolute + relative·|expected|`
+with **native `1e-8` / WASM `1e-6`** (both), and integer-valued
+results (counts, gaps, timestamps, rankings, indices) are compared
+**exactly**. Measured maxima per function are generated in
+[`docs/parity-report.md`](parity-report.md) — this table states the
+*allowed* tolerance; the report states the *measured* error.
+
+| Export | Python reference (pinned stack, `requirements-verification.txt`) | Tolerance |
+| --- | --- | --- |
+| `placeholder_summary` | NumPy reductions (`count/min/max/mean`); pytest recomputes independently | Global |
+| `placeholder_mean` | `numpy.mean` | Global |
+| `placeholder_count_in_window` | NumPy count over `[start, end)`; pandas equivalent in pytest | Exact (integer) |
+| `crate_version` | — (no Python equivalent; exact `CARGO_PKG_VERSION`) | Exact (string) |
+| `largest_gap_ms` / `count_gaps_over_ms` | `numpy.diff` max / strict-threshold count | Exact (integer ms) |
+| `rolling_mean_series` | Generator: NumPy searchsorted trailing windows. Pytest: pandas time-based `rolling(window=Timedelta, min_periods=1)` | Global |
+| `downsample_series` | Generator: explicit per-bucket NumPy aggregation. Pytest: pandas `resample(closed="left", label="left", origin=start)` restricted to `[start, end)` | Global |
+| `upsample_series_linear` | Generator: `numpy.interp`. Pytest: SciPy `interp1d(kind="linear")` | Global |
+| `descriptive_stats_series` | SciPy `scipy.stats.skew`/`kurtosis` (defaults: `bias=True`, Fisher) + NumPy population std/sum/min/max/mean | Global |
+| `rolling_std_series` | pandas `rolling(...).std(ddof=0)` over the time window; NumPy direct moments in the generator | Global |
+| `autocorrelation_series` | statsmodels `acf(adjusted=False)` (pytest FFT path vs generator direct formula) | Global |
+| `partial_autocorrelation_series` | statsmodels `pacf` default (`ywadjusted`) | Global |
+| `augmented_dickey_fuller_series` | statsmodels `adfuller(autolag=None)` incl. MacKinnon p-values/critical values | Global |
+| `seasonal_decompose_series` | statsmodels `seasonal_decompose` (two-sided default); NaN trend/resid edges sliced to the contract's valid indices | Global |
+| `lag_features_series` | Explicit NumPy walks (generator); column-sliced shifted frames (pytest) | Global (values copied exactly in practice) |
+| `rolling_features_series` | Explicit NumPy rolling rows (generator); pandas rolling aggregates + `numpy.polyfit` slopes + per-window statsmodels ACF (pytest) | Global |
+| `differenced_series` | NumPy lag subtraction; pandas `diff` (pytest) | Global |
+| `dominant_fft_series` | `numpy.fft.rfft` raw power (generator); `scipy.fft.rfft` (pytest); DC excluded, argmax = smallest bin on ties | Global |
+| `feature_selection_series` | SciPy `pearsonr`/`spearmanr`; scikit-learn `f_regression`; scikit-learn `mutual_info_regression` (`n_neighbors=3`, `random_state=42`, Kraskov) | Global |
+| `seasonal_naive_forecast_series` | Explicit last-cycle repeat / shifted series | Global |
+| `simple_exponential_smoothing_forecast_series` | statsmodels `ExponentialSmoothing(initialization_method="heuristic").fit(optimized=True)` | **Per-case: forecasts 6% relative, metrics 15% relative** |
+| `holt_forecast_series` | statsmodels `ExponentialSmoothing` heuristic-init (as above) | **Per-case: 6% / 15% relative** |
+| `holt_winters_forecast_series` | statsmodels `ExponentialSmoothing` heuristic-init (as above), additive + multiplicative cases | **Per-case: 6% / 15% relative** |
+| `ar_forecast_series` | Generator: NumPy `lstsq` conditional OLS. Pytest: statsmodels `AutoReg(trend="c")` (plus loose bounds vs `ARIMA(p,0,0)` MLE) | **Per-case: 1e-6 pure relative** |
+
+For the optimised smoothers the measured outcome on the golden splits
+(AirPassengers train 120 / horizon 24; CO2 train 444 / horizon 24) is:
+SES/Holt forecasts and train RMSEs identical to statsmodels'
+heuristic-init fit to <0.01% (both sit at a boundary optimum);
+Holt-Winters forecasts within 3.6% of the heuristic fit with train
+RMSEs within −6.4%…+2.1% of it. These are the *measured* deviations
+behind the 6%/15% allowances — see the parity report for the pooled
+per-function maxima and `docs/verification-harness.md` for the
+train/test RMSE table. AR-OLS matches `AutoReg` exactly (1e-6 counts
+QR-vs-SVD rounding); against `ARIMA(p,0,0)` MLE only metric-level
+comparability is claimed (train RMSE within 0.2% on the golden splits,
+24-step forecasts up to 7.8% apart) — see §6.
+
+## 4. Real-data sources and licences
+
+Every golden fixture records provenance in its JSON manifest
+(source, citation, licence, CSV SHA-256); licences below are copied
+from those manifests (normative copies: `verification/fixtures/*.json`).
+
+| Fixture | Data | Source | Licence |
+| --- | --- | --- | --- |
+| `air_passengers` | 144 monthly totals (thousands of international airline passengers), 1949-01-01…1960-12-01, month-start timestamps | R `datasets::AirPassengers` via Rdatasets, fetched by statsmodels `get_rdataset`; Box, Jenkins & Reinsel (1976), series G | Rdatasets redistribution of the R data (repository licence GPL-3; Rdatasets records the underlying R data as believed free to redistribute) |
+| `mauna_loa_co2` | 468 monthly mean CO₂ values (ppm) at Mauna Loa, 1959-01-01…1997-12-01, month-start timestamps | NOAA Global Monitoring Laboratory monthly file `co2_mm_mlo.txt` (early data via C. D. Keeling, Scripps) | Free public use with attribution/citation per the NOAA GML data-use notice in the source header |
+| `sunspots` | 309 yearly sunspot numbers, 1700-01-01…2008-01-01, 1-January timestamps (negative epoch-ms before 1970) | National Geophysical Data Center, bundled with statsmodels (`datasets.sunspots`, loaded offline) | Public domain, per the statsmodels dataset metadata |
+| `synthetic_seeded` | 23 irregular points — deliberately **not** observed data; exercises irregular spacing and the large-gap paths | Generated by `verification/generate_fixtures.py`: `numpy.random.default_rng(42)`, increments/values per the manifest, indices 11–13 dropped for the gap | Generated for this project; no external data |
+
+## 5. Unsupported features (explicit)
+
+The following are **not** supported by any export. Each is either a
+deliberate contract fix (one documented option, not a menu) or out of
+scope; silent absence is never implied — if a feature matters, it
+needs a contract change first.
+
+**Platform / process**
+
+- **No CI/CD.** By owner decision there is no GitHub Actions workflow
+  or other hosted pipeline anywhere in this repository; checks run
+  only via local pre-commit hooks and the manual commands in
+  `README.md` (see `docs/verification-harness.md`).
+- No server/daemon, no HTTP API, no CLI, no file/CSV/JSON I/O inside
+  the crate (the browser demo does CSV parsing in JS), no streaming
+  or incremental updates, no parallel/async execution guarantees.
+- No model persistence/serialisation: fits are call-local; fitted
+  values, smoothing parameters, and AR coefficients stay internal
+  and are never returned across the boundary.
+
+**Time axis / input handling**
+
+- No timezone, calendar, DST, leap-second, business-day, or
+  date-string handling; epoch-ms `i64` only, no frequency inference
+  from spacing, no regular-grid assumption for observation-order
+  statistics. Callers supply one row per expected sample.
+- No NaN-as-missing, no imputation of any kind (no forward/back/zero
+  fill, no interpolation except the explicit
+  `upsample_series_linear`, no extrapolation in any export).
+- No deduplication, sorting, merging/joining/concatenation/alignment
+  of multiple series, or resampling onto an inferred grid. One series
+  per call (except the flat feature matrix of
+  `feature_selection_series`).
+- No count-based rolling windows, no centred/forward rolling windows,
+  no exponential-weighted rolling: rolling is trailing time windows
+  in ms only. No interpolation kinds besides linear (no
+  nearest/step/cubic/spline/polynomial).
+
+**Statistics / features**
+
+- No sample (`ddof=1`) variants and no `bias=False` skew/kurtosis:
+  population moments are fixed. ACF is `adjusted=False` only; PACF is
+  `ywadjusted` only (no direct-regression/`ld` variants, no FFT
+  option). No ACF/PACF confidence bands.
+- ADF: no `autolag` (AIC/BIC/t-stat selection), no inferred `maxlag`,
+  no custom exogenous regressors; lag and regression are explicit.
+  No other unit-root/stationarity tests (KPSS, Phillips-Perron, …).
+- Seasonal decomposition: centred two-sided filter only (no one-sided
+  filter, no `extrapolate_trend`), period never inferred from an
+  index frequency, models additive/multiplicative only.
+- Features: contiguous past-only lags `1..=max_lag` only (no lead/
+  future features, no calendar/time features, no scaling/encoding);
+  the rolling-feature column set is fixed (no custom window
+  statistics); FFT is the raw periodogram's single dominant non-DC
+  bin only (no Welch/spectrogram, no window functions, no normalised
+  power options, no phase output).
+- Feature selection: univariate only, the four documented methods
+  only (continuous MI only; no discrete MI, no `SelectKBest` k/score
+  threshold inside the export — the ranking prefix is the top-k).
+
+**Prediction**
+
+- No automatic model/order/period selection (no AIC/BIC search over
+  AR order, seasonal period, or smoothing parameters beyond each
+  model's documented fixed search); smoothing/horizon/period/order
+  are explicit or fixed-start optimised as documented.
+- No damped trend, no Box-Cox/log/other transforms, no internal
+  scaling/detrending/deseasonalising preprocessing; trends are
+  undamped, Holt-Winters seasonal forms additive/multiplicative on
+  raw values with additive trend only.
+- No exogenous regressors/covariates, no confidence or prediction
+  intervals, no residual diagnostics, no multi-step direct (non-
+  recursive) AR strategies. AR is conditional-OLS AR(p) only — no
+  MA/ARMA/ARIMA/SARIMA/state-space/VAR/ETS model selection, no
+  integrated/differenced ARIMA fitting inside the export.
+- No forecasts for series containing gaps-as-missing rows: missing
+  samples must be handled by the caller before fitting (observation-
+  order models simply consume the rows given).
+
+## 6. Known deviations from SciPy / statsmodels / scikit-learn / pandas
+
+Summary only — the normative, row-by-row table (with verification
+notes) is `docs/data-contract.md` §11. In short, values match the
+libraries wherever both are defined; deviations replace library
+NaN/∞/truncation/auto-selection behaviours with errors or fixed
+options so every output is finite and reproducible:
+
+| Area | Deviation (this crate → library behaviour) |
+| --- | --- |
+| NaN / constant / empty inputs | Error (`ZeroVariance`, empty-input, non-finite) → SciPy/statsmodels/pandas return NaN; scikit-learn `force_finite` caps F at `0`/`f64::MAX` (perfect correlation errors here instead) |
+| Duplicates / unsorted / gaps | Error, caller fixes upstream → pandas resample aggregates duplicates, may sort, emits NaN empty buckets, skips/propagates NaN |
+| Rolling | Time-based `(t-w, t]` only, population std → pandas count-based `rolling(N)`, sample `ddof=1` std (NaN for 1-observation windows) |
+| ACF/PACF domains | `max_lag=0 → [1.0]`; oversized lags error → statsmodels truncates `nlags >= n`, coerces PACF `nlags=0` to 1, pseudo-inverts constant inputs |
+| ADF | Explicit lag/regression, QR solve, singular/perfect fits error → statsmodels defaults to `autolag="AIC"` with inferred `maxlag`, OLS pseudo-inverse fallbacks |
+| Seasonal decomposition | NaN filter edges omitted (documented start offset), period never inferred, no one-sided/`extrapolate_trend` options → statsmodels reports NaN edges, infers period from index frequency, offers those options |
+| Lag/difference prefixes | Incomplete rows omitted, every value finite → pandas `shift`/`diff` keep NaN prefixes |
+| Dominant FFT | Fixed raw-power scaling, DC exclusion, smallest-bin ties; constant series errors → NumPy/SciPy users choose normalisation/DC/ties; constant input gives an all-zero spectrum |
+| Feature-selection ranking | Deterministic criterion-descending order, ties to lower index → scikit-learn `SelectKBest` tie handling via `argpartition` is unspecified |
+| MI estimator | scikit-learn's `1e-10` jitter reproduced exactly (legacy MT19937, seed 42) and strict-`<` neighbour counts → KD-tree `nextafter(radius, 0)` counts (radius-0 edge implementation-defined); omitting jitter shifts MI by ~1e-2 on quantised data |
+| Smoother fitting | Fixed heuristic initial states + deterministic multi-start Nelder-Mead over smoothing parameters only → statsmodels `ExponentialSmoothing` default L-BFGS-B jointly over parameters **and** estimated initial states (parity is by 6%/15% closeness, §3) |
+| Holt-Winters initial seasonals | First-period indices only (two-period-means trend) → statsmodels heuristic averages up to five cycles under a centred moving average |
+| AR estimation | Conditional OLS (`AutoReg`'s estimator), exact at 1e-6 → `ARIMA(p,0,0)` Kalman-filter MLE over all observations (train RMSE within 0.2% on golden splits, 24-step forecasts up to 7.8% apart — metric comparability, not parity) |
+| Forecast metric windows / MAPE | Per-model documented fitted windows; zero actual errors the call → statsmodels returns length-`n` `fittedvalues` (incl. trivial initial-state rows); library MAPE recipes produce inf/NaN at zero actuals |
+| Labelled results | Flat arrays with contractual alignment; timestamps reconstructed by the caller → pandas/statsmodels return labelled `Series`/`DataFrame` carrying the index |
+
+## 7. Verification results (summary)
+
+Exact measured maxima per function are generated — never hand-copied —
+in [`docs/parity-report.md`](parity-report.md) /
+`docs/parity-report.json` (regenerate:
+`cargo test --locked generate_parity_report -- --ignored --nocapture`;
+the normal test suite fails if the committed report is stale).
+Headlines: every non-smoother operation is within the global
+`1e-8` (native) golden rule over all fixture cases (most maxima are at
+float64 rounding level, ~1e-13…1e-15 relative, except strongly scaled
+outputs such as FFT power and F-statistics whose *relative* errors are
+likewise ~1e-11 or smaller); integer-valued operations match exactly;
+the optimised smoothers sit inside their per-case 6%/15% allowances
+with Holt-Winters the largest deviation (see §3). The WASM build runs
+the same golden cases at `1e-6` under Node (`wasm-pack test --node`).

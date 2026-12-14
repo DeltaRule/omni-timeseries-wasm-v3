@@ -1,0 +1,240 @@
+{
+  "generated_by": "cargo test --locked generate_parity_report -- --ignored --nocapture (src/golden_tests.rs)",
+  "notes": [
+    "Integer-valued results (counts, gaps, timestamps, rankings, indices) are compared exactly in the golden tests and contribute no float comparisons; their recorded max_abs_error is 0 by construction.",
+    "Forecast rows pool the horizon forecasts and the mae/rmse/mape training metrics of that model over its golden cases.",
+    "crate_version has no golden case: it returns the exact CARGO_PKG_VERSION string, asserted by the native crate_version test.",
+    "Regenerate with the command in generated_by, review the diff, and commit the regenerated docs/parity-report.json and docs/parity-report.md together."
+  ],
+  "operations": [
+    {
+      "error_cases": 4,
+      "export": "autocorrelation_series",
+      "float_comparisons": 43,
+      "max_abs_error": 1.6653345369377348e-15,
+      "max_rel_error": 1.7495285790178677e-15,
+      "operation": "acf",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
+      "export": "augmented_dickey_fuller_series",
+      "float_comparisons": 20,
+      "max_abs_error": 1.3944401189291966e-13,
+      "max_rel_error": 7.46674192765579e-13,
+      "operation": "adf",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
+      "export": "count_gaps_over_ms",
+      "float_comparisons": 0,
+      "max_abs_error": 0.0,
+      "max_rel_error": null,
+      "operation": "count_gaps_over_ms",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
+      "export": "placeholder_count_in_window",
+      "float_comparisons": 0,
+      "max_abs_error": 0.0,
+      "max_rel_error": null,
+      "operation": "count_in_window",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
+      "export": "descriptive_stats_series",
+      "float_comparisons": 28,
+      "max_abs_error": 5.820766091346741e-11,
+      "max_rel_error": 2.125742210197305e-14,
+      "operation": "descriptive_stats",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 4,
+      "export": "differenced_series",
+      "float_comparisons": 1845,
+      "max_abs_error": 1.4210854715202004e-14,
+      "max_rel_error": 2.1769078914217926e-16,
+      "operation": "differenced",
+      "success_cases": 8
+    },
+    {
+      "error_cases": 0,
+      "export": "dominant_fft_series",
+      "float_comparisons": 12,
+      "max_abs_error": 8.940696716308594e-8,
+      "max_rel_error": 1.1167790465863221e-15,
+      "operation": "dominant_fft",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 4,
+      "export": "downsample_series",
+      "float_comparisons": 41,
+      "max_abs_error": 1.1368683772161603e-13,
+      "max_rel_error": 3.510121462769834e-16,
+      "operation": "downsample",
+      "success_cases": 11
+    },
+    {
+      "error_cases": 0,
+      "export": "feature_selection_series",
+      "float_comparisons": 156,
+      "max_abs_error": 0.000023791275452822447,
+      "max_rel_error": 8.337430776282259e-11,
+      "operation": "feature_selection",
+      "success_cases": 16
+    },
+    {
+      "error_cases": 2,
+      "export": "ar_forecast_series",
+      "float_comparisons": 54,
+      "max_abs_error": 1.1311840353300795e-11,
+      "max_rel_error": 3.1453070902775e-14,
+      "operation": "forecast_ar",
+      "success_cases": 2
+    },
+    {
+      "error_cases": 0,
+      "export": "holt_forecast_series",
+      "float_comparisons": 54,
+      "max_abs_error": 7.799280865583569e-7,
+      "max_rel_error": 1.1998564413065581e-8,
+      "operation": "forecast_holt",
+      "success_cases": 2
+    },
+    {
+      "error_cases": 0,
+      "export": "holt_winters_forecast_series",
+      "float_comparisons": 108,
+      "max_abs_error": 14.188296172178525,
+      "max_rel_error": 0.10194968518318936,
+      "operation": "forecast_holt_winters",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 2,
+      "export": "seasonal_naive_forecast_series",
+      "float_comparisons": 54,
+      "max_abs_error": 1.7763568394002505e-15,
+      "max_rel_error": 5.311758121360761e-16,
+      "operation": "forecast_seasonal_naive",
+      "success_cases": 2
+    },
+    {
+      "error_cases": 0,
+      "export": "simple_exponential_smoothing_forecast_series",
+      "float_comparisons": 54,
+      "max_abs_error": 4.023313522338867e-7,
+      "max_rel_error": 1.0795294027830503e-8,
+      "operation": "forecast_ses",
+      "success_cases": 2
+    },
+    {
+      "error_cases": 4,
+      "export": "lag_features_series",
+      "float_comparisons": 10410,
+      "max_abs_error": 0.0,
+      "max_rel_error": 0.0,
+      "operation": "lag_features",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
+      "export": "largest_gap_ms",
+      "float_comparisons": 0,
+      "max_abs_error": 0.0,
+      "max_rel_error": null,
+      "operation": "largest_gap_ms",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
+      "export": "placeholder_mean",
+      "float_comparisons": 4,
+      "max_abs_error": 1.1368683772161603e-13,
+      "max_rel_error": 7.140831089735224e-16,
+      "operation": "mean",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
+      "export": "partial_autocorrelation_series",
+      "float_comparisons": 43,
+      "max_abs_error": 2.7768065624655947e-13,
+      "max_rel_error": 1.2356245080697723e-11,
+      "operation": "pacf",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
+      "export": "rolling_features_series",
+      "float_comparisons": 6608,
+      "max_abs_error": 1.7053025658242404e-13,
+      "max_rel_error": 3.2838652474296083e-13,
+      "operation": "rolling_features",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
+      "export": "rolling_mean_series",
+      "float_comparisons": 944,
+      "max_abs_error": 1.7053025658242404e-13,
+      "max_rel_error": 4.802496758981582e-16,
+      "operation": "rolling_mean",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
+      "export": "rolling_std_series",
+      "float_comparisons": 944,
+      "max_abs_error": 1.4210854715202004e-14,
+      "max_rel_error": 4.824683518985249e-16,
+      "operation": "rolling_std",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 4,
+      "export": "seasonal_decompose_series",
+      "float_comparisons": 4605,
+      "max_abs_error": 5.684341886080802e-14,
+      "max_rel_error": 7.200166388010294e-13,
+      "operation": "seasonal_decompose",
+      "success_cases": 7
+    },
+    {
+      "error_cases": 0,
+      "export": "placeholder_summary",
+      "float_comparisons": 12,
+      "max_abs_error": 1.1368683772161603e-13,
+      "max_rel_error": 7.140831089735224e-16,
+      "operation": "summary",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 8,
+      "export": "upsample_series_linear",
+      "float_comparisons": 396,
+      "max_abs_error": 1.1368683772161603e-13,
+      "max_rel_error": 2.3890265519048916e-16,
+      "operation": "upsample_linear",
+      "success_cases": 4
+    }
+  ],
+  "schema_version": 1,
+  "scope": "Native Rust (rlib) actuals vs Python-computed golden fixture expected values, over verification/fixtures/*.json",
+  "tolerances": {
+    "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3)",
+    "native": {
+      "absolute": 1e-8,
+      "relative": 1e-8
+    },
+    "wasm": {
+      "absolute": 1e-6,
+      "relative": 1e-6
+    }
+  }
+}

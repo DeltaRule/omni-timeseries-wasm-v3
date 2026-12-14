@@ -18,6 +18,90 @@ AR(p)) complete the verified surface — all checked against
 SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependency is
 `wasm-bindgen = "=0.2.130"` — no heavy dependencies are pulled in.
 
+## Goals and non-goals
+
+**Goals**
+
+- A small, boundary-validated Rust/WASM (`wasm-bindgen`) time-series
+  library for JavaScript callers: flat typed inputs/outputs, catchable
+  `Result` errors (never a panic/abort at the boundary), and
+  guaranteed-finite outputs or an error.
+- One explicit data contract for every export — UTC epoch-ms axis,
+  half-open windows, deterministic duplicate/gap policy, no silently
+  invented data (see "Core time-series data contract" below and
+  [`docs/data-contract.md`](docs/data-contract.md)).
+- Verified parity with the Python scientific stack
+  (SciPy/statsmodels/scikit-learn, plus pandas/NumPy references) on
+  real-data golden fixtures, with a generated parity/tolerance report
+  ([`docs/parity-report.md`](docs/parity-report.md)) instead of
+  hand-copied numbers.
+- Minimal footprint: `wasm-bindgen = "=0.2.130"` is the only runtime
+  dependency; dev-dependencies (`wasm-bindgen-test`, `serde_json`)
+  never reach the release artefact.
+
+**Non-goals (explicit)**
+
+- **No CI/CD, by owner decision.** There is deliberately no GitHub
+  Actions workflow (or other hosted pipeline) in this repository.
+  Checks run only locally: pre-commit hooks on the developer's own
+  machine plus the manual commands below. Nothing runs them anywhere
+  else.
+- Not a DataFrame/library clone: no labelled outputs, no calendar/
+  timezone/frequency inference, no NaN-as-missing, no silent
+  sort/dedupe/fill (full unsupported list below and in
+  [`docs/api-reference.md`](docs/api-reference.md) §5).
+- No automatic model/lag/order selection, no transforms/scaling
+  inside exports, no prediction intervals, no server/CLI/file-I/O,
+  streaming, or model persistence — model choices stay explicit at
+  the call site.
+
+## Quickstart
+
+Prerequisites: the pinned Rust toolchain (`rust-toolchain.toml`,
+channel 1.100.1 including the `wasm32-unknown-unknown` target) and,
+for the WASM pipelines, `wasm-pack` 0.15.1 and Node. The Python
+verification stack is pinned in `requirements-verification.txt`
+(see "Python verification harness" below); Docker pins everything
+again inside the image (see [`DOCKER.md`](DOCKER.md)).
+
+```sh
+# Docker — runtime image carrying the built WASM package (default target)
+docker build -t time-series-wasm-v3:0.1.0 .
+docker run --rm time-series-wasm-v3:0.1.0            # lists pkg + .wasm checksum
+docker build --target verify -t time-series-wasm-v3-verify:0.1.0 .
+docker run --rm time-series-wasm-v3-verify:0.1.0     # pinned Python stack + artefact smoke check
+
+# Native (Rust -> rlib) — unit + golden-fixture tests (1e-8 vs Python)
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+
+# WASM — build for Node and exercise every export end-to-end from JS
+wasm-pack build --release --locked --target nodejs --out-dir pkg
+node examples/node_placeholder.cjs
+wasm-pack test --node                               # same golden cases in WASM at 1e-6
+
+# WASM — browser package + demo (serve pkg/ over HTTP, open /)
+./demo/build.sh                                     # wasm-pack --target web into pkg/ + demo files
+python3 -m http.server 8000 --directory pkg
+```
+
+Export the artefact from the runtime image with `docker cp` (see
+[`DOCKER.md`](DOCKER.md)); `./demo/build.sh` produces the same
+servable `pkg/` locally. The browser demo section below explains
+what the page exercises.
+
+## Documentation map
+
+| Document | Contents |
+| --- | --- |
+| [`docs/api-reference.md`](docs/api-reference.md) | Full exported API reference (shapes/units/window & gap rules per export), per-function Python reference + tolerance table, real-data sources/licences, unsupported features, known deviations |
+| [`docs/data-contract.md`](docs/data-contract.md) | Normative data contract: axis, windows, gap/duplicate policy, resampling/rolling rules, per-export semantics (§10), deviations research note (§11) |
+| [`docs/parity-report.md`](docs/parity-report.md) (+ `.json`) | **Generated** parity report: max abs/rel error per function over the golden fixtures, with regeneration command |
+| [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
+| [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
+| [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
+
 ## Core time-series data contract
 
 Normative contract: [`docs/data-contract.md`](docs/data-contract.md).
@@ -183,7 +267,7 @@ ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
 `time_series_wasm_v3_bg.wasm` is **214,087 bytes** (SHA-256
-`33b38e200b225f19691937494dd8e6525a6f142798cc1354ec77fe26955600f3`; the
+`6474d82026c0c881e9425f3f508975b2c02202b5e6da65f77cdc62d95de0a5c6`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -294,6 +378,8 @@ boundary inside WASM:
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo test --locked generate_parity_report -- --ignored --nocapture   # regenerate docs/parity-report.{json,md}
+cargo doc --locked --no-deps                                          # rustdoc (see src/lib.rs crate docs)
 wasm-pack test --node
 wasm-pack build --release --locked --target web
 wasm-pack build --release --locked --target nodejs --out-dir pkg
@@ -340,6 +426,109 @@ used to parse the fixture JSON; the release WASM artefact is
 unaffected). Regenerate locally with
 `python3 verification/generate_fixtures.py` (network needed only
 there) and review the diff.
+
+## Parity / tolerance report (generated)
+
+[`docs/parity-report.md`](docs/parity-report.md) (machine-readable
+twin: `docs/parity-report.json`) is **generated, never hand-edited**:
+it summarises, per golden operation/exported function, the maximum
+absolute error (and maximum relative error) between the native Rust
+actuals and the Python-computed fixture `expected` values, with
+success/error case counts and float-comparison counts. Regenerate
+(deterministic, no timestamps) and review the diff with:
+
+```sh
+cargo test --locked generate_parity_report -- --ignored --nocapture
+git diff docs/parity-report.json docs/parity-report.md
+```
+
+The normal `cargo test --locked` suite (and therefore the local
+`cargo-test` pre-commit hook) fails while the committed report is
+stale. Reading it: native comparisons use `1e-8` absolute+relative
+(WASM re-runs the same cases at `1e-6`); integer-valued results are
+exact (`max_abs_error = 0` by construction); the optimised smoothers
+(SES/Holt/Holt-Winters) are the documented exception — per-case 6%
+(forecasts) / 15% (metrics) relative tolerances against statsmodels'
+heuristic-init fits, because the Rust optimiser is deterministic
+multi-start Nelder-Mead over smoothing parameters only, not
+statsmodels' L-BFGS-B (measured Holt-Winters forecasts within 3.6%;
+AR-OLS is exact against `AutoReg` at 1e-6 relative). Per-function
+Python references and the full tolerance table are in
+[`docs/api-reference.md`](docs/api-reference.md) §3; the measured
+prediction train/test table is in `docs/verification-harness.md`.
+
+Real-data sources and licences (copied from the fixture manifests;
+normative copies in `verification/fixtures/*.json`):
+
+| Fixture | Data | Source | Licence |
+| --- | --- | --- | --- |
+| `air_passengers` | 144 monthly totals (thousands of passengers), 1949–1960 | R `datasets::AirPassengers` via Rdatasets (statsmodels `get_rdataset`); Box, Jenkins & Reinsel (1976) G | Rdatasets redistribution of the R data (repository licence GPL-3; underlying R data believed free to redistribute) |
+| `mauna_loa_co2` | 468 monthly mean CO₂ (ppm) at Mauna Loa, 1959–1997 | NOAA GML `co2_mm_mlo.txt` (early data via C. D. Keeling, Scripps) | Free public use with attribution/citation per the NOAA GML notice in the source header |
+| `sunspots` | 309 yearly sunspot numbers, 1700–2008 | National Geophysical Data Center via statsmodels (bundled, offline) | Public domain per the statsmodels dataset metadata |
+| `synthetic_seeded` | 23 irregular seeded points (not observed data; gap paths) | Generated by `verification/generate_fixtures.py` (`default_rng(42)`) | Generated for this project; no external data |
+
+## Unsupported features (explicit)
+
+Everything in this list is unsupported by every export (full list:
+`docs/api-reference.md` §5):
+
+- **No CI/CD by owner decision** — no hosted pipeline or GitHub
+  Actions workflow exists in this repository; all checks are local.
+- No server/CLI/file, CSV or JSON I/O inside the crate, no
+  streaming/incremental updates, no model persistence or returned
+  fitted values/parameters/intervals.
+- No timezone/calendar/DST/leap-second/date-string handling and no
+  frequency/cadence inference; no count-based or centred rolling
+  windows; no interpolation kinds besides explicit linear, and no
+  extrapolation, filling, deduplication, sorting, or multi-series
+  alignment anywhere.
+- No `ddof=1`/`bias=False` variants, no ACF/PACF method options or
+  confidence bands, no ADF `autolag`, no one-sided seasonal filter
+  or `extrapolate_trend`, no Welch/windowed FFT variants — library
+  options are fixed to the documented values, not exposed.
+- No lead/calendar/scaled features, no custom rolling-statistic
+  sets, no univariate methods beyond
+  pearson/spearman/f_regression/mutual_info, no discrete-data MI.
+- No automatic period/lag/order/model selection, no damped trend,
+  Box-Cox or other transforms, no internal scaling, no exogenous
+  regressors, no SARIMA/state-space/VAR/ETS selection, no MA/ARMA
+  terms (AR is conditional-OLS AR(p) only).
+
+## Known deviations from SciPy / statsmodels / scikit-learn
+
+Values match the libraries wherever both are defined; deviations are
+deliberate and tabulated row-by-row in
+`docs/data-contract.md` §11 (summary: `docs/api-reference.md` §6).
+The load-bearing ones:
+
+- **NaN/constant/empty inputs error** instead of returning NaN
+  (SciPy/statsmodels/pandas) or force-finite caps (scikit-learn F);
+  duplicates/unsorted input error instead of pandas-style aggregate/
+  sort; empty buckets error atomically instead of emitting NaN rows.
+- **Rolling is time-based** `(t-window_ms, t]` with population std —
+  not pandas count-based windows or sample `ddof=1` std.
+- **ACF/PACF/ADF domains are explicit**: oversized lags error instead
+  of statsmodels truncation/coercion; ADF lag/regression are always
+  explicit (no `autolag="AIC"`), singular/perfect fits error instead
+  of pseudo-inverse fallbacks; seasonal-decomposition NaN edges are
+  omitted (finite outputs) and the period is never inferred.
+- **Feature prefixes omit incomplete rows** rather than NaN padding;
+  feature-selection ranking ties break deterministically by lower
+  index (scikit-learn `SelectKBest` ties are unspecified), constant
+  columns/targets error for every method, and perfect-correlation F
+  errors instead of scikit-learn's `f64::MAX` cap. MI reproduces
+  scikit-learn's `random_state=42` jitter exactly (strict-`<`
+  neighbour counts; the KD-tree radius-0 edge is the one documented
+  implementation-defined difference).
+- **Prediction**: optimised smoothers use fixed heuristic initial
+  states + multi-start Nelder-Mead (statsmodels defaults to
+  L-BFGS-B over parameters *and* estimated initial states), so
+  parity is asserted by 6%/15% closeness, not equality; AR is
+  conditional OLS matching `AutoReg` exactly, while `ARIMA(p,0,0)`
+  MLE agrees only at metric level (train RMSE within 0.2% on the
+  golden splits, forecasts up to 7.8% apart at horizon 24). Metric
+  windows are per-model documented constants, and a zero actual in
+  the window errors MAPE instead of producing inf/NaN.
 
 ## Pre-commit (local only)
 
