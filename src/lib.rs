@@ -1015,6 +1015,9 @@ pub fn upsample_series_linear(
 }
 
 #[cfg(test)]
+mod golden_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
