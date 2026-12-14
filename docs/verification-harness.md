@@ -23,6 +23,8 @@ outputs); see `docs/project-skills.md`.
 | `verification/fixtures/<id>.json` | Provenance/licence manifest, CSV SHA-256, tolerances, and golden cases. |
 | `src/golden_tests.rs` | Rust tests (`#[cfg(test)]`, native **and** `#[wasm_bindgen_test]`): embed the fixtures with `include_str!` and compare every case against the Rust implementations. |
 | `verification/test_golden_fixtures.py` | Pytest integrity checks plus a fully independent recomputation of every case (pandas time-based rolling/`resample`, SciPy `interp1d`/`stats`, statsmodels `acf`/`pacf`/`adfuller`/`seasonal_decompose`, NumPy reductions). |
+| `docs/parity-report.json` / `docs/parity-report.md` | **Generated** parity report: max abs/rel error per golden operation (exported function) between native Rust actuals and Python fixture `expected` values. Written only by `cargo test --locked generate_parity_report -- --ignored --nocapture` (`src/golden_tests.rs`); do not hand-edit. |
+| `verification/test_documentation.py` | Static documentation checks: every export appears in README/`api-reference`/parity report/rustdoc, goals/non-goals (incl. no CI/CD), quickstart, unsupported list, deviation summaries, licences, and parity JSON↔Markdown consistency. |
 
 Three independent implementations must agree: the generator's explicit
 NumPy reference, the pytest recomputation (different library paths:
@@ -262,11 +264,49 @@ AirPassengers multiplicative Holt-Winters 35.4 Rust vs 32.5
 estimated-init statsmodels): they are reported for honesty, not
 asserted beyond the loose pytest bounds.
 
+## Parity / tolerance report (generated)
+
+`docs/parity-report.json` (full precision) and `docs/parity-report.md`
+(rounded table) summarise, per golden operation, the maximum absolute
+error and maximum relative error (`|actual - expected| / |expected|`
+over non-zero expected values) between the **native Rust** actuals and
+the Python fixture `expected` values, plus success/error case counts
+and float-comparison counts. Integer-valued results are compared
+exactly and record no float comparisons (`max_abs_error = 0` by
+construction); `crate_version` has no golden case (exact string,
+asserted natively). Forecast rows pool horizon forecasts with the
+`mae`/`rmse`/`mape` training metrics; the optimised smoothers are
+bounded by their per-case 6%/15% relative tolerances (their pooled
+maxima are therefore visibly larger — Holt-Winters `max_rel_error`
+≈ 0.10 is a training-metric value inside the 15% metric allowance),
+while AR uses its per-case 1e-6 pure-relative rule and everything
+else the global 1e-8 native rule.
+
+Regeneration is deterministic (operations sorted, no timestamps):
+
+```sh
+cargo test --locked generate_parity_report -- --ignored --nocapture
+git diff docs/parity-report.json docs/parity-report.md   # review, then commit both
+```
+
+Freshness is enforced without any CI/CD (owner decision, §Layout):
+the ordinary `parity_report_matches_golden_fixtures` native test
+re-aggregates every golden case and compares against the committed
+JSON (counts exact; error magnitudes with a 1e-9 relative allowance
+absorbing last-ulp codegen variation, e.g. on the FFT power), so the
+local `cargo-test` pre-commit hook fails on a stale report;
+`verification/test_documentation.py` additionally checks the
+Markdown table against the JSON and that every exported function is
+covered. The WASM run (`wasm-pack test --node`, 1e-6) is asserted by
+the golden tests themselves and is not re-aggregated into the report.
+
 ## Commands (expected runtime, local machine)
 
 | Command | What it proves | Typical time |
 | --- | --- | --- |
-| `cargo test --locked` | Native golden cases at 1e-8 + provenance record | a few seconds after first build |
+| `cargo test --locked` | Native golden cases at 1e-8 + provenance record + parity-report freshness | a few seconds after first build |
+| `cargo test --locked generate_parity_report -- --ignored --nocapture` | Regenerate `docs/parity-report.{json,md}` (review the diff; commit both files) | ~1 s after build |
+| `python3 -m pytest verification/test_documentation.py -q` | Documentation completeness (exports everywhere, goals/quickstart/unsupported/deviations/licences, parity JSON↔MD) | <1 s |
 | `wasm-pack test --node` | WASM golden cases at 1e-6 (fixtures embedded, no network) | ~40 s first compile, seconds after |
 | `python3 -m pytest verification/test_golden_fixtures.py -q` | Fixture integrity, provenance, seeded-series pin, independent recomputation (incl. statsmodels smoother/ARIMA fits) | ~4 s |
 | `python3 -m pytest verification/ -q` | Whole Python suite (includes the above) — the pre-push hook | a few seconds |

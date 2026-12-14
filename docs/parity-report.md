@@ -1,0 +1,91 @@
+# Parity / tolerance report (generated)
+
+GENERATED FILE — do not edit by hand. Regenerate with:
+
+```sh
+cargo test --locked generate_parity_report -- --ignored --nocapture
+```
+
+This writes `docs/parity-report.json` and this file from a native
+Rust run (`src/golden_tests.rs`) over every case in
+`verification/fixtures/*.json`: for each golden operation it
+summarises the maximum absolute error (and maximum relative error
+`|actual - expected| / |expected|` over non-zero expected values)
+between the Rust actuals and the Python-computed `expected` values.
+The `parity_report_matches_golden_fixtures` test fails if this
+report is stale, and `verification/test_documentation.py` checks
+the Markdown table against the JSON.
+
+## How to read this report
+
+- **Tolerances.** Native golden comparisons use `1e-8` absolute +
+  `1e-8` relative; the same cases under WASM (`wasm-pack test
+  --node`) use `1e-6`. The one exception is forecasts (contract
+  §10.3): seasonal-naive uses the global rule, AR uses a pure
+  `1e-6` relative tolerance, and the optimised smoothers
+  (SES/Holt/Holt-Winters) use per-case `0.06` (forecasts) / `0.15`
+  (metrics) relative tolerances because the Rust Nelder-Mead
+  optimiser is not statsmodels' L-BFGS-B — their rows below are
+  therefore expected to show large max-abs/max-rel errors and are
+  bounded by those per-case tolerances, not by `1e-8`.
+- **Integer-exact rows.** Counts, gaps, timestamps, bucket/grid
+  starts, rankings, and indices are compared exactly and record
+  no float comparisons; `max_abs_error = 0` there is by
+  construction (the golden test would have failed otherwise).
+- **Forecast rows** pool the horizon forecasts and the
+  `mae`/`rmse`/`mape` training metrics of that model across its
+  golden cases (AirPassengers and CO2 strict train/test splits).
+- **`crate_version`** has no golden case: it returns the exact
+  `CARGO_PKG_VERSION` string, asserted by a native unit test.
+- **Error cases** are the `expect_error` golden cases: the Rust
+  call must fail with an error containing the recorded substring.
+  They carry no numeric error.
+
+Full precision values live in `docs/parity-report.json`; the
+Markdown table below rounds to 7 significant figures. The
+freshness test compares regenerated values against the committed
+ones with a `1e-9` relative allowance, absorbing last-ulp
+codegen/layout variation (observed on the FFT power) without
+masking any material drift; case/comparison counts are exact.
+
+## Max error per function
+
+| Golden operation | Exported function | Success cases | Error cases | Float comparisons | Max abs error | Max rel error |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `acf` | `autocorrelation_series` | 4 | 4 | 43 | 1.665335e-15 | 1.749529e-15 |
+| `adf` | `augmented_dickey_fuller_series` | 4 | 0 | 20 | 1.394440e-13 | 7.466742e-13 |
+| `count_gaps_over_ms` | `count_gaps_over_ms` | 4 | 0 | 0 | 0 | n/a |
+| `count_in_window` | `placeholder_count_in_window` | 4 | 0 | 0 | 0 | n/a |
+| `descriptive_stats` | `descriptive_stats_series` | 4 | 0 | 28 | 5.820766e-11 | 2.125742e-14 |
+| `differenced` | `differenced_series` | 8 | 4 | 1845 | 1.421085e-14 | 2.176908e-16 |
+| `dominant_fft` | `dominant_fft_series` | 4 | 0 | 12 | 8.940697e-8 | 1.116779e-15 |
+| `downsample` | `downsample_series` | 11 | 4 | 41 | 1.136868e-13 | 3.510121e-16 |
+| `feature_selection` | `feature_selection_series` | 16 | 0 | 156 | 2.379128e-5 | 8.337431e-11 |
+| `forecast_ar` | `ar_forecast_series` | 2 | 2 | 54 | 1.131184e-11 | 3.145307e-14 |
+| `forecast_holt` | `holt_forecast_series` | 2 | 0 | 54 | 7.799281e-7 | 1.199856e-8 |
+| `forecast_holt_winters` | `holt_winters_forecast_series` | 4 | 0 | 108 | 1.418830e1 | 1.019497e-1 |
+| `forecast_seasonal_naive` | `seasonal_naive_forecast_series` | 2 | 2 | 54 | 1.776357e-15 | 5.311758e-16 |
+| `forecast_ses` | `simple_exponential_smoothing_forecast_series` | 2 | 0 | 54 | 4.023314e-7 | 1.079529e-8 |
+| `lag_features` | `lag_features_series` | 4 | 4 | 10410 | 0 | 0 |
+| `largest_gap_ms` | `largest_gap_ms` | 4 | 0 | 0 | 0 | n/a |
+| `mean` | `placeholder_mean` | 4 | 0 | 4 | 1.136868e-13 | 7.140831e-16 |
+| `pacf` | `partial_autocorrelation_series` | 4 | 0 | 43 | 2.776807e-13 | 1.235625e-11 |
+| `rolling_features` | `rolling_features_series` | 4 | 0 | 6608 | 1.705303e-13 | 3.283865e-13 |
+| `rolling_mean` | `rolling_mean_series` | 4 | 0 | 944 | 1.705303e-13 | 4.802497e-16 |
+| `rolling_std` | `rolling_std_series` | 4 | 0 | 944 | 1.421085e-14 | 4.824684e-16 |
+| `seasonal_decompose` | `seasonal_decompose_series` | 7 | 4 | 4605 | 5.684342e-14 | 7.200166e-13 |
+| `summary` | `placeholder_summary` | 4 | 0 | 12 | 1.136868e-13 | 7.140831e-16 |
+| `upsample_linear` | `upsample_series_linear` | 4 | 8 | 396 | 1.136868e-13 | 2.389027e-16 |
+
+## Regeneration
+
+```sh
+cargo test --locked generate_parity_report -- --ignored --nocapture
+git diff docs/parity-report.json docs/parity-report.md   # review
+```
+
+Regeneration is deterministic for a given fixture set and
+implementation (operations sorted by name, no timestamps). Commit
+the regenerated pair together with any code/fixture change that
+moves the numbers; `cargo test --locked` (the local pre-commit
+`cargo-test` hook) fails while the committed report is stale.
