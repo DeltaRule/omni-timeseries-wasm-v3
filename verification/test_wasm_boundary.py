@@ -259,6 +259,70 @@ def test_boundary_sweep_covers_every_export_deterministically():
         assert marker in sweep, marker
 
 
+def _series_error_variants() -> list[str]:
+    """Variant names declared by ``enum SeriesError`` in src/lib.rs."""
+    body = LIB_RS.split("enum SeriesError {", 1)[1].split("\n}\n", 1)[0]
+    return re.findall(r"(?m)^    ([A-Z][A-Za-z]+)", body)
+
+
+def _series_error_codes() -> dict[str, str]:
+    """Variant → code arms of ``SeriesError::code()``."""
+    body = LIB_RS.split("fn code(", 1)[1].split("fn boundary_message(", 1)[0]
+    return dict(re.findall(r'Self::([A-Za-z]+)\b[^=]*=>\s*"([A-Z_]+)"', body))
+
+
+def _snake_code(variant: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", variant).upper()
+
+
+def test_every_series_error_variant_has_one_stable_documented_code():
+    variants = _series_error_variants()
+    codes = _series_error_codes()
+    # The documented code table covers every variant exactly once, the
+    # Rust match is exhaustive over the same set, and each code is the
+    # variant's SCREAMING_SNAKE spelling (unique, never reused).
+    assert len(variants) == 44, variants
+    assert set(codes) == set(variants), (
+        set(variants) - set(codes),
+        set(codes) - set(variants),
+    )
+    assert len(set(codes.values())) == len(codes), "error codes must be unique"
+    for variant, code in codes.items():
+        assert code == _snake_code(variant), (variant, code)
+    # Single source at the boundary: to_js_value renders `[CODE] message`
+    # via boundary_message(), and Display stays the verbatim prose.
+    assert "fn boundary_message(&self) -> String" in LIB_RS
+    assert 'format!("[{}] {}", self.code(), self)' in LIB_RS
+    assert "fn to_js_value(error: SeriesError) -> JsValue" in LIB_RS
+    assert "error.boundary_message()" in LIB_RS
+    # docs/api-reference.md §1.1 documents every variant and its code.
+    api_reference = (ROOT / "docs" / "api-reference.md").read_text()
+    for variant, code in codes.items():
+        assert f"`{variant}`" in api_reference, variant
+        assert f"`{code}`" in api_reference, code
+    assert "[<CODE>] <human message>" in api_reference
+
+
+def test_js_surfaces_document_and_use_error_codes():
+    script = JS_EXAMPLE.read_text()
+    for marker in ["errorCodeOf", "assertThrowsCode", "EMPTY_INPUT", "TOO_MUCH_WORK"]:
+        assert marker in script, marker
+    # The demo surfaces codes (parsed from the prefix) in its pure logic
+    # and in the invalid-input table.
+    demo_js = (ROOT / "demo" / "demo.js").read_text()
+    assert "extractErrorCode" in demo_js
+    assert "code: extractErrorCode(message)" in demo_js
+    assert "row.code" in demo_js
+    assert "Stable code" in (ROOT / "demo" / "index.html").read_text()
+    demo_test = (ROOT / "demo" / "demo.test.mjs").read_text()
+    for code in ["EMPTY_INPUT", "DUPLICATE_TIMESTAMP", "INVALID_HORIZON"]:
+        assert code in demo_test, code
+    # README documents the error-handling contract for JS callers.
+    assert "### Error codes (stable, machine-readable)" in README
+    assert "errorCodeOf" in README
+    assert "TOO_MUCH_WORK" in README
+
+
 def test_readme_documents_pipelines_and_release_size():
     for command in [
         "cargo test --locked",

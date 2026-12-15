@@ -209,7 +209,11 @@
           boundary returns <code>Result</code>, so every failure arrives as a
           thrown JavaScript error that the page catches and displays — after
           which the demo keeps running (use
-          <em>Run invalid-input checks</em> above to repeat them).
+          <em>Run invalid-input checks</em> above to repeat them). Thrown
+          errors carry a stable machine-readable code as a
+          <code>[CODE]</code> prefix (parsed into the middle column below);
+          programmatic callers branch on that code, while the human
+          message follows it verbatim.
         </p>
         <div class="table-scroll">
           <table>
@@ -217,12 +221,13 @@
             <thead>
               <tr>
                 <th scope="col">Invalid call</th>
+                <th scope="col">Stable code</th>
                 <th scope="col">Caught error</th>
               </tr>
             </thead>
             <tbody id="error-body">
               <tr>
-                <td colspan="2">Waiting for WebAssembly…</td>
+                <td colspan="3">Waiting for WebAssembly…</td>
               </tr>
             </tbody>
           </table>

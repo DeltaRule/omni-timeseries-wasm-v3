@@ -26,7 +26,9 @@
 // Typing notes (see pkg/time_series_wasm_v3.d.ts):
 // - i64 timestamps cross as BigInt64Array / bigint[] (never plain numbers).
 // - f64 values cross as Float64Array / number[].
-// - Fallible exports throw catchable JS errors; runErrorChecks shows them.
+// - Fallible exports throw catchable JS errors as `[CODE] message` strings
+//   with a stable machine-readable code; runErrorChecks surfaces both the
+//   parsed code (extractErrorCode) and the verbatim message.
 
 export const PERIOD_MONTHS = 12;
 export const MAX_LAG = 12;
@@ -363,9 +365,22 @@ export function runForecast(wasm, model, trainTimestamps, trainValues, testValue
 }
 
 /**
+ * Extract the stable machine-readable code from a WASM boundary error of
+ * the form `[CODE] message` (see docs/api-reference.md §1.1). Returns the
+ * code (e.g. `"EMPTY_INPUT"`, `"TOO_MUCH_WORK"`), or `null` when the
+ * message carries no `[CODE] ` prefix (e.g. a plain JS `Error` from the
+ * page itself, or an older boundary string).
+ */
+export function extractErrorCode(message) {
+  const match = String(message).match(/^\[([A-Z][A-Z_]*)\] /);
+  return match ? match[1] : null;
+}
+
+/**
  * Deliberately invalid calls, each expected to throw a catchable error from
- * the WASM boundary. Returns one row per call; the page keeps running after
- * every row, which is the point of the demonstration.
+ * the WASM boundary. Returns one row per call (`code` is the stable
+ * `[CODE]` prefix parsed from the message, `null` when absent); the page
+ * keeps running after every row, which is the point of the demonstration.
  */
 export function runErrorChecks(wasm, timestamps, values) {
   const cases = [
@@ -421,13 +436,16 @@ export function runErrorChecks(wasm, timestamps, values) {
       return {
         label,
         outcome: "unexpected-success",
+        code: null,
         message: "call unexpectedly succeeded (no error was thrown)",
       };
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       return {
         label,
         outcome: "caught",
-        message: error instanceof Error ? error.message : String(error),
+        code: extractErrorCode(message),
+        message,
       };
     }
   });
@@ -615,6 +633,7 @@ async function initBrowser() {
         "error-body",
         runErrorChecks(wasm, timestamps, values).map((row) => [
           row.label,
+          row.code ?? "—",
           row.outcome === "caught"
             ? row.message
             : `UNEXPECTED SUCCESS: ${row.message}`,

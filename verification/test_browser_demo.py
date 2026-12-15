@@ -175,6 +175,13 @@ def test_demo_js_demonstrates_catchable_invalid_input():
     # reported rather than silently passing.
     assert 'outcome: "caught"' in JS
     assert "unexpected-success" in JS
+    # Stable machine-readable codes are surfaced alongside the messages:
+    # parsed from the `[CODE] ` prefix in the pure logic, and given their
+    # own column in the invalid-input table.
+    assert "extractErrorCode" in JS
+    assert "code: extractErrorCode(message)" in JS
+    assert "Stable code" in HTML
+    assert "EMPTY_INPUT" in (DEMO / "demo.test.mjs").read_text()
 
 
 def test_bundled_dataset_matches_the_canonical_fixture():

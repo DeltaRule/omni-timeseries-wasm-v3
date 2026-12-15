@@ -89,8 +89,14 @@ first stage in this order determines the error:
 All failures are returned as `Result::Err` at the WASM boundary
 (a catchable JS throw carrying a message with the offending index or
 bounds), never as a panic/abort and never as a sentinel value such as
-NaN. Internal types (`SeriesError`, `Aggregation`, `ResampledSeries`,
-…) stay private and never appear in the generated `.d.ts`.
+NaN. At the JS boundary the thrown string is `[<CODE>] <message>`:
+`<CODE>` is the stable machine-readable code for the error variant
+(single source `SeriesError::code()`; variant → code → remediation
+table in `docs/api-reference.md` §1.1) and `<message>` is the human
+text verbatim, so callers branch on the code while substring matching
+on the prose keeps working. Internal types (`SeriesError`,
+`Aggregation`, `ResampledSeries`, …) stay private and never appear in
+the generated `.d.ts`.
 
 ## 4. Edge-case policy
 

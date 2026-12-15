@@ -15,6 +15,10 @@
 // - `f64` values cross as `number[]` / `Float64Array`.
 // - Fallible calls throw a catchable JS value instead of aborting the
 //   process; the assertions after the catch prove we keep running.
+// - Thrown errors are strings `[<CODE>] <message>`: branch on the stable
+//   machine-readable `<CODE>` (see errorCodeOf / assertThrowsCode below
+//   and docs/api-reference.md §1.1), never on the prose after it. The
+//   message is kept verbatim, so the substring assertions below still pass.
 
 "use strict";
 
@@ -50,6 +54,27 @@ const {
 
 const timestamps = [1700000000000n, 1700000001000n, 1700000002000n];
 const values = [1.0, 2.0, 3.0];
+
+// Stable machine-readable error codes: every fallible export throws
+// `[<CODE>] <message>`. Parse the code from the prefix and branch on
+// it — e.g. TOO_MUCH_WORK is retryable after splitting/downsampling,
+// while input codes must be fixed before any retry (full table:
+// docs/api-reference.md §1.1).
+function errorCodeOf(thrown) {
+  const match = String(thrown).match(/^\[([A-Z_]+)\] /);
+  assert.ok(match, `error lacks a [<CODE>] prefix: ${thrown}`);
+  return match[1];
+}
+
+function assertThrowsCode(fn, expectedCode) {
+  let caught;
+  assert.throws(fn, (thrown) => {
+    caught = thrown;
+    return true;
+  });
+  assert.equal(errorCodeOf(caught), expectedCode);
+  return caught;
+}
 
 assert.equal(crate_version(), "0.1.0");
 console.log(`crate_version() = ${crate_version()}`);
@@ -361,6 +386,70 @@ assert.throws(
 );
 console.log("prediction exports threw catchably (horizon/samples/order/non-positive)");
 
+// The same failures carry stable machine-readable codes in the
+// `[<CODE>] ` prefix (docs/api-reference.md §1.1): branch on these,
+// not on the prose that follows them.
+assertThrowsCode(() => placeholder_summary([], [], "summary"), "EMPTY_INPUT");
+assertThrowsCode(
+  () => rolling_mean_series([1000n, 1000n], [1.0, 2.0], 1000n),
+  "DUPLICATE_TIMESTAMP",
+);
+assertThrowsCode(
+  () => downsample_series([0n, 3000n], [1.0, 4.0], 0n, 4000n, 1000n, "mean"),
+  "EMPTY_BUCKET",
+);
+assertThrowsCode(
+  () => upsample_series_linear([0n, 2000n], [1.0, 3.0], 0n, 2001n, 1000n, 1000n),
+  "GAP_TOO_LARGE",
+);
+assertThrowsCode(
+  () => upsample_series_linear([0n, 2000n], [1.0, 3.0], 2000n, 3001n, 1000n, 2000n),
+  "GRID_POINT_OUT_OF_RANGE",
+);
+assertThrowsCode(
+  () => descriptive_stats_series([0n, 1000n, 2000n], [5.0, 5.0, 5.0]),
+  "ZERO_VARIANCE",
+);
+assertThrowsCode(() => autocorrelation_series(tenTs, tenVs, 10), "LAG_TOO_LARGE");
+assertThrowsCode(
+  () => augmented_dickey_fuller_series(tenTs, tenVs, 0, "C"),
+  "UNKNOWN_REGRESSION",
+);
+assertThrowsCode(
+  () => seasonal_decompose_series(tenTs, tenVs, 6, "additive"),
+  "INVALID_PERIOD",
+);
+assertThrowsCode(() => lag_features_series(tenTs, tenVs, 0), "INVALID_LAG");
+assertThrowsCode(
+  () => feature_selection_series([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 1, "kendall"),
+  "UNKNOWN_SELECTION_METHOD",
+);
+assertThrowsCode(
+  () => feature_selection_series([1.0, 2.0], [1.0, 2.0, 3.0], 2, "pearson"),
+  "INVALID_FEATURE_SHAPE",
+);
+assertThrowsCode(
+  () => seasonal_naive_forecast_series(tenTs, tenVs, 2, 0),
+  "INVALID_HORIZON",
+);
+assertThrowsCode(
+  () => simple_exponential_smoothing_forecast_series([0n], [1.0], 1),
+  "INSUFFICIENT_SAMPLES",
+);
+assertThrowsCode(() => ar_forecast_series(tenTs, tenVs, 0, 1), "INVALID_ORDER");
+assertThrowsCode(
+  () =>
+    holt_winters_forecast_series(
+      hwTs,
+      hwSeries.map((v, i) => (i === 3 ? 0 : v)),
+      4,
+      1,
+      "multiplicative",
+    ),
+  "NON_POSITIVE_VALUE",
+);
+console.log("error codes parsed from the [<CODE>] prefix (EMPTY_INPUT … NON_POSITIVE_VALUE)");
+
 // Work budgets are catchable errors checked before the heavy
 // computation (docs/api-reference.md §2.6): a full-length rolling
 // window over 6,000 samples visits 18,003,000 window samples
@@ -390,6 +479,11 @@ console.log("prediction exports threw catchably (horizon/samples/order/non-posit
   assert.throws(
     () => holt_winters_forecast_series(hwBigTs, hwBigVs, 12, 2, "additive"),
     /too much work for holt_winters_forecast_series: 40008000 work units requested, limit is 40000000/,
+  );
+  // Budget failures are the retryable kind: reduce/split the input, then retry.
+  assertThrowsCode(
+    () => rolling_mean_series(bigTs, bigVs, 9223372036854775807n),
+    "TOO_MUCH_WORK",
   );
   console.log("work-budgeted exports threw catchably (rolling_features/mutual_info/holt_winters)");
 }

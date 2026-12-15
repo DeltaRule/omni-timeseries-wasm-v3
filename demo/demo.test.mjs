@@ -19,6 +19,7 @@ import { test } from "node:test";
 import {
   buildLineChartSvg,
   computeMetrics,
+  extractErrorCode,
   parseDatasetCsv,
   runAnalysis,
   runErrorChecks,
@@ -89,17 +90,19 @@ function stubWasm() {
   return {
     descriptive_stats_series: (timestamps, values) => {
       if (timestamps.length === 0) {
-        throw new Error("empty input: at least one sample is required");
+        throw new Error(
+          "[EMPTY_INPUT] empty input: at least one sample is required",
+        );
       }
       if ([...values].some((value) => Number.isNaN(value))) {
-        throw new Error("non-finite value at index 1");
+        throw new Error("[NON_FINITE_VALUE] non-finite value at index 1");
       }
       return [4, 16, 1, 10, 4, 3.5, 1.01, -0.77];
     },
     augmented_dickey_fuller_series: () => [-1.0, 0.7, -3.4, -2.9, -2.6],
     rolling_mean_series: () => {
       throw new Error(
-        "duplicate timestamp 1000 at index 1: timestamps must be strictly increasing",
+        "[DUPLICATE_TIMESTAMP] duplicate timestamp 1000 at index 1: timestamps must be strictly increasing",
       );
     },
     lag_features_series: (timestamps, values, maxLag) => {
@@ -109,7 +112,7 @@ function stubWasm() {
     feature_selection_series: (features, target, nFeatures, method) => {
       if (method === "kendall") {
         throw new Error(
-          'unknown selection method "kendall": expected "pearson", ...',
+          '[UNKNOWN_SELECTION_METHOD] unknown selection method "kendall": expected "pearson", ...',
         );
       }
       const scores = Array.from({ length: nFeatures }, (_, i) => i);
@@ -118,7 +121,9 @@ function stubWasm() {
     },
     seasonal_naive_forecast_series: (timestamps, values, period, horizon) => {
       if (horizon === 0) {
-        throw new Error("invalid horizon 0: horizon must be at least 1 forecast step");
+        throw new Error(
+          "[INVALID_HORIZON] invalid horizon 0: horizon must be at least 1 forecast step",
+        );
       }
       return [...Array.from({ length: horizon }, () => 42), 1, 2, 3];
     },
@@ -199,6 +204,20 @@ test("runForecast dispatches by model and scores the held-out slice", () => {
   );
 });
 
+test("extractErrorCode parses the [<CODE>] prefix and tolerates its absence", () => {
+  assert.equal(
+    extractErrorCode("[EMPTY_INPUT] empty input: at least one sample is required"),
+    "EMPTY_INPUT",
+  );
+  assert.equal(
+    extractErrorCode("[TOO_MUCH_WORK] too much work for x: 1 work units"),
+    "TOO_MUCH_WORK",
+  );
+  assert.equal(extractErrorCode("empty input: no prefix"), null);
+  assert.equal(extractErrorCode("[lowercase] not a code"), null);
+  assert.equal(extractErrorCode(""), null);
+});
+
 test("runErrorChecks catches every deliberately invalid call", () => {
   const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
   const rows = runErrorChecks(stubWasm(), timestamps, values);
@@ -212,6 +231,17 @@ test("runErrorChecks catches every deliberately invalid call", () => {
   assert.match(rows[2].message, /non-finite/);
   assert.match(rows[3].message, /unknown selection method/);
   assert.match(rows[4].message, /invalid horizon/);
+  // Each row surfaces the stable code parsed from the message prefix.
+  assert.deepEqual(
+    rows.map((row) => row.code),
+    [
+      "EMPTY_INPUT",
+      "DUPLICATE_TIMESTAMP",
+      "NON_FINITE_VALUE",
+      "UNKNOWN_SELECTION_METHOD",
+      "INVALID_HORIZON",
+    ],
+  );
 });
 
 test("buildLineChartSvg draws actual, dashed forecast, split line, and year labels", () => {

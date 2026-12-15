@@ -61,6 +61,84 @@ Rules that apply to every export (contract §§1–9):
   uncancellable, so every budget is checked from shape/window
   counts *before* the computation it bounds.
 
+### 1.1 Stable machine-readable error codes
+
+Every fallible export throws a catchable JS **string** of the form
+
+```text
+[<CODE>] <human message>
+```
+
+`<CODE>` is a stable, machine-readable identifier with exactly one
+code per internal `SeriesError` variant (the single source is the
+`code()` method in `src/lib.rs`; the table below is its documentation).
+Codes are never changed or reused for a different meaning, so JS
+callers can branch programmatically on the code — retryable
+budget/limit failures (reduce or split the input, then retry) versus
+fixable input failures (correct the input or parameters; do not retry
+unchanged) versus data-domain failures (the statistic is undefined for
+this data; pick different data or a different model) — instead of
+substring-matching prose sentences. Parse it with
+`/^\[([A-Z_]+)\] /` (see `extractErrorCode` in `demo/demo.js` and
+`errorCodeOf` in `examples/node_placeholder.cjs`).
+
+The human message after the prefix is the pre-existing `Display` text
+**verbatim**, so existing substring/`RegExp` matching on the message
+(and golden `expect_error` substrings) keeps working unchanged. A
+documented string prefix was chosen over a `js_sys::Error` carrying a
+`code` property because it keeps the thrown value a plain string (the
+shape existing JS callers already catch and stringify) and needs no
+`js-sys` runtime dependency — `wasm-bindgen` remains the only runtime
+dependency. Native Rust callers still see the bare `Display` message;
+the prefix exists only at the JS boundary (`to_js_value`).
+
+| `SeriesError` variant | Code | Meaning | Remediation / branching |
+| --- | --- | --- | --- |
+| `EmptyInput` | `EMPTY_INPUT` | Empty series/input slice. | Fixable input: supply at least one sample; do not retry unchanged. |
+| `LengthMismatch` | `LENGTH_MISMATCH` | Timestamps and values have different lengths. | Fixable input: pass equal-length arrays. |
+| `NonFiniteValue` | `NON_FINITE_VALUE` | A value is NaN or infinite (index in message). | Fixable input: replace non-finite values upstream; NaN is never a missing marker. |
+| `NonFiniteResult` | `NON_FINITE_RESULT` | A computed result overflowed to a non-finite value. | Data-domain: rescale/split the data upstream; never returned as a value. |
+| `DuplicateTimestamp` | `DUPLICATE_TIMESTAMP` | A timestamp repeats its predecessor. | Fixable input: deduplicate explicitly upstream (never averaged/kept silently). |
+| `UnsortedTimestamp` | `UNSORTED_TIMESTAMP` | A timestamp decreases. | Fixable input: sort explicitly upstream. |
+| `UnknownOption` | `UNKNOWN_OPTION` | Placeholder-summary option string not recognised. | Fixable input: pass `""`, `"summary"`, or `"mean"` (trimmed, case-sensitive). |
+| `UnknownAggregation` | `UNKNOWN_AGGREGATION` | Downsample aggregation string not recognised. | Fixable input: pass `"mean"`, `"sum"`, `"min"`, `"max"`, or `"count"`. |
+| `InvalidWindow` | `INVALID_WINDOW` | Half-open window with `start_ms >= end_ms`. | Fixable input: pass `start_ms < end_ms`. |
+| `InvalidBucketWidth` | `INVALID_BUCKET_WIDTH` | Downsample bucket width ≤ 0. | Fixable input: pass a positive `bucket_ms`. |
+| `InvalidStep` | `INVALID_STEP` | Upsample grid step ≤ 0. | Fixable input: pass a positive `grid_step_ms`. |
+| `InvalidMaxGap` | `INVALID_MAX_GAP` | Upsample `max_gap_ms < 0`. | Fixable input: pass `max_gap_ms >= 0`. |
+| `InvalidRollingWindow` | `INVALID_ROLLING_WINDOW` | Rolling window ≤ 0. | Fixable input: pass a positive `window_ms`. |
+| `InvalidGapThreshold` | `INVALID_GAP_THRESHOLD` | Gap-count threshold < 0. | Fixable input: pass `threshold_ms >= 0`. |
+| `EmptyWindow` | `EMPTY_WINDOW` | A half-open window contains no samples (aggregate undefined). | Fixable input: widen/move the window to cover observed samples. |
+| `EmptyBucket` | `EMPTY_BUCKET` | A downsample bucket contains no samples. | Fixable input: widen buckets, shrink the range, or upsample upstream explicitly; the whole call errors atomically. |
+| `GridPointOutOfRange` | `GRID_POINT_OUT_OF_RANGE` | An upsample grid point lies outside the observed range. | Fixable input: keep grid points inside `[first, last]`; extrapolation is unsupported. |
+| `GapTooLarge` | `GAP_TOO_LARGE` | Interpolation would bridge a gap larger than `max_gap_ms`. | Fixable input: raise `max_gap_ms` explicitly or narrow the grid; never bridged silently. |
+| `ZeroDivisor` | `ZERO_DIVISOR` | A mean-like divisor was zero (defensive guard). | Internal/defensive: indicates an empty aggregate upstream; treat like `EMPTY_INPUT`/`EMPTY_WINDOW`. |
+| `ZeroDuration` | `ZERO_DURATION` | Bracketing timestamps were equal (defensive; unreachable through validated input). | Internal/defensive: treat as a bug signal, not a retryable budget error. |
+| `ArithmeticOverflow` | `ARITHMETIC_OVERFLOW` | Checked `i64` arithmetic overflowed (e.g. a gap wider than `i64`). | Fixable input: narrow the span/bounds so results fit `i64`; never wrapped. |
+| `TooManyPoints` | `TOO_MANY_POINTS` | Resampled point count exceeds the safety cap. | Budget/limit: reduce points (larger step/bucket or narrower range), then retry. |
+| `CountOutOfRange` | `COUNT_OUT_OF_RANGE` | A count does not fit the `u32` returned to JS. | Budget/limit: reduce the input size so the count fits `u32`. |
+| `UnknownRegression` | `UNKNOWN_REGRESSION` | ADF regression string not recognised. | Fixable input: pass `"c"`, `"ct"`, `"ctt"`, or `"n"`. |
+| `UnknownSeasonalModel` | `UNKNOWN_SEASONAL_MODEL` | Seasonal model string not recognised. | Fixable input: pass `"additive"` or `"multiplicative"`. |
+| `ZeroVariance` | `ZERO_VARIANCE` | Series is constant, so a variance-normalised statistic is undefined. | Data-domain: use a non-constant series (or lag 0 where defined); never NaN. |
+| `LagTooLarge` | `LAG_TOO_LARGE` | A lag exceeds the maximum defined for this series/operation. | Fixable input: reduce the lag (message gives the maximum allowed). |
+| `InvalidPeriod` | `INVALID_PERIOD` | Period < 2 or fewer than two complete cycles. | Fixable input: pass `period >= 2` with at least `2 * period` observations. |
+| `InsufficientObservations` | `INSUFFICIENT_OBSERVATIONS` | Too few regression observations for the parameter count. | Fixable input: supply more observations or fewer parameters (smaller lag/order). |
+| `SingularDesign` | `SINGULAR_DESIGN` | Least-squares/Levinson system is exactly singular. | Data-domain: remove collinear regressors/data choices; no pseudo-inverse fallback. |
+| `ZeroResidualVariance` | `ZERO_RESIDUAL_VARIANCE` | Regression fits perfectly, so the t-statistic is undefined. | Data-domain: the fit is exact; handle separately instead of reading a statistic. |
+| `NonPositiveValue` | `NON_POSITIVE_VALUE` | A zero/negative value in a multiplicative model. | Fixable input: pass strictly positive values for multiplicative seasonality. |
+| `DesignTooLarge` | `DESIGN_TOO_LARGE` | ADF design matrix exceeds the entry safety cap. | Budget/limit: reduce lag/series size, then retry. |
+| `InvalidLag` | `INVALID_LAG` | A feature/differencing lag is zero. | Fixable input: pass `lag >= 1`. |
+| `UnknownSelectionMethod` | `UNKNOWN_SELECTION_METHOD` | Feature-selection method string not recognised. | Fixable input: pass `"pearson"`, `"spearman"`, `"f_regression"`, or `"mutual_info"`. |
+| `InvalidFeatureShape` | `INVALID_FEATURE_SHAPE` | Flat feature matrix shape ≠ rows × features. | Fixable input: pass `rows * n_features` entries matching the target length. |
+| `InsufficientSamples` | `INSUFFICIENT_SAMPLES` | Too few samples for the requested statistic (counts in message). | Fixable input: supply the required number of samples (or fewer lags/features). |
+| `TooManyFeatures` | `TOO_MANY_FEATURES` | Feature-matrix entries exceed the safety cap. | Budget/limit: reduce rows/features/lag, then retry. |
+| `InvalidHorizon` | `INVALID_HORIZON` | Forecast horizon is zero. | Fixable input: pass `horizon >= 1`. |
+| `TooManyForecasts` | `TOO_MANY_FORECASTS` | Forecast horizon exceeds the point safety cap. | Budget/limit: reduce the horizon, then retry. |
+| `InvalidOrder` | `INVALID_ORDER` | AR order is zero. | Fixable input: pass `order >= 1`. |
+| `InvalidForecastPeriod` | `INVALID_FORECAST_PERIOD` | Seasonal-naive period is zero or leaves no fitted observation. | Fixable input: pass `1 <= period < n`. |
+| `ZeroActualValue` | `ZERO_ACTUAL_VALUE` | A training actual in the metric window is zero, so MAPE is undefined. | Data-domain: exclude/handle zero actuals upstream or score without MAPE. |
+| `TooMuchWork` | `TOO_MUCH_WORK` | A deterministic work budget for a super-linear export was exceeded (export and units named in the message). | Budget/limit: split or downsample the series, or reduce lag/window/features, then retry. Checked before the heavy computation so the call fails fast instead of freezing. |
+
 ## 2. Exported functions
 
 ### 2.1 Placeholder / scaffold exports

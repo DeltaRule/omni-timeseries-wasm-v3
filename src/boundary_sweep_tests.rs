@@ -555,8 +555,9 @@ impl SweepApi for NativeSweep {
         options: &str,
     ) -> Result<String, String> {
         // Mirrors the exported wrapper's formatting exactly.
-        let summary = compute_summary(timestamps_ms, values).map_err(|error| error.to_string())?;
-        let mode = parse_summary_mode(options).map_err(|error| error.to_string())?;
+        let summary =
+            compute_summary(timestamps_ms, values).map_err(|error| error.boundary_message())?;
+        let mode = parse_summary_mode(options).map_err(|error| error.boundary_message())?;
         Ok(match mode {
             SummaryMode::Summary => format!(
                 "count={};start_ms={};end_ms={};mean={:.6};min={:.6};max={:.6}",
@@ -572,7 +573,7 @@ impl SweepApi for NativeSweep {
     }
 
     fn placeholder_mean(values: Vec<f64>) -> Result<f64, String> {
-        compute_mean(&values).map_err(|error| error.to_string())
+        compute_mean(&values).map_err(|error| error.boundary_message())
     }
 
     fn placeholder_count_in_window(
@@ -580,18 +581,19 @@ impl SweepApi for NativeSweep {
         start_ms: i64,
         end_ms: i64,
     ) -> Result<u32, String> {
-        let count = count_in_window(timestamps_ms, start_ms, end_ms).map_err(|e| e.to_string())?;
-        u32::try_from(count).map_err(|_| SeriesError::CountOutOfRange { count }.to_string())
+        let count =
+            count_in_window(timestamps_ms, start_ms, end_ms).map_err(|e| e.boundary_message())?;
+        u32::try_from(count).map_err(|_| SeriesError::CountOutOfRange { count }.boundary_message())
     }
 
     fn largest_gap_ms(timestamps_ms: &[i64]) -> Result<i64, String> {
-        compute_largest_gap_ms(timestamps_ms).map_err(|error| error.to_string())
+        compute_largest_gap_ms(timestamps_ms).map_err(|error| error.boundary_message())
     }
 
     fn count_gaps_over_ms(timestamps_ms: &[i64], threshold_ms: i64) -> Result<u32, String> {
-        let count =
-            compute_gap_count_over(timestamps_ms, threshold_ms).map_err(|e| e.to_string())?;
-        u32::try_from(count).map_err(|_| SeriesError::CountOutOfRange { count }.to_string())
+        let count = compute_gap_count_over(timestamps_ms, threshold_ms)
+            .map_err(|e| e.boundary_message())?;
+        u32::try_from(count).map_err(|_| SeriesError::CountOutOfRange { count }.boundary_message())
     }
 
     fn rolling_mean_series(
@@ -599,7 +601,8 @@ impl SweepApi for NativeSweep {
         values: &[f64],
         window_ms: i64,
     ) -> Result<Vec<f64>, String> {
-        compute_rolling_mean(timestamps_ms, values, window_ms).map_err(|error| error.to_string())
+        compute_rolling_mean(timestamps_ms, values, window_ms)
+            .map_err(|error| error.boundary_message())
     }
 
     fn downsample_series(
@@ -619,7 +622,7 @@ impl SweepApi for NativeSweep {
             aggregation,
         )
         .map(|resampled| resampled.values)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.boundary_message())
     }
 
     fn upsample_series_linear(
@@ -639,11 +642,12 @@ impl SweepApi for NativeSweep {
             max_gap_ms,
         )
         .map(|resampled| resampled.values)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.boundary_message())
     }
 
     fn descriptive_stats_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String> {
-        let stats = compute_descriptive_stats(timestamps_ms, values).map_err(|e| e.to_string())?;
+        let stats =
+            compute_descriptive_stats(timestamps_ms, values).map_err(|e| e.boundary_message())?;
         Ok(vec![
             f64_of_usize(stats.count),
             stats.sum,
@@ -661,7 +665,8 @@ impl SweepApi for NativeSweep {
         values: &[f64],
         window_ms: i64,
     ) -> Result<Vec<f64>, String> {
-        compute_rolling_std(timestamps_ms, values, window_ms).map_err(|error| error.to_string())
+        compute_rolling_std(timestamps_ms, values, window_ms)
+            .map_err(|error| error.boundary_message())
     }
 
     fn autocorrelation_series(
@@ -669,7 +674,8 @@ impl SweepApi for NativeSweep {
         values: &[f64],
         max_lag: u32,
     ) -> Result<Vec<f64>, String> {
-        compute_autocorrelation(timestamps_ms, values, max_lag).map_err(|error| error.to_string())
+        compute_autocorrelation(timestamps_ms, values, max_lag)
+            .map_err(|error| error.boundary_message())
     }
 
     fn partial_autocorrelation_series(
@@ -678,7 +684,7 @@ impl SweepApi for NativeSweep {
         max_lag: u32,
     ) -> Result<Vec<f64>, String> {
         compute_partial_autocorrelation(timestamps_ms, values, max_lag)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.boundary_message())
     }
 
     fn augmented_dickey_fuller_series(
@@ -688,7 +694,7 @@ impl SweepApi for NativeSweep {
         regression: &str,
     ) -> Result<Vec<f64>, String> {
         let result = compute_augmented_dickey_fuller(timestamps_ms, values, max_lag, regression)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.boundary_message())?;
         Ok(vec![
             result.statistic,
             result.p_value,
@@ -705,7 +711,7 @@ impl SweepApi for NativeSweep {
         model: &str,
     ) -> Result<Vec<f64>, String> {
         let decomposition = compute_seasonal_decomposition(timestamps_ms, values, period, model)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.boundary_message())?;
         let mut output =
             Vec::with_capacity(decomposition.seasonal.len() + 2 * decomposition.trend.len());
         output.extend(&decomposition.seasonal);
@@ -719,7 +725,8 @@ impl SweepApi for NativeSweep {
         values: &[f64],
         max_lag: u32,
     ) -> Result<Vec<f64>, String> {
-        compute_lag_features(timestamps_ms, values, max_lag).map_err(|error| error.to_string())
+        compute_lag_features(timestamps_ms, values, max_lag)
+            .map_err(|error| error.boundary_message())
     }
 
     fn differenced_series(
@@ -727,7 +734,7 @@ impl SweepApi for NativeSweep {
         values: &[f64],
         lag: u32,
     ) -> Result<Vec<f64>, String> {
-        compute_differenced(timestamps_ms, values, lag).map_err(|error| error.to_string())
+        compute_differenced(timestamps_ms, values, lag).map_err(|error| error.boundary_message())
     }
 
     fn rolling_features_series(
@@ -736,11 +743,12 @@ impl SweepApi for NativeSweep {
         window_ms: i64,
     ) -> Result<Vec<f64>, String> {
         compute_rolling_features(timestamps_ms, values, window_ms)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.boundary_message())
     }
 
     fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String> {
-        let dominant = compute_dominant_fft(timestamps_ms, values).map_err(|e| e.to_string())?;
+        let dominant =
+            compute_dominant_fft(timestamps_ms, values).map_err(|e| e.boundary_message())?;
         Ok(vec![
             dominant.period_samples,
             dominant.power,
@@ -756,7 +764,7 @@ impl SweepApi for NativeSweep {
         method: &str,
     ) -> Result<Vec<f64>, String> {
         let selection = compute_feature_selection(features, target, n_features, method)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.boundary_message())?;
         let mut output = selection.scores;
         for index in selection.ranking {
             output.push(f64_of_usize(index));
@@ -772,7 +780,7 @@ impl SweepApi for NativeSweep {
     ) -> Result<Vec<f64>, String> {
         compute_seasonal_naive_forecast(timestamps_ms, values, period, horizon)
             .map(|result| result.into_flat())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.boundary_message())
     }
 
     fn simple_exponential_smoothing_forecast_series(
@@ -782,7 +790,7 @@ impl SweepApi for NativeSweep {
     ) -> Result<Vec<f64>, String> {
         compute_simple_exponential_smoothing_forecast(timestamps_ms, values, horizon)
             .map(|result| result.into_flat())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.boundary_message())
     }
 
     fn holt_forecast_series(
@@ -792,7 +800,7 @@ impl SweepApi for NativeSweep {
     ) -> Result<Vec<f64>, String> {
         compute_holt_forecast(timestamps_ms, values, horizon)
             .map(|result| result.into_flat())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.boundary_message())
     }
 
     fn holt_winters_forecast_series(
@@ -804,7 +812,7 @@ impl SweepApi for NativeSweep {
     ) -> Result<Vec<f64>, String> {
         compute_holt_winters_forecast(timestamps_ms, values, period, horizon, model)
             .map(|result| result.into_flat())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.boundary_message())
     }
 
     fn ar_forecast_series(
@@ -815,7 +823,7 @@ impl SweepApi for NativeSweep {
     ) -> Result<Vec<f64>, String> {
         compute_ar_forecast(timestamps_ms, values, order, horizon)
             .map(|result| result.into_flat())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.boundary_message())
     }
 }
 

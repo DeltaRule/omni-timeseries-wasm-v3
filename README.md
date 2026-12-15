@@ -180,7 +180,9 @@ Contract of the placeholder exports (the data-contract exports implement
   non-empty input, timestamps/values same length, timestamps strictly
   increasing (duplicates and decreases are distinct errors), finite
   values, `start_ms < end_ms` for windows, and a finite
-  (non-overflowed) sum for means/summaries.
+  (non-overflowed) sum for means/summaries. Every fallible export
+  throws a string `[CODE] <message>` with a stable machine-readable
+  code (see "Error codes" below).
 - Data-contract exports: `largest_gap_ms` is `0` for a single point;
   `count_gaps_over_ms` counts gaps *strictly greater* than its threshold;
   `rolling_mean_series` returns one mean per sample over the trailing
@@ -260,6 +262,45 @@ Contract of the placeholder exports (the data-contract exports implement
   and never appear in the generated `.d.ts`; callers only see flat
   inputs and `Result`.
 
+### Error codes (stable, machine-readable)
+
+Every fallible export throws a catchable JS string of the form
+`[<CODE>] <message>`, e.g. `[TOO_MUCH_WORK] too much work for
+rolling_mean_series: …` or `[EMPTY_INPUT] empty input: at least one
+sample is required`. `<CODE>` has one stable value per internal error
+variant (single source: `SeriesError::code()` in `src/lib.rs`; codes
+are never changed or reused), and `<message>` is the pre-existing
+human text **verbatim** after the prefix, so existing substring/`RegExp`
+matching keeps working. Branch on the code, not the prose:
+
+```js
+function errorCodeOf(thrown) {
+  const match = String(thrown).match(/^\[([A-Z_]+)\] /);
+  return match ? match[1] : null;
+}
+try {
+  rolling_mean_series(ts, values, windowMs);
+} catch (error) {
+  if (errorCodeOf(error) === "TOO_MUCH_WORK") {
+    // Budget exceeded: split/downsample upstream, then retry.
+  } else {
+    // Input/data error: fix the input; retrying unchanged will fail again.
+  }
+}
+```
+
+Budget/limit codes (`TOO_MUCH_WORK`, `TOO_MANY_POINTS`,
+`TOO_MANY_FEATURES`, `TOO_MANY_FORECASTS`, `DESIGN_TOO_LARGE`,
+`COUNT_OUT_OF_RANGE`) mean "reduce the input and retry"; the other
+codes mean the input or parameters must be corrected (or the statistic
+is undefined for constant/singular data). A documented string prefix
+was chosen over a `js_sys::Error` with a `code` property so the thrown
+value stays a plain string and `wasm-bindgen` remains the only runtime
+dependency. The full variant → code → meaning/remediation table is in
+[`docs/api-reference.md`](docs/api-reference.md) §1.1;
+`examples/node_placeholder.cjs` and the demo's invalid-input table
+surface the codes alongside the messages.
+
 ### JS call example (Rust -> WASM -> JS)
 
 ```sh
@@ -284,8 +325,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **224,227 bytes** (SHA-256
-`0d10f21c59c6520a7701013dd5dd1d231691b3488e11f41ab6a049640683eb7f`; the
+`time_series_wasm_v3_bg.wasm` is **224,576 bytes** (SHA-256
+`572ef0f9527396e674d90384768c9b425e8ff70aba86271686ee639c517de950`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -294,10 +335,11 @@ bytes; the increase to the current figure is the analytics code
 tables, seasonal decomposition), the feature code (lag/rolling
 matrices, direct DFT + Bluestein FFT, Pearson/Spearman/F scores, the
 Kraskov MI estimator with its MT19937 jitter replication), the
-work-budget checks, and the prediction
+work-budget checks, the prediction
 code (seasonal-naive, the exponential-smoothing recursions with the
-Nelder-Mead optimiser, and the OLS AR(p) recursions)
-and its error messages in `src/lib.rs`, with still only the single `wasm-bindgen`
+Nelder-Mead optimiser, and the OLS AR(p) recursions),
+its error messages, and the stable `[CODE]` error-code prefixes
+in `src/lib.rs`, with still only the single `wasm-bindgen`
 dependency. Re-record this figure (and `DOCKER.md`) whenever the
 exports or pins change — the slow pre-push `release-artefact-check`
 hook (`python3 verification/check_release_artefact.py`; see
@@ -409,13 +451,15 @@ locally in WASM:
 - **Error handling**: a *Run invalid-input checks* button (also run on
   load) makes deliberately invalid calls — empty input, duplicate
   timestamps, a NaN value, selection method `"kendall"`, horizon 0 — and
-  displays each caught error verbatim; the page demonstrably keeps
-  running afterwards because the boundary returns `Result`, never aborts.
+  displays each caught error's stable machine-readable code (parsed
+  from the `[CODE]` prefix) plus its message verbatim; the page
+  demonstrably keeps running afterwards because the boundary returns
+  `Result`, never aborts.
 - **Artefact size**: the page fetches the `.wasm` bytes itself, passes
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **224,227 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **224,576 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
