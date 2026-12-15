@@ -73,7 +73,9 @@ masking any material drift; case/comparison counts are exact.
 | `forecast_seasonal_naive` | `seasonal_naive_forecast_series` | 2 | 2 | 54 | 1.776357e-15 | 5.311758e-16 |
 | `forecast_ses` | `simple_exponential_smoothing_forecast_series` | 2 | 0 | 54 | 4.023314e-7 | 1.079529e-8 |
 | `has_regular_grid` | `has_regular_grid_series` | 5 | 0 | 0 | 0 | n/a |
+| `impute_series` | `impute_series` | 20 | 12 | 4720 | 0 | 0 |
 | `infer_frequency` | `infer_frequency_series` | 4 | 1 | 0 | 0 | n/a |
+| `interpolate_series` | `interpolate_series` | 20 | 12 | 4720 | 7.673862e-13 | 7.362830e-15 |
 | `iso_to_epoch_ms` | `iso_timestamp_to_epoch_ms` | 1 | 1 | 0 | 0 | n/a |
 | `lag_features` | `lag_features_series` | 4 | 4 | 10410 | 0 | 0 |
 | `largest_gap_ms` | `largest_gap_ms` | 4 | 0 | 0 | 0 | n/a |
@@ -88,6 +90,7 @@ masking any material drift; case/comparison counts are exact.
 | `sort_series` | `sort_series` | 8 | 0 | 1888 | 0 | 0 |
 | `summary` | `placeholder_summary` | 4 | 0 | 12 | 1.136868e-13 | 7.140831e-16 |
 | `upsample_linear` | `upsample_series_linear` | 4 | 8 | 396 | 1.136868e-13 | 2.389027e-16 |
+| `upsample_series` | `upsample_series` | 20 | 8 | 1210 | 9.947598e-14 | 2.317277e-14 |
 | `zoned_to_epoch_ms` | `zoned_timestamp_to_epoch_ms` | 1 | 1 | 0 | 0 | n/a |
 
 ## Regeneration

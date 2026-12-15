@@ -371,11 +371,13 @@ def test_full_offline_rebuild_reproduces_the_committed_fixtures(
 
 
 def test_offline_loaders_match_the_committed_series():
-    # The two loaders that need no network run for real here (bundled
-    # statsmodels sunspots; the seeded synthetic draw).
+    # The three loaders that need no network run for real here
+    # (bundled statsmodels sunspots; the seeded synthetic draw; the
+    # generated calendar business-day series).
     for dataset_id, loader_name in [
         ("sunspots", "load_sunspots"),
         ("synthetic_seeded", "synthetic_series"),
+        ("calendar_dst_business_day", "calendar_dst_business_day_series"),
     ]:
         timestamps, values = getattr(generator, loader_name)()
         expected_ts, expected_values = committed_series(dataset_id)
@@ -507,6 +509,37 @@ def test_reference_edge_branches_fail_loudly():
         generator.PinnedHashMismatchError, match="no entry in EXPECTED_CSV_SHA256"
     ):
         generator.verify_pinned_csv_hashes({"brand_new_dataset": b"x\n"})
+    # Missing-data reference edges (§10.6): the committed cases
+    # evaluate kinds only inside the observed range and always
+    # over more than three observed points.
+    assert generator._kind_values_on_observed(
+        "nearest",
+        np.array([0, 1_000]),
+        np.array([0.0, 10.0]),
+        np.array([2_000]),
+    ) == [10.0]
+    with pytest.raises(ValueError, match="unknown interpolation kind"):
+        generator._kind_values_on_observed(
+            "bogus", np.array([0, 1_000]), np.array([0.0, 1.0]), np.array([500])
+        )
+    assert generator._reference_cubic_spline_values(
+        np.array([0, 1_000]), np.array([0.0, 2.0]), np.array([500])
+    ) == [1.0]
+    assert generator._reference_cubic_spline_values(
+        np.array([0, 1_000, 2_000]),
+        np.array([0.0, 1.0, 4.0]),
+        np.array([500]),
+    ) == [0.25]
+    # The alignment reference's error policy fails loudly on a
+    # missing row instead of returning a partial frame.
+    with pytest.raises(AssertionError, match="missing sample"):
+        generator.reference_aligned_rows(
+            [pd.Series([1.0], index=[0])], [0, 1_000], "error"
+        )
+    # Naive ISO text is read as UTC by the reference parser.
+    assert generator.reference_iso_epoch_ms("2024-01-01") == generator.epoch_ms(
+        2024, 1, 1
+    )
 
 
 def test_write_fixture_without_preverified_bytes(tmp_path: Path):

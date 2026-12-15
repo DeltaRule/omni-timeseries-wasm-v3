@@ -3958,6 +3958,26 @@ fn calendar_wrappers_ok_paths_run_natively() {
 }
 
 #[test]
+fn missing_wrappers_ok_paths_run_natively() {
+    // Ok paths never construct a JsValue, so they run natively; the
+    // error paths are covered under WASM by the sweep/wasm tests.
+    let timestamps = [0_i64, 1_000, 2_000, 3_000];
+    let values = [1.0, f64::NAN, f64::NAN, 4.0];
+    assert_eq!(
+        impute_series(&timestamps, &values, "forward_fill").unwrap(),
+        vec![1.0, 1.0, 1.0, 4.0]
+    );
+    assert_eq!(
+        interpolate_series(&timestamps, &values, "linear", 3_000).unwrap(),
+        vec![1.0, 2.0, 3.0, 4.0]
+    );
+    assert_eq!(
+        upsample_series(&[0, 2_000], &[0.0, 4.0], 0, 2_001, 1_000, 2_000, "linear").unwrap(),
+        vec![0.0, 2.0, 4.0]
+    );
+}
+
+#[test]
 fn multiseries_wrappers_ok_paths_run_natively() {
     // Ok paths never construct a JsValue, so they run natively; the
     // error paths are covered under WASM by the sweep/wasm tests.

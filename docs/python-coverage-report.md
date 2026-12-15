@@ -154,6 +154,7 @@ JavaScript-audit rows to seven):
 | First run of the JavaScript-audit extension (direct coverage.py run over `test_javascript_coverage_audit.py`, before its triage tests; the other files unchanged at 100%) | 428 / 428 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | 313 / 322 (97.20%) | 260 / 260 (100.0%) | 1693 / 1702 (99.47%) |
 | Recorded baseline (JavaScript-audit extension) | 428 / 428 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | 322 / 322 (100.0%) | 260 / 260 (100.0%) | 1702 / 1702 (100.0%) |
 | Recorded baseline (mypy type-check increment; `generate_fixtures.py` re-recorded for its `FixtureDataset` TypedDict annotations, +19 statements, branches unchanged; fixture regeneration byte-identical) | 447 / 447 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | 324 / 324 (100.0%) | 260 / 260 (100.0%) | 1723 / 1723 (100.0%) |
+| Recorded baseline (missing-data increment; `generate_fixtures.py` re-recorded for its §10.6 reference helpers and `missing_cases`, +277 statements / +70 branch arcs; the new edge branches are covered by the offline rebuild plus direct edge tests in `test_fixture_hash_pins.py`) | 724 / 724 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | 324 / 324 (100.0%) | 260 / 260 (100.0%) | 2000 / 2000 (100.0%) |
 
 Branch coverage (branch arcs covered per file; the smoke-check
 rows extend it to six sources and the JavaScript-audit rows to
@@ -167,6 +168,7 @@ seven):
 | Recorded baseline (smoke-check extension) | 98 / 98 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 148 / 148 (100.0%) | 14 / 14 (100.0%) | not measured | 90 / 90 (100.0%) | 454 / 454 (100.0%) |
 | First run of the JavaScript-audit extension (direct run as above, before its triage tests) | 98 / 98 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 148 / 148 (100.0%) | 14 / 14 (100.0%) | 123 / 132 (93.18%) | 90 / 90 (100.0%) | 577 / 586 (98.46%) |
 | Recorded baseline (JavaScript-audit extension) | 98 / 98 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 148 / 148 (100.0%) | 14 / 14 (100.0%) | 132 / 132 (100.0%) | 90 / 90 (100.0%) | 586 / 586 (100.0%) |
+| Recorded baseline (missing-data increment) | 168 / 168 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 148 / 148 (100.0%) | 14 / 14 (100.0%) | 132 / 132 (100.0%) | 90 / 90 (100.0%) | 656 / 656 (100.0%) |
 
 (`smoke_check.py`'s first-extension-run 0 is literal: the old
 suite never imported it, so coverage.py did not report the file
@@ -502,8 +504,8 @@ the docstring/constants in the measuring tools noted above):
 ## Remaining uncovered lines and branches
 
 None: every measured file is at 100.0% for both statements and
-branches in the recorded baseline (1723 / 1723 statements and
-586 / 586 branch arcs overall), so there are no uncovered ranges
+branches in the recorded baseline (2000 / 2000 statements and
+656 / 656 branch arcs overall), so there are no uncovered ranges
 or partial branches to triage per file — every partial branch the
 first branch run, the smoke-check extension's first run and the
 JavaScript-audit extension's first run found is covered
@@ -518,12 +520,18 @@ baseline*, not a hook percentage gate.
 
 ### `verification/generate_fixtures.py`
 
-No uncovered statement ranges (447 / 447 statements covered) and
-no uncovered branches (98 / 98 branch arcs covered,
+No uncovered statement ranges (724 / 724 statements covered) and
+no uncovered branches (168 / 168 branch arcs covered,
 `uncovered_branches`: none). The growth from 428 statements is the
 mypy increment's `FixtureDataset`/`DatasetSource` TypedDict
-annotations in this file (+19 statements, no new branches), covered
-by the existing offline rebuild imports; see the Results section.
+annotations (+19 statements, no new branches) and the missing-data
+increment's reference helpers (`_kind_values_on_observed`,
+`_reference_cubic_spline_values`, `missing_cases`; +277 statements,
++70 branch arcs), covered by the existing offline rebuild imports
+plus the direct edge-branch tests in
+`test_fixture_hash_pins.py` (`test_reference_edge_branches_fail_loudly`
+and the offline-loader test, which now also runs the calendar
+loader for real); see the Results section.
 
 ### `verification/check_release_artefact.py`
 

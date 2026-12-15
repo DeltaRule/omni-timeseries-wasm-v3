@@ -197,6 +197,15 @@
       "success_cases": 5
     },
     {
+      "error_cases": 12,
+      "export": "impute_series",
+      "float_comparisons": 4720,
+      "max_abs_error": 0.0,
+      "max_rel_error": 0.0,
+      "operation": "impute_series",
+      "success_cases": 20
+    },
+    {
       "error_cases": 1,
       "export": "infer_frequency_series",
       "float_comparisons": 0,
@@ -204,6 +213,15 @@
       "max_rel_error": null,
       "operation": "infer_frequency",
       "success_cases": 4
+    },
+    {
+      "error_cases": 12,
+      "export": "interpolate_series",
+      "float_comparisons": 4720,
+      "max_abs_error": 7.673861546209082e-13,
+      "max_rel_error": 7.362829592605062e-15,
+      "operation": "interpolate_series",
+      "success_cases": 20
     },
     {
       "error_cases": 1,
@@ -330,6 +348,15 @@
       "max_rel_error": 2.3890265519048916e-16,
       "operation": "upsample_linear",
       "success_cases": 4
+    },
+    {
+      "error_cases": 8,
+      "export": "upsample_series",
+      "float_comparisons": 1210,
+      "max_abs_error": 9.947598300641403e-14,
+      "max_rel_error": 2.3172767458921723e-14,
+      "operation": "upsample_series",
+      "success_cases": 20
     },
     {
       "error_cases": 1,

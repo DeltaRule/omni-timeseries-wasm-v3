@@ -63,6 +63,9 @@ const {
   merge_series,
   align_series,
   align_series_onto_inferred_grid,
+  impute_series,
+  interpolate_series,
+  upsample_series,
 } = require("../pkg/time_series_wasm_v3.js");
 
 const timestamps = [1700000000000n, 1700000001000n, 1700000002000n];
@@ -654,6 +657,68 @@ console.log("error codes parsed from the [<CODE>] prefix (EMPTY_INPUT … NON_PO
   const sortedVs = sort_series(windowTs, [...stacked], "ascending");
   assert.deepEqual([...deduplicate_series(sortedTs, [...sortedVs], "first")], originalVs);
   console.log("concat -> sort -> deduplicate(first) recovers the original series");
+}
+
+// --- Missing-data exports (docs/data-contract.md §10.6) ---
+{
+  // NaN marks missing ONLY here; the strict exports above still
+  // error on NaN (e.g. rolling_mean_series with a NaN value).
+  const ts = [0n, 1000n, 2000n, 3000n];
+  const vs = [1.0, NaN, NaN, 4.0];
+  assertThrowsCode(() => rolling_mean_series(ts, vs, 2000n), "NON_FINITE_VALUE");
+  assert.deepEqual([...impute_series(ts, vs, "forward_fill")], [1, 1, 1, 4]);
+  assert.deepEqual([...impute_series(ts, vs, "back_fill")], [1, 4, 4, 4]);
+  assert.deepEqual([...impute_series(ts, vs, "zero_fill")], [1, 0, 0, 4]);
+  assert.deepEqual([...interpolate_series(ts, vs, "linear", 3000n)], [1, 2, 3, 4]);
+  assert.deepEqual(
+    [...interpolate_series(ts, vs, "previous", 3000n)],
+    [1, 1, 1, 4],
+  );
+  console.log("impute/interpolate over NaN runs OK (strict exports still reject NaN)");
+  // Kind-parameterised grid upsampling: NaN rows dropped, exact
+  // points exempt from the gate, ties to the earlier sample.
+  assert.deepEqual(
+    [...upsample_series([0n, 2000n], [0.0, 4.0], 0n, 2001n, 1000n, 2000n, "nearest")],
+    [0, 0, 4],
+  );
+  const cubic = upsample_series(
+    [0n, 1000n, 2000n, 3000n],
+    [0.0, 1.0, 4.0, 9.0],
+    0n,
+    3001n,
+    500n,
+    3000n,
+    "cubic_spline",
+  );
+  assert.ok(Math.abs(cubic[1] - 0.25) < 1e-9, `cubic[1]=${cubic[1]}`);
+  assert.ok(Math.abs(cubic[3] - 2.25) < 1e-9, `cubic[3]=${cubic[3]}`);
+  console.log("upsample_series nearest/cubic_spline on a grid OK");
+  // Edge semantics are errors, never NaN or extrapolation: a
+  // leading run under forward fill, an all-missing series under
+  // interpolation (zero-fill is the documented exception), an
+  // unknown kind, and a bracketing gap over max_gap_ms.
+  assertThrowsCode(
+    () => impute_series([0n, 1000n], [NaN, 2.0], "forward_fill"),
+    "UNRESOLVED_MISSING",
+  );
+  assert.deepEqual(
+    [...impute_series([0n, 1000n], [NaN, NaN], "zero_fill")],
+    [0, 0],
+  );
+  assertThrowsCode(
+    () => interpolate_series([0n, 1000n], [NaN, NaN], "linear", 1000n),
+    "ALL_MISSING",
+  );
+  assertThrowsCode(
+    () => upsample_series(ts, vs, 0n, 3001n, 1000n, 3000n, "quadratic"),
+    "UNKNOWN_INTERPOLATION_KIND",
+  );
+  assertThrowsCode(
+    () => interpolate_series(ts, vs, "linear", 2999n),
+    "GAP_TOO_LARGE",
+  );
+  assertThrowsCode(() => impute_series(ts, vs, "ffill"), "UNKNOWN_IMPUTE_METHOD");
+  console.log("missing-data edge errors carry stable codes (UNRESOLVED_MISSING …)");
 }
 
 // And execution demonstrably continues after the caught errors.

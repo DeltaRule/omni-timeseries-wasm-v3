@@ -49,7 +49,7 @@ per-function regions the LCOV record does not.
   parity tests and the deterministic boundary sweep.
 - Counted lines: every LCOV `DA` line of every production module
   (`src/lib.rs` plus `src/calendar.rs`, `src/error.rs`, `src/features.rs`, `src/ffi.rs`,
-  `src/forecast.rs`, `src/limits.rs`, `src/multiseries.rs`, `src/resampling.rs`,
+  `src/forecast.rs`, `src/limits.rs`, `src/missing.rs`, `src/multiseries.rs`, `src/resampling.rs`,
   `src/special_functions.rs`, `src/stats.rs`, `src/validation.rs`).
   Within a file, non-test lines are those before its first
   `#[cfg(test)]` module declaration (`src/lib.rs` is the only
@@ -90,6 +90,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (wildcard-import fix; counts unchanged) | 2950 / 3001 | 98.30% | 51 |
 | Recorded baseline (calendar/frequency increment) | 3938 / 4003 | 98.38% | 65 |
 | Recorded baseline (multi-series increment) | 4420 / 4489 | 98.46% | 69 |
+| Recorded baseline (missing-data increment) | 4922 / 4995 | 98.54% | 73 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -99,10 +100,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (this change) | 3281 / 3550 | 92.42% | 269 |
 | Recorded baseline (calendar/frequency increment) | 4444 / 4798 | 92.62% | 354 |
 | Recorded baseline (multi-series increment) | 4872 / 5257 | 92.68% | 385 |
+| Recorded baseline (missing-data increment) | 5422 / 5866 | 92.43% | 444 |
 
-Whole production files at the current (multi-series)
-baseline: 4717 / 4804 lines (98.19%; whole-file regions
-5467 / 5870, 93.13%). The earlier totals in the run tables above
+Whole production files at the current (missing-data)
+baseline: 5632 / 5753 lines (97.90%; whole-file regions
+6757 / 7249, 93.21%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -133,7 +135,7 @@ are unchanged (2950 / 3001 lines, 3281 / 3550 regions) and the same
 under their shifted `source:line` homes. No line or region changed
 coverage status.
 
-## Remaining uncovered non-test lines (69 lines, baseline ranges)
+## Remaining uncovered non-test lines (73 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
 once, rendered as `source:start` / `source:start-end`. Categories:
@@ -147,9 +149,13 @@ or panic).
 
 | Lines | Code | Why it stays uncovered |
 | --- | --- | --- |
-| src/error.rs:622-624 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
+| src/error.rs:660-662 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
 | src/multiseries.rs:450 | `assemble_rows` entry-count conversion | Defensive `?` edge: `rows`/`series` counts come from in-memory slices, so the `usize -> u128` conversions cannot fail on any target this crate builds for. |
 | src/multiseries.rs:615-617 | off-lattice pooled timestamp guard in `compute_aligned_onto_inferred_grid` | Defensive guard retained for exhaustiveness: the inferred lattice is built from the pooled axis itself (every pooled step is a multiple of the evidenced lattice step), so every pooled timestamp lies on the generated grid by construction; the check can only fire if the lattice inference ever changes underneath it. |
+| src/missing.rs:216 | `CubicSpline::new` interval-loop closing brace | Region artifact: `windows(2)` yields only full 2-slices (same guard family as the timestamp loops above), so the pattern-failure edge attributed to the brace can never be taken. |
+| src/missing.rs:575 | dense-interpolate bracketing `ZeroDuration` | Defensive guard: observed timestamps are strictly increasing after validation, so every bracketing gap is `> 0` (same guard as `src/resampling.rs:429`). |
+| src/missing.rs:700 | grid-upsample bracketing `ZeroDuration` | Same defensive guard over the observed (NaN-dropped) strictly increasing axis. |
+| src/missing.rs:723 | grid-upsample post-evaluation finite check | Defensive safety net: every evaluation arm is finite-checked inside the evaluator (weighted linear / cubic) or returns a validated finite observed value (steps, nearest, exact points), so the check can only fire if an evaluator ever changes underneath it. |
 | src/validation.rs:159, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
 | src/stats.rs:203 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
 | src/stats.rs:970 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
@@ -188,7 +194,7 @@ or panic).
 | src/forecast.rs:803 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
 | src/forecast.rs:1072 | AR `predict` history shorter than `p` | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
 
-## Remaining uncovered non-test regions (385 regions, baseline spans)
+## Remaining uncovered non-test regions (444 regions, baseline spans)
 
 Region spans are rendered `source:start_line:start_col-end_line:end_col`
 (the trailing `#kind` form never occurs in the recorded baseline:
@@ -210,25 +216,36 @@ remaining regions fall into four groups.
 ### WASM-only regions (`src/error.rs`, `src/ffi.rs`)
 
 The `to_js_value` body (3 regions, already triaged at line level
-above) and every `src/ffi.rs` region (27): the
+above) and every `src/ffi.rs` region (28): the
 `.map_err(to_js_value)?` error edges (including the six added by
 the multi-series wrappers) can only be taken by constructing the
 thrown `JsValue` through a WASM extern, and the two
-`CountOutOfRange` closures (`src/ffi.rs:126`, `src/ffi.rs:163`)
+`CountOutOfRange` closures (the two `u32` conversions in `placeholder_count_in_window`/`count_gaps_over_ms`)
 both call `to_js_value` and can only run when a slice-length count
 exceeds `u32::MAX`. All are exercised under
 `wasm-pack test --node` by the wrapper error tests, not natively.
 (The multi-series increment shifted `src/ffi.rs` lines by +4 from
-its import block; the tokens below are the current line numbers.)
+its import block; the missing-data increment shifted lines after
+`upsample_series_linear` by the three new wrappers and added their
+`.map_err(to_js_value)` edges; the tokens below are the current
+line numbers.)
 
-  src/error.rs:622:1-622:57, src/error.rs:623:5-623:49,
-  src/error.rs:624:1-624:2
+  src/error.rs:660:1-660:57, src/error.rs:661:5-661:49, src/error.rs:662:1-662:2
 
-  src/ffi.rs:72:78-72:79, src/ffi.rs:73:64-73:65, src/ffi.rs:125:86-125:87, src/ffi.rs:126:38-126:49, src/ffi.rs:126:50-126:88, src/ffi.rs:162:89-162:90, src/ffi.rs:163:38-163:49, src/ffi.rs:163:50-163:88, src/ffi.rs:233:26-233:27, src/ffi.rs:272:26-272:27, src/ffi.rs:300:86-300:87, src/ffi.rs:428:30-428:31, src/ffi.rs:473:30-473:31, src/ffi.rs:587:84-587:85, src/ffi.rs:635:93-635:94, src/ffi.rs:677:30-677:31, src/ffi.rs:709:30-709:31, src/ffi.rs:738:92-738:93, src/ffi.rs:774:30-774:31, src/ffi.rs:807:97-807:98, src/ffi.rs:976:26-976:27, src/ffi.rs:1008:94-1008:95, src/ffi.rs:1040:88-1040:89, src/ffi.rs:1069:96-1069:97, src/ffi.rs:1112:26-1112:27, src/ffi.rs:1152:26-1152:27, src/ffi.rs:1193:26-1193:27
+  src/ffi.rs:73:78-73:79, src/ffi.rs:74:64-74:65, src/ffi.rs:126:86-126:87,
+  src/ffi.rs:127:38-127:49, src/ffi.rs:127:50-127:88, src/ffi.rs:163:89-163:90,
+  src/ffi.rs:164:38-164:49, src/ffi.rs:164:50-164:88, src/ffi.rs:234:26-234:27,
+  src/ffi.rs:273:26-273:27, src/ffi.rs:389:26-389:27, src/ffi.rs:417:86-417:87,
+  src/ffi.rs:545:30-545:31, src/ffi.rs:590:30-590:31, src/ffi.rs:704:84-704:85,
+  src/ffi.rs:752:93-752:94, src/ffi.rs:794:30-794:31, src/ffi.rs:826:30-826:31,
+  src/ffi.rs:855:92-855:93, src/ffi.rs:891:30-891:31, src/ffi.rs:924:97-924:98,
+  src/ffi.rs:1093:26-1093:27, src/ffi.rs:1125:94-1125:95, src/ffi.rs:1157:88-1157:89,
+  src/ffi.rs:1186:96-1186:97, src/ffi.rs:1229:26-1229:27, src/ffi.rs:1269:26-1269:27,
+  src/ffi.rs:1310:26-1310:27
 
 ### Regions on already-uncovered guard lines
 
-45 regions start on a line already in the 51-line table above and
+49 regions start on a line already in the 73-line table above and
 stay uncovered for the same reason as that line (a defensive
 `return Err(...)` guard, a region artifact at a closing brace, the
 zero-variance `PopulationMoments` return at `src/stats.rs:155`,
@@ -264,6 +281,9 @@ lines are already triaged there):
   src/stats.rs:970:11-970:12
 
   src/validation.rs:159:9-159:10, src/validation.rs:232:9-232:49
+
+  src/missing.rs:216:13-216:14, src/missing.rs:575:13-575:50, src/missing.rs:700:21-700:58,
+  src/missing.rs:723:13-723:53
 
 ### `finite_checked(...)?` error edges on covered lines (90)
 
@@ -568,6 +588,43 @@ its lines above):
   src/multiseries.rs:393:52-393:53, src/multiseries.rs:395:85-395:86,
   src/multiseries.rs:450:54-450:55, src/multiseries.rs:451:84-451:85,
   src/multiseries.rs:453:95-453:96, src/multiseries.rs:615:13-617:15
+
+### Missing-data increment edges (`src/missing.rs`)
+
+`src/missing.rs` (58 regions) follows the same defensive pattern
+throughout: single-column `?` error edges of the
+`.get(...).ok_or(ArithmeticOverflow)` guards in the observed-sample
+scan, cubic-spline interval/evaluation lookups, dense-run planning,
+and grid dispatch (every index is in bounds by the validation and
+binary-search invariants named at each site), the
+`finite_checked(...)?` guards in the not-a-knot build and Thomas solve (operands are finite validated values over positive
+normalised widths on every reachable path; the overflow and
+singular-pivot arms are exercised directly by
+`cubic_spline_defensive_branches_and_extremes`), and the
+first/last-observed `ok_or` edges in the fills (unreachable after
+the preceding all-missing check). The four regions on the
+already-uncovered guard lines (`216`, `575`, `700`, `723`) are
+triaged with their lines in the guard-line section above; the
+remaining spans are:
+
+  src/missing.rs:215:53-215:54, src/missing.rs:222:92-222:93, src/missing.rs:224:74-224:75,
+  src/missing.rs:224:92-224:93, src/missing.rs:225:71-225:72, src/missing.rs:247:94-247:95,
+  src/missing.rs:249:73-249:74, src/missing.rs:249:90-249:91, src/missing.rs:250:75-250:76,
+  src/missing.rs:254:81-254:82, src/missing.rs:255:70-255:71, src/missing.rs:259:79-259:80,
+  src/missing.rs:261:98-261:99, src/missing.rs:264:88-264:89, src/missing.rs:278:55-278:56,
+  src/missing.rs:279:53-279:54, src/missing.rs:281:86-281:87, src/missing.rs:286:66-286:67,
+  src/missing.rs:288:94-288:95, src/missing.rs:293:92-293:93, src/missing.rs:299:82-299:83,
+  src/missing.rs:303:98-303:99, src/missing.rs:323:52-323:53, src/missing.rs:326:52-326:53,
+  src/missing.rs:329:52-329:53, src/missing.rs:333:52-333:53, src/missing.rs:337:52-337:53,
+  src/missing.rs:341:52-341:53, src/missing.rs:350:90-350:91, src/missing.rs:370:48-370:49,
+  src/missing.rs:373:48-373:49, src/missing.rs:376:48-376:49, src/missing.rs:379:48-379:49,
+  src/missing.rs:404:79-404:80, src/missing.rs:452:48-452:49, src/missing.rs:461:97-461:98,
+  src/missing.rs:473:48-473:49, src/missing.rs:484:95-484:96, src/missing.rs:542:78-542:79,
+  src/missing.rs:549:84-549:85, src/missing.rs:568:52-568:53, src/missing.rs:572:52-572:53,
+  src/missing.rs:582:60-582:61, src/missing.rs:610:14-610:15, src/missing.rs:661:40-661:41,
+  src/missing.rs:665:40-665:41, src/missing.rs:670:88-670:89, src/missing.rs:672:48-672:49,
+  src/missing.rs:687:56-687:57, src/missing.rs:689:89-689:90, src/missing.rs:693:60-693:61,
+  src/missing.rs:697:60-697:61, src/missing.rs:707:68-707:69, src/missing.rs:719:18-719:19
 
 ## Re-recording the baseline
 

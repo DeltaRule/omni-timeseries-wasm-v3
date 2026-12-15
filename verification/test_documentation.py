@@ -74,6 +74,9 @@ EXPECTED_EXPORTS = {
     "merge_series",
     "align_series",
     "align_series_onto_inferred_grid",
+    "impute_series",
+    "interpolate_series",
+    "upsample_series",
 }
 
 # Golden operations whose results are integers compared exactly; they

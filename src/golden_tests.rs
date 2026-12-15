@@ -30,6 +30,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 use crate::calendar::*;
 use crate::features::*;
 use crate::forecast::*;
+use crate::missing::*;
 use crate::multiseries::*;
 use crate::resampling::*;
 use crate::stats::*;
@@ -362,6 +363,23 @@ fn case_partition(
     (timestamps_ms, values, lengths)
 }
 
+/// Fixture values with the case's recorded `missing_indices` set to
+/// NaN (the opt-in missing marker; the indices and seed are
+/// recorded in the case itself, never a stored NaN literal).
+fn masked_case_values(fixture: &Fixture, case: &Value, context: &str) -> Vec<f64> {
+    let mut values = fixture.values.clone();
+    for index_value in required_i64_array(case, "missing_indices", context) {
+        let index = usize::try_from(index_value)
+            .unwrap_or_else(|_| panic!("{context}: missing index {index_value} not in range"));
+        if let Some(slot) = values.get_mut(index) {
+            *slot = f64::NAN;
+        } else {
+            panic!("{context}: missing index {index_value} out of range");
+        }
+    }
+    values
+}
+
 /// Training-slice length of a forecast case (strict train/test split).
 fn train_length(case: &Value, context: &str) -> usize {
     let train_n = required_i64(case, "train_n", context);
@@ -532,6 +550,32 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
             .unwrap_err()
             .to_string()
         }
+        Some("impute_series") => compute_impute_series(
+            timestamps,
+            &masked_case_values(fixture, case, context),
+            required_str(case, "method", context),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("interpolate_series") => compute_interpolate_series(
+            timestamps,
+            &masked_case_values(fixture, case, context),
+            required_str(case, "kind", context),
+            required_i64(case, "max_gap_ms", context),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("upsample_series") => compute_upsample_series(
+            timestamps,
+            &masked_case_values(fixture, case, context),
+            required_i64(case, "grid_start_ms", context),
+            required_i64(case, "grid_end_ms", context),
+            required_i64(case, "grid_step_ms", context),
+            required_i64(case, "max_gap_ms", context),
+            required_str(case, "kind", context),
+        )
+        .unwrap_err()
+        .to_string(),
         other => panic!("{context}: error case for unsupported operation {other:?}"),
     };
     assert!(
@@ -1288,6 +1332,58 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 &context,
             );
         }
+        Some("impute_series") => {
+            let actual = compute_impute_series(
+                timestamps,
+                &masked_case_values(fixture, case, &context),
+                required_str(case, "method", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: impute_series failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("interpolate_series") => {
+            let actual = compute_interpolate_series(
+                timestamps,
+                &masked_case_values(fixture, case, &context),
+                required_str(case, "kind", &context),
+                required_i64(case, "max_gap_ms", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: interpolate_series failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("upsample_series") => {
+            let actual = compute_upsample_series(
+                timestamps,
+                &masked_case_values(fixture, case, &context),
+                required_i64(case, "grid_start_ms", &context),
+                required_i64(case, "grid_end_ms", &context),
+                required_i64(case, "grid_step_ms", &context),
+                required_i64(case, "max_gap_ms", &context),
+                required_str(case, "kind", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: upsample_series failed: {error}"));
+            assert_eq!(
+                actual.timestamps_ms,
+                required_i64_array(case, "expected_grid_ms", &context),
+                "{context}: grid timestamps"
+            );
+            assert_close_slice(
+                &actual.values,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
         other => panic!("{context}: unsupported operation {other:?}"),
     }
 }
@@ -1457,6 +1553,9 @@ fn export_for_operation(operation: &str) -> &'static str {
         "merge_series" => "merge_series",
         "align_series" => "align_series",
         "align_inferred_series" => "align_series_onto_inferred_grid",
+        "impute_series" => "impute_series",
+        "interpolate_series" => "interpolate_series",
+        "upsample_series" => "upsample_series",
         _ => "unknown",
     }
 }
