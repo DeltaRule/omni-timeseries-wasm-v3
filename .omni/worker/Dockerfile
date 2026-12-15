@@ -15,7 +15,7 @@ ENV HOME="/home/worker" PATH="/home/worker/.cargo/bin:/home/worker/.local/bin:$P
 # Python verification stack (SciPy / statsmodels / scikit-learn and friends),
 # plus the local-only lint/format tooling pinned in .pre-commit-config.yaml
 # (ruff v0.17.7; pre-commit at its minimum supported version 4.0.0).
-RUN pip install --no-cache-dir --break-system-packages --user numpy==2.2.6 scipy==1.15.3 pandas==2.3.1 scikit-learn==1.7.0 statsmodels==0.14.5 matplotlib==3.10.3 requests==2.32.4 pytest==8.4.1 ruff==0.17.7 pre-commit==4.0.0
+RUN pip install --no-cache-dir --break-system-packages --user numpy==2.5.5 scipy==1.18.1 pandas==3.1.2 scikit-learn==1.10.0 statsmodels==0.15.0 matplotlib==3.11.2 requests==2.34.2 pytest==9.2.0 ruff==0.17.7 pre-commit==4.0.0
 
 # Rust toolchain with the WebAssembly target, plus formatting/lint components.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal --no-modify-path && /home/worker/.cargo/bin/rustup target add wasm32-unknown-unknown && /home/worker/.cargo/bin/rustup component add clippy rustfmt

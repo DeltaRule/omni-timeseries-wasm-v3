@@ -75,7 +75,11 @@ def require(condition: bool, message: str) -> None:
 
 def epoch_ms(year: int, month: int, day: int = 1) -> int:
     """UTC epoch milliseconds for a calendar date (period start)."""
-    return pd.Timestamp(year, month, day, tz="UTC").value // 10**6
+    # Pin the ns unit explicitly: pandas 3 defaults Timestamp to the
+    # coarser us resolution (``.value`` still reports ns today, but
+    # depending on that undocumented-in-resolution behaviour is
+    # fragile); ns counts divided by 10**6 are epoch milliseconds.
+    return pd.Timestamp(year, month, day, tz="UTC").as_unit("ns").value // 10**6
 
 
 def check_series(timestamps_ms: np.ndarray, values: np.ndarray) -> None:
@@ -252,7 +256,13 @@ def reference_pacf(values: np.ndarray, nlags: int) -> list[float]:
 
 
 def reference_adf(values: np.ndarray, maxlag: int, regression: str) -> dict:
-    """ADF statistic/p-value/critical values via statsmodels."""
+    """ADF statistic/p-value/critical values via statsmodels.
+
+    statsmodels 0.15 deprecates the plain-tuple return (its default
+    switches to ``ADFullerResult`` in 0.16, hence the FutureWarning);
+    the pinned 0.15.0 still returns the tuple this unpack expects, so
+    the fixture values are unaffected -- revisit at the next bump.
+    """
     statistic, p_value, _used_lag, n_observations, critical = adfuller(
         values, maxlag=maxlag, regression=regression, autolag=None
     )

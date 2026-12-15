@@ -52,6 +52,36 @@ remains the artefact + stack smoke check); bumping a version means
 updating the file, rebuilding that target, and re-running
 regeneration + tests.
 
+**2026-12-15 stack update (re-verified).** The pinned stack was bumped
+to the then-latest direct versions in a CPython 3.13.5 venv and
+`pip freeze`d into `requirements-verification.txt`: NumPy
+2.2.6 → 2.5.5, pandas 2.3.1 → 3.1.2 (major), SciPy 1.15.3 → 1.18.1,
+scikit-learn 1.7.0 → 1.10.0, statsmodels 0.14.5 → 0.15.0, matplotlib
+3.10.3 → 3.11.2, requests 2.32.4 → 2.34.2, pytest 8.4.1 → 9.2.0 (33
+exact pins including new statsmodels transitives
+formulaic/interface-meta/narwhals/wrapt/typing_extensions; pandas 3
+drops pytz; wrapt is pinned to latest stable 2.5.2, not the
+2.6.0.dev1 prerelease formulaic's `>=1.17.0rc1` specifier otherwise
+resolves to — see the file header). Harness changes needed for the
+new libraries: pandas 3 preserves the resolution implied by
+`unit="ms"` (µs) instead of normalising every `DatetimeIndex` to ns,
+so `pandas_series`/`epoch_ms` now pin `.as_unit("ns")` explicitly
+(the downsample recomputation's `asi8 // 10**6` was otherwise off by
+1000×); statsmodels 0.15's `adfuller` FutureWarning (plain-tuple
+return deprecated in favour of `ADFullerResult` from 0.16) is left
+as-is — the pinned 0.15.0 still returns the tuple both call sites
+unpack, and the values are unchanged. Fixtures were regenerated on
+the new stack: both CSVs are byte-identical (SHA-256 unchanged) and
+every golden `expected` value moved by at most 3.2e-12 relative
+(ADF statistics/p-values, SciPy skew/kurtosis/Pearson scores, and
+NumPy-`lstsq` AR forecasts at last-ulp level); scikit-learn
+F/mutual-information scores, ACF/PACF, seasonal decomposition, FFT,
+and all statsmodels smoother forecasts are bit-identical, so the
+Rust parity conclusions (1e-8 native / 1e-6 WASM, per-case forecast
+tolerances) stand unchanged — the regenerated parity report is the
+record. A clean `pip install --target` of the new pins (33 packages)
+was also verified from scratch.
+
 ## Regenerating fixtures
 
 ```sh
@@ -236,7 +266,7 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
 - statsmodels is used at generation time for the two dataset loaders
   (`get_rdataset`, bundled `sunspots`).
 
-## Prediction verification results (measured 2026-12-14)
+## Prediction verification results (measured 2026-12-14; statsmodels columns re-measured 2026-12-15 on statsmodels 0.15.0, unchanged at 3 dp)
 
 Strict splits, no leakage (fits see the training slice only; no
 scaling is used by any model): AirPassengers train 120 / horizon 24

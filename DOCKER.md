@@ -135,7 +135,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets
 ```
 
-## Image and artefact sizes (recorded 2026-12-14, linux/amd64)
+## Image and artefact sizes (recorded 2026-12-15, linux/amd64)
 
 Recorded sizes. "Compressed" is the total size of the image layers you
 pull; "uncompressed" is what `docker images` reports as `SIZE`.
@@ -143,7 +143,7 @@ pull; "uncompressed" is what `docker images` reports as `SIZE`.
 | Image | Compressed | Uncompressed |
 | --- | --- | --- |
 | `runtime` (default, `:0.1.0`) | ≈ 28.26 MB (28,257,151 B) | ≈ 78.0 MB (77,987,840 B) |
-| `verify` (`--target verify`) | ≈ 202 MB | ≈ 657 MB |
+| `verify` (`--target verify`) | ≈ 200 MB | ≈ 652 MB |
 | `wasm-builder` base alone (`rust:1.100.1-slim-bookworm`, before wasm-pack/artefact layers) | 322.90 MB (322,903,844 B) | not recorded (build-only stage) |
 
 For comparison, the release artefact measured from a native
@@ -191,7 +191,20 @@ streaming the layers) plus the measured `pkg/` layer tar (40,960 B tar /
 Python stack (531,363,840 B tar / 157,014,598 B gzipped, plus ~1 MB for the
 `packaging` package pinned after a clean-venv install check). Small metadata
 layers (e.g. creating the `appuser` account, apt's `libgomp1`) are excluded
-and may add a few MB. Confirm/re-record on any Docker host with:
+and may add a few MB.
+
+2026-12-15 re-record (Python stack bump only; base images and the Rust
+artefact are unchanged, so the `runtime`/`wasm-builder` rows stand):
+clean `pip install --no-compile --target` installs of the old and new
+pinned stacks measured 402,964,480 B tar / 113,381,270 B gzipped (old)
+vs 398,028,800 B tar / 110,909,258 B gzipped (new) — a delta of
+−4,935,680 B tar / −2,472,012 B gzipped was applied to the previously
+recorded `verify` row (≈202 MB / ≈657 MB → ≈200 MB / ≈652 MB). The
+new stack was verified by installing `requirements-verification.txt`
+from scratch into a clean target (33 exact pins) and running the full
+verification suite against it natively (see
+`docs/verification-harness.md`); confirm the absolute `verify` size on
+a Docker host with the commands below when one is available:
 
 ```sh
 docker build -t time-series-wasm-v3:0.1.0 .
