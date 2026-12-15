@@ -128,6 +128,7 @@ EXPECTED_CSV_SHA256 = {
     "mauna_loa_co2": "b68550dff6638190f929a6026414a7d9ff725c7e1a1b9e96e3d79726ffd46141",
     "sunspots": "b60ba9560ea2cf1706d7a2d27bbb707fe1abd5e6b408524658730e6f60ff548d",
     "synthetic_seeded": "c4ab08f319c67f649c398e89586ec1cf69b2f41dd26989ceef314426dae13fb5",
+    "calendar_dst_business_day": "afbefa91b2e1664cc86bf9feb92764cb1bb497176e227e3f65f7fb7794a5fdf5",
 }
 # The two datasets fetched over the network at regeneration time.
 # Kept as an explicit set (a subset of the pinned ids) so the
@@ -990,6 +991,155 @@ def synthetic_series() -> tuple[np.ndarray, np.ndarray]:
     return timestamps[keep], values[keep]
 
 
+
+def calendar_dst_business_day_series() -> tuple[np.ndarray, np.ndarray]:
+    """Generated NY business-day midnights across spring-forward.
+
+    Not observed data: eight Monday-Friday local midnights in
+    ``America/New_York`` from 2024-03-07, spanning the 2024-03-10
+    spring-forward (Friday->Monday is 71 epoch hours), with the
+    literal small values below. The pandas ``bdate_range`` here is
+    the reference the Rust golden cases are checked against.
+    """
+    index = pd.bdate_range("2024-03-07", periods=8, tz="America/New_York")
+    timestamps = np.asarray(
+        [int(stamp.timestamp() * 1000) for stamp in index], dtype=np.int64
+    )
+    values = np.asarray([3.0, 5.0, 4.0, 7.0, 6.0, 8.0, 9.0, 11.0], dtype=float)
+    check_series(timestamps, values)
+    return timestamps, values
+
+
+def reference_inferred_frequency(
+    timestamps_ms: np.ndarray, zone: str = "UTC"
+) -> str | None:
+    """pandas ``DatetimeIndex.inferred_freq`` in `zone` (or None)."""
+    with pd.option_context("future.infer_freq_returns_offset", False):
+        index = pd.DatetimeIndex(
+            pd.to_datetime(timestamps_ms, unit="ms", utc=True)
+        )
+        if zone != "UTC":
+            index = index.tz_convert(zone)
+        inferred = index.inferred_freq
+    return None if inferred is None else str(inferred)
+
+
+def reference_iso_epoch_ms(text: str) -> int:
+    """pandas reference for ISO text -> epoch ms (naive means UTC)."""
+    stamp = pd.Timestamp(text)
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize("UTC")
+    return int(stamp.timestamp() * 1000)
+
+
+def reference_zoned_epoch_ms(text: str, zone: str) -> int:
+    """pandas reference for a naive local wall time in `zone`."""
+    stamp = pd.Timestamp(text).tz_localize(zone)
+    return int(stamp.timestamp() * 1000)
+
+
+def reference_epoch_iso(epoch_ms: int, zone: str) -> str:
+    """pandas reference for epoch-ms -> ISO text in `zone`."""
+    stamp = pd.to_datetime(epoch_ms, unit="ms", utc=True).tz_convert(zone)
+    return stamp.isoformat()
+
+
+def reference_business_day_grid(start_ms: int, end_ms: int, zone: str) -> list[int]:
+    """pandas ``bdate_range`` midnights inside ``[start, end)``."""
+    start = pd.to_datetime(start_ms, unit="ms", utc=True).tz_convert(zone)
+    end = pd.to_datetime(end_ms, unit="ms", utc=True).tz_convert(zone)
+    return [
+        int(stamp.timestamp() * 1000)
+        for stamp in pd.bdate_range(start, end)
+        if start_ms <= int(stamp.timestamp() * 1000) < end_ms
+    ]
+
+
+def calendar_cases(
+    timestamps_ms: np.ndarray, values: np.ndarray
+) -> list[dict]:
+    """DST/business-day golden cases (pandas tz-aware references)."""
+    zone = "America/New_York"
+    first_ms = int(timestamps_ms[0])
+    grid_end_ms = reference_zoned_epoch_ms("2024-03-13T00:00:00", zone)
+    cases: list[dict] = [
+        {
+            "id": "infer_frequency_ny_business",
+            "operation": "infer_frequency",
+            "zone": zone,
+            "expected": reference_inferred_frequency(timestamps_ms, zone),
+        },
+        {
+            "id": "has_regular_grid_ny_business",
+            "operation": "has_regular_grid",
+            "zone": zone,
+            "expected": 1,
+        },
+        {
+            "id": "iso_to_epoch_ms_dst_instant",
+            "operation": "iso_to_epoch_ms",
+            "text": "2024-03-10T07:30:00Z",
+            "expected_ms": reference_iso_epoch_ms("2024-03-10T07:30:00Z"),
+        },
+        {
+            "id": "zoned_to_epoch_ms_after_spring_forward",
+            "operation": "zoned_to_epoch_ms",
+            "text": "2024-03-11T00:00:00",
+            "zone": zone,
+            "expected_ms": reference_zoned_epoch_ms("2024-03-11T00:00:00", zone),
+        },
+        {
+            "id": "epoch_to_iso_dst_monday",
+            "operation": "epoch_to_iso",
+            "timestamp_ms": int(timestamps_ms[2]),
+            "zone": zone,
+            "expected": reference_epoch_iso(int(timestamps_ms[2]), zone),
+        },
+        {
+            "id": "business_day_grid_dst_week",
+            "operation": "business_day_grid",
+            "start_ms": first_ms,
+            "end_ms": grid_end_ms,
+            "zone": zone,
+            "expected_ms": reference_business_day_grid(first_ms, grid_end_ms, zone),
+        },
+        {
+            "id": "resample_inferred_aggregate_dst",
+            "operation": "resample_inferred",
+            "zone": zone,
+            "mode": "aggregate",
+            "aggregation": "mean",
+            "max_gap_ms": 0,
+            "expected_grid_ms": [int(ts) for ts in timestamps_ms],
+            "expected": [float(value) for value in values],
+        },
+        {
+            "id": "resample_inferred_interpolate_dst",
+            "operation": "resample_inferred",
+            "zone": zone,
+            "mode": "interpolate",
+            "aggregation": "mean",
+            "max_gap_ms": 0,
+            "expected_grid_ms": [int(ts) for ts in timestamps_ms],
+            "expected": [float(value) for value in values],
+        },
+        {
+            "id": "iso_leap_second_error",
+            "operation": "iso_to_epoch_ms",
+            "text": "2016-12-31T23:59:60Z",
+            "expect_error": "leap second",
+        },
+        {
+            "id": "zoned_nonexistent_error",
+            "operation": "zoned_to_epoch_ms",
+            "text": "2024-03-10T02:30:00",
+            "zone": zone,
+            "expect_error": "nonexistent local time",
+        },
+    ]
+    return cases
+
+
 # ---------------------------------------------------------------------------
 # Golden-case construction (shared shape; per-dataset parameters).
 # ---------------------------------------------------------------------------
@@ -1124,6 +1274,7 @@ def success_cases(
     seasonal_models: list[str],
     feature_lag: int,
     diff_lags: list[int],
+    expected_frequency: str | None,
 ) -> list[dict]:
     cases: list[dict] = [
         {"id": "mean", "operation": "mean", "expected": float(np.mean(values))},
@@ -1161,6 +1312,44 @@ def success_cases(
             ),
         },
     ]
+
+    # Frequency inference (pandas DatetimeIndex.inferred_freq in UTC):
+    # a complete regular axis labels deterministically; an irregular
+    # axis (synthetic_seeded) is an explicit error, never a guess.
+    if expected_frequency is not None:
+        cases.append(
+            {
+                "id": "infer_frequency",
+                "operation": "infer_frequency",
+                "zone": "UTC",
+                "expected": expected_frequency,
+            }
+        )
+        cases.append(
+            {
+                "id": "has_regular_grid",
+                "operation": "has_regular_grid",
+                "zone": "UTC",
+                "expected": 1,
+            }
+        )
+    else:
+        cases.append(
+            {
+                "id": "has_regular_grid_irregular",
+                "operation": "has_regular_grid",
+                "zone": "UTC",
+                "expected": 0,
+            }
+        )
+        cases.append(
+            {
+                "id": "infer_frequency_irregular_error",
+                "operation": "infer_frequency",
+                "zone": "UTC",
+                "expect_error": "irregular frequency",
+            }
+        )
     for start_ms, end_ms, bucket_ms, aggregations in downsamples:
         for aggregation in aggregations:
             starts, aggregated = reference_downsample(
@@ -1378,6 +1567,7 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
         "mauna_loa_co2": load_mauna_loa,
         "sunspots": load_sunspots,
         "synthetic_seeded": synthetic_series,
+        "calendar_dst_business_day": calendar_dst_business_day_series,
     }
     loaded: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     csv_bytes_by_dataset: dict[str, bytes] = {}
@@ -1455,6 +1645,7 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             seasonal_models=["additive", "multiplicative"],
             feature_lag=12,
             diff_lags=[1, 12],
+            expected_frequency=reference_inferred_frequency(ts),
         )
         + forecast_cases(values, train_n=120, horizon=24, period=12, ar_order=3)
         + forecast_error_cases(train_n=120, period=12),
@@ -1522,6 +1713,7 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             seasonal_models=["additive", "multiplicative"],
             feature_lag=12,
             diff_lags=[1, 12],
+            expected_frequency=reference_inferred_frequency(ts),
         )
         + forecast_cases(values, train_n=444, horizon=24, period=12, ar_order=3)
         + forecast_error_cases(train_n=444, period=12),
@@ -1582,6 +1774,7 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             seasonal_models=["additive"],
             feature_lag=11,
             diff_lags=[1, 11],
+            expected_frequency=reference_inferred_frequency(ts),
         ),
     }
     write_fixture(
@@ -1632,7 +1825,44 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             seasonal_models=["additive", "multiplicative"],
             feature_lag=4,
             diff_lags=[1, 4],
+            expected_frequency=reference_inferred_frequency(ts),
         ),
+    }
+    write_fixture(
+        output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]
+    )
+
+
+    ts, values = loaded["calendar_dst_business_day"]
+    dataset = {
+        "id": "calendar_dst_business_day",
+        "title": "Generated America/New_York business-day midnights across spring-forward, 2024-03-07/2024-03-18",
+        "description": (
+            "Not observed data: eight generated business-day local "
+            "midnights in America/New_York across the 2024-03-10 "
+            "spring-forward DST transition, with small deterministic "
+            "index-point values. Exercises tz-aware frequency "
+            "inference (B), business-day grid generation, and "
+            "resampling onto the inferred grid."
+        ),
+        "units": "index points (generated)",
+        "frequency": "business day (America/New_York)",
+        "period": "2024-03-07/2024-03-18 (America/New_York local dates)",
+        "timestamp_rule": "UTC epoch ms of America/New_York local midnights on Monday-Friday dates (04:00/05:00 UTC by DST)",
+        "seed": None,
+        "source": {
+            "name": "Generated by verification/generate_fixtures.py (this project)",
+            "url": "verification/generate_fixtures.py (calendar_dst_business_day_series)",
+            "citation": (
+                "pandas bdate_range(2024-03-07, periods=8, "
+                "tz='America/New_York') converted to UTC epoch ms; "
+                "values are the literal list [3, 5, 4, 7, 6, 8, 9, 11] "
+                "in the generator"
+            ),
+        },
+        "licence": "Generated for this project; no external data",
+        "retrieved_via": "calendar_dst_business_day fixture definition in the generator (pandas CustomBusinessDay/BDay, offline)",
+        "cases": calendar_cases(ts, values),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

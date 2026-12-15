@@ -543,6 +543,18 @@
       ]
     },
     {
+      "id": "infer_frequency",
+      "operation": "infer_frequency",
+      "zone": "UTC",
+      "expected": "MS"
+    },
+    {
+      "id": "has_regular_grid",
+      "operation": "has_regular_grid",
+      "zone": "UTC",
+      "expected": 1
+    },
+    {
       "id": "downsample_mean",
       "operation": "downsample",
       "start_ms": -347155200000,

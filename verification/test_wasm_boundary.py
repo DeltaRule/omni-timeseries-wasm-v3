@@ -107,6 +107,15 @@ def test_exports_are_the_small_typed_flat_surface():
         "pub fn holt_forecast_series(",
         "pub fn holt_winters_forecast_series(",
         "pub fn ar_forecast_series(",
+        "pub fn infer_frequency_series(",
+        "pub fn has_regular_grid_series(",
+        "pub fn iso_timestamp_to_epoch_ms(",
+        "pub fn zoned_timestamp_to_epoch_ms(",
+        "pub fn epoch_ms_to_iso_timestamp(",
+        "pub fn business_day_grid_series(",
+        "pub fn resample_onto_inferred_grid_series(",
+        "zone: &str",
+        "mode: &str",
         "features: &[f64]",
         "target: &[f64]",
         "max_lag: u32",
@@ -146,11 +155,18 @@ def test_exports_are_the_small_typed_flat_surface():
         "holt_forecast_series",
         "holt_winters_forecast_series",
         "ar_forecast_series",
+        "infer_frequency_series",
+        "has_regular_grid_series",
+        "iso_timestamp_to_epoch_ms",
+        "zoned_timestamp_to_epoch_ms",
+        "epoch_ms_to_iso_timestamp",
+        "business_day_grid_series",
+        "resample_onto_inferred_grid_series",
     ]
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 25
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 32
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -213,6 +229,13 @@ def test_js_example_calls_exports_end_to_end():
         "holt_forecast_series",
         "holt_winters_forecast_series",
         "ar_forecast_series",
+        "infer_frequency_series",
+        "has_regular_grid_series",
+        "iso_timestamp_to_epoch_ms",
+        "zoned_timestamp_to_epoch_ms",
+        "epoch_ms_to_iso_timestamp",
+        "business_day_grid_series",
+        "resample_onto_inferred_grid_series",
     ]:
         assert name in script, name
     # i64 epoch-ms values must cross the JS boundary as bigint.
@@ -227,7 +250,7 @@ def test_boundary_sweep_covers_every_export_deterministically():
     # The seeded boundary sweep (src/boundary_sweep_tests.rs) proves
     # the never-panic/finite-or-error contract at runtime; this
     # static guard keeps it wired into both test pipelines and
-    # covering all 25 exports so it cannot silently shrink away.
+    # covering all 32 exports so it cannot silently shrink away.
     assert SWEEP_RS.is_file(), "src/boundary_sweep_tests.rs is missing"
     sweep = SWEEP_RS.read_text()
     assert "mod boundary_sweep_tests;" in LIB_RS
@@ -265,6 +288,13 @@ def test_boundary_sweep_covers_every_export_deterministically():
         "holt_forecast_series",
         "holt_winters_forecast_series",
         "ar_forecast_series",
+        "infer_frequency_series",
+        "has_regular_grid_series",
+        "iso_timestamp_to_epoch_ms",
+        "zoned_timestamp_to_epoch_ms",
+        "epoch_ms_to_iso_timestamp",
+        "business_day_grid_series",
+        "resample_onto_inferred_grid_series",
     ]:
         assert name in sweep, name
     # Adversarial corners the sweep must keep generating.
@@ -302,7 +332,7 @@ def test_every_series_error_variant_has_one_stable_documented_code():
     # The documented code table covers every variant exactly once, the
     # Rust match is exhaustive over the same set, and each code is the
     # variant's SCREAMING_SNAKE spelling (unique, never reused).
-    assert len(variants) == 44, variants
+    assert len(variants) == 50, variants
     assert set(codes) == set(variants), (
         set(variants) - set(codes),
         set(codes) - set(variants),

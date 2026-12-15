@@ -54,28 +54,35 @@ masking any material drift; case/comparison counts are exact.
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `acf` | `autocorrelation_series` | 4 | 4 | 43 | 1.665335e-15 | 1.749529e-15 |
 | `adf` | `augmented_dickey_fuller_series` | 4 | 0 | 20 | 1.350031e-13 | 7.134602e-13 |
+| `business_day_grid` | `business_day_grid_series` | 1 | 0 | 0 | 0 | n/a |
 | `count_gaps_over_ms` | `count_gaps_over_ms` | 4 | 0 | 0 | 0 | n/a |
 | `count_in_window` | `placeholder_count_in_window` | 4 | 0 | 0 | 0 | n/a |
 | `descriptive_stats` | `descriptive_stats_series` | 4 | 0 | 28 | 5.820766e-11 | 2.077154e-14 |
 | `differenced` | `differenced_series` | 8 | 4 | 1845 | 1.421085e-14 | 2.176908e-16 |
 | `dominant_fft` | `dominant_fft_series` | 4 | 0 | 12 | 8.940697e-8 | 1.116779e-15 |
 | `downsample` | `downsample_series` | 11 | 4 | 41 | 1.136868e-13 | 3.510121e-16 |
+| `epoch_to_iso` | `epoch_ms_to_iso_timestamp` | 1 | 0 | 0 | 0 | n/a |
 | `feature_selection` | `feature_selection_series` | 16 | 0 | 156 | 2.379128e-5 | 8.337431e-11 |
 | `forecast_ar` | `ar_forecast_series` | 2 | 2 | 54 | 1.080025e-11 | 3.003057e-14 |
 | `forecast_holt` | `holt_forecast_series` | 2 | 0 | 54 | 7.799281e-7 | 1.199856e-8 |
 | `forecast_holt_winters` | `holt_winters_forecast_series` | 4 | 0 | 108 | 1.418830e1 | 1.019497e-1 |
 | `forecast_seasonal_naive` | `seasonal_naive_forecast_series` | 2 | 2 | 54 | 1.776357e-15 | 5.311758e-16 |
 | `forecast_ses` | `simple_exponential_smoothing_forecast_series` | 2 | 0 | 54 | 4.023314e-7 | 1.079529e-8 |
+| `has_regular_grid` | `has_regular_grid_series` | 5 | 0 | 0 | 0 | n/a |
+| `infer_frequency` | `infer_frequency_series` | 4 | 1 | 0 | 0 | n/a |
+| `iso_to_epoch_ms` | `iso_timestamp_to_epoch_ms` | 1 | 1 | 0 | 0 | n/a |
 | `lag_features` | `lag_features_series` | 4 | 4 | 10410 | 0 | 0 |
 | `largest_gap_ms` | `largest_gap_ms` | 4 | 0 | 0 | 0 | n/a |
 | `mean` | `placeholder_mean` | 4 | 0 | 4 | 1.136868e-13 | 7.140831e-16 |
 | `pacf` | `partial_autocorrelation_series` | 4 | 0 | 43 | 2.776807e-13 | 1.235625e-11 |
+| `resample_inferred` | `resample_onto_inferred_grid_series` | 2 | 0 | 16 | 0 | 0 |
 | `rolling_features` | `rolling_features_series` | 4 | 0 | 6608 | 1.705303e-13 | 3.283865e-13 |
 | `rolling_mean` | `rolling_mean_series` | 4 | 0 | 944 | 1.705303e-13 | 4.802497e-16 |
 | `rolling_std` | `rolling_std_series` | 4 | 0 | 944 | 1.421085e-14 | 4.824684e-16 |
 | `seasonal_decompose` | `seasonal_decompose_series` | 7 | 4 | 4605 | 5.684342e-14 | 7.200166e-13 |
 | `summary` | `placeholder_summary` | 4 | 0 | 12 | 1.136868e-13 | 7.140831e-16 |
 | `upsample_linear` | `upsample_series_linear` | 4 | 8 | 396 | 1.136868e-13 | 2.389027e-16 |
+| `zoned_to_epoch_ms` | `zoned_timestamp_to_epoch_ms` | 1 | 1 | 0 | 0 | n/a |
 
 ## Regeneration
 

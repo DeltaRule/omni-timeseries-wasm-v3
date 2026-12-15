@@ -50,6 +50,13 @@ const {
   seasonal_naive_forecast_series,
   simple_exponential_smoothing_forecast_series,
   upsample_series_linear,
+  infer_frequency_series,
+  has_regular_grid_series,
+  iso_timestamp_to_epoch_ms,
+  zoned_timestamp_to_epoch_ms,
+  epoch_ms_to_iso_timestamp,
+  business_day_grid_series,
+  resample_onto_inferred_grid_series,
 } = require("../pkg/time_series_wasm_v3.js");
 
 const timestamps = [1700000000000n, 1700000001000n, 1700000002000n];
@@ -486,6 +493,79 @@ console.log("error codes parsed from the [<CODE>] prefix (EMPTY_INPUT … NON_PO
     "TOO_MUCH_WORK",
   );
   console.log("work-budgeted exports threw catchably (rolling_features/mutual_info/holt_winters)");
+}
+
+
+// --- Calendar/frequency exports (docs/data-contract.md §10.4) ---
+
+// Monthly UTC lattice: frequency inference is deterministic and a
+// gappy axis is an explicit IRREGULAR_FREQUENCY error, never a guess.
+{
+  const monthlyTs = [1704067200000n, 1706745600000n, 1709251200000n];
+  const monthlyVs = [10.0, 20.0, 30.0];
+  assert.equal(infer_frequency_series(monthlyTs, "UTC"), "MS");
+  console.log(`infer_frequency_series(monthly, "UTC") = MS`);
+  assert.equal(has_regular_grid_series(monthlyTs, "UTC"), true);
+  const gappyTs = [1704067200000n, 1709251200000n, 1711929600000n];
+  assert.equal(has_regular_grid_series(gappyTs, "UTC"), false);
+  assertThrowsCode(() => infer_frequency_series(gappyTs, "UTC"), "IRREGULAR_FREQUENCY");
+  // ISO parsing: naive text is UTC; offsets are honoured; a leap
+  // second (:60) is rejected, never smeared.
+  assert.equal(iso_timestamp_to_epoch_ms("2024-01-01"), 1704067200000n);
+  assert.equal(iso_timestamp_to_epoch_ms("2024-01-01T05:30:00+05:30"), 1704067200000n);
+  assertThrowsCode(() => iso_timestamp_to_epoch_ms("2016-12-31T23:59:60Z"), "INVALID_DATE_TIME");
+  // Zoned parsing/DST: 2024-03-11 is already EDT (-04:00) in New York.
+  assert.equal(
+    zoned_timestamp_to_epoch_ms("2024-03-11T00:00:00", "America/New_York"),
+    1710129600000n,
+  );
+  assert.equal(
+    epoch_ms_to_iso_timestamp(1710129600000n, "America/New_York"),
+    "2024-03-11T00:00:00-04:00",
+  );
+  assertThrowsCode(
+    () => zoned_timestamp_to_epoch_ms("2024-03-10T02:30:00", "America/New_York"),
+    "NONEXISTENT_LOCAL_TIME",
+  );
+  assertThrowsCode(
+    () => business_day_grid_series(0n, 86400000n, "Asia/Tokyo"),
+    "UNKNOWN_TIME_ZONE",
+  );
+  // Business-day grid + resampling onto the inferred MS lattice.
+  const grid = business_day_grid_series(1709787600000n, 1710302400000n, "America/New_York");
+  assert.deepEqual(
+    [...grid],
+    [1709787600000n, 1709874000000n, 1710129600000n, 1710216000000n],
+  );
+  console.log(`business_day_grid_series(NY DST week) = ${[...grid].join(", ")}`);
+  const aggregated = resample_onto_inferred_grid_series(
+    monthlyTs,
+    monthlyVs,
+    "UTC",
+    "aggregate",
+    "mean",
+    0n,
+  );
+  assert.deepEqual([...aggregated], monthlyVs);
+  // Interpolating the gappy monthly lattice fills February 1st
+  // (31/60 of the way from 10 to 20 is 15.1666...) only when the
+  // caller explicitly allows the 60-day bracketing gap.
+  const filled = resample_onto_inferred_grid_series(
+    gappyTs,
+    monthlyVs,
+    "UTC",
+    "interpolate",
+    "mean",
+    61n * 86400000n,
+  );
+  assert.equal(filled.length, 4);
+  assert.ok(Math.abs(filled[1] - (10 + (10 * 31) / 60)) < 1e-9, `filled[1]=${filled[1]}`);
+  assertThrowsCode(
+    () =>
+      resample_onto_inferred_grid_series(gappyTs, monthlyVs, "UTC", "interpolate", "mean", 0n),
+    "GAP_TOO_LARGE",
+  );
+  console.log("calendar/frequency exports: infer/parse/grid/resample + catchable errors");
 }
 
 // And execution demonstrably continues after the caught errors.

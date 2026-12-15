@@ -1,9 +1,14 @@
-//! The `#[wasm_bindgen]` boundary: 25 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 32 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
 use wasm_bindgen::prelude::*;
 
+use crate::calendar::{
+    compute_business_day_grid, compute_epoch_ms_to_iso_timestamp, compute_has_regular_grid,
+    compute_infer_frequency, compute_iso_timestamp_to_epoch_ms,
+    compute_resample_onto_inferred_grid, compute_zoned_timestamp_to_epoch_ms,
+};
 use crate::error::{to_js_value, SeriesError};
 use crate::features::{
     compute_differenced, compute_dominant_fft, compute_feature_selection, compute_lag_features,
@@ -797,4 +802,173 @@ pub fn ar_forecast_series(
 ) -> Result<Vec<f64>, JsValue> {
     let result = compute_ar_forecast(timestamps_ms, values, order, horizon).map_err(to_js_value)?;
     Ok(result.into_flat())
+}
+
+/// Infer the frequency (cadence) of a timestamp axis in a zone.
+///
+/// JS inputs: `timestamps_ms: BigInt64Array | bigint[]` and
+/// `zone: string` (trimmed, case-sensitive: `"UTC"`, a fixed offset
+/// such as `"+05:30"`, `"America/New_York"`, or `"Europe/London"`).
+/// Returns a deterministic pandas-style label (`"MS"`, `"YS-JAN"`,
+/// `"B"`, `"D"`, `"W-SUN"`, `"h"`, `"15min"`, ...). At least three
+/// timestamps are required, and every consecutive pair must be
+/// exactly one lattice step apart: an irregular or gappy axis is an
+/// `IRREGULAR_FREQUENCY` error, never a guessed label (see
+/// `docs/data-contract.md` §10.4 for the candidate precedence).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid axis, an unknown zone, fewer than three timestamps
+/// (`InsufficientSamples`), or an axis that is not one complete
+/// regular pattern (`IrregularFrequency`). It never panics.
+#[wasm_bindgen]
+pub fn infer_frequency_series(timestamps_ms: &[i64], zone: &str) -> Result<String, JsValue> {
+    compute_infer_frequency(timestamps_ms, zone).map_err(to_js_value)
+}
+
+/// Whether a timestamp axis is a complete regular grid in a zone.
+///
+/// JS inputs as `infer_frequency_series`. Returns `true` exactly
+/// when `infer_frequency_series` would succeed. This is the
+/// explicit gate for the observation-order statistics that assume
+/// one row per lattice step: check it (or resample onto the
+/// inferred grid) before feeding an axis to lag/period/forecast
+/// exports. Irregular or shorter-than-three axes return `false`;
+/// only structural axis errors and unknown zones are `Err`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty, duplicate, or unsorted axis, or an unknown zone. It never
+/// panics.
+#[wasm_bindgen]
+pub fn has_regular_grid_series(timestamps_ms: &[i64], zone: &str) -> Result<bool, JsValue> {
+    compute_has_regular_grid(timestamps_ms, zone).map_err(to_js_value)
+}
+
+/// Parse an ISO date-time string to UTC epoch milliseconds.
+///
+/// JS input: `text: string` in the documented subset
+/// `YYYY-MM-DD[THH:MM[:SS[.fff]][Z|±HH:MM]]` (a space may replace
+/// `T`). Text without an offset designator is read as UTC. Seconds
+/// are 0-59: a leap second (`:60`) is rejected rather than smeared,
+/// because the POSIX epoch-ms axis has no distinct value for it
+/// (pandas rejects it too). Returns `bigint` epoch-ms.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for a
+/// malformed or out-of-range date-time, including leap seconds and
+/// fractional seconds beyond millisecond resolution. It never
+/// panics.
+#[wasm_bindgen]
+pub fn iso_timestamp_to_epoch_ms(text: &str) -> Result<i64, JsValue> {
+    compute_iso_timestamp_to_epoch_ms(text).map_err(to_js_value)
+}
+
+/// Parse an ISO local wall time in a named/fixed zone to epoch-ms.
+///
+/// JS inputs: `text: string` (local time with *no* offset
+/// designator) and `zone: string` as in `infer_frequency_series`.
+/// A wall time in the spring-forward skipped hour is a
+/// `NONEXISTENT_LOCAL_TIME` error and one in the fall-back repeated
+/// hour is an `AMBIGUOUS_LOCAL_TIME` error — neither is ever
+/// resolved by guessing a transition side. Returns `bigint`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an unknown zone, an invalid date-time, an offset-bearing text,
+/// a nonexistent or ambiguous local time, or a year outside the
+/// supported DST era. It never panics.
+#[wasm_bindgen]
+pub fn zoned_timestamp_to_epoch_ms(text: &str, zone: &str) -> Result<i64, JsValue> {
+    compute_zoned_timestamp_to_epoch_ms(text, zone).map_err(to_js_value)
+}
+
+/// Format a UTC epoch-ms instant as ISO 8601 in a zone.
+///
+/// JS inputs: `timestamp_ms: bigint` and `zone: string` as above.
+/// Output is `YYYY-MM-DDTHH:MM:SS[.sss]` plus `Z` for UTC or the
+/// numeric offset in effect at that instant (`-04:00` daylight vs
+/// `-05:00` standard), so DST transitions are visible in the text.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an unknown zone or an instant whose year is outside the
+/// supported DST era. It never panics.
+#[wasm_bindgen]
+pub fn epoch_ms_to_iso_timestamp(timestamp_ms: i64, zone: &str) -> Result<String, JsValue> {
+    compute_epoch_ms_to_iso_timestamp(timestamp_ms, zone).map_err(to_js_value)
+}
+
+/// Business-day grid: zone-local midnights (Monday-Friday) inside
+/// the half-open range `[start_ms, end_ms)`.
+///
+/// JS inputs: `start_ms`/`end_ms: bigint` and `zone: string` as
+/// above. Returns `BigInt64Array` of epoch-ms midnights in
+/// chronological order; across a DST transition weekend the
+/// epoch-ms spacing is 23h or 25h while the calendar dates stay
+/// Monday-Friday. Holidays are not modelled (the weekmask is
+/// Monday-Friday only). A range with no business midnight returns
+/// an empty array. Ranges spanning over 1,000,000 candidate days
+/// error before generating (`TooManyPoints`).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an unknown zone, an invalid window, a year outside the
+/// supported DST era, or an over-cap range. It never panics.
+#[wasm_bindgen]
+pub fn business_day_grid_series(
+    start_ms: i64,
+    end_ms: i64,
+    zone: &str,
+) -> Result<Vec<i64>, JsValue> {
+    compute_business_day_grid(start_ms, end_ms, zone).map_err(to_js_value)
+}
+
+/// Resample onto the lattice inferred from the axis itself.
+///
+/// JS inputs: a series as above, `zone: string`, `mode: string`
+/// (`"aggregate"` or `"interpolate"`, trimmed, case-sensitive),
+/// `aggregation: string` (the `downsample_series` set; validated in
+/// both modes, used only by `"aggregate"`), and `max_gap_ms: bigint`
+/// (used only by `"interpolate"`). The inferred lattice may contain
+/// missing points: `"aggregate"` then fails atomically with
+/// `EMPTY_BUCKET` exactly like `downsample_series`, and
+/// `"interpolate"` refuses to bridge a bracketing sample gap over
+/// `max_gap_ms` exactly like `upsample_series_linear`. Output
+/// timestamps are not returned: they are the lattice points (or
+/// bucket starts) counting from the first sample, reconstructible
+/// from the inferred frequency. See `docs/data-contract.md` §10.4.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, zone, mode, aggregation, or `max_gap_ms`, an
+/// axis on no lattice (`IrregularFrequency`), an empty aggregate
+/// bucket, a too-large interpolation gap, or too many points. It
+/// never panics.
+#[wasm_bindgen]
+pub fn resample_onto_inferred_grid_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    zone: &str,
+    mode: &str,
+    aggregation: &str,
+    max_gap_ms: i64,
+) -> Result<Vec<f64>, JsValue> {
+    let resampled = compute_resample_onto_inferred_grid(
+        timestamps_ms,
+        values,
+        zone,
+        mode,
+        aggregation,
+        max_gap_ms,
+    )
+    .map_err(to_js_value)?;
+    Ok(resampled.values)
 }

@@ -56,7 +56,13 @@ from statsmodels.tsa.stattools import pacf as sm_pacf
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = ROOT / "verification" / "fixtures"
-EXPECTED_IDS = {"air_passengers", "mauna_loa_co2", "sunspots", "synthetic_seeded"}
+EXPECTED_IDS = {
+    "air_passengers",
+    "mauna_loa_co2",
+    "sunspots",
+    "synthetic_seeded",
+    "calendar_dst_business_day",
+}
 REQUIRED_OPERATIONS = {
     "mean",
     "summary",
@@ -77,6 +83,15 @@ REQUIRED_OPERATIONS = {
     "differenced",
     "dominant_fft",
     "feature_selection",
+}
+CALENDAR_OPERATIONS = {
+    "infer_frequency",
+    "has_regular_grid",
+    "iso_to_epoch_ms",
+    "zoned_to_epoch_ms",
+    "epoch_to_iso",
+    "business_day_grid",
+    "resample_inferred",
 }
 RECOMPUTE_TOLERANCE = 1e-9
 # Iteratively optimised statsmodels fits (L-BFGS-B) can drift at this
@@ -223,8 +238,13 @@ def test_fixture_provenance_and_integrity(fixture_id: str):
 def test_cases_cover_every_operation_and_an_error_path(fixture_id: str):
     fixture = load_fixture(fixture_id)
     operations = {case["operation"] for case in fixture["cases"]}
-    assert REQUIRED_OPERATIONS <= operations, (
-        f"{fixture_id}: missing operations {REQUIRED_OPERATIONS - operations}"
+    required = (
+        CALENDAR_OPERATIONS
+        if fixture_id == "calendar_dst_business_day"
+        else REQUIRED_OPERATIONS
+    )
+    assert required <= operations, (
+        f"{fixture_id}: missing operations {required - operations}"
     )
     assert any("expect_error" in case for case in fixture["cases"]), (
         f"{fixture_id}: needs at least one expect_error case"
@@ -535,6 +555,71 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close_list(scores, expected["scores"], context)
         ranking = sorted(range(max_lag), key=lambda j: (-criterion[j], j))
         assert ranking == expected["ranking"], context
+    elif operation == "infer_frequency":
+        zone = case.get("zone", "UTC")
+        with pd.option_context("future.infer_freq_returns_offset", False):
+            index = pd.DatetimeIndex(
+                pd.to_datetime(timestamps, unit="ms", utc=True)
+            )
+            if zone != "UTC":
+                index = index.tz_convert(zone)
+            inferred = index.inferred_freq
+        assert case["expected"] == (None if inferred is None else str(inferred)), context
+    elif operation == "has_regular_grid":
+        zone = case.get("zone", "UTC")
+        with pd.option_context("future.infer_freq_returns_offset", False):
+            index = pd.DatetimeIndex(
+                pd.to_datetime(timestamps, unit="ms", utc=True)
+            )
+            if zone != "UTC":
+                index = index.tz_convert(zone)
+            inferred = index.inferred_freq
+        assert case["expected"] == (1 if inferred is not None else 0), context
+    elif operation == "iso_to_epoch_ms":
+        stamp = pd.Timestamp(case["text"])
+        if stamp.tzinfo is None:
+            stamp = stamp.tz_localize("UTC")
+        assert case["expected_ms"] == int(stamp.timestamp() * 1000), context
+    elif operation == "zoned_to_epoch_ms":
+        stamp = pd.Timestamp(case["text"]).tz_localize(case["zone"])
+        assert case["expected_ms"] == int(stamp.timestamp() * 1000), context
+    elif operation == "epoch_to_iso":
+        stamp = pd.to_datetime(
+            case["timestamp_ms"], unit="ms", utc=True
+        ).tz_convert(case["zone"])
+        assert case["expected"] == stamp.isoformat(), context
+    elif operation == "business_day_grid":
+        zone = case["zone"]
+        start = pd.to_datetime(case["start_ms"], unit="ms", utc=True).tz_convert(zone)
+        end = pd.to_datetime(case["end_ms"], unit="ms", utc=True).tz_convert(zone)
+        expected = [
+            int(stamp.timestamp() * 1000)
+            for stamp in pd.bdate_range(start, end)
+            if case["start_ms"] <= int(stamp.timestamp() * 1000) < case["end_ms"]
+        ]
+        assert case["expected_ms"] == expected, context
+    elif operation == "resample_inferred":
+        zone = case["zone"]
+        with pd.option_context("future.infer_freq_returns_offset", False):
+            index = pd.DatetimeIndex(
+                pd.to_datetime(timestamps, unit="ms", utc=True)
+            ).tz_convert(zone)
+            inferred = index.inferred_freq
+        assert inferred is not None, context
+        grid_index = pd.date_range(index[0], index[-1], freq=str(inferred))
+        grid_ms = [int(stamp.timestamp() * 1000) for stamp in grid_index]
+        assert case["expected_grid_ms"] == grid_ms, context
+        if case["mode"] == "interpolate":
+            expected_values = np.interp(grid_ms, timestamps, values)
+        else:
+            offset = pd.tseries.frequencies.to_offset(str(inferred))
+            boundaries = grid_ms + [int((grid_index[-1] + offset).timestamp() * 1000)]
+            expected_values = []
+            for bucket in range(len(grid_ms)):
+                lo = int(np.searchsorted(timestamps, boundaries[bucket], side="left"))
+                hi = int(np.searchsorted(timestamps, boundaries[bucket + 1], side="left"))
+                expected_values.append(float(np.mean(values[lo:hi])))
+        assert_close_list(expected_values, case["expected"], context)
     elif operation.startswith("forecast_"):
         # Strict temporal split: every fit below sees the training
         # slice only; the held-out slice is used solely to recompute
@@ -777,6 +862,23 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
         assert case["train_n"] - case["order"] <= case["order"] + 1, (
             f"{context}: AR order is within domain"
         )
+    elif case["operation"] == "infer_frequency":
+        # pandas inferred_freq is None exactly where Rust refuses to guess.
+        with pd.option_context("future.infer_freq_returns_offset", False):
+            index = pd.DatetimeIndex(
+                pd.to_datetime(timestamps, unit="ms", utc=True)
+            )
+            if case.get("zone", "UTC") != "UTC":
+                index = index.tz_convert(case["zone"])
+            assert index.inferred_freq is None, f"{context}: inferred_freq is not None"
+    elif case["operation"] == "iso_to_epoch_ms":
+        # pandas rejects the leap-second text Rust rejects (second 60).
+        with pytest.raises((ValueError, OverflowError)):
+            pd.Timestamp(case["text"])
+    elif case["operation"] == "zoned_to_epoch_ms":
+        # pandas tz_localize raises on the DST gap Rust rejects.
+        with pytest.raises(Exception):
+            pd.Timestamp(case["text"]).tz_localize(case["zone"])
     else:  # pragma: no cover
         raise AssertionError(f"{context}: error case for unknown operation")
 

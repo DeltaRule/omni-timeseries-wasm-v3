@@ -41,7 +41,7 @@ def test_contract_defines_time_axis_and_half_open_windows():
         "inclusive start, exclusive end",
         "[start_ms, end_ms)",
         "half-open",
-        "No frequency/cadence is inferred",
+        "No frequency/cadence is inferred by the pre-existing epoch-ms",
     ]:
         assert phrase in text, f"contract missing: {phrase!r}"
 
@@ -138,6 +138,18 @@ def test_implementation_enforces_the_contract():
         "fn compute_holt_forecast(",
         "fn compute_holt_winters_forecast(",
         "fn compute_ar_forecast(",
+        "fn compute_infer_frequency(",
+        "fn compute_has_regular_grid(",
+        "fn compute_iso_timestamp_to_epoch_ms(",
+        "fn compute_zoned_timestamp_to_epoch_ms(",
+        "fn compute_epoch_ms_to_iso_timestamp(",
+        "fn compute_business_day_grid(",
+        "fn compute_resample_onto_inferred_grid(",
+        "IrregularFrequency",
+        "UnknownTimeZone",
+        "AmbiguousLocalTime",
+        "NonexistentLocalTime",
+        "UnknownResampleMode",
         "fn compute_training_metrics(",
         "fn validate_forecast_horizon(",
         "fn nelder_mead<F>(",
@@ -249,6 +261,20 @@ def test_rust_tests_cover_the_named_edge_cases():
         "mutual_info_rejects_pair_visits_over_budget",
         "optimised_smoothers_reject_fit_work_over_budget",
         "streaming_sse_matches_collecting_runners",
+        "civil_from_days_round_trips_known_dates",
+        "iso_timestamp_parsing_offsets_fractions_and_rejections",
+        "zoned_timestamp_dst_gap_overlap_and_offsets",
+        "epoch_ms_formats_back_with_dst_offset",
+        "infer_frequency_labels_calendar_and_fixed_patterns",
+        "infer_frequency_rejects_irregular_short_and_unknown_zone",
+        "has_regular_grid_gate_distinguishes_complete_from_gappy",
+        "business_day_grid_skips_weekends_and_tracks_dst",
+        "resample_onto_inferred_grid_aggregate_gap_rules",
+        "resample_onto_inferred_grid_interpolate_gap_rules",
+        "resample_onto_inferred_grid_fixed_and_dst_business_lattices",
+        "resample_onto_inferred_grid_rejects_bad_parameters_and_axis",
+        "calendar_exports_end_to_end_in_wasm",
+        "calendar_errors_carry_stable_codes_in_wasm",
         "scale_timing_report",
     ]:
         assert test_name in LIB_RS, f"edge-case test missing: {test_name}"
@@ -278,6 +304,13 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "holt_forecast_series",
         "holt_winters_forecast_series",
         "ar_forecast_series",
+        "infer_frequency_series",
+        "has_regular_grid_series",
+        "iso_timestamp_to_epoch_ms",
+        "zoned_timestamp_to_epoch_ms",
+        "epoch_ms_to_iso_timestamp",
+        "business_day_grid_series",
+        "resample_onto_inferred_grid_series",
         "duplicate timestamp",
         "empty bucket",
         "max_gap_ms",
@@ -395,3 +428,29 @@ def test_contract_defines_prediction_rules():
         "ExponentialSmoothing",
     ]:
         assert phrase in text, f"contract missing prediction phrase: {phrase!r}"
+
+
+def test_contract_defines_calendar_frequency_and_zone_rules():
+    text = contract()
+    for phrase in [
+        "Calendar/frequency exports: inference, regular grids, zones",
+        "Where the logic lives (decision)",
+        "no new dependency",
+        "America/New_York",
+        "Europe/London",
+        "UNKNOWN_TIME_ZONE",
+        "IRREGULAR_FREQUENCY",
+        "InsufficientSamples",
+        "leap second",
+        "Leap-second policy",
+        "NONEXISTENT_LOCAL_TIME",
+        "AMBIGUOUS_LOCAL_TIME",
+        "has_regular_grid_series",
+        "Regular-grid assumption",
+        "Business-day grids",
+        "CustomBusinessDay",
+        "inferred_freq",
+        "YS-JAN",
+        "calendar_dst_business_day",
+    ]:
+        assert phrase in text, f"contract missing calendar phrase: {phrase!r}"

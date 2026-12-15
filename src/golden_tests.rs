@@ -27,6 +27,7 @@ use std::path::Path;
 use serde_json::Value;
 use wasm_bindgen_test::wasm_bindgen_test;
 
+use crate::calendar::*;
 use crate::features::*;
 use crate::forecast::*;
 use crate::resampling::*;
@@ -44,6 +45,10 @@ const SUNSPOTS_JSON: &str = include_str!("../verification/fixtures/sunspots.json
 const SUNSPOTS_CSV: &str = include_str!("../verification/fixtures/sunspots.csv");
 const SYNTHETIC_JSON: &str = include_str!("../verification/fixtures/synthetic_seeded.json");
 const SYNTHETIC_CSV: &str = include_str!("../verification/fixtures/synthetic_seeded.csv");
+const CALENDAR_DST_JSON: &str =
+    include_str!("../verification/fixtures/calendar_dst_business_day.json");
+const CALENDAR_DST_CSV: &str =
+    include_str!("../verification/fixtures/calendar_dst_business_day.csv");
 
 /// Committed generated parity report (`docs/parity-report.json`), embedded
 /// so the freshness test below can compare it against a fresh aggregation
@@ -191,6 +196,7 @@ fn fixtures() -> Vec<Fixture> {
         parse_fixture(MAUNA_LOA_JSON, MAUNA_LOA_CSV),
         parse_fixture(SUNSPOTS_JSON, SUNSPOTS_CSV),
         parse_fixture(SYNTHETIC_JSON, SYNTHETIC_CSV),
+        parse_fixture(CALENDAR_DST_JSON, CALENDAR_DST_CSV),
     ]
 }
 
@@ -375,6 +381,47 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
             .unwrap_err()
             .to_string()
         }
+        Some("infer_frequency") => compute_infer_frequency(
+            timestamps,
+            case.get("zone")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing zone")),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("iso_to_epoch_ms") => compute_iso_timestamp_to_epoch_ms(
+            case.get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing text")),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("zoned_to_epoch_ms") => compute_zoned_timestamp_to_epoch_ms(
+            case.get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing text")),
+            case.get("zone")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing zone")),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("resample_inferred") => compute_resample_onto_inferred_grid(
+            timestamps,
+            values,
+            case.get("zone")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing zone")),
+            case.get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing mode")),
+            case.get("aggregation")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing aggregation")),
+            required_i64(case, "max_gap_ms", context),
+        )
+        .unwrap_err()
+        .to_string(),
         other => panic!("{context}: error case for unsupported operation {other:?}"),
     };
     assert!(
@@ -897,6 +944,120 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
             .unwrap_or_else(|error| panic!("{context}: ar failed: {error}"));
             assert_forecast_result(&result, case, tolerance, &context);
         }
+        Some("infer_frequency") => {
+            let actual = compute_infer_frequency(
+                timestamps,
+                case.get("zone")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing zone")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: infer_frequency failed: {error}"));
+            let expected = case
+                .get("expected")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: expected frequency is not a string"));
+            assert_eq!(actual, expected, "{context}: inferred frequency");
+        }
+        Some("has_regular_grid") => {
+            let actual = compute_has_regular_grid(
+                timestamps,
+                case.get("zone")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing zone")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: has_regular_grid failed: {error}"));
+            assert_eq!(
+                actual as i64,
+                required_i64(case, "expected", &context),
+                "{context}: has_regular_grid"
+            );
+        }
+        Some("iso_to_epoch_ms") => {
+            let actual = compute_iso_timestamp_to_epoch_ms(
+                case.get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing text")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: iso_to_epoch_ms failed: {error}"));
+            assert_eq!(
+                actual,
+                required_i64(case, "expected_ms", &context),
+                "{context}: iso_to_epoch_ms"
+            );
+        }
+        Some("zoned_to_epoch_ms") => {
+            let actual = compute_zoned_timestamp_to_epoch_ms(
+                case.get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing text")),
+                case.get("zone")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing zone")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: zoned_to_epoch_ms failed: {error}"));
+            assert_eq!(
+                actual,
+                required_i64(case, "expected_ms", &context),
+                "{context}: zoned_to_epoch_ms"
+            );
+        }
+        Some("epoch_to_iso") => {
+            let actual = compute_epoch_ms_to_iso_timestamp(
+                required_i64(case, "timestamp_ms", &context),
+                case.get("zone")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing zone")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: epoch_to_iso failed: {error}"));
+            let expected = case
+                .get("expected")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: expected ISO text is not a string"));
+            assert_eq!(actual, expected, "{context}: epoch_to_iso");
+        }
+        Some("business_day_grid") => {
+            let actual = compute_business_day_grid(
+                required_i64(case, "start_ms", &context),
+                required_i64(case, "end_ms", &context),
+                case.get("zone")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing zone")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: business_day_grid failed: {error}"));
+            assert_eq!(
+                actual,
+                required_i64_array(case, "expected_ms", &context),
+                "{context}: business_day_grid"
+            );
+        }
+        Some("resample_inferred") => {
+            let actual = compute_resample_onto_inferred_grid(
+                timestamps,
+                values,
+                case.get("zone")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing zone")),
+                case.get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing mode")),
+                case.get("aggregation")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing aggregation")),
+                required_i64(case, "max_gap_ms", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: resample_inferred failed: {error}"));
+            assert_eq!(
+                actual.timestamps_ms,
+                required_i64_array(case, "expected_grid_ms", &context),
+                "{context}: resample_inferred grid"
+            );
+            assert_close_slice(
+                &actual.values,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
         other => panic!("{context}: unsupported operation {other:?}"),
     }
 }
@@ -1053,6 +1214,13 @@ fn export_for_operation(operation: &str) -> &'static str {
         "forecast_holt" => "holt_forecast_series",
         "forecast_holt_winters" => "holt_winters_forecast_series",
         "forecast_ar" => "ar_forecast_series",
+        "infer_frequency" => "infer_frequency_series",
+        "has_regular_grid" => "has_regular_grid_series",
+        "iso_to_epoch_ms" => "iso_timestamp_to_epoch_ms",
+        "zoned_to_epoch_ms" => "zoned_timestamp_to_epoch_ms",
+        "epoch_to_iso" => "epoch_ms_to_iso_timestamp",
+        "business_day_grid" => "business_day_grid_series",
+        "resample_inferred" => "resample_onto_inferred_grid_series",
         _ => "unknown",
     }
 }

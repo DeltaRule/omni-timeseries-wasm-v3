@@ -9,7 +9,10 @@ ACF/PACF, ADF, seasonal decomposition; §10.1), the feature
 exports (lag features, rolling features, differencing, dominant FFT,
 feature selection; §10.2), and the prediction exports (seasonal-naive,
 simple exponential smoothing, Holt linear trend, Holt-Winters, AR(p);
-§10.3) — implements exactly
+§10.3), and the calendar/frequency exports (frequency inference, the
+regular-grid gate, ISO date-time parsing/formatting in explicit
+zones, business-day grids, and resampling onto an inferred grid;
+§10.4) — implements exactly
 the rules below, on the same validation instead of inventing its own. The
 rules are implemented in the `src/*.rs` modules behind `src/lib.rs`
 (canonical validation in `src/validation.rs`:
@@ -27,16 +30,23 @@ division-by-zero guards.
 
 ## 1. Time axis
 
-- Timestamps are **UTC epoch milliseconds** as `i64`. There is no
-  timezone, calendar, DST, leap-second, or string-date handling:
+- Timestamps are **UTC epoch milliseconds** as `i64` on the core axis:
   durations are plain millisecond differences (`t1 - t0`), and a
-  "day" is exactly `86_400_000` ms if a caller chooses one — never a
-  calendar operation.
+  "day" is exactly `86_400_000` ms in that arithmetic. The §10.4
+  calendar exports are the only place calendar/timezone/DST/string
+  handling exists, always under an explicit `zone` argument; every
+  pre-existing epoch-ms export keeps its signature and defaults
+  unchanged and never does calendar arithmetic. Leap seconds have
+  no distinct epoch-ms value (POSIX axis) and are rejected where
+  they can appear (§10.4).
 - Negative values (before 1970-01-01T00:00:00Z) are valid epoch-ms;
   ordering is ordinary integer ordering.
-- **No frequency/cadence is inferred** from the data. Anything that
-  needs a spacing (bucket width, grid step, rolling length, gap
-  threshold) takes it as an explicit argument.
+- **No frequency/cadence is inferred by the pre-existing epoch-ms
+  exports** (§§10.1-10.3): anything that needs a spacing (bucket
+  width, grid step, rolling length, gap threshold) takes it as an
+  explicit argument there. Frequency inference exists only in the
+  explicit §10.4 exports, which error (`IRREGULAR_FREQUENCY`) rather
+  than guess when the spacing is not one complete pattern.
 - In JavaScript, `i64` epoch-ms crosses the boundary as `bigint`
   (`1700000000000n`, `bigint[]`, or `BigInt64Array`). Plain JS numbers
   throw before entering WASM; that is intentional, because epoch-ms
@@ -71,6 +81,8 @@ first stage in this order determines the error:
    timestamp order (duplicate vs unsorted, §4), then finite values.
 2. **Scalar parameters** — window bounds, bucket width, grid step,
    `max_gap_ms`, rolling window, gap threshold, aggregation string,
+   calendar zone string and resample-onto-inferred mode string,
+   ISO text shape and zone-era/DST wall-time resolution (§10.4),
    lag/period counts, ADF regression string, seasonal model string,
    feature/difference lags, feature-matrix shape, selection method
    string, forecast horizon (`InvalidHorizon`/`TooManyForecasts`),
@@ -117,6 +129,11 @@ the generated `.d.ts`.
 | Empty or reversed window (`start >= end`) | **Error** everywhere, including grids and buckets. | `[t, t)` is not a meaningful measurement window in this contract (see §11 for the mapping to library conventions). |
 | Empty window inside a valid series | `count_in_window` returns `0` (counting is defined); mean/min/max/sum/count *aggregates* over it are **errors** (`empty window` / `empty bucket`), never NaN or 0-by-default. | `0` samples is a correct count but an undefined mean; conflating the two would leak NaN-or-zero ambiguity into every output. |
 | Absurd resample size (> 1,000,000 buckets/points) | **Error** (`too many resampled points`) before allocating. | WASM linear-memory protection: a catchable error beats an abort. |
+| Fewer than 3 timestamps for frequency inference | **Error** (`InsufficientSamples`, required 3) from `infer_frequency_series`; `has_regular_grid_series` returns `false`. One interval is evidence of no cadence. | Two points fit every pattern through them; claiming one would be a guess. Resampling needs only 2 points (its lattice precedence is documented in §10.4). |
+| Irregular / gappy spacing for inference | **Error** (`IRREGULAR_FREQUENCY`, first breaking index) from `infer_frequency_series`; `has_regular_grid_series` returns `false`. A frequency is never guessed from a mode/median spacing. | pandas returns `None` from `inferred_freq` for such axes (verified on `synthetic_seeded`); an error code is the WASM-shaped equivalent. |
+| Leap-second text (`:60`) | **Error** (`INVALID_DATE_TIME`). No smearing, clamping, or rounding to `:59`/next midnight. | POSIX epoch-ms cannot represent a leap second distinctly (it repeats the previous second); pandas' parser rejects `:60` too (verified). |
+| Nonexistent / ambiguous local wall time | **Error** (`NONEXISTENT_LOCAL_TIME` / `AMBIGUOUS_LOCAL_TIME`) in zoned parsing. Never a guessed fold or shift. | The spring-forward hour names no instant and the fall-back hour names two; `zoneinfo`/`tz_localize(ambiguous="raise")` defaults agree. |
+| Unknown zone name | **Error** (`UNKNOWN_TIME_ZONE`) naming the supported set; other IANA names are never resolved by guessing. | No tz database is embedded (§10.4 decision); a guessed offset would silently misplace every converted sample. |
 | Absurd work size for a super-linear export (§9 budgets) | **Error** (`TooMuchWork`, naming the export) before the heavy computation: FFT `n > 1,000,000`, rolling total window samples `> 16,000,000`, autocorrelation direct pair visits `> 40,000,000` on a series over the FFT input cap (otherwise FFT autocovariances), PACF Levinson visits `> 40,000,000`, seasonal filter visits `> 40,000,000`, ADF/AR QR (plus AR prediction) work `> 40,000,000`, mutual-information pair visits `> 40,000,000`, smoother-fit visits `> 40,000,000`. | WASM calls are synchronous/uncancellable: an unbounded quadratic call freezes the page for seconds-to-minutes, while a pre-check turns it into a catchable error the caller can handle by splitting/downsampling upstream. |
 
 Two naming clarifications:
@@ -365,6 +382,13 @@ bench service (owner non-goal) and the audit is never a hook.
 | `holt_forecast_series` | `(timestamps_ms, values, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 1` (§10.3) |
 | `holt_winters_forecast_series` | `(timestamps_ms, values, period, horizon, model) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 0` (§10.3) |
 | `ar_forecast_series` | `(timestamps_ms, values, order, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = order` (§10.3) |
+| `infer_frequency_series` | `(timestamps_ms, zone) => string` | pandas-style frequency label or `IRREGULAR_FREQUENCY` error (§10.4) |
+| `has_regular_grid_series` | `(timestamps_ms, zone) => boolean` | `true` iff the axis is one complete lattice in `zone` (§10.4) |
+| `iso_timestamp_to_epoch_ms` | `(text) => bigint` | UTC epoch-ms; naive text = UTC, `:60` rejected (§10.4) |
+| `zoned_timestamp_to_epoch_ms` | `(text, zone) => bigint` | epoch-ms of a local wall time; DST gap/overlap are errors (§10.4) |
+| `epoch_ms_to_iso_timestamp` | `(timestamp_ms, zone) => string` | ISO text in `zone` with the offset in effect (§10.4) |
+| `business_day_grid_series` | `(start_ms, end_ms, zone) => BigInt64Array` | zone-local Mon-Fri midnights in `[start_ms, end_ms)` (§10.4) |
+| `resample_onto_inferred_grid_series` | `(timestamps_ms, values, zone, mode, aggregation, max_gap_ms) => Float64Array` | aggregate/interpolate onto the inferred lattice (§10.4) |
 
 ### 10.1 Analytics exports: observation-order semantics
 
@@ -385,6 +409,10 @@ through (§11 tabulates the deviations):
   Callers must supply one row per expected sample; a missing sample
   is a gap in the axis (§4), which these observation-order statistics
   do not detect or bridge — they operate on the rows as given.
+  §10.4 states that regular-grid assumption explicitly and provides
+  the `has_regular_grid_series` gate and inferred-grid resampling
+  for callers who need it enforced; these exports themselves keep
+  their signatures and behaviour unchanged.
 - **Descriptive moments are population moments.**
   `std` is `ddof=0`; `skew`/`kurtosis_excess` match SciPy's
   `scipy.stats.skew`/`kurtosis` defaults (`bias=True`, Fisher excess
@@ -712,6 +740,148 @@ string), then the model's sample domain, then fitting.
   where mean reversion compounds) and 0.5% (CO2) — metric
   comparability, not exact parity, is the ARIMA claim (see §11).
 
+### 10.4 Calendar/frequency exports: inference, regular grids, zones
+
+These exports add the calendar-aware axis the core contract
+deliberately lacked, *additively*: every §10.1-§10.3 export keeps
+its signature, defaults, and observation-order semantics, and none
+of them infers a cadence internally. Calling inference or
+resampling is the explicit opt-in, exactly like calling
+`upsample_series_linear` is the explicit opt-in to interpolate.
+
+**Where the logic lives (decision).** The calendar arithmetic is
+hand-rolled Rust in `src/calendar.rs` (proleptic Gregorian civil
+date conversions in `i128`, explicit zone rules below), with **no
+new dependency** — `wasm-bindgen` remains the only runtime
+dependency. A JS-side helper was rejected: `Intl`/host `Date`
+behaviour follows the host tz database and engine, so the same
+call could resolve differently per browser and could not be pinned
+by the golden fixtures that verify native and WASM builds against
+each other. The cost of the Rust placement is a deliberately small
+supported zone set instead of a tz database (see below), and a
+small, measured artefact increase recorded in `README.md`
+("Release artefact size") in the same change — the size gate
+(`verification/check_release_artefact.py`) re-measures it. General
+IANA zones are an explicit `UNKNOWN_TIME_ZONE` error, never a
+nearest-match guess.
+
+**Zones and DST.** The `zone` argument (trimmed, case-sensitive) is
+`"UTC"` (or `"Z"`), a fixed offset `"+HH:MM"`/`"-HHMM"` (hours
+00-23), `"America/New_York"`, or `"Europe/London"`. The two named
+zones carry only their modern rules, applied proleptically inside
+a stated era and rejected outside it (`INVALID_DATE_TIME`):
+`America/New_York` EST (-5h)/EDT (-4h), DST from the second Sunday
+of March 02:00 local standard time to the first Sunday of November
+02:00 local daylight time, years 2007-2099; `Europe/London`
+GMT (0)/BST (+1h), DST from the last Sunday of March 01:00 UTC to
+the last Sunday of October 01:00 UTC, years 1996-2099. Resolving a
+local wall time tries each candidate offset and keeps the instants
+the zone actually has: zero matches is `NONEXISTENT_LOCAL_TIME`,
+two distinct matches is `AMBIGUOUS_LOCAL_TIME`. Converting an
+instant never has this problem (the offset in effect is unique).
+
+- **ISO parsing** (`iso_timestamp_to_epoch_ms`): the documented
+  subset is `YYYY-MM-DD` optionally followed by `[T ]HH:MM[:SS[.fff]]`
+  and an optional `Z`/`±HH:MM`/`±HHMM` offset; years are exactly
+  four digits (0000-9999), months/days are validated against the
+  proleptic Gregorian calendar (2023-02-29 errors, 2024-02-29
+  does not), fractional seconds are 1-3 digits (millisecond
+  resolution). Text with no offset designator is read as **UTC**
+  (the crate axis). `zoned_timestamp_to_epoch_ms` instead takes a
+  local wall time with *no* offset (an offset-bearing text is an
+  `INVALID_DATE_TIME` there — use the first export for those) plus
+  a `zone`. **Leap-second policy:** second `60` is always an
+  `INVALID_DATE_TIME` error (reason states this), never clamped or
+  smeared — the POSIX epoch-ms axis has no distinct value for it,
+  and pandas' parser rejects `:60` the same way (verified).
+- **ISO formatting** (`epoch_ms_to_iso_timestamp`): local
+  `YYYY-MM-DDTHH:MM:SS[.sss]` plus `Z` for UTC or the numeric
+  offset in effect (`-04:00` daylight vs `-05:00` standard), so
+  DST transitions are visible. Fractional seconds appear only when
+  non-zero. Years outside 0000-9999 print as plain signed decimals
+  and do not round-trip through the parser (documented, not
+  silent).
+- **Frequency inference** (`infer_frequency_series(ts, zone)`):
+  deterministic labels in the candidate precedence month-begin,
+  month-end, business-day, calendar-daily, fixed-ms, where a
+  *calendar* candidate is judged on local date/time components in
+  `zone` and a fixed candidate on epoch-ms differences. Labels
+  match pandas `inferred_freq` spellings: `MS`, `ME`, `QS-JAN`,
+  `QE-JAN`, `YS-JAN`, `YE-JAN`, `{n}MS`/`{n}ME`, `B`/`{n}B`, `D`,
+  `W-MON` (weekly anchor weekday), `{n}D`, and fixed units `ms`,
+  `s`, `min`, `h`, `D` with multiples (`15min`, `2h`, ...). The
+  axis must be *complete* — every consecutive pair exactly one
+  lattice step — or the call errors `IRREGULAR_FREQUENCY` at the
+  first breaking index; fewer than three timestamps error
+  `INSUFFICIENT_SAMPLES`. Two precedence rules keep labels honest:
+  a business-day label requires a Friday-start interval crossing a
+  weekend (otherwise a Monday-to-Monday axis would mislabel as
+  `5B`; pandas labels it `W-MON`, and so does this contract), a
+  complete calendar-daily pattern wins over an equivalent
+  business-day pattern (weekly Friday axes label `W-FRI`, not
+  `5B`), and
+  the lattice-step candidate must be evidenced by an actual
+  one-step interval (a gcd-of-gaps lattice with no adjacent pair
+  proves nothing). Verified against pandas `inferred_freq` on
+  AirPassengers and Mauna Loa CO2 (`MS`), sunspots (`YS-JAN`), the
+  synthetic irregular fixture (error), and the generated
+  `America/New_York` business-day fixture (`calendar_dst_business_day`,
+  `B` across DST).
+- **Regular-grid gate** (`has_regular_grid_series(ts, zone)`):
+  `true` exactly when inference would succeed; `false` for
+  irregular or <3-point axes; `Err` only for structural axis
+  errors and unknown zones. This is the enforcement of the
+  regular-grid assumption (next paragraph) that the pre-existing
+  exports deliberately do not perform internally.
+- **Regular-grid assumption (stated).** The observation-order
+  statistics of §10.1-§10.3 — ACF/PACF lags, ADF lagged
+  differences, seasonal periods, lag/differenced/FFT features,
+  and every forecast horizon/period — interpret one row as one
+  lattice step. On a gappy axis they still compute on the rows as
+  given (backward-compatible behaviour, unchanged signatures), so
+  a missing sample silently compresses time for those statistics.
+  Callers who need the assumption must check
+  `has_regular_grid_series` first or resample onto the inferred
+  grid (next bullet) and feed the result. This contract exposes
+  the check explicitly instead of retroactively erroring inside
+  the established exports.
+- **Resampling onto an inferred grid**
+  (`resample_onto_inferred_grid_series(ts, values, zone, mode,
+  aggregation, max_gap_ms)`): the lattice is inferred allowing
+  missing points (same candidate precedence; step = the evidenced
+  lattice step), then the §8 gap rules are reused verbatim.
+  `"aggregate"` buckets are consecutive lattice intervals
+  `[g_k, g_{k+1})` (labelled by bucket start, last bucket ending
+  at the next lattice point) aggregated with the explicit
+  `aggregation`; any empty bucket errors atomically
+  (`EMPTY_BUCKET`). `"interpolate"` emits the lattice points in
+  `[first, last]`, exact samples unchanged, interior points by
+  the §8.2 weighted linear form, refused (`GAP_TOO_LARGE`) when
+  the bracketing sample gap exceeds `max_gap_ms`. `aggregation`
+  is validated in both modes and used only by `"aggregate"`;
+  `max_gap_ms` is validated (>= 0) in both modes and used only by
+  `"interpolate"`. No extrapolation: lattice points exist only
+  from the first to the last sample. Grid points are capped at
+  `MAX_RESAMPLED_POINTS` before generation. Output timestamps are
+  not returned (they are the lattice points/bucket starts counting
+  from the first sample — reconstructible from the label), except
+  that `business_day_grid_series` returns timestamps because the
+  grid itself is its output.
+- **Business-day grids** (`business_day_grid_series(start_ms,
+  end_ms, zone)`): zone-local midnights on Monday-Friday dates
+  inside the half-open `[start_ms, end_ms)`, in chronological
+  order. Across a DST weekend the epoch-ms spacing is 71h/73h
+  while the calendar dates remain Monday-Friday (verified against
+  pandas `bdate_range(..., tz="America/New_York")` on the
+  generated fixture). The weekmask is Monday-Friday only:
+  holidays and `CustomBusinessDay(holidays=...)` calendars are
+  **not** modelled (filter the returned grid explicitly if a
+  holiday calendar applies). A range containing no business
+  midnight returns an empty array; a range spanning over
+  1,000,000 candidate days errors `TooManyPoints` before
+  generating.
+
+
 Resampling wrappers return values only, because bucket/grid
 timestamps are deterministic functions of the arguments (§7/§8
 alignment column) and the flat WASM surface keeps internal types
@@ -719,7 +889,10 @@ private; the internal `ResampledSeries` carries both arrays and is
 asserted directly in the native tests. Forecast wrappers are the
 same shape: the flat `[forecasts, mae, rmse, mape]` array is the
 whole boundary result, while the internal `ForecastResult`
-(fitted window, parameters) is asserted in the native tests.
+(fitted window, parameters) is asserted in the native tests. The
+§10.4 resampling wrapper follows the resampling shape;
+`business_day_grid_series` is the one new export whose timestamps
+*are* the result (a generated grid, not a resample).
 
 ## 11. Research note: deviations from pandas / statsmodels
 
@@ -741,7 +914,9 @@ contract cannot drift per call site.
 | Bucket closure/label/origin | Fixed `[start, end)`, label = bucket start, origin = explicit `start_ms`. | `resample` exposes `closed`/`label`/`origin`/`offset` options with frequency-dependent anchoring defaults. | Fixing the one combination that partitions time without overlap/gaps removes a whole class of off-by-one-boundary bugs at call sites. |
 | Rolling windows | Duration-based only, anchored `(t−w, t]`; no count-based mode. | `rolling(window=int)` counts *observations*, ignoring wall-clock gaps; `rolling(window='2s')` is time-based with its own `closed` option. | Count-based rolling pretends samples across a large gap are contiguous. Time is the only axis this contract defines, so it is the only rolling mode offered. |
 | Upsampling/interpolation | One explicit linear function; gated by `max_gap_ms`; no extrapolation; atomic failure. | `reindex(...).interpolate()`/`ffill`/`bfill` fill grids by chaining calls, with `limit_direction='both'` extrapolation available; nothing stops bridging an arbitrarily large hole unless the caller remembers `limit`. | Interpolation is data invention and must be opt-in, gap-bounded, and fail loudly rather than partially. |
-| Frequency inference | None. Bucket/step/window/threshold are always explicit arguments. | pandas leans on `DatetimeIndex.freq` and freq-string resampling; statsmodels seasonal/state-space routines commonly assume a regular time index/frequency for their models. | Inferring a cadence from gappy data would silently re-interpret gaps as missing grid points. |
+| Frequency inference | Explicit §10.4 exports only: a complete regular axis labels deterministically (`MS`/`YS-JAN`/`B`/`W-MON`/fixed units, matching pandas `inferred_freq` on the golden fixtures); irregular, gappy, or <3-point axes error `IRREGULAR_FREQUENCY`/`INSUFFICIENT_SAMPLES`, never a guessed label. The pre-existing epoch-ms exports still never infer bucket/step/window arguments. | pandas `DatetimeIndex.inferred_freq` returns the same labels on complete axes and `None` on irregular ones; `resample(freq=...)` then bridges/fills by caller-chosen rules. | Labelling only complete patterns (and erroring otherwise) keeps inference from silently re-interpreting gaps as missing grid points; resampling onto the inferred lattice makes any gap handling an explicit mode with the §8 atomic/gated rules. |
+| Time zones / DST / holidays | Two named zones with embedded modern DST rules plus UTC/fixed offsets, eras 2007-2099 (New York) / 1996-2099 (London); unknown IANA names error. Monday-Friday business mask only, no holidays. | pandas/zoneinfo resolve every IANA zone from a tz database and `CustomBusinessDay` accepts holiday calendars/weekmasks. | No tz database is embedded (single-dependency budget, §10.4), so zones outside the supported set — and holiday calendars — are explicit caller filtering/error cases instead of silent approximations. |
+| Leap seconds | `:60` in ISO text is an `INVALID_DATE_TIME` error; no smearing/clamping. | pandas' parser also rejects `:60` (verified); some time scales (TAI, leap-smearing services) assign it a distinct or smeared value. | The axis is POSIX epoch-ms, where a leap second has no distinct value; rejecting is the only deterministic finite-or-error option. |
 | Output values | Guaranteed finite or the call errors (§9). | NaN/∞ propagate through reductions, rolling, and resampling routinely. | JS callers receiving a bare `number` cannot distinguish a NaN result from a bug; finite-or-error is checkable at the boundary. |
 | Labelled results | Flat arrays aligned by deterministic index rules (§10); internal timestamps asserted in native tests. | Returns labelled `Series`/`DataFrame` carrying the index with every result. | The `wasm-bindgen` surface is deliberately flat typed arrays/strings with private internal types; alignment is contractual instead of carried. A future ticket may add a labelled export without changing these rules. |
 | Summary `end_ms` naming | Legacy placeholder field = last sample (inclusive); documented, not renamed. | (No analogue; pandas windows/resample ends are exclusive labels.) | Renaming would break the scaffold API for cosmetics; the trap is documented here and in `placeholder_summary`'s docs instead. |
@@ -752,7 +927,7 @@ contract cannot drift per call site.
 | ADF lag/regression selection | Explicit `max_lag` + `regression` always; no `autolag`, no inferred `maxlag`. | statsmodels `adfuller` defaults to `autolag="AIC"` over a Schwert-rule `maxlag` range, selecting the lag by information criterion. | Lag choice is a modelling decision with inferential consequences; auto-selection would hide it inside a flat WASM call. The regression itself and MacKinnon surfaces match statsmodels exactly at fixed lag. |
 | ADF singular/perfect fits | `SingularDesign` / `ZeroResidualVariance` errors (rank cut-off relative to each column's scale). | statsmodels OLS falls back to a pseudo-inverse (`pinv`) and reports a statistic for singular/perfect-fit designs. | A pseudo-inverse t-statistic for an unidentifiable regression is not a meaningful number to hand a JS caller; an error is. |
 | Seasonal decomposition edges | Trend/resid omit the `filter_len/2` edge indices where the centred filter is undefined; every output finite. | statsmodels `seasonal_decompose` (two-sided default) reports NaN trend/resid at those edges (verified) and offers `extrapolate_trend` fills. | Omitting undefined indices (with the documented start offset) preserves every defined statsmodels value exactly, invents none, and keeps outputs finite. |
-| Seasonal period/counting | `period` counts observations; at least two complete cycles required; two-sided filter and model fixed per call. | statsmodels likewise counts observations and requires two cycles (matching), but infers `period` from an index frequency when omitted and offers one-sided filters/`extrapolate_trend`. | No frequency is ever inferred in this contract (§1); the centred filter is the documented default fixed, not an option. |
+| Seasonal period/counting | `period` counts observations; at least two complete cycles required; two-sided filter and model fixed per call. | statsmodels likewise counts observations and requires two cycles (matching), but infers `period` from an index frequency when omitted and offers one-sided filters/`extrapolate_trend`. | No frequency is inferred by the decomposition itself (§10.4 inference is a separate explicit call, and `period` is not auto-filled from it); the centred filter is the documented default fixed, not an option. |
 
 | Lag feature rows | Rows for `t < max_lag` are omitted (output is the complete `(n−max_lag) × max_lag` matrix); strictly past-only columns. | pandas `shift` keeps NaN rows for the incomplete prefix (verified convention). | NaN would break the finite-output guarantee (§9); omitting the prefix rows is the same information with a documented alignment (row 0 ↔ target `x_{max_lag}`). Past-only is stricter than a generic shifted frame, which will happily shift by 0 or −1 into leakage. |
 | Rolling feature windows | §7 **time** windows reused (mean/std columns match the existing rolling exports exactly); `slope` is OLS on timestamp-ms and `autocorr_lag1` falls back to defined `0.0` for < 2-sample/constant windows. | ML feature recipes usually use count-based `rolling(window=N)`; pandas slope/autocorr recipes NaN on short/constant windows. | One rolling-window definition crate-wide (§7) beats a second count-based feature window; the slope definition handles irregular spacing that an observation-index slope would silently misstate. The `0.0` fallbacks are the documented feature definitions (§10.2), not sentinel NaNs. |
@@ -813,6 +988,7 @@ feature_selection_series([1, 2, 3, 4], [1, 2, 3, 4], 1, "pearson"); // [1, ranki
 seasonal_naive_forecast_series(ts, vs, 2, 2);          // [2, 3, mae, rmse, mape] (period 2)
 simple_exponential_smoothing_forecast_series(ts, vs, 2); // [level, level, mae, rmse, mape]
 holt_forecast_series(ts, vs, 2);                        // [4, 5, ~0, ~0, ~0] on [1, 2, 3]
+infer_frequency_series(ts3, "UTC");              // "s" on a 1000 ms cadence (§10.4)
 // Holt-Winters needs >= 2 cycles and AR(p) needs n - p > p + 1
 // observations, so those two are called on longer series in the
 // runnable example: holt_winters_forecast_series(ts16, vs16, 4, 2, "additive")

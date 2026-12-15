@@ -155,6 +155,29 @@ pub(crate) enum SeriesError {
         work: u128,
         limit: usize,
     },
+    /// Spacing is not a single regular calendar/fixed pattern, so no
+    /// frequency can be inferred without guessing. `index` is the
+    /// first sample (index >= 1) whose preceding interval breaks the
+    /// pattern established by the first interval.
+    IrregularFrequency { index: usize },
+    /// Time-zone argument was not one of the supported zones
+    /// (`"UTC"`, a fixed offset such as `"+05:30"`,
+    /// `"America/New_York"`, or `"Europe/London"`). Other IANA names
+    /// are never guessed at: there is no embedded tz database.
+    UnknownTimeZone(String),
+    /// An ISO date-time string (or a zone-era local time) was invalid.
+    /// `reason` states the violated rule (field range, leap-second
+    /// policy, unexpected offset, unsupported zone era, ...).
+    InvalidDateTime { input: String, reason: &'static str },
+    /// A local wall time falls in the repeated hour at a fall-back
+    /// DST transition, so it names two distinct instants. This
+    /// contract never picks a fold implicitly.
+    AmbiguousLocalTime { input: String },
+    /// A local wall time falls in the skipped hour at a spring-forward
+    /// DST transition, so it names no instant at all.
+    NonexistentLocalTime { input: String },
+    /// Resample-onto-inferred-grid mode string was not recognised.
+    UnknownResampleMode(String),
 }
 
 impl fmt::Display for SeriesError {
@@ -389,6 +412,38 @@ impl fmt::Display for SeriesError {
                  limit is {limit}; reduce the input size (split or \
                  downsample the series) before calling"
             ),
+            Self::IrregularFrequency { index } => write!(
+                f,
+                "irregular frequency: spacing is not a single regular pattern \
+                 (first break at index {index}); frequency cannot be inferred \
+                 without guessing"
+            ),
+            Self::UnknownTimeZone(zone) => write!(
+                f,
+                "unknown time zone {zone:?}: expected \"UTC\", a fixed offset \
+                 such as \"+05:30\" or \"-04:00\", \"America/New_York\" or \
+                 \"Europe/London\" (other IANA names are not supported; no \
+                 tz database is embedded)"
+            ),
+            Self::InvalidDateTime { input, reason } => {
+                write!(f, "invalid date-time {input:?}: {reason}")
+            }
+            Self::AmbiguousLocalTime { input } => write!(
+                f,
+                "ambiguous local time {input:?}: this wall time occurs twice \
+                 at a fall-back DST transition; disambiguate with an explicit \
+                 UTC offset instead of guessing a fold"
+            ),
+            Self::NonexistentLocalTime { input } => write!(
+                f,
+                "nonexistent local time {input:?}: this wall time is skipped \
+                 at a spring-forward DST transition and names no instant"
+            ),
+            Self::UnknownResampleMode(mode) => write!(
+                f,
+                "unknown resample mode {mode:?}: expected \"aggregate\" or \
+                 \"interpolate\""
+            ),
         }
     }
 }
@@ -450,6 +505,12 @@ impl SeriesError {
             Self::InvalidForecastPeriod { .. } => "INVALID_FORECAST_PERIOD",
             Self::ZeroActualValue { .. } => "ZERO_ACTUAL_VALUE",
             Self::TooMuchWork { .. } => "TOO_MUCH_WORK",
+            Self::IrregularFrequency { .. } => "IRREGULAR_FREQUENCY",
+            Self::UnknownTimeZone(_) => "UNKNOWN_TIME_ZONE",
+            Self::InvalidDateTime { .. } => "INVALID_DATE_TIME",
+            Self::AmbiguousLocalTime { .. } => "AMBIGUOUS_LOCAL_TIME",
+            Self::NonexistentLocalTime { .. } => "NONEXISTENT_LOCAL_TIME",
+            Self::UnknownResampleMode(_) => "UNKNOWN_RESAMPLE_MODE",
         }
     }
 

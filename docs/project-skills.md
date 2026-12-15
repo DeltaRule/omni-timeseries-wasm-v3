@@ -89,6 +89,15 @@ handling. Applied to the time-series API as follows:
 - **edge cases** — test with empty input, a single point, all-equal
   timestamps, and large gaps. Keep floating-point outputs finite and
   guard division by zero.
+- **calendar/frequency (2026 increment)** — the `src/calendar.rs`
+  exports follow the same rules: the axis is explicit (epoch-ms
+  plus a named `zone`), frequency inference labels only complete
+  patterns and errors otherwise, resampling states aggregate vs
+  interpolate with the existing gap rules, ISO/DST edge cases
+  (leap second `:60`, spring-forward gap, fall-back overlap) are
+  errors rather than guesses, and every output is finite-or-error.
+  Verified against pandas `inferred_freq`/`bdate_range` on the real
+  fixtures plus the generated DST/business-day fixture.
 
 The API contract (input shape, window rule, gap policy) and these
 edge-case tests are documented and asserted in the change that

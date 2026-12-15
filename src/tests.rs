@@ -1,4 +1,5 @@
 use super::*;
+use crate::calendar::*;
 use crate::error::*;
 use crate::features::*;
 use crate::forecast::*;
@@ -3146,5 +3147,812 @@ fn holt_winters_multiplicative_rejects_nonpositive_base_in_run() {
             "multiplicative"
         ),
         Err(SeriesError::NonFiniteResult)
+    );
+}
+
+fn epoch_of(text: &str) -> i64 {
+    compute_iso_timestamp_to_epoch_ms(text).unwrap()
+}
+
+#[test]
+fn civil_from_days_round_trips_known_dates() {
+    assert_eq!(days_from_civil(1970, 1, 1), 0);
+    assert_eq!(epoch_of("1949-01-01"), -662_688_000_000);
+    assert_eq!(epoch_of("1970-01-01"), 0);
+    assert_eq!(epoch_of("2000-02-29"), 951_782_400_000);
+    assert_eq!(civil_from_days(0), (1970, 1, 1));
+    for (year, month, day) in [
+        (1700_i128, 1_u32, 1_u32),
+        (1900, 3, 1),
+        (2024, 2, 29),
+        (1969, 12, 31),
+        (0, 1, 1),
+        (9999, 12, 31),
+    ] {
+        assert_eq!(
+            civil_from_days(days_from_civil(year, month, day)),
+            (year, month, day),
+            "round-trip {year}-{month}-{day}"
+        );
+    }
+    // 1900 is not a leap year, 2000 is.
+    assert_eq!(days_in_month(1900, 2), 28);
+    assert_eq!(days_in_month(2000, 2), 29);
+    assert_eq!(weekday_from_days(0), 3); // Thursday
+}
+
+#[test]
+fn iso_timestamp_parsing_offsets_fractions_and_rejections() {
+    assert_eq!(epoch_of("1970-01-01T00:00:00Z"), 0);
+    assert_eq!(epoch_of("1970-01-01 01:00"), 3_600_000);
+    assert_eq!(epoch_of("1970-01-01T05:30:00+05:30"), 0);
+    assert_eq!(epoch_of("1970-01-01T00:00:00.5Z"), 500);
+    assert_eq!(epoch_of("1969-12-31T23:59:59.999Z"), -1);
+    for bad in [
+        "2023-02-29",
+        "2024-13-01",
+        "2024-01-32",
+        "2024-01-01T24:00",
+        "2024-01-01T12:60",
+        "2024-01-01T12:00:00.0001",
+        "2024/01/01",
+        "not-a-date",
+        "",
+    ] {
+        let error = compute_iso_timestamp_to_epoch_ms(bad).unwrap_err();
+        assert!(
+            matches!(error, SeriesError::InvalidDateTime { .. }),
+            "{bad:?} -> {error}"
+        );
+    }
+    // Leap seconds are rejected outright (POSIX epoch-ms has no
+    // distinct value for :60), never smeared or clamped.
+    let leap = compute_iso_timestamp_to_epoch_ms("2016-12-31T23:59:60Z").unwrap_err();
+    assert!(leap.to_string().contains("leap second"), "{leap}");
+    assert_eq!(leap.code(), "INVALID_DATE_TIME");
+}
+
+#[test]
+fn zoned_timestamp_dst_gap_overlap_and_offsets() {
+    // Winter EST is UTC-5, summer EDT is UTC-4.
+    assert_eq!(
+        compute_zoned_timestamp_to_epoch_ms("2024-01-15T12:00:00", "America/New_York").unwrap(),
+        epoch_of("2024-01-15T17:00:00Z")
+    );
+    assert_eq!(
+        compute_zoned_timestamp_to_epoch_ms("2024-07-15T12:00:00", "America/New_York").unwrap(),
+        epoch_of("2024-07-15T16:00:00Z")
+    );
+    // London summer BST is UTC+1.
+    assert_eq!(
+        compute_zoned_timestamp_to_epoch_ms("2024-07-15T12:00:00", "Europe/London").unwrap(),
+        epoch_of("2024-07-15T11:00:00Z")
+    );
+    // Spring-forward gap and fall-back repeated hour are errors.
+    let gap =
+        compute_zoned_timestamp_to_epoch_ms("2024-03-10T02:30:00", "America/New_York").unwrap_err();
+    assert_eq!(
+        gap,
+        SeriesError::NonexistentLocalTime {
+            input: "2024-03-10T02:30:00".to_owned()
+        }
+    );
+    let overlap =
+        compute_zoned_timestamp_to_epoch_ms("2024-11-03T01:30:00", "America/New_York").unwrap_err();
+    assert_eq!(
+        overlap,
+        SeriesError::AmbiguousLocalTime {
+            input: "2024-11-03T01:30:00".to_owned()
+        }
+    );
+    // Offset-bearing text is not zoned input.
+    let offset = compute_zoned_timestamp_to_epoch_ms("2024-01-15T12:00:00Z", "America/New_York")
+        .unwrap_err();
+    assert!(
+        matches!(offset, SeriesError::InvalidDateTime { .. }),
+        "{offset}"
+    );
+    // Unknown IANA names are never guessed at (no tz database).
+    let zone =
+        compute_zoned_timestamp_to_epoch_ms("2024-01-15T12:00:00", "Asia/Tokyo").unwrap_err();
+    assert_eq!(zone.code(), "UNKNOWN_TIME_ZONE");
+    // Pre-2007 New York local times are outside the supported era.
+    let era =
+        compute_zoned_timestamp_to_epoch_ms("2000-01-15T12:00:00", "America/New_York").unwrap_err();
+    assert!(era.to_string().contains("supported DST era"), "{era}");
+}
+
+#[test]
+fn epoch_ms_formats_back_with_dst_offset() {
+    assert_eq!(
+        compute_epoch_ms_to_iso_timestamp(0, "UTC").unwrap(),
+        "1970-01-01T00:00:00Z"
+    );
+    assert_eq!(
+        compute_epoch_ms_to_iso_timestamp(0, "+05:30").unwrap(),
+        "1970-01-01T05:30:00+05:30"
+    );
+    // London springs forward 2024-03-31 01:00 UTC: 01:30 UTC is 02:30 BST.
+    assert_eq!(
+        compute_epoch_ms_to_iso_timestamp(epoch_of("2024-03-31T01:30:00Z"), "Europe/London")
+            .unwrap(),
+        "2024-03-31T02:30:00+01:00"
+    );
+    // New York falls back 2024-11-03 06:00 UTC: 06:30 UTC is 01:30 EST.
+    assert_eq!(
+        compute_epoch_ms_to_iso_timestamp(epoch_of("2024-11-03T06:30:00Z"), "America/New_York")
+            .unwrap(),
+        "2024-11-03T01:30:00-05:00"
+    );
+    assert_eq!(
+        compute_epoch_ms_to_iso_timestamp(1_500, "UTC").unwrap(),
+        "1970-01-01T00:00:01.500Z"
+    );
+}
+
+#[test]
+fn infer_frequency_labels_calendar_and_fixed_patterns() {
+    let monthly = [
+        epoch_of("1949-01-01"),
+        epoch_of("1949-02-01"),
+        epoch_of("1949-03-01"),
+    ];
+    assert_eq!(compute_infer_frequency(&monthly, "UTC").unwrap(), "MS");
+    let yearly = [
+        epoch_of("2023-01-01"),
+        epoch_of("2024-01-01"),
+        epoch_of("2025-01-01"),
+    ];
+    assert_eq!(compute_infer_frequency(&yearly, "UTC").unwrap(), "YS-JAN");
+    let month_end = [
+        epoch_of("2024-01-31"),
+        epoch_of("2024-02-29"),
+        epoch_of("2024-03-31"),
+    ];
+    assert_eq!(compute_infer_frequency(&month_end, "UTC").unwrap(), "ME");
+    let daily = [
+        epoch_of("2024-01-01"),
+        epoch_of("2024-01-02"),
+        epoch_of("2024-01-03"),
+    ];
+    assert_eq!(compute_infer_frequency(&daily, "UTC").unwrap(), "D");
+    // 2024-01-01 is a Monday; Mondays are weekly, not 5B.
+    let weekly = [
+        epoch_of("2024-01-01"),
+        epoch_of("2024-01-08"),
+        epoch_of("2024-01-15"),
+    ];
+    assert_eq!(compute_infer_frequency(&weekly, "UTC").unwrap(), "W-MON");
+    // Thu/Fri/Mon/Tue crosses a weekend: business days.
+    let business = [
+        epoch_of("2024-03-07"),
+        epoch_of("2024-03-08"),
+        epoch_of("2024-03-11"),
+        epoch_of("2024-03-12"),
+    ];
+    assert_eq!(compute_infer_frequency(&business, "UTC").unwrap(), "B");
+    assert_eq!(
+        compute_infer_frequency(&[0, 3_600_000, 7_200_000], "UTC").unwrap(),
+        "h"
+    );
+    assert_eq!(
+        compute_infer_frequency(&[0, 900_000, 1_800_000], "UTC").unwrap(),
+        "15min"
+    );
+    assert_eq!(
+        compute_infer_frequency(&[0, 15 * 86_400_000, 30 * 86_400_000], "UTC").unwrap(),
+        "15D"
+    );
+}
+
+#[test]
+fn infer_frequency_rejects_irregular_short_and_unknown_zone() {
+    // A missing month is irregular here (pandas agrees), even though
+    // the resampling lattice below can still be inferred.
+    let gappy = [
+        epoch_of("2024-01-01"),
+        epoch_of("2024-02-01"),
+        epoch_of("2024-04-01"),
+    ];
+    let error = compute_infer_frequency(&gappy, "UTC").unwrap_err();
+    assert_eq!(error.code(), "IRREGULAR_FREQUENCY", "{error}");
+    assert!(matches!(error, SeriesError::IrregularFrequency { .. }));
+    let irregular = [
+        epoch_of("2024-01-01"),
+        epoch_of("2024-01-15"),
+        epoch_of("2024-02-01"),
+    ];
+    let error = compute_infer_frequency(&irregular, "UTC").unwrap_err();
+    assert!(
+        matches!(error, SeriesError::IrregularFrequency { .. }),
+        "{error}"
+    );
+    let short = compute_infer_frequency(&[0, 1_000], "UTC").unwrap_err();
+    assert_eq!(
+        short,
+        SeriesError::InsufficientSamples {
+            required: 3,
+            actual: 2
+        }
+    );
+    let zone = compute_infer_frequency(&gappy, "Mars/Olympus").unwrap_err();
+    assert_eq!(zone.code(), "UNKNOWN_TIME_ZONE");
+    // Structural axis errors win over zone errors (validation order).
+    let dup = compute_infer_frequency(&[0, 0, 1], "Mars/Olympus").unwrap_err();
+    assert!(
+        matches!(dup, SeriesError::DuplicateTimestamp { .. }),
+        "{dup}"
+    );
+}
+
+#[test]
+fn has_regular_grid_gate_distinguishes_complete_from_gappy() {
+    let complete = [
+        epoch_of("2024-01-01"),
+        epoch_of("2024-02-01"),
+        epoch_of("2024-03-01"),
+    ];
+    assert!(compute_has_regular_grid(&complete, "UTC").unwrap());
+    let gappy = [
+        epoch_of("2024-01-01"),
+        epoch_of("2024-03-01"),
+        epoch_of("2024-04-01"),
+    ];
+    assert!(!compute_has_regular_grid(&gappy, "UTC").unwrap());
+    assert!(!compute_has_regular_grid(&[0, 1_000], "UTC").unwrap());
+    assert!(!compute_has_regular_grid(&[1_000], "UTC").unwrap());
+    let empty = compute_has_regular_grid(&[], "UTC").unwrap_err();
+    assert_eq!(empty, SeriesError::EmptyInput);
+}
+
+#[test]
+fn business_day_grid_skips_weekends_and_tracks_dst() {
+    // UTC: Fri 2024-03-08 .. Tue 2024-03-12 (end exclusive at Tue).
+    let grid =
+        compute_business_day_grid(epoch_of("2024-03-08"), epoch_of("2024-03-12"), "UTC").unwrap();
+    assert_eq!(grid, vec![epoch_of("2024-03-08"), epoch_of("2024-03-11")]);
+    // A weekend-only range has no business midnight: empty, not error.
+    let weekend =
+        compute_business_day_grid(epoch_of("2024-03-09"), epoch_of("2024-03-11"), "UTC").unwrap();
+    assert!(weekend.is_empty());
+    // New York across spring-forward: Fri->Mon is 71 epoch hours.
+    let start =
+        compute_zoned_timestamp_to_epoch_ms("2024-03-07T00:00:00", "America/New_York").unwrap();
+    let end =
+        compute_zoned_timestamp_to_epoch_ms("2024-03-13T00:00:00", "America/New_York").unwrap();
+    let grid = compute_business_day_grid(start, end, "America/New_York").unwrap();
+    assert_eq!(
+        grid,
+        vec![
+            1_709_787_600_000,
+            1_709_874_000_000,
+            1_710_129_600_000,
+            1_710_216_000_000
+        ]
+    );
+    assert_eq!(grid[2] - grid[1], 71 * 3_600_000);
+    let invalid = compute_business_day_grid(10, 10, "UTC").unwrap_err();
+    assert!(
+        matches!(invalid, SeriesError::InvalidWindow { .. }),
+        "{invalid}"
+    );
+    let zone = compute_business_day_grid(0, 10, "Asia/Tokyo").unwrap_err();
+    assert_eq!(zone.code(), "UNKNOWN_TIME_ZONE");
+}
+
+#[test]
+fn resample_onto_inferred_grid_aggregate_gap_rules() {
+    let monthly = [
+        epoch_of("2024-01-01"),
+        epoch_of("2024-02-01"),
+        epoch_of("2024-03-01"),
+    ];
+    let values = [10.0, 20.0, 30.0];
+    let done =
+        compute_resample_onto_inferred_grid(&monthly, &values, "UTC", "aggregate", "mean", 0)
+            .unwrap();
+    assert_eq!(done.timestamps_ms, monthly);
+    assert_eq!(done.values, values);
+    // Missing February: the empty bucket errors atomically, exactly
+    // like downsample_series.
+    let gappy = [
+        epoch_of("2024-01-01"),
+        epoch_of("2024-03-01"),
+        epoch_of("2024-04-01"),
+    ];
+    let error = compute_resample_onto_inferred_grid(&gappy, &values, "UTC", "aggregate", "mean", 0)
+        .unwrap_err();
+    assert!(
+        matches!(error, SeriesError::EmptyBucket { index: 1, .. }),
+        "{error}"
+    );
+    assert_eq!(error.code(), "EMPTY_BUCKET");
+}
+
+#[test]
+fn resample_onto_inferred_grid_interpolate_gap_rules() {
+    // Jan/Feb/Mar values with February missing on the MS lattice.
+    let stamps = [
+        epoch_of("2024-01-01"),
+        epoch_of("2024-03-01"),
+        epoch_of("2024-04-01"),
+    ];
+    let values = [0.0, 60.0, 90.0];
+    let done = compute_resample_onto_inferred_grid(
+        &stamps,
+        &values,
+        "UTC",
+        "interpolate",
+        "mean",
+        61 * 86_400_000,
+    )
+    .unwrap();
+    assert_eq!(
+        done.timestamps_ms,
+        vec![stamps[0], epoch_of("2024-02-01"), stamps[1], stamps[2]]
+    );
+    // 31 of 60 days from 0 to 60 is exactly 31.0 at this tolerance-free check.
+    assert!((done.values[1] - 31.0).abs() < 1e-9, "{:?}", done.values);
+    assert_eq!(done.values[0], 0.0);
+    assert_eq!(done.values[2], 60.0);
+    // A max_gap below the 60-day bracketing gap refuses to bridge it.
+    let error = compute_resample_onto_inferred_grid(
+        &stamps,
+        &values,
+        "UTC",
+        "interpolate",
+        "mean",
+        30 * 86_400_000,
+    )
+    .unwrap_err();
+    assert!(matches!(error, SeriesError::GapTooLarge { .. }), "{error}");
+}
+
+#[test]
+fn resample_onto_inferred_grid_fixed_and_dst_business_lattices() {
+    // Hourly lattice with the middle hour missing.
+    let stamps = [0, 3_600_000, 10_800_000];
+    let values = [0.0, 10.0, 40.0];
+    let done = compute_resample_onto_inferred_grid(
+        &stamps,
+        &values,
+        "UTC",
+        "interpolate",
+        "mean",
+        7_200_000,
+    )
+    .unwrap();
+    assert_eq!(
+        done.timestamps_ms,
+        vec![0, 3_600_000, 7_200_000, 10_800_000]
+    );
+    assert_eq!(done.values, vec![0.0, 10.0, 25.0, 40.0]);
+    // New York business lattice across spring-forward.
+    let start =
+        compute_zoned_timestamp_to_epoch_ms("2024-03-07T00:00:00", "America/New_York").unwrap();
+    let grid = compute_business_day_grid(
+        start,
+        compute_zoned_timestamp_to_epoch_ms("2024-03-13T00:00:00", "America/New_York").unwrap(),
+        "America/New_York",
+    )
+    .unwrap();
+    let bvalues: Vec<f64> = (0..grid.len())
+        .map(|index| f64::from(u32::try_from(index).unwrap()))
+        .collect();
+    assert_eq!(
+        compute_infer_frequency(&grid, "America/New_York").unwrap(),
+        "B"
+    );
+    let done = compute_resample_onto_inferred_grid(
+        &grid,
+        &bvalues,
+        "America/New_York",
+        "aggregate",
+        "sum",
+        0,
+    )
+    .unwrap();
+    assert_eq!(done.timestamps_ms, grid);
+    assert_eq!(done.values, bvalues);
+}
+
+#[test]
+fn resample_onto_inferred_grid_rejects_bad_parameters_and_axis() {
+    let stamps = [0, 1_000, 2_000];
+    let values = [1.0, 2.0, 3.0];
+    let mode = compute_resample_onto_inferred_grid(&stamps, &values, "UTC", "fill", "mean", 0)
+        .unwrap_err();
+    assert_eq!(mode.code(), "UNKNOWN_RESAMPLE_MODE");
+    let gap = compute_resample_onto_inferred_grid(&stamps, &values, "UTC", "aggregate", "mean", -1)
+        .unwrap_err();
+    assert!(matches!(gap, SeriesError::InvalidMaxGap { .. }), "{gap}");
+    let agg =
+        compute_resample_onto_inferred_grid(&stamps, &values, "UTC", "aggregate", "median", 0)
+            .unwrap_err();
+    assert!(matches!(agg, SeriesError::UnknownAggregation(_)), "{agg}");
+    let irregular_stamps = [
+        epoch_of("2024-01-01"),
+        epoch_of("2024-01-15"),
+        epoch_of("2024-02-01"),
+    ];
+    let irregular = compute_resample_onto_inferred_grid(
+        &irregular_stamps,
+        &values,
+        "UTC",
+        "aggregate",
+        "mean",
+        0,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(irregular, SeriesError::IrregularFrequency { .. }),
+        "{irregular}"
+    );
+    // A daily 02:30 lattice in New York hits the nonexistent
+    // spring-forward wall time on 2024-03-10 during generation.
+    let daily_0230 = [
+        compute_zoned_timestamp_to_epoch_ms("2024-03-09T02:30:00", "America/New_York").unwrap(),
+        compute_zoned_timestamp_to_epoch_ms("2024-03-11T02:30:00", "America/New_York").unwrap(),
+        compute_zoned_timestamp_to_epoch_ms("2024-03-12T02:30:00", "America/New_York").unwrap(),
+    ];
+    let nonexistent = compute_resample_onto_inferred_grid(
+        &daily_0230,
+        &values,
+        "America/New_York",
+        "interpolate",
+        "mean",
+        86_400_000,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(nonexistent, SeriesError::NonexistentLocalTime { .. }),
+        "{nonexistent}"
+    );
+    assert!(
+        nonexistent.to_string().contains("2024-03-10T02:30:00"),
+        "{nonexistent}"
+    );
+    let short = compute_resample_onto_inferred_grid(&[0], &[1.0], "UTC", "aggregate", "mean", 0)
+        .unwrap_err();
+    assert_eq!(
+        short,
+        SeriesError::InsufficientSamples {
+            required: 2,
+            actual: 1
+        }
+    );
+}
+
+#[test]
+fn calendar_label_and_lattice_helpers_cover_every_arm() {
+    // Month labels: every anchor abbreviation, both begin/end, steps.
+    let abbrevs = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    for (index, abbrev) in abbrevs.iter().enumerate() {
+        let month = u32::try_from(index + 1).unwrap_or(0);
+        assert_eq!(month_label(3, month, true), format!("QS-{abbrev}"));
+        assert_eq!(month_label(3, month, false), format!("QE-{abbrev}"));
+        assert_eq!(month_label(12, month, true), format!("YS-{abbrev}"));
+        assert_eq!(month_label(12, month, false), format!("YE-{abbrev}"));
+    }
+    assert_eq!(month_label(1, 6, true), "MS");
+    assert_eq!(month_label(1, 6, false), "ME");
+    assert_eq!(month_label(2, 6, true), "2MS");
+    assert_eq!(month_label(2, 6, false), "2ME");
+    let weekdays = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
+    for (index, abbrev) in weekdays.iter().enumerate() {
+        assert_eq!(weekday_abbrev(u32::try_from(index).unwrap_or(0)), *abbrev);
+    }
+    // Fixed-step labels across every unit, singular and multiple.
+    for (step_ms, expected) in [
+        (1_i128, "ms"),
+        (2, "2ms"),
+        (1_500, "1500ms"),
+        (1_000, "s"),
+        (90_000, "90s"),
+        (60_000, "min"),
+        (900_000, "15min"),
+        (3_600_000, "h"),
+        (7_200_000, "2h"),
+        (86_400_000, "D"),
+        (1_296_000_000, "15D"),
+    ] {
+        assert_eq!(fixed_label(step_ms), expected, "step {step_ms}");
+    }
+    assert_eq!(gcd_i128(-12, 18), 6);
+    assert_eq!(gcd_i128(12, -18), 6);
+    assert_eq!(gcd_i128(0, 0), 0);
+    assert_eq!(gcd_i128(0, 5), 5);
+    assert_eq!(lattice_step(&[]), None);
+    assert_eq!(lattice_step(&[0]), None);
+    assert_eq!(lattice_step(&[-3]), None);
+    assert_eq!(lattice_step(&[6, 10, 15]), None);
+    assert_eq!(lattice_step(&[2, 4]), Some(2));
+    // Business ordinal across two epoch weeks (Thu-start remainder).
+    let ordinals: Vec<i128> = (0..15).map(business_ordinal).collect();
+    assert_eq!(ordinals, vec![0, 1, 2, 2, 2, 3, 4, 5, 6, 7, 7, 7, 8, 9, 10]);
+    assert_eq!(days_in_month(2024, 13), 0);
+}
+
+#[test]
+fn pattern_step_multiple_and_infer_guard_branches() {
+    fn part(epoch_day: i128, year: i128, month: u32, day: u32, weekday: u32) -> LocalParts {
+        LocalParts {
+            epoch_day,
+            year,
+            month,
+            day,
+            ms_of_day: 0,
+            weekday,
+        }
+    }
+    let jan = part(0, 2024, 1, 1, 0);
+    let apr = part(90, 2024, 4, 1, 0);
+    assert_eq!(
+        pattern_step_multiple(GridPattern::MonthBegin { step_months: 2 }, &jan, &apr, 0, 1),
+        None
+    );
+    assert_eq!(
+        pattern_step_multiple(GridPattern::MonthEnd { step_months: 3 }, &jan, &apr, 0, 1),
+        Some(1)
+    );
+    let thu = part(0, 1970, 1, 1, 3);
+    let mon = part(4, 1970, 1, 5, 0);
+    let tue = part(5, 1970, 1, 6, 1);
+    assert_eq!(
+        pattern_step_multiple(
+            GridPattern::BusinessDay {
+                step_business_days: 2
+            },
+            &thu,
+            &mon,
+            0,
+            1
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        pattern_step_multiple(
+            GridPattern::BusinessDay {
+                step_business_days: 2
+            },
+            &thu,
+            &tue,
+            0,
+            1
+        ),
+        None
+    );
+    assert_eq!(
+        pattern_step_multiple(
+            GridPattern::CalendarDaily {
+                step_days: 2,
+                ms_of_day: 0
+            },
+            &thu,
+            &tue,
+            0,
+            1
+        ),
+        None
+    );
+    assert_eq!(
+        pattern_step_multiple(
+            GridPattern::FixedMs { step_ms: 1_000 },
+            &thu,
+            &tue,
+            0,
+            1_500
+        ),
+        None
+    );
+    assert_eq!(
+        pattern_step_multiple(
+            GridPattern::FixedMs { step_ms: 1_000 },
+            &thu,
+            &tue,
+            0,
+            2_000
+        ),
+        Some(2)
+    );
+    let single = all_local_parts(&[0], Zone::Utc).unwrap();
+    assert_eq!(infer_grid_pattern(&single, &[0]), None);
+    let pair = all_local_parts(&[0, 1_000], Zone::Utc).unwrap();
+    assert_eq!(
+        infer_grid_pattern(&pair, &[0, 1_000]),
+        Some(GridPattern::FixedMs { step_ms: 1_000 })
+    );
+}
+
+#[test]
+fn infer_frequency_more_labels_and_malformed_iso_fields() {
+    let cases: [(&str, &str, &str, &str); 4] = [
+        ("2024-01-01", "2024-04-01", "2024-07-01", "QS-JAN"),
+        ("2024-01-31", "2024-04-30", "2024-07-31", "QE-JAN"),
+        ("2024-01-01", "2024-03-01", "2024-05-01", "2MS"),
+        ("2024-01-31", "2024-03-31", "2024-05-31", "2ME"),
+    ];
+    for (first, second, third, expected) in cases {
+        assert_eq!(
+            compute_infer_frequency(&[epoch_of(first), epoch_of(second), epoch_of(third)], "UTC")
+                .unwrap(),
+            expected,
+            "{first} -> {second}"
+        );
+    }
+    // Quarterly/year-end anchors and every weekly anchor weekday.
+    assert_eq!(
+        compute_infer_frequency(
+            &[
+                epoch_of("2023-01-31"),
+                epoch_of("2024-01-31"),
+                epoch_of("2025-01-31")
+            ],
+            "UTC"
+        )
+        .unwrap(),
+        "YE-JAN"
+    );
+    let weekly_labels = [
+        "W-MON", "W-TUE", "W-WED", "W-THU", "W-FRI", "W-SAT", "W-SUN",
+    ];
+    for (index, expected) in weekly_labels.iter().enumerate() {
+        let start = epoch_of("2024-01-01") + i64::try_from(index).unwrap_or(0) * 86_400_000;
+        assert_eq!(
+            compute_infer_frequency(
+                &[start, start + 7 * 86_400_000, start + 14 * 86_400_000],
+                "UTC"
+            )
+            .unwrap(),
+            *expected
+        );
+    }
+    // Two-business-day step with Friday-start weekend evidence.
+    let two_b = [
+        epoch_of("2024-03-04"),
+        epoch_of("2024-03-06"),
+        epoch_of("2024-03-08"),
+        epoch_of("2024-03-12"),
+    ];
+    assert_eq!(compute_infer_frequency(&two_b, "UTC").unwrap(), "2B");
+    // Fixed sub-daily labels through the public inference.
+    assert_eq!(compute_infer_frequency(&[0, 1, 2], "UTC").unwrap(), "ms");
+    assert_eq!(
+        compute_infer_frequency(&[0, 1_000, 2_000], "UTC").unwrap(),
+        "s"
+    );
+    assert_eq!(
+        compute_infer_frequency(&[0, 60_000, 120_000], "UTC").unwrap(),
+        "min"
+    );
+    assert_eq!(
+        compute_infer_frequency(&[0, 90_000, 180_000], "UTC").unwrap(),
+        "90s"
+    );
+    // Malformed digit fields in every position, bad offsets, shapes.
+    for bad in [
+        "20X4-01-01",
+        "2024-0X-01",
+        "2024-01-0X",
+        "2024-01-01T0X:00",
+        "2024-01-01T12:0X",
+        "2024-01-01T12:00:0X",
+        "2024-01-01T12:00:00+2400",
+        "2024-01-01T12:00:00+05:99",
+        "2024-01-01T12:00:00+5",
+        "2024-01-01X12:00",
+        "2024-01-01T12",
+        "2024-01-01T12:00:00.",
+        "2024-01-01T12:00:",
+        "2024-01-01T12:00:5",
+        "2024-01-01T12:00:00+05:3",
+    ] {
+        let error = compute_iso_timestamp_to_epoch_ms(bad).unwrap_err();
+        assert!(
+            matches!(error, SeriesError::InvalidDateTime { .. }),
+            "{bad:?} -> {error}"
+        );
+    }
+    // Compact ±HHMM offset and two-digit fraction parse correctly.
+    assert_eq!(
+        epoch_of("2024-01-01T12:00:00.12+0530"),
+        epoch_of("2024-01-01T06:30:00.120Z")
+    );
+}
+
+#[test]
+fn resample_inferred_month_end_flat_and_cap_branches() {
+    // Month-end lattice with February missing.
+    let stamps = [
+        epoch_of("2024-01-31"),
+        epoch_of("2024-03-31"),
+        epoch_of("2024-04-30"),
+    ];
+    let values = [0.0, 60.0, 90.0];
+    let done = compute_resample_onto_inferred_grid(
+        &stamps,
+        &values,
+        "UTC",
+        "interpolate",
+        "mean",
+        61 * 86_400_000,
+    )
+    .unwrap();
+    assert_eq!(
+        done.timestamps_ms,
+        vec![stamps[0], epoch_of("2024-02-29"), stamps[1], stamps[2]]
+    );
+    assert!((done.values[1] - 29.0).abs() < 1e-9, "{:?}", done.values);
+    let aggregate =
+        compute_resample_onto_inferred_grid(&stamps, &values, "UTC", "aggregate", "mean", 0)
+            .unwrap_err();
+    assert!(
+        matches!(aggregate, SeriesError::EmptyBucket { index: 1, .. }),
+        "{aggregate}"
+    );
+    // Flat bracketing segment returns the constant exactly.
+    let flat = compute_resample_onto_inferred_grid(
+        &[0, 3_600_000, 10_800_000],
+        &[5.0, 5.0, 5.0],
+        "UTC",
+        "interpolate",
+        "mean",
+        7_200_000,
+    )
+    .unwrap();
+    assert_eq!(flat.values, vec![5.0, 5.0, 5.0, 5.0]);
+    // A 1 ms lattice spanning 2,000,000 points hits the cap first.
+    let capped = compute_resample_onto_inferred_grid(
+        &[0, 1, 2_000_000],
+        &[1.0, 2.0, 3.0],
+        "UTC",
+        "aggregate",
+        "mean",
+        0,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(capped, SeriesError::TooManyPoints { .. }),
+        "{capped}"
+    );
+    let grid_capped = compute_business_day_grid(0, 2_000_000 * 86_400_000, "UTC").unwrap_err();
+    assert!(
+        matches!(grid_capped, SeriesError::TooManyPoints { .. }),
+        "{grid_capped}"
+    );
+}
+
+#[test]
+fn calendar_wrappers_ok_paths_run_natively() {
+    // Ok paths never construct a JsValue, so they run natively; the
+    // error paths are covered under WASM by the sweep/wasm tests.
+    let monthly = [1_704_067_200_000_i64, 1_706_745_600_000, 1_709_251_200_000];
+    let values = [10.0, 20.0, 30.0];
+    assert_eq!(infer_frequency_series(&monthly, "UTC").unwrap(), "MS");
+    assert!(has_regular_grid_series(&monthly, "UTC").unwrap());
+    assert_eq!(iso_timestamp_to_epoch_ms("2024-01-01").unwrap(), monthly[0]);
+    assert_eq!(
+        zoned_timestamp_to_epoch_ms("2024-03-11T00:00:00", "America/New_York").unwrap(),
+        1_710_129_600_000
+    );
+    assert_eq!(
+        epoch_ms_to_iso_timestamp(1_710_129_600_000, "America/New_York").unwrap(),
+        "2024-03-11T00:00:00-04:00"
+    );
+    assert_eq!(
+        business_day_grid_series(1_709_787_600_000, 1_710_302_400_000, "America/New_York").unwrap(),
+        vec![
+            1_709_787_600_000,
+            1_709_874_000_000,
+            1_710_129_600_000,
+            1_710_216_000_000
+        ]
+    );
+    assert_eq!(
+        resample_onto_inferred_grid_series(&monthly, &values, "UTC", "aggregate", "mean", 0)
+            .unwrap(),
+        values
     );
 }

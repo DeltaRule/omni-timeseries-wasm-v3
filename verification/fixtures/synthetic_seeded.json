@@ -98,6 +98,18 @@
       ]
     },
     {
+      "id": "has_regular_grid_irregular",
+      "operation": "has_regular_grid",
+      "zone": "UTC",
+      "expected": 0
+    },
+    {
+      "id": "infer_frequency_irregular_error",
+      "operation": "infer_frequency",
+      "zone": "UTC",
+      "expect_error": "irregular frequency"
+    },
+    {
       "id": "downsample_mean",
       "operation": "downsample",
       "start_ms": 1700000000000,

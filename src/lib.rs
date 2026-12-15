@@ -8,9 +8,15 @@
 //!
 //! The full contract is documented in `docs/data-contract.md`; in short:
 //!
-//! * The time axis is UTC epoch milliseconds (`i64`). There is no timezone,
-//!   calendar, leap-second, or inferred-frequency arithmetic anywhere:
-//!   durations are plain millisecond differences.
+//! * The time axis is UTC epoch milliseconds (`i64`). Durations are
+//!   plain millisecond differences; the additive calendar exports
+//!   (`infer_frequency_series`, `has_regular_grid_series`, ISO
+//!   parsing/formatting in explicit zones, `business_day_grid_series`,
+//!   `resample_onto_inferred_grid_series`; see
+//!   `docs/data-contract.md` §10.4) are the only place
+//!   timezone/calendar/DST arithmetic exists, under an explicit
+//!   `zone` argument with a deliberately small supported set (no
+//!   tz database, no leap-second representation).
 //! * Windows partition time as half-open intervals `[start_ms, end_ms)`:
 //!   inclusive start, exclusive end. A sample exactly at `end_ms` belongs
 //!   to the next window. The one documented exception is a trailing
@@ -33,8 +39,9 @@
 //!   lags and seasonal periods as *observation counts* (the
 //!   statsmodels convention), never as millisecond durations: the
 //!   validated timestamp axis still establishes order/uniqueness/
-//!   finiteness, but no cadence is inferred from millisecond spacing
-//!   (see `docs/data-contract.md`).
+//!   finiteness, and these exports do not infer a cadence internally
+//!   (the explicit §10.4 gate checks that assumption; see
+//!   `docs/data-contract.md`).
 //! * The feature exports (past-only lag features, time-windowed
 //!   rolling feature rows, differencing, dominant FFT period/power,
 //!   and univariate feature selection over a flat feature matrix)
@@ -118,7 +125,9 @@
 //! decision** (no hosted pipeline or GitHub Actions workflow exists
 //! in this repository; checks are local pre-commit hooks and manual
 //! commands only); no server/CLI/file I/O, streaming, or model
-//! persistence; no timezone/calendar/frequency inference; no
+//! persistence; no general IANA tz database, historical DST rules
+//! outside the stated eras, holiday calendars, or leap-second
+//! representation (the §10.4 supported zone set only); no
 //! NaN-as-missing, filling, deduplication, sorting, or multi-series
 //! alignment; no count-based rolling windows; no interpolation
 //! besides the explicit [`upsample_series_linear`] and no
@@ -182,7 +191,10 @@
 //!
 //! # Real-data sources and licences
 //!
-//! Golden fixtures use `AirPassengers` (R `datasets::AirPassengers` via
+//! Golden fixtures also include a generated `America/New_York`
+//! business-day fixture across the 2024 spring-forward transition
+//! (no external data), pinning the §10.4 calendar exports against
+//! pandas tz-aware references. Golden fixtures use `AirPassengers` (R `datasets::AirPassengers` via
 //! Rdatasets; GPL-3 redistribution terms recorded in the manifest),
 //! Mauna Loa monthly CO2 in ppm (NOAA GML; free public use with
 //! attribution/citation), yearly sunspots 1700–2008 (National
@@ -243,6 +255,7 @@
     )
 )]
 
+mod calendar;
 mod error;
 mod features;
 mod ffi;
@@ -254,14 +267,17 @@ mod stats;
 mod validation;
 
 pub use ffi::{
-    ar_forecast_series, augmented_dickey_fuller_series, autocorrelation_series, count_gaps_over_ms,
-    crate_version, descriptive_stats_series, differenced_series, dominant_fft_series,
-    downsample_series, feature_selection_series, holt_forecast_series,
-    holt_winters_forecast_series, lag_features_series, largest_gap_ms,
-    partial_autocorrelation_series, placeholder_count_in_window, placeholder_mean,
-    placeholder_summary, rolling_features_series, rolling_mean_series, rolling_std_series,
-    seasonal_decompose_series, seasonal_naive_forecast_series,
+    ar_forecast_series, augmented_dickey_fuller_series, autocorrelation_series,
+    business_day_grid_series, count_gaps_over_ms, crate_version, descriptive_stats_series,
+    differenced_series, dominant_fft_series, downsample_series, epoch_ms_to_iso_timestamp,
+    feature_selection_series, has_regular_grid_series, holt_forecast_series,
+    holt_winters_forecast_series, infer_frequency_series, iso_timestamp_to_epoch_ms,
+    lag_features_series, largest_gap_ms, partial_autocorrelation_series,
+    placeholder_count_in_window, placeholder_mean, placeholder_summary,
+    resample_onto_inferred_grid_series, rolling_features_series, rolling_mean_series,
+    rolling_std_series, seasonal_decompose_series, seasonal_naive_forecast_series,
     simple_exponential_smoothing_forecast_series, upsample_series_linear,
+    zoned_timestamp_to_epoch_ms,
 };
 
 #[cfg(test)]

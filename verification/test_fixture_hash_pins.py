@@ -49,13 +49,20 @@ FIXTURES_DIR = ROOT / "verification" / "fixtures"
 GENERATOR_PATH = ROOT / "verification" / "generate_fixtures.py"
 HARNESS_DOC = ROOT / "docs" / "verification-harness.md"
 
-ALL_DATASET_IDS = ["air_passengers", "mauna_loa_co2", "sunspots", "synthetic_seeded"]
+ALL_DATASET_IDS = [
+    "air_passengers",
+    "calendar_dst_business_day",
+    "mauna_loa_co2",
+    "sunspots",
+    "synthetic_seeded",
+]
 NETWORK_DATASET_IDS = ["air_passengers", "mauna_loa_co2"]
 LOADER_NAMES = {
     "air_passengers": "load_air_passengers",
     "mauna_loa_co2": "load_mauna_loa",
     "sunspots": "load_sunspots",
     "synthetic_seeded": "synthetic_series",
+    "calendar_dst_business_day": "calendar_dst_business_day_series",
 }
 
 
@@ -176,7 +183,12 @@ def test_generator_reference_adf_uses_result_object_without_warnings():
     # committed fixture expectations exactly.
     for dataset_id in ALL_DATASET_IDS:
         fixture = json.loads((FIXTURES_DIR / f"{dataset_id}.json").read_text())
-        case = next(c for c in fixture["cases"] if c["operation"] == "adf")
+        # The calendar fixture carries no ADF case (it is not a
+        # values-analytics series); skip fixtures without one.
+        adf_cases = [c for c in fixture["cases"] if c["operation"] == "adf"]
+        if not adf_cases:
+            continue
+        case = adf_cases[0]
         _, values = committed_series(dataset_id)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")

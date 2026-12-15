@@ -27,6 +27,15 @@
     },
     {
       "error_cases": 0,
+      "export": "business_day_grid_series",
+      "float_comparisons": 0,
+      "max_abs_error": 0.0,
+      "max_rel_error": null,
+      "operation": "business_day_grid",
+      "success_cases": 1
+    },
+    {
+      "error_cases": 0,
       "export": "count_gaps_over_ms",
       "float_comparisons": 0,
       "max_abs_error": 0.0,
@@ -78,6 +87,15 @@
       "max_rel_error": 3.510121462769834e-16,
       "operation": "downsample",
       "success_cases": 11
+    },
+    {
+      "error_cases": 0,
+      "export": "epoch_ms_to_iso_timestamp",
+      "float_comparisons": 0,
+      "max_abs_error": 0.0,
+      "max_rel_error": null,
+      "operation": "epoch_to_iso",
+      "success_cases": 1
     },
     {
       "error_cases": 0,
@@ -134,6 +152,33 @@
       "success_cases": 2
     },
     {
+      "error_cases": 0,
+      "export": "has_regular_grid_series",
+      "float_comparisons": 0,
+      "max_abs_error": 0.0,
+      "max_rel_error": null,
+      "operation": "has_regular_grid",
+      "success_cases": 5
+    },
+    {
+      "error_cases": 1,
+      "export": "infer_frequency_series",
+      "float_comparisons": 0,
+      "max_abs_error": 0.0,
+      "max_rel_error": null,
+      "operation": "infer_frequency",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 1,
+      "export": "iso_timestamp_to_epoch_ms",
+      "float_comparisons": 0,
+      "max_abs_error": 0.0,
+      "max_rel_error": null,
+      "operation": "iso_to_epoch_ms",
+      "success_cases": 1
+    },
+    {
       "error_cases": 4,
       "export": "lag_features_series",
       "float_comparisons": 10410,
@@ -168,6 +213,15 @@
       "max_rel_error": 1.2356245080697723e-11,
       "operation": "pacf",
       "success_cases": 4
+    },
+    {
+      "error_cases": 0,
+      "export": "resample_onto_inferred_grid_series",
+      "float_comparisons": 16,
+      "max_abs_error": 0.0,
+      "max_rel_error": 0.0,
+      "operation": "resample_inferred",
+      "success_cases": 2
     },
     {
       "error_cases": 0,
@@ -222,6 +276,15 @@
       "max_rel_error": 2.3890265519048916e-16,
       "operation": "upsample_linear",
       "success_cases": 4
+    },
+    {
+      "error_cases": 1,
+      "export": "zoned_timestamp_to_epoch_ms",
+      "float_comparisons": 0,
+      "max_abs_error": 0.0,
+      "max_rel_error": null,
+      "operation": "zoned_to_epoch_ms",
+      "success_cases": 1
     }
   ],
   "schema_version": 1,

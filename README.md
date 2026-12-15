@@ -15,7 +15,12 @@ seasonal decomposition) build on that contract, the feature exports
 FFT period/power, and univariate feature selection) extend it, and the
 prediction exports (seasonal-naive, simple exponential smoothing,
 Holt linear trend, Holt-Winters additive/multiplicative, and OLS
-AR(p)) complete the verified surface — all checked against
+AR(p)), and the calendar/frequency exports (deterministic frequency
+inference with an irregular-axis error, the regular-grid gate, ISO
+date-time parsing/formatting in explicit zones with DST rules for
+`UTC`/fixed offsets/`America/New_York`/`Europe/London`,
+business-day grids, and resampling onto an inferred grid) complete
+the verified surface — all checked against
 SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependency is
 `wasm-bindgen = "=0.2.130"` — no heavy dependencies are pulled in.
 
@@ -47,8 +52,9 @@ SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependen
   Checks run only locally: pre-commit hooks on the developer's own
   machine plus the manual commands below. Nothing runs them anywhere
   else.
-- Not a DataFrame/library clone: no labelled outputs, no calendar/
-  timezone/frequency inference, no NaN-as-missing, no silent
+- Not a DataFrame/library clone: no labelled outputs, no general
+  IANA tz database or holiday calendars (the §10.4 supported zone
+  set only), no NaN-as-missing, no silent
   sort/dedupe/fill (full unsupported list below and in
   [`docs/api-reference.md`](docs/api-reference.md) §5).
 - No automatic model/lag/order selection, no transforms/scaling
@@ -167,6 +173,13 @@ the `rlib`.
 | `holt_forecast_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `holt_winters_forecast_series` | `fn(&[i64], &[f64], u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, model: string): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `ar_forecast_series` | `fn(&[i64], &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, order: number, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
+| `infer_frequency_series` | `fn(&[i64], &str) -> Result<String, JsValue>` | `(timestamps_ms, zone: string): string` — pandas-style label or `IRREGULAR_FREQUENCY` |
+| `has_regular_grid_series` | `fn(&[i64], &str) -> Result<bool, JsValue>` | `(timestamps_ms, zone: string): boolean` — the regular-grid gate |
+| `iso_timestamp_to_epoch_ms` | `fn(&str) -> Result<i64, JsValue>` | `(text: string): bigint` — ISO text to epoch-ms (leap second `:60` rejected) |
+| `zoned_timestamp_to_epoch_ms` | `fn(&str, &str) -> Result<i64, JsValue>` | `(text: string, zone: string): bigint` — local wall time to epoch-ms (DST gap/overlap errors) |
+| `epoch_ms_to_iso_timestamp` | `fn(i64, &str) -> Result<String, JsValue>` | `(timestamp_ms: bigint, zone: string): string` |
+| `business_day_grid_series` | `fn(i64, i64, &str) -> Result<Vec<i64>, JsValue>` | `(start_ms: bigint, end_ms: bigint, zone: string): BigInt64Array` — Mon-Fri local midnights |
+| `resample_onto_inferred_grid_series` | `fn(&[i64], &[f64], &str, &str, &str, i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, zone, mode, aggregation, max_gap_ms: bigint): Float64Array` |
 
 Contract of the placeholder exports (the data-contract exports implement
 `docs/data-contract.md` directly):
@@ -259,11 +272,30 @@ Contract of the placeholder exports (the data-contract exports implement
   allocation per evaluation) and each smoother fit is bounded by a
   worst-case visit budget (`TooMuchWork` before optimising; see
   below).
+- Calendar/frequency exports (§10.4 of the contract): the only
+  exports that interpret calendar time, always under an explicit
+  `zone` (`"UTC"`, fixed offset, `"America/New_York"`, or
+  `"Europe/London"`; unknown IANA names error — no tz database is
+  embedded, and the arithmetic is hand-rolled Rust so native/WASM
+  behaviour cannot drift with a host JS engine). `infer_frequency_series`
+  labels only *complete* regular axes (pandas `inferred_freq`
+  spellings: AirPassengers/CO2 `MS`, sunspots `YS-JAN`, the
+  generated DST business-day fixture `B`); irregular/gappy axes
+  error `IRREGULAR_FREQUENCY`, never a guess.
+  `has_regular_grid_series` is the explicit gate for the
+  regular-grid assumption behind the observation-order exports
+  (which keep their signatures and do not check it internally).
+  `business_day_grid_series` emits zone-local Monday-Friday
+  midnights (23h/25h epoch spacing across DST, no holidays), and
+  `resample_onto_inferred_grid_series` reuses the §8 aggregate /
+  `max_gap_ms`-gated interpolate gap rules on the inferred lattice.
+  Leap seconds (`:60`) are rejected in ISO parsing, never smeared;
+  DST gap/overlap wall times are errors, never guessed folds.
 - Internal types (`SeriesError`, `SeriesSummary`, `Aggregation`,
   `ResampledSeries`, `DescriptiveStats`, `AdfRegression`, `AdfResult`,
   `SeasonalModel`, `SeasonalDecomposition`, `SelectionMethod`,
   `FeatureSelection`, `DominantFft`, `ForecastResult`,
-  `HoltWintersInitialState`, `Mt19937`, option parsing) are private
+  `HoltWintersInitialState`, `Mt19937`, `Zone`, `GridPattern`, option parsing) are private
   and never appear in the generated `.d.ts`; callers only see flat
   inputs and `Result`.
 
@@ -330,8 +362,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **220,795 bytes** (SHA-256
-`31428e21e248861d71f2bdf1253fea8e6546d015b2c9ec99e894115b202f737b`; the
+`time_series_wasm_v3_bg.wasm` is **259,645 bytes** (SHA-256
+`f42b73cb7a2d5b19098b8a5557bffe025ed7c7226648c1068afb6da0965e4911`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -343,12 +375,16 @@ Kraskov MI estimator with its MT19937 jitter replication), the
 work-budget checks, the prediction
 code (seasonal-naive, the exponential-smoothing recursions with the
 Nelder-Mead optimiser, and the OLS AR(p) recursions),
+the calendar/frequency code (`src/calendar.rs`: civil-date
+arithmetic, the supported-set DST rules, frequency inference, and
+inferred-grid resampling — hand-rolled, no new dependency),
 its error messages, the stable `[CODE]` error-code prefixes
 (now in `src/error.rs`), the mechanical split of the former
 single-file layout into focused modules (`src/error.rs`,
 `src/validation.rs`, `src/resampling.rs`, `src/stats.rs`,
 `src/special_functions.rs`, `src/features.rs`, `src/forecast.rs`,
-`src/ffi.rs`) — code motion only, generated `.d.ts` unchanged,
+`src/calendar.rs`, `src/ffi.rs`) — code motion only in that earlier
+step, generated `.d.ts` unchanged then,
 and the pedantic/nursery lint-subset cleanups
 (overflow-safe midpoints, redundant-closure removal, lossless casts)
 and the explicit-import expansion that removed the non-test lib's
@@ -534,7 +570,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **220,795 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **259,645 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -609,7 +645,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 25 exports — over 20,000 calls asserting `Ok` with
+all 32 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -717,6 +753,7 @@ normative copies in `verification/fixtures/*.json`):
 | `mauna_loa_co2` | 468 monthly mean CO₂ (ppm) at Mauna Loa, 1959–1997 | NOAA GML `co2_mm_mlo.txt` (early data via C. D. Keeling, Scripps) | Free public use with attribution/citation per the NOAA GML notice in the source header |
 | `sunspots` | 309 yearly sunspot numbers, 1700–2008 | National Geophysical Data Center via statsmodels (bundled, offline) | Public domain per the statsmodels dataset metadata |
 | `synthetic_seeded` | 23 irregular seeded points (not observed data; gap paths) | Generated by `verification/generate_fixtures.py` (`default_rng(42)`) | Generated for this project; no external data |
+| `calendar_dst_business_day` | 8 generated America/New_York business-day midnights across spring-forward, 2024-03-07…2024-03-18 | Generated by `verification/generate_fixtures.py` (`pandas.bdate_range`, offline) | Generated for this project; no external data |
 
 ## Licence and dataset attribution
 
@@ -726,10 +763,10 @@ normative copies in `verification/fixtures/*.json`):
   `Cargo.toml`). The canonical repository is
   <https://github.com/DeltaRule/omni-timeseries-wasm-v3> (matching the
   `repository` field in `Cargo.toml`).
-- **Bundled datasets keep their own terms.** The four datasets above
+- **Bundled datasets keep their own terms.** The five datasets above
   are **not** covered by the crate MIT licence. [`NOTICE`](NOTICE)
   attributes each one — `air_passengers`, `mauna_loa_co2`,
-  `sunspots`, and `synthetic_seeded` — with its source name, source
+  `sunspots`, `synthetic_seeded`, and `calendar_dst_business_day` — with its source name, source
   URL, citation, retrieval method, and licence copied exactly from
   the normative manifest in `verification/fixtures/<id>.json`
   (the table above is a summary of those manifests); the CSV SHA-256
@@ -753,9 +790,13 @@ Everything in this list is unsupported by every export (full list:
 - No server/CLI/file, CSV or JSON I/O inside the crate, no
   streaming/incremental updates, no model persistence or returned
   fitted values/parameters/intervals.
-- No timezone/calendar/DST/leap-second/date-string handling and no
-  frequency/cadence inference; no count-based or centred rolling
-  windows; no interpolation kinds besides explicit linear, and no
+- No general IANA timezone database, historical DST rules outside
+  the stated eras, holiday calendars, or leap-second representation
+  (the §10.4 supported zone set only; `:60` errors); the
+  pre-existing epoch-ms exports still do no calendar or frequency
+  inference internally; no count-based or centred rolling
+  windows; no interpolation kinds besides explicit linear (and the
+  §10.4 inferred-grid interpolate mode), and no
   extrapolation, filling, deduplication, sorting, or multi-series
   alignment anywhere.
 - No `ddof=1`/`bias=False` variants, no ACF/PACF method options or
@@ -805,6 +846,14 @@ The load-bearing ones:
   golden splits, forecasts up to 7.8% apart at horizon 24). Metric
   windows are per-model documented constants, and a zero actual in
   the window errors MAPE instead of producing inf/NaN.
+
+- **Calendar/frequency**: inference labels only complete patterns
+  and errors `IRREGULAR_FREQUENCY` otherwise (pandas returns
+  `None`); zones are the embedded supported set with era bounds
+  (pandas/zoneinfo resolve any IANA name from tzdata);
+  business-day grids use a Monday-Friday mask with no holidays
+  (pandas `CustomBusinessDay` accepts holiday calendars); leap
+  seconds are rejected (pandas' parser agrees).
 
 ## Pre-commit (local only)
 

@@ -139,6 +139,12 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `InvalidForecastPeriod` | `INVALID_FORECAST_PERIOD` | Seasonal-naive period is zero or leaves no fitted observation. | Fixable input: pass `1 <= period < n`. |
 | `ZeroActualValue` | `ZERO_ACTUAL_VALUE` | A training actual in the metric window is zero, so MAPE is undefined. | Data-domain: exclude/handle zero actuals upstream or score without MAPE. |
 | `TooMuchWork` | `TOO_MUCH_WORK` | A deterministic work budget for a super-linear export was exceeded (export and units named in the message). | Budget/limit: split or downsample the series, or reduce lag/window/features, then retry. Checked before the heavy computation so the call fails fast instead of freezing. |
+| `IrregularFrequency` | `IRREGULAR_FREQUENCY` | Spacing is not one complete regular pattern (first breaking index in message), so no frequency can be inferred. | Data-domain: resample onto the inferred lattice / supply a regular axis; never a guessed label. |
+| `UnknownTimeZone` | `UNKNOWN_TIME_ZONE` | Zone argument is not `"UTC"`, a fixed offset, `"America/New_York"`, or `"Europe/London"`. | Fixable input: pass a supported zone; no tz database is embedded, so other IANA names are never guessed. |
+| `InvalidDateTime` | `INVALID_DATE_TIME` | ISO text malformed/out of range, leap second `:60`, offset in zoned text, or a DST-zone year outside the supported era (reason in message). | Fixable input: correct the text/zone; leap seconds are rejected, never smeared. |
+| `AmbiguousLocalTime` | `AMBIGUOUS_LOCAL_TIME` | Local wall time occurs twice at a fall-back DST transition. | Fixable input: pass the instant with an explicit UTC offset (`iso_timestamp_to_epoch_ms`) instead of guessing a fold. |
+| `NonexistentLocalTime` | `NONEXISTENT_LOCAL_TIME` | Local wall time is skipped at a spring-forward DST transition. | Fixable input: choose a wall time that exists in the zone (or give an offset). |
+| `UnknownResampleMode` | `UNKNOWN_RESAMPLE_MODE` | Resample-onto-inferred-grid mode string not recognised. | Fixable input: pass `"aggregate"` or `"interpolate"`. |
 
 ## 2. Exported functions
 
@@ -299,6 +305,26 @@ flaking on small shapes. The table above is the historical
 2026-12-15 single-run record kept for the pre/post-optimisation
 comparison; the baseline supersedes it as the reproducible one.
 
+### 2.7 Calendar/frequency exports (contract §10.4)
+
+Existing epoch-ms exports keep their signatures and defaults
+unchanged; these are additive, explicit-opt-in calls. `zone` below
+is trimmed, case-sensitive: `"UTC"`/`"Z"`, a fixed offset such as
+`"+05:30"`, `"America/New_York"` (2007-2099 DST era), or
+`"Europe/London"` (1996-2099); anything else errors
+`UNKNOWN_TIME_ZONE` (no tz database is embedded — see the §10.4
+decision for why the logic is Rust-side, not a JS `Intl` helper).
+
+| Export | Inputs | Output | Semantics |
+| --- | --- | --- | --- |
+| `infer_frequency_series` | timestamps + `zone` | `string` label | Complete-pattern only (`>= 3` points): `MS`/`ME`/`QS-JAN`/`YS-JAN`/`B`/`D`/`W-MON`/`h`/`15min`/...; irregular or gappy axes error `IRREGULAR_FREQUENCY` (never guessed) |
+| `has_regular_grid_series` | timestamps + `zone` | `boolean` | `true` iff inference would succeed — the explicit regular-grid gate for observation-order exports |
+| `iso_timestamp_to_epoch_ms` | `text: string` | `bigint` epoch-ms | `YYYY-MM-DD[THH:MM[:SS[.fff]][Z\|±HH:MM]]`; naive = UTC; leap second `:60` rejected |
+| `zoned_timestamp_to_epoch_ms` | `text` (no offset) + `zone` | `bigint` epoch-ms | Local wall time in `zone`; DST gap/overlap are `NONEXISTENT_LOCAL_TIME`/`AMBIGUOUS_LOCAL_TIME` errors |
+| `epoch_ms_to_iso_timestamp` | `timestamp_ms: bigint` + `zone` | `string` | ISO in `zone` with the offset in effect (`Z` for UTC) |
+| `business_day_grid_series` | `start_ms`, `end_ms` (`bigint`) + `zone` | `BigInt64Array` | Zone-local Mon-Fri midnights in `[start_ms, end_ms)`; no holidays; empty array when none |
+| `resample_onto_inferred_grid_series` | series + `zone` + `mode` + `aggregation` + `max_gap_ms` | `Float64Array` | `"aggregate"` = per-lattice-bucket aggregation, empty bucket atomic error; `"interpolate"` = linear on lattice points, `max_gap_ms` gate; both reuse the §8 gap rules |
+
 ## 3. Per-function Python reference and tolerances
 
 Golden fixtures (`verification/fixtures/`) store Python-computed
@@ -322,6 +348,11 @@ results (counts, gaps, timestamps, rankings, indices) are compared
 | `rolling_mean_series` | Generator: NumPy searchsorted trailing windows. Pytest: pandas time-based `rolling(window=Timedelta, min_periods=1)` | Global |
 | `downsample_series` | Generator: explicit per-bucket NumPy aggregation. Pytest: pandas `resample(closed="left", label="left", origin=start)` restricted to `[start, end)` | Global |
 | `upsample_series_linear` | Generator: `numpy.interp`. Pytest: SciPy `interp1d(kind="linear")` | Global |
+| `infer_frequency_series` / `has_regular_grid_series` | pandas `DatetimeIndex.inferred_freq` (generator and pytest, in `zone`) | Exact (string/boolean) |
+| `iso_timestamp_to_epoch_ms` / `zoned_timestamp_to_epoch_ms` | pandas `Timestamp` parsing / `tz_localize(zone)` | Exact (integer ms) |
+| `epoch_ms_to_iso_timestamp` | pandas `Timestamp.tz_convert(zone).isoformat()` | Exact (string) |
+| `business_day_grid_series` | pandas `bdate_range` (`CustomBusinessDay` mask) in `zone`, filtered to `[start, end)` | Exact (integer ms) |
+| `resample_onto_inferred_grid_series` | pandas inferred-freq `date_range` lattice + per-bucket mean / `numpy.interp` (generator and pytest) | Global (interpolate); exact grid timestamps |
 | `descriptive_stats_series` | SciPy `scipy.stats.skew`/`kurtosis` (defaults: `bias=True`, Fisher) + NumPy population std/sum/min/max/mean | Global |
 | `rolling_std_series` | pandas `rolling(...).std(ddof=0)` over the time window; NumPy direct moments in the generator | Global |
 | `autocorrelation_series` | statsmodels `acf(adjusted=False)` (pytest FFT path vs generator direct formula) | Global |
@@ -369,6 +400,7 @@ README "Licence and dataset attribution"); the crate's MIT licence
 | `mauna_loa_co2` | 468 monthly mean CO₂ values (ppm) at Mauna Loa, 1959-01-01…1997-12-01, month-start timestamps | NOAA Global Monitoring Laboratory monthly file `co2_mm_mlo.txt` (early data via C. D. Keeling, Scripps) | Free public use with attribution/citation per the NOAA GML data-use notice in the source header |
 | `sunspots` | 309 yearly sunspot numbers, 1700-01-01…2008-01-01, 1-January timestamps (negative epoch-ms before 1970) | National Geophysical Data Center, bundled with statsmodels (`datasets.sunspots`, loaded offline) | Public domain, per the statsmodels dataset metadata |
 | `synthetic_seeded` | 23 irregular points — deliberately **not** observed data; exercises irregular spacing and the large-gap paths | Generated by `verification/generate_fixtures.py`: `numpy.random.default_rng(42)`, increments/values per the manifest, indices 11–13 dropped for the gap | Generated for this project; no external data |
+| `calendar_dst_business_day` | 8 generated `America/New_York` business-day midnights (2024-03-07…2024-03-18) across spring-forward, with literal index-point values `[3, 5, 4, 7, 6, 8, 9, 11]` | Generated by `verification/generate_fixtures.py` (`pandas.bdate_range(..., tz="America/New_York")`, offline) | Generated for this project; no external data |
 
 ## 5. Unsupported features (explicit)
 
@@ -400,7 +432,8 @@ needs a contract change first.
   fill, no interpolation except the explicit
   `upsample_series_linear`, no extrapolation in any export).
 - No deduplication, sorting, merging/joining/concatenation/alignment
-  of multiple series, or resampling onto an inferred grid. One series
+  of multiple series. (Resampling onto an inferred grid *is*
+  supported as the explicit §10.4 export.) One series
   per call (except the flat feature matrix of
   `feature_selection_series`).
 - No count-based rolling windows, no centred/forward rolling windows,
@@ -418,8 +451,8 @@ needs a contract change first.
   no custom exogenous regressors; lag and regression are explicit.
   No other unit-root/stationarity tests (KPSS, Phillips-Perron, …).
 - Seasonal decomposition: centred two-sided filter only (no one-sided
-  filter, no `extrapolate_trend`), period never inferred from an
-  index frequency, models additive/multiplicative only.
+  filter, no `extrapolate_trend`), period never auto-filled from an
+  inferred frequency (`seasonal_decompose_series` still takes an explicit period), models additive/multiplicative only.
 - Features: contiguous past-only lags `1..=max_lag` only (no lead/
   future features, no calendar/time features, no scaling/encoding);
   the rolling-feature column set is fixed (no custom window
@@ -474,6 +507,7 @@ options so every output is finite and reproducible:
 | AR estimation | Conditional OLS (`AutoReg`'s estimator), exact at 1e-6 → `ARIMA(p,0,0)` Kalman-filter MLE over all observations (train RMSE within 0.2% on golden splits, 24-step forecasts up to 7.8% apart — metric comparability, not parity) |
 | Forecast metric windows / MAPE | Per-model documented fitted windows; zero actual errors the call → statsmodels returns length-`n` `fittedvalues` (incl. trivial initial-state rows); library MAPE recipes produce inf/NaN at zero actuals |
 | Labelled results | Flat arrays with contractual alignment; timestamps reconstructed by the caller → pandas/statsmodels return labelled `Series`/`DataFrame` carrying the index |
+| Calendar/frequency inference | Explicit `zone` argument, supported-set-only DST rules with era bounds, complete-pattern inference or `IRREGULAR_FREQUENCY` error, Monday-Friday-only business mask, leap-second `:60` rejected → pandas resolves any IANA zone from tzdata, infers freq returning `None` (no error), and `CustomBusinessDay` accepts holidays/weekmasks |
 
 ## 7. Verification results (summary)
 
