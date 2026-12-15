@@ -1,0 +1,103 @@
+# GitHub Pages-ready site (`site/`)
+
+A Vite + React + TypeScript showcase for every export of
+`time-series-wasm-v3`, built with shadcn/ui building blocks
+(`src/components/ui/`, configured by `components.json`) and Recharts
+graphs (`src/components/Charts.tsx`). It is separate from the
+dependency-free `demo/` page: the demo proves the raw exports with no
+framework at all, while this site is the full showcase.
+
+**GitHub Pages is not set up here, deliberately.** Nothing in this
+repository enables Pages or adds a hosting workflow (the project has
+no hosted CI/CD by owner decision — see the root README). What this
+directory provides is the *ready-to-host directory*: the build output
+at **`site/dist/`**, a self-contained static site (Vite bundle, the
+`wasm-pack --target web` package under `wasm/`, the existing fixture
+datasets under `data/`, a `.nojekyll` marker, and the licence files)
+with a relative asset base (`base: "./"` in `vite.config.ts`), so it
+works from a GitHub Pages repository sub-path
+(`owner.github.io/repo/`) as well as from a domain root. When the
+owner chooses to host it, publishing `site/dist/` — with a
+`deploy-pages` Actions upload or any static host — is the only step
+left.
+
+## Build and serve
+
+```sh
+./site/build.sh                                     # wasm-pack + prepare data + coverage check + tests + Vite build -> site/dist/
+python3 -m http.server 8000 --directory site/dist   # serve the hostable directory
+# open http://localhost:8000/
+```
+
+`site/build.sh` runs, in order: `wasm-pack build --release --locked
+--target web` into `site/public/wasm/`, `node
+site/scripts/prepare-data.mjs` (copies every existing
+`verification/fixtures/*.csv` into `site/public/data/` with a
+generated `datasets.json` manifest, plus the root `LICENSE`/`NOTICE`),
+`node site/scripts/check-wasm-coverage.mjs`, `npm ci` on first run
+(pinned by `site/package-lock.json`), the site unit tests
+(`npm test`, Vitest), the TypeScript type-check, and the Vite
+production build into `site/dist/`.
+
+For development, after one `./site/build.sh` (which builds the WASM
+package the page loads from `public/wasm/`):
+
+```sh
+npm --prefix site run dev        # prepare-data hook runs first, then Vite dev server
+npm --prefix site test           # Vitest unit tests (CSV parser, pipeline, showcase)
+npm --prefix site run typecheck  # tsc --noEmit
+node site/scripts/check-wasm-coverage.mjs   # every WASM export showcased + called?
+node --test site/scripts/check-wasm-coverage.test.mjs
+```
+
+`site/dist/`, `site/node_modules/`, `site/public/wasm/` and the copied
+datasets are gitignored build output; regenerate them with
+`./site/build.sh`.
+
+## What the page does
+
+- **Drop in a CSV.** Drag & drop (or pick) any CSV with a timestamp
+  header (`timestamp_ms`, `date`, `time`, …; epoch-ms, epoch-seconds
+  with a `_s` header, or ISO date/date-time text parsed through the
+  WASM `iso_timestamp_to_epoch_ms` export) plus one or more numeric
+  value columns. Rows may be unsorted, duplicated or contain missing
+  markers (`NA`, empty cells): the pipeline sorts/de-duplicates
+  explicitly through `sort_series`/`deduplicate_series` and fills
+  missing samples through `interpolate_series`/`impute_series`,
+  reporting exactly what it did.
+- **Analyse, feature-select, predict, score.** Descriptive stats and
+  the ADF test, rolling mean/std, ACF/PACF, seasonal decomposition,
+  down/upsampling and the inferred-grid resample; past-only lag
+  features ranked by `feature_selection_series` (Pearson/Spearman/
+  F/MI selector); and a forecast model selector (all six forecast
+  variants) fitted on an 80% time split only, scored with held-out
+  MAE/RMSE/MAPE next to the WASM training metrics. Every number is
+  computed in the browser by the WASM module; one section failing
+  (e.g. `IRREGULAR_FREQUENCY` on an irregular axis) shows its caught
+  `[CODE]` error instead of breaking the page.
+- **Showcase all 41 WASM functions.** The *All WASM functions* tab
+  runs one live runner per export (`src/lib/showcase.ts`) against the
+  current dataset and renders its result, chart and/or table.
+- **Existing datasets.** The dataset selector offers the five
+  verified fixtures (AirPassengers, Mauna Loa CO₂, sunspots, the
+  seeded synthetic series, the generated DST business-day series)
+  copied from `verification/fixtures/` at build time — never
+  duplicated by hand. Their licences are in the root `NOTICE`.
+- **Graphs.** Recharts throughout: the series/rolling/forecast chart,
+  ACF/PACF and feature-score bars, seasonal and resampling charts,
+  and a chart on most showcase cards.
+
+## Pre-commit gates for the site
+
+Two local hooks in the root `.pre-commit-config.yaml` (stage
+`pre-commit`, `files:`-filtered to site/WASM changes):
+
+- `site-wasm-coverage` — fast and dependency-free (Node >= 20 stdlib):
+  `node site/scripts/check-wasm-coverage.mjs` parses the exports from
+  `src/ffi.rs` and fails the commit if any export loses its showcase
+  entry or its actual call site under `site/src/`.
+- `site-build` — `sh site/build.sh`: auto-builds the GitHub
+  Pages-ready `site/dist/` (WASM package, dataset preparation,
+  coverage check, Vitest suite, type-check, Vite build) whenever the
+  site or the WASM surface changes. First run installs the pinned
+  npm dependencies with `npm ci`.

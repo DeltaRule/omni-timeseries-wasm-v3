@@ -206,6 +206,24 @@ the browser-demo ticket and loaded before implementing the page in
   server during development. A keyboard pass uses native
   Tab/Enter/Space on the real controls.
 
+The GitHub Pages-ready site in `site/` (Vite + React + shadcn/ui +
+Recharts; see `site/README.md`) reuses the same skill, adapted to a
+framework stack instead of the demo's dependency-free page: semantic
+landmarks and a single `h1` in the React shell, a labelled
+drag-and-drop/file-picker control for dropped CSVs, score cards plus
+tables behind every chart (charts differ by dash pattern as well as
+colour, never colour alone), and an `aria-live` status line.
+`website-design`'s "dependency-light unless the project already has a
+framework" proviso is the parenthetical: the ticket explicitly
+requires Vite + shadcn building blocks, so the site pins its npm
+dependencies in `site/package-lock.json` while `demo/` keeps its
+no-npm constraint. Verification is the Vitest suite
+(`site/src/lib/*.test.ts`), the Node-stdlib WASM-coverage checker
+tests (`site/scripts/check-wasm-coverage.test.mjs`), the static
+Python gate (`verification/test_github_pages_site.py`), and the
+pre-commit `site-wasm-coverage`/`site-build` hooks, plus a manual
+serve-and-open pass over `site/dist/` (see `site/README.md`).
+
 `omni-skill-search "ui design review"` also returns `ui-design-review`,
 but it was **not** adopted for this change: that skill reviews rendered
 UI from screenshots, and the demo ticket only calls for it "if a visual

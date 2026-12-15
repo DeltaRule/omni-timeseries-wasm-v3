@@ -1,0 +1,818 @@
+// The function showcase: one live runner per exported WASM function
+// (all 41), each executed against the currently loaded cleaned series
+// when the page renders. The pre-commit `site-wasm-coverage` hook
+// (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
+// the `name: "<export>"` entries below, and verifies every export both
+// has a showcase entry here AND is actually called (`wasm.<name>(`)
+// from a non-test source file under site/src — so the showcase cannot
+// silently drift behind the Rust surface when an export is added.
+//
+// A runner that cannot run on the current dataset (too few samples, an
+// irregular axis, a constant series, a work budget) returns an error
+// result carrying the stable `[CODE]` prefix instead of throwing: the
+// card shows the caught code, which is itself the demonstration that
+// the boundary returns Result rather than aborting.
+import {
+  estimatePeriod,
+  forecastTrainCount,
+  medianGapMs,
+  type CleanSeries,
+} from "./pipeline";
+import { errorMessage, extractErrorCode, formatDateMs, formatNumber } from "./format";
+import type { TimeSeriesWasm } from "./wasm";
+
+export interface ChartPoint {
+  index: number;
+  label: string;
+  value: number;
+}
+
+export interface ChartSeries {
+  name: string;
+  dashed?: boolean;
+  data: ChartPoint[];
+}
+
+export interface ShowcaseContext {
+  wasm: TimeSeriesWasm;
+  timestamps: BigInt64Array;
+  values: Float64Array;
+  clean: CleanSeries;
+  period: number;
+  medianGap: bigint;
+}
+
+export interface ShowcaseResult {
+  name: string;
+  family: string;
+  blurb: string;
+  status: "ok" | "error";
+  summary: string;
+  code: string | null;
+  details?: { label: string; value: string }[];
+  series?: ChartSeries[];
+  table?: { head: string[]; rows: string[][] };
+}
+
+interface RunnerOutput {
+  summary: string;
+  details?: { label: string; value: string }[];
+  series?: ChartSeries[];
+  table?: { head: string[]; rows: string[][] };
+}
+
+export interface ShowcaseEntry {
+  name: string;
+  family: string;
+  blurb: string;
+  run: (ctx: ShowcaseContext) => RunnerOutput;
+}
+
+const MAX_CHART_POINTS = 240;
+
+function points(
+  values: readonly number[],
+  timestamps?: readonly bigint[],
+  offset = 0,
+): ChartPoint[] {
+  const stride = Math.max(1, Math.floor(values.length / MAX_CHART_POINTS));
+  const out: ChartPoint[] = [];
+  for (let i = 0; i < values.length; i += stride) {
+    const index = offset + i;
+    out.push({
+      index,
+      label: timestamps?.[index] !== undefined ? formatDateMs(timestamps[index] as bigint) : String(index),
+      value: values[i] as number,
+    });
+  }
+  return out;
+}
+
+function series(
+  name: string,
+  values: readonly number[],
+  timestamps?: readonly bigint[],
+  offset = 0,
+  dashed = false,
+): ChartSeries {
+  return { name, dashed, data: points(values, timestamps, offset) };
+}
+
+function summarizeArray(label: string, values: readonly number[]): string {
+  if (values.length === 0) {
+    return `${label}: empty`;
+  }
+  const finite = [...values].filter((v) => Number.isFinite(v));
+  const min = Math.min(...finite);
+  const max = Math.max(...finite);
+  return (
+    `${label}: n=${values.length}, first=${formatNumber(values[0] as number)}, ` +
+    `last=${formatNumber(values[values.length - 1] as number)}, ` +
+    `min=${formatNumber(min)}, max=${formatNumber(max)}`
+  );
+}
+
+function labelledDetails(
+  labels: readonly string[],
+  values: readonly number[],
+  digits = 3,
+): { label: string; value: string }[] {
+  return labels.map((label, i) => ({
+    label,
+    value: formatNumber(values[i] as number, digits),
+  }));
+}
+
+function twoSeries(ctx: ShowcaseContext): {
+  timestamps: BigInt64Array;
+  values: Float64Array;
+  lengths: number[];
+  grid: BigInt64Array;
+  description: string;
+} {
+  const extra = ctx.clean.extraColumns[0];
+  if (extra && extra.values.length === ctx.values.length) {
+    return {
+      timestamps: BigInt64Array.from([...ctx.timestamps, ...ctx.timestamps]),
+      values: Float64Array.from([...ctx.values, ...extra.values]),
+      lengths: [ctx.values.length, extra.values.length],
+      grid: BigInt64Array.from(ctx.timestamps),
+      description: `primary column vs "${extra.name}" (same timestamps)`,
+    };
+  }
+  const n = ctx.values.length;
+  const bStart = Math.floor(n * 0.25);
+  const aEnd = Math.max(bStart + 1, Math.ceil(n * 0.75));
+  const aTs = ctx.timestamps.slice(0, aEnd);
+  const bTs = ctx.timestamps.slice(bStart);
+  return {
+    timestamps: BigInt64Array.from([...aTs, ...bTs]),
+    values: Float64Array.from([
+      ...ctx.values.slice(0, aEnd),
+      ...ctx.values.slice(bStart),
+    ]),
+    lengths: [aTs.length, bTs.length],
+    grid: BigInt64Array.from(bTs),
+    description:
+      "two overlapping time slices of the primary column (first 75% and last 75%)",
+  };
+}
+
+function tryZones<T>(
+  call: (zone: string) => T,
+): { value: T; zone: string } {
+  let lastError: unknown = null;
+  for (const zone of ["UTC", "America/New_York", "Europe/London"]) {
+    try {
+      return { value: call(zone), zone };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+function forecastSlice(ctx: ShowcaseContext, horizon = 12): {
+  trainTimestamps: BigInt64Array;
+  trainValues: Float64Array;
+  horizon: number;
+} {
+  const trainCount = forecastTrainCount(ctx.values.length);
+  return {
+    trainTimestamps: ctx.timestamps.slice(0, trainCount),
+    trainValues: ctx.values.slice(0, trainCount),
+    horizon,
+  };
+}
+
+function forecastSummary(raw: readonly number[], horizon: number): string {
+  const forecasts = raw.slice(0, horizon);
+  const [mae, rmse, mape] = raw.slice(horizon, horizon + 3);
+  return (
+    `${summarizeArray("forecasts", forecasts)}; training MAE=${formatNumber(mae as number)}, ` +
+    `RMSE=${formatNumber(rmse as number)}, MAPE=${formatNumber(mape as number)}%`
+  );
+}
+
+export const SHOWCASE_FAMILIES = [
+  "Identity & placeholders",
+  "Gaps, windows & resampling",
+  "Missing data",
+  "Statistics & decomposition",
+  "Features",
+  "Forecasts",
+  "Calendar & frequency",
+  "Multi-series",
+] as const;
+
+export const SHOWCASE: ShowcaseEntry[] = [
+  // --- Identity & placeholders -------------------------------------------
+  {
+    name: "crate_version",
+    family: "Identity & placeholders",
+    blurb: "Crate version string (CARGO_PKG_VERSION).",
+    run: (ctx) => ({
+      summary: ctx.wasm.crate_version(),
+    }),
+  },
+  {
+    name: "placeholder_summary",
+    family: "Identity & placeholders",
+    blurb: "count/start/end/mean/min/max summary string.",
+    run: (ctx) => ({
+      summary: ctx.wasm.placeholder_summary(ctx.timestamps, ctx.values, "summary"),
+    }),
+  },
+  {
+    name: "placeholder_mean",
+    family: "Identity & placeholders",
+    blurb: "Mean of an owned flat values array.",
+    run: (ctx) => ({
+      summary: `mean=${formatNumber(ctx.wasm.placeholder_mean([...ctx.values]), 6)}`,
+    }),
+  },
+  {
+    name: "placeholder_count_in_window",
+    family: "Identity & placeholders",
+    blurb: "Samples in the half-open window [first, midpoint).",
+    run: (ctx) => {
+      const mid = ctx.timestamps[Math.floor(ctx.timestamps.length / 2)] as bigint;
+      const count = ctx.wasm.placeholder_count_in_window(
+        ctx.timestamps,
+        ctx.timestamps[0] as bigint,
+        mid,
+      );
+      return { summary: `count in [first, midpoint) = ${count} of ${ctx.values.length}` };
+    },
+  },
+
+  // --- Gaps, windows & resampling -----------------------------------------
+  {
+    name: "largest_gap_ms",
+    family: "Gaps, windows & resampling",
+    blurb: "Largest gap between consecutive timestamps.",
+    run: (ctx) => ({
+      summary: `${String(ctx.wasm.largest_gap_ms(ctx.timestamps))}ms is the widest gap in this axis`,
+    }),
+  },
+  {
+    name: "count_gaps_over_ms",
+    family: "Gaps, windows & resampling",
+    blurb: "Gaps strictly greater than the median gap.",
+    run: (ctx) => ({
+      summary: `${ctx.wasm.count_gaps_over_ms(ctx.timestamps, ctx.medianGap)} gap(s) exceed the median gap of ${String(ctx.medianGap)}ms`,
+    }),
+  },
+  {
+    name: "rolling_mean_series",
+    family: "Gaps, windows & resampling",
+    blurb: "Trailing rolling mean over (t - 3×median gap, t].",
+    run: (ctx) => {
+      const window = ctx.medianGap > 0n ? ctx.medianGap * 3n : 1n;
+      const rolled = ctx.wasm.rolling_mean_series(ctx.timestamps, ctx.values, window);
+      return {
+        summary: summarizeArray("rolling mean", [...rolled]),
+        series: [
+          series("observed", [...ctx.values], [...ctx.timestamps]),
+          series("rolling mean", [...rolled], [...ctx.timestamps]),
+        ],
+      };
+    },
+  },
+  {
+    name: "downsample_series",
+    family: "Gaps, windows & resampling",
+    blurb: "Mean per 4×median-gap bucket (empty buckets are errors).",
+    run: (ctx) => {
+      const bucket = ctx.medianGap > 0n ? ctx.medianGap * 4n : 1n;
+      const end = (ctx.timestamps[ctx.timestamps.length - 1] as bigint) + (ctx.medianGap > 0n ? ctx.medianGap : 1n);
+      const out = ctx.wasm.downsample_series(ctx.timestamps, ctx.values, ctx.timestamps[0] as bigint, end, bucket, "mean");
+      return {
+        summary: summarizeArray("bucket means", [...out]),
+        series: [series("downsampled mean", [...out])],
+      };
+    },
+  },
+  {
+    name: "upsample_series_linear",
+    family: "Gaps, windows & resampling",
+    blurb: "Linear interpolation back onto the median-gap grid.",
+    run: (ctx) => {
+      const last = ctx.timestamps[ctx.timestamps.length - 1] as bigint;
+      const out = ctx.wasm.upsample_series_linear(
+        ctx.timestamps,
+        ctx.values,
+        ctx.timestamps[0] as bigint,
+        last,
+        ctx.medianGap > 0n ? ctx.medianGap : 1n,
+        ctx.wasm.largest_gap_ms(ctx.timestamps),
+      );
+      return {
+        summary: summarizeArray("upsampled (linear)", [...out]),
+        series: [series("upsampled linear", [...out])],
+      };
+    },
+  },
+
+  // --- Missing data --------------------------------------------------------
+  {
+    name: "impute_series",
+    family: "Missing data",
+    blurb: "Forward-fill an artificially holed copy (middle samples set NaN).",
+    run: (ctx) => {
+      const holed = Float64Array.from(ctx.values);
+      const mid = Math.floor(holed.length / 2);
+      holed[mid] = Number.NaN;
+      holed[mid + 1] = Number.NaN;
+      const filled = ctx.wasm.impute_series(ctx.timestamps, holed, "forward_fill");
+      return {
+        summary: `recovered holed samples ${formatNumber(filled[mid] as number)} and ${formatNumber(filled[mid + 1] as number)} (originals ${formatNumber(ctx.values[mid] as number)}, ${formatNumber(ctx.values[mid + 1] as number)})`,
+        series: [
+          series("original", [...ctx.values], [...ctx.timestamps]),
+          series("forward-filled", [...filled], [...ctx.timestamps]),
+        ],
+      };
+    },
+  },
+  {
+    name: "interpolate_series",
+    family: "Missing data",
+    blurb: "Linear interpolation of an artificially holed copy.",
+    run: (ctx) => {
+      const holed = Float64Array.from(ctx.values);
+      const mid = Math.floor(holed.length / 2);
+      holed[mid] = Number.NaN;
+      holed[mid + 1] = Number.NaN;
+      // The gate must cover the bracket around the two holed samples.
+      const bracket =
+        mid - 1 >= 0 && mid + 2 < ctx.timestamps.length
+          ? (ctx.timestamps[mid + 2] as bigint) - (ctx.timestamps[mid - 1] as bigint)
+          : ctx.wasm.largest_gap_ms(ctx.timestamps);
+      const filled = ctx.wasm.interpolate_series(
+        ctx.timestamps,
+        holed,
+        "linear",
+        bracket,
+      );
+      return {
+        summary: `${summarizeArray("interpolated copy", [...filled])}; recovered ${formatNumber(filled[mid] as number)}, ${formatNumber(filled[mid + 1] as number)}`,
+        series: [series("interpolated", [...filled], [...ctx.timestamps])],
+      };
+    },
+  },
+  {
+    name: "upsample_series",
+    family: "Missing data",
+    blurb: "Nearest-neighbour upsampling onto the median-gap grid.",
+    run: (ctx) => {
+      const last = ctx.timestamps[ctx.timestamps.length - 1] as bigint;
+      const out = ctx.wasm.upsample_series(
+        ctx.timestamps,
+        ctx.values,
+        ctx.timestamps[0] as bigint,
+        last,
+        ctx.medianGap > 0n ? ctx.medianGap : 1n,
+        ctx.wasm.largest_gap_ms(ctx.timestamps),
+        "nearest",
+      );
+      return {
+        summary: summarizeArray("upsampled (nearest)", [...out]),
+        series: [series("upsampled nearest", [...out])],
+      };
+    },
+  },
+
+  // --- Statistics & decomposition ------------------------------------------
+  {
+    name: "descriptive_stats_series",
+    family: "Statistics & decomposition",
+    blurb: "Population moments matching SciPy defaults.",
+    run: (ctx) => ({
+      summary: "Population moments over the cleaned series.",
+      details: labelledDetails(
+        ["count", "sum", "min", "max", "mean", "std", "skew", "kurtosis excess"],
+        [...ctx.wasm.descriptive_stats_series(ctx.timestamps, ctx.values)],
+      ),
+    }),
+  },
+  {
+    name: "rolling_std_series",
+    family: "Statistics & decomposition",
+    blurb: "Trailing rolling population std over (t - 3×median gap, t].",
+    run: (ctx) => {
+      const window = ctx.medianGap > 0n ? ctx.medianGap * 3n : 1n;
+      const out = ctx.wasm.rolling_std_series(ctx.timestamps, ctx.values, window);
+      return {
+        summary: summarizeArray("rolling std", [...out]),
+        series: [series("rolling std", [...out], [...ctx.timestamps])],
+      };
+    },
+  },
+  {
+    name: "autocorrelation_series",
+    family: "Statistics & decomposition",
+    blurb: "ACF (adjusted=False) at observation lags 0..20.",
+    run: (ctx) => {
+      const maxLag = Math.min(20, Math.max(0, ctx.values.length - 1));
+      const acf = [...ctx.wasm.autocorrelation_series(ctx.timestamps, ctx.values, maxLag)];
+      return {
+        summary: `lag-1 ACF = ${formatNumber(acf[1] ?? Number.NaN)}`,
+        series: [series("ACF", acf)],
+      };
+    },
+  },
+  {
+    name: "partial_autocorrelation_series",
+    family: "Statistics & decomposition",
+    blurb: "PACF (ywadjusted) at observation lags 0..20.",
+    run: (ctx) => {
+      const maxLag = Math.min(20, Math.floor(ctx.values.length / 2));
+      const pacf = [...ctx.wasm.partial_autocorrelation_series(ctx.timestamps, ctx.values, maxLag)];
+      return {
+        summary: `lag-1 PACF = ${formatNumber(pacf[1] ?? Number.NaN)}`,
+        series: [series("PACF", pacf)],
+      };
+    },
+  },
+  {
+    name: "augmented_dickey_fuller_series",
+    family: "Statistics & decomposition",
+    blurb: "ADF unit-root test, lag 4, regression \"c\" (MacKinnon p).",
+    run: (ctx) => ({
+      summary: "Unit-root test (null: non-stationary).",
+      details: labelledDetails(
+        ["statistic", "p-value", "critical 1%", "critical 5%", "critical 10%"],
+        [...ctx.wasm.augmented_dickey_fuller_series(ctx.timestamps, ctx.values, Math.min(4, Math.max(0, ctx.values.length - 3)), "c")],
+      ),
+    }),
+  },
+  {
+    name: "seasonal_decompose_series",
+    family: "Statistics & decomposition",
+    blurb: "Classical additive decomposition at the estimated period.",
+    run: (ctx) => {
+      const raw = [...ctx.wasm.seasonal_decompose_series(ctx.timestamps, ctx.values, ctx.period, "additive")];
+      const n = ctx.values.length;
+      const filterLength = ctx.period % 2 === 0 ? ctx.period + 1 : ctx.period;
+      const offset = Math.floor(filterLength / 2);
+      const trend = raw.slice(n, n + (n - filterLength + 1));
+      return {
+        summary: `period=${ctx.period}; trend/resid start at index ${offset} (statsmodels NaN edges omitted)`,
+        series: [
+          series("trend", trend, [...ctx.timestamps], offset),
+          series("seasonal", raw.slice(0, n), [...ctx.timestamps]),
+        ],
+      };
+    },
+  },
+
+  // --- Features --------------------------------------------------------------
+  {
+    name: "lag_features_series",
+    family: "Features",
+    blurb: "Past-only lag matrix (lags 1..12) aligned to its targets.",
+    run: (ctx) => {
+      const maxLag = Math.min(12, Math.max(1, ctx.values.length - 1));
+      const matrix = [...ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag)];
+      const rows = ctx.values.length - maxLag;
+      const head = [0, 1, 2].map((r) => matrix.slice(r * maxLag, r * maxLag + Math.min(3, maxLag)).map((v) => formatNumber(v)).join(", "));
+      return {
+        summary: `${rows} rows × ${maxLag} lags; first rows (lag1,lag2,lag3): ${head.join(" | ")}`,
+      };
+    },
+  },
+  {
+    name: "differenced_series",
+    family: "Features",
+    blurb: "Lag-1 differences x_t - x_{t-1}.",
+    run: (ctx) => {
+      const out = [...ctx.wasm.differenced_series(ctx.timestamps, ctx.values, 1)];
+      return {
+        summary: summarizeArray("differences", out),
+        series: [series("differenced (lag 1)", out, [...ctx.timestamps], 1)],
+      };
+    },
+  },
+  {
+    name: "rolling_features_series",
+    family: "Features",
+    blurb: "Per-sample [mean,std,min,max,median,slope,autocorr1] rows.",
+    run: (ctx) => {
+      const window = ctx.medianGap > 0n ? ctx.medianGap * 3n : 1n;
+      const flat = [...ctx.wasm.rolling_features_series(ctx.timestamps, ctx.values, window)];
+      const rows: string[][] = [];
+      for (let i = 0; i < Math.min(5, ctx.values.length); i += 1) {
+        rows.push(flat.slice(i * 7, i * 7 + 7).map((v) => formatNumber(v)));
+      }
+      return {
+        summary: `${fmtRowsCount(ctx.values.length)} rolling-feature rows × 7 columns`,
+        table: {
+          head: ["mean", "std", "min", "max", "median", "slope", "ac1"],
+          rows,
+        },
+      };
+    },
+  },
+  {
+    name: "dominant_fft_series",
+    family: "Features",
+    blurb: "Dominant non-DC periodogram bin (Bluestein FFT above 1024).",
+    run: (ctx) => ({
+      summary: "Largest raw periodogram power over non-DC bins.",
+      details: labelledDetails(
+        ["period (samples)", "power", "bin index", "frequency"],
+        [...ctx.wasm.dominant_fft_series(ctx.timestamps, ctx.values)],
+      ),
+    }),
+  },
+  {
+    name: "feature_selection_series",
+    family: "Features",
+    blurb: "Pearson ranking of the lag-1..12 columns against their target.",
+    run: (ctx) => {
+      const maxLag = Math.min(12, Math.max(1, ctx.values.length - 2));
+      const matrix = ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag);
+      const raw = [...ctx.wasm.feature_selection_series(matrix, ctx.values.slice(maxLag), maxLag, "pearson")];
+      const scores = raw.slice(0, maxLag);
+      const ranking = raw.slice(maxLag);
+      return {
+        summary: `best lag = ${formatNumber((ranking[0] as number) + 1, 0)} (score ${formatNumber(scores[ranking[0] as number] as number)})`,
+        series: [
+          series(
+            "Pearson score by lag",
+            scores,
+          ),
+        ],
+        table: {
+          head: ["Rank", "Feature", "Score"],
+          rows: ranking.slice(0, 5).map((featureIndex, i) => [
+            String(i + 1),
+            `lag ${featureIndex + 1}`,
+            formatNumber(scores[featureIndex] as number),
+          ]),
+        },
+      };
+    },
+  },
+
+  // --- Forecasts -------------------------------------------------------------
+  {
+    name: "seasonal_naive_forecast_series",
+    family: "Forecasts",
+    blurb: "Seasonal-naive 12-step forecast fitted on the 80% train slice.",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const raw = [...ctx.wasm.seasonal_naive_forecast_series(slice.trainTimestamps, slice.trainValues, ctx.period, slice.horizon)];
+      return { summary: forecastSummary(raw, slice.horizon) };
+    },
+  },
+  {
+    name: "simple_exponential_smoothing_forecast_series",
+    family: "Forecasts",
+    blurb: "SES 12-step forecast fitted on the 80% train slice.",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const raw = [...ctx.wasm.simple_exponential_smoothing_forecast_series(slice.trainTimestamps, slice.trainValues, slice.horizon)];
+      return { summary: forecastSummary(raw, slice.horizon) };
+    },
+  },
+  {
+    name: "holt_forecast_series",
+    family: "Forecasts",
+    blurb: "Holt linear-trend 12-step forecast on the train slice.",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const raw = [...ctx.wasm.holt_forecast_series(slice.trainTimestamps, slice.trainValues, slice.horizon)];
+      return { summary: forecastSummary(raw, slice.horizon) };
+    },
+  },
+  {
+    name: "holt_winters_forecast_series",
+    family: "Forecasts",
+    blurb: "Holt-Winters additive 12-step forecast on the train slice.",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const raw = [...ctx.wasm.holt_winters_forecast_series(slice.trainTimestamps, slice.trainValues, ctx.period, slice.horizon, "additive")];
+      return { summary: forecastSummary(raw, slice.horizon) };
+    },
+  },
+  {
+    name: "ar_forecast_series",
+    family: "Forecasts",
+    blurb: "AR(3) by conditional OLS, 12-step forecast on the train slice.",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const raw = [...ctx.wasm.ar_forecast_series(slice.trainTimestamps, slice.trainValues, 3, slice.horizon)];
+      return { summary: forecastSummary(raw, slice.horizon) };
+    },
+  },
+
+  // --- Calendar & frequency --------------------------------------------------
+  {
+    name: "infer_frequency_series",
+    family: "Calendar & frequency",
+    blurb: "pandas-style frequency label, or an IRREGULAR_FREQUENCY error.",
+    run: (ctx) => {
+      const { value, zone } = tryZones((z) => ctx.wasm.infer_frequency_series(ctx.timestamps, z));
+      return { summary: `frequency "${value}" (zone ${zone})` };
+    },
+  },
+  {
+    name: "has_regular_grid_series",
+    family: "Calendar & frequency",
+    blurb: "The regular-grid gate over the observation-order exports.",
+    run: (ctx) => ({
+      summary: `regular grid in UTC: ${ctx.wasm.has_regular_grid_series(ctx.timestamps, "UTC")}`,
+    }),
+  },
+  {
+    name: "iso_timestamp_to_epoch_ms",
+    family: "Calendar & frequency",
+    blurb: "ISO text of the first sample parsed back to epoch-ms.",
+    run: (ctx) => {
+      const first = ctx.timestamps[0] as bigint;
+      const text = new Date(Number(first)).toISOString();
+      const parsed = ctx.wasm.iso_timestamp_to_epoch_ms(text);
+      return { summary: `"${text}" -> ${String(parsed)}ms (round-trip diff ${String(parsed - first)}ms)` };
+    },
+  },
+  {
+    name: "zoned_timestamp_to_epoch_ms",
+    family: "Calendar & frequency",
+    blurb: "Zone-local wall time (no offset) parsed in UTC.",
+    run: (ctx) => {
+      const first = ctx.timestamps[0] as bigint;
+      const wall = new Date(Number(first)).toISOString().replace("Z", "");
+      const parsed = ctx.wasm.zoned_timestamp_to_epoch_ms(wall, "UTC");
+      return { summary: `"${wall}" in UTC -> ${String(parsed)}ms (diff ${String(parsed - first)}ms)` };
+    },
+  },
+  {
+    name: "epoch_ms_to_iso_timestamp",
+    family: "Calendar & frequency",
+    blurb: "First sample formatted as ISO in an explicit zone.",
+    run: (ctx) => {
+      const first = ctx.timestamps[0] as bigint;
+      const { value, zone } = tryZones((z) => ctx.wasm.epoch_ms_to_iso_timestamp(first, z));
+      return { summary: `${String(first)}ms -> "${value}" (zone ${zone})` };
+    },
+  },
+  {
+    name: "business_day_grid_series",
+    family: "Calendar & frequency",
+    blurb: "Mon–Fri midnights in the 31 days after the first sample (UTC).",
+    run: (ctx) => {
+      const first = ctx.timestamps[0] as bigint;
+      const grid = ctx.wasm.business_day_grid_series(first, first + 31n * 86_400_000n, "UTC");
+      return {
+        summary: `${grid.length} business-day midnight(s); first ${grid.length ? formatDateMs(grid[0] as bigint) : "—"}, last ${grid.length ? formatDateMs(grid[grid.length - 1] as bigint) : "—"}`,
+      };
+    },
+  },
+  {
+    name: "resample_onto_inferred_grid_series",
+    family: "Calendar & frequency",
+    blurb: "Aggregate onto the lattice inferred from the axis itself.",
+    run: (ctx) => {
+      const { value, zone } = tryZones((z) =>
+        ctx.wasm.resample_onto_inferred_grid_series(ctx.timestamps, ctx.values, z, "aggregate", "mean", 0n),
+      );
+      return {
+        summary: `${summarizeArray("inferred-grid aggregates", [...value])} (zone ${zone})`,
+        series: [series("inferred-grid resample", [...value])],
+      };
+    },
+  },
+
+  // --- Multi-series ------------------------------------------------------------
+  {
+    name: "sort_series",
+    family: "Multi-series",
+    blurb: "Stable ascending sort of a reversed 60-sample slice.",
+    run: (ctx) => {
+      const count = Math.min(ctx.values.length, 60);
+      const reversedTs = BigInt64Array.from([...ctx.timestamps.slice(0, count)].reverse());
+      const reversedValues = Float64Array.from([...ctx.values.slice(0, count)].reverse());
+      const sorted = ctx.wasm.sort_series(reversedTs, reversedValues, "ascending");
+      const matches = [...sorted].every((v, i) => v === ctx.values[i]);
+      return { summary: `ascending sort of the reversed slice reproduces the original order: ${matches}` };
+    },
+  },
+  {
+    name: "deduplicate_series",
+    family: "Multi-series",
+    blurb: "Mean-collapse a slice with one injected duplicate timestamp.",
+    run: (ctx) => {
+      const count = Math.min(ctx.values.length, 60);
+      const ts = ctx.timestamps.slice(0, count);
+      const vals = ctx.values.slice(0, count);
+      const dupTs = BigInt64Array.from([ts[0] as bigint, ...ts]);
+      const dupVals = Float64Array.from([(vals[0] as number) + 2, ...vals]);
+      const out = ctx.wasm.deduplicate_series(dupTs, dupVals, "mean");
+      return {
+        summary: `${dupTs.length} inputs -> ${out.length} unique timestamps; first collapsed value=${formatNumber(out[0] as number)} (mean of ${formatNumber(vals[0] as number)} and ${formatNumber((vals[0] as number) + 2)})`,
+      };
+    },
+  },
+  {
+    name: "concat_series",
+    family: "Multi-series",
+    blurb: "Stack the two halves back into one flat partition.",
+    run: (ctx) => {
+      const half = Math.floor(ctx.values.length / 2);
+      const out = ctx.wasm.concat_series(ctx.timestamps, ctx.values, [half, ctx.values.length - half]);
+      const matches = [...out].every((v, i) => v === ctx.values[i]);
+      return { summary: `concat of halves [${half}, ${ctx.values.length - half}] reproduces the series: ${matches}` };
+    },
+  },
+  {
+    name: "merge_series",
+    family: "Multi-series",
+    blurb: "Inner join of two series on timestamps (row-major output).",
+    run: (ctx) => {
+      const two = twoSeries(ctx);
+      const out = [...ctx.wasm.merge_series(two.timestamps, two.values, two.lengths, "inner", "drop_row")];
+      const rows = out.length / 2;
+      return {
+        summary: `${rows} joined row(s) from ${two.description}; first row = ${formatNumber(out[0] as number)}, ${formatNumber(out[1] as number)}`,
+      };
+    },
+  },
+  {
+    name: "align_series",
+    family: "Multi-series",
+    blurb: "Exact-match alignment of two series onto an explicit grid.",
+    run: (ctx) => {
+      const two = twoSeries(ctx);
+      const out = [...ctx.wasm.align_series(two.timestamps, two.values, two.lengths, two.grid, "drop_row")];
+      const rows = out.length / 2;
+      return {
+        summary: `${rows} aligned row(s) on the explicit grid from ${two.description}`,
+      };
+    },
+  },
+  {
+    name: "align_series_onto_inferred_grid",
+    family: "Multi-series",
+    blurb: "Alignment onto the pooled inferred lattice (drop_row).",
+    run: (ctx) => {
+      const two = twoSeries(ctx);
+      const { value, zone } = tryZones((z) =>
+        ctx.wasm.align_series_onto_inferred_grid(two.timestamps, two.values, two.lengths, z, "drop_row"),
+      );
+      return {
+        summary: `${value.length / 2} aligned row(s) (zone ${zone}) from ${two.description}`,
+      };
+    },
+  },
+];
+
+function fmtRowsCount(n: number): string {
+  return n.toLocaleString("en-GB");
+}
+
+/** Run every showcase entry, converting throws into error results. */
+export function runShowcase(ctx: ShowcaseContext): ShowcaseResult[] {
+  return SHOWCASE.map((entry) => {
+    try {
+      const output = entry.run(ctx);
+      return {
+        name: entry.name,
+        family: entry.family,
+        blurb: entry.blurb,
+        status: "ok" as const,
+        summary: output.summary,
+        code: null,
+        details: output.details,
+        series: output.series,
+        table: output.table,
+      };
+    } catch (error) {
+      const message = errorMessage(error);
+      return {
+        name: entry.name,
+        family: entry.family,
+        blurb: entry.blurb,
+        status: "error" as const,
+        summary: message,
+        code: extractErrorCode(message),
+      };
+    }
+  });
+}
+
+/** Build the context the showcase runners execute against. */
+export function makeShowcaseContext(
+  wasm: TimeSeriesWasm,
+  clean: CleanSeries,
+): ShowcaseContext {
+  const trainCount = forecastTrainCount(clean.values.length);
+  return {
+    wasm,
+    timestamps: clean.timestamps,
+    values: clean.values,
+    clean,
+    period: estimatePeriod(wasm, clean.timestamps, clean.values, trainCount),
+    medianGap: medianGapMs([...clean.timestamps]),
+  };
+}

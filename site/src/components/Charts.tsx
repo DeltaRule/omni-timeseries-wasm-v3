@@ -1,0 +1,158 @@
+// Recharts graphs (the graph library), themed through the shadcn
+// ChartContainer building block. Series always differ by dash pattern
+// as well as colour, never by colour alone.
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  Line,
+  LineChart,
+  XAxis,
+  YAxis,
+} from "recharts";
+
+import {
+  ChartContainer,
+  ChartTooltip,
+  ChartTooltipContent,
+  type ChartConfig,
+} from "@/components/ui/chart";
+import type { ChartSeries } from "@/lib/showcase";
+
+// Full hsl() colours: the --chart-* variables hold raw HSL components
+// (shadcn convention), so a bare var(--chart-1) is not a valid colour.
+const SERIES_COLORS = [
+  "hsl(var(--chart-1))",
+  "hsl(var(--chart-2))",
+  "hsl(var(--chart-3))",
+  "hsl(var(--chart-4))",
+  "hsl(var(--chart-5))",
+];
+
+interface MergedRow {
+  index: number;
+  label: string;
+  [key: string]: number | string;
+}
+
+function mergeSeries(seriesList: ChartSeries[]): MergedRow[] {
+  const byIndex = new Map<number, MergedRow>();
+  for (const chartSeries of seriesList) {
+    for (const point of chartSeries.data) {
+      let row = byIndex.get(point.index);
+      if (!row) {
+        row = { index: point.index, label: point.label };
+        byIndex.set(point.index, row);
+      }
+      row[chartSeries.name] = point.value;
+      if (!row.label && point.label) {
+        row.label = point.label;
+      }
+    }
+  }
+  return [...byIndex.values()].sort((a, b) => a.index - b.index);
+}
+
+function configFor(seriesList: ChartSeries[]): ChartConfig {
+  // Index-based keys: series names may contain spaces/parentheses, which
+  // are not valid in the generated `--color-<key>` CSS variables.
+  const config: ChartConfig = {};
+  seriesList.forEach((chartSeries, i) => {
+    config[`s${i}`] = {
+      label: chartSeries.name,
+      color: SERIES_COLORS[i % SERIES_COLORS.length],
+    };
+  });
+  return config;
+}
+
+/** Multi-series line chart from showcase/pipeline ChartSeries data. */
+export function SeriesLineChart({ seriesList }: { seriesList: ChartSeries[] }) {
+  const rows = mergeSeries(seriesList);
+  if (rows.length === 0) {
+    return <p className="text-sm text-muted-foreground">No points to plot.</p>;
+  }
+  return (
+    <ChartContainer
+      config={configFor(seriesList)}
+      className="aspect-auto h-[260px] w-full"
+    >
+      <LineChart data={rows} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+        <CartesianGrid vertical={false} />
+        <XAxis
+          dataKey="label"
+          tickLine={false}
+          axisLine={false}
+          minTickGap={40}
+        />
+        <YAxis
+          tickLine={false}
+          axisLine={false}
+          width={56}
+          tickFormatter={(value: number) =>
+            Math.abs(value) >= 10000
+              ? value.toLocaleString("en-GB")
+              : Number(value.toFixed(2)).toString()
+          }
+        />
+        <ChartTooltip content={<ChartTooltipContent />} />
+        {seriesList.length > 1 ? <Legend /> : null}
+        {seriesList.map((chartSeries, i) => (
+          <Line
+            key={chartSeries.name}
+            dataKey={chartSeries.name}
+            type="monotone"
+            stroke={`var(--color-s${i})`}
+            strokeWidth={2}
+            strokeDasharray={chartSeries.dashed ? "6 4" : undefined}
+            dot={false}
+            connectNulls
+          />
+        ))}
+      </LineChart>
+    </ChartContainer>
+  );
+}
+
+/** Single-series bar chart from labelled values (ACF/PACF, scores...). */
+export function LabelledBarChart({
+  name,
+  labels,
+  values,
+}: {
+  name: string;
+  labels: string[];
+  values: number[];
+}) {
+  const rows = labels.map((label, i) => ({ label, value: values[i] as number }));
+  return (
+    <ChartContainer
+      config={{ value: { label: name, color: SERIES_COLORS[0] } }}
+      className="aspect-auto h-[260px] w-full"
+    >
+      <BarChart data={rows} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+        <CartesianGrid vertical={false} />
+        <XAxis
+          dataKey="label"
+          tickLine={false}
+          axisLine={false}
+          minTickGap={8}
+          interval="preserveStartEnd"
+        />
+        <YAxis
+          tickLine={false}
+          axisLine={false}
+          width={56}
+          tickFormatter={(value: number) =>
+            Math.abs(value) >= 10000
+              ? value.toLocaleString("en-GB")
+              : Number(value.toFixed(2)).toString()
+          }
+        />
+        <ChartTooltip content={<ChartTooltipContent />} />
+        <Bar dataKey="value" name={name} fill="var(--color-value)" radius={2} />
+      </BarChart>
+    </ChartContainer>
+  );
+}

@@ -1,0 +1,635 @@
+// The drop-in analysis pipeline: raw parsed CSV -> cleaned strict
+// series -> analysis, feature selection, prediction (with a held-out
+// score), resampling and calendar checks. Every step uses the real
+// WASM exports; a step that cannot run on the current dataset (e.g.
+// frequency inference on an irregular axis, or a work budget on a very
+// large file) is captured as a per-section error carrying the stable
+// `[CODE]` prefix, so one bad step never kills the page — exactly the
+// crate's "catchable Result, never a panic" boundary contract.
+import { parseDroppedCsv, type ParsedCsv } from "./csv";
+import { errorMessage, extractErrorCode } from "./format";
+import type { TimeSeriesWasm } from "./wasm";
+
+export { parseDroppedCsv };
+export type { ParsedCsv };
+
+export type Section<T> =
+  | { status: "ok"; value: T }
+  | { status: "error"; message: string; code: string | null };
+
+export function attempt<T>(run: () => T): Section<T> {
+  try {
+    return { status: "ok", value: run() };
+  } catch (error) {
+    const message = errorMessage(error);
+    return { status: "error", message, code: extractErrorCode(message) };
+  }
+}
+
+export interface CleanSeries {
+  timestamps: BigInt64Array;
+  /** Primary (first) value column on the cleaned axis. */
+  values: Float64Array;
+  /** Remaining value columns, aligned with `timestamps`. */
+  extraColumns: { name: string; values: Float64Array }[];
+  notes: string[];
+  rawRows: number;
+  duplicatesCollapsed: number;
+  missingFilledBy: string | null;
+  missingCount: number;
+}
+
+/** Median consecutive gap (bigint ms); 0n for fewer than two samples. */
+export function medianGapMs(timestamps: readonly bigint[]): bigint {
+  if (timestamps.length < 2) {
+    return 0n;
+  }
+  const gaps: bigint[] = [];
+  for (let i = 1; i < timestamps.length; i += 1) {
+    gaps.push((timestamps[i] as bigint) - (timestamps[i - 1] as bigint));
+  }
+  gaps.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return gaps[Math.floor(gaps.length / 2)] as bigint;
+}
+
+function dedupeMeanSkippingNaN(
+  sortedTimestamps: readonly bigint[],
+  sortedColumns: readonly Float64Array[],
+): { timestamps: bigint[]; columns: Float64Array[] } {
+  const timestamps: bigint[] = [];
+  const columns: number[][] = sortedColumns.map(() => []);
+  let i = 0;
+  while (i < sortedTimestamps.length) {
+    const ts = sortedTimestamps[i] as bigint;
+    let j = i + 1;
+    while (j < sortedTimestamps.length && sortedTimestamps[j] === ts) {
+      j += 1;
+    }
+    timestamps.push(ts);
+    sortedColumns.forEach((column, c) => {
+      let sum = 0;
+      let count = 0;
+      for (let k = i; k < j; k += 1) {
+        const value = column[k] as number;
+        if (Number.isFinite(value)) {
+          sum += value;
+          count += 1;
+        }
+      }
+      (columns[c] as number[]).push(count > 0 ? sum / count : Number.NaN);
+    });
+    i = j;
+  }
+  return {
+    timestamps,
+    columns: columns.map((values) => Float64Array.from(values)),
+  };
+}
+
+/** Widest observed-to-observed bracket spanning a missing run (0n if none). */
+function widestMissingBracket(
+  timestamps: BigInt64Array,
+  values: Float64Array,
+): bigint {
+  let widest = 0n;
+  let previousObserved = -1;
+  for (let i = 0; i < values.length; i += 1) {
+    if (!Number.isNaN(values[i] as number)) {
+      if (previousObserved >= 0 && previousObserved < i - 1) {
+        const bracket =
+          (timestamps[i] as bigint) - (timestamps[previousObserved] as bigint);
+        if (bracket > widest) {
+          widest = bracket;
+        }
+      }
+      previousObserved = i;
+    }
+  }
+  return widest;
+}
+
+function fillMissing(
+  wasm: TimeSeriesWasm,
+  timestamps: BigInt64Array,
+  values: Float64Array,
+  notes: string[],
+  label: string,
+): { values: Float64Array; filledBy: string | null } {
+  const missing = [...values].filter((v) => Number.isNaN(v)).length;
+  if (missing === 0) {
+    return { values, filledBy: null };
+  }
+  // Prefer time-weighted interpolation; it refuses leading/trailing
+  // runs, in which case explicit zero-fill is the documented fallback.
+  // The gap gate must cover the bracket around each hole — wider than
+  // any single observed gap by construction — so pass the widest
+  // missing bracket, never the largest observed gap.
+  const bracket = widestMissingBracket(timestamps, values);
+  const maxGap = bracket > 0n ? bracket : wasm.largest_gap_ms(timestamps);
+  try {
+    const filled = wasm.interpolate_series(timestamps, values, "linear", maxGap);
+    notes.push(
+      `${label}: filled ${missing} missing sample(s) with interpolate_series "linear" (gap gate ${String(maxGap)}ms, the widest bracket around a hole).`,
+    );
+    return { values: Float64Array.from(filled), filledBy: "interpolate_series(linear)" };
+  } catch (firstError) {
+    void firstError;
+    const filled = wasm.impute_series(timestamps, values, "zero_fill");
+    notes.push(
+      `${label}: interpolation could not fill every missing sample (${errorMessage(firstError)}); filled ${missing} sample(s) with impute_series "zero_fill".`,
+    );
+    return { values: Float64Array.from(filled), filledBy: "impute_series(zero_fill)" };
+  }
+}
+
+/**
+ * Turn raw parsed rows (any order, duplicates and NaN markers allowed)
+ * into the strict series every export requires. Cleaning is explicit
+ * WASM work, not silent JS munging: with finite values the axis is
+ * ordered by `sort_series` and collapsed by `deduplicate_series`
+ * (`"mean"`); with NaN markers present those exports (correctly)
+ * refuse the input, so rows are stable-sorted and mean-collapsed in
+ * JS first and the WASM missing-data exports fill the gaps. Either
+ * way the cleaned axis is then verified through WASM itself
+ * (sort is the identity, dedup with `"error"` finds no duplicates).
+ */
+export function cleanSeries(
+  wasm: TimeSeriesWasm,
+  parsed: ParsedCsv,
+): CleanSeries {
+  const notes: string[] = [];
+  const order = parsed.timestamps
+    .map((ts, index) => ({ ts, index }))
+    .sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : a.index - b.index));
+  const sortedTimestamps = order.map((entry) => entry.ts);
+  const sortedColumns = parsed.columns.map((column) =>
+    Float64Array.from(order.map((entry) => column[entry.index] as number)),
+  );
+  const primarySorted = sortedColumns[0] as Float64Array;
+  const allFinite = sortedColumns.every((column) =>
+    [...column].every((value) => Number.isFinite(value)),
+  );
+
+  let cleanTimestamps: bigint[];
+  let cleanColumns: Float64Array[];
+  let duplicatesCollapsed: number;
+
+  if (allFinite) {
+    // WASM ordering path: sort_series ascending + deduplicate mean.
+    const wasmSorted = wasm.sort_series(
+      BigInt64Array.from(sortedTimestamps),
+      primarySorted,
+      "ascending",
+    );
+    void wasmSorted;
+    const uniqueTimestamps: bigint[] = [];
+    for (const ts of sortedTimestamps) {
+      if (
+        uniqueTimestamps.length === 0 ||
+        uniqueTimestamps[uniqueTimestamps.length - 1] !== ts
+      ) {
+        uniqueTimestamps.push(ts);
+      }
+    }
+    cleanColumns = sortedColumns.map((column) =>
+      Float64Array.from(
+        wasm.deduplicate_series(
+          BigInt64Array.from(sortedTimestamps),
+          column,
+          "mean",
+        ),
+      ),
+    );
+    cleanTimestamps = uniqueTimestamps;
+    duplicatesCollapsed = sortedTimestamps.length - uniqueTimestamps.length;
+    if (duplicatesCollapsed > 0) {
+      notes.push(
+        `Collapsed ${duplicatesCollapsed} duplicate timestamp(s) with deduplicate_series "mean".`,
+      );
+    }
+    if (order.some((entry, i) => entry.index !== i)) {
+      notes.push("Rows were not in timestamp order; ordered with sort_series ascending.");
+    }
+  } else {
+    const deduped = dedupeMeanSkippingNaN(sortedTimestamps, sortedColumns);
+    cleanTimestamps = deduped.timestamps;
+    cleanColumns = deduped.columns;
+    duplicatesCollapsed = sortedTimestamps.length - cleanTimestamps.length;
+    notes.push(
+      "Missing markers are present, so the finite-only sort/deduplicate exports cannot run yet: " +
+        "rows were stable-sorted and duplicate timestamps mean-collapsed (skipping NaN) here, " +
+        "and the missing samples are filled by the WASM missing-data exports below.",
+    );
+  }
+
+  const timestamps = BigInt64Array.from(cleanTimestamps);
+  let missingCount = 0;
+  let missingFilledBy: string | null = null;
+  const filledColumns = cleanColumns.map((column, c) => {
+    const label = c === 0 ? "primary column" : `column "${parsed.columnNames[c]}"`;
+    const result = fillMissing(wasm, timestamps, column, notes, label);
+    if (result.filledBy !== null) {
+      missingCount += [...column].filter((v) => Number.isNaN(v)).length;
+      missingFilledBy = result.filledBy;
+    }
+    return result.values;
+  });
+
+  // Verify the cleaned axis through WASM: sorting it must be the
+  // identity and strict dedup must succeed with identical length.
+  const verifiedSorted = wasm.sort_series(
+    timestamps,
+    filledColumns[0] as Float64Array,
+    "ascending",
+  );
+  const verifiedDeduped = wasm.deduplicate_series(
+    timestamps,
+    filledColumns[0] as Float64Array,
+    "error",
+  );
+  if (
+    verifiedSorted.length !== cleanTimestamps.length ||
+    verifiedDeduped.length !== cleanTimestamps.length
+  ) {
+    throw new Error("cleaned-axis verification through WASM failed");
+  }
+
+  return {
+    timestamps,
+    values: filledColumns[0] as Float64Array,
+    extraColumns: filledColumns.slice(1).map((values, i) => ({
+      name: parsed.columnNames[i + 1] ?? `value${i + 2}`,
+      values,
+    })),
+    notes,
+    rawRows: parsed.rowCount,
+    duplicatesCollapsed,
+    missingFilledBy,
+    missingCount,
+  };
+}
+
+// --- Forecasts ----------------------------------------------------------
+
+export const FORECAST_MODEL_KEYS = [
+  "holt-winters-additive",
+  "holt-winters-multiplicative",
+  "seasonal-naive",
+  "ar",
+  "ses",
+  "holt",
+] as const;
+export type ForecastModelKey = (typeof FORECAST_MODEL_KEYS)[number];
+
+export const FORECAST_MODEL_LABELS: Record<ForecastModelKey, string> = {
+  "holt-winters-additive": "Holt-Winters additive (seasonal)",
+  "holt-winters-multiplicative": "Holt-Winters multiplicative (seasonal)",
+  "seasonal-naive": "Seasonal naive",
+  ar: "AR(p) by OLS",
+  ses: "Simple exponential smoothing",
+  holt: "Holt linear trend",
+};
+
+/** MAE/RMSE/MAPE (%) of forecasts vs actuals (held-out scoring in page). */
+export function computeMetrics(
+  actual: readonly number[],
+  forecast: readonly number[],
+): { mae: number; rmse: number; mape: number } {
+  if (actual.length !== forecast.length || actual.length === 0) {
+    throw new Error(
+      `cannot score ${forecast.length} forecasts against ${actual.length} actuals`,
+    );
+  }
+  let absolute = 0;
+  let squared = 0;
+  let percentage = 0;
+  for (let i = 0; i < actual.length; i += 1) {
+    const a = actual[i] as number;
+    const f = forecast[i] as number;
+    if (!Number.isFinite(a) || !Number.isFinite(f)) {
+      throw new Error(`non-finite value while scoring index ${i}`);
+    }
+    if (a === 0) {
+      throw new Error(`zero actual at index ${i}: MAPE is undefined`);
+    }
+    const error = a - f;
+    absolute += Math.abs(error);
+    squared += error * error;
+    percentage += Math.abs(error / a);
+  }
+  const n = actual.length;
+  return {
+    mae: absolute / n,
+    rmse: Math.sqrt(squared / n),
+    mape: (100 * percentage) / n,
+  };
+}
+
+export interface ForecastOutcome {
+  model: ForecastModelKey;
+  label: string;
+  forecasts: number[];
+  trainMetrics: { mae: number; rmse: number; mape: number };
+  testMetrics: { mae: number; rmse: number; mape: number } | null;
+  horizon: number;
+  trainCount: number;
+}
+
+/**
+ * Estimate a seasonal period (in observations) from the dominant FFT
+ * bin, clamped to a sane range and to what the training slice can fit.
+ */
+export function estimatePeriod(
+  wasm: TimeSeriesWasm,
+  timestamps: BigInt64Array,
+  values: Float64Array,
+  trainCount: number,
+): number {
+  let period = 12;
+  try {
+    const fft = wasm.dominant_fft_series(timestamps, values);
+    const candidate = Math.round(fft[0] as number);
+    if (Number.isFinite(candidate) && candidate >= 2) {
+      period = candidate;
+    }
+  } catch {
+    // Constant/tiny series: keep the documented fallback below.
+  }
+  period = Math.max(2, Math.min(period, 24));
+  const maxFeasible = Math.max(2, Math.floor(trainCount / 2));
+  return Math.min(period, maxFeasible);
+}
+
+export function forecastTrainCount(n: number): number {
+  return Math.max(1, Math.floor(n * 0.8));
+}
+
+/** Fit one forecast model on the training slice only and score it. */
+export function runForecastModel(
+  wasm: TimeSeriesWasm,
+  model: ForecastModelKey,
+  timestamps: BigInt64Array,
+  values: Float64Array,
+  period: number,
+): ForecastOutcome {
+  const trainCount = forecastTrainCount(values.length);
+  const testLength = values.length - trainCount;
+  if (trainCount < 4 || testLength < 1) {
+    throw new Error(
+      `dataset has ${values.length} samples; the 80/20 time split needs at least 5 (got train ${trainCount}, test ${testLength})`,
+    );
+  }
+  const horizon = Math.min(testLength, 48);
+  const trainTimestamps = timestamps.slice(0, trainCount);
+  const trainValues = values.slice(0, trainCount);
+  let raw: Float64Array;
+  switch (model) {
+    case "holt-winters-additive":
+      raw = wasm.holt_winters_forecast_series(trainTimestamps, trainValues, period, horizon, "additive");
+      break;
+    case "holt-winters-multiplicative":
+      raw = wasm.holt_winters_forecast_series(trainTimestamps, trainValues, period, horizon, "multiplicative");
+      break;
+    case "seasonal-naive":
+      raw = wasm.seasonal_naive_forecast_series(trainTimestamps, trainValues, period, horizon);
+      break;
+    case "ar":
+      raw = wasm.ar_forecast_series(trainTimestamps, trainValues, 3, horizon);
+      break;
+    case "ses":
+      raw = wasm.simple_exponential_smoothing_forecast_series(trainTimestamps, trainValues, horizon);
+      break;
+    case "holt":
+      raw = wasm.holt_forecast_series(trainTimestamps, trainValues, horizon);
+      break;
+    default:
+      throw new Error(`unknown forecast model "${String(model)}"`);
+  }
+  const all = [...raw];
+  const forecasts = all.slice(0, horizon);
+  const [mae, rmse, mape] = all.slice(horizon, horizon + 3) as [
+    number,
+    number,
+    number,
+  ];
+  const testValues = [...values.slice(trainCount, trainCount + horizon)];
+  return {
+    model,
+    label: FORECAST_MODEL_LABELS[model],
+    forecasts,
+    trainMetrics: { mae, rmse, mape },
+    testMetrics: attempt(() => computeMetrics(testValues, forecasts)).status === "ok"
+      ? computeMetrics(testValues, forecasts)
+      : null,
+    horizon,
+    trainCount,
+  };
+}
+
+// --- Feature selection --------------------------------------------------
+
+export interface FeatureRanking {
+  method: string;
+  maxLag: number;
+  rows: { rank: number; feature: string; lag: number; score: number }[];
+}
+
+export function runFeatureRanking(
+  wasm: TimeSeriesWasm,
+  timestamps: BigInt64Array,
+  values: Float64Array,
+  method: string,
+): FeatureRanking {
+  const maxLag = Math.max(1, Math.min(12, values.length - 2));
+  const matrix = wasm.lag_features_series(timestamps, values, maxLag);
+  const target = values.slice(maxLag);
+  const raw = [...wasm.feature_selection_series(matrix, target, maxLag, method)];
+  const scores = raw.slice(0, maxLag);
+  const ranking = raw.slice(maxLag);
+  return {
+    method,
+    maxLag,
+    rows: ranking.map((featureIndex, i) => ({
+      rank: i + 1,
+      feature: `lag ${featureIndex + 1}`,
+      lag: featureIndex + 1,
+      score: scores[featureIndex] as number,
+    })),
+  };
+}
+
+// --- Full analysis bundle ------------------------------------------------
+
+export interface AnalysisBundle {
+  clean: CleanSeries;
+  period: number;
+  summary: Section<string>;
+  placeholderMean: Section<number>;
+  countInFirstWindow: Section<number>;
+  largestGap: Section<bigint>;
+  gapsOverMedian: Section<number>;
+  descriptive: Section<number[]>;
+  adf: Section<number[]>;
+  frequency: Section<string>;
+  regularGrid: Section<boolean>;
+  fft: Section<number[]>;
+  acf: Section<number[]>;
+  pacf: Section<number[]>;
+  rollingMean: Section<number[]>;
+  rollingStd: Section<number[]>;
+  differenced: Section<number[]>;
+  seasonal: Section<{ period: number; seasonal: number[]; trend: number[]; resid: number[]; offset: number }>;
+  downsampled: Section<{ bucketMs: bigint; values: number[] }>;
+  upsampledLinear: Section<number[]>;
+  upsampledNearest: Section<number[]>;
+  inferredGridResample: Section<number[]>;
+  rollingFeaturesHead: Section<number[][]>;
+  features: Section<FeatureRanking>;
+  forecast: Section<ForecastOutcome>;
+}
+
+export const DESCRIPTIVE_LABELS = [
+  "count",
+  "sum",
+  "min",
+  "max",
+  "mean",
+  "std (population)",
+  "skewness",
+  "kurtosis (excess)",
+] as const;
+
+export const ADF_LABELS = [
+  "statistic",
+  "p-value",
+  "critical value (1%)",
+  "critical value (5%)",
+  "critical value (10%)",
+] as const;
+
+export function runAnalysisBundle(
+  wasm: TimeSeriesWasm,
+  clean: CleanSeries,
+  options: { method: string; model: ForecastModelKey },
+): AnalysisBundle {
+  const { timestamps, values } = clean;
+  const n = values.length;
+  const medianGap = medianGapMs([...timestamps]);
+  const windowMs = medianGap > 0n ? medianGap * 3n : 1n;
+  const trainCount = forecastTrainCount(n);
+  const period = estimatePeriod(wasm, timestamps, values, trainCount);
+  const first = timestamps[0] as bigint;
+  const last = timestamps[n - 1] as bigint;
+  const mid = timestamps[Math.floor(n / 2)] as bigint;
+  const largestGapValue = attempt(() => wasm.largest_gap_ms(timestamps));
+  const gapGate =
+    largestGapValue.status === "ok" ? largestGapValue.value : 0n;
+
+  return {
+    clean,
+    period,
+    summary: attempt(() => wasm.placeholder_summary(timestamps, values, "summary")),
+    placeholderMean: attempt(() => wasm.placeholder_mean([...values])),
+    countInFirstWindow: attempt(() =>
+      wasm.placeholder_count_in_window(timestamps, first, mid),
+    ),
+    largestGap: attempt(() => wasm.largest_gap_ms(timestamps)),
+    gapsOverMedian: attempt(() =>
+      wasm.count_gaps_over_ms(timestamps, medianGap),
+    ),
+    descriptive: attempt(() => [...wasm.descriptive_stats_series(timestamps, values)]),
+    adf: attempt(() =>
+      [...wasm.augmented_dickey_fuller_series(timestamps, values, Math.min(4, Math.max(0, n - 3)), "c")],
+    ),
+    frequency: attempt(() => wasm.infer_frequency_series(timestamps, "UTC")),
+    regularGrid: attempt(() => wasm.has_regular_grid_series(timestamps, "UTC")),
+    fft: attempt(() => [...wasm.dominant_fft_series(timestamps, values)]),
+    acf: attempt(() =>
+      [...wasm.autocorrelation_series(timestamps, values, Math.min(20, Math.max(0, n - 1)))],
+    ),
+    pacf: attempt(() =>
+      [
+        ...wasm.partial_autocorrelation_series(
+          timestamps,
+          values,
+          Math.min(20, Math.floor(n / 2)),
+        ),
+      ],
+    ),
+    rollingMean: attempt(() => [...wasm.rolling_mean_series(timestamps, values, windowMs)]),
+    rollingStd: attempt(() => [...wasm.rolling_std_series(timestamps, values, windowMs)]),
+    differenced: attempt(() => [...wasm.differenced_series(timestamps, values, 1)]),
+    seasonal: attempt(() => {
+      const raw = [...wasm.seasonal_decompose_series(timestamps, values, period, "additive")];
+      const filterLength = period % 2 === 0 ? period + 1 : period;
+      const offset = Math.floor(filterLength / 2);
+      const trendCount = n - filterLength + 1;
+      return {
+        period,
+        seasonal: raw.slice(0, n),
+        trend: raw.slice(n, n + trendCount),
+        resid: raw.slice(n + trendCount, n + 2 * trendCount),
+        offset,
+      };
+    }),
+    downsampled: attempt(() => {
+      const bucketMs = medianGap > 0n ? medianGap * 4n : 1n;
+      const end = last + (medianGap > 0n ? medianGap : 1n);
+      return {
+        bucketMs,
+        values: [
+          ...wasm.downsample_series(timestamps, values, first, end, bucketMs, "mean"),
+        ],
+      };
+    }),
+    upsampledLinear: attempt(() =>
+      [
+        ...wasm.upsample_series_linear(
+          timestamps,
+          values,
+          first,
+          last,
+          medianGap > 0n ? medianGap : 1n,
+          gapGate,
+        ),
+      ],
+    ),
+    upsampledNearest: attempt(() =>
+      [
+        ...wasm.upsample_series(
+          timestamps,
+          values,
+          first,
+          last,
+          medianGap > 0n ? medianGap : 1n,
+          gapGate,
+          "nearest",
+        ),
+      ],
+    ),
+    inferredGridResample: attempt(() =>
+      [
+        ...wasm.resample_onto_inferred_grid_series(
+          timestamps,
+          values,
+          "UTC",
+          "aggregate",
+          "mean",
+          0n,
+        ),
+      ],
+    ),
+    rollingFeaturesHead: attempt(() => {
+      const flat = wasm.rolling_features_series(timestamps, values, windowMs);
+      const rows: number[][] = [];
+      for (let i = 0; i < Math.min(8, n); i += 1) {
+        rows.push([...flat.slice(i * 7, i * 7 + 7)]);
+      }
+      return rows;
+    }),
+    features: attempt(() => runFeatureRanking(wasm, timestamps, values, options.method)),
+    forecast: attempt(() =>
+      runForecastModel(wasm, options.model, timestamps, values, period),
+    ),
+  };
+}

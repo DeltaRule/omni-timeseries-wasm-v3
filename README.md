@@ -105,6 +105,10 @@ wasm-pack test --node                               # same golden cases in WASM 
 ./demo/build.sh                                     # wasm-pack --target web into pkg/ + demo files
 node --test demo/demo.web.test.mjs                  # offline Node harness: real web pkg + browser glue (no browser/network)
 python3 -m http.server 8000 --directory pkg
+
+# GitHub Pages-ready site (Vite + React + shadcn/ui + Recharts; builds site/dist/, Pages NOT enabled)
+./site/build.sh                                     # wasm-pack web + fixture datasets + coverage check + site tests + Vite build -> site/dist/
+python3 -m http.server 8000 --directory site/dist   # serve the hostable directory, open http://localhost:8000/
 ```
 
 Export the artefact from the runtime image with `docker cp` (see
@@ -125,6 +129,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
+| [`site/README.md`](site/README.md) | GitHub Pages-ready `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (Pages itself deliberately not enabled), drop-in CSV analysis/feature-selection/forecast pipeline, all-41-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -652,6 +657,66 @@ Agent skills for this project (found via `omni-skill-search`, with the
 re-search procedure for future topics) are recorded in
 [docs/project-skills.md](docs/project-skills.md).
 
+## GitHub Pages-ready site (`site/`)
+
+A Vite + React + TypeScript showcase of the same exports lives in
+`site/`, built from shadcn/ui building blocks (`site/components.json`;
+`site/src/components/ui/`: Button, Card, Tabs, Select, Table, Chart,
+…) and Recharts graphs. It is the full showcase; the dependency-free
+`demo/` page above remains the minimal no-framework example.
+
+**GitHub Pages is ready to use but deliberately not set up.** Nothing
+here enables Pages or adds a hosting workflow (no CI/CD by owner
+decision, see "Goals and non-goals"). `./site/build.sh` produces the
+self-contained hostable directory **`site/dist/`** — Vite bundle with
+a relative base (`base: "./"`, so repository sub-paths work), the
+`wasm-pack --target web` package under `wasm/`, a `.nojekyll` marker,
+and the existing fixture datasets under `data/` — ready to publish
+later with a `deploy-pages` upload or any static host:
+
+```sh
+./site/build.sh                                     # WASM web pkg + datasets + coverage check + tests + type-check + Vite build -> site/dist/
+python3 -m http.server 8000 --directory site/dist   # then open http://localhost:8000/
+```
+
+**Drop in a CSV and it just works**: any CSV with a timestamp column
+(`timestamp_ms`, `date`, `time`, … — epoch-ms, epoch-seconds with a
+`_s` header, or ISO text parsed through `iso_timestamp_to_epoch_ms`)
+plus numeric value columns(s) is sorted/de-duplicated explicitly
+through WASM (`sort_series`/`deduplicate_series`), missing samples
+are filled through `interpolate_series`/`impute_series`, and the
+page then shows descriptive statistics + ADF, rolling mean/std,
+ACF/PACF, seasonal decomposition and resampling charts, lag-feature
+selection with a method selector and scores, and a forecast (all six
+model variants, 80/20 time split) with held-out MAE/RMSE/MAPE next
+to the WASM training metrics. The selector's bundled datasets are
+the existing verified fixtures (AirPassengers, Mauna Loa CO₂,
+sunspots, the seeded synthetic series, the generated DST
+business-day series), copied from `verification/fixtures/` at build
+time by `site/scripts/prepare-data.mjs` (never duplicated by hand;
+licences in `NOTICE`). The **All WASM functions** tab runs one live
+runner per export against the current dataset
+(`site/src/lib/showcase.ts`), error cards included.
+
+**Pre-commit gates** (in `.pre-commit-config.yaml`, stage
+`pre-commit`, `files:`-filtered to site/WASM changes): the fast,
+stdlib-only `site-wasm-coverage` hook
+(`node site/scripts/check-wasm-coverage.mjs`) parses the exports from
+`src/ffi.rs` and fails the commit if any export loses its showcase
+entry or an actual call site under `site/src/`; the `site-build`
+hook (`sh site/build.sh`) auto-builds `site/dist/` — and runs the
+site's Vitest suite and type-check — whenever the site or the WASM
+surface changes (first run installs the pinned dependencies with
+`npm ci` from `site/package-lock.json`; `site/node_modules/`,
+`site/dist/` and the copied datasets are gitignored). Manual
+equivalents: `npm --prefix site test`,
+`node --test site/scripts/check-wasm-coverage.test.mjs`,
+`python3 -m pytest verification/test_github_pages_site.py -q`. Site
+internals, dataset/CSV rules and the exact hosting steps are in
+[`site/README.md`](site/README.md); nothing in `demo/` changed
+semantics (no npm/`package.json` there or at the repository root —
+the site's manifest is `site/package.json`).
+
 ## Docker
 
 Pinned multi-stage `Dockerfile`: Rust + wasm-pack builder stage, separate
@@ -931,6 +996,8 @@ commit stays quick:
 | `cargo-test` | `cargo test --locked` (native tests) |
 | `cargo-doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` (rustdoc, warnings denied) |
 | `node-check-demo-test` | `node verification/check_javascript.mjs` — runs `node --check` on each changed JS/CJS/MJS file, then `node --test demo/demo.test.mjs` (Node >= 20 standard library only; no npm, no `package.json`. The web-glue harness `demo/demo.web.test.mjs` is syntax-checked here but executed only in the pre-push release gate below, which builds the web package it needs) |
+| `site-wasm-coverage` | `node site/scripts/check-wasm-coverage.mjs` — Node >= 20 stdlib only (no npm install); parses the `#[wasm_bindgen]` exports from `src/ffi.rs` and fails the commit if any export is missing from the site showcase registry (`site/src/lib/showcase.ts`) or has no actual `.<export>(` call site in non-test `site/src` sources |
+| `site-build` | `sh site/build.sh` — auto-builds the GitHub Pages-ready `site/dist/` (wasm-pack web package into `site/public/wasm/`, fixture-dataset preparation, the coverage check above, `npm ci` on first run from the pinned `site/package-lock.json`, the site Vitest suite, `tsc --noEmit`, and the Vite production build). `files:`-filtered to `site/`/`src/`/Cargo changes, so unrelated commits never trigger it |
 | `ruff-check`, `ruff-format` | Python lint (with `--fix`; `E4`/`E7`/`E9`/`F` plus bugbear `B`, pyupgrade `UP`, import-order `I` and security `S` — style families such as `PLR`/`SIM`/`RET` deliberately excluded; see `pyproject.toml`) and format for `verification/`, configured in `pyproject.toml` (`[tool.ruff]`, target `py313`) |
 | `mypy` | Python static type check for `verification/` (`python3 -m mypy verification/`), configured in `pyproject.toml` (`[tool.mypy]`, target `py313`, `ignore_missing_imports` for the stub-less scientific stack, `check_untyped_defs` so test-helper bodies are checked too). Pinned by the `mirrors-mypy` hook rev `v1.18.2` (`mypy==1.18.2`) in `.pre-commit-config.yaml` (the Ruff precedent; the hook installs its own pinned environment, so no host install is needed for the hook — for the manual command install `mypy==1.18.2` into the verification interpreter). Dev-only: not in `requirements-verification.txt`, not in the Docker `verify` image, and no CI/CD |
 

@@ -1,0 +1,243 @@
+// Typed view of the wasm-pack `--target web` package built by
+// site/build.sh into `site/public/wasm/` (and copied verbatim into the
+// Vite build output at `wasm/`). The signatures mirror the generated
+// `time_series_wasm_v3.d.ts` exactly: i64 timestamps cross as
+// BigInt64Array/bigint, f64 values as Float64Array/number[], and every
+// fallible export throws a catchable `[CODE] message` string.
+//
+// Keep this interface in sync with src/ffi.rs: the pre-commit
+// `site-wasm-coverage` hook (site/scripts/check-wasm-coverage.mjs)
+// fails the commit if any export stops being called from site/src.
+
+export type Timestamps = BigInt64Array | readonly bigint[];
+export type Values = Float64Array | readonly number[];
+
+export interface TimeSeriesWasm {
+  crate_version(): string;
+  placeholder_summary(
+    timestampsMs: Timestamps,
+    values: Values,
+    options: string,
+  ): string;
+  placeholder_mean(values: Values): number;
+  placeholder_count_in_window(
+    timestampsMs: Timestamps,
+    startMs: bigint,
+    endMs: bigint,
+  ): number;
+  largest_gap_ms(timestampsMs: Timestamps): bigint;
+  count_gaps_over_ms(timestampsMs: Timestamps, thresholdMs: bigint): number;
+  rolling_mean_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    windowMs: bigint,
+  ): Float64Array;
+  downsample_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    startMs: bigint,
+    endMs: bigint,
+    bucketMs: bigint,
+    aggregation: string,
+  ): Float64Array;
+  upsample_series_linear(
+    timestampsMs: Timestamps,
+    values: Values,
+    gridStartMs: bigint,
+    gridEndMs: bigint,
+    gridStepMs: bigint,
+    maxGapMs: bigint,
+  ): Float64Array;
+  descriptive_stats_series(
+    timestampsMs: Timestamps,
+    values: Values,
+  ): Float64Array;
+  rolling_std_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    windowMs: bigint,
+  ): Float64Array;
+  autocorrelation_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    maxLag: number,
+  ): Float64Array;
+  partial_autocorrelation_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    maxLag: number,
+  ): Float64Array;
+  augmented_dickey_fuller_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    maxLag: number,
+    regression: string,
+  ): Float64Array;
+  seasonal_decompose_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    period: number,
+    model: string,
+  ): Float64Array;
+  lag_features_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    maxLag: number,
+  ): Float64Array;
+  differenced_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    lag: number,
+  ): Float64Array;
+  rolling_features_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    windowMs: bigint,
+  ): Float64Array;
+  dominant_fft_series(
+    timestampsMs: Timestamps,
+    values: Values,
+  ): Float64Array;
+  feature_selection_series(
+    features: Values,
+    target: Values,
+    nFeatures: number,
+    method: string,
+  ): Float64Array;
+  seasonal_naive_forecast_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    period: number,
+    horizon: number,
+  ): Float64Array;
+  simple_exponential_smoothing_forecast_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    horizon: number,
+  ): Float64Array;
+  holt_forecast_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    horizon: number,
+  ): Float64Array;
+  holt_winters_forecast_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    period: number,
+    horizon: number,
+    model: string,
+  ): Float64Array;
+  ar_forecast_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    order: number,
+    horizon: number,
+  ): Float64Array;
+  infer_frequency_series(timestampsMs: Timestamps, zone: string): string;
+  has_regular_grid_series(timestampsMs: Timestamps, zone: string): boolean;
+  iso_timestamp_to_epoch_ms(text: string): bigint;
+  zoned_timestamp_to_epoch_ms(text: string, zone: string): bigint;
+  epoch_ms_to_iso_timestamp(timestampMs: bigint, zone: string): string;
+  business_day_grid_series(
+    startMs: bigint,
+    endMs: bigint,
+    zone: string,
+  ): BigInt64Array;
+  resample_onto_inferred_grid_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    zone: string,
+    mode: string,
+    aggregation: string,
+    maxGapMs: bigint,
+  ): Float64Array;
+  sort_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    direction: string,
+  ): Float64Array;
+  deduplicate_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    policy: string,
+  ): Float64Array;
+  concat_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    seriesLengths: readonly number[],
+  ): Float64Array;
+  merge_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    seriesLengths: readonly number[],
+    joinMode: string,
+    missingPolicy: string,
+  ): Float64Array;
+  align_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    seriesLengths: readonly number[],
+    gridTimestampsMs: Timestamps,
+    missingPolicy: string,
+  ): Float64Array;
+  align_series_onto_inferred_grid(
+    timestampsMs: Timestamps,
+    values: Values,
+    seriesLengths: readonly number[],
+    zone: string,
+    missingPolicy: string,
+  ): Float64Array;
+  impute_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    method: string,
+  ): Float64Array;
+  interpolate_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    kind: string,
+    maxGapMs: bigint,
+  ): Float64Array;
+  upsample_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    gridStartMs: bigint,
+    gridEndMs: bigint,
+    gridStepMs: bigint,
+    maxGapMs: bigint,
+    kind: string,
+  ): Float64Array;
+}
+
+export interface LoadedWasm {
+  wasm: TimeSeriesWasm;
+  wasmBytes: ArrayBuffer;
+}
+
+/**
+ * Load the wasm-pack web package sitting next to the built page
+ * (`./wasm/time_series_wasm_v3.js` + `./wasm/time_series_wasm_v3_bg.wasm`,
+ * produced by site/build.sh). Relative paths keep the page working from a
+ * GitHub Pages repository sub-path as well as a domain root. The `.wasm`
+ * bytes are fetched explicitly so the page can display their measured
+ * size/SHA-256, exactly like the demo/ page does.
+ */
+export async function loadWasm(): Promise<LoadedWasm> {
+  const wasmBytesResponse = await fetch("./wasm/time_series_wasm_v3_bg.wasm");
+  if (!wasmBytesResponse.ok) {
+    throw new Error(
+      `failed to load ./wasm/time_series_wasm_v3_bg.wasm: HTTP ${wasmBytesResponse.status} ` +
+        `(run site/build.sh first — it builds the WASM package into site/public/wasm)`,
+    );
+  }
+  const wasmBytes = await wasmBytesResponse.arrayBuffer();
+  // Dynamic import of a public-dir asset: resolve it against the page
+  // URL (not the bundled chunk URL) and keep Vite/Rollup from trying to
+  // bundle or statically resolve a gitignored build artifact.
+  const glueUrl = new URL("./wasm/time_series_wasm_v3.js", document.baseURI).href;
+  const glue: { default: (args: { module_or_path: ArrayBuffer }) => Promise<unknown> } =
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await import(/* @vite-ignore */ glueUrl);
+  await glue.default({ module_or_path: wasmBytes });
+  return { wasm: glue as unknown as TimeSeriesWasm, wasmBytes };
+}
