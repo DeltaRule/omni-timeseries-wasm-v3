@@ -30,6 +30,7 @@ import {
   extractErrorCode,
   formatDateMs,
   formatNumber,
+  stridedIndices,
   timestampsNeedTimeLabels,
 } from "./format";
 import type { TimeSeriesWasm } from "./wasm";
@@ -89,10 +90,12 @@ function points(
   timestamps?: readonly bigint[],
   offset = 0,
 ): ChartPoint[] {
-  const stride = Math.max(1, Math.floor(values.length / MAX_CHART_POINTS));
+  // ceil-based stride via stridedIndices: at most MAX_CHART_POINTS
+  // points (floor(len/cap) plotted 250 for len=1000) and the final
+  // point is always included (the old walk stopped at 996).
   const includeTime = timestamps ? timestampsNeedTimeLabels(timestamps) : false;
   const out: ChartPoint[] = [];
-  for (let i = 0; i < values.length; i += stride) {
+  for (const i of stridedIndices(values.length, MAX_CHART_POINTS)) {
     const index = offset + i;
     out.push({
       index,
@@ -504,9 +507,22 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "ACF (adjusted=False) at observation lags 0..20.",
     run: (ctx) => {
       const maxLag = Math.min(20, Math.max(0, ctx.values.length - 1));
+      if (maxLag < 1) {
+        // n=1: maxLag=0, so there is no lag-1 value to report. Calling
+        // the export anyway and formatting `acf[1] ?? NaN` produced an
+        // "ok" card claiming `lag-1 ACF = NaN` (verified vs real WASM).
+        throw new Error(
+          `ACF needs at least 2 samples for a lag-1 value (got n=${ctx.values.length})`,
+        );
+      }
       const acf = [...ctx.wasm.autocorrelation_series(ctx.timestamps, ctx.values, maxLag)];
+      if (acf[1] === undefined) {
+        throw new Error(
+          `ACF returned no lag-1 value for n=${ctx.values.length} (maxLag=${maxLag})`,
+        );
+      }
       return {
-        summary: `lag-1 ACF = ${formatNumber(acf[1] ?? Number.NaN)}`,
+        summary: `lag-1 ACF = ${formatNumber(acf[1])}`,
         series: [series("ACF", acf)],
       };
     },
@@ -517,9 +533,21 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "PACF (ywadjusted) at observation lags 0..20.",
     run: (ctx) => {
       const maxLag = Math.min(20, Math.floor(ctx.values.length / 2));
+      if (maxLag < 1) {
+        // Same n=1 defect as ACF: maxLag=0 has no lag-1 PACF, so an
+        // "ok" card must never claim `lag-1 PACF = NaN`.
+        throw new Error(
+          `PACF needs at least 2 samples for a lag-1 value (got n=${ctx.values.length})`,
+        );
+      }
       const pacf = [...ctx.wasm.partial_autocorrelation_series(ctx.timestamps, ctx.values, maxLag)];
+      if (pacf[1] === undefined) {
+        throw new Error(
+          `PACF returned no lag-1 value for n=${ctx.values.length} (maxLag=${maxLag})`,
+        );
+      }
       return {
-        summary: `lag-1 PACF = ${formatNumber(pacf[1] ?? Number.NaN)}`,
+        summary: `lag-1 PACF = ${formatNumber(pacf[1])}`,
         series: [series("PACF", pacf)],
       };
     },

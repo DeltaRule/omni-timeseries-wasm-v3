@@ -1030,6 +1030,87 @@ def test_latest_review_fixes_dash_jsx_stale_data_dead_bundle_columns_tables_year
     assert "iso.slice(0, 10)" not in fmt and "iso.slice(11, 16)" not in fmt
 
 
+def test_latest_review_fixes_acf_stride_dash_race_column_reset_vitest_fixtures():
+    app = (SITE / "src" / "App.tsx").read_text()
+    showcase = (SITE / "src" / "lib" / "showcase.ts").read_text()
+    fmt = (SITE / "src" / "lib" / "format.ts").read_text()
+    charts = (SITE / "src" / "components" / "Charts.tsx").read_text()
+    dropzone = (SITE / "src" / "lib" / "dropzone.ts").read_text()
+
+    # (1)+(2) ACF/PACF runners refuse maxLag < 1 (no bogus ok/NaN at n=1)
+    # and never fall back to a NaN lag-1 summary.
+    assert "acf[1] ?? Number.NaN" not in showcase
+    assert "pacf[1] ?? Number.NaN" not in showcase
+    assert showcase.count("if (maxLag < 1)") == 2
+    assert "ACF needs at least 2 samples" in showcase
+    assert "PACF needs at least 2 samples" in showcase
+
+    # (3)+(4) One shared ceil-stride helper caps points and always
+    # includes the final point; both chart builders use it (no floor
+    # stride remains in showcase or App).
+    assert "export function stridedIndices(" in fmt
+    assert "Math.ceil((count - 1) / (cap - 1))" in fmt
+    assert "stridedIndices(values.length, MAX_CHART_POINTS)" in showcase
+    assert "stridedIndices(values.length, MAX_CHART_POINTS)" in app
+    assert "Math.floor(values.length / MAX_CHART_POINTS)" not in showcase
+    assert "Math.floor(values.length / MAX_CHART_POINTS)" not in app
+
+    # (5) A dashed primary has its own pattern, distinct from the
+    # pattern series index 1 receives.
+    assert "DASHED_PRIMARY_PATTERN" in charts
+    dashed_primary = re.search(r'DASHED_PRIMARY_PATTERN\s*=\s*"([^"]+)"', charts)
+    assert dashed_primary, "dashed-primary pattern is defined"
+    listed = re.search(r"SERIES_DASH_PATTERNS[^=]*=\s*\[([^\]]*)\]", charts)
+    assert listed and dashed_primary.group(1) not in listed.group(1)
+    assert "return DASHED_PRIMARY_PATTERN;" in charts
+
+    # (6) handleFile is sequenced: every await is followed by a
+    # staleness check before publishing state/errors.
+    assert "createLatestRequestTracker" in app
+    assert "fileRequestTracker.begin()" in app
+    assert "isCurrent(token: number)" in dropzone
+    assert "fileRequestTracker.isCurrent(requestToken)" in app
+    assert app.count("if (isStale())") >= 4
+
+    # (7) The value-column selection resets synchronously at both
+    # setParsed call sites; no passive [parsed] effect remains.
+    assert (
+        "useEffect(() => {\n    setSelectedColumnIndex(null);\n  }, [parsed])"
+        not in app
+    )
+    assert app.count("setSelectedColumnIndex(null);") == 2
+    handle_file_section = app.split("const handleFile", 1)[1].split(
+        "// Intercept file drags", 1
+    )[0]
+    assert "setSelectedColumnIndex(null);" in handle_file_section
+
+    # (8) vitest is on a patched release (>= 4.1.12: the tinypool and
+    # @vitest/mocker advisories fixed; also Node-20 compatible, unlike
+    # vitest 5 which needs Node >= 22) and the lockfile agrees, with
+    # react-is pinned explicitly (recharts peer auto-install was the
+    # only reason it existed in the old tree).
+    package = json.loads((SITE / "package.json").read_text())
+    vitest_spec = package["devDependencies"]["vitest"]
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", vitest_spec)
+    assert match and tuple(int(p) for p in match.groups()) >= (4, 1, 12), vitest_spec
+    assert "react-is" in package["dependencies"]
+    lock = json.loads((SITE / "package-lock.json").read_text())
+    locked_vitest = lock["packages"]["node_modules/vitest"]["version"]
+    parts = tuple(int(p) for p in locked_vitest.split("."))
+    assert parts >= (4, 1, 12), locked_vitest
+    assert "node_modules/tinypool" not in lock["packages"]
+
+    # (9) The site-build pre-commit hook also triggers on fixture
+    # changes (prepare-data copies them into the hostable output).
+    build = hook_block("site-build")
+    pattern = re.search(r"(?m)^\s*files:\s*(\S+)\s*$", build).group(1)
+    for relevant in [
+        "verification/fixtures/air_passengers.csv",
+        "verification/fixtures/air_passengers.json",
+    ]:
+        assert re.search(pattern, relevant), relevant
+
+
 def test_readme_documents_the_site_without_claiming_pages_is_enabled():
     for marker in [
         "GitHub Pages-ready site",

@@ -30,6 +30,37 @@ describe("strokeDasharrayForSeries", () => {
     expect(new Set(nonPrimary).size).toBe(nonPrimary.length);
   });
 
+  it("gives a dashed primary a pattern distinct from every other index", () => {
+    // Regression: dashed primary and series index 1 both returned
+    // "6 4", so those two series differed by colour alone.
+    const dashedPrimary = strokeDasharrayForSeries(0, true);
+    expect(dashedPrimary).toBeDefined();
+    expect(dashedPrimary).not.toBe(strokeDasharrayForSeries(1));
+    const all = [
+      dashedPrimary,
+      ...Array.from({ length: 20 }, (_, i) => strokeDasharrayForSeries(i + 1)),
+    ];
+    for (const pattern of all) {
+      expect(pattern, "every non-solid series must be dashed").toBeDefined();
+    }
+    expect(new Set(all).size).toBe(all.length);
+    // A dashed primary followed by later series still renders with all
+    // series present in the chart config wiring.
+    const markup = renderToStaticMarkup(
+      <SeriesLineChart
+        seriesList={[
+          series("forecast", [1, 2, 3], true),
+          series("observed", [1, 2, 3]),
+          series("trend", [1, 2, 3]),
+        ]}
+      />,
+    );
+    expect(markup).toContain("--color-s0");
+    expect(markup).toContain("--color-s2");
+    const dashArrays = [...markup.matchAll(/stroke-dasharray="([^"]+)"/g)].map((m) => m[1]);
+    expect(new Set(dashArrays).size).toBe(dashArrays.length);
+  });
+
   it("renders distinct strokeDasharray values for a multi-series chart", () => {
     const markup = renderToStaticMarkup(
       <SeriesLineChart

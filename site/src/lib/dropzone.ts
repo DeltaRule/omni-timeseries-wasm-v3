@@ -43,6 +43,36 @@ export function hasFileDrag(
   return (dataTransfer.files?.length ?? 0) > 0;
 }
 
+/**
+ * Monotonically increasing sequencing token for async file handling.
+ *
+ * `handleFile` awaits the WASM load and `file.text()` before publishing
+ * its result; without sequencing, a slower earlier drop/pick can finish
+ * after a later one and overwrite it (wrong dataset *and* wrong label).
+ * Each call begins a new request (`begin()`); after every `await` the
+ * caller checks `isCurrent(token)` and abandons stale completions —
+ * including stale parse/load errors — instead of publishing them.
+ */
+export interface LatestRequestTracker {
+  /** Start a new request and return its token (superseding older ones). */
+  begin(): number;
+  /** True only while `token` is the most recently begun request. */
+  isCurrent(token: number): boolean;
+}
+
+export function createLatestRequestTracker(): LatestRequestTracker {
+  let latest = 0;
+  return {
+    begin() {
+      latest += 1;
+      return latest;
+    },
+    isCurrent(token: number) {
+      return token === latest && token !== 0;
+    },
+  };
+}
+
 /** The first file of a drop, or null when the drop carries none. */
 export function firstDroppedFile(
   dataTransfer: DataTransferLike | null | undefined,

@@ -189,6 +189,49 @@ describe("showcase registry", () => {
     }
   });
 
+  it("ACF/PACF runners error clearly at n=1 instead of reporting ok/NaN", () => {
+    // Regression (real WASM): n=1 gives maxLag=0, acf[1]/pacf[1] are
+    // undefined, and the `?? NaN` summary claimed an ok lag-1 value.
+    const clean = sampleClean(1);
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    const results = runShowcase(ctx);
+    for (const [name, label] of [
+      ["autocorrelation_series", "ACF"],
+      ["partial_autocorrelation_series", "PACF"],
+    ] as const) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, `${name} n=1`).toBe("error");
+      expect(result?.summary, `${name} n=1`).toMatch(/at least 2 samples/);
+      expect(result?.summary, `${name} n=1`).not.toContain("NaN");
+      expect(result?.summary, `${name} n=1`).not.toContain("undefined");
+      void label;
+    }
+    // n=2 has a genuine lag-1 value on both runners.
+    const two = sampleClean(2);
+    const twoResults = runShowcase(
+      makeShowcaseContext(permissiveStub(two.values.length), two),
+    );
+    for (const name of ["autocorrelation_series", "partial_autocorrelation_series"]) {
+      const result = twoResults.find((r) => r.name === name);
+      expect(result?.status, `${name} n=2`).toBe("ok");
+      expect(result?.summary, `${name} n=2`).not.toContain("NaN");
+    }
+  });
+
+  it("chart points respect the 240 cap and include the final point at len=1000", () => {
+    // Regression: floor(len/240) stride gave 250 points ending at 996.
+    const clean = sampleClean(1000);
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    const rolling = runShowcase(ctx).find((r) => r.name === "rolling_mean_series");
+    const data = rolling?.series?.[0]?.data ?? [];
+    expect(data.length).toBeLessThanOrEqual(240);
+    expect(data[0]?.index).toBe(0);
+    expect(data[data.length - 1]?.index).toBe(999);
+    expect(data[data.length - 1]?.label).toBe(
+      formatDateMs(clean.timestamps[999] as bigint),
+    );
+  });
+
   it("missing-data runners run cleanly at n=4 with the hole bracketed on both sides", () => {
     const clean = sampleClean(4);
     const ctx = makeShowcaseContext(permissiveStub(4), clean);

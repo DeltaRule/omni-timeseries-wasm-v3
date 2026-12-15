@@ -20,6 +20,7 @@ import {
   selectCleanColumn,
 } from "./pipeline";
 import { makeShowcaseContext, runShowcase } from "./showcase";
+import type { CleanSeries } from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
 
 const here = path.dirname(fileURLToPath(import.meta.url)); // site/src/lib
@@ -108,6 +109,31 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
       120_000,
     );
   }
+
+  it("ACF/PACF showcase runners error (not ok/NaN) at n=1 against real WASM", () => {
+    // Regression: at n=1 maxLag=0, so lag-1 ACF/PACF do not exist; the
+    // runners used to report ok cards claiming `lag-1 ACF = NaN`
+    // (verified against this real build).
+    const clean: CleanSeries = {
+      timestamps: BigInt64Array.from([0n]),
+      values: Float64Array.from([42]),
+      extraColumns: [],
+      columnNames: ["value"],
+      selectedColumnIndex: 0,
+      notes: [],
+      rawRows: 1,
+      duplicatesCollapsed: 0,
+      missingFilledBy: null,
+      missingCount: 0,
+    };
+    const results = runShowcase(makeShowcaseContext(wasm, clean));
+    for (const name of ["autocorrelation_series", "partial_autocorrelation_series"]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("error");
+      expect(result?.summary, name).toMatch(/at least 2 samples/);
+      expect(result?.summary, name).not.toContain("NaN");
+    }
+  });
 
   it(
     "handles a fractional-seconds, missing-marker, multi-column drop",

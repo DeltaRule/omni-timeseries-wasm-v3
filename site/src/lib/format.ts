@@ -136,6 +136,42 @@ export function timestampsNeedTimeLabels(
   return false;
 }
 
+/**
+ * Indices to plot from a series of `length` points under a hard cap of
+ * `maxPoints`: always the first point and always the final point, never
+ * more than `maxPoints` points.
+ *
+ * The stride is `ceil((length - 1) / (maxPoints - 1))` — the smallest
+ * stride whose strided walk can reach the last index within the cap.
+ * (The naive `floor(length / maxPoints)` stride both exceeds the cap —
+ * length 1000 with cap 240 strides by 4 and plots 250 points — and, not
+ * landing on `length - 1`, drops the tail point entirely.) Appending
+ * the final index when the walk misses it cannot break the cap here:
+ * that happens only when `floor((length - 1) / stride) < maxPoints - 1`.
+ */
+export function stridedIndices(length: number, maxPoints: number): number[] {
+  if (!Number.isFinite(length) || length <= 0) {
+    return [];
+  }
+  const count = Math.floor(length);
+  const cap = Math.floor(maxPoints);
+  if (!Number.isFinite(cap) || cap <= 1) {
+    return [0];
+  }
+  if (count <= cap) {
+    return Array.from({ length: count }, (_, i) => i);
+  }
+  const stride = Math.max(1, Math.ceil((count - 1) / (cap - 1)));
+  const indices: number[] = [];
+  for (let i = 0; i < count; i += stride) {
+    indices.push(i);
+  }
+  if (indices[indices.length - 1] !== count - 1) {
+    indices.push(count - 1);
+  }
+  return indices;
+}
+
 /** Human label for a millisecond duration (gaps, windows, buckets). */
 export function formatDurationMs(ms: bigint | number): string {
   const value = typeof ms === "bigint" ? Number(ms) : ms;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { formatDateMs, timestampsNeedTimeLabels, utcDateKeyOf } from "./format";
+import { formatDateMs, stridedIndices, timestampsNeedTimeLabels, utcDateKeyOf } from "./format";
 
 /** A Date at an arbitrary (possibly expanded) UTC year. */
 function dateAtYear(year: number, month = 0, day = 15, hour = 0, minute = 0): Date {
@@ -65,6 +65,51 @@ describe("formatDateMs", () => {
     const labels = axis.map((ts) => formatDateMs(ts, true));
     expect(labels).toEqual(["+010000-01-15 09:30", "+010000-01-15 10:30"]);
     expect(new Set(labels).size).toBe(2);
+  });
+});
+
+describe("stridedIndices", () => {
+  it("stays within the cap and always includes the final point (review regressions)", () => {
+    // floor(len/cap) stride plotted 250 points for len=1000/cap=240 and
+    // stopped at 996; len=2000/cap=900 plotted 1000 and missed 1999.
+    const showcase = stridedIndices(1000, 240);
+    expect(showcase.length).toBeLessThanOrEqual(240);
+    expect(showcase[0]).toBe(0);
+    expect(showcase[showcase.length - 1]).toBe(999);
+
+    const app = stridedIndices(2000, 900);
+    expect(app.length).toBeLessThanOrEqual(900);
+    expect(app[app.length - 1]).toBe(1999);
+  });
+
+  it("holds the cap + tail guarantees for every length up to 5000", () => {
+    for (let length = 0; length <= 5000; length += 1) {
+      for (const cap of [240, 900]) {
+        const indices = stridedIndices(length, cap);
+        const label = `len=${length} cap=${cap}`;
+        expect(indices.length, label).toBeLessThanOrEqual(Math.min(Math.max(length, 0), cap));
+        if (length === 0) {
+          expect(indices).toEqual([]);
+        } else {
+          expect(indices[0], label).toBe(0);
+          expect(indices[indices.length - 1], label).toBe(length - 1);
+        }
+        // Monotonicity checked with a plain loop (an expect per index
+        // over 5000 lengths is millions of assertions and times out).
+        for (let i = 1; i < indices.length; i += 1) {
+          if ((indices[i] as number) <= (indices[i - 1] as number)) {
+            throw new Error(`indices not strictly increasing at ${label}: ${indices[i - 1]} -> ${indices[i]}`);
+          }
+        }
+      }
+    }
+  });
+
+  it("is the identity at or below the cap and handles degenerate caps", () => {
+    expect(stridedIndices(5, 240)).toEqual([0, 1, 2, 3, 4]);
+    expect(stridedIndices(240, 240)).toHaveLength(240);
+    expect(stridedIndices(0, 240)).toEqual([]);
+    expect(stridedIndices(3, 1)).toEqual([0]);
   });
 });
 

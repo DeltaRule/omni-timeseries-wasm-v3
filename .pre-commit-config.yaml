@@ -181,9 +181,11 @@ repos:
 
       # Site build hook: building site/ is the point of the
       # GitHub-Pages-ready directory (site/dist/), so commits touching
-      # it (or the WASM surface it showcases) rebuild it here — wasm-pack
-      # web package, fixture-dataset preparation, coverage check, site
-      # unit tests, type-check and the Vite production build. Every build
+      # it (or the WASM surface it showcases, or the verification/
+      # fixtures/ datasets prepare-data.mjs copies into the hostable
+      # output) rebuild it here — wasm-pack web package,
+      # fixture-dataset preparation, coverage check, site unit tests,
+      # type-check and the Vite production build. Every build
       # reinstalls the pinned dependencies with `npm ci`
       # (site/package-lock.json) — never reusing a stale node_modules/.
       # Unrelated commits never trigger it
@@ -194,7 +196,7 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-commit]
-        files: ^(site/|src/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
+        files: ^(site/|src/|verification/fixtures/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
 
       # --- Slow hooks: pre-push only, never on commit -----------------
       # WASM test under Node (needs node + wasm-pack; see rust-wasm

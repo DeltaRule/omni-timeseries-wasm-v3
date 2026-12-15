@@ -28,8 +28,17 @@ import type { ChartSeries } from "@/lib/showcase";
  * Patterns past the end of the list are generated from the index
  * (`${2i} ${i}`), which is distinct from every listed pattern and
  * from every other generated one, so the guarantee has no cutoff.
+ *
+ * A *dashed primary* (index 0 with `dashed`) uses
+ * `DASHED_PRIMARY_PATTERN` — deliberately NOT `SERIES_DASH_PATTERNS[0]`:
+ * series index 1 maps to that listed pattern ("6 4"), so reusing it for
+ * a dashed primary made series 0 and 1 collide (differing by colour
+ * alone), breaking the guarantee above. The dashed-primary pattern is
+ * distinct from every listed pattern and from every generated
+ * `${2i} ${i}` pattern (which is a two-number pattern).
  */
 const SERIES_DASH_PATTERNS: readonly string[] = ["6 4", "2 3", "12 3 3 3", "1 3"];
+const DASHED_PRIMARY_PATTERN = "8 2 2 2";
 
 /** `strokeDasharray` for the series at `index` (`dashed` forces one on the primary). */
 export function strokeDasharrayForSeries(index: number, dashed?: boolean): string | undefined {
@@ -37,7 +46,7 @@ export function strokeDasharrayForSeries(index: number, dashed?: boolean): strin
     return undefined;
   }
   if (index === 0) {
-    return SERIES_DASH_PATTERNS[0] as string;
+    return DASHED_PRIMARY_PATTERN;
   }
   return SERIES_DASH_PATTERNS[index - 1] ?? `${2 * index} ${index}`;
 }
