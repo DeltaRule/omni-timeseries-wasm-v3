@@ -895,6 +895,327 @@ def reference_upsample(
     return [int(point) for point in grid], [float(v) for v in interpolated]
 
 
+def reference_sorted_values(
+    timestamps_ms: np.ndarray, values: np.ndarray, direction: str
+) -> tuple[list[int], list[float]]:
+    """pandas stable sort_index: equal keys keep original order."""
+    series = pd.Series(values, index=[int(ts) for ts in timestamps_ms])
+    ordered = series.sort_index(kind="stable", ascending=(direction == "ascending"))
+    return [int(ts) for ts in ordered.index], [float(v) for v in ordered.to_numpy()]
+
+
+def reference_deduplicated_values(
+    timestamps_ms: np.ndarray, values: np.ndarray, policy: str
+) -> tuple[list[int], list[float]]:
+    """pandas stable sort + ``groupby(level=0)`` aggregation."""
+    series = pd.Series(values, index=[int(ts) for ts in timestamps_ms])
+    ordered = series.sort_index(kind="stable")
+    grouped = ordered.groupby(level=0)
+    aggregated = getattr(grouped, policy)()
+    return [int(ts) for ts in aggregated.index], [
+        float(v) for v in aggregated.to_numpy()
+    ]
+
+
+def _slice_series(
+    timestamps_ms: np.ndarray,
+    values: np.ndarray,
+    slices: list[list[int]],
+    offsets: list[float],
+) -> list[pd.Series]:
+    """Sub-series of a fixture (integer-timestamp index) with offsets."""
+    series_list = []
+    for (start, end), offset in zip(slices, offsets, strict=True):
+        series_list.append(
+            pd.Series(
+                values[start:end] + offset,
+                index=[int(ts) for ts in timestamps_ms[start:end]],
+            )
+        )
+    return series_list
+
+
+def reference_aligned_rows(
+    series_list: list[pd.Series], row_timestamps: list[int], missing_policy: str
+) -> tuple[list[int], list[float]]:
+    """Exact-match rows over ``row_timestamps`` (never fills a gap)."""
+    if missing_policy == "error":
+        for row_timestamp in row_timestamps:
+            for series_index, series in enumerate(series_list):
+                if row_timestamp not in series.index:
+                    raise AssertionError(
+                        f"reference: missing sample series {series_index} "
+                        f"at {row_timestamp} under the error policy"
+                    )
+    lookups = [series.to_dict() for series in series_list]
+    kept_timestamps: list[int] = []
+    kept_values: list[float] = []
+    for row_timestamp in row_timestamps:
+        if all(row_timestamp in lookup for lookup in lookups):
+            kept_timestamps.append(int(row_timestamp))
+            kept_values.extend(float(lookup[row_timestamp]) for lookup in lookups)
+    return kept_timestamps, kept_values
+
+
+def reference_merged_values(
+    series_list: list[pd.Series], how: str, missing_policy: str
+) -> tuple[list[int], list[float]]:
+    """pandas ``merge(how=...)`` on indexes, rows ascending."""
+    merged = series_list[0].to_frame(name=0)
+    for column, series in enumerate(series_list[1:], start=1):
+        merged = merged.merge(
+            series.to_frame(name=column), left_index=True, right_index=True, how=how
+        )
+    merged = merged.sort_index(kind="stable")
+    if missing_policy == "drop_row":
+        merged = merged.dropna()
+    return [int(ts) for ts in merged.index], [
+        float(v) for v in merged.to_numpy().ravel()
+    ]
+
+
+def multiseries_cases(
+    timestamps_ms: np.ndarray,
+    values: np.ndarray,
+    *,
+    expected_frequency: str | None,
+) -> list[dict]:
+    """Sort/dedupe/concat/merge/align cases on (overlapping) sub-series.
+
+    Inputs are derived deterministically from the fixture series:
+    seeded shuffles for sort/dedupe (stored explicitly in the case)
+    and overlapping index slices for the multi-series operations
+    (with a +1000 offset on the second series so merge/align columns
+    are distinguishable). References are pandas
+    ``sort_index(kind="stable")`` / ``groupby(level=0)`` /
+    ``concat`` / ``merge`` / ``reindex``-style exact matching.
+    """
+    n = len(values)
+    cases: list[dict] = []
+
+    shuffle_rng = np.random.default_rng(7)
+    permutation = shuffle_rng.permutation(n)
+    shuffled_ts = timestamps_ms[permutation]
+    shuffled_values = values[permutation]
+    for direction in ["ascending", "descending"]:
+        sorted_ts, sorted_values = reference_sorted_values(
+            shuffled_ts, shuffled_values, direction
+        )
+        cases.append(
+            {
+                "id": f"sort_series_{direction}",
+                "operation": "sort_series",
+                "direction": direction,
+                "input_timestamps_ms": [int(ts) for ts in shuffled_ts],
+                "input_values": [float(v) for v in shuffled_values],
+                "expected_timestamps_ms": sorted_ts,
+                "expected": sorted_values,
+            }
+        )
+
+    head = min(n, 48)
+    dup_ts_list: list[int] = []
+    dup_values_list: list[float] = []
+    for index in range(head):
+        dup_ts_list.append(int(timestamps_ms[index]))
+        dup_values_list.append(float(values[index]))
+        if index % 3 == 0:
+            dup_ts_list.append(int(timestamps_ms[index]))
+            dup_values_list.append(float(values[index]) + 10.0)
+    dup_rng = np.random.default_rng(11)
+    dup_permutation = dup_rng.permutation(len(dup_ts_list))
+    dup_ts = np.asarray(dup_ts_list, dtype=np.int64)[dup_permutation]
+    dup_values = np.asarray(dup_values_list, dtype=float)[dup_permutation]
+    for policy in ["first", "last", "mean", "sum", "min", "max", "count"]:
+        deduped_ts, deduped_values = reference_deduplicated_values(
+            dup_ts, dup_values, policy
+        )
+        cases.append(
+            {
+                "id": f"deduplicate_series_{policy}",
+                "operation": "deduplicate_series",
+                "policy": policy,
+                "input_timestamps_ms": [int(ts) for ts in dup_ts],
+                "input_values": [float(v) for v in dup_values],
+                "expected_timestamps_ms": deduped_ts,
+                "expected": deduped_values,
+            }
+        )
+    cases.append(
+        {
+            "id": "deduplicate_series_error",
+            "operation": "deduplicate_series",
+            "policy": "error",
+            "input_timestamps_ms": [int(ts) for ts in dup_ts],
+            "input_values": [float(v) for v in dup_values],
+            "expect_error": "duplicate timestamp",
+        }
+    )
+
+    concat_slices = [[0, n // 2], [n // 4, (3 * n) // 4], [n // 2, n]]
+    concat_series_list = _slice_series(
+        timestamps_ms, values, concat_slices, [0.0, 0.0, 0.0]
+    )
+    cases.append(
+        {
+            "id": "concat_series",
+            "operation": "concat_series",
+            "slices": concat_slices,
+            "expected_timestamps_ms": [
+                int(ts) for series in concat_series_list for ts in series.index
+            ],
+            "expected": [
+                float(v) for series in concat_series_list for v in series.to_numpy()
+            ],
+        }
+    )
+
+    merge_slices = [[0, (3 * n) // 5], [n // 3, (9 * n) // 10]]
+    merge_offsets = [0.0, 1000.0]
+    merge_series_list = _slice_series(
+        timestamps_ms, values, merge_slices, merge_offsets
+    )
+    for case_id, how, missing in [
+        ("merge_inner_error", "inner", "error"),
+        ("merge_outer_drop_row", "outer", "drop_row"),
+        ("merge_left_drop_row", "left", "drop_row"),
+    ]:
+        merged_ts, merged_values = reference_merged_values(
+            merge_series_list, how, missing
+        )
+        cases.append(
+            {
+                "id": case_id,
+                "operation": "merge_series",
+                "slices": merge_slices,
+                "series_value_offsets": merge_offsets,
+                "join_mode": how,
+                "missing_policy": missing,
+                "expected_timestamps_ms": merged_ts,
+                "expected": merged_values,
+            }
+        )
+    cases.append(
+        {
+            "id": "merge_outer_error",
+            "operation": "merge_series",
+            "slices": merge_slices,
+            "series_value_offsets": merge_offsets,
+            "join_mode": "outer",
+            "missing_policy": "error",
+            "expect_error": "missing sample",
+        }
+    )
+
+    grid_start, grid_end = n // 4, (3 * n) // 4
+    grid_ms = [int(ts) for ts in timestamps_ms[grid_start:grid_end]]
+    align_full_slices = [[n // 5, (4 * n) // 5], [n // 5, (4 * n) // 5]]
+    align_full = _slice_series(timestamps_ms, values, align_full_slices, merge_offsets)
+    aligned_ts, aligned_values = reference_aligned_rows(align_full, grid_ms, "error")
+    cases.append(
+        {
+            "id": "align_series_error",
+            "operation": "align_series",
+            "slices": align_full_slices,
+            "series_value_offsets": merge_offsets,
+            "grid_timestamps_ms": grid_ms,
+            "missing_policy": "error",
+            "expected_timestamps_ms": aligned_ts,
+            "expected": aligned_values,
+        }
+    )
+    align_partial_slices = [[n // 5, (4 * n) // 5], [n // 3, (3 * n) // 4]]
+    align_partial = _slice_series(
+        timestamps_ms, values, align_partial_slices, merge_offsets
+    )
+    dropped_ts, dropped_values = reference_aligned_rows(
+        align_partial, grid_ms, "drop_row"
+    )
+    cases.append(
+        {
+            "id": "align_series_drop_row",
+            "operation": "align_series",
+            "slices": align_partial_slices,
+            "series_value_offsets": merge_offsets,
+            "grid_timestamps_ms": grid_ms,
+            "missing_policy": "drop_row",
+            "expected_timestamps_ms": dropped_ts,
+            "expected": dropped_values,
+        }
+    )
+    cases.append(
+        {
+            "id": "align_series_missing_error",
+            "operation": "align_series",
+            "slices": align_partial_slices,
+            "series_value_offsets": merge_offsets,
+            "grid_timestamps_ms": grid_ms,
+            "missing_policy": "error",
+            "expect_error": "missing sample",
+        }
+    )
+
+    if expected_frequency is not None:
+        inferred_slices = [[n // 5, (3 * n) // 5], [(2 * n) // 5, (4 * n) // 5]]
+        inferred_series = _slice_series(
+            timestamps_ms, values, inferred_slices, merge_offsets
+        )
+        pooled_ms = sorted(
+            {int(ts) for series in inferred_series for ts in series.index}
+        )
+        with pd.option_context("future.infer_freq_returns_offset", False):
+            pooled_index = pd.DatetimeIndex(
+                pd.to_datetime(
+                    np.asarray(pooled_ms, dtype=np.int64), unit="ms", utc=True
+                )
+            )
+            inferred = pooled_index.inferred_freq
+        require(inferred is not None, "align-inferred success slices are not regular")
+        grid_index = pd.date_range(
+            pooled_index[0], pooled_index[-1], freq=str(inferred)
+        )
+        inferred_grid_ms = [int(stamp.timestamp() * 1000) for stamp in grid_index]
+        inferred_ts, inferred_values = reference_aligned_rows(
+            inferred_series, inferred_grid_ms, "drop_row"
+        )
+        cases.append(
+            {
+                "id": "align_inferred_drop_row",
+                "operation": "align_inferred_series",
+                "slices": inferred_slices,
+                "series_value_offsets": merge_offsets,
+                "zone": "UTC",
+                "missing_policy": "drop_row",
+                "expected_timestamps_ms": inferred_ts,
+                "expected": inferred_values,
+            }
+        )
+        cases.append(
+            {
+                "id": "align_inferred_missing_error",
+                "operation": "align_inferred_series",
+                "slices": inferred_slices,
+                "series_value_offsets": merge_offsets,
+                "zone": "UTC",
+                "missing_policy": "error",
+                "expect_error": "missing sample",
+            }
+        )
+    else:
+        cases.append(
+            {
+                "id": "align_inferred_irregular_error",
+                "operation": "align_inferred_series",
+                "slices": [[0, 10], [10, 20]],
+                "series_value_offsets": merge_offsets,
+                "zone": "UTC",
+                "missing_policy": "drop_row",
+                "expect_error": "irregular frequency",
+            }
+        )
+    return cases
+
+
 # ---------------------------------------------------------------------------
 # Dataset loaders. Network access happens only in the first two.
 # ---------------------------------------------------------------------------
@@ -991,7 +1312,6 @@ def synthetic_series() -> tuple[np.ndarray, np.ndarray]:
     return timestamps[keep], values[keep]
 
 
-
 def calendar_dst_business_day_series() -> tuple[np.ndarray, np.ndarray]:
     """Generated NY business-day midnights across spring-forward.
 
@@ -1015,9 +1335,7 @@ def reference_inferred_frequency(
 ) -> str | None:
     """pandas ``DatetimeIndex.inferred_freq`` in `zone` (or None)."""
     with pd.option_context("future.infer_freq_returns_offset", False):
-        index = pd.DatetimeIndex(
-            pd.to_datetime(timestamps_ms, unit="ms", utc=True)
-        )
+        index = pd.DatetimeIndex(pd.to_datetime(timestamps_ms, unit="ms", utc=True))
         if zone != "UTC":
             index = index.tz_convert(zone)
         inferred = index.inferred_freq
@@ -1055,9 +1373,7 @@ def reference_business_day_grid(start_ms: int, end_ms: int, zone: str) -> list[i
     ]
 
 
-def calendar_cases(
-    timestamps_ms: np.ndarray, values: np.ndarray
-) -> list[dict]:
+def calendar_cases(timestamps_ms: np.ndarray, values: np.ndarray) -> list[dict]:
     """DST/business-day golden cases (pandas tz-aware references)."""
     zone = "America/New_York"
     first_ms = int(timestamps_ms[0])
@@ -1404,6 +1720,9 @@ def success_cases(
             feature_lag=feature_lag,
             diff_lags=diff_lags,
         )
+    )
+    cases.extend(
+        multiseries_cases(timestamps_ms, values, expected_frequency=expected_frequency)
     )
     cases.extend(error_cases(timestamps_ms, upsample))
     return cases
@@ -1831,7 +2150,6 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]
     )
-
 
     ts, values = loaded["calendar_dst_business_day"]
     dataset = {

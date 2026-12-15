@@ -154,6 +154,15 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `AmbiguousLocalTime` | `AMBIGUOUS_LOCAL_TIME` | Local wall time occurs twice at a fall-back DST transition. | Fixable input: pass the instant with an explicit UTC offset (`iso_timestamp_to_epoch_ms`) instead of guessing a fold. |
 | `NonexistentLocalTime` | `NONEXISTENT_LOCAL_TIME` | Local wall time is skipped at a spring-forward DST transition. | Fixable input: choose a wall time that exists in the zone (or give an offset). |
 | `UnknownResampleMode` | `UNKNOWN_RESAMPLE_MODE` | Resample-onto-inferred-grid mode string not recognised. | Fixable input: pass `"aggregate"` or `"interpolate"`. |
+| `UnknownSortDirection` | `UNKNOWN_SORT_DIRECTION` | Sort direction string not recognised (`sort_series`). | Fixable input: pass `"ascending"` or `"descending"`. |
+| `UnknownDedupePolicy` | `UNKNOWN_DEDUPE_POLICY` | Deduplication policy string not recognised (`deduplicate_series`). | Fixable input: pass `"error"`, `"first"`, `"last"`, `"mean"`, `"sum"`, `"min"`, `"max"` or `"count"`. |
+| `UnknownJoinMode` | `UNKNOWN_JOIN_MODE` | Merge join-mode string not recognised (`merge_series`). | Fixable input: pass `"inner"`, `"outer"` or `"left"`. |
+| `UnknownMissingPolicy` | `UNKNOWN_MISSING_POLICY` | Merge/alignment missing-policy string not recognised. | Fixable input: pass `"error"` or `"drop_row"` (there is no fill policy). |
+| `InvalidSeriesPartition` | `INVALID_SERIES_PARTITION` | `series_lengths` sum differs from the flat input length. | Fixable input: make the partition sum to the sample count exactly. |
+| `EmptySeries` | `EMPTY_SERIES` | A partition entry names zero samples (index in message). | Fixable input: every sub-series must hold at least one sample. |
+| `MissingSample` | `MISSING_SAMPLE` | A merge/alignment row has no exact sample in the named series (timestamp in message). | Fixable input: fix the join/grid, impute/interpolate explicitly upstream, or pass `"drop_row"`. |
+| `EmptyResult` | `EMPTY_RESULT` | A merge/alignment produced no complete rows. | Fixable input: widen the overlap/grid or change the join mode. |
+| `TooManyEntries` | `TOO_MANY_ENTRIES` | Multi-series output entries (`rows x series`) exceed the safety cap. | Budget/limit: reduce rows/series (narrower grid/join), then retry. |
 
 ## 2. Exported functions
 
@@ -248,6 +257,7 @@ window sizes, `R` = feature-matrix rows, `C` = features.
 | `augmented_dickey_fuller_series` | QR `O(observations * parameters^2)` | QR work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` | Entries alone admit a ~1,000×1,000 design at ~1e9 QR operations; the quadratic product is checked before allocating |
 | `ar_forecast_series` | QR `O(observations * parameters^2)` + fitted/forecast prediction `O((observations + horizon) * order)` | total work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` / `MAX_FORECAST_POINTS` | `horizon * order` is unbounded without the budget (horizon alone may be 1,000,000) |
 | resampling / lag / differencing / seasonal-naive | linear in input + output | `MAX_RESAMPLED_POINTS` / `MAX_FEATURE_ENTRIES` / `MAX_FORECAST_POINTS` (1,000,000 each) | Checked before allocating |
+| `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input (set ops + exact lookups) | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`); inferred grid points additionally capped by `MAX_RESAMPLED_POINTS` | Checked before allocating/looking up; `sort_series`/`deduplicate_series`/`concat_series` outputs are bounded by the input length (no entry cap) |
 
 Measured timings (development machine, release builds, 2026-12-15;
 indicative single runs — re-measure locally with the ignored
@@ -334,6 +344,31 @@ decision for why the logic is Rust-side, not a JS `Intl` helper).
 | `business_day_grid_series` | `start_ms`, `end_ms` (`bigint`) + `zone` | `BigInt64Array` | Zone-local Mon-Fri midnights in `[start_ms, end_ms)`; no holidays; empty array when none |
 | `resample_onto_inferred_grid_series` | series + `zone` + `mode` + `aggregation` + `max_gap_ms` | `Float64Array` | `"aggregate"` = per-lattice-bucket aggregation, empty bucket atomic error; `"interpolate"` = linear on lattice points, `max_gap_ms` gate; both reuse the §8 gap rules |
 
+### 2.8 Sorting, deduplication, and multi-series exports (contract §10.5)
+
+The only exports accepting unsorted/duplicated input or several
+series; every other export keeps strict single-series validation.
+Multi-series inputs are one flat pair plus `series_lengths`
+(`number[]`/`Uint32Array`, each entry one sub-series' count, in
+order; sum must equal the flat length). Wrappers return values only
+(row timestamps reconstruct per contract §10.5).
+
+| Export | Inputs | Output | Semantics |
+| --- | --- | --- | --- |
+| `sort_series` | series (any order) + `direction: "ascending"\|"descending"` | `Float64Array` values in sorted order | **Stable both directions** (equal timestamps keep original order; descending ≠ reversed ascending); duplicates retained; axis = sorted input axis |
+| `deduplicate_series` | series (any order) + `policy: "error"\|"first"\|"last"\|"mean"\|"sum"\|"min"\|"max"\|"count"` | `Float64Array`, one value per sorted unique timestamp | Stable-sorts ascending first, then collapses duplicate groups under the policy; `"error"` errors on the first duplicate group |
+| `concat_series` | flat partition (`series_lengths`) | `Float64Array` stacked values | pandas `concat(axis=0)`; each chunk strict, no seam sort/dedupe |
+| `merge_series` | flat partition + `join_mode: "inner"\|"outer"\|"left"` + `missing_policy: "error"\|"drop_row"` | Flat row-major `rows x series` | Rows = join set ascending, columns partition order; `"error"` = first missing sample errors, `"drop_row"` = pandas merge+`dropna` |
+| `align_series` | flat partition + `grid_timestamps_ms` (strict axis) + `missing_policy` | Flat row-major `rows x series` on surviving grid rows | pandas `reindex(grid)` exact matches only — never interpolates (interpolate upstream first) |
+| `align_series_onto_inferred_grid` | flat partition + `zone` + `missing_policy` | Flat row-major `rows x series` on the pooled lattice | Grid = §10.4 lattice over pooled timestamps (earliest..latest inclusive); rows reconstruct by counting lattice steps from the earliest pooled sample |
+
+Missing policy (merge/alignment): `"error"` fails atomically on the
+first incomplete row (`MISSING_SAMPLE`), `"drop_row"` omits it; no
+complete rows is `EMPTY_RESULT`. There is no fill policy by design —
+imputation/interpolation composes upstream explicitly. Output
+entries capped at 1,000,000 (`MAX_MULTISERIES_ENTRIES`,
+`TOO_MANY_ENTRIES`) before allocating.
+
 ## 3. Per-function Python reference and tolerances
 
 Golden fixtures (`verification/fixtures/`) store Python-computed
@@ -362,6 +397,12 @@ results (counts, gaps, timestamps, rankings, indices) are compared
 | `epoch_ms_to_iso_timestamp` | pandas `Timestamp.tz_convert(zone).isoformat()` | Exact (string) |
 | `business_day_grid_series` | pandas `bdate_range` (`CustomBusinessDay` mask) in `zone`, filtered to `[start, end)` | Exact (integer ms) |
 | `resample_onto_inferred_grid_series` | pandas inferred-freq `date_range` lattice + per-bucket mean / `numpy.interp` (generator and pytest) | Global (interpolate); exact grid timestamps |
+| `sort_series` | pandas `Series.sort_index(kind="stable")` both directions (generator and pytest) | Global (values copied exactly); exact sorted timestamps |
+| `deduplicate_series` | pandas stable `sort_index` + `groupby(level=0)` `first`/`last`/`mean`/`sum`/`min`/`max`/`count` (generator and pytest) | Global; exact unique timestamps |
+| `concat_series` | pandas `concat(axis=0)` of fixture slices (generator and pytest) | Global (values copied exactly); exact concatenated timestamps |
+| `merge_series` | Generator: pandas `merge(how=...)` on indexes. Pytest: `reindex` on intersection/union/left index + `dropna` | Global; exact row timestamps |
+| `align_series` | Generator: explicit exact-match rows. Pytest: pandas `reindex(grid)` (+ `dropna`) | Global; exact row timestamps |
+| `align_series_onto_inferred_grid` | pandas pooled-index inferred-freq `date_range` lattice + exact-match rows / `reindex` (+ `dropna`); irregular pooled axes error (generator and pytest) | Global; exact grid timestamps |
 | `descriptive_stats_series` | SciPy `scipy.stats.skew`/`kurtosis` (defaults: `bias=True`, Fisher) + NumPy population std/sum/min/max/mean | Global |
 | `rolling_std_series` | pandas `rolling(...).std(ddof=0)` over the time window; NumPy direct moments in the generator | Global |
 | `autocorrelation_series` | statsmodels `acf(adjusted=False)` (pytest FFT path vs generator direct formula) | Global |
@@ -463,11 +504,15 @@ needs a contract change first.
   fill, no interpolation except the explicit linear
   `upsample_series_linear` and `resample_onto_inferred_grid_series`
   with mode `"interpolate"` (§2.7), no extrapolation in any export).
-- No deduplication, sorting, merging/joining/concatenation/alignment
-  of multiple series. (Resampling onto an inferred grid *is*
-  supported as the explicit §10.4 export.) One series
-  per call (except the flat feature matrix of
-  `feature_selection_series`).
+- No sorting, deduplication, or merging/joining/concatenation/
+  alignment *inside* the strict single-series exports: they still
+  reject unsorted/duplicated input and take one series per call
+  (except the flat feature matrix of `feature_selection_series`).
+  Those operations exist only as the explicit opt-in §2.8 exports
+  (`sort_series`, `deduplicate_series`, `concat_series`,
+  `merge_series`, `align_series`,
+  `align_series_onto_inferred_grid`); merge/alignment never fill a
+  missing sample (no fill policy by design — see §2.8).
 - No count-based rolling windows, no centred/forward rolling windows,
   no exponential-weighted rolling: rolling is trailing time windows
   in ms only. No interpolation kinds besides linear in either
@@ -530,7 +575,8 @@ options so every output is finite and reproducible:
 | Area | Deviation (this crate → library behaviour) |
 | --- | --- |
 | NaN / constant / empty inputs | Error (`ZeroVariance`, empty-input, non-finite) → SciPy/statsmodels/pandas return NaN; scikit-learn `force_finite` caps F at `0`/`f64::MAX` (perfect correlation errors here instead) |
-| Duplicates / unsorted / gaps | Error, caller fixes upstream → pandas resample aggregates duplicates, may sort, emits NaN empty buckets, skips/propagates NaN |
+| Duplicates / unsorted / gaps | Error in strict exports, caller fixes upstream via the opt-in §2.8 `sort_series`/`deduplicate_series` (stable sort; stated groupby-style policies) → pandas resample aggregates duplicates, may sort, emits NaN empty buckets, skips/propagates NaN |
+| Multi-series merge/alignment | Flat-partition `inner`/`outer`/`left` joins and exact-match grid alignment with `"error"`/`"drop_row"` missing policies, never NaN/fill (§2.8) → pandas merge/reindex emit NaN cells for missing combinations |
 | Rolling | Time-based `(t-w, t]` only, population std → pandas count-based `rolling(N)`, sample `ddof=1` std (NaN for 1-observation windows) |
 | ACF/PACF domains | `max_lag=0 → [1.0]`; oversized lags error → statsmodels truncates `nlags >= n`, coerces PACF `nlags=0` to 1, pseudo-inverts constant inputs |
 | ADF | Explicit lag/regression, QR solve, singular/perfect fits error → statsmodels defaults to `autolag="AIC"` with inferred `maxlag`, OLS pseudo-inverse fallbacks |

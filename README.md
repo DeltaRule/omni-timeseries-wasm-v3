@@ -19,7 +19,10 @@ AR(p)), and the calendar/frequency exports (deterministic frequency
 inference with an irregular-axis error, the regular-grid gate, ISO
 date-time parsing/formatting in explicit zones with DST rules for
 `UTC`/fixed offsets/`America/New_York`/`Europe/London`,
-business-day grids, and resampling onto an inferred grid) complete
+business-day grids, and resampling onto an inferred grid), and the
+sorting/deduplication/multi-series exports (stable sort, stated-policy
+deduplication, concat, merge/join, and exact-match alignment onto an
+explicit or inferred grid — contract §10.5) complete
 the verified surface — all checked against
 SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependency is
 `wasm-bindgen = "=0.2.130"` — no heavy dependencies are pulled in.
@@ -180,6 +183,12 @@ the `rlib`.
 | `epoch_ms_to_iso_timestamp` | `fn(i64, &str) -> Result<String, JsValue>` | `(timestamp_ms: bigint, zone: string): string` |
 | `business_day_grid_series` | `fn(i64, i64, &str) -> Result<Vec<i64>, JsValue>` | `(start_ms: bigint, end_ms: bigint, zone: string): BigInt64Array` — Mon-Fri local midnights |
 | `resample_onto_inferred_grid_series` | `fn(&[i64], &[f64], &str, &str, &str, i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, zone, mode, aggregation, max_gap_ms: bigint): Float64Array` |
+| `sort_series` | `fn(&[i64], &[f64], &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, direction: string): Float64Array` — values in stable-sorted order |
+| `deduplicate_series` | `fn(&[i64], &[f64], &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, policy: string): Float64Array` — one value per sorted unique timestamp |
+| `concat_series` | `fn(&[i64], &[f64], &[u32]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, series_lengths: number[]): Float64Array` — stacked partition values |
+| `merge_series` | `fn(&[i64], &[f64], &[u32], &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, series_lengths, join_mode: string, missing_policy: string): Float64Array` — flat row-major `rows x series` |
+| `align_series` | `fn(&[i64], &[f64], &[u32], &[i64], &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, series_lengths, grid_timestamps_ms, missing_policy: string): Float64Array` |
+| `align_series_onto_inferred_grid` | `fn(&[i64], &[f64], &[u32], &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, series_lengths, zone: string, missing_policy: string): Float64Array` |
 
 Contract of the placeholder exports (the data-contract exports implement
 `docs/data-contract.md` directly):
@@ -362,8 +371,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **259,645 bytes** (SHA-256
-`f42b73cb7a2d5b19098b8a5557bffe025ed7c7226648c1068afb6da0965e4911`; the
+`time_series_wasm_v3_bg.wasm` is **286,793 bytes** (SHA-256
+`44c26ac66246104cd6b13f3ba0e0217492a0e2b63a35442ed3a255a723f67f2d`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -378,6 +387,8 @@ Nelder-Mead optimiser, and the OLS AR(p) recursions),
 the calendar/frequency code (`src/calendar.rs`: civil-date
 arithmetic, the supported-set DST rules, frequency inference, and
 inferred-grid resampling — hand-rolled, no new dependency),
+the multi-series code (`src/multiseries.rs`: stable sort,
+stated-policy deduplication, concat/merge/alignment),
 its error messages, the stable `[CODE]` error-code prefixes
 (now in `src/error.rs`), the mechanical split of the former
 single-file layout into focused modules (`src/error.rs`,
@@ -426,6 +437,7 @@ the export — split or downsample the series upstream and retry.
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 |
 | resampled/design/feature/forecast outputs | linear in output | 1,000,000 entries each (`MAX_RESAMPLED_POINTS`, `MAX_DESIGN_ENTRIES`, `MAX_FEATURE_ENTRIES`, `MAX_FORECAST_POINTS`) |
+| `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
 
 Measured on the development machine at release (2026-12-15,
 indicative): `dominant_fft_series` 2.1 ms native @8,000 (784 ms
@@ -570,7 +582,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **259,645 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **286,793 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -645,7 +657,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 32 exports — over 20,000 calls asserting `Ok` with
+all 38 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -797,8 +809,11 @@ Everything in this list is unsupported by every export (full list:
   inference internally; no count-based or centred rolling
   windows; no interpolation kinds besides explicit linear (and the
   §10.4 inferred-grid interpolate mode), and no
-  extrapolation, filling, deduplication, sorting, or multi-series
-  alignment anywhere.
+  extrapolation or filling anywhere. Sorting, deduplication, and
+  multi-series merge/concat/alignment exist only as the explicit
+  opt-in §10.5 exports — every strict export still rejects
+  unsorted/duplicated input and takes one series per call, and
+  merge/alignment never fill a missing sample.
 - No `ddof=1`/`bias=False` variants, no ACF/PACF method options or
   confidence bands, no ADF `autolag`, no one-sided seasonal filter
   or `extrapolate_trend`, no Welch/windowed FFT variants — library
@@ -820,8 +835,11 @@ The load-bearing ones:
 
 - **NaN/constant/empty inputs error** instead of returning NaN
   (SciPy/statsmodels/pandas) or force-finite caps (scikit-learn F);
-  duplicates/unsorted input error instead of pandas-style aggregate/
-  sort; empty buckets error atomically instead of emitting NaN rows.
+  duplicates/unsorted input error in the strict exports instead of
+  pandas-style aggregate/sort (the opt-in §10.5 stable
+  `sort_series`/`deduplicate_series` and error-or-drop
+  merge/alignment are the explicit alternatives); empty buckets
+  error atomically instead of emitting NaN rows.
 - **Rolling is time-based** `(t-window_ms, t]` with population std —
   not pandas count-based windows or sample `ddof=1` std.
 - **ACF/PACF/ADF domains are explicit**: oversized lags error instead

@@ -70,7 +70,7 @@ impl Zone {
 /// one of the two supported IANA names. Anything else is an
 /// `UnknownTimeZone` error — no tz database is embedded, so other
 /// IANA names are never resolved by guessing.
-fn parse_zone(text: &str) -> Result<Zone, SeriesError> {
+pub(crate) fn parse_zone(text: &str) -> Result<Zone, SeriesError> {
     let trimmed = text.trim();
     match trimmed {
         "UTC" | "Z" => Ok(Zone::Utc),
@@ -1473,4 +1473,58 @@ fn interpolate_onto_points(
         timestamps_ms: grid,
         values: interpolated,
     })
+}
+
+/// Lattice timestamps inferred from a sorted, strictly increasing axis
+/// in `zone`: every lattice point from the first timestamp to the last
+/// (inclusive), allowing missing points (the same inference
+/// [`compute_resample_onto_inferred_grid`] uses — completeness is not
+/// required). Shared with the multi-series alignment export
+/// (`align_series_onto_inferred_grid` in `src/multiseries.rs`), whose
+/// common grid is exactly this lattice over the pooled timestamps.
+/// At least two timestamps are required (one timestamp evidences no
+/// lattice step); an axis on no lattice is an `IrregularFrequency`
+/// error at the first breaking index, and a lattice over
+/// `MAX_RESAMPLED_POINTS` points is a `TooManyPoints` error checked
+/// before generation.
+pub(crate) fn compute_inferred_grid_timestamps(
+    timestamps_ms: &[i64],
+    zone: Zone,
+) -> Result<Vec<i64>, SeriesError> {
+    validate_timestamps(timestamps_ms)?;
+    if timestamps_ms.len() < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: timestamps_ms.len(),
+        });
+    }
+    let parts = all_local_parts(timestamps_ms, zone)?;
+    let pattern = infer_grid_pattern(&parts, timestamps_ms).ok_or_else(|| {
+        SeriesError::IrregularFrequency {
+            index: first_irregular_index(None, &parts, timestamps_ms),
+        }
+    })?;
+    let first = parts.first().copied().ok_or(SeriesError::EmptyInput)?;
+    let last = parts.last().copied().ok_or(SeriesError::EmptyInput)?;
+    let first_ms = *timestamps_ms.first().ok_or(SeriesError::EmptyInput)?;
+    let last_ms = *timestamps_ms.last().ok_or(SeriesError::EmptyInput)?;
+    let point_count_128 = lattice_point_count(pattern, &first, &last, first_ms, last_ms)?;
+    if point_count_128
+        > u128::try_from(MAX_RESAMPLED_POINTS).map_err(|_| SeriesError::ArithmeticOverflow)?
+    {
+        return Err(SeriesError::TooManyPoints {
+            count: point_count_128,
+            limit: MAX_RESAMPLED_POINTS,
+        });
+    }
+    let point_count =
+        usize::try_from(point_count_128).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let mut grid = Vec::with_capacity(point_count);
+    for step_index in 0..point_count {
+        let step_index_128 =
+            i128::try_from(step_index).map_err(|_| SeriesError::ArithmeticOverflow)?;
+        let point_128 = pattern_point_128(pattern, &first, first_ms, step_index_128, zone)?;
+        grid.push(i64_from_i128(point_128)?);
+    }
+    Ok(grid)
 }

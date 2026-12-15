@@ -26,6 +26,24 @@
       "success_cases": 4
     },
     {
+      "error_cases": 4,
+      "export": "align_series_onto_inferred_grid",
+      "float_comparisons": 368,
+      "max_abs_error": 2.2737367544323206e-13,
+      "max_rel_error": 1.7116871589270383e-16,
+      "operation": "align_inferred_series",
+      "success_cases": 3
+    },
+    {
+      "error_cases": 4,
+      "export": "align_series",
+      "float_comparisons": 1730,
+      "max_abs_error": 2.2737367544323206e-13,
+      "max_rel_error": 1.7187647910501404e-16,
+      "operation": "align_series",
+      "success_cases": 8
+    },
+    {
       "error_cases": 0,
       "export": "business_day_grid_series",
       "float_comparisons": 0,
@@ -33,6 +51,15 @@
       "max_rel_error": null,
       "operation": "business_day_grid",
       "success_cases": 1
+    },
+    {
+      "error_cases": 0,
+      "export": "concat_series",
+      "float_comparisons": 1416,
+      "max_abs_error": 0.0,
+      "max_rel_error": 0.0,
+      "operation": "concat_series",
+      "success_cases": 4
     },
     {
       "error_cases": 0,
@@ -51,6 +78,15 @@
       "max_rel_error": null,
       "operation": "count_in_window",
       "success_cases": 4
+    },
+    {
+      "error_cases": 4,
+      "export": "deduplicate_series",
+      "float_comparisons": 1169,
+      "max_abs_error": 0.0,
+      "max_rel_error": 0.0,
+      "operation": "deduplicate_series",
+      "success_cases": 28
     },
     {
       "error_cases": 0,
@@ -206,6 +242,15 @@
       "success_cases": 4
     },
     {
+      "error_cases": 4,
+      "export": "merge_series",
+      "float_comparisons": 1500,
+      "max_abs_error": 2.2737367544323206e-13,
+      "max_rel_error": 1.7116871589270383e-16,
+      "operation": "merge_series",
+      "success_cases": 12
+    },
+    {
       "error_cases": 0,
       "export": "partial_autocorrelation_series",
       "float_comparisons": 43,
@@ -258,6 +303,15 @@
       "max_rel_error": 7.200166388010294e-13,
       "operation": "seasonal_decompose",
       "success_cases": 7
+    },
+    {
+      "error_cases": 0,
+      "export": "sort_series",
+      "float_comparisons": 1888,
+      "max_abs_error": 0.0,
+      "max_rel_error": 0.0,
+      "operation": "sort_series",
+      "success_cases": 8
     },
     {
       "error_cases": 0,

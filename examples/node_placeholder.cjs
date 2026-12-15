@@ -57,6 +57,12 @@ const {
   epoch_ms_to_iso_timestamp,
   business_day_grid_series,
   resample_onto_inferred_grid_series,
+  sort_series,
+  deduplicate_series,
+  concat_series,
+  merge_series,
+  align_series,
+  align_series_onto_inferred_grid,
 } = require("../pkg/time_series_wasm_v3.js");
 
 const timestamps = [1700000000000n, 1700000001000n, 1700000002000n];
@@ -566,6 +572,88 @@ console.log("error codes parsed from the [<CODE>] prefix (EMPTY_INPUT … NON_PO
     "GAP_TOO_LARGE",
   );
   console.log("calendar/frequency exports: infer/parse/grid/resample + catchable errors");
+}
+
+// --- Sorting / deduplication / multi-series exports (docs/data-contract.md §10.5) ---
+{
+  // Stable sort: equal timestamps keep original relative order in both
+  // directions (descending reverses the comparison, not the list).
+  const dupTs = [2000n, 1000n, 2000n, 1000n];
+  const dupVs = [21.0, 11.0, 22.0, 12.0];
+  assert.deepEqual([...sort_series(dupTs, dupVs, "ascending")], [11, 12, 21, 22]);
+  assert.deepEqual([...sort_series(dupTs, dupVs, "descending")], [21, 22, 11, 12]);
+  console.log("sort_series stable both directions = [11,12,21,22] / [21,22,11,12]");
+  // Deduplication collapses each timestamp group under the chosen policy
+  // (output rows are the sorted unique timestamps 1000, 2000).
+  assert.deepEqual([...deduplicate_series(dupTs, dupVs, "mean")], [11.5, 21.5]);
+  assert.deepEqual([...deduplicate_series(dupTs, dupVs, "first")], [11, 21]);
+  assert.deepEqual([...deduplicate_series(dupTs, dupVs, "count")], [2, 2]);
+  assertThrowsCode(() => deduplicate_series(dupTs, dupVs, "error"), "DUPLICATE_TIMESTAMP");
+  assertThrowsCode(() => sort_series(dupTs, dupVs, "sideways"), "UNKNOWN_SORT_DIRECTION");
+  assertThrowsCode(() => deduplicate_series(dupTs, dupVs, "median"), "UNKNOWN_DEDUPE_POLICY");
+
+  // Two overlapping windows as one flat partition (lengths [3, 3]).
+  const flatTs = [0n, 1000n, 2000n, 1000n, 2000n, 3000n];
+  const flatVs = [1.0, 2.0, 3.0, 20.0, 30.0, 40.0];
+  assert.deepEqual([...concat_series(flatTs, flatVs, [3, 3])], flatVs);
+  assert.deepEqual(
+    [...merge_series(flatTs, flatVs, [3, 3], "inner", "error")],
+    [2, 20, 3, 30],
+  );
+  assert.deepEqual(
+    [...merge_series(flatTs, flatVs, [3, 3], "outer", "drop_row")],
+    [2, 20, 3, 30],
+  );
+  assert.deepEqual(
+    [...align_series(flatTs, flatVs, [3, 3], [1000n, 2000n], "error")],
+    [2, 20, 3, 30],
+  );
+  const monthlyA = [1704067200000n, 1706745600000n, 1709251200000n];
+  const monthlyB = [1706745600000n, 1709251200000n, 1711929600000n];
+  assert.deepEqual(
+    [
+      ...align_series_onto_inferred_grid(
+        [...monthlyA, ...monthlyB],
+        [1.0, 2.0, 3.0, 20.0, 30.0, 40.0],
+        [3, 3],
+        "UTC",
+        "drop_row",
+      ),
+    ],
+    [2, 20, 3, 30],
+  );
+  console.log("concat/merge/align/inferred-align on overlapping windows OK");
+  // Missing policies never fill: "error" names the first missing sample,
+  // disjoint inner joins are an empty result, bad partitions are shape errors.
+  assertThrowsCode(
+    () => merge_series(flatTs, flatVs, [3, 3], "outer", "error"),
+    "MISSING_SAMPLE",
+  );
+  assertThrowsCode(
+    () => merge_series([0n, 1000n], [1.0, 2.0], [1, 1], "inner", "error"),
+    "EMPTY_RESULT",
+  );
+  assertThrowsCode(() => concat_series(flatTs, flatVs, [3]), "INVALID_SERIES_PARTITION");
+  assertThrowsCode(
+    () => merge_series(flatTs, flatVs, [3, 3], "right", "error"),
+    "UNKNOWN_JOIN_MODE",
+  );
+  assertThrowsCode(
+    () => align_series(flatTs, flatVs, [3, 3], [1000n], "fill"),
+    "UNKNOWN_MISSING_POLICY",
+  );
+
+  // Composition: concat overlapping windows -> stable sort -> deduplicate
+  // recovers the original strict series values (identical overlaps).
+  const originalTs = [0n, 1000n, 2000n, 3000n, 4000n];
+  const originalVs = [5.0, 3.0, 8.0, 1.0, 9.0];
+  const windowTs = [...originalTs.slice(0, 4), ...originalTs.slice(2)];
+  const windowVs = [...originalVs.slice(0, 4), ...originalVs.slice(2)];
+  const stacked = concat_series(windowTs, windowVs, [4, 3]);
+  const sortedTs = [...windowTs].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const sortedVs = sort_series(windowTs, [...stacked], "ascending");
+  assert.deepEqual([...deduplicate_series(sortedTs, [...sortedVs], "first")], originalVs);
+  console.log("concat -> sort -> deduplicate(first) recovers the original series");
 }
 
 // And execution demonstrably continues after the caught errors.

@@ -3956,3 +3956,52 @@ fn calendar_wrappers_ok_paths_run_natively() {
         values
     );
 }
+
+#[test]
+fn multiseries_wrappers_ok_paths_run_natively() {
+    // Ok paths never construct a JsValue, so they run natively; the
+    // error paths are covered under WASM by the sweep/wasm tests.
+    let dup_ts = [2_000_i64, 1_000, 2_000, 1_000];
+    let dup_values = [21.0, 11.0, 22.0, 12.0];
+    assert_eq!(
+        sort_series(&dup_ts, &dup_values, "ascending").unwrap(),
+        vec![11.0, 12.0, 21.0, 22.0]
+    );
+    assert_eq!(
+        sort_series(&dup_ts, &dup_values, "descending").unwrap(),
+        vec![21.0, 22.0, 11.0, 12.0]
+    );
+    assert_eq!(
+        deduplicate_series(&dup_ts, &dup_values, "mean").unwrap(),
+        vec![11.5, 21.5]
+    );
+    let flat_ts = [0_i64, 1_000, 2_000, 1_000, 2_000, 3_000];
+    let flat_values = [1.0, 2.0, 3.0, 20.0, 30.0, 40.0];
+    assert_eq!(
+        concat_series(&flat_ts, &flat_values, &[3, 3]).unwrap(),
+        flat_values
+    );
+    assert_eq!(
+        merge_series(&flat_ts, &flat_values, &[3, 3], "inner", "error").unwrap(),
+        vec![2.0, 20.0, 3.0, 30.0]
+    );
+    assert_eq!(
+        align_series(&flat_ts, &flat_values, &[3, 3], &[1_000, 2_000], "error").unwrap(),
+        vec![2.0, 20.0, 3.0, 30.0]
+    );
+    let january = 1_704_067_200_000_i64;
+    let february = 1_706_745_600_000;
+    let march = 1_709_251_200_000;
+    let april = 1_711_929_600_000;
+    assert_eq!(
+        align_series_onto_inferred_grid(
+            &[january, february, march, february, march, april],
+            &[1.0, 2.0, 3.0, 20.0, 30.0, 40.0],
+            &[3, 3],
+            "UTC",
+            "drop_row",
+        )
+        .unwrap(),
+        vec![2.0, 20.0, 3.0, 30.0]
+    );
+}

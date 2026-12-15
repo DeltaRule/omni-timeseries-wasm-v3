@@ -1,5 +1,14 @@
 //! `time-series-wasm-v3`: time series analyser in Rust/WebAssembly.
 //!
+//! The opt-in ordering/multi-series exports (`sort_series`,
+//! `deduplicate_series`, `concat_series`, `merge_series`,
+//! `align_series`, `align_series_onto_inferred_grid`; contract
+//! §10.5) are the only operations accepting unsorted/duplicated
+//! input or several series; every other export keeps the strict
+//! single-series validation below unchanged, and gaps are never
+//! filled by merge/alignment (explicit `"error"`/`"drop_row"`
+//! missing policies only).
+//!
 //! A small, typed `#[wasm_bindgen]` surface over flat, JS-friendly inputs,
 //! with private internal types and `Result` (never a panic/abort) at the
 //! boundary for every fallible operation.
@@ -128,8 +137,10 @@
 //! persistence; no general IANA tz database, historical DST rules
 //! outside the stated eras, holiday calendars, or leap-second
 //! representation (the §10.4 supported zone set only); no
-//! NaN-as-missing, filling, deduplication, sorting, or multi-series
-//! alignment; no count-based rolling windows; no interpolation
+//! NaN-as-missing and no filling (sorting, deduplication, and
+//! multi-series merge/alignment exist only as the explicit §10.5
+//! opt-in exports, never inside the strict exports); no count-based
+//! rolling windows; no interpolation
 //! besides the explicit [`upsample_series_linear`] and no
 //! extrapolation; no automatic lag/period/order/model selection
 //! (no ADF `autolag`); no damped trend, transforms, internal
@@ -261,22 +272,24 @@ mod features;
 mod ffi;
 mod forecast;
 mod limits;
+mod multiseries;
 mod resampling;
 mod special_functions;
 mod stats;
 mod validation;
 
 pub use ffi::{
-    ar_forecast_series, augmented_dickey_fuller_series, autocorrelation_series,
-    business_day_grid_series, count_gaps_over_ms, crate_version, descriptive_stats_series,
+    align_series, align_series_onto_inferred_grid, ar_forecast_series,
+    augmented_dickey_fuller_series, autocorrelation_series, business_day_grid_series,
+    concat_series, count_gaps_over_ms, crate_version, deduplicate_series, descriptive_stats_series,
     differenced_series, dominant_fft_series, downsample_series, epoch_ms_to_iso_timestamp,
     feature_selection_series, has_regular_grid_series, holt_forecast_series,
     holt_winters_forecast_series, infer_frequency_series, iso_timestamp_to_epoch_ms,
-    lag_features_series, largest_gap_ms, partial_autocorrelation_series,
+    lag_features_series, largest_gap_ms, merge_series, partial_autocorrelation_series,
     placeholder_count_in_window, placeholder_mean, placeholder_summary,
     resample_onto_inferred_grid_series, rolling_features_series, rolling_mean_series,
     rolling_std_series, seasonal_decompose_series, seasonal_naive_forecast_series,
-    simple_exponential_smoothing_forecast_series, upsample_series_linear,
+    simple_exponential_smoothing_forecast_series, sort_series, upsample_series_linear,
     zoned_timestamp_to_epoch_ms,
 };
 

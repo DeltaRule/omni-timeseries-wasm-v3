@@ -93,6 +93,14 @@ CALENDAR_OPERATIONS = {
     "business_day_grid",
     "resample_inferred",
 }
+MULTISERIES_OPERATIONS = {
+    "sort_series",
+    "deduplicate_series",
+    "concat_series",
+    "merge_series",
+    "align_series",
+    "align_inferred_series",
+}
 RECOMPUTE_TOLERANCE = 1e-9
 # Iteratively optimised statsmodels fits (L-BFGS-B) can drift at this
 # level across BLAS builds; the fixture values were generated with
@@ -187,6 +195,58 @@ def pandas_series(fixture: dict) -> pd.Series:
     return pd.Series(fixture["_values"], index=index)
 
 
+def series_from_ms(timestamps_ms, values) -> pd.Series:
+    index = pd.to_datetime(
+        np.asarray(timestamps_ms, dtype=np.int64), unit="ms", utc=True
+    ).as_unit("ns")
+    return pd.Series(np.asarray(values, dtype=float), index=index)
+
+
+def ms_index_list(index) -> list[int]:
+    return [int(stamp.timestamp() * 1000) for stamp in index]
+
+
+def case_series_list(fixture: dict, case: dict) -> list[pd.Series]:
+    """Fixture sub-series named by a case's slices + value offsets."""
+    offsets = case.get("series_value_offsets", [0.0] * len(case["slices"]))
+    timestamps = fixture["_timestamps_ms"]
+    values = fixture["_values"]
+    return [
+        series_from_ms(timestamps[start:end], values[start:end] + offset)
+        for (start, end), offset in zip(case["slices"], offsets, strict=True)
+    ]
+
+
+def assert_frame_matches(frame, case: dict, context: str) -> None:
+    assert ms_index_list(frame.index) == case["expected_timestamps_ms"], context
+    assert_close_list(frame.to_numpy().ravel(), case["expected"], context)
+
+
+def aligned_frame(series_list, row_index, missing_policy: str):
+    """pandas reindex alignment (the merge/align reference path)."""
+    frame = pd.DataFrame(
+        {column: series for column, series in enumerate(series_list)}
+    ).reindex(row_index)
+    if missing_policy == "drop_row":
+        frame = frame.dropna()
+    return frame
+
+
+def join_index(series_list, how: str):
+    axes = [series.index for series in series_list]
+    if how == "inner":
+        result = axes[0]
+        for axis in axes[1:]:
+            result = result.intersection(axis)
+        return result
+    if how == "outer":
+        result = axes[0]
+        for axis in axes[1:]:
+            result = result.union(axis)
+        return result.sort_values()
+    return axes[0]
+
+
 def test_fixture_files_are_exactly_the_recorded_datasets():
     assert set(fixture_ids()) == EXPECTED_IDS
     for fixture_id in EXPECTED_IDS:
@@ -241,7 +301,7 @@ def test_cases_cover_every_operation_and_an_error_path(fixture_id: str):
     required = (
         CALENDAR_OPERATIONS
         if fixture_id == "calendar_dst_business_day"
-        else REQUIRED_OPERATIONS
+        else REQUIRED_OPERATIONS | MULTISERIES_OPERATIONS
     )
     assert required <= operations, (
         f"{fixture_id}: missing operations {required - operations}"
@@ -260,6 +320,32 @@ def test_downsample_aggregations_cover_all_five_across_fixtures():
             if case["operation"] == "downsample" and "expected" in case:
                 aggregations.add(case["aggregation"])
     assert aggregations == {"mean", "sum", "min", "max", "count"}
+
+
+def test_multiseries_cases_cover_policies_across_fixtures():
+    # Every dedupe policy (plus the error policy), both sort
+    # directions, all join modes and both missing policies appear on
+    # the multi-series fixtures; the inferred alignment succeeds on
+    # the regular fixture axes and errors on the irregular one.
+    dedupe_success: set[str] = set()
+    directions: set[str] = set()
+    join_modes: set[str] = set()
+    missing_policies: set[str] = set()
+    for fixture_id in EXPECTED_IDS - {"calendar_dst_business_day"}:
+        for case in load_fixture(fixture_id)["cases"]:
+            if case["operation"] == "deduplicate_series" and "expected" in case:
+                dedupe_success.add(case["policy"])
+            if case["operation"] == "sort_series":
+                directions.add(case["direction"])
+            if case["operation"] == "merge_series":
+                join_modes.add(case["join_mode"])
+                missing_policies.add(case["missing_policy"])
+            if case["operation"] in {"align_series", "align_inferred_series"}:
+                missing_policies.add(case["missing_policy"])
+    assert dedupe_success == {"first", "last", "mean", "sum", "min", "max", "count"}
+    assert directions == {"ascending", "descending"}
+    assert join_modes == {"inner", "outer", "left"}
+    assert missing_policies == {"error", "drop_row"}
 
 
 def test_air_and_co2_fixtures_cover_every_forecast_model():
@@ -558,19 +644,17 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
     elif operation == "infer_frequency":
         zone = case.get("zone", "UTC")
         with pd.option_context("future.infer_freq_returns_offset", False):
-            index = pd.DatetimeIndex(
-                pd.to_datetime(timestamps, unit="ms", utc=True)
-            )
+            index = pd.DatetimeIndex(pd.to_datetime(timestamps, unit="ms", utc=True))
             if zone != "UTC":
                 index = index.tz_convert(zone)
             inferred = index.inferred_freq
-        assert case["expected"] == (None if inferred is None else str(inferred)), context
+        assert case["expected"] == (None if inferred is None else str(inferred)), (
+            context
+        )
     elif operation == "has_regular_grid":
         zone = case.get("zone", "UTC")
         with pd.option_context("future.infer_freq_returns_offset", False):
-            index = pd.DatetimeIndex(
-                pd.to_datetime(timestamps, unit="ms", utc=True)
-            )
+            index = pd.DatetimeIndex(pd.to_datetime(timestamps, unit="ms", utc=True))
             if zone != "UTC":
                 index = index.tz_convert(zone)
             inferred = index.inferred_freq
@@ -584,9 +668,9 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         stamp = pd.Timestamp(case["text"]).tz_localize(case["zone"])
         assert case["expected_ms"] == int(stamp.timestamp() * 1000), context
     elif operation == "epoch_to_iso":
-        stamp = pd.to_datetime(
-            case["timestamp_ms"], unit="ms", utc=True
-        ).tz_convert(case["zone"])
+        stamp = pd.to_datetime(case["timestamp_ms"], unit="ms", utc=True).tz_convert(
+            case["zone"]
+        )
         assert case["expected"] == stamp.isoformat(), context
     elif operation == "business_day_grid":
         zone = case["zone"]
@@ -617,9 +701,54 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             expected_values = []
             for bucket in range(len(grid_ms)):
                 lo = int(np.searchsorted(timestamps, boundaries[bucket], side="left"))
-                hi = int(np.searchsorted(timestamps, boundaries[bucket + 1], side="left"))
+                hi = int(
+                    np.searchsorted(timestamps, boundaries[bucket + 1], side="left")
+                )
                 expected_values.append(float(np.mean(values[lo:hi])))
         assert_close_list(expected_values, case["expected"], context)
+    elif operation == "sort_series":
+        series = series_from_ms(case["input_timestamps_ms"], case["input_values"])
+        ordered = series.sort_index(
+            kind="stable", ascending=(case["direction"] == "ascending")
+        )
+        assert ms_index_list(ordered.index) == case["expected_timestamps_ms"], context
+        assert_close_list(ordered.to_numpy(), case["expected"], context)
+    elif operation == "deduplicate_series":
+        series = series_from_ms(case["input_timestamps_ms"], case["input_values"])
+        ordered = series.sort_index(kind="stable")
+        aggregated = getattr(ordered.groupby(level=0), case["policy"])()
+        assert ms_index_list(aggregated.index) == case["expected_timestamps_ms"], (
+            context
+        )
+        assert_close_list(aggregated.to_numpy(), case["expected"], context)
+    elif operation == "concat_series":
+        combined = pd.concat(case_series_list(fixture, case))
+        assert ms_index_list(combined.index) == case["expected_timestamps_ms"], context
+        assert_close_list(combined.to_numpy(), case["expected"], context)
+    elif operation == "merge_series":
+        series_list = case_series_list(fixture, case)
+        frame = aligned_frame(
+            series_list,
+            join_index(series_list, case["join_mode"]),
+            case["missing_policy"],
+        )
+        assert_frame_matches(frame, case, context)
+    elif operation == "align_series":
+        series_list = case_series_list(fixture, case)
+        grid = series_from_ms(
+            case["grid_timestamps_ms"], np.zeros(len(case["grid_timestamps_ms"]))
+        ).index
+        frame = aligned_frame(series_list, grid, case["missing_policy"])
+        assert_frame_matches(frame, case, context)
+    elif operation == "align_inferred_series":
+        series_list = case_series_list(fixture, case)
+        pooled = join_index(series_list, "outer")
+        with pd.option_context("future.infer_freq_returns_offset", False):
+            inferred = pooled.inferred_freq
+        assert inferred is not None, context
+        grid = pd.date_range(pooled[0], pooled[-1], freq=str(inferred))
+        frame = aligned_frame(series_list, grid, case["missing_policy"])
+        assert_frame_matches(frame, case, context)
     elif operation.startswith("forecast_"):
         # Strict temporal split: every fit below sees the training
         # slice only; the held-out slice is used solely to recompute
@@ -865,9 +994,7 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
     elif case["operation"] == "infer_frequency":
         # pandas inferred_freq is None exactly where Rust refuses to guess.
         with pd.option_context("future.infer_freq_returns_offset", False):
-            index = pd.DatetimeIndex(
-                pd.to_datetime(timestamps, unit="ms", utc=True)
-            )
+            index = pd.DatetimeIndex(pd.to_datetime(timestamps, unit="ms", utc=True))
             if case.get("zone", "UTC") != "UTC":
                 index = index.tz_convert(case["zone"])
             assert index.inferred_freq is None, f"{context}: inferred_freq is not None"
@@ -879,6 +1006,36 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
         # pandas tz_localize raises on the DST gap Rust rejects.
         with pytest.raises(Exception):
             pd.Timestamp(case["text"]).tz_localize(case["zone"])
+    elif case["operation"] == "deduplicate_series":
+        series = series_from_ms(case["input_timestamps_ms"], case["input_values"])
+        assert bool(series.index.duplicated().any()), f"{context}: no duplicates"
+    elif case["operation"] == "merge_series":
+        series_list = case_series_list(fixture, case)
+        frame = aligned_frame(
+            series_list,
+            join_index(series_list, case["join_mode"]),
+            case["missing_policy"],
+        )
+        assert bool(frame.isna().any().any()), f"{context}: no missing sample"
+    elif case["operation"] == "align_series":
+        series_list = case_series_list(fixture, case)
+        grid = series_from_ms(
+            case["grid_timestamps_ms"], np.zeros(len(case["grid_timestamps_ms"]))
+        ).index
+        frame = aligned_frame(series_list, grid, case["missing_policy"])
+        assert bool(frame.isna().any().any()), f"{context}: no missing sample"
+    elif case["operation"] == "align_inferred_series":
+        series_list = case_series_list(fixture, case)
+        pooled = join_index(series_list, "outer")
+        with pd.option_context("future.infer_freq_returns_offset", False):
+            inferred = pooled.inferred_freq
+        if "irregular frequency" in case["expect_error"]:
+            assert inferred is None, f"{context}: pooled axis is regular"
+        else:
+            assert inferred is not None, context
+            grid = pd.date_range(pooled[0], pooled[-1], freq=str(inferred))
+            frame = aligned_frame(series_list, grid, case["missing_policy"])
+            assert bool(frame.isna().any().any()), f"{context}: no missing sample"
     else:  # pragma: no cover
         raise AssertionError(f"{context}: error case for unknown operation")
 

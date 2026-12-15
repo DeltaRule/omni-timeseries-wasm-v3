@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 32 exports.
+//! never-panic / finite-or-error contract across all 38 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -52,6 +52,7 @@ use crate::error::*;
 use crate::features::*;
 use crate::forecast::*;
 use crate::limits::*;
+use crate::multiseries::*;
 use crate::resampling::*;
 use crate::stats::*;
 use crate::validation::*;
@@ -66,7 +67,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 31] = [
+const FALLIBLE_EXPORTS: [&str; 37] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -98,6 +99,12 @@ const FALLIBLE_EXPORTS: [&str; 31] = [
     "epoch_ms_to_iso_timestamp",
     "business_day_grid_series",
     "resample_onto_inferred_grid_series",
+    "sort_series",
+    "deduplicate_series",
+    "concat_series",
+    "merge_series",
+    "align_series",
+    "align_series_onto_inferred_grid",
 ];
 
 /// `i64` scalar parameters (windows, bounds, thresholds, steps) at
@@ -621,6 +628,42 @@ trait SweepApi {
         aggregation: &str,
         max_gap_ms: i64,
     ) -> Result<Vec<f64>, String>;
+    fn sort_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        direction: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn deduplicate_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        policy: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn concat_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+    ) -> Result<Vec<f64>, String>;
+    fn merge_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+        join_mode: &str,
+        missing_policy: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn align_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+        grid_timestamps_ms: &[i64],
+        missing_policy: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn align_series_onto_inferred_grid(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+        zone: &str,
+        missing_policy: &str,
+    ) -> Result<Vec<f64>, String>;
 }
 
 /// Native API: the internal `compute_*` layer plus the same
@@ -954,6 +997,90 @@ impl SweepApi for NativeSweep {
         .map(|resampled| resampled.values)
         .map_err(|error| error.boundary_message())
     }
+
+    fn sort_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        direction: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_sorted_series(timestamps_ms, values, direction)
+            .map(|sorted| sorted.values)
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn deduplicate_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        policy: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_deduplicated_series(timestamps_ms, values, policy)
+            .map(|deduped| deduped.values)
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn concat_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+    ) -> Result<Vec<f64>, String> {
+        compute_concatenated_series(timestamps_ms, values, series_lengths)
+            .map(|concatenated| concatenated.values)
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn merge_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+        join_mode: &str,
+        missing_policy: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_merged_series(
+            timestamps_ms,
+            values,
+            series_lengths,
+            join_mode,
+            missing_policy,
+        )
+        .map(|merged| merged.values)
+        .map_err(|error| error.boundary_message())
+    }
+
+    fn align_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+        grid_timestamps_ms: &[i64],
+        missing_policy: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_aligned_series(
+            timestamps_ms,
+            values,
+            series_lengths,
+            grid_timestamps_ms,
+            missing_policy,
+        )
+        .map(|aligned| aligned.values)
+        .map_err(|error| error.boundary_message())
+    }
+
+    fn align_series_onto_inferred_grid(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+        zone: &str,
+        missing_policy: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_aligned_onto_inferred_grid(
+            timestamps_ms,
+            values,
+            series_lengths,
+            zone,
+            missing_policy,
+        )
+        .map(|aligned| aligned.values)
+        .map_err(|error| error.boundary_message())
+    }
 }
 
 /// WASM API: the real exported functions. Never instantiated on
@@ -1221,6 +1348,81 @@ impl SweepApi for ExportedSweep {
             mode,
             aggregation,
             max_gap_ms,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn sort_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        direction: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::sort_series(timestamps_ms, values, direction).map_err(js_error_to_string)
+    }
+
+    fn deduplicate_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        policy: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::deduplicate_series(timestamps_ms, values, policy).map_err(js_error_to_string)
+    }
+
+    fn concat_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+    ) -> Result<Vec<f64>, String> {
+        super::concat_series(timestamps_ms, values, series_lengths).map_err(js_error_to_string)
+    }
+
+    fn merge_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+        join_mode: &str,
+        missing_policy: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::merge_series(
+            timestamps_ms,
+            values,
+            series_lengths,
+            join_mode,
+            missing_policy,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn align_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+        grid_timestamps_ms: &[i64],
+        missing_policy: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::align_series(
+            timestamps_ms,
+            values,
+            series_lengths,
+            grid_timestamps_ms,
+            missing_policy,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn align_series_onto_inferred_grid(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        series_lengths: &[u32],
+        zone: &str,
+        missing_policy: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::align_series_onto_inferred_grid(
+            timestamps_ms,
+            values,
+            series_lengths,
+            zone,
+            missing_policy,
         )
         .map_err(js_error_to_string)
     }
@@ -3234,6 +3436,449 @@ fn sweep_calendar<A: SweepApi>(
     }
 }
 
+fn sweep_sort_series<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "sort_series";
+    for case in pool {
+        for direction in ["ascending", "descending", "", "bogus", "ASCENDING"] {
+            let context = format!("{export} case={} direction={direction:?}", case.label);
+            check_vec(
+                coverage,
+                export,
+                &context,
+                A::sort_series(&case.timestamps, &case.values, direction),
+                Some(len128(case.timestamps.len())),
+            );
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let direction = rng.pick(&["ascending", "descending"]);
+        let context = format!("{export} case={} direction={direction:?}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::sort_series(&case.timestamps, &case.values, direction),
+            Some(len128(case.timestamps.len())),
+        );
+    }
+}
+
+fn sweep_deduplicate_series<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "deduplicate_series";
+    for case in pool {
+        for policy in [
+            "error", "first", "last", "mean", "sum", "min", "max", "count", "", "bogus",
+        ] {
+            let context = format!("{export} case={} policy={policy:?}", case.label);
+            check_vec(
+                coverage,
+                export,
+                &context,
+                A::deduplicate_series(&case.timestamps, &case.values, policy),
+                None,
+            );
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let policy = rng.pick(&["error", "first", "mean", "count"]);
+        let context = format!("{export} case={} policy={policy:?}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::deduplicate_series(&case.timestamps, &case.values, policy),
+            None,
+        );
+    }
+}
+
+fn sweep_concat_series<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "concat_series";
+    type ConcatCase = (&'static [i64], &'static [f64], &'static [u32]);
+    let cases: [ConcatCase; 10] = [
+        (
+            &[0, 1_000, 2_000, 1_000, 2_000],
+            &[1.0, 2.0, 3.0, 20.0, 30.0],
+            &[3, 2],
+        ),
+        (&[0], &[1.0], &[1]),
+        (&[0, 1_000], &[1.0, 2.0], &[1]),
+        (&[0, 1_000], &[1.0, 2.0], &[1, 0, 1]),
+        (&[0], &[1.0], &[]),
+        (&[1_000, 0, 2_000], &[1.0, 2.0, 3.0], &[2, 1]),
+        (&[0, 0, 2_000], &[1.0, 2.0, 3.0], &[2, 1]),
+        (&[0, 1_000], &[1.0, f64::NAN], &[1, 1]),
+        (&[], &[], &[1]),
+        (&[i64::MIN, i64::MAX], &[1e308, -1e308], &[1, 1]),
+    ];
+    for (timestamps, values, lengths) in cases {
+        let context = format!("{export} lengths={lengths:?}");
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::concat_series(timestamps, values, lengths),
+            None,
+        );
+    }
+    for case in pool.iter().take(12) {
+        let total = u32::try_from(case.timestamps.len()).unwrap_or(0);
+        let lengths = [total];
+        let context = format!("{export} case={}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::concat_series(&case.timestamps, &case.values, &lengths),
+            None,
+        );
+    }
+    for _ in 0..10 {
+        let case = seeded_case(rng, pool);
+        let total = u32::try_from(case.timestamps.len()).unwrap_or(0);
+        let context = format!("{export} case={}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::concat_series(&case.timestamps, &case.values, &[total]),
+            None,
+        );
+    }
+}
+
+fn sweep_merge_series<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "merge_series";
+    type MergeCase = (
+        &'static [i64],
+        &'static [f64],
+        &'static [u32],
+        &'static str,
+        &'static str,
+    );
+    let shared_ts: &[i64] = &[0, 1_000, 2_000, 3_000, 1_000, 2_000, 4_000];
+    let shared_values: &[f64] = &[1.0, 2.0, 3.0, 4.0, 20.0, 30.0, 50.0];
+    let cases: [MergeCase; 12] = [
+        (shared_ts, shared_values, &[4, 3], "inner", "error"),
+        (shared_ts, shared_values, &[4, 3], "outer", "drop_row"),
+        (shared_ts, shared_values, &[4, 3], "left", "drop_row"),
+        (shared_ts, shared_values, &[4, 3], "outer", "error"),
+        (shared_ts, shared_values, &[4, 3], "left", "error"),
+        (
+            &[0, 1_000, 5_000, 6_000],
+            &[1.0, 2.0, 3.0, 4.0],
+            &[2, 2],
+            "inner",
+            "error",
+        ),
+        (shared_ts, shared_values, &[4, 3], "right", "error"),
+        (shared_ts, shared_values, &[4, 3], "inner", "fill"),
+        (
+            &[1_000, 0, 2_000],
+            &[1.0, 2.0, 3.0],
+            &[2, 1],
+            "inner",
+            "error",
+        ),
+        (shared_ts, shared_values, &[2, 2], "inner", "error"),
+        (
+            &[0, 1_000],
+            &[1.0, f64::INFINITY],
+            &[1, 1],
+            "inner",
+            "error",
+        ),
+        (
+            &[i64::MIN, i64::MAX],
+            &[1.0, 2.0],
+            &[1, 1],
+            "outer",
+            "drop_row",
+        ),
+    ];
+    for (timestamps, values, lengths, mode, missing) in cases {
+        let context = format!("{export} mode={mode:?} missing={missing:?} lengths={lengths:?}");
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::merge_series(timestamps, values, lengths, mode, missing),
+            None,
+        );
+    }
+    for case in pool.iter().take(10) {
+        let total = u32::try_from(case.timestamps.len()).unwrap_or(0);
+        let context = format!("{export} case={}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::merge_series(
+                &case.timestamps,
+                &case.values,
+                &[total],
+                "outer",
+                "drop_row",
+            ),
+            None,
+        );
+    }
+    for _ in 0..10 {
+        let case = seeded_case(rng, pool);
+        let total = u32::try_from(case.timestamps.len()).unwrap_or(0);
+        let mode = rng.pick(&["inner", "outer", "left", "bogus"]);
+        let context = format!("{export} case={} mode={mode:?}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::merge_series(&case.timestamps, &case.values, &[total], mode, "drop_row"),
+            None,
+        );
+    }
+}
+
+fn sweep_align_series<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "align_series";
+    type AlignCase = (
+        &'static [i64],
+        &'static [f64],
+        &'static [u32],
+        &'static [i64],
+        &'static str,
+    );
+    let grid: &[i64] = &[0, 1_000, 2_000, 3_000];
+    let cases: [AlignCase; 11] = [
+        (
+            &[0, 1_000, 2_000, 3_000, 0, 1_000, 2_000, 3_000],
+            &[1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
+            &[4, 4],
+            grid,
+            "error",
+        ),
+        (
+            &[0, 3_000, 0, 1_000, 2_000, 3_000],
+            &[0.0, 30.0, 100.0, 110.0, 120.0, 130.0],
+            &[2, 4],
+            grid,
+            "drop_row",
+        ),
+        (
+            &[0, 3_000, 0, 1_000, 2_000, 3_000],
+            &[0.0, 30.0, 100.0, 110.0, 120.0, 130.0],
+            &[2, 4],
+            grid,
+            "error",
+        ),
+        (
+            &[0, 1_000],
+            &[1.0, 2.0],
+            &[1, 1],
+            &[5_000, 6_000],
+            "drop_row",
+        ),
+        (&[0, 1_000], &[1.0, 2.0], &[1, 1], &[0, 0], "error"),
+        (&[0, 1_000], &[1.0, 2.0], &[1, 1], &[1_000, 0], "error"),
+        (&[0, 1_000], &[1.0, 2.0], &[1, 1], &[], "error"),
+        (&[0, 1_000], &[1.0, 2.0], &[1, 1], grid, "fill"),
+        (&[1_000, 0], &[1.0, 2.0], &[1, 1], grid, "error"),
+        (&[0, 1_000], &[1.0, 2.0], &[3], grid, "error"),
+        (
+            &[i64::MIN, i64::MAX],
+            &[1.0, 2.0],
+            &[1, 1],
+            &[i64::MIN, i64::MAX],
+            "error",
+        ),
+    ];
+    for (timestamps, values, lengths, grid_case, missing) in cases {
+        let context = format!("{export} missing={missing:?} grid={grid_case:?}");
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::align_series(timestamps, values, lengths, grid_case, missing),
+            None,
+        );
+    }
+    for case in pool.iter().take(10) {
+        let total = u32::try_from(case.timestamps.len()).unwrap_or(0);
+        let context = format!("{export} case={}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::align_series(
+                &case.timestamps,
+                &case.values,
+                &[total],
+                &case.timestamps,
+                "error",
+            ),
+            None,
+        );
+    }
+    for _ in 0..10 {
+        let case = seeded_case(rng, pool);
+        let total = u32::try_from(case.timestamps.len()).unwrap_or(0);
+        let context = format!("{export} case={}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::align_series(
+                &case.timestamps,
+                &case.values,
+                &[total],
+                &[0, 1_000],
+                "drop_row",
+            ),
+            None,
+        );
+    }
+}
+
+fn sweep_align_inferred<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "align_series_onto_inferred_grid";
+    let january = 1_704_067_200_000_i64;
+    let february = 1_706_745_600_000;
+    let march = 1_709_251_200_000;
+    let april = 1_711_929_600_000;
+    type InferredCase<'a> = (&'a [i64], &'a [f64], &'a [u32], &'a str, &'a str);
+    let monthly_ts = [january, february, march, february, march, april];
+    let monthly_values = [1.0, 2.0, 3.0, 20.0, 30.0, 40.0];
+    let monthly_lengths = [3, 3];
+    let full_ts = [january, february, march, january, february, march];
+    let full_values = [1.0, 2.0, 3.0, 10.0, 20.0, 30.0];
+    let cases: [InferredCase; 11] = [
+        (
+            &monthly_ts,
+            &monthly_values,
+            &monthly_lengths,
+            "UTC",
+            "drop_row",
+        ),
+        (
+            &monthly_ts,
+            &monthly_values,
+            &monthly_lengths,
+            "UTC",
+            "error",
+        ),
+        (&full_ts, &full_values, &monthly_lengths, "UTC", "error"),
+        (
+            &[0, 600, 1_000],
+            &[1.0, 2.0, 3.0],
+            &[2, 1],
+            "UTC",
+            "drop_row",
+        ),
+        (&[0], &[1.0], &[1], "UTC", "error"),
+        (
+            &monthly_ts,
+            &monthly_values,
+            &monthly_lengths,
+            "Asia/Tokyo",
+            "error",
+        ),
+        (
+            &monthly_ts,
+            &monthly_values,
+            &monthly_lengths,
+            "UTC",
+            "fill",
+        ),
+        (&[0, 0, 1_000], &[1.0, 2.0, 3.0], &[2, 1], "UTC", "error"),
+        (
+            &[0, 86_400_000, 172_800_000],
+            &[1.0, 2.0, 3.0],
+            &[2, 1],
+            "UTC",
+            "drop_row",
+        ),
+        (&[i64::MIN, i64::MAX], &[1.0, 2.0], &[1, 1], "UTC", "error"),
+        (
+            &monthly_ts,
+            &monthly_values,
+            &monthly_lengths,
+            "America/New_York",
+            "drop_row",
+        ),
+    ];
+    for (timestamps, values, lengths, zone, missing) in cases {
+        let context = format!("{export} zone={zone:?} missing={missing:?}");
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::align_series_onto_inferred_grid(timestamps, values, lengths, zone, missing),
+            None,
+        );
+    }
+    for case in pool.iter().take(10) {
+        let total = u32::try_from(case.timestamps.len()).unwrap_or(0);
+        let context = format!("{export} case={}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::align_series_onto_inferred_grid(
+                &case.timestamps,
+                &case.values,
+                &[total],
+                "UTC",
+                "drop_row",
+            ),
+            None,
+        );
+    }
+    for _ in 0..10 {
+        let case = seeded_case(rng, pool);
+        let total = u32::try_from(case.timestamps.len()).unwrap_or(0);
+        let zone = rng.pick(&["UTC", "America/New_York", "bogus"]);
+        let context = format!("{export} case={} zone={zone:?}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::align_series_onto_inferred_grid(
+                &case.timestamps,
+                &case.values,
+                &[total],
+                zone,
+                "drop_row",
+            ),
+            None,
+        );
+    }
+}
+
 /// Run the whole sweep against one boundary implementation and
 /// return its coverage ledger.
 fn run_boundary_sweep<A: SweepApi>() -> Coverage {
@@ -3267,6 +3912,12 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_ar::<A>(&mut rng, &pool, &mut coverage);
     sweep_forecast_cap_boundary::<A>(&mut coverage);
     sweep_calendar::<A>(&mut rng, &pool, &mut coverage);
+    sweep_sort_series::<A>(&mut rng, &pool, &mut coverage);
+    sweep_deduplicate_series::<A>(&mut rng, &pool, &mut coverage);
+    sweep_concat_series::<A>(&mut rng, &pool, &mut coverage);
+    sweep_merge_series::<A>(&mut rng, &pool, &mut coverage);
+    sweep_align_series::<A>(&mut rng, &pool, &mut coverage);
+    sweep_align_inferred::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

@@ -178,6 +178,29 @@ pub(crate) enum SeriesError {
     NonexistentLocalTime { input: String },
     /// Resample-onto-inferred-grid mode string was not recognised.
     UnknownResampleMode(String),
+    /// Sort-direction string was not recognised (`sort_series`).
+    UnknownSortDirection(String),
+    /// Deduplication policy string was not recognised
+    /// (`deduplicate_series`).
+    UnknownDedupePolicy(String),
+    /// Merge/join mode string was not recognised (`merge_series`).
+    UnknownJoinMode(String),
+    /// Gap/missing policy string was not recognised (merge/alignment).
+    UnknownMissingPolicy(String),
+    /// `series_lengths` did not partition the flat inputs (sum mismatch).
+    InvalidSeriesPartition { partitioned: u128, total: usize },
+    /// A partition entry named a series with zero samples.
+    EmptySeries { series_index: usize },
+    /// A merge/alignment row has no exact sample in `series_index`
+    /// (missing policy `"error"`; gaps are never filled silently).
+    MissingSample {
+        series_index: usize,
+        timestamp_ms: i64,
+    },
+    /// A merge/alignment produced no complete rows.
+    EmptyResult,
+    /// A multi-series output (`rows x series`) exceeded the entry cap.
+    TooManyEntries { count: u128, limit: usize },
 }
 
 impl fmt::Display for SeriesError {
@@ -444,6 +467,51 @@ impl fmt::Display for SeriesError {
                 "unknown resample mode {mode:?}: expected \"aggregate\" or \
                  \"interpolate\""
             ),
+            Self::UnknownSortDirection(direction) => write!(
+                f,
+                "unknown sort direction {direction:?}: expected \"ascending\" or \
+                 \"descending\""
+            ),
+            Self::UnknownDedupePolicy(policy) => write!(
+                f,
+                "unknown deduplication policy {policy:?}: expected \"error\", \
+                 \"first\", \"last\", \"mean\", \"sum\", \"min\", \"max\" or \"count\""
+            ),
+            Self::UnknownJoinMode(mode) => write!(
+                f,
+                "unknown join mode {mode:?}: expected \"inner\", \"outer\" or \"left\""
+            ),
+            Self::UnknownMissingPolicy(policy) => write!(
+                f,
+                "unknown missing policy {policy:?}: expected \"error\" or \"drop_row\""
+            ),
+            Self::InvalidSeriesPartition { partitioned, total } => write!(
+                f,
+                "invalid series partition: series_lengths sum to {partitioned} \
+                 but the flat inputs hold {total} samples"
+            ),
+            Self::EmptySeries { series_index } => write!(
+                f,
+                "empty series at partition index {series_index}: every series \
+                 in a partition must hold at least one sample"
+            ),
+            Self::MissingSample {
+                series_index,
+                timestamp_ms,
+            } => write!(
+                f,
+                "missing sample: series {series_index} has no sample at \
+                 timestamp {timestamp_ms}; the \"error\" missing policy never \
+                 fills gaps (interpolate/impute explicitly upstream or use \
+                 \"drop_row\")"
+            ),
+            Self::EmptyResult => write!(
+                f,
+                "empty result: the join/alignment produced no complete rows"
+            ),
+            Self::TooManyEntries { count, limit } => {
+                write!(f, "too many entries: {count} requested, limit is {limit}")
+            }
         }
     }
 }
@@ -511,6 +579,15 @@ impl SeriesError {
             Self::AmbiguousLocalTime { .. } => "AMBIGUOUS_LOCAL_TIME",
             Self::NonexistentLocalTime { .. } => "NONEXISTENT_LOCAL_TIME",
             Self::UnknownResampleMode(_) => "UNKNOWN_RESAMPLE_MODE",
+            Self::UnknownSortDirection(_) => "UNKNOWN_SORT_DIRECTION",
+            Self::UnknownDedupePolicy(_) => "UNKNOWN_DEDUPE_POLICY",
+            Self::UnknownJoinMode(_) => "UNKNOWN_JOIN_MODE",
+            Self::UnknownMissingPolicy(_) => "UNKNOWN_MISSING_POLICY",
+            Self::InvalidSeriesPartition { .. } => "INVALID_SERIES_PARTITION",
+            Self::EmptySeries { .. } => "EMPTY_SERIES",
+            Self::MissingSample { .. } => "MISSING_SAMPLE",
+            Self::EmptyResult => "EMPTY_RESULT",
+            Self::TooManyEntries { .. } => "TOO_MANY_ENTRIES",
         }
     }
 

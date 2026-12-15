@@ -108,6 +108,16 @@ pub(crate) const MAX_SEASONAL_FILTER_VISITS: usize = 40_000_000;
 /// forecast prediction loops, `(observations + horizon) * order`.
 pub(crate) const MAX_QR_WORK: usize = 40_000_000;
 
+/// Upper bound on multi-series output entries (`rows x series`) produced
+/// by one `merge_series`, `align_series`, or
+/// `align_series_onto_inferred_grid` call. Checked before allocating the
+/// flat row-major output so an absurd join/grid combination fails with
+/// `TooManyEntries` instead of exhausting WASM memory. Sort,
+/// deduplication, and concatenation outputs are bounded by the input
+/// length itself (already in memory at the boundary), so they need no
+/// separate entry cap.
+pub(crate) const MAX_MULTISERIES_ENTRIES: usize = 1_000_000;
+
 /// Fixed neighbour count for the mutual-information estimator
 /// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
 pub(crate) const MI_N_NEIGHBORS: usize = 3;

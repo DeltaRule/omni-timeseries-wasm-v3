@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 32 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 38 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -17,6 +17,10 @@ use crate::features::{
 use crate::forecast::{
     compute_ar_forecast, compute_holt_forecast, compute_holt_winters_forecast,
     compute_seasonal_naive_forecast, compute_simple_exponential_smoothing_forecast,
+};
+use crate::multiseries::{
+    compute_aligned_onto_inferred_grid, compute_aligned_series, compute_concatenated_series,
+    compute_deduplicated_series, compute_merged_series, compute_sorted_series,
 };
 use crate::resampling::{
     compute_downsample, compute_gap_count_over, compute_largest_gap_ms, compute_rolling_mean,
@@ -971,4 +975,221 @@ pub fn resample_onto_inferred_grid_series(
     )
     .map_err(to_js_value)?;
     Ok(resampled.values)
+}
+
+/// Explicit stable sort of a series by timestamp.
+///
+/// JS inputs: `timestamps_ms: BigInt64Array | bigint[]` (any order,
+/// duplicates allowed), `values: Float64Array | number[]`, and
+/// `direction: string` (trimmed, case-sensitive, no empty default:
+/// `"ascending"` or `"descending"`). Returns the values in sorted
+/// order, aligned to the correspondingly sorted timestamps (the
+/// caller reconstructs that axis by stable-sorting the input axis
+/// in the same direction). **Stability rule:** samples with equal
+/// timestamps keep their original relative order in *both*
+/// directions (descending reverses the comparison, never the list),
+/// matching pandas `sort_values(kind="stable")`. Unlike every
+/// pre-existing series export this one accepts unsorted/duplicated
+/// input — it is the explicit opt-in to reorder; the strict exports
+/// still reject unsorted input unchanged. Python reference: pandas
+/// `Series.sort_index(kind="stable")`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty or length-mismatched series, a non-finite value, or an
+/// unknown direction. It never panics.
+#[wasm_bindgen]
+pub fn sort_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    direction: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let sorted = compute_sorted_series(timestamps_ms, values, direction).map_err(to_js_value)?;
+    Ok(sorted.values)
+}
+
+/// Deduplicate a series on timestamps under an explicit policy.
+///
+/// JS inputs: series as `sort_series` (any order) plus `policy:
+/// string` (trimmed, case-sensitive, no empty default): `"error"`,
+/// `"first"`, `"last"`, `"mean"`, `"sum"`, `"min"`, `"max"` or
+/// `"count"`. The series is stable-sorted ascending first, so the
+/// output timestamps are strictly increasing (reconstructible as the
+/// sorted unique input timestamps) and the result feeds the strict
+/// exports directly: `"first"`/`"last"` keep the group's first/last
+/// sample in original relative order, the aggregation policies
+/// collapse groups (pandas `groupby(level=0).agg(...)` on the sorted
+/// index), and `"error"` errors on the first duplicated timestamp.
+/// Python reference: pandas stable `sort_index` +
+/// `groupby(level=0)` aggregation.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty or length-mismatched series, a non-finite value, an unknown
+/// policy, a duplicate under `"error"`, or an overflowing group
+/// aggregate. It never panics.
+#[wasm_bindgen]
+pub fn deduplicate_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    policy: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let deduped =
+        compute_deduplicated_series(timestamps_ms, values, policy).map_err(to_js_value)?;
+    Ok(deduped.values)
+}
+
+/// Concatenate several series from one flat partition, in order.
+///
+/// JS inputs: `timestamps_ms`/`values` holding every sub-series
+/// back-to-back, and `series_lengths: Uint32Array | number[]` naming
+/// each sub-series' sample count in order. Each sub-series must
+/// itself be a valid strict series; the stacked result is *not*
+/// sorted or deduplicated across the seams (pandas
+/// `concat(axis=0)`), so resolve overlaps afterwards with
+/// `sort_series` + `deduplicate_series`. Returns the stacked values
+/// (aligned to the concatenated input timestamps). Python
+/// reference: pandas `concat` of the sub-series.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty or length-mismatched flat input, an invalid partition
+/// (empty/zero-length entries or a sum mismatch), or an invalid
+/// sub-series. It never panics.
+#[wasm_bindgen]
+pub fn concat_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    series_lengths: &[u32],
+) -> Result<Vec<f64>, JsValue> {
+    let concatenated =
+        compute_concatenated_series(timestamps_ms, values, series_lengths).map_err(to_js_value)?;
+    Ok(concatenated.values)
+}
+
+/// Merge/join several series on timestamps (N-way, pandas
+/// `merge`/`join` on the index).
+///
+/// JS inputs: flat partition as `concat_series` (each sub-series
+/// strict — sort/deduplicate upstream first), `join_mode: string`
+/// (`"inner"` timestamps in every series, `"outer"` in any,
+/// `"left"` in the first series) and `missing_policy: string`
+/// (`"error"` or `"drop_row"`, both trimmed/case-sensitive, no empty
+/// defaults). Returns flat **row-major** values (`rows x series`,
+/// series in partition order): row timestamps are the join set in
+/// ascending order (reconstructible as the set operation over the
+/// input axes). A row missing any series errors (`"error"`, first
+/// missing sample reported) or is omitted (`"drop_row"` — the
+/// pandas merge-then-`dropna` result); gaps are never filled
+/// silently. Output entries are capped at 1,000,000 before
+/// allocating. Python reference: pandas `merge(how=...)` on indexes
+/// + `dropna` for `"drop_row"`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid partition/sub-series, an unknown join mode or missing
+/// policy, a missing sample under `"error"`, an empty result, or too
+/// many entries. It never panics.
+#[wasm_bindgen]
+pub fn merge_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    series_lengths: &[u32],
+    join_mode: &str,
+    missing_policy: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let merged = compute_merged_series(
+        timestamps_ms,
+        values,
+        series_lengths,
+        join_mode,
+        missing_policy,
+    )
+    .map_err(to_js_value)?;
+    Ok(merged.values)
+}
+
+/// Align several series onto an explicit common grid (pandas
+/// `reindex(grid)` semantics: exact matches only, no interpolation).
+///
+/// JS inputs: flat partition as `concat_series` (each sub-series
+/// strict), `grid_timestamps_ms: BigInt64Array | bigint[]` (a valid
+/// strict axis naming the common grid), and `missing_policy: string`
+/// (`"error"`/`"drop_row"`). Returns flat row-major values
+/// (`rows x series`) whose row timestamps are the grid points where
+/// every series observed that exact timestamp (the full grid under
+/// `"error"` success; the surviving subset under `"drop_row"`). To
+/// align interpolated values, interpolate each series explicitly
+/// (`upsample_series_linear`) onto the same grid first — alignment
+/// itself never invents samples. Python reference: pandas
+/// `DataFrame.reindex(grid)` (+ `dropna` for `"drop_row"`).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid partition/sub-series/grid, an unknown missing policy, a
+/// missing sample under `"error"`, an empty result, or too many
+/// entries. It never panics.
+#[wasm_bindgen]
+pub fn align_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    series_lengths: &[u32],
+    grid_timestamps_ms: &[i64],
+    missing_policy: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let aligned = compute_aligned_series(
+        timestamps_ms,
+        values,
+        series_lengths,
+        grid_timestamps_ms,
+        missing_policy,
+    )
+    .map_err(to_js_value)?;
+    Ok(aligned.values)
+}
+
+/// Align several series onto their common inferred lattice.
+///
+/// JS inputs: flat partition as `concat_series` (each sub-series
+/// strict), `zone: string` (the §10.4 supported set) and
+/// `missing_policy: string` (`"error"`/`"drop_row"`). The common
+/// grid is the lattice inferred from the pooled timestamps in
+/// `zone` (missing points allowed, §10.4 precedence) from the
+/// earliest to the latest pooled sample inclusive; rows/values then
+/// follow `align_series` exactly (row timestamps reconstructible as
+/// the lattice points counting from the earliest pooled sample).
+/// With `"error"` every series must cover the whole lattice — gappy
+/// series are imputed/interpolated explicitly upstream first, never
+/// filled here. Python reference: pandas `date_range` on the pooled
+/// index's inferred frequency + `reindex` (+ `dropna`).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid partition/sub-series/zone/missing policy, pooled
+/// timestamps on no lattice (`IrregularFrequency`), a missing
+/// sample under `"error"`, an empty result, or too many points/
+/// entries. It never panics.
+#[wasm_bindgen]
+pub fn align_series_onto_inferred_grid(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    series_lengths: &[u32],
+    zone: &str,
+    missing_policy: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let aligned = compute_aligned_onto_inferred_grid(
+        timestamps_ms,
+        values,
+        series_lengths,
+        zone,
+        missing_policy,
+    )
+    .map_err(to_js_value)?;
+    Ok(aligned.values)
 }
