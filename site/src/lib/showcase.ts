@@ -13,7 +13,7 @@
 // card shows the caught code, which is itself the demonstration that
 // the boundary returns Result rather than aborting.
 import {
-  adfLagForLength,
+  arForecastWithFallback,
   arOrderForTrainCount,
   bucketStartTimestamps,
   estimatePeriod,
@@ -21,6 +21,7 @@ import {
   forecastTrainCount,
   gridStartTimestamps,
   medianGapMs,
+  runAdfTest,
   type CleanSeries,
 } from "./pipeline";
 import {
@@ -495,14 +496,14 @@ export const SHOWCASE: ShowcaseEntry[] = [
   {
     name: "augmented_dickey_fuller_series",
     family: "Statistics & decomposition",
-    blurb: "ADF unit-root test, lag up to 4 (valid for this n), regression \"c\" (MacKinnon p).",
+    blurb: "ADF unit-root test, largest valid lag up to 4 (smaller lag if that design is singular), regression \"c\" (MacKinnon p).",
     run: (ctx) => {
-      const lag = adfLagForLength(ctx.values.length);
+      const outcome = runAdfTest(ctx.wasm, ctx.timestamps, ctx.values);
       return {
-        summary: `Unit-root test, lag ${lag} (null: non-stationary).`,
+        summary: `Unit-root test, lag ${outcome.lag} (null: non-stationary).`,
         details: labelledDetails(
           ["statistic", "p-value", "critical 1%", "critical 5%", "critical 10%"],
-          [...ctx.wasm.augmented_dickey_fuller_series(ctx.timestamps, ctx.values, lag, "c")],
+          outcome.values,
         ),
       };
     },
@@ -604,9 +605,13 @@ export const SHOWCASE: ShowcaseEntry[] = [
       return {
         summary: `best lag = ${formatNumber((ranking[0] as number) + 1, 0)} (score ${formatNumber(scores[ranking[0] as number] as number)})`,
         series: [
+          // scores[0] is lag 1: offset the bare index axis by one so
+          // the chart labels read 1, 2, 3, … (the lag), not 0, 1, 2, …
           series(
             "Pearson score by lag",
             scores,
+            undefined,
+            1,
           ),
         ],
         table: {
@@ -668,9 +673,16 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "AR(p≤3) by conditional OLS, 12-step forecast on the train slice.",
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const order = arOrderForTrainCount(slice.trainValues.length);
-      const raw = [...ctx.wasm.ar_forecast_series(slice.trainTimestamps, slice.trainValues, order, slice.horizon)];
-      return { summary: `AR(${order}) ${forecastSummary(raw, slice.horizon)}` };
+      const fitted = arForecastWithFallback(
+        ctx.wasm,
+        slice.trainTimestamps,
+        slice.trainValues,
+        arOrderForTrainCount(slice.trainValues.length),
+        slice.horizon,
+      );
+      return {
+        summary: `AR(${fitted.order}) ${forecastSummary([...fitted.raw], slice.horizon)}`,
+      };
     },
   },
 

@@ -60,14 +60,39 @@ const MISSING_TOKENS = new Set(["", "na", "n/a", "nan", "null", "none"]);
 const TIMESTAMP_STEMS = new Set([
   "timestamp",
   "epoch",
+  "epoch_time",
+  "epoch_timestamp",
   "time",
   "date",
   "datetime",
   "ts",
   "unix",
+  "unix_epoch",
   "unix_timestamp",
   "unix_time",
 ]);
+
+/**
+ * Normalise a header cell for classification: split camelCase
+ * boundaries (`timestampSeconds` -> `timestamp_seconds`,
+ * `epochTimeSeconds` -> `epoch_time_seconds`), collapse every run
+ * of separators (underscores, hyphens, spaces) to one `_`, trim
+ * edge underscores, lower-case. So spellings a dropped instrument
+ * CSV commonly uses — `timestamp-seconds`, `timestamp seconds`,
+ * `Timestamp_Seconds` — classify exactly like `timestamp_seconds`,
+ * while a bare trailing `s` with no separator (`timestamps`,
+ * `times`) still does not pose as a seconds suffix.
+ */
+function normalizeHeaderName(name: string): string {
+  return name
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/[^A-Za-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .toLowerCase();
+}
+
 const SECONDS_SUFFIXES = ["_seconds", "_second", "_secs", "_sec", "_s"] as const;
 const MILLIS_SUFFIXES = ["_milliseconds", "_millisecond", "_ms"] as const;
 
@@ -353,7 +378,7 @@ export function parseDroppedCsv(
   let dataStart = 0;
 
   if (!headerless) {
-    const normalized = firstCells.map((name) => name.toLowerCase());
+    const normalized = firstCells.map((name) => normalizeHeaderName(name));
     const scales = normalized.map(classifyTimestampHeader);
     const found = scales.findIndex((scale) => scale !== null);
     timestampIndex = found >= 0 ? found : 0;

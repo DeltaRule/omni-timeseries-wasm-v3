@@ -59,7 +59,9 @@ datasets are gitignored build output; regenerate them with
 - **Drop in a CSV.** Drag & drop (or pick) any CSV with a timestamp
   header (`timestamp_ms`, `date`, `time`, …; epoch-ms, epoch-seconds
   with an explicit `_s`/`_seconds` header such as `timestamp_seconds`
-  or `unix_seconds` — fractional seconds convert to the nearest
+  or `unix_seconds` — header spellings are normalised, so
+  `timestampSeconds`, `timestamp-seconds` and `epoch_time_s` classify
+  the same way, and fractional seconds convert to the nearest
   millisecond — or ISO date/date-time text parsed through the
   WASM `iso_timestamp_to_epoch_ms` export) plus one or more numeric
   value columns. Rows may be unsorted, duplicated or contain missing
@@ -68,11 +70,14 @@ datasets are gitignored build output; regenerate them with
   missing samples through `interpolate_series`/`impute_series`,
   reporting exactly what it did.
 - **Analyse, feature-select, predict, score.** Descriptive stats and
-  the ADF test (lag chosen valid for the sample size, up to 4),
+  the ADF test (largest lag valid for the sample size, up to 4, with
+  a smaller labelled lag when that design is singular),
   rolling mean/std, ACF/PACF, seasonal decomposition (period from the
-  dominant FFT bin of the *detrended* series, so trend-dominated
-  series report their true season), down/upsampling (upsampled
-  charts are labelled with their grid dates) and the inferred-grid
+  dominant FFT bin of the *detrended* series — linear, then quadratic,
+  cubic and log retries when a trend bin still wins — so
+  trend-dominated series report their true season), down/upsampling
+  (upsampled charts are labelled with their grid dates) and the
+  inferred-grid
   resample; past-only lag
   features ranked by `feature_selection_series` (Pearson/Spearman/
   F/MI selector); and a forecast model selector (all six forecast

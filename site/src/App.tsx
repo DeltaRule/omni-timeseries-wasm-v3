@@ -696,7 +696,7 @@ export default function App() {
 
               <SectionCard
                 title="Augmented Dickey–Fuller test"
-                description={`augmented_dickey_fuller_series — lag ${bundle.adfLag ?? "—"} (largest valid for this n, up to 4), regression “c”.`}
+                description={`augmented_dickey_fuller_series — lag ${bundle.adfLag ?? "—"} (largest valid lag that fits this series, up to 4), regression “c”.`}
                 section={bundle.adf}
               >
                 {(value) => (

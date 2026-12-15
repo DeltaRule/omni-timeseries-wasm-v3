@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { parseDroppedCsv } from "./csv";
 import {
   adfLagForLength,
+  arForecastWithFallback,
   arOrderForTrainCount,
   bucketStartTimestamps,
   cleanSeries,
@@ -13,6 +14,7 @@ import {
   forecastTrainCount,
   gridStartTimestamps,
   medianGapMs,
+  runAdfTest,
   runAnalysisBundle,
   runFeatureRanking,
   runForecastModel,
@@ -306,6 +308,36 @@ describe("small-dataset parameter helpers", () => {
     expect(mi.rows).toHaveLength(4);
   });
 
+  it("runFeatureRanking shrinks maxLag past a perfectly-correlated lag column", () => {
+    // f_regression is [NON_FINITE_RESULT] when a lag column is
+    // perfectly correlated with the target (exact trend+season
+    // series: lag `period` reproduces the target up to a constant).
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.feature_selection_series = (
+      _f: unknown,
+      _t: unknown,
+      nFeatures: number,
+    ) => {
+      if (nFeatures > 5) {
+        throw new Error("[NON_FINITE_RESULT] non-finite result: sum overflowed");
+      }
+      return Float64Array.from([
+        ...Array.from({ length: nFeatures }, (_, i) => 1 - i / (nFeatures + 1)),
+        ...Array.from({ length: nFeatures }, (_, i) => i),
+      ]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 20 }, (_, i) => BigInt(i * 1000)),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: 20 }, (_, i) => 100 + 2 * i + 15 * Math.sin((2 * Math.PI * i) / 12)),
+    );
+    const ranking = runFeatureRanking(wasm, timestamps, values, "f_regression");
+    expect(ranking.maxLag).toBe(5);
+    expect(ranking.rows).toHaveLength(5);
+  });
+
   it("runAnalysisBundle uses a valid ADF lag on an 8-sample dataset", () => {
     const { wasm, calls } = stubWasm();
     const timestamps = BigInt64Array.from(
@@ -338,6 +370,138 @@ describe("small-dataset parameter helpers", () => {
     const values = Float64Array.from([10, 12, 11, 14, 13, 15, 14, 16]);
     runForecastModel(wasm, "ar", timestamps, values, 2);
     expect(calls).toContain("ar_forecast_series:2"); // train=6 -> p=2, not 3
+  });
+
+  it("runAdfTest falls back to a smaller lag when the design is singular there", () => {
+    // Real-WASM regression: at n=8 the largest valid lag (2) can be
+    // [SINGULAR_DESIGN]/[ZERO_RESIDUAL_VARIANCE] while lag 1 fits.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const seen: number[] = [];
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      _v: unknown,
+      lag: number,
+    ) => {
+      seen.push(lag);
+      if (lag >= 2) throw new Error("[SINGULAR_DESIGN] singular design");
+      return Float64Array.from([-1, 0.5, -3, -2, -1]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    const outcome = runAdfTest(wasm, timestamps, values);
+    expect(outcome.lag).toBe(1);
+    expect(outcome.values).toEqual([-1, 0.5, -3, -2, -1]);
+    expect(seen).toEqual([2, 1]);
+  });
+
+  it("runAdfTest falls back past a zero-residual fit and rethrows other errors at once", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 7, 5, 7, 9, 7, 9]);
+    stub.augmented_dickey_fuller_series = (_t: unknown, _v: unknown, lag: number) => {
+      if (lag === 2) throw new Error("[ZERO_RESIDUAL_VARIANCE] zero residual variance");
+      return Float64Array.from([0, 0.5, -3, -2, -1]);
+    };
+    expect(runAdfTest(wasm, timestamps, values).lag).toBe(1);
+
+    let calls = 0;
+    stub.augmented_dickey_fuller_series = () => {
+      calls += 1;
+      throw new Error("[ZERO_VARIANCE] series is constant");
+    };
+    expect(() => runAdfTest(wasm, timestamps, values)).toThrow(/ZERO_VARIANCE/);
+    expect(calls).toBe(1); // not a design-degeneracy: no retry storm
+  });
+
+  it("runAnalysisBundle labels the ADF lag actually used after fallback", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.augmented_dickey_fuller_series = (_t: unknown, _v: unknown, lag: number) => {
+      if (lag >= 2) throw new Error("[SINGULAR_DESIGN] singular design");
+      return Float64Array.from([-1, 0.5, -3, -2, -1]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    const csvText = [
+      "timestamp_ms,value",
+      ...Array.from(timestamps, (ts, i) => `${ts},${values[i]}`),
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csvText));
+    const bundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(bundle.adf.status).toBe("ok");
+    expect(bundle.adfLag).toBe(1);
+  });
+
+  it("arForecastWithFallback shrinks the order past a singular design", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const seen: number[] = [];
+    stub.ar_forecast_series = (
+      _t: unknown,
+      _v: unknown,
+      order: number,
+      horizon: number,
+    ) => {
+      seen.push(order);
+      if (order >= 2) throw new Error("[SINGULAR_DESIGN] singular design");
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 5),
+        1,
+        2,
+        3,
+      ]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 24 }, (_, i) => BigInt(i * 1000)),
+    );
+    const fitted = arForecastWithFallback(wasm, timestamps, new Float64Array(24), 3, 4);
+    expect(fitted.order).toBe(1);
+    expect(seen).toEqual([3, 2, 1]);
+
+    // runForecastModel records the fitted order too.
+    const values = Float64Array.from(Array.from({ length: 20 }, (_, i) => 40 + (i % 2) * 20));
+    const outcome = runForecastModel(wasm, "ar", timestamps.slice(0, 20), values, 2);
+    expect(outcome.order).toBe(1);
+    expect(outcome.label).toBe("AR(1) by OLS");
+  });
+
+  it("runAnalysisBundle carries dated grid timestamps for upsampled values", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.upsample_series_linear = () => Float64Array.from([1, 2, 3, 4]);
+    stub.upsample_series = () => Float64Array.from([5, 6, 7]);
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    const csvText = [
+      "timestamp_ms,value",
+      ...Array.from(timestamps, (ts, i) => `${ts},${values[i]}`),
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csvText));
+    const bundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(bundle.upsampledLinear.status).toBe("ok");
+    expect(bundle.upsampledLinearTimestamps).toEqual([
+      0n,
+      86400000n,
+      172800000n,
+      259200000n,
+    ]);
+    expect(bundle.upsampledNearestTimestamps).toEqual([0n, 86400000n, 172800000n]);
   });
 });
 
@@ -418,6 +582,62 @@ describe("trend-dominated seasonal period estimation", () => {
     expect(estimatePeriod(wasm, timestamps, values, 67)).toBe(7);
     expect(seen.length).toBeGreaterThan(1); // quadratic retry happened
   });
+
+  it("retries with cubic detrending when a cubic trend defeats linear and quadratic", () => {
+    // Regression (real-WASM probe): `100 + 0.0008*i^3 + 15*sin(2*pi*i/12)`
+    // reported period 24 — linear and quadratic detrends both leave a
+    // bin-1 trend winner, and the old fallback kept the clamped lie.
+    const seen: Float64Array[] = [];
+    const wasm = dftStubWasm(seen);
+    const n = 144;
+    const values = Float64Array.from(
+      Array.from(
+        { length: n },
+        (_, i) => 100 + 0.0008 * i * i * i + 15 * Math.sin((2 * Math.PI * i) / 12),
+      ),
+    );
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: n }, (_, i) => BigInt(i) * 2678400000n),
+    );
+    expect(estimatePeriod(wasm, timestamps, values, 115)).toBe(12);
+    expect(seen.length).toBeGreaterThanOrEqual(3); // linear, quadratic, cubic
+  });
+
+  it("finds an exponential-trend period 12 (multiplicative season)", () => {
+    const seen: Float64Array[] = [];
+    const wasm = dftStubWasm(seen);
+    const n = 144;
+    const values = Float64Array.from(
+      Array.from(
+        { length: n },
+        (_, i) =>
+          50 * Math.exp(0.03 * i) * (1 + 0.25 * Math.sin((2 * Math.PI * i) / 12)),
+      ),
+    );
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: n }, (_, i) => BigInt(i) * 2678400000n),
+    );
+    expect(estimatePeriod(wasm, timestamps, values, 115)).toBe(12);
+  });
+
+  it("keeps a genuine 52-period (weekly) instead of clamping to 24", () => {
+    // Every detrend agrees on 52 (bin 10 at n=520); the >24 retry
+    // trigger fires but no candidate is <=24, so the consensus
+    // period must survive up to the 366 hard cap / train bound.
+    const seen: Float64Array[] = [];
+    const wasm = dftStubWasm(seen);
+    const n = 520;
+    const values = Float64Array.from(
+      Array.from(
+        { length: n },
+        (_, i) => 100 + 0.3 * i + 10 * Math.sin((2 * Math.PI * i) / 52),
+      ),
+    );
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: n }, (_, i) => BigInt(i) * 604800000n),
+    );
+    expect(estimatePeriod(wasm, timestamps, values, 416)).toBe(52);
+  });
 });
 
 describe("gridStartTimestamps", () => {
@@ -451,11 +671,14 @@ describe("forecast helpers", () => {
     expect(forecastTrainCount(20)).toBe(16);
   });
 
-  it("estimatePeriod clamps the FFT period to [2, 24] and to the train slice", () => {
+  it("estimatePeriod clamps the FFT period to [2, 366] and to the train slice", () => {
+    // The stub's dominant period is 36.4 (bin 3): formerly clamped to
+    // a hard 24, now kept (<=366) unless the train slice cannot fit
+    // two cycles of it.
     const { wasm } = stubWasm();
     const ts = BigInt64Array.from([0n, 1n, 2n]);
     const vals = Float64Array.from([1, 2, 3]);
-    expect(estimatePeriod(wasm, ts, vals, 100)).toBe(24);
+    expect(estimatePeriod(wasm, ts, vals, 100)).toBe(36);
     expect(estimatePeriod(wasm, ts, vals, 10)).toBe(5);
   });
 

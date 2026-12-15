@@ -37,6 +37,55 @@ function skipRustString(text, start) {
   return text.length;
 }
 
+/**
+ * End index of a Rust char literal starting at `start` (`'x'`, `'\n'`,
+ * `'"'`), or null when the apostrophe is a lifetime (`'a`) instead.
+ * Without this, a char literal containing a quote (`'"'`) starts a
+ * phantom string in the export scanner and swallows real exports.
+ */
+function rustCharLiteralEnd(text, start) {
+  const match = text.slice(start).match(/^'(?:\\[\s\S]|[^'\\\n])'/);
+  return match ? start + match[0].length : null;
+}
+
+/**
+ * End index of a Rust raw string starting at `start` (`r"..."`,
+ * `r#"..."#`, `br#"..."#`), or null when `start` does not begin one.
+ */
+function rustRawStringEnd(text, start) {
+  let i = start;
+  if (text[i] === "b") i += 1;
+  if (text[i] !== "r") return null;
+  i += 1;
+  let hashes = 0;
+  while (text[i] === "#") {
+    hashes += 1;
+    i += 1;
+  }
+  if (text[i] !== '"') return null;
+  const closing = '"' + "#".repeat(hashes);
+  const end = text.indexOf(closing, i + 1);
+  return end === -1 ? text.length : end + closing.length;
+}
+
+/**
+ * If a Rust string/char/raw-string literal starts at `start`, return
+ * the index just past it; otherwise null. Covers `"..."`, `b"..."`,
+ * `r"..."`, `r#"..."#`, `br"..."`, `'x'` and `b'x'`.
+ */
+function rustStringLiteralEnd(text, start) {
+  const ch = text[start];
+  if (ch === '"') return skipRustString(text, start);
+  if (ch === "'") return rustCharLiteralEnd(text, start);
+  if (ch === "r") return rustRawStringEnd(text, start);
+  if (ch === "b") {
+    if (text[start + 1] === '"') return skipRustString(text, start + 1);
+    if (text[start + 1] === "'") return rustCharLiteralEnd(text, start + 1);
+    if (text[start + 1] === "r") return rustRawStringEnd(text, start);
+  }
+  return null;
+}
+
 /** Skip a (possibly nested) block comment starting at `start` (`/*`). */
 function skipRustBlockComment(text, start) {
   let depth = 0;
@@ -73,8 +122,13 @@ function parseRustAttribute(text, start) {
       while (i < text.length && text[i] !== "\n") i += 1;
     } else if (ch === "/" && next === "*") {
       i = skipRustBlockComment(text, i);
-    } else if (ch === '"') {
-      i = skipRustString(text, i);
+    } else if (ch === '"' || ch === "'" || ch === "r" || ch === "b") {
+      const literalEnd = rustStringLiteralEnd(text, i);
+      if (literalEnd !== null) {
+        i = literalEnd;
+        continue;
+      }
+      i += 1;
     } else if (ch === "[") {
       depth += 1;
       i += 1;
@@ -128,11 +182,18 @@ function skipAttributeInterlude(text, start) {
  * `\xNN`); real js_names are identifiers, so this is normally inert.
  */
 function wasmBindgenJsName(content) {
-  const match = content.match(/\bjs_name\s*=\s*"((?:\\.|[^"\\])*)"/);
+  // Also honours raw-string spellings (`js_name = r"foo"`,
+  // `js_name = r#"foo"#`): the hashes backreference makes the closing
+  // quote require the same hash count the raw string opened with.
+  const match = content.match(/\bjs_name\s*=\s*(br|r|b)?(#*)"((?:\\.|[^"\\])*)"\2/);
   if (!match) {
     return null;
   }
-  const unescaped = match[1]
+  if ((match[1] ?? "").includes("r")) {
+    // Raw-string content is literal: no escape processing.
+    return match[3].length > 0 ? match[3] : null;
+  }
+  const unescaped = match[3]
     .replace(/\\u\{([0-9a-fA-F]+)\}/g, (_, hex) =>
       String.fromCodePoint(Number.parseInt(hex, 16)),
     )
@@ -166,8 +227,14 @@ export function parseExports(ffiText) {
       while (i < ffiText.length && ffiText[i] !== "\n") i += 1;
     } else if (ch === "/" && next === "*") {
       i = skipRustBlockComment(ffiText, i);
-    } else if (ch === '"') {
-      i = skipRustString(ffiText, i);
+    } else if (
+      ch === '"' ||
+      ch === "'" ||
+      ch === "r" ||
+      ch === "b"
+    ) {
+      const literalEnd = rustStringLiteralEnd(ffiText, i);
+      i = literalEnd !== null ? literalEnd : i + 1;
     } else if (ch === "#" && next === "[") {
       const { content, end } = parseRustAttribute(ffiText, i);
       const path = content.trim().split(/[\s(=]/, 1)[0] ?? "";
@@ -178,7 +245,9 @@ export function parseExports(ffiText) {
       const itemStart = skipAttributeInterlude(ffiText, end);
       const match = ffiText
         .slice(itemStart)
-        .match(/^pub\s*(?:\(\s*crate\s*\))?\s*(?:const\s+|unsafe\s+|async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/);
+        .match(
+          /^pub\s*(?:\(\s*crate\s*\))?\s*(?:(?:const|unsafe|async)\s+)*(?:extern\s+"[^"]*"\s+)?(?:(?:const|unsafe|async)\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/,
+        );
       if (match) {
         names.add(wasmBindgenJsName(content) ?? match[1]);
         i = itemStart + match[0].length;
@@ -210,25 +279,37 @@ export function parseExports(ffiText) {
  *     pops at its matching `}`), so `` `${fn("`")} ${wasm.bar()}` ``
  *     keeps `bar` (real code) and drops the quoted `wasm.` text.
  *
+ *   * regex literals are honoured too: a `/` in a position where a
+ *     value cannot end (after an operator, `(`, `=`, `return`, `${`,
+ *     …) starts a regex — consumed to its closing `/` outside a
+ *     character class, escapes included — while a `/` after a value
+ *     is division. Without this, `/\//` read as a line comment, a
+ *     backtick/quote inside a regex swallowed the code after it, and
+ *     `wasm.ghost(` inside a regex posed as a call.
+ *
  * Options:
- *   * `stripStrings` — blank single/double-quoted string contents and
- *     template text, so `.<name>(` inside a literal cannot pose as a
- *     call site. Interpolation code (and its `${}` delimiters) is kept.
+ *   * `stripStrings` — blank single/double-quoted string contents,
+ *     template text and regex literals, so `.<name>(` inside a
+ *     literal cannot pose as a call site. Interpolation code (and
+ *     its `${}` delimiters) is kept.
  *   * `stripTemplateText` — blank only template *text* (interpolation
- *     code and quoted strings are preserved). Used by
- *     `parseShowcaseNames`, so a `name: "ghost"` written as template
- *     text cannot pose as a registry entry while real entries (and
- *     entries inside interpolations) still count.
+ *     code and quoted strings are preserved).
+ *   * `keepRegistryStrings` — with `stripStrings`, still emit a
+ *     quoted string verbatim when it is the value of a `name:` key in
+ *     real code (tracked via the significant-code tail). Used by
+ *     `parseShowcaseNames`: registry entries count, while
+ *     `name: "ghost"` inside a quoted string, a template, a regex or
+ *     a comment does not — the previous scanner preserved every
+ *     quoted string, so `'name: "ghost"'` posed as an entry.
  */
 export function stripComments(
   text,
-  { stripStrings = false, stripTemplateText = false } = {},
+  {
+    stripStrings = false,
+    stripTemplateText = false,
+    keepRegistryStrings = false,
+  } = {},
 ) {
-  const emitString = (...parts) => {
-    if (!stripStrings) {
-      out += parts.join("");
-    }
-  };
   const emitTemplateText = (...parts) => {
     if (!stripStrings && !stripTemplateText) {
       out += parts.join("");
@@ -236,6 +317,42 @@ export function stripComments(
   };
   let out = "";
   let i = 0;
+  // Significant-code tail (comments/strings/regexes/templates reduced
+  // to placeholders) for `keepRegistryStrings`, and the previous
+  // significant token kind ("value" | "operator") for deciding
+  // regex-literal vs division at a `/`.
+  let codeTail = "";
+  let lastToken = "operator";
+  const appendCode = (part) => {
+    out += part;
+    codeTail = (codeTail + part).slice(-96);
+  };
+  const appendPlaceholder = () => {
+    codeTail = (codeTail + '""').slice(-96);
+  };
+  const REGEX_ALLOWED_KEYWORDS = new Set([
+    "return",
+    "typeof",
+    "case",
+    "delete",
+    "void",
+    "in",
+    "of",
+    "instanceof",
+    "new",
+    "throw",
+    "yield",
+    "await",
+    "do",
+    "else",
+  ]);
+  const isIdentStart = (c) =>
+    (c >= "A" && c <= "Z") ||
+    (c >= "a" && c <= "z") ||
+    c === "_" ||
+    c === "$" ||
+    c.charCodeAt(0) > 127;
+  const isIdentChar = (c) => isIdentStart(c) || (c >= "0" && c <= "9");
   // Frame stack: { kind: "code", braces, interpolation } | { kind: "template" }.
   // An interpolation code frame starts with braces=1 (its opening `${`);
   // `{`/`}` adjust the count and the frame pops at zero, returning to
@@ -255,9 +372,12 @@ export function stripComments(
         emitTemplateText(ch);
         stack.pop();
         i += 1;
+        lastToken = "value";
+        appendPlaceholder();
       } else if (ch === "$" && next === "{") {
         // Interpolation delimiters are code syntax: always kept.
-        out += "${";
+        appendCode("${");
+        lastToken = "operator";
         stack.push({ kind: "code", braces: 1, interpolation: true });
         i += 2;
       } else {
@@ -270,7 +390,7 @@ export function stripComments(
     if (ch === "/" && next === "/") {
       // A space keeps tokens on either side from fusing; the newline
       // itself is emitted by the code branch next iteration.
-      out += " ";
+      appendCode(" ");
       while (i < text.length && text[i] !== "\n") i += 1;
     } else if (ch === "/" && next === "*") {
       i += 2;
@@ -279,43 +399,94 @@ export function stripComments(
         i += 1;
       }
       i += 2;
-      out += " ";
+      appendCode(" ");
+    } else if (ch === "/" && lastToken !== "value") {
+      // Regex literal: consume to the closing `/` outside a
+      // character class (escapes honoured), plus trailing flags.
+      let j = i + 1;
+      let inClass = false;
+      while (j < text.length) {
+        const c = text[j];
+        if (c === "\\") {
+          j += 2;
+          continue;
+        }
+        if (c === "\n") break;
+        if (c === "[") inClass = true;
+        else if (c === "]") inClass = false;
+        else if (c === "/" && !inClass) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      while (j < text.length && /[A-Za-z]/.test(text[j])) j += 1;
+      if (!stripStrings) out += text.slice(i, j);
+      i = j;
+      lastToken = "value";
+      appendPlaceholder();
     } else if (ch === '"' || ch === "'") {
       const quote = ch;
-      emitString(ch);
-      i += 1;
-      while (i < text.length && text[i] !== quote && text[i] !== "\n") {
-        if (text[i] === "\\") {
-          emitString(text[i], text[i + 1] ?? "");
-          i += 2;
-        } else {
-          emitString(text[i]);
-          i += 1;
-        }
+      let j = i + 1;
+      while (j < text.length && text[j] !== quote && text[j] !== "\n") {
+        j += text[j] === "\\" ? 2 : 1;
       }
-      if (i < text.length && text[i] === quote) {
-        emitString(text[i]);
-        i += 1;
+      const closed = j < text.length && text[j] === quote;
+      const raw = text.slice(i, closed ? j + 1 : j);
+      const preserve =
+        keepRegistryStrings &&
+        /(^|[^A-Za-z0-9_$])name\s*:\s*$/.test(codeTail);
+      if (preserve || !stripStrings) {
+        out += raw;
       }
+      i = closed ? j + 1 : j;
+      lastToken = "value";
+      appendPlaceholder();
     } else if (ch === "`") {
       emitTemplateText(ch);
       stack.push({ kind: "template" });
       i += 1;
+      lastToken = "operator";
     } else if (ch === "{") {
       if (frame.interpolation) frame.braces += 1;
-      out += ch;
+      appendCode(ch);
+      lastToken = "operator";
       i += 1;
     } else if (ch === "}") {
-      out += ch;
+      appendCode(ch);
       i += 1;
+      lastToken = "value";
       if (frame.interpolation) {
         frame.braces -= 1;
         if (frame.braces === 0) {
           stack.pop();
         }
       }
+    } else if ((ch === "+" || ch === "-") && next === ch) {
+      appendCode(ch + ch);
+      i += 2;
+      // Postfix keeps value-ness (`i++ / 2` is division); prefix does not.
+      if (lastToken !== "value") lastToken = "operator";
+    } else if (isIdentStart(ch)) {
+      let j = i + 1;
+      while (j < text.length && isIdentChar(text[j])) j += 1;
+      const word = text.slice(i, j);
+      appendCode(word);
+      lastToken = REGEX_ALLOWED_KEYWORDS.has(word) ? "operator" : "value";
+      i = j;
+    } else if (ch >= "0" && ch <= "9") {
+      let j = i + 1;
+      while (j < text.length && /[0-9A-Za-z._]/.test(text[j])) j += 1;
+      appendCode(text.slice(i, j));
+      lastToken = "value";
+      i = j;
     } else {
-      out += ch;
+      appendCode(ch);
+      if (ch === ")" || ch === "]") {
+        lastToken = "value";
+      } else if (!/\s/.test(ch)) {
+        lastToken = "operator";
+      }
       i += 1;
     }
   }
@@ -323,11 +494,16 @@ export function stripComments(
 }
 
 export function parseShowcaseNames(showcaseText) {
-  // Template text blanked (it is string content, never a registry
-  // entry); quoted strings and interpolation code preserved.
-  const code = stripComments(showcaseText, { stripTemplateText: true });
+  // Only a quoted string that is the value of a `name:` key in real
+  // code survives (keepRegistryStrings); string/template/regex text
+  // and comments are blanked, interpolation code is preserved.
+  const code = stripComments(showcaseText, {
+    stripStrings: true,
+    stripTemplateText: true,
+    keepRegistryStrings: true,
+  });
   const names = [];
-  for (const match of code.matchAll(/name:\s*"([a-z][a-z0-9_]*)"/g)) {
+  for (const match of code.matchAll(/name:\s*["']([a-z][a-z0-9_]*)["']/g)) {
     names.push(match[1]);
   }
   return names;

@@ -317,6 +317,55 @@ describe("showcase registry", () => {
     expect(seen).toContain("ar:2");
   });
 
+  it("ADF runner falls back to a smaller lag when the largest valid lag is singular", () => {
+    const clean = sampleClean(8);
+    const stub = permissiveStub(8) as unknown as Record<string, unknown>;
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      _v: unknown,
+      lag: number,
+    ) => {
+      if (lag >= 2) throw new Error("[SINGULAR_DESIGN] singular design");
+      return Float64Array.from([0, 0.5, -3, -2, -1]);
+    };
+    const results = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+    );
+    const adf = results.find((r) => r.name === "augmented_dickey_fuller_series");
+    expect(adf?.status).toBe("ok");
+    expect(adf?.summary).toContain("lag 1");
+  });
+
+  it("AR runner falls back to a smaller order when the design is singular", () => {
+    const clean = sampleClean(30);
+    const stub = permissiveStub(30) as unknown as Record<string, unknown>;
+    stub.ar_forecast_series = (
+      _t: unknown,
+      _v: unknown,
+      order: number,
+      horizon: number,
+    ) => {
+      if (order >= 2) throw new Error("[SINGULAR_DESIGN] singular design");
+      return Float64Array.from([...Array.from({ length: horizon }, () => 5), 1, 2, 3]);
+    };
+    const results = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+    );
+    const ar = results.find((r) => r.name === "ar_forecast_series");
+    expect(ar?.status).toBe("ok");
+    expect(ar?.summary).toContain("AR(1)");
+  });
+
+  it("feature-selection score chart labels are lags 1..N, not indices 0..N-1", () => {
+    const clean = sampleClean(30);
+    const ctx = makeShowcaseContext(permissiveStub(30), clean);
+    const result = runShowcase(ctx).find((r) => r.name === "feature_selection_series");
+    expect(result?.status).toBe("ok");
+    const labels = result?.series?.[0]?.data.map((p) => p.label) ?? [];
+    expect(labels[0]).toBe("1");
+    expect(labels[11]).toBe("12");
+  });
+
   it("upsample runners keep date labels on hourly data too", () => {
     const hourly: CleanSeries = {
       ...sampleClean(30),

@@ -65,6 +65,37 @@ describe("parseDroppedCsv", () => {
     }
   });
 
+  it("recognises camelCase, hyphenated, spaced and epoch_time/unix_epoch seconds headers", () => {
+    // Regression (real-WASM probe): fractional-second cells under
+    // `timestampSeconds`, `timestamp-seconds` or `epoch_time_s` were
+    // rejected as fractional epoch-ms because only underscore-split
+    // spellings of a fixed stem list classified as seconds.
+    for (const header of [
+      "timestampSeconds",
+      "timestamp-seconds",
+      "timestamp seconds",
+      "Timestamp_Seconds",
+      "epoch_time_s",
+      "epochTimeSeconds",
+      "unix_epoch_s",
+      "unix-epoch-seconds",
+      "EpochTimestampS",
+    ]) {
+      const parsed = parseDroppedCsv(`${header},value\n1700000000.5,1\n`);
+      expect(parsed.timestamps, header).toEqual([1700000000500n]);
+    }
+    // CamelCase millisecond spellings stay unscaled.
+    for (const header of ["timestampMs", "epochTimeMs", "unixEpochMs"]) {
+      const parsed = parseDroppedCsv(`${header},value\n1700000000,1\n`);
+      expect(parsed.timestamps, header).toEqual([1700000000n]);
+    }
+    // A bare plural is not a seconds suffix: no separator, no scaling.
+    for (const header of ["timestamps", "times"]) {
+      const parsed = parseDroppedCsv(`${header},value\n1700000000,1\n`);
+      expect(parsed.timestamps, header).toEqual([1700000000n]);
+    }
+  });
+
   it("does not scale arbitrary first-column headers that merely end in _s", () => {
     for (const header of ["foo_s", "elapsed_s", "units_s"]) {
       const parsed = parseDroppedCsv(`${header},value\n1700000000,1\n`);

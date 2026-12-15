@@ -44,6 +44,12 @@ test("parseExports tolerates valid wasm_bindgen spellings", () => {
     // Arguments plus a doc comment plus same-line pub fn, combined:
     // the js_name ("x") is the export name here too.
     ['#[wasm_bindgen(js_name = "x")] /// Docs.\npub fn combined() {}\n', ["x"]],
+    // Raw-string js_name spellings are literal (no unescaping).
+    ['#[wasm_bindgen(js_name = r"renamed")] pub fn raw_js() {}\n', ["renamed"]],
+    ['#[wasm_bindgen(js_name = r#"renamed"#)] pub fn raw_hash_js() {}\n', ["renamed"]],
+    // &, unsafe fn modifiers in any combination, and extern "C".
+    ["#[wasm_bindgen]\npub async unsafe fn async_unsafe() {}\n", ["async_unsafe"]],
+    ['#[wasm_bindgen]\npub extern "C" fn extern_c() {}\n', ["extern_c"]],
   ];
   for (const [text, expected] of cases) {
     assert.deepEqual(parseExports(text), expected, text);
@@ -64,6 +70,19 @@ test("a js_name-renamed export is showcased/called under its JS name", () => {
     called: new Set(["orig"]),
   });
   assert.match(wrong.join("\n"), /renamed.*missing from the showcase registry/);
+});
+
+test("parseExports ignores raw strings and char literals containing quotes", () => {
+  // A '"' char literal or a raw string containing a quote / a fake
+  // attribute must not start a phantom string that swallows (or
+  // invents) exports.
+  const text = [
+    "const C: char = '\"';",
+    'const S: &str = r#"a "quoted" #[wasm_bindgen] pub fn ghost_raw() {}"#;',
+    "#[wasm_bindgen]",
+    "pub fn real_export() {}",
+  ].join("\n");
+  assert.deepEqual(parseExports(text), ["real_export"]);
 });
 
 test("parseExports ignores non-export attributes, comments and strings", () => {
@@ -135,6 +154,43 @@ test("findCalledExports sees real calls inside template interpolations", () => {
       assert.ok(!called.has(name), `${name} must not count in: ${source}`);
     }
   }
+});
+
+test("findCalledExports honours regex literals vs division", () => {
+  // A regex is string-like: `.ghost(` inside it is not a call, and a
+  // backtick/quote/`//` inside it must not swallow the real code
+  // after it. A `/` after a value is division, not a regex start.
+  const cases = [
+    ["const r = /wasm.ghost(/; wasm.foo();", ["foo"], ["ghost"]],
+    ["const r = /`/; wasm.foo();", ["foo"], []],
+    ['const r = /"/; wasm.foo();', ["foo"], []],
+    ["const r = /\\//; wasm.foo();", ["foo"], []],
+    ["const r = /[/]/; wasm.foo();", ["foo"], []],
+    ["const q = a / b / c; wasm.foo();", ["foo"], []],
+    ["let i = 0; i++; const q = i / 2; wasm.foo();", ["foo"], []],
+    ["function f() { return /wasm.ghost(/; } wasm.foo();", ["foo"], ["ghost"]],
+  ];
+  for (const [source, present, absent] of cases) {
+    const called = findCalledExports([source]);
+    for (const name of present) assert.ok(called.has(name), `${name} in: ${source}`);
+    for (const name of absent) assert.ok(!called.has(name), `${name} must not count in: ${source}`);
+  }
+});
+
+test("parseShowcaseNames ignores registry-looking text in quoted strings", () => {
+  // Only a string that is the value of a real-code `name:` key
+  // counts; the same text inside a quoted string is string content.
+  const text = [
+    `const a = 'name: "ghost_single"';`,
+    'const b = "name: \\"ghost_double\\"";',
+    "const c = /name: \"ghost_regex\"/;",
+    'export const X = [{ name: "crate_version" }];',
+  ].join("\n");
+  assert.deepEqual(parseShowcaseNames(text), ["crate_version"]);
+  // A single-quoted registry value in real code counts too.
+  assert.deepEqual(parseShowcaseNames("export const X = [{ name: 'single_quoted' }];"), [
+    "single_quoted",
+  ]);
 });
 
 test("findCalledExports still finds calls after a template literal", () => {

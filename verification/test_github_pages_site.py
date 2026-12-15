@@ -100,6 +100,55 @@ def _skip_rust_string(text: str, start: int) -> int:
     return len(text)
 
 
+def _rust_char_literal_end(text: str, start: int) -> int | None:
+    """End of a Rust char literal at ``start`` (``'x'``, ``'"'``), or
+    None for a lifetime apostrophe (``'a``). Mirrors
+    ``rustCharLiteralEnd`` in the Node gate."""
+    match = re.match(r"'(?:\\[\s\S]|[^'\\\n])'", text[start:])
+    return start + match.end() if match else None
+
+
+def _rust_raw_string_end(text: str, start: int) -> int | None:
+    """End of a Rust raw string at ``start`` (``r"..."``, ``r#"..."#``,
+    ``br"..."``), or None when it does not begin one. Mirrors
+    ``rustRawStringEnd`` in the Node gate."""
+    i = start
+    if i < len(text) and text[i] == "b":
+        i += 1
+    if i >= len(text) or text[i] != "r":
+        return None
+    i += 1
+    hashes = 0
+    while i < len(text) and text[i] == "#":
+        hashes += 1
+        i += 1
+    if i >= len(text) or text[i] != '"':
+        return None
+    closing = '"' + "#" * hashes
+    end = text.find(closing, i + 1)
+    return len(text) if end == -1 else end + len(closing)
+
+
+def _rust_string_literal_end(text: str, start: int) -> int | None:
+    """End index when a Rust string/char/raw-string literal starts at
+    ``start``, else None. Mirrors ``rustStringLiteralEnd``."""
+    ch = text[start]
+    if ch == '"':
+        return _skip_rust_string(text, start)
+    if ch == "'":
+        return _rust_char_literal_end(text, start)
+    if ch == "r":
+        return _rust_raw_string_end(text, start)
+    if ch == "b":
+        if text[start + 1 : start + 2] == '"':
+            return _skip_rust_string(text, start + 1)
+        if text[start + 1 : start + 2] == "'":
+            return _rust_char_literal_end(text, start + 1)
+        if text[start + 1 : start + 2] == "r":
+            return _rust_raw_string_end(text, start)
+    return None
+
+
 def _skip_rust_block_comment(text: str, start: int) -> int:
     """Index just past the (possibly nested) block comment at ``start``."""
     depth = 0
@@ -134,8 +183,9 @@ def _parse_rust_attribute(text: str, start: int) -> tuple[str, int]:
                 i += 1
         elif ch == "/" and nxt == "*":
             i = _skip_rust_block_comment(text, i)
-        elif ch == '"':
-            i = _skip_rust_string(text, i)
+        elif ch in ('"', "'", "r", "b"):
+            literal_end = _rust_string_literal_end(text, i)
+            i = literal_end if literal_end is not None else i + 1
         elif ch == "[":
             depth += 1
             i += 1
@@ -179,10 +229,17 @@ def _wasm_bindgen_js_name(content: str) -> str | None:
     fn name, so the gate must expect a showcase entry / call site for
     the renamed export. Mirrors ``wasmBindgenJsName`` in the Node gate.
     """
-    match = re.search(r'\bjs_name\s*=\s*"((?:\\.|[^"\\])*)"', content, re.DOTALL)
+    # Raw-string spellings (`r"foo"`, `r#"foo"#`) included: the \\2
+    # backreference requires the same hash count at the closing quote.
+    match = re.search(
+        r'\bjs_name\s*=\s*(br|r|b)?(#*)"((?:\\.|[^"\\])*)"\2', content, re.DOTALL
+    )
     if not match:
         return None
-    raw = match.group(1)
+    if match.group(1) and "r" in match.group(1):
+        # Raw-string content is literal: no escape processing.
+        return match.group(3) or None
+    raw = match.group(3)
 
     def _replace(m: re.Match) -> str:
         esc = m.group(1)
@@ -223,8 +280,9 @@ def parse_ffi_exports(text: str) -> set[str]:
                 i += 1
         elif ch == "/" and nxt == "*":
             i = _skip_rust_block_comment(text, i)
-        elif ch == '"':
-            i = _skip_rust_string(text, i)
+        elif ch in ('"', "'", "r", "b"):
+            literal_end = _rust_string_literal_end(text, i)
+            i = literal_end if literal_end is not None else i + 1
         elif ch == "#" and nxt == "[":
             content, end = _parse_rust_attribute(text, i)
             path = re.split(r"[\s(=]", content.strip(), maxsplit=1)[0]
@@ -233,7 +291,8 @@ def parse_ffi_exports(text: str) -> set[str]:
                 continue
             item_start = _skip_attribute_interlude(text, end)
             match = re.match(
-                r"pub\s*(?:\(\s*crate\s*\))?\s*(?:const\s+|unsafe\s+|async\s+)?"
+                r"pub\s*(?:\(\s*crate\s*\))?\s*(?:(?:const|unsafe|async)\s+)*"
+                r'(?:extern\s+"[^"]*"\s+)?(?:(?:const|unsafe|async)\s+)?'
                 r"fn\s+([A-Za-z_][A-Za-z0-9_]*)",
                 text[item_start:],
             )
@@ -252,7 +311,11 @@ def ffi_exports() -> set[str]:
 
 
 def strip_ts_comments(
-    text: str, *, strip_strings: bool = False, strip_template_text: bool = False
+    text: str,
+    *,
+    strip_strings: bool = False,
+    strip_template_text: bool = False,
+    keep_registry_strings: bool = False,
 ) -> str:
     """Comments removed from TS source, template-aware (mirrors the
     ``stripComments`` scanner in ``check-wasm-coverage.mjs``).
@@ -263,20 +326,56 @@ def strip_ts_comments(
     strings/braces inside interpolations are tracked with a frame
     stack, so a genuine ``wasm.foo()`` that lives only inside an
     interpolation counts, while ``.ghost(`` in template text, in a
-    quoted string, or in a comment does not.
+    quoted string, or in a comment does not. Regex literals are
+    honoured (a ``/`` where no value can end starts one; after a
+    value it is division), and with ``keep_registry_strings`` a
+    quoted string is kept verbatim only when it is the value of a
+    real-code ``name:`` key — so ``name: "ghost"`` inside a quoted
+    string, template, regex or comment never poses as a registry
+    entry.
     """
     out: list[str] = []
     i = 0
     # Frames: ["code", braces, is_interpolation] or ["template", 0, False].
     stack: list[list] = [["code", 0, False]]
 
-    def emit_string(*parts: str) -> None:
-        if not strip_strings:
-            out.extend(parts)
-
     def emit_template_text(*parts: str) -> None:
         if not strip_strings and not strip_template_text:
             out.extend(parts)
+
+    # Significant-code tail (for keep_registry_strings) and previous
+    # significant token kind (for regex-vs-division), in a mutable
+    # cell the nested helpers can update.
+    state = {"tail": "", "last": "operator"}
+    regex_allowed_keywords = {
+        "return",
+        "typeof",
+        "case",
+        "delete",
+        "void",
+        "in",
+        "of",
+        "instanceof",
+        "new",
+        "throw",
+        "yield",
+        "await",
+        "do",
+        "else",
+    }
+
+    def append_code(part: str) -> None:
+        out.append(part)
+        state["tail"] = (state["tail"] + part)[-96:]
+
+    def append_placeholder() -> None:
+        state["tail"] = (state["tail"] + '""')[-96:]
+
+    def is_ident_start(c: str) -> bool:
+        return bool(c) and (c.isalpha() or c in "_$" or ord(c) > 127)
+
+    def is_ident_char(c: str) -> bool:
+        return bool(c) and (is_ident_start(c) or c.isdigit())
 
     while i < len(text):
         frame = stack[-1]
@@ -290,8 +389,11 @@ def strip_ts_comments(
                 emit_template_text(ch)
                 stack.pop()
                 i += 1
+                state["last"] = "value"
+                append_placeholder()
             elif ch == "$" and nxt == "{":
-                out.append("${")
+                append_code("${")
+                state["last"] = "operator"
                 stack.append(["code", 1, True])
                 i += 2
             else:
@@ -300,7 +402,7 @@ def strip_ts_comments(
             continue
         # Code frame (top level, or inside a template interpolation).
         if ch == "/" and nxt == "/":
-            out.append(" ")
+            append_code(" ")
             while i < len(text) and text[i] != "\n":
                 i += 1
         elif ch == "/" and nxt == "*":
@@ -310,47 +412,109 @@ def strip_ts_comments(
                     out.append("\n")
                 i += 1
             i += 2
-            out.append(" ")
+            append_code(" ")
+        elif ch == "/" and state["last"] != "value":
+            # Regex literal: to the closing `/` outside a character
+            # class (escapes honoured), plus trailing flags.
+            j = i + 1
+            in_class = False
+            while j < len(text):
+                c = text[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "\n":
+                    break
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif c == "/" and not in_class:
+                    j += 1
+                    break
+                j += 1
+            while j < len(text) and text[j].isalpha():
+                j += 1
+            if not strip_strings:
+                out.append(text[i:j])
+            i = j
+            state["last"] = "value"
+            append_placeholder()
         elif ch in ('"', "'"):
             quote = ch
-            emit_string(ch)
-            i += 1
-            while i < len(text) and text[i] != quote and text[i] != "\n":
-                if text[i] == "\\":
-                    emit_string(text[i], text[i + 1 : i + 2])
-                    i += 2
-                else:
-                    emit_string(text[i])
-                    i += 1
-            if i < len(text) and text[i] == quote:
-                emit_string(text[i])
-                i += 1
+            j = i + 1
+            while j < len(text) and text[j] != quote and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            closed = j < len(text) and text[j] == quote
+            raw = text[i : j + 1 if closed else j]
+            preserve = keep_registry_strings and bool(
+                re.search(r"(^|[^A-Za-z0-9_$])name\s*:\s*$", state["tail"])
+            )
+            if preserve or not strip_strings:
+                out.append(raw)
+            i = j + 1 if closed else j
+            state["last"] = "value"
+            append_placeholder()
         elif ch == "`":
             emit_template_text(ch)
             stack.append(["template", 0, False])
             i += 1
+            state["last"] = "operator"
         elif ch == "{":
             if frame[2]:
                 frame[1] += 1
-            out.append(ch)
+            append_code(ch)
+            state["last"] = "operator"
             i += 1
         elif ch == "}":
-            out.append(ch)
+            append_code(ch)
             i += 1
+            state["last"] = "value"
             if frame[2]:
                 frame[1] -= 1
                 if frame[1] == 0:
                     stack.pop()
+        elif ch in ("+", "-") and nxt == ch:
+            append_code(ch + ch)
+            i += 2
+            if state["last"] != "value":
+                state["last"] = "operator"
+        elif is_ident_start(ch):
+            j = i + 1
+            while j < len(text) and is_ident_char(text[j]):
+                j += 1
+            word = text[i:j]
+            append_code(word)
+            state["last"] = "operator" if word in regex_allowed_keywords else "value"
+            i = j
+        elif ch.isdigit():
+            j = i + 1
+            while j < len(text) and (text[j].isalnum() or text[j] in "._"):
+                j += 1
+            append_code(text[i:j])
+            state["last"] = "value"
+            i = j
         else:
-            out.append(ch)
+            append_code(ch)
+            if ch in (")", "]"):
+                state["last"] = "value"
+            elif not ch.isspace():
+                state["last"] = "operator"
             i += 1
     return "".join(out)
 
 
 def parse_showcase_names(text: str) -> list[str]:
-    """Registry ``name: "..."`` literals (template text blanked)."""
-    code = strip_ts_comments(text, strip_template_text=True)
-    return re.findall(r'name:\s*"([a-z][a-z0-9_]*)"', code)
+    """Registry ``name: "..."`` literals: only strings that are the
+    value of a real-code ``name:`` key survive stripping (see
+    ``keep_registry_strings``)."""
+    code = strip_ts_comments(
+        text,
+        strip_strings=True,
+        strip_template_text=True,
+        keep_registry_strings=True,
+    )
+    return re.findall(r"""name:\s*["']([a-z][a-z0-9_]*)["']""", code)
 
 
 def find_called_exports(texts) -> set[str]:
@@ -404,6 +568,23 @@ def test_parse_ffi_exports_tolerates_valid_wasm_bindgen_spellings():
         ("#[inline]\npub fn not_an_export() {}\n", set()),
         ("// #[wasm_bindgen]\n// pub fn commented_out() {}\n", set()),
         ('const S: &str = "#[wasm_bindgen] pub fn in_string()";\n', set()),
+        # Raw-string js_name spellings are literal (no unescaping).
+        ('#[wasm_bindgen(js_name = r"renamed")] pub fn raw_js() {}\n', {"renamed"}),
+        (
+            '#[wasm_bindgen(js_name = r#"renamed"#)] pub fn raw_hash_js() {}\n',
+            {"renamed"},
+        ),
+        # Combined fn modifiers and extern "C".
+        ("#[wasm_bindgen]\npub async unsafe fn async_unsafe() {}\n", {"async_unsafe"}),
+        ('#[wasm_bindgen]\npub extern "C" fn extern_c() {}\n', {"extern_c"}),
+        # A '"' char literal / raw string with quotes must not swallow
+        # the real export after it (or invent the fake one inside).
+        (
+            "const C: char = '\"';\n"
+            'const S: &str = r#"a "quoted" #[wasm_bindgen] pub fn ghost() {}"#;\n'
+            "#[wasm_bindgen]\npub fn real_export() {}\n",
+            {"real_export"},
+        ),
     ]
     for text, expected in cases:
         assert parse_ffi_exports(text) == expected, text
@@ -422,6 +603,29 @@ def test_ts_stripping_is_template_interpolation_aware():
     # Registry names: template text does not count, interpolations do.
     assert parse_showcase_names('const a = `name: "ghost"`;') == []
     assert parse_showcase_names('const b = `x ${ { name: "real" } }`;') == ["real"]
+    # Regex literals are string-like; division is not a regex start.
+    assert find_called_exports(["const r = /wasm.ghost(/; wasm.foo();"]) == {"foo"}
+    assert find_called_exports(["const r = /`/; wasm.foo();"]) == {"foo"}
+    assert find_called_exports(['const r = /"/; wasm.foo();']) == {"foo"}
+    assert find_called_exports(["const r = /\\//; wasm.foo();"]) == {"foo"}
+    assert find_called_exports(["const r = /[/]/; wasm.foo();"]) == {"foo"}
+    assert find_called_exports(["const q = a / b / c; wasm.foo();"]) == {"foo"}
+    assert find_called_exports(["let i = 0; i++; const q = i / 2; wasm.foo();"]) == {
+        "foo"
+    }
+    assert find_called_exports(
+        ["function f() { return /wasm.ghost(/; } wasm.foo();"]
+    ) == {"foo"}
+    # Registry-looking text inside a quoted string / regex is content.
+    assert parse_showcase_names("const a = 'name: \"ghost_single\"';") == []
+    assert parse_showcase_names('const b = "name: \\"ghost_double\\"";') == []
+    assert parse_showcase_names('const c = /name: "ghost_regex"/;') == []
+    assert parse_showcase_names(
+        'const a = \'name: "ghost"\';\nexport const X = [{ name: "crate_version" }];'
+    ) == ["crate_version"]
+    assert parse_showcase_names("export const X = [{ name: 'single_quoted' }];") == [
+        "single_quoted"
+    ]
 
 
 def site_source_texts() -> dict[Path, str]:

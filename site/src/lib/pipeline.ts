@@ -333,18 +333,20 @@ export interface ForecastOutcome {
   testMetrics: { mae: number; rmse: number; mape: number } | null;
   horizon: number;
   trainCount: number;
+  /** AR order actually fitted (after any singular-design fallback), else null. */
+  order: number | null;
 }
 
 /**
  * Residuals after removing a polynomial trend in observation index
- * (degree 1, or 2 for the retry below). The observation index — not
- * milliseconds — is the argument because the FFT period is measured in
- * observations; centred/scaled index keeps the normal equations
- * well conditioned. Exported for tests.
+ * (degree 1, 2 or 3 for the retries in `estimatePeriod`). The
+ * observation index — not milliseconds — is the argument because the
+ * FFT period is measured in observations; centred/scaled index keeps
+ * the normal equations well conditioned. Exported for tests.
  */
 export function detrendByIndex(
   values: ArrayLike<number>,
-  degree: 1 | 2,
+  degree: 1 | 2 | 3,
 ): Float64Array {
   const n = values.length;
   if (n === 0) {
@@ -355,7 +357,9 @@ export function detrendByIndex(
   const size = degree + 1;
   const basis = (i: number): number[] => {
     const u = (i - centre) / scale;
-    return degree === 1 ? [1, u] : [1, u, u * u];
+    if (degree === 1) return [1, u];
+    if (degree === 2) return [1, u, u * u];
+    return [1, u, u * u, u * u * u];
   };
   // Normal equations (A^T A) c = A^T y for the polynomial coefficients.
   const ata: number[][] = Array.from({ length: size }, () =>
@@ -451,6 +455,41 @@ function dominantFftCandidate(
 }
 
 /**
+ * Hard ceiling for an estimated seasonal period (observations): a
+ * daily yearly cycle. Periods above this are clamped, as is anything
+ * the training slice cannot fit two cycles of (`trainCount / 2`).
+ */
+export const MAX_SEASONAL_PERIOD = 366;
+
+/**
+ * A candidate "looks like trend leakage" when the winning FFT bin is
+ * a low trend bin (bin <= 2) or the implied period is implausibly
+ * long for the retry heuristic (> 24). The > 24 trigger no longer
+ * caps the answer (see `estimatePeriod`): it only decides that a
+ * stronger detrend should be tried before trusting the candidate.
+ */
+function looksLikeTrendLeakage(candidate: DominantFftCandidate): boolean {
+  return candidate.period > 24 || (candidate.bin !== null && candidate.bin <= 2);
+}
+
+function mostFrequentPeriod(candidates: DominantFftCandidate[]): number | null {
+  const counts = new Map<number, number>();
+  for (const candidate of candidates) {
+    counts.set(candidate.period, (counts.get(candidate.period) ?? 0) + 1);
+  }
+  let best: number | null = null;
+  let bestCount = 0;
+  for (const candidate of candidates) {
+    const count = counts.get(candidate.period) ?? 0;
+    if (count > bestCount) {
+      best = candidate.period;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+/**
  * Estimate a seasonal period (in observations) from the dominant FFT
  * bin of the *detrended* series, clamped to a sane range and to what
  * the training slice can fit.
@@ -461,10 +500,19 @@ function dominantFftCandidate(
  * `n`, which then clamps to a wrong 24. Removing a linear trend in
  * observation index first surfaces the true seasonal bin (12 for
  * both fixtures). Differencing is NOT used: for AirPassengers it
- * shifts power to the 6-sample harmonic. If the linearly-detrended
- * spectrum is still won by a trend bin (period > 24, or bin <= 2),
- * one quadratic-detrended retry is attempted; if that also looks
- * like leakage the original candidate is kept (clamped as before).
+ * shifts power to the 6-sample harmonic.
+ *
+ * If the linearly-detrended spectrum is still won by a trend bin,
+ * stronger detrends are retried in turn — quadratic, then cubic (a
+ * cubic trend defeats both linear and quadratic detrending: real-WASM
+ * probe of `100 + 0.0008*i^3 + 15*sin(2*pi*i/12)` reported a wrong
+ * period 24 before the cubic retry existed), then a linear detrend
+ * of log(values) for strictly positive series (an exponential trend
+ * is linear in log space). The first non-leakage candidate wins. If
+ * every detrend still looks like leakage, the most frequent
+ * candidate period across detrends is kept — this is what lets a
+ * genuine long period (e.g. 52 for weekly data, whose every detrend
+ * agrees on 52) survive instead of being clamped to 24.
  */
 export function estimatePeriod(
   wasm: TimeSeriesWasm,
@@ -477,27 +525,43 @@ export function estimatePeriod(
     const linear = dominantFftCandidate(wasm, timestamps, detrendByIndex(values, 1));
     if (linear !== null) {
       period = linear.period;
-      const looksLikeTrendLeakage =
-        linear.period > 24 || (linear.bin !== null && linear.bin <= 2);
-      if (looksLikeTrendLeakage && values.length >= 8) {
-        const quadratic = dominantFftCandidate(
-          wasm,
-          timestamps,
-          detrendByIndex(values, 2),
-        );
-        if (
-          quadratic !== null &&
-          quadratic.period <= 24 &&
-          (quadratic.bin === null || quadratic.bin > 2)
-        ) {
-          period = quadratic.period;
+      if (looksLikeTrendLeakage(linear) && values.length >= 8) {
+        const candidates: DominantFftCandidate[] = [linear];
+        const retries: Float64Array[] = [detrendByIndex(values, 2)];
+        if (values.length >= 10) {
+          retries.push(detrendByIndex(values, 3));
+        }
+        if ([...values].every((value) => Number.isFinite(value) && value > 0)) {
+          retries.push(
+            detrendByIndex(
+              Float64Array.from(values, (value) => Math.log(value)),
+              1,
+            ),
+          );
+        }
+        let accepted: DominantFftCandidate | null = null;
+        for (const retryValues of retries) {
+          const candidate = dominantFftCandidate(wasm, timestamps, retryValues);
+          if (candidate === null) {
+            continue;
+          }
+          candidates.push(candidate);
+          if (!looksLikeTrendLeakage(candidate)) {
+            accepted = candidate;
+            break;
+          }
+        }
+        if (accepted !== null) {
+          period = accepted.period;
+        } else {
+          period = mostFrequentPeriod(candidates) ?? linear.period;
         }
       }
     }
   } else {
     period = dominantFftCandidate(wasm, timestamps, values)?.period ?? period;
   }
-  period = Math.max(2, Math.min(period, 24));
+  period = Math.max(2, Math.min(period, MAX_SEASONAL_PERIOD));
   const maxFeasible = Math.max(2, Math.floor(trainCount / 2));
   return Math.min(period, maxFeasible);
 }
@@ -531,6 +595,53 @@ export function adfLagForLength(n: number): number {
     );
   }
   return Math.min(ADF_PREFERRED_LAG, maxAllowed);
+}
+
+export interface AdfOutcome {
+  /** Lag actually used (may be below the largest valid lag, see below). */
+  lag: number;
+  values: number[];
+}
+
+/**
+ * Run the ADF test at the largest valid lag, falling back to smaller
+ * lags when the regression design itself is degenerate at that lag.
+ *
+ * Being inside the lag *domain* is not enough on small/deterministic
+ * series: at the preferred lag the lagged-difference columns can be
+ * collinear with the constant (`[SINGULAR_DESIGN]`) or the fit exact
+ * (`[ZERO_RESIDUAL_VARIANCE]`) even though a smaller lag fits fine —
+ * e.g. `3,5.6,7.2,5.1,...` at n=8 fails at lag 2 (zero residual) but
+ * succeeds at lag 1, and a pure sinusoid at n=144 fails at lag 4 but
+ * succeeds at lag 3 (both verified against the real WASM build).
+ * Only those two design-degeneracy codes trigger the fallback; any
+ * other error (constant series, too few samples, …) is rethrown at
+ * once. The lag actually used is returned so callers label it — a
+ * smaller lag is a different (still valid) ADF regression, never a
+ * silent substitution. When every lag down to 0 is degenerate (an
+ * exact arithmetic progression is the classic case), the lag-0 error
+ * propagates as the section's caught error.
+ */
+export function runAdfTest(
+  wasm: TimeSeriesWasm,
+  timestamps: BigInt64Array,
+  values: Float64Array,
+): AdfOutcome {
+  const startLag = adfLagForLength(values.length);
+  for (let lag = startLag; lag >= 0; lag -= 1) {
+    try {
+      const raw = wasm.augmented_dickey_fuller_series(timestamps, values, lag, "c");
+      return { lag, values: [...raw] };
+    } catch (error) {
+      const code = extractErrorCode(errorMessage(error));
+      const degenerate = code === "SINGULAR_DESIGN" || code === "ZERO_RESIDUAL_VARIANCE";
+      if (!degenerate || lag === 0) {
+        throw error;
+      }
+    }
+  }
+  // Unreachable: the loop returns or throws at lag 0.
+  throw new Error("ADF lag search exhausted");
 }
 
 /**
@@ -575,6 +686,39 @@ export function arOrderForTrainCount(trainCount: number): number {
   return order;
 }
 
+/**
+ * AR forecast trying orders `maxOrder, maxOrder-1, ..., 1`, falling
+ * back only on `[SINGULAR_DESIGN]`. On perfectly periodic/trending
+ * training slices the lag columns of a higher-order AR are exact
+ * linear combinations of each other (an alternating 40/60 series is
+ * singular at p=2 and p=3 but fits exactly at p=1; a linear trend is
+ * likewise singular above p=1), so the largest valid-by-count order
+ * can be unfittable while a smaller order is a perfectly legitimate
+ * AR model. The order actually used is returned for labelling; any
+ * other error propagates unchanged.
+ */
+export function arForecastWithFallback(
+  wasm: TimeSeriesWasm,
+  timestamps: BigInt64Array,
+  values: Float64Array,
+  maxOrder: number,
+  horizon: number,
+): { order: number; raw: Float64Array } {
+  for (let order = maxOrder; order >= 1; order -= 1) {
+    try {
+      const raw = wasm.ar_forecast_series(timestamps, values, order, horizon);
+      return { order, raw };
+    } catch (error) {
+      const code = extractErrorCode(errorMessage(error));
+      if (code !== "SINGULAR_DESIGN" || order === 1) {
+        throw error;
+      }
+    }
+  }
+  // Unreachable: the loop returns or throws at order 1.
+  throw new Error("AR order search exhausted");
+}
+
 /** Fit one forecast model on the training slice only and score it. */
 export function runForecastModel(
   wasm: TimeSeriesWasm,
@@ -594,6 +738,7 @@ export function runForecastModel(
   const trainTimestamps = timestamps.slice(0, trainCount);
   const trainValues = values.slice(0, trainCount);
   let raw: Float64Array;
+  let fittedOrder: number | null = null;
   switch (model) {
     case "holt-winters-additive":
       raw = wasm.holt_winters_forecast_series(trainTimestamps, trainValues, period, horizon, "additive");
@@ -604,14 +749,18 @@ export function runForecastModel(
     case "seasonal-naive":
       raw = wasm.seasonal_naive_forecast_series(trainTimestamps, trainValues, period, horizon);
       break;
-    case "ar":
-      raw = wasm.ar_forecast_series(
+    case "ar": {
+      const fitted = arForecastWithFallback(
+        wasm,
         trainTimestamps,
         trainValues,
         arOrderForTrainCount(trainCount),
         horizon,
       );
+      raw = fitted.raw;
+      fittedOrder = fitted.order;
       break;
+    }
     case "ses":
       raw = wasm.simple_exponential_smoothing_forecast_series(trainTimestamps, trainValues, horizon);
       break;
@@ -631,7 +780,10 @@ export function runForecastModel(
   const testValues = [...values.slice(trainCount, trainCount + horizon)];
   return {
     model,
-    label: FORECAST_MODEL_LABELS[model],
+    label:
+      model === "ar" && fittedOrder !== null
+        ? `AR(${fittedOrder}) by OLS`
+        : FORECAST_MODEL_LABELS[model],
     forecasts,
     trainMetrics: { mae, rmse, mape },
     testMetrics: attempt(() => computeMetrics(testValues, forecasts)).status === "ok"
@@ -639,6 +791,7 @@ export function runForecastModel(
       : null,
     horizon,
     trainCount,
+    order: fittedOrder,
   };
 }
 
@@ -656,27 +809,45 @@ export function runFeatureRanking(
   values: Float64Array,
   method: string,
 ): FeatureRanking {
-  const maxLag = featureMaxLagForLength(values.length, method);
-  const matrix = wasm.lag_features_series(timestamps, values, maxLag);
-  const target = values.slice(maxLag);
-  const raw = [...wasm.feature_selection_series(matrix, target, maxLag, method)];
-  const scores = raw.slice(0, maxLag);
-  const ranking = raw.slice(maxLag);
-  if (scores.length !== maxLag || ranking.length !== maxLag) {
-    throw new Error(
-      `feature_selection_series returned ${raw.length} values for ${maxLag} features (expected ${2 * maxLag})`,
-    );
+  const widest = featureMaxLagForLength(values.length, method);
+  // `f_regression` diverges (here: [NON_FINITE_RESULT]) when any lag
+  // column is perfectly (anti-)correlated with its target — routine
+  // on exact trend+season series, where lag `period` (and
+  // `period/2`) reproduce the target up to a constant. Shrinking the
+  // lag matrix below the perfectly-correlated lag is the same kind
+  // of labelled fallback as the ADF lag search: the returned
+  // `maxLag` is the width actually used. Other errors propagate.
+  for (let maxLag = widest; maxLag >= 1; maxLag -= 1) {
+    try {
+      const matrix = wasm.lag_features_series(timestamps, values, maxLag);
+      const target = values.slice(maxLag);
+      const raw = [...wasm.feature_selection_series(matrix, target, maxLag, method)];
+      const scores = raw.slice(0, maxLag);
+      const ranking = raw.slice(maxLag);
+      if (scores.length !== maxLag || ranking.length !== maxLag) {
+        throw new Error(
+          `feature_selection_series returned ${raw.length} values for ${maxLag} features (expected ${2 * maxLag})`,
+        );
+      }
+      return {
+        method,
+        maxLag,
+        rows: ranking.map((featureIndex, i) => ({
+          rank: i + 1,
+          feature: `lag ${featureIndex + 1}`,
+          lag: featureIndex + 1,
+          score: scores[featureIndex] as number,
+        })),
+      };
+    } catch (error) {
+      const code = extractErrorCode(errorMessage(error));
+      if (code !== "NON_FINITE_RESULT" || maxLag === 1) {
+        throw error;
+      }
+    }
   }
-  return {
-    method,
-    maxLag,
-    rows: ranking.map((featureIndex, i) => ({
-      rank: i + 1,
-      feature: `lag ${featureIndex + 1}`,
-      lag: featureIndex + 1,
-      score: scores[featureIndex] as number,
-    })),
-  };
+  // Unreachable: the loop returns or throws at maxLag 1.
+  throw new Error("feature-selection lag search exhausted");
 }
 
 // --- Full analysis bundle ------------------------------------------------
@@ -684,7 +855,12 @@ export function runFeatureRanking(
 export interface AnalysisBundle {
   clean: CleanSeries;
   period: number;
-  /** ADF lag actually used (valid for this n), or null when n < 4. */
+  /**
+   * ADF lag actually used: the successful lag when the test ran
+   * (possibly below the largest valid lag after a singular-design
+   * fallback, see `runAdfTest`), else the largest valid lag, or null
+   * when n < 4.
+   */
   adfLag: number | null;
   summary: Section<string>;
   placeholderMean: Section<number>;
@@ -705,6 +881,14 @@ export interface AnalysisBundle {
   downsampled: Section<{ bucketMs: bigint; bucketStarts: bigint[]; values: number[] }>;
   upsampledLinear: Section<number[]>;
   upsampledNearest: Section<number[]>;
+  /**
+   * Grid timestamps for the two upsample sections above:
+   * `upsampledLinearTimestamps[k] = first + k*step` (the grid this
+   * bundle requested), so upsampled values can be plotted on a dated
+   * axis instead of bare indices. Empty when the section errored.
+   */
+  upsampledLinearTimestamps: bigint[];
+  upsampledNearestTimestamps: bigint[];
   inferredGridResample: Section<number[]>;
   rollingFeaturesHead: Section<number[][]>;
   features: Section<FeatureRanking>;
@@ -785,11 +969,51 @@ export function runAnalysisBundle(
     largestGapValue.status === "ok" ? largestGapValue.value : 0n;
 
   const adfLagAttempt = attempt(() => adfLagForLength(n));
+  const adfOutcome = attempt(() => runAdfTest(wasm, timestamps, values));
+  const adfSection: Section<number[]> =
+    adfOutcome.status === "ok"
+      ? { status: "ok", value: adfOutcome.value.values }
+      : adfOutcome;
+  const upsampleStep = medianGap > 0n ? medianGap : 1n;
+  const upsampledLinearSection = attempt(() =>
+    [
+      ...wasm.upsample_series_linear(
+        timestamps,
+        values,
+        first,
+        last,
+        upsampleStep,
+        gapGate,
+      ),
+    ],
+  );
+  const upsampledNearestSection = attempt(() =>
+    [
+      ...wasm.upsample_series(
+        timestamps,
+        values,
+        first,
+        last,
+        upsampleStep,
+        gapGate,
+        "nearest",
+      ),
+    ],
+  );
+  const gridFor = (section: Section<number[]>): bigint[] =>
+    section.status === "ok"
+      ? gridStartTimestamps(first, upsampleStep, section.value.length)
+      : [];
 
   return {
     clean,
     period,
-    adfLag: adfLagAttempt.status === "ok" ? adfLagAttempt.value : null,
+    adfLag:
+      adfOutcome.status === "ok"
+        ? adfOutcome.value.lag
+        : adfLagAttempt.status === "ok"
+          ? adfLagAttempt.value
+          : null,
     summary: attempt(() => wasm.placeholder_summary(timestamps, values, "summary")),
     placeholderMean: attempt(() => wasm.placeholder_mean([...values])),
     countInFirstWindow: attempt(() =>
@@ -800,9 +1024,7 @@ export function runAnalysisBundle(
       wasm.count_gaps_over_ms(timestamps, medianGap),
     ),
     descriptive: attempt(() => [...wasm.descriptive_stats_series(timestamps, values)]),
-    adf: attempt(() =>
-      [...wasm.augmented_dickey_fuller_series(timestamps, values, adfLagForLength(n), "c")],
-    ),
+    adf: adfSection,
     frequency: attempt(() => wasm.infer_frequency_series(timestamps, "UTC")),
     regularGrid: attempt(() => wasm.has_regular_grid_series(timestamps, "UTC")),
     fft: attempt(() => [...wasm.dominant_fft_series(timestamps, values)]),
@@ -846,31 +1068,10 @@ export function runAnalysisBundle(
         values: bucketValues,
       };
     }),
-    upsampledLinear: attempt(() =>
-      [
-        ...wasm.upsample_series_linear(
-          timestamps,
-          values,
-          first,
-          last,
-          medianGap > 0n ? medianGap : 1n,
-          gapGate,
-        ),
-      ],
-    ),
-    upsampledNearest: attempt(() =>
-      [
-        ...wasm.upsample_series(
-          timestamps,
-          values,
-          first,
-          last,
-          medianGap > 0n ? medianGap : 1n,
-          gapGate,
-          "nearest",
-        ),
-      ],
-    ),
+    upsampledLinear: upsampledLinearSection,
+    upsampledNearest: upsampledNearestSection,
+    upsampledLinearTimestamps: gridFor(upsampledLinearSection),
+    upsampledNearestTimestamps: gridFor(upsampledNearestSection),
     inferredGridResample: attempt(() =>
       [
         ...wasm.resample_onto_inferred_grid_series(
