@@ -379,7 +379,11 @@ The only exports treating NaN as missing; every other export keeps
 the finite-or-error default. NaN = missing, `±∞` errors
 (`NON_FINITE_VALUE`), timestamps strictly increasing (a duplicate
 beside a NaN is still `DUPLICATE_TIMESTAMP`). Interpolation runs
-over the observed (finite, non-NaN) samples only.
+over the observed (finite, non-NaN) samples only. Validation
+order (contract §3/§10.6): series structure, then scalar/
+method/kind parsing, then `ALL_MISSING` — in `upsample_series`
+before `TOO_MANY_POINTS` — with `zero_fill` the parsed
+all-missing exception.
 
 | Export | Inputs | Output | Semantics |
 | --- | --- | --- | --- |

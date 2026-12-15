@@ -104,6 +104,15 @@ first stage in this order determines the error:
    in an individual export (lag/period/order domains, insufficient
    observations, design entries) keep their existing precedence;
    budgets sit after those checks and before the heavy computation.
+   For the §10.6 NaN-as-missing exports, `AllMissing` is such a
+   stage-2 domain check: it is decided *after* scalar and
+   method/kind parsing (an all-NaN series with an invalid window,
+   step, or `max_gap_ms`, or an unknown method/kind, reports that
+   stage-2 error — the parsed method also decides the `zero_fill`
+   all-missing exception) and, in `upsample_series`, *before* the
+   `TOO_MANY_POINTS` grid budget, so `ALL_MISSING` sits after
+   scalar/method/kind validation and before any stage-3
+   computation in all three exports alike (§10.6).
 3. **Per-window/range computation** — empty bucket/window, grid point
    out of range, gap too large to bridge, arithmetic overflow,
    non-finite result.
@@ -1055,10 +1064,24 @@ a duplicate timestamp errors `DuplicateTimestamp` even when an
 adjacent value is NaN, since dropping NaN rows never repairs a
 bad axis), then values: NaN marks missing, `+inf`/`-inf` error
 `NonFiniteValue` at their index. Scalar parameters follow
-(window/step/`max_gap_ms`, then the method/kind string, trimmed
-case-sensitive with no empty-string default). The *observed*
-samples are the finite non-NaN rows, kept with their original
-indices (gap errors name original indices).
+(stage 2, in this per-export order: `upsample_series` checks
+window bounds, then grid step, then `max_gap_ms`, then the kind
+string; `interpolate_series` checks `max_gap_ms`, then the kind
+string; `impute_series` checks the method string — strings
+trimmed, case-sensitive, no empty-string default). Only after
+all of that is the observed count decided: `ALL_MISSING` is a
+stage-2 domain check sitting *after* scalar/method/kind
+validation and *before* the §9 budgets and any stage-3
+computation — concretely, before `TOO_MANY_POINTS` in
+`upsample_series` and before unresolved-run/gap/range checks in
+all three. So an all-NaN series with an invalid window, step,
+or `max_gap_ms`, or an unknown method/kind, reports that
+scalar/kind error (never `ALL_MISSING`); with every scalar/kind
+valid it reports `ALL_MISSING` (forward/back fill and every
+interpolation kind), except `zero_fill`, whose parsed method
+makes all-missing defined (all zeros). The *observed* samples
+are the finite non-NaN rows, kept with their original indices
+(gap errors name original indices).
 
 **Imputation** (`impute_series(ts, values, method)`, output one
 value per input sample, no `max_gap_ms` gate — fills are row
@@ -1169,7 +1192,11 @@ observed samples. All at the global 1e-8 native / 1e-6 WASM
 tolerances. Unit tests pin the edge table above (leading/
 trailing runs, all-missing, single observed, NaN beside
 duplicates/infinities, gap-gate boundary, tie-breaking, cubic
-literals) natively and in WASM.
+literals) natively and in WASM, plus the validation precedence
+above (scalar/kind before `ALL_MISSING`, `ALL_MISSING` before
+`TOO_MANY_POINTS`), and the finite-only `"linear"` equality
+with `upsample_series_linear` by direct comparison (values and
+the gap-gated/out-of-range errors).
 
 ## 11. Research note: deviations from pandas / statsmodels
 

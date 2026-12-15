@@ -719,6 +719,40 @@ console.log("error codes parsed from the [<CODE>] prefix (EMPTY_INPUT … NON_PO
   );
   assertThrowsCode(() => impute_series(ts, vs, "ffill"), "UNKNOWN_IMPUTE_METHOD");
   console.log("missing-data edge errors carry stable codes (UNRESOLVED_MISSING …)");
+  // Shared validation precedence (§3/§10.6): scalar/kind errors
+  // precede ALL_MISSING in every §10.6 export; ALL_MISSING
+  // precedes the TOO_MANY_POINTS grid budget in upsample_series.
+  assertThrowsCode(
+    () => interpolate_series([0n, 1000n], [NaN, NaN], "polynomial", 1000n),
+    "UNKNOWN_INTERPOLATION_KIND",
+  );
+  assertThrowsCode(
+    () => interpolate_series([0n, 1000n], [NaN, NaN], "linear", -1n),
+    "INVALID_MAX_GAP",
+  );
+  assertThrowsCode(
+    () => impute_series([0n, 1000n], [NaN, NaN], "ffill"),
+    "UNKNOWN_IMPUTE_METHOD",
+  );
+  assertThrowsCode(
+    () => upsample_series([0n, 1000n], [NaN, NaN], 0n, 0n, 1000n, 0n, "linear"),
+    "INVALID_WINDOW",
+  );
+  assertThrowsCode(
+    () => upsample_series([0n, 1000n], [NaN, NaN], 0n, 2000000n, 1n, 0n, "linear"),
+    "ALL_MISSING",
+  );
+  // Finite-only "linear" reproduces upsample_series_linear
+  // exactly, including the gap-gated refusal (§10.6).
+  assert.deepEqual(
+    [...upsample_series([0n, 2000n], [0.0, 4.0], 0n, 2001n, 1000n, 2000n, "linear")],
+    [...upsample_series_linear([0n, 2000n], [0.0, 4.0], 0n, 2001n, 1000n, 2000n)],
+  );
+  assertThrowsCode(
+    () => upsample_series([0n, 2000n], [0.0, 4.0], 0n, 2001n, 1000n, 1999n, "linear"),
+    "GAP_TOO_LARGE",
+  );
+  console.log("missing-data validation precedence + finite-linear equivalence OK");
 }
 
 // And execution demonstrably continues after the caught errors.

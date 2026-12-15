@@ -16,7 +16,15 @@
 //! * With no observed sample at all, forward/back fill and every
 //!   interpolation kind error `AllMissing`; zero-fill is the one
 //!   documented exception and returns all zeros (the caller's
-//!   explicit constant).
+//!   explicit constant). The `AllMissing` decision is made only
+//!   after series validation (stage 1) *and* scalar/method/kind
+//!   validation (stage 2) pass, in all three exports alike: an
+//!   all-NaN input with an invalid scalar or unknown method/kind
+//!   reports that stage-2 error, never `AllMissing`. In
+//!   `upsample_series` the decision also precedes the
+//!   `TooManyPoints` grid budget (checked after it), so an
+//!   all-missing series on an oversized grid reports
+//!   `AllMissing`, not `TooManyPoints`.
 //! * Interpolation only ever happens *between* the first and last
 //!   observed samples: leading/trailing missing runs are
 //!   `UnresolvedMissing` (never extrapolated), for every kind —
@@ -118,7 +126,8 @@ pub(crate) struct ObservedSeries {
 /// `NonFiniteValue` errors at their index. An all-NaN input is
 /// *not* rejected here: whether zero observed samples is an error
 /// depends on the method (see the module docs), and each compute
-/// entry point decides after parsing its method/kind arguments.
+/// entry point decides after parsing its method/kind arguments
+/// (the shared stage-2-then-`AllMissing` order documented above).
 fn validate_missing_series(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -426,6 +435,11 @@ fn evaluate_between(
 ///   dense axis (the explicit call is the opt-in). Interpolation
 ///   across time gaps is gated in `compute_interpolate_series` /
 ///   `compute_upsample_series` instead.
+/// * Validation order (§3, shared by all three §10.6 exports):
+///   series structure, then the method string, then `AllMissing`
+///   — so an unknown method on an all-NaN series is
+///   `UnknownImputeMethod`, while `zero_fill` (parsed first) is
+///   the documented all-missing exception.
 pub(crate) fn compute_impute_series(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -436,14 +450,13 @@ pub(crate) fn compute_impute_series(
     if method != ImputeMethod::Zero && observed.values.is_empty() {
         return Err(SeriesError::AllMissing);
     }
-    let mut output = Vec::with_capacity(values.len());
+    // Each branch returns its own `Vec` directly: no shared output
+    // buffer is allocated only to be discarded by reassignment.
     match method {
-        ImputeMethod::Zero => {
-            output = values
-                .iter()
-                .map(|&value| if value.is_nan() { 0.0 } else { value })
-                .collect();
-        }
+        ImputeMethod::Zero => Ok(values
+            .iter()
+            .map(|&value| if value.is_nan() { 0.0 } else { value })
+            .collect()),
         ImputeMethod::Forward => {
             let first_observed = observed
                 .indices
@@ -453,6 +466,7 @@ pub(crate) fn compute_impute_series(
             if first_observed > 0 {
                 return Err(SeriesError::UnresolvedMissing { index: 0 });
             }
+            let mut output = Vec::with_capacity(values.len());
             let mut last_observed: Option<f64> = None;
             for &value in values {
                 if value.is_nan() {
@@ -464,6 +478,7 @@ pub(crate) fn compute_impute_series(
                     output.push(value);
                 }
             }
+            Ok(output)
         }
         ImputeMethod::Back => {
             let last_observed_index = observed
@@ -487,10 +502,10 @@ pub(crate) fn compute_impute_series(
                     filled_reversed.push(value);
                 }
             }
-            output = filled_reversed.into_iter().rev().collect();
+            filled_reversed.reverse();
+            Ok(filled_reversed)
         }
     }
-    Ok(output)
 }
 
 /// One validated interior missing run for dense interpolation:
@@ -516,6 +531,11 @@ struct MissingRun {
 /// `previous`/`next` (steps), and `cubic_spline` (not-a-knot over
 /// the observed samples). With no missing samples the input passes
 /// through unchanged (after validation).
+///
+/// Validation order (§3, shared by all three §10.6 exports):
+/// series structure, then `max_gap_ms`, then the kind string,
+/// then `AllMissing` — so an all-NaN series with a negative
+/// `max_gap_ms` or an unknown kind reports that stage-2 error.
 pub(crate) fn compute_interpolate_series(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -523,13 +543,13 @@ pub(crate) fn compute_interpolate_series(
     max_gap_ms: i64,
 ) -> Result<Vec<f64>, SeriesError> {
     let observed = validate_missing_series(timestamps_ms, values)?;
-    if observed.values.is_empty() {
-        return Err(SeriesError::AllMissing);
-    }
     if max_gap_ms < 0 {
         return Err(SeriesError::InvalidMaxGap { max_gap_ms });
     }
     let kind = parse_interpolation_kind(kind)?;
+    if observed.values.is_empty() {
+        return Err(SeriesError::AllMissing);
+    }
     if observed.values.len() == values.len() {
         return Ok(values.to_vec());
     }
@@ -631,6 +651,12 @@ pub(crate) fn compute_interpolate_series(
 /// * A single observed sample serves only a grid containing
 ///   exactly that point; `cubic_spline` over two observed samples
 ///   is the straight line between them.
+/// * Validation order (§3, shared by all three §10.6 exports):
+///   series structure, then window, step, `max_gap_ms` and the
+///   kind string, then `AllMissing`, then the `TooManyPoints`
+///   grid budget — so an all-missing series reports an invalid
+///   scalar/kind error first, and `AllMissing` (not
+///   `TooManyPoints`) on an oversized-but-valid grid.
 pub(crate) fn compute_upsample_series(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -641,9 +667,6 @@ pub(crate) fn compute_upsample_series(
     kind: &str,
 ) -> Result<ResampledSeries, SeriesError> {
     let observed = validate_missing_series(timestamps_ms, values)?;
-    if observed.values.is_empty() {
-        return Err(SeriesError::AllMissing);
-    }
     validate_window(grid_start_ms, grid_end_ms)?;
     if grid_step_ms <= 0 {
         return Err(SeriesError::InvalidStep {
@@ -654,6 +677,12 @@ pub(crate) fn compute_upsample_series(
         return Err(SeriesError::InvalidMaxGap { max_gap_ms });
     }
     let kind = parse_interpolation_kind(kind)?;
+    // `AllMissing` is the stage-2 domain check after scalar/kind
+    // parsing and before the `TooManyPoints` budget below (the
+    // same domain-before-budget precedence as the other exports).
+    if observed.values.is_empty() {
+        return Err(SeriesError::AllMissing);
+    }
     let point_count = checked_point_count(grid_start_ms, grid_end_ms, grid_step_ms)?;
     let first_ms = *observed
         .timestamps_ms
@@ -927,8 +956,9 @@ mod tests {
                 max_gap_ms: 999,
             }
         );
-        // Negative max_gap errors before kind parsing dominance is
-        // moot here (kind is valid).
+        // Negative max_gap is a stage-2 error (before the kind is
+        // even parsed; precedence vs `AllMissing` is pinned in
+        // `all_missing_precedence_is_scalar_then_kind_then_all_missing`).
         assert_eq!(
             compute_interpolate_series(&timestamps, &values, "linear", -1).unwrap_err(),
             SeriesError::InvalidMaxGap { max_gap_ms: -1 }
@@ -1228,6 +1258,198 @@ mod tests {
                 .unwrap_err(),
             SeriesError::UnknownInterpolationKind("quadratic".to_owned())
         );
+    }
+
+    #[test]
+    fn all_missing_precedence_is_scalar_then_kind_then_all_missing() {
+        // Shared §3 order for all three §10.6 exports: series
+        // structure (stage 1), then scalar/method/kind parsing
+        // (stage 2), then the `AllMissing` domain decision. In
+        // `upsample_series` that decision precedes the
+        // `TooManyPoints` grid budget. Pinned here so the three
+        // exports cannot drift apart again.
+        let timestamps = [0_i64, 1_000];
+        let all_missing = [f64::NAN, f64::NAN];
+        // impute_series: method parsing decides the outcome —
+        // unknown method wins over `AllMissing`, and `zero_fill`
+        // (parsed first) is the all-missing exception.
+        assert_eq!(
+            compute_impute_series(&timestamps, &all_missing, "forward_fill").unwrap_err(),
+            SeriesError::AllMissing
+        );
+        assert_eq!(
+            compute_impute_series(&timestamps, &all_missing, "back_fill").unwrap_err(),
+            SeriesError::AllMissing
+        );
+        assert_eq!(
+            compute_impute_series(&timestamps, &all_missing, "ffill").unwrap_err(),
+            SeriesError::UnknownImputeMethod("ffill".to_owned())
+        );
+        assert_eq!(
+            compute_impute_series(&timestamps, &all_missing, "").unwrap_err(),
+            SeriesError::UnknownImputeMethod(String::new())
+        );
+        assert_eq!(
+            compute_impute_series(&timestamps, &all_missing, "zero_fill")
+                .unwrap_or_else(|e| panic!("all-missing zero fill failed: {e}")),
+            vec![0.0, 0.0]
+        );
+        // interpolate_series: `max_gap_ms` before kind, both
+        // before `AllMissing`.
+        assert_eq!(
+            compute_interpolate_series(&timestamps, &all_missing, "linear", 1_000).unwrap_err(),
+            SeriesError::AllMissing
+        );
+        for kind in ["linear", "nearest", "previous", "next", "cubic_spline"] {
+            assert_eq!(
+                compute_interpolate_series(&timestamps, &all_missing, kind, 1_000).unwrap_err(),
+                SeriesError::AllMissing,
+                "{kind} all-missing with valid scalars"
+            );
+        }
+        assert_eq!(
+            compute_interpolate_series(&timestamps, &all_missing, "polynomial", 1_000).unwrap_err(),
+            SeriesError::UnknownInterpolationKind("polynomial".to_owned())
+        );
+        assert_eq!(
+            compute_interpolate_series(&timestamps, &all_missing, "linear", -1).unwrap_err(),
+            SeriesError::InvalidMaxGap { max_gap_ms: -1 }
+        );
+        // Both invalid: the scalar (`max_gap_ms`) precedes the kind.
+        assert_eq!(
+            compute_interpolate_series(&timestamps, &all_missing, "polynomial", -1).unwrap_err(),
+            SeriesError::InvalidMaxGap { max_gap_ms: -1 }
+        );
+        // upsample_series: window, then step, then `max_gap_ms`,
+        // then kind — each before `AllMissing`.
+        assert_eq!(
+            compute_upsample_series(&timestamps, &all_missing, 0, 1_001, 1_000, 0, "linear")
+                .unwrap_err(),
+            SeriesError::AllMissing
+        );
+        assert_eq!(
+            compute_upsample_series(&timestamps, &all_missing, 0, 0, 1_000, 0, "linear")
+                .unwrap_err(),
+            SeriesError::InvalidWindow {
+                start_ms: 0,
+                end_ms: 0
+            }
+        );
+        assert_eq!(
+            compute_upsample_series(&timestamps, &all_missing, 0, 1_001, 0, 0, "linear")
+                .unwrap_err(),
+            SeriesError::InvalidStep { step_ms: 0 }
+        );
+        assert_eq!(
+            compute_upsample_series(&timestamps, &all_missing, 0, 1_001, -5, 0, "linear")
+                .unwrap_err(),
+            SeriesError::InvalidStep { step_ms: -5 }
+        );
+        assert_eq!(
+            compute_upsample_series(&timestamps, &all_missing, 0, 1_001, 1_000, -1, "linear")
+                .unwrap_err(),
+            SeriesError::InvalidMaxGap { max_gap_ms: -1 }
+        );
+        assert_eq!(
+            compute_upsample_series(&timestamps, &all_missing, 0, 1_001, 1_000, 0, "quadratic")
+                .unwrap_err(),
+            SeriesError::UnknownInterpolationKind("quadratic".to_owned())
+        );
+        // Pairs of invalid scalars pin the intra-stage-2 order.
+        assert_eq!(
+            compute_upsample_series(&timestamps, &all_missing, 0, 0, 0, -1, "quadratic")
+                .unwrap_err(),
+            SeriesError::InvalidWindow {
+                start_ms: 0,
+                end_ms: 0
+            }
+        );
+        assert_eq!(
+            compute_upsample_series(&timestamps, &all_missing, 0, 1_001, 0, -1, "quadratic")
+                .unwrap_err(),
+            SeriesError::InvalidStep { step_ms: 0 }
+        );
+        assert_eq!(
+            compute_upsample_series(&timestamps, &all_missing, 0, 1_001, 1_000, -1, "quadratic")
+                .unwrap_err(),
+            SeriesError::InvalidMaxGap { max_gap_ms: -1 }
+        );
+        // `AllMissing` precedes the `TooManyPoints` budget: an
+        // all-missing series on a 2,000,000-point grid (over the
+        // 1,000,000 cap) is `AllMissing`, while the same grid over
+        // an observed series is `TooManyPoints`.
+        assert_eq!(
+            compute_upsample_series(&timestamps, &all_missing, 0, 2_000_000, 1, 0, "linear")
+                .unwrap_err(),
+            SeriesError::AllMissing
+        );
+        assert_eq!(
+            compute_upsample_series(&timestamps, &[1.0, 2.0], 0, 2_000_000, 1, 0, "linear")
+                .unwrap_err(),
+            SeriesError::TooManyPoints {
+                count: 2_000_000,
+                limit: 1_000_000,
+            }
+        );
+        // Stage 1 still precedes stage 2: a duplicate timestamp
+        // beside NaNs wins over both scalars and `AllMissing`.
+        assert!(matches!(
+            compute_interpolate_series(&[0, 0], &all_missing, "polynomial", -1).unwrap_err(),
+            SeriesError::DuplicateTimestamp { .. }
+        ));
+        assert!(matches!(
+            compute_upsample_series(&[0, 0], &all_missing, 0, 0, 0, -1, "quadratic").unwrap_err(),
+            SeriesError::DuplicateTimestamp { .. }
+        ));
+        assert!(matches!(
+            compute_impute_series(&[0, 0], &all_missing, "ffill").unwrap_err(),
+            SeriesError::DuplicateTimestamp { .. }
+        ));
+    }
+
+    #[test]
+    fn upsample_linear_finite_input_matches_compute_upsample_linear_exactly() {
+        use crate::resampling::compute_upsample_linear;
+
+        // Irregular finite axis: grid points land on and between
+        // samples, so values, timestamps, and error indices are
+        // all exercised. Kind `"linear"` on finite-only input must
+        // reproduce `upsample_series_linear` exactly (contract
+        // §10.6) — pinned by direct equality, not hand literals.
+        let timestamps = [0_i64, 700, 2_000, 3_100];
+        let values = [0.0, 7.0, -3.0, 10.0];
+        let generic = compute_upsample_series(&timestamps, &values, 0, 3_101, 500, 1_300, "linear");
+        let linear = compute_upsample_linear(&timestamps, &values, 0, 3_101, 500, 1_300);
+        assert!(
+            generic.is_ok(),
+            "finite linear upsample failed: {generic:?}"
+        );
+        assert_eq!(generic, linear);
+        // Gap-gated case: the 700 -> 2000 bracketing gap (1300 ms)
+        // over a 1299 ms budget. Values cannot drift because the
+        // error itself (variant, original index, gap, budget) is
+        // compared directly.
+        let generic_gap =
+            compute_upsample_series(&timestamps, &values, 0, 3_101, 500, 1_299, "linear");
+        let linear_gap = compute_upsample_linear(&timestamps, &values, 0, 3_101, 500, 1_299);
+        assert_eq!(generic_gap, linear_gap);
+        assert_eq!(
+            generic_gap.unwrap_err(),
+            SeriesError::GapTooLarge {
+                index: 2,
+                gap_ms: 1_300,
+                max_gap_ms: 1_299,
+            }
+        );
+        // Out-of-range (extrapolation) case, the same equality.
+        let generic_range =
+            compute_upsample_series(&timestamps, &values, -500, 3_101, 500, 1_300, "linear");
+        let linear_range = compute_upsample_linear(&timestamps, &values, -500, 3_101, 500, 1_300);
+        assert_eq!(generic_range, linear_range);
+        assert!(matches!(
+            generic_range.unwrap_err(),
+            SeriesError::GridPointOutOfRange { .. }
+        ));
     }
 
     #[test]

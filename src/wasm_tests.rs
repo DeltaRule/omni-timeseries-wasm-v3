@@ -208,6 +208,52 @@ fn missing_data_errors_carry_stable_codes_in_wasm() {
         .as_string()
         .unwrap_or_else(|| panic!("error should be a message"));
     assert!(all_missing.starts_with("[ALL_MISSING] "), "{all_missing}");
+    // Shared §3 precedence (§10.6): scalar/kind errors precede
+    // `ALL_MISSING` in every §10.6 export, and `ALL_MISSING`
+    // precedes the `TOO_MANY_POINTS` grid budget in `upsample_series`.
+    let kind_first = interpolate_series(&[0, 1_000], &[f64::NAN, f64::NAN], "polynomial", 1_000)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        kind_first.starts_with("[UNKNOWN_INTERPOLATION_KIND] "),
+        "{kind_first}"
+    );
+    let gap_first = interpolate_series(&[0, 1_000], &[f64::NAN, f64::NAN], "linear", -1)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(gap_first.starts_with("[INVALID_MAX_GAP] "), "{gap_first}");
+    let method_first = impute_series(&[0, 1_000], &[f64::NAN, f64::NAN], "ffill")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        method_first.starts_with("[UNKNOWN_IMPUTE_METHOD] "),
+        "{method_first}"
+    );
+    let window_first =
+        upsample_series(&[0, 1_000], &[f64::NAN, f64::NAN], 0, 0, 1_000, 0, "linear")
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        window_first.starts_with("[INVALID_WINDOW] "),
+        "{window_first}"
+    );
+    let budget_after = upsample_series(
+        &[0, 1_000],
+        &[f64::NAN, f64::NAN],
+        0,
+        2_000_000,
+        1,
+        0,
+        "linear",
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(budget_after.starts_with("[ALL_MISSING] "), "{budget_after}");
     let method = impute_series(&[0], &[1.0], "ffill")
         .unwrap_err()
         .as_string()

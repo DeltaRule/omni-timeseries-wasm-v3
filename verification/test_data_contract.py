@@ -327,6 +327,8 @@ def test_rust_tests_cover_the_named_edge_cases():
         "interpolate_cubic_spline_matches_scipy_not_a_knot",
         "upsample_kinds_on_grid_with_nan_rows_dropped",
         "upsample_series_gates_range_gap_and_single_point",
+        "all_missing_precedence_is_scalar_then_kind_then_all_missing",
+        "upsample_linear_finite_input_matches_compute_upsample_linear_exactly",
         "missing_error_codes_and_messages_are_stable",
         "cubic_spline_defensive_branches_and_extremes",
         "missing_data_exports_end_to_end_in_wasm",
@@ -568,5 +570,13 @@ def test_contract_defines_missing_data_imputation_interpolation_rules():
         "No polynomial kind is offered",
         "UNKNOWN_INTERPOLATION_KIND",
         "only* ones treating NaN as a missing",
+        # Validation precedence (review fix): `ALL_MISSING` is a
+        # stage-2 domain check after scalar/method/kind parsing
+        # and before the `TOO_MANY_POINTS` budget (§3 and §10.6
+        # must both state it, identically).
+        "`ALL_MISSING` sits after",
+        "scalar/method/kind validation",
+        "before `TOO_MANY_POINTS`",
+        "stage-2 domain check",
     ]:
         assert phrase in text, f"contract missing missing-data phrase: {phrase!r}"
