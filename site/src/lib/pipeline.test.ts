@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { parseDroppedCsv } from "./csv";
 import {
+  MAX_FEATURE_LAG,
+  MAX_MUTUAL_INFO_PAIR_VISITS,
   adfLagForLength,
   arForecastWithFallback,
   arOrderForTrainCount,
@@ -15,6 +17,7 @@ import {
   forecastTrainCount,
   gridStartTimestamps,
   medianGapMs,
+  mutualInfoPairVisits,
   runAdfTest,
   runAnalysisBundle,
   runFeatureRanking,
@@ -504,6 +507,53 @@ describe("small-dataset parameter helpers", () => {
     expect(() => featureMaxLagForLength(4, "mutual_info")).toThrow(/at least 5 samples/);
   });
 
+  it("featureMaxLagForLength caps mutual_info at the WASM pair-visit budget (both edges)", () => {
+    // Budget (src/limits.rs): rows^2 * lags <= 40,000,000 with
+    // rows = n - lags. At full width (12) the largest affordable
+    // rows is 1825 (1825^2*12 = 39,967,500), so n=1837 fits at
+    // width 12 and n=1838 must shrink to 11 — the old uncapped
+    // formula returned 12 for both, guaranteeing [TOO_MUCH_WORK]
+    // for every n >= 1838 (at the old auto threshold n=2000 it
+    // needed 47,425,728 visits).
+    expect(MAX_MUTUAL_INFO_PAIR_VISITS).toBe(40_000_000);
+    expect(mutualInfoPairVisits(1837, 12)).toBe(39_967_500);
+    expect(mutualInfoPairVisits(1837, 12)).toBeLessThanOrEqual(
+      MAX_MUTUAL_INFO_PAIR_VISITS,
+    );
+    expect(mutualInfoPairVisits(1838, 12)).toBeGreaterThan(
+      MAX_MUTUAL_INFO_PAIR_VISITS,
+    );
+    expect(featureMaxLagForLength(1837, "mutual_info")).toBe(MAX_FEATURE_LAG);
+    expect(featureMaxLagForLength(1838, "mutual_info")).toBe(11);
+    // The old auto threshold: width shrinks (2000 -> 10 lags,
+    // 1990^2*10 = 39,601,000) instead of a guaranteed failure.
+    expect(mutualInfoPairVisits(2000, 10)).toBeLessThanOrEqual(
+      MAX_MUTUAL_INFO_PAIR_VISITS,
+    );
+    expect(featureMaxLagForLength(2000, "mutual_info")).toBe(10);
+    // Non-mutual-info methods have no pair budget: width stays 12.
+    expect(featureMaxLagForLength(2000, "pearson")).toBe(12);
+    // Largest n affordable even at width 1: rows 6324
+    // (6324^2 = 39,992,976 <= budget), so n=6325 fits at width 1
+    // and n=6326 has no valid width at all.
+    expect(featureMaxLagForLength(6325, "mutual_info")).toBe(1);
+    expect(mutualInfoPairVisits(6325, 1)).toBeLessThanOrEqual(
+      MAX_MUTUAL_INFO_PAIR_VISITS,
+    );
+    expect(mutualInfoPairVisits(6326, 1)).toBeGreaterThan(
+      MAX_MUTUAL_INFO_PAIR_VISITS,
+    );
+    expect(() => featureMaxLagForLength(6326, "mutual_info")).toThrow(/work budget/);
+    // The chosen width fits the budget at every sampled length.
+    for (const n of [16, 100, 1837, 1838, 2000, 5000, 6325]) {
+      const width = featureMaxLagForLength(n, "mutual_info");
+      expect(
+        mutualInfoPairVisits(n, width),
+        `n=${n} width=${width}`,
+      ).toBeLessThanOrEqual(MAX_MUTUAL_INFO_PAIR_VISITS);
+    }
+  });
+
   it("arOrderForTrainCount keeps observations above parameters", () => {
     expect(arOrderForTrainCount(4)).toBe(1);
     expect(arOrderForTrainCount(6)).toBe(2);
@@ -556,6 +606,48 @@ describe("small-dataset parameter helpers", () => {
     const ranking = runFeatureRanking(wasm, timestamps, values, "f_regression");
     expect(ranking.maxLag).toBe(5);
     expect(ranking.rows).toHaveLength(5);
+  });
+
+  it("runFeatureRanking shrinks maxLag on [TOO_MUCH_WORK] instead of failing", () => {
+    // Defence in depth behind the budget cap in
+    // featureMaxLagForLength: if the WASM budget ever rejects the
+    // chosen width, a narrower matrix (fewer pair visits) is tried
+    // and the width actually used is returned — a mutual_info
+    // ranking must not fail outright at a width a smaller matrix
+    // would have satisfied. A non-shrinkable error still propagates.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.feature_selection_series = (
+      _f: unknown,
+      _t: unknown,
+      nFeatures: number,
+    ) => {
+      if (nFeatures > 3) {
+        throw new Error(
+          "[TOO_MUCH_WORK] too much work for feature_selection_series (mutual_info)",
+        );
+      }
+      return Float64Array.from([
+        ...Array.from({ length: nFeatures }, (_, i) => 1 - i / (nFeatures + 1)),
+        ...Array.from({ length: nFeatures }, (_, i) => i),
+      ]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 20 }, (_, i) => BigInt(i * 1000)),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: 20 }, (_, i) => 100 + i + (i % 4)),
+    );
+    const ranking = runFeatureRanking(wasm, timestamps, values, "mutual_info");
+    expect(ranking.maxLag).toBe(3);
+    expect(ranking.rows).toHaveLength(3);
+    // And at width 1 the budget error propagates (nothing narrower).
+    stub.feature_selection_series = () => {
+      throw new Error("[TOO_MUCH_WORK] too much work");
+    };
+    expect(() => runFeatureRanking(wasm, timestamps, values, "mutual_info")).toThrow(
+      /TOO_MUCH_WORK/,
+    );
   });
 
   it("runAnalysisBundle uses a valid ADF lag on an 8-sample dataset", () => {
@@ -661,6 +753,72 @@ describe("small-dataset parameter helpers", () => {
     });
     expect(bundle.adf.status).toBe("ok");
     expect(bundle.adfLag).toBe(1);
+  });
+
+  it("runAnalysisBundle falls back to the largest valid ADF lag for a reused failed ADF", () => {
+    // Regression (auto+bundle reuse): a reused failed ADF supplied
+    // with adfLag null used to force bundle.adfLag null, while the
+    // manual path labelled the same failure with the largest valid
+    // lag (adfLagForLength). The reuse branch must apply the same
+    // fallback instead of honouring that null.
+    const { wasm, calls } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    const csvText = [
+      "timestamp_ms,value",
+      ...Array.from(timestamps, (ts, i) => `${ts},${values[i]}`),
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csvText));
+    const failedAdf = {
+      status: "error",
+      message: "[ZERO_VARIANCE] series is constant",
+      code: "ZERO_VARIANCE",
+    } as const;
+    const bundle = runAnalysisBundle(
+      wasm,
+      clean,
+      { method: "pearson", model: "holt" },
+      { adf: failedAdf, adfLag: null },
+    );
+    expect(bundle.adf).toBe(failedAdf);
+    expect(bundle.adfLag).toBe(adfLagForLength(8)); // 2, not null
+    // The reused ADF section is not recomputed.
+    expect(
+      calls.some((c) => c.startsWith("augmented_dickey_fuller_series")),
+    ).toBe(false);
+  });
+
+  it("runAnalysisBundle honours a reused ok ADF lag below the largest valid lag", () => {
+    // The other half of the contract: when the reused ADF ran ok
+    // at a smaller (fallback) lag, that lag — not the largest
+    // valid one — is the bundle's adfLag.
+    const { wasm, calls } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    const csvText = [
+      "timestamp_ms,value",
+      ...Array.from(timestamps, (ts, i) => `${ts},${values[i]}`),
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csvText));
+    const okAdf: { status: "ok"; value: number[] } = {
+      status: "ok",
+      value: [-1, 0.5, -3, -2, -1],
+    };
+    const bundle = runAnalysisBundle(
+      wasm,
+      clean,
+      { method: "pearson", model: "holt" },
+      { adf: okAdf, adfLag: 1 },
+    );
+    expect(bundle.adf).toBe(okAdf);
+    expect(bundle.adfLag).toBe(1); // supplied lag, not adfLagForLength(8) === 2
+    expect(
+      calls.some((c) => c.startsWith("augmented_dickey_fuller_series")),
+    ).toBe(false);
   });
 
   it("arForecastWithFallback shrinks the order past a singular design", () => {

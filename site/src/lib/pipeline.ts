@@ -943,6 +943,26 @@ export function runAdfTest(
   throw new Error("ADF lag search exhausted");
 }
 
+/** Widest lag matrix the page ever asks for (lags 1..12 by default). */
+export const MAX_FEATURE_LAG = 12;
+
+/**
+ * WASM mutual-info work budget, mirrored from
+ * `MAX_MUTUAL_INFO_PAIR_VISITS` in `src/limits.rs`: one
+ * `feature_selection_series(..., "mutual_info")` call may visit at
+ * most this many pairs, i.e. `rows * rows * n_features` where
+ * `rows = n - maxLag` and `n_features = maxLag`. Keep the two in
+ * sync — the boundary tests in pipeline.test.ts pin the arithmetic
+ * at both edges of the range.
+ */
+export const MAX_MUTUAL_INFO_PAIR_VISITS = 40_000_000;
+
+/** Pair visits one mutual-info call on `n` samples at width `maxLag` costs. */
+export function mutualInfoPairVisits(n: number, maxLag: number): number {
+  const rows = n - maxLag;
+  return rows > 0 && maxLag > 0 ? rows * rows * maxLag : Number.POSITIVE_INFINITY;
+}
+
 /**
  * Largest lag-matrix width for feature selection on `n` samples.
  *
@@ -954,14 +974,37 @@ export function runAdfTest(
  * Choosing `maxLag <= n - requiredRows` keeps the widest matrix that
  * still leaves a valid number of rows. Below `requiredRows + 1`
  * samples no valid width exists, so this throws a clear message.
+ *
+ * For `"mutual_info"` the width is additionally capped by the WASM
+ * work budget: the widest width whose `rows^2 * maxLag` pair visits
+ * fit `MAX_MUTUAL_INFO_PAIR_VISITS` wins. Without this cap a call at
+ * the old auto threshold (n=2000, width 12, 1988 rows) needed
+ * 47,425,728 visits and was *guaranteed* `[TOO_MUCH_WORK]` — the top
+ * of the auto range could never succeed at full width. Shrinking
+ * the width (labelled via the returned `maxLag`) keeps the call
+ * runnable; only when even width 1 busts the budget (n >= 6326 at
+ * the current budget) is there no valid width, and this throws a
+ * message naming the budget instead of a doomed WASM call.
  */
 export function featureMaxLagForLength(n: number, method: string): number {
-  const requiredRows = method.trim() === "mutual_info" ? 4 : 3;
-  const maxLag = Math.min(12, n - requiredRows);
+  const isMutualInfo = method.trim() === "mutual_info";
+  const requiredRows = isMutualInfo ? 4 : 3;
+  let maxLag = Math.min(MAX_FEATURE_LAG, n - requiredRows);
   if (maxLag < 1) {
     throw new Error(
       `feature selection (${method}) needs at least ${requiredRows + 1} samples so the lag matrix keeps ${requiredRows} target rows (got ${n})`,
     );
+  }
+  if (isMutualInfo) {
+    while (maxLag >= 1 && mutualInfoPairVisits(n, maxLag) > MAX_MUTUAL_INFO_PAIR_VISITS) {
+      maxLag -= 1;
+    }
+    if (maxLag < 1) {
+      throw new Error(
+        `feature selection (mutual_info) needs a series small enough for its work budget ` +
+          `(${MAX_MUTUAL_INFO_PAIR_VISITS} pair visits = rows^2 x lags; even 1 lag exceeds it for ${n} samples) — split or downsample the series first`,
+      );
+    }
   }
   return maxLag;
 }
@@ -1109,7 +1152,12 @@ export function runFeatureRanking(
   // `period/2`) reproduce the target up to a constant. Shrinking the
   // lag matrix below the perfectly-correlated lag is the same kind
   // of labelled fallback as the ADF lag search: the returned
-  // `maxLag` is the width actually used. Other errors propagate.
+  // `maxLag` is the width actually used. `[TOO_MUCH_WORK]` (the
+  // mutual-info pair budget, should the mirrored budget in
+  // `featureMaxLagForLength` ever drift from the WASM one) shrinks
+  // the same way — fewer lags means fewer pair visits — instead of
+  // failing a ranking a narrower matrix could still produce. Other
+  // errors propagate.
   for (let maxLag = widest; maxLag >= 1; maxLag -= 1) {
     try {
       const matrix = wasm.lag_features_series(timestamps, values, maxLag);
@@ -1134,7 +1182,8 @@ export function runFeatureRanking(
       };
     } catch (error) {
       const code = extractErrorCode(errorMessage(error));
-      if (code !== "NON_FINITE_RESULT" || maxLag === 1) {
+      const shrinkable = code === "NON_FINITE_RESULT" || code === "TOO_MUCH_WORK";
+      if (!shrinkable || maxLag === 1) {
         throw error;
       }
     }
@@ -1336,17 +1385,49 @@ export const ADF_LABELS = [
   "critical value (10%)",
 ] as const;
 
+/**
+ * Sections a previous pipeline run (auto mode) already computed on
+ * exactly this cleaned series, supplied so `runAnalysisBundle` does
+ * not repeat the same synchronous WASM work a second time in the
+ * same render. Presence is significant: `period` may legitimately be
+ * `null` (detected none), which must not trigger a re-estimate, so
+ * callers set the key to reuse it (see `"period" in reuse` below).
+ * Any section not supplied is computed exactly as before.
+ *
+ * `adfLag` follows the `AnalysisBundle.adfLag` contract even when
+ * the ADF section itself is reused: it is honoured only when the
+ * reused ADF ran ok (it is the lag that run actually used, possibly
+ * below the largest valid lag); when the reused ADF failed — or no
+ * lag was supplied with an ok result — the bundle falls back to
+ * the largest valid lag for this length, or null when n < 4. A
+ * failed ADF therefore labels the same lag in auto mode (via
+ * reuse) and manual mode, never `--` in one and the largest valid
+ * lag in the other.
+ */
+export interface AnalysisBundleReuse {
+  period?: number | null;
+  descriptive?: Section<number[]>;
+  adf?: Section<number[]>;
+  adfLag?: number | null;
+  features?: Section<FeatureRanking>;
+  forecast?: Section<ForecastOutcome>;
+}
+
 export function runAnalysisBundle(
   wasm: TimeSeriesWasm,
   clean: CleanSeries,
   options: { method: string; model: ForecastModelKey },
+  reuse?: AnalysisBundleReuse,
 ): AnalysisBundle {
   const { timestamps, values } = clean;
   const n = values.length;
   const medianGap = medianGapMs([...timestamps]);
   const windowMs = medianGap > 0n ? medianGap * 3n : 1n;
   const trainCount = forecastTrainCount(n);
-  const period = estimatePeriod(wasm, timestamps, values, trainCount);
+  const period =
+    reuse !== undefined && "period" in reuse
+      ? (reuse.period ?? null)
+      : estimatePeriod(wasm, timestamps, values, trainCount);
   const effectivePeriod = period ?? FALLBACK_SEASONAL_PERIOD;
   const first = timestamps[0] as bigint;
   const last = timestamps[n - 1] as bigint;
@@ -1356,11 +1437,15 @@ export function runAnalysisBundle(
     largestGapValue.status === "ok" ? largestGapValue.value : 0n;
 
   const adfLagAttempt = attempt(() => adfLagForLength(n));
-  const adfOutcome = attempt(() => runAdfTest(wasm, timestamps, values));
+  const adfOutcome =
+    reuse?.adf !== undefined
+      ? null
+      : attempt(() => runAdfTest(wasm, timestamps, values));
   const adfSection: Section<number[]> =
-    adfOutcome.status === "ok"
+    reuse?.adf ??
+    (adfOutcome !== null && adfOutcome.status === "ok"
       ? { status: "ok", value: adfOutcome.value.values }
-      : adfOutcome;
+      : (adfOutcome as Section<number[]>));
   const upsampleStep = medianGap > 0n ? medianGap : 1n;
   // The upsample grids are half-open (`grid_start + k*step <
   // grid_end`): passing `last` would drop the final grid point.
@@ -1415,12 +1500,24 @@ export function runAnalysisBundle(
   return {
     clean,
     period,
+    // ADF-lag contract (see AnalysisBundle.adfLag): the lag that
+    // actually ran when the ADF test succeeded — fresh (from the
+    // outcome) or reused (the supplied `adfLag`) — else the largest
+    // valid lag, or null when n < 4. In particular a reused *failed*
+    // ADF must not force a supplied null lag: auto and manual then
+    // disagree on the same failed test (auto `--`, manual largest
+    // valid), which is the reuse bug this ordering fixes.
     adfLag:
-      adfOutcome.status === "ok"
+      adfOutcome !== null && adfOutcome.status === "ok"
         ? adfOutcome.value.lag
-        : adfLagAttempt.status === "ok"
-          ? adfLagAttempt.value
-          : null,
+        : adfSection.status === "ok" &&
+            reuse !== undefined &&
+            "adfLag" in reuse &&
+            reuse.adfLag != null
+          ? reuse.adfLag
+          : adfLagAttempt.status === "ok"
+            ? adfLagAttempt.value
+            : null,
     summary: attempt(() => wasm.placeholder_summary(timestamps, values, "summary")),
     placeholderMean: attempt(() => wasm.placeholder_mean([...values])),
     countInFirstWindow: attempt(() =>
@@ -1430,7 +1527,9 @@ export function runAnalysisBundle(
     gapsOverMedian: attempt(() =>
       wasm.count_gaps_over_ms(timestamps, medianGap),
     ),
-    descriptive: attempt(() => [...wasm.descriptive_stats_series(timestamps, values)]),
+    descriptive:
+      reuse?.descriptive ??
+      attempt(() => [...wasm.descriptive_stats_series(timestamps, values)]),
     adf: adfSection,
     frequency:
       frequencyOutcome.status === "ok"
@@ -1491,9 +1590,13 @@ export function runAnalysisBundle(
         : inferredGridOutcome,
     inferredGridZone:
       inferredGridOutcome.status === "ok" ? inferredGridOutcome.value.zone : null,
-    features: attempt(() => runFeatureRanking(wasm, timestamps, values, options.method)),
-    forecast: attempt(() =>
-      runForecastModel(wasm, options.model, timestamps, values, effectivePeriod),
-    ),
+    features:
+      reuse?.features ??
+      attempt(() => runFeatureRanking(wasm, timestamps, values, options.method)),
+    forecast:
+      reuse?.forecast ??
+      attempt(() =>
+        runForecastModel(wasm, options.model, timestamps, values, effectivePeriod),
+      ),
   };
 }

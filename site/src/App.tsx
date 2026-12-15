@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import {
   AlertTriangle,
+  Check,
+  Clock,
   Database,
   Globe,
   Info,
+  Minus,
+  Sparkles,
   Upload,
+  X,
 } from "lucide-react";
 
 import { LabelledBarChart, SeriesLineChart } from "@/components/Charts";
@@ -39,6 +44,18 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  AUTO_MUTUAL_INFO_MAX_SAMPLES,
+  analysisBundleReuseFromAuto,
+  buildPipelineSteps,
+  rankForecastCandidates,
+  resolveHeadlineAdf,
+  resolveHeadlineBestLag,
+  resolveHeadlineForecast,
+  runAutoPipeline,
+  type AutoPipelineResult,
+  type PipelineStep,
+} from "@/lib/auto-pipeline";
 import { parseDroppedCsv, type ParsedCsv } from "@/lib/csv";
 import {
   ADF_LABELS,
@@ -46,6 +63,7 @@ import {
   FALLBACK_SEASONAL_PERIOD,
   FORECAST_MODEL_KEYS,
   FORECAST_MODEL_LABELS,
+  MAX_FEATURE_LAG,
   cleanSeries,
   runAnalysisBundle,
   selectCleanColumn,
@@ -121,6 +139,27 @@ export function lagSectionLabel(section: Section<readonly number[]>): string {
   return section.status === "ok"
     ? lagRangeLabel(section.value.length)
     : "lags 0 up to lag 20";
+}
+
+/**
+ * Message for the placeholder card shown before any dataset yields
+ * results (no cleaned series / bundle yet). The three states stay
+ * distinct, mirroring the header status precedence: a failed WASM
+ * load is terminal until the user retries by choosing/dropping a
+ * file, so it must never read as "Loading …" forever; a loaded
+ * module prompts for a dataset; only the still-loading state says
+ * loading.
+ */
+export function resultsPlaceholderMessage(
+  wasmReady: boolean,
+  wasmError: string | null,
+): string {
+  if (wasmError) {
+    return "WebAssembly failed to load — choose or drop a CSV file above to retry loading it.";
+  }
+  return wasmReady
+    ? "Load or drop a dataset above to run the analysis."
+    : "Loading WebAssembly…";
 }
 
 export function toChartSeries(
@@ -286,6 +325,52 @@ function KeyValueTable({
   );
 }
 
+/**
+ * Five-step pipeline stepper (upload -> NaN removal -> analyse ->
+ * feature selection -> prediction). Pure presentation of the steps
+ * `buildPipelineSteps` derives: status is always text (Done / Needs
+ * attention / Skipped / Not started), never colour alone. There is
+ * deliberately no "Waiting"/in-progress state: the pipeline runs
+ * synchronously in one pass, so a step with no result yet has not
+ * started (an input is missing) — it is not running in the
+ * background. Exported for the SSR render test in
+ * App.chart.test.tsx.
+ */
+export function PipelineStepsList({ steps }: { steps: PipelineStep[] }) {
+  return (
+    <ol className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      {steps.map((step) => (
+        <li key={step.label} className="min-w-0 rounded-md border p-3">
+          <p className="flex items-center gap-1.5 text-sm font-medium">
+            {step.status === "done" ? (
+              <Check className="h-4 w-4 shrink-0" aria-hidden />
+            ) : step.status === "error" ? (
+              <X className="h-4 w-4 shrink-0" aria-hidden />
+            ) : step.status === "skipped" ? (
+              <Minus className="h-4 w-4 shrink-0" aria-hidden />
+            ) : (
+              <Clock className="h-4 w-4 shrink-0" aria-hidden />
+            )}
+            {step.label}
+          </p>
+          <p className="mt-1 text-xs font-medium text-muted-foreground">
+            {step.status === "done"
+              ? "Done"
+              : step.status === "error"
+                ? "Needs attention — see below"
+                : step.status === "skipped"
+                  ? "Skipped"
+                  : "Not started"}
+          </p>
+          <p className="mt-1 break-words text-xs text-muted-foreground">
+            {step.detail}
+          </p>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 // Cache the loader promise at module scope so React StrictMode's
 // double-mounted dev effect (and remounts) cannot initialise the
 // wasm-bindgen web module twice. createLoadOnce does not cache a
@@ -307,6 +392,11 @@ export default function App() {
   const [parseError, setParseError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
+  // Auto mode (default) runs the whole pipeline in a fixed order —
+  // NaN removal & cleaning, analyse, feature selection, prediction —
+  // picking the consensus lag and best model itself. Manual mode
+  // exposes the method/model selectors as before.
+  const [mode, setMode] = useState<"auto" | "manual">("auto");
   const [method, setMethod] = useState<string>("pearson");
   // Value column to analyse for multi-column CSVs (null = first column).
   const [selectedColumnIndex, setSelectedColumnIndex] = useState<number | null>(null);
@@ -643,12 +733,39 @@ export default function App() {
     }
   }, [clean, effectiveColumnIndex]);
 
+  // Auto mode: `activeClean` already went through NaN removal &
+  // cleaning (cleanSeries above), then the auto pipeline analyses,
+  // feature-selects (every auto method, consensus) and predicts
+  // (every model, best by held-out RMSE) — in that order. It runs
+  // *before* the bundle below so the bundle can reuse its period,
+  // descriptive/ADF sections, the selected method's ranking and the
+  // selected model's forecast (analysisBundleReuseFromAuto) instead
+  // of repeating that synchronous WASM work a second time.
+  const autoResult: AutoPipelineResult | null = useMemo(() => {
+    if (!wasm || !activeClean || mode !== "auto") {
+      return null;
+    }
+    return runAutoPipeline(wasm, activeClean);
+  }, [wasm, activeClean, mode]);
+
   const bundle = useMemo(() => {
     if (!wasm || !activeClean) {
       return null;
     }
-    return runAnalysisBundle(wasm, activeClean, { method, model });
-  }, [wasm, activeClean, method, model]);
+    return runAnalysisBundle(
+      wasm,
+      activeClean,
+      { method, model },
+      mode === "auto" && autoResult !== null
+        ? analysisBundleReuseFromAuto(
+            autoResult,
+            method,
+            model,
+            activeClean.values.length,
+          )
+        : undefined,
+    );
+  }, [wasm, activeClean, method, model, mode, autoResult]);
 
   const showcaseResults = useMemo(() => {
     if (!wasm || !activeClean) {
@@ -680,15 +797,33 @@ export default function App() {
     }
   }
 
-  const forecastSection = bundle?.forecast;
-  const holdout =
-    forecastSection?.status === "ok" ? forecastSection.value.testMetrics : null;
-  const bestLag =
-    bundle?.features.status === "ok" ? bundle.features.value.rows[0] : undefined;
-  const adfP =
-    bundle?.adf.status === "ok"
-      ? (bundle.adf.value[1] as number)
-      : undefined;
+  // Headline cards/chart are strictly mode-exclusive (see
+  // resolveHeadline* in auto-pipeline.ts): in auto mode they show the
+  // auto pick or nothing — the manual model's metrics are never
+  // substituted — and vice versa in manual mode.
+  const headlineForecast = resolveHeadlineForecast(
+    mode,
+    mode === "auto" ? (autoResult?.bestForecast ?? null) : null,
+    bundle?.forecast ?? null,
+  );
+  const headlineOutcome = headlineForecast.outcome;
+  const autoBestLag = mode === "auto" ? (autoResult?.bestLag ?? null) : null;
+  const headlineBestLag = resolveHeadlineBestLag(
+    mode,
+    autoBestLag,
+    bundle?.features ?? null,
+  );
+  const headlineAdf = resolveHeadlineAdf(
+    mode,
+    autoResult,
+    bundle === null
+      ? null
+      : { adf: bundle.adf, adfLag: bundle.adfLag },
+  );
+  const adfP = headlineAdf.pValue;
+  const isAutoTrainingSelection =
+    headlineForecast.source === "auto" &&
+    headlineForecast.selectionBasis === "training";
 
   const mainChartSeries: ChartSeries[] = useMemo(() => {
     if (!activeClean) {
@@ -702,15 +837,24 @@ export default function App() {
         toChartSeries("rolling mean", bundle.rollingMean.value, [...activeClean.timestamps]),
       );
     }
-    if (bundle?.forecast.status === "ok") {
-      const outcome = bundle.forecast.value;
+    // The chart's forecast is the headline outcome only: in auto mode
+    // the auto pick (or no forecast line when auto picked none), in
+    // manual mode the selected model — never the other mode's model.
+    if (headlineOutcome) {
+      const outcome = headlineOutcome;
       const forecastValues = [
         activeClean.values[outcome.trainCount - 1] as number,
         ...outcome.forecasts,
       ];
+      const chartLabel =
+        headlineForecast.source === "auto"
+          ? headlineForecast.selectionBasis === "training"
+            ? `${outcome.label} forecast (auto-selected on training RMSE)`
+            : `${outcome.label} forecast (auto-selected best)`
+          : `${outcome.label} forecast`;
       seriesList.push(
         toChartSeries(
-          `${outcome.label} forecast`,
+          chartLabel,
           forecastValues,
           [...activeClean.timestamps],
           outcome.trainCount - 1,
@@ -719,7 +863,27 @@ export default function App() {
       );
     }
     return seriesList;
-  }, [activeClean, bundle]);
+  }, [activeClean, bundle, headlineOutcome, headlineForecast.source, headlineForecast.selectionBasis]);
+
+  // Stepper shown above the results: upload -> NaN removal & cleaning
+  // -> analyse -> feature selection -> prediction. Derivation lives
+  // in buildPipelineSteps (auto-pipeline.ts) so it is unit-tested
+  // behaviourally: auto steps come only from the auto stage list,
+  // manual steps only from the bundle, and manual analyse requires
+  // both descriptive stats and ADF.
+  const pipelineSteps = buildPipelineSteps({
+    parsed,
+    datasetLabel:
+      droppedLabel ??
+      datasets.find((d) => d.id === datasetKey)?.title ??
+      "custom CSV",
+    cleanError: cleanOutcome?.error ?? null,
+    activeClean,
+    mode,
+    autoResult,
+    bundle,
+    manualMethod: method,
+  });
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
@@ -735,13 +899,16 @@ export default function App() {
           Time-series analysis in your browser
         </h1>
         <p className="max-w-3xl text-muted-foreground">
-          Drop in a CSV and it is analysed, feature-selected and predicted locally
-          by the Rust/WASM exports in this repository — no server round-trip.
-          Bundled datasets are the existing verified fixtures, every one of the
-          crate&apos;s WASM functions is showcased live below, and every graph is
-          drawn with Recharts. This directory (<code>site/</code>, built to{" "}
-          <code>site/dist/</code>) is ready to host as a GitHub Pages site; it is{" "}
-          <strong>not</strong> enabled as one.
+          Upload one CSV and auto mode does everything for you, in order:{" "}
+          <strong>NaN removal &amp; cleaning</strong> → analyse →{" "}
+          <strong>feature selection</strong> → <strong>prediction</strong> (best
+          model picked automatically), all locally by the Rust/WASM exports in
+          this repository — no server round-trip. Bundled datasets are the
+          existing verified fixtures, every one of the crate&apos;s WASM
+          functions is showcased live below, and every graph is drawn with
+          Recharts. This directory (<code>site/</code>, built to{" "}
+          <code>site/dist/</code>) is hosted on GitHub Pages by the{" "}
+          <code>.github/workflows/pages.yml</code> workflow.
         </p>
         <p role="status" aria-live="polite" className="text-sm font-medium">
           {wasmError
@@ -857,6 +1024,34 @@ export default function App() {
             </span>
           </div>
 
+          <div className="space-y-2">
+            <Label id="analysis-mode-label">Analysis mode</Label>
+            <div className="flex flex-wrap items-center gap-2" role="group" aria-labelledby="analysis-mode-label">
+              <Button
+                type="button"
+                variant={mode === "auto" ? "default" : "outline"}
+                aria-pressed={mode === "auto"}
+                onClick={() => setMode("auto")}
+              >
+                <Sparkles className="h-4 w-4" aria-hidden />
+                Auto — do everything for me
+              </Button>
+              <Button
+                type="button"
+                variant={mode === "manual" ? "default" : "outline"}
+                aria-pressed={mode === "manual"}
+                onClick={() => setMode("manual")}
+              >
+                Manual — pick method &amp; model
+              </Button>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {mode === "auto"
+                ? "Auto mode (default): upload one CSV and everything runs in order — NaN removal & cleaning first, then feature selection (all auto methods, consensus winner), then prediction (all models, best by held-out RMSE when held-out scores exist). The method/model selectors below are disabled; switch to Manual to choose them yourself."
+                : "Manual mode: the feature-selection method and forecast model selectors below apply, exactly as before. Auto mode runs the same exports in the same order without asking you to pick."}
+            </p>
+          </div>
+
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="min-w-0 space-y-2">
               <Label htmlFor="dataset-select">Bundled dataset (existing fixtures)</Label>
@@ -898,7 +1093,7 @@ export default function App() {
             </div>
             <div className="min-w-0 space-y-2">
               <Label htmlFor="method-select">Feature-selection method</Label>
-              <Select value={method} onValueChange={setMethod}>
+              <Select value={method} onValueChange={setMethod} disabled={mode === "auto"}>
                 <SelectTrigger id="method-select">
                   <SelectValue />
                 </SelectTrigger>
@@ -945,6 +1140,7 @@ export default function App() {
               <Select
                 value={model}
                 onValueChange={(value) => setModel(value as ForecastModelKey)}
+                disabled={mode === "auto"}
               >
                 <SelectTrigger id="model-select">
                   <SelectValue />
@@ -979,7 +1175,28 @@ export default function App() {
         </CardContent>
       </Card>
 
-      {!wasm || !parsed ? (
+      <Card className="mb-6">
+        <CardHeader className="pb-3">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Sparkles className="h-5 w-5" aria-hidden />
+            Automatic pipeline — one CSV, complete analysis
+          </CardTitle>
+          <CardDescription>
+            {mode === "auto"
+              ? "Auto mode runs every step in this order with no further choices: NaN removal & cleaning first, then analysis, feature selection, and finally prediction with the best model picked for you. Upload above: once the CSV is parsed and WASM is ready, all steps run synchronously in one pass and each card immediately shows Done, Needs attention, Skipped, or Not started — there is no background progress to watch."
+              : "Manual mode: the same steps, but you pick the feature-selection method and forecast model. They also run synchronously in one pass once a cleaned series exists. Switch to Auto to let the page pick the consensus lag and best model itself."}
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <PipelineStepsList steps={pipelineSteps} />
+        </CardContent>
+      </Card>
+
+      {/* Loading skeleton only while actually loading/awaiting a
+          dataset: after a failed WASM load the header alert and the
+          results placeholder below explain the retry, so claiming
+          aria-busy here would say "loading" forever. */}
+      {!wasmError && (!wasm || !parsed) ? (
         <div className="space-y-3" aria-busy="true">
           <Skeleton className="h-40 w-full" />
           <Skeleton className="h-40 w-full" />
@@ -1033,43 +1250,77 @@ export default function App() {
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <Card>
                 <CardHeader className="pb-2">
-                  <CardDescription>Held-out MAE (forecast score)</CardDescription>
+                  <CardDescription>
+                    {isAutoTrainingSelection
+                      ? "Training MAE (selection score)"
+                      : headlineForecast.source === "auto"
+                        ? "Held-out MAE (selection score)"
+                        : "Held-out MAE (forecast score)"}
+                  </CardDescription>
                   <CardTitle className="text-2xl">
-                    {holdout ? formatNumber(holdout.mae) : "—"}
+                    {headlineForecast.headlineMetrics
+                      ? formatNumber(headlineForecast.headlineMetrics.mae)
+                      : "—"}
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  {forecastSection?.status === "ok"
-                    ? `${forecastSection.value.label}, fitted on the first ${forecastSection.value.trainCount} samples only`
-                    : "score the selected forecast model to see it"}
+                  {headlineOutcome && headlineForecast.source === "auto" && isAutoTrainingSelection
+                    ? `${headlineOutcome.label} (auto-selected on training RMSE because no model had a held-out score — training metrics, not held-out), fitted on the first ${headlineOutcome.trainCount} samples only`
+                    : headlineOutcome && headlineForecast.source === "auto"
+                      ? `${headlineOutcome.label} (auto-selected best on held-out RMSE — a selection score), fitted on the first ${headlineOutcome.trainCount} samples only`
+                      : headlineOutcome
+                        ? `${headlineOutcome.label}, fitted on the first ${headlineOutcome.trainCount} samples only`
+                        : mode === "auto"
+                          ? "No auto-selected model produced a score — no manual-model fallback is shown. Switch to Manual to pick a model."
+                          : "score the selected forecast model to see it"}
                 </CardContent>
               </Card>
               <Card>
                 <CardHeader className="pb-2">
-                  <CardDescription>Held-out RMSE</CardDescription>
+                  <CardDescription>
+                    {isAutoTrainingSelection
+                      ? "Training RMSE (selection score)"
+                      : headlineForecast.source === "auto"
+                        ? "Held-out RMSE (selection score)"
+                        : "Held-out RMSE"}
+                  </CardDescription>
                   <CardTitle className="text-2xl">
-                    {holdout ? formatNumber(holdout.rmse) : "—"}
+                    {headlineForecast.headlineMetrics
+                      ? formatNumber(headlineForecast.headlineMetrics.rmse)
+                      : "—"}
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  {holdout
-                    ? holdout.mape !== null
-                      ? `held-out MAPE ${formatNumber(holdout.mape)}%`
+                  {headlineForecast.heldOutMetrics
+                    ? headlineForecast.heldOutMetrics.mape !== null
+                      ? `held-out MAPE ${formatNumber(headlineForecast.heldOutMetrics.mape)}%`
                       : "held-out MAPE unavailable (zero actual in held-out slice)"
-                    : "from the same held-out slice"}
+                    : isAutoTrainingSelection && headlineOutcome
+                      ? headlineOutcome.trainMetrics.mape !== null
+                        ? `training MAPE ${formatNumber(headlineOutcome.trainMetrics.mape)}% — no held-out score was available for any model`
+                        : "training MAPE unavailable (zero actual in training slice) — no held-out score was available for any model"
+                      : headlineOutcome
+                        ? "held-out score unavailable for this model"
+                        : mode === "auto"
+                          ? "no auto model ran with a usable score"
+                          : "from the same held-out slice"}
                 </CardContent>
               </Card>
               <Card>
                 <CardHeader className="pb-2">
                   <CardDescription>Best lag feature</CardDescription>
                   <CardTitle className="text-2xl">
-                    {bestLag ? `lag ${bestLag.lag}` : "—"}
+                    {headlineBestLag ? `lag ${headlineBestLag.lag}` : "—"}
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  {bestLag
-                    ? `${method} score ${formatNumber(bestLag.score)} against its target`
-                    : "from feature selection below"}
+                  {autoBestLag
+                    ? `auto consensus: mean rank ${formatNumber(autoBestLag.meanRank)} across ${autoResult?.featureRankings.filter((s) => s.status === "ok").length ?? 0} methods`
+                    : headlineBestLag
+                      ? `${headlineBestLag.method ?? method} score ${formatNumber(headlineBestLag.score)} against its target`
+                      : mode === "auto"
+                        ? "Auto feature selection produced no consensus lag — no manual fallback is shown."
+                        : "from feature selection below"}
                 </CardContent>
               </Card>
               <Card>
@@ -1080,7 +1331,7 @@ export default function App() {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  lag {bundle.adfLag ?? "—"}, regression “c”; above 0.05 does not reject a unit root
+                  lag {headlineAdf.lag ?? "—"}, regression “c”; above 0.05 does not reject a unit root
                 </CardContent>
               </Card>
             </div>
@@ -1220,6 +1471,193 @@ export default function App() {
               </SectionCard>
             </div>
 
+            {mode === "auto" && autoResult ? (
+              <div className="grid gap-6 lg:grid-cols-2">
+                <Card>
+                  <CardHeader className="pb-3">
+                    <CardTitle>Feature selection — auto consensus</CardTitle>
+                    <CardDescription>
+                      Every auto method attempted on this series (
+                      {autoResult.featureMethodsAttempted.join(", ") || "none"}
+                      ) ranked the past-only lag features; the winner is
+                      the lag with the best mean rank across methods (scores on
+                      different scales are never compared directly).
+                      {!autoResult.featureMethodsAttempted.includes("mutual_info") &&
+                      autoResult.clean !== null
+                        ? ` mutual_info was not attempted: ${autoResult.clean.values.length} samples exceeds the auto full-width limit of ${AUTO_MUTUAL_INFO_MAX_SAMPLES} samples (${MAX_FEATURE_LAG} lags would exceed the WASM mutual-info work budget); it remains available in Manual mode with a budget-shrunk lag matrix.`
+                        : ""}
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    {autoResult.consensus.length > 0 ? (
+                      <>
+                        <LabelledBarChart
+                          name="mean rank (lower is better)"
+                          labels={autoResult.consensus.map((row) => `lag ${row.lag}`)}
+                          values={autoResult.consensus.map((row) => row.meanRank)}
+                        />
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead>Consensus rank</TableHead>
+                              <TableHead>Feature</TableHead>
+                              <TableHead className="text-right">Mean rank</TableHead>
+                              <TableHead className="text-right">Methods ranking it</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {autoResult.consensus.map((row) => (
+                              <TableRow key={row.rank}>
+                                <TableCell>{row.rank}</TableCell>
+                                <TableCell>{row.feature}</TableCell>
+                                <TableCell className="text-right font-mono">
+                                  {formatNumber(row.meanRank)}
+                                </TableCell>
+                                <TableCell className="text-right font-mono">
+                                  {row.methodsIncluding}/
+                                  {autoResult.featureRankings.filter((s) => s.status === "ok").length}
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                        <div className="space-y-1 text-xs text-muted-foreground">
+                          {autoResult.featureRankings.map((section, i) =>
+                            section.status === "ok" ? (
+                              <p key={section.value.method}>
+                                {section.value.method}: top lag{" "}
+                                {section.value.rows[0]?.lag ?? "—"}
+                                {section.value.rows[1]
+                                  ? `, then lag ${section.value.rows[1].lag}`
+                                  : ""}
+                                {section.value.maxLag !== MAX_FEATURE_LAG
+                                  ? ` (matrix shrunk to ${section.value.maxLag} lags — see manual mode for details)`
+                                  : ""}
+                              </p>
+                            ) : (
+                              <p key={autoResult.featureMethodsAttempted[i] ?? i}>
+                                {autoResult.featureMethodsAttempted[i] ?? "unknown method"}
+                                : failed —{" "}
+                                <span className="break-words">{section.message}</span>
+                              </p>
+                            ),
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <Alert variant="destructive">
+                        <AlertTriangle className="h-4 w-4" aria-hidden />
+                        <AlertTitle>Feature selection could not run</AlertTitle>
+                        <AlertDescription className="break-words">
+                          {autoResult.featureRankings.flatMap((section, i) =>
+                            section.status === "error"
+                              ? [
+                                  `${autoResult.featureMethodsAttempted[i] ?? "unknown method"}: ${section.message}`,
+                                ]
+                              : [],
+                          ).join("; ") || "no ranking produced"}
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-3">
+                    <CardTitle>Prediction — automatically picked best model</CardTitle>
+                    <CardDescription>
+                      All six forecast models were fitted on the training slice
+                      only and scored on the same held-out tail. Models with a
+                      held-out score are ranked by that score (training RMSE,
+                      then model order, break ties) — held-out and training
+                      RMSEs are never ranked against each other, so a model
+                      with only a training score sits below every held-out-
+                      scored model. The winner card above and the dashed
+                      forecast on the chart use the top-ranked model; when it
+                      was picked on the held-out slice that score is a{" "}
+                      <em>selection</em> score (switch to Manual and pick a
+                      model to score it on a slice it was not selected on),
+                      and when no model had a held-out score the pick is
+                      labelled training-selected instead.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    {autoResult.bestForecast ? (
+                      <p className="text-sm text-muted-foreground">
+                        Best:{" "}
+                        <strong>{autoResult.bestForecast.outcome.label}</strong> (
+                        {autoResult.bestForecast.outcome.forecasts.length}-step
+                        forecast from the first{" "}
+                        {autoResult.bestForecast.outcome.trainCount} samples
+                        {autoResult.period !== null
+                          ? `, seasonal period ≈ ${autoResult.period}`
+                          : `, no detected period (fallback ${FALLBACK_SEASONAL_PERIOD})`}
+                        ; selected on{" "}
+                        {autoResult.bestForecast.basis === "held-out"
+                          ? `held-out RMSE ${formatNumber(autoResult.bestForecast.score)} (selection score)`
+                          : `training RMSE ${formatNumber(autoResult.bestForecast.score)} because no model had a held-out score (not a held-out score)`}
+                        ).
+                      </p>
+                    ) : null}
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Model</TableHead>
+                          <TableHead className="text-right">Held-out MAE</TableHead>
+                          <TableHead className="text-right">Held-out RMSE</TableHead>
+                          <TableHead className="text-right">Held-out MAPE (%)</TableHead>
+                          <TableHead className="text-right">Training RMSE</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {rankForecastCandidates(autoResult.forecastCandidates)
+                          .map(({ candidate, basis }) => (
+                            <TableRow key={candidate.model}>
+                              <TableCell>
+                                {candidate.outcome.status === "ok"
+                                  ? candidate.outcome.value.label
+                                  : `${FORECAST_MODEL_LABELS[candidate.model]} — failed`}
+                                {autoResult.bestForecast !== null &&
+                                candidate.outcome.status === "ok" &&
+                                candidate.outcome.value ===
+                                  autoResult.bestForecast.outcome
+                                  ? basis === "training"
+                                    ? " ★ best (auto-selected on training RMSE — no held-out scores)"
+                                    : " ★ best (auto-selected on held-out RMSE)"
+                                  : basis === "training" &&
+                                      candidate.outcome.status === "ok"
+                                    ? " (training score only — ranked below held-out scores)"
+                                    : ""}
+                              </TableCell>
+                              {candidate.outcome.status === "ok" ? (
+                                <>
+                                  <TableCell className="text-right font-mono">
+                                    {fmtMetric(candidate.outcome.value.testMetrics?.mae)}
+                                  </TableCell>
+                                  <TableCell className="text-right font-mono">
+                                    {fmtMetric(candidate.outcome.value.testMetrics?.rmse)}
+                                  </TableCell>
+                                  <TableCell className="text-right font-mono">
+                                    {fmtMetric(candidate.outcome.value.testMetrics?.mape)}
+                                  </TableCell>
+                                  <TableCell className="text-right font-mono">
+                                    {fmtMetric(candidate.outcome.value.trainMetrics.rmse)}
+                                  </TableCell>
+                                </>
+                              ) : (
+                                <TableCell colSpan={4} className="break-words text-xs">
+                                  {candidate.outcome.message}
+                                </TableCell>
+                              )}
+                            </TableRow>
+                          ))}
+                      </TableBody>
+                    </Table>
+                  </CardContent>
+                </Card>
+              </div>
+            ) : (
+              <>
             <div className="grid gap-6 lg:grid-cols-2">
               <SectionCard
                 title={`Feature selection — ${method}`}
@@ -1228,6 +1666,13 @@ export default function App() {
               >
                 {(value) => (
                   <div className="space-y-4">
+                    <p className="text-sm text-muted-foreground">
+                      Lag matrix width actually used: {value.maxLag} lag(s)
+                      {value.maxLag < MAX_FEATURE_LAG
+                        ? ` (below the ${MAX_FEATURE_LAG}-lag cap for this series — sample count, the mutual-info work budget, or a non-finite wider matrix)`
+                        : ""}
+                      .
+                    </p>
                     <LabelledBarChart
                       name="score"
                       labels={value.rows.map((row) => `lag ${row.lag}`)}
@@ -1305,6 +1750,8 @@ export default function App() {
                 )}
               </SectionCard>
             </div>
+              </>
+            )}
 
             <Card>
               <CardHeader className="pb-3">
@@ -1447,8 +1894,8 @@ export default function App() {
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
-                  <Globe className="h-5 w-5" aria-hidden /> This directory is GitHub
-                  Pages-ready — but Pages is not set up
+                  <Globe className="h-5 w-5" aria-hidden /> Hosted on GitHub Pages
+                  by the Pages workflow
                 </CardTitle>
                 <CardDescription>
                   <code>site/build.sh</code> builds everything into{" "}
@@ -1458,9 +1905,14 @@ export default function App() {
                   <code>data/</code>, a <code>.nojekyll</code> marker and the
                   licence files. Vite is configured with a relative base (
                   <code>base: "./"</code>), so <code>dist/</code> works from a
-                  repository sub-path and from a domain root. Nothing in this
-                  repository enables GitHub Pages or adds a Pages workflow —
-                  hosting is a deliberate later step by the repository owner.
+                  repository sub-path and from a domain root. The sole GitHub
+                  Actions workflow (<code>.github/workflows/pages.yml</code>)
+                  builds <code>site/dist/</code> and deploys it to GitHub Pages
+                  on every push to <code>main</code> (or manually via{" "}
+                  <code>workflow_dispatch</code>). The deploy is gated by the
+                  site tests <code>site/build.sh</code> runs (script tests,
+                  real-WASM smoke, Vitest, type-check); the full Rust/Python
+                  checks still run locally via pre-commit.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4 text-sm">
@@ -1472,22 +1924,26 @@ export default function App() {
                 </div>
                 <Separator />
                 <div>
-                  <p className="font-medium">To host later (not done here)</p>
+                  <p className="font-medium">How hosting works</p>
                   <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted-foreground">
                     <li>
-                      Run <code>./site/build.sh</code> to produce{" "}
-                      <code>site/dist/</code>.
+                      One-time: in the repository&apos;s{" "}
+                      <strong>Settings → Pages</strong>, set the source to{" "}
+                      <strong>GitHub Actions</strong>.
                     </li>
                     <li>
-                      Either publish that directory with a GitHub Actions
-                      <code> deploy-pages</code> upload (the owner&apos;s call —
-                      this repo deliberately has no hosted CI), or serve any
-                      static host from <code>site/dist/</code>.
+                      Every push to <code>main</code> runs{" "}
+                      <code>.github/workflows/pages.yml</code>: it installs the
+                      pinned Rust toolchain + <code>wasm-pack</code> and Node,
+                      runs <code>./site/build.sh</code> to produce{" "}
+                      <code>site/dist/</code>, uploads it with{" "}
+                      <code>upload-pages-artifact</code> and deploys it with{" "}
+                      <code>deploy-pages</code>. You can also start it manually
+                      from the Actions tab (<code>workflow_dispatch</code>).
                     </li>
                     <li>
-                      If using project-site Pages
-                      (<code>owner.github.io/repo/</code>), no change is needed:
-                      all asset paths are relative.
+                      Project-site Pages (<code>owner.github.io/repo/</code>)
+                      needs no change: all asset paths are relative.
                     </li>
                   </ol>
                 </div>
@@ -1516,7 +1972,7 @@ export default function App() {
                       },
                       {
                         label: "Hostable directory",
-                        value: "site/dist/ (build output; not enabled on GitHub Pages)",
+                        value: "site/dist/ (deployed to GitHub Pages by .github/workflows/pages.yml)",
                       },
                     ]}
                   />
@@ -1535,9 +1991,7 @@ export default function App() {
       ) : (
         <Card>
           <CardContent className="pt-6 text-sm text-muted-foreground">
-            {wasm
-              ? "Load or drop a dataset above to run the analysis."
-              : "Loading WebAssembly…"}
+            {resultsPlaceholderMessage(wasm !== null, wasmError)}
           </CardContent>
         </Card>
       )}

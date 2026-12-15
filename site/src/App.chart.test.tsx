@@ -1,6 +1,13 @@
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { lagRangeLabel, lagSectionLabel, toChartSeries } from "./App";
+import {
+  PipelineStepsList,
+  lagRangeLabel,
+  lagSectionLabel,
+  resultsPlaceholderMessage,
+  toChartSeries,
+} from "./App";
 
 describe("lag range labels (App ACF/PACF descriptions)", () => {
   it("derives the range from the returned array length, not a fixed 0…20", () => {
@@ -19,6 +26,71 @@ describe("lag range labels (App ACF/PACF descriptions)", () => {
     expect(
       lagSectionLabel({ status: "error", message: "boom", code: null }),
     ).toBe("lags 0 up to lag 20");
+  });
+});
+
+describe("resultsPlaceholderMessage (App results fallback card)", () => {
+  it("renders loading, failed and ready distinctly", () => {
+    // Regression: the fallback card branched only on `wasm`, so a
+    // failed load (wasmError set, wasm still null) read "Loading
+    // WebAssembly…" forever, contradicting the header's failed-load
+    // status. The error must win over both other states.
+    expect(resultsPlaceholderMessage(false, null)).toBe("Loading WebAssembly…");
+    expect(resultsPlaceholderMessage(true, null)).toBe(
+      "Load or drop a dataset above to run the analysis.",
+    );
+    expect(resultsPlaceholderMessage(false, "HTTP 404")).toBe(
+      "WebAssembly failed to load — choose or drop a CSV file above to retry loading it.",
+    );
+    expect(resultsPlaceholderMessage(true, "HTTP 404")).toBe(
+      "WebAssembly failed to load — choose or drop a CSV file above to retry loading it.",
+    );
+  });
+});
+
+describe("PipelineStepsList (App auto/manual stepper rendering)", () => {
+  it("renders every step's label, text status and detail (never colour alone)", () => {
+    // Behavioural render (SSR markup, like Charts.test.tsx): the
+    // stepper the page shows for upload -> clean -> analyse ->
+    // features -> prediction, with faithful per-step statuses.
+    // Terminal failure downstream of a failed step is "skipped",
+    // and a step whose inputs are missing is "not-started" — the
+    // synchronous pipeline has no waiting/in-progress state.
+    const markup = renderToStaticMarkup(
+      <PipelineStepsList
+        steps={[
+          { label: "1 · Upload one CSV", status: "done", detail: "data.csv · 20 rows" },
+          { label: "2 · NaN removal & cleaning", status: "error", detail: "[ALL_MISSING] no finite observed sample" },
+          { label: "3 · Analyse", status: "skipped", detail: "Skipped — cleaning failed: [ALL_MISSING] no finite observed sample" },
+          { label: "4 · Feature selection", status: "skipped", detail: "Skipped — cleaning failed: [ALL_MISSING] no finite observed sample" },
+          { label: "5 · Prediction", status: "not-started", detail: "Not started — needs a cleaned series from step 2." },
+        ]}
+      />,
+    );
+    for (const label of [
+      "1 · Upload one CSV",
+      // SSR markup HTML-escapes the ampersand in the label text.
+      "2 · NaN removal &amp; cleaning",
+      "3 · Analyse",
+      "4 · Feature selection",
+      "5 · Prediction",
+    ]) {
+      expect(markup, label).toContain(label);
+    }
+    expect(markup).toContain("Done");
+    expect(markup).toContain("Needs attention — see below");
+    expect(markup).toContain("Skipped");
+    expect(markup).toContain("Not started");
+    // No waiting/progress claim anywhere: the pipeline runs
+    // synchronously, so pending steps have not started.
+    expect(markup).not.toContain("Waiting");
+    expect(markup).toContain("Skipped — cleaning failed: [ALL_MISSING] no finite observed sample");
+    expect(markup).toContain("[ALL_MISSING] no finite observed sample");
+    // Exactly one error step is announced as needing attention.
+    expect(markup.split("Needs attention — see below")).toHaveLength(2);
+    // Exactly two skipped steps (analyse + feature selection):
+    // each contributes its status text plus its detail prefix.
+    expect(markup.split("Skipped")).toHaveLength(5);
   });
 });
 

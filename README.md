@@ -54,11 +54,17 @@ SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependen
 
 **Non-goals (explicit)**
 
-- **No CI/CD, by owner decision.** There is deliberately no GitHub
-  Actions workflow (or other hosted pipeline) in this repository.
-  Checks run only locally: pre-commit hooks on the developer's own
-  machine plus the manual commands below. Nothing runs them anywhere
-  else.
+- **No CI/CD test pipeline, by owner decision.** Checks run only
+  locally: pre-commit hooks on the developer's own machine plus the
+  manual commands below. Nothing runs them anywhere else. The sole
+  exception is hosting, added at the owner's request: the only
+  GitHub Actions workflow in this repository is
+  `.github/workflows/pages.yml`, which builds `site/dist/` and
+  deploys it to GitHub Pages on pushes to `main`. That deploy *is*
+  gated by the site tests `site/build.sh` runs (script tests,
+  real-WASM smoke, Vitest, type-check — a failure blocks the
+  deploy), but it is not a general CI/test pipeline and no other
+  hosted pipeline exists.
 - Not a DataFrame/library clone: no labelled outputs, no general
   IANA tz database or holiday calendars (the §10.4 supported zone
   set only), no NaN-as-missing or filling inside strict exports
@@ -106,7 +112,7 @@ wasm-pack test --node                               # same golden cases in WASM 
 node --test demo/demo.web.test.mjs                  # offline Node harness: real web pkg + browser glue (no browser/network)
 python3 -m http.server 8000 --directory pkg
 
-# GitHub Pages-ready site (Vite + React + shadcn/ui + Recharts; builds site/dist/, Pages NOT enabled)
+# GitHub Pages site (Vite + React + shadcn/ui + Recharts; builds site/dist/, deployed by .github/workflows/pages.yml)
 ./site/build.sh                                     # wasm-pack web + fixture datasets + coverage check + site tests + Vite build -> site/dist/
 python3 -m http.server 8000 --directory site/dist   # serve the hostable directory, open http://localhost:8000/
 ```
@@ -129,7 +135,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages-ready `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (Pages itself deliberately not enabled), drop-in CSV analysis/feature-selection/forecast pipeline, all-41-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-41-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -657,7 +663,7 @@ Agent skills for this project (found via `omni-skill-search`, with the
 re-search procedure for future topics) are recorded in
 [docs/project-skills.md](docs/project-skills.md).
 
-## GitHub Pages-ready site (`site/`)
+## GitHub Pages site (`site/`), hosted by `pages.yml`
 
 A Vite + React + TypeScript showcase of the same exports lives in
 `site/`, built from shadcn/ui building blocks (`site/components.json`;
@@ -665,14 +671,22 @@ A Vite + React + TypeScript showcase of the same exports lives in
 …) and Recharts graphs. It is the full showcase; the dependency-free
 `demo/` page above remains the minimal no-framework example.
 
-**GitHub Pages is ready to use but deliberately not set up.** Nothing
-here enables Pages or adds a hosting workflow (no CI/CD by owner
-decision, see "Goals and non-goals"). `./site/build.sh` produces the
+**Hosted on GitHub Pages.** The repository's sole GitHub Actions
+workflow, `.github/workflows/pages.yml` (added at the owner's
+request; it is a hosting deploy, not a general CI/test pipeline —
+its build is gated by the site tests `site/build.sh` runs, so a
+failing site test blocks the deploy; see "Goals and non-goals"),
+installs the pinned Rust toolchain and `wasm-pack` plus Node 20,
+runs `./site/build.sh`, and deploys the
+result to GitHub Pages on every push to `main` (or manually via
+`workflow_dispatch`). One-time setup: repository **Settings →
+Pages → Source: GitHub Actions**. `./site/build.sh` produces the
 self-contained hostable directory **`site/dist/`** — Vite bundle with
 a relative base (`base: "./"`, so repository sub-paths work), the
 `wasm-pack --target web` package under `wasm/`, a `.nojekyll` marker,
-and the existing fixture datasets under `data/` — ready to publish
-later with a `deploy-pages` upload or any static host:
+and the existing fixture datasets under `data/` — which the workflow
+publishes with `upload-pages-artifact`/`deploy-pages` (any static
+host can serve the same directory):
 
 ```sh
 ./site/build.sh                                     # WASM web pkg + datasets + coverage check + tests + type-check + Vite build -> site/dist/
@@ -690,7 +704,18 @@ page then shows descriptive statistics + ADF, rolling mean/std,
 ACF/PACF, seasonal decomposition and resampling charts, lag-feature
 selection with a method selector and scores, and a forecast (all six
 model variants, 80/20 time split) with held-out MAE/RMSE/MAPE next
-to the WASM training metrics. The selector's bundled datasets are
+to the WASM training metrics. **Auto mode (the default)** removes
+even those choices: upload one CSV and it runs, in order — NaN
+removal & cleaning first, then analysis, feature selection across
+every auto method with a consensus (mean-rank) winner, then
+prediction with all six models fitted and scored on the held-out
+tail and the best auto-selected (lowest held-out RMSE among models
+that have one — training RMSEs are never ranked against held-out
+ones; a training-only pick is labelled as such) — shown as a
+five-step stepper above the results (`site/src/lib/auto-pipeline.ts`;
+the crate exports themselves still do no automatic selection, this
+is site-level orchestration of the same explicit calls). Manual
+mode re-enables the method/model selectors. The selector's bundled datasets are
 the existing verified fixtures (AirPassengers, Mauna Loa CO₂,
 sunspots, the seeded synthetic series, the generated DST
 business-day series), copied from `verification/fixtures/` at build
@@ -888,8 +913,11 @@ normative copies in `verification/fixtures/*.json`):
 Everything in this list is unsupported by every export (full list:
 `docs/api-reference.md` §5):
 
-- **No CI/CD by owner decision** — no hosted pipeline or GitHub
-  Actions workflow exists in this repository; all checks are local.
+- **No CI/CD test pipeline by owner decision** — no hosted general
+  test pipeline exists in this repository and the full checks are
+  local; the sole GitHub Actions workflow
+  (`.github/workflows/pages.yml`) builds `site/` (gated by the site
+  tests its build script runs) and deploys it to GitHub Pages.
 - No server/CLI/file, CSV or JSON I/O inside the crate, no
   streaming/incremental updates, no model persistence or returned
   fitted values/parameters/intervals.
@@ -974,9 +1002,11 @@ The load-bearing ones:
 ## Pre-commit (local only)
 
 `.pre-commit-config.yaml` runs local git hooks only. This is
-explicitly not CI/CD: there is no GitHub Actions workflow (or other
-hosted pipeline) in this repository, and nothing runs these checks
-anywhere except a developer's own machine.
+explicitly not CI/CD: the sole GitHub Actions workflow
+(`.github/workflows/pages.yml`) builds `site/` via `site/build.sh`
+(whose site tests/type-check gate the Pages deploy) and deploys it;
+it never runs this hook suite, and nothing runs the hooks anywhere
+except a developer's own machine.
 
 Install once per clone (requires Python/pip, plus the host Rust
 toolchain from `rust-toolchain.toml` for the cargo hooks, plus

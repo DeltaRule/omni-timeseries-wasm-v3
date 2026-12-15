@@ -17,9 +17,12 @@
 # run the real-WASM smoke test (pipeline + showcase against the just
 # built package over every bundled fixture), run the site unit tests,
 # type-check, and build with Vite into site/dist/.
-# site/dist/ is the self-contained directory that could be hosted as a
-# GitHub Pages site — this script does NOT enable GitHub Pages and
-# adds no Pages workflow (see site/README.md); dist/, node_modules/,
+# site/dist/ is the self-contained hostable directory: the sole
+# GitHub Actions workflow (.github/workflows/pages.yml) runs this
+# script and deploys site/dist/ to GitHub Pages on pushes to main
+# (see site/README.md) — so the script tests/type-check above gate
+# that deploy: `set -eu` stops the build (and the deploy) on any
+# failure; dist/, node_modules/,
 # public/wasm/ and the copied datasets are all gitignored build output.
 set -eu
 

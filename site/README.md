@@ -7,19 +7,26 @@ graphs (`src/components/Charts.tsx`). It is separate from the
 dependency-free `demo/` page: the demo proves the raw exports with no
 framework at all, while this site is the full showcase.
 
-**GitHub Pages is not set up here, deliberately.** Nothing in this
-repository enables Pages or adds a hosting workflow (the project has
-no hosted CI/CD by owner decision — see the root README). What this
-directory provides is the *ready-to-host directory*: the build output
-at **`site/dist/`**, a self-contained static site (Vite bundle, the
-`wasm-pack --target web` package under `wasm/`, the existing fixture
-datasets under `data/`, a `.nojekyll` marker, and the licence files)
-with a relative asset base (`base: "./"` in `vite.config.ts`), so it
-works from a GitHub Pages repository sub-path
-(`owner.github.io/repo/`) as well as from a domain root. When the
-owner chooses to host it, publishing `site/dist/` — with a
-`deploy-pages` Actions upload or any static host — is the only step
-left.
+**Hosted on GitHub Pages by `.github/workflows/pages.yml`** (added
+at the owner's request so the page can be hosted). That workflow is
+the repository's *only* GitHub Actions workflow and it is a hosting
+deploy, not a general CI/test pipeline: the full Rust/Python checks
+still run locally via pre-commit (see the root README), but the
+deploy *is* gated by the site tests `build.sh` runs — on every push
+to `main` (or a
+manual `workflow_dispatch` from the Actions tab) it installs the
+pinned Rust toolchain (1.100.1 + `wasm32-unknown-unknown`),
+`wasm-pack` 0.15.1 and Node 20, runs `./site/build.sh`, uploads
+`site/dist/` with `actions/upload-pages-artifact` and deploys it
+with `actions/deploy-pages`. One-time setup: repository
+**Settings → Pages → Source: GitHub Actions**. What the workflow
+publishes is the self-contained static site at **`site/dist/`**
+(Vite bundle, the `wasm-pack --target web` package under `wasm/`,
+the existing fixture datasets under `data/`, a `.nojekyll` marker,
+and the licence files) with a relative asset base (`base: "./"` in
+`vite.config.ts`), so it works from a GitHub Pages repository
+sub-path (`owner.github.io/repo/`) as well as from a domain root —
+and can equally be served by any static host.
 
 ## Build and serve
 
@@ -81,6 +88,27 @@ datasets are gitignored build output; regenerate them with
   explicitly through `sort_series`/`deduplicate_series` and fills
   missing samples through `interpolate_series`/`impute_series`,
   reporting exactly what it did.
+- **Auto mode (default) — one CSV, everything automatic.** Upload a
+  single CSV and the page runs the whole pipeline in a fixed order,
+  shown as a five-step stepper (**upload → NaN removal & cleaning →
+  analyse → feature selection → prediction**; `src/lib/auto-pipeline.ts`
+  executes the stages in exactly that order, and
+  `runAutoPipelineFromParsed` refuses to feature-select or predict
+  until cleaning has produced a finite series). Feature selection
+  tries every auto method (Pearson, Spearman, F-regression, plus
+  mutual information on series of ≤ 1,837 samples — the
+  `AUTO_MUTUAL_INFO_MAX_SAMPLES` value in
+  `src/lib/auto-pipeline.ts`, derived from the WASM mutual-info
+  pair-visit budget at the full 12-lag width, so 1,838+ samples
+  are not attempted in auto mode) and reports the
+  consensus winner by mean rank; prediction fits **all six** forecast
+  models on the 80% training slice, scores each on the held-out tail,
+  and auto-selects the best by held-out RMSE among models that have
+  one (training RMSEs are never ranked against held-out ones; a
+  training-only pick is labelled as such, and a held-out winner's
+  score is labelled a *selection* score in the UI, since the winner
+  was chosen on that slice). Manual
+  mode keeps the method/model selectors for users who want to pick.
 - **Analyse, feature-select, predict, score.** Descriptive stats and
   the ADF test (largest lag valid for the sample size, up to 4, with
   a smaller labelled lag when that design is singular),

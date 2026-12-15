@@ -10,7 +10,7 @@ const siteRoot = path.dirname(fileURLToPath(import.meta.url));
 // when the built directory is served from a repository sub-path (the usual
 // `https://<owner>.github.io/<repo>/` project-site shape) as well as from a
 // domain root. The build output directory is `site/dist/` (see
-// site/build.sh); nothing here enables GitHub Pages by itself.
+// site/build.sh); .github/workflows/pages.yml deploys it to Pages.
 export default defineConfig({
   base: "./",
   plugins: [react()],

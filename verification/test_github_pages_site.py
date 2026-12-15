@@ -1,10 +1,13 @@
-"""Static checks for the GitHub Pages-ready site (site/).
+"""Static checks for the GitHub Pages site (site/).
 
 These tests need no network, npm install, or browser: they assert
 that ``site/`` is a Vite + React + shadcn-style app whose build output
-(``site/dist/``) is a self-contained, relative-base directory that
-*could* be hosted on GitHub Pages (GitHub Pages itself is deliberately
-NOT enabled: no workflow, no `.github/` hosting config), that the
+(``site/dist/``) is a self-contained, relative-base directory hosted
+on GitHub Pages by the sole GitHub Actions workflow
+(``.github/workflows/pages.yml``: builds ``site/dist/`` — gated by
+the site tests ``site/build.sh`` runs — and deploys it with the
+official Pages actions on pushes to ``main``; it is a hosting
+deploy, not a general CI/test pipeline), that the
 build script wires the WASM web package and the existing fixture
 datasets into that directory, that the pre-commit hooks auto-build
 the site and check every WASM export is used from it, and that the
@@ -18,8 +21,10 @@ Run with: python3 -m pytest verification/test_github_pages_site.py
 """
 
 import json
+import math
 import re
 import stat
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -839,16 +844,70 @@ def test_site_is_a_vite_react_shadcn_app():
     assert "@tailwind" in (SITE / "src" / "index.css").read_text()
 
 
-def test_github_pages_itself_is_not_enabled():
-    # Ready to host, not hosted: no workflow and no Pages config.
-    assert not (ROOT / ".github" / "workflows").exists()
-    assert not (ROOT / ".github").exists()
+def test_github_pages_workflow_deploys_the_hostable_dist_directory():
+    # The sole hosted workflow builds site/dist/ and deploys it to
+    # GitHub Pages (owner-requested hosting; still no general
+    # CI/test pipeline, but the deploy is gated by the site tests
+    # site/build.sh runs — script tests, real-WASM smoke, Vitest,
+    # type-check — so a failing site test blocks the deploy).
+    workflows = ROOT / ".github" / "workflows"
+    assert {path.name for path in workflows.iterdir()} == {"pages.yml"}
+    workflow = (workflows / "pages.yml").read_text()
+    for marker in [
+        "push:",
+        "branches: [main]",
+        "workflow_dispatch:",
+        "pages: write",
+        "id-token: write",
+        "actions/checkout@",
+        "actions/setup-node@",
+        'node-version: "20"',
+        "dtolnay/rust-toolchain@",
+        "wasm32-unknown-unknown",
+        "jetli/wasm-pack-action@",
+        "actions/configure-pages@",
+        "./site/build.sh",
+        "actions/upload-pages-artifact@",
+        "path: site/dist",
+        "actions/deploy-pages@",
+        "environment:",
+        "github-pages",
+        "test-gated",
+    ]:
+        assert marker in workflow, marker
+    # The workflow itself runs no general-check commands directly:
+    # the full Rust/Python suite stays local, and the site tests run
+    # (only) via the build script it invokes.
+    for forbidden in [
+        "cargo test",
+        "cargo clippy",
+        "pytest",
+        "pre-commit run",
+        "npm test",
+    ]:
+        assert forbidden not in workflow, forbidden
+    # The corrected claim: deploys are site-test-gated via build.sh,
+    # and the old "runs no test gate"/"runs none of those checks"
+    # wording is gone from the public docs.
+    build = (SITE / "build.sh").read_text()
+    for marker in [
+        "npm --prefix site test",
+        "vitest run src/lib/real-wasm.test.ts",
+    ]:
+        assert marker in build, marker
+    api_ref = (ROOT / "docs" / "api-reference.md").read_text()
+    for text in [README, SITE_README, api_ref, workflow]:
+        assert "runs no test gate" not in text
+        assert "runs none of those checks" not in text
+    for text in [README, SITE_README, workflow]:
+        assert "site" in text and "test" in text
+    assert "gated by the site tests" in README
+    assert "gated by the site tests" in SITE_README
+    assert "test-gated by the site build" in workflow
     for text in [README, SITE_README]:
         assert "site/dist" in text
-    assert (
-        "not" in SITE_README.lower()
-        and "github pages is not set up" in SITE_README.lower()
-    )
+        assert ".github/workflows/pages.yml" in text
+    assert "hosted on github pages" in SITE_README.lower()
     # The hostable directory carries the no-Jekyll marker and relative
     # asset paths (index.html references the bundle relatively via the
     # Vite base; the WASM/dataset fetches are `./`-relative in source).
@@ -859,6 +918,75 @@ def test_github_pages_itself_is_not_enabled():
         or "./wasm/time_series_wasm_v3_bg.wasm" in app_text
     )
     assert "./data/" in app_text
+
+
+def test_pages_workflow_toolchain_is_sha_pinned_and_guarded_against_repo_pins():
+    # Behavioural/structural workflow check (no PyYAML in the pinned
+    # stack, so the workflow is parsed textually — but versions are
+    # derived from their source-of-truth files at runtime, so a bump
+    # in rust-toolchain.toml/Dockerfile that forgets pages.yml fails
+    # here instead of passing on hardcoded strings).
+    workflow = (ROOT / ".github" / "workflows" / "pages.yml").read_text()
+    # Every action is pinned to a full commit SHA — no floating
+    # branch/tag refs such as @master or @v4.
+    uses_refs = re.findall(r"(?m)^\s*uses:\s*(\S+)", workflow)
+    assert len(uses_refs) == 7, uses_refs
+    for ref in uses_refs:
+        assert re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}", ref), ref
+    assert "dtolnay/rust-toolchain@master" not in workflow
+    assert "@master" not in workflow and "@main" not in workflow
+    # Versioned runner image, not the floating latest image.
+    assert "runs-on: ubuntu-latest" not in workflow
+    assert workflow.count("runs-on: ubuntu-24.04") == 2
+    # Rust channel: workflow pin must equal rust-toolchain.toml.
+    channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"][
+        "channel"
+    ]
+    toolchain_match = re.search(r'(?m)^\s*toolchain:\s*"([^"]+)"', workflow)
+    assert toolchain_match and toolchain_match.group(1) == channel
+    # wasm-pack: workflow pin must equal the Dockerfile ARG pin.
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    wasm_pack_match = re.search(r"(?m)^ARG WASM_PACK_VERSION=([0-9.]+)$", dockerfile)
+    assert wasm_pack_match, "Dockerfile WASM_PACK_VERSION pin not found"
+    wasm_pack_version = wasm_pack_match.group(1)
+    assert f'version: "v{wasm_pack_version}"' in workflow
+    # Node major pinned in setup-node must match the guard's check.
+    node_match = re.search(r'(?m)^\s*node-version:\s*"(\d+)"', workflow)
+    assert node_match, "setup-node node-version not found"
+    node_major = node_match.group(1)
+    # The guard step sits between toolchain setup and the build, and
+    # asserts every pin above against the installed tools (so drift
+    # fails the workflow before anything is built).
+    guard_start = workflow.index("- name: Verify pinned toolchain versions")
+    guard_block = workflow[guard_start:].split("- name: Build the hostable", 1)[0]
+    for marker in [
+        f'channel = "{channel}"',
+        f"rustc {channel}",
+        f"cargo {channel}",
+        "wasm32-unknown-unknown",
+        f"wasm-pack {wasm_pack_version}",
+        f"^v{node_major}\\.",
+    ]:
+        assert marker in guard_block, marker
+    build_index = workflow.index("run: ./site/build.sh")
+    assert guard_start < build_index
+    # Step order in the build job, and deploy needs build.
+    order_markers = [
+        "uses: actions/checkout@",
+        "uses: actions/setup-node@",
+        "uses: dtolnay/rust-toolchain@",
+        "uses: jetli/wasm-pack-action@",
+        "- name: Verify pinned toolchain versions",
+        "run: ./site/build.sh",
+        "uses: actions/upload-pages-artifact@",
+    ]
+    positions = [workflow.index(marker) for marker in order_markers]
+    assert positions == sorted(positions), list(
+        zip(order_markers, positions, strict=False)
+    )
+    deploy_block = workflow.split("\n  deploy:", 1)[1]
+    assert "needs: build" in deploy_block
+    assert "actions/deploy-pages@" in deploy_block
 
 
 def test_build_script_produces_the_hostable_dist_directory():
@@ -1028,7 +1156,7 @@ def test_latest_review_fixes_dash_jsx_stale_data_dead_bundle_columns_tables_year
     app = (SITE / "src" / "App.tsx").read_text()
     assert "Value column to analyse" in app
     assert "selectCleanColumn" in app
-    assert "runAnalysisBundle(wasm, activeClean" in app
+    assert re.search(r"runAnalysisBundle\(\s*wasm,\s*activeClean,", app)
     assert "makeShowcaseContext(wasm, activeClean)" in app
     assert "columnNames" in pipeline and "selectedColumnIndex" in pipeline
     # (7) ACF/PACF/seasonal/downsampled charts have data tables.
@@ -1344,11 +1472,12 @@ def test_latest_review_fixes_upsample_endpoint_unterminated_quote_sniffing_heade
     assert "parser probes (unterminated quote" in real_wasm
 
 
-def test_readme_documents_the_site_without_claiming_pages_is_enabled():
+def test_readme_documents_the_site_and_its_pages_hosting():
     for marker in [
-        "GitHub Pages-ready site",
+        "## GitHub Pages site",
         "./site/build.sh",
         "site/dist",
+        ".github/workflows/pages.yml",
         "site-wasm-coverage",
         "site-build",
         "node site/scripts/check-wasm-coverage.mjs",
@@ -1356,3 +1485,181 @@ def test_readme_documents_the_site_without_claiming_pages_is_enabled():
     ]:
         assert marker in README, marker
     assert "site/README.md" in README
+
+
+def test_auto_mode_runs_nan_removal_then_features_then_prediction():
+    # Auto mode (ticket: upload one CSV, analyse completely, everything
+    # automatic): the pure pipeline module exists, is wired into App,
+    # and executes clean -> features -> forecast in that order.
+    auto = (SITE / "src" / "lib" / "auto-pipeline.ts").read_text()
+    for marker in [
+        "export function runAutoPipeline(",
+        "export function runAutoPipelineFromParsed(",
+        "export function consensusRanking(",
+        "export function pickBestForecast(",
+        "export function rankForecastCandidates(",
+        "export function resolveHeadlineForecast(",
+        "export function resolveHeadlineBestLag(",
+        "export function resolveHeadlineAdf(",
+        "export function buildPipelineSteps(",
+        "export function analysisBundleReuseFromAuto(",
+        "export function autoFeatureMethodsForLength(",
+        "cleanSeries(wasm, parsed)",
+        "runFeatureRanking(wasm, timestamps, values, method)",
+        "runForecastModel(wasm, model, timestamps, values, effectivePeriod)",
+        "FORECAST_MODEL_KEYS.map(",
+        "NaN removal & cleaning",
+        "2 · NaN removal & cleaning",
+        "4 · Feature selection",
+        "5 · Prediction",
+    ]:
+        assert marker in auto, marker
+    # Held-out and training RMSEs are never ranked in one pool: the
+    # old mixed-key fallback is gone from both auto-pipeline and App,
+    # and the leaderboard ordering comes from the shared ranker.
+    for mixed in [
+        "testMetrics?.rmse ?? outcome.trainMetrics.rmse",
+        "testMetrics?.rmse ??\n                                  candidate.outcome.value.trainMetrics.rmse",
+    ]:
+        assert mixed not in auto, mixed
+    app_text = (SITE / "src" / "App.tsx").read_text()
+    assert ".sort((a, b) => a.score - b.score)" not in app_text
+    assert "value.testMetrics?.rmse ??" not in app_text
+    # Inside runAutoPipeline the feature stage runs before prediction:
+    # the runFeatureRanking call textually precedes the forecast map,
+    # and both precede nothing that cleans (cleaning is stage 1,
+    # derived from the already-cleaned series / FromParsed wrapper).
+    assert auto.index(
+        "runFeatureRanking(wasm, timestamps, values, method)"
+    ) < auto.index("runForecastModel(wasm, model, timestamps, values, effectivePeriod)")
+    # The stage list is emitted clean -> analyse -> features -> forecast.
+    stages_start = auto.index('id: "clean"', auto.index("clean,\n    period,"))
+    stages_block = auto[stages_start : auto.index("],", stages_start)]
+    assert stages_block.index("analyseStage") < stages_block.index("featuresStage")
+    assert stages_block.index("featuresStage") < stages_block.index("forecastStage")
+    # An all-missing column skips every later stage (no invented data).
+    assert "skipped — ${reason}" in auto
+    assert 'skippedStages("clean", "cleaning failed")' in auto
+
+    app = (SITE / "src" / "App.tsx").read_text()
+    for marker in [
+        "runAutoPipeline(wasm, activeClean)",
+        "Auto — do everything for me",
+        "Automatic pipeline — one CSV, complete analysis",
+        "Feature selection — auto consensus",
+        "Prediction — automatically picked best model",
+        "auto-selected best",
+        'disabled={mode === "auto"}',
+        # Behavioural wiring (the logic itself is unit-tested below):
+        "buildPipelineSteps({",
+        "<PipelineStepsList steps={pipelineSteps} />",
+        "resolveHeadlineForecast(",
+        "resolveHeadlineBestLag(",
+        "resolveHeadlineAdf(",
+        "rankForecastCandidates(autoResult.forecastCandidates)",
+        "analysisBundleReuseFromAuto(",
+    ]:
+        assert marker in app, marker
+    # Headline auto metrics never fall back to the manual model: the
+    # old cross-mode ?? chains are gone.
+    for fallback in [
+        "autoBestForecast?.testMetrics ??",
+        'forecastSection?.status === "ok" ? forecastSection.value.testMetrics',
+    ]:
+        assert fallback not in app, fallback
+
+    # The stub suite proves the call order + consensus/best picks; the
+    # real-WASM suite proves the same against the built package.
+    auto_test = (SITE / "src" / "lib" / "auto-pipeline.test.ts").read_text()
+    for marker in [
+        "cleans/fills missing first, then feature-selects, then forecasts",
+        "picks the consensus lag and the best held-out model",
+        "all-missing column as a cleaning error",
+        "never ranks training RMSE against held-out RMSE",
+        "rankForecastCandidates orders held-out pool",
+        "reports analyse as error naming ADF when descriptive ok but ADF fails",
+        "headline resolvers are mode-exclusive",
+        "buildPipelineSteps faithfulness",
+        "runs descriptive/ADF/period-estimate/pearson/HW-additive once across auto+bundle",
+    ]:
+        assert marker in auto_test, marker
+    app_test = (SITE / "src" / "App.chart.test.tsx").read_text()
+    for marker in ["PipelineStepsList", "renderToStaticMarkup", "Needs attention"]:
+        assert marker in app_test, marker
+    real_wasm = (SITE / "src" / "lib" / "real-wasm.test.ts").read_text()
+    assert "runAutoPipelineFromParsed" in real_wasm
+    assert "rankForecastCandidates" in real_wasm
+
+
+def test_results_placeholder_distinguishes_loading_failed_and_ready():
+    # Regression: the fallback card branched only on `wasm`, so a
+    # failed load read "Loading WebAssembly…" forever, contradicting
+    # the header's failed-load status. Loading/failed/ready are now
+    # distinct via resultsPlaceholderMessage (error precedence,
+    # mirroring the header), and the skeleton no longer claims
+    # aria-busy after a failure.
+    app = (SITE / "src" / "App.tsx").read_text()
+    assert "export function resultsPlaceholderMessage(" in app
+    assert "resultsPlaceholderMessage(wasm !== null, wasmError)" in app
+    for message in [
+        "WebAssembly failed to load — choose or drop a CSV file above to retry loading it.",
+        "Load or drop a dataset above to run the analysis.",
+        "Loading WebAssembly…",
+    ]:
+        assert message in app, message
+    assert "!wasmError && (!wasm || !parsed)" in app
+    app_test = (SITE / "src" / "App.chart.test.tsx").read_text()
+    assert "resultsPlaceholderMessage(false, null)" in app_test
+    assert 'resultsPlaceholderMessage(false, "HTTP 404")' in app_test
+    assert "resultsPlaceholderMessage(true, null)" in app_test
+
+
+def test_latest_review_fixes_readme_mutual_info_threshold_adf_lag_and_mode_label():
+    # (1) site/README mutual-info threshold: derived from the WASM
+    # pair-visit budget (pipeline.ts constants) exactly as
+    # AUTO_MUTUAL_INFO_MAX_SAMPLES derives it in auto-pipeline.ts —
+    # not a hardcoded round number that can drift (the stale
+    # "<= 2,000 samples" claim, where 1838..2000 always failed).
+    pipeline_src = (SITE / "src" / "lib" / "pipeline.ts").read_text()
+    budget_match = re.search(
+        r"MAX_MUTUAL_INFO_PAIR_VISITS\s*=\s*([0-9_]+)", pipeline_src
+    )
+    lag_match = re.search(r"MAX_FEATURE_LAG\s*=\s*([0-9_]+)", pipeline_src)
+    assert budget_match and lag_match
+    budget = int(budget_match.group(1).replace("_", ""))
+    max_lag = int(lag_match.group(1).replace("_", ""))
+    expected = math.isqrt(budget // max_lag) + max_lag
+    assert expected == 1837, expected
+    assert f"≤ {expected:,} samples" in SITE_README
+    assert "≤ 2,000 samples" not in SITE_README
+    assert "AUTO_MUTUAL_INFO_MAX_SAMPLES" in SITE_README
+    auto_src = (SITE / "src" / "lib" / "auto-pipeline.ts").read_text()
+    definition = auto_src.split("AUTO_MUTUAL_INFO_MAX_SAMPLES =", 1)[1].split(";", 1)[0]
+    assert "MAX_MUTUAL_INFO_PAIR_VISITS" in definition
+    assert "MAX_FEATURE_LAG" in definition
+    assert definition.count("MAX_FEATURE_LAG") >= 2
+
+    # (2) ADF-lag contract (behavioural coverage in the Vitest
+    # suites): a failed ADF labels the largest valid lag in auto,
+    # in reuse, and in the bundle alike — never auto-only null.
+    for marker in [
+        "labels a failed ADF with the largest valid lag in auto, headline, reuse and bundle alike",
+        "an ok ADF reuse supplies the lag actually used",
+    ]:
+        assert marker in (SITE / "src" / "lib" / "auto-pipeline.test.ts").read_text(), marker
+    for marker in [
+        "falls back to the largest valid ADF lag for a reused failed ADF",
+        "honours a reused ok ADF lag below the largest valid lag",
+    ]:
+        assert marker in (SITE / "src" / "lib" / "pipeline.test.ts").read_text(), marker
+    assert "adfLagForLength(values.length)" in auto_src
+
+    # (3) Analysis-mode label is associated with its group: the
+    # visible label carries the id, the group points at it with
+    # aria-labelledby, and neither the orphan <Label> nor the
+    # duplicate aria-label remains.
+    app = (SITE / "src" / "App.tsx").read_text()
+    assert '<Label id="analysis-mode-label">Analysis mode</Label>' in app
+    assert 'aria-labelledby="analysis-mode-label"' in app
+    assert "<Label>Analysis mode</Label>" not in app
+    assert 'aria-label="Analysis mode"' not in app

@@ -17,6 +17,7 @@ import {
   cleanColumnOptions,
   cleanSeries,
   runAnalysisBundle,
+  runFeatureRanking,
   runForecastModel,
   selectCleanColumn,
 } from "./pipeline";
@@ -530,5 +531,97 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     expect(withText.ignoredColumns).toEqual(["column2"]);
     const cleanText = cleanSeries(wasm, withText);
     expect([...cleanText.values]).toEqual([10, 20, 30, 40]);
+  }, 120_000);
+
+  it("auto pipeline runs NaN removal -> features -> best prediction end-to-end (real WASM)", async () => {
+    const { runAutoPipelineFromParsed } = await import("./auto-pipeline");
+    // One dropped CSV with a missing interior sample: auto mode must
+    // fill it (stage 1), rank lag features by consensus (stage 3),
+    // and fit/score every forecast model, picking a best (stage 4) —
+    // against the real exports, over the bundled AirPassengers shape
+    // plus a hole.
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const lines = text.trim().split("\n");
+    const holeAt = 60;
+    const [ts, val] = (lines[1 + holeAt] ?? "").split(",");
+    lines[1 + holeAt] = `${ts},`;
+    void val;
+    const parsed = parseDroppedCsv(lines.join("\n"), {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const result = runAutoPipelineFromParsed(wasm, parsed);
+    expect(result.clean?.missingCount).toBeGreaterThanOrEqual(1);
+    expect([...(result.clean?.values ?? [])].every((v) => Number.isFinite(v))).toBe(true);
+    expect(result.stages.map((s) => s.id)).toEqual([
+      "clean",
+      "analyse",
+      "features",
+      "forecast",
+    ]);
+    expect(result.stages[0]?.status).toBe("ok");
+    expect(result.stages[0]?.detail).toMatch(/missing sample/);
+    expect(result.bestLag?.lag).toBeGreaterThanOrEqual(1);
+    expect(result.featureRankings.filter((s) => s.status === "ok").length).toBeGreaterThanOrEqual(3);
+    expect(result.forecastCandidates).toHaveLength(6);
+    expect(result.bestForecast).not.toBeNull();
+    // The pick must be the head of the ranked leaderboard, on its
+    // declared basis — never a training RMSE compared against other
+    // models' held-out RMSEs (see rankForecastCandidates).
+    const { rankForecastCandidates } = await import("./auto-pipeline");
+    const ranked = rankForecastCandidates(result.forecastCandidates);
+    expect(result.bestForecast?.basis).toBe(ranked[0]?.basis);
+    expect(result.bestForecast?.score).toBe(ranked[0]?.score);
+    expect(result.bestForecast?.outcome).toBe(
+      ranked[0]?.candidate.outcome.status === "ok"
+        ? ranked[0].candidate.outcome.value
+        : undefined,
+    );
+    if (result.bestForecast?.basis === "held-out") {
+      expect(Number.isFinite(result.bestForecast?.outcome.testMetrics?.rmse)).toBe(true);
+    }
+    for (const candidate of result.forecastCandidates) {
+      if (candidate.outcome.status === "ok") {
+        expect(candidate.outcome.value.forecasts.every((v) => Number.isFinite(v))).toBe(true);
+      }
+    }
+  }, 120_000);
+
+  it("manual mutual_info shrinks to the real WASM budget width at n=1838 and n=2000", () => {
+    // Boundary against the *real* pair budget (40,000,000 visits =
+    // rows^2 x lags): at n=1838 the full 12-lag matrix needs
+    // 40,011,312 visits and the real export rejects it with
+    // [TOO_MUCH_WORK], so the page must shrink (11 lags at 1838,
+    // 10 at the old auto threshold 2000) and still produce a
+    // ranking — never a guaranteed failure at a width it chose.
+    const series = (n: number) => ({
+      timestamps: BigInt64Array.from(
+        Array.from({ length: n }, (_, i) => BigInt(i) * 86_400_000n),
+      ),
+      values: Float64Array.from(
+        Array.from(
+          { length: n },
+          (_, i) => 100 + (i % 13) * 3 + Math.sin(i / 7) * 5 + i * 0.01,
+        ),
+      ),
+    });
+    // The real export really does reject full width at n=1838.
+    const at1838 = series(1838);
+    const fullMatrix = wasm.lag_features_series(at1838.timestamps, at1838.values, 12);
+    expect(() =>
+      wasm.feature_selection_series(fullMatrix, at1838.values.slice(12), 12, "mutual_info"),
+    ).toThrow(/\[TOO_MUCH_WORK\]/);
+    for (const [n, expectedWidth] of [
+      [1838, 11],
+      [2000, 10],
+    ] as const) {
+      const { timestamps, values } = series(n);
+      const ranking = runFeatureRanking(wasm, timestamps, values, "mutual_info");
+      expect(ranking.maxLag, `n=${n}`).toBe(expectedWidth);
+      expect(ranking.rows, `n=${n}`).toHaveLength(expectedWidth);
+      expect(
+        ranking.rows.every((row) => Number.isFinite(row.score)),
+        `n=${n}`,
+      ).toBe(true);
+    }
   }, 120_000);
 });

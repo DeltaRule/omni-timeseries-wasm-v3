@@ -138,8 +138,9 @@ clippy. Applied to every Rust change here:
 
 Add fast, deterministic tests and a check that fails loudly on
 regressions. Applied here as follows (adapted to this repo's local-only
-pre-commit setup — there is intentionally no CI workflow, see
-`README.md`):
+pre-commit setup — there is no CI/CD test pipeline; the sole GitHub
+Actions workflow, `.github/workflows/pages.yml`, only builds and
+deploys `site/dist/` to GitHub Pages, see `README.md`):
 
 - **deterministic tests** — test behaviour and contracts, not private
   implementation details. Keep tests deterministic: no wall-clock
@@ -156,8 +157,10 @@ pre-commit setup — there is intentionally no CI workflow, see
   List the commands that run new tests and their expected runtime in
   the change that adds them.
 - Dependency-vulnerability audits follow the same local pre-push
-  pattern (no CI by repo convention): the pinned `cargo-audit`/
-  `pip-audit` hooks run `verification/audit_dependencies.py` over
+  pattern (no CI/CD test pipeline by repo convention; the sole
+  `pages.yml` workflow only builds/deploys the site): the pinned
+  `cargo-audit`/`pip-audit` hooks run
+  `verification/audit_dependencies.py` over
   `Cargo.lock`/`requirements-verification.txt` before merge, failing
   loudly on advisories, wrong tool versions, or a malformed
   allowlist, with the fast suite covering the wrapper offline
@@ -269,7 +272,9 @@ does not name a skill for the area:
    id) *before* planning, implementing, or reviewing, and follow its
    checklist. Where a checklist item conflicts with an established repo
    convention (for example, this repo's local-only pre-commit instead
-   of CI), follow the repo convention and note the adaptation below.
+   of a CI/CD test pipeline — the sole `pages.yml` workflow is a
+   hosting deploy, not a test pipeline), follow the repo convention
+   and note the adaptation below.
 4. Record the outcome in this file in the same change: the query used,
    the chosen skill id, why it applies, the concrete rules taken from
    it, and any no-match searches. Keep superseded entries visible or

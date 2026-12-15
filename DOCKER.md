@@ -4,8 +4,10 @@ A pinned, reproducible, multi-stage `Dockerfile` (repo root) builds the
 Rust/WASM crate with `wasm-pack`, provides a separate Python target for the
 later SciPy/statsmodels/scikit-learn verification harness, and ships a
 minimal non-root runtime image containing only the built WASM package.
-No CI/CD service or GitHub Actions workflow is used or added; all commands
-below are run manually/locally.
+No CI/CD test pipeline is used; all commands below are run
+manually/locally. (The sole GitHub Actions workflow,
+`.github/workflows/pages.yml`, builds `site/` via `site/build.sh` —
+site-test-gated — and deploys it to GitHub Pages.)
 
 ## Stages and targets
 
