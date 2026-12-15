@@ -4979,6 +4979,9 @@ pub fn ar_forecast_series(
 }
 
 #[cfg(test)]
+mod boundary_sweep_tests;
+
+#[cfg(test)]
 mod golden_tests;
 
 #[cfg(test)]

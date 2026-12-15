@@ -1,0 +1,2839 @@
+//! Deterministic property-style boundary sweep for the
+//! never-panic / finite-or-error contract across all 25 exports.
+//!
+//! The crate's headline promise is that every fallible export returns
+//! `Ok` with documented-shape finite output or a catchable `Err` —
+//! never a panic/abort (which in WASM would kill the JS context
+//! uncatchably). Hand-picked unit tests and one static grep test
+//! cannot prove that across the many indexing/arithmetic invariants
+//! the compute layer relies on, so this module sweeps adversarial
+//! inputs through every export:
+//!
+//! * series shapes: lengths 0/1/2 and boundary lengths,
+//!   length mismatches, duplicate/unsorted/all-equal timestamps,
+//!   timestamps anchored at `i64::MIN`/`i64::MAX` and spanning the
+//!   full `i64` range;
+//! * values: NaN, `+inf`/`-inf`, `-0.0`, `+0.0`, `±1e308`,
+//!   subnormals, constants, zeros, perfect-linear series;
+//! * scalar parameters: lag/period/order/horizon at `0`, `1`,
+//!   `n - 1`, `n`, `MAX_FORECAST_POINTS + 1` and `u32::MAX`;
+//!   window/step/threshold/bounds at `i64::MIN`/`i64::MAX +- 1`,
+//!   `-1`, `0`, `1`;
+//! * string parameters: every documented value plus empty,
+//!   case-mismatched, whitespace-padded and unknown spellings.
+//!
+//! Inputs come from a fixed table plus a seeded xorshift64*
+//! generator (test code only, no new dependency), so the sweep is
+//! fully deterministic: same seed, same cases, every run, on every
+//! platform. Each call is asserted to return `Ok` with exactly the
+//! documented output length and all-finite entries (plus cheap
+//! documented invariants such as ADF `p in [0, 1]`, a ranking
+//! permutation, or non-negative forecast metrics), or a catchable
+//! `Err` with a non-empty message. A coverage ledger then asserts
+//! the sweep was not vacuous: every fallible export produced both
+//! `Ok` and `Err` outcomes.
+//!
+//! The same driver runs natively and under `wasm-pack test --node`.
+//! Native cannot call the exported wrappers on their error paths
+//! (`JsValue::from_str` is a WASM extern), so the driver is generic
+//! over [`SweepApi`]: the native impl calls the internal `compute_*`
+//! layer and mirrors the wrappers' flat-output assembly, while the
+//! WASM impl calls the real exported functions. The generated cases
+//! and assertions are identical in both runs.
+
+use std::collections::BTreeMap;
+
+use wasm_bindgen::JsValue;
+use wasm_bindgen_test::wasm_bindgen_test;
+
+use super::*;
+
+/// Fixed seed for the sweep generator (non-zero, as xorshift
+/// requires). Changing it changes the seeded cases; the systematic
+/// table is seed-independent.
+const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Seeded random cases per export, on top of the systematic
+/// table x parameter-pool cross-product.
+const SEEDED_ITERATIONS: usize = 40;
+
+/// Every fallible export, by name, for the coverage ledger.
+const FALLIBLE_EXPORTS: [&str; 24] = [
+    "placeholder_summary",
+    "placeholder_mean",
+    "placeholder_count_in_window",
+    "largest_gap_ms",
+    "count_gaps_over_ms",
+    "rolling_mean_series",
+    "downsample_series",
+    "upsample_series_linear",
+    "descriptive_stats_series",
+    "rolling_std_series",
+    "autocorrelation_series",
+    "partial_autocorrelation_series",
+    "augmented_dickey_fuller_series",
+    "seasonal_decompose_series",
+    "lag_features_series",
+    "differenced_series",
+    "rolling_features_series",
+    "dominant_fft_series",
+    "feature_selection_series",
+    "seasonal_naive_forecast_series",
+    "simple_exponential_smoothing_forecast_series",
+    "holt_forecast_series",
+    "holt_winters_forecast_series",
+    "ar_forecast_series",
+];
+
+/// `i64` scalar parameters (windows, bounds, thresholds, steps) at
+/// both range ends and around zero.
+const WINDOW_POOL: [i64; 12] = [
+    i64::MIN,
+    i64::MIN + 1,
+    -1_000,
+    -1,
+    0,
+    1,
+    2,
+    10,
+    1_000,
+    2_000,
+    i64::MAX - 1,
+    i64::MAX,
+];
+
+/// Systematic half-open bound pairs for `placeholder_count_in_window`.
+const WINDOW_BOUND_PAIRS: [(i64, i64); 14] = [
+    (i64::MIN, i64::MAX),
+    (i64::MIN, i64::MIN + 1),
+    (i64::MAX - 1, i64::MAX),
+    (i64::MAX, i64::MAX),
+    (0, 0),
+    (0, 1),
+    (-1, 0),
+    (1_000, 1_000),
+    (2_000, 1_000),
+    (0, 3_000),
+    (1_000, 3_000),
+    (i64::MIN, 0),
+    (0, i64::MAX),
+    (-1_000, 1_000),
+];
+
+/// Systematic `(start_ms, end_ms, bucket_ms)` triples for downsampling.
+const DOWNSAMPLE_TUPLES: [(i64, i64, i64); 16] = [
+    (0, 3_000, 1_000),
+    (0, 3_000, 1),
+    (0, 3_000, 0),
+    (0, 3_000, -1),
+    (3_000, 0, 1_000),
+    (0, 0, 1_000),
+    (i64::MIN, i64::MAX, 1),
+    (i64::MIN, i64::MAX, i64::MAX),
+    (i64::MIN, i64::MIN + 1, 1),
+    (i64::MAX - 1, i64::MAX, 1),
+    (i64::MAX, i64::MAX, 1),
+    (0, 1, i64::MAX),
+    (-1_000, 1_000, 1_000),
+    (0, 2_000, 999),
+    (0, 3_000, 3_000),
+    (0, 3_000, 3_001),
+];
+
+/// Systematic `(grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms)`
+/// tuples for upsampling.
+const UPSAMPLE_TUPLES: [(i64, i64, i64, i64); 16] = [
+    (0, 2_001, 1_000, 2_000),
+    (0, 3_000, 1, i64::MAX),
+    (0, 3_000, 0, 0),
+    (0, 3_000, -1, 0),
+    (0, 3_000, 1_000, -1),
+    (0, 3_000, 1_000, 0),
+    (3_000, 0, 1_000, 0),
+    (0, 0, 1, 0),
+    (i64::MIN, i64::MAX, i64::MAX, 0),
+    (i64::MIN, i64::MAX, 1, i64::MAX),
+    (i64::MIN, i64::MIN + 1, 1, 0),
+    (i64::MAX - 1, i64::MAX, 1, 5),
+    (i64::MAX, i64::MAX, 1, 0),
+    (-1_000, 1_000, 500, 2_000),
+    (0, 1, 1, 0),
+    (0, 3_001, 1_000, 999),
+];
+
+const SUMMARY_OPTIONS: [&str; 10] = [
+    "",
+    "summary",
+    "mean",
+    " mean ",
+    " summary ",
+    "SUMMARY",
+    "Mean",
+    "median",
+    "mean;summary",
+    " ",
+];
+
+const AGGREGATIONS_ALL: [&str; 8] = ["mean", "sum", "min", "max", "count", "", "MEAN", "median"];
+
+const REGRESSIONS_ALL: [&str; 8] = ["c", "ct", "ctt", "n", "", "C", "cttt", "constant"];
+
+const SEASONAL_MODELS_ALL: [&str; 5] = ["additive", "multiplicative", "", "Additive", "geometric"];
+
+const SELECTION_METHODS_ALL: [&str; 8] = [
+    "pearson",
+    "spearman",
+    "f_regression",
+    "mutual_info",
+    "",
+    "PEARSON",
+    "kendall",
+    " pearson ",
+];
+
+const CONSTANT_POOL: [f64; 8] = [0.0, -0.0, 1.0, 5.0, -3.25, 1e308, -1e308, 1e-300];
+
+/// Deterministic xorshift64* generator (test code only). The
+/// modulo reduction in [`XorShift64Star::below`] is biased, which
+/// is irrelevant for case generation; determinism is what matters.
+struct XorShift64Star {
+    state: u64,
+}
+
+impl XorShift64Star {
+    fn new(seed: u64) -> Self {
+        assert!(seed != 0, "xorshift state must be non-zero");
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        assert!(bound > 0, "below(0) has no valid result");
+        let bound64 = u64::try_from(bound).unwrap_or(u64::MAX);
+        usize::try_from(self.next_u64() % bound64).unwrap_or(0)
+    }
+
+    fn coin(&mut self) -> bool {
+        self.below(2) == 0
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        assert!(!items.is_empty(), "cannot pick from an empty pool");
+        let index = self.below(items.len());
+        items
+            .get(index)
+            .unwrap_or_else(|| items.first().expect("non-empty checked above"))
+    }
+}
+
+/// Small exact-enough integer-to-float conversion for generated
+/// counts/values (all magnitudes here are far below 2^53).
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "sweep counts and drawn integers are tiny relative to 2^53"
+)]
+fn f64_of_usize(value: usize) -> f64 {
+    value as f64
+}
+
+fn len128(value: usize) -> u128 {
+    u128::try_from(value).unwrap_or(u128::MAX)
+}
+
+/// Per-export ok/err ledger proving the sweep exercised both
+/// outcomes for every fallible export.
+#[derive(Default)]
+struct Coverage {
+    ok: BTreeMap<&'static str, usize>,
+    err: BTreeMap<&'static str, usize>,
+}
+
+impl Coverage {
+    fn record(&mut self, export: &'static str, ok: bool) {
+        let slot = if ok {
+            self.ok.entry(export).or_insert(0)
+        } else {
+            self.err.entry(export).or_insert(0)
+        };
+        *slot += 1;
+    }
+
+    fn assert_non_vacuous(&self) {
+        let mut total = 0_usize;
+        for name in FALLIBLE_EXPORTS {
+            let ok = self.ok.get(name).copied().unwrap_or(0);
+            let err = self.err.get(name).copied().unwrap_or(0);
+            total += ok + err;
+            assert!(
+                ok >= 3 && err >= 3,
+                "boundary sweep coverage for {name}: {ok} ok, {err} err \
+                 (need at least 3 of each so the sweep cannot pass vacuously)"
+            );
+        }
+        let version_ok = self.ok.get("crate_version").copied().unwrap_or(0);
+        assert!(version_ok >= 1, "crate_version was never swept");
+        assert!(
+            total >= 1_000,
+            "boundary sweep made only {total} fallible-export calls"
+        );
+        eprintln!(
+            "boundary sweep: {total} fallible calls; ok={:?} err={:?}",
+            self.ok, self.err
+        );
+    }
+}
+
+/// Assert the finite-or-error contract for a `Vec<f64>`-returning
+/// call: `Ok` must have exactly `expected_len` entries (when given)
+/// and every entry finite; `Err` must carry a non-empty message.
+/// Returns the output for further documented-invariant checks.
+fn check_vec(
+    coverage: &mut Coverage,
+    export: &'static str,
+    context: &str,
+    result: Result<Vec<f64>, String>,
+    expected_len: Option<u128>,
+) -> Option<Vec<f64>> {
+    match result {
+        Ok(values) => {
+            coverage.record(export, true);
+            if let Some(expected) = expected_len {
+                assert_eq!(
+                    len128(values.len()),
+                    expected,
+                    "{context}: {export} returned {} entries, expected {expected}",
+                    values.len()
+                );
+            }
+            assert!(
+                values.iter().all(|value| value.is_finite()),
+                "{context}: {export} returned a non-finite entry in {values:?}"
+            );
+            Some(values)
+        }
+        Err(error) => {
+            coverage.record(export, false);
+            assert!(
+                !error.is_empty(),
+                "{context}: {export} returned an empty error message"
+            );
+            None
+        }
+    }
+}
+
+fn check_f64(
+    coverage: &mut Coverage,
+    export: &'static str,
+    context: &str,
+    result: Result<f64, String>,
+) -> Option<f64> {
+    match result {
+        Ok(value) => {
+            coverage.record(export, true);
+            assert!(
+                value.is_finite(),
+                "{context}: {export} returned non-finite {value}"
+            );
+            Some(value)
+        }
+        Err(error) => {
+            coverage.record(export, false);
+            assert!(
+                !error.is_empty(),
+                "{context}: {export} returned an empty error message"
+            );
+            None
+        }
+    }
+}
+
+fn check_i64(
+    coverage: &mut Coverage,
+    export: &'static str,
+    context: &str,
+    result: Result<i64, String>,
+) -> Option<i64> {
+    match result {
+        Ok(value) => {
+            coverage.record(export, true);
+            Some(value)
+        }
+        Err(error) => {
+            coverage.record(export, false);
+            assert!(
+                !error.is_empty(),
+                "{context}: {export} returned an empty error message"
+            );
+            None
+        }
+    }
+}
+
+fn check_u32(
+    coverage: &mut Coverage,
+    export: &'static str,
+    context: &str,
+    result: Result<u32, String>,
+) -> Option<u32> {
+    match result {
+        Ok(value) => {
+            coverage.record(export, true);
+            Some(value)
+        }
+        Err(error) => {
+            coverage.record(export, false);
+            assert!(
+                !error.is_empty(),
+                "{context}: {export} returned an empty error message"
+            );
+            None
+        }
+    }
+}
+
+fn check_string(
+    coverage: &mut Coverage,
+    export: &'static str,
+    context: &str,
+    result: Result<String, String>,
+) -> Option<String> {
+    match result {
+        Ok(value) => {
+            coverage.record(export, true);
+            Some(value)
+        }
+        Err(error) => {
+            coverage.record(export, false);
+            assert!(
+                !error.is_empty(),
+                "{context}: {export} returned an empty error message"
+            );
+            None
+        }
+    }
+}
+
+/// Normalized boundary used by the sweep driver. Each method mirrors
+/// one exported function but renders errors as `String`, so one
+/// driver serves both the native (`compute_*`) and WASM (exported)
+/// runs with identical cases and assertions.
+trait SweepApi {
+    fn placeholder_summary(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        options: &str,
+    ) -> Result<String, String>;
+    fn placeholder_mean(values: Vec<f64>) -> Result<f64, String>;
+    fn placeholder_count_in_window(
+        timestamps_ms: &[i64],
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<u32, String>;
+    fn largest_gap_ms(timestamps_ms: &[i64]) -> Result<i64, String>;
+    fn count_gaps_over_ms(timestamps_ms: &[i64], threshold_ms: i64) -> Result<u32, String>;
+    fn rolling_mean_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+    ) -> Result<Vec<f64>, String>;
+    fn downsample_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        start_ms: i64,
+        end_ms: i64,
+        bucket_ms: i64,
+        aggregation: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn upsample_series_linear(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        grid_start_ms: i64,
+        grid_end_ms: i64,
+        grid_step_ms: i64,
+        max_gap_ms: i64,
+    ) -> Result<Vec<f64>, String>;
+    fn descriptive_stats_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String>;
+    fn rolling_std_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+    ) -> Result<Vec<f64>, String>;
+    fn autocorrelation_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn partial_autocorrelation_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn augmented_dickey_fuller_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+        regression: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn seasonal_decompose_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        model: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn lag_features_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn differenced_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        lag: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn rolling_features_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+    ) -> Result<Vec<f64>, String>;
+    fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String>;
+    fn feature_selection_series(
+        features: &[f64],
+        target: &[f64],
+        n_features: u32,
+        method: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn seasonal_naive_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn simple_exponential_smoothing_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn holt_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn holt_winters_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        model: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn ar_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+    ) -> Result<Vec<f64>, String>;
+}
+
+/// Native API: the internal `compute_*` layer plus the same
+/// flat-output assembly the exported wrappers perform. (The
+/// exported wrappers themselves cannot run natively: their error
+/// path constructs a `JsValue` via a WASM extern.)
+struct NativeSweep;
+
+impl SweepApi for NativeSweep {
+    fn placeholder_summary(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        options: &str,
+    ) -> Result<String, String> {
+        // Mirrors the exported wrapper's formatting exactly.
+        let summary = compute_summary(timestamps_ms, values).map_err(|error| error.to_string())?;
+        let mode = parse_summary_mode(options).map_err(|error| error.to_string())?;
+        Ok(match mode {
+            SummaryMode::Summary => format!(
+                "count={};start_ms={};end_ms={};mean={:.6};min={:.6};max={:.6}",
+                summary.count,
+                summary.start_ms,
+                summary.end_ms,
+                summary.mean,
+                summary.min,
+                summary.max
+            ),
+            SummaryMode::Mean => format!("mean={:.6}", summary.mean),
+        })
+    }
+
+    fn placeholder_mean(values: Vec<f64>) -> Result<f64, String> {
+        compute_mean(&values).map_err(|error| error.to_string())
+    }
+
+    fn placeholder_count_in_window(
+        timestamps_ms: &[i64],
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<u32, String> {
+        let count = count_in_window(timestamps_ms, start_ms, end_ms).map_err(|e| e.to_string())?;
+        u32::try_from(count).map_err(|_| SeriesError::CountOutOfRange { count }.to_string())
+    }
+
+    fn largest_gap_ms(timestamps_ms: &[i64]) -> Result<i64, String> {
+        compute_largest_gap_ms(timestamps_ms).map_err(|error| error.to_string())
+    }
+
+    fn count_gaps_over_ms(timestamps_ms: &[i64], threshold_ms: i64) -> Result<u32, String> {
+        let count =
+            compute_gap_count_over(timestamps_ms, threshold_ms).map_err(|e| e.to_string())?;
+        u32::try_from(count).map_err(|_| SeriesError::CountOutOfRange { count }.to_string())
+    }
+
+    fn rolling_mean_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        compute_rolling_mean(timestamps_ms, values, window_ms).map_err(|error| error.to_string())
+    }
+
+    fn downsample_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        start_ms: i64,
+        end_ms: i64,
+        bucket_ms: i64,
+        aggregation: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_downsample(
+            timestamps_ms,
+            values,
+            start_ms,
+            end_ms,
+            bucket_ms,
+            aggregation,
+        )
+        .map(|resampled| resampled.values)
+        .map_err(|error| error.to_string())
+    }
+
+    fn upsample_series_linear(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        grid_start_ms: i64,
+        grid_end_ms: i64,
+        grid_step_ms: i64,
+        max_gap_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        compute_upsample_linear(
+            timestamps_ms,
+            values,
+            grid_start_ms,
+            grid_end_ms,
+            grid_step_ms,
+            max_gap_ms,
+        )
+        .map(|resampled| resampled.values)
+        .map_err(|error| error.to_string())
+    }
+
+    fn descriptive_stats_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String> {
+        let stats = compute_descriptive_stats(timestamps_ms, values).map_err(|e| e.to_string())?;
+        Ok(vec![
+            f64_of_usize(stats.count),
+            stats.sum,
+            stats.min,
+            stats.max,
+            stats.mean,
+            stats.std,
+            stats.skew,
+            stats.kurtosis_excess,
+        ])
+    }
+
+    fn rolling_std_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        compute_rolling_std(timestamps_ms, values, window_ms).map_err(|error| error.to_string())
+    }
+
+    fn autocorrelation_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_autocorrelation(timestamps_ms, values, max_lag).map_err(|error| error.to_string())
+    }
+
+    fn partial_autocorrelation_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_partial_autocorrelation(timestamps_ms, values, max_lag)
+            .map_err(|error| error.to_string())
+    }
+
+    fn augmented_dickey_fuller_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+        regression: &str,
+    ) -> Result<Vec<f64>, String> {
+        let result = compute_augmented_dickey_fuller(timestamps_ms, values, max_lag, regression)
+            .map_err(|error| error.to_string())?;
+        Ok(vec![
+            result.statistic,
+            result.p_value,
+            result.critical_1pct,
+            result.critical_5pct,
+            result.critical_10pct,
+        ])
+    }
+
+    fn seasonal_decompose_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        model: &str,
+    ) -> Result<Vec<f64>, String> {
+        let decomposition = compute_seasonal_decomposition(timestamps_ms, values, period, model)
+            .map_err(|error| error.to_string())?;
+        let mut output =
+            Vec::with_capacity(decomposition.seasonal.len() + 2 * decomposition.trend.len());
+        output.extend(&decomposition.seasonal);
+        output.extend(&decomposition.trend);
+        output.extend(&decomposition.resid);
+        Ok(output)
+    }
+
+    fn lag_features_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_lag_features(timestamps_ms, values, max_lag).map_err(|error| error.to_string())
+    }
+
+    fn differenced_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        lag: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_differenced(timestamps_ms, values, lag).map_err(|error| error.to_string())
+    }
+
+    fn rolling_features_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        compute_rolling_features(timestamps_ms, values, window_ms)
+            .map_err(|error| error.to_string())
+    }
+
+    fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String> {
+        let dominant = compute_dominant_fft(timestamps_ms, values).map_err(|e| e.to_string())?;
+        Ok(vec![
+            dominant.period_samples,
+            dominant.power,
+            f64_of_usize(dominant.bin_index),
+            dominant.frequency,
+        ])
+    }
+
+    fn feature_selection_series(
+        features: &[f64],
+        target: &[f64],
+        n_features: u32,
+        method: &str,
+    ) -> Result<Vec<f64>, String> {
+        let selection = compute_feature_selection(features, target, n_features, method)
+            .map_err(|error| error.to_string())?;
+        let mut output = selection.scores;
+        for index in selection.ranking {
+            output.push(f64_of_usize(index));
+        }
+        Ok(output)
+    }
+
+    fn seasonal_naive_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_seasonal_naive_forecast(timestamps_ms, values, period, horizon)
+            .map(|result| result.into_flat())
+            .map_err(|error| error.to_string())
+    }
+
+    fn simple_exponential_smoothing_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_simple_exponential_smoothing_forecast(timestamps_ms, values, horizon)
+            .map(|result| result.into_flat())
+            .map_err(|error| error.to_string())
+    }
+
+    fn holt_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_holt_forecast(timestamps_ms, values, horizon)
+            .map(|result| result.into_flat())
+            .map_err(|error| error.to_string())
+    }
+
+    fn holt_winters_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        model: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_holt_winters_forecast(timestamps_ms, values, period, horizon, model)
+            .map(|result| result.into_flat())
+            .map_err(|error| error.to_string())
+    }
+
+    fn ar_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_ar_forecast(timestamps_ms, values, order, horizon)
+            .map(|result| result.into_flat())
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// WASM API: the real exported functions. Never instantiated on
+/// native targets (the `#[wasm_bindgen_test]` entry point calling
+/// it is stripped there), hence the conditional dead-code allow.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+struct ExportedSweep;
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn js_error_to_string(error: JsValue) -> String {
+    error.as_string().unwrap_or_else(|| format!("{error:?}"))
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+impl SweepApi for ExportedSweep {
+    fn placeholder_summary(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        options: &str,
+    ) -> Result<String, String> {
+        super::placeholder_summary(timestamps_ms, values, options).map_err(js_error_to_string)
+    }
+
+    fn placeholder_mean(values: Vec<f64>) -> Result<f64, String> {
+        super::placeholder_mean(values).map_err(js_error_to_string)
+    }
+
+    fn placeholder_count_in_window(
+        timestamps_ms: &[i64],
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<u32, String> {
+        super::placeholder_count_in_window(timestamps_ms, start_ms, end_ms)
+            .map_err(js_error_to_string)
+    }
+
+    fn largest_gap_ms(timestamps_ms: &[i64]) -> Result<i64, String> {
+        super::largest_gap_ms(timestamps_ms).map_err(js_error_to_string)
+    }
+
+    fn count_gaps_over_ms(timestamps_ms: &[i64], threshold_ms: i64) -> Result<u32, String> {
+        super::count_gaps_over_ms(timestamps_ms, threshold_ms).map_err(js_error_to_string)
+    }
+
+    fn rolling_mean_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        super::rolling_mean_series(timestamps_ms, values, window_ms).map_err(js_error_to_string)
+    }
+
+    fn downsample_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        start_ms: i64,
+        end_ms: i64,
+        bucket_ms: i64,
+        aggregation: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::downsample_series(
+            timestamps_ms,
+            values,
+            start_ms,
+            end_ms,
+            bucket_ms,
+            aggregation,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn upsample_series_linear(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        grid_start_ms: i64,
+        grid_end_ms: i64,
+        grid_step_ms: i64,
+        max_gap_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        super::upsample_series_linear(
+            timestamps_ms,
+            values,
+            grid_start_ms,
+            grid_end_ms,
+            grid_step_ms,
+            max_gap_ms,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn descriptive_stats_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String> {
+        super::descriptive_stats_series(timestamps_ms, values).map_err(js_error_to_string)
+    }
+
+    fn rolling_std_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        super::rolling_std_series(timestamps_ms, values, window_ms).map_err(js_error_to_string)
+    }
+
+    fn autocorrelation_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::autocorrelation_series(timestamps_ms, values, max_lag).map_err(js_error_to_string)
+    }
+
+    fn partial_autocorrelation_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::partial_autocorrelation_series(timestamps_ms, values, max_lag)
+            .map_err(js_error_to_string)
+    }
+
+    fn augmented_dickey_fuller_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+        regression: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::augmented_dickey_fuller_series(timestamps_ms, values, max_lag, regression)
+            .map_err(js_error_to_string)
+    }
+
+    fn seasonal_decompose_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        model: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::seasonal_decompose_series(timestamps_ms, values, period, model)
+            .map_err(js_error_to_string)
+    }
+
+    fn lag_features_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::lag_features_series(timestamps_ms, values, max_lag).map_err(js_error_to_string)
+    }
+
+    fn differenced_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        lag: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::differenced_series(timestamps_ms, values, lag).map_err(js_error_to_string)
+    }
+
+    fn rolling_features_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        super::rolling_features_series(timestamps_ms, values, window_ms).map_err(js_error_to_string)
+    }
+
+    fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String> {
+        super::dominant_fft_series(timestamps_ms, values).map_err(js_error_to_string)
+    }
+
+    fn feature_selection_series(
+        features: &[f64],
+        target: &[f64],
+        n_features: u32,
+        method: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::feature_selection_series(features, target, n_features, method)
+            .map_err(js_error_to_string)
+    }
+
+    fn seasonal_naive_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::seasonal_naive_forecast_series(timestamps_ms, values, period, horizon)
+            .map_err(js_error_to_string)
+    }
+
+    fn simple_exponential_smoothing_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::simple_exponential_smoothing_forecast_series(timestamps_ms, values, horizon)
+            .map_err(js_error_to_string)
+    }
+
+    fn holt_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::holt_forecast_series(timestamps_ms, values, horizon).map_err(js_error_to_string)
+    }
+
+    fn holt_winters_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        model: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::holt_winters_forecast_series(timestamps_ms, values, period, horizon, model)
+            .map_err(js_error_to_string)
+    }
+
+    fn ar_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::ar_forecast_series(timestamps_ms, values, order, horizon).map_err(js_error_to_string)
+    }
+}
+
+/// One adversarial `(timestamps, values)` case with a short label
+/// used in assertion contexts.
+#[derive(Clone)]
+struct SeriesCase {
+    label: String,
+    timestamps: Vec<i64>,
+    values: Vec<f64>,
+}
+
+fn series_case(label: &str, timestamps: Vec<i64>, values: Vec<f64>) -> SeriesCase {
+    SeriesCase {
+        label: label.to_owned(),
+        timestamps,
+        values,
+    }
+}
+
+fn timestamps_every(n: usize, step_ms: i64) -> Vec<i64> {
+    (0..n)
+        .map(|index| i64::try_from(index).unwrap_or(i64::MAX) * step_ms)
+        .collect()
+}
+
+/// The systematic adversarial series table.
+fn series_pool() -> Vec<SeriesCase> {
+    let ts8 = timestamps_every(8, 1_000);
+    let ts16 = timestamps_every(16, 1_000);
+    vec![
+        series_case("empty", vec![], vec![]),
+        series_case("single", vec![0], vec![1.5]),
+        series_case("single-min-ts", vec![i64::MIN], vec![-1e308]),
+        series_case("single-max-ts", vec![i64::MAX], vec![1e308]),
+        series_case("mismatch-values-short", vec![0, 1_000], vec![1.0]),
+        series_case("mismatch-values-long", vec![0], vec![1.0, 2.0, 3.0]),
+        series_case(
+            "duplicate-ts",
+            vec![0, 1_000, 1_000, 2_000],
+            vec![1.0, 2.0, 3.0, 4.0],
+        ),
+        series_case(
+            "unsorted-ts",
+            vec![2_000, 1_000, 3_000],
+            vec![1.0, 2.0, 3.0],
+        ),
+        series_case("all-equal-ts", vec![5, 5, 5], vec![1.0, 2.0, 3.0]),
+        series_case("two-points", vec![0, 1_000], vec![1.0, 2.0]),
+        series_case("two-equal-values", vec![0, 1_000], vec![7.0, 7.0]),
+        series_case("three-linear", vec![0, 1_000, 2_000], vec![1.0, 2.0, 3.0]),
+        series_case(
+            "eight-arithmetic",
+            ts8.clone(),
+            (1..=8).map(f64_of_usize).collect(),
+        ),
+        series_case(
+            "eight-zigzag",
+            ts8.clone(),
+            vec![2.0, 3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0],
+        ),
+        series_case("eight-constant", ts8.clone(), vec![5.0; 8]),
+        series_case("eight-zeros", ts8.clone(), vec![0.0; 8]),
+        series_case(
+            "eight-negzero",
+            ts8.clone(),
+            vec![-0.0, 0.0, -0.0, 0.0, 1.0, -1.0, 2.0, -2.0],
+        ),
+        series_case(
+            "eight-negative",
+            ts8.clone(),
+            vec![-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0],
+        ),
+        series_case(
+            "sixteen-seasonal-positive",
+            ts16.clone(),
+            vec![
+                12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0,
+                17.0, 21.0,
+            ],
+        ),
+        series_case(
+            "sixteen-with-zero",
+            ts16.clone(),
+            vec![
+                12.0, 15.0, 14.0, 18.0, 13.0, 0.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0,
+                17.0, 21.0,
+            ],
+        ),
+        series_case(
+            "sixteen-mixed-sign",
+            ts16.clone(),
+            vec![
+                -3.0, -1.0, 1.0, 3.0, -2.0, 0.5, 2.0, 4.0, -1.0, 1.0, 3.0, 5.0, 0.0, 2.0, 4.0, 6.0,
+            ],
+        ),
+        series_case(
+            "sixteen-linear",
+            ts16.clone(),
+            (1..=16).map(f64_of_usize).collect(),
+        ),
+        series_case(
+            "nan-middle",
+            ts8.clone(),
+            vec![1.0, 2.0, 3.0, f64::NAN, 5.0, 6.0, 7.0, 8.0],
+        ),
+        series_case(
+            "posinf-middle",
+            ts8.clone(),
+            vec![1.0, 2.0, 3.0, f64::INFINITY, 5.0, 6.0, 7.0, 8.0],
+        ),
+        series_case(
+            "neginf-middle",
+            ts8.clone(),
+            vec![1.0, 2.0, 3.0, f64::NEG_INFINITY, 5.0, 6.0, 7.0, 8.0],
+        ),
+        series_case(
+            "extremes-alternating",
+            ts8.clone(),
+            vec![1e308, -1e308, 1e308, -1e308, 1e308, -1e308, 1e308, -1e308],
+        ),
+        series_case("extremes-same-sign", ts8.clone(), vec![1e308; 8]),
+        series_case(
+            "tiny-values",
+            ts8.clone(),
+            vec![5e-324, 1e-300, -1e-300, 0.0, 2.5e-310, -5e-324, 1e-320, 3.0],
+        ),
+        series_case(
+            "irregular-gaps",
+            vec![0, 1, 2, 100_000, 100_001, 5_000_000, 5_000_001, 9_000_000],
+            vec![3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0],
+        ),
+        series_case(
+            "near-min-ts",
+            vec![
+                i64::MIN,
+                i64::MIN + 1,
+                i64::MIN + 1_000,
+                i64::MIN + 2_000,
+                i64::MIN + 3_000,
+            ],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        ),
+        series_case(
+            "near-max-ts",
+            vec![
+                i64::MAX - 3_000,
+                i64::MAX - 2_000,
+                i64::MAX - 1_000,
+                i64::MAX - 1,
+                i64::MAX,
+            ],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        ),
+        series_case(
+            "full-range-ts",
+            vec![i64::MIN, 0, i64::MAX],
+            vec![-1e308, 0.0, 1e308],
+        ),
+        series_case("huge-gap-ts", vec![0, i64::MAX], vec![1.0, 2.0]),
+    ]
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "drawn integers are bounded by 4001, far below 2^53"
+)]
+fn random_small(rng: &mut XorShift64Star) -> f64 {
+    (rng.below(4_001) as f64 - 2_000.0) / 100.0
+}
+
+/// A seeded adversarial series: length 0..=18, timestamp base/step
+/// patterns including both `i64` ends (via saturating steps),
+/// optional duplicate/unsorted corruption, one of nine value
+/// patterns, and an occasional length mismatch.
+fn random_series(rng: &mut XorShift64Star) -> SeriesCase {
+    let n = rng.below(19);
+    let base = *rng.pick(&[
+        0_i64,
+        -5_000,
+        i64::MIN,
+        i64::MIN + 2,
+        1_700_000_000_000,
+        i64::MAX - 100_000,
+    ]);
+    let mut timestamps = Vec::with_capacity(n);
+    let mut current = base;
+    for _ in 0..n {
+        timestamps.push(current);
+        let step = *rng.pick(&[1_i64, 2, 1_000, 999_983, 86_400_000]);
+        current = current.saturating_add(step);
+    }
+    match rng.below(5) {
+        1 if n >= 2 => {
+            let index = 1 + rng.below(n - 1);
+            timestamps[index] = timestamps[index - 1];
+        }
+        2 if n >= 2 => {
+            let index = rng.below(n - 1);
+            timestamps.swap(index, index + 1);
+        }
+        3 if n >= 2 => timestamps.reverse(),
+        _ => {}
+    }
+    let value_label: &'static str;
+    let mut values: Vec<f64> = Vec::with_capacity(n);
+    match rng.below(9) {
+        0 => {
+            value_label = "varied";
+            for _ in 0..n {
+                values.push(random_small(rng));
+            }
+        }
+        1 => {
+            value_label = "positive";
+            for _ in 0..n {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "drawn integers are bounded by 1000, far below 2^53"
+                )]
+                let drawn = rng.below(1_001) as f64;
+                values.push(0.5 + drawn / 10.0);
+            }
+        }
+        2 => {
+            value_label = "constant";
+            let constant = *rng.pick(&CONSTANT_POOL);
+            values = vec![constant; n];
+        }
+        3 => {
+            value_label = "nan";
+            for _ in 0..n {
+                values.push(random_small(rng));
+            }
+            if n > 0 {
+                let index = rng.below(n);
+                values[index] = f64::NAN;
+            }
+        }
+        4 => {
+            value_label = "inf";
+            for _ in 0..n {
+                values.push(random_small(rng));
+            }
+            if n > 0 {
+                let index = rng.below(n);
+                values[index] = if rng.coin() {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                };
+            }
+        }
+        5 => {
+            value_label = "extremes";
+            for index in 0..n {
+                values.push(if index % 2 == 0 { 1e308 } else { -1e308 });
+            }
+        }
+        6 => {
+            value_label = "zeros";
+            for _ in 0..n {
+                values.push(*rng.pick(&[0.0, -0.0, 0.0, 1.0, -1.0]));
+            }
+        }
+        7 => {
+            value_label = "tiny";
+            for _ in 0..n {
+                values.push(*rng.pick(&[5e-324, 1e-300, -1e-300, 0.0, 2.5e-310]));
+            }
+        }
+        _ => {
+            value_label = "linear";
+            let start = random_small(rng);
+            let step = random_small(rng);
+            for index in 0..n {
+                values.push(start + f64_of_usize(index) * step);
+            }
+        }
+    }
+    let mut label = format!("random-{value_label}-n{n}");
+    if rng.below(7) == 0 {
+        label.push_str("-len-mismatch");
+        if values.is_empty() {
+            values.push(1.0);
+        } else if rng.coin() {
+            values.pop();
+        } else {
+            values.push(2.0);
+        }
+    }
+    SeriesCase {
+        label,
+        timestamps,
+        values,
+    }
+}
+
+/// Seeded case source: mostly fresh random series, sometimes a
+/// table case (to combine table shapes with random parameters).
+fn seeded_case(rng: &mut XorShift64Star, pool: &[SeriesCase]) -> SeriesCase {
+    if rng.below(3) == 0 {
+        rng.pick(pool).clone()
+    } else {
+        random_series(rng)
+    }
+}
+
+fn dedup_u32(candidates: [u32; 13]) -> Vec<u32> {
+    let mut output: Vec<u32> = Vec::new();
+    for candidate in candidates {
+        if !output.contains(&candidate) {
+            output.push(candidate);
+        }
+    }
+    output
+}
+
+/// Lag/period/order-shaped pool for a series of length `n`:
+/// `0, 1, 2, 3, 4, 8, n-1, n, n+1`, the forecast-point cap area,
+/// and the top of `u32`. (`n` here is small in every sweep case.)
+fn u32_param_pool(n: usize) -> Vec<u32> {
+    let n32 = u32::try_from(n).unwrap_or(u32::MAX);
+    dedup_u32([
+        0,
+        1,
+        2,
+        3,
+        4,
+        8,
+        n32.saturating_sub(1),
+        n32,
+        n32.saturating_add(1),
+        1_000_000,
+        1_000_001,
+        u32::MAX - 1,
+        u32::MAX,
+    ])
+}
+
+/// Horizon pool: small valid horizons around the series length,
+/// just over the forecast-point cap, and `u32::MAX`. The exact cap
+/// is exercised separately (one inclusive-boundary `Ok` case per
+/// cheap producer) to avoid million-entry outputs throughout.
+fn horizon_pool(n: usize) -> Vec<u32> {
+    let n32 = u32::try_from(n).unwrap_or(u32::MAX);
+    dedup_u32([
+        0,
+        1,
+        2,
+        3,
+        5,
+        n32.saturating_sub(1),
+        n32,
+        n32.saturating_add(1),
+        1_000_001,
+        u32::MAX,
+        4,
+        6,
+        7,
+    ])
+}
+
+fn horizon_over_cap() -> u32 {
+    u32::try_from(MAX_FORECAST_POINTS + 1).unwrap_or(u32::MAX)
+}
+
+/// Systematic horizons for cross-products: valid small steps plus
+/// the first over-cap value and `u32::MAX` (both must error before
+/// any allocation sized by the horizon).
+fn horizon_systematic() -> [u32; 6] {
+    [0, 1, 2, 3, horizon_over_cap(), u32::MAX]
+}
+
+fn pick_u32(rng: &mut XorShift64Star, pool: &[u32]) -> u32 {
+    *rng.pick(pool)
+}
+
+fn pick_i64(rng: &mut XorShift64Star, pool: &[i64]) -> i64 {
+    *rng.pick(pool)
+}
+
+fn pick_str<'a>(rng: &mut XorShift64Star, pool: &'a [&'a str]) -> &'a str {
+    rng.pick(pool)
+}
+
+/// Documented bucket/grid point count `ceil((end-start)/step)` in
+/// `u128`, for expected-length assertions.
+fn point_count128(start_ms: i64, end_ms: i64, step_ms: i64) -> Option<u128> {
+    if step_ms <= 0 || start_ms >= end_ms {
+        return None;
+    }
+    let duration = i128::from(end_ms) - i128::from(start_ms);
+    let step = i128::from(step_ms);
+    let count = (duration + step - 1) / step;
+    u128::try_from(count).ok()
+}
+
+fn lag_len128(lag: u32) -> u128 {
+    u128::from(lag) + 1
+}
+
+fn forecast_len128(horizon: u32) -> u128 {
+    u128::from(horizon) + 3
+}
+
+/// Documented seasonal-decomposition flat length:
+/// `n + 2 * (n - filter_len + 1)` with `filter_len = period + 1`
+/// for even periods and `period` for odd ones (saturating, since
+/// out-of-domain periods must error anyway).
+fn seasonal_len128(n: usize, period: u32) -> u128 {
+    let period128 = u128::from(period);
+    let filter_len = if period128 % 2 == 0 {
+        period128 + 1
+    } else {
+        period128
+    };
+    let trend = len128(n).saturating_add(1).saturating_sub(filter_len);
+    len128(n) + 2 * trend
+}
+
+fn diff_len128(n: usize, lag: u32) -> u128 {
+    len128(n).saturating_sub(u128::from(lag))
+}
+
+fn assert_forecast_metrics(export: &str, context: &str, output: &[f64]) {
+    assert!(output.len() >= 3, "{context}: {export} output too short");
+    for metric in output.iter().rev().take(3) {
+        assert!(
+            *metric >= 0.0,
+            "{context}: {export} training metric {metric} must be >= 0 (mae/rmse/mape)"
+        );
+    }
+}
+
+fn sweep_crate_version(coverage: &mut Coverage) {
+    for _ in 0..3 {
+        let version = crate_version();
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        assert!(!version.is_empty());
+        coverage.record("crate_version", true);
+    }
+}
+
+fn sweep_placeholder_summary<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "placeholder_summary";
+    let check = |case: &SeriesCase, options: &str, coverage: &mut Coverage| {
+        let context = format!("{export} case={} options={options:?}", case.label);
+        let output = check_string(
+            coverage,
+            export,
+            &context,
+            A::placeholder_summary(&case.timestamps, &case.values, options),
+        );
+        if let Some(summary) = output {
+            let trimmed = options.trim();
+            if trimmed == "mean" {
+                assert!(
+                    summary.starts_with("mean="),
+                    "{context}: mean-only summary must start with mean=, got {summary:?}"
+                );
+            } else {
+                assert!(
+                    matches!(trimmed, "" | "summary"),
+                    "{context}: unexpected Ok for undocumented option {options:?}"
+                );
+                assert!(
+                    summary.starts_with(&format!("count={};", case.values.len())),
+                    "{context}: full summary must start with count={}, got {summary:?}",
+                    case.values.len()
+                );
+                assert!(
+                    summary.contains(";start_ms=")
+                        && summary.contains(";end_ms=")
+                        && summary.contains(";mean="),
+                    "{context}: full summary missing documented fields: {summary:?}"
+                );
+            }
+            assert!(
+                !summary.contains("NaN") && !summary.contains("inf"),
+                "{context}: summary must stay finite, got {summary:?}"
+            );
+        }
+    };
+    for case in pool {
+        for &options in &SUMMARY_OPTIONS {
+            check(case, options, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let options = pick_str(rng, &SUMMARY_OPTIONS);
+        check(&case, options, coverage);
+    }
+}
+
+fn sweep_placeholder_mean<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "placeholder_mean";
+    let dedicated: Vec<Vec<f64>> = vec![
+        vec![],
+        vec![1.0],
+        vec![-0.0],
+        vec![0.0, -0.0],
+        vec![f64::NAN],
+        vec![f64::INFINITY],
+        vec![f64::NEG_INFINITY],
+        vec![1e308, 1e308],
+        vec![1e308, -1e308],
+        vec![1e308, -1e308, 1.0],
+        vec![5e-324, 5e-324],
+        vec![1e-300, -1e-300, 0.0],
+    ];
+    for values in &dedicated {
+        let context = format!("{export} values={values:?}");
+        check_f64(
+            coverage,
+            export,
+            &context,
+            A::placeholder_mean(values.clone()),
+        );
+    }
+    for case in pool {
+        let context = format!("{export} case={}", case.label);
+        check_f64(
+            coverage,
+            export,
+            &context,
+            A::placeholder_mean(case.values.clone()),
+        );
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let context = format!("{export} seeded case={}", case.label);
+        check_f64(
+            coverage,
+            export,
+            &context,
+            A::placeholder_mean(case.values.clone()),
+        );
+    }
+}
+
+fn sweep_placeholder_count_in_window<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "placeholder_count_in_window";
+    let check = |case: &SeriesCase, start_ms: i64, end_ms: i64, coverage: &mut Coverage| {
+        let context = format!("{export} case={} window=[{start_ms},{end_ms})", case.label);
+        let output = check_u32(
+            coverage,
+            export,
+            &context,
+            A::placeholder_count_in_window(&case.timestamps, start_ms, end_ms),
+        );
+        if let Some(count) = output {
+            let expected = case
+                .timestamps
+                .iter()
+                .filter(|&&t| start_ms <= t && t < end_ms)
+                .count();
+            assert_eq!(
+                u64::from(count),
+                u64::try_from(expected).unwrap_or(u64::MAX),
+                "{context}: half-open count mismatch"
+            );
+        }
+    };
+    for case in pool {
+        for &(start_ms, end_ms) in &WINDOW_BOUND_PAIRS {
+            check(case, start_ms, end_ms, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let start_ms = pick_i64(rng, &WINDOW_POOL);
+        let end_ms = pick_i64(rng, &WINDOW_POOL);
+        check(&case, start_ms, end_ms, coverage);
+    }
+}
+
+fn sweep_largest_gap_ms<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "largest_gap_ms";
+    let check = |case: &SeriesCase, coverage: &mut Coverage| {
+        let context = format!("{export} case={}", case.label);
+        let output = check_i64(
+            coverage,
+            export,
+            &context,
+            A::largest_gap_ms(&case.timestamps),
+        );
+        if let Some(gap) = output {
+            assert!(gap >= 0, "{context}: largest gap must be >= 0, got {gap}");
+            if case.timestamps.len() == 1 {
+                assert_eq!(gap, 0, "{context}: single point has no gap");
+            } else if case.timestamps.len() >= 2 {
+                let expected = case
+                    .timestamps
+                    .windows(2)
+                    .map(|pair| match pair {
+                        &[previous, current] => i128::from(current) - i128::from(previous),
+                        _ => 0,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                assert_eq!(i128::from(gap), expected, "{context}: largest gap mismatch");
+            }
+        }
+    };
+    for case in pool {
+        check(case, coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        check(&case, coverage);
+    }
+}
+
+fn sweep_count_gaps_over_ms<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "count_gaps_over_ms";
+    let check = |case: &SeriesCase, threshold_ms: i64, coverage: &mut Coverage| {
+        let context = format!("{export} case={} threshold_ms={threshold_ms}", case.label);
+        let output = check_u32(
+            coverage,
+            export,
+            &context,
+            A::count_gaps_over_ms(&case.timestamps, threshold_ms),
+        );
+        if let Some(count) = output {
+            let threshold = i128::from(threshold_ms);
+            let expected = case
+                .timestamps
+                .windows(2)
+                .filter(|pair| match pair {
+                    &[previous, current] => {
+                        i128::from(*current) - i128::from(*previous) > threshold
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(
+                u64::from(count),
+                u64::try_from(expected).unwrap_or(u64::MAX),
+                "{context}: strict-threshold gap count mismatch"
+            );
+        }
+    };
+    for case in pool {
+        for &threshold_ms in &WINDOW_POOL {
+            check(case, threshold_ms, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let threshold_ms = pick_i64(rng, &WINDOW_POOL);
+        check(&case, threshold_ms, coverage);
+    }
+}
+
+fn sweep_rolling_mean<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "rolling_mean_series";
+    for case in pool {
+        for &window_ms in &WINDOW_POOL {
+            let context = format!("{export} case={} window_ms={window_ms}", case.label);
+            check_vec(
+                coverage,
+                export,
+                &context,
+                A::rolling_mean_series(&case.timestamps, &case.values, window_ms),
+                Some(len128(case.timestamps.len())),
+            );
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let window_ms = pick_i64(rng, &WINDOW_POOL);
+        let context = format!("{export} seeded case={} window_ms={window_ms}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::rolling_mean_series(&case.timestamps, &case.values, window_ms),
+            Some(len128(case.timestamps.len())),
+        );
+    }
+}
+
+fn sweep_rolling_std<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "rolling_std_series";
+    for case in pool {
+        for &window_ms in &WINDOW_POOL {
+            let context = format!("{export} case={} window_ms={window_ms}", case.label);
+            check_vec(
+                coverage,
+                export,
+                &context,
+                A::rolling_std_series(&case.timestamps, &case.values, window_ms),
+                Some(len128(case.timestamps.len())),
+            );
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let window_ms = pick_i64(rng, &WINDOW_POOL);
+        let context = format!("{export} seeded case={} window_ms={window_ms}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::rolling_std_series(&case.timestamps, &case.values, window_ms),
+            Some(len128(case.timestamps.len())),
+        );
+    }
+}
+
+fn sweep_downsample<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "downsample_series";
+    let check = |case: &SeriesCase,
+                 start_ms: i64,
+                 end_ms: i64,
+                 bucket_ms: i64,
+                 aggregation: &str,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} range=[{start_ms},{end_ms}) bucket_ms={bucket_ms} \
+             aggregation={aggregation:?}",
+            case.label
+        );
+        let expected = point_count128(start_ms, end_ms, bucket_ms);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::downsample_series(
+                &case.timestamps,
+                &case.values,
+                start_ms,
+                end_ms,
+                bucket_ms,
+                aggregation,
+            ),
+            expected,
+        );
+        assert!(
+            output.is_none() || expected.is_some(),
+            "{context}: Ok with a range that has no documented bucket count"
+        );
+    };
+    for case in pool {
+        for &(start_ms, end_ms, bucket_ms) in &DOWNSAMPLE_TUPLES {
+            for &aggregation in &AGGREGATIONS_ALL {
+                check(case, start_ms, end_ms, bucket_ms, aggregation, coverage);
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let start_ms = pick_i64(rng, &WINDOW_POOL);
+        let end_ms = pick_i64(rng, &WINDOW_POOL);
+        let bucket_ms = pick_i64(rng, &WINDOW_POOL);
+        let aggregation = pick_str(rng, &AGGREGATIONS_ALL);
+        check(&case, start_ms, end_ms, bucket_ms, aggregation, coverage);
+    }
+}
+
+fn sweep_upsample<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "upsample_series_linear";
+    let check = |case: &SeriesCase,
+                 grid_start_ms: i64,
+                 grid_end_ms: i64,
+                 grid_step_ms: i64,
+                 max_gap_ms: i64,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} grid=[{grid_start_ms},{grid_end_ms}) step_ms={grid_step_ms} \
+             max_gap_ms={max_gap_ms}",
+            case.label
+        );
+        let expected = point_count128(grid_start_ms, grid_end_ms, grid_step_ms);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::upsample_series_linear(
+                &case.timestamps,
+                &case.values,
+                grid_start_ms,
+                grid_end_ms,
+                grid_step_ms,
+                max_gap_ms,
+            ),
+            expected,
+        );
+        assert!(
+            output.is_none() || expected.is_some(),
+            "{context}: Ok with a grid that has no documented point count"
+        );
+    };
+    for case in pool {
+        for &(grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms) in &UPSAMPLE_TUPLES {
+            check(
+                case,
+                grid_start_ms,
+                grid_end_ms,
+                grid_step_ms,
+                max_gap_ms,
+                coverage,
+            );
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let grid_start_ms = pick_i64(rng, &WINDOW_POOL);
+        let grid_end_ms = pick_i64(rng, &WINDOW_POOL);
+        let grid_step_ms = pick_i64(rng, &WINDOW_POOL);
+        let max_gap_ms = pick_i64(rng, &WINDOW_POOL);
+        check(
+            &case,
+            grid_start_ms,
+            grid_end_ms,
+            grid_step_ms,
+            max_gap_ms,
+            coverage,
+        );
+    }
+}
+
+fn sweep_descriptive_stats<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "descriptive_stats_series";
+    let check = |case: &SeriesCase, coverage: &mut Coverage| {
+        let context = format!("{export} case={}", case.label);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::descriptive_stats_series(&case.timestamps, &case.values),
+            Some(8),
+        );
+        if let Some(stats) = output {
+            assert_eq!(
+                stats.first().copied(),
+                Some(f64_of_usize(case.values.len())),
+                "{context}: count entry must equal the observation count"
+            );
+            assert!(
+                stats.get(5).copied().unwrap_or(-1.0) >= 0.0,
+                "{context}: population std entry must be >= 0"
+            );
+        }
+    };
+    for case in pool {
+        check(case, coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        check(&case, coverage);
+    }
+}
+
+fn sweep_autocorrelation<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "autocorrelation_series";
+    let check = |case: &SeriesCase, max_lag: u32, coverage: &mut Coverage| {
+        let context = format!("{export} case={} max_lag={max_lag}", case.label);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::autocorrelation_series(&case.timestamps, &case.values, max_lag),
+            Some(lag_len128(max_lag)),
+        );
+        if let Some(values) = output {
+            assert_eq!(
+                values.first().copied(),
+                Some(1.0),
+                "{context}: lag-0 autocorrelation must be 1.0"
+            );
+            assert!(
+                values.iter().all(|value| value.abs() <= 1.0 + 1e-9),
+                "{context}: autocorrelation entries must lie in [-1, 1]"
+            );
+        }
+    };
+    for case in pool {
+        for &max_lag in &u32_param_pool(case.values.len()) {
+            check(case, max_lag, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let max_lag = pick_u32(rng, &u32_param_pool(case.values.len()));
+        check(&case, max_lag, coverage);
+    }
+}
+
+fn sweep_partial_autocorrelation<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "partial_autocorrelation_series";
+    let check = |case: &SeriesCase, max_lag: u32, coverage: &mut Coverage| {
+        let context = format!("{export} case={} max_lag={max_lag}", case.label);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::partial_autocorrelation_series(&case.timestamps, &case.values, max_lag),
+            Some(lag_len128(max_lag)),
+        );
+        if let Some(values) = output {
+            assert_eq!(
+                values.first().copied(),
+                Some(1.0),
+                "{context}: lag-0 partial autocorrelation must be 1.0"
+            );
+        }
+    };
+    for case in pool {
+        for &max_lag in &u32_param_pool(case.values.len()) {
+            check(case, max_lag, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let max_lag = pick_u32(rng, &u32_param_pool(case.values.len()));
+        check(&case, max_lag, coverage);
+    }
+}
+
+fn sweep_augmented_dickey_fuller<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "augmented_dickey_fuller_series";
+    let valid_regressions = ["c", "ct", "ctt", "n"];
+    let check = |case: &SeriesCase, max_lag: u32, regression: &str, coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} max_lag={max_lag} regression={regression:?}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::augmented_dickey_fuller_series(&case.timestamps, &case.values, max_lag, regression),
+            Some(5),
+        );
+        if let Some(values) = output {
+            let p_value = values.get(1).copied().unwrap_or(f64::NAN);
+            assert!(
+                (0.0..=1.0).contains(&p_value),
+                "{context}: ADF p-value must lie in [0, 1], got {p_value}"
+            );
+        }
+    };
+    for case in pool {
+        for &max_lag in &u32_param_pool(case.values.len()) {
+            for &regression in &valid_regressions {
+                check(case, max_lag, regression, coverage);
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let max_lag = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let regression = pick_str(rng, &REGRESSIONS_ALL);
+        check(&case, max_lag, regression, coverage);
+    }
+}
+
+fn sweep_seasonal_decompose<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "seasonal_decompose_series";
+    let valid_models = ["additive", "multiplicative"];
+    let check = |case: &SeriesCase, period: u32, model: &str, coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} period={period} model={model:?}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::seasonal_decompose_series(&case.timestamps, &case.values, period, model),
+            Some(seasonal_len128(case.values.len(), period)),
+        );
+    };
+    for case in pool {
+        for &period in &u32_param_pool(case.values.len()) {
+            for &model in &valid_models {
+                check(case, period, model, coverage);
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let period = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let model = pick_str(rng, &SEASONAL_MODELS_ALL);
+        check(&case, period, model, coverage);
+    }
+}
+
+fn sweep_lag_features<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "lag_features_series";
+    for case in pool {
+        for &max_lag in &u32_param_pool(case.values.len()) {
+            let context = format!("{export} case={} max_lag={max_lag}", case.label);
+            check_vec(
+                coverage,
+                export,
+                &context,
+                A::lag_features_series(&case.timestamps, &case.values, max_lag),
+                Some(diff_len128(case.values.len(), max_lag) * u128::from(max_lag)),
+            );
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let max_lag = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let context = format!("{export} seeded case={} max_lag={max_lag}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::lag_features_series(&case.timestamps, &case.values, max_lag),
+            Some(diff_len128(case.values.len(), max_lag) * u128::from(max_lag)),
+        );
+    }
+}
+
+fn sweep_differenced<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "differenced_series";
+    for case in pool {
+        for &lag in &u32_param_pool(case.values.len()) {
+            let context = format!("{export} case={} lag={lag}", case.label);
+            check_vec(
+                coverage,
+                export,
+                &context,
+                A::differenced_series(&case.timestamps, &case.values, lag),
+                Some(diff_len128(case.values.len(), lag)),
+            );
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let lag = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let context = format!("{export} seeded case={} lag={lag}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::differenced_series(&case.timestamps, &case.values, lag),
+            Some(diff_len128(case.values.len(), lag)),
+        );
+    }
+}
+
+fn sweep_rolling_features<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "rolling_features_series";
+    for case in pool {
+        for &window_ms in &WINDOW_POOL {
+            let context = format!("{export} case={} window_ms={window_ms}", case.label);
+            check_vec(
+                coverage,
+                export,
+                &context,
+                A::rolling_features_series(&case.timestamps, &case.values, window_ms),
+                Some(len128(case.timestamps.len()) * 7),
+            );
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let window_ms = pick_i64(rng, &WINDOW_POOL);
+        let context = format!("{export} seeded case={} window_ms={window_ms}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::rolling_features_series(&case.timestamps, &case.values, window_ms),
+            Some(len128(case.timestamps.len()) * 7),
+        );
+    }
+}
+
+fn assert_dominant_fft_shape(context: &str, output: &[f64]) {
+    let period = output.first().copied().unwrap_or(f64::NAN);
+    let power = output.get(1).copied().unwrap_or(f64::NAN);
+    let bin = output.get(2).copied().unwrap_or(f64::NAN);
+    let frequency = output.get(3).copied().unwrap_or(f64::NAN);
+    assert!(period > 0.0, "{context}: period must be > 0, got {period}");
+    assert!(power >= 0.0, "{context}: power must be >= 0, got {power}");
+    assert!(
+        bin >= 1.0 && bin.fract() == 0.0,
+        "{context}: bin index must be a positive integer, got {bin}"
+    );
+    assert!(
+        frequency > 0.0 && frequency <= 0.5 + 1e-12,
+        "{context}: frequency must lie in (0, 0.5], got {frequency}"
+    );
+    assert!(
+        (period * frequency - 1.0).abs() < 1e-9,
+        "{context}: period * frequency must be 1, got {} * {frequency}",
+        period
+    );
+}
+
+fn sweep_dominant_fft<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "dominant_fft_series";
+    let check = |case: &SeriesCase, coverage: &mut Coverage| {
+        let context = format!("{export} case={}", case.label);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::dominant_fft_series(&case.timestamps, &case.values),
+            Some(4),
+        );
+        if let Some(values) = output {
+            assert_dominant_fft_shape(&context, &values);
+        }
+    };
+    for case in pool {
+        check(case, coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        check(&case, coverage);
+    }
+    // Dedicated sizes around the direct-DFT/Bluestein-FFT switch
+    // (1,024 samples) with a non-power-of-two length above it.
+    for n in [1_024_usize, 1_025, 2_048, 4_097] {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "sweep indices and residues are far below 2^53"
+        )]
+        let values: Vec<f64> = (0..n)
+            .map(|index| {
+                let residue = (index * 37) % 11;
+                residue as f64 - 5.0 + (index % 7) as f64 * 0.25
+            })
+            .collect();
+        let case = series_case(&format!("fft-size-{n}"), timestamps_every(n, 1_000), values);
+        check(&case, coverage);
+    }
+}
+
+/// One flat feature-matrix case for `feature_selection_series`.
+struct FeatureCase {
+    label: String,
+    features: Vec<f64>,
+    target: Vec<f64>,
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "sweep indices and residues are far below 2^53"
+)]
+fn matrix_case(
+    label: &str,
+    rows: usize,
+    cols: usize,
+    fill: impl Fn(usize, usize) -> f64,
+    target: Vec<f64>,
+) -> FeatureCase {
+    let mut features = Vec::with_capacity(rows * cols);
+    for row in 0..rows {
+        for col in 0..cols {
+            features.push(fill(row, col));
+        }
+    }
+    FeatureCase {
+        label: label.to_owned(),
+        features,
+        target,
+    }
+}
+
+fn feature_case_pool() -> Vec<FeatureCase> {
+    let target8 = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    vec![
+        FeatureCase {
+            label: "empty".to_owned(),
+            features: vec![],
+            target: vec![],
+        },
+        FeatureCase {
+            label: "empty-features".to_owned(),
+            features: vec![],
+            target: vec![1.0, 2.0, 3.0],
+        },
+        matrix_case("rows1", 1, 2, |row, col| (row + col + 1) as f64, vec![3.0]),
+        matrix_case(
+            "rows2",
+            2,
+            2,
+            |row, col| (row * 2 + col + 1) as f64,
+            vec![1.0, 2.0],
+        ),
+        matrix_case(
+            "rows3-good",
+            3,
+            2,
+            |row, col| (row * 2 + col + 1) as f64,
+            vec![1.0, 2.0, 4.0],
+        ),
+        matrix_case(
+            "rows4-good",
+            4,
+            3,
+            |row, col| ((row * 3 + col * 2 + 1) % 7) as f64 - 3.0 + row as f64 * 0.5,
+            vec![1.0, 3.0, 2.0, 5.0],
+        ),
+        matrix_case(
+            "rows8-good",
+            8,
+            3,
+            |row, col| match col {
+                0 => row as f64 * 2.0 + 1.0,
+                1 => -(row as f64) - 1.0,
+                _ => ((row * 5 + 2) % 7) as f64 - 3.0,
+            },
+            target8.clone(),
+        ),
+        matrix_case(
+            "rows16-positive",
+            16,
+            2,
+            |row, col| 10.0 + ((row * 7 + col * 3) % 13) as f64 + row as f64 * 0.25,
+            (1..=16).map(f64_of_usize).collect(),
+        ),
+        matrix_case(
+            "constant-column",
+            8,
+            2,
+            |row, col| if col == 0 { row as f64 + 1.0 } else { 5.0 },
+            target8.clone(),
+        ),
+        matrix_case(
+            "constant-target",
+            8,
+            2,
+            |row, col| ((row * 3 + col) % 7) as f64 - 2.0 + row as f64 * 0.5,
+            vec![4.0; 8],
+        ),
+        matrix_case(
+            "perfect-correlation",
+            8,
+            1,
+            |row, _col| (row as f64 + 1.0) * 2.0 + 1.0,
+            target8.clone(),
+        ),
+        matrix_case(
+            "nan-feature",
+            8,
+            2,
+            |row, col| {
+                let value = row as f64 + col as f64 + 1.0;
+                if row == 3 && col == 1 {
+                    f64::NAN
+                } else {
+                    value
+                }
+            },
+            target8.clone(),
+        ),
+        matrix_case(
+            "inf-target",
+            8,
+            2,
+            |row, col| row as f64 + col as f64 + 1.0,
+            vec![1.0, 2.0, 3.0, f64::INFINITY, 5.0, 6.0, 7.0, 8.0],
+        ),
+        matrix_case(
+            "extremes",
+            8,
+            2,
+            |row, col| {
+                if (row + col) % 2 == 0 {
+                    1e308
+                } else {
+                    -1e308
+                }
+            },
+            target8.clone(),
+        ),
+        matrix_case(
+            "negzero-column",
+            8,
+            2,
+            |row, col| {
+                if col == 0 {
+                    row as f64 + 1.0
+                } else if row % 2 == 0 {
+                    -0.0
+                } else {
+                    0.0
+                }
+            },
+            target8.clone(),
+        ),
+        {
+            let mut case = matrix_case(
+                "mismatch-short",
+                8,
+                2,
+                |row, col| row as f64 + col as f64 + 1.0,
+                target8.clone(),
+            );
+            case.features.pop();
+            case
+        },
+        {
+            let mut case = matrix_case(
+                "mismatch-long",
+                8,
+                2,
+                |row, col| row as f64 + col as f64 + 1.0,
+                target8.clone(),
+            );
+            case.features.push(9.0);
+            case
+        },
+    ]
+}
+
+fn assert_ranking_permutation(context: &str, output: &[f64], n_features: u32) {
+    let n = usize::try_from(n_features).unwrap_or(usize::MAX);
+    // Flat layout is [scores (n_features), ranking (n_features)].
+    let ranking = output.get(n..).unwrap_or(&[]);
+    assert_eq!(
+        ranking.len(),
+        n,
+        "{context}: ranking must hold one entry per feature"
+    );
+    assert!(
+        ranking.iter().all(|value| value.is_finite()
+            && value.fract() == 0.0
+            && *value >= 0.0
+            && *value < f64_of_usize(n)),
+        "{context}: ranking entries must be feature indices in [0, {n}), got {ranking:?}"
+    );
+    let mut sorted = ranking.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let expected: Vec<f64> = (0..n).map(f64_of_usize).collect();
+    assert_eq!(
+        sorted, expected,
+        "{context}: ranking must be a permutation of 0..{n}"
+    );
+}
+
+fn random_feature_case(rng: &mut XorShift64Star) -> (FeatureCase, usize) {
+    let rows = *rng.pick(&[0_usize, 1, 2, 3, 4, 5, 8, 13, 16]);
+    let cols = *rng.pick(&[1_usize, 2, 3]);
+    let mut features = Vec::with_capacity(rows * cols);
+    match rng.below(6) {
+        0 => {
+            for _ in 0..rows * cols {
+                features.push(random_small(rng));
+            }
+        }
+        1 => {
+            for _ in 0..rows * cols {
+                features.push(0.5 + random_small(rng).abs());
+            }
+        }
+        2 => {
+            let constant = *rng.pick(&CONSTANT_POOL);
+            features = vec![constant; rows * cols];
+        }
+        3 => {
+            for index in 0..rows * cols {
+                features.push(if index % 2 == 0 { 1e308 } else { -1e308 });
+            }
+        }
+        4 => {
+            for _ in 0..rows * cols {
+                features.push(*rng.pick(&[0.0, -0.0, 1.0, -1.0, 5e-324]));
+            }
+        }
+        _ => {
+            for index in 0..rows * cols {
+                features.push(f64_of_usize(index % 9) - 4.0 + f64_of_usize(index % 3) * 0.5);
+            }
+        }
+    }
+    if rng.below(8) == 0 && !features.is_empty() {
+        let index = rng.below(features.len());
+        features[index] = f64::NAN;
+    }
+    let mut target: Vec<f64> = Vec::with_capacity(rows);
+    match rng.below(3) {
+        0 => {
+            for _ in 0..rows {
+                target.push(random_small(rng));
+            }
+        }
+        1 => {
+            let constant = *rng.pick(&CONSTANT_POOL);
+            target = vec![constant; rows];
+        }
+        _ => {
+            for index in 0..rows {
+                target.push(f64_of_usize(index) - f64_of_usize(rows / 2));
+            }
+        }
+    }
+    let mut label = format!("random-rows{rows}-cols{cols}");
+    if rng.below(6) == 0 {
+        label.push_str("-len-mismatch");
+        if features.is_empty() {
+            features.push(1.0);
+        } else if rng.coin() {
+            features.pop();
+        } else {
+            features.push(2.0);
+        }
+    }
+    (
+        FeatureCase {
+            label,
+            features,
+            target,
+        },
+        cols,
+    )
+}
+
+fn sweep_feature_selection<A: SweepApi>(rng: &mut XorShift64Star, coverage: &mut Coverage) {
+    let export = "feature_selection_series";
+    let valid_methods = ["pearson", "spearman", "f_regression", "mutual_info"];
+    let check = |case: &FeatureCase, n_features: u32, method: &str, coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} n_features={n_features} method={method:?}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::feature_selection_series(&case.features, &case.target, n_features, method),
+            Some(2 * u128::from(n_features)),
+        );
+        if let Some(values) = output {
+            assert_ranking_permutation(&context, &values, n_features);
+        }
+    };
+    for case in feature_case_pool() {
+        let mut n_features_pool = vec![0_u32, 1, 2, 3, 4, u32::MAX];
+        if !case.target.is_empty() && case.features.len() % case.target.len() == 0 {
+            let cols = case.features.len() / case.target.len();
+            if let Ok(cols32) = u32::try_from(cols) {
+                n_features_pool.push(cols32);
+            }
+        }
+        for &n_features in &n_features_pool {
+            for &method in &valid_methods {
+                check(&case, n_features, method, coverage);
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let (case, cols) = random_feature_case(rng);
+        let cols32 = u32::try_from(cols).unwrap_or(u32::MAX);
+        let n_features = pick_u32(rng, &[0, 1, 2, 3, cols32, u32::MAX]);
+        let method = pick_str(rng, &SELECTION_METHODS_ALL);
+        check(&case, n_features, method, coverage);
+    }
+}
+
+fn sweep_seasonal_naive<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "seasonal_naive_forecast_series";
+    let check = |case: &SeriesCase, period: u32, horizon: u32, coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} period={period} horizon={horizon}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::seasonal_naive_forecast_series(&case.timestamps, &case.values, period, horizon),
+            Some(forecast_len128(horizon)),
+        );
+        if let Some(values) = output {
+            assert_forecast_metrics(export, &context, &values);
+        }
+    };
+    for case in pool {
+        for &period in &u32_param_pool(case.values.len()) {
+            for &horizon in &horizon_systematic() {
+                check(case, period, horizon, coverage);
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let period = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let horizon = pick_u32(rng, &horizon_pool(case.values.len()));
+        check(&case, period, horizon, coverage);
+    }
+}
+
+fn sweep_simple_exponential_smoothing<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "simple_exponential_smoothing_forecast_series";
+    let check = |case: &SeriesCase, horizon: u32, coverage: &mut Coverage| {
+        let context = format!("{export} case={} horizon={horizon}", case.label);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::simple_exponential_smoothing_forecast_series(
+                &case.timestamps,
+                &case.values,
+                horizon,
+            ),
+            Some(forecast_len128(horizon)),
+        );
+        if let Some(values) = output {
+            assert_forecast_metrics(export, &context, &values);
+        }
+    };
+    for case in pool {
+        for &horizon in &horizon_systematic() {
+            check(case, horizon, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let horizon = pick_u32(rng, &horizon_pool(case.values.len()));
+        check(&case, horizon, coverage);
+    }
+}
+
+fn sweep_holt<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage: &mut Coverage) {
+    let export = "holt_forecast_series";
+    let check = |case: &SeriesCase, horizon: u32, coverage: &mut Coverage| {
+        let context = format!("{export} case={} horizon={horizon}", case.label);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::holt_forecast_series(&case.timestamps, &case.values, horizon),
+            Some(forecast_len128(horizon)),
+        );
+        if let Some(values) = output {
+            assert_forecast_metrics(export, &context, &values);
+        }
+    };
+    for case in pool {
+        for &horizon in &horizon_systematic() {
+            check(case, horizon, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let horizon = pick_u32(rng, &horizon_pool(case.values.len()));
+        check(&case, horizon, coverage);
+    }
+}
+
+fn sweep_holt_winters<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "holt_winters_forecast_series";
+    let valid_models = ["additive", "multiplicative"];
+    let check = |case: &SeriesCase,
+                 period: u32,
+                 horizon: u32,
+                 model: &str,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} period={period} horizon={horizon} model={model:?}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::holt_winters_forecast_series(&case.timestamps, &case.values, period, horizon, model),
+            Some(forecast_len128(horizon)),
+        );
+        if let Some(values) = output {
+            assert_forecast_metrics(export, &context, &values);
+        }
+    };
+    for case in pool {
+        for &period in &u32_param_pool(case.values.len()) {
+            for &horizon in &horizon_systematic() {
+                for &model in &valid_models {
+                    check(case, period, horizon, model, coverage);
+                }
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let period = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let horizon = pick_u32(rng, &horizon_pool(case.values.len()));
+        let model = pick_str(rng, &SEASONAL_MODELS_ALL);
+        check(&case, period, horizon, model, coverage);
+    }
+}
+
+fn sweep_ar<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage: &mut Coverage) {
+    let export = "ar_forecast_series";
+    let check = |case: &SeriesCase, order: u32, horizon: u32, coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} order={order} horizon={horizon}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::ar_forecast_series(&case.timestamps, &case.values, order, horizon),
+            Some(forecast_len128(horizon)),
+        );
+        if let Some(values) = output {
+            assert_forecast_metrics(export, &context, &values);
+        }
+    };
+    for case in pool {
+        for &order in &u32_param_pool(case.values.len()) {
+            for &horizon in &horizon_systematic() {
+                check(case, order, horizon, coverage);
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let order = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let horizon = pick_u32(rng, &horizon_pool(case.values.len()));
+        check(&case, order, horizon, coverage);
+    }
+}
+
+/// Inclusive forecast-cap boundary: `horizon == MAX_FORECAST_POINTS`
+/// must succeed (the validator is shared by every forecast export;
+/// the two cheapest producers prove the inclusive side here, while
+/// `MAX + 1` and `u32::MAX` error cases cover all five).
+fn sweep_forecast_cap_boundary<A: SweepApi>(coverage: &mut Coverage) {
+    let case = series_case(
+        "cap-boundary",
+        vec![0, 1_000, 2_000, 3_000],
+        vec![1.0, 2.0, 3.0, 4.0],
+    );
+    let horizon = u32::try_from(MAX_FORECAST_POINTS).unwrap_or(u32::MAX);
+    let naive_context = format!(
+        "seasonal_naive_forecast_series cap case={} horizon={horizon}",
+        case.label
+    );
+    let naive = check_vec(
+        coverage,
+        "seasonal_naive_forecast_series",
+        &naive_context,
+        A::seasonal_naive_forecast_series(&case.timestamps, &case.values, 2, horizon),
+        Some(forecast_len128(horizon)),
+    );
+    assert!(
+        naive.is_some(),
+        "{naive_context}: horizon == MAX_FORECAST_POINTS must be accepted"
+    );
+    let ses_context = format!(
+        "simple_exponential_smoothing_forecast_series cap case={} horizon={horizon}",
+        case.label
+    );
+    let ses = check_vec(
+        coverage,
+        "simple_exponential_smoothing_forecast_series",
+        &ses_context,
+        A::simple_exponential_smoothing_forecast_series(&case.timestamps, &case.values, horizon),
+        Some(forecast_len128(horizon)),
+    );
+    assert!(
+        ses.is_some(),
+        "{ses_context}: horizon == MAX_FORECAST_POINTS must be accepted"
+    );
+}
+
+/// Run the whole sweep against one boundary implementation and
+/// return its coverage ledger.
+fn run_boundary_sweep<A: SweepApi>() -> Coverage {
+    let mut rng = XorShift64Star::new(SWEEP_SEED);
+    let mut coverage = Coverage::default();
+    let pool = series_pool();
+    sweep_crate_version(&mut coverage);
+    sweep_placeholder_summary::<A>(&mut rng, &pool, &mut coverage);
+    sweep_placeholder_mean::<A>(&mut rng, &pool, &mut coverage);
+    sweep_placeholder_count_in_window::<A>(&mut rng, &pool, &mut coverage);
+    sweep_largest_gap_ms::<A>(&mut rng, &pool, &mut coverage);
+    sweep_count_gaps_over_ms::<A>(&mut rng, &pool, &mut coverage);
+    sweep_rolling_mean::<A>(&mut rng, &pool, &mut coverage);
+    sweep_downsample::<A>(&mut rng, &pool, &mut coverage);
+    sweep_upsample::<A>(&mut rng, &pool, &mut coverage);
+    sweep_descriptive_stats::<A>(&mut rng, &pool, &mut coverage);
+    sweep_rolling_std::<A>(&mut rng, &pool, &mut coverage);
+    sweep_autocorrelation::<A>(&mut rng, &pool, &mut coverage);
+    sweep_partial_autocorrelation::<A>(&mut rng, &pool, &mut coverage);
+    sweep_augmented_dickey_fuller::<A>(&mut rng, &pool, &mut coverage);
+    sweep_seasonal_decompose::<A>(&mut rng, &pool, &mut coverage);
+    sweep_lag_features::<A>(&mut rng, &pool, &mut coverage);
+    sweep_differenced::<A>(&mut rng, &pool, &mut coverage);
+    sweep_rolling_features::<A>(&mut rng, &pool, &mut coverage);
+    sweep_dominant_fft::<A>(&mut rng, &pool, &mut coverage);
+    sweep_feature_selection::<A>(&mut rng, &mut coverage);
+    sweep_seasonal_naive::<A>(&mut rng, &pool, &mut coverage);
+    sweep_simple_exponential_smoothing::<A>(&mut rng, &pool, &mut coverage);
+    sweep_holt::<A>(&mut rng, &pool, &mut coverage);
+    sweep_holt_winters::<A>(&mut rng, &pool, &mut coverage);
+    sweep_ar::<A>(&mut rng, &pool, &mut coverage);
+    sweep_forecast_cap_boundary::<A>(&mut coverage);
+    coverage
+}
+
+#[test]
+fn boundary_sweep_never_panics_native() {
+    let coverage = run_boundary_sweep::<NativeSweep>();
+    coverage.assert_non_vacuous();
+}
+
+#[wasm_bindgen_test]
+fn boundary_sweep_never_panics_wasm() {
+    let coverage = run_boundary_sweep::<ExportedSweep>();
+    coverage.assert_non_vacuous();
+}

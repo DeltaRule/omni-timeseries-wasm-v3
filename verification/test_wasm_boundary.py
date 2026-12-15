@@ -20,6 +20,7 @@ CARGO_TOML = (ROOT / "Cargo.toml").read_text()
 LIB_RS = (ROOT / "src" / "lib.rs").read_text()
 README = (ROOT / "README.md").read_text()
 JS_EXAMPLE = ROOT / "examples" / "node_placeholder.cjs"
+SWEEP_RS = ROOT / "src" / "boundary_sweep_tests.rs"
 
 
 def load_release_checker():
@@ -199,6 +200,63 @@ def test_js_example_calls_exports_end_to_end():
     # The catchable-error path is demonstrated, not just the happy path.
     assert "assert.throws" in script
     assert "empty input" in script
+
+
+def test_boundary_sweep_covers_every_export_deterministically():
+    # The seeded boundary sweep (src/boundary_sweep_tests.rs) proves
+    # the never-panic/finite-or-error contract at runtime; this
+    # static guard keeps it wired into both test pipelines and
+    # covering all 25 exports so it cannot silently shrink away.
+    assert SWEEP_RS.is_file(), "src/boundary_sweep_tests.rs is missing"
+    sweep = SWEEP_RS.read_text()
+    assert "mod boundary_sweep_tests;" in LIB_RS
+    # Fixed-seed generator in test code (no new dependency).
+    assert "SWEEP_SEED" in sweep
+    assert "struct XorShift64Star" in sweep
+    # Runs natively and under `wasm-pack test --node`.
+    assert "#[test]" in sweep
+    assert "#[wasm_bindgen_test]" in sweep
+    # Both outcomes were exercised for every fallible export.
+    assert "assert_non_vacuous" in sweep
+    for name in [
+        "crate_version",
+        "placeholder_summary",
+        "placeholder_mean",
+        "placeholder_count_in_window",
+        "largest_gap_ms",
+        "count_gaps_over_ms",
+        "rolling_mean_series",
+        "downsample_series",
+        "upsample_series_linear",
+        "descriptive_stats_series",
+        "rolling_std_series",
+        "autocorrelation_series",
+        "partial_autocorrelation_series",
+        "augmented_dickey_fuller_series",
+        "seasonal_decompose_series",
+        "lag_features_series",
+        "differenced_series",
+        "rolling_features_series",
+        "dominant_fft_series",
+        "feature_selection_series",
+        "seasonal_naive_forecast_series",
+        "simple_exponential_smoothing_forecast_series",
+        "holt_forecast_series",
+        "holt_winters_forecast_series",
+        "ar_forecast_series",
+    ]:
+        assert name in sweep, name
+    # Adversarial corners the sweep must keep generating.
+    for marker in [
+        "i64::MIN",
+        "i64::MAX",
+        "u32::MAX",
+        "f64::NAN",
+        "f64::INFINITY",
+        "1e308",
+        "-0.0",
+    ]:
+        assert marker in sweep, marker
 
 
 def test_readme_documents_pipelines_and_release_size():

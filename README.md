@@ -424,7 +424,17 @@ versions, and recorded image sizes.
 Native (through the `rlib`) and WASM-under-Node pipelines — both must
 pass; the native tests cover the private logic directly, the
 `wasm-pack test --node` tests (`#[wasm_bindgen_test]`) cover the exported
-boundary inside WASM:
+boundary inside WASM. Both pipelines also run the deterministic
+boundary sweep (`src/boundary_sweep_tests.rs`): a fixed-seed
+(xorshift64*, test code only — no new dependency) property-style
+sweep of adversarial shapes and parameters (lengths 0/1/2 and
+boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
+constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
+`u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
+all 25 exports — over 20,000 calls asserting `Ok` with
+documented-shape finite outputs or a catchable `Err`, never a
+panic — plus a coverage ledger requiring both outcomes per
+fallible export:
 
 ```sh
 cargo fmt --all --check

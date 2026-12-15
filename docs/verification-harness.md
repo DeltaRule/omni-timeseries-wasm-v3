@@ -305,10 +305,10 @@ the golden tests themselves and is not re-aggregated into the report.
 
 | Command | What it proves | Typical time |
 | --- | --- | --- |
-| `cargo test --locked` | Native golden cases at 1e-8 + provenance record + parity-report freshness | a few seconds after first build |
+| `cargo test --locked` | Native golden cases at 1e-8 + provenance record + parity-report freshness + boundary sweep | a few seconds after first build |
 | `cargo test --locked generate_parity_report -- --ignored --nocapture` | Regenerate `docs/parity-report.{json,md}` (review the diff; commit both files) | ~1 s after build |
 | `python3 -m pytest verification/test_documentation.py -q` | Documentation completeness (exports everywhere, goals/quickstart/unsupported/deviations/licences, parity JSON↔MD) | <1 s |
-| `wasm-pack test --node` | WASM golden cases at 1e-6 (fixtures embedded, no network) | ~40 s first compile, seconds after |
+| `wasm-pack test --node` | WASM golden cases at 1e-6 (fixtures embedded, no network) + boundary sweep over the real exports | ~40 s first compile, seconds after |
 | `python3 -m pytest verification/test_golden_fixtures.py -q` | Fixture integrity, provenance, seeded-series pin, independent recomputation (incl. statsmodels smoother/ARIMA fits) | ~4 s |
 | `python3 -m pytest verification/ -q` | Whole Python suite (includes the above) — the pre-push hook | a few seconds |
 | `python3 -m pytest verification/test_release_artefact_check.py -q` | Release-artefact gate logic: record parsing (README/DOCKER agreement), measuring/verification, and the script end-to-end against stub `wasm-pack`/`node` (no toolchain) | <1 s |
@@ -323,6 +323,21 @@ tests; the pre-push `wasm-pack-test`, `release-artefact-check`, and
 Python sides. The fast cargo hooks carry `--locked`, matching the
 commands documented above and in `README.md`. There is intentionally
 no CI/CD anywhere in this repository.
+
+Both Rust pipelines above also run the deterministic boundary
+sweep (`src/boundary_sweep_tests.rs`, part of `cargo test --locked`
+and `wasm-pack test --node`): a fixed-seed xorshift64* generator
+plus a systematic adversarial table drive every export with
+boundary shapes/parameters (empty/singleton series, duplicate and
+unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/constant values,
+lag/period/order/horizon at `0`/`1`/`n-1`/`n`/`u32::MAX`,
+window/step/bounds at `i64::MIN`/`i64::MAX`), asserting
+documented-shape finite `Ok` outputs or catchable `Err` values —
+never a panic — and requiring both outcomes per fallible export.
+Native runs the internal `compute_*` layer (exported wrappers
+cannot construct `JsValue` errors off-WASM); WASM runs the real
+exports. A static guard in `verification/test_wasm_boundary.py`
+keeps the sweep wired into both pipelines.
 
 The release-artefact record (size/SHA-256 in `README.md` and
 `DOCKER.md`) has the same freshness workflow as the parity report:
