@@ -808,6 +808,35 @@ def test_drop_in_csv_pipeline_is_wired_to_the_real_exports():
     assert "onDrop" in app and 'type="file"' in app
 
 
+def test_review_fixes_main_landmark_iso_period_zones_and_fresh_deps():
+    # Page semantics: the content lives in a <main> landmark.
+    app = (SITE / "src" / "App.tsx").read_text()
+    assert "<main>" in app and "</main>" in app
+    # Load-timing-independent ISO parsing: dropped files await the
+    # WASM module and always parse ISO through its export; the CSV
+    # parser's own fallback is deterministic UTC, never Date.parse.
+    assert "await loadWasmOnce()" in app
+    assert "wasm ? (s) => wasm.iso_timestamp_to_epoch_ms(s) : undefined" not in app
+    csv_src = (SITE / "src" / "lib" / "csv.ts").read_text()
+    assert "Date.parse(" not in csv_src
+    # Constant/exact-trend series have no detected seasonal period.
+    pipeline_src = (SITE / "src" / "lib" / "pipeline.ts").read_text()
+    assert re.search(
+        r"export function estimatePeriod\(.*?\)\s*:\s*number \| null",
+        pipeline_src,
+        re.DOTALL,
+    )
+    assert "hasDetectableVariation" in pipeline_src
+    # tryZones retries only zone-availability failures.
+    showcase_src = (SITE / "src" / "lib" / "showcase.ts").read_text()
+    assert '"UNKNOWN_TIME_ZONE"' in showcase_src
+    # Dependencies are reinstalled from the lockfile on every build:
+    # no "install only if node_modules is missing" stale-tree guard.
+    build = (SITE / "build.sh").read_text()
+    assert "[ ! -d site/node_modules ]" not in build
+    assert "\nnpm --prefix site ci\n" in build
+
+
 def test_readme_documents_the_site_without_claiming_pages_is_enabled():
     for marker in [
         "GitHub Pages-ready site",

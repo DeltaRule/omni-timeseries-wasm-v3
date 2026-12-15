@@ -8,8 +8,11 @@
 # Steps: compile the WASM web package into site/public/wasm/, copy the
 # existing fixture datasets into site/public/data/, verify every WASM
 # export is called from the site (site/scripts/check-wasm-coverage.mjs),
-# install the pinned npm dependencies on first run (npm ci), run the
-# site unit tests, type-check, and build with Vite into site/dist/.
+# reinstall the pinned npm dependencies from the lockfile (npm ci —
+# unconditionally, on every build, so a node_modules/ left over from an
+# older package-lock.json can never silently satisfy a later build),
+# run the site unit tests, type-check, and build with Vite into
+# site/dist/.
 # site/dist/ is the self-contained directory that could be hosted as a
 # GitHub Pages site — this script does NOT enable GitHub Pages and
 # adds no Pages workflow (see site/README.md); dist/, node_modules/,
@@ -23,9 +26,12 @@ wasm-pack build --release --locked --target web --out-dir site/public/wasm
 node site/scripts/prepare-data.mjs
 node site/scripts/check-wasm-coverage.mjs
 
-if [ ! -d site/node_modules ]; then
-  npm --prefix site ci
-fi
+# Always reinstall from the lockfile: `npm ci` deletes any existing
+# node_modules/ first, so dependencies can never go stale relative to
+# site/package-lock.json (the previous "install only if missing"
+# guard let a lockfile change pass the pre-commit build against the
+# old dependency tree).
+npm --prefix site ci
 
 npm --prefix site test
 npm --prefix site run build

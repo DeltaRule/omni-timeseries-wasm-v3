@@ -13,9 +13,16 @@
 // Timestamp cells may be decimal epoch milliseconds (the crate's axis),
 // decimal epoch seconds when the header says so (fractional seconds
 // such as `1700000000.5` convert to the nearest millisecond), or ISO
-// date/date-time text — parsed through the WASM `iso_timestamp_to_epoch_ms` export when
-// the module is loaded (the caller injects it), falling back to
-// `Date.parse`. Seconds headers are recognised explicitly: a known
+// date/date-time text — parsed through the WASM
+// `iso_timestamp_to_epoch_ms` export when the caller injects it (the
+// page always does: it awaits the module before parsing a dropped
+// file). When no parser is injected (unit tests, direct API use) the
+// fallback below is a deterministic UTC parser mirroring the WASM
+// subset exactly — never the host `Date.parse`, whose reading of
+// naive date-times depends on the host timezone, so an ISO result can
+// never depend on load timing or machine locale. Slash-form dates
+// (`2024/01/01`) are rejected in both paths: the WASM parser requires
+// hyphenated `YYYY-MM-DD`. Seconds headers are recognised explicitly: a known
 // timestamp stem (`timestamp`, `epoch`, `time`, `unix_timestamp`, ...)
 // with a `_s`/`_second(s)`/`_sec(s)` suffix (`timestamp_s`,
 // `epoch_seconds`, `unix_seconds`, ...). An arbitrary first-column header
@@ -284,7 +291,83 @@ function parseDecimalTimestampToMs(
 }
 
 function isIsoLikeDate(text: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}.*)?$/.test(text) || /^\d{4}\/\d{2}\/\d{2}$/.test(text);
+  return /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}.*)?$/.test(text);
+}
+
+const ISO_FALLBACK_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2}|[+-]\d{4})?)?$/;
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    return isLeapYear(year) ? 29 : 28;
+  }
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
+
+/** Days from civil date to epoch day (1970-01-01 = 0), Howard Hinnant's algorithm. */
+function daysFromCivil(year: number, month: number, day: number): number {
+  const shiftedYear = month <= 2 ? year - 1 : year;
+  const era = Math.floor(shiftedYear / 400);
+  const yearOfEra = shiftedYear - era * 400;
+  const monthPrime = month > 2 ? month - 3 : month + 9;
+  const dayOfYear = Math.floor((153 * monthPrime + 2) / 5) + day - 1;
+  const dayOfEra =
+    yearOfEra * 365 +
+    Math.floor(yearOfEra / 4) -
+    Math.floor(yearOfEra / 100) +
+    dayOfYear;
+  return era * 146097 + dayOfEra - 719468;
+}
+
+/**
+ * Deterministic UTC fallback for ISO text when no WASM parser is
+ * injected: the same documented subset the WASM export accepts
+ * (`YYYY-MM-DD` optionally followed by `[T ]HH:MM[:SS[.fff]]` and an
+ * optional `Z` or `±HH:MM`/`±HHMM` offset; a text without an offset is
+ * read as UTC; leap second 60 and fractional seconds beyond
+ * millisecond precision are rejected). Returns `null` for anything
+ * outside that subset or with out-of-range components. Hand-rolled
+ * epoch-day arithmetic (no `Date.parse`/`Date.UTC`) so the result is
+ * identical on every host and at every load moment.
+ */
+function parseIsoTimestampUtcFallback(text: string): bigint | null {
+  const match = ISO_FALLBACK_RE.exec(text.trim());
+  if (!match) {
+    return null;
+  }
+  const year = Number(match[1] as string);
+  const month = Number(match[2] as string);
+  const day = Number(match[3] as string);
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) {
+    return null;
+  }
+  const hour = match[4] !== undefined ? Number(match[4]) : 0;
+  const minute = match[5] !== undefined ? Number(match[5]) : 0;
+  const second = match[6] !== undefined ? Number(match[6]) : 0;
+  if (hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const millisecond =
+    match[7] !== undefined ? Number((match[7] as string).padEnd(3, "0")) : 0;
+  let offsetMs = 0n;
+  const offsetText = match[8];
+  if (offsetText !== undefined && offsetText !== "Z") {
+    const sign = offsetText.startsWith("-") ? -1n : 1n;
+    const digits = offsetText.slice(1).replace(":", "");
+    const offsetHour = Number(digits.slice(0, 2));
+    const offsetMinute = Number(digits.slice(2, 4));
+    if (offsetHour > 23 || offsetMinute > 59) {
+      return null;
+    }
+    offsetMs =
+      sign * BigInt(offsetHour * 60 + offsetMinute) * 60_000n;
+  }
+  const msOfDay = BigInt(((hour * 60 + minute) * 60 + second) * 1000 + millisecond);
+  return BigInt(daysFromCivil(year, month, day)) * 86_400_000n + msOfDay - offsetMs;
 }
 
 function parseTimestampCell(
@@ -318,9 +401,13 @@ function parseTimestampCell(
       // propagate with the line number attached by the caller.
       return isoToEpochMs(text);
     }
-    const parsed = Date.parse(text);
-    if (!Number.isNaN(parsed)) {
-      return BigInt(Math.trunc(parsed));
+    // No injected parser: deterministic UTC fallback mirroring the
+    // WASM subset (never host `Date.parse`, whose naive-datetime
+    // reading depends on the host timezone and would make the result
+    // depend on whether the WASM module had loaded yet).
+    const parsed = parseIsoTimestampUtcFallback(text);
+    if (parsed !== null) {
+      return parsed;
     }
   }
   throw new Error(

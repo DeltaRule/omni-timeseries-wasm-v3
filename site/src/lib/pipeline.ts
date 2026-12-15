@@ -434,22 +434,76 @@ interface DominantFftCandidate {
   bin: number | null;
 }
 
+/**
+ * Whether `residuals` still carry variation clearly above rounding
+ * noise, relative to the RMS variation of the series they were
+ * detrended from (`reference`). A constant series detrends to exact
+ * zeros and an exact linear/quadratic/cubic/log-linear trend
+ * detrends (in f64) to residuals ~1e-13× the series scale: in both
+ * cases there is no seasonal signal left to measure, and running the
+ * FFT over the rounding noise would invent a spurious period from
+ * whichever bin the noise lands in. The 1e-9 relative threshold sits
+ * orders of magnitude above that noise yet far below any seasonal
+ * amplitude representable in the input text.
+ */
+export function hasDetectableVariation(
+  residuals: ArrayLike<number>,
+  reference: ArrayLike<number>,
+): boolean {
+  const centredRms = (xs: ArrayLike<number>): number => {
+    if (xs.length === 0) {
+      return 0;
+    }
+    let sum = 0;
+    for (let i = 0; i < xs.length; i += 1) {
+      sum += xs[i] as number;
+    }
+    const mean = sum / xs.length;
+    let squares = 0;
+    for (let i = 0; i < xs.length; i += 1) {
+      const centred = (xs[i] as number) - mean;
+      squares += centred * centred;
+    }
+    return Math.sqrt(squares / xs.length);
+  };
+  const residualRms = centredRms(residuals);
+  if (!Number.isFinite(residualRms) || residualRms === 0) {
+    return false;
+  }
+  const referenceRms = centredRms(reference);
+  if (!Number.isFinite(referenceRms) || referenceRms === 0) {
+    // A constant reference detrends to (numerically) constant
+    // residuals: whatever tiny variation remains is detrending noise,
+    // not a signal.
+    return false;
+  }
+  return residualRms > 1e-9 * referenceRms;
+}
+
 function dominantFftCandidate(
   wasm: TimeSeriesWasm,
   timestamps: BigInt64Array,
   values: Float64Array,
+  reference: ArrayLike<number>,
 ): DominantFftCandidate | null {
+  if (!hasDetectableVariation(values, reference)) {
+    return null;
+  }
   try {
     const fft = wasm.dominant_fft_series(timestamps, values);
     const period = Math.round(fft[0] as number);
     if (!Number.isFinite(period) || period < 2) {
       return null;
     }
+    const power = fft[1] as number;
+    if (!Number.isFinite(power) || power <= 0) {
+      return null;
+    }
     const binRaw = fft[2] as number;
     const bin = Number.isFinite(binRaw) ? Math.round(binRaw) : null;
     return { period, bin };
   } catch {
-    // Constant/tiny series: caller keeps the documented fallback.
+    // FFT unavailable for this input (work cap, …): no candidate.
     return null;
   }
 }
@@ -460,6 +514,15 @@ function dominantFftCandidate(
  * the training slice cannot fit two cycles of (`trainCount / 2`).
  */
 export const MAX_SEASONAL_PERIOD = 366;
+
+/**
+ * Period substituted where an export *requires* a period argument
+ * (seasonal decomposition, seasonal-naive, Holt-Winters) but
+ * `estimatePeriod` detected none. It is a plumbing fallback only —
+ * the UI labels it as such; it is never presented as a detected
+ * seasonal period.
+ */
+export const FALLBACK_SEASONAL_PERIOD = 2;
 
 /**
  * A candidate "looks like trend leakage" when the winning FFT bin is
@@ -513,53 +576,75 @@ function mostFrequentPeriod(candidates: DominantFftCandidate[]): number | null {
  * candidate period across detrends is kept — this is what lets a
  * genuine long period (e.g. 52 for weekly data, whose every detrend
  * agrees on 52) survive instead of being clamped to 24.
+ *
+ * Returns `null` — no seasonal period was detected — when fewer than
+ * three samples are available, when a detrend explains the series
+ * essentially exactly so no variation remains to measure (a constant,
+ * linear, quadratic, cubic or log-linear series: earlier versions of
+ * this helper fell back to an invented period of 12, and the FFT over
+ * f64 rounding residuals invents one too; both are spurious), or when
+ * the FFT export itself is unavailable for this input. Callers that
+ * must pass a period to an export substitute
+ * `FALLBACK_SEASONAL_PERIOD` and label it as a fallback.
  */
 export function estimatePeriod(
   wasm: TimeSeriesWasm,
   timestamps: BigInt64Array,
   values: Float64Array,
   trainCount: number,
-): number {
-  let period = 12;
-  if (values.length >= 3) {
-    const linear = dominantFftCandidate(wasm, timestamps, detrendByIndex(values, 1));
-    if (linear !== null) {
-      period = linear.period;
-      if (looksLikeTrendLeakage(linear) && values.length >= 8) {
-        const candidates: DominantFftCandidate[] = [linear];
-        const retries: Float64Array[] = [detrendByIndex(values, 2)];
-        if (values.length >= 10) {
-          retries.push(detrendByIndex(values, 3));
-        }
-        if ([...values].every((value) => Number.isFinite(value) && value > 0)) {
-          retries.push(
-            detrendByIndex(
-              Float64Array.from(values, (value) => Math.log(value)),
-              1,
-            ),
-          );
-        }
-        let accepted: DominantFftCandidate | null = null;
-        for (const retryValues of retries) {
-          const candidate = dominantFftCandidate(wasm, timestamps, retryValues);
-          if (candidate === null) {
-            continue;
-          }
-          candidates.push(candidate);
-          if (!looksLikeTrendLeakage(candidate)) {
-            accepted = candidate;
-            break;
-          }
-        }
-        if (accepted !== null) {
-          period = accepted.period;
-        } else {
-          period = mostFrequentPeriod(candidates) ?? linear.period;
-        }
+): number | null {
+  if (values.length < 3) {
+    return null;
+  }
+  const linear = dominantFftCandidate(
+    wasm,
+    timestamps,
+    detrendByIndex(values, 1),
+    values,
+  );
+  if (linear === null) {
+    return null;
+  }
+  let period = linear.period;
+  if (looksLikeTrendLeakage(linear) && values.length >= 8) {
+    const candidates: DominantFftCandidate[] = [linear];
+    const retries: { residuals: Float64Array; reference: ArrayLike<number> }[] = [
+      { residuals: detrendByIndex(values, 2), reference: values },
+    ];
+    if (values.length >= 10) {
+      retries.push({ residuals: detrendByIndex(values, 3), reference: values });
+    }
+    if ([...values].every((value) => Number.isFinite(value) && value > 0)) {
+      const logs = Float64Array.from(values, (value) => Math.log(value));
+      retries.push({ residuals: detrendByIndex(logs, 1), reference: logs });
+    }
+    let accepted: DominantFftCandidate | null = null;
+    for (const retry of retries) {
+      if (!hasDetectableVariation(retry.residuals, retry.reference)) {
+        // This detrend explains the series essentially exactly: there
+        // is no seasonal signal, whatever earlier (leakage-won)
+        // candidates suggested.
+        return null;
+      }
+      const candidate = dominantFftCandidate(
+        wasm,
+        timestamps,
+        retry.residuals,
+        retry.reference,
+      );
+      if (candidate === null) {
+        continue;
+      }
+      candidates.push(candidate);
+      if (!looksLikeTrendLeakage(candidate)) {
+        accepted = candidate;
+        break;
       }
     }
-  } else {
-    period = dominantFftCandidate(wasm, timestamps, values)?.period ?? period;
+    period =
+      accepted !== null
+        ? accepted.period
+        : (mostFrequentPeriod(candidates) ?? linear.period);
   }
   period = Math.max(2, Math.min(period, MAX_SEASONAL_PERIOD));
   const maxFeasible = Math.max(2, Math.floor(trainCount / 2));
@@ -854,7 +939,14 @@ export function runFeatureRanking(
 
 export interface AnalysisBundle {
   clean: CleanSeries;
-  period: number;
+  /**
+   * Detected seasonal period in observations, or `null` when none was
+   * detected (constant/trend-only series, too few samples, FFT
+   * unavailable). Sections that require a period argument use
+   * `FALLBACK_SEASONAL_PERIOD` internally and say so; the UI never
+   * presents the fallback as a detected period.
+   */
+  period: number | null;
   /**
    * ADF lag actually used: the successful lag when the test ran
    * (possibly below the largest valid lag after a singular-design
@@ -961,6 +1053,7 @@ export function runAnalysisBundle(
   const windowMs = medianGap > 0n ? medianGap * 3n : 1n;
   const trainCount = forecastTrainCount(n);
   const period = estimatePeriod(wasm, timestamps, values, trainCount);
+  const effectivePeriod = period ?? FALLBACK_SEASONAL_PERIOD;
   const first = timestamps[0] as bigint;
   const last = timestamps[n - 1] as bigint;
   const mid = timestamps[Math.floor(n / 2)] as bigint;
@@ -1044,12 +1137,12 @@ export function runAnalysisBundle(
     rollingStd: attempt(() => [...wasm.rolling_std_series(timestamps, values, windowMs)]),
     differenced: attempt(() => [...wasm.differenced_series(timestamps, values, 1)]),
     seasonal: attempt(() => {
-      const raw = [...wasm.seasonal_decompose_series(timestamps, values, period, "additive")];
-      const filterLength = period % 2 === 0 ? period + 1 : period;
+      const raw = [...wasm.seasonal_decompose_series(timestamps, values, effectivePeriod, "additive")];
+      const filterLength = effectivePeriod % 2 === 0 ? effectivePeriod + 1 : effectivePeriod;
       const offset = Math.floor(filterLength / 2);
       const trendCount = n - filterLength + 1;
       return {
-        period,
+        period: effectivePeriod,
         seasonal: raw.slice(0, n),
         trend: raw.slice(n, n + trendCount),
         resid: raw.slice(n + trendCount, n + 2 * trendCount),
@@ -1094,7 +1187,7 @@ export function runAnalysisBundle(
     }),
     features: attempt(() => runFeatureRanking(wasm, timestamps, values, options.method)),
     forecast: attempt(() =>
-      runForecastModel(wasm, options.model, timestamps, values, period),
+      runForecastModel(wasm, options.model, timestamps, values, effectivePeriod),
     ),
   };
 }

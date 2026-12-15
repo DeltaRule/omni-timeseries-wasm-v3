@@ -183,9 +183,10 @@ repos:
       # GitHub-Pages-ready directory (site/dist/), so commits touching
       # it (or the WASM surface it showcases) rebuild it here — wasm-pack
       # web package, fixture-dataset preparation, coverage check, site
-      # unit tests, type-check and the Vite production build. First run
-      # on a machine installs the pinned dependencies with `npm ci`
-      # (site/package-lock.json). Unrelated commits never trigger it
+      # unit tests, type-check and the Vite production build. Every build
+      # reinstalls the pinned dependencies with `npm ci`
+      # (site/package-lock.json) — never reusing a stale node_modules/.
+      # Unrelated commits never trigger it
       # (see the `files:` filter).
       - id: site-build
         name: build GitHub Pages-ready site/ into site/dist/ (wasm-pack + Vite, slow-ish)

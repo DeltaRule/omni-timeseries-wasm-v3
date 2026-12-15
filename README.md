@@ -707,8 +707,10 @@ stdlib-only `site-wasm-coverage` hook
 entry or an actual call site under `site/src/`; the `site-build`
 hook (`sh site/build.sh`) auto-builds `site/dist/` — and runs the
 site's Vitest suite and type-check — whenever the site or the WASM
-surface changes (first run installs the pinned dependencies with
-`npm ci` from `site/package-lock.json`; `site/node_modules/`,
+surface changes (every build reinstalls the pinned dependencies with
+`npm ci` from `site/package-lock.json`, so a stale `site/node_modules/`
+can never satisfy a build after the lockfile changes;
+`site/node_modules/`,
 `site/dist/` and the copied datasets are gitignored). Manual
 equivalents: `npm --prefix site test`,
 `node --test site/scripts/check-wasm-coverage.test.mjs`,
@@ -998,7 +1000,7 @@ commit stays quick:
 | `cargo-doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` (rustdoc, warnings denied) |
 | `node-check-demo-test` | `node verification/check_javascript.mjs` — runs `node --check` on each changed JS/CJS/MJS file, then `node --test demo/demo.test.mjs` (Node >= 20 standard library only; no npm, no `package.json`. The web-glue harness `demo/demo.web.test.mjs` is syntax-checked here but executed only in the pre-push release gate below, which builds the web package it needs) |
 | `site-wasm-coverage` | `node site/scripts/check-wasm-coverage.mjs` — Node >= 20 stdlib only (no npm install); parses the `#[wasm_bindgen]` exports from `src/ffi.rs` and fails the commit if any export is missing from the site showcase registry (`site/src/lib/showcase.ts`) or has no actual `.<export>(` call site in non-test `site/src` sources |
-| `site-build` | `sh site/build.sh` — auto-builds the GitHub Pages-ready `site/dist/` (wasm-pack web package into `site/public/wasm/`, fixture-dataset preparation, the coverage check above, `npm ci` on first run from the pinned `site/package-lock.json`, the site Vitest suite, `tsc --noEmit`, and the Vite production build). `files:`-filtered to `site/`/`src/`/Cargo changes, so unrelated commits never trigger it |
+| `site-build` | `sh site/build.sh` — auto-builds the GitHub Pages-ready `site/dist/` (wasm-pack web package into `site/public/wasm/`, fixture-dataset preparation, the coverage check above, `npm ci` on every build from the pinned `site/package-lock.json` — never a stale `node_modules/` — the site Vitest suite, `tsc --noEmit`, and the Vite production build). `files:`-filtered to `site/`/`src/`/Cargo changes, so unrelated commits never trigger it |
 | `ruff-check`, `ruff-format` | Python lint (with `--fix`; `E4`/`E7`/`E9`/`F` plus bugbear `B`, pyupgrade `UP`, import-order `I` and security `S` — style families such as `PLR`/`SIM`/`RET` deliberately excluded; see `pyproject.toml`) and format for `verification/`, configured in `pyproject.toml` (`[tool.ruff]`, target `py313`) |
 | `mypy` | Python static type check for `verification/` (`python3 -m mypy verification/`), configured in `pyproject.toml` (`[tool.mypy]`, target `py313`, `ignore_missing_imports` for the stub-less scientific stack, `check_untyped_defs` so test-helper bodies are checked too). Pinned by the `mirrors-mypy` hook rev `v1.18.2` (`mypy==1.18.2`) in `.pre-commit-config.yaml` (the Ruff precedent; the hook installs its own pinned environment, so no host install is needed for the hook — for the manual command install `mypy==1.18.2` into the verification interpreter). Dev-only: not in `requirements-verification.txt`, not in the Docker `verify` image, and no CI/CD |
 

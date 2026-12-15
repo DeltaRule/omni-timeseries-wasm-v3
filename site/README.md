@@ -34,8 +34,9 @@ python3 -m http.server 8000 --directory site/dist   # serve the hostable directo
 site/scripts/prepare-data.mjs` (copies every existing
 `verification/fixtures/*.csv` into `site/public/data/` with a
 generated `datasets.json` manifest, plus the root `LICENSE`/`NOTICE`),
-`node site/scripts/check-wasm-coverage.mjs`, `npm ci` on first run
-(pinned by `site/package-lock.json`), the site unit tests
+`node site/scripts/check-wasm-coverage.mjs`, `npm ci` on every build
+(pinned by `site/package-lock.json`; unconditional, so a stale
+`node_modules/` from an older lockfile can never satisfy a build), the site unit tests
 (`npm test`, Vitest), the TypeScript type-check, and the Vite
 production build into `site/dist/`.
 
@@ -63,7 +64,9 @@ datasets are gitignored build output; regenerate them with
   `timestampSeconds`, `timestamp-seconds` and `epoch_time_s` classify
   the same way, and fractional seconds convert to the nearest
   millisecond — or ISO date/date-time text parsed through the
-  WASM `iso_timestamp_to_epoch_ms` export) plus one or more numeric
+  WASM `iso_timestamp_to_epoch_ms` export; a file dropped while the
+  module is still loading waits for it, so ISO results never depend
+  on load timing or host timezone) plus one or more numeric
   value columns. Rows may be unsorted, duplicated or contain missing
   markers (`NA`, empty cells): the pipeline sorts/de-duplicates
   explicitly through `sort_series`/`deduplicate_series` and fills
@@ -75,7 +78,10 @@ datasets are gitignored build output; regenerate them with
   rolling mean/std, ACF/PACF, seasonal decomposition (period from the
   dominant FFT bin of the *detrended* series — linear, then quadratic,
   cubic and log retries when a trend bin still wins — so
-  trend-dominated series report their true season), down/upsampling
+  trend-dominated series report their true season; constant and
+  exact-trend series report *no* detected period instead of an
+  invented one, with the minimal fallback period labelled wherever an
+  export requires one), down/upsampling
   (upsampled charts are labelled with their grid dates) and the
   inferred-grid
   resample; past-only lag
@@ -110,5 +116,5 @@ Two local hooks in the root `.pre-commit-config.yaml` (stage
 - `site-build` — `sh site/build.sh`: auto-builds the GitHub
   Pages-ready `site/dist/` (WASM package, dataset preparation,
   coverage check, Vitest suite, type-check, Vite build) whenever the
-  site or the WASM surface changes. First run installs the pinned
-  npm dependencies with `npm ci`.
+  site or the WASM surface changes. Every build reinstalls the pinned
+  npm dependencies with `npm ci` from the lockfile.

@@ -43,6 +43,7 @@ import { parseDroppedCsv, type ParsedCsv } from "@/lib/csv";
 import {
   ADF_LABELS,
   DESCRIPTIVE_LABELS,
+  FALLBACK_SEASONAL_PERIOD,
   FORECAST_MODEL_KEYS,
   FORECAST_MODEL_LABELS,
   cleanSeries,
@@ -170,7 +171,14 @@ function KeyValueTable({
 // wasm-bindgen web module twice.
 let wasmLoadPromise: Promise<LoadedWasm> | null = null;
 function loadWasmOnce(): Promise<LoadedWasm> {
-  wasmLoadPromise ??= loadWasm();
+  if (!wasmLoadPromise) {
+    wasmLoadPromise = loadWasm().catch((error: unknown) => {
+      // Do not cache a rejection forever: the next drop/select retries
+      // the load instead of failing every later attempt.
+      wasmLoadPromise = null;
+      throw error;
+    });
+  }
   return wasmLoadPromise;
 }
 
@@ -331,9 +339,17 @@ export default function App() {
     setParseError(null);
     try {
       const text = await file.text();
+      // Always parse ISO timestamps through the WASM export, even if
+      // the file is dropped while the module is still loading: await
+      // the (shared) load instead of falling back to a host parser
+      // whose naive-datetime reading depends on the machine timezone.
+      // The same CSV must give the same timestamps whenever it is
+      // dropped.
+      const loaded = await loadWasmOnce();
       const next = parseDroppedCsv(text, {
-        isoToEpochMs: wasm ? (s) => wasm.iso_timestamp_to_epoch_ms(s) : undefined,
+        isoToEpochMs: (s) => loaded.wasm.iso_timestamp_to_epoch_ms(s),
       });
+      setWasm(loaded.wasm);
       setParsed(next);
       setDroppedLabel(file.name);
       setDatasetKey("custom");
@@ -430,6 +446,7 @@ export default function App() {
         ) : null}
       </header>
 
+      <main>
       {/* Drop zone + dataset controls */}
       <Card
         className={
@@ -457,7 +474,10 @@ export default function App() {
             or <code>unix_seconds</code>);
             empty cells and <code>NA</code>/<code>NaN</code> become missing
             samples that the pipeline fills explicitly. Rows may be unsorted
-            or duplicated — cleaning is explicit, never silent.
+            or duplicated — cleaning is explicit, never silent. ISO text is
+            always parsed by the WASM export: a file dropped while the
+            module is still loading waits for it, so the same CSV gives
+            the same timestamps whenever it is dropped.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -598,7 +618,9 @@ export default function App() {
                   {formatInt(clean.rawRows)} rows → {formatInt(clean.values.length)} cleaned samples
                 </Badge>
                 <Badge variant="secondary">
-                  seasonal period ≈ {bundle.period} (dominant FFT of the detrended series)
+                  {bundle.period !== null
+                    ? `seasonal period ≈ ${bundle.period} (dominant FFT of the detrended series)`
+                    : `no seasonal period detected (constant/trend-only series; fallback period ${FALLBACK_SEASONAL_PERIOD} used only where an export requires one)`}
                 </Badge>
                 {clean.missingFilledBy ? (
                   <Badge variant="secondary">missing filled by {clean.missingFilledBy}</Badge>
@@ -739,7 +761,11 @@ export default function App() {
 
               <SectionCard
                 title="Seasonal decomposition"
-                description={`seasonal_decompose_series (additive, period ${bundle.period}): trend and seasonal components.`}
+                description={
+                  bundle.period !== null
+                    ? `seasonal_decompose_series (additive, period ${bundle.period}): trend and seasonal components.`
+                    : `seasonal_decompose_series (additive, fallback period ${FALLBACK_SEASONAL_PERIOD} — no seasonal period detected): trend and seasonal components.`
+                }
                 section={bundle.seasonal}
               >
                 {(value) => (
@@ -814,7 +840,11 @@ export default function App() {
                   <div className="space-y-4">
                     <p className="text-sm text-muted-foreground">
                       {value.label}: {value.forecasts.length}-step forecast from the
-                      first {value.trainCount} samples (seasonal period ≈ {bundle.period}).
+                      first {value.trainCount} samples (
+                      {bundle.period !== null
+                        ? `seasonal period ≈ ${bundle.period}`
+                        : `no seasonal period detected, fallback period ${FALLBACK_SEASONAL_PERIOD}`}
+                      ).
                     </p>
                     <Table>
                       <TableHeader>
@@ -1082,6 +1112,7 @@ export default function App() {
           </CardContent>
         </Card>
       )}
+      </main>
 
       <footer className="mt-10 border-t pt-4 text-xs text-muted-foreground">
         <p>

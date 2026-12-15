@@ -7,6 +7,7 @@ import {
   makeShowcaseContext,
   runShowcase,
   summarizeArray,
+  tryZones,
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -378,6 +379,63 @@ describe("showcase registry", () => {
     const labels = result?.series?.[0]?.data.map((p) => p.label) ?? [];
     expect(labels[0]).toBe("2024-01-01 00:00");
     expect(labels[1]).toBe("2024-01-01 01:00");
+  });
+
+  it("tryZones does not mask a non-zone error behind another zone", () => {
+    // Regression: tryZones used to swallow the UTC error and retry in
+    // later zones, so an irregular-in-UTC axis quietly succeeded (or
+    // failed with a different zone's error) elsewhere. Only a
+    // zone-availability error may trigger a retry.
+    const seen: string[] = [];
+    expect(() =>
+      tryZones((zone) => {
+        seen.push(zone);
+        if (zone === "UTC") {
+          throw new Error("[IRREGULAR_FREQUENCY] irregular axis in UTC");
+        }
+        return "MS";
+      }),
+    ).toThrow(/IRREGULAR_FREQUENCY/);
+    expect(seen).toEqual(["UTC"]);
+  });
+
+  it("tryZones retries only on UNKNOWN_TIME_ZONE and otherwise throws the first error", () => {
+    const seen: string[] = [];
+    const retried = tryZones((zone) => {
+      seen.push(zone);
+      if (zone === "UTC") {
+        throw new Error("[UNKNOWN_TIME_ZONE] no such zone");
+      }
+      return `in ${zone}`;
+    });
+    expect(retried).toEqual({ value: "in America/New_York", zone: "America/New_York" });
+    expect(seen).toEqual(["UTC", "America/New_York"]);
+
+    const zones: string[] = [];
+    expect(() =>
+      tryZones((zone) => {
+        zones.push(zone);
+        throw new Error(`[UNKNOWN_TIME_ZONE] unknown ${zone}`);
+      }),
+    ).toThrow(/unknown UTC/); // first zone's error, not the last
+    expect(zones).toEqual(["UTC", "America/New_York", "Europe/London"]);
+  });
+
+  it("a linear series gets a null showcase period, labelled as a fallback where used", () => {
+    // sampleClean is an exact linear series (100 + 3i): linear
+    // detrending leaves only rounding noise, so no period may be
+    // presented as detected. Runners that require one use the
+    // labelled fallback instead of an invented 12.
+    const clean = sampleClean(30);
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    expect(ctx.period).toBeNull();
+    const results = runShowcase(ctx);
+    const seasonal = results.find((r) => r.name === "seasonal_decompose_series");
+    expect(seasonal?.status).toBe("ok");
+    expect(seasonal?.summary).toContain("no seasonal period detected");
+    const naive = results.find((r) => r.name === "seasonal_naive_forecast_series");
+    expect(naive?.status).toBe("ok");
+    expect(naive?.summary).toContain("no seasonal period detected");
   });
 
   it("turns a throwing export into a coded error card, not a crash", () => {

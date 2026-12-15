@@ -13,6 +13,7 @@
 // card shows the caught code, which is itself the demonstration that
 // the boundary returns Result rather than aborting.
 import {
+  FALLBACK_SEASONAL_PERIOD,
   arForecastWithFallback,
   arOrderForTrainCount,
   bucketStartTimestamps,
@@ -50,7 +51,8 @@ export interface ShowcaseContext {
   timestamps: BigInt64Array;
   values: Float64Array;
   clean: CleanSeries;
-  period: number;
+  /** Detected seasonal period, or null when none was detected. */
+  period: number | null;
   medianGap: bigint;
 }
 
@@ -210,18 +212,47 @@ function twoSeries(ctx: ShowcaseContext): {
   };
 }
 
-function tryZones<T>(
+/**
+ * Call `call` in UTC, retrying another zone only when the failure is
+ * about the zone itself (`[UNKNOWN_TIME_ZONE]`). Any other error
+ * (irregular frequency, out-of-range timestamp, …) propagates
+ * immediately from the first call: retrying in later zones and
+ * surfacing only the last zone's result/error would mask the real
+ * failure — e.g. an axis that is irregular in UTC must report its
+ * `[IRREGULAR_FREQUENCY]` error, not quietly succeed (or fail
+ * differently) in Europe/London. If every zone is unknown, the
+ * *first* zone's error is thrown, not the last.
+ */
+export function tryZones<T>(
   call: (zone: string) => T,
 ): { value: T; zone: string } {
-  let lastError: unknown = null;
+  let firstError: unknown = null;
+  let sawError = false;
   for (const zone of ["UTC", "America/New_York", "Europe/London"]) {
     try {
       return { value: call(zone), zone };
     } catch (error) {
-      lastError = error;
+      if (!sawError) {
+        firstError = error;
+        sawError = true;
+      }
+      if (extractErrorCode(errorMessage(error)) !== "UNKNOWN_TIME_ZONE") {
+        throw error;
+      }
     }
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  throw firstError instanceof Error ? firstError : new Error(String(firstError));
+}
+
+/** Period actually passed to period-requiring exports for this context. */
+function effectivePeriod(ctx: ShowcaseContext): number {
+  return ctx.period ?? FALLBACK_SEASONAL_PERIOD;
+}
+
+function periodNote(ctx: ShowcaseContext): string {
+  return ctx.period === null
+    ? ` (fallback period ${FALLBACK_SEASONAL_PERIOD}: no seasonal period detected)`
+    : ` (period ${ctx.period})`;
 }
 
 function forecastSlice(ctx: ShowcaseContext, horizon = 12): {
@@ -513,13 +544,14 @@ export const SHOWCASE: ShowcaseEntry[] = [
     family: "Statistics & decomposition",
     blurb: "Classical additive decomposition at the estimated period.",
     run: (ctx) => {
-      const raw = [...ctx.wasm.seasonal_decompose_series(ctx.timestamps, ctx.values, ctx.period, "additive")];
+      const period = effectivePeriod(ctx);
+      const raw = [...ctx.wasm.seasonal_decompose_series(ctx.timestamps, ctx.values, period, "additive")];
       const n = ctx.values.length;
-      const filterLength = ctx.period % 2 === 0 ? ctx.period + 1 : ctx.period;
+      const filterLength = period % 2 === 0 ? period + 1 : period;
       const offset = Math.floor(filterLength / 2);
       const trend = raw.slice(n, n + (n - filterLength + 1));
       return {
-        summary: `period=${ctx.period}; trend/resid start at index ${offset} (statsmodels NaN edges omitted)`,
+        summary: `period=${period}${periodNote(ctx)}; trend/resid start at index ${offset} (statsmodels NaN edges omitted)`,
         series: [
           series("trend", trend, [...ctx.timestamps], offset),
           series("seasonal", raw.slice(0, n), [...ctx.timestamps]),
@@ -633,8 +665,8 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Seasonal-naive 12-step forecast fitted on the 80% train slice.",
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const raw = [...ctx.wasm.seasonal_naive_forecast_series(slice.trainTimestamps, slice.trainValues, ctx.period, slice.horizon)];
-      return { summary: forecastSummary(raw, slice.horizon) };
+      const raw = [...ctx.wasm.seasonal_naive_forecast_series(slice.trainTimestamps, slice.trainValues, effectivePeriod(ctx), slice.horizon)];
+      return { summary: `${forecastSummary(raw, slice.horizon)}; seasonal-naive period${periodNote(ctx)}` };
     },
   },
   {
@@ -663,8 +695,8 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Holt-Winters additive 12-step forecast on the train slice.",
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const raw = [...ctx.wasm.holt_winters_forecast_series(slice.trainTimestamps, slice.trainValues, ctx.period, slice.horizon, "additive")];
-      return { summary: forecastSummary(raw, slice.horizon) };
+      const raw = [...ctx.wasm.holt_winters_forecast_series(slice.trainTimestamps, slice.trainValues, effectivePeriod(ctx), slice.horizon, "additive")];
+      return { summary: `${forecastSummary(raw, slice.horizon)}; Holt-Winters period${periodNote(ctx)}` };
     },
   },
   {

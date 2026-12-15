@@ -34,6 +34,51 @@ describe("parseDroppedCsv", () => {
     expect(parsed.timestamps[0]).toBe(BigInt(Date.UTC(2024, 0, 1)));
   });
 
+  it("parses ISO timestamps deterministically as UTC without an injected parser", () => {
+    // Regression (load-timing): the fallback used to be host
+    // `Date.parse`, which reads a naive date-time in the *local*
+    // timezone — the same CSV parsed before the WASM module loaded
+    // gave different timestamps than after. The fallback now mirrors
+    // the WASM subset in UTC, on every host.
+    const cases: [string, bigint][] = [
+      ["2024-01-01", BigInt(Date.UTC(2024, 0, 1))],
+      ["2024-01-01T12:30:45", BigInt(Date.UTC(2024, 0, 1, 12, 30, 45))],
+      ["2024-01-01 12:30", BigInt(Date.UTC(2024, 0, 1, 12, 30))],
+      ["2024-01-01T12:30:45.25Z", BigInt(Date.UTC(2024, 0, 1, 12, 30, 45, 250))],
+      ["2024-01-01T12:00:00+02:00", BigInt(Date.UTC(2024, 0, 1, 10))],
+      ["2024-01-01T12:00:00-0530", BigInt(Date.UTC(2024, 0, 1, 17, 30))],
+      ["2024-02-29", BigInt(Date.UTC(2024, 1, 29))], // leap day
+      ["0001-01-01", -62135596800000n],
+    ];
+    for (const [cell, expected] of cases) {
+      const parsed = parseDroppedCsv(`date,value\n${cell},1\n`);
+      expect(parsed.timestamps, cell).toEqual([expected]);
+    }
+    // The injected-parser path must agree for the same texts.
+    for (const [cell, expected] of cases) {
+      const parsed = parseDroppedCsv(`date,value\n${cell},1\n`, {
+        isoToEpochMs: () => expected,
+      });
+      expect(parsed.timestamps, cell).toEqual([expected]);
+    }
+  });
+
+  it("rejects ISO texts the WASM parser rejects, even without an injected parser", () => {
+    for (const cell of [
+      "2023-02-29", // not a leap year
+      "2024-02-30",
+      "2024-13-01",
+      "2024-01-01T24:00:00",
+      "2016-12-31T23:59:60Z", // leap second: no epoch-ms value
+      "2024-01-01T12:00:00.1234Z", // sub-millisecond fraction
+      "2024/01/01", // slash form: WASM requires hyphens
+    ]) {
+      expect(() => parseDroppedCsv(`date,value\n${cell},1\n`), cell).toThrow(
+        /CSV line 2/,
+      );
+    }
+  });
+
   it("scales epoch-seconds headers by 1000 but leaves epoch-ms alone", () => {
     const seconds = parseDroppedCsv("timestamp_s,value\n1700000000,1\n");
     expect(seconds.timestamps).toEqual([1700000000000n]);

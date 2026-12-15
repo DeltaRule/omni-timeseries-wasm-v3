@@ -638,6 +638,59 @@ describe("trend-dominated seasonal period estimation", () => {
     );
     expect(estimatePeriod(wasm, timestamps, values, 416)).toBe(52);
   });
+
+  it("reports no period for a constant series instead of inventing one", () => {
+    // Regression: a constant series detrends to zeros, the FFT export
+    // rejects it, and the estimator used to fall back to a fabricated
+    // period of 12. There is no seasonal signal to detect.
+    const seen: Float64Array[] = [];
+    const wasm = dftStubWasm(seen);
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 48 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from({ length: 48 }, () => 7.5);
+    expect(estimatePeriod(wasm, timestamps, values, 38)).toBeNull();
+    expect(seen).toHaveLength(0); // FFT never run over zero residuals
+  });
+
+  it("reports no period for an exact linear series", () => {
+    // Linear detrending leaves only f64 rounding noise (~1e-13
+    // relative): FFT-ing that noise would invent a period from
+    // whichever bin it lands in.
+    const seen: Float64Array[] = [];
+    const wasm = dftStubWasm(seen);
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 48 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: 48 }, (_, i) => 10 + 2 * i),
+    );
+    expect(estimatePeriod(wasm, timestamps, values, 38)).toBeNull();
+    expect(seen).toHaveLength(0);
+  });
+
+  it("reports no period for exact quadratic and exponential trends", () => {
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 84 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const quadratic = dftStubWasm([]);
+    const quadValues = Float64Array.from(
+      Array.from({ length: 84 }, (_, i) => 20 + 0.08 * i * i),
+    );
+    expect(estimatePeriod(quadratic, timestamps, quadValues, 67)).toBeNull();
+
+    const exponential = dftStubWasm([]);
+    const expValues = Float64Array.from(
+      Array.from({ length: 84 }, (_, i) => 50 * Math.exp(0.03 * i)),
+    );
+    expect(estimatePeriod(exponential, timestamps, expValues, 67)).toBeNull();
+  });
+
+  it("reports no period for fewer than three samples", () => {
+    const { wasm } = stubWasm();
+    const ts = BigInt64Array.from([0n, 1000n]);
+    expect(estimatePeriod(wasm, ts, Float64Array.from([1, 9]), 1)).toBeNull();
+  });
 });
 
 describe("gridStartTimestamps", () => {
@@ -674,10 +727,11 @@ describe("forecast helpers", () => {
   it("estimatePeriod clamps the FFT period to [2, 366] and to the train slice", () => {
     // The stub's dominant period is 36.4 (bin 3): formerly clamped to
     // a hard 24, now kept (<=366) unless the train slice cannot fit
-    // two cycles of it.
+    // two cycles of it. (Values must carry variation after detrending:
+    // an exact [1, 2, 3] line now correctly reports no period, below.)
     const { wasm } = stubWasm();
     const ts = BigInt64Array.from([0n, 1n, 2n]);
-    const vals = Float64Array.from([1, 2, 3]);
+    const vals = Float64Array.from([1, 5, 2]);
     expect(estimatePeriod(wasm, ts, vals, 100)).toBe(36);
     expect(estimatePeriod(wasm, ts, vals, 10)).toBe(5);
   });
