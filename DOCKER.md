@@ -111,6 +111,9 @@ wasm-pack test --node
 # Release artefact + size check (rust-wasm skill)
 wasm-pack build --release --locked --target web
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
+# Both release builds + Node example + measured size/SHA-256 vs the
+# record below (the local pre-push release-artefact-check hook):
+python3 verification/check_release_artefact.py
 
 # Python verification target: built artefact + pinned stack smoke check
 docker build --target verify -t time-series-wasm-v3-verify:0.1.0 .
@@ -143,6 +146,14 @@ versions (wasm-pack 0.15.1, re-measured 2026-12-14 after the feature
 exports landed — see `README.md` "Exported API"):
 `time_series_wasm_v3_bg.wasm` is **221,500 bytes** (SHA-256
 `5c35ebb3647cbf5f6a1b62ec5072db50b1a2747c4dc44249924d55c1dc2bf9fe`).
+The local pre-push `release-artefact-check` hook
+(`python3 verification/check_release_artefact.py`) re-measures this
+record on every push: it builds the release `--target nodejs` and
+`--target web` packages, runs `node examples/node_placeholder.cjs`
+against the nodejs build, and fails if either built `.wasm` differs
+from the size/SHA-256 recorded here and in `README.md` — so when the
+artefact legitimately changes, re-record the measured values in
+both documents in the same change (like the parity report).
 The earlier `crate_version`-only scaffold measured 13,747 bytes, the
 placeholder-only surface 53,703 bytes, and the data-contract surface
 65,761 bytes; the analytics code (descriptive moments, ACF/PACF, ADF
@@ -187,7 +198,10 @@ Then update the table above (and the date) with the measured values.
    **and** digest together in the `Dockerfile`, rebuild every target.
 2. Rust: bump versions in `Cargo.toml`, run `cargo update -w`, commit the
    new `Cargo.lock`; keep `rust-toolchain.toml` in sync with the Rust base
-   image version and re-check the release artefact size.
+   image version and re-check the release artefact size — re-record the
+   measured size/SHA-256 in this file and `README.md` in the same change
+   (the pre-push `release-artefact-check` hook fails until they match
+   the built artefact; its message prints the measured values).
 3. Python: install the new direct versions into a CPython 3.13 venv, run
    `pip freeze` into `requirements-verification.txt`, rebuild `--target verify`.
 4. Re-record the image-size table above.

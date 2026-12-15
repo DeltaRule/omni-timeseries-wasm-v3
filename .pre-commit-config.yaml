@@ -7,8 +7,10 @@
 #
 # Fast hooks (stage `pre-commit`, the default on every commit) are quick
 # format/lint/unit-test checks. Slow hooks (stage `pre-push`) run the
-# WASM test and the Python verification suite, so a normal commit stays
-# fast; run them by hand with:
+# WASM test, the release-artefact check (release nodejs/web builds, the
+# Node example, measured .wasm size/SHA-256 vs README.md/DOCKER.md),
+# and the Python verification suite, so a normal commit stays fast;
+# run them by hand with:
 #
 #   pre-commit run --hook-stage pre-push --all-files
 #
@@ -59,16 +61,16 @@ repos:
         files: ^(src/|tests/|benches/|examples/|build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
 
       - id: cargo-clippy
-        name: cargo clippy --all-targets -- -D warnings
-        entry: cargo clippy --all-targets -- -D warnings
+        name: cargo clippy --locked --all-targets -- -D warnings
+        entry: cargo clippy --locked --all-targets -- -D warnings
         language: system
         pass_filenames: false
         stages: [pre-commit]
         files: ^(src/|tests/|benches/|examples/|build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
 
       - id: cargo-test
-        name: cargo test (native)
-        entry: cargo test
+        name: cargo test --locked (native)
+        entry: cargo test --locked
         language: system
         pass_filenames: false
         stages: [pre-commit]
@@ -76,12 +78,29 @@ repos:
 
       # --- Slow hooks: pre-push only, never on commit -----------------
       # WASM test under Node (needs node + wasm-pack; see rust-wasm
-      # commands in README.md) and the Python verification suite.
-      # The future WASM/Python parity harness should extend the
+      # commands in README.md), the release-artefact check, and the
+      # Python verification suite. The cargo hooks above carry
+      # --locked to match the documented commands in README.md. The
+      # future WASM/Python parity harness should extend the
       # verification hook here rather than the fast stage above.
       - id: wasm-pack-test
         name: wasm-pack test --node (slow, pre-push)
         entry: wasm-pack test --node
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      # Release gate: build the release nodejs package, run the
+      # end-to-end JS example against it, build the release web
+      # package, and verify both measured .wasm files against the
+      # size/SHA-256 recorded in README.md/DOCKER.md. When the
+      # artefact legitimately changes, re-record the measured values
+      # in both documents in the same change (like the parity
+      # report) or this hook fails before the push.
+      - id: release-artefact-check
+        name: release WASM builds + Node example + artefact size/SHA-256 (slow, pre-push)
+        entry: python3 verification/check_release_artefact.py
         language: system
         pass_filenames: false
         always_run: true

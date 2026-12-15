@@ -40,7 +40,7 @@ def hook_stages(hook_id: str) -> list[str]:
 
 
 FAST_LOCAL_HOOKS = ["cargo-fmt", "cargo-clippy", "cargo-test"]
-SLOW_HOOKS = ["wasm-pack-test", "verification-pytest"]
+SLOW_HOOKS = ["wasm-pack-test", "release-artefact-check", "verification-pytest"]
 
 
 def test_config_is_local_only_and_not_ci():
@@ -70,10 +70,15 @@ def test_fast_hooks_cover_rust_python_and_whitespace():
     ]:
         hook_block(hook_id)  # raises AssertionError if absent
     assert "entry: cargo fmt --all --check" in hook_block("cargo-fmt")
-    assert "entry: cargo clippy --all-targets -- -D warnings" in hook_block(
+    # Clippy/test carry --locked, matching the documented commands.
+    assert "entry: cargo clippy --locked --all-targets -- -D warnings" in hook_block(
         "cargo-clippy"
     )
-    assert "entry: cargo test\n" in hook_block("cargo-test")
+    assert "name: cargo clippy --locked --all-targets -- -D warnings" in hook_block(
+        "cargo-clippy"
+    )
+    assert "entry: cargo test --locked\n" in hook_block("cargo-test")
+    assert "name: cargo test --locked (native)" in hook_block("cargo-test")
 
 
 def test_fast_rust_hooks_run_on_the_whole_workspace_at_commit_stage():
@@ -85,6 +90,12 @@ def test_fast_rust_hooks_run_on_the_whole_workspace_at_commit_stage():
 
 def test_slow_wasm_and_python_checks_stay_out_of_the_commit_stage():
     assert "entry: wasm-pack test --node" in hook_block("wasm-pack-test")
+    # The release gate is a script entry point: it builds the release
+    # nodejs + web packages, runs the Node example, and verifies the
+    # measured .wasm size/SHA-256 (see verification/check_release_artefact.py).
+    assert "entry: python3 verification/check_release_artefact.py" in hook_block(
+        "release-artefact-check"
+    )
     assert "entry: python3 -m pytest verification/ -q" in hook_block(
         "verification-pytest"
     )
@@ -108,5 +119,12 @@ def test_readme_documents_install_and_the_fast_slow_split():
     assert "pre-commit install" in README
     assert "run --hook-stage pre-push --all-files" in README
     assert "cargo fmt --all --check" in README
-    assert "cargo clippy --all-targets -- -D warnings" in README
+    # The pre-commit table documents the same --locked cargo commands
+    # as the rest of the README/quickstart.
+    assert "cargo clippy --locked --all-targets -- -D warnings" in README
+    assert "cargo test --locked" in README
+    # ... and the slow stage's release gate.
+    assert "release-artefact-check" in README
+    assert "verification/check_release_artefact.py" in README
+    assert "node examples/node_placeholder.cjs" in README
     assert "not CI" in README or "no CI" in README

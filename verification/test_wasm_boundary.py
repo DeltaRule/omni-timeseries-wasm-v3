@@ -11,6 +11,7 @@ release artefact size.
 Run with:  python3 -m pytest verification/test_wasm_boundary.py
 """
 
+import importlib.util
 import re
 from pathlib import Path
 
@@ -19,6 +20,16 @@ CARGO_TOML = (ROOT / "Cargo.toml").read_text()
 LIB_RS = (ROOT / "src" / "lib.rs").read_text()
 README = (ROOT / "README.md").read_text()
 JS_EXAMPLE = ROOT / "examples" / "node_placeholder.cjs"
+
+
+def load_release_checker():
+    """`verification/check_release_artefact.py` as a module."""
+    path = ROOT / "verification" / "check_release_artefact.py"
+    spec = importlib.util.spec_from_file_location("check_release_artefact", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def production_code() -> str:
@@ -200,8 +211,14 @@ def test_readme_documents_pipelines_and_release_size():
         "node examples/node_placeholder.cjs",
     ]:
         assert command in README, command
-    # Release artefact size is recorded (value itself is re-measured
-    # per README instructions, so only its presence/shape is pinned here).
+    # Release artefact size/SHA-256 are recorded. The values are not
+    # pinned literally here: the pre-push release-artefact-check hook
+    # measures the built .wasm and compares it against the record in
+    # README.md/DOCKER.md (re-recorded in the same change when the
+    # artefact moves, like the parity report), so this asserts only
+    # that both documents currently agree on one well-formed record.
     assert re.search(r"time_series_wasm_v3_bg\.wasm` is \*\*\d[\d,]* bytes\*\*", README)
-    assert "221,500 bytes" in README
+    recorded = load_release_checker().recorded_artefact_from_docs(ROOT)
+    assert f"{recorded.size:,} bytes" in README
+    assert recorded.sha256 in README
     assert "BigInt64Array" in README

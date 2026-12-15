@@ -291,7 +291,17 @@ code (seasonal-naive, the exponential-smoothing recursions with the
 Nelder-Mead optimiser, and the OLS AR(p) recursions)
 and its error messages in `src/lib.rs`, with still only the single `wasm-bindgen`
 dependency. Re-record this figure (and `DOCKER.md`) whenever the
-exports or pins change.
+exports or pins change — the slow pre-push `release-artefact-check`
+hook (`python3 verification/check_release_artefact.py`; see
+"Pre-commit (local only)" below) enforces it: it builds both release
+packages (`--target nodejs` into `pkg/`, then `--target web`),
+executing `node examples/node_placeholder.cjs` against the nodejs
+build in between, and fails if either measured `.wasm` size/SHA-256
+differs from the values recorded here and in `DOCKER.md`. Update
+both documents with the measured values in the same change — the
+same update-in-the-same-change workflow as the generated parity
+report — and re-run the check; its failure message prints the
+measured size and SHA-256 to copy.
 
 ## Input-size limits and complexity
 
@@ -427,6 +437,7 @@ wasm-pack test --node
 wasm-pack build --release --locked --target web
 wasm-pack build --release --locked --target nodejs --out-dir pkg
 node examples/node_placeholder.cjs   # Rust -> WASM -> JS end-to-end call
+python3 verification/check_release_artefact.py   # both release builds + Node example + measured .wasm size/SHA-256 vs README/DOCKER.md (the pre-push release-artefact-check hook)
 node --test demo/demo.test.mjs       # browser demo pure-logic tests (stub WASM)
 python3 -m pytest verification/test_browser_demo.py -q   # browser demo static checks
 python3 -m pytest verification/ -q
@@ -596,8 +607,8 @@ commit stays quick:
 | --- | --- |
 | `trailing-whitespace`, `end-of-file-fixer` | no trailing whitespace; files end with a newline (plus `check-yaml` / `check-toml` syntax) |
 | `cargo-fmt` | `cargo fmt --all --check` |
-| `cargo-clippy` | `cargo clippy --all-targets -- -D warnings` |
-| `cargo-test` | `cargo test` (native tests) |
+| `cargo-clippy` | `cargo clippy --locked --all-targets -- -D warnings` |
+| `cargo-test` | `cargo test --locked` (native tests) |
 | `ruff-check`, `ruff-format` | Python lint (with `--fix`) and format for `verification/`, configured in `pyproject.toml` (`[tool.ruff]`, target `py313`) |
 
 Some hooks fix files in place (`trailing-whitespace`,
@@ -620,6 +631,7 @@ pre-commit run --hook-stage pre-push wasm-pack-test --all-files
 | Hook | Check |
 | --- | --- |
 | `wasm-pack-test` | `wasm-pack test --node` |
+| `release-artefact-check` | `python3 verification/check_release_artefact.py` — builds the release `--target nodejs` package and runs `node examples/node_placeholder.cjs` against it, builds the release `--target web` package, and verifies the measured `.wasm` size/SHA-256 of both against the values recorded above and in `DOCKER.md` (re-record both documents in the same change when the artefact moves, like the parity report; the failure message prints the measured values) |
 | `verification-pytest` | `python3 -m pytest verification/ -q` (the future WASM/Python parity harness extends this hook) |
 
 Remote hook repositories (`pre-commit-hooks`, `ruff-pre-commit`) are
