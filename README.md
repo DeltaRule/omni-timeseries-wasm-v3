@@ -59,8 +59,9 @@ SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependen
 
 Prerequisites: the pinned Rust toolchain (`rust-toolchain.toml`,
 channel 1.100.1 including the `wasm32-unknown-unknown` target) and,
-for the WASM pipelines, `wasm-pack` 0.15.1 and Node. The Python
-verification stack is pinned in `requirements-verification.txt`
+for the WASM pipelines, `wasm-pack` 0.15.1 and Node >= 20 (also
+required by the fast JavaScript pre-commit hook and the demo tests).
+The Python verification stack is pinned in `requirements-verification.txt`
 (see "Python verification harness" below); Docker pins everything
 again inside the image (see [`DOCKER.md`](DOCKER.md)). The
 dependency-vulnerability audit (see "Dependency vulnerability
@@ -413,7 +414,9 @@ so it is tested without a browser by `node --test demo/demo.test.mjs`
 (stub WASM, deterministic) and statically by
 `python3 -m pytest verification/test_browser_demo.py -q` (file/ID/export
 wiring, dataset-vs-fixture identity, build-script and Docker packaging,
-README commands).
+README commands). The fast pre-commit `node-check-demo-test` hook runs
+the same pure-logic suite (after syntax-checking the changed JS files)
+whenever JS files change; see "Pre-commit (local only)" below.
 
 The browser glue at the bottom of `demo.js` (`fetchChecked`,
 `initBrowser`, wasm init from fetched bytes, SubtleCrypto SHA-256 with
@@ -679,7 +682,8 @@ hosted pipeline) in this repository, and nothing runs these checks
 anywhere except a developer's own machine.
 
 Install once per clone (requires Python/pip, plus the host Rust
-toolchain from `rust-toolchain.toml` for the cargo hooks):
+toolchain from `rust-toolchain.toml` for the cargo hooks, plus
+Node >= 20 for the JavaScript hook):
 
 ```sh
 pip install pre-commit   # or your usual pre-commit installer (pipx, uv, ...)
@@ -696,6 +700,7 @@ commit stays quick:
 | `cargo-fmt` | `cargo fmt --all --check` |
 | `cargo-clippy` | `cargo clippy --locked --all-targets -- -D warnings` |
 | `cargo-test` | `cargo test --locked` (native tests) |
+| `node-check-demo-test` | `node verification/check_javascript.mjs` — runs `node --check` on each changed JS/CJS/MJS file, then `node --test demo/demo.test.mjs` (Node >= 20 standard library only; no npm, no `package.json`. The web-glue harness `demo/demo.web.test.mjs` is syntax-checked here but executed only in the pre-push release gate below, which builds the web package it needs) |
 | `ruff-check`, `ruff-format` | Python lint (with `--fix`) and format for `verification/`, configured in `pyproject.toml` (`[tool.ruff]`, target `py313`) |
 
 Some hooks fix files in place (`trailing-whitespace`,

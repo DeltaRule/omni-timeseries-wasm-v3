@@ -496,7 +496,12 @@ the golden tests themselves and is not re-aggregated into the report.
 | `.venv-verification/bin/python verification/generate_fixtures.py --accept-new-upstream-data` | Explicit opt-in regeneration accepting new upstream data (warns per new hash; update `EXPECTED_CSV_SHA256`, parity report, and `NOTICE` in the same change) | a few seconds |
 
 The fast `cargo-test` pre-commit hook already runs the native golden
-tests; the pre-push `wasm-pack-test`, `release-artefact-check`,
+tests, and the fast `node-check-demo-test` hook syntax-checks each
+changed JS/CJS/MJS file (`node verification/check_javascript.mjs`,
+Node >= 20 standard library only) and runs the demo pure-logic suite
+(`node --test demo/demo.test.mjs`) whenever JS files change; the
+web-glue harness stays in the pre-push release gate, which builds its
+web package. The pre-push `wasm-pack-test`, `release-artefact-check`,
 `verification-pytest`, `cargo-audit`, and `pip-audit` hooks run the
 WASM, release-artefact, Python, and dependency-audit sides. The fast
 cargo hooks carry `--locked`, matching the commands documented above
