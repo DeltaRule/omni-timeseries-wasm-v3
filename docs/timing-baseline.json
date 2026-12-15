@@ -1,0 +1,557 @@
+{
+  "schema_version": 1,
+  "command": "python3 verification/timing_audit.py",
+  "repetitions": 5,
+  "thresholds": {
+    "factor": 2.0,
+    "absolute_floor_ms": 25.0
+  },
+  "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "node_version": "20.19.2",
+  "targets": [
+    "native",
+    "node_wasm"
+  ],
+  "results": [
+    {
+      "target": "native",
+      "label": "ar_forecast_series n=1200 order=100 horizon=100 (QR in budget)",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        9.117968,
+        9.198658,
+        8.928736,
+        8.786345,
+        8.959616
+      ],
+      "median_ms": 8.959616
+    },
+    {
+      "target": "native",
+      "label": "ar_forecast_series n=300 order=100 horizon=1000000 (over budget)",
+      "outcome": "err",
+      "error": "too much work for ar_forecast_series: 102060200 work units requested, limit is 40000000; reduce the input size (split or downsample the series) before calling",
+      "repetitions": 5,
+      "runs_ms": [
+        0.00039,
+        0.00034,
+        0.00033,
+        0.00032,
+        0.00032
+      ],
+      "median_ms": 0.00033
+    },
+    {
+      "target": "native",
+      "label": "augmented_dickey_fuller_series n=1201 lag=200 (QR over budget)",
+      "outcome": "err",
+      "error": "too much work for augmented_dickey_fuller_series: 40804000 work units requested, limit is 40000000; reduce the input size (split or downsample the series) before calling",
+      "repetitions": 5,
+      "runs_ms": [
+        0.00195,
+        0.00181,
+        0.0018,
+        0.0018,
+        0.00179
+      ],
+      "median_ms": 0.0018
+    },
+    {
+      "target": "native",
+      "label": "augmented_dickey_fuller_series n=2000 lag=100 (QR in budget)",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        15.863763,
+        15.847902,
+        16.378868,
+        15.819302,
+        15.892213
+      ],
+      "median_ms": 15.863763
+    },
+    {
+      "target": "native",
+      "label": "autocorrelation_series n=100000 lag=1000 (FFT path)",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        14.198677,
+        13.605671,
+        13.618581,
+        16.918593,
+        14.150806
+      ],
+      "median_ms": 14.150806
+    },
+    {
+      "target": "native",
+      "label": "dominant_fft_series n=1000",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        12.099316,
+        16.007954,
+        13.595661,
+        13.665372,
+        15.319857
+      ],
+      "median_ms": 13.665372
+    },
+    {
+      "target": "native",
+      "label": "dominant_fft_series n=100007",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        44.718871,
+        43.464938,
+        40.876603,
+        37.303609,
+        37.107807
+      ],
+      "median_ms": 40.876603
+    },
+    {
+      "target": "native",
+      "label": "dominant_fft_series n=262144",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        99.475247,
+        95.61979,
+        98.383457,
+        94.213437,
+        93.896934
+      ],
+      "median_ms": 95.61979
+    },
+    {
+      "target": "native",
+      "label": "dominant_fft_series n=8000",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        3.018149,
+        2.383873,
+        2.355003,
+        2.335702,
+        2.350513
+      ],
+      "median_ms": 2.355003
+    },
+    {
+      "target": "native",
+      "label": "feature_selection_series mutual_info rows=1600 cols=2",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        27.433404,
+        27.434524,
+        27.662086,
+        27.603786,
+        28.07046
+      ],
+      "median_ms": 27.603786
+    },
+    {
+      "target": "native",
+      "label": "feature_selection_series mutual_info rows=4000 cols=2",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        178.054904,
+        184.593796,
+        185.535386,
+        192.368952,
+        208.352765
+      ],
+      "median_ms": 185.535386
+    },
+    {
+      "target": "native",
+      "label": "holt_forecast n=2000",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        3.908328,
+        3.897957,
+        3.890928,
+        3.880307,
+        3.889317
+      ],
+      "median_ms": 3.890928
+    },
+    {
+      "target": "native",
+      "label": "holt_forecast n=444",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        0.98777,
+        0.974469,
+        0.976569,
+        0.9677,
+        0.876528
+      ],
+      "median_ms": 0.974469
+    },
+    {
+      "target": "native",
+      "label": "holt_forecast n=5000",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        9.829445,
+        9.949906,
+        9.746434,
+        10.166328,
+        10.506051
+      ],
+      "median_ms": 9.949906
+    },
+    {
+      "target": "native",
+      "label": "holt_winters_forecast n=2000 period=12",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        6.23618,
+        6.337381,
+        6.000037,
+        5.984418,
+        5.975918
+      ],
+      "median_ms": 6.000037
+    },
+    {
+      "target": "native",
+      "label": "holt_winters_forecast n=444 period=12",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        1.749707,
+        1.708636,
+        1.704757,
+        1.754547,
+        1.718766
+      ],
+      "median_ms": 1.718766
+    },
+    {
+      "target": "native",
+      "label": "holt_winters_forecast n=5000 period=12",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        16.308127,
+        16.826752,
+        14.985494,
+        15.159826,
+        16.826062
+      ],
+      "median_ms": 16.308127
+    },
+    {
+      "target": "native",
+      "label": "partial_autocorrelation_series n=100000 lag=1000 (FFT path)",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        14.915544,
+        14.820143,
+        14.907353,
+        14.729232,
+        14.883653
+      ],
+      "median_ms": 14.883653
+    },
+    {
+      "target": "native",
+      "label": "rolling_features_series n=100000 window=100 samples (16M budget)",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        229.739281,
+        227.123306,
+        229.067234,
+        226.623032,
+        228.122985
+      ],
+      "median_ms": 228.122985
+    },
+    {
+      "target": "native",
+      "label": "rolling_features_series n=4000 full-length window",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        199.454619,
+        164.08476,
+        167.253359,
+        165.586634,
+        167.791745
+      ],
+      "median_ms": 167.253359
+    },
+    {
+      "target": "native",
+      "label": "rolling_mean_series n=100000 window=100 samples (16M budget)",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        5.705795,
+        5.761295,
+        5.723225,
+        6.067489,
+        6.115699
+      ],
+      "median_ms": 5.761295
+    },
+    {
+      "target": "native",
+      "label": "rolling_mean_series n=4000 full-length window",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        6.17262,
+        6.100439,
+        6.29101,
+        6.16328,
+        6.2122
+      ],
+      "median_ms": 6.17262
+    },
+    {
+      "target": "native",
+      "label": "rolling_std_series n=100000 window=100 samples (16M budget)",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        51.345034,
+        53.767258,
+        50.92741,
+        51.118312,
+        51.751748
+      ],
+      "median_ms": 51.345034
+    },
+    {
+      "target": "native",
+      "label": "rolling_std_series n=4000 full-length window",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        43.68313,
+        45.572709,
+        51.248023,
+        48.425886,
+        42.217786
+      ],
+      "median_ms": 45.572709
+    },
+    {
+      "target": "native",
+      "label": "seasonal_decompose_series n=20000 period=1000",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        51.051301,
+        50.90539,
+        51.459815,
+        51.368505,
+        51.291553
+      ],
+      "median_ms": 51.291553
+    },
+    {
+      "target": "native",
+      "label": "ses_forecast n=2000",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        0.232172,
+        0.231332,
+        0.233862,
+        0.233363,
+        0.228122
+      ],
+      "median_ms": 0.232172
+    },
+    {
+      "target": "native",
+      "label": "ses_forecast n=444",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        0.096271,
+        0.074461,
+        0.069611,
+        0.06903,
+        0.068981
+      ],
+      "median_ms": 0.069611
+    },
+    {
+      "target": "native",
+      "label": "ses_forecast n=5000",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        0.594196,
+        0.576636,
+        0.571845,
+        0.567346,
+        0.574005
+      ],
+      "median_ms": 0.574005
+    },
+    {
+      "target": "node_wasm",
+      "label": "dominant_fft_series n=100007",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        33.917626,
+        33.387902,
+        34.782704,
+        34.707074,
+        32.966937
+      ],
+      "median_ms": 33.917626
+    },
+    {
+      "target": "node_wasm",
+      "label": "dominant_fft_series n=8000",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        2.972248,
+        2.327923,
+        2.035949,
+        2.03948,
+        1.976409
+      ],
+      "median_ms": 2.03948
+    },
+    {
+      "target": "node_wasm",
+      "label": "feature_selection_series mutual_info rows=1600 cols=2",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        43.205486,
+        45.338116,
+        44.962493,
+        46.72634,
+        40.442419
+      ],
+      "median_ms": 44.962493
+    },
+    {
+      "target": "node_wasm",
+      "label": "feature_selection_series mutual_info rows=4000 cols=2",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        255.774712,
+        253.742972,
+        290.832299,
+        273.581783,
+        238.97714
+      ],
+      "median_ms": 255.774712
+    },
+    {
+      "target": "node_wasm",
+      "label": "holt_winters_forecast n=2000 period=12",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        6.23838,
+        6.148029,
+        6.133579,
+        6.073879,
+        6.070898
+      ],
+      "median_ms": 6.133579
+    },
+    {
+      "target": "node_wasm",
+      "label": "holt_winters_forecast n=444 period=12",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        1.937988,
+        1.922069,
+        1.907998,
+        2.132331,
+        1.920408
+      ],
+      "median_ms": 1.922069
+    },
+    {
+      "target": "node_wasm",
+      "label": "rolling_features_series n=100000 window=100 samples (16M budget)",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        353.652773,
+        289.92073,
+        298.16433,
+        332.247808,
+        314.479277
+      ],
+      "median_ms": 314.479277
+    },
+    {
+      "target": "node_wasm",
+      "label": "rolling_features_series n=4000 full-length window",
+      "outcome": "ok",
+      "error": null,
+      "repetitions": 5,
+      "runs_ms": [
+        204.415007,
+        202.65051,
+        209.709558,
+        206.720579,
+        204.511988
+      ],
+      "median_ms": 204.511988
+    }
+  ]
+}

@@ -238,7 +238,13 @@ Measured timings (development machine, release builds, 2026-12-15;
 indicative single runs — re-measure locally with the ignored
 `scale_timing_report` test:
 `cargo test --release --locked scale_timing_report -- --ignored --nocapture`,
-plus a Node script over the `--target nodejs` package). Pre-change
+plus the committed Node script `examples/node_timing.cjs` over the
+`--target nodejs` package). The reproducible median-of-5 baseline
+(recorded JSON plus generated report, with a `--compare` mode
+using generous 2.0×-plus-25 ms thresholds) is
+`docs/timing-baseline.json` / `docs/timing-report.md`, driven by
+`python3 verification/timing_audit.py` — manual only, never a
+hook; see the paragraph after the table. Pre-change
 native baselines on the same harness were FFT 784 ms @8,000,
 rolling features 384 ms @4,000 full window, and MI 35/220 ms
 @1,600/4,000 rows; the post-change figures are:
@@ -267,6 +273,31 @@ microseconds. The golden fixtures (≤468 samples) are far below
 every budget and are unaffected (the FFT autocovariance path only
 engages above 40,000,000 direct pair visits, far beyond fixture
 sizes, so fixture arithmetic is unchanged).
+
+Reproducible baseline (manual only — never in the fast/pre-push
+hooks, no CI bench service): `docs/timing-baseline.json` records,
+per deterministic `scale_timing_report` shape (including the two
+over-budget ADF/AR rejects, whose `err` outcome is itself checked)
+and per Node WASM shape from `examples/node_timing.cjs` (the
+subset tabulated above; the FFT shape is the native `n=100007`,
+tabulated rounded as @100,000), the outcome and every run of a
+median-of-5 release measurement; `docs/timing-report.md` is
+generated from it. Re-measure and compare on the recording
+machine with:
+
+```sh
+wasm-pack build --release --locked --target nodejs --out-dir pkg
+python3 verification/timing_audit.py --compare docs/timing-baseline.json
+python3 verification/timing_audit.py --json-out docs/timing-baseline.json --md-out docs/timing-report.md   # re-record, same change
+```
+
+`--compare` fails only when a median exceeds both 2.0× and +25 ms
+over its baseline (an outcome flip or a missing/new shape always
+fails), so it catches constant-factor regressions (per-window
+allocation creeping back, a budget check bypassed) without
+flaking on small shapes. The table above is the historical
+2026-12-15 single-run record kept for the pre/post-optimisation
+comparison; the baseline supersedes it as the reproducible one.
 
 ## 3. Per-function Python reference and tolerances
 

@@ -108,6 +108,7 @@ what the page exercises.
 | [`docs/coverage-report.md`](docs/coverage-report.md) (+ `coverage-baseline.json`) | Rust line- and region-coverage audit of the production `src/*.rs` modules: recorded baseline (schema 3), manual command, and triage of every uncovered non-test line and region |
 | [`docs/python-coverage-report.md`](docs/python-coverage-report.md) (+ `python-coverage-baseline.json`) | Python line- and branch-coverage audit of the seven verification gate scripts (including the Docker `verify` smoke check, the JavaScript coverage audit script and the audit script itself): recorded baseline (schema 2), manual command, and triage of every uncovered line and partial branch |
 | [`docs/javascript-coverage-report.md`](docs/javascript-coverage-report.md) (+ `javascript-coverage-baseline.json`) | JavaScript line- and branch-coverage audit of `demo/demo.js` and `verification/check_javascript.mjs` (Node V8 coverage union across the pure, web-glue and checker suites): recorded baseline (schema 1), manual command, and triage of every uncovered line and branch |
+| [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
@@ -406,6 +407,24 @@ owner decision):
 cargo test --release --locked scale_timing_report -- --ignored --nocapture
 ```
 
+Those shapes also have the reproducible, machine-readable form of
+the coverage audits below — a manual timing-baseline audit (never
+in the fast/pre-push hooks, no bench service) recording the median
+of 5 release runs per shape (native, plus the Node WASM subset
+tabulated in `docs/api-reference.md` §2.6 via the committed
+`examples/node_timing.cjs` script) in
+[`docs/timing-baseline.json`](docs/timing-baseline.json), with the
+generated report in [`docs/timing-report.md`](docs/timing-report.md)
+and generous factor-plus-absolute-floor `--compare` thresholds
+(2.0× *and* +25 ms) so a constant-factor regression is a signal on
+the recording machine, not a flaky gate:
+
+```sh
+wasm-pack build --release --locked --target nodejs --out-dir pkg
+python3 verification/timing_audit.py --compare docs/timing-baseline.json
+node examples/node_timing.cjs   # the Node WASM subset on its own
+```
+
 Rust line and region coverage is likewise a manual, local-only audit
 (no percentage gate in the fast hooks — see
 [`docs/coverage-report.md`](docs/coverage-report.md) for the recorded
@@ -600,7 +619,8 @@ cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal -D clippy::wildcard_imports
 cargo test --locked
 cargo test --locked generate_parity_report -- --ignored --nocapture   # regenerate docs/parity-report.{json,md}
-cargo test --release --locked scale_timing_report -- --ignored --nocapture   # local scale timings for the work-budgeted exports
+cargo test --release --locked scale_timing_report -- --ignored --nocapture   # local scale timings for the work-budgeted exports (median-of-5 + timing_audit_json lines)
+python3 verification/timing_audit.py --compare docs/timing-baseline.json   # manual timing-baseline audit, native + Node WASM (never a hook)
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps               # rustdoc, warnings denied (see src/lib.rs crate docs)
 wasm-pack test --node
 wasm-pack build --release --locked --target web
