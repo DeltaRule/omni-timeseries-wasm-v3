@@ -22,6 +22,9 @@ same-shape tamperings of them) stand in for downloads. They assert:
   returns/writes the new data, and never edits a pin by itself --
   updating ``EXPECTED_CSV_SHA256`` stays a deliberate code change to
   be committed alongside the fixtures, parity report, and NOTICE;
+* the generator's ADF reference uses statsmodels' result object
+  (``result_object=True``) and emits no deprecation warning, while
+  reproducing the committed ADF fixture values exactly;
 * the harness documentation describes that same-change workflow.
 
 Run with:  python3 -m pytest verification/test_fixture_hash_pins.py
@@ -30,6 +33,7 @@ Run with:  python3 -m pytest verification/test_fixture_hash_pins.py
 import hashlib
 import importlib.util
 import json
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -157,6 +161,26 @@ def test_csv_rendering_reproduces_committed_bytes(dataset_id: str):
     assert generator.csv_bytes_for(timestamps, values) == committed_csv_bytes(
         dataset_id
     )
+
+
+def test_generator_reference_adf_uses_result_object_without_warnings():
+    # Regression guard for the statsmodels 0.15 adfuller deprecation
+    # at the generator site: without result_object=True the call emits
+    # a FutureWarning (the plain-tuple return is removed as the
+    # default in 0.16). The result-object values must reproduce the
+    # committed fixture expectations exactly.
+    for dataset_id in ALL_DATASET_IDS:
+        fixture = json.loads((FIXTURES_DIR / f"{dataset_id}.json").read_text())
+        case = next(c for c in fixture["cases"] if c["operation"] == "adf")
+        _, values = committed_series(dataset_id)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = generator.reference_adf(values, case["maxlag"], case["regression"])
+        assert not caught, (
+            dataset_id,
+            [f"{w.category.__name__}: {w.message}" for w in caught],
+        )
+        assert result == case["expected"], dataset_id
 
 
 def test_matching_pin_passes_silently(capsys: pytest.CaptureFixture):

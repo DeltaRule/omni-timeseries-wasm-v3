@@ -78,6 +78,7 @@ import statsmodels.api as sm
 from scipy import stats as scipy_stats
 from sklearn.feature_selection import f_regression, mutual_info_regression
 from statsmodels.datasets.sunspots import data as sunspots_data
+from statsmodels.tools.sm_exceptions import ConvergenceWarning
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.stattools import adfuller
 
@@ -425,21 +426,26 @@ def reference_pacf(values: np.ndarray, nlags: int) -> list[float]:
 def reference_adf(values: np.ndarray, maxlag: int, regression: str) -> dict:
     """ADF statistic/p-value/critical values via statsmodels.
 
-    statsmodels 0.15 deprecates the plain-tuple return (its default
-    switches to ``ADFullerResult`` in 0.16, hence the FutureWarning);
-    the pinned 0.15.0 still returns the tuple this unpack expects, so
-    the fixture values are unaffected -- revisit at the next bump.
+    ``result_object=True`` opts into the ``ADFullerResult`` return
+    now: statsmodels 0.15 deprecates the plain-tuple default (a
+    FutureWarning that becomes the default in 0.16), and the
+    result-object fields carry exactly the former tuple values, so
+    the fixture values are unaffected.
     """
-    statistic, p_value, _used_lag, n_observations, critical = adfuller(
-        values, maxlag=maxlag, regression=regression, autolag=None
+    adf_result = adfuller(
+        values,
+        maxlag=maxlag,
+        regression=regression,
+        autolag=None,
+        result_object=True,
     )
     return {
-        "statistic": float(statistic),
-        "p_value": float(p_value),
-        "critical_1pct": float(critical["1%"]),
-        "critical_5pct": float(critical["5%"]),
-        "critical_10pct": float(critical["10%"]),
-        "n_observations": int(n_observations),
+        "statistic": float(adf_result.statistic),
+        "p_value": float(adf_result.pvalue),
+        "critical_1pct": float(adf_result.critical_values["1%"]),
+        "critical_5pct": float(adf_result.critical_values["5%"]),
+        "critical_10pct": float(adf_result.critical_values["10%"]),
+        "n_observations": int(adf_result.nobs),
     }
 
 
@@ -664,7 +670,19 @@ def reference_statsmodels_smoother_forecast(
     if seasonal_periods is not None:
         kwargs["seasonal_periods"] = seasonal_periods
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+        # Only the optimiser may legitimately stop short of strict
+        # convergence (statsmodels ConvergenceWarning from its
+        # L-BFGS-B fit); the recorded forecasts/metrics below are
+        # still checked by the golden tests, so that specific warning
+        # is not a failure. Every other warning (deprecations,
+        # specification/estimation) must surface on stderr instead of
+        # being blanket-suppressed (there is no pytest filter here:
+        # this is a standalone script).
+        warnings.filterwarnings(
+            "ignore",
+            category=ConvergenceWarning,
+            message="Optimization failed to converge.*",
+        )
         fit = ExponentialSmoothing(train, **kwargs).fit(optimized=True)
     fitted = np.asarray(fit.fittedvalues, dtype=float)
     metrics = forecast_metric_dict(train[fitted_start:], fitted[fitted_start:])

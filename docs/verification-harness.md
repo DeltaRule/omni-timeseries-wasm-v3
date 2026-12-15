@@ -68,10 +68,12 @@ new libraries: pandas 3 preserves the resolution implied by
 `unit="ms"` (µs) instead of normalising every `DatetimeIndex` to ns,
 so `pandas_series`/`epoch_ms` now pin `.as_unit("ns")` explicitly
 (the downsample recomputation's `asi8 // 10**6` was otherwise off by
-1000×); statsmodels 0.15's `adfuller` FutureWarning (plain-tuple
-return deprecated in favour of `ADFullerResult` from 0.16) is left
-as-is — the pinned 0.15.0 still returns the tuple both call sites
-unpack, and the values are unchanged. Fixtures were regenerated on
+1000×); statsmodels 0.15 deprecates `adfuller`'s plain-tuple return
+in favour of `ADFullerResult` (the default from 0.16), so both call
+sites now pass `result_object=True` and read the result attributes
+(`statistic`/`pvalue`/`nobs`/`critical_values`) — the pinned 0.15.0
+result-object values are identical to the former tuple values, so
+no fixture value moved. Fixtures were regenerated on
 the new stack: both CSVs are byte-identical (SHA-256 unchanged) and
 every golden `expected` value moved by at most 3.2e-12 relative
 (ADF statistics/p-values, SciPy skew/kurtosis/Pearson scores, and
@@ -82,6 +84,28 @@ Rust parity conclusions (1e-8 native / 1e-6 WASM, per-case forecast
 tolerances) stand unchanged — the regenerated parity report is the
 record. A clean `pip install --target` of the new pins (33 packages)
 was also verified from scratch.
+
+**Warning policy.** Unexpected warnings are failures, not summary
+noise: `pyproject.toml`'s `[tool.pytest.ini_options]` sets
+`filterwarnings = ["error", ...]`, so any warning emitted by the
+Python suite errors the test that produced it. The sole exceptions
+are message-specific `ConvergenceWarning` ignores for statsmodels'
+optimisers (`Optimization failed to converge` from
+`ExponentialSmoothing` fits, `Maximum Likelihood optimization
+failed to converge. Check mle_retvals` from ARIMA's default
+statespace MLE, and `Feasible GLS failed to converge` from
+ARIMA's GLS estimator), scoped at those fit sites in both harness
+files and mirrored (as a union) in the pytest config: the fits are
+judged by asserting their fitted values/forecast bounds directly,
+so an optimiser stop short of strict convergence that still lands
+within tolerance is tolerable, whereas deprecation, specification
+and estimation warnings must surface. On the pinned stack these
+fits emit no warnings at all (verified for both forecast series); the
+scoped ignores cover an optimiser tolerance stop across BLAS
+builds. The
+generator is a standalone script with no pytest filter, so it
+carries the same scoped filter at its smoother fit and prints
+everything else to stderr.
 
 ## Regenerating fixtures
 

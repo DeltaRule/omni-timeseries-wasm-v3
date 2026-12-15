@@ -45,6 +45,7 @@ from sklearn.feature_selection import (
     f_regression,
     mutual_info_regression,
 )
+from statsmodels.tools.sm_exceptions import ConvergenceWarning
 from statsmodels.tsa.ar_model import AutoReg
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
@@ -389,18 +390,35 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         )
     elif operation == "adf":
         expected = case["expected"]
-        statistic, p_value, _used_lag, n_observations, critical = adfuller(
+        # result_object=True opts into the ADFullerResult return now:
+        # statsmodels 0.15 deprecates the plain-tuple default (a
+        # FutureWarning that becomes the default in 0.16), and the
+        # result-object fields carry exactly the former tuple values.
+        adf_result = adfuller(
             values,
             maxlag=case["maxlag"],
             regression=case["regression"],
             autolag=None,
+            result_object=True,
         )
-        assert n_observations == expected["n_observations"], context
-        assert_close(float(statistic), expected["statistic"], context)
-        assert_close(float(p_value), expected["p_value"], context)
-        assert_close(float(critical["1%"]), expected["critical_1pct"], context)
-        assert_close(float(critical["5%"]), expected["critical_5pct"], context)
-        assert_close(float(critical["10%"]), expected["critical_10pct"], context)
+        assert adf_result.nobs == expected["n_observations"], context
+        assert_close(float(adf_result.statistic), expected["statistic"], context)
+        assert_close(float(adf_result.pvalue), expected["p_value"], context)
+        assert_close(
+            float(adf_result.critical_values["1%"]),
+            expected["critical_1pct"],
+            context,
+        )
+        assert_close(
+            float(adf_result.critical_values["5%"]),
+            expected["critical_5pct"],
+            context,
+        )
+        assert_close(
+            float(adf_result.critical_values["10%"]),
+            expected["critical_10pct"],
+            context,
+        )
     elif operation == "seasonal_decompose":
         expected = case["expected"]
         result = seasonal_decompose(values, model=case["model"], period=case["period"])
@@ -547,7 +565,31 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         elif operation == "forecast_ar":
             order = case["order"]
             with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
+                # Only ARIMA's maximum-likelihood optimiser may
+                # legitimately stop short of strict convergence.
+                # statsmodels 0.15's default statespace MLE (no exog,
+                # gls unused on this path) emits ConvergenceWarning
+                # "Maximum Likelihood optimization failed to
+                # converge. Check mle_retvals" -- that exact message,
+                # not ExponentialSmoothing's "Optimization failed to
+                # converge..." wording; the GLS estimator's message
+                # is scoped too for that estimator path. AutoReg's
+                # OLS emits no warning on these fits. The assertions
+                # below still pin the fitted values/forecasts
+                # (tightly for AutoReg, by bounds for ARIMA), so
+                # those specific warnings are not failures -- every
+                # other warning must surface (pytest's
+                # filterwarnings=error turns it into a test error).
+                warnings.filterwarnings(
+                    "ignore",
+                    category=ConvergenceWarning,
+                    message="Maximum Likelihood optimization failed to converge.*",
+                )
+                warnings.filterwarnings(
+                    "ignore",
+                    category=ConvergenceWarning,
+                    message="Feasible GLS failed to converge.*",
+                )
                 # Conditional OLS via AutoReg (pinv path) vs the
                 # generator's lstsq reference: independent solvers,
                 # same estimator, tight tolerance.
@@ -616,7 +658,18 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             if seasonal is not None:
                 kwargs["seasonal_periods"] = case["period"]
             with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
+                # Only ExponentialSmoothing's optimiser may
+                # legitimately stop short of strict convergence
+                # (statsmodels ConvergenceWarning from its L-BFGS-B
+                # fit). The assertions below still pin the fitted
+                # values/forecasts, so that specific warning is not a
+                # failure -- every other warning must surface (pytest's
+                # filterwarnings=error turns it into a test error).
+                warnings.filterwarnings(
+                    "ignore",
+                    category=ConvergenceWarning,
+                    message="Optimization failed to converge.*",
+                )
                 fit = ExponentialSmoothing(
                     train, initialization_method="heuristic", **kwargs
                 ).fit(optimized=True)
@@ -731,6 +784,21 @@ def test_cases_match_independent_python_recomputation(fixture_id: str):
         recompute_case(fixture_id, fixture, case)
 
 
+def test_adf_recomputation_emits_no_warnings():
+    # Regression guard for the statsmodels 0.15 adfuller deprecation:
+    # without result_object=True the recomputation emits a
+    # FutureWarning (the plain-tuple return it warns about is removed
+    # as the default in 0.16). Recording every warning here makes a
+    # reintroduction fail with the warning text, even though the
+    # values asserted by recompute_case would still match.
+    fixture = load_fixture("air_passengers")
+    case = next(c for c in fixture["cases"] if c["operation"] == "adf")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        recompute_case("air_passengers", fixture, case)
+    assert not caught, [f"{w.category.__name__}: {w.message}" for w in caught]
+
+
 def test_synthetic_fixture_is_exactly_the_seeded_series():
     fixture = load_fixture("synthetic_seeded")
     assert fixture["dataset"]["seed"] == 42
@@ -786,3 +854,105 @@ def test_this_test_file_imports_only_the_pinned_stack_and_stdlib():
         "statsmodels",
     }
     assert imported <= allowed, imported - allowed
+
+
+def test_harness_warning_policy_is_scoped_and_pytest_surfaces_warnings():
+    # Policy guard (AST, so the check itself needs no forbidden call):
+    # neither harness file may blanket-suppress warnings around the
+    # statsmodels fits -- any "ignore" filterwarnings call must name
+    # both a specific category (ConvergenceWarning) and a specific
+    # non-empty message= (the scoped optimiser filters at the fit
+    # sites do; a category alone would hide every convergence
+    # message) -- and both adfuller sites must use the result
+    # object, not the deprecated plain-tuple return.
+    harness_files = [Path(__file__), ROOT / "verification" / "generate_fixtures.py"]
+    ignored_messages: set[str] = set()
+    for path in harness_files:
+        tree = ast.parse(path.read_text())
+        adfuller_calls = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id == "adfuller":
+                adfuller_calls.append(node)
+                continue
+            if not isinstance(node.func, ast.Attribute):
+                continue
+            first_arg = (
+                node.args[0].value
+                if node.args and isinstance(node.args[0], ast.Constant)
+                else None
+            )
+            if node.func.attr == "simplefilter" and first_arg == "ignore":
+                raise AssertionError(f"{path.name}: blanket warning suppression")
+            if node.func.attr == "filterwarnings" and first_arg == "ignore":
+                keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                assert "category" in keywords, (
+                    f"{path.name}: warning suppression without a category"
+                )
+                category = keywords["category"]
+                assert (
+                    isinstance(category, ast.Name)
+                    and category.id == "ConvergenceWarning"
+                ), f"{path.name}: warning suppression for a non-ConvergenceWarning"
+                assert "message" in keywords, (
+                    f"{path.name}: warning suppression without a message="
+                )
+                message = keywords["message"]
+                assert (
+                    isinstance(message, ast.Constant)
+                    and isinstance(message.value, str)
+                    and message.value.strip()
+                ), f"{path.name}: warning suppression without a specific message"
+                ignored_messages.add(message.value.removesuffix(".*"))
+        assert len(adfuller_calls) == 1, f"{path.name}: adfuller call sites"
+        assert any(
+            kw.arg == "result_object"
+            and isinstance(kw.value, ast.Constant)
+            and kw.value.value is True
+            for kw in adfuller_calls[0].keywords
+        ), f"{path.name}: adfuller without result_object=True"
+    # pytest itself must turn unexpected warnings into errors, with
+    # only the mirrored message-specific ConvergenceWarning
+    # exceptions: every pyproject ignore must name a non-empty
+    # message and the ConvergenceWarning category, and the set of
+    # pyproject messages must exactly mirror the scoped harness
+    # filters (so a new local tolerance cannot land without its
+    # pytest mirror, or vice versa -- the ARIMA MLE message was
+    # previously missing from both).
+    pyproject = (ROOT / "pyproject.toml").read_text()
+    assert "[tool.pytest.ini_options]" in pyproject
+    filterwarnings_block = pyproject.split("[tool.pytest.ini_options]", 1)[1]
+    pyproject_messages: set[str] = set()
+    saw_error = False
+    for raw_line in filterwarnings_block.splitlines():
+        line = raw_line.strip().rstrip(",")
+        if line == '"error"':
+            saw_error = True
+            continue
+        if not line.startswith('"ignore:'):
+            continue
+        entry = line.strip('"')
+        parts = entry.split(":")
+        assert len(parts) == 3, entry
+        action, message, category = parts
+        assert action == "ignore" and message, entry
+        assert category == "statsmodels.tools.sm_exceptions.ConvergenceWarning", entry
+        pyproject_messages.add(message)
+    assert saw_error, 'pyproject filterwarnings must start from "error"'
+    assert pyproject_messages == ignored_messages, (
+        pyproject_messages,
+        ignored_messages,
+    )
+    # Behavioural mirror: the exact optimiser messages statsmodels
+    # 0.15 emits must be tolerated by pytest's filters (an
+    # optimiser tolerance stop that still lands within the asserted
+    # tolerances is not a failure). Emitting them here turns a
+    # missing or mistyped pyproject entry into an error in this
+    # test, since the leading "error" filter would otherwise raise.
+    for message_text in (
+        "Optimization failed to converge. Check mle_retvals.",
+        "Maximum Likelihood optimization failed to converge. Check mle_retvals",
+        "Feasible GLS failed to converge in 100 iterations.",
+    ):
+        warnings.warn(message_text, ConvergenceWarning, stacklevel=2)
