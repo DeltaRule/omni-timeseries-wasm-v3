@@ -105,8 +105,8 @@
     },
     "verification/javascript_coverage_audit.py": {
       "statements": {
-        "total": 322,
-        "covered": 322,
+        "total": 324,
+        "covered": 324,
         "uncovered": 0,
         "percent": 100.0
       },
@@ -138,8 +138,8 @@
   },
   "overall": {
     "statements": {
-      "total": 1702,
-      "covered": 1702,
+      "total": 1704,
+      "covered": 1704,
       "uncovered": 0,
       "percent": 100.0
     },

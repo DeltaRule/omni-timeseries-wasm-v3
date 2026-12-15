@@ -34,7 +34,7 @@
 // process.execPath. Production invocation passes no overrides.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -164,9 +164,26 @@ export function main(argv, overrides = {}) {
   return result.status === 0 ? 0 : 1;
 }
 
-const isEntryPoint =
-  process.argv[1] !== undefined &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-if (isEntryPoint) {
+// Entry-point detection must realpath argv[1]: Node realpaths
+// import.meta.url, so comparing it against the merely resolved
+// (unrealpathed) argv[1] path silently matched nothing when this
+// file was invoked through a symlinked file or directory path --
+// the gate exited 0 having checked nothing. An argv[1] that cannot
+// be realpathed (e.g. an importing process that replaced it with a
+// nonexistent path) is not this file's entry point.
+function isEntryPoint() {
+  if (process.argv[1] === undefined) {
+    return false;
+  }
+  try {
+    return (
+      import.meta.url ===
+      pathToFileURL(realpathSync(path.resolve(process.argv[1]))).href
+    );
+  } catch {
+    return false;
+  }
+}
+if (isEntryPoint()) {
   process.exitCode = main(process.argv.slice(2));
 }

@@ -110,10 +110,63 @@ def test_render_branches_and_line_span_for_arc():
     )
     assert audit.render_branches([]) == "none"
     text = "aa\nbbbb\nc\n"
-    # Byte offsets: line 1 at 0, line 2 at 3, line 3 at 8.
+    # Code-unit offsets (ASCII here): line 1 at 0, line 2 at 3, line 3 at 8.
     assert audit.line_span_for_arc(text, [3, 8]) == (2, 2)
     assert audit.line_span_for_arc(text, [3, 9]) == (2, 3)
     assert audit.line_span_for_arc(text, [0, 1]) == (1, 1)
+
+
+def test_line_starts_and_span_use_utf16_units_not_utf8_bytes():
+    # V8 offsets are UTF-16 code units, not UTF-8 bytes: BMP
+    # characters above U+007F ('é', '—') are 1 unit but 2-3 UTF-8
+    # bytes, and an astral character ('😀', above U+FFFF) is
+    # 2 units but 4 UTF-8 bytes. Line starts in the byte domain
+    # drifted every later query in demo.js (em dashes, '§', '…').
+    assert audit.line_starts("é\n") == [0, 2]
+    assert audit.line_starts("—\n") == [0, 2]
+    assert audit.line_starts("😀\n") == [0, 3]
+    # Units: line 1 = é(0) 😀(1-2) \n(3); line 2 = a(4) b(5) \n(6);
+    # line 3 = c(7).
+    text = "é😀\nab\nc"
+    assert audit.line_starts(text) == [0, 4, 7]
+    assert audit.line_span_for_arc(text, [4, 6]) == (2, 2)
+    # The arc's last unit is line 2's newline, still line 2.
+    assert audit.line_span_for_arc(text, [4, 7]) == (2, 2)
+    assert audit.line_span_for_arc(text, [7, 8]) == (3, 3)
+    assert audit.line_span_for_arc(text, [0, 4]) == (1, 1)
+
+
+def test_summarize_does_not_query_past_short_zero_ranges_after_multibyte():
+    # Regression for the UTF-8 line-start drift: the byte-domain
+    # start of line 3 below is 8, which would query past the
+    # short zero-count range (6, 8) and read the line as covered
+    # by the executed outer range. In code units line 3 starts
+    # at 6, inside the zero range, so it is uncovered.
+    text = "éé\nab\ncd\n"  # code-unit line starts 0, 3, 6
+    summary = audit.summarize_source(text, [[("f", [(0, 9, 1), (6, 8, 0)])]])
+    assert summary["uncovered_ranges"] == [[3, 3]]
+    assert summary["lines"] == {
+        "total": 3,
+        "covered": 2,
+        "uncovered": 1,
+        "percent": 66.67,
+    }
+    assert summary["uncovered_branches"] == [[6, 8]]
+
+    # Astral variant: '😀' is 2 units, so line 2 starts at unit 3
+    # (byte offset 5 would again skip the (3, 5) zero range).
+    text = "😀\nab\n"
+    summary = audit.summarize_source(text, [[("f", [(0, 6, 1), (3, 5, 0)])]])
+    assert summary["uncovered_ranges"] == [[2, 2]]
+    assert summary["uncovered_branches"] == [[3, 5]]
+
+    # And the end-of-file fabrication: line 3's first unit (4) is
+    # inside the executed module range (0, 5), but its UTF-8 byte
+    # offset (5) is not covered by any range at all.
+    text = "é\nx\n}"
+    summary = audit.summarize_source(text, [[("f", [(0, 5, 1)])]])
+    assert summary["lines"]["percent"] == 100.0
+    assert summary["uncovered_ranges"] == []
 
 
 def test_normalise_source_resolves_copies_by_basename():
@@ -191,7 +244,7 @@ def _functions(*specs):
 
 
 def test_summarize_source_lines_and_branches():
-    text = "a\nb\nc\nd\n"  # lines at byte offsets 0, 2, 4, 6
+    text = "a\nb\nc\nd\n"  # lines at code-unit offsets 0, 2, 4, 6
     # One process: block (2,6) never runs; line 4 falls back to the
     # executed outer range (0,8).
     summary = audit.summarize_source(text, [[("f", [(0, 8, 1), (2, 6, 0)])]])
@@ -633,7 +686,9 @@ def test_baseline_is_internally_consistent_and_matches_the_sources():
         item = BASELINE["files"][source]
         text = (ROOT / source).read_text(encoding="utf-8")
         source_lines = len(text.splitlines())
-        source_bytes = len(text.encode("utf-8"))
+        # Branch arcs are V8 UTF-16 code-unit offsets, not UTF-8
+        # byte offsets: demo.js is 27802 units but 27815 bytes.
+        source_units = len(text.encode("utf-16-le")) // 2
         lines = item["lines"]
         assert lines["covered"] + lines["uncovered"] == lines["total"]
         assert lines["percent"] == round(100.0 * lines["covered"] / lines["total"], 2)
@@ -658,7 +713,7 @@ def test_baseline_is_internally_consistent_and_matches_the_sources():
         assert len(arcs) == branches["uncovered"], source
         assert arcs == sorted(set(arcs)), source
         for start, end in arcs:
-            assert 0 <= start < end <= source_bytes, (source, start, end)
+            assert 0 <= start < end <= source_units, (source, start, end)
         overall_branch_total += branches["total"]
         overall_branch_covered += branches["covered"]
     overall = BASELINE["overall"]["lines"]
@@ -715,7 +770,8 @@ def test_report_triages_every_baseline_range_per_file():
         "NODE_V8_COVERAGE",
         "byte-identical",
         "not** a gate",
-        "793-794",
+        "794 / 794",
+        "UTF-16 code units, not UTF-8",
     ]:
         assert phrase in REPORT, f"javascript coverage report missing: {phrase!r}"
 
@@ -950,6 +1006,10 @@ def test_script_documents_the_manual_node_only_method():
         "Node >= 20",
         "demo/demo.js",
         "verification/check_javascript.mjs",
+        # V8 offsets are UTF-16 code units, not UTF-8 bytes: the
+        # line-start arithmetic must stay in the V8 domain.
+        "UTF-16 code-unit offset of the first unit",
+        "code units, not UTF-8 bytes",
     ]:
         assert phrase in script, f"javascript_coverage_audit.py missing: {phrase!r}"
     for relative in (

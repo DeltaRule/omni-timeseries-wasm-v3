@@ -34,7 +34,7 @@ outputs); see `docs/project-skills.md`.
 | `docs/python-coverage-baseline.json` / `docs/python-coverage-report.md` | Recorded Python-coverage baseline (schema 2, machine-readable: statement + branch counts and uncovered branch arcs) and human triage report for the gate scripts (mirror of `docs/coverage-baseline.json` / `docs/coverage-report.md` for Rust). |
 | `verification/test_python_coverage_audit.py` | Fast static pins for the Python audit: baseline/report/command consistency, per-file floors on the recorded baseline, manual-only/dev-only wiring (no hook, no `requirements-verification.txt`, no Docker `verify` image), and the audit wrapper's helpers with `subprocess` stubbed. |
 | `verification/javascript_coverage_audit.py` | Manual, local-only JavaScript line- and branch-coverage audit of the two production JS sources (`demo/demo.js` — pure suite, real web package and stub-package harness scenarios unioned — and `verification/check_javascript.mjs`) via Node >= 20 `NODE_V8_COVERAGE` merging (stdlib only, no npm/`package.json`, no network); writes the baseline below. Not a hook, no percentage gate. This measuring script is itself one of the seven Python-audit sources above. |
-| `docs/javascript-coverage-baseline.json` / `docs/javascript-coverage-report.md` | Recorded JavaScript-coverage baseline (schema 1, machine-readable: line counts + uncovered ranges, branch counts + uncovered byte-offset arcs) and human triage report (mirror of the Python/Rust baselines above). |
+| `docs/javascript-coverage-baseline.json` / `docs/javascript-coverage-report.md` | Recorded JavaScript-coverage baseline (schema 1, machine-readable: line counts + uncovered ranges, branch counts + uncovered UTF-16 code-unit arcs) and human triage report (mirror of the Python/Rust baselines above). |
 | `verification/test_javascript_coverage_audit.py` | Fast static pins for the JavaScript audit: baseline/report/command consistency, per-source floors on the recorded baseline, manual-only wiring (no hook), and the audit wrapper's V8 summarising/helpers with subprocesses stubbed. |
 | `verification/smoke_check.py` | Docker `verify` image's default CMD: imports the pinned verification stack (reporting each package version) and checks the built WASM package in the image is complete (`.wasm`/`.js`/`.d.ts` present, hashed). |
 | `verification/test_smoke_check.py` | Offline checks of the smoke check with the import boundary stubbed: stack versions/`unknown`/import failure, missing/incomplete/complete WASM package, `main()` success and failure propagation, `--help` subprocess entry. |
@@ -250,12 +250,14 @@ python3 -m pytest verification/test_javascript_coverage_audit.py -q
 
 The recorded baseline is `docs/javascript-coverage-baseline.json`
 (schema version 1: per-file line counts and `uncovered_ranges`,
-branch counts and `uncovered_branches` byte-offset arcs — V8
-ranges are identified by offset because processes split/merge
-them differently, while a block's start offset is stable); the
+branch counts and `uncovered_branches` UTF-16 code-unit arcs —
+V8 offsets are code units, not UTF-8 bytes; ranges are
+identified by offset because processes split/merge them
+differently, while a block's start offset is stable); the
 human triage (first per-suite reporter measurement, first union
 run, the stubbed tests each uncovered line/branch got, and the
-two closing-brace lines documented uncovered) is
+code-unit correction that removed the first baseline's two
+fabricated uncovered closing-brace lines) is
 `docs/javascript-coverage-report.md`.
 `verification/test_javascript_coverage_audit.py` pins the
 baseline/report/command consistency statically in the fast

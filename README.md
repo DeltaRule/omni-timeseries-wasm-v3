@@ -447,7 +447,7 @@ audit — likewise no percentage gate in the hooks and no CI/CD
 (see [`docs/javascript-coverage-report.md`](docs/javascript-coverage-report.md)
 for the recorded baseline in
 `docs/javascript-coverage-baseline.json` (schema 1: line counts
-plus uncovered line ranges and byte-offset branch arcs) and the
+plus uncovered line ranges and UTF-16 code-unit-offset branch arcs) and the
 triage of every uncovered line and branch). It needs only Node
 >= 20 (standard library `NODE_V8_COVERAGE` merging across the
 pure, web-glue and checker suites — no npm, no `package.json`, no

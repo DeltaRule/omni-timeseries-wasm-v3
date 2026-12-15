@@ -50,19 +50,30 @@ only the in-process imports. The web package must already be built
 
 Line attribution (this audit's definition, applied uniformly to
 both sources): a line is covered when, in at least one measured
-process, the innermost V8 range covering the line's first byte has
-a positive count. The total is every line of the source file.
+process, the innermost V8 range covering the line's first UTF-16
+code unit has a positive count. The total is every line of the
+source file. V8 ``startOffset``/``endOffset`` values are UTF-16
+code-unit offsets into the source text (JavaScript string
+indexing), *not* UTF-8 byte offsets: a BMP character above
+U+007F is one code unit but several UTF-8 bytes, and an astral
+character (above U+FFFF) is two code units. All line-offset
+arithmetic here (``line_starts``/``line_span_for_arc``) therefore
+works in code units; computing line starts in UTF-8 bytes drifts
+every later line query by the accumulated multibyte excess
+(``demo.js`` carries em dashes, ``§`` and ``…``), fabricating
+uncovered lines near the end of the file and potentially querying
+past short zero-count ranges, which reads as false-covered.
 Branch attribution: a branch is a V8 block range of a function that
 executed in at least one measured process (the same executed-only
 rule Node's own ``--experimental-test-coverage`` reporter uses);
-ranges are unioned across processes by their byte offsets, and a
-range is covered when its first offset is covered (by the line rule
-above) in at least one measured process. Offsets, not lines, are a
-range's identity in the baseline because V8 splits/merges ranges
-around executed blocks differently in different processes, while
-the byte offset where a block starts is stable for an unchanged
-source. The union across the pure suite
-(``demo/demo.test.mjs``), the web suite
+ranges are unioned across processes by their code-unit offsets,
+and a range is covered when its first offset is covered (by the
+line rule above) in at least one measured process. Offsets, not
+lines, are a range's identity in the baseline because V8
+splits/merges ranges around executed blocks differently in
+different processes, while the code-unit offset where a block
+starts is stable for an unchanged source. The union across the
+pure suite (``demo/demo.test.mjs``), the web suite
 (``demo/demo.web.test.mjs``, real ``--target web`` package plus the
 stub-package harness scenarios) and the checker suite
 (``verification/test_check_javascript.py``) is what is recorded:
@@ -79,9 +90,9 @@ Usage:
 
 ``--compare`` exits non-zero only when the fresh run uncovers lines
 or branches in a measured source that the baseline does not record;
-byte offsets are revision-specific, so re-record the baseline (and
-update the triage report) in the same change that edits a measured
-source.
+UTF-16 code-unit offsets are revision-specific, so re-record the
+baseline (and update the triage report) in the same change that
+edits a measured source.
 """
 
 import argparse
@@ -96,7 +107,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 # Schema 1: per-file ``lines`` counts + ``uncovered_ranges`` and
-# ``branches`` counts + ``uncovered_branches`` byte-offset arcs.
+# ``branches`` counts + ``uncovered_branches`` UTF-16 code-unit arcs.
 BASELINE_SCHEMA_VERSION = 1
 AUDIT_COMMAND = "python3 verification/javascript_coverage_audit.py"
 NODE_MINIMUM_MAJOR = 20
@@ -252,10 +263,10 @@ def render_ranges(lines: list[int]) -> str:
 def render_branches(branches: list[list[int]]) -> str:
     """Branch arcs ``[start_offset, end_offset]`` -> ``1234-5678``.
 
-    Sorted/de-duplicated canonical rendering of the byte-offset arcs
-    recorded in the baseline; ``none`` when empty. (The human report
-    renders the same arcs as source lines -- see
-    ``line_span_for_arc``.)
+    Sorted/de-duplicated canonical rendering of the UTF-16
+    code-unit-offset arcs recorded in the baseline; ``none`` when
+    empty. (The human report renders the same arcs as source
+    lines -- see ``line_span_for_arc``.)
     """
     arcs = sorted({(int(start), int(end)) for start, end in branches})
     if not arcs:
@@ -264,19 +275,28 @@ def render_branches(branches: list[list[int]]) -> str:
 
 
 def line_starts(text: str) -> list[int]:
-    """Byte offset of the first byte of every line (1-based lines)."""
+    """UTF-16 code-unit offset of the first unit of every line.
+
+    V8 coverage offsets are UTF-16 code units, not UTF-8 bytes (see
+    the module docstring): a BMP character above U+007F counts
+    once, an astral character (above U+FFFF) counts twice. The
+    returned list is indexed from line 1 (line 1 starts at 0).
+    """
     starts = [0]
-    for index, byte in enumerate(text.encode("utf-8")):
-        if byte == 10:  # "\n"
-            starts.append(index + 1)
+    offset = 0
+    for char in text:
+        offset += 2 if ord(char) > 0xFFFF else 1
+        if char == "\n":
+            starts.append(offset)
     return starts
 
 
 def line_span_for_arc(text: str, arc: list[int]) -> tuple[int, int]:
     """``[start_offset, end_offset]`` -> ``(start_line, end_line)``.
 
-    The end line is the line containing the arc's last byte, so a
-    block range renders as the source lines it spans.
+    Offsets are UTF-16 code units (the V8 domain). The end line is
+    the line containing the arc's last code unit, so a block range
+    renders as the source lines it spans.
     """
     starts = line_starts(text)
     start_line = bisect.bisect_right(starts, arc[0])

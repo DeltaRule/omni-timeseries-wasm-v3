@@ -113,10 +113,12 @@ arcs are recorded the same way as in-process ones.
   `test_fixture_hash_pins.py`, `test_release_artefact_check.py`,
   `test_dependency_audit.py`, `test_coverage_audit.py`,
   `test_smoke_check.py`, `test_javascript_coverage_audit.py`,
-  `test_python_coverage_audit.py` (274 tests at the current
-  recorded baseline; 223 before the JavaScript-audit extension;
-  195 before the smoke-check extension; 110 at the branch
-  baseline; 105 at the earlier statement-only baseline).
+  `test_python_coverage_audit.py` (276 tests at the current
+  recorded baseline; 274 at the JavaScript-audit extension's
+  recorded baseline, +2 for the code-unit correction below; 223
+  before the JavaScript-audit extension; 195 before the
+  smoke-check extension; 110 at the branch baseline; 105 at the
+  earlier statement-only baseline).
   It needs no network, no Rust toolchain and no wasm-pack: every
   external system is stubbed at the transport or subprocess
   boundary, as in the pre-existing stub patterns.
@@ -488,7 +490,7 @@ the docstring/constants in the measuring tools noted above):
 ## Remaining uncovered lines and branches
 
 None: every measured file is at 100.0% for both statements and
-branches in the recorded baseline (1702 / 1702 statements and
+branches in the recorded baseline (1704 / 1704 statements and
 586 / 586 branch arcs overall), so there are no uncovered ranges
 or partial branches to triage per file — every partial branch the
 first branch run, the smoke-check extension's first run and the
@@ -557,7 +559,7 @@ subprocess), keeping the file at 100%.
 
 ### `verification/javascript_coverage_audit.py`
 
-No uncovered statement ranges (322 / 322 statements covered) and
+No uncovered statement ranges (324 / 324 statements covered) and
 no uncovered branches (132 / 132 branch arcs covered,
 `uncovered_branches`: none). The file was previously unmeasured
 (the JavaScript audit it implements was new); this extension's
@@ -568,7 +570,14 @@ clearing and the `__main__` entry (via its `--help` subprocess
 under subprocess coverage), keeping the file at 100%. The
 script's only change in this increment is its docstring's
 gate-script count, so the statement and arc totals are unchanged
-from the direct first run.
+from the direct first run. A later correction changed
+`line_starts` from UTF-8 byte offsets to UTF-16 code-unit
+offsets (the V8 domain; see `docs/javascript-coverage-report.md`),
+adding the offset-tracking statements (322 → 324 statements,
+branch arcs unchanged at 132); the new non-ASCII tests (BMP and
+astral characters, in both directions of the width choice)
+cover them, and this baseline was re-recorded at 100% for the
+grown file (overall 1704 / 1704 statements).
 
 ### `verification/python_coverage_audit.py`
 

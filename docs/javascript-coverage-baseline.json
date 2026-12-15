@@ -16,16 +16,11 @@
     "demo/demo.js": {
       "lines": {
         "total": 794,
-        "covered": 792,
-        "uncovered": 2,
-        "percent": 99.75
+        "covered": 794,
+        "uncovered": 0,
+        "percent": 100.0
       },
-      "uncovered_ranges": [
-        [
-          793,
-          794
-        ]
-      ],
+      "uncovered_ranges": [],
       "branches": {
         "total": 161,
         "covered": 161,
@@ -36,15 +31,15 @@
     },
     "verification/check_javascript.mjs": {
       "lines": {
-        "total": 172,
-        "covered": 172,
+        "total": 189,
+        "covered": 189,
         "uncovered": 0,
         "percent": 100.0
       },
       "uncovered_ranges": [],
       "branches": {
-        "total": 58,
-        "covered": 58,
+        "total": 61,
+        "covered": 61,
         "uncovered": 0,
         "percent": 100.0
       },
@@ -53,14 +48,14 @@
   },
   "overall": {
     "lines": {
-      "total": 966,
-      "covered": 964,
-      "uncovered": 2,
-      "percent": 99.79
+      "total": 983,
+      "covered": 983,
+      "uncovered": 0,
+      "percent": 100.0
     },
     "branches": {
-      "total": 219,
-      "covered": 219,
+      "total": 222,
+      "covered": 222,
       "uncovered": 0,
       "percent": 100.0
     }
