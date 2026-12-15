@@ -33,6 +33,7 @@ use crate::forecast::*;
 use crate::missing::*;
 use crate::multiseries::*;
 use crate::resampling::*;
+use crate::rolling::*;
 use crate::stats::*;
 use crate::validation::*;
 
@@ -576,6 +577,28 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
         )
         .unwrap_err()
         .to_string(),
+        Some("rolling_mean_window") => compute_rolling_mean_window(
+            timestamps,
+            values,
+            required_str(case, "kind", context),
+            required_u32(case, "window", context),
+            required_u32(case, "min_periods", context),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("ewma") => compute_ewma(
+            timestamps,
+            values,
+            required_str(case, "mode", context),
+            case.get("parameter")
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| panic!("{context}: missing parameter")),
+            case.get("adjust")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| panic!("{context}: missing adjust")),
+        )
+        .unwrap_err()
+        .to_string(),
         other => panic!("{context}: error case for unsupported operation {other:?}"),
     };
     assert!(
@@ -962,6 +985,94 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 required_i64(case, "window_ms", &context),
             )
             .unwrap_or_else(|error| panic!("{context}: rolling features failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("rolling_mean_window") => {
+            let actual = compute_rolling_mean_window(
+                timestamps,
+                values,
+                required_str(case, "kind", &context),
+                required_u32(case, "window", &context),
+                required_u32(case, "min_periods", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: rolling mean window failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("rolling_std_window") => {
+            let actual = compute_rolling_std_window(
+                timestamps,
+                values,
+                required_str(case, "kind", &context),
+                required_u32(case, "window", &context),
+                required_u32(case, "min_periods", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: rolling std window failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("rolling_features_window") => {
+            let actual = compute_rolling_features_window(
+                timestamps,
+                values,
+                required_str(case, "kind", &context),
+                required_u32(case, "window", &context),
+                required_u32(case, "min_periods", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: rolling features window failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("ewma") => {
+            let actual = compute_ewma(
+                timestamps,
+                values,
+                required_str(case, "mode", &context),
+                case.get("parameter")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{context}: missing parameter")),
+                case.get("adjust")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| panic!("{context}: missing adjust")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: ewma failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("ewma_std") => {
+            let actual = compute_ewma_std(
+                timestamps,
+                values,
+                required_str(case, "mode", &context),
+                case.get("parameter")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{context}: missing parameter")),
+                case.get("adjust")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| panic!("{context}: missing adjust")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: ewma std failed: {error}"));
             assert_close_slice(
                 &actual,
                 &required_f64_array(case, "expected", &context),
@@ -1556,6 +1667,11 @@ fn export_for_operation(operation: &str) -> &'static str {
         "impute_series" => "impute_series",
         "interpolate_series" => "interpolate_series",
         "upsample_series" => "upsample_series",
+        "rolling_mean_window" => "rolling_mean_window_series",
+        "rolling_std_window" => "rolling_std_window_series",
+        "rolling_features_window" => "rolling_features_window_series",
+        "ewma" => "ewma_series",
+        "ewma_std" => "ewma_std_series",
         _ => "unknown",
     }
 }

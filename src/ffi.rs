@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 41 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 46 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -26,6 +26,10 @@ use crate::multiseries::{
 use crate::resampling::{
     compute_downsample, compute_gap_count_over, compute_largest_gap_ms, compute_rolling_mean,
     compute_summary, compute_upsample_linear, count_in_window,
+};
+use crate::rolling::{
+    compute_ewma, compute_ewma_std, compute_rolling_features_window, compute_rolling_mean_window,
+    compute_rolling_std_window,
 };
 use crate::stats::{
     compute_augmented_dickey_fuller, compute_autocorrelation, compute_descriptive_stats,
@@ -677,6 +681,176 @@ pub fn rolling_features_series(
     window_ms: i64,
 ) -> Result<Vec<f64>, JsValue> {
     compute_rolling_features(timestamps_ms, values, window_ms).map_err(to_js_value)
+}
+
+/// Count-based rolling mean over observation windows (§10.7).
+///
+/// JS inputs: series as `rolling_mean_series`, `kind: string`
+/// (trimmed, case-sensitive: `"trailing_count"`, `"centred"`/
+/// `"centered"`, or `"forward"`), `window: number` (observations,
+/// >= 1) and `min_periods: number` (`1 <= min_periods <= window`).
+/// Windows count observations in series order, never milliseconds
+/// (irregular spacing is irrelevant), with nominal ranges
+/// `[i-window+1, i]`, the pandas `center=True` range
+/// `[i-window/2, i-window/2+window)`, and `[i, i+window)`
+/// respectively, clipped to the series. One mean is emitted per
+/// anchor whose clipped window holds at least `min_periods`
+/// samples, in anchor order; anchors below that are *omitted*
+/// (with `min_periods == window` only full windows emit) — never
+/// NaN-padded, so reconstruct emitted anchors by applying the same
+/// nominal/clip/minimum rule. The trailing-time
+/// `rolling_mean_series` stays the default. Work budget: emitted
+/// window samples over 16,000,000 (`TooMuchWork`, from an
+/// allocation-free pre-scan checked before allocating or
+/// evaluating any window).
+/// Python reference: pandas `rolling(window, min_periods,
+/// center=...)` means (forward is the reversed trailing rolling),
+/// NaN edges dropped the same way.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, an unknown kind, a `window`/`min_periods`
+/// outside its domain, fewer samples than `min_periods`, a
+/// non-finite window sum, or over-budget work. It never panics.
+#[wasm_bindgen]
+pub fn rolling_mean_window_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    kind: &str,
+    window: u32,
+    min_periods: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_rolling_mean_window(timestamps_ms, values, kind, window, min_periods)
+        .map_err(to_js_value)
+}
+
+/// Count-based rolling population standard deviation (§10.7).
+///
+/// JS inputs and window/emission rules as
+/// `rolling_mean_window_series`. The statistic is the population
+/// (`ddof=0`) standard deviation over each emitted window — pandas
+/// `rolling(...).std(ddof=1)` is *not* the default; a one-sample
+/// emitted window yields `0.0`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, an unknown kind, a `window`/`min_periods`
+/// outside its domain, fewer samples than `min_periods`, a
+/// non-finite window statistic, or over-budget work. It never
+/// panics.
+#[wasm_bindgen]
+pub fn rolling_std_window_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    kind: &str,
+    window: u32,
+    min_periods: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_rolling_std_window(timestamps_ms, values, kind, window, min_periods)
+        .map_err(to_js_value)
+}
+
+/// Rolling feature rows over count-based windows (§10.7).
+///
+/// JS inputs as `rolling_mean_window_series`. Returns flat
+/// row-major `[mean, std, min, max, median, slope, autocorr_lag1]`
+/// rows — one per *emitted* anchor, with the §10.2 column
+/// definitions over the emitted clipped window (population std;
+/// OLS slope of value on timestamp-ms; window lag-1
+/// autocorrelation in observation order). The mean/std columns
+/// equal `rolling_mean_window_series`/`rolling_std_window_series`
+/// for the same arguments. Centred/forward rows read samples
+/// after the anchor, so they leak if paired with the anchor as
+/// target (§10.2). EWMA defines no finite window slice and has no
+/// feature rows.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, an unknown kind, a `window`/`min_periods`
+/// outside its domain, too few samples, a feature matrix over the
+/// entry cap, a non-finite window statistic, or over-budget work.
+/// It never panics.
+#[wasm_bindgen]
+pub fn rolling_features_window_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    kind: &str,
+    window: u32,
+    min_periods: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_rolling_features_window(timestamps_ms, values, kind, window, min_periods)
+        .map_err(to_js_value)
+}
+
+/// Exponentially-weighted moving average, one output per
+/// observation (§10.7; pandas `ewm(...).mean()`).
+///
+/// JS inputs: series as above, `mode: string` (trimmed,
+/// case-sensitive: `"alpha"`, `"span"`, or `"halflife"`),
+/// `parameter: number` (alpha in `(0, 1]`, span `>= 1` giving
+/// `alpha = 2/(span+1)`, or halflife `> 0` giving
+/// `alpha = 1 - 0.5^(1/halflife)`), and `adjust: boolean`.
+/// `adjust=false` is the recursion `y_0 = x_0`,
+/// `y_t = (1-alpha) y_{t-1} + alpha x_t`; `adjust=true` (the
+/// pandas default) is the normalised weighted average
+/// `sum_j (1-alpha)^(t-j) x_j / sum_j (1-alpha)^(t-j)` over
+/// `j <= t`. Observation order only; no cadence is inferred.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, an unknown mode, a non-finite or
+/// out-of-domain parameter (including a resolved alpha of `0`),
+/// or a non-finite result. It never panics.
+#[wasm_bindgen]
+pub fn ewma_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    mode: &str,
+    parameter: f64,
+    adjust: bool,
+) -> Result<Vec<f64>, JsValue> {
+    compute_ewma(timestamps_ms, values, mode, parameter, adjust).map_err(to_js_value)
+}
+
+/// Exponentially-weighted standard deviation, one output per
+/// observation (§10.7; pandas `ewm(...).std()`).
+///
+/// JS inputs as `ewma_series`, except the resolved alpha must be
+/// strictly below `1` (at `alpha = 1` the bias correction divides
+/// by zero at every step and pandas reports NaN throughout). The
+/// statistic is pandas' bias-corrected weighted standard
+/// deviation, `sqrt(var_pop / (1 - sum w^2))` around the EWMA mean
+/// with the matching adjust weights — a sample-style estimator,
+/// unlike the population (`ddof=0`) count-window standard
+/// deviations. Evaluated by a one-pass incremental (West)
+/// recurrence, so the bias correction stays accurate as
+/// `alpha -> 1` under both adjust rules (the direct
+/// `1 - sum w^2` denominator cancels there). The first output is
+/// `0.0` where pandas reports NaN (one effective sample);
+/// constant series yield all zeros. Work budget: the retained
+/// admission ceiling `n * (n + 1)` over 16,000,000
+/// (`TooMuchWork`, checked before the scaled copy or any
+/// statistic runs).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, an unknown mode, a non-finite or
+/// out-of-domain parameter, a resolved alpha of `1`, a non-finite
+/// result, or over-budget work. It never panics.
+#[wasm_bindgen]
+pub fn ewma_std_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    mode: &str,
+    parameter: f64,
+    adjust: bool,
+) -> Result<Vec<f64>, JsValue> {
+    compute_ewma_std(timestamps_ms, values, mode, parameter, adjust).map_err(to_js_value)
 }
 
 /// Dominant FFT period/power of the centred series.

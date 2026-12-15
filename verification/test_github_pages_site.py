@@ -74,6 +74,11 @@ EXPECTED_EXPORTS = {
     "impute_series",
     "interpolate_series",
     "upsample_series",
+    "rolling_mean_window_series",
+    "rolling_std_window_series",
+    "rolling_features_window_series",
+    "ewma_series",
+    "ewma_std_series",
 }
 
 SHADCN_COMPONENTS = [
@@ -1646,7 +1651,9 @@ def test_latest_review_fixes_readme_mutual_info_threshold_adf_lag_and_mode_label
         "labels a failed ADF with the largest valid lag in auto, headline, reuse and bundle alike",
         "an ok ADF reuse supplies the lag actually used",
     ]:
-        assert marker in (SITE / "src" / "lib" / "auto-pipeline.test.ts").read_text(), marker
+        assert marker in (SITE / "src" / "lib" / "auto-pipeline.test.ts").read_text(), (
+            marker
+        )
     for marker in [
         "falls back to the largest valid ADF lag for a reused failed ADF",
         "honours a reused ok ADF lag below the largest valid lag",

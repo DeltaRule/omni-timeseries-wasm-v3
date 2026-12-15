@@ -77,6 +77,11 @@ EXPECTED_EXPORTS = {
     "impute_series",
     "interpolate_series",
     "upsample_series",
+    "rolling_mean_window_series",
+    "rolling_std_window_series",
+    "rolling_features_window_series",
+    "ewma_series",
+    "ewma_std_series",
 }
 
 # Golden operations whose results are integers compared exactly; they

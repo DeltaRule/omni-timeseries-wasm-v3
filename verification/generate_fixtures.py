@@ -572,6 +572,138 @@ def reference_rolling_features(
     return output
 
 
+def count_window_ranges(
+    n: int, kind: str, window: int, min_periods: int
+) -> list[tuple[int, int]]:
+    """Emitted clipped ``[lo, hi)`` ranges for one anchor at a time.
+
+    Nominal ranges mirror the contract (§10.7): trailing
+    ``[i-window+1, i+1)``, centred ``[i-window//2, i-window//2+window)``
+    (the pandas ``center=True`` alignment), forward
+    ``[i, i+window)``; each is clipped to ``[0, n)`` and emitted
+    only when it holds at least ``min_periods`` samples.
+    """
+    require(window >= 1 and 1 <= min_periods <= window, "invalid count window")
+    ranges: list[tuple[int, int]] = []
+    for anchor in range(n):
+        if kind == "trailing_count":
+            lo, hi = anchor - window + 1, anchor + 1
+        elif kind in ("centred", "centered"):
+            lo, hi = anchor - window // 2, anchor - window // 2 + window
+        elif kind == "forward":
+            lo, hi = anchor, anchor + window
+        else:
+            raise ValueError(f"unknown rolling kind {kind!r}")
+        lo, hi = max(lo, 0), min(hi, n)
+        if hi - lo >= min_periods:
+            ranges.append((lo, hi))
+    return ranges
+
+
+def reference_rolling_mean_window(
+    values: np.ndarray, kind: str, window: int, min_periods: int
+) -> list[float]:
+    """Count-based rolling mean over the emitted ranges (§10.7)."""
+    return [
+        float(np.mean(values[lo:hi]))
+        for lo, hi in count_window_ranges(len(values), kind, window, min_periods)
+    ]
+
+
+def reference_rolling_std_window(
+    values: np.ndarray, kind: str, window: int, min_periods: int
+) -> list[float]:
+    """Count-based population (``ddof=0``) rolling std (§10.7)."""
+    return [
+        float(np.std(values[lo:hi]))
+        for lo, hi in count_window_ranges(len(values), kind, window, min_periods)
+    ]
+
+
+def reference_rolling_features_window(
+    timestamps_ms: np.ndarray,
+    values: np.ndarray,
+    kind: str,
+    window: int,
+    min_periods: int,
+) -> list[float]:
+    """Rolling feature rows over count windows (§10.7; §10.2 columns)."""
+    output: list[float] = []
+    for lo, hi in count_window_ranges(len(values), kind, window, min_periods):
+        window_values = values[lo:hi]
+        anchor = int(timestamps_ms[hi - 1])
+        times = (timestamps_ms[lo:hi] - anchor).astype(float)
+        mean = float(np.mean(window_values))
+        if len(window_values) < 2:
+            slope = 0.0
+            autocorr = 0.0
+        else:
+            centred_times = times - float(np.mean(times))
+            slope = float(
+                np.sum(centred_times * (window_values - mean))
+                / np.sum(centred_times * centred_times)
+            )
+            centred = window_values - mean
+            denominator = float(np.sum(centred * centred))
+            autocorr = (
+                0.0
+                if denominator == 0.0
+                else float(np.sum(centred[:-1] * centred[1:]) / denominator)
+            )
+        output.extend(
+            [
+                mean,
+                float(np.std(window_values)),
+                float(np.min(window_values)),
+                float(np.max(window_values)),
+                float(np.median(window_values)),
+                slope,
+                autocorr,
+            ]
+        )
+    return output
+
+
+def _ewm_series(
+    values: np.ndarray, mode: str, parameter: float, adjust: bool
+) -> pd.Series:
+    kwargs: dict = {"adjust": adjust}
+    if mode == "alpha":
+        kwargs["alpha"] = float(parameter)
+    elif mode == "span":
+        kwargs["span"] = float(parameter)
+    elif mode == "halflife":
+        kwargs["halflife"] = float(parameter)
+    else:
+        raise ValueError(f"unknown EWMA mode {mode!r}")
+    return pd.Series(values).ewm(**kwargs)
+
+
+def reference_ewma(
+    values: np.ndarray, mode: str, parameter: float, adjust: bool
+) -> list[float]:
+    """EWMA mean via pandas ``ewm`` (§10.7)."""
+    return [float(v) for v in _ewm_series(values, mode, parameter, adjust).mean()]
+
+
+def reference_ewma_std(
+    values: np.ndarray, mode: str, parameter: float, adjust: bool
+) -> list[float]:
+    """EWMA std via pandas ``ewm`` (§10.7).
+
+    pandas reports NaN at index 0 (one effective sample); the
+    contract emits 0.0 there instead, so replace exactly that
+    entry and require every other output to be finite.
+    """
+    result = (
+        _ewm_series(values, mode, parameter, adjust).std().to_numpy(dtype=float).copy()
+    )
+    require(bool(np.isnan(result[0])), "pandas EWMA std head is not NaN")
+    require(bool(np.all(np.isfinite(result[1:]))), "non-finite EWMA std tail")
+    result[0] = 0.0
+    return [float(v) for v in result]
+
+
 def reference_differenced(values: np.ndarray, lag: int) -> list[float]:
     """``x_t - x_{t-lag}`` for ``t = lag .. n-1`` (observation lag)."""
     require(1 <= lag < len(values), "invalid differencing lag")
@@ -1923,6 +2055,100 @@ def feature_cases(
     return cases
 
 
+def rolling_window_cases(timestamps_ms: np.ndarray, values: np.ndarray) -> list[dict]:
+    """Count-window and EWMA cases (§10.7) on every real dataset."""
+    cases: list[dict] = []
+    mean_specs = [
+        ("trailing_count", 5, 5),
+        ("trailing_count", 5, 2),
+        ("centred", 5, 5),
+        ("centred", 4, 4),
+        ("forward", 4, 4),
+        ("forward", 4, 2),
+    ]
+    for kind, window, min_periods in mean_specs:
+        suffix = "" if min_periods == window else f"_min{min_periods}"
+        if kind == "centred" and window == 4:
+            suffix += "_even"
+        cases.append(
+            {
+                "id": f"rolling_mean_window_{kind}{suffix}",
+                "operation": "rolling_mean_window",
+                "kind": kind,
+                "window": int(window),
+                "min_periods": int(min_periods),
+                "expected": reference_rolling_mean_window(
+                    values, kind, window, min_periods
+                ),
+            }
+        )
+    std_specs = [
+        ("trailing_count", 5, 5),
+        ("centred", 4, 4),
+        ("forward", 4, 4),
+    ]
+    for kind, window, min_periods in std_specs:
+        cases.append(
+            {
+                "id": f"rolling_std_window_{kind}",
+                "operation": "rolling_std_window",
+                "kind": kind,
+                "window": int(window),
+                "min_periods": int(min_periods),
+                "expected": reference_rolling_std_window(
+                    values, kind, window, min_periods
+                ),
+            }
+        )
+    for kind, window, min_periods in [("centred", 5, 5), ("trailing_count", 5, 2)]:
+        suffix = "" if min_periods == window else f"_min{min_periods}"
+        cases.append(
+            {
+                "id": f"rolling_features_window_{kind}{suffix}",
+                "operation": "rolling_features_window",
+                "kind": kind,
+                "window": int(window),
+                "min_periods": int(min_periods),
+                "expected": reference_rolling_features_window(
+                    timestamps_ms, values, kind, window, min_periods
+                ),
+            }
+        )
+    ewma_specs: list[tuple[str, float, bool, str]] = [
+        ("alpha", 0.3, True, "alpha_adjust"),
+        ("alpha", 0.3, False, "alpha_no_adjust"),
+        ("span", 10.0, True, "span_adjust"),
+        ("halflife", 3.0, False, "halflife_no_adjust"),
+    ]
+    for mode, parameter, adjust, label in ewma_specs:
+        cases.append(
+            {
+                "id": f"ewma_{label}",
+                "operation": "ewma",
+                "mode": mode,
+                "parameter": parameter,
+                "adjust": adjust,
+                "expected": reference_ewma(values, mode, parameter, adjust),
+            }
+        )
+    ewma_std_specs: list[tuple[str, float, bool, str]] = [
+        ("alpha", 0.3, True, "alpha_adjust"),
+        ("span", 10.0, False, "span_no_adjust"),
+    ]
+    for mode, parameter, adjust, label in ewma_std_specs:
+        cases.append(
+            {
+                "id": f"ewma_std_{label}",
+                "operation": "ewma_std",
+                "mode": mode,
+                "parameter": parameter,
+                "adjust": adjust,
+                "expected": reference_ewma_std(values, mode, parameter, adjust),
+            }
+        )
+    return cases
+
+
 def success_cases(
     timestamps_ms: np.ndarray,
     values: np.ndarray,
@@ -2074,6 +2300,7 @@ def success_cases(
     cases.extend(
         multiseries_cases(timestamps_ms, values, expected_frequency=expected_frequency)
     )
+    cases.extend(rolling_window_cases(timestamps_ms, values))
     cases.extend(missing_cases(timestamps_ms, values, grid_step_ms=int(upsample[2])))
     cases.extend(error_cases(timestamps_ms, upsample))
     return cases
@@ -2140,6 +2367,22 @@ def error_cases(
             "operation": "differenced",
             "lag": int(len(timestamps_ms)),
             "expect_error": "exceeds the maximum allowed lag",
+        },
+        {
+            "id": "rolling_mean_window_invalid_count_error",
+            "operation": "rolling_mean_window",
+            "kind": "trailing_count",
+            "window": 0,
+            "min_periods": 1,
+            "expect_error": "invalid rolling count window",
+        },
+        {
+            "id": "ewma_invalid_parameter_error",
+            "operation": "ewma",
+            "mode": "alpha",
+            "parameter": 0.0,
+            "adjust": True,
+            "expect_error": "invalid exponentially-weighted parameter",
         },
     ]
 

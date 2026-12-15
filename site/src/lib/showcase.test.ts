@@ -11,7 +11,7 @@ import {
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
-// The full export surface of src/ffi.rs (41 functions). The pre-commit
+// The full export surface of src/ffi.rs (46 functions). The pre-commit
 // site-wasm-coverage hook re-derives this set from the Rust source; this
 // list pins it from the site side.
 const EXPECTED_EXPORTS = [
@@ -56,6 +56,11 @@ const EXPECTED_EXPORTS = [
   "impute_series",
   "interpolate_series",
   "upsample_series",
+  "rolling_mean_window_series",
+  "rolling_std_window_series",
+  "rolling_features_window_series",
+  "ewma_series",
+  "ewma_std_series",
 ];
 
 function permissiveStub(n: number): TimeSeriesWasm {
@@ -87,6 +92,11 @@ function permissiveStub(n: number): TimeSeriesWasm {
     differenced_series: (_t: unknown, _v: unknown, lag: number) =>
       fill(Math.max(0, n - lag)),
     rolling_features_series: () => fill(n * 7),
+    rolling_mean_window_series: () => fill(Math.max(0, n - 4)),
+    rolling_std_window_series: () => fill(Math.max(0, n - 4)),
+    rolling_features_window_series: () => fill(Math.max(0, n - 3) * 7),
+    ewma_series: () => fill(n),
+    ewma_std_series: () => fill(n),
     dominant_fft_series: () => Float64Array.from([12, 10, 2, 0.16]),
     feature_selection_series: (_f: unknown, _t: unknown, nf: number) =>
       Float64Array.from([
@@ -146,14 +156,14 @@ describe("showcase registry", () => {
     expect(SHOWCASE.map((entry) => entry.name).sort()).toEqual(
       [...EXPECTED_EXPORTS].sort(),
     );
-    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(41);
+    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(46);
   });
 
   it("runs every entry successfully against a permissive stub", () => {
     const clean = sampleClean();
     const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
     const results = runShowcase(ctx);
-    expect(results).toHaveLength(41);
+    expect(results).toHaveLength(46);
     for (const result of results) {
       expect(result.status, result.name).toBe("ok");
       expect(result.summary.length, result.name).toBeGreaterThan(0);

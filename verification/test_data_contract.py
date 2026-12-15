@@ -159,6 +159,19 @@ def test_implementation_enforces_the_contract():
         "fn compute_impute_series(",
         "fn compute_interpolate_series(",
         "fn compute_upsample_series(",
+        "fn compute_rolling_mean_window(",
+        "fn compute_rolling_std_window(",
+        "fn compute_rolling_features_window(",
+        "fn compute_ewma(",
+        "fn compute_ewma_std(",
+        "fn parse_rolling_kind(",
+        "fn parse_ewma_mode(",
+        "fn ewma_alpha(",
+        "UnknownRollingKind",
+        "InvalidRollingCount",
+        "UnknownEwmaMode",
+        "InvalidEwmaParameter",
+        "MAX_EWMA_STD_VISITS",
         "fn parse_impute_method(",
         "fn parse_interpolation_kind(",
         "fn validate_missing_series(",
@@ -335,6 +348,16 @@ def test_rust_tests_cover_the_named_edge_cases():
         "missing_data_errors_carry_stable_codes_in_wasm",
         "calendar_exports_end_to_end_in_wasm",
         "calendar_errors_carry_stable_codes_in_wasm",
+        "parse_rolling_kind_and_ewma_mode_are_explicit",
+        "ewma_alpha_resolution_matches_pandas_conversions",
+        "rolling_mean_window_count_kinds_match_pandas",
+        "rolling_std_window_is_population_and_validates_counts",
+        "rolling_features_window_rows_match_kinds_and_columns",
+        "rolling_window_exports_reject_over_budget_work",
+        "ewma_mean_matches_pandas_for_both_adjust_rules",
+        "ewma_std_matches_pandas_bias_corrected_values",
+        "rolling_window_and_ewma_exports_end_to_end_in_wasm",
+        "rolling_window_and_ewma_errors_carry_stable_codes_in_wasm",
         "scale_timing_report",
     ]:
         assert test_name in LIB_RS, f"edge-case test missing: {test_name}"
@@ -380,6 +403,11 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "impute_series",
         "interpolate_series",
         "upsample_series",
+        "rolling_mean_window_series",
+        "rolling_std_window_series",
+        "rolling_features_window_series",
+        "ewma_series",
+        "ewma_std_series",
         "duplicate timestamp",
         "empty bucket",
         "max_gap_ms",
@@ -474,6 +502,28 @@ def test_contract_defines_work_budgets_and_complexity_limits():
             "scale_timing_report",
         ]:
             assert phrase in doc, f"{name} missing work-budget phrase: {phrase!r}"
+
+
+def test_contract_defines_count_and_ewma_rolling_rules():
+    text = contract()
+    for phrase in [
+        "Count-based and exponentially-weighted rolling windows",
+        "trailing_count",
+        "centred",
+        "forward",
+        "min_periods",
+        "UNKNOWN_ROLLING_KIND",
+        "INVALID_ROLLING_COUNT",
+        "UNKNOWN_EWMA_MODE",
+        "INVALID_EWMA_PARAMETER",
+        "halflife",
+        "adjust = false",
+        "adjust = true",
+        "MAX_EWMA_STD_VISITS",
+        "omitted",
+        "centered",
+    ]:
+        assert phrase in text, f"contract missing §10.7 phrase: {phrase!r}"
 
 
 def test_contract_defines_prediction_rules():

@@ -129,6 +129,113 @@ pub(crate) fn parse_selection_method(method: &str) -> Result<SelectionMethod, Se
     }
 }
 
+/// Count-based rolling window kind (`&str` at the boundary).
+///
+/// These kinds count *observations* in series order (the pandas
+/// `rolling(window=N)` convention), never milliseconds; the
+/// pre-existing trailing time-based window of
+/// `rolling_mean_series`/`rolling_std_series`/`rolling_features_series`
+/// stays the default and is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RollingKind {
+    /// `"trailing_count"`: window `[i-window+1, i]` anchored at `i`.
+    TrailingCount,
+    /// `"centred"` (alias `"centered"`): the pandas `center=True`
+    /// window, `[i - window/2, i - window/2 + window)`.
+    Centred,
+    /// `"forward"`: window `[i, i+window)` starting at `i`.
+    Forward,
+}
+
+/// Parse the count-based rolling window-kind argument (trimmed,
+/// case-sensitive). `"centered"` is accepted as an alias of
+/// `"centred"` (the pandas spelling); anything else is an error.
+pub(crate) fn parse_rolling_kind(kind: &str) -> Result<RollingKind, SeriesError> {
+    match kind.trim() {
+        "trailing_count" => Ok(RollingKind::TrailingCount),
+        "centred" | "centered" => Ok(RollingKind::Centred),
+        "forward" => Ok(RollingKind::Forward),
+        other => Err(SeriesError::UnknownRollingKind(other.to_owned())),
+    }
+}
+
+/// Exponentially-weighted parameter mode (`&str` at the boundary):
+/// how the smoothing factor `alpha` is derived from the caller's
+/// single `parameter` value (pandas `ewm` conventions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EwmaMode {
+    /// `"alpha"`: the parameter is `alpha` itself, in `(0, 1]`.
+    Alpha,
+    /// `"span"`: `alpha = 2 / (span + 1)`, `span >= 1`.
+    Span,
+    /// `"halflife"`: `alpha = 1 - 0.5^(1 / halflife)`, `halflife > 0`.
+    Halflife,
+}
+
+impl EwmaMode {
+    /// The documented mode spelling carried into error messages.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Alpha => "alpha",
+            Self::Span => "span",
+            Self::Halflife => "halflife",
+        }
+    }
+}
+
+/// Parse the exponentially-weighted parameter-mode argument
+/// (trimmed, case-sensitive).
+pub(crate) fn parse_ewma_mode(mode: &str) -> Result<EwmaMode, SeriesError> {
+    match mode.trim() {
+        "alpha" => Ok(EwmaMode::Alpha),
+        "span" => Ok(EwmaMode::Span),
+        "halflife" => Ok(EwmaMode::Halflife),
+        other => Err(SeriesError::UnknownEwmaMode(other.to_owned())),
+    }
+}
+
+/// Resolve the smoothing factor `alpha` from a mode/parameter pair:
+/// `"alpha"` takes the parameter verbatim (`0 < alpha <= 1`),
+/// `"span"` gives `alpha = 2 / (span + 1)` (`span >= 1`), and
+/// `"halflife"` gives `alpha = 1 - exp(-ln(2) / halflife)`
+/// (`halflife > 0`) — exactly the pandas `ewm` conversions. The
+/// parameter must be finite and the resolved alpha must lie in
+/// `(0, 1]` (a huge halflife can round the resolved alpha to `0`,
+/// which is an error rather than a silently frozen average).
+pub(crate) fn ewma_alpha(mode: EwmaMode, parameter: f64) -> Result<f64, SeriesError> {
+    let invalid = || SeriesError::InvalidEwmaParameter {
+        mode: mode.name().to_owned(),
+        parameter,
+    };
+    if !parameter.is_finite() {
+        return Err(invalid());
+    }
+    let alpha = match mode {
+        EwmaMode::Alpha => {
+            if parameter <= 0.0 || parameter > 1.0 {
+                return Err(invalid());
+            }
+            parameter
+        }
+        EwmaMode::Span => {
+            if parameter < 1.0 {
+                return Err(invalid());
+            }
+            2.0 / (parameter + 1.0)
+        }
+        EwmaMode::Halflife => {
+            if parameter <= 0.0 {
+                return Err(invalid());
+            }
+            1.0 - (-core::f64::consts::LN_2 / parameter).exp()
+        }
+    };
+    if !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 {
+        return Err(invalid());
+    }
+    Ok(alpha)
+}
+
 /// Require a non-empty, strictly increasing timestamp axis.
 ///
 /// Duplicates and decreases are distinct errors so callers can tell a

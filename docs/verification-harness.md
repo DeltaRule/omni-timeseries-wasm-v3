@@ -470,7 +470,11 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `kind`, `max_gap_ms`, and `expected_grid_ms`) — each recording
   `missing_seed: 1234` and explicit `missing_indices` into the
   fixture series (seeded interior draws plus deterministic
-  edge/all-missing sets; NaN itself is never stored in JSON), and the prediction operations
+  edge/all-missing sets; NaN itself is never stored in JSON) — and
+  the count-window/EWMA operations `rolling_mean_window` /
+  `rolling_std_window` / `rolling_features_window` (with
+  `kind`/`window`/`min_periods`) and `ewma` / `ewma_std` (with
+  `mode`/`parameter`/`adjust`), and the prediction operations
   `forecast_seasonal_naive` / `forecast_ses` / `forecast_holt` /
   `forecast_holt_winters` / `forecast_ar` (AirPassengers and CO2
   fixtures only; with `train_n`/`horizon` and `period`/`order`/

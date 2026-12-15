@@ -845,3 +845,76 @@ fn calendar_errors_carry_stable_codes_in_wasm() {
         .unwrap_or_else(|| panic!("error should be a message"));
     assert!(zone.starts_with("[UNKNOWN_TIME_ZONE] "), "{zone}");
 }
+
+#[wasm_bindgen_test]
+fn rolling_window_and_ewma_exports_end_to_end_in_wasm() {
+    let timestamps = [0_i64, 1_000, 2_000, 3_000, 4_000, 5_000];
+    let values = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    assert_eq!(
+        rolling_mean_window_series(&timestamps, &values, "trailing_count", 3, 3),
+        Ok(vec![20.0, 30.0, 40.0, 50.0])
+    );
+    assert_eq!(
+        rolling_mean_window_series(&timestamps, &values, "centred", 4, 4),
+        Ok(vec![25.0, 35.0, 45.0])
+    );
+    assert_eq!(
+        rolling_mean_window_series(&timestamps, &values, "forward", 3, 2),
+        Ok(vec![20.0, 30.0, 40.0, 50.0, 55.0])
+    );
+    let stds = rolling_std_window_series(&timestamps, &values, "centred", 4, 4)
+        .unwrap_or_else(|err| panic!("centred rolling std failed: {err:?}"));
+    assert_eq!(stds.len(), 3);
+    assert!((stds[0] - 11.180_339_887_498_949).abs() < 1e-9);
+    let rows = rolling_features_window_series(&timestamps, &values, "centred", 3, 3)
+        .unwrap_or_else(|err| panic!("centred rolling features failed: {err:?}"));
+    assert_eq!(rows.len(), 28);
+    assert_eq!(rows[0], 20.0);
+    let ewma = ewma_series(&timestamps, &values, "alpha", 0.5, false)
+        .unwrap_or_else(|err| panic!("ewma failed: {err:?}"));
+    assert_eq!(ewma, vec![10.0, 15.0, 22.5, 31.25, 40.625, 50.3125]);
+    let ewma_std = ewma_std_series(&timestamps, &values, "span", 3.0, true)
+        .unwrap_or_else(|err| panic!("ewma std failed: {err:?}"));
+    assert_eq!(ewma_std.len(), 6);
+    assert_eq!(ewma_std[0], 0.0);
+    assert!(ewma_std
+        .iter()
+        .all(|value| value.is_finite() && *value >= 0.0));
+}
+
+#[wasm_bindgen_test]
+fn rolling_window_and_ewma_errors_carry_stable_codes_in_wasm() {
+    let timestamps = [0_i64, 1_000, 2_000];
+    let values = [1.0, 2.0, 3.0];
+    let kind = rolling_mean_window_series(&timestamps, &values, "sideways", 2, 2)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(kind.starts_with("[UNKNOWN_ROLLING_KIND] "), "{kind}");
+    let count = rolling_std_window_series(&timestamps, &values, "centred", 0, 1)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(count.starts_with("[INVALID_ROLLING_COUNT] "), "{count}");
+    let mode = ewma_series(&timestamps, &values, "decay", 0.5, true)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(mode.starts_with("[UNKNOWN_EWMA_MODE] "), "{mode}");
+    let parameter = ewma_series(&timestamps, &values, "alpha", 0.0, true)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        parameter.starts_with("[INVALID_EWMA_PARAMETER] "),
+        "{parameter}"
+    );
+    let deviation = ewma_std_series(&timestamps, &values, "alpha", 1.0, true)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        deviation.starts_with("[INVALID_EWMA_PARAMETER] "),
+        "{deviation}"
+    );
+}

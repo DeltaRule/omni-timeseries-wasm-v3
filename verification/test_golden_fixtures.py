@@ -80,6 +80,11 @@ REQUIRED_OPERATIONS = {
     "seasonal_decompose",
     "lag_features",
     "rolling_features",
+    "rolling_mean_window",
+    "rolling_std_window",
+    "rolling_features_window",
+    "ewma",
+    "ewma_std",
     "differenced",
     "dominant_fft",
     "feature_selection",
@@ -457,6 +462,73 @@ def test_air_and_co2_fixtures_cover_every_forecast_model():
             )
 
 
+def _pandas_count_rolling(values, kind, window, min_periods, reducer):
+    """Full-length pandas count-rolling array (NaN where unemitted).
+
+    Forward windows are the reversed trailing rolling (pandas has
+    no forward rolling); centred is ``center=True``. The reducer is
+    a name ("mean"/"std"/"min"/"max"/"median"); std uses ddof=0.
+    """
+
+    def apply(series):
+        rolling = series.rolling(window=window, min_periods=min_periods)
+        if reducer == "std":
+            return rolling.std(ddof=0).to_numpy()
+        return getattr(rolling, reducer)().to_numpy()
+
+    if kind == "forward":
+        return apply(pd.Series(values[::-1]))[::-1].copy()
+    series = pd.Series(values)
+    if kind == "centred":
+        rolling = series.rolling(window=window, min_periods=min_periods, center=True)
+        if reducer == "std":
+            return rolling.std(ddof=0).to_numpy()
+        return getattr(rolling, reducer)().to_numpy()
+    return apply(series)
+
+
+def _emitted_ranges(n, kind, window, min_periods):
+    """Nominal clipped emitted ranges, written out per anchor."""
+    ranges = []
+    for anchor in range(n):
+        if kind == "trailing_count":
+            lo, hi = anchor - window + 1, anchor + 1
+        elif kind == "centred":
+            lo, hi = anchor - window // 2, anchor - window // 2 + window
+        elif kind == "forward":
+            lo, hi = anchor, anchor + window
+        else:  # pragma: no cover
+            raise AssertionError(f"unknown kind {kind!r}")
+        lo, hi = max(lo, 0), min(hi, n)
+        if hi - lo >= min_periods:
+            ranges.append((anchor, lo, hi))
+    return ranges
+
+
+def _ewma_alpha(mode, parameter):
+    if mode == "alpha":
+        return float(parameter)
+    if mode == "span":
+        return 2.0 / (float(parameter) + 1.0)
+    if mode == "halflife":
+        return 1.0 - 0.5 ** (1.0 / float(parameter))
+    raise AssertionError(f"unknown EWMA mode {mode!r}")  # pragma: no cover
+
+
+def _ewma_weights(anchor, alpha, adjust):
+    """Normalised EWMA weights over j = 0..anchor (direct formula)."""
+    if anchor == 0:
+        return np.array([1.0])
+    decay = 1.0 - alpha
+    if adjust:
+        weights = np.array([decay ** (anchor - j) for j in range(anchor + 1)])
+        return weights / np.sum(weights)
+    weights = np.array(
+        [decay**anchor] + [alpha * decay ** (anchor - j) for j in range(1, anchor + 1)]
+    )
+    return weights
+
+
 def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
     timestamps = fixture["_timestamps_ms"]
     values = fixture["_values"]
@@ -663,6 +735,75 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 ]
             )
         assert_close_list(expected_rows, case["expected"], context)
+    elif operation in ("rolling_mean_window", "rolling_std_window"):
+        # pandas count rolling (forward via the reversed series),
+        # NaN edges dropped exactly where the contract omits them;
+        # std is ddof=0, not the pandas ddof=1 default.
+        reducer = "mean" if operation == "rolling_mean_window" else "std"
+        full = _pandas_count_rolling(
+            values, case["kind"], case["window"], case["min_periods"], reducer
+        )
+        emitted = [float(v) for v in full if not np.isnan(v)]
+        assert_close_list(emitted, case["expected"], context)
+    elif operation == "rolling_features_window":
+        # Aggregates from the pandas arrays at each emitted anchor;
+        # polyfit slope and statsmodels window ACF per window (the
+        # generator uses direct centred formulas instead).
+        columns = {
+            name: _pandas_count_rolling(
+                values, case["kind"], case["window"], case["min_periods"], name
+            )
+            for name in ("mean", "std", "min", "max", "median")
+        }
+        feature_rows: list[float] = []
+        for anchor, lo, hi in _emitted_ranges(
+            len(values), case["kind"], case["window"], case["min_periods"]
+        ):
+            window = values[lo:hi]
+            if len(window) < 2:
+                slope = 0.0
+                autocorr = 0.0
+            else:
+                times = (timestamps[lo:hi] - timestamps[hi - 1]).astype(float)
+                slope = float(np.polyfit(times, window, 1)[0])
+                if bool(np.all(window == window[0])):
+                    autocorr = 0.0
+                else:
+                    autocorr = float(sm_acf(window, nlags=1, adjusted=False)[1])
+            feature_rows.extend(
+                [
+                    float(columns["mean"][anchor]),
+                    float(columns["std"][anchor]),
+                    float(columns["min"][anchor]),
+                    float(columns["max"][anchor]),
+                    float(columns["median"][anchor]),
+                    slope,
+                    autocorr,
+                ]
+            )
+        assert_close_list(feature_rows, case["expected"], context)
+    elif operation == "ewma":
+        # Direct normalised-weight formula (the generator uses
+        # pandas ewm; Rust uses convex recurrences).
+        alpha = _ewma_alpha(case["mode"], case["parameter"])
+        direct = [
+            float(np.dot(_ewma_weights(t, alpha, case["adjust"]), values[: t + 1]))
+            for t in range(len(values))
+        ]
+        assert_close_list(direct, case["expected"], context)
+    elif operation == "ewma_std":
+        # Direct bias-corrected weighted variance around the direct
+        # weighted mean; index 0 is the contract's 0.0 (pandas NaN).
+        alpha = _ewma_alpha(case["mode"], case["parameter"])
+        direct_std = [0.0]
+        for t in range(1, len(values)):
+            weights = _ewma_weights(t, alpha, case["adjust"])
+            mean = float(np.dot(weights, values[: t + 1]))
+            var_pop = float(np.dot(weights, (values[: t + 1] - mean) ** 2))
+            direct_std.append(
+                float(np.sqrt(var_pop / (1.0 - np.dot(weights, weights))))
+            )
+        assert_close_list(direct_std, case["expected"], context)
     elif operation == "differenced":
         result = pd.Series(values).diff(periods=case["lag"]).dropna().to_numpy()
         assert_close_list(result, case["expected"], context)
@@ -1083,6 +1224,13 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
         assert 2 * case["period"] > len(timestamps), (
             f"{context}: period has two complete cycles"
         )
+    elif case["operation"] == "rolling_mean_window":
+        assert case["window"] == 0 or not (
+            1 <= case["min_periods"] <= case["window"]
+        ), f"{context}: count window is within domain"
+    elif case["operation"] == "ewma":
+        alpha = _ewma_alpha(case["mode"], case["parameter"])
+        assert not (0.0 < alpha <= 1.0), f"{context}: EWMA alpha is within domain"
     elif case["operation"] == "lag_features":
         # Rust requires max_lag < n (at least one complete row).
         assert case["max_lag"] >= len(timestamps), f"{context}: lag is within domain"

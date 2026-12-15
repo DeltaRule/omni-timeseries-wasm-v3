@@ -66,6 +66,8 @@ masking any material drift; case/comparison counts are exact.
 | `dominant_fft` | `dominant_fft_series` | 4 | 0 | 12 | 8.940697e-8 | 1.116779e-15 |
 | `downsample` | `downsample_series` | 11 | 4 | 41 | 1.136868e-13 | 3.510121e-16 |
 | `epoch_to_iso` | `epoch_ms_to_iso_timestamp` | 1 | 0 | 0 | 0 | n/a |
+| `ewma` | `ewma_series` | 16 | 4 | 3776 | 2.273737e-13 | 8.299257e-16 |
+| `ewma_std` | `ewma_std_series` | 8 | 0 | 1888 | 1.216804e-13 | 5.326952e-14 |
 | `feature_selection` | `feature_selection_series` | 16 | 0 | 156 | 2.379128e-5 | 8.337431e-11 |
 | `forecast_ar` | `ar_forecast_series` | 2 | 2 | 54 | 1.080025e-11 | 3.003057e-14 |
 | `forecast_holt` | `holt_forecast_series` | 2 | 0 | 54 | 7.799281e-7 | 1.199856e-8 |
@@ -84,8 +86,11 @@ masking any material drift; case/comparison counts are exact.
 | `pacf` | `partial_autocorrelation_series` | 4 | 0 | 43 | 2.776807e-13 | 1.235625e-11 |
 | `resample_inferred` | `resample_onto_inferred_grid_series` | 2 | 0 | 16 | 0 | 0 |
 | `rolling_features` | `rolling_features_series` | 4 | 0 | 6608 | 1.705303e-13 | 3.283865e-13 |
+| `rolling_features_window` | `rolling_features_window_series` | 8 | 0 | 13076 | 6.226963e-14 | 2.955021e-9 |
 | `rolling_mean` | `rolling_mean_series` | 4 | 0 | 944 | 1.705303e-13 | 4.802497e-16 |
+| `rolling_mean_window` | `rolling_mean_window_series` | 24 | 4 | 5600 | 5.684342e-14 | 1.945626e-16 |
 | `rolling_std` | `rolling_std_series` | 4 | 0 | 944 | 1.421085e-14 | 4.824684e-16 |
+| `rolling_std_window` | `rolling_std_window_series` | 12 | 0 | 2792 | 1.421085e-14 | 4.634402e-16 |
 | `seasonal_decompose` | `seasonal_decompose_series` | 7 | 4 | 4605 | 5.684342e-14 | 7.200166e-13 |
 | `sort_series` | `sort_series` | 8 | 0 | 1888 | 0 | 0 |
 | `summary` | `placeholder_summary` | 4 | 0 | 12 | 1.136868e-13 | 7.140831e-16 |

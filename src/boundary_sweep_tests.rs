@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 41 exports.
+//! never-panic / finite-or-error contract across all 46 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -55,6 +55,7 @@ use crate::limits::*;
 use crate::missing::*;
 use crate::multiseries::*;
 use crate::resampling::*;
+use crate::rolling::*;
 use crate::stats::*;
 use crate::validation::*;
 
@@ -68,7 +69,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 40] = [
+const FALLIBLE_EXPORTS: [&str; 45] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -109,6 +110,11 @@ const FALLIBLE_EXPORTS: [&str; 40] = [
     "merge_series",
     "align_series",
     "align_series_onto_inferred_grid",
+    "rolling_mean_window_series",
+    "rolling_std_window_series",
+    "rolling_features_window_series",
+    "ewma_series",
+    "ewma_std_series",
 ];
 
 /// `i64` scalar parameters (windows, bounds, thresholds, steps) at
@@ -237,6 +243,46 @@ const SELECTION_METHODS_ALL: [&str; 8] = [
 ];
 
 const CONSTANT_POOL: [f64; 8] = [0.0, -0.0, 1.0, 5.0, -3.25, 1e308, -1e308, 1e-300];
+
+const ROLLING_KINDS_ALL: [&str; 7] = [
+    "trailing_count",
+    "centred",
+    "centered",
+    "forward",
+    "",
+    "CENTRED",
+    "trailing",
+];
+
+const COUNT_WINDOWS_ALL: [(u32, u32); 13] = [
+    (1, 1),
+    (2, 1),
+    (2, 2),
+    (3, 2),
+    (3, 3),
+    (4, 4),
+    (5, 3),
+    (0, 1),
+    (3, 0),
+    (3, 4),
+    (10, 7),
+    (u32::MAX, 1),
+    (u32::MAX, u32::MAX),
+];
+
+const EWMA_MODES_ALL: [&str; 6] = ["alpha", "span", "halflife", "", "ALPHA", "decay"];
+
+const EWMA_PARAMETERS_ALL: [f64; 9] = [
+    0.5,
+    1.0,
+    0.0,
+    -1.0,
+    2.0,
+    11.0,
+    1e308,
+    f64::NAN,
+    f64::INFINITY,
+];
 
 /// Deterministic xorshift64* generator (test code only). The
 /// modulo reduction in [`XorShift64Star::below`] is biased, which
@@ -620,6 +666,41 @@ trait SweepApi {
         values: &[f64],
         window_ms: i64,
     ) -> Result<Vec<f64>, String>;
+    fn rolling_mean_window_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn rolling_std_window_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn rolling_features_window_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn ewma_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        mode: &str,
+        parameter: f64,
+        adjust: bool,
+    ) -> Result<Vec<f64>, String>;
+    fn ewma_std_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        mode: &str,
+        parameter: f64,
+        adjust: bool,
+    ) -> Result<Vec<f64>, String>;
     fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String>;
     fn feature_selection_series(
         features: &[f64],
@@ -951,6 +1032,61 @@ impl SweepApi for NativeSweep {
         window_ms: i64,
     ) -> Result<Vec<f64>, String> {
         compute_rolling_features(timestamps_ms, values, window_ms)
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn rolling_mean_window_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_rolling_mean_window(timestamps_ms, values, kind, window, min_periods)
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn rolling_std_window_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_rolling_std_window(timestamps_ms, values, kind, window, min_periods)
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn rolling_features_window_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_rolling_features_window(timestamps_ms, values, kind, window, min_periods)
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn ewma_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        mode: &str,
+        parameter: f64,
+        adjust: bool,
+    ) -> Result<Vec<f64>, String> {
+        compute_ewma(timestamps_ms, values, mode, parameter, adjust)
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn ewma_std_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        mode: &str,
+        parameter: f64,
+        adjust: bool,
+    ) -> Result<Vec<f64>, String> {
+        compute_ewma_std(timestamps_ms, values, mode, parameter, adjust)
             .map_err(|error| error.boundary_message())
     }
 
@@ -1365,6 +1501,61 @@ impl SweepApi for ExportedSweep {
         window_ms: i64,
     ) -> Result<Vec<f64>, String> {
         super::rolling_features_series(timestamps_ms, values, window_ms).map_err(js_error_to_string)
+    }
+
+    fn rolling_mean_window_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::rolling_mean_window_series(timestamps_ms, values, kind, window, min_periods)
+            .map_err(js_error_to_string)
+    }
+
+    fn rolling_std_window_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::rolling_std_window_series(timestamps_ms, values, kind, window, min_periods)
+            .map_err(js_error_to_string)
+    }
+
+    fn rolling_features_window_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::rolling_features_window_series(timestamps_ms, values, kind, window, min_periods)
+            .map_err(js_error_to_string)
+    }
+
+    fn ewma_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        mode: &str,
+        parameter: f64,
+        adjust: bool,
+    ) -> Result<Vec<f64>, String> {
+        super::ewma_series(timestamps_ms, values, mode, parameter, adjust)
+            .map_err(js_error_to_string)
+    }
+
+    fn ewma_std_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        mode: &str,
+        parameter: f64,
+        adjust: bool,
+    ) -> Result<Vec<f64>, String> {
+        super::ewma_std_series(timestamps_ms, values, mode, parameter, adjust)
+            .map_err(js_error_to_string)
     }
 
     fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String> {
@@ -2844,6 +3035,268 @@ fn sweep_rolling_features<A: SweepApi>(
     }
 }
 
+fn sweep_rolling_mean_window<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "rolling_mean_window_series";
+    for case in pool {
+        for &kind in &ROLLING_KINDS_ALL {
+            for &(window, min_periods) in &COUNT_WINDOWS_ALL {
+                let context = format!(
+                    "{export} case={} kind={kind:?} window={window} min_periods={min_periods}",
+                    case.label
+                );
+                check_vec(
+                    coverage,
+                    export,
+                    &context,
+                    A::rolling_mean_window_series(
+                        &case.timestamps,
+                        &case.values,
+                        kind,
+                        window,
+                        min_periods,
+                    ),
+                    None,
+                );
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let kind = pick_str(rng, &ROLLING_KINDS_ALL);
+        let (window, min_periods) = COUNT_WINDOWS_ALL[rng.below(COUNT_WINDOWS_ALL.len())];
+        let context = format!(
+            "{export} seeded case={} kind={kind:?} window={window} min_periods={min_periods}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::rolling_mean_window_series(
+                &case.timestamps,
+                &case.values,
+                kind,
+                window,
+                min_periods,
+            ),
+            None,
+        );
+    }
+}
+
+fn sweep_rolling_std_window<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "rolling_std_window_series";
+    for case in pool {
+        for &kind in &ROLLING_KINDS_ALL {
+            for &(window, min_periods) in &COUNT_WINDOWS_ALL {
+                let context = format!(
+                    "{export} case={} kind={kind:?} window={window} min_periods={min_periods}",
+                    case.label
+                );
+                let output = check_vec(
+                    coverage,
+                    export,
+                    &context,
+                    A::rolling_std_window_series(
+                        &case.timestamps,
+                        &case.values,
+                        kind,
+                        window,
+                        min_periods,
+                    ),
+                    None,
+                );
+                if let Some(stds) = output {
+                    assert!(
+                        stds.iter().all(|std| *std >= 0.0),
+                        "{context}: population stds must be >= 0, got {stds:?}"
+                    );
+                }
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let kind = pick_str(rng, &ROLLING_KINDS_ALL);
+        let (window, min_periods) = COUNT_WINDOWS_ALL[rng.below(COUNT_WINDOWS_ALL.len())];
+        let context = format!(
+            "{export} seeded case={} kind={kind:?} window={window} min_periods={min_periods}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::rolling_std_window_series(&case.timestamps, &case.values, kind, window, min_periods),
+            None,
+        );
+    }
+}
+
+fn sweep_rolling_features_window<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "rolling_features_window_series";
+    for case in pool {
+        for &kind in &ROLLING_KINDS_ALL {
+            for &(window, min_periods) in &COUNT_WINDOWS_ALL {
+                let context = format!(
+                    "{export} case={} kind={kind:?} window={window} min_periods={min_periods}",
+                    case.label
+                );
+                let output = check_vec(
+                    coverage,
+                    export,
+                    &context,
+                    A::rolling_features_window_series(
+                        &case.timestamps,
+                        &case.values,
+                        kind,
+                        window,
+                        min_periods,
+                    ),
+                    None,
+                );
+                if let Some(rows) = output {
+                    assert!(
+                        rows.len() % 7 == 0,
+                        "{context}: feature rows must be a multiple of 7, got {}",
+                        rows.len()
+                    );
+                    assert!(
+                        (0..rows.len())
+                            .step_by(7)
+                            .all(|index| rows[index + 1] >= 0.0),
+                        "{context}: feature std column must be >= 0"
+                    );
+                }
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let kind = pick_str(rng, &ROLLING_KINDS_ALL);
+        let (window, min_periods) = COUNT_WINDOWS_ALL[rng.below(COUNT_WINDOWS_ALL.len())];
+        let context = format!(
+            "{export} seeded case={} kind={kind:?} window={window} min_periods={min_periods}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::rolling_features_window_series(
+                &case.timestamps,
+                &case.values,
+                kind,
+                window,
+                min_periods,
+            ),
+            None,
+        );
+    }
+}
+
+fn sweep_ewma<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage: &mut Coverage) {
+    let export = "ewma_series";
+    for case in pool {
+        for &mode in &EWMA_MODES_ALL {
+            for &parameter in &EWMA_PARAMETERS_ALL {
+                for adjust in [true, false] {
+                    let context = format!(
+                        "{export} case={} mode={mode:?} parameter={parameter} adjust={adjust}",
+                        case.label
+                    );
+                    check_vec(
+                        coverage,
+                        export,
+                        &context,
+                        A::ewma_series(&case.timestamps, &case.values, mode, parameter, adjust),
+                        Some(len128(case.timestamps.len())),
+                    );
+                }
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let mode = pick_str(rng, &EWMA_MODES_ALL);
+        let parameter = EWMA_PARAMETERS_ALL[rng.below(EWMA_PARAMETERS_ALL.len())];
+        let adjust = rng.coin();
+        let context = format!(
+            "{export} seeded case={} mode={mode:?} parameter={parameter} adjust={adjust}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::ewma_series(&case.timestamps, &case.values, mode, parameter, adjust),
+            Some(len128(case.timestamps.len())),
+        );
+    }
+}
+
+fn sweep_ewma_std<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "ewma_std_series";
+    for case in pool {
+        for &mode in &EWMA_MODES_ALL {
+            for &parameter in &EWMA_PARAMETERS_ALL {
+                for adjust in [true, false] {
+                    let context = format!(
+                        "{export} case={} mode={mode:?} parameter={parameter} adjust={adjust}",
+                        case.label
+                    );
+                    let output = check_vec(
+                        coverage,
+                        export,
+                        &context,
+                        A::ewma_std_series(&case.timestamps, &case.values, mode, parameter, adjust),
+                        Some(len128(case.timestamps.len())),
+                    );
+                    if let Some(stds) = output {
+                        assert!(
+                            stds.iter().all(|std| *std >= 0.0),
+                            "{context}: EWMA stds must be >= 0, got {stds:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let mode = pick_str(rng, &EWMA_MODES_ALL);
+        let parameter = EWMA_PARAMETERS_ALL[rng.below(EWMA_PARAMETERS_ALL.len())];
+        let adjust = rng.coin();
+        let context = format!(
+            "{export} seeded case={} mode={mode:?} parameter={parameter} adjust={adjust}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::ewma_std_series(&case.timestamps, &case.values, mode, parameter, adjust),
+            Some(len128(case.timestamps.len())),
+        );
+    }
+}
+
 fn assert_dominant_fft_shape(context: &str, output: &[f64]) {
     let period = output.first().copied().unwrap_or(f64::NAN);
     let power = output.get(1).copied().unwrap_or(f64::NAN);
@@ -4197,6 +4650,11 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_merge_series::<A>(&mut rng, &pool, &mut coverage);
     sweep_align_series::<A>(&mut rng, &pool, &mut coverage);
     sweep_align_inferred::<A>(&mut rng, &pool, &mut coverage);
+    sweep_rolling_mean_window::<A>(&mut rng, &pool, &mut coverage);
+    sweep_rolling_std_window::<A>(&mut rng, &pool, &mut coverage);
+    sweep_rolling_features_window::<A>(&mut rng, &pool, &mut coverage);
+    sweep_ewma::<A>(&mut rng, &pool, &mut coverage);
+    sweep_ewma_std::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

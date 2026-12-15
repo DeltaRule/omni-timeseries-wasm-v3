@@ -155,6 +155,7 @@ JavaScript-audit rows to seven):
 | Recorded baseline (JavaScript-audit extension) | 428 / 428 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | 322 / 322 (100.0%) | 260 / 260 (100.0%) | 1702 / 1702 (100.0%) |
 | Recorded baseline (mypy type-check increment; `generate_fixtures.py` re-recorded for its `FixtureDataset` TypedDict annotations, +19 statements, branches unchanged; fixture regeneration byte-identical) | 447 / 447 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | 324 / 324 (100.0%) | 260 / 260 (100.0%) | 1723 / 1723 (100.0%) |
 | Recorded baseline (missing-data increment; `generate_fixtures.py` re-recorded for its §10.6 reference helpers and `missing_cases`, +277 statements / +70 branch arcs; the new edge branches are covered by the offline rebuild plus direct edge tests in `test_fixture_hash_pins.py`) | 724 / 724 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | 324 / 324 (100.0%) | 260 / 260 (100.0%) | 2000 / 2000 (100.0%) |
+| Recorded baseline (count-window/EWMA rolling increment; `generate_fixtures.py` re-recorded for its §10.7 reference helpers and `rolling_window_cases`, +76 statements / +32 branch arcs; the new edge branches are covered by the offline rebuild plus direct edge tests in `test_fixture_hash_pins.py`) | 800 / 800 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | 324 / 324 (100.0%) | 260 / 260 (100.0%) | 2076 / 2076 (100.0%) |
 
 Branch coverage (branch arcs covered per file; the smoke-check
 rows extend it to six sources and the JavaScript-audit rows to
@@ -169,6 +170,7 @@ seven):
 | First run of the JavaScript-audit extension (direct run as above, before its triage tests) | 98 / 98 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 148 / 148 (100.0%) | 14 / 14 (100.0%) | 123 / 132 (93.18%) | 90 / 90 (100.0%) | 577 / 586 (98.46%) |
 | Recorded baseline (JavaScript-audit extension) | 98 / 98 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 148 / 148 (100.0%) | 14 / 14 (100.0%) | 132 / 132 (100.0%) | 90 / 90 (100.0%) | 586 / 586 (100.0%) |
 | Recorded baseline (missing-data increment) | 168 / 168 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 148 / 148 (100.0%) | 14 / 14 (100.0%) | 132 / 132 (100.0%) | 90 / 90 (100.0%) | 656 / 656 (100.0%) |
+| Recorded baseline (count-window/EWMA rolling increment) | 200 / 200 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 148 / 148 (100.0%) | 14 / 14 (100.0%) | 132 / 132 (100.0%) | 90 / 90 (100.0%) | 688 / 688 (100.0%) |
 
 (`smoke_check.py`'s first-extension-run 0 is literal: the old
 suite never imported it, so coverage.py did not report the file
@@ -520,14 +522,17 @@ baseline*, not a hook percentage gate.
 
 ### `verification/generate_fixtures.py`
 
-No uncovered statement ranges (724 / 724 statements covered) and
-no uncovered branches (168 / 168 branch arcs covered,
+No uncovered statement ranges (800 / 800 statements covered) and
+no uncovered branches (200 / 200 branch arcs covered,
 `uncovered_branches`: none). The growth from 428 statements is the
 mypy increment's `FixtureDataset`/`DatasetSource` TypedDict
-annotations (+19 statements, no new branches) and the missing-data
+annotations (+19 statements, no new branches), the missing-data
 increment's reference helpers (`_kind_values_on_observed`,
 `_reference_cubic_spline_values`, `missing_cases`; +277 statements,
-+70 branch arcs), covered by the existing offline rebuild imports
++70 branch arcs), and the count-window/EWMA increment's reference
+helpers (`count_window_ranges`, `reference_rolling_*_window`,
+`reference_ewma*`, `rolling_window_cases`; +76 statements,
++32 branch arcs), covered by the existing offline rebuild imports
 plus the direct edge-branch tests in
 `test_fixture_hash_pins.py` (`test_reference_edge_branches_fail_loudly`
 and the offline-loader test, which now also runs the calendar

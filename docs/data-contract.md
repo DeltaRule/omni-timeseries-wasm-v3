@@ -15,7 +15,9 @@ zones, business-day grids, and resampling onto an inferred grid;
 §10.4), the sorting/deduplication/multi-series exports
 (sort, deduplicate, concat, merge/join, alignment; §10.5), and
 the NaN-as-missing imputation/interpolation exports (impute,
-interpolate, kind-parameterised upsample; §10.6) —
+interpolate, kind-parameterised upsample; §10.6), and
+the count-based/EWMA rolling exports (count-window mean/std/
+features, EWMA mean/std; §10.7) —
 implements exactly the rules below, on the same validation instead of inventing its own. The
 rules are implemented in the `src/*.rs` modules behind `src/lib.rs`
 (canonical validation in `src/validation.rs`:
@@ -91,12 +93,15 @@ first stage in this order determines the error:
    strings (§10.5; the flat `series_lengths` partition shape is checked
    with the series structure, before per-sub-series ordering),
    imputation method and interpolation kind strings (§10.6),
+   count-based rolling kind string and window/min_periods counts,
+   EWMA mode string and parameter (§10.7),
    ISO text shape and zone-era/DST wall-time resolution (§10.4),
    lag/period counts, ADF regression string, seasonal model string,
    feature/difference lags, feature-matrix shape, selection method
    string, forecast horizon (`InvalidHorizon`/`TooManyForecasts`),
    AR order, and the §9 work budgets (`TooMuchWork`: FFT input size,
-   rolling window samples, autocorrelation pair visits, PACF
+   rolling window samples (trailing-time and emitted count windows),
+   EWMA std pair visits, autocorrelation pair visits, PACF
    Levinson visits, seasonal filter visits, ADF/AR QR work,
    mutual-information pair visits, smoother-fit objective visits),
    each derived from already-validated shape/window counts before
@@ -153,6 +158,8 @@ the generated `.d.ts`.
 | Leap-second text (`:60`) | **Error** (`INVALID_DATE_TIME`). No smearing, clamping, or rounding to `:59`/next midnight. | POSIX epoch-ms cannot represent a leap second distinctly (it repeats the previous second); pandas' parser rejects `:60` too (verified). |
 | Nonexistent / ambiguous local wall time | **Error** (`NONEXISTENT_LOCAL_TIME` / `AMBIGUOUS_LOCAL_TIME`) in zoned parsing. Never a guessed fold or shift. | The spring-forward hour names no instant and the fall-back hour names two; `zoneinfo`/`tz_localize(ambiguous="raise")` defaults agree. |
 | Unknown zone name | **Error** (`UNKNOWN_TIME_ZONE`) naming the supported set; other IANA names are never resolved by guessing. | No tz database is embedded (§10.4 decision); a guessed offset would silently misplace every converted sample. |
+| Count window wider than the series (`window > n`) | **Valid** when `min_periods <= n`: emitted windows are the clipped ranges (§10.7). `window = 0`, `min_periods = 0`, or `min_periods > window` errors `INVALID_ROLLING_COUNT`; `min_periods > n` errors `INSUFFICIENT_SAMPLES` (no anchor could ever emit, so the result would be an empty array disguising a shape mistake). | Count windows are observation ranges, so a wide nominal window is meaningful clipped — but only down to a reachable `min_periods`. |
+| EWMA `alpha = 1` for the standard deviation | **Error** (`INVALID_EWMA_PARAMETER`). | At alpha 1 every weight sits on the current sample, the bias-correction denominator is 0 at every step, and pandas reports NaN variance throughout (§10.7); the mean at alpha 1 is the identity and stays defined. |
 | Absurd work size for a super-linear export (§9 budgets) | **Error** (`TooMuchWork`, naming the export) before the heavy computation: FFT `n > 1,000,000`, rolling total window samples `> 16,000,000`, autocorrelation direct pair visits `> 40,000,000` on a series over the FFT input cap (otherwise FFT autocovariances), PACF Levinson visits `> 40,000,000`, seasonal filter visits `> 40,000,000`, ADF/AR QR (plus AR prediction) work `> 40,000,000`, mutual-information pair visits `> 40,000,000`, smoother-fit visits `> 40,000,000`. | WASM calls are synchronous/uncancellable: an unbounded quadratic call freezes the page for seconds-to-minutes, while a pre-check turns it into a catchable error the caller can handle by splitting/downsampling upstream. |
 
 Two naming clarifications:
@@ -222,7 +229,13 @@ per input sample (same length, aligned with the input timestamps):
   evaluated; the scan also replaces the per-anchor binary search in
   the computation loops without changing any window.
 
-This is deliberately *not* pandas-style count-based rolling (§11).
+Count-based and exponentially-weighted rolling windows are
+additive, explicitly-opt-in exports (§10.7) with their own
+emission and parameter rules; nothing in this section changes,
+and the exports above remain the default trailing-time windows.
+
+This is deliberately *not* pandas-style count-based rolling *by
+default* (§11).
 
 ## 8. Resampling rules
 
@@ -344,6 +357,8 @@ the budget still caps the path that replaces it:
 | --- | --- | --- |
 | `dominant_fft_series` | input samples `n` | 1,000,000 (`MAX_FFT_POINTS`) |
 | `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` | `sum_i window_size_i` over all anchors | 16,000,000 (`MAX_ROLLING_WINDOW_SAMPLES`) |
+| `rolling_mean_window_series` / `rolling_std_window_series` / `rolling_features_window_series` (§10.7) | `sum` of emitted clipped window sizes | 16,000,000 (`MAX_ROLLING_WINDOW_SAMPLES`, shared) |
+| `ewma_std_series` (§10.7) | `n * (n + 1)` counted work units (retained admission ceiling; evaluation is one West pass) | 16,000,000 (`MAX_EWMA_STD_VISITS`) |
 | `autocorrelation_series` (direct sums) | direct pair visits `sum_{k=0..max_lag} (n-k)` (lag-0 denominator pass included) | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`); above it, FFT autocovariances for `n <= MAX_FFT_POINTS`, else `TooMuchWork` |
 | `partial_autocorrelation_series` (gamma sums) | direct pair visits `sum_{k=0..max_lag} (n-k)` | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`); FFT selection as ACF |
 | `partial_autocorrelation_series` (Levinson-Durbin) | `max_lag * (max_lag - 1)` coefficient visits | 40,000,000 (`MAX_PACF_LEVINSON_VISITS`) |
@@ -410,6 +425,11 @@ bench service (owner non-goal) and the audit is never a hook.
 | `lag_features_series` | `(timestamps_ms, values, max_lag) => Float64Array` | flat `(n - max_lag) × max_lag` row-major, row `t` aligns to target `x_t` (§10.2) |
 | `differenced_series` | `(timestamps_ms, values, lag) => Float64Array` | `x_t - x_{t-lag}` for `t = lag..n-1` |
 | `rolling_features_series` | `(timestamps_ms, values, window_ms) => Float64Array` | flat `n × 7` row-major, `[mean, std, min, max, median, slope, autocorr_lag1]` per sample (§7 window) |
+| `rolling_mean_window_series` | `(timestamps_ms, values, kind, window, min_periods) => Float64Array` | one mean per *emitted* count-window anchor, in anchor order (§10.7) |
+| `rolling_std_window_series` | `(timestamps_ms, values, kind, window, min_periods) => Float64Array` | one population (`ddof=0`) std per emitted anchor (§10.7) |
+| `rolling_features_window_series` | `(timestamps_ms, values, kind, window, min_periods) => Float64Array` | flat `rows × 7` row-major over emitted anchors (§10.7; §10.2 columns) |
+| `ewma_series` | `(timestamps_ms, values, mode, parameter, adjust) => Float64Array` | one EWMA mean per observation (§10.7) |
+| `ewma_std_series` | `(timestamps_ms, values, mode, parameter, adjust) => Float64Array` | one bias-corrected EWMA std per observation (§10.7) |
 | `dominant_fft_series` | `(timestamps_ms, values) => Float64Array` | `[period_samples, power, bin_index, frequency]` |
 | `feature_selection_series` | `(features, target, n_features, method) => Float64Array` | flat `[scores (n_features), ranking (n_features)]` over the row-major matrix |
 | `seasonal_naive_forecast_series` | `(timestamps_ms, values, period, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = period` (§10.3) |
@@ -566,7 +586,11 @@ then independently in Rust and in the pytest recomputation.
   median is found by linear-time selection (same middle value(s) as
   sorting), and the std/slope/autocorrelation share one
   shifted/scaled parameterisation per window without materialising
-  centred copies — identically valued, fewer passes.
+  centred copies — identically valued, fewer passes. The
+  count-window counterpart `rolling_features_window_series`
+  (§10.7) evaluates the same columns over emitted count windows
+  (trailing/centred/forward); EWMA has no finite window slice
+  and defines no feature rows.
 - **Differencing.** `differenced_series(ts, x, lag)` returns
   `x_t − x_{t−lag}` for `t = lag..n−1` (`lag = 1`: ordinary first
   difference), finite-checked per term (opposite extremes error).
@@ -574,7 +598,9 @@ then independently in Rust and in the pytest recomputation.
   target `x_t`. Rolling features and differences at index `t` use
   `x_t` itself, so they are leak-free only for targets depending
   strictly on later samples (e.g. predicting `x_{t+1}`) — pairing
-  them with target `x_t` leaks the anchor. `dominant_fft_series`
+  them with target `x_t` leaks the anchor. Centred/forward count
+  rows (§10.7) additionally read samples after the anchor, so
+  they leak even as `x_t` features in that pairing. `dominant_fft_series`
   and `feature_selection_series` are whole-series/whole-matrix
   statistics, not per-row features: a dominant period computed over
   the full series, or a ranking fitted on all rows, must not be fed
@@ -1198,6 +1224,170 @@ above (scalar/kind before `ALL_MISSING`, `ALL_MISSING` before
 with `upsample_series_linear` by direct comparison (values and
 the gap-gated/out-of-range errors).
 
+### 10.7 Count-based and exponentially-weighted rolling windows
+
+Additive, explicitly-opt-in counterparts of the §7 trailing-time
+windows, which keep their signatures, semantics, and budget
+unchanged as the default (`rolling_mean_series`,
+`rolling_std_series`, `rolling_features_series`). The logic lives
+in `src/rolling.rs` (no new dependency), reusing the §10.2 window
+statistics and the §9 work budgets.
+
+**Validation (all five).** Deterministic §3 order: series
+structure, then the kind/mode string (trimmed, case-sensitive, no
+empty-string default), then the numeric shape — `window`/
+`min_periods` counts for the count windows, the EWMA
+mode/parameter pair (via the resolved alpha) for the EWMA exports
+— then the §9 budgets, then computation. `adjust` is a JS
+`boolean`.
+
+**Count windows** (`rolling_mean_window_series`,
+`rolling_std_window_series`, `rolling_features_window_series`;
+`kind`, `window`, `min_periods`). Windows count *observations*
+in series order, never milliseconds (the §10.1 observation-order
+convention): a large gap changes nothing, and irregular spacing
+is a valid input, unlike the §7 time windows. `kind` is
+`"trailing_count"`, `"centred"` (alias `"centered"`, the pandas
+spelling), or `"forward"`. For anchor index `i` the *nominal*
+half-open range is:
+
+| Kind | Nominal range `[lo, hi)` | pandas equivalent |
+| --- | --- | --- |
+| `trailing_count` | `[i−window+1, i+1)` | `rolling(window)` |
+| `centred` | `[i−window/2, i−window/2+window)` (`window/2` floor) | `rolling(window, center=True)` |
+| `forward` | `[i, i+window)` | reversed trailing rolling (no pandas forward mode) |
+
+For odd `window = 2k+1` the centred range is `[i−k, i+k]`
+inclusive; for even `window = 2k` it is `[i−k, i+k−1]` — exactly
+pandas' `center=True` alignment (verified: window 4 over
+`10,20,30,40,50,60` first emits at anchor 2 with mean 25).
+
+**Emission / boundary rule (the finite-output rule).** Each
+nominal range is clipped to `[0, n)`. An anchor *emits* one output
+iff its clipped range holds at least `min_periods` samples;
+anchors below that are **omitted** — never NaN-padded and never
+partially aggregated below `min_periods`. Outputs are the emitted
+anchors' statistics in anchor order; callers reconstruct the
+emitted anchors by applying the same nominal/clip/minimum rule.
+Consequences:
+
+- `min_periods == window` (full windows only): trailing emits
+  anchors `window−1..n−1` (`n−window+1` outputs), centred emits
+  only anchors whose whole nominal range fits (e.g. odd window
+  `2k+1`: anchors `k..n−1−k`), forward emits anchors
+  `0..n−window`. This is the pandas `rolling(...).mean()` /
+  `.std(ddof=0)` result with its leading/trailing NaN rows dropped
+  (forward: the reversed trailing result, likewise dropped).
+- `min_periods < window` additionally emits clipped edge windows
+  (pandas' partial-window behaviour at its `min_periods`), e.g.
+  trailing prefixes and centred/forward partial edges.
+- `window` may exceed `n` when `min_periods <= n` (every emitted
+  range is then a clipped range). `window = 0`, `min_periods = 0`,
+  or `min_periods > window` errors `INVALID_ROLLING_COUNT`;
+  `min_periods > n` errors `INSUFFICIENT_SAMPLES` rather than
+  returning an empty array. An unknown kind errors
+  `UNKNOWN_ROLLING_KIND`.
+
+**Statistics.** Mean is the per-window sequential-sum mean (no
+sliding subtraction; an overflowing window errors the whole call,
+§7/§9 style). Std is the **population (`ddof=0`)** standard
+deviation over each emitted window — a one-sample window yields
+`0.0` — matching pandas `rolling(...).std(ddof=0)`, not its
+`ddof=1` default, and matching the crate-wide population
+convention (§10.1) until/unless a statistics-variants ticket
+selects otherwise. `rolling_features_window_series` evaluates
+the §10.2 columns (`[mean, std, min, max, median, slope,
+autocorr_lag1]`) over the emitted clipped window; its mean/std
+columns are identical to the two exports above for the same
+arguments, `slope` is OLS on timestamp-ms within the slice, and
+the rows are capped at `MAX_FEATURE_ENTRIES` before allocating.
+**Leakage:** trailing-count rows use the anchor sample (target
+strictly later, §10.2); centred/forward rows read future samples
+relative to the anchor and leak if paired with the anchor as
+target. **Work:** the emitted window samples are summed over all
+anchors in an allocation-free `O(n)` plan scan (emitted count
+and total samples only) and budgeted at
+`MAX_ROLLING_WINDOW_SAMPLES` (shared with §7, §9) — feature rows
+first against `MAX_FEATURE_ENTRIES` — before any range is
+iterated, any output allocated, or any window evaluated; an
+overflowing window sum errors atomically.
+
+**EWMA** (`ewma_series`, `ewma_std_series`; `mode`, `parameter`,
+`adjust`). One output per observation, in observation order.
+`mode` is `"alpha"` (`parameter` is alpha itself), `"span"`
+(`alpha = 2/(span+1)`), or `"halflife"`
+(`alpha = 1 − 0.5^(1/halflife)`) — the pandas `ewm` conversions;
+an unknown mode errors `UNKNOWN_EWMA_MODE`, and a non-finite or
+out-of-domain parameter (`alpha ∉ (0,1]`, `span < 1`,
+`halflife <= 0`, or a halflife so large the resolved alpha rounds
+to `0`) errors `INVALID_EWMA_PARAMETER`. The adjust rule is
+pandas':
+
+- `adjust = false`: `y_0 = x_0`, `y_t = (1−alpha)·y_{t−1} +
+  alpha·x_t` (weights `(1−alpha)^t` on `x_0`, `alpha(1−alpha)^(t−j)`
+  on later samples).
+- `adjust = true` (the pandas default): the normalised weighted
+  average `y_t = Σ_j (1−alpha)^(t−j) x_j / Σ_j (1−alpha)^(t−j)`
+  over `j <= t`, evaluated by the identical convex recurrence
+  `y_t = ((W_t−1)/W_t)·y_{t−1} + x_t/W_t`, `W_t = 1 +
+  (1−alpha)·W_{t−1}`, so no unnormalised weighted sum is formed.
+
+Each step is a convex combination of finite values and is
+finite-checked (opposite-sign extremes stay finite). `alpha = 1`
+is the identity for the mean under both rules.
+
+**EWMA standard deviation** is pandas `ewm(...).std()`: for
+`t >= 1`, `sqrt(var_pop_t / (1 − Σ_j w_j²))` where `w` are the
+matching-rule normalised weights and `var_pop_t` is the weighted
+population variance around the EWMA mean — pandas' bias-corrected
+(sample-style) EWMA variance. This is deliberately **not**
+`ddof=0`: the population rule above governs the count-window
+statistics, while the EWMA deviation follows the pandas `ewm`
+definition it is verified against. Two documented deviations
+from pandas' NaN output: the first output is `0.0` (one effective
+sample; the anchor-only convention of §7's rolling std) where
+pandas reports NaN, and `alpha = 1` errors
+`INVALID_EWMA_PARAMETER` (pandas reports NaN at every step) — a
+constant series still yields all zeros. Computation runs on the
+shift/scale-normalised series (as the population moments do) and
+rescales, so centred squares cannot overflow for ordinary
+extremes. Evaluation is West's one-pass incremental recurrence
+(mean, weighted sum of squared deviations, and a positively
+recursed bias-correction denominator — `D_t = 2βW_{t−1} +
+β²D_{t−1}` with `var_t = S_tW_t/D_t` under `adjust = true`;
+`D_t = β²D_{t−1} + 2αβ` with `var_t = S_t/D_t` under
+`adjust = false`, where `β = 1−α`), never the direct
+`1 − Σ_j w_j²` subtraction: as `α → 1` the numerator and
+denominator above are both proportional to `β` and their ratio
+stays accurate, whereas the direct denominator rounds to `0` at
+`α = 0.9999999999999999` (`adjust = true`) and loses roughly
+`eps/β` of its value at `α = 0.999999999999` (a native regression
+test pins pandas agreement at both alphas under both adjust
+rules). Work is one pass over the samples; the `n·(n+1)`
+admission ceiling at `MAX_EWMA_STD_VISITS` (§9, the former
+direct evaluation's visit count) is retained unchanged and
+checked before the scaled copy is allocated or any statistic
+runs. EWMA defines no finite window slice, so there are no
+EWMA feature rows (§10.2).
+
+**Verification.** Golden cases on AirPassengers, Mauna Loa CO2,
+sunspots, and the irregular `synthetic_seeded` series (count
+windows over its irregular axis pin the observation-order rule):
+trailing/centred (odd and even)/forward means and population stds
+at full and partial `min_periods`, centred and trailing feature
+rows, and EWMA mean/std in alpha/span/halflife modes under both
+adjust rules. Generator references: explicit nominal-range loops
+(mean/std/features) and pandas `ewm` (mean/std, first NaN → 0.0).
+Pytest recomputation: pandas `rolling(window, min_periods,
+center=...)` aggregates (forward via the reversed series) with
+`polyfit` slopes and statsmodels window ACF, and direct
+normalised-weight formulas for EWMA. All at the global 1e-8
+native / 1e-6 WASM tolerances. Unit/WASM tests pin the emission
+tables, even-window centred alignment, `alpha`/`span`/`halflife`
+conversions, both adjust rules, near-`alpha = 1` EWMA-std
+accuracy under both adjust rules, invalid shapes, and both work
+budgets.
+
 ## 11. Research note: deviations from pandas / statsmodels
 
 Checked against the pinned verification environment (pandas 3.1.2,
@@ -1216,7 +1406,7 @@ contract cannot drift per call site.
 | Empty buckets/windows | Error naming the bucket; whole call fails atomically. `count` over an empty window of a valid series is the sole `0` exception. | `resample` emits NaN rows for empty buckets (verified); `rolling` needs `min_periods` bookkeeping. | Emitting NaN would break the finite-output guarantee and silently renumber/shift downstream results if dropped. |
 | Empty series | Error in every operation. | Empty-series reductions return NaN / empty results (verified: `Series([]).mean()` is NaN). | NaN-out conflates "no data" with "data existed but aggregate undefined"; an error forces the caller to handle absence explicitly. |
 | Bucket closure/label/origin | Fixed `[start, end)`, label = bucket start, origin = explicit `start_ms`. | `resample` exposes `closed`/`label`/`origin`/`offset` options with frequency-dependent anchoring defaults. | Fixing the one combination that partitions time without overlap/gaps removes a whole class of off-by-one-boundary bugs at call sites. |
-| Rolling windows | Duration-based only, anchored `(t−w, t]`; no count-based mode. | `rolling(window=int)` counts *observations*, ignoring wall-clock gaps; `rolling(window='2s')` is time-based with its own `closed` option. | Count-based rolling pretends samples across a large gap are contiguous. Time is the only axis this contract defines, so it is the only rolling mode offered. |
+| Rolling windows | The default stays duration-based, anchored `(t−w, t]`. Count-based windows are opt-in (§10.7) with an explicit `kind` (`trailing_count`/`centred`/`forward`), `window`, and `min_periods`; unemitted edge anchors are omitted, never NaN. | `rolling(window=int)` counts *observations*, ignoring wall-clock gaps; `rolling(window='2s')` is time-based with its own `closed` option; `center=True` NaN-pads the edges that cannot fill a window. | Time must stay the default (it is the only axis the core contract defines, and pre-existing callers keep byte-identical semantics), but count windows are legitimate *when explicitly requested* as observation-order statistics (§10.1 style) — the gap-blindness is then the caller's stated choice, and finite-or-error replaces pandas' NaN edge padding. |
 | Upsampling/interpolation | Explicit functions only (`upsample_series_linear`; §10.6 `interpolate_series`/`upsample_series` kinds linear/nearest/previous/next/cubic_spline); every kind gated by `max_gap_ms` on its bracketing interval; no extrapolation in any kind (leading/trailing missing runs error); atomic failure. No polynomial kind (§10.6 stability note). | `reindex(...).interpolate()`/`ffill`/`bfill` fill grids by chaining calls, linear is positional, with `limit_direction='both'` extrapolation available; nothing stops bridging an arbitrarily large hole unless the caller remembers `limit`. | Interpolation is data invention and must be opt-in, gap-bounded, and fail loudly rather than partially — including for step/nearest/cubic kinds passed explicitly here. |
 | Frequency inference | Explicit §10.4 exports only: a complete regular axis labels deterministically (`MS`/`YS-JAN`/`B`/`W-MON`/fixed units, matching pandas `inferred_freq` on the golden fixtures); irregular, gappy, or <3-point axes error `IRREGULAR_FREQUENCY`/`INSUFFICIENT_SAMPLES`, never a guessed label. The pre-existing epoch-ms exports still never infer bucket/step/window arguments. | pandas `DatetimeIndex.inferred_freq` returns the same labels on complete axes and `None` on irregular ones; `resample(freq=...)` then bridges/fills by caller-chosen rules. | Labelling only complete patterns (and erroring otherwise) keeps inference from silently re-interpreting gaps as missing grid points; resampling onto the inferred lattice makes any gap handling an explicit mode with the §8 atomic/gated rules. |
 | Time zones / DST / holidays | Two named zones with embedded modern DST rules plus UTC/fixed offsets, eras 2007-2099 (New York) / 1996-2099 (London); unknown IANA names error. Monday-Friday business mask only, no holidays. | pandas/zoneinfo resolve every IANA zone from a tz database and `CustomBusinessDay` accepts holiday calendars/weekmasks. | No tz database is embedded (single-dependency budget, §10.4), so zones outside the supported set — and holiday calendars — are explicit caller filtering/error cases instead of silent approximations. |
@@ -1235,7 +1425,7 @@ contract cannot drift per call site.
 | Seasonal period/counting | `period` counts observations; at least two complete cycles required; two-sided filter and model fixed per call. | statsmodels likewise counts observations and requires two cycles (matching), but infers `period` from an index frequency when omitted and offers one-sided filters/`extrapolate_trend`. | No frequency is inferred by the decomposition itself (§10.4 inference is a separate explicit call, and `period` is not auto-filled from it); the centred filter is the documented default fixed, not an option. |
 
 | Lag feature rows | Rows for `t < max_lag` are omitted (output is the complete `(n−max_lag) × max_lag` matrix); strictly past-only columns. | pandas `shift` keeps NaN rows for the incomplete prefix (verified convention). | NaN would break the finite-output guarantee (§9); omitting the prefix rows is the same information with a documented alignment (row 0 ↔ target `x_{max_lag}`). Past-only is stricter than a generic shifted frame, which will happily shift by 0 or −1 into leakage. |
-| Rolling feature windows | §7 **time** windows reused (mean/std columns match the existing rolling exports exactly); `slope` is OLS on timestamp-ms and `autocorr_lag1` falls back to defined `0.0` for < 2-sample/constant windows. | ML feature recipes usually use count-based `rolling(window=N)`; pandas slope/autocorr recipes NaN on short/constant windows. | One rolling-window definition crate-wide (§7) beats a second count-based feature window; the slope definition handles irregular spacing that an observation-index slope would silently misstate. The `0.0` fallbacks are the documented feature definitions (§10.2), not sentinel NaNs. |
+| Rolling feature windows | §7 **time** windows reused by default (mean/std columns match the existing rolling exports exactly); the opt-in §10.7 `rolling_features_window_series` evaluates the same columns over emitted count windows. `slope` is OLS on timestamp-ms and `autocorr_lag1` falls back to defined `0.0` for < 2-sample/constant windows. | ML feature recipes usually use count-based `rolling(window=N)`; pandas slope/autocorr recipes NaN on short/constant windows. | The slope definition handles irregular spacing that an observation-index slope would silently misstate, whichever window kind supplies the slice. The `0.0` fallbacks are the documented feature definitions (§10.2), not sentinel NaNs. |
 | Differencing alignment | `x_t − x_{t−lag}` returned for `t = lag..n−1` only (no NaN prefix). | pandas `diff` keeps NaN for the first `lag` rows. | Same finite-or-omit rule as lag features, with the leakage alignment documented in §10.2. |
 | Dominant FFT | Raw periodogram power, period in observations, smallest-bin tie-break; constant series errors. | `numpy/scipy.fft.rfft` users must choose normalisation, DC handling, and argmax tie behaviour themselves; constant input gives an all-zero spectrum. | Fixing the scaling/bin/tie rules makes the flat output reproducible; an all-zero "dominant" bin would be a meaningless tie over every bin, so it errors like other zero-variance statistics. |
 | Selection constant/perfect cases | Constant column/target = `ZeroVariance` error for every method; perfect correlation under `f_regression` = `NonFiniteResult` error. | SciPy `pearsonr`/`spearmanr` return NaN for constant input (verified); scikit-learn `f_regression(force_finite=True)` (the default) returns `F=0` for constant and `F=f64::MAX` for perfect correlation. | The finite-or-error contract (§9) replaces both NaN sentinels and force-finite caps uniformly, as with descriptive moments and ACF; on every non-degenerate input the scores match the libraries exactly. |

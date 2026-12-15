@@ -214,6 +214,21 @@ pub(crate) enum SeriesError {
     /// Interpolation kind `&str` was not recognised
     /// (`interpolate_series` / `upsample_series`).
     UnknownInterpolationKind(String),
+    /// Count-based rolling window kind `&str` was not recognised
+    /// (`rolling_mean_window_series` / `rolling_std_window_series` /
+    /// `rolling_features_window_series`).
+    UnknownRollingKind(String),
+    /// Count-based rolling `window`/`min_periods` counts were outside
+    /// their domain (`window >= 1` and `1 <= min_periods <= window`).
+    InvalidRollingCount { window: u32, min_periods: u32 },
+    /// Exponentially-weighted parameter mode `&str` was not recognised
+    /// (`ewma_series` / `ewma_std_series`).
+    UnknownEwmaMode(String),
+    /// Exponentially-weighted `parameter` was outside the domain of
+    /// its `mode` (`"alpha"`: `0 < alpha <= 1`; `"span"`: `span >= 1`;
+    /// `"halflife"`: `halflife > 0`; the resolved alpha must lie in
+    /// `(0, 1]`, and below `1` for the EWMA standard deviation).
+    InvalidEwmaParameter { mode: String, parameter: f64 },
 }
 
 impl fmt::Display for SeriesError {
@@ -546,6 +561,32 @@ impl fmt::Display for SeriesError {
                 "unknown interpolation kind {kind:?}: expected \"linear\", \
                  \"nearest\", \"previous\", \"next\" or \"cubic_spline\""
             ),
+            Self::UnknownRollingKind(kind) => write!(
+                f,
+                "unknown rolling window kind {kind:?}: expected \
+                 \"trailing_count\", \"centred\" or \"forward\""
+            ),
+            Self::InvalidRollingCount {
+                window,
+                min_periods,
+            } => write!(
+                f,
+                "invalid rolling count window {window} with min_periods \
+                 {min_periods}: window must be at least 1 and min_periods \
+                 must satisfy 1 <= min_periods <= window"
+            ),
+            Self::UnknownEwmaMode(mode) => write!(
+                f,
+                "unknown exponentially-weighted parameter mode {mode:?}: \
+                 expected \"alpha\", \"span\" or \"halflife\""
+            ),
+            Self::InvalidEwmaParameter { mode, parameter } => write!(
+                f,
+                "invalid exponentially-weighted parameter {parameter} for \
+                 mode {mode:?}: expected alpha in (0, 1], span >= 1, or \
+                 halflife > 0 (all finite); the EWMA standard deviation \
+                 additionally requires the resolved alpha to be below 1"
+            ),
         }
     }
 }
@@ -626,6 +667,10 @@ impl SeriesError {
             Self::UnresolvedMissing { .. } => "UNRESOLVED_MISSING",
             Self::UnknownImputeMethod(_) => "UNKNOWN_IMPUTE_METHOD",
             Self::UnknownInterpolationKind(_) => "UNKNOWN_INTERPOLATION_KIND",
+            Self::UnknownRollingKind(_) => "UNKNOWN_ROLLING_KIND",
+            Self::InvalidRollingCount { .. } => "INVALID_ROLLING_COUNT",
+            Self::UnknownEwmaMode(_) => "UNKNOWN_EWMA_MODE",
+            Self::InvalidEwmaParameter { .. } => "INVALID_EWMA_PARAMETER",
         }
     }
 

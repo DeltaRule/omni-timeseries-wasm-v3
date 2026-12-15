@@ -94,6 +94,41 @@ export interface TimeSeriesWasm {
     values: Values,
     windowMs: bigint,
   ): Float64Array;
+  rolling_mean_window_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    kind: string,
+    window: number,
+    minPeriods: number,
+  ): Float64Array;
+  rolling_std_window_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    kind: string,
+    window: number,
+    minPeriods: number,
+  ): Float64Array;
+  rolling_features_window_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    kind: string,
+    window: number,
+    minPeriods: number,
+  ): Float64Array;
+  ewma_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    mode: string,
+    parameter: number,
+    adjust: boolean,
+  ): Float64Array;
+  ewma_std_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    mode: string,
+    parameter: number,
+    adjust: boolean,
+  ): Float64Array;
   dominant_fft_series(
     timestampsMs: Timestamps,
     values: Values,
