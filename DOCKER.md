@@ -155,10 +155,12 @@ pull; "uncompressed" is what `docker images` reports as `SIZE`.
 
 For comparison, the release artefact measured from a native
 `wasm-pack build --release --locked --target web` with the same pinned
-versions (wasm-pack 0.15.1, re-measured 2026-12-15 for the
+versions (wasm-pack 0.15.1, re-measured 2026-12-15 for the mechanical
+module split of the former single-file layout — code motion only,
+generated `.d.ts` unchanged; the previous re-measure was for the
 pedantic/nursery lint-subset change — see `README.md` "Exported API"):
-`time_series_wasm_v3_bg.wasm` is **217,130 bytes** (SHA-256
-`e6ff709494a363d81b67b2217ee62c4202e17d4e706bcc5a331e90426ec3e9ba`).
+`time_series_wasm_v3_bg.wasm` is **220,795 bytes** (SHA-256
+`e305f3b5b7c8cc4af29bee8b865ab3250f04d08e62ba98977b865404ca61d466`).
 The local pre-push `release-artefact-check` hook
 (`python3 verification/check_release_artefact.py`) re-measures this
 record on every push: it builds the release `--target nodejs` and

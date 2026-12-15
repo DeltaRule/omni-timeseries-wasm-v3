@@ -1,0 +1,3128 @@
+use super::*;
+use crate::error::*;
+use crate::features::*;
+use crate::forecast::*;
+use crate::limits::*;
+use crate::resampling::*;
+use crate::special_functions::*;
+use crate::stats::*;
+use crate::validation::*;
+
+#[test]
+fn crate_version_matches_package_version() {
+    assert_eq!(crate_version(), env!("CARGO_PKG_VERSION"));
+    assert!(!crate_version().is_empty());
+}
+
+#[test]
+fn parse_summary_mode_accepts_documented_options() {
+    assert_eq!(parse_summary_mode(""), Ok(SummaryMode::Summary));
+    assert_eq!(parse_summary_mode("summary"), Ok(SummaryMode::Summary));
+    assert_eq!(parse_summary_mode(" mean "), Ok(SummaryMode::Mean));
+}
+
+#[test]
+fn parse_summary_mode_rejects_unknown_option_with_context() {
+    let error = parse_summary_mode("median").unwrap_err();
+    assert_eq!(error, SeriesError::UnknownOption("median".to_owned()));
+    assert!(error.to_string().contains("\"median\""));
+}
+
+#[test]
+fn parse_aggregation_is_explicit_and_case_sensitive() {
+    assert_eq!(parse_aggregation(" mean "), Ok(Aggregation::Mean));
+    assert_eq!(parse_aggregation("sum"), Ok(Aggregation::Sum));
+    assert_eq!(parse_aggregation("min"), Ok(Aggregation::Min));
+    assert_eq!(parse_aggregation("max"), Ok(Aggregation::Max));
+    assert_eq!(parse_aggregation("count"), Ok(Aggregation::Count));
+    // No empty-string default, and no case folding.
+    assert_eq!(
+        parse_aggregation(""),
+        Err(SeriesError::UnknownAggregation(String::new()))
+    );
+    assert_eq!(
+        parse_aggregation("Mean"),
+        Err(SeriesError::UnknownAggregation("Mean".to_owned()))
+    );
+    assert_eq!(
+        parse_aggregation("median"),
+        Err(SeriesError::UnknownAggregation("median".to_owned()))
+    );
+}
+
+#[test]
+fn compute_summary_happy_path() {
+    let summary = compute_summary(&[1_000, 2_000, 3_000], &[1.0, 2.0, 3.0]).unwrap();
+    assert_eq!(
+        summary,
+        SeriesSummary {
+            count: 3,
+            start_ms: 1_000,
+            end_ms: 3_000,
+            mean: 2.0,
+            min: 1.0,
+            max: 3.0,
+        }
+    );
+}
+
+#[test]
+fn compute_summary_single_point() {
+    let summary = compute_summary(&[1_700_000_000_000], &[42.5]).unwrap();
+    assert_eq!(summary.count, 1);
+    assert_eq!(summary.start_ms, summary.end_ms);
+    assert_eq!(summary.mean, 42.5);
+    assert_eq!(summary.min, summary.max);
+}
+
+#[test]
+fn pre_epoch_timestamps_are_valid_epoch_ms() {
+    // Negative epoch-ms (before 1970-01-01T00:00:00Z) is still a
+    // valid strictly increasing axis.
+    let summary = compute_summary(&[-2_000, -1_000], &[2.0, 4.0]).unwrap();
+    assert_eq!(summary.start_ms, -2_000);
+    assert_eq!(summary.mean, 3.0);
+}
+
+#[test]
+fn compute_summary_rejects_empty_and_length_mismatch() {
+    assert_eq!(compute_summary(&[], &[]), Err(SeriesError::EmptyInput));
+    assert_eq!(
+        compute_summary(&[1, 2], &[1.0]),
+        Err(SeriesError::LengthMismatch {
+            timestamps: 2,
+            values: 1,
+        })
+    );
+    // Length mismatch wins over emptiness (deterministic order).
+    assert_eq!(
+        compute_summary(&[], &[1.0]),
+        Err(SeriesError::LengthMismatch {
+            timestamps: 0,
+            values: 1,
+        })
+    );
+}
+
+#[test]
+fn duplicate_and_unsorted_timestamps_are_distinct_errors() {
+    // Duplicate timestamp.
+    assert_eq!(
+        compute_summary(&[1_000, 1_000], &[1.0, 2.0]),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 1_000,
+        })
+    );
+    // All-equal timestamps are duplicates from index 1 on.
+    assert_eq!(
+        compute_summary(&[7, 7, 7], &[1.0, 2.0, 3.0]),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 7,
+        })
+    );
+    // Going backwards.
+    assert_eq!(
+        compute_summary(&[2_000, 1_000], &[1.0, 2.0]),
+        Err(SeriesError::UnsortedTimestamp {
+            index: 1,
+            previous_ms: 2_000,
+            current_ms: 1_000,
+        })
+    );
+}
+
+#[test]
+fn compute_summary_rejects_non_finite_values_and_overflow() {
+    assert_eq!(
+        compute_summary(&[1, 2], &[1.0, f64::NAN]),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+    assert_eq!(
+        compute_summary(&[1, 2], &[1.0, f64::INFINITY]),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+    // Finite inputs whose sum overflows must be an error, not inf.
+    assert_eq!(
+        compute_summary(&[1, 2], &[1.0e308, 1.0e308]),
+        Err(SeriesError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn compute_mean_happy_and_failure_paths() {
+    assert_eq!(compute_mean(&[1.0, 2.0, 3.0, 4.0]), Ok(2.5));
+    assert_eq!(compute_mean(&[]), Err(SeriesError::EmptyInput));
+    assert_eq!(
+        compute_mean(&[f64::NEG_INFINITY]),
+        Err(SeriesError::NonFiniteValue { index: 0 })
+    );
+    assert_eq!(
+        compute_mean(&[1.0e308, 1.0e308]),
+        Err(SeriesError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn mean_from_sum_guards_division_by_zero() {
+    assert_eq!(mean_from_sum(10.0, 0), Err(SeriesError::ZeroDivisor));
+    assert_eq!(mean_from_sum(10.0, 4), Ok(2.5));
+    assert_eq!(
+        mean_from_sum(f64::INFINITY, 4),
+        Err(SeriesError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn count_in_window_is_half_open() {
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    // [1000, 3000) includes 1000 and 2000, excludes exactly-end 3000.
+    assert_eq!(count_in_window(&timestamps, 1_000, 3_000), Ok(2));
+    // Window covering everything except the final instant.
+    assert_eq!(count_in_window(&timestamps, 0, 3_001), Ok(4));
+    // Window after the last sample (but still start < end) is zero:
+    // counting over an empty window of a valid series is defined.
+    assert_eq!(count_in_window(&timestamps, 4_000, 5_000), Ok(0));
+    // Start inclusive: a window starting exactly at a sample counts it.
+    assert_eq!(count_in_window(&timestamps, 2_000, 2_001), Ok(1));
+}
+
+#[test]
+fn count_in_window_rejects_invalid_inputs() {
+    assert_eq!(count_in_window(&[], 0, 1), Err(SeriesError::EmptyInput));
+    assert_eq!(
+        count_in_window(&[1, 1], 0, 2),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 1,
+        })
+    );
+    assert_eq!(
+        count_in_window(&[1, 2], 2, 2),
+        Err(SeriesError::InvalidWindow {
+            start_ms: 2,
+            end_ms: 2,
+        })
+    );
+    assert_eq!(
+        count_in_window(&[1, 2], 3, 2),
+        Err(SeriesError::InvalidWindow {
+            start_ms: 3,
+            end_ms: 2,
+        })
+    );
+}
+
+#[test]
+fn largest_gap_reports_intervals_and_single_point_zero() {
+    assert_eq!(compute_largest_gap_ms(&[]), Err(SeriesError::EmptyInput));
+    assert_eq!(compute_largest_gap_ms(&[42]), Ok(0));
+    assert_eq!(compute_largest_gap_ms(&[0, 1_000, 5_000]), Ok(4_000));
+    // Large gaps are reported, not errors and not filled.
+    assert_eq!(
+        compute_largest_gap_ms(&[0, 1_000, 1_000_000_000]),
+        Ok(999_999_000)
+    );
+    assert_eq!(
+        compute_largest_gap_ms(&[1, 1]),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 1,
+        })
+    );
+    // A gap wider than i64::MAX cannot be represented: checked error.
+    assert_eq!(
+        compute_largest_gap_ms(&[i64::MIN, i64::MAX]),
+        Err(SeriesError::ArithmeticOverflow)
+    );
+}
+
+#[test]
+fn gap_count_over_threshold_is_strict() {
+    assert_eq!(compute_gap_count_over(&[42], 0), Ok(0));
+    // Gaps are 1000 and 4000; threshold 1000 counts only the 4000 one
+    // (strictly greater), threshold 4000 counts none.
+    assert_eq!(compute_gap_count_over(&[0, 1_000, 5_000], 1_000), Ok(1));
+    assert_eq!(compute_gap_count_over(&[0, 1_000, 5_000], 4_000), Ok(0));
+    assert_eq!(compute_gap_count_over(&[0, 1_000, 5_000], 0), Ok(2));
+    assert_eq!(
+        compute_gap_count_over(&[0, 1_000], -1),
+        Err(SeriesError::InvalidGapThreshold { threshold_ms: -1 })
+    );
+    assert_eq!(compute_gap_count_over(&[], 0), Err(SeriesError::EmptyInput));
+}
+
+#[test]
+fn rolling_mean_trailing_window_excludes_exact_lower_bound() {
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    let values = [1.0, 2.0, 3.0, 4.0];
+    // Window (t-2000, t]: at t=2000 the sample at 0 is exactly
+    // window_ms away and excluded -> (2+3)/2; at t=1000 both fit.
+    assert_eq!(
+        compute_rolling_mean(&timestamps, &values, 2_000),
+        Ok(vec![1.0, 1.5, 2.5, 3.5])
+    );
+    // A window covering everything so far.
+    assert_eq!(
+        compute_rolling_mean(&timestamps, &values, 10_000),
+        Ok(vec![1.0, 1.5, 2.0, 2.5])
+    );
+}
+
+#[test]
+fn rolling_mean_single_point_large_gap_and_failures() {
+    assert_eq!(compute_rolling_mean(&[5], &[42.0], 1_000), Ok(vec![42.0]));
+    // Across a large gap the window holds only its anchor sample:
+    // nothing is filled or carried across the gap.
+    assert_eq!(
+        compute_rolling_mean(&[0, 100_000], &[10.0, 20.0], 1_000),
+        Ok(vec![10.0, 20.0])
+    );
+    assert_eq!(
+        compute_rolling_mean(&[0], &[1.0], 0),
+        Err(SeriesError::InvalidRollingWindow { window_ms: 0 })
+    );
+    assert_eq!(
+        compute_rolling_mean(&[0], &[1.0], -5),
+        Err(SeriesError::InvalidRollingWindow { window_ms: -5 })
+    );
+    assert_eq!(
+        compute_rolling_mean(&[], &[], 1_000),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_rolling_mean(&[0, 1], &[1.0e308, 1.0e308], 10),
+        Err(SeriesError::NonFiniteResult)
+    );
+    assert_eq!(
+        compute_rolling_mean(&[0, 0], &[1.0, 2.0], 10),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0,
+        })
+    );
+}
+
+#[test]
+fn downsample_aggregates_per_half_open_bucket() {
+    let timestamps = [0, 500, 1_000, 1_500, 2_000];
+    let values = [1.0, 3.0, 10.0, 20.0, 100.0];
+    // Buckets [0,1000), [1000,2000), [2000,3000): the boundary sample
+    // at 1000 starts the second bucket, not the first.
+    let mean = compute_downsample(&timestamps, &values, 0, 3_000, 1_000, "mean").unwrap();
+    assert_eq!(mean.timestamps_ms, vec![0, 1_000, 2_000]);
+    assert_eq!(mean.values, vec![2.0, 15.0, 100.0]);
+    let sum = compute_downsample(&timestamps, &values, 0, 3_000, 1_000, "sum").unwrap();
+    assert_eq!(sum.values, vec![4.0, 30.0, 100.0]);
+    let min = compute_downsample(&timestamps, &values, 0, 3_000, 1_000, "min").unwrap();
+    assert_eq!(min.values, vec![1.0, 10.0, 100.0]);
+    let max = compute_downsample(&timestamps, &values, 0, 3_000, 1_000, "max").unwrap();
+    assert_eq!(max.values, vec![3.0, 20.0, 100.0]);
+    let count = compute_downsample(&timestamps, &values, 0, 3_000, 1_000, "count").unwrap();
+    assert_eq!(count.values, vec![2.0, 2.0, 1.0]);
+}
+
+#[test]
+fn downsample_partial_last_bucket_and_single_point() {
+    // [2000, 2500) is a partial final bucket holding the 2100 sample.
+    let result = compute_downsample(
+        &[0, 1_500, 2_100],
+        &[2.0, 4.0, 8.0],
+        0,
+        2_500,
+        1_000,
+        "mean",
+    )
+    .unwrap();
+    assert_eq!(result.timestamps_ms, vec![0, 1_000, 2_000]);
+    assert_eq!(result.values, vec![2.0, 4.0, 8.0]);
+    // Single point lands in exactly one bucket.
+    let single = compute_downsample(&[1_700], &[42.0], 1_000, 2_000, 1_000, "mean").unwrap();
+    assert_eq!(single.timestamps_ms, vec![1_000]);
+    assert_eq!(single.values, vec![42.0]);
+}
+
+#[test]
+fn downsample_empty_bucket_is_atomic_error_not_nan() {
+    // Bucket [1000, 2000) is empty across the gap: whole call fails,
+    // naming the bucket, instead of emitting NaN for it.
+    assert_eq!(
+        compute_downsample(&[0, 3_000], &[1.0, 4.0], 0, 4_000, 1_000, "mean"),
+        Err(SeriesError::EmptyBucket {
+            index: 1,
+            start_ms: 1_000,
+            end_ms: 2_000,
+        })
+    );
+    // A range extending beyond the data hits empty buckets too.
+    assert_eq!(
+        compute_downsample(&[0], &[1.0], 0, 2_000, 1_000, "count"),
+        Err(SeriesError::EmptyBucket {
+            index: 1,
+            start_ms: 1_000,
+            end_ms: 2_000,
+        })
+    );
+}
+
+#[test]
+fn downsample_rejects_invalid_parameters() {
+    let timestamps = [0, 1_000];
+    let values = [1.0, 2.0];
+    assert_eq!(
+        compute_downsample(&timestamps, &values, 1_000, 1_000, 1_000, "mean"),
+        Err(SeriesError::InvalidWindow {
+            start_ms: 1_000,
+            end_ms: 1_000,
+        })
+    );
+    assert_eq!(
+        compute_downsample(&timestamps, &values, 0, 2_000, 0, "mean"),
+        Err(SeriesError::InvalidBucketWidth { bucket_ms: 0 })
+    );
+    assert_eq!(
+        compute_downsample(&timestamps, &values, 0, 2_000, -1, "mean"),
+        Err(SeriesError::InvalidBucketWidth { bucket_ms: -1 })
+    );
+    assert_eq!(
+        compute_downsample(&[], &[], 0, 1_000, 500, "mean"),
+        Err(SeriesError::EmptyInput)
+    );
+    // Validation order: series structure beats an unknown aggregation.
+    assert_eq!(
+        compute_downsample(&[], &[], 0, 1_000, 500, "median"),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_downsample(&timestamps, &values, 0, 2_000, 1_000, "median"),
+        Err(SeriesError::UnknownAggregation("median".to_owned()))
+    );
+    // Overflowing sum errors for mean/sum, but "min" only needs the
+    // (finite) extremum, so it succeeds on the same bucket.
+    assert_eq!(
+        compute_downsample(&[0, 1], &[1.0e308, 1.0e308], 0, 2, 2, "sum"),
+        Err(SeriesError::NonFiniteResult)
+    );
+    assert_eq!(
+        compute_downsample(&[0, 1], &[1.0e308, 1.0e308], 0, 2, 2, "min").map(|r| r.values),
+        Ok(vec![1.0e308])
+    );
+    // An absurd bucket count is rejected before any allocation.
+    assert_eq!(
+        compute_downsample(&[0], &[1.0], 0, 2_000_000, 1, "mean"),
+        Err(SeriesError::TooManyPoints {
+            count: 2_000_000,
+            limit: MAX_RESAMPLED_POINTS,
+        })
+    );
+}
+
+#[test]
+fn upsample_interpolates_only_between_samples() {
+    let timestamps = [0, 2_000];
+    let values = [0.0, 4.0];
+    let result = compute_upsample_linear(&timestamps, &values, 0, 2_001, 500, 2_000).unwrap();
+    assert_eq!(result.timestamps_ms, vec![0, 500, 1_000, 1_500, 2_000]);
+    assert_eq!(result.values, vec![0.0, 1.0, 2.0, 3.0, 4.0]);
+    // Grid points exactly on samples return observed values.
+    let exact = compute_upsample_linear(&timestamps, &values, 0, 2_001, 2_000, 0).unwrap();
+    assert_eq!(exact.values, vec![0.0, 4.0]);
+}
+
+#[test]
+fn upsample_never_extrapolates_and_never_bridges_large_gaps() {
+    let timestamps = [1_000, 3_000];
+    let values = [1.0, 3.0];
+    // Before the first sample.
+    assert_eq!(
+        compute_upsample_linear(&timestamps, &values, 0, 2_000, 500, 5_000),
+        Err(SeriesError::GridPointOutOfRange {
+            timestamp_ms: 0,
+            first_ms: 1_000,
+            last_ms: 3_000,
+        })
+    );
+    // After the last sample: grid points above 3000 (3500 here)
+    // would be extrapolation. Note 3000 itself is a valid grid
+    // point because the grid end is exclusive.
+    assert_eq!(
+        compute_upsample_linear(&timestamps, &values, 1_000, 4_000, 500, 5_000),
+        Err(SeriesError::GridPointOutOfRange {
+            timestamp_ms: 3_500,
+            first_ms: 1_000,
+            last_ms: 3_000,
+        })
+    );
+}
+
+#[test]
+fn upsample_gap_gate_and_single_point() {
+    let timestamps = [0, 10_000];
+    let values = [0.0, 10.0];
+    // Midpoint would bridge a 10_000 ms gap the caller capped at 9_999.
+    assert_eq!(
+        compute_upsample_linear(&timestamps, &values, 0, 10_001, 5_000, 9_999),
+        Err(SeriesError::GapTooLarge {
+            index: 1,
+            gap_ms: 10_000,
+            max_gap_ms: 9_999,
+        })
+    );
+    // Explicitly allowing the full gap interpolates the midpoint.
+    let allowed = compute_upsample_linear(&timestamps, &values, 0, 10_001, 5_000, 10_000).unwrap();
+    assert_eq!(allowed.values, vec![0.0, 5.0, 10.0]);
+    // Single point: a grid containing exactly that point works
+    // (the next grid point is the exclusive end, so not included).
+    let single = compute_upsample_linear(&[1_700], &[42.0], 1_700, 2_700, 1_000, 0).unwrap();
+    assert_eq!(single.values, vec![42.0]);
+    // Any other grid point would be extrapolation.
+    assert!(compute_upsample_linear(&[1_700], &[42.0], 1_700, 2_701, 1_000, 0).is_err());
+}
+
+#[test]
+fn upsample_opposite_extremes_stay_finite() {
+    // Weighted interpolation: midpoint of -1e308 and 1e308 is 0.
+    let result =
+        compute_upsample_linear(&[0, 2_000], &[-1.0e308, 1.0e308], 0, 2_001, 1_000, 2_000).unwrap();
+    assert_eq!(result.values, vec![-1.0e308, 0.0, 1.0e308]);
+    assert!(result.values.iter().all(|v| v.is_finite()));
+    // Constant interval returns the constant exactly.
+    let constant =
+        compute_upsample_linear(&[0, 2_000], &[7.5, 7.5], 0, 2_001, 1_000, 2_000).unwrap();
+    assert_eq!(constant.values, vec![7.5, 7.5, 7.5]);
+}
+
+#[test]
+fn upsample_rejects_invalid_parameters() {
+    let timestamps = [0, 1_000];
+    let values = [1.0, 2.0];
+    assert_eq!(
+        compute_upsample_linear(&timestamps, &values, 0, 1_000, 0, 1_000),
+        Err(SeriesError::InvalidStep { step_ms: 0 })
+    );
+    assert_eq!(
+        compute_upsample_linear(&timestamps, &values, 0, 1_000, -1, 1_000),
+        Err(SeriesError::InvalidStep { step_ms: -1 })
+    );
+    assert_eq!(
+        compute_upsample_linear(&timestamps, &values, 0, 1_000, 500, -1),
+        Err(SeriesError::InvalidMaxGap { max_gap_ms: -1 })
+    );
+    assert_eq!(
+        compute_upsample_linear(&timestamps, &values, 1_000, 1_000, 500, 1_000),
+        Err(SeriesError::InvalidWindow {
+            start_ms: 1_000,
+            end_ms: 1_000,
+        })
+    );
+    assert_eq!(
+        compute_upsample_linear(&[], &[], 0, 1_000, 500, 1_000),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_upsample_linear(&[0, 0], &[1.0, 2.0], 0, 1, 1, 1_000),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0,
+        })
+    );
+    assert_eq!(
+        compute_upsample_linear(&[0], &[1.0], 0, 2_000_000, 1, 0),
+        Err(SeriesError::TooManyPoints {
+            count: 2_000_000,
+            limit: MAX_RESAMPLED_POINTS,
+        })
+    );
+}
+
+#[test]
+fn errors_carry_actionable_context() {
+    assert!(SeriesError::LengthMismatch {
+        timestamps: 2,
+        values: 1,
+    }
+    .to_string()
+    .contains("length mismatch"));
+    assert!(SeriesError::NonFiniteValue { index: 7 }
+        .to_string()
+        .contains("index 7"));
+    assert!(SeriesError::InvalidWindow {
+        start_ms: 5,
+        end_ms: 5,
+    }
+    .to_string()
+    .contains("[5, 5)"));
+    assert!(SeriesError::DuplicateTimestamp {
+        index: 1,
+        timestamp_ms: 9,
+    }
+    .to_string()
+    .contains("duplicate timestamp 9"));
+    assert!(SeriesError::UnsortedTimestamp {
+        index: 2,
+        previous_ms: 9,
+        current_ms: 1,
+    }
+    .to_string()
+    .contains("9 -> 1"));
+    assert!(SeriesError::EmptyBucket {
+        index: 3,
+        start_ms: 10,
+        end_ms: 20,
+    }
+    .to_string()
+    .contains("empty bucket 3 [10, 20)"));
+    assert!(SeriesError::UnknownAggregation("median".to_owned())
+        .to_string()
+        .contains("\"median\""));
+    // Variants the coverage audit found unreachable through the
+    // public boundary (defensive guards): pin their Display text
+    // directly so a wording regression is still caught.
+    assert!(SeriesError::EmptyWindow {
+        start_ms: 10,
+        end_ms: 20,
+    }
+    .to_string()
+    .contains("empty window [10, 20)"));
+    assert!(SeriesError::ZeroDivisor
+        .to_string()
+        .contains("division by zero"));
+    assert!(SeriesError::ZeroDuration
+        .to_string()
+        .contains("zero duration"));
+    assert!(SeriesError::CountOutOfRange { count: 5 }
+        .to_string()
+        .contains("count 5 does not fit in u32"));
+    assert!(SeriesError::DesignTooLarge {
+        entries: 2_000_000,
+        limit: MAX_DESIGN_ENTRIES,
+    }
+    .to_string()
+    .contains("design too large: 2000000 entries"));
+    assert!(SeriesError::TooManyFeatures {
+        count: 11,
+        limit: 10,
+    }
+    .to_string()
+    .contains("too many feature entries: 11 requested, limit is 10"));
+}
+
+#[test]
+fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
+    // One representative per SeriesError variant, with its stable
+    // code (docs/api-reference.md §1.1). Adding a variant without
+    // a code() arm fails to compile; adding one without a row here
+    // (and in the docs table) fails this count/uniqueness check
+    // together with the static guard in
+    // verification/test_wasm_boundary.py.
+    let cases: &[(SeriesError, &str)] = &[
+        (SeriesError::EmptyInput, "EMPTY_INPUT"),
+        (
+            SeriesError::LengthMismatch {
+                timestamps: 2,
+                values: 1,
+            },
+            "LENGTH_MISMATCH",
+        ),
+        (SeriesError::NonFiniteValue { index: 7 }, "NON_FINITE_VALUE"),
+        (SeriesError::NonFiniteResult, "NON_FINITE_RESULT"),
+        (
+            SeriesError::DuplicateTimestamp {
+                index: 1,
+                timestamp_ms: 9,
+            },
+            "DUPLICATE_TIMESTAMP",
+        ),
+        (
+            SeriesError::UnsortedTimestamp {
+                index: 2,
+                previous_ms: 9,
+                current_ms: 1,
+            },
+            "UNSORTED_TIMESTAMP",
+        ),
+        (
+            SeriesError::UnknownOption("median".to_owned()),
+            "UNKNOWN_OPTION",
+        ),
+        (
+            SeriesError::UnknownAggregation("median".to_owned()),
+            "UNKNOWN_AGGREGATION",
+        ),
+        (
+            SeriesError::InvalidWindow {
+                start_ms: 5,
+                end_ms: 5,
+            },
+            "INVALID_WINDOW",
+        ),
+        (
+            SeriesError::InvalidBucketWidth { bucket_ms: 0 },
+            "INVALID_BUCKET_WIDTH",
+        ),
+        (SeriesError::InvalidStep { step_ms: 0 }, "INVALID_STEP"),
+        (
+            SeriesError::InvalidMaxGap { max_gap_ms: -1 },
+            "INVALID_MAX_GAP",
+        ),
+        (
+            SeriesError::InvalidRollingWindow { window_ms: 0 },
+            "INVALID_ROLLING_WINDOW",
+        ),
+        (
+            SeriesError::InvalidGapThreshold { threshold_ms: -1 },
+            "INVALID_GAP_THRESHOLD",
+        ),
+        (
+            SeriesError::EmptyWindow {
+                start_ms: 10,
+                end_ms: 20,
+            },
+            "EMPTY_WINDOW",
+        ),
+        (
+            SeriesError::EmptyBucket {
+                index: 3,
+                start_ms: 10,
+                end_ms: 20,
+            },
+            "EMPTY_BUCKET",
+        ),
+        (
+            SeriesError::GridPointOutOfRange {
+                timestamp_ms: 30,
+                first_ms: 10,
+                last_ms: 20,
+            },
+            "GRID_POINT_OUT_OF_RANGE",
+        ),
+        (
+            SeriesError::GapTooLarge {
+                index: 2,
+                gap_ms: 5_000,
+                max_gap_ms: 1_000,
+            },
+            "GAP_TOO_LARGE",
+        ),
+        (SeriesError::ZeroDivisor, "ZERO_DIVISOR"),
+        (SeriesError::ZeroDuration, "ZERO_DURATION"),
+        (SeriesError::ArithmeticOverflow, "ARITHMETIC_OVERFLOW"),
+        (
+            SeriesError::TooManyPoints {
+                count: 2_000_000,
+                limit: MAX_RESAMPLED_POINTS,
+            },
+            "TOO_MANY_POINTS",
+        ),
+        (
+            SeriesError::CountOutOfRange { count: 5 },
+            "COUNT_OUT_OF_RANGE",
+        ),
+        (
+            SeriesError::UnknownRegression("C".to_owned()),
+            "UNKNOWN_REGRESSION",
+        ),
+        (
+            SeriesError::UnknownSeasonalModel("geometric".to_owned()),
+            "UNKNOWN_SEASONAL_MODEL",
+        ),
+        (SeriesError::ZeroVariance, "ZERO_VARIANCE"),
+        (
+            SeriesError::LagTooLarge {
+                max_lag: 10,
+                max_allowed: 9,
+            },
+            "LAG_TOO_LARGE",
+        ),
+        (
+            SeriesError::InvalidPeriod {
+                period: 6,
+                observations: 10,
+            },
+            "INVALID_PERIOD",
+        ),
+        (
+            SeriesError::InsufficientObservations {
+                observations: 2,
+                parameters: 5,
+            },
+            "INSUFFICIENT_OBSERVATIONS",
+        ),
+        (SeriesError::SingularDesign, "SINGULAR_DESIGN"),
+        (SeriesError::ZeroResidualVariance, "ZERO_RESIDUAL_VARIANCE"),
+        (
+            SeriesError::NonPositiveValue { index: 3 },
+            "NON_POSITIVE_VALUE",
+        ),
+        (
+            SeriesError::DesignTooLarge {
+                entries: 2_000_000,
+                limit: MAX_DESIGN_ENTRIES,
+            },
+            "DESIGN_TOO_LARGE",
+        ),
+        (SeriesError::InvalidLag { lag: 0 }, "INVALID_LAG"),
+        (
+            SeriesError::UnknownSelectionMethod("kendall".to_owned()),
+            "UNKNOWN_SELECTION_METHOD",
+        ),
+        (
+            SeriesError::InvalidFeatureShape {
+                entries: 2,
+                rows: 3,
+                n_features: 2,
+            },
+            "INVALID_FEATURE_SHAPE",
+        ),
+        (
+            SeriesError::InsufficientSamples {
+                required: 2,
+                actual: 1,
+            },
+            "INSUFFICIENT_SAMPLES",
+        ),
+        (
+            SeriesError::TooManyFeatures {
+                count: 11,
+                limit: 10,
+            },
+            "TOO_MANY_FEATURES",
+        ),
+        (
+            SeriesError::InvalidHorizon { horizon: 0 },
+            "INVALID_HORIZON",
+        ),
+        (
+            SeriesError::TooManyForecasts {
+                horizon: 2_000_000,
+                limit: MAX_FORECAST_POINTS,
+            },
+            "TOO_MANY_FORECASTS",
+        ),
+        (SeriesError::InvalidOrder { order: 0 }, "INVALID_ORDER"),
+        (
+            SeriesError::InvalidForecastPeriod {
+                period: 0,
+                observations: 10,
+            },
+            "INVALID_FORECAST_PERIOD",
+        ),
+        (
+            SeriesError::ZeroActualValue { index: 4 },
+            "ZERO_ACTUAL_VALUE",
+        ),
+        (
+            SeriesError::TooMuchWork {
+                operation: "rolling_mean_series",
+                work: 18_003_000,
+                limit: MAX_ROLLING_WINDOW_SAMPLES,
+            },
+            "TOO_MUCH_WORK",
+        ),
+    ];
+    assert_eq!(cases.len(), 44, "one row per SeriesError variant");
+    let mut codes: Vec<&str> = cases.iter().map(|(_, code)| *code).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    assert_eq!(codes.len(), cases.len(), "error codes must be unique");
+    for (error, expected_code) in cases {
+        assert_eq!(error.code(), *expected_code, "{error}");
+        // The boundary message is `[CODE] ` + the Display text
+        // verbatim, so substring matching on the prose (existing
+        // tests, the Node example, golden expect_error cases)
+        // keeps working unchanged.
+        assert_eq!(
+            error.boundary_message(),
+            format!("[{expected_code}] {error}"),
+            "{error}"
+        );
+        assert!(
+            error.boundary_message().contains(&error.to_string()),
+            "{error}"
+        );
+    }
+}
+
+fn assert_close(actual: f64, expected: f64, tolerance: f64, context: &str) {
+    let allowed = tolerance + tolerance * expected.abs();
+    assert!(
+        (actual - expected).abs() <= allowed,
+        "{context}: actual {actual} differs from expected {expected} \
+         by more than {tolerance}"
+    );
+}
+
+fn assert_close_slice(actual: &[f64], expected: &[f64], tolerance: f64, context: &str) {
+    assert_eq!(actual.len(), expected.len(), "{context}: length mismatch");
+    for (index, (actual_value, expected_value)) in actual.iter().zip(expected).enumerate() {
+        assert_close(
+            *actual_value,
+            *expected_value,
+            tolerance,
+            &format!("{context}[{index}]"),
+        );
+    }
+}
+
+/// Reference SSE over a collecting runner's fitted slice (test
+/// only): the streaming objectives must reproduce this exactly.
+fn sse_of_fitted(values: &[f64], fitted: &[f64]) -> f64 {
+    if values.len() != fitted.len() {
+        return f64::INFINITY;
+    }
+    let mut total = 0.0_f64;
+    for (&actual, &prediction) in values.iter().zip(fitted) {
+        let error = actual - prediction;
+        if !error.is_finite() {
+            return f64::INFINITY;
+        }
+        total += error * error;
+        if !total.is_finite() {
+            return f64::INFINITY;
+        }
+    }
+    total
+}
+
+#[test]
+fn descriptive_stats_match_scipy_population_moments() {
+    // scipy.stats.skew([1,2,3,10]) = 1.0182337649086284,
+    // kurtosis(fisher=True) = -0.7696, population std = 3.5355339059327378.
+    let stats =
+        compute_descriptive_stats(&[0, 1_000, 2_000, 3_000], &[1.0, 2.0, 3.0, 10.0]).unwrap();
+    assert_eq!(stats.count, 4);
+    assert_eq!(stats.sum, 16.0);
+    assert_eq!(stats.min, 1.0);
+    assert_eq!(stats.max, 10.0);
+    assert_eq!(stats.mean, 4.0);
+    assert_close(stats.std, 3.535_533_905_932_737_8, 1e-12, "std");
+    assert_close(stats.skew, 1.018_233_764_908_628_4, 1e-12, "skew");
+    assert_close(
+        stats.kurtosis_excess,
+        -0.769_600_000_000_000_1,
+        1e-12,
+        "kurtosis",
+    );
+    // Symmetric [1,2,3,4]: skew 0, excess kurtosis -1.36 exactly in
+    // exact arithmetic (m2 = 1.25, m4 = 2.5625).
+    let symmetric = compute_descriptive_stats(&[0, 1, 2, 3], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    assert_close(symmetric.std, 1.118_033_988_749_895, 1e-12, "symmetric std");
+    assert_close(symmetric.skew, 0.0, 1e-12, "symmetric skew");
+    assert_close(
+        symmetric.kurtosis_excess,
+        -1.36,
+        1e-12,
+        "symmetric kurtosis",
+    );
+}
+
+#[test]
+fn descriptive_stats_reject_constant_single_and_invalid() {
+    // Constant and single-point series: skew/kurtosis undefined
+    // (SciPy returns NaN); the contract errors with ZeroVariance.
+    assert_eq!(
+        compute_descriptive_stats(&[0, 1, 2], &[7.0, 7.0, 7.0]),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_descriptive_stats(&[1_700], &[42.0]),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_descriptive_stats(&[0, 1], &[1.0e308, 1.0e308]),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_descriptive_stats(&[], &[]),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_descriptive_stats(&[0, 0], &[1.0, 2.0]),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0,
+        })
+    );
+    assert_eq!(
+        compute_descriptive_stats(&[0, 1], &[1.0, f64::NAN]),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+}
+
+#[test]
+fn parse_adf_regression_and_seasonal_model_are_explicit() {
+    assert_eq!(parse_adf_regression("n"), Ok(AdfRegression::None));
+    assert_eq!(parse_adf_regression(" c "), Ok(AdfRegression::Constant));
+    assert_eq!(parse_adf_regression("ct"), Ok(AdfRegression::ConstantTrend));
+    assert_eq!(
+        parse_adf_regression("ctt"),
+        Ok(AdfRegression::ConstantTrendQuadratic)
+    );
+    assert_eq!(
+        parse_adf_regression("C"),
+        Err(SeriesError::UnknownRegression("C".to_owned()))
+    );
+    assert_eq!(
+        parse_adf_regression(""),
+        Err(SeriesError::UnknownRegression(String::new()))
+    );
+    assert_eq!(
+        parse_seasonal_model("additive"),
+        Ok(SeasonalModel::Additive)
+    );
+    assert_eq!(
+        parse_seasonal_model(" multiplicative "),
+        Ok(SeasonalModel::Multiplicative)
+    );
+    assert_eq!(
+        parse_seasonal_model(""),
+        Err(SeriesError::UnknownSeasonalModel(String::new()))
+    );
+    assert_eq!(
+        parse_seasonal_model("Additive"),
+        Err(SeriesError::UnknownSeasonalModel("Additive".to_owned()))
+    );
+}
+
+#[test]
+fn rolling_std_is_population_std_over_trailing_window() {
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    let values = [1.0, 2.0, 3.0, 4.0];
+    // (t-2000, t]: [1]->0, [1,2]->0.5, [2,3]->0.5, [3,4]->0.5.
+    assert_eq!(
+        compute_rolling_std(&timestamps, &values, 2_000),
+        Ok(vec![0.0, 0.5, 0.5, 0.5])
+    );
+    // Across a large gap the window holds only its anchor: std 0.
+    assert_eq!(
+        compute_rolling_std(&[0, 100_000], &[10.0, 20.0], 1_000),
+        Ok(vec![0.0, 0.0])
+    );
+    assert_eq!(compute_rolling_std(&[5], &[42.0], 1_000), Ok(vec![0.0]));
+    // Only the requested aggregate is computed: a constant window
+    // of huge values has std 0 even though its sum would overflow.
+    assert_eq!(
+        compute_rolling_std(&[0, 1], &[1.0e308, 1.0e308], 10),
+        Ok(vec![0.0, 0.0])
+    );
+    assert_eq!(
+        compute_rolling_std(&timestamps, &values, 0),
+        Err(SeriesError::InvalidRollingWindow { window_ms: 0 })
+    );
+    assert_eq!(
+        compute_rolling_std(&[], &[], 1_000),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_rolling_std(&[0, 0], &[1.0, 2.0], 10),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0,
+        })
+    );
+}
+
+#[test]
+fn autocorrelation_matches_statsmodels_adjusted_false() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    let actual = compute_autocorrelation(&timestamps, &values, 5).unwrap();
+    assert_close_slice(
+        &actual,
+        &[
+            1.0,
+            0.7,
+            0.412_121_212_121_212_05,
+            0.148_484_848_484_848_47,
+            -0.078_787_878_787_878_82,
+            -0.257_575_757_575_757_6,
+        ],
+        1e-12,
+        "acf",
+    );
+}
+
+#[test]
+fn autocorrelation_edge_cases_and_lag_domain() {
+    // Lag 0 is defined ([1.0]) even for constant/single series.
+    assert_eq!(
+        compute_autocorrelation(&[0, 1, 2], &[5.0, 5.0, 5.0], 0),
+        Ok(vec![1.0])
+    );
+    assert_eq!(compute_autocorrelation(&[7], &[3.0], 0), Ok(vec![1.0]));
+    // Lag >= 1 needs lag < n: error, not statsmodels' silent clamp.
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    assert_eq!(
+        compute_autocorrelation(&timestamps, &values, 10),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 10,
+            max_allowed: 9,
+        })
+    );
+    assert_eq!(
+        compute_autocorrelation(&[0, 1, 2], &[1.0, 1.0, 1.0], 1),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_autocorrelation(&[], &[], 0),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_autocorrelation(&[0, 0], &[1.0, 2.0], 1),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0,
+        })
+    );
+}
+
+#[test]
+fn pacf_matches_statsmodels_ywadjusted_default() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    let actual = compute_partial_autocorrelation(&timestamps, &values, 5).unwrap();
+    assert_close_slice(
+        &actual,
+        &[
+            1.0,
+            0.777_777_777_777_777_8,
+            -0.227_272_727_272_727_51,
+            -0.274_509_803_921_568_6,
+            -0.360_706_860_706_860_75,
+            -0.547_038_327_526_132_4,
+        ],
+        1e-12,
+        "pacf",
+    );
+}
+
+#[test]
+fn pacf_edge_cases_and_lag_domain() {
+    assert_eq!(
+        compute_partial_autocorrelation(&[0, 1, 2], &[5.0, 5.0, 5.0], 0),
+        Ok(vec![1.0])
+    );
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    // statsmodels domain: nlags <= n // 2.
+    assert_eq!(
+        compute_partial_autocorrelation(&timestamps, &values, 6),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 6,
+            max_allowed: 5,
+        })
+    );
+    assert_eq!(
+        compute_partial_autocorrelation(&[0, 1, 2], &[1.0, 1.0, 1.0], 1),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_partial_autocorrelation(&[7], &[3.0], 1),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 1,
+            max_allowed: 0,
+        })
+    );
+}
+
+#[test]
+fn normal_cdf_matches_known_values() {
+    for (z, expected) in [
+        (0.0, 0.5),
+        (1.0, 0.841_344_746_068_542_9),
+        (-2.5, 0.006_209_665_325_776_132),
+        (4.0, 0.999_968_328_758_166_9),
+        (-4.0, 3.167_124_183_311_986e-05),
+    ] {
+        assert_close(normal_cdf(z), expected, 1e-12, "Phi(z)");
+    }
+}
+
+#[test]
+fn adf_matches_statsmodels_for_each_regression() {
+    // Expected values from statsmodels adfuller(..., autolag=None)
+    // on this literal series (see verification harness).
+    let values: Vec<f64> = vec![
+        3.1, 3.4, 3.2, 3.9, 4.2, 4.0, 4.6, 4.4, 5.1, 5.0, 5.6, 5.4, 6.0, 5.8, 6.1, 6.4, 6.2, 6.9,
+        7.1, 6.8, 7.4, 7.2, 7.8, 8.0, 7.7, 8.3, 8.1, 8.6, 8.4, 9.0,
+    ];
+    let timestamps: Vec<i64> = (0..values.len() as i64).map(|i| i * 1_000).collect();
+    // (regression, lag, statistic, p_value, [crit1, crit5, crit10], nobs)
+    type AdfCase = (&'static str, u32, f64, f64, [f64; 3], usize);
+    let cases: [AdfCase; 4] = [
+        (
+            "n",
+            0,
+            2.518_914_660_923_311,
+            0.998_253_833_656_815_9,
+            [
+                -2.647_149_274_673_008,
+                -1.952_983_049_735_536_5,
+                -1.609_848_512_854_155_5,
+            ],
+            29,
+        ),
+        (
+            "c",
+            2,
+            -1.971_481_883_985_314,
+            0.299_215_551_062_605,
+            [
+                -3.699_607_973_886_094_3,
+                -2.976_430_346_999_949_4,
+                -2.627_601_001_371_742,
+            ],
+            27,
+        ),
+        (
+            "ct",
+            0,
+            -7.223_567_155_103_84,
+            4.384_706_328_140_125e-09,
+            [
+                -4.310_249_113_534_79,
+                -3.574_487_884_292_098_6,
+                -3.221_793_310_508_836,
+            ],
+            29,
+        ),
+        (
+            "ctt",
+            2,
+            -3.916_671_135_252_108_6,
+            0.039_819_226_012_778_98,
+            [
+                -4.866_428_369_151_044,
+                -4.074_262_138_393_538,
+                -3.699_290_503_480_16,
+            ],
+            27,
+        ),
+    ];
+    for (regression, lag, statistic, p_value, critical, observations) in cases {
+        let result = compute_augmented_dickey_fuller(&timestamps, &values, lag, regression)
+            .unwrap_or_else(|error| panic!("ADF {regression}/{lag} failed: {error}"));
+        let context = format!("adf {regression}/{lag}");
+        assert_close(result.statistic, statistic, 1e-8, &context);
+        assert_close(result.p_value, p_value, 1e-8, &context);
+        assert_close(result.critical_1pct, critical[0], 1e-12, &context);
+        assert_close(result.critical_5pct, critical[1], 1e-12, &context);
+        assert_close(result.critical_10pct, critical[2], 1e-12, &context);
+        assert_eq!(result.observations, observations, "{context}: nobs");
+    }
+}
+
+#[test]
+fn adf_rejects_constant_singular_perfect_and_invalid() {
+    let timestamps: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+    // Constant series: statsmodels raises "x is constant".
+    assert_eq!(
+        compute_augmented_dickey_fuller(&timestamps[..10], &[4.0; 10], 0, "c"),
+        Err(SeriesError::ZeroVariance)
+    );
+    // Perfect fit: Delta y is the constant 1 for a linear series.
+    let linear: Vec<f64> = (1..=12).map(f64::from).collect();
+    assert_eq!(
+        compute_augmented_dickey_fuller(&timestamps, &linear, 0, "c"),
+        Err(SeriesError::ZeroResidualVariance)
+    );
+    // Singular: for 2^t the level column is exactly twice the
+    // lagged-difference column (regression "n", lag 1).
+    let exponential: Vec<f64> = (0..12).map(|i| f64::from(1 << i)).collect();
+    assert_eq!(
+        compute_augmented_dickey_fuller(&timestamps, &exponential, 1, "n"),
+        Err(SeriesError::SingularDesign)
+    );
+    // Unknown / mis-cased regression strings are errors.
+    assert_eq!(
+        compute_augmented_dickey_fuller(&timestamps, &linear, 0, "C"),
+        Err(SeriesError::UnknownRegression("C".to_owned()))
+    );
+    // Lag domain: n=10, "c" (ntrend=1) allows lag <= 5 - 1 - 1 = 3.
+    let timestamps10: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values10: Vec<f64> = (1..=10).map(f64::from).collect();
+    assert_eq!(
+        compute_augmented_dickey_fuller(&timestamps10, &values10, 4, "c"),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 4,
+            max_allowed: 3,
+        })
+    );
+    assert_eq!(
+        compute_augmented_dickey_fuller(&[], &[], 0, "c"),
+        Err(SeriesError::EmptyInput)
+    );
+}
+
+#[test]
+fn seasonal_decomposition_additive_matches_statsmodels() {
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let values = [
+        12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0, 17.0,
+        21.0,
+    ];
+    let result = compute_seasonal_decomposition(&timestamps, &values, 4, "additive").unwrap();
+    assert_eq!(result.trend_start_index, 2);
+    assert_eq!(result.seasonal.len(), 16);
+    assert_close_slice(
+        &result.seasonal[..4],
+        &[-2.375, 0.375, -0.875, 2.875],
+        1e-12,
+        "additive seasonal phases",
+    );
+    assert_close_slice(
+        &result.trend,
+        &[
+            14.875, 15.125, 15.375, 15.625, 15.875, 16.125, 16.375, 16.625, 16.875, 17.125, 17.375,
+            17.625,
+        ],
+        1e-12,
+        "additive trend",
+    );
+    // This fixture series is exactly trend+seasonal, so resid = 0.
+    assert_close_slice(&result.resid, &[0.0; 12], 1e-12, "additive resid");
+    // Seasonal component tiles by phase.
+    assert_close(result.seasonal[9], 0.375, 1e-12, "seasonal tiling");
+}
+
+#[test]
+fn seasonal_decomposition_multiplicative_matches_statsmodels() {
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let values = [
+        12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0, 17.0,
+        21.0,
+    ];
+    let result = compute_seasonal_decomposition(&timestamps, &values, 4, "multiplicative").unwrap();
+    assert_eq!(result.trend_start_index, 2);
+    assert_close_slice(
+        &result.seasonal[..4],
+        &[
+            0.854_450_382_108_913,
+            1.022_432_107_015_390_3,
+            0.944_570_237_279_682_6,
+            1.178_547_273_596_014_7,
+        ],
+        1e-12,
+        "multiplicative seasonal phases",
+    );
+    assert_close_slice(
+        &result.resid,
+        &[
+            0.996_407_078_523_645_6,
+            1.009_787_788_144_371_5,
+            0.989_558_285_640_484_5,
+            1.001_533_493_494_435,
+            1.000_329_941_037_518_2,
+            0.999_785_583_524_509,
+            1.000_598_571_857_260_3,
+            1.000_121_557_178_418_3,
+            1.003_787_871_697_895,
+            0.990_951_519_590_177_9,
+            1.010_368_033_761_313_7,
+            0.998_869_840_586_205_2,
+        ],
+        1e-12,
+        "multiplicative resid",
+    );
+    // Odd period: trend starts at period/2 with period-length filter.
+    let odd =
+        compute_seasonal_decomposition(&timestamps[..15], &values[..15], 5, "additive").unwrap();
+    assert_eq!(odd.trend_start_index, 2);
+    assert_eq!(odd.trend.len(), 11);
+    assert_eq!(odd.seasonal.len(), 15);
+}
+
+#[test]
+fn seasonal_decomposition_rejects_invalid_period_model_and_values() {
+    let timestamps: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=12).map(f64::from).collect();
+    assert_eq!(
+        compute_seasonal_decomposition(&timestamps, &values, 1, "additive"),
+        Err(SeriesError::InvalidPeriod {
+            period: 1,
+            observations: 12,
+        })
+    );
+    // Fewer than two complete cycles (statsmodels requirement).
+    assert_eq!(
+        compute_seasonal_decomposition(&timestamps, &values, 7, "additive"),
+        Err(SeriesError::InvalidPeriod {
+            period: 7,
+            observations: 12,
+        })
+    );
+    assert_eq!(
+        compute_seasonal_decomposition(&timestamps, &values, 4, "geometric"),
+        Err(SeriesError::UnknownSeasonalModel("geometric".to_owned()))
+    );
+    let mut with_zero = values.clone();
+    with_zero[3] = 0.0;
+    assert_eq!(
+        compute_seasonal_decomposition(&timestamps, &with_zero, 4, "multiplicative"),
+        Err(SeriesError::NonPositiveValue { index: 3 })
+    );
+    // The same zero is fine additively.
+    assert!(compute_seasonal_decomposition(&timestamps, &with_zero, 4, "additive").is_ok());
+    assert_eq!(
+        compute_seasonal_decomposition(&[], &[], 4, "additive"),
+        Err(SeriesError::EmptyInput)
+    );
+}
+
+#[test]
+fn lag_features_are_strictly_past_only() {
+    let timestamps = [0, 1_000, 2_000, 3_000, 4_000];
+    let values = [10.0, 20.0, 30.0, 40.0, 50.0];
+    // Rows align to targets x_2, x_3, x_4; every entry is from a
+    // strictly earlier index than its row's target (x_t never used).
+    assert_eq!(
+        compute_lag_features(&timestamps, &values, 2),
+        Ok(vec![20.0, 10.0, 30.0, 20.0, 40.0, 30.0])
+    );
+    assert_eq!(
+        compute_lag_features(&timestamps, &values, 1),
+        Ok(vec![10.0, 20.0, 30.0, 40.0])
+    );
+    assert_eq!(
+        compute_lag_features(&timestamps, &values, 4),
+        Ok(vec![40.0, 30.0, 20.0, 10.0])
+    );
+}
+
+#[test]
+fn lag_features_reject_invalid_lag_and_series() {
+    let timestamps = [0, 1_000, 2_000];
+    let values = [1.0, 2.0, 3.0];
+    assert_eq!(
+        compute_lag_features(&timestamps, &values, 0),
+        Err(SeriesError::InvalidLag { lag: 0 })
+    );
+    assert_eq!(
+        compute_lag_features(&timestamps, &values, 3),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 3,
+            max_allowed: 2,
+        })
+    );
+    assert_eq!(
+        compute_lag_features(&[], &[], 1),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_lag_features(&[0, 0], &[1.0, 2.0], 1),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0,
+        })
+    );
+    // The entry cap is checked before allocating the matrix.
+    let big_timestamps: Vec<i64> = (0..3_001).collect();
+    let big_values = vec![1.0_f64; 3_001];
+    assert_eq!(
+        compute_lag_features(&big_timestamps, &big_values, 2_000),
+        Err(SeriesError::TooManyFeatures {
+            count: 2_002_000,
+            limit: MAX_FEATURE_ENTRIES,
+        })
+    );
+}
+
+#[test]
+fn differenced_series_matches_definition_and_rejects_overflow() {
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    let values = [1.0, 4.0, 9.0, 16.0];
+    assert_eq!(
+        compute_differenced(&timestamps, &values, 1),
+        Ok(vec![3.0, 5.0, 7.0])
+    );
+    assert_eq!(
+        compute_differenced(&timestamps, &values, 2),
+        Ok(vec![8.0, 12.0])
+    );
+    assert_eq!(
+        compute_differenced(&timestamps, &values, 0),
+        Err(SeriesError::InvalidLag { lag: 0 })
+    );
+    assert_eq!(
+        compute_differenced(&timestamps, &values, 4),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 4,
+            max_allowed: 3,
+        })
+    );
+    // Opposite extremes: the difference overflows f64 -> error.
+    assert_eq!(
+        compute_differenced(&[0, 1_000], &[-1.0e308, 1.0e308], 1),
+        Err(SeriesError::NonFiniteResult)
+    );
+    assert_eq!(
+        compute_differenced(&[0, 0], &[1.0, 2.0], 1),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0,
+        })
+    );
+}
+
+#[test]
+fn rolling_features_match_definition_over_trailing_window() {
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    let values = [1.0, 2.0, 3.0, 4.0];
+    // Window (t-2000, t], columns [mean, std, min, max, median,
+    // slope, autocorr_lag1]; two-sample windows have slope
+    // 1/1000 per ms and lag-1 autocorrelation -1/2.
+    let actual = compute_rolling_features(&timestamps, &values, 2_000).unwrap();
+    assert_close_slice(
+        &actual,
+        &[
+            1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.5, 0.5, 1.0, 2.0, 1.5, 0.001, -0.5, 2.5, 0.5, 2.0,
+            3.0, 2.5, 0.001, -0.5, 3.5, 0.5, 3.0, 4.0, 3.5, 0.001, -0.5,
+        ],
+        1e-12,
+        "rolling features [1,2,3,4]",
+    );
+    // Odd-size median/slope/autocorr on a three-sample window.
+    let odd = compute_rolling_features(&[0, 1_000, 2_000], &[3.0, 1.0, 2.0], 10_000).unwrap();
+    assert_close_slice(
+        &odd[14..],
+        &[2.0, 0.816_496_580_927_726, 1.0, 3.0, 2.0, -0.000_5, -0.5],
+        1e-12,
+        "rolling features odd window last row",
+    );
+}
+
+#[test]
+fn rolling_features_fallbacks_and_invalid_inputs() {
+    // Constant windows: slope/autocorr fall back to the defined 0.
+    assert_eq!(
+        compute_rolling_features(&[0, 1_000, 2_000], &[5.0, 5.0, 5.0], 10_000),
+        Ok(vec![
+            5.0, 0.0, 5.0, 5.0, 5.0, 0.0, 0.0, 5.0, 0.0, 5.0, 5.0, 5.0, 0.0, 0.0, 5.0, 0.0, 5.0,
+            5.0, 5.0, 0.0, 0.0,
+        ])
+    );
+    // Across a large gap each window holds only its anchor.
+    assert_eq!(
+        compute_rolling_features(&[0, 100_000], &[10.0, 20.0], 1_000),
+        Ok(vec![
+            10.0, 0.0, 10.0, 10.0, 10.0, 0.0, 0.0, 20.0, 0.0, 20.0, 20.0, 20.0, 0.0, 0.0,
+        ])
+    );
+    assert_eq!(
+        compute_rolling_features(&[0], &[1.0], 0),
+        Err(SeriesError::InvalidRollingWindow { window_ms: 0 })
+    );
+    assert_eq!(
+        compute_rolling_features(&[], &[], 1_000),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_rolling_features(&[0, 0], &[1.0, 2.0], 1_000),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0,
+        })
+    );
+    // The mean column inherits rolling-mean overflow atomicity.
+    assert_eq!(
+        compute_rolling_features(&[0, 1], &[1.0e308, 1.0e308], 10),
+        Err(SeriesError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn dominant_fft_matches_rfft_reference_cases() {
+    // Period-4 cosine sampled 16 times: bin 4, raw power (n/2)^2.
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let mut cosine = Vec::with_capacity(16);
+    for _ in 0..4 {
+        cosine.extend([1.0, 0.0, -1.0, 0.0]);
+    }
+    let dominant = compute_dominant_fft(&timestamps, &cosine).unwrap();
+    assert_eq!(dominant.bin_index, 4);
+    assert_close(dominant.period_samples, 4.0, 1e-12, "fft period");
+    assert_close(dominant.power, 64.0, 1e-12, "fft power");
+    assert_close(dominant.frequency, 0.25, 1e-12, "fft frequency");
+    // n = 2: the single non-DC bin is the Nyquist bin.
+    let two = compute_dominant_fft(&[0, 1_000], &[0.0, 2.0]).unwrap();
+    assert_eq!(two.bin_index, 1);
+    assert_close(two.period_samples, 2.0, 1e-12, "fft n=2 period");
+    assert_close(two.power, 4.0, 1e-12, "fft n=2 power");
+    // Irregular literal series (NumPy rfft reference values).
+    let timestamps8: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let dominant8 =
+        compute_dominant_fft(&timestamps8, &[3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0]).unwrap();
+    assert_eq!(dominant8.bin_index, 3);
+    assert_close(
+        dominant8.period_samples,
+        2.666_666_666_666_666_5,
+        1e-12,
+        "fft period n=8",
+    );
+    assert_close(
+        dominant8.power,
+        125.284_271_247_461_87,
+        1e-12,
+        "fft power n=8",
+    );
+    assert_close(dominant8.frequency, 0.375, 1e-12, "fft frequency n=8");
+}
+
+#[test]
+fn dominant_fft_rejects_constant_single_and_invalid() {
+    assert_eq!(
+        compute_dominant_fft(&[0, 1, 2], &[7.0, 7.0, 7.0]),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_dominant_fft(&[1_700], &[42.0]),
+        Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: 1,
+        })
+    );
+    assert_eq!(compute_dominant_fft(&[], &[]), Err(SeriesError::EmptyInput));
+    assert_eq!(
+        compute_dominant_fft(&[0, 0], &[1.0, 2.0]),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0,
+        })
+    );
+    assert_eq!(
+        compute_dominant_fft(&[0, 1], &[1.0, f64::NAN]),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+}
+
+#[test]
+fn fft_spectrum_matches_direct_dft_for_arbitrary_lengths() {
+    // Bluestein path vs the direct DFT definition, across
+    // prime/composite/odd lengths (the FFT path is only used
+    // above FFT_DIRECT_MAX_POINTS in production, but the
+    // spectrum helper itself must be correct for every n).
+    for n in [2_usize, 3, 4, 5, 17, 100, 101, 257] {
+        let centred: Vec<f64> = (0..n)
+            .map(|i| (((i * 37) % 11) as f64) - 5.0 + (i as f64) * 0.001)
+            .collect();
+        let spectrum = fft_power_spectrum(&centred).unwrap();
+        assert_eq!(spectrum.len(), n, "spectrum length n={n}");
+        for (bin, entry) in spectrum.iter().enumerate() {
+            let count = n as f64;
+            let (mut real, mut imag) = (0.0_f64, 0.0_f64);
+            for (t, &value) in centred.iter().enumerate() {
+                let steps = (bin as u128 * t as u128) % n as u128;
+                #[allow(clippy::cast_precision_loss)]
+                let angle = 2.0 * core::f64::consts::PI * steps as f64 / count;
+                let (sin, cos) = angle.sin_cos();
+                real += value * cos;
+                imag -= value * sin;
+            }
+            assert_close(entry.re, real, 1e-9, "fft real part");
+            assert_close(entry.im, imag, 1e-9, "fft imag part");
+        }
+    }
+}
+
+#[test]
+fn dominant_fft_large_inputs_use_fft_path_with_known_bins() {
+    // n = 10,000 (composite, FFT path): period-4 pattern, bin
+    // 2500, raw power (n/2)^2 for unit-amplitude cosine.
+    let n = 10_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let pattern = [1.0, 0.0, -1.0, 0.0];
+    let cosine: Vec<f64> = (0..n).map(|i| pattern[i % 4]).collect();
+    let dominant = compute_dominant_fft(&timestamps, &cosine).unwrap();
+    assert_eq!(dominant.bin_index, 2_500);
+    assert_close(dominant.period_samples, 4.0, 1e-9, "fft period n=10000");
+    assert_close(dominant.power, 25_000_000.0, 1e-9, "fft power n=10000");
+    // n = 10,007 (prime, FFT path): 137 whole cycles, bin 137.
+    let n = 10_007_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    #[allow(clippy::cast_precision_loss)]
+    let count = n as f64;
+    let wave: Vec<f64> = (0..n)
+        .map(|t| (2.0 * core::f64::consts::PI * 137.0 * t as f64 / count).cos())
+        .collect();
+    let dominant = compute_dominant_fft(&timestamps, &wave).unwrap();
+    assert_eq!(dominant.bin_index, 137);
+    assert_close(
+        dominant.power,
+        (count / 2.0) * (count / 2.0),
+        1e-6,
+        "fft power prime",
+    );
+}
+
+#[test]
+fn dominant_fft_large_tie_breaks_to_smallest_bin() {
+    // Two equal-amplitude components (bins 1000 and 2000 at
+    // n=10,000) tie mathematically; the FFT path must keep the
+    // smallest bin despite convolution rounding noise.
+    let n = 10_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    #[allow(clippy::cast_precision_loss)]
+    let count = n as f64;
+    let wave: Vec<f64> = (0..n)
+        .map(|t| {
+            #[allow(clippy::cast_precision_loss)]
+            let step = t as f64;
+            (2.0 * core::f64::consts::PI * 1_000.0 * step / count).cos()
+                + (2.0 * core::f64::consts::PI * 2_000.0 * step / count).cos()
+        })
+        .collect();
+    let dominant = compute_dominant_fft(&timestamps, &wave).unwrap();
+    assert_eq!(dominant.bin_index, 1_000);
+    assert_close(dominant.period_samples, 10.0, 1e-9, "fft tie period");
+    assert_close(dominant.power, 25_000_000.0, 1e-6, "fft tie power");
+}
+
+#[test]
+fn dominant_fft_rejects_inputs_over_point_cap() {
+    let n = MAX_FFT_POINTS + 1;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 2) as f64).collect();
+    let error = compute_dominant_fft(&timestamps, &values).unwrap_err();
+    assert_eq!(
+        error,
+        SeriesError::TooMuchWork {
+            operation: "dominant_fft_series",
+            work: n as u128,
+            limit: MAX_FFT_POINTS,
+        }
+    );
+    let message = error.to_string();
+    assert!(message.contains("dominant_fft_series"), "{message}");
+    assert!(message.contains(&MAX_FFT_POINTS.to_string()), "{message}");
+}
+
+#[test]
+fn median_value_matches_sorted_definition() {
+    for n in 1..=40_usize {
+        let values: Vec<f64> = (0..n).map(|i| (((i * 29) % 7) as f64) - 3.0).collect();
+        let mut sorted = values.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let middle = n / 2;
+        let expected = if n % 2 == 1 {
+            sorted[middle]
+        } else {
+            sorted[middle - 1] / 2.0 + sorted[middle] / 2.0
+        };
+        assert_eq!(median_value(&values).unwrap(), expected, "median n={n}");
+    }
+    assert_eq!(median_value(&[]), Err(SeriesError::EmptyInput));
+}
+
+#[test]
+fn rolling_features_reject_window_samples_over_budget() {
+    // Full-length window over n=6000: sum of window sizes is
+    // 6000*6001/2 = 18,003,000 > the budget; the pre-scan must
+    // reject with the exact total before any statistic runs.
+    let n = 6_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+    let error = compute_rolling_features(&timestamps, &values, i64::MAX / 2).unwrap_err();
+    assert_eq!(
+        error,
+        SeriesError::TooMuchWork {
+            operation: "rolling_features_series",
+            work: 18_003_000,
+            limit: MAX_ROLLING_WINDOW_SAMPLES,
+        }
+    );
+    assert!(error.to_string().contains("rolling_features_series"));
+}
+
+#[test]
+fn mutual_info_rejects_pair_visits_over_budget() {
+    // 5000 rows x 2 features = 50,000,000 pair visits > budget.
+    let rows = 5_000_usize;
+    let mut features = Vec::with_capacity(rows * 2);
+    let mut target = Vec::with_capacity(rows);
+    for i in 0..rows {
+        features.push(((i % 89) as f64) * 0.02);
+        features.push(((i % 53) as f64) * 0.03 + 1.0);
+        target.push(((i % 97) as f64) * 0.01);
+    }
+    let error = compute_feature_selection(&features, &target, 2, "mutual_info").unwrap_err();
+    assert_eq!(
+        error,
+        SeriesError::TooMuchWork {
+            operation: "feature_selection_series (mutual_info)",
+            work: 50_000_000,
+            limit: MAX_MUTUAL_INFO_PAIR_VISITS,
+        }
+    );
+}
+
+#[test]
+fn optimised_smoothers_reject_fit_work_over_budget() {
+    // n chosen from the budget constant so each model's
+    // worst-case starts*evals*n product just exceeds it.
+    let ses_n = MAX_FORECAST_FIT_SAMPLE_VISITS / (3 * 500) + 1;
+    let timestamps: Vec<i64> = (0..ses_n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..ses_n).map(|i| 10.0 + (i % 7) as f64).collect();
+    assert_eq!(
+        compute_simple_exponential_smoothing_forecast(&timestamps, &values, 2),
+        Err(SeriesError::TooMuchWork {
+            operation: "simple_exponential_smoothing_forecast_series",
+            work: ses_n as u128 * 3 * 500,
+            limit: MAX_FORECAST_FIT_SAMPLE_VISITS,
+        })
+    );
+    let holt_n = MAX_FORECAST_FIT_SAMPLE_VISITS / (4 * 1_000) + 1;
+    let timestamps: Vec<i64> = (0..holt_n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..holt_n).map(|i| 10.0 + (i % 7) as f64).collect();
+    assert_eq!(
+        compute_holt_forecast(&timestamps, &values, 2),
+        Err(SeriesError::TooMuchWork {
+            operation: "holt_forecast_series",
+            work: holt_n as u128 * 4 * 1_000,
+            limit: MAX_FORECAST_FIT_SAMPLE_VISITS,
+        })
+    );
+    let hw_n = MAX_FORECAST_FIT_SAMPLE_VISITS / (4 * 2_000) + 1;
+    let timestamps: Vec<i64> = (0..hw_n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..hw_n).map(|i| 10.0 + (i % 7) as f64).collect();
+    assert_eq!(
+        compute_holt_winters_forecast(&timestamps, &values, 12, 2, "additive"),
+        Err(SeriesError::TooMuchWork {
+            operation: "holt_winters_forecast_series",
+            work: hw_n as u128 * 4 * 2_000,
+            limit: MAX_FORECAST_FIT_SAMPLE_VISITS,
+        })
+    );
+}
+
+#[test]
+fn rolling_mean_and_std_reject_window_samples_over_budget() {
+    // Full-length window over n=6000: sum of window sizes is
+    // 6000*6001/2 = 18,003,000 > the shared rolling budget; the
+    // pre-scan must reject before any window is evaluated.
+    let n = 6_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+    assert_eq!(
+        compute_rolling_mean(&timestamps, &values, i64::MAX / 2),
+        Err(SeriesError::TooMuchWork {
+            operation: "rolling_mean_series",
+            work: 18_003_000,
+            limit: MAX_ROLLING_WINDOW_SAMPLES,
+        })
+    );
+    assert_eq!(
+        compute_rolling_std(&timestamps, &values, i64::MAX / 2),
+        Err(SeriesError::TooMuchWork {
+            operation: "rolling_std_series",
+            work: 18_003_000,
+            limit: MAX_ROLLING_WINDOW_SAMPLES,
+        })
+    );
+}
+
+#[test]
+fn autocovariance_fft_matches_direct_sums() {
+    // The pair-visit formula is `sum_k (n-k)` over the lag range.
+    assert_eq!(autocovariance_direct_work(10, 5, false), 35);
+    assert_eq!(autocovariance_direct_work(10, 5, true), 45);
+    assert_eq!(autocovariance_direct_work(10, 0, true), 10);
+    for n in [2_usize, 3, 5, 16, 17, 100, 257, 1_000] {
+        let centred: Vec<f64> = (0..n)
+            .map(|i| (((i * 37) % 11) as f64) * 0.37 - 1.85 + ((i % 5) as f64) * 0.11)
+            .collect();
+        for max_lag in [n - 1, n / 2] {
+            let direct = autocovariance_sums_direct(&centred, max_lag).unwrap();
+            let fft = autocovariance_sums_fft(&centred, max_lag).unwrap();
+            assert_close_slice(
+                &fft,
+                &direct,
+                1e-9,
+                &format!("autocovariance fft n={n} lag={max_lag}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn autocorrelation_fft_path_matches_direct_spot_lags() {
+    // n=50,000, lag=1,000: direct visits 49,549,500 > the 40M
+    // budget, so the public call must take the FFT path; spot
+    // lags are checked against direct sums computed here.
+    let n = 50_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f64;
+            10.0 + (t * 0.017).sin() + ((i % 97) as f64) * 0.01
+        })
+        .collect();
+    let actual = compute_autocorrelation(&timestamps, &values, 1_000).unwrap();
+    assert_eq!(actual.len(), 1_001);
+    assert_eq!(actual[0], 1.0);
+    let centred = centred_scaled_values(&values).unwrap();
+    let denominator: f64 = centred.iter().map(|&c| c * c).sum();
+    for &lag in &[1_usize, 2, 17, 100, 999, 1_000] {
+        let mut numerator = 0.0_f64;
+        for index in 0..(n - lag) {
+            numerator += centred[index] * centred[index + lag];
+        }
+        assert_close(
+            actual[lag],
+            numerator / denominator,
+            1e-8,
+            &format!("acf fft-path lag {lag}"),
+        );
+    }
+}
+
+#[test]
+fn autocorrelation_rejects_direct_work_over_budget_for_long_series() {
+    // n over the FFT cap with a lag whose direct pair visits
+    // (~5e11) exceed the budget: TooMuchWork before allocating
+    // the centred copy.
+    let n = MAX_FFT_POINTS + 1;
+    let lag = (n - 1) as u32;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+    assert_eq!(
+        compute_autocorrelation(&timestamps, &values, lag),
+        Err(SeriesError::TooMuchWork {
+            operation: "autocorrelation_series",
+            work: autocovariance_direct_work(n, n - 1, true),
+            limit: MAX_AUTOCORRELATION_PAIR_VISITS,
+        })
+    );
+}
+
+#[test]
+fn pacf_rejects_levinson_visits_over_budget() {
+    // n=20,000, lag=10,000 (the statsmodels domain edge):
+    // Levinson visits 10,000*9,999 = 99,990,000 > the budget.
+    let n = 20_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+    assert_eq!(
+        compute_partial_autocorrelation(&timestamps, &values, 10_000),
+        Err(SeriesError::TooMuchWork {
+            operation: "partial_autocorrelation_series",
+            work: 99_990_000,
+            limit: MAX_PACF_LEVINSON_VISITS,
+        })
+    );
+}
+
+#[test]
+fn partial_autocorrelation_fft_path_matches_direct_spot_lags() {
+    // n=50,000, lag=1,000: Levinson visits fit the budget but
+    // the gamma pair visits (49,549,500) exceed it, so the
+    // autocovariances come from the FFT path. Lags 1-2 are
+    // checked against direct adjusted autocovariances.
+    let n = 50_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f64;
+            10.0 + (t * 0.017).sin() + ((i % 97) as f64) * 0.01
+        })
+        .collect();
+    let actual = compute_partial_autocorrelation(&timestamps, &values, 1_000).unwrap();
+    assert_eq!(actual.len(), 1_001);
+    assert_eq!(actual[0], 1.0);
+    let centred = centred_scaled_values(&values).unwrap();
+    let sums = autocovariance_sums_direct(&centred, 2).unwrap();
+    #[allow(clippy::cast_precision_loss)]
+    let gamma = |k: usize| sums[k] / (n - k) as f64;
+    let phi11 = gamma(1) / gamma(0);
+    assert_close(actual[1], phi11, 1e-8, "pacf fft-path lag 1");
+    let sigma = gamma(0) - phi11 * gamma(1);
+    assert_close(
+        actual[2],
+        (gamma(2) - phi11 * gamma(1)) / sigma,
+        1e-8,
+        "pacf fft-path lag 2",
+    );
+}
+
+#[test]
+fn seasonal_rejects_filter_visits_over_budget() {
+    // n=20,000, even period 5,000: filter_len 5,001 and
+    // trend_count 15,000 give 75,015,000 weighted visits.
+    let n = 20_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 7) as f64).collect();
+    assert_eq!(
+        compute_seasonal_decomposition(&timestamps, &values, 5_000, "additive"),
+        Err(SeriesError::TooMuchWork {
+            operation: "seasonal_decompose_series",
+            work: 75_015_000,
+            limit: MAX_SEASONAL_FILTER_VISITS,
+        })
+    );
+}
+
+#[test]
+fn adf_rejects_qr_work_over_entry_capacity() {
+    // Lag 200 over n=1,201: 1,000 observations x 202 parameters
+    // is only 202,000 design entries (under the entry cap) but
+    // 1,000*202^2 = 40,804,000 QR work units (over budget).
+    let n = 1_201_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+    assert_eq!(
+        compute_augmented_dickey_fuller(&timestamps, &values, 200, "c"),
+        Err(SeriesError::TooMuchWork {
+            operation: "augmented_dickey_fuller_series",
+            work: 40_804_000,
+            limit: MAX_QR_WORK,
+        })
+    );
+    // Entry-cap-dominated: lag 300 over n=4,000 with "ctt" gives
+    // 3,699 observations x 304 parameters = 1,124,496 design
+    // entries, rejected before allocation (and before the QR
+    // work check, which is downstream of the entry cap).
+    let n = 4_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+    assert_eq!(
+        compute_augmented_dickey_fuller(&timestamps, &values, 300, "ctt"),
+        Err(SeriesError::DesignTooLarge {
+            entries: 1_124_496,
+            limit: MAX_DESIGN_ENTRIES,
+        })
+    );
+}
+
+#[test]
+fn ar_rejects_qr_and_horizon_prediction_work() {
+    // (a) QR-dominated: p=200 over n=1,200 -> 1,000 x 201 design
+    // (201,000 entries) but 1,000*201^2 = 40,401,000 QR units
+    // plus (1,000+1)*200 prediction visits.
+    let timestamps: Vec<i64> = (0..1_200).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..1_200).map(|i| (i % 97) as f64).collect();
+    assert_eq!(
+        compute_ar_forecast(&timestamps, &values, 200, 1),
+        Err(SeriesError::TooMuchWork {
+            operation: "ar_forecast_series",
+            work: 40_601_200,
+            limit: MAX_QR_WORK,
+        })
+    );
+    // (b) Horizon-dominated: p=100 over n=300 fits QR easily,
+    // but horizon*p prediction visits alone are 100,000,000.
+    let timestamps: Vec<i64> = (0..300).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..300).map(|i| (i % 97) as f64).collect();
+    assert_eq!(
+        compute_ar_forecast(&timestamps, &values, 100, 1_000_000),
+        Err(SeriesError::TooMuchWork {
+            operation: "ar_forecast_series",
+            work: 102_060_200,
+            limit: MAX_QR_WORK,
+        })
+    );
+    // Entry-cap-dominated: p=250 over n=5,000 gives 4,750
+    // observations x 251 parameters = 1,192,250 design entries,
+    // rejected before allocation.
+    let timestamps: Vec<i64> = (0..5_000).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..5_000).map(|i| (i % 97) as f64).collect();
+    assert_eq!(
+        compute_ar_forecast(&timestamps, &values, 250, 1),
+        Err(SeriesError::DesignTooLarge {
+            entries: 1_192_250,
+            limit: MAX_DESIGN_ENTRIES,
+        })
+    );
+}
+
+#[test]
+fn streaming_sse_matches_collecting_runners() {
+    // The allocation-free objectives must reproduce the
+    // collecting runners' SSE (same terms, same order) for every
+    // parameter point, including a reused Holt-Winters scratch
+    // buffer carrying the previous run's seasonal state.
+    let values: Vec<f64> = (0..40)
+        .map(|i| 20.0 + (i as f64 * 0.37).sin() * 3.0 + (i % 5) as f64)
+        .collect();
+    for alpha in [0.0_f64, 0.3, 1.0] {
+        let (fitted, _) = ses_run(&values, alpha).unwrap();
+        let expected = sse_of_fitted(&values[1..], &fitted[1..]);
+        assert_close(
+            ses_sse(&values, alpha),
+            expected,
+            1e-12,
+            "ses streaming sse",
+        );
+    }
+    let (initial_level, initial_trend) = holt_initial_state(&values).unwrap();
+    for (alpha, beta) in [(0.0_f64, 0.0_f64), (0.4, 0.2), (1.0, 1.0)] {
+        let (fitted, _, _) = holt_run(&values, alpha, beta, initial_level, initial_trend).unwrap();
+        let expected = sse_of_fitted(&values[1..], &fitted[1..]);
+        assert_close(
+            holt_sse(&values, alpha, beta, initial_level, initial_trend),
+            expected,
+            1e-12,
+            "holt streaming sse",
+        );
+    }
+    for model in [SeasonalModel::Additive, SeasonalModel::Multiplicative] {
+        let initial = holt_winters_initial_state(&values, 12, model).unwrap();
+        let mut scratch: Vec<f64> = Vec::new();
+        for (alpha, beta, gamma) in [
+            (0.2_f64, 0.1_f64, 0.3_f64),
+            (0.9, 0.05, 0.8),
+            (1.0, 1.0, 1.0),
+        ] {
+            let expected = match holt_winters_run(&values, 12, model, alpha, beta, gamma, &initial)
+            {
+                Ok((fitted, _, _, _)) => sse_of_fitted(&values, &fitted),
+                Err(_) => f64::INFINITY,
+            };
+            let actual = holt_winters_sse(
+                &values,
+                12,
+                model,
+                alpha,
+                beta,
+                gamma,
+                &initial,
+                &mut scratch,
+            );
+            if expected.is_infinite() {
+                assert!(actual.is_infinite(), "hw streaming sse should be infinite");
+            } else {
+                assert_close(actual, expected, 1e-12, "hw streaming sse");
+            }
+        }
+    }
+}
+
+#[test]
+fn mt19937_matches_numpy_random_state42_gauss() {
+    // numpy.random.RandomState(42).standard_normal(...) literals:
+    // the jitter sequence scikit-learn draws for MI at seed 42.
+    let mut rng = Mt19937::new(42);
+    let actual: Vec<f64> = (0..6).map(|_| rng.next_standard_normal()).collect();
+    assert_close_slice(
+        &actual,
+        &[
+            0.496_714_153_011_232_7,
+            -0.138_264_301_171_184_66,
+            0.647_688_538_100_692_5,
+            1.523_029_856_408_025_4,
+            -0.234_153_374_723_335_97,
+            -0.234_136_956_949_180_55,
+        ],
+        1e-15,
+        "MT19937 gauss",
+    );
+}
+
+#[test]
+fn feature_selection_matches_scipy_and_sklearn_scores() {
+    assert_eq!(
+        parse_selection_method(" pearson "),
+        Ok(SelectionMethod::Pearson)
+    );
+    // Row-major 6 rows x 3 features; target 1..6. Expected values
+    // are scipy.stats.pearsonr/spearmanr, sklearn f_regression,
+    // and sklearn mutual_info_regression(random_state=42) on
+    // exactly this matrix (MI column 1 differs from the
+    // no-jitter estimator, pinning the jitter replication).
+    let features = [
+        1.1, 6.2, 2.0, 2.0, 4.9, 5.0, 2.9, 4.1, 1.0, 4.2, 2.8, 6.0, 4.8, 2.1, 3.0, 6.1, 0.9, 4.0,
+    ];
+    let target = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let pearson = compute_feature_selection(&features, &target, 3, "pearson").unwrap();
+    assert_close_slice(
+        &pearson.scores,
+        &[
+            0.996_902_831_533_563_5,
+            -0.997_354_935_093_488_4,
+            0.257_142_857_142_857_1,
+        ],
+        1e-12,
+        "pearson scores",
+    );
+    assert_eq!(pearson.ranking, vec![1, 0, 2]);
+    let spearman = compute_feature_selection(&features, &target, 3, "spearman").unwrap();
+    assert_close_slice(
+        &spearman.scores,
+        &[1.0, -1.0, 0.257_142_857_142_857_2],
+        1e-12,
+        "spearman scores",
+    );
+    // |rho| ties at 1.0: the lower index ranks first.
+    assert_eq!(spearman.ranking, vec![0, 1, 2]);
+    let f_scores = compute_feature_selection(&features, &target, 3, "f_regression").unwrap();
+    assert_close_slice(
+        &f_scores.scores,
+        &[
+            642.752_669_039_326_2,
+            753.126_436_781_599_2,
+            0.283_216_783_216_783_2,
+        ],
+        1e-12,
+        "f_regression scores",
+    );
+    assert_eq!(f_scores.ranking, vec![1, 0, 2]);
+    let mi = compute_feature_selection(&features, &target, 3, "mutual_info").unwrap();
+    assert_close_slice(
+        &mi.scores,
+        &[0.408_333_333_333_333_44, 0.45, 0.0],
+        1e-12,
+        "mutual_info scores",
+    );
+    assert_eq!(mi.ranking, vec![1, 0, 2]);
+    // Spearman with tied values uses average ranks (scipy).
+    let tied =
+        compute_feature_selection(&[1.0, 1.0, 2.0, 3.0, 3.0], &target[..5], 1, "spearman").unwrap();
+    assert_close_slice(
+        &tied.scores,
+        &[0.948_683_298_050_513_7],
+        1e-12,
+        "spearman ties",
+    );
+}
+
+#[test]
+fn feature_selection_ranking_tie_breaks_by_lower_index() {
+    // Identical columns tie exactly: index order wins.
+    let identical = [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0];
+    let target = [1.0, 2.0, 3.0, 4.0];
+    let selection = compute_feature_selection(&identical, &target, 2, "pearson").unwrap();
+    assert_eq!(selection.ranking, vec![0, 1]);
+    // Perfect negative correlation ranks by |r|, tied with the
+    // perfect positive column, so index order still decides.
+    let opposed = [1.0, 4.0, 2.0, 3.0, 3.0, 2.0, 4.0, 1.0];
+    let selection = compute_feature_selection(&opposed, &target, 2, "pearson").unwrap();
+    assert_close_slice(&selection.scores, &[1.0, -1.0], 1e-12, "opposed scores");
+    assert_eq!(selection.ranking, vec![0, 1]);
+}
+
+#[test]
+fn feature_selection_rejects_shape_method_and_constant_inputs() {
+    let target = [1.0, 2.0, 3.0, 4.0];
+    assert_eq!(
+        compute_feature_selection(&[1.0; 5], &target[..2], 2, "pearson"),
+        Err(SeriesError::InvalidFeatureShape {
+            entries: 5,
+            rows: 2,
+            n_features: 2,
+        })
+    );
+    assert_eq!(
+        compute_feature_selection(&target, &target, 0, "pearson"),
+        Err(SeriesError::InvalidFeatureShape {
+            entries: 4,
+            rows: 4,
+            n_features: 0,
+        })
+    );
+    assert_eq!(
+        compute_feature_selection(&[], &[], 1, "pearson"),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_feature_selection(&[1.0, f64::NAN, 3.0, 4.0], &target, 1, "pearson"),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+    assert_eq!(
+        compute_feature_selection(&target, &[1.0, 2.0, f64::INFINITY, 4.0], 1, "pearson"),
+        Err(SeriesError::NonFiniteValue { index: 2 })
+    );
+    assert_eq!(
+        compute_feature_selection(&target, &target, 1, "Pearson"),
+        Err(SeriesError::UnknownSelectionMethod("Pearson".to_owned()))
+    );
+    assert_eq!(
+        compute_feature_selection(&[1.0, 2.0], &target[..2], 1, "pearson"),
+        Err(SeriesError::InsufficientSamples {
+            required: 3,
+            actual: 2,
+        })
+    );
+    // MI needs at least 3 other points for its 3rd-neighbour radius.
+    assert_eq!(
+        compute_feature_selection(&[1.0, 2.0, 3.0], &target[..3], 1, "mutual_info"),
+        Err(SeriesError::InsufficientSamples {
+            required: 4,
+            actual: 3,
+        })
+    );
+    // Constant target / constant column (scipy NaN and sklearn
+    // force_finite 0/MAX conventions are errors in this contract).
+    assert_eq!(
+        compute_feature_selection(&target, &[7.0, 7.0, 7.0, 7.0], 1, "pearson"),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_feature_selection(&[3.0, 3.0, 3.0, 3.0], &target, 1, "mutual_info"),
+        Err(SeriesError::ZeroVariance)
+    );
+    // Perfect correlation: pearson is 1.0, but the F-statistic
+    // diverges, so f_regression errors instead of emitting inf.
+    assert_eq!(
+        compute_feature_selection(&target, &target, 1, "f_regression"),
+        Err(SeriesError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn seasonal_naive_forecast_repeats_last_cycle_and_scores_window() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values = [10.0, 20.0, 30.0, 40.0, 11.0, 21.0, 31.0, 41.0, 12.0, 22.0];
+    let result = compute_seasonal_naive_forecast(&timestamps, &values, 4, 5).unwrap();
+    assert_eq!(result.forecasts, vec![31.0, 41.0, 12.0, 22.0, 31.0]);
+    assert_eq!(result.fitted, vec![10.0, 20.0, 30.0, 40.0, 11.0, 21.0]);
+    assert_eq!(result.fitted_start_index, 4);
+    assert!(result.parameters.is_empty());
+    // Every fitted error is exactly 1.
+    assert_eq!(result.mae, 1.0);
+    assert_eq!(result.rmse, 1.0);
+    let expected_mape = 100.0
+        * [11.0, 21.0, 31.0, 41.0, 12.0, 22.0]
+            .iter()
+            .map(|actual| 1.0 / actual)
+            .sum::<f64>()
+        / 6.0;
+    assert_close(result.mape, expected_mape, 1e-12, "seasonal naive mape");
+    // Period 1 is the plain naive forecast (last value repeated).
+    let naive = compute_seasonal_naive_forecast(&timestamps, &values, 1, 3).unwrap();
+    assert_eq!(naive.forecasts, vec![22.0, 22.0, 22.0]);
+}
+
+#[test]
+fn seasonal_naive_forecast_rejects_invalid_period_and_horizon() {
+    let timestamps = [0_i64, 1_000, 2_000];
+    let values = [1.0, 2.0, 3.0];
+    assert_eq!(
+        compute_seasonal_naive_forecast(&timestamps, &values, 0, 2),
+        Err(SeriesError::InvalidForecastPeriod {
+            period: 0,
+            observations: 3
+        })
+    );
+    // Period == n would leave no fitted observation.
+    assert_eq!(
+        compute_seasonal_naive_forecast(&timestamps, &values, 3, 2),
+        Err(SeriesError::InvalidForecastPeriod {
+            period: 3,
+            observations: 3
+        })
+    );
+    assert_eq!(
+        compute_seasonal_naive_forecast(&timestamps, &values, 2, 0),
+        Err(SeriesError::InvalidHorizon { horizon: 0 })
+    );
+    assert_eq!(
+        compute_seasonal_naive_forecast(&timestamps, &values, 2, MAX_FORECAST_POINTS as u32 + 1),
+        Err(SeriesError::TooManyForecasts {
+            horizon: MAX_FORECAST_POINTS as u32 + 1,
+            limit: MAX_FORECAST_POINTS
+        })
+    );
+    // A zero actual inside the metric window makes MAPE undefined.
+    assert_eq!(
+        compute_seasonal_naive_forecast(&[0, 1, 2, 3], &[1.0, 2.0, 0.0, 4.0], 2, 1),
+        Err(SeriesError::ZeroActualValue { index: 2 })
+    );
+    assert_eq!(
+        compute_seasonal_naive_forecast(&[0, 0, 1], &values, 1, 1),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0
+        })
+    );
+}
+
+#[test]
+fn forecast_training_metrics_match_definitions_and_reject_zero_actual() {
+    // Errors [1, -1, 2] on actuals [4, 2, 8].
+    let (mae, rmse, mape) =
+        compute_training_metrics(&[4.0, 2.0, 8.0], &[3.0, 3.0, 6.0], 5).unwrap();
+    assert_close(mae, 4.0 / 3.0, 1e-12, "mae");
+    assert_close(rmse, (2.0_f64).sqrt(), 1e-12, "rmse");
+    assert_close(mape, 100.0 * (0.25 + 0.5 + 0.25) / 3.0, 1e-12, "mape");
+    assert_eq!(
+        compute_training_metrics(&[4.0, 0.0], &[4.0, 1.0], 5),
+        Err(SeriesError::ZeroActualValue { index: 6 })
+    );
+    assert_eq!(
+        compute_training_metrics(&[], &[], 0),
+        Err(SeriesError::EmptyInput)
+    );
+}
+
+#[test]
+fn nelder_mead_minimises_quadratic_and_sigmoid_logit_roundtrip() {
+    for parameter in [0.1, 0.5, 0.9] {
+        assert_close(
+            smoothing_sigmoid(smoothing_logit(parameter)),
+            parameter,
+            1e-12,
+            "sigmoid(logit(p))",
+        );
+    }
+    let objective = |x: &[f64]| (x[0] - 1.0).powi(2) + (x[1] + 2.0).powi(2);
+    let (point, value) = nelder_mead(&objective, &[0.0, 0.0], 0.5, 1_000);
+    assert_close(point[0], 1.0, 1e-6, "nm x");
+    assert_close(point[1], -2.0, 1e-6, "nm y");
+    assert!(value < 1e-12, "nm objective {value}");
+}
+
+#[test]
+fn simple_exponential_smoothing_forecasts_constant_and_linear_series() {
+    let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let constant =
+        compute_simple_exponential_smoothing_forecast(&timestamps, &[7.0; 8], 3).unwrap();
+    assert_eq!(constant.forecasts, vec![7.0, 7.0, 7.0]);
+    assert_eq!(
+        (constant.mae, constant.rmse, constant.mape),
+        (0.0, 0.0, 0.0)
+    );
+    assert_eq!(constant.parameters.len(), 1);
+    assert!(
+        (0.0..=1.0).contains(&constant.parameters[0]),
+        "alpha in [0, 1]: {}",
+        constant.parameters[0]
+    );
+    // On a perfect ramp the optimiser drives alpha to ~1 (the
+    // naive level), so forecasts sit at the last observation.
+    let linear: Vec<f64> = (1..=8).map(f64::from).collect();
+    let ramp = compute_simple_exponential_smoothing_forecast(&timestamps, &linear, 2).unwrap();
+    assert_close_slice(&ramp.forecasts, &[8.0, 8.0], 1e-3, "ses ramp forecasts");
+    assert_close(ramp.mae, 1.0, 1e-3, "ses ramp mae");
+    assert_eq!(ramp.fitted_start_index, 1);
+    assert_eq!(
+        compute_simple_exponential_smoothing_forecast(&[0], &[1.0], 1),
+        Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: 1
+        })
+    );
+}
+
+#[test]
+fn ses_run_matches_recursion_at_fixed_alpha() {
+    // alpha = 0.5 from level y0 = 2: fitted [2,2,3], level stays 3.
+    let (fitted, level) = ses_run(&[2.0, 4.0, 3.0], 0.5).unwrap();
+    assert_eq!(fitted, vec![2.0, 2.0, 3.0]);
+    assert_eq!(level, 3.0);
+}
+
+#[test]
+fn holt_forecast_matches_perfect_linear_series() {
+    let timestamps: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=12).map(f64::from).collect();
+    // OLS over the first 10 points of y = u is intercept 0, slope 1.
+    assert_eq!(holt_initial_state(&values).unwrap(), (0.0, 1.0));
+    let result = compute_holt_forecast(&timestamps, &values, 3).unwrap();
+    assert_close_slice(
+        &result.forecasts,
+        &[13.0, 14.0, 15.0],
+        1e-6,
+        "holt forecasts",
+    );
+    assert!(
+        result.mae < 1e-9 && result.rmse < 1e-9,
+        "holt perfect-fit metrics"
+    );
+    assert_eq!(result.parameters.len(), 2);
+    let flat = result.into_flat();
+    assert_eq!(flat.len(), 6);
+}
+
+#[test]
+fn holt_winters_additive_forecasts_exact_seasonal_pattern() {
+    // y_t = (20 + t) + s_{t mod 4}, s = [-3, -1, 1, 3]: the
+    // two-period heuristic initialisation is exact, so every
+    // parameter leaves the recursion perfect.
+    let seasonal = [-3.0, -1.0, 1.0, 3.0];
+    let values: Vec<f64> = (0..16).map(|t| 20.0 + t as f64 + seasonal[t % 4]).collect();
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let result = compute_holt_winters_forecast(&timestamps, &values, 4, 4, "additive").unwrap();
+    assert_close_slice(
+        &result.forecasts,
+        &[33.0, 36.0, 39.0, 42.0],
+        1e-6,
+        "hw additive forecasts",
+    );
+    assert!(
+        result.rmse < 1e-9,
+        "hw additive perfect fit: {}",
+        result.rmse
+    );
+    assert_eq!(result.fitted_start_index, 0);
+    assert_eq!(result.parameters.len(), 3);
+}
+
+#[test]
+fn holt_winters_multiplicative_forecasts_exact_seasonal_pattern_and_rejects_nonpositive() {
+    // Constant level 20 with factors [0.8, 1.0, 1.2, 1.0].
+    let pattern = [16.0, 20.0, 24.0, 20.0];
+    let values: Vec<f64> = (0..16).map(|t| pattern[t % 4]).collect();
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let result =
+        compute_holt_winters_forecast(&timestamps, &values, 4, 4, "multiplicative").unwrap();
+    assert_close_slice(
+        &result.forecasts,
+        &[16.0, 20.0, 24.0, 20.0],
+        1e-6,
+        "hw multiplicative forecasts",
+    );
+    assert!(
+        result.rmse < 1e-9,
+        "hw multiplicative perfect fit: {}",
+        result.rmse
+    );
+    // Non-positive values and invalid periods are errors.
+    let mut with_zero = values.clone();
+    with_zero[3] = 0.0;
+    assert_eq!(
+        compute_holt_winters_forecast(&timestamps, &with_zero, 4, 1, "multiplicative"),
+        Err(SeriesError::NonPositiveValue { index: 3 })
+    );
+    assert_eq!(
+        compute_holt_winters_forecast(&timestamps, &values, 1, 1, "additive"),
+        Err(SeriesError::InvalidPeriod {
+            period: 1,
+            observations: 16
+        })
+    );
+    assert_eq!(
+        compute_holt_winters_forecast(&timestamps, &values, 9, 1, "additive"),
+        Err(SeriesError::InvalidPeriod {
+            period: 9,
+            observations: 16
+        })
+    );
+    assert_eq!(
+        compute_holt_winters_forecast(&timestamps, &values, 4, 1, "geometric"),
+        Err(SeriesError::UnknownSeasonalModel("geometric".to_owned()))
+    );
+}
+
+#[test]
+fn ar_forecast_recovers_perfect_ar2_recurrence() {
+    // y_t = 1 + 0.5 y_{t-1} - 0.25 y_{t-2}: OLS must recover the
+    // coefficients (a perfect fit is allowed for forecasting).
+    let mut values = vec![2.0, 3.0];
+    while values.len() < 12 {
+        let next = 1.0 + 0.5 * values[values.len() - 1] - 0.25 * values[values.len() - 2];
+        values.push(next);
+    }
+    let timestamps: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+    let result = compute_ar_forecast(&timestamps, &values, 2, 3).unwrap();
+    assert_close_slice(
+        &result.parameters,
+        &[1.0, 0.5, -0.25],
+        1e-9,
+        "ar2 coefficients",
+    );
+    assert!(result.rmse < 1e-9, "ar2 perfect fit: {}", result.rmse);
+    let mut expected = Vec::new();
+    let mut history = values.clone();
+    for _ in 0..3 {
+        let next = 1.0 + 0.5 * history[history.len() - 1] - 0.25 * history[history.len() - 2];
+        expected.push(next);
+        history.push(next);
+    }
+    assert_close_slice(&result.forecasts, &expected, 1e-9, "ar2 forecasts");
+    assert_eq!(result.fitted_start_index, 2);
+}
+
+#[test]
+fn ar_forecast_matches_ols_on_literal_series() {
+    // NumPy lstsq reference for AR(2) on [3,5,4,7,6,9,8,11,10,13]:
+    // beta = [1.3619..., 0.00952..., 1.0666...] (see harness).
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values = [3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0];
+    let result = compute_ar_forecast(&timestamps, &values, 2, 3).unwrap();
+    assert_close_slice(
+        &result.parameters,
+        &[
+            1.361_904_761_904_762,
+            0.009_523_809_523_809_524,
+            1.066_666_666_666_666_7,
+        ],
+        1e-9,
+        "ar ols coefficients",
+    );
+    assert_close_slice(
+        &result.forecasts,
+        &[
+            12.152_380_952_380_953,
+            15.344_308_390_022_683,
+            14.470_580_714_825_617,
+        ],
+        1e-9,
+        "ar ols forecasts",
+    );
+    assert_close(result.mae, 0.209_523_809_523_809_58, 1e-9, "ar mae");
+    assert_close(result.rmse, 0.276_026_223_736_941_6, 1e-9, "ar rmse");
+    assert_close(result.mape, 3.639_138_639_138_638_4, 1e-9, "ar mape");
+}
+
+#[test]
+fn forecast_exports_reject_invalid_horizon_order_and_series() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    assert_eq!(
+        compute_simple_exponential_smoothing_forecast(&timestamps, &values, 0),
+        Err(SeriesError::InvalidHorizon { horizon: 0 })
+    );
+    assert_eq!(
+        compute_holt_forecast(&timestamps, &values, 0),
+        Err(SeriesError::InvalidHorizon { horizon: 0 })
+    );
+    assert_eq!(
+        compute_holt_winters_forecast(&timestamps, &values, 2, 0, "additive"),
+        Err(SeriesError::InvalidHorizon { horizon: 0 })
+    );
+    assert_eq!(
+        compute_ar_forecast(&timestamps, &values, 2, 0),
+        Err(SeriesError::InvalidHorizon { horizon: 0 })
+    );
+    assert_eq!(
+        compute_ar_forecast(&timestamps, &values, 0, 1),
+        Err(SeriesError::InvalidOrder { order: 0 })
+    );
+    // n=10, p=5: 5 regression observations for 6 parameters.
+    assert_eq!(
+        compute_ar_forecast(&timestamps, &values, 5, 1),
+        Err(SeriesError::InsufficientObservations {
+            observations: 5,
+            parameters: 6
+        })
+    );
+    // Orders at/past the series length leave no regression rows.
+    assert_eq!(
+        compute_ar_forecast(&timestamps, &values, 10, 1),
+        Err(SeriesError::InsufficientObservations {
+            observations: 0,
+            parameters: 11
+        })
+    );
+    // u32::MAX must give the same domain error, never an
+    // ArithmeticOverflow from `order + 1` on a 32-bit target
+    // (wasm32 `usize`); the reported parameter count saturates
+    // there because u32::MAX + 1 does not fit.
+    assert_eq!(
+        compute_ar_forecast(&timestamps, &values, u32::MAX, 1),
+        Err(SeriesError::InsufficientObservations {
+            observations: 0,
+            parameters: usize::try_from(u64::from(u32::MAX) + 1).unwrap_or(usize::MAX),
+        })
+    );
+    // A constant series has collinear AR regressors.
+    let constant_timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    assert_eq!(
+        compute_ar_forecast(&constant_timestamps, &[4.0; 8], 1, 1),
+        Err(SeriesError::SingularDesign)
+    );
+    // Series structure wins over horizon (validation order).
+    assert_eq!(
+        compute_holt_forecast(&[0, 0], &[1.0, 2.0], 0),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0
+        })
+    );
+    assert_eq!(
+        compute_seasonal_naive_forecast(&[], &[], 1, 0),
+        Err(SeriesError::EmptyInput)
+    );
+}
+
+#[test]
+fn extreme_u32_parameters_are_domain_errors_not_overflows() {
+    // Every u32 parameter at its maximum must be rejected by the
+    // operation's own domain check (before any allocation sized by
+    // it), identically on 64-bit native and 32-bit wasm targets —
+    // never an ArithmeticOverflow and never a panic/abort.
+    let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=8).map(f64::from).collect();
+    assert_eq!(
+        compute_autocorrelation(&timestamps, &values, u32::MAX),
+        Err(SeriesError::LagTooLarge {
+            max_lag: u32::MAX,
+            max_allowed: 7
+        })
+    );
+    assert_eq!(
+        compute_partial_autocorrelation(&timestamps, &values, u32::MAX),
+        Err(SeriesError::LagTooLarge {
+            max_lag: u32::MAX,
+            max_allowed: 4
+        })
+    );
+    assert_eq!(
+        compute_lag_features(&timestamps, &values, u32::MAX),
+        Err(SeriesError::LagTooLarge {
+            max_lag: u32::MAX,
+            max_allowed: 7
+        })
+    );
+    assert_eq!(
+        compute_differenced(&timestamps, &values, u32::MAX),
+        Err(SeriesError::LagTooLarge {
+            max_lag: u32::MAX,
+            max_allowed: 7
+        })
+    );
+    assert_eq!(
+        compute_augmented_dickey_fuller(&timestamps, &values, u32::MAX, "c"),
+        Err(SeriesError::LagTooLarge {
+            max_lag: u32::MAX,
+            max_allowed: 2
+        })
+    );
+    assert_eq!(
+        compute_seasonal_decomposition(&timestamps, &values, u32::MAX, "additive"),
+        Err(SeriesError::InvalidPeriod {
+            period: u32::MAX,
+            observations: 8
+        })
+    );
+    assert_eq!(
+        compute_seasonal_naive_forecast(&timestamps, &values, u32::MAX, 2),
+        Err(SeriesError::InvalidForecastPeriod {
+            period: u32::MAX,
+            observations: 8
+        })
+    );
+    assert_eq!(
+        compute_holt_winters_forecast(&timestamps, &values, u32::MAX, 2, "additive"),
+        Err(SeriesError::InvalidPeriod {
+            period: u32::MAX,
+            observations: 8
+        })
+    );
+    assert_eq!(
+        compute_simple_exponential_smoothing_forecast(&timestamps, &values, u32::MAX),
+        Err(SeriesError::TooManyForecasts {
+            horizon: u32::MAX,
+            limit: MAX_FORECAST_POINTS
+        })
+    );
+    assert_eq!(
+        compute_holt_forecast(&timestamps, &values, u32::MAX),
+        Err(SeriesError::TooManyForecasts {
+            horizon: u32::MAX,
+            limit: MAX_FORECAST_POINTS
+        })
+    );
+}
+
+#[test]
+fn extreme_timestamps_and_values_error_or_stay_finite() {
+    // Full-range i64 anchors/windows are handled in i128: draining
+    // answers are errors or exact finite results, never wraps.
+    let timestamps = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
+    let values = [-1e308, 1e308, 0.0, 1.0, -1.0, 1e308, -1e308];
+    assert_eq!(
+        compute_largest_gap_ms(&[i64::MIN, i64::MAX]),
+        Err(SeriesError::ArithmeticOverflow)
+    );
+    assert_eq!(
+        compute_downsample(&timestamps, &values, i64::MIN, i64::MAX, 1, "mean"),
+        Err(SeriesError::TooManyPoints {
+            count: u128::from(u64::MAX),
+            limit: MAX_RESAMPLED_POINTS
+        })
+    );
+    // Interpolating across the full-range span refuses the gap
+    // instead of wrapping the millisecond difference (the i128
+    // gap 2^64 - 1 is reported exactly).
+    assert_eq!(
+        compute_upsample_linear(
+            &[i64::MIN, i64::MAX],
+            &[-1e308, 1e308],
+            i64::MIN,
+            i64::MAX,
+            i64::MAX,
+            0
+        ),
+        Err(SeriesError::GapTooLarge {
+            index: 1,
+            gap_ms: u128::from(u64::MAX) as i128,
+            max_gap_ms: 0
+        })
+    );
+    // A trailing window anchored at i64::MIN with the widest
+    // window holds only its anchor (the i128 lower bound cannot
+    // underflow); the full extreme series stays finite for the
+    // mean but its rolling population moments overflow.
+    assert_eq!(
+        compute_rolling_mean(&timestamps[..1], &values[..1], i64::MAX),
+        Ok(vec![-1e308])
+    );
+    assert_eq!(
+        compute_rolling_std(&[i64::MIN, i64::MAX], &[-1e308, 1e308], i64::MAX),
+        Ok(vec![0.0, 0.0])
+    );
+    let means = compute_rolling_mean(&timestamps, &values, i64::MAX)
+        .unwrap_or_else(|err| panic!("rolling mean at extremes failed: {err}"));
+    assert_eq!(means.len(), timestamps.len());
+    assert!(means.iter().all(|value| value.is_finite()));
+    assert_eq!(means[0], -1e308);
+    assert_eq!(means[2], 5e307);
+    assert_eq!(means[6], 0.0);
+    // The population moments over opposite extremes overflow
+    // their centred-scaled sums and error atomically.
+    assert_eq!(
+        compute_rolling_std(&timestamps, &values, i64::MAX),
+        Err(SeriesError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn exported_wrappers_delegate_on_valid_native_inputs() {
+    // The coverage audit (docs/coverage-report.md) found the
+    // `#[wasm_bindgen]` wrappers were never called by the native
+    // suite: the boundary sweep's native impl mirrors them via
+    // `compute_*` because their error paths construct a `JsValue`
+    // through a WASM extern and cannot run natively. Valid inputs
+    // take only the Ok path, which constructs no `JsValue`, so the
+    // wrappers delegate natively; wrapper error paths stay covered
+    // by `wasm_tests` under `wasm-pack test --node`.
+    let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    assert_eq!(
+        placeholder_summary(&timestamps, &values, "summary"),
+        Ok("count=8;start_ms=0;end_ms=7000;mean=4.500000;min=1.000000;max=8.000000".to_string())
+    );
+    assert_eq!(
+        placeholder_summary(&timestamps, &values, "mean"),
+        Ok("mean=4.500000".to_string())
+    );
+    assert_eq!(placeholder_mean(vec![1.0, 2.0, 3.0, 4.0]), Ok(2.5));
+    assert_eq!(
+        placeholder_count_in_window(&timestamps, 1_000, 3_000),
+        Ok(2)
+    );
+    assert_eq!(largest_gap_ms(&timestamps), Ok(1_000));
+    assert_eq!(count_gaps_over_ms(&timestamps, 999), Ok(7));
+    assert_eq!(
+        rolling_mean_series(&timestamps, &values, 2_000),
+        Ok(vec![1.0, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+    );
+    assert_eq!(
+        downsample_series(&timestamps, &values, 0, 8_000, 2_000, "mean"),
+        Ok(vec![1.5, 3.5, 5.5, 7.5])
+    );
+    assert_eq!(
+        upsample_series_linear(&timestamps, &values, 0, 3_000, 1_000, 1_000),
+        Ok(vec![1.0, 2.0, 3.0])
+    );
+    let stats = descriptive_stats_series(&timestamps, &values).unwrap();
+    assert_eq!(stats.len(), 8);
+    assert_eq!(stats[0], 8.0);
+    assert_eq!(stats[4], 4.5);
+    let rolling_std = rolling_std_series(&timestamps, &values, 2_000).unwrap();
+    assert_eq!(rolling_std.len(), 8);
+    assert_eq!(rolling_std[0], 0.0);
+    let autocorrelation = autocorrelation_series(&timestamps, &values, 2).unwrap();
+    assert_eq!(autocorrelation.len(), 3);
+    assert_eq!(autocorrelation[0], 1.0);
+    assert_eq!(
+        partial_autocorrelation_series(&timestamps, &values, 2).map(|pacf| pacf.len()),
+        Ok(3)
+    );
+    // ADF needs a non-perfect-fit series (the literal series from
+    // `adf_matches_statsmodels_for_each_regression`).
+    let adf_values: Vec<f64> = vec![
+        3.1, 3.4, 3.2, 3.9, 4.2, 4.0, 4.6, 4.4, 5.1, 5.0, 5.6, 5.4, 6.0, 5.8, 6.1, 6.4, 6.2, 6.9,
+        7.1, 6.8, 7.4, 7.2, 7.8, 8.0, 7.7, 8.3, 8.1, 8.6, 8.4, 9.0,
+    ];
+    let adf_timestamps: Vec<i64> = (0..adf_values.len() as i64).map(|i| i * 1_000).collect();
+    let adf = augmented_dickey_fuller_series(&adf_timestamps, &adf_values, 0, "c").unwrap();
+    assert_eq!(adf.len(), 5);
+    assert!(adf.iter().all(|value| value.is_finite()));
+    // Period 2 (even): trend length 8 - 3 + 1 = 6, so the flat
+    // output is seasonal (8) + trend (6) + resid (6).
+    assert_eq!(
+        seasonal_decompose_series(&timestamps, &values, 2, "additive").map(|flat| flat.len()),
+        Ok(20)
+    );
+    assert_eq!(
+        lag_features_series(&timestamps, &values, 2),
+        Ok(vec![
+            2.0, 1.0, 3.0, 2.0, 4.0, 3.0, 5.0, 4.0, 6.0, 5.0, 7.0, 6.0
+        ])
+    );
+    assert_eq!(
+        differenced_series(&timestamps, &values, 1),
+        Ok(vec![1.0; 7])
+    );
+    assert_eq!(
+        rolling_features_series(&timestamps, &values, 2_000).map(|rows| rows.len()),
+        Ok(56)
+    );
+    let fft = dominant_fft_series(&timestamps, &values).unwrap();
+    assert_eq!(fft.len(), 4);
+    assert_eq!(fft[0], 8.0);
+    assert_eq!(fft[2], 1.0);
+    let selection = feature_selection_series(
+        &[1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 4.0, 8.0],
+        &[1.0, 2.0, 3.0, 4.0],
+        2,
+        "pearson",
+    )
+    .unwrap();
+    assert_close_slice(
+        &selection,
+        &[1.0, 1.0, 0.0, 1.0],
+        1e-12,
+        "feature selection",
+    );
+    // Forecast wrappers flatten `[forecasts (2), mae, rmse, mape]`;
+    // on the linear series every model continues `[9, 10]` except
+    // SES (flat level 8) and seasonal-naive (repeats `[7, 8]`).
+    let seasonal_naive = seasonal_naive_forecast_series(&timestamps, &values, 2, 2).unwrap();
+    assert_eq!(&seasonal_naive[..2], &[7.0, 8.0]);
+    let ses = simple_exponential_smoothing_forecast_series(&timestamps, &values, 2).unwrap();
+    assert_eq!(&ses[..2], &[8.0, 8.0]);
+    let holt = holt_forecast_series(&timestamps, &values, 2).unwrap();
+    assert_eq!(&holt[..2], &[9.0, 10.0]);
+    let holt_winters =
+        holt_winters_forecast_series(&timestamps, &values, 2, 2, "additive").unwrap();
+    assert_eq!(&holt_winters[..2], &[9.0, 10.0]);
+    let ar = ar_forecast_series(&timestamps, &values, 1, 2).unwrap();
+    assert_eq!(&ar[..2], &[9.0, 10.0]);
+    for flat in [&seasonal_naive, &ses, &holt, &holt_winters, &ar] {
+        assert_eq!(flat.len(), 5);
+        assert!(flat.iter().all(|value| value.is_finite()));
+    }
+}
+
+#[test]
+fn private_helper_guards_reject_invalid_invariants() {
+    // Direct invariants the public boundary normally prevents by
+    // validation; the helpers still reject them rather than panic
+    // or emit non-finite results (coverage-audit triage).
+    assert_eq!(
+        min_value(&[f64::INFINITY, f64::INFINITY]),
+        Err(SeriesError::NonFiniteResult)
+    );
+    assert_eq!(
+        max_value(&[f64::NEG_INFINITY, f64::NEG_INFINITY]),
+        Err(SeriesError::NonFiniteResult)
+    );
+    assert_eq!(
+        compute_population_moments(&[]),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        aggregate_slice(&[], Aggregation::Mean, 10, 20),
+        Err(SeriesError::EmptyWindow {
+            start_ms: 10,
+            end_ms: 20
+        })
+    );
+    assert_eq!(
+        autocovariance_sums_fft(&[], 0),
+        Err(SeriesError::ArithmeticOverflow)
+    );
+    assert_eq!(
+        autocovariance_sums_fft(&[1.0, 2.0], 2),
+        Err(SeriesError::ArithmeticOverflow)
+    );
+    assert_eq!(
+        fft_pow2(&mut [], false),
+        Err(SeriesError::ArithmeticOverflow)
+    );
+    assert_eq!(
+        fft_pow2(&mut [Complex::ZERO; 3], false),
+        Err(SeriesError::ArithmeticOverflow)
+    );
+    assert!(matches!(
+        fft_power_spectrum(&[]),
+        Err(SeriesError::EmptyInput)
+    ));
+    assert_eq!(
+        compute_training_metrics(&[1.0], &[1.0, 2.0], 0),
+        Err(SeriesError::ArithmeticOverflow)
+    );
+    assert_eq!(
+        holt_initial_state(&[42.0]),
+        Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: 1
+        })
+    );
+    let objective = |_: &[f64]| 7.0;
+    assert_eq!(nelder_mead(&objective, &[], 1.0, 10), (Vec::new(), 7.0));
+    // A collecting runner whose core prediction overflows
+    // propagates the core error instead of emitting infinities.
+    assert_eq!(
+        holt_run(&[1.0, 2.0], 0.5, 0.5, 1e308, 1e308),
+        Err(SeriesError::NonFiniteResult)
+    );
+    // Window helpers reject centred values that overflow when the
+    // caller-supplied scale is inconsistent with the window (the
+    // production caller derives the scale from the window itself,
+    // which keeps every centred value in [-2, 2]).
+    let params = WindowCentredParams {
+        shift: 0.0,
+        scale: f64::from_bits(1),
+        mean_scaled: 0.0,
+        sum: 0.0,
+        min: 0.0,
+        max: 0.0,
+    };
+    assert_eq!(
+        rolling_window_std_and_autocorrelation(&[1.0, 2.0], &params),
+        Err(SeriesError::NonFiniteResult)
+    );
+    assert_eq!(
+        rolling_window_slope(&[0, 1_000], &[1.0, 2.0], &params),
+        Err(SeriesError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn special_functions_handle_extreme_arguments() {
+    assert_eq!(gamma_q_half(f64::INFINITY), 0.0);
+    assert!(normal_cdf(f64::NAN).is_nan());
+    // MacKinnon bounds: beyond the response-surface range the
+    // p-value saturates at exactly 1 / 0 (statsmodels behaviour).
+    let tables = mackinnon_tables(AdfRegression::Constant);
+    assert_eq!(mackinnon_p_value(tables.upper_bound + 1.0, &tables), 1.0);
+    assert_eq!(mackinnon_p_value(tables.lower_bound - 1.0, &tables), 0.0);
+}
+
+#[test]
+fn pacf_rejects_singular_perfectly_alternating_series() {
+    // [0, 1, 0, 1, ...] is exactly predictable at lag 1, so the
+    // Levinson-Durbin residual variance sigma is exactly zero and
+    // the lag-2 recursion would divide by it.
+    let timestamps: Vec<i64> = (0..6).map(|i| i * 1_000).collect();
+    assert_eq!(
+        compute_partial_autocorrelation(&timestamps, &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0], 2),
+        Err(SeriesError::SingularDesign)
+    );
+}
+
+#[test]
+fn least_squares_qr_rejects_non_finite_response_energy() {
+    // The design column is tame, but the response squares overflow
+    // f64: the QR sweep must error before rotating infinities.
+    let mut augmented = vec![1.0, 1e200, 1.0, 1e200];
+    assert_eq!(
+        least_squares_qr(&mut augmented, 2, 1, false),
+        Err(SeriesError::NonFiniteResult)
+    );
+    // Reflector overflow: a single 1.2e154 entry squares to a
+    // finite 1.44e308 (passing the column-norm check), but the
+    // reflector's first entry doubles to 2.4e154, whose square
+    // overflows.
+    let mut augmented = vec![1.2e154, 0.0, 0.0, 0.0];
+    assert_eq!(
+        least_squares_qr(&mut augmented, 2, 1, false),
+        Err(SeriesError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn seasonal_multiplicative_rejects_underflowed_trend_and_seasonal() {
+    let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    // The smallest positive subnormal: every weighted trend term
+    // (0.25 / 0.5 * 5e-324) underflows to 0.0, so the trend is a
+    // genuine zero divisor for the detrending ratio.
+    let tiny = f64::from_bits(1);
+    assert_eq!(
+        compute_seasonal_decomposition(&timestamps, &[tiny; 8], 2, "multiplicative"),
+        Err(SeriesError::ZeroDivisor)
+    );
+    // Alternating subnormal / huge values: the trend stays huge
+    // and finite, but the tiny phase's detrended ratios underflow
+    // to an exactly zero seasonal index, which the residual
+    // division must reject.
+    let alternating: Vec<f64> = (0..8)
+        .map(|i| if i % 2 == 0 { tiny } else { 1e308 })
+        .collect();
+    assert_eq!(
+        compute_seasonal_decomposition(&timestamps, &alternating, 2, "multiplicative"),
+        Err(SeriesError::ZeroDivisor)
+    );
+}
+
+#[test]
+fn holt_winters_initial_state_rejects_zero_base_and_zero_seasonal_mean() {
+    // Period 2, means 2 then 10: trend 4, level -4, so the first
+    // trend base (level + trend) is exactly 0.
+    assert_eq!(
+        holt_winters_initial_state(&[2.0, 2.0, 10.0, 10.0], 2, SeasonalModel::Multiplicative),
+        Err(SeriesError::ZeroDivisor)
+    );
+    // Period 2, means 3 then 39: bases -6 and 12 give seasonal
+    // indices -1/3 and +1/3, whose mean is exactly 0.
+    assert_eq!(
+        holt_winters_initial_state(&[2.0, 4.0, 39.0, 39.0], 2, SeasonalModel::Multiplicative),
+        Err(SeriesError::ZeroDivisor)
+    );
+}
+
+#[test]
+fn streaming_sse_objectives_return_infinity_for_extreme_states() {
+    // Opposite-extreme states make the SSE error / total overflow
+    // (or the core prediction itself non-finite); every failure
+    // mode maps to +infinity so Nelder-Mead simply avoids the point.
+    assert_eq!(
+        holt_sse(&[1e308, -1e308, 1e308], 0.5, 0.5, 0.0, 0.0),
+        f64::INFINITY
+    );
+    assert_eq!(
+        holt_sse(&[1e308, 1e308], 0.5, 0.5, -1e308, 0.0),
+        f64::INFINITY
+    );
+    // Alpha 0 keeps the level at -1e308 through the first
+    // observation, so the second error (-1e308 - 1e308) itself
+    // overflows to a non-finite error term.
+    assert_eq!(
+        holt_sse(&[0.0, 1e308], 0.0, 0.0, -1e308, 0.0),
+        f64::INFINITY
+    );
+    assert_eq!(holt_sse(&[1.0, 2.0], 0.5, 0.5, 1e308, 1e308), f64::INFINITY);
+    let initial = HoltWintersInitialState {
+        level: -1e308,
+        trend: 0.0,
+        seasonal: vec![1.0, 1.0],
+    };
+    let mut scratch = vec![0.0; 2];
+    assert_eq!(
+        holt_winters_sse(
+            &[1e308, 1e308, 1e308, 1e308],
+            2,
+            SeasonalModel::Additive,
+            0.5,
+            0.5,
+            0.5,
+            &initial,
+            &mut scratch
+        ),
+        f64::INFINITY
+    );
+}
+
+#[test]
+fn holt_winters_multiplicative_rejects_nonpositive_base_in_run() {
+    // Growing then repeating pattern: the initial trend line
+    // crosses zero inside the run, leaving the positive
+    // multiplicative domain (`NonFiniteResult`, not a forecast).
+    let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    assert_eq!(
+        compute_holt_winters_forecast(
+            &timestamps,
+            &[1.0, 2.0, 10.0, 20.0, 1.0, 2.0, 10.0, 20.0],
+            2,
+            2,
+            "multiplicative"
+        ),
+        Err(SeriesError::NonFiniteResult)
+    );
+}

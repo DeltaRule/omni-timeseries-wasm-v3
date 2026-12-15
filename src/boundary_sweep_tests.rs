@@ -47,6 +47,13 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use super::*;
+use crate::error::*;
+use crate::features::*;
+use crate::forecast::*;
+use crate::limits::*;
+use crate::resampling::*;
+use crate::stats::*;
+use crate::validation::*;
 
 /// Fixed seed for the sweep generator (non-zero, as xorshift
 /// requires). Changing it changes the seeded cases; the systematic

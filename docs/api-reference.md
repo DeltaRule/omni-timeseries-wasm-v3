@@ -1,7 +1,8 @@
 # Exported API reference
 
 Complete reference for every function exported from
-`time-series-wasm-v3` (`src/lib.rs`, `#[wasm_bindgen]` surface).
+`time-series-wasm-v3` (`src/lib.rs` re-exporting the `src/ffi.rs`
+`#[wasm_bindgen]` surface over the internal `src/*.rs` modules).
 Normative rules live in [`docs/data-contract.md`](data-contract.md);
 this document is the per-function map onto that contract, the Python
 libraries each export is verified against, and the measured parity
@@ -71,7 +72,7 @@ Every fallible export throws a catchable JS **string** of the form
 
 `<CODE>` is a stable, machine-readable identifier with exactly one
 code per internal `SeriesError` variant (the single source is the
-`code()` method in `src/lib.rs`; the table below is its documentation).
+`code()` method in `src/error.rs`; the table below is its documentation).
 Codes are never changed or reused for a different meaning, so JS
 callers can branch programmatically on the code — retryable
 budget/limit failures (reduce or split the input, then retry) versus

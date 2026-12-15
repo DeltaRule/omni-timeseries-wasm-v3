@@ -67,8 +67,9 @@ repos:
 
       # The `-D clippy::<lint>` flags after the base `--all-targets -D warnings`
       # are the named pedantic/nursery subset this hook denies for the
-      # non-test library only: test code (the #[cfg(test)] modules in
-      # src/lib.rs and the golden/boundary-sweep modules) is allowed these
+      # non-test library only: test code (the #[cfg(test)] modules
+      # src/tests.rs, src/wasm_tests.rs, src/golden_tests.rs and
+      # src/boundary_sweep_tests.rs) is allowed these
       # lints crate-wide under cfg(test) at the top of src/lib.rs, so the
       # `--all-targets` run stays green without churning test code. Deliberate
       # exceptions inside the subset carry #[allow(..., reason = "...")] at

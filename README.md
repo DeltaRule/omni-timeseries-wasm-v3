@@ -2,8 +2,9 @@
 
 Time series analyser in rust wasm
 
-Rust/WASM crate (`src/lib.rs`): a small typed `wasm-bindgen` surface over
-flat inputs with private internal types and `Result` (never a panic/abort)
+Rust/WASM crate (`src/lib.rs` re-exporting the `src/ffi.rs` wrappers over
+focused internal modules in `src/*.rs`): a small typed `wasm-bindgen`
+surface over flat inputs with private internal types and `Result` (never a panic/abort)
 at the boundary. The placeholder exports prove the end-to-end pipeline
 (Rust -> WASM -> JS call), the core time-series data contract
 ([`docs/data-contract.md`](docs/data-contract.md)) defines the validated
@@ -104,7 +105,7 @@ what the page exercises.
 | [`docs/api-reference.md`](docs/api-reference.md) | Full exported API reference (shapes/units/window & gap rules per export), per-function Python reference + tolerance table, real-data sources/licences, unsupported features, known deviations |
 | [`docs/data-contract.md`](docs/data-contract.md) | Normative data contract: axis, windows, gap/duplicate policy, resampling/rolling rules, per-export semantics (§10), deviations research note (§11) |
 | [`docs/parity-report.md`](docs/parity-report.md) (+ `.json`) | **Generated** parity report: max abs/rel error per function over the golden fixtures, with regeneration command |
-| [`docs/coverage-report.md`](docs/coverage-report.md) (+ `coverage-baseline.json`) | Rust line-coverage audit of `src/lib.rs`: recorded baseline, manual command, and triage of every uncovered non-test line |
+| [`docs/coverage-report.md`](docs/coverage-report.md) (+ `coverage-baseline.json`) | Rust line-coverage audit of the production `src/*.rs` modules: recorded baseline, manual command, and triage of every uncovered non-test line |
 | [`docs/python-coverage-report.md`](docs/python-coverage-report.md) (+ `python-coverage-baseline.json`) | Python line- and branch-coverage audit of the four verification gate scripts: recorded baseline (schema 2), manual command, and triage of every uncovered line and partial branch |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
@@ -270,7 +271,7 @@ Every fallible export throws a catchable JS string of the form
 `[<CODE>] <message>`, e.g. `[TOO_MUCH_WORK] too much work for
 rolling_mean_series: …` or `[EMPTY_INPUT] empty input: at least one
 sample is required`. `<CODE>` has one stable value per internal error
-variant (single source: `SeriesError::code()` in `src/lib.rs`; codes
+variant (single source: `SeriesError::code()` in `src/error.rs`; codes
 are never changed or reused), and `<message>` is the pre-existing
 human text **verbatim** after the prefix, so existing substring/`RegExp`
 matching keeps working. Branch on the code, not the prose:
@@ -327,8 +328,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **217,130 bytes** (SHA-256
-`e6ff709494a363d81b67b2217ee62c4202e17d4e706bcc5a331e90426ec3e9ba`; the
+`time_series_wasm_v3_bg.wasm` is **220,795 bytes** (SHA-256
+`e305f3b5b7c8cc4af29bee8b865ab3250f04d08e62ba98977b865404ca61d466`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -341,7 +342,12 @@ work-budget checks, the prediction
 code (seasonal-naive, the exponential-smoothing recursions with the
 Nelder-Mead optimiser, and the OLS AR(p) recursions),
 its error messages, the stable `[CODE]` error-code prefixes
-in `src/lib.rs`, and the pedantic/nursery lint-subset cleanups
+(now in `src/error.rs`), the mechanical split of the former
+single-file layout into focused modules (`src/error.rs`,
+`src/validation.rs`, `src/resampling.rs`, `src/stats.rs`,
+`src/special_functions.rs`, `src/features.rs`, `src/forecast.rs`,
+`src/ffi.rs`) — code motion only, generated `.d.ts` unchanged,
+and the pedantic/nursery lint-subset cleanups
 (overflow-safe midpoints, redundant-closure removal, lossless casts),
 with still only the single `wasm-bindgen`
 dependency. Re-record this figure (and `DOCKER.md`) whenever the
@@ -399,8 +405,8 @@ cargo test --release --locked scale_timing_report -- --ignored --nocapture
 Rust line coverage is likewise a manual, local-only audit (no
 percentage gate in the fast hooks — see
 [`docs/coverage-report.md`](docs/coverage-report.md) for the recorded
-baseline and the triage of every uncovered non-test line in
-`src/lib.rs`):
+baseline and the triage of every uncovered non-test line in the
+production `src/*.rs` modules):
 
 ```sh
 rustup component add llvm-tools-preview   # once per machine
@@ -483,7 +489,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **217,130 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **220,795 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the

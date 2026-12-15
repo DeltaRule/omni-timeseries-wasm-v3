@@ -9,7 +9,7 @@ empty series; that it states the rolling/resampling rules (downsample
 never silently invent data, no extrapolation); that it guarantees
 finite outputs with division-by-zero guards; and that it documents
 deviations from pandas/statsmodels conventions. They also assert the
-contract is wired to ``src/lib.rs`` (canonical validation + primitives),
+contract is wired to the ``src/*.rs`` modules (canonical validation + primitives),
 the README, and the Node example, and that the Rust test suite names
 the edge cases.
 Run with:  python3 -m pytest verification/test_data_contract.py
@@ -20,7 +20,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CONTRACT = ROOT / "docs" / "data-contract.md"
 API_REFERENCE = ROOT / "docs" / "api-reference.md"
-LIB_RS = (ROOT / "src" / "lib.rs").read_text()
+# All Rust sources (production modules + test modules): implementation
+# markers live in the production modules, edge-case test names in
+# src/tests.rs / src/wasm_tests.rs.
+LIB_RS = "\n".join(path.read_text() for path in sorted((ROOT / "src").glob("*.rs")))
 README = (ROOT / "README.md").read_text()
 NODE_EXAMPLE = (ROOT / "examples" / "node_placeholder.cjs").read_text()
 

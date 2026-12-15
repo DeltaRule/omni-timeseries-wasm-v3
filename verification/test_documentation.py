@@ -1,7 +1,7 @@
 """Static checks for the completed documentation set.
 
 These tests need no Rust/WASM toolchain and no network: they assert
-that every exported function in ``src/lib.rs`` is documented in the
+that every exported function in the ``src/*.rs`` modules is documented in the
 README, ``docs/api-reference.md``, the normative data contract, and
 the generated parity report (``docs/parity-report.{json,md}``); that
 the README and crate rustdoc state the project goals and non-goals
@@ -93,7 +93,9 @@ def collapsed(path: Path) -> str:
 
 
 def exported_functions() -> set[str]:
-    text = LIB_RS.read_text()
+    # The #[wasm_bindgen] wrappers live in src/ffi.rs, re-exported by
+    # src/lib.rs; scan every Rust source so the export set is complete.
+    text = "\n".join(path.read_text() for path in sorted((ROOT / "src").glob("*.rs")))
     names = set(re.findall(r"#\[wasm_bindgen\]\s*\npub fn (\w+)", text))
     assert names == EXPECTED_EXPORTS, (
         f"exported functions drifted: {sorted(names ^ EXPECTED_EXPORTS)} "
@@ -158,7 +160,7 @@ def test_readme_states_goals_quickstart_and_non_goals():
 
 def test_rustdoc_states_goals_quickstart_and_parity():
     lib = LIB_RS.read_text()
-    crate_docs = lib.split("\nuse std::fmt;", 1)[0]
+    crate_docs = lib.split("\nmod error;", 1)[0]
     stripped = "\n".join(
         line.removeprefix("//!").strip() for line in crate_docs.splitlines()
     )
