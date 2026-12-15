@@ -3,7 +3,8 @@
 These tests need no network, Docker daemon, or installed pre-commit:
 they assert that ``.pre-commit-config.yaml`` runs the documented fast
 checks (cargo fmt/clippy/test/doc, trailing-whitespace/end-of-file, Ruff
-lint/format, and the JavaScript syntax/demo-test hook) by default,
+lint/format, the pinned mypy type check, and the JavaScript
+syntax/demo-test hook) by default,
 keeps the slow WASM/Python checks and
 the dependency-vulnerability audits (cargo-audit/pip-audit over the
 exact pins) in the separate ``pre-push`` stage, pins every remote
@@ -63,6 +64,7 @@ def test_config_is_local_only_and_not_ci():
 def test_every_remote_hook_repository_is_pinned():
     assert "https://github.com/pre-commit/pre-commit-hooks" in CONFIG
     assert "https://github.com/astral-sh/ruff-pre-commit" in CONFIG
+    assert "https://github.com/pre-commit/mirrors-mypy" in CONFIG
     revs = re.findall(r"(?m)^\s+rev:\s*(\S+)\s*$", CONFIG)
     assert revs, "no pinned remote hook repositories found"
     for rev in revs:
@@ -77,6 +79,7 @@ def test_fast_hooks_cover_rust_python_and_whitespace():
         "check-toml",
         "ruff-check",
         "ruff-format",
+        "mypy",
         *FAST_LOCAL_HOOKS,
         *FAST_JAVASCRIPT_HOOKS,
     ]:
@@ -245,6 +248,72 @@ def test_ruff_is_configured_for_the_verification_harness():
     assert "zip(timestamps" not in demo_test
 
 
+def test_mypy_is_a_pinned_fast_hook_and_a_dev_only_tool():
+    # The mypy hook is a fast (pre-commit stage) remote hook pinned
+    # by rev, following the Ruff precedent: the pin in the config is
+    # the version (v1.18.2 == mypy 1.18.2), so no host install and
+    # no wrapper-script version check are needed for the hook.
+    block = hook_block("mypy")
+    assert hook_stages("mypy") == ["pre-commit"]
+    assert "mypy (verification/, pinned 1.18.2)" in block
+    assert "rev: v1.18.2" in CONFIG
+    assert "https://github.com/pre-commit/mirrors-mypy" in CONFIG
+    # Scoped to the verification harness python files, like Ruff.
+    files_match = re.search(r"(?m)^\s*files:\s*(\S+)\s*$", block)
+    assert files_match, "mypy hook has no files filter"
+    assert re.search(files_match.group(1), "verification/generate_fixtures.py")
+    assert not re.search(files_match.group(1), "demo/demo.js")
+    # Dev-only, exactly like Ruff/coverage.py: never in the pinned
+    # runtime stack or the Docker verify image, and no CI/CD.
+    requirements = (ROOT / "requirements-verification.txt").read_text().lower()
+    assert "mypy" not in requirements
+    dockerfile = (ROOT / "Dockerfile").read_text().lower()
+    assert "mypy" not in dockerfile
+    assert not (ROOT / ".github" / "workflows").exists()
+    # The [tool.mypy] settings are pinned exactly: py313 target,
+    # missing third-party stubs ignored at the import boundary only
+    # (the stub-less scientific stack; the harness's own code is
+    # fully checked), and untyped bodies checked too. Widening any
+    # of these needs a conscious change to this pin.
+    mypy_config = tomllib.loads(PYPROJECT)["tool"]["mypy"]
+    assert mypy_config == {
+        "python_version": "3.13",
+        "ignore_missing_imports": True,
+        "check_untyped_defs": True,
+    }
+    # The probed errors were fixed at their boundaries, not escaped:
+    # no per-site error-suppression comments anywhere in the
+    # harness, and the generator's heterogeneous dataset dicts are
+    # a TypedDict whose seed is explicitly int | None.
+    generator = (ROOT / "verification" / "generate_fixtures.py").read_text()
+    for phrase in [
+        "class FixtureDataset(TypedDict)",
+        "seed: int | None",
+        "dataset: FixtureDataset",
+        'dataset_id = dataset["id"]',
+    ]:
+        assert phrase in generator, phrase
+    suppression_comment = "type: " + "ignore"
+    for path in sorted((ROOT / "verification").glob("*.py")):
+        assert suppression_comment not in path.read_text(), path.name
+    # Documented in README and the harness doc with the exact pin
+    # and the manual host command.
+    for document, text in [
+        ("README.md", README),
+        (
+            "docs/verification-harness.md",
+            (ROOT / "docs" / "verification-harness.md").read_text(),
+        ),
+    ]:
+        for phrase in [
+            "mypy",
+            "1.18.2",
+            "python3 -m mypy verification/",
+            "requirements-verification.txt",
+        ]:
+            assert phrase in text, (document, phrase)
+
+
 def test_readme_documents_install_and_the_fast_slow_split():
     assert "pre-commit install" in README
     assert "run --hook-stage pre-push --all-files" in README
@@ -269,6 +338,10 @@ def test_readme_documents_install_and_the_fast_slow_split():
     assert "node verification/check_javascript.mjs" in README
     assert "node --check" in README
     assert "node --test demo/demo.test.mjs" in README
+    # The fast stage additionally documents the pinned mypy hook.
+    assert "mypy" in README
+    assert "mypy==1.18.2" in README
+    assert "python3 -m mypy verification/" in README
     assert "not CI" in README or "no CI" in README
 
 

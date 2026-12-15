@@ -70,6 +70,7 @@ import urllib.request
 import warnings
 from datetime import date
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 import pandas as pd
@@ -1300,9 +1301,42 @@ def csv_bytes_for(timestamps_ms: np.ndarray, values: np.ndarray) -> bytes:
     return ("\n".join(csv_lines) + "\n").encode("utf-8")
 
 
+class DatasetSource(TypedDict):
+    """Provenance block recorded in every fixture manifest."""
+
+    name: str
+    url: str
+    citation: str
+
+
+class FixtureDataset(TypedDict):
+    """One dataset definition passed to :func:`write_fixture`.
+
+    The heterogeneous manifest dicts built in :func:`build_fixtures`
+    are this shape exactly: descriptive strings, a ``source`` block,
+    the golden ``cases``, and ``seed`` as ``int`` for the synthetic
+    fixture but ``None`` for the real-data ones -- the int/None
+    split a bare inferred ``dict`` could not express (indexing it
+    by ``"id"`` yielded the union of every value type).
+    """
+
+    id: str
+    title: str
+    description: str
+    units: str
+    frequency: str
+    period: str
+    timestamp_rule: str
+    seed: int | None
+    source: DatasetSource
+    licence: str
+    retrieved_via: str
+    cases: list[dict[str, object]]
+
+
 def write_fixture(
     output_dir: Path,
-    dataset: dict,
+    dataset: FixtureDataset,
     timestamps_ms: np.ndarray,
     values: np.ndarray,
     csv_bytes: bytes | None = None,
@@ -1312,9 +1346,10 @@ def write_fixture(
     # verified is byte-for-byte what is written.
     if csv_bytes is None:
         csv_bytes = csv_bytes_for(timestamps_ms, values)
-    (output_dir / f"{dataset['id']}.csv").write_bytes(csv_bytes)
+    dataset_id = dataset["id"]
     cases = dataset["cases"]
-    dataset = {
+    (output_dir / f"{dataset_id}.csv").write_bytes(csv_bytes)
+    manifest: dict[str, object] = {
         **{key: value for key, value in dataset.items() if key != "cases"},
         "n_observations": int(len(values)),
         "generated_on": date.today().isoformat(),
@@ -1323,13 +1358,13 @@ def write_fixture(
     }
     payload = {
         "schema_version": 1,
-        "dataset": dataset,
+        "dataset": manifest,
         "tolerances": TOLERANCES,
         "cases": cases,
     }
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    (output_dir / f"{dataset['id']}.json").write_text(text, encoding="utf-8")
-    print(f"{dataset['id']}: {len(values)} observations, {len(payload['cases'])} cases")
+    (output_dir / f"{dataset_id}.json").write_text(text, encoding="utf-8")
+    print(f"{dataset_id}: {len(values)} observations, {len(cases)} cases")
 
 
 def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) -> None:
@@ -1362,7 +1397,7 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
     ts, values = loaded["air_passengers"]
     air_start = int(ts[0])
     air_bucket = 365 * DAY_MS
-    dataset = {
+    dataset: FixtureDataset = {
         "id": "air_passengers",
         "title": "Monthly airline passenger totals, 1949-1960 (AirPassengers)",
         "description": (

@@ -153,6 +153,7 @@ JavaScript-audit rows to seven):
 | Recorded baseline (smoke-check extension) | 428 / 428 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | not measured | 260 / 260 (100.0%) | 1380 / 1380 (100.0%) |
 | First run of the JavaScript-audit extension (direct coverage.py run over `test_javascript_coverage_audit.py`, before its triage tests; the other files unchanged at 100%) | 428 / 428 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | 313 / 322 (97.20%) | 260 / 260 (100.0%) | 1693 / 1702 (99.47%) |
 | Recorded baseline (JavaScript-audit extension) | 428 / 428 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | 322 / 322 (100.0%) | 260 / 260 (100.0%) | 1702 / 1702 (100.0%) |
+| Recorded baseline (mypy type-check increment; `generate_fixtures.py` re-recorded for its `FixtureDataset` TypedDict annotations, +19 statements, branches unchanged; fixture regeneration byte-identical) | 447 / 447 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 38 / 38 (100.0%) | 324 / 324 (100.0%) | 260 / 260 (100.0%) | 1723 / 1723 (100.0%) |
 
 Branch coverage (branch arcs covered per file; the smoke-check
 rows extend it to six sources and the JavaScript-audit rows to
@@ -206,6 +207,17 @@ likewise changed `coverage_audit.py` itself (schema 3: the
 362 statements and 148 branch arcs in total, every new branch
 covered by the updated stubbed runs in `test_coverage_audit.py`),
 so this baseline was re-recorded at 100% for the grown file again.
+The mypy type-check increment likewise changed
+`generate_fixtures.py` itself (the heterogeneous `dataset` dicts
+became a `FixtureDataset` TypedDict with `seed: int | None`, plus
+the `typing.TypedDict` import and the extracted `dataset_id` in
+`write_fixture`; +19 statements, 428 → 447, branch arcs unchanged
+at 98, every new statement covered by the existing offline rebuild
+in `test_fixture_hash_pins.py`), so this baseline was re-recorded
+at 100% for the grown file again (overall 1723 / 1723 statements,
+586 / 586 branch arcs); fixture regeneration into a scratch
+directory diffed byte-for-byte identical to the pre-change scratch
+regeneration and to the committed fixtures.
 Two consecutive audit runs
 (generate, then `--compare`) produced identical counts
 (deterministic offline suite, no network/timing input) for the
@@ -490,7 +502,7 @@ the docstring/constants in the measuring tools noted above):
 ## Remaining uncovered lines and branches
 
 None: every measured file is at 100.0% for both statements and
-branches in the recorded baseline (1704 / 1704 statements and
+branches in the recorded baseline (1723 / 1723 statements and
 586 / 586 branch arcs overall), so there are no uncovered ranges
 or partial branches to triage per file — every partial branch the
 first branch run, the smoke-check extension's first run and the
@@ -506,9 +518,12 @@ baseline*, not a hook percentage gate.
 
 ### `verification/generate_fixtures.py`
 
-No uncovered statement ranges (428 / 428 statements covered) and
+No uncovered statement ranges (447 / 447 statements covered) and
 no uncovered branches (98 / 98 branch arcs covered,
-`uncovered_branches`: none).
+`uncovered_branches`: none). The growth from 428 statements is the
+mypy increment's `FixtureDataset`/`DatasetSource` TypedDict
+annotations in this file (+19 statements, no new branches), covered
+by the existing offline rebuild imports; see the Results section.
 
 ### `verification/check_release_artefact.py`
 

@@ -7,7 +7,8 @@
 #
 # Fast hooks (stage `pre-commit`, the default on every commit) are quick
 # format/lint/unit-test checks (Rust fmt/clippy/test and rustdoc with
-# warnings denied, Python, and JavaScript syntax/demo tests). Slow
+# warnings denied, Python lint/format and type checks, and JavaScript
+# syntax/demo tests). Slow
 # hooks (stage `pre-push`) run the WASM test, the release-artefact check
 # (release nodejs/web builds, the
 # Node example, measured .wasm size/SHA-256 vs README.md/DOCKER.md),
@@ -48,6 +49,26 @@ repos:
       - id: ruff-check
         args: [--fix]
       - id: ruff-format
+
+  # Fast: Python static type check for the verification harness
+  # (verification/). Settings live in pyproject.toml ([tool.mypy]:
+  # py313, ignore_missing_imports for the stub-less scientific
+  # stack, check_untyped_defs); mypy itself is pinned here by rev
+  # (v1.18.2 == mypy 1.18.2, following the Ruff precedent above),
+  # not in requirements-verification.txt, because it is a local
+  # development tool, not a runtime dependency -- and not in the
+  # Docker `verify` image either. The hook runs in pre-commit's
+  # isolated hook environment, so no host install is needed for the
+  # hook; the manual host equivalent is
+  # `python3 -m pip install mypy==1.18.2` then
+  # `python3 -m mypy verification/`.
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v1.18.2
+    hooks:
+      - id: mypy
+        name: mypy (verification/, pinned 1.18.2)
+        stages: [pre-commit]
+        files: ^verification/.*\.py$
 
   # Local host-toolchain hooks. `pass_filenames: false` because
   # fmt/clippy/test operate on the whole workspace, not on the staged

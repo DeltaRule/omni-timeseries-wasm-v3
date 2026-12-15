@@ -50,7 +50,9 @@ def _stub_stack(monkeypatch, versions):
             raise value
         module = types.ModuleType(name)
         if value is not None:
-            module.__version__ = value
+            # ModuleType has no declared __version__ attribute; set
+            # it in the stub module's namespace directly.
+            module.__dict__["__version__"] = value
         return module
 
     monkeypatch.setattr(smoke.importlib, "import_module", fake_import)

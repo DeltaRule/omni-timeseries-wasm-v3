@@ -224,6 +224,51 @@ records the `--help` subprocess entries of `smoke_check.py`, of
 the JavaScript audit script and of this audit script itself,
 all measured sources.
 
+## Python type checking (mypy, local only)
+
+The harness is type-checked with mypy (pinned `1.18.2`) as a **fast**
+`pre-commit` hook (stage `pre-commit`, `files:` scoped to
+`verification/*.py`), following the Ruff precedent: the version is
+pinned by the `mirrors-mypy` hook `rev: v1.18.2` in
+`.pre-commit-config.yaml`, settings live in `pyproject.toml`
+(`[tool.mypy]`), and the tool is deliberately **not** in
+`requirements-verification.txt` and **not** in the Docker `verify`
+image. The hook runs in pre-commit's isolated environment (no host
+install needed, no wrapper-script version check); there is no CI/CD.
+The manual host equivalent, with the pinned version installed into
+the verification interpreter, is:
+
+```sh
+python3 -m pip install mypy==1.18.2        # once per machine, dev-only
+python3 -m mypy verification/
+pre-commit run mypy --all-files            # the hook itself
+```
+
+Settings (`[tool.mypy]`, pinned exactly by
+`verification/test_precommit_config.py`): `python_version = "3.13"`
+(the pinned verification interpreter), `check_untyped_defs = true`
+(test-helper and stub-factory bodies are checked, not only annotated
+definitions), and `ignore_missing_imports = true` — scoped to the
+import boundary only, because the pinned scientific stack ships no
+usable stubs for parts of itself (pandas/scipy stub packages are
+separate pins; statsmodels/scikit-learn carry no `py.typed` marker)
+and the hook environment has none of the stack installed. The
+harness's own signatures, annotations and bodies are fully checked
+in both environments; no stub packages were added to any pin. The
+introductory probe found 5 errors in the gate scripts (the
+heterogeneous `dataset` dicts and the int/`None` `seed` in
+`generate_fixtures.py`), 10 across `verification/` in annotated
+code, and 21 with untyped bodies checked; all are fixed at their
+boundaries (the dataset dicts are now a `FixtureDataset` TypedDict
+with `seed: int | None` — re-recording the Python coverage baseline
+in the same change, +19 statements in `generate_fixtures.py`, 0
+branches, still 100% — plus per-branch variable renames and
+explicit narrowing in the test helpers), with no per-site
+suppression comments anywhere in the harness (pinned by test). Fixture regeneration was
+proved byte-identical after the fix: regenerating into a scratch
+directory diffed empty against both the pre-change scratch
+regeneration and the committed fixtures (same-day `generated_on`).
+
 ## JavaScript coverage (manual, local only)
 
 The two production JavaScript sources — the demo logic/glue
@@ -584,6 +629,7 @@ the golden tests themselves and is not re-aggregated into the report.
 | `python3 -m pytest verification/test_dependency_audit.py -q` | Audit wrapper logic offline: pinned-version/doc agreement, pre-push wiring, allowlist schema, end-to-end against stub `cargo`/`pip-audit` (clean/vulnerable/mismatched/missing paths) | <1 s |
 | `python3 verification/python_coverage_audit.py --compare docs/python-coverage-baseline.json` | Python gate-script line- and branch-coverage (manual audit only; pinned dev-only coverage.py `--branch`, not in `requirements-verification.txt`/Docker `verify`; subprocess runs measured via `COVERAGE_PROCESS_START`) | seconds |
 | `python3 -m pytest verification/test_python_coverage_audit.py -q` | Python-coverage audit static pins: baseline/report/command consistency, manual-only/dev-only wiring, wrapper helpers with stubbed `subprocess` | <1 s |
+| `python3 -m mypy verification/` (pinned `mypy==1.18.2`; also the fast `mypy` pre-commit hook) | Static type check of the whole harness (`[tool.mypy]`: py313, `ignore_missing_imports`, `check_untyped_defs`; dev-only, not in `requirements-verification.txt`/Docker `verify`, no CI/CD) | seconds |
 | `./demo/build.sh && python3 verification/javascript_coverage_audit.py --compare docs/javascript-coverage-baseline.json` | JavaScript line/branch coverage of `demo.js` + checker (manual audit only; Node >= 20 stdlib `NODE_V8_COVERAGE` union, built web package required) | seconds |
 | `python3 -m pytest verification/test_javascript_coverage_audit.py -q` | JavaScript-coverage audit static pins: baseline/report/command consistency, manual-only wiring, V8 summarising helpers with stubbed subprocesses | <1 s |
 | `python3 -m pytest verification/test_smoke_check.py -q` | Docker `verify` smoke check offline: stubbed stack imports (versions/`unknown`/failure), missing/incomplete/complete WASM package, `main()` paths, `--help` entry | <1 s |
@@ -595,7 +641,9 @@ the golden tests themselves and is not re-aggregated into the report.
 | `.venv-verification/bin/python verification/generate_fixtures.py --accept-new-upstream-data` | Explicit opt-in regeneration accepting new upstream data (warns per new hash; update `EXPECTED_CSV_SHA256`, parity report, and `NOTICE` in the same change) | a few seconds |
 
 The fast `cargo-test` pre-commit hook already runs the native golden
-tests, and the fast `node-check-demo-test` hook syntax-checks each
+tests, the fast `mypy` hook type-checks the changed harness files
+(pinned `mypy==1.18.2`, local only — see *Python type checking*
+above), and the fast `node-check-demo-test` hook syntax-checks each
 changed JS/CJS/MJS file (`node verification/check_javascript.mjs`,
 Node >= 20 standard library only) and runs the demo pure-logic suite
 (`node --test demo/demo.test.mjs`) whenever JS files change; the

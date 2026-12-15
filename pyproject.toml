@@ -38,6 +38,33 @@ select = ["E4", "E7", "E9", "F", "B", "UP", "I", "S"]
 # likewise carry per-site noqa instead of a blanket S603 ignore.
 "verification/test_*.py" = ["S101"]
 
+# mypy configuration for the same harness (verification/).
+#
+# mypy is a pinned, local-only development tool like Ruff: the version
+# is pinned by the `rev:` of the mirrors-mypy pre-commit hook in
+# .pre-commit-config.yaml (v1.18.2, i.e. mypy==1.18.2 -- bump the two
+# together, with the docs, deliberately), and it is deliberately NOT
+# in requirements-verification.txt and NOT in the Docker `verify`
+# image. There is no CI/CD: it runs only via the fast pre-commit
+# hook on a developer's machine (or the manual host command
+# `python3 -m mypy verification/` with the pinned version installed).
+[tool.mypy]
+# Match the pinned verification interpreter (CPython 3.13.5).
+python_version = "3.13"
+# The pinned scientific stack ships no usable stubs for parts of
+# itself (pandas/scipy have separate stub packages; statsmodels and
+# scikit-learn carry no py.typed marker), and the pre-commit hook's
+# isolated environment has none of the stack installed at all.
+# Missing third-party imports are therefore ignored at the import
+# boundary -- the harness's own annotations, signatures and bodies
+# are still fully checked, and no stub packages are added to any pin.
+ignore_missing_imports = true
+# Check untyped function bodies too (test helpers and stub factories
+# included), not only annotated definitions: the probe that
+# introduced this gate found 10 errors in annotated code and 21
+# with untyped bodies checked, and both sets are fixed.
+check_untyped_defs = true
+
 [tool.pytest.ini_options]
 # Surface unexpected warnings as errors instead of letting them scroll
 # past in a summary (the failure that mattered here was statsmodels'

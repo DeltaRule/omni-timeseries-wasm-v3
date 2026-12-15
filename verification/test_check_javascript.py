@@ -42,6 +42,7 @@ def node_or_skip() -> str:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed; JavaScript checks need Node >= 20")
+    assert node is not None  # pytest.skip raises; keep the narrowing explicit
     version = subprocess.run(  # noqa: S603 - test runs shutil.which-resolved node with a fixed argv list; no shell
         [node, "--version"], capture_output=True, text=True, timeout=30, check=False
     ).stdout.strip()
