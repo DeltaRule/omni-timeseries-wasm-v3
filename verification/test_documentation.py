@@ -256,6 +256,46 @@ def test_unsupported_features_and_deviations_are_explicit():
         assert library in api, f"api-reference deviations missing: {library}"
 
 
+def test_api_reference_section5_matches_calendar_exports():
+    # Regression guard (review feedback on the calendar ticket): the
+    # §5 "unsupported" list previously stated that no timezone /
+    # calendar / frequency handling existed at all and that
+    # ``upsample_series_linear`` was the only interpolating export,
+    # contradicting the §2.7/§10.4 calendar exports. Pin the corrected
+    # supported-set wording instead, so the normative list cannot
+    # drift back to the stale blanket denial.
+    api = collapsed(API_REFERENCE)
+    assert "## 5. Unsupported features (explicit)" in api
+    section5 = api.split("## 5. Unsupported features (explicit)", 1)[1].split(
+        "## 6. Known deviations", 1
+    )[0]
+    for phrase in [
+        "No general timezone database",
+        "supported zone set",
+        "UNKNOWN_TIME_ZONE",
+        "INVALID_DATE_TIME",
+        "no holidays or custom weekmask",
+        "infer_frequency_series",
+        "IRREGULAR_FREQUENCY",
+        "never a guessed label",
+        "has_regular_grid_series",
+        "resample_onto_inferred_grid_series",
+    ]:
+        assert phrase in section5, f"api-reference §5 missing: {phrase!r}"
+    for stale in [
+        "No timezone, calendar, DST, leap-second, business-day, or "
+        "date-string handling",
+        "epoch-ms `i64` only, no frequency inference",
+        "no interpolation except the explicit `upsample_series_linear`",
+        "The **only** interpolating export",
+    ]:
+        assert stale not in api, f"api-reference still states stale claim: {stale!r}"
+    contract = collapsed(DATA_CONTRACT)
+    assert "**only** interpolating operation" not in contract, (
+        "data-contract §8 still claims a single interpolating operation"
+    )
+
+
 def test_real_data_sources_and_licences_are_recorded():
     fixture_ids = {
         "air_passengers",

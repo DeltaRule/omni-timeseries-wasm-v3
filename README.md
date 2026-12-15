@@ -828,7 +828,9 @@ The load-bearing ones:
   of statsmodels truncation/coercion; ADF lag/regression are always
   explicit (no `autolag="AIC"`), singular/perfect fits error instead
   of pseudo-inverse fallbacks; seasonal-decomposition NaN edges are
-  omitted (finite outputs) and the period is never inferred.
+  omitted (finite outputs) and that export never infers/auto-fills
+  its explicit period (inference is the separate explicit
+  `infer_frequency_series` call).
 - **Feature prefixes omit incomplete rows** rather than NaN padding;
   feature-selection ranking ties break deterministically by lower
   index (scikit-learn `SelectKBest` ties are unspecified), constant

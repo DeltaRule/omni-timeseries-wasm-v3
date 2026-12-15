@@ -233,9 +233,13 @@ in each bucket:
 ### 8.2 Upsample = interpolate only when explicitly requested
 
 `upsample_series_linear(ts, values, grid_start_ms, grid_end_ms,
-grid_step_ms, max_gap_ms)` is the **only** interpolating operation in
-the crate. Calling it is the explicit request; no other function,
-default, or option interpolates, fills, or extrapolates. Grid points
+grid_step_ms, max_gap_ms)` is an explicit interpolating operation in
+the crate — together with the §10.4
+`resample_onto_inferred_grid_series` `"interpolate"` mode, which
+reuses these rules verbatim on its inferred lattice, the only kind
+of interpolating operation offered. Calling either is the explicit
+request; no other function, default, or option interpolates, fills,
+or extrapolates. Grid points
 are `grid_start_ms + k·grid_step_ms < grid_end_ms` (half-open grid).
 
 - **No extrapolation.** Any grid point outside `[first, last]` errors
@@ -264,13 +268,14 @@ are `grid_start_ms + k·grid_step_ms < grid_end_ms` (half-open grid).
 
 ### 8.3 Never silently invent data
 
-Downsampling aggregates, upsampling (only §8.2) interpolates between
+Downsampling aggregates, upsampling (explicit §8.2, or the §10.4
+inferred-grid `"interpolate"` mode reusing §8.2) interpolates between
 observed endpoints, and everything else — summaries, counts, gap
 diagnostics, rolling means — computes solely from observed samples.
 No operation forward-fills, back-fills, zero-fills, repeats the last
 value, or otherwise creates a sample at a timestamp where none was
 observed, except for the explicitly requested linear interpolation
-grid of §8.2.
+grids of §8.2 and §10.4.
 
 ## 9. Finite outputs, division by zero, overflow
 

@@ -20,6 +20,7 @@ data contract wins and this file is the next authority.
 | Window/bucket/grid bounds, durations | `i64` (`bigint` in JS) | `bigint` | Epoch-ms bounds, or a **duration in ms** (`window_ms`, `bucket_ms`, `grid_step_ms`, `max_gap_ms`, `threshold_ms`). |
 | Counts (lags, periods, orders, horizons, features) | `u32` (`number` in JS) | `number` | **Observations/steps**, never milliseconds (analytics/features/prediction). |
 | Options | `&str` | `string` | Trimmed, case-sensitive; no empty-string default except `placeholder_summary` (`""` = `"summary"`). |
+| Zone / ISO text (§2.7 only) | `&str` | `string` | `zone`: trimmed, case-sensitive, supported set only (§2.7); ISO text: the documented subset parsed to epoch-ms (§2.7). The pre-existing exports (§§2.1–2.6) take neither. |
 
 Rules that apply to every export (contract §§1–9):
 
@@ -40,13 +41,21 @@ Rules that apply to every export (contract §§1–9):
   and never filled. Downsampling errors atomically on any empty
   bucket; interpolating across a gap larger than `max_gap_ms` errors;
   nothing extrapolates. Observation-order statistics (lags, periods,
-  FFT, forecasts) operate on the rows as given and do not detect or
-  bridge gaps.
+  FFT, forecasts) operate on the rows as given and neither detect nor
+  bridge gaps internally. The regular-grid assumption those exports
+  rely on is made explicit only by the separate §2.7 calendar
+  exports: `has_regular_grid_series` is the gate and
+  `resample_onto_inferred_grid_series` the explicit remedy — the
+  observation-order exports themselves keep their signatures and
+  behaviour unchanged (contract §10.4).
 - **Outputs:** flat arrays/strings/numbers only (internal types stay
   private). Every float output is finite or the whole call errors
-  atomically. Resampled/forecast timestamps are **not** returned:
-  bucket/grid/forecast alignment is a deterministic function of the
-  arguments (see per-export rows), so JS callers reconstruct it.
+  atomically. Resampled/forecast timestamps are **not** returned by
+  the resampling/forecast exports: bucket/grid/forecast alignment is
+  a deterministic function of the arguments (see per-export rows), so
+  JS callers reconstruct it. The one timestamp-returning calendar
+  export is `business_day_grid_series` (§2.7), whose zone-local
+  midnights are the output itself (`BigInt64Array`).
 - **Size caps (checked before allocating):** 1,000,000 resampled
   points (`MAX_RESAMPLED_POINTS`), design entries
   (`MAX_DESIGN_ENTRIES`), feature entries (`MAX_FEATURE_ENTRIES`),
@@ -165,7 +174,7 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `count_gaps_over_ms(ts, threshold_ms)` | timestamps + `threshold_ms >= 0` (ms) | `number` | Counts gaps **strictly greater** than the threshold; single point → `0` |
 | `rolling_mean_series(ts, values, window_ms)` | series + duration `window_ms > 0` (ms) | `Float64Array`, one mean per sample | Trailing `(t-window_ms, t]` **time** window (never count-based); a sample exactly `window_ms` before the anchor is excluded |
 | `downsample_series(ts, values, start_ms, end_ms, bucket_ms, aggregation)` | series + `[start, end)` + `bucket_ms > 0` + `"mean"\|"sum"\|"min"\|"max"\|"count"` | `Float64Array`, one aggregate per bucket | Buckets `[start+k·bucket, start+(k+1)·bucket)` (last truncated), labelled by bucket start; boundary sample joins the bucket starting there; **any empty bucket errors the whole call** (never NaN/skipped); aggregates observed samples only, never interpolates |
-| `upsample_series_linear(ts, values, grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms)` | series + grid + `grid_step_ms > 0` + `max_gap_ms >= 0` (ms) | `Float64Array`, one value per grid point `grid_start + k·step < grid_end` | The **only** interpolating export (explicit call = opt-in); exact samples returned unchanged; grid points outside `[first, last]` error (no extrapolation); bracketing gap `> max_gap_ms` errors (no bridging); atomic |
+| `upsample_series_linear(ts, values, grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms)` | series + grid + `grid_step_ms > 0` + `max_gap_ms >= 0` (ms) | `Float64Array`, one value per grid point `grid_start + k·step < grid_end` | An explicit interpolating export (calling it is the opt-in; the other interpolating export is `resample_onto_inferred_grid_series` with mode `"interpolate"`, §2.7, reusing these gap rules); exact samples returned unchanged; grid points outside `[first, last]` error (no extrapolation); bracketing gap `> max_gap_ms` errors (no bridging); atomic |
 
 ### 2.3 Analytics exports (lags/periods count observations, contract §10.1)
 
@@ -424,13 +433,36 @@ needs a contract change first.
 
 **Time axis / input handling**
 
-- No timezone, calendar, DST, leap-second, business-day, or
-  date-string handling; epoch-ms `i64` only, no frequency inference
-  from spacing, no regular-grid assumption for observation-order
-  statistics. Callers supply one row per expected sample.
+- No general timezone database, historical DST rules, holiday
+  calendars, or leap-second representation. Calendar/timezone-aware
+  handling exists only in the explicit §2.7 exports, over the
+  supported zone set (`"UTC"`/`"Z"`, fixed offsets,
+  `"America/New_York"` 2007–2099, `"Europe/London"` 1996–2099):
+  other IANA names error `UNKNOWN_TIME_ZONE`, years outside a DST
+  zone's era error `INVALID_DATE_TIME`, ambiguous (fall-back) and
+  nonexistent (spring-forward) local wall times error rather than
+  guess a fold/shift, and a leap second (`:60`) errors
+  `INVALID_DATE_TIME` rather than being smeared or clamped. ISO
+  date-string parsing/formatting is limited to the documented §2.7
+  subset (four-digit years, millisecond resolution). Business-day
+  grids use a Monday–Friday mask only — no holidays or custom
+  weekmask (filter the returned grid upstream if a holiday calendar
+  applies).
+- No calendar arithmetic, frequency inference, or regular-grid
+  enforcement inside the pre-existing epoch-ms exports (§§2.1–2.6):
+  they keep their signatures and defaults, infer no bucket/step/
+  window/period, and the observation-order statistics consume the
+  rows as given. Frequency inference exists only as the explicit
+  §2.7 call `infer_frequency_series` (complete patterns only;
+  otherwise `IRREGULAR_FREQUENCY`, never a guessed label), and the
+  regular-grid assumption is enforced only by explicitly calling
+  `has_regular_grid_series` or resampling onto the inferred grid
+  (§2.7) first. Callers who rely on one row per expected sample
+  must gate or resample explicitly.
 - No NaN-as-missing, no imputation of any kind (no forward/back/zero
-  fill, no interpolation except the explicit
-  `upsample_series_linear`, no extrapolation in any export).
+  fill, no interpolation except the explicit linear
+  `upsample_series_linear` and `resample_onto_inferred_grid_series`
+  with mode `"interpolate"` (§2.7), no extrapolation in any export).
 - No deduplication, sorting, merging/joining/concatenation/alignment
   of multiple series. (Resampling onto an inferred grid *is*
   supported as the explicit §10.4 export.) One series
@@ -438,8 +470,8 @@ needs a contract change first.
   `feature_selection_series`).
 - No count-based rolling windows, no centred/forward rolling windows,
   no exponential-weighted rolling: rolling is trailing time windows
-  in ms only. No interpolation kinds besides linear (no
-  nearest/step/cubic/spline/polynomial).
+  in ms only. No interpolation kinds besides linear in either
+  interpolating export (no nearest/step/cubic/spline/polynomial).
 
 **Statistics / features**
 
@@ -453,8 +485,10 @@ needs a contract change first.
 - Seasonal decomposition: centred two-sided filter only (no one-sided
   filter, no `extrapolate_trend`), period never auto-filled from an
   inferred frequency (`seasonal_decompose_series` still takes an explicit period), models additive/multiplicative only.
-- Features: contiguous past-only lags `1..=max_lag` only (no lead/
-  future features, no calendar/time features, no scaling/encoding);
+- Features (the §2.4 feature exports): contiguous past-only lags
+  `1..=max_lag` only (no lead/future features, no
+  calendar/time-derived features — the §2.7 calendar exports are not
+  features — no scaling/encoding);
   the rolling-feature column set is fixed (no custom window
   statistics); FFT is the raw periodogram's single dominant non-DC
   bin only (no Welch/spectrogram, no window functions, no normalised
@@ -478,9 +512,12 @@ needs a contract change first.
   recursive) AR strategies. AR is conditional-OLS AR(p) only — no
   MA/ARMA/ARIMA/SARIMA/state-space/VAR/ETS model selection, no
   integrated/differenced ARIMA fitting inside the export.
-- No forecasts for series containing gaps-as-missing rows: missing
-  samples must be handled by the caller before fitting (observation-
-  order models simply consume the rows given).
+- No gap detection or filling inside the forecast exports: they fit
+  the rows as given in observation order, so a gaps-as-missing
+  training slice silently compresses time unless the caller first
+  gates it with `has_regular_grid_series` or resamples onto the
+  inferred grid (§2.7). Missing samples are explicit caller
+  preprocessing, never a forecast-internal fill.
 
 ## 6. Known deviations from SciPy / statsmodels / scikit-learn / pandas
 
@@ -497,7 +534,7 @@ options so every output is finite and reproducible:
 | Rolling | Time-based `(t-w, t]` only, population std → pandas count-based `rolling(N)`, sample `ddof=1` std (NaN for 1-observation windows) |
 | ACF/PACF domains | `max_lag=0 → [1.0]`; oversized lags error → statsmodels truncates `nlags >= n`, coerces PACF `nlags=0` to 1, pseudo-inverts constant inputs |
 | ADF | Explicit lag/regression, QR solve, singular/perfect fits error → statsmodels defaults to `autolag="AIC"` with inferred `maxlag`, OLS pseudo-inverse fallbacks |
-| Seasonal decomposition | NaN filter edges omitted (documented start offset), period never inferred, no one-sided/`extrapolate_trend` options → statsmodels reports NaN edges, infers period from index frequency, offers those options |
+| Seasonal decomposition | NaN filter edges omitted (documented start offset), `seasonal_decompose_series` never infers/auto-fills its explicit period (inference is the separate explicit `infer_frequency_series` call, §2.7), no one-sided/`extrapolate_trend` options → statsmodels reports NaN edges, infers period from index frequency, offers those options |
 | Lag/difference prefixes | Incomplete rows omitted, every value finite → pandas `shift`/`diff` keep NaN prefixes |
 | Dominant FFT | Fixed raw-power scaling, DC exclusion, smallest-bin ties; constant series errors → NumPy/SciPy users choose normalisation/DC/ties; constant input gives an all-zero spectrum |
 | Feature-selection ranking | Deterministic criterion-descending order, ties to lower index → scikit-learn `SelectKBest` tie handling via `argpartition` is unspecified |
@@ -506,7 +543,7 @@ options so every output is finite and reproducible:
 | Holt-Winters initial seasonals | First-period indices only (two-period-means trend) → statsmodels heuristic averages up to five cycles under a centred moving average |
 | AR estimation | Conditional OLS (`AutoReg`'s estimator), exact at 1e-6 → `ARIMA(p,0,0)` Kalman-filter MLE over all observations (train RMSE within 0.2% on golden splits, 24-step forecasts up to 7.8% apart — metric comparability, not parity) |
 | Forecast metric windows / MAPE | Per-model documented fitted windows; zero actual errors the call → statsmodels returns length-`n` `fittedvalues` (incl. trivial initial-state rows); library MAPE recipes produce inf/NaN at zero actuals |
-| Labelled results | Flat arrays with contractual alignment; timestamps reconstructed by the caller → pandas/statsmodels return labelled `Series`/`DataFrame` carrying the index |
+| Labelled results | Flat arrays with contractual alignment; resampled/forecast timestamps reconstructed by the caller (exception: `business_day_grid_series` returns its grid timestamps, §2.7) → pandas/statsmodels return labelled `Series`/`DataFrame` carrying the index |
 | Calendar/frequency inference | Explicit `zone` argument, supported-set-only DST rules with era bounds, complete-pattern inference or `IRREGULAR_FREQUENCY` error, Monday-Friday-only business mask, leap-second `:60` rejected → pandas resolves any IANA zone from tzdata, infers freq returning `None` (no error), and `CustomBusinessDay` accepts holidays/weekmasks |
 
 ## 7. Verification results (summary)

@@ -430,7 +430,9 @@ then pass cleanly — that is the check that the pin update landed.
 
 `<id>.csv` — header `timestamp_ms,value`, one observation per line,
 strictly increasing epoch-ms timestamps (period starts; month/year
-lengths vary in ms, and the crate never infers a cadence). Values are
+lengths vary in ms, and the pre-existing epoch-ms exports never
+infer a cadence — the §10.4 calendar exports do so only when
+explicitly called). Values are
 written exactly (integers plain, otherwise shortest round-trip repr).
 
 `<id>.json` — `schema_version: 1` plus:
