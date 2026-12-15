@@ -327,13 +327,21 @@ function assertInitialRender(getById, { wasmBytes, expectShaFallback }) {
   }
 
   // Deliberately invalid calls: every row caught from the real WASM
-  // boundary (the stub-based Node tests cannot prove these messages).
+  // boundary (the stub-based Node tests cannot prove these messages),
+  // each surfacing its stable `[CODE]` prefix parsed into column 2.
   const errors = tableRows(getById("error-body"));
   assert.equal(errors.length, 5);
   assert.ok(
-    errors.every((row) => !row[1].startsWith("UNEXPECTED SUCCESS")),
+    errors.every((row) => !row[2].startsWith("UNEXPECTED SUCCESS")),
     `an invalid call unexpectedly succeeded: ${JSON.stringify(errors)}`,
   );
+  const expectedCodes = [
+    "EMPTY_INPUT",
+    "DUPLICATE_TIMESTAMP",
+    "NON_FINITE_VALUE",
+    "UNKNOWN_SELECTION_METHOD",
+    "INVALID_HORIZON",
+  ];
   const expectedMessages = [
     /empty input: at least one sample is required/,
     /duplicate timestamp 1000 at index 1/,
@@ -342,7 +350,14 @@ function assertInitialRender(getById, { wasmBytes, expectShaFallback }) {
     /invalid horizon 0/,
   ];
   errors.forEach((row, i) => {
-    assert.match(row[1], expectedMessages[i], `error row ${i}: ${row[0]}`);
+    assert.equal(row.length, 3, `error row ${i}: ${row[0]}`);
+    assert.equal(row[1], expectedCodes[i], `error row ${i}: ${row[0]}`);
+    assert.match(row[2], expectedMessages[i], `error row ${i}: ${row[0]}`);
+    // The message cell itself still carries the `[CODE] ` prefix verbatim.
+    assert.ok(
+      row[2].startsWith(`[${expectedCodes[i]}] `),
+      `error row ${i} message lacks its prefix: ${row[2]}`,
+    );
   });
 
   assert.equal(getById("run-error").hidden, true);
@@ -399,7 +414,7 @@ function assertInteractionPaths(getById) {
   assert.equal(getById("run-error").hidden, false);
   assert.match(
     getById("run-error").textContent,
-    /^Run failed \(the page is still alive\): unknown selection method "kendall"/,
+    /^Run failed \(the page is still alive\): \[UNKNOWN_SELECTION_METHOD\] unknown selection method "kendall"/,
   );
 
   getById("feature-method").value = "pearson";

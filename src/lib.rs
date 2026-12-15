@@ -73,6 +73,18 @@
 //! * Deterministic validation order: series structure (length, emptiness,
 //!   timestamp order, finite values), then scalar parameters, then
 //!   per-window/range computation.
+//! * Stable machine-readable error codes: every fallible export throws
+//!   a JS string of the form `[CODE] <message>`, where `CODE` is the
+//!   single-source `SeriesError::code()` for the variant (one unique,
+//!   never-reused code per variant; see `docs/api-reference.md` §1.1
+//!   for the variant → code → remediation table) and `<message>` is the
+//!   human `Display` text verbatim. JS callers branch on the code
+//!   (e.g. retryable budget codes vs fixable input codes) instead of
+//!   substring-matching prose; the prose remains a substring after the
+//!   prefix so existing substring matching keeps working. A prefix was
+//!   chosen over a `js_sys::Error` with a `code` property so the thrown
+//!   value stays a plain string and `wasm-bindgen` remains the only
+//!   runtime dependency.
 //!
 //! Boundary shapes (see README.md "Exported API" for the JS view):
 //! timestamps are `&[i64]` UTC epoch milliseconds (`bigint[]` /
@@ -676,14 +688,92 @@ impl fmt::Display for SeriesError {
     }
 }
 
+impl SeriesError {
+    /// Stable, machine-readable code for this error variant.
+    ///
+    /// One code per variant, defined here as the single source of truth
+    /// and never changed or reused for a different meaning (a new
+    /// variant gets a new code). JS callers branch on this code —
+    /// e.g. `TOO_MUCH_WORK` (reduce/split the input and retry) versus
+    /// the fixable-input codes (do not retry unchanged) — instead of
+    /// substring-matching the human message. The full
+    /// variant → code → meaning/remediation table is in
+    /// `docs/api-reference.md` §1.1.
+    fn code(&self) -> &'static str {
+        match self {
+            Self::EmptyInput => "EMPTY_INPUT",
+            Self::LengthMismatch { .. } => "LENGTH_MISMATCH",
+            Self::NonFiniteValue { .. } => "NON_FINITE_VALUE",
+            Self::NonFiniteResult => "NON_FINITE_RESULT",
+            Self::DuplicateTimestamp { .. } => "DUPLICATE_TIMESTAMP",
+            Self::UnsortedTimestamp { .. } => "UNSORTED_TIMESTAMP",
+            Self::UnknownOption(_) => "UNKNOWN_OPTION",
+            Self::UnknownAggregation(_) => "UNKNOWN_AGGREGATION",
+            Self::InvalidWindow { .. } => "INVALID_WINDOW",
+            Self::InvalidBucketWidth { .. } => "INVALID_BUCKET_WIDTH",
+            Self::InvalidStep { .. } => "INVALID_STEP",
+            Self::InvalidMaxGap { .. } => "INVALID_MAX_GAP",
+            Self::InvalidRollingWindow { .. } => "INVALID_ROLLING_WINDOW",
+            Self::InvalidGapThreshold { .. } => "INVALID_GAP_THRESHOLD",
+            Self::EmptyWindow { .. } => "EMPTY_WINDOW",
+            Self::EmptyBucket { .. } => "EMPTY_BUCKET",
+            Self::GridPointOutOfRange { .. } => "GRID_POINT_OUT_OF_RANGE",
+            Self::GapTooLarge { .. } => "GAP_TOO_LARGE",
+            Self::ZeroDivisor => "ZERO_DIVISOR",
+            Self::ZeroDuration => "ZERO_DURATION",
+            Self::ArithmeticOverflow => "ARITHMETIC_OVERFLOW",
+            Self::TooManyPoints { .. } => "TOO_MANY_POINTS",
+            Self::CountOutOfRange { .. } => "COUNT_OUT_OF_RANGE",
+            Self::UnknownRegression(_) => "UNKNOWN_REGRESSION",
+            Self::UnknownSeasonalModel(_) => "UNKNOWN_SEASONAL_MODEL",
+            Self::ZeroVariance => "ZERO_VARIANCE",
+            Self::LagTooLarge { .. } => "LAG_TOO_LARGE",
+            Self::InvalidPeriod { .. } => "INVALID_PERIOD",
+            Self::InsufficientObservations { .. } => "INSUFFICIENT_OBSERVATIONS",
+            Self::SingularDesign => "SINGULAR_DESIGN",
+            Self::ZeroResidualVariance => "ZERO_RESIDUAL_VARIANCE",
+            Self::NonPositiveValue { .. } => "NON_POSITIVE_VALUE",
+            Self::DesignTooLarge { .. } => "DESIGN_TOO_LARGE",
+            Self::InvalidLag { .. } => "INVALID_LAG",
+            Self::UnknownSelectionMethod(_) => "UNKNOWN_SELECTION_METHOD",
+            Self::InvalidFeatureShape { .. } => "INVALID_FEATURE_SHAPE",
+            Self::InsufficientSamples { .. } => "INSUFFICIENT_SAMPLES",
+            Self::TooManyFeatures { .. } => "TOO_MANY_FEATURES",
+            Self::InvalidHorizon { .. } => "INVALID_HORIZON",
+            Self::TooManyForecasts { .. } => "TOO_MANY_FORECASTS",
+            Self::InvalidOrder { .. } => "INVALID_ORDER",
+            Self::InvalidForecastPeriod { .. } => "INVALID_FORECAST_PERIOD",
+            Self::ZeroActualValue { .. } => "ZERO_ACTUAL_VALUE",
+            Self::TooMuchWork { .. } => "TOO_MUCH_WORK",
+        }
+    }
+
+    /// The message thrown to JS: `[CODE] ` followed by the `Display`
+    /// message verbatim.
+    ///
+    /// The human message is preserved exactly as a substring (after
+    /// the prefix), so existing substring/`RegExp` matching on the
+    /// message keeps working; only the leading `[CODE] ` is new. JS
+    /// parses the code from the prefix (`/^\[([A-Z_]+)\] /`) and
+    /// branches on it without touching the prose. A documented prefix
+    /// was chosen over a `js_sys::Error` carrying a `code` property
+    /// because it keeps the thrown value a plain string (the shape
+    /// every existing JS caller already catches and stringifies) and
+    /// adds no `js-sys` runtime dependency — `wasm-bindgen` remains
+    /// the only runtime dependency.
+    fn boundary_message(&self) -> String {
+        format!("[{}] {}", self.code(), self)
+    }
+}
+
 impl std::error::Error for SeriesError {}
 
 /// Map an internal error to the JS value thrown at the boundary.
 ///
 /// This is the single place where internal errors cross into JS, so no
 /// boundary function needs to format (or panic on) its own errors.
-fn to_js_value<E: fmt::Display>(error: E) -> JsValue {
-    JsValue::from_str(&error.to_string())
+fn to_js_value(error: SeriesError) -> JsValue {
+    JsValue::from_str(&error.boundary_message())
 }
 
 /// Placeholder summary modes selectable through the `&str` options input.
@@ -5872,6 +5962,242 @@ mod tests {
         .contains("too many feature entries: 11 requested, limit is 10"));
     }
 
+    #[test]
+    fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
+        // One representative per SeriesError variant, with its stable
+        // code (docs/api-reference.md §1.1). Adding a variant without
+        // a code() arm fails to compile; adding one without a row here
+        // (and in the docs table) fails this count/uniqueness check
+        // together with the static guard in
+        // verification/test_wasm_boundary.py.
+        let cases: &[(SeriesError, &str)] = &[
+            (SeriesError::EmptyInput, "EMPTY_INPUT"),
+            (
+                SeriesError::LengthMismatch {
+                    timestamps: 2,
+                    values: 1,
+                },
+                "LENGTH_MISMATCH",
+            ),
+            (SeriesError::NonFiniteValue { index: 7 }, "NON_FINITE_VALUE"),
+            (SeriesError::NonFiniteResult, "NON_FINITE_RESULT"),
+            (
+                SeriesError::DuplicateTimestamp {
+                    index: 1,
+                    timestamp_ms: 9,
+                },
+                "DUPLICATE_TIMESTAMP",
+            ),
+            (
+                SeriesError::UnsortedTimestamp {
+                    index: 2,
+                    previous_ms: 9,
+                    current_ms: 1,
+                },
+                "UNSORTED_TIMESTAMP",
+            ),
+            (
+                SeriesError::UnknownOption("median".to_owned()),
+                "UNKNOWN_OPTION",
+            ),
+            (
+                SeriesError::UnknownAggregation("median".to_owned()),
+                "UNKNOWN_AGGREGATION",
+            ),
+            (
+                SeriesError::InvalidWindow {
+                    start_ms: 5,
+                    end_ms: 5,
+                },
+                "INVALID_WINDOW",
+            ),
+            (
+                SeriesError::InvalidBucketWidth { bucket_ms: 0 },
+                "INVALID_BUCKET_WIDTH",
+            ),
+            (SeriesError::InvalidStep { step_ms: 0 }, "INVALID_STEP"),
+            (
+                SeriesError::InvalidMaxGap { max_gap_ms: -1 },
+                "INVALID_MAX_GAP",
+            ),
+            (
+                SeriesError::InvalidRollingWindow { window_ms: 0 },
+                "INVALID_ROLLING_WINDOW",
+            ),
+            (
+                SeriesError::InvalidGapThreshold { threshold_ms: -1 },
+                "INVALID_GAP_THRESHOLD",
+            ),
+            (
+                SeriesError::EmptyWindow {
+                    start_ms: 10,
+                    end_ms: 20,
+                },
+                "EMPTY_WINDOW",
+            ),
+            (
+                SeriesError::EmptyBucket {
+                    index: 3,
+                    start_ms: 10,
+                    end_ms: 20,
+                },
+                "EMPTY_BUCKET",
+            ),
+            (
+                SeriesError::GridPointOutOfRange {
+                    timestamp_ms: 30,
+                    first_ms: 10,
+                    last_ms: 20,
+                },
+                "GRID_POINT_OUT_OF_RANGE",
+            ),
+            (
+                SeriesError::GapTooLarge {
+                    index: 2,
+                    gap_ms: 5_000,
+                    max_gap_ms: 1_000,
+                },
+                "GAP_TOO_LARGE",
+            ),
+            (SeriesError::ZeroDivisor, "ZERO_DIVISOR"),
+            (SeriesError::ZeroDuration, "ZERO_DURATION"),
+            (SeriesError::ArithmeticOverflow, "ARITHMETIC_OVERFLOW"),
+            (
+                SeriesError::TooManyPoints {
+                    count: 2_000_000,
+                    limit: MAX_RESAMPLED_POINTS,
+                },
+                "TOO_MANY_POINTS",
+            ),
+            (
+                SeriesError::CountOutOfRange { count: 5 },
+                "COUNT_OUT_OF_RANGE",
+            ),
+            (
+                SeriesError::UnknownRegression("C".to_owned()),
+                "UNKNOWN_REGRESSION",
+            ),
+            (
+                SeriesError::UnknownSeasonalModel("geometric".to_owned()),
+                "UNKNOWN_SEASONAL_MODEL",
+            ),
+            (SeriesError::ZeroVariance, "ZERO_VARIANCE"),
+            (
+                SeriesError::LagTooLarge {
+                    max_lag: 10,
+                    max_allowed: 9,
+                },
+                "LAG_TOO_LARGE",
+            ),
+            (
+                SeriesError::InvalidPeriod {
+                    period: 6,
+                    observations: 10,
+                },
+                "INVALID_PERIOD",
+            ),
+            (
+                SeriesError::InsufficientObservations {
+                    observations: 2,
+                    parameters: 5,
+                },
+                "INSUFFICIENT_OBSERVATIONS",
+            ),
+            (SeriesError::SingularDesign, "SINGULAR_DESIGN"),
+            (SeriesError::ZeroResidualVariance, "ZERO_RESIDUAL_VARIANCE"),
+            (
+                SeriesError::NonPositiveValue { index: 3 },
+                "NON_POSITIVE_VALUE",
+            ),
+            (
+                SeriesError::DesignTooLarge {
+                    entries: 2_000_000,
+                    limit: MAX_DESIGN_ENTRIES,
+                },
+                "DESIGN_TOO_LARGE",
+            ),
+            (SeriesError::InvalidLag { lag: 0 }, "INVALID_LAG"),
+            (
+                SeriesError::UnknownSelectionMethod("kendall".to_owned()),
+                "UNKNOWN_SELECTION_METHOD",
+            ),
+            (
+                SeriesError::InvalidFeatureShape {
+                    entries: 2,
+                    rows: 3,
+                    n_features: 2,
+                },
+                "INVALID_FEATURE_SHAPE",
+            ),
+            (
+                SeriesError::InsufficientSamples {
+                    required: 2,
+                    actual: 1,
+                },
+                "INSUFFICIENT_SAMPLES",
+            ),
+            (
+                SeriesError::TooManyFeatures {
+                    count: 11,
+                    limit: 10,
+                },
+                "TOO_MANY_FEATURES",
+            ),
+            (
+                SeriesError::InvalidHorizon { horizon: 0 },
+                "INVALID_HORIZON",
+            ),
+            (
+                SeriesError::TooManyForecasts {
+                    horizon: 2_000_000,
+                    limit: MAX_FORECAST_POINTS,
+                },
+                "TOO_MANY_FORECASTS",
+            ),
+            (SeriesError::InvalidOrder { order: 0 }, "INVALID_ORDER"),
+            (
+                SeriesError::InvalidForecastPeriod {
+                    period: 0,
+                    observations: 10,
+                },
+                "INVALID_FORECAST_PERIOD",
+            ),
+            (
+                SeriesError::ZeroActualValue { index: 4 },
+                "ZERO_ACTUAL_VALUE",
+            ),
+            (
+                SeriesError::TooMuchWork {
+                    operation: "rolling_mean_series",
+                    work: 18_003_000,
+                    limit: MAX_ROLLING_WINDOW_SAMPLES,
+                },
+                "TOO_MUCH_WORK",
+            ),
+        ];
+        assert_eq!(cases.len(), 44, "one row per SeriesError variant");
+        let mut codes: Vec<&str> = cases.iter().map(|(_, code)| *code).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), cases.len(), "error codes must be unique");
+        for (error, expected_code) in cases {
+            assert_eq!(error.code(), *expected_code, "{error}");
+            // The boundary message is `[CODE] ` + the Display text
+            // verbatim, so substring matching on the prose (existing
+            // tests, the Node example, golden expect_error cases)
+            // keeps working unchanged.
+            assert_eq!(
+                error.boundary_message(),
+                format!("[{expected_code}] {error}"),
+                "{error}"
+            );
+            assert!(
+                error.boundary_message().contains(&error.to_string()),
+                "{error}"
+            );
+        }
+    }
+
     fn assert_close(actual: f64, expected: f64, tolerance: f64, context: &str) {
         let allowed = tolerance + tolerance * expected.abs();
         assert!(
@@ -8215,6 +8541,36 @@ mod wasm_tests {
     }
 
     #[wasm_bindgen_test]
+    fn boundary_errors_carry_stable_codes() {
+        // The thrown JS value is `[CODE] <message>`: the code is the
+        // stable branchable prefix, the prose follows verbatim.
+        let empty = placeholder_summary(&[], &[], "summary")
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+        assert_eq!(
+            empty,
+            "[EMPTY_INPUT] empty input: at least one sample is required"
+        );
+        let duplicate = rolling_mean_series(&[1_000, 1_000], &[1.0, 2.0], 1_000)
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+        assert!(
+            duplicate.starts_with("[DUPLICATE_TIMESTAMP] duplicate timestamp 1000"),
+            "unexpected duplicate-timestamp error: {duplicate}"
+        );
+        let constant = descriptive_stats_series(&[0, 1_000, 2_000], &[5.0, 5.0, 5.0])
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+        assert!(
+            constant.starts_with("[ZERO_VARIANCE] zero variance"),
+            "unexpected zero-variance error: {constant}"
+        );
+    }
+
+    #[wasm_bindgen_test]
     fn placeholder_mean_accepts_owned_vec() {
         assert_eq!(placeholder_mean(vec![1.0, 2.0, 3.0, 4.0]), Ok(2.5));
         assert!(placeholder_mean(Vec::new()).is_err());
@@ -8460,7 +8816,7 @@ mod wasm_tests {
             .as_string()
             .unwrap_or_else(|| panic!("error should be a message"));
         assert!(
-            message.starts_with("insufficient observations"),
+            message.starts_with("[INSUFFICIENT_OBSERVATIONS] insufficient observations"),
             "unexpected AR oversized-order error: {message}"
         );
     }

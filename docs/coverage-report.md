@@ -58,9 +58,9 @@ third-party host tool for the identical steps).
 | Run | Non-test lines covered | Non-test % | Uncovered non-test lines |
 | --- | --- | --- | --- |
 | First audit (before triage tests) | 2568 / 2911 | 88.22% | 343 |
-| Recorded baseline (this change) | 2856 / 2907 | 98.25% | 51 |
+| Recorded baseline (this change) | 2906 / 2957 | 98.28% | 51 |
 
-Whole file at the baseline: 5005 / 5403 lines (92.63%); the gap to
+Whole file at the baseline: 5274 / 5693 lines (92.64%); the gap to
 the non-test number is test code, mostly the wasm-only module and
 the ignored timing report. Two consecutive audit runs produced
 identical counts and ranges (deterministic suite, no timing input).
@@ -147,35 +147,46 @@ zero, or panic).
 
 | Lines | Code | Why it stays uncovered |
 | --- | --- | --- |
-| 685-687 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
-| 988, 1376, 1400 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
-| 1233 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
-| 2569 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
-| 3386, 3400 | `collect()?` in mutual-information scaling | `?` error edges: the divisor is the column's/target's *own* population std (from shifted/scaled moments), so each quotient is bounded by the sample count's scale, not the data magnitude. |
-| 3408 | `finite_checked(…)?` MI target mean-abs | `?` error edge: sum of the bounded scaled-target magnitudes above over `rows` samples; overflow would need an infeasible sample count. |
-| 1061 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
-| 1265 | `aggregate_slice` count-as-`f64` check | A real slice's length is always far below `f64::MAX`, so the cast count is always finite. |
-| 1185-1190, 1193 | `compute_population_moments` zero/non-finite `m2` | Positive scale means some `\|u\| = 1`, so the centred slice cannot be identically zero (already commented in code); `m2` arrives via `finite_checked` as a sum of squares over a positive count. |
-| 1658 | upsample `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0`. |
-| 1673, 1680 | upsample interpolation non-finite checks | Interpolation is a convex combination (weights in `[0, 1]`) of two finite validated values, hence finite; the equal-values arm returns a validated finite value directly. |
-| 1885, 1888, 1963, 1966 | ACF/PACF denominator & `gamma0` zero/non-finite | `centred_scaled_values` already errors `ZeroVariance` for constant series before these lines; centred entries lie in `[−2, 2]`, so the sums are `≤ 4n`, finite and (non-constant ⇒ not all zero) positive. |
-| 2051, 2055 | Lentz continued-fraction `tiny` guards (`gamma_q_half`) | Standard Numerical Recipes safeguard, retained for the general algorithm. Scan evidence: replaying the identical recurrence over 100,000 sampled `x ≥ 1.5` never produced `\|d\| < 1e-300` or `\|c\| < 1e-300` (minima ≈ 3.75 and 4.0, both at the first iteration); for `a = ½`, `b` only grows. Unreachable in practice. |
-| 2237 | QR subcolumn `norm_sq` non-finite | Original columns are finite-checked in the pre-pass; Householder rotations are orthogonal (norm-preserving), so subcolumn energy stays finite. |
-| 2255 | QR `reflector_sq == 0` | `reflector[0] = x₀ ± ‖x‖` has magnitude `\|x₀\| + ‖x‖ > 0` because the norm was just checked `> 0`. |
-| 2274, 2277 | QR pivot non-finite / zero | `\|pivot\|` equals the subcolumn norm, already checked finite and `> 1e-12 ×` the original column norm in this sweep iteration. |
-| 2301 | QR `xtx_inv_00 ≤ 0` | `inv_row[0] = 1/R₀₀` is `finite_checked` and non-zero; its square underflowing to 0 needs `\|R₀₀\| ≳ 1e154`, which the pre-pass column-norm check would already have rejected as non-finite. |
-| 2308 | QR SSR non-finite | Tail (residual) energy is bounded by the response energy (orthogonal transforms preserve total energy), which is finite-checked in the pre-pass. |
-| 2436 | ADF `sigma_sq == 0` | With `reject_perfect_fit`, QR returns `ZeroResidualVariance` for an exactly-zero SSR with positive response energy; zero response energy means constant differences (rejected earlier as `ZeroVariance`), and an underflowed-to-zero response gives zero column norms (`SingularDesign` in QR). |
-| 2440, 2443 | ADF standard-error zero / non-finite | Both factors (`sigma_sq`, `xtx_inv_00`) are positive and finite-checked upstream; these are the finite-output guards on the t-statistic for mixed-extreme scales no validated series in the sweep reaches. |
-| 2553 | seasonal phase count `== 0` | `n ≥ 2·period` (checked) gives `trend_count ≥ period` consecutive trend indices (even: `n − period ≥ period`; odd: `n − period + 1 > period`), covering every phase at least once. |
-| 2562 | seasonal `phase_mean == 0` (multiplicative) | Phases are means of positive ratios `value/trend`; in each trend window the largest value detrends to `≥ ~1` (weights are non-negative and sum to 1, trend finite-checked), so some phase is positive and all phases are `≥ 0`, hence the mean is `> 0`. |
-| 2766, 2769, 2778 | rolling-window std/autocorr denominator & `m2` | Positive scale ⇒ some centred value is non-zero (already commented in code); centred entries lie in `[−2, 2]`, so the denominator is finite, and `m2` is its `finite_checked` quotient by a positive count. |
-| 2824 | rolling slope denominator `== 0` | Already commented in code: `≥ 2` distinct (validated) timestamps give non-zero centred offsets. |
-| 3230, 3233 | Pearson correlation zero/non-finite sums | `centred_scaled_values` errors `ZeroVariance` on a constant slice before the sums; centred entries in `[−2, 2]` keep `sxx/syy/sxy` finite. |
-| 4045 | Holt initial slope denominator `== 0` | `k ≥ 2` distinct indices `0..k−1` give centred `u` values that are not all zero, so the denominator is positive. |
-| 4326, 4338 | Holt–Winters core multiplicative zero divisors | Guarded earlier in the same iteration by the `base ≤ 0 \|\| seasonal ≤ 0` check (which returns `NonFiniteResult`), with `base`/`seasonal_value` unchanged between the guard and these divisions. |
-| 4352 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
-| 4621 | AR `predict` history shorter than `p` | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
+| 775-777 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
+| 1078, 1466, 1490 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
+| 1323 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
+| 2659 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
+| 3476, 3490 | `collect()?` in mutual-information scaling | `?` error edges: the divisor is the column's/target's *own* population std (from shifted/scaled moments), so each quotient is bounded by the sample count's scale, not the data magnitude. |
+| 3498 | `finite_checked(…)?` MI target mean-abs | `?` error edge: sum of the bounded scaled-target magnitudes above over `rows` samples; overflow would need an infeasible sample count. |
+| 1151 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
+| 1355 | `aggregate_slice` count-as-`f64` check | A real slice's length is always far below `f64::MAX`, so the cast count is always finite. |
+| 1275-1280, 1283 | `compute_population_moments` zero/non-finite `m2` | Positive scale means some `\|u\| = 1`, so the centred slice cannot be identically zero (already commented in code); `m2` arrives via `finite_checked` as a sum of squares over a positive count. |
+| 1748 | upsample `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0`. |
+| 1763, 1770 | upsample interpolation non-finite checks | Interpolation is a convex combination (weights in `[0, 1]`) of two finite validated values, hence finite; the equal-values arm returns a validated finite value directly. |
+| 1975, 1978, 2053, 2056 | ACF/PACF denominator & `gamma0` zero/non-finite | `centred_scaled_values` already errors `ZeroVariance` for constant series before these lines; centred entries lie in `[−2, 2]`, so the sums are `≤ 4n`, finite and (non-constant ⇒ not all zero) positive. |
+| 2141, 2145 | Lentz continued-fraction `tiny` guards (`gamma_q_half`) | Standard Numerical Recipes safeguard, retained for the general algorithm. Scan evidence: replaying the identical recurrence over 100,000 sampled `x ≥ 1.5` never produced `\|d\| < 1e-300` or `\|c\| < 1e-300` (minima ≈ 3.75 and 4.0, both at the first iteration); for `a = ½`, `b` only grows. Unreachable in practice. |
+| 2327 | QR subcolumn `norm_sq` non-finite | Original columns are finite-checked in the pre-pass; Householder rotations are orthogonal (norm-preserving), so subcolumn energy stays finite. |
+| 2345 | QR `reflector_sq == 0` | `reflector[0] = x₀ ± ‖x‖` has magnitude `\|x₀\| + ‖x‖ > 0` because the norm was just checked `> 0`. |
+| 2364, 2367 | QR pivot non-finite / zero | `\|pivot\|` equals the subcolumn norm, already checked finite and `> 1e-12 ×` the original column norm in this sweep iteration. |
+| 2391 | QR `xtx_inv_00 ≤ 0` | `inv_row[0] = 1/R₀₀` is `finite_checked` and non-zero; its square underflowing to 0 needs `\|R₀₀\| ≳ 1e154`, which the pre-pass column-norm check would already have rejected as non-finite. |
+| 2398 | QR SSR non-finite | Tail (residual) energy is bounded by the response energy (orthogonal transforms preserve total energy), which is finite-checked in the pre-pass. |
+| 2526 | ADF `sigma_sq == 0` | With `reject_perfect_fit`, QR returns `ZeroResidualVariance` for an exactly-zero SSR with positive response energy; zero response energy means constant differences (rejected earlier as `ZeroVariance`), and an underflowed-to-zero response gives zero column norms (`SingularDesign` in QR). |
+| 2530, 2533 | ADF standard-error zero / non-finite | Both factors (`sigma_sq`, `xtx_inv_00`) are positive and finite-checked upstream; these are the finite-output guards on the t-statistic for mixed-extreme scales no validated series in the sweep reaches. |
+| 2643 | seasonal phase count `== 0` | `n ≥ 2·period` (checked) gives `trend_count ≥ period` consecutive trend indices (even: `n − period ≥ period`; odd: `n − period + 1 > period`), covering every phase at least once. |
+| 2652 | seasonal `phase_mean == 0` (multiplicative) | Phases are means of positive ratios `value/trend`; in each trend window the largest value detrends to `≥ ~1` (weights are non-negative and sum to 1, trend finite-checked), so some phase is positive and all phases are `≥ 0`, hence the mean is `> 0`. |
+| 2856, 2859, 2868 | rolling-window std/autocorr denominator & `m2` | Positive scale ⇒ some centred value is non-zero (already commented in code); centred entries lie in `[−2, 2]`, so the denominator is finite, and `m2` is its `finite_checked` quotient by a positive count. |
+| 2914 | rolling slope denominator `== 0` | Already commented in code: `≥ 2` distinct (validated) timestamps give non-zero centred offsets. |
+| 3320, 3323 | Pearson correlation zero/non-finite sums | `centred_scaled_values` errors `ZeroVariance` on a constant slice before the sums; centred entries in `[−2, 2]` keep `sxx/syy/sxy` finite. |
+| 4135 | Holt initial slope denominator `== 0` | `k ≥ 2` distinct indices `0..k−1` give centred `u` values that are not all zero, so the denominator is positive. |
+| 4416, 4428 | Holt–Winters core multiplicative zero divisors | Guarded earlier in the same iteration by the `base ≤ 0 \|\| seasonal ≤ 0` check (which returns `NonFiniteResult`), with `base`/`seasonal_value` unchanged between the guard and these divisions. |
+| 4442 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
+| 4711 | AR `predict` history shorter than `p` | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
+
+### Re-record for stable error codes
+
+The baseline above was regenerated for the stable `[CODE]` error-prefix
+change (`SeriesError::code()`/`boundary_message()` in `src/lib.rs`): the
+same 51 non-test lines remain uncovered (every previously uncovered line
+shifted by the inserted code), and the new `code()`/`boundary_message()`
+lines are covered natively by
+`every_variant_has_a_unique_stable_code_with_verbatim_message` (all 44
+variants) and by the boundary sweep's native mirror of the boundary
+message. Counts: 2906 / 2957 non-test lines (98.28%).
 
 ## Re-recording the baseline
 
