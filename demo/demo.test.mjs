@@ -14,6 +14,7 @@
 // `wasm-pack test --node` / `examples/node_placeholder.cjs`.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -62,6 +63,100 @@ test("parseDatasetCsv rejects malformed input with a line-numbered error", () =>
     () => parseDatasetCsv("timestamp_ms,value\n1000,1\n1000,2\n"),
     /strictly increasing/,
   );
+});
+
+test("parseDatasetCsv rejects empty and hex fields instead of inventing samples", () => {
+  // BigInt("") === 0n and Number("") === 0 must not become a sample.
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n,10\n"),
+    /dataset line 2: invalid timestamp_ms ""/,
+  );
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n ,10\n"),
+    /dataset line 2: invalid timestamp_ms ""/,
+  );
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n0,\n"),
+    /dataset line 2: value "" is not a finite number/,
+  );
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n0, \n"),
+    /dataset line 2: value "" is not a finite number/,
+  );
+  // Line numbers track the offending row, not just the first data row.
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n0,10\n20,\n"),
+    /dataset line 3: value "" is not a finite number/,
+  );
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n0,10\n,20\n"),
+    /dataset line 3: invalid timestamp_ms ""/,
+  );
+  // Radix-prefixed forms are not decimal CSV fields.
+  for (const bad of ["0x10", "0X10", "0b101", "0o17"]) {
+    assert.throws(
+      () => parseDatasetCsv(`timestamp_ms,value\n${bad},10\n`),
+      /dataset line 2: invalid timestamp_ms/,
+      `timestamp ${bad}`,
+    );
+    assert.throws(
+      () => parseDatasetCsv(`timestamp_ms,value\n0,${bad}\n`),
+      /dataset line 2: value .* is not a finite number/,
+      `value ${bad}`,
+    );
+  }
+  // Other coerced-but-not-plain-decimal forms stay rejected, including
+  // a decimal that overflows the finite f64 range.
+  for (const bad of ["Infinity", "-Infinity", "1e999", "1_000"]) {
+    assert.throws(
+      () => parseDatasetCsv(`timestamp_ms,value\n0,${bad}\n`),
+      /is not a finite number/,
+      `value ${bad}`,
+    );
+  }
+  for (const bad of ["1000.0", "1e3", "1_000"]) {
+    assert.throws(
+      () => parseDatasetCsv(`timestamp_ms,value\n${bad},1\n`),
+      /invalid timestamp_ms/,
+      `timestamp ${bad}`,
+    );
+  }
+  // A timestamp outside the i64 range would wrap in a BigInt64Array.
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n9223372036854775808,1\n"),
+    /dataset line 2: invalid timestamp_ms .*out of range/,
+  );
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n-9223372036854775809,1\n"),
+    /dataset line 2: invalid timestamp_ms .*out of range/,
+  );
+  // Blank lines are skipped but do not shift the reported line number.
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n\n0,10\n\n,20\n"),
+    /dataset line 5: invalid timestamp_ms ""/,
+  );
+});
+
+test("parseDatasetCsv still accepts plain signed decimal fields", () => {
+  const { timestamps, values } = parseDatasetCsv(
+    "timestamp_ms,value\n+1000,1.5e2\n2000,.5\n3000,5.\n",
+  );
+  assert.deepEqual([...timestamps], [1000n, 2000n, 3000n]);
+  assert.deepEqual([...values], [150, 0.5, 5]);
+});
+
+test("parseDatasetCsv parses the bundled AirPassengers dataset unchanged", () => {
+  const text = readFileSync(
+    new URL("./air_passengers.csv", import.meta.url),
+    "utf8",
+  );
+  const { timestamps, values } = parseDatasetCsv(text);
+  assert.equal(timestamps.length, 144);
+  assert.equal(values.length, 144);
+  // Negative (pre-1970) timestamps in the bundled file stay valid.
+  assert.equal(timestamps[0], -662688000000n);
+  assert.equal(values[0], 112);
+  assert.equal(values[values.length - 1], 432);
 });
 
 test("splitSeries splits by time into typed-array slices", () => {
@@ -259,4 +354,48 @@ test("buildLineChartSvg draws actual, dashed forecast, split line, and year labe
   assert.match(svg, /train \/ test split/);
   assert.match(svg, />1970</);
   assert.match(svg, /role="img"/);
+});
+
+test("buildLineChartSvg rejects non-finite values and forecasts by input and index", () => {
+  const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps,
+        values: [10, Number.NaN, 30],
+        forecasts: [35, 40],
+        trainCount: 1,
+      }),
+    /chart values\[1\] is not finite \(NaN\)/,
+  );
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps,
+        values: Float64Array.from([10, Infinity, 30]),
+        forecasts: [35, 40],
+        trainCount: 1,
+      }),
+    /chart values\[1\] is not finite \(Infinity\)/,
+  );
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps,
+        values,
+        forecasts: [35, Number.NaN],
+        trainCount: 1,
+      }),
+    /chart forecasts\[1\] is not finite \(NaN\)/,
+  );
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps,
+        values,
+        forecasts: [-Infinity, 40],
+        trainCount: 1,
+      }),
+    /chart forecasts\[0\] is not finite \(-Infinity\)/,
+  );
 });

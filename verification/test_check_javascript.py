@@ -97,7 +97,7 @@ def test_no_arguments_checks_every_shipped_js_file_and_runs_demo_tests():
     # demo/web-glue-harness.mjs, examples/node_placeholder.cjs, and
     # the checker itself.
     assert int(checked.group(1)) >= 6, combined
-    assert "# pass 10" in combined
+    assert "# pass 14" in combined
     assert "# fail 0" in combined
 
 

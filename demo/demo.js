@@ -118,38 +118,56 @@ export const FORECAST_MODELS = {
  * malformed row, so the browser can display it instead of crashing.
  */
 export function parseDatasetCsv(text) {
-  const lines = text
-    .split(/\r?\n/)
-    .filter((line) => line.trim().length > 0);
-  if (lines.length === 0) {
+  // Blank lines are skipped, but line numbers in errors refer to the
+  // original text (1-based), not the compacted non-blank lines.
+  const entries = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (line.trim().length > 0) {
+      entries.push({ line, lineNo: index + 1 });
+    }
+  });
+  if (entries.length === 0) {
     throw new Error("dataset is empty: no header or rows found");
   }
-  if (lines[0].trim() !== "timestamp_ms,value") {
+  if (entries[0].line.trim() !== "timestamp_ms,value") {
     throw new Error(
-      `dataset header must be "timestamp_ms,value", got "${lines[0].trim()}"`,
+      `dataset header must be "timestamp_ms,value", got "${entries[0].line.trim()}"`,
     );
   }
   const timestamps = [];
   const values = [];
-  for (let i = 1; i < lines.length; i += 1) {
-    const parts = lines[i].split(",");
+  for (let i = 1; i < entries.length; i += 1) {
+    const { line, lineNo } = entries[i];
+    const parts = line.split(",");
     if (parts.length !== 2) {
       throw new Error(
-        `dataset line ${i + 1}: expected "timestamp_ms,value", got "${lines[i]}"`,
+        `dataset line ${lineNo}: expected "timestamp_ms,value", got "${line}"`,
       );
     }
-    let timestamp;
-    try {
-      timestamp = BigInt(parts[0].trim());
-    } catch {
+    // Validate the field text, not just the coerced value: BigInt("")
+    // is 0n, BigInt("0x10") is 16n, and Number("") is 0, so coercion
+    // alone would silently invent samples from empty or hex fields.
+    // Only plain decimal notation is accepted (see the bundled CSV).
+    const rawTimestamp = parts[0].trim();
+    if (!/^[+-]?\d+$/.test(rawTimestamp)) {
       throw new Error(
-        `dataset line ${i + 1}: invalid timestamp_ms "${parts[0].trim()}"`,
+        `dataset line ${lineNo}: invalid timestamp_ms "${rawTimestamp}"`,
       );
     }
-    const value = Number(parts[1].trim());
-    if (!Number.isFinite(value)) {
+    const timestamp = BigInt(rawTimestamp);
+    if (timestamp < -(2n ** 63n) || timestamp > 2n ** 63n - 1n) {
       throw new Error(
-        `dataset line ${i + 1}: value "${parts[1].trim()}" is not a finite number`,
+        `dataset line ${lineNo}: invalid timestamp_ms "${rawTimestamp}": out of range for a 64-bit timestamp`,
+      );
+    }
+    const rawValue = parts[1].trim();
+    const value = Number(rawValue);
+    if (
+      !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(rawValue) ||
+      !Number.isFinite(value)
+    ) {
+      throw new Error(
+        `dataset line ${lineNo}: value "${rawValue}" is not a finite number in decimal notation`,
       );
     }
     if (
@@ -157,7 +175,7 @@ export function parseDatasetCsv(text) {
       timestamp <= timestamps[timestamps.length - 1]
     ) {
       throw new Error(
-        `dataset line ${i + 1}: timestamps must be strictly increasing`,
+        `dataset line ${lineNo}: timestamps must be strictly increasing`,
       );
     }
     timestamps.push(timestamp);
@@ -473,6 +491,23 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount })
     throw new Error(
       `chart inputs disagree: ${timestamps.length} timestamps, ${n} values, ${forecasts.length} forecasts, train count ${trainCount}`,
     );
+  }
+  // Reject non-finite points before they reach the SVG: they would
+  // otherwise propagate into min/max and be emitted as invalid
+  // "NaN"/"Infinity" coordinates instead of a named error.
+  for (let i = 0; i < values.length; i += 1) {
+    if (!Number.isFinite(values[i])) {
+      throw new Error(
+        `chart values[${i}] is not finite (${values[i]}): expected a finite number`,
+      );
+    }
+  }
+  for (let i = 0; i < forecasts.length; i += 1) {
+    if (!Number.isFinite(forecasts[i])) {
+      throw new Error(
+        `chart forecasts[${i}] is not finite (${forecasts[i]}): expected a finite number`,
+      );
+    }
   }
   const width = 720;
   const height = 340;
