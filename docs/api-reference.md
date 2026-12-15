@@ -53,10 +53,13 @@ Rules that apply to every export (contract §§1–9):
 - **Work budgets (checked before heavy compute):** the super-linear
   exports are additionally bounded by deterministic work budgets
   that fail with `TooMuchWork` (see §2.6): dominant FFT input size,
-  rolling-feature total window samples, mutual-information pair
-  visits, and smoother-fit objective visits. WASM calls are
-  synchronous and uncancellable, so every budget is checked from
-  shape/window counts *before* the computation it bounds.
+  total trailing-rolling window samples (mean/std/features),
+  autocorrelation pair visits (direct, or FFT-based above the
+  budget), PACF Levinson visits, seasonal filter visits,
+  ADF/AR QR + prediction work, mutual-information pair visits, and
+  smoother-fit objective visits. WASM calls are synchronous and
+  uncancellable, so every budget is checked from shape/window
+  counts *before* the computation it bounds.
 
 ## 2. Exported functions
 
@@ -110,7 +113,9 @@ window. Fit on a **training slice only**; split by time, never shuffled;
 no internal scaling (an external scaler must be fit on the training
 slice only). `horizon = 0` errors; `horizon > 1,000,000` errors before
 allocating. The optimised smoothers additionally carry the
-fit-work budget of §2.6 (`TooMuchWork` before optimisation).
+fit-work budget of §2.6 (`TooMuchWork` before optimisation), and
+AR carries the QR-plus-prediction work budget of §2.6
+(`TooMuchWork` before allocating its design).
 
 | Export | Extra inputs | Model (fixed choices) | Fitted window for metrics |
 | --- | --- | --- | --- |
@@ -139,14 +144,18 @@ window sizes, `R` = feature-matrix rows, `C` = features.
 | Export(s) | Complexity | Limit (constant) | Notes |
 | --- | --- | --- | --- |
 | `dominant_fft_series` | `O(n log n)` above 1,024 samples (Bluestein); direct `O(n^2)` DFT at or below | `n <= 1,000,000` (`MAX_FFT_POINTS`) | Same raw `rfft` power scaling and smallest-bin tie-break on both paths (1e-9 relative tie tolerance on the FFT path); convolution buffers are `O(n)` |
-| `rolling_features_series` | `O(sum w_i)` | `sum w_i <= 16,000,000` (`MAX_ROLLING_FEATURE_WINDOW_SAMPLES`) | Two-pointer pre-scan computes the exact total first; median by linear selection, stats without centred copies |
+| `rolling_features_series` | `O(sum w_i)` | `sum w_i <= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`, shared with rolling mean/std) | Two-pointer pre-scan computes the exact total first; median by linear selection, stats without centred copies |
 | `feature_selection_series` (`"mutual_info"` only) | `O(C * R^2)` brute force (no KD-tree) | `C * R * R <= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) | Pair differences computed once and reused for radius + counts; other methods are `O(C * R)` with no work budget |
 | SES / Holt / Holt-Winters fits | `O(starts * evals * n)` worst case; objectives stream SSE with no fitted-vector allocation | `starts * evals * n <= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`) | Budgets: SES 3×500, Holt 4×1,000, Holt-Winters 4×2,000 evaluations; real fits converge far below the caps |
-| `rolling_mean_series`, `rolling_std_series` | `O(sum w_i)` per-window recomputation (no sliding state) | no explicit work budget (output is one value per input sample) | Keep `n * typical window` proportionate; the values are identical to the rolling-feature columns and evaluated allocation-free |
-| ACF/PACF, ADF, seasonal | `O(n * lag)` / QR `O(n * p^2)` / `O(n + n)` | existing domain + `MAX_DESIGN_ENTRIES` caps | Lags/periods are caller-chosen observation counts |
-| resampling / lag / differencing / seasonal-naive / AR | linear in input + output | `MAX_RESAMPLED_POINTS` / `MAX_FEATURE_ENTRIES` / `MAX_FORECAST_POINTS` / `MAX_DESIGN_ENTRIES` (1,000,000 each) | Checked before allocating |
+| `rolling_mean_series`, `rolling_std_series` | `O(sum w_i)` per-window recomputation (no sliding state) | `sum w_i <= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`, shared with rolling features) | Two-pointer pre-scan computes the exact total first (and replaces the per-anchor binary search); values identical to the rolling-feature mean/std columns, evaluated allocation-free, overflow semantics unchanged |
+| `autocorrelation_series` | `O(n * max_lag)` direct; `O(n log n)` FFT autocovariances above the visit budget | direct pair visits `sum_{k=0..max_lag} (n-k) <= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, lag-0 denominator pass included); FFT path requires `n <= 1,000,000` (`MAX_FFT_POINTS`), else `TooMuchWork` | FFT: zero-padded power spectrum inverted via the radix-2 FFT (same sums, FFT rounding; cross-checked against the direct sums in unit tests); lag 0 always exactly `1.0` |
+| `partial_autocorrelation_series` | FFT/direct autocovariances as ACF, plus Levinson-Durbin `O(max_lag^2)` | gamma pair visits as ACF (`MAX_AUTOCORRELATION_PAIR_VISITS`) **and** Levinson visits `max_lag * (max_lag - 1) <= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`) | Levinson check first (lag-only, before any autocovariance); implied `max_lag <= 6,325` |
+| `seasonal_decompose_series` | `O(trend_count * filter_len)` centred-filter visits (`filter_len = period + 1` even, `period` odd) | visits `<= 40,000,000` (`MAX_SEASONAL_FILTER_VISITS`) | Filter recomputed per window (no prefix/sliding sum, so extreme-value overflow behaviour is unchanged); a period near `n/2` is quadratic without the budget |
+| `augmented_dickey_fuller_series` | QR `O(observations * parameters^2)` | QR work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` | Entries alone admit a ~1,000×1,000 design at ~1e9 QR operations; the quadratic product is checked before allocating |
+| `ar_forecast_series` | QR `O(observations * parameters^2)` + fitted/forecast prediction `O((observations + horizon) * order)` | total work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` / `MAX_FORECAST_POINTS` | `horizon * order` is unbounded without the budget (horizon alone may be 1,000,000) |
+| resampling / lag / differencing / seasonal-naive | linear in input + output | `MAX_RESAMPLED_POINTS` / `MAX_FEATURE_ENTRIES` / `MAX_FORECAST_POINTS` (1,000,000 each) | Checked before allocating |
 
-Measured timings (development machine, release builds, 2026-12-14;
+Measured timings (development machine, release builds, 2026-12-15;
 indicative single runs — re-measure locally with the ignored
 `scale_timing_report` test:
 `cargo test --release --locked scale_timing_report -- --ignored --nocapture`,
@@ -162,13 +171,23 @@ rolling features 384 ms @4,000 full window, and MI 35/220 ms
 | `rolling_features_series` n=100,000, ~100-sample windows (Σw≈10M) | 232 ms | 302 ms |
 | `feature_selection_series` MI 1,600×2 / 4,000×2 | 27 ms / 184 ms (35/220 ms pre-change) | 66 ms / 239 ms |
 | Holt-Winters n=444 / 2,000 / 5,000 (smooth series, early convergence) | 1.7 / 5.9 / 16.5 ms | 3.8 / 6.2 ms / — |
+| `rolling_mean_series` / `rolling_std_series` n=4,000 full window (Σw≈8.0M); n=100,000, ~100-sample windows (Σw≈10M) | 5.8 / 41.7 ms; 6.4 / 51.3 ms | — |
+| `autocorrelation_series` n=100,000 lag=1,000 (FFT path; direct would be ~99.6M visits) | 14.5 ms | — |
+| `partial_autocorrelation_series` n=100,000 lag=1,000 (FFT gamma + Levinson) | 15.4 ms | — |
+| `seasonal_decompose_series` n=20,000 period=1,000 (~19.0M filter visits) | 50.6 ms | — |
+| `augmented_dickey_fuller_series` n=2,000 lag=100 (1,899×102 QR, ~19.8M units) | 15.7 ms | — |
+| `ar_forecast_series` n=1,200 order=100 horizon=100 (~11.3M units) | 8.8 ms | — |
 
 At the budget caps the worst accepted calls are therefore on the
 order of a few hundred milliseconds in Node WASM on this machine
 (slower devices proportionally more); over-budget calls fail after
-an `O(n)` shape/window scan, not after the heavy computation. The
-golden fixtures (≤468 samples) are far below every budget and are
-unaffected.
+an `O(n)` shape/window scan (rolling) or an `O(1)` shape product
+(ACF/PACF/seasonal/QR), not after the heavy computation — the
+scale report shows the over-budget ADF/AR shapes rejecting in
+microseconds. The golden fixtures (≤468 samples) are far below
+every budget and are unaffected (the FFT autocovariance path only
+engages above 40,000,000 direct pair visits, far beyond fixture
+sizes, so fixture arithmetic is unchanged).
 
 ## 3. Per-function Python reference and tolerances
 

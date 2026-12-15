@@ -150,8 +150,8 @@ For comparison, the release artefact measured from a native
 `wasm-pack build --release --locked --target web` with the same pinned
 versions (wasm-pack 0.15.1, re-measured 2026-12-14 after the feature
 exports landed — see `README.md` "Exported API"):
-`time_series_wasm_v3_bg.wasm` is **221,500 bytes** (SHA-256
-`5c35ebb3647cbf5f6a1b62ec5072db50b1a2747c4dc44249924d55c1dc2bf9fe`).
+`time_series_wasm_v3_bg.wasm` is **224,227 bytes** (SHA-256
+`c5e3a8b1503c69fbb08e0b75a7ae565b4ad95dac9bdbf4fa8d98ed62aec6dd68`).
 The local pre-push `release-artefact-check` hook
 (`python3 verification/check_release_artefact.py`) re-measures this
 record on every push: it builds the release `--target nodejs` and

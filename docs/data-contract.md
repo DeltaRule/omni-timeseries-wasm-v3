@@ -74,9 +74,14 @@ first stage in this order determines the error:
    feature/difference lags, feature-matrix shape, selection method
    string, forecast horizon (`InvalidHorizon`/`TooManyForecasts`),
    AR order, and the §9 work budgets (`TooMuchWork`: FFT input size,
-   rolling-feature window samples, mutual-information pair visits,
-   smoother-fit objective visits), each derived from already-validated
-   shape/window counts before the computation it bounds.
+   rolling window samples, autocorrelation pair visits, PACF
+   Levinson visits, seasonal filter visits, ADF/AR QR work,
+   mutual-information pair visits, smoother-fit objective visits),
+   each derived from already-validated shape/window counts before
+   the computation it bounds. Domain errors that precede a budget
+   in an individual export (lag/period/order domains, insufficient
+   observations, design entries) keep their existing precedence;
+   budgets sit after those checks and before the heavy computation.
 3. **Per-window/range computation** — empty bucket/window, grid point
    out of range, gap too large to bridge, arithmetic overflow,
    non-finite result.
@@ -105,7 +110,7 @@ NaN. Internal types (`SeriesError`, `Aggregation`, `ResampledSeries`,
 | Empty or reversed window (`start >= end`) | **Error** everywhere, including grids and buckets. | `[t, t)` is not a meaningful measurement window in this contract (see §11 for the mapping to library conventions). |
 | Empty window inside a valid series | `count_in_window` returns `0` (counting is defined); mean/min/max/sum/count *aggregates* over it are **errors** (`empty window` / `empty bucket`), never NaN or 0-by-default. | `0` samples is a correct count but an undefined mean; conflating the two would leak NaN-or-zero ambiguity into every output. |
 | Absurd resample size (> 1,000,000 buckets/points) | **Error** (`too many resampled points`) before allocating. | WASM linear-memory protection: a catchable error beats an abort. |
-| Absurd work size for a super-linear export (§9 budgets) | **Error** (`TooMuchWork`, naming the export) before the heavy computation: FFT `n > 1,000,000`, rolling-feature total window samples `> 16,000,000`, mutual-information pair visits `> 40,000,000`, smoother-fit visits `> 40,000,000`. | WASM calls are synchronous/uncancellable: an unbounded quadratic call freezes the page for seconds-to-minutes, while a pre-check turns it into a catchable error the caller can handle by splitting/downsampling upstream. |
+| Absurd work size for a super-linear export (§9 budgets) | **Error** (`TooMuchWork`, naming the export) before the heavy computation: FFT `n > 1,000,000`, rolling total window samples `> 16,000,000`, autocorrelation direct pair visits `> 40,000,000` on a series over the FFT input cap (otherwise FFT autocovariances), PACF Levinson visits `> 40,000,000`, seasonal filter visits `> 40,000,000`, ADF/AR QR (plus AR prediction) work `> 40,000,000`, mutual-information pair visits `> 40,000,000`, smoother-fit visits `> 40,000,000`. | WASM calls are synchronous/uncancellable: an unbounded quadratic call freezes the page for seconds-to-minutes, while a pre-check turns it into a catchable error the caller can handle by splitting/downsampling upstream. |
 
 Two naming clarifications:
 
@@ -165,11 +170,14 @@ per input sample (same length, aligned with the input timestamps):
 - Each window is aggregated purely from its own samples (no sliding
   subtraction), so a window whose sum overflows fails the **whole
   call** with a non-finite-result error: output is all finite values
-  or no output. Cost is O(log n) search plus the total window sizes —
-  correctness and determinism over streaming cleverness for this core
-  primitive. (`rolling_features_series` measures exactly that total
-  with an O(n) pre-scan and budgets it — §9/§10.2; the mean/std
-  primitives themselves carry no work budget.)
+  or no output. Cost is an O(n) two-pointer scan plus the total
+  window sizes — correctness and determinism over streaming
+  cleverness for this core primitive. All three trailing rolling
+  exports (mean, std, features — §10.2) measure exactly that total
+  with the same O(n) pre-scan and budget it at
+  `MAX_ROLLING_WINDOW_SAMPLES` (16,000,000; §9) before any window is
+  evaluated; the scan also replaces the per-anchor binary search in
+  the computation loops without changing any window.
 
 This is deliberately *not* pandas-style count-based rolling (§11).
 
@@ -262,19 +270,28 @@ grid of §8.2.
 
 ### Work budgets for super-linear exports
 
-Four exports are super-linear in their input shape and are bounded
-by deterministic work budgets checked from shape/window counts
-*before* the heavy computation (`TooMuchWork { operation, work,
-limit }`, validation stage 2 in §3). The budgets exist because WASM
-calls run synchronously to completion — there is no cancellation —
-so an unbounded quadratic call is a frozen tab, not a slow answer.
-Budgets are work *units* in each operation's natural counting, not
-wall-clock guesses, and are identical on every platform:
+Nine exports/stages are super-linear in their input shape and are
+bounded by deterministic work budgets checked from shape/window
+counts *before* the heavy computation (`TooMuchWork { operation,
+work, limit }`, validation stage 2 in §3). The budgets exist
+because WASM calls run synchronously to completion — there is no
+cancellation — so an unbounded quadratic call is a frozen tab, not
+a slow answer. Budgets are work *units* in each operation's
+natural counting, not wall-clock guesses, and are identical on
+every platform. Where an algorithm change removes the quadratic
+term instead of rejecting it (ACF/PACF autocovariances via FFT),
+the budget still caps the path that replaces it:
 
 | Export / stage | Work units | Limit (constant) |
 | --- | --- | --- |
 | `dominant_fft_series` | input samples `n` | 1,000,000 (`MAX_FFT_POINTS`) |
-| `rolling_features_series` | `sum_i window_size_i` over all anchors | 16,000,000 (`MAX_ROLLING_FEATURE_WINDOW_SAMPLES`) |
+| `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` | `sum_i window_size_i` over all anchors | 16,000,000 (`MAX_ROLLING_WINDOW_SAMPLES`) |
+| `autocorrelation_series` (direct sums) | direct pair visits `sum_{k=0..max_lag} (n-k)` (lag-0 denominator pass included) | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`); above it, FFT autocovariances for `n <= MAX_FFT_POINTS`, else `TooMuchWork` |
+| `partial_autocorrelation_series` (gamma sums) | direct pair visits `sum_{k=0..max_lag} (n-k)` | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`); FFT selection as ACF |
+| `partial_autocorrelation_series` (Levinson-Durbin) | `max_lag * (max_lag - 1)` coefficient visits | 40,000,000 (`MAX_PACF_LEVINSON_VISITS`) |
+| `seasonal_decompose_series` | `trend_count * filter_len` weighted filter visits | 40,000,000 (`MAX_SEASONAL_FILTER_VISITS`) |
+| `augmented_dickey_fuller_series` (QR) | `observations * parameters^2` | 40,000,000 (`MAX_QR_WORK`), plus the 1,000,000-entry design cap |
+| `ar_forecast_series` (QR + prediction) | `observations * parameters^2 + (observations + horizon) * order` | 40,000,000 (`MAX_QR_WORK`), plus design-entry and forecast-point caps |
 | `feature_selection_series` with `"mutual_info"` | `n_features * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters fits | `starts * evaluations_per_start * n` worst-case objective visits | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
 
@@ -282,13 +299,26 @@ The implied per-model sample ceilings for the optimised smoothers
 are SES `n <= 26,666` (3 starts × 500 evaluations), Holt
 `n <= 10,000` (4 × 1,000), and Holt-Winters `n <= 5,000` (4 × 2,000);
 typical fits converge far below the evaluation caps, so the budget
-bounds the worst case, not the typical fit. Optimisations that keep
-these budgets honest without changing any result: the FFT is a
-Bluestein `O(n log n)` convolution above 1,024 samples (§10.2), the
-rolling median uses linear-time selection instead of sorting,
+bounds the worst case, not the typical fit. The PACF Levinson
+budget implies `max_lag <= 6,325`; the seasonal budget bounds
+`period` jointly with `n` (roughly `n * period <= 40,000,000`).
+Optimisations that keep these budgets honest without changing any
+result (within the documented 1e-8 native / 1e-6 WASM golden
+tolerances): the FFT is a Bluestein `O(n log n)` convolution above
+1,024 samples (§10.2), ACF/PACF autocovariances switch from direct
+sums to an `O(n log n)` zero-padded FFT above 40,000,000 pair
+visits (the direct path is kept bit-for-bit at/below the budget,
+and the FFT sums are cross-checked against it in unit tests —
+golden fixtures never reach the switch), the rolling median uses
+linear-time selection instead of sorting, the rolling exports use
+the two-pointer window scan instead of per-anchor binary search,
 mutual-information pair differences are computed once and reused,
 and the smoother objectives stream their SSE accumulations instead
-of allocating a fitted vector per evaluation (§10.3). Measured
+of allocating a fitted vector per evaluation (§10.3). The rolling
+mean/std, seasonal trend, and QR paths keep their per-window /
+per-design arithmetic exactly (no prefix/sliding sums), so their
+overflow and rounding behaviour is unchanged; they are bounded,
+not approximated. Measured
 timings at scale (native release and Node WASM) are recorded in
 `docs/api-reference.md` §2.6, reproducible with the ignored local
 `scale_timing_report` test
@@ -355,11 +385,18 @@ through (§11 tabulates the deviations):
   to its FFT path); `max_lag = 0` returns `[1.0]` for any valid
   series, otherwise `max_lag < n` is required — statsmodels silently
   truncates oversized `nlags`, this contract errors (`LagTooLarge`).
+  Autocovariance sums are direct up to
+  `MAX_AUTOCORRELATION_PAIR_VISITS` pair visits and FFT-based
+  `O(n log n)` above it (`n <= MAX_FFT_POINTS`), the same
+  direct/FFT split statsmodels exposes as an option but fixed here
+  by work size (§9); lag 0 is always exactly `1.0`.
 - **PACF** is statsmodels' default `ywadjusted` (Levinson-Durbin on
   the adjusted autocovariances, equal to its Yule-Walker solver).
   `max_lag = 0` returns `[1.0]` (statsmodels coerces `nlags=0` to 1;
   this contract does not), otherwise `max_lag <= n/2`, statsmodels'
-  domain.
+  domain. The adjusted autocovariances follow the ACF direct/FFT
+  selection; the Levinson-Durbin recursion is budgeted separately
+  (§9) because it stays quadratic in `max_lag`.
 - **ADF** always takes an explicit `max_lag` and `regression`
   (`"c"`/`"ct"`/`"ctt"`/`"n"`, trimmed, case-sensitive); there is no
   `autolag` search and no inferred `maxlag`. The domain matches
@@ -373,7 +410,8 @@ through (§11 tabulates the deviations):
   (`SingularDesign`/`ZeroResidualVariance`) where statsmodels falls
   back to a pseudo-inverse. The returned p-value tests the
   unit-root null: above the chosen level, the null cannot be
-  rejected.
+  rejected. The QR work (`observations * parameters^2`) is budgeted
+  at `MAX_QR_WORK` on top of the design-entry cap (§9).
 - **Seasonal decomposition** is statsmodels'
   `seasonal_decompose` with its centred two-sided filter and
   `model` fixed per call (`"additive"`/`"multiplicative"`, trimmed,
@@ -388,7 +426,11 @@ through (§11 tabulates the deviations):
   subtract the phase mean; multiplicative: divide by it), tiled to
   full length. Reconstruction at valid indices:
   `observed = trend + seasonal + resid` (additive) or
-  `trend · seasonal · resid` (multiplicative).
+  `trend · seasonal · resid` (multiplicative). The centred filter
+  costs `trend_count * filter_len` weighted visits, budgeted at
+  `MAX_SEASONAL_FILTER_VISITS` (§9) — the filter is recomputed per
+  window rather than by prefix/sliding sums, preserving
+  extreme-value overflow behaviour.
 
 ### 10.2 Feature extraction and selection semantics
 
@@ -436,7 +478,7 @@ then independently in Rust and in the pytest recomputation.
   `MAX_FEATURE_ENTRIES` (1,000,000 entries, checked before
   allocating; same for lag features), and the total window samples
   over all anchors are budgeted at
-  `MAX_ROLLING_FEATURE_WINDOW_SAMPLES` (16,000,000; §9) from an
+  `MAX_ROLLING_WINDOW_SAMPLES` (16,000,000; §9) from an
   `O(n)` two-pointer pre-scan before any window is evaluated. The
   median is found by linear-time selection (same middle value(s) as
   sorting), and the std/slope/autocorrelation share one
@@ -640,7 +682,10 @@ string), then the model's sample domain, then fitting.
   seasonal clone — per evaluation.
 - **AR(p) by conditional OLS** (`order >= 1` selectable; more
   regression observations than the `p + 1` parameters required,
-  design capped at `MAX_DESIGN_ENTRIES`): regress `y_t` on
+  design capped at `MAX_DESIGN_ENTRIES`, and total QR + prediction
+  work — `observations * parameters^2 + (observations + horizon) *
+  order`, including the recursive `horizon * order` forecast loop —
+  budgeted at `MAX_QR_WORK`; §9): regress `y_t` on
   `[1, y_{t-1}, …, y_{t-p}]` for `t = p..n−1` via the Householder-QR
   solver of §10.1 (singular designs error; perfect fits are
   accepted — a forecast needs no residual variance, unlike the ADF
