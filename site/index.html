@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="Time-series analysis in your browser: drop in a CSV and every Rust/WebAssembly export of time-series-wasm-v3 — descriptive stats, gaps, resampling, feature selection, forecasting, calendar and multi-series operations — runs locally and is charted."
+    />
+    <title>Time-series WASM explorer — drop in a CSV</title>
+  </head>
+  <body>
+    <noscript>
+      <div style="max-width: 42rem; margin: 2rem auto; font-family: system-ui, sans-serif; line-height: 1.5;">
+        <h1>JavaScript is required for this time-series explorer</h1>
+        <p>
+          This page runs every analysis locally in your browser: the Rust
+          library is compiled to WebAssembly, and JavaScript drives the
+          charts and the drop-in CSV pipeline (parsing, cleaning, feature
+          selection, forecasting and scoring). Without JavaScript enabled,
+          the WebAssembly module cannot load and no dataset can be
+          analysed here — there is no server-side fallback.
+        </p>
+        <p>
+          Nothing you drop in ever leaves your browser. If you only want
+          the data itself, the bundled datasets are plain CSV files in
+          <code>verification/fixtures/</code> in the source repository.
+        </p>
+      </div>
+    </noscript>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,534 @@
+// Real-WASM smoke test: runs the *actual* pipeline/showcase code
+// against the *actual* built `--target web` package
+// (site/public/wasm/, produced by wasm-pack in site/build.sh) over
+// every bundled fixture — the stub-based suites cannot catch
+// stub-vs-real parameter-domain mismatches (e.g. an ADF lag the
+// real export rejects). Skipped (not failed) when the WASM package
+// has not been built, so a bare `npm test` stays green; build.sh
+// always builds the package first and runs this file explicitly.
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { beforeAll, describe, expect, it } from "vitest";
+
+import { parseDroppedCsv } from "./csv";
+import {
+  cleanColumnOptions,
+  cleanSeries,
+  runAnalysisBundle,
+  runForecastModel,
+  selectCleanColumn,
+} from "./pipeline";
+import { makeShowcaseContext, runShowcase } from "./showcase";
+import type { CleanSeries } from "./pipeline";
+import type { TimeSeriesWasm } from "./wasm";
+
+const here = path.dirname(fileURLToPath(import.meta.url)); // site/src/lib
+const wasmGluePath = path.join(here, "../../public/wasm/time_series_wasm_v3.js");
+const wasmBytesPath = path.join(here, "../../public/wasm/time_series_wasm_v3_bg.wasm");
+const fixturesDir = path.join(here, "../../../verification/fixtures");
+const hasRealWasm = existsSync(wasmGluePath) && existsSync(wasmBytesPath);
+
+const fixtureCsvs = hasRealWasm
+  ? readdirSync(fixturesDir)
+      .filter((name) => name.endsWith(".csv"))
+      .sort()
+  : [];
+
+describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
+  let wasm: TimeSeriesWasm;
+
+  beforeAll(async () => {
+    // Same loading shape as lib/wasm.ts, from the filesystem.
+    const glueUrl = pathToFileURL(wasmGluePath).href;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const glue: any = await import(/* @vite-ignore */ glueUrl);
+    await glue.default({ module_or_path: readFileSync(wasmBytesPath) });
+    wasm = glue as unknown as TimeSeriesWasm;
+  }, 60_000);
+
+  it("loads the built artefact and reports a crate version", () => {
+    expect(typeof wasm.crate_version()).toBe("string");
+    expect(wasm.crate_version().length).toBeGreaterThan(0);
+  });
+
+  for (const csvName of fixtureCsvs) {
+    it(
+      `cleanSeries + runAnalysisBundle + showcase are graceful on ${csvName}`,
+      () => {
+        const text = readFileSync(path.join(fixturesDir, csvName), "utf8");
+        const parsed = parseDroppedCsv(text, {
+          isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+        });
+        const clean = cleanSeries(wasm, parsed);
+        expect(clean.values.length).toBeGreaterThan(0);
+        expect([...clean.values].every((v) => Number.isFinite(v))).toBe(true);
+
+        const bundle = runAnalysisBundle(wasm, clean, {
+          method: "pearson",
+          model: "holt-winters-additive",
+        });
+        expect(bundle.clean).toBe(clean);
+        // Core sections must really succeed against the real exports
+        // (this is what stub-only tests cannot prove).
+        expect(bundle.summary.status, bundle.summary.status === "error" ? bundle.summary.message : "").toBe("ok");
+        expect(bundle.descriptive.status).toBe("ok");
+        if (bundle.descriptive.status === "ok") {
+          expect(bundle.descriptive.value).toHaveLength(8);
+          expect(bundle.descriptive.value.every((v) => Number.isFinite(v))).toBe(true);
+        }
+        // Every other section is either ok with finite numbers or a
+        // graceful caught [CODE] error — never a crash/undefined.
+        for (const section of [
+          bundle.acf,
+          bundle.pacf,
+          bundle.features,
+          bundle.forecast,
+          bundle.seasonal,
+          bundle.downsampled,
+        ]) {
+          expect(["ok", "error"]).toContain(section.status);
+          if (section.status === "error") {
+            expect(section.message.length).toBeGreaterThan(0);
+          }
+        }
+
+        const results = runShowcase(makeShowcaseContext(wasm, clean));
+        expect(results).toHaveLength(41);
+        for (const result of results) {
+          expect(result.summary.length, result.name).toBeGreaterThan(0);
+          // An *ok* card must never report a leaked JS `undefined`
+          // value (the n=2..3 impute bug). Error cards quote the
+          // WASM message verbatim, whose prose may legitimately
+          // contain the word ("MAPE is undefined for a zero actual").
+          if (result.status === "ok") {
+            expect(result.summary, result.name).not.toContain("undefined");
+          }
+        }
+      },
+      120_000,
+    );
+  }
+
+  it("ACF/PACF showcase runners error (not ok/NaN) at n=1 against real WASM", () => {
+    // Regression: at n=1 maxLag=0, so lag-1 ACF/PACF do not exist; the
+    // runners used to report ok cards claiming `lag-1 ACF = NaN`
+    // (verified against this real build).
+    const clean: CleanSeries = {
+      timestamps: BigInt64Array.from([0n]),
+      values: Float64Array.from([42]),
+      extraColumns: [],
+      columnNames: ["value"],
+      selectedColumnIndex: 0,
+      notes: [],
+      rawRows: 1,
+      duplicatesCollapsed: 0,
+      missingFilledBy: null,
+      missingCount: 0,
+    };
+    const results = runShowcase(makeShowcaseContext(wasm, clean));
+    for (const name of ["autocorrelation_series", "partial_autocorrelation_series"]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("error");
+      expect(result?.summary, name).toMatch(/at least 2 samples/);
+      expect(result?.summary, name).not.toContain("NaN");
+    }
+  });
+
+  it(
+    "handles a fractional-seconds, missing-marker, multi-column drop",
+    () => {
+      const rows = Array.from({ length: 24 }, (_, i) => {
+        const a = i === 10 ? "" : `${100 + i * 2}`;
+        return `${1700000000 + i}.5,${a},${900 - i}`;
+      });
+      const text = ["timestamp_s,a,b", ...rows].join("\n");
+      const parsed = parseDroppedCsv(text, {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      });
+      const clean = cleanSeries(wasm, parsed);
+      expect(clean.columnNames).toEqual(["a", "b"]);
+      expect([...clean.values].every((v) => Number.isFinite(v))).toBe(true);
+
+      const selected = selectCleanColumn(clean, 1);
+      expect(cleanColumnOptions(selected).map((o) => o.name)).toEqual(["a", "b"]);
+      const bundle = runAnalysisBundle(wasm, selected, {
+        method: "pearson",
+        model: "holt",
+      });
+      expect(bundle.descriptive.status).toBe("ok");
+      if (bundle.descriptive.status === "ok") {
+        // Column b runs 900, 899, ... — its sum differs from column a.
+        expect(bundle.descriptive.value[1]).toBeGreaterThan(10_000);
+      }
+      const results = runShowcase(makeShowcaseContext(wasm, selected));
+      expect(results).toHaveLength(41);
+      for (const result of results) {
+        if (result.status === "ok") {
+          expect(result.summary, result.name).not.toContain("undefined");
+        }
+      }
+    },
+    120_000,
+  );
+
+  it("zero-containing sunspots still forecast and score under every additive-capable model (real WASM)", () => {
+    // Regression: sunspots contain zero actuals in the training
+    // window, so EVERY forecast export failed the whole call with
+    // [ZERO_ACTUAL_VALUE] and the page showed no forecast/score from
+    // any model. Additive-capable models now recover via the exact
+    // shift retry (training MAPE null, MAE/RMSE kept, held-out score
+    // kept); Holt-Winters multiplicative still correctly refuses
+    // non-positive values.
+    const text = readFileSync(path.join(fixturesDir, "sunspots.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    expect([...clean.values].some((v) => v === 0)).toBe(true);
+    for (const model of [
+      "holt-winters-additive",
+      "seasonal-naive",
+      "ar",
+      "ses",
+      "holt",
+    ] as const) {
+      const outcome = runForecastModel(
+        wasm,
+        model,
+        clean.timestamps,
+        clean.values,
+        11,
+      );
+      expect(outcome.zeroActualShift, model).not.toBeNull();
+      expect(outcome.trainMetrics.mape, model).toBeNull();
+      expect(Number.isFinite(outcome.trainMetrics.mae), model).toBe(true);
+      expect(Number.isFinite(outcome.trainMetrics.rmse), model).toBe(true);
+      expect(outcome.forecasts.length, model).toBe(outcome.horizon);
+      expect(
+        outcome.forecasts.every((v) => Number.isFinite(v)),
+        model,
+      ).toBe(true);
+      // Held-out sunspots contain no zero: full MAPE score present.
+      expect(outcome.testMetrics, model).not.toBeNull();
+      expect(outcome.testMetrics?.mape, model).not.toBeNull();
+    }
+    expect(() =>
+      runForecastModel(wasm, "holt-winters-multiplicative", clean.timestamps, clean.values, 11),
+    ).toThrow(/NON_POSITIVE_VALUE/);
+    // The showcase forecast runners recover the same way.
+    const results = runShowcase(makeShowcaseContext(wasm, clean));
+    for (const name of [
+      "seasonal_naive_forecast_series",
+      "simple_exponential_smoothing_forecast_series",
+      "holt_forecast_series",
+      "holt_winters_forecast_series",
+      "ar_forecast_series",
+    ]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("ok");
+      expect(result?.summary, name).toContain("MAPE=unavailable");
+    }
+  }, 120_000);
+
+  it("New York DST fixture calendar sections succeed in America/New_York (real WASM)", () => {
+    // Regression: the bundle hardcoded UTC (irregular there) and the
+    // showcase zone trial aborted on the UTC error, so the bundled
+    // DST dataset's headline calendar functions all errored even
+    // though the axis is a clean "B" grid in America/New_York.
+    const text = readFileSync(
+      path.join(fixturesDir, "calendar_dst_business_day.csv"),
+      "utf8",
+    );
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    const bundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(bundle.frequency).toEqual({ status: "ok", value: "B" });
+    expect(bundle.frequencyZone).toBe("America/New_York");
+    expect(bundle.regularGrid).toEqual({ status: "ok", value: true });
+    expect(bundle.regularGridZone).toBe("America/New_York");
+    expect(bundle.inferredGridResample.status).toBe("ok");
+    expect(bundle.inferredGridZone).toBe("America/New_York");
+    if (bundle.inferredGridResample.status === "ok") {
+      expect(bundle.inferredGridResample.value).toHaveLength(8);
+    }
+    const results = runShowcase(makeShowcaseContext(wasm, clean));
+    for (const name of [
+      "infer_frequency_series",
+      "has_regular_grid_series",
+      "resample_onto_inferred_grid_series",
+    ]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("ok");
+      expect(result?.summary, name).toContain("America/New_York");
+    }
+  }, 120_000);
+
+  it("dropped semicolon/tab/multiline/text-column CSVs analyse end-to-end (real WASM)", () => {
+    // Regression: the parser rejected `;`/tab-delimited files, quoted
+    // multiline fields and files with an extra text column.
+    const semi = [
+      "timestamp_ms;value;label",
+      '1700000000000;10;"first line',
+      'second line"',
+      "1700086400000;20;plain",
+      "1700172800000;30;plain",
+      "1700259200000;40;plain",
+      "1700345600000;50;plain",
+      "1700432000000;60;plain",
+    ].join("\n");
+    const parsedSemi = parseDroppedCsv(semi, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    expect(parsedSemi.ignoredColumns).toEqual(["label"]);
+    const cleanSemi = cleanSeries(wasm, parsedSemi);
+    expect([...cleanSemi.values]).toEqual([10, 20, 30, 40, 50, 60]);
+    const bundleSemi = runAnalysisBundle(wasm, cleanSemi, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(bundleSemi.descriptive.status).toBe("ok");
+
+    const tabbed = parseDroppedCsv(
+      "timestamp_ms\tvalue\n1700000000000\t1,5\n1700086400000\t2\n",
+    );
+    // Decimal comma is only normalised under a non-comma delimiter:
+    // here the tab file's "1,5" reads as 1.5.
+    expect([...(tabbed.columns[0] as Float64Array)]).toEqual([1.5, 2]);
+  }, 120_000);
+
+  it("small-n lag shapes match their labels against real WASM (n=2 lag-features, n=8 ACF/PACF)", () => {
+    // Regression: at n=2 the lag-features summary mapped a fixed
+    // 3 rows ("1.000 |  | ") and claimed "(lag1,lag2,lag3)" with
+    // maxLag=1; at n=8 the bundle ACF has lags 0..7 and PACF 0..4,
+    // not a hardcoded 0..20.
+    const cleanOf = (values: number[]): CleanSeries => ({
+      timestamps: BigInt64Array.from(
+        values.map((_, i) => BigInt(i) * 86_400_000n),
+      ),
+      values: Float64Array.from(values),
+      extraColumns: [],
+      columnNames: ["value"],
+      selectedColumnIndex: 0,
+      notes: [],
+      rawRows: values.length,
+      duplicatesCollapsed: 0,
+      missingFilledBy: null,
+      missingCount: 0,
+    });
+
+    const two = cleanOf([10, 20]);
+    const result = runShowcase(makeShowcaseContext(wasm, two)).find(
+      (r) => r.name === "lag_features_series",
+    );
+    expect(result?.status).toBe("ok");
+    expect(result?.summary).toContain("1 rows × 1 lags");
+    expect(result?.summary).toContain("(lag1)");
+    expect(result?.summary).not.toContain("lag2");
+    expect(result?.summary).not.toContain("lag3");
+    expect(result?.summary).not.toContain("|  |");
+    expect(result?.summary).not.toContain("undefined");
+
+    const eight = cleanOf([3, 5, 4, 6, 5, 7, 6, 8]);
+    const bundle = runAnalysisBundle(wasm, eight, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(bundle.acf.status).toBe("ok");
+    if (bundle.acf.status === "ok") {
+      expect(bundle.acf.value).toHaveLength(8); // lags 0..7
+    }
+    expect(bundle.pacf.status).toBe("ok");
+    if (bundle.pacf.status === "ok") {
+      expect(bundle.pacf.value).toHaveLength(5); // lags 0..4
+    }
+  }, 120_000);
+
+  it("decimal-comma fractional-seconds timestamps and distinct multi-column missing fills work against real WASM", () => {
+    // Regression: `timestamp_seconds;…` with `1700000000,5` threw
+    // because timestamp cells never got decimal-comma
+    // normalization; and a multi-column file whose columns are
+    // filled by different methods reported only the last method.
+    const parsed = parseDroppedCsv(
+      [
+        "timestamp_seconds;a;b",
+        "1700000000,5;10,5;",
+        "1700000001,5;;20",
+        "1700000002,5;30;30",
+        "1700000003,5;40;40",
+      ].join("\n"),
+      { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+    );
+    expect(parsed.timestamps).toEqual([
+      1700000000500n,
+      1700000001500n,
+      1700000002500n,
+      1700000003500n,
+    ]);
+    const clean = cleanSeries(wasm, parsed);
+    expect([...clean.values].every((v) => Number.isFinite(v))).toBe(true);
+    expect(
+      [...(clean.extraColumns[0]?.values ?? [])].every((v) =>
+        Number.isFinite(v),
+      ),
+    ).toBe(true);
+    // Column a interpolates its interior hole; column b zero-fills
+    // its leading hole. Both methods must be reported, in order.
+    expect(clean.missingFilledBy).toBe(
+      "interpolate_series(linear), impute_series(zero_fill)",
+    );
+    expect(clean.missingCount).toBe(2);
+  }, 120_000);
+
+  it("upsample grids include the final observed point (real WASM half-open grid)", () => {
+    // Regression: both upsample exports use a half-open grid
+    // (`grid_start + k*step < grid_end`). The site passed `last`
+    // as the end, dropping the endpoint (3-point daily -> 2
+    // points; showcase n=2 -> 1 point). Pin the real semantics
+    // directly, then through the bundle and the showcase.
+    const cleanOf = (values: number[]): CleanSeries => ({
+      timestamps: BigInt64Array.from(
+        values.map((_, i) => BigInt(i) * 86_400_000n),
+      ),
+      values: Float64Array.from(values),
+      extraColumns: [],
+      columnNames: ["value"],
+      selectedColumnIndex: 0,
+      notes: [],
+      rawRows: values.length,
+      duplicatesCollapsed: 0,
+      missingFilledBy: null,
+      missingCount: 0,
+    });
+
+    const three = cleanOf([10, 20, 30]);
+    const step = 86_400_000n;
+    const last = three.timestamps[2] as bigint;
+    const directExcluded = wasm.upsample_series_linear(
+      three.timestamps,
+      three.values,
+      0n,
+      last,
+      step,
+      86_400_000n,
+    );
+    expect([...directExcluded]).toEqual([10, 20]); // real half-open rule
+    const directIncluded = wasm.upsample_series_linear(
+      three.timestamps,
+      three.values,
+      0n,
+      last + 1n,
+      step,
+      86_400_000n,
+    );
+    expect([...directIncluded]).toEqual([10, 20, 30]);
+
+    for (const values of [[10, 20], [10, 20, 30]] as const) {
+      const clean = cleanOf([...values]);
+      const bundle = runAnalysisBundle(wasm, clean, {
+        method: "pearson",
+        model: "holt",
+      });
+      expect(bundle.upsampledLinear.status).toBe("ok");
+      if (bundle.upsampledLinear.status === "ok") {
+        expect(bundle.upsampledLinear.value).toEqual([...values]);
+      }
+      expect(bundle.upsampledNearest.status).toBe("ok");
+      if (bundle.upsampledNearest.status === "ok") {
+        expect(bundle.upsampledNearest.value).toEqual([...values]);
+      }
+      const results = runShowcase(makeShowcaseContext(wasm, clean));
+      for (const name of ["upsample_series_linear", "upsample_series"]) {
+        const result = results.find((r) => r.name === name);
+        expect(result?.status, `${name} n=${values.length}`).toBe("ok");
+        expect(result?.summary, `${name} n=${values.length}`).toContain(
+          `n=${values.length}`,
+        );
+        const data = result?.series?.[0]?.data ?? [];
+        expect(data, `${name} n=${values.length}`).toHaveLength(values.length);
+        expect(data[data.length - 1]?.value).toBe(
+          values[values.length - 1] as number,
+        );
+      }
+    }
+  }, 120_000);
+
+  it("an all-missing column is a cleaning error against real WASM, never a fabricated zero series", () => {
+    // Regression: fillMissing zero-filled ANY interpolation
+    // failure, including [ALL_MISSING], so an all-NA column was
+    // analysed/forecast/scored as constant zeros. cleanSeries
+    // must throw a clear error naming the column instead.
+    const sole = parseDroppedCsv(
+      "timestamp_ms,value\n0,NA\n86400000,\n172800000,NaN\n259200000,NA\n",
+      { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+    );
+    expect(() => cleanSeries(wasm, sole)).toThrow(/no finite observed sample/);
+    expect(() => cleanSeries(wasm, sole)).toThrow(/primary column/);
+
+    const multi = parseDroppedCsv(
+      "timestamp_ms,a,b\n0,10,NA\n86400000,20,\n172800000,30,NA\n259200000,40,NaN\n",
+      { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+    );
+    expect(() => cleanSeries(wasm, multi)).toThrow(/column "b"/);
+
+    // With observed data present the leading-hole zero-fill
+    // fallback still works end-to-end against the real exports.
+    const sparse = cleanSeries(
+      wasm,
+      parseDroppedCsv("timestamp_ms,value\n0,\n86400000,9\n172800000,\n", {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      }),
+    );
+    expect([...sparse.values]).toEqual([0, 9, 0]);
+    expect(sparse.missingFilledBy).toContain("zero_fill");
+  }, 120_000);
+
+  it("parser probes (unterminated quote, headerless decimal-comma, text-placeholder row) hold end-to-end against real WASM", () => {
+    // Regression: an unterminated quoted field silently swallowed
+    // the rest of the file; headerless semicolon+decimal-comma
+    // sniffing re-split fractional-seconds timestamps; and a
+    // headerless first row with a text value was dropped as a
+    // header. Each now errors explicitly or parses correctly,
+    // through the real pipeline.
+    expect(() =>
+      parseDroppedCsv(
+        'timestamp_ms,value,label\n0,10,"open\n86400000,20,plain\n',
+        { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+      ),
+    ).toThrow(/CSV line 2: unterminated quoted field/);
+
+    const headerless = parseDroppedCsv(
+      "1700000000,5;1,5\n1700000001,5;2,5\n1700000002,5;3,5\n1700000003,5;4,5\n",
+      { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+    );
+    expect(headerless.timestamps).toEqual([
+      1700000000500n,
+      1700000001500n,
+      1700000002500n,
+      1700000003500n,
+    ]);
+    expect([...(headerless.columns[0] as Float64Array)]).toEqual([1.5, 2.5, 3.5, 4.5]);
+    const cleanHeaderless = cleanSeries(wasm, headerless);
+    expect([...cleanHeaderless.values].every((v) => Number.isFinite(v))).toBe(true);
+
+    expect(() =>
+      parseDroppedCsv("1700000000000,hello\n1700000001000,5\n", {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      }),
+    ).toThrow(/CSV line 1/);
+    const withText = parseDroppedCsv(
+      "1700000000000,hello,10\n1700000001000,world,20\n1700000002000,again,30\n1700000003000,more,40\n",
+      { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+    );
+    expect(withText.rowCount).toBe(4);
+    expect(withText.ignoredColumns).toEqual(["column2"]);
+    const cleanText = cleanSeries(wasm, withText);
+    expect([...cleanText.values]).toEqual([10, 20, 30, 40]);
+  }, 120_000);
+});

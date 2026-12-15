@@ -1,0 +1,2 @@
+This marker file tells GitHub Pages to serve site/dist/ verbatim
+(no Jekyll processing). Its presence is what matters, not its content.

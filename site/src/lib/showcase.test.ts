@@ -1,0 +1,610 @@
+import { describe, expect, it } from "vitest";
+
+import { bucketStartTimestamps, type CleanSeries } from "./pipeline";
+import { formatDateMs } from "./format";
+import {
+  SHOWCASE,
+  makeShowcaseContext,
+  runShowcase,
+  summarizeArray,
+  tryZones,
+} from "./showcase";
+import type { TimeSeriesWasm } from "./wasm";
+
+// The full export surface of src/ffi.rs (41 functions). The pre-commit
+// site-wasm-coverage hook re-derives this set from the Rust source; this
+// list pins it from the site side.
+const EXPECTED_EXPORTS = [
+  "crate_version",
+  "placeholder_summary",
+  "placeholder_mean",
+  "placeholder_count_in_window",
+  "largest_gap_ms",
+  "count_gaps_over_ms",
+  "rolling_mean_series",
+  "downsample_series",
+  "upsample_series_linear",
+  "descriptive_stats_series",
+  "rolling_std_series",
+  "autocorrelation_series",
+  "partial_autocorrelation_series",
+  "augmented_dickey_fuller_series",
+  "seasonal_decompose_series",
+  "lag_features_series",
+  "differenced_series",
+  "rolling_features_series",
+  "dominant_fft_series",
+  "feature_selection_series",
+  "seasonal_naive_forecast_series",
+  "simple_exponential_smoothing_forecast_series",
+  "holt_forecast_series",
+  "holt_winters_forecast_series",
+  "ar_forecast_series",
+  "infer_frequency_series",
+  "has_regular_grid_series",
+  "iso_timestamp_to_epoch_ms",
+  "zoned_timestamp_to_epoch_ms",
+  "epoch_ms_to_iso_timestamp",
+  "business_day_grid_series",
+  "resample_onto_inferred_grid_series",
+  "sort_series",
+  "deduplicate_series",
+  "concat_series",
+  "merge_series",
+  "align_series",
+  "align_series_onto_inferred_grid",
+  "impute_series",
+  "interpolate_series",
+  "upsample_series",
+];
+
+function permissiveStub(n: number): TimeSeriesWasm {
+  const fill = (len: number, value = 1) => Float64Array.from({ length: len }, () => value);
+  const forecast = (horizon: number) =>
+    Float64Array.from([...fill(horizon, 5), 1, 2, 3]);
+  const stub = {
+    crate_version: () => "0.1.0",
+    placeholder_summary: () => "count=30",
+    placeholder_mean: () => 42,
+    placeholder_count_in_window: () => 15,
+    largest_gap_ms: () => 2678400000n,
+    count_gaps_over_ms: () => 0,
+    rolling_mean_series: () => fill(n),
+    downsample_series: () => fill(8),
+    upsample_series_linear: () => fill(n),
+    descriptive_stats_series: () => fill(8),
+    rolling_std_series: () => fill(n),
+    autocorrelation_series: (_t: unknown, _v: unknown, maxLag: number) => fill(maxLag + 1),
+    partial_autocorrelation_series: (_t: unknown, _v: unknown, maxLag: number) => fill(maxLag + 1),
+    augmented_dickey_fuller_series: () => fill(5),
+    seasonal_decompose_series: (_t: unknown, _v: unknown, period: number) => {
+      const filter = period % 2 === 0 ? period + 1 : period;
+      const count = Math.max(0, n - filter + 1);
+      return fill(n + 2 * count);
+    },
+    lag_features_series: (_t: unknown, _v: unknown, maxLag: number) =>
+      fill(Math.max(0, (n - maxLag) * maxLag)),
+    differenced_series: (_t: unknown, _v: unknown, lag: number) =>
+      fill(Math.max(0, n - lag)),
+    rolling_features_series: () => fill(n * 7),
+    dominant_fft_series: () => Float64Array.from([12, 10, 2, 0.16]),
+    feature_selection_series: (_f: unknown, _t: unknown, nf: number) =>
+      Float64Array.from([
+        ...Array.from({ length: nf }, (_, i) => nf - i),
+        ...Array.from({ length: nf }, (_, i) => i),
+      ]),
+    seasonal_naive_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number) => forecast(h),
+    simple_exponential_smoothing_forecast_series: (_t: unknown, _v: unknown, h: number) => forecast(h),
+    holt_forecast_series: (_t: unknown, _v: unknown, h: number) => forecast(h),
+    holt_winters_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number) => forecast(h),
+    ar_forecast_series: (_t: unknown, _v: unknown, _o: number, h: number) => forecast(h),
+    infer_frequency_series: () => "MS",
+    has_regular_grid_series: () => true,
+    iso_timestamp_to_epoch_ms: (text: string) => BigInt(Date.parse(text)),
+    zoned_timestamp_to_epoch_ms: (text: string) => BigInt(Date.parse(`${text}Z`)),
+    epoch_ms_to_iso_timestamp: () => "1970-01-01T00:00:00Z",
+    business_day_grid_series: () => BigInt64Array.from([0n, 86400000n]),
+    resample_onto_inferred_grid_series: () => fill(3),
+    sort_series: (_t: unknown, v: readonly number[]) => Float64Array.from(v),
+    deduplicate_series: (ts: readonly bigint[], v: readonly number[]) => {
+      const seen = new Map<bigint, number>();
+      ts.forEach((t, i) => seen.set(t, (seen.get(t) ?? 0) + (v[i] as number)));
+      return Float64Array.from(seen.values());
+    },
+    concat_series: (_t: unknown, v: readonly number[]) => Float64Array.from(v),
+    merge_series: () => fill(20),
+    align_series: () => fill(20),
+    align_series_onto_inferred_grid: () => fill(20),
+    impute_series: (_t: unknown, v: readonly number[]) =>
+      Float64Array.from(v.map((x) => (Number.isNaN(x) ? 0 : x))),
+    interpolate_series: (_t: unknown, v: readonly number[]) =>
+      Float64Array.from(v.map((x) => (Number.isNaN(x) ? 0 : x))),
+    upsample_series: () => fill(n),
+  };
+  return stub as unknown as TimeSeriesWasm;
+}
+
+function sampleClean(n = 30): CleanSeries {
+  return {
+    timestamps: BigInt64Array.from(
+      Array.from({ length: n }, (_, i) => BigInt(i) * 2678400000n),
+    ),
+    values: Float64Array.from(Array.from({ length: n }, (_, i) => 100 + i * 3)),
+    extraColumns: [],
+    columnNames: ["value"],
+    selectedColumnIndex: 0,
+    notes: [],
+    rawRows: n,
+    duplicatesCollapsed: 0,
+    missingFilledBy: null,
+    missingCount: 0,
+  };
+}
+
+describe("showcase registry", () => {
+  it("lists every WASM export exactly once", () => {
+    expect(SHOWCASE.map((entry) => entry.name).sort()).toEqual(
+      [...EXPECTED_EXPORTS].sort(),
+    );
+    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(41);
+  });
+
+  it("runs every entry successfully against a permissive stub", () => {
+    const clean = sampleClean();
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    const results = runShowcase(ctx);
+    expect(results).toHaveLength(41);
+    for (const result of results) {
+      expect(result.status, result.name).toBe("ok");
+      expect(result.summary.length, result.name).toBeGreaterThan(0);
+    }
+  });
+
+  it("summarizeArray handles a parser-maximum-size array without spreading it", () => {
+    // 1_000_000 rows is the CSV parser's cap; Math.min(...values) throws
+    // RangeError well below this size, the loop must not.
+    const values = Array.from({ length: 1_000_000 }, (_, i) => i - 500_000);
+    values[123] = -999_999;
+    values[999_999] = 888_888;
+    const summary = summarizeArray("large", values);
+    expect(summary).toContain("n=1000000");
+    expect(summary).toContain("min=-999,999");
+    expect(summary).toContain("max=888,888");
+    expect(() => summarizeArray("empty", [])).not.toThrow();
+    expect(summarizeArray("empty", [])).toBe("empty: empty");
+    expect(summarizeArray("holes", [Number.NaN, Number.NaN])).toContain("min=none");
+  });
+
+  it("missing-data runners error clearly on n=1..3 instead of reporting ok/undefined", () => {
+    for (const n of [1, 2, 3]) {
+      const clean = sampleClean(n);
+      const ctx = makeShowcaseContext(permissiveStub(n), clean);
+      const results = runShowcase(ctx);
+      for (const name of ["impute_series", "interpolate_series"]) {
+        const result = results.find((r) => r.name === name);
+        expect(result?.status, `${name} n=${n}`).toBe("error");
+        expect(result?.summary, `${name} n=${n}`).toMatch(/at least 4 samples/);
+        expect(result?.summary, `${name} n=${n}`).not.toContain("undefined");
+      }
+    }
+  });
+
+  it("ACF/PACF runners error clearly at n=1 instead of reporting ok/NaN", () => {
+    // Regression (real WASM): n=1 gives maxLag=0, acf[1]/pacf[1] are
+    // undefined, and the `?? NaN` summary claimed an ok lag-1 value.
+    const clean = sampleClean(1);
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    const results = runShowcase(ctx);
+    for (const [name, label] of [
+      ["autocorrelation_series", "ACF"],
+      ["partial_autocorrelation_series", "PACF"],
+    ] as const) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, `${name} n=1`).toBe("error");
+      expect(result?.summary, `${name} n=1`).toMatch(/at least 2 samples/);
+      expect(result?.summary, `${name} n=1`).not.toContain("NaN");
+      expect(result?.summary, `${name} n=1`).not.toContain("undefined");
+      void label;
+    }
+    // n=2 has a genuine lag-1 value on both runners.
+    const two = sampleClean(2);
+    const twoResults = runShowcase(
+      makeShowcaseContext(permissiveStub(two.values.length), two),
+    );
+    for (const name of ["autocorrelation_series", "partial_autocorrelation_series"]) {
+      const result = twoResults.find((r) => r.name === name);
+      expect(result?.status, `${name} n=2`).toBe("ok");
+      expect(result?.summary, `${name} n=2`).not.toContain("NaN");
+    }
+  });
+
+  it("ACF/PACF blurbs say 'up to lag 20', not a fixed 0..20 range", () => {
+    // Regression: the runners cap maxLag at n-1 (ACF) / floor(n/2)
+    // (PACF), so "lags 0..20" misstated small datasets.
+    for (const name of ["autocorrelation_series", "partial_autocorrelation_series"]) {
+      const entry = SHOWCASE.find((e) => e.name === name);
+      expect(entry?.blurb, name).toContain("up to lag 20");
+      expect(entry?.blurb, name).not.toContain("0..20");
+      expect(entry?.blurb, name).not.toContain("lags 0…20");
+    }
+    // Same capped-range class: the lag-matrix runners cap at
+    // lag 12 and by series length, so "1..12" would overstate
+    // small datasets too.
+    for (const name of ["lag_features_series", "feature_selection_series"]) {
+      const entry = SHOWCASE.find((e) => e.name === name);
+      expect(entry?.blurb, name).toContain("up to lag 12");
+      expect(entry?.blurb, name).not.toContain("1..12");
+      expect(entry?.blurb, name).not.toContain("lag-1..12");
+    }
+  });
+
+  it("lag-features summary shows only the rows and lags that exist at small n", () => {
+    // Regression (real WASM, n=2): the head mapped a fixed 3 rows,
+    // producing empty segments ("1.000 |  | ") and still claimed
+    // "(lag1,lag2,lag3)" when maxLag=1.
+    const cases: { n: number; rows: number; maxLag: number; label: string; headRows: number }[] = [
+      { n: 2, rows: 1, maxLag: 1, label: "(lag1)", headRows: 1 },
+      { n: 3, rows: 1, maxLag: 2, label: "(lag1,lag2)", headRows: 1 },
+      { n: 4, rows: 1, maxLag: 3, label: "(lag1,lag2,lag3)", headRows: 1 },
+      { n: 20, rows: 8, maxLag: 12, label: "(lag1,lag2,lag3)", headRows: 3 },
+    ];
+    for (const { n, rows, maxLag, label, headRows } of cases) {
+      const clean = sampleClean(n);
+      const ctx = makeShowcaseContext(permissiveStub(n), clean);
+      const result = runShowcase(ctx).find((r) => r.name === "lag_features_series");
+      expect(result?.status, `n=${n}`).toBe("ok");
+      expect(result?.summary, `n=${n}`).toContain(`${rows} rows × ${maxLag} lags`);
+      expect(result?.summary, `n=${n}`).toContain(label);
+      expect(result?.summary, `n=${n}`).not.toContain("|  |");
+      expect(result?.summary, `n=${n}`).not.toContain("undefined");
+      const head = result?.summary.split(": ").slice(1).join(": ").split(" | ") ?? [];
+      expect(head, `n=${n}`).toHaveLength(headRows);
+      for (const rowText of head) {
+        expect(rowText.trim(), `n=${n}`).not.toBe("");
+        expect(rowText.split(", "), `n=${n}`).toHaveLength(Math.min(3, maxLag));
+      }
+      if (maxLag < 3) {
+        expect(result?.summary, `n=${n}`).not.toContain("lag3");
+      }
+      if (maxLag < 2) {
+        expect(result?.summary, `n=${n}`).not.toContain("lag2");
+      }
+    }
+  });
+
+  it("chart points respect the 240 cap and include the final point at len=1000", () => {
+    // Regression: floor(len/240) stride gave 250 points ending at 996.
+    const clean = sampleClean(1000);
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    const rolling = runShowcase(ctx).find((r) => r.name === "rolling_mean_series");
+    const data = rolling?.series?.[0]?.data ?? [];
+    expect(data.length).toBeLessThanOrEqual(240);
+    expect(data[0]?.index).toBe(0);
+    expect(data[data.length - 1]?.index).toBe(999);
+    expect(data[data.length - 1]?.label).toBe(
+      formatDateMs(clean.timestamps[999] as bigint),
+    );
+  });
+
+  it("missing-data runners run cleanly at n=4 with the hole bracketed on both sides", () => {
+    const clean = sampleClean(4);
+    const ctx = makeShowcaseContext(permissiveStub(4), clean);
+    const results = runShowcase(ctx);
+    for (const name of ["impute_series", "interpolate_series"]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("ok");
+      expect(result?.summary, name).not.toContain("undefined");
+    }
+  });
+
+  it("chart labels carry intraday time for hourly data and stay date-only for daily data", () => {
+    const hourly: CleanSeries = {
+      ...sampleClean(30),
+      timestamps: BigInt64Array.from(
+        Array.from({ length: 30 }, (_, i) => BigInt(Date.UTC(2024, 0, 1) + i * 3_600_000)),
+      ),
+    };
+    const hourlyCtx = makeShowcaseContext(permissiveStub(30), hourly);
+    const rolling = runShowcase(hourlyCtx).find((r) => r.name === "rolling_mean_series");
+    const labels = rolling?.series?.[0]?.data.map((p) => p.label) ?? [];
+    expect(labels[0]).toBe("2024-01-01 00:00");
+    expect(labels[1]).toBe("2024-01-01 01:00");
+    expect(new Set(labels).size).toBe(labels.length);
+
+    const daily = sampleClean(30);
+    const dailyCtx = makeShowcaseContext(permissiveStub(30), daily);
+    const dailyRolling = runShowcase(dailyCtx).find((r) => r.name === "rolling_mean_series");
+    expect(dailyRolling?.series?.[0]?.data[0]?.label).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+
+  it("downsample showcase plots bucket aggregates at bucket-start times", () => {
+    const clean = sampleClean(30);
+    const ctx = makeShowcaseContext(permissiveStub(30), clean);
+    const result = runShowcase(ctx).find((r) => r.name === "downsample_series");
+    const data = result?.series?.[0]?.data ?? [];
+    // The stub returns 8 bucket values; bucket starts are first + k*bucket
+    // (bucket = 4 monthly gaps), so labels must be those dates, not "0","1",...
+    const bucket = 4n * 2678400000n;
+    const starts = bucketStartTimestamps(0n, bucket, data.length);
+    expect(data.map((p) => p.label)).toEqual(starts.map((s) => formatDateMs(s)));
+    expect(data[0]?.label).not.toBe("0");
+  });
+
+  it("labels upsampled charts with grid dates, not bare indices", () => {
+    // Regression: the upsample runners passed no timestamps, so
+    // points() labelled them "0","1","2",… — a date-less axis that
+    // cannot be compared with the observed series. Point k must be
+    // labelled first + k*step (the grid the runner requested).
+    const clean = sampleClean(30);
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    const results = runShowcase(ctx);
+    const step = 2678400000n; // sampleClean's monthly gap
+    for (const name of ["upsample_series_linear", "upsample_series"]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("ok");
+      const data = result?.series?.[0]?.data ?? [];
+      expect(data.length, name).toBeGreaterThan(1);
+      expect(data.map((p) => p.label)).toEqual(
+        data.map((_, k) => formatDateMs(BigInt(k) * step)),
+      );
+      expect(data[0]?.label).not.toBe("0");
+    }
+  });
+
+  it("upsample runners pass last+1 as the exclusive grid end and include the endpoint at small n", () => {
+    // Regression (real WASM): passing `last` as grid_end dropped
+    // the final point of the half-open grid — n=2 yielded a
+    // 1-point "upsampled" series and n=3 yielded 2 points ending
+    // before the last observation. The stub mirrors the real
+    // half-open rule (points are first + k*step < end) so the
+    // recorded end and the returned point count both pin it.
+    for (const n of [2, 3]) {
+      const clean = sampleClean(n);
+      const stub = permissiveStub(n) as unknown as Record<string, unknown>;
+      const seenEnds: Record<string, bigint> = {};
+      const grid = (name: string) => (
+        _ts: readonly bigint[],
+        vals: readonly number[],
+        first: bigint,
+        end: bigint,
+        step: bigint,
+      ) => {
+        seenEnds[name] = end;
+        const out: number[] = [];
+        for (let t = first, k = 0; t < end; t += step, k += 1) {
+          out.push(vals[k] as number);
+        }
+        return Float64Array.from(out);
+      };
+      stub.upsample_series_linear = grid("upsample_series_linear");
+      stub.upsample_series = grid("upsample_series");
+      const results = runShowcase(
+        makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+      );
+      const last = clean.timestamps[n - 1] as bigint;
+      for (const name of ["upsample_series_linear", "upsample_series"]) {
+        expect(seenEnds[name], `${name} n=${n}`).toBe(last + 1n);
+        const result = results.find((r) => r.name === name);
+        expect(result?.status, `${name} n=${n}`).toBe("ok");
+        expect(result?.summary, `${name} n=${n}`).toContain(`n=${n}`);
+        const data = result?.series?.[0]?.data ?? [];
+        expect(data, `${name} n=${n}`).toHaveLength(n);
+        expect(data[data.length - 1]?.value, `${name} n=${n}`).toBe(
+          clean.values[n - 1] as number,
+        );
+        expect(data[data.length - 1]?.label, `${name} n=${n}`).toBe(
+          formatDateMs(last),
+        );
+      }
+    }
+  });
+
+  it("ADF and feature-selection runners use valid parameters at n=8", () => {
+    // Real-WASM domains: ADF lag <= floor(n/2)-2 (=2 at n=8) and
+    // feature selection needs >= 3 target rows (maxLag 5 at n=8).
+    // The stub enforces both, so passing today means the runners
+    // request parameters the real exports accept.
+    const clean = sampleClean(8);
+    const stub = permissiveStub(8) as unknown as Record<string, unknown>;
+    const seen: string[] = [];
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      _v: unknown,
+      lag: number,
+    ) => {
+      seen.push(`adf:${lag}`);
+      if (lag > 2) {
+        throw new Error(`[LAG_TOO_LARGE] lag ${lag} exceeds the maximum allowed lag 2`);
+      }
+      return Float64Array.from([0, 0.5, -3, -2, -1]);
+    };
+    stub.lag_features_series = (
+      _t: unknown,
+      _v: readonly number[],
+      maxLag: number,
+    ) => {
+      seen.push(`lag:${maxLag}`);
+      return Float64Array.from({ length: Math.max(0, (8 - maxLag) * maxLag) }, () => 1);
+    };
+    stub.feature_selection_series = (
+      _f: unknown,
+      target: readonly number[],
+      nf: number,
+    ) => {
+      seen.push(`feat:${nf}:${target.length}`);
+      if (target.length < 3) {
+        throw new Error("[INSUFFICIENT_SAMPLES] at least 3 required");
+      }
+      return Float64Array.from([
+        ...Array.from({ length: nf }, () => 0.5),
+        ...Array.from({ length: nf }, (_, i) => i),
+      ]);
+    };
+    stub.ar_forecast_series = (
+      _t: unknown,
+      _v: unknown,
+      order: number,
+      horizon: number,
+    ) => {
+      seen.push(`ar:${order}`);
+      if (order > 2) {
+        throw new Error("[INSUFFICIENT_SAMPLES] AR order too large for train slice");
+      }
+      return Float64Array.from([...Array.from({ length: horizon }, () => 5), 1, 2, 3]);
+    };
+    const results = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+    );
+    const byName = (name: string) => results.find((r) => r.name === name);
+    expect(byName("augmented_dickey_fuller_series")?.status).toBe("ok");
+    expect(byName("augmented_dickey_fuller_series")?.summary).toContain("lag 2");
+    expect(seen).toContain("adf:2");
+    expect(byName("feature_selection_series")?.status).toBe("ok");
+    expect(seen).toContain("feat:5:3");
+    expect(byName("ar_forecast_series")?.status).toBe("ok");
+    expect(seen).toContain("ar:2");
+  });
+
+  it("ADF runner falls back to a smaller lag when the largest valid lag is singular", () => {
+    const clean = sampleClean(8);
+    const stub = permissiveStub(8) as unknown as Record<string, unknown>;
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      _v: unknown,
+      lag: number,
+    ) => {
+      if (lag >= 2) throw new Error("[SINGULAR_DESIGN] singular design");
+      return Float64Array.from([0, 0.5, -3, -2, -1]);
+    };
+    const results = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+    );
+    const adf = results.find((r) => r.name === "augmented_dickey_fuller_series");
+    expect(adf?.status).toBe("ok");
+    expect(adf?.summary).toContain("lag 1");
+  });
+
+  it("AR runner falls back to a smaller order when the design is singular", () => {
+    const clean = sampleClean(30);
+    const stub = permissiveStub(30) as unknown as Record<string, unknown>;
+    stub.ar_forecast_series = (
+      _t: unknown,
+      _v: unknown,
+      order: number,
+      horizon: number,
+    ) => {
+      if (order >= 2) throw new Error("[SINGULAR_DESIGN] singular design");
+      return Float64Array.from([...Array.from({ length: horizon }, () => 5), 1, 2, 3]);
+    };
+    const results = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+    );
+    const ar = results.find((r) => r.name === "ar_forecast_series");
+    expect(ar?.status).toBe("ok");
+    expect(ar?.summary).toContain("AR(1)");
+  });
+
+  it("feature-selection score chart labels are lags 1..N, not indices 0..N-1", () => {
+    const clean = sampleClean(30);
+    const ctx = makeShowcaseContext(permissiveStub(30), clean);
+    const result = runShowcase(ctx).find((r) => r.name === "feature_selection_series");
+    expect(result?.status).toBe("ok");
+    const labels = result?.series?.[0]?.data.map((p) => p.label) ?? [];
+    expect(labels[0]).toBe("1");
+    expect(labels[11]).toBe("12");
+  });
+
+  it("upsample runners keep date labels on hourly data too", () => {
+    const hourly: CleanSeries = {
+      ...sampleClean(30),
+      timestamps: BigInt64Array.from(
+        Array.from({ length: 30 }, (_, i) => BigInt(Date.UTC(2024, 0, 1) + i * 3_600_000)),
+      ),
+    };
+    const ctx = makeShowcaseContext(permissiveStub(30), hourly);
+    const result = runShowcase(ctx).find((r) => r.name === "upsample_series_linear");
+    const labels = result?.series?.[0]?.data.map((p) => p.label) ?? [];
+    expect(labels[0]).toBe("2024-01-01 00:00");
+    expect(labels[1]).toBe("2024-01-01 01:00");
+  });
+
+  it("tryZones discovers the axis's own zone when UTC fails (DST regression)", () => {
+    // Regression (real WASM, bundled NY fixture): tryZones used to
+    // abort on the first non-zone error, so an axis that is irregular
+    // in UTC but a clean business-day axis in America/New_York never
+    // reached the New York trial. The first successful zone now wins
+    // and is reported; when every zone fails the FIRST error is
+    // thrown (never a later zone's), so failures are not masked.
+    const seen: string[] = [];
+    const discovered = tryZones((zone) => {
+      seen.push(zone);
+      if (zone === "UTC") {
+        throw new Error("[IRREGULAR_FREQUENCY] irregular axis in UTC");
+      }
+      return "B";
+    });
+    expect(discovered).toEqual({ value: "B", zone: "America/New_York" });
+    expect(seen).toEqual(["UTC", "America/New_York"]);
+
+    const allZones: string[] = [];
+    expect(() =>
+      tryZones((zone) => {
+        allZones.push(zone);
+        throw new Error(`[IRREGULAR_FREQUENCY] irregular in ${zone}`);
+      }),
+    ).toThrow(/irregular in UTC/); // first zone's error, not the last
+    expect(allZones).toEqual(["UTC", "America/New_York", "Europe/London"]);
+  });
+
+  it("tryZones still retries on UNKNOWN_TIME_ZONE and throws the first error when all zones fail", () => {
+    const seen: string[] = [];
+    const retried = tryZones((zone) => {
+      seen.push(zone);
+      if (zone === "UTC") {
+        throw new Error("[UNKNOWN_TIME_ZONE] no such zone");
+      }
+      return `in ${zone}`;
+    });
+    expect(retried).toEqual({ value: "in America/New_York", zone: "America/New_York" });
+    expect(seen).toEqual(["UTC", "America/New_York"]);
+
+    const zones: string[] = [];
+    expect(() =>
+      tryZones((zone) => {
+        zones.push(zone);
+        throw new Error(`[UNKNOWN_TIME_ZONE] unknown ${zone}`);
+      }),
+    ).toThrow(/unknown UTC/); // first zone's error, not the last
+    expect(zones).toEqual(["UTC", "America/New_York", "Europe/London"]);
+  });
+
+  it("a linear series gets a null showcase period, labelled as a fallback where used", () => {
+    // sampleClean is an exact linear series (100 + 3i): linear
+    // detrending leaves only rounding noise, so no period may be
+    // presented as detected. Runners that require one use the
+    // labelled fallback instead of an invented 12.
+    const clean = sampleClean(30);
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    expect(ctx.period).toBeNull();
+    const results = runShowcase(ctx);
+    const seasonal = results.find((r) => r.name === "seasonal_decompose_series");
+    expect(seasonal?.status).toBe("ok");
+    expect(seasonal?.summary).toContain("no seasonal period detected");
+    const naive = results.find((r) => r.name === "seasonal_naive_forecast_series");
+    expect(naive?.status).toBe("ok");
+    expect(naive?.summary).toContain("no seasonal period detected");
+  });
+
+  it("turns a throwing export into a coded error card, not a crash", () => {
+    const clean = sampleClean();
+    const stub = permissiveStub(clean.values.length);
+    (stub as { descriptive_stats_series: unknown }).descriptive_stats_series = () => {
+      throw new Error("[ZERO_VARIANCE] constant series");
+    };
+    const results = runShowcase(makeShowcaseContext(stub, clean));
+    const failed = results.find((r) => r.name === "descriptive_stats_series");
+    expect(failed?.status).toBe("error");
+    expect(failed?.code).toBe("ZERO_VARIANCE");
+    expect(results.every((r) => r.status === "ok" || r.name === "descriptive_stats_series")).toBe(true);
+  });
+});

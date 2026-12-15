@@ -1,0 +1,41 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import react from "@vitejs/plugin-react";
+import { defineConfig } from "vitest/config";
+
+const siteRoot = path.dirname(fileURLToPath(import.meta.url));
+
+// GitHub Pages-ready build: a relative `base` keeps every asset resolvable
+// when the built directory is served from a repository sub-path (the usual
+// `https://<owner>.github.io/<repo>/` project-site shape) as well as from a
+// domain root. The build output directory is `site/dist/` (see
+// site/build.sh); nothing here enables GitHub Pages by itself.
+export default defineConfig({
+  base: "./",
+  plugins: [react()],
+  resolve: {
+    alias: {
+      "@": path.resolve(siteRoot, "src"),
+    },
+  },
+  server: {
+    host: "127.0.0.1",
+    port: 5173,
+  },
+  preview: {
+    host: "127.0.0.1",
+    port: 4173,
+  },
+  build: {
+    outDir: "dist",
+    sourcemap: false,
+  },
+  test: {
+    // Only the site's own TypeScript unit tests (scripts/*.test.mjs are
+    // Node-stdlib tests run separately). Thread workers keep teardown
+    // free of child-process signals.
+    include: ["src/**/*.test.{ts,tsx}"],
+    pool: "threads",
+  },
+});

@@ -8,7 +8,9 @@
 # Fast hooks (stage `pre-commit`, the default on every commit) are quick
 # format/lint/unit-test checks (Rust fmt/clippy/test and rustdoc with
 # warnings denied, Python lint/format and type checks, and JavaScript
-# syntax/demo tests). Slow
+# syntax/demo tests), plus the site/ hooks: the WASM-export coverage
+# check (fast, stdlib only) and the GitHub Pages-ready site build
+# (heavier, but `files:`-filtered to site/src changes). Slow
 # hooks (stage `pre-push`) run the WASM test, the release-artefact check
 # (release nodejs/web builds, the
 # Node example, measured .wasm size/SHA-256 vs README.md/DOCKER.md),
@@ -163,6 +165,38 @@ repos:
         pass_filenames: true
         stages: [pre-commit]
         files: \.(js|cjs|mjs)$
+
+      # Fast site hook: every #[wasm_bindgen] export in src/ffi.rs must be
+      # showcased AND actually called from the GitHub Pages-ready site
+      # (site/src/lib/showcase.ts). Node >= 20 standard library only (no
+      # npm install needed), so this runs on every relevant commit:
+      # adding a WASM export without a live site runner fails here.
+      - id: site-wasm-coverage
+        name: every WASM export is showcased and called from site/ (GitHub Pages coverage)
+        entry: node site/scripts/check-wasm-coverage.mjs
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^(site/(src|scripts)/|src/ffi\.rs|src/lib\.rs)
+
+      # Site build hook: building site/ is the point of the
+      # GitHub-Pages-ready directory (site/dist/), so commits touching
+      # it (or the WASM surface it showcases, or the verification/
+      # fixtures/ datasets prepare-data.mjs copies into the hostable
+      # output) rebuild it here — wasm-pack web package,
+      # fixture-dataset preparation, coverage check, site unit tests,
+      # type-check and the Vite production build. Every build
+      # reinstalls the pinned dependencies with `npm ci`
+      # (site/package-lock.json) — never reusing a stale node_modules/.
+      # Unrelated commits never trigger it
+      # (see the `files:` filter).
+      - id: site-build
+        name: build GitHub Pages-ready site/ into site/dist/ (wasm-pack + Vite, slow-ish)
+        entry: sh site/build.sh
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^(site/|src/|verification/fixtures/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
 
       # --- Slow hooks: pre-push only, never on commit -----------------
       # WASM test under Node (needs node + wasm-pack; see rust-wasm
