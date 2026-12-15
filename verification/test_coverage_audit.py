@@ -234,7 +234,7 @@ def test_find_llvm_tools_paths(monkeypatch, tmp_path):
 
 
 def test_find_llvm_tools_skips_profdata_without_cov_sibling(monkeypatch, tmp_path):
-    # Branch triage 111->109: the first llvm-profdata candidate (in
+    # Branch triage 114->112: the first llvm-profdata candidate (in
     # sorted order) has no llvm-cov sibling, so the search must loop
     # to the next candidate instead of returning the orphan pair.
     sysroot = tmp_path / "sysroot"
@@ -469,7 +469,7 @@ def test_main_json_out_and_compare_paths(monkeypatch, tmp_path, capsys):
 
 
 def test_coverage_audit_runs_as_a_script_for_help():
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 - test runs sys.executable on the harness script with a fixed argv list; no shell
         [sys.executable, str(SCRIPT_PATH), "--help"],
         capture_output=True,
         text=True,

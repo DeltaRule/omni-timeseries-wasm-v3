@@ -377,7 +377,7 @@ def _run_checked(
 ) -> subprocess.CompletedProcess:
     print(f"+ {' '.join(command)}", flush=True)
     try:
-        return subprocess.run(
+        return subprocess.run(  # noqa: S603 - callers pass [sys.executable, "-m", "coverage", ...] argv lists; no shell
             command, cwd=root, check=False, text=True, capture_output=True, env=env
         )
     except OSError as exc:

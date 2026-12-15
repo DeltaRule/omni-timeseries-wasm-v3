@@ -16,9 +16,27 @@ line-length = 88
 
 [tool.ruff.lint]
 # Keep the default rule families, stated explicitly so future edits
-# are deliberate. E501 (line length) stays off, as in Ruff's defaults:
-# `ruff format` owns line wrapping for code.
-select = ["E4", "E7", "E9", "F"]
+# are deliberate, plus the bug-class and security families that must
+# not silently stop running on these trust-anchor scripts:
+# B (flake8-bugbear: e.g. B905 zip() without strict=), UP (pyupgrade:
+# outdated syntax for the pinned py313 target), I (isort: import
+# order) and S (flake8-bandit: subprocess/URL/assert misuse).
+# Style-only families (PLR/SIM/RET and friends) are deliberately NOT
+# selected, to avoid cosmetic churn. E501 (line length) stays off, as
+# in Ruff's defaults: `ruff format` owns line wrapping for code.
+select = ["E4", "E7", "E9", "F", "B", "UP", "I", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+# The only scoped ignore: in tests, `assert` (S101) is the test
+# mechanism itself, so it is allowed in verification/test_*.py only.
+# The non-test scripts get no per-file relief: their S603/S607/S310
+# sites (pinned-tool subprocess wrappers using argv lists with no
+# shell, `rustc` found via PATH, and the pinned-https NOAA urlopen)
+# are by design and each carries an explicit per-site
+# `# noqa: S...` with its reason at the call, reviewed site by site
+# rather than suppressed wholesale here. Test-file subprocess sites
+# likewise carry per-site noqa instead of a blanket S603 ignore.
+"verification/test_*.py" = ["S101"]
 
 [tool.pytest.ini_options]
 # Surface unexpected warnings as errors instead of letting them scroll

@@ -51,7 +51,8 @@ from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.stattools import acf as sm_acf
-from statsmodels.tsa.stattools import adfuller, pacf as sm_pacf
+from statsmodels.tsa.stattools import adfuller
+from statsmodels.tsa.stattools import pacf as sm_pacf
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = ROOT / "verification" / "fixtures"

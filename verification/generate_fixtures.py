@@ -928,7 +928,7 @@ def load_mauna_loa() -> tuple[np.ndarray, np.ndarray]:
     averages are included exactly as NOAA publishes them.
     """
     request = urllib.request.Request(MAUNA_LOA_URL, headers={"User-Agent": "python"})
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310 - URL is the pinned https NOAA constant MAUNA_LOA_URL, never user input or a file/custom scheme
         lines = response.read().decode("utf-8").splitlines()
     rows = []
     for line in lines:

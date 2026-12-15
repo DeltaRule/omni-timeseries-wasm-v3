@@ -521,7 +521,7 @@ def test_cli_success_returns_zero(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
 def test_generator_runs_as_a_script_for_help():
     # The __main__ entry point (manual regeneration) at least starts
     # and advertises the opt-in; the live run itself stays manual.
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 - test runs sys.executable on the generator script with a fixed argv list; no shell
         [sys.executable, str(GENERATOR_PATH), "--help"],
         capture_output=True,
         text=True,

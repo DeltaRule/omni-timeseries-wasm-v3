@@ -34,7 +34,7 @@ def node_or_skip() -> str:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed; JavaScript checks need Node >= 20")
-    version = subprocess.run(
+    version = subprocess.run(  # noqa: S603 - test runs shutil.which-resolved node with a fixed argv list; no shell
         [node, "--version"], capture_output=True, text=True, timeout=30, check=False
     ).stdout.strip()
     try:
@@ -47,7 +47,7 @@ def node_or_skip() -> str:
 
 
 def run_checker(node, args, cwd=ROOT, script=SCRIPT):
-    return subprocess.run(
+    return subprocess.run(  # noqa: S603 - test helper builds an argv list from the resolved node, the checker script and test-supplied args; no shell
         [node, str(script), *[str(arg) for arg in args]],
         cwd=cwd,
         capture_output=True,

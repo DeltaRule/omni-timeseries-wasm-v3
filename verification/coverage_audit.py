@@ -70,7 +70,10 @@ def rustc_version() -> str:
     """First line of ``rustc --version`` (the pinned-toolchain check)."""
     try:
         result = subprocess.run(
-            ["rustc", "--version"], check=False, text=True, capture_output=True
+            ["rustc", "--version"],  # noqa: S607 - pinned toolchain's rustc deliberately found via PATH; argv list, no shell
+            check=False,
+            text=True,
+            capture_output=True,
         )
     except OSError as exc:
         raise CoverageFailure(
@@ -89,7 +92,7 @@ def find_llvm_tools() -> tuple[Path, Path]:
     """Locate the pinned toolchain's ``llvm-profdata`` / ``llvm-cov``."""
     try:
         result = subprocess.run(
-            ["rustc", "--print", "sysroot"],
+            ["rustc", "--print", "sysroot"],  # noqa: S607 - pinned toolchain's rustc deliberately found via PATH; argv list, no shell
             check=False,
             text=True,
             capture_output=True,
@@ -215,7 +218,7 @@ def _run_checked(
 ) -> subprocess.CompletedProcess:
     print(f"+ {' '.join(command)}", flush=True)
     try:
-        return subprocess.run(
+        return subprocess.run(  # noqa: S603 - callers pass fixed argv lists (cargo test, toolchain llvm-profdata/llvm-cov by absolute path); no shell
             command, cwd=root, check=False, text=True, capture_output=True, **kwargs
         )
     except OSError as exc:

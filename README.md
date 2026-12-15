@@ -782,7 +782,7 @@ commit stays quick:
 | `cargo-test` | `cargo test --locked` (native tests) |
 | `cargo-doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` (rustdoc, warnings denied) |
 | `node-check-demo-test` | `node verification/check_javascript.mjs` — runs `node --check` on each changed JS/CJS/MJS file, then `node --test demo/demo.test.mjs` (Node >= 20 standard library only; no npm, no `package.json`. The web-glue harness `demo/demo.web.test.mjs` is syntax-checked here but executed only in the pre-push release gate below, which builds the web package it needs) |
-| `ruff-check`, `ruff-format` | Python lint (with `--fix`) and format for `verification/`, configured in `pyproject.toml` (`[tool.ruff]`, target `py313`) |
+| `ruff-check`, `ruff-format` | Python lint (with `--fix`; `E4`/`E7`/`E9`/`F` plus bugbear `B`, pyupgrade `UP`, import-order `I` and security `S` — style families such as `PLR`/`SIM`/`RET` deliberately excluded; see `pyproject.toml`) and format for `verification/`, configured in `pyproject.toml` (`[tool.ruff]`, target `py313`) |
 
 Some hooks fix files in place (`trailing-whitespace`,
 `end-of-file-fixer`, `ruff-check --fix`, `ruff-format`); when one

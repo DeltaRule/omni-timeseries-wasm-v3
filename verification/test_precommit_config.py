@@ -15,6 +15,7 @@ python3 -m pytest verification/test_precommit_config.py
 """
 
 import re
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -194,6 +195,46 @@ def test_ruff_is_configured_for_the_verification_harness():
     assert 'target-version = "py313"' in PYPROJECT
     requirements = (ROOT / "requirements-verification.txt").read_text().lower()
     assert "ruff== " not in requirements and "ruff==" not in requirements
+    # The selection is pinned exactly: the bug-class (B), pyupgrade
+    # (UP), import-order (I) and security (S) families run alongside
+    # the default E4/E7/E9/F, while style-only families (PLR/SIM/RET)
+    # stay out deliberately so enabling them needs a conscious change
+    # to this pin (and the pyproject comment that records why). No
+    # global `ignore` may creep in to silence a family wholesale.
+    lint = tomllib.loads(PYPROJECT)["tool"]["ruff"]["lint"]
+    assert lint["select"] == ["E4", "E7", "E9", "F", "B", "UP", "I", "S"]
+    assert "ignore" not in lint
+    # The only scoped ignore is S101 (assert) in test files, where
+    # assert is the test mechanism. In particular S603/S607/S310 are
+    # never ignored per-file: the by-design subprocess/URL sites in
+    # the trust-anchor scripts (argv lists, no shell; pinned tools;
+    # pinned https URL) each carry a per-site noqa with its reason,
+    # pinned by count below so a new such site must be reviewed and
+    # given its own noqa instead of widening a blanket ignore.
+    assert lint["per-file-ignores"] == {"verification/test_*.py": ["S101"]}
+    expected_noqa = {
+        "verification/audit_dependencies.py": {"S603": 2},
+        "verification/check_release_artefact.py": {"S603": 1},
+        "verification/coverage_audit.py": {"S603": 1, "S607": 2},
+        "verification/generate_fixtures.py": {"S310": 1},
+        "verification/python_coverage_audit.py": {"S603": 1},
+        "verification/test_browser_demo.py": {"S603": 3},
+        "verification/test_check_javascript.py": {"S603": 2},
+        "verification/test_coverage_audit.py": {"S603": 1},
+        "verification/test_dependency_audit.py": {"S603": 1},
+        "verification/test_fixture_hash_pins.py": {"S603": 1},
+        "verification/test_release_artefact_check.py": {"S603": 1},
+    }
+    for path, codes in expected_noqa.items():
+        text = (ROOT / path).read_text()
+        for code, count in codes.items():
+            assert text.count(f"# noqa: {code}") == count, (path, code)
+    # B905 regression pin: the adjacent-pair check over the bundled
+    # dataset timestamps uses itertools.pairwise (strict=True on a
+    # zip with timestamps[1:] would be wrong), not a bare zip().
+    demo_test = (ROOT / "verification" / "test_browser_demo.py").read_text()
+    assert "itertools.pairwise(timestamps)" in demo_test
+    assert "zip(timestamps" not in demo_test
 
 
 def test_readme_documents_install_and_the_fast_slow_split():
