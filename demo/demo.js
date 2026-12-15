@@ -112,44 +112,79 @@ export const FORECAST_MODELS = {
   },
 };
 
+// Decimal-only field shapes for the CSV parser. `BigInt("")` is `0n` and
+// `Number("")` is `0`, and both `BigInt`/`Number` happily accept radix
+// prefixes (`0x10`, `0b101`, `0o17`), so neither conversion alone can tell
+// an empty or hex field from a real sample. The regexes below are checked
+// first: a timestamp is an optional sign followed by decimal digits, and a
+// value is a plain decimal number (optional sign, digits with an optional
+// fractional part or a leading-dot fraction, optional exponent).
+const DECIMAL_INTEGER_RE = /^[+-]?\d+$/;
+const DECIMAL_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const I64_MIN = -(2n ** 63n);
+const I64_MAX = 2n ** 63n - 1n;
+
 /**
  * Parse the bundled `timestamp_ms,value` CSV into the typed arrays the WASM
  * boundary expects. Throws a plain Error naming the offending line on any
- * malformed row, so the browser can display it instead of crashing.
+ * malformed row, so the browser can display it instead of crashing. Fields
+ * must be non-empty decimal text: empty fields and non-decimal forms such
+ * as hex (`0x10`) are rejected rather than silently becoming samples, and
+ * timestamps must fit the i64 range the WASM boundary expects (a wider
+ * value would wrap when stored in a `BigInt64Array`).
  */
 export function parseDatasetCsv(text) {
-  const lines = text
-    .split(/\r?\n/)
-    .filter((line) => line.trim().length > 0);
+  // Keep the physical (1-based) line number of each non-blank line so an
+  // error names the line in the file even when blank lines intervene.
+  const lines = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (line.trim().length > 0) {
+      lines.push({ lineNumber: index + 1, text: line });
+    }
+  });
   if (lines.length === 0) {
     throw new Error("dataset is empty: no header or rows found");
   }
-  if (lines[0].trim() !== "timestamp_ms,value") {
+  if (lines[0].text.trim() !== "timestamp_ms,value") {
     throw new Error(
-      `dataset header must be "timestamp_ms,value", got "${lines[0].trim()}"`,
+      `dataset header must be "timestamp_ms,value", got "${lines[0].text.trim()}"`,
     );
   }
   const timestamps = [];
   const values = [];
   for (let i = 1; i < lines.length; i += 1) {
-    const parts = lines[i].split(",");
+    const { lineNumber, text: line } = lines[i];
+    const parts = line.split(",");
     if (parts.length !== 2) {
       throw new Error(
-        `dataset line ${i + 1}: expected "timestamp_ms,value", got "${lines[i]}"`,
+        `dataset line ${lineNumber}: expected "timestamp_ms,value", got "${line}"`,
       );
     }
-    let timestamp;
-    try {
-      timestamp = BigInt(parts[0].trim());
-    } catch {
+    const timestampText = parts[0].trim();
+    if (!DECIMAL_INTEGER_RE.test(timestampText)) {
       throw new Error(
-        `dataset line ${i + 1}: invalid timestamp_ms "${parts[0].trim()}"`,
+        `dataset line ${lineNumber}: invalid timestamp_ms "${timestampText}": ` +
+          `expected a non-empty decimal integer`,
       );
     }
-    const value = Number(parts[1].trim());
+    const timestamp = BigInt(timestampText);
+    if (timestamp < I64_MIN || timestamp > I64_MAX) {
+      throw new Error(
+        `dataset line ${lineNumber}: invalid timestamp_ms "${timestampText}": ` +
+          `outside the i64 range [-2^63, 2^63 - 1]`,
+      );
+    }
+    const valueText = parts[1].trim();
+    if (!DECIMAL_NUMBER_RE.test(valueText)) {
+      throw new Error(
+        `dataset line ${lineNumber}: value "${valueText}" is not a finite number: ` +
+          `expected a non-empty decimal number`,
+      );
+    }
+    const value = Number(valueText);
     if (!Number.isFinite(value)) {
       throw new Error(
-        `dataset line ${i + 1}: value "${parts[1].trim()}" is not a finite number`,
+        `dataset line ${lineNumber}: value "${valueText}" is not a finite number`,
       );
     }
     if (
@@ -157,7 +192,7 @@ export function parseDatasetCsv(text) {
       timestamp <= timestamps[timestamps.length - 1]
     ) {
       throw new Error(
-        `dataset line ${i + 1}: timestamps must be strictly increasing`,
+        `dataset line ${lineNumber}: timestamps must be strictly increasing`,
       );
     }
     timestamps.push(timestamp);
@@ -465,6 +500,9 @@ function escapeXml(text) {
  * `values.length - trainCount` observations. Actual (solid) and forecast
  * (dashed) differ by pattern as well as colour, and the train/test split is
  * a labelled dotted line, so the chart never relies on colour alone.
+ * Non-finite timestamps, values, or forecasts are rejected with an error
+ * naming the offending input and index, instead of being plotted (a NaN
+ * would otherwise be emitted as an invalid `NaN` SVG point).
  */
 export function buildLineChartSvg({ timestamps, values, forecasts, trainCount }) {
   const n = values.length;
@@ -473,6 +511,30 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount })
     throw new Error(
       `chart inputs disagree: ${timestamps.length} timestamps, ${n} values, ${forecasts.length} forecasts, train count ${trainCount}`,
     );
+  }
+  for (let i = 0; i < timestamps.length; i += 1) {
+    if (!Number.isFinite(Number(timestamps[i]))) {
+      throw new Error(
+        `chart timestamps must be finite: non-finite value in timestamps at index ${i}: ` +
+          `timestamps[${i}] is not finite (${timestamps[i]})`,
+      );
+    }
+  }
+  for (let i = 0; i < values.length; i += 1) {
+    if (!Number.isFinite(values[i])) {
+      throw new Error(
+        `chart values must be finite: non-finite value in values at index ${i}: ` +
+          `values[${i}] is not finite (${values[i]})`,
+      );
+    }
+  }
+  for (let i = 0; i < forecasts.length; i += 1) {
+    if (!Number.isFinite(forecasts[i])) {
+      throw new Error(
+        `chart forecasts must be finite: non-finite value in forecasts at index ${i}: ` +
+          `forecasts[${i}] is not finite (${forecasts[i]})`,
+      );
+    }
   }
   const width = 720;
   const height = 340;
