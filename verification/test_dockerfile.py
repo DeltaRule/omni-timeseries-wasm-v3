@@ -52,7 +52,9 @@ def test_wasm_builder_stage_builds_release_artefact_with_locked_deps():
 
 def test_rust_toolchain_file_matches_dockerfile_rust_version():
     rust_image = next(img for img, stage in FROM_LINES if stage == "wasm-builder")
-    version = re.search(r"rust:([0-9.]+)-", rust_image).group(1)
+    rust_match = re.search(r"rust:([0-9.]+)-", rust_image)
+    assert rust_match, f"no rust:<version>- tag in wasm-builder image {rust_image!r}"
+    version = rust_match.group(1)
     toolchain = (ROOT / "rust-toolchain.toml").read_text()
     assert f'channel = "{version}"' in toolchain
     assert "wasm32-unknown-unknown" in toolchain
@@ -60,7 +62,9 @@ def test_rust_toolchain_file_matches_dockerfile_rust_version():
 
 def test_wasm_bindgen_version_in_cargo_toml_matches_lockfile():
     cargo_toml = (ROOT / "Cargo.toml").read_text()
-    pinned = re.search(r'(?m)^wasm-bindgen = "=([0-9.]+)"', cargo_toml).group(1)
+    pinned_match = re.search(r'(?m)^wasm-bindgen = "=([0-9.]+)"', cargo_toml)
+    assert pinned_match, "no pinned wasm-bindgen version in Cargo.toml"
+    pinned = pinned_match.group(1)
     lock = (ROOT / "Cargo.lock").read_text()
     assert f'name = "wasm-bindgen"\nversion = "{pinned}"' in lock
 

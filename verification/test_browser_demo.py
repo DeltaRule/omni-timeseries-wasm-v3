@@ -296,6 +296,7 @@ def test_web_glue_tests_fail_loudly_without_a_built_web_package(tmp_path):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed; demo web-glue tests need Node >= 20")
+    assert node is not None  # pytest.skip raises; keep the narrowing explicit
     env = dict(os.environ)
     env["DEMO_WEB_PKG_DIR"] = str(tmp_path / "no-such-pkg")
     result = subprocess.run(  # noqa: S603 - test runs shutil.which-resolved node with a fixed argv list; no shell
@@ -317,6 +318,7 @@ def test_web_glue_tests_pass_against_a_built_web_package_when_present():
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed; demo web-glue tests need Node >= 20")
+    assert node is not None  # pytest.skip raises; keep the narrowing explicit
     pkg = ROOT / "pkg"
     web_package_files = [
         "index.html",
@@ -347,6 +349,7 @@ def test_node_demo_core_tests_pass_when_node_is_available():
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed; demo core tests need Node >= 18")
+    assert node is not None  # pytest.skip raises; keep the narrowing explicit
     result = subprocess.run(  # noqa: S603 - test runs shutil.which-resolved node with a fixed argv list; no shell
         [node, "--test", "demo/demo.test.mjs"],
         cwd=ROOT,

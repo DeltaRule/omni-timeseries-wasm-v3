@@ -288,17 +288,21 @@ def test_parity_report_matches_fixtures_and_markdown():
             assert 0 <= row["max_rel_error"] and math.isfinite(row["max_rel_error"])
         # Tolerance regimes recorded in the report must hold for the
         # measured maxima (the golden tests assert the per-value rule).
+        max_rel_error = row["max_rel_error"]
         if operation in INTEGER_ONLY_OPERATIONS:
             pass  # exact integers; max_rel_error is None (checked above)
         elif operation in SMOOTHER_OPERATIONS:
-            assert row["max_rel_error"] <= 0.15, f"{operation}: smoother metric bound"
+            assert max_rel_error is not None, f"{operation}: missing max_rel_error"
+            assert max_rel_error <= 0.15, f"{operation}: smoother metric bound"
         elif operation == "forecast_ar":
-            assert row["max_rel_error"] <= 1e-6, "forecast_ar: per-case bound"
+            assert max_rel_error is not None, "forecast_ar: missing max_rel_error"
+            assert max_rel_error <= 1e-6, "forecast_ar: per-case bound"
         elif operation not in FORECAST_OPERATIONS:
             # Global-rule operations: max relative error stays within
             # the 1e-8 native relative tolerance (scaled outputs such
             # as FFT power/F statistics are why this is relative).
-            assert row["max_rel_error"] <= 1e-8, f"{operation}: global bound"
+            assert max_rel_error is not None, f"{operation}: missing max_rel_error"
+            assert max_rel_error <= 1e-8, f"{operation}: global bound"
 
     markdown = PARITY_MD.read_text()
     assert "GENERATED FILE" in markdown and "do not edit by hand" in markdown

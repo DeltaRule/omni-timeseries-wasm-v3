@@ -596,7 +596,7 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 # same estimator, tight tolerance.
                 autoreg = AutoReg(train, lags=order, trend="c").fit()
                 fitted = np.asarray(autoreg.fittedvalues, dtype=float)
-                forecasts = np.asarray(autoreg.forecast(horizon), dtype=float)
+                ar_forecasts = np.asarray(autoreg.forecast(horizon), dtype=float)
                 # ARIMA(p, 0, 0) by Kalman-filter maximum likelihood
                 # is a different estimator (diffuse initialisation,
                 # likelihood over all observations): only loose
@@ -604,7 +604,7 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 arima = ARIMA(train, order=(order, 0, 0), trend="c").fit()
                 arima_fitted = np.asarray(arima.fittedvalues, dtype=float)[order:]
                 arima_forecasts = np.asarray(arima.forecast(horizon), dtype=float)
-            assert_close_list(forecasts, expected["forecasts"], context)
+            assert_close_list(ar_forecasts, expected["forecasts"], context)
             assert_metrics_close(
                 metric_dict(train[order:], fitted),
                 expected,
@@ -612,7 +612,7 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 RECOMPUTE_TOLERANCE,
             )
             assert_metrics_close(
-                metric_dict(test, forecasts),
+                metric_dict(test, ar_forecasts),
                 case["test_metrics"],
                 context,
                 RECOMPUTE_TOLERANCE,
@@ -623,9 +623,9 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 f"10% above ARIMA({order},0,0) RMSE {arima_rmse}"
             )
             max_rel = float(
-                np.max(np.abs(forecasts - arima_forecasts) / np.abs(arima_forecasts))
+                np.max(np.abs(ar_forecasts - arima_forecasts) / np.abs(arima_forecasts))
             )
-            # `forecasts` here is AutoReg's; compare the fixture
+            # `ar_forecasts` here is AutoReg's; compare the fixture
             # forecasts against ARIMA with the documented 15% bound.
             fixture_max_rel = float(
                 np.max(
@@ -648,15 +648,15 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             # we pin the statsmodels reference itself and bound its
             # distance to statsmodels' default estimated-init fit.
             if operation == "forecast_ses":
-                trend, seasonal, fitted_start = None, None, 1
+                smoother_trend, smoother_seasonal, fitted_start = None, None, 1
             elif operation == "forecast_holt":
-                trend, seasonal, fitted_start = "add", None, 1
+                smoother_trend, smoother_seasonal, fitted_start = "add", None, 1
             else:
-                trend = "add"
-                seasonal = "add" if case["model"] == "additive" else "mul"
+                smoother_trend = "add"
+                smoother_seasonal = "add" if case["model"] == "additive" else "mul"
                 fitted_start = 0
-            kwargs = {"trend": trend, "seasonal": seasonal}
-            if seasonal is not None:
+            kwargs = {"trend": smoother_trend, "seasonal": smoother_seasonal}
+            if smoother_seasonal is not None:
                 kwargs["seasonal_periods"] = case["period"]
             with warnings.catch_warnings():
                 # Only ExponentialSmoothing's optimiser may
@@ -675,14 +675,17 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                     train, initialization_method="heuristic", **kwargs
                 ).fit(optimized=True)
                 fitted = np.asarray(fit.fittedvalues, dtype=float)
-                forecasts = np.asarray(fit.forecast(horizon), dtype=float)
+                smoother_forecasts = np.asarray(fit.forecast(horizon), dtype=float)
                 estimated = ExponentialSmoothing(
                     train, initialization_method="estimated", **kwargs
                 ).fit(optimized=True)
                 est_fitted = np.asarray(estimated.fittedvalues, dtype=float)
                 est_forecasts = np.asarray(estimated.forecast(horizon), dtype=float)
             assert_close_list_tol(
-                forecasts, expected["forecasts"], context, STATSMODELS_TOLERANCE
+                smoother_forecasts,
+                expected["forecasts"],
+                context,
+                STATSMODELS_TOLERANCE,
             )
             assert_metrics_close(
                 metric_dict(train[fitted_start:], fitted[fitted_start:]),
@@ -691,7 +694,7 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 STATSMODELS_TOLERANCE,
             )
             assert_metrics_close(
-                metric_dict(test, forecasts),
+                metric_dict(test, smoother_forecasts),
                 case["test_metrics"],
                 context,
                 STATSMODELS_TOLERANCE,
@@ -834,7 +837,7 @@ def test_rust_golden_tests_use_no_network():
 
 def test_this_test_file_imports_only_the_pinned_stack_and_stdlib():
     tree = ast.parse(Path(__file__).read_text())
-    imported = set()
+    imported: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imported.update(alias.name.split(".")[0] for alias in node.names)
@@ -936,10 +939,12 @@ def test_harness_warning_policy_is_scoped_and_pytest_surfaces_warnings():
         entry = line.strip('"')
         parts = entry.split(":")
         assert len(parts) == 3, entry
-        action, message, category = parts
-        assert action == "ignore" and message, entry
-        assert category == "statsmodels.tools.sm_exceptions.ConvergenceWarning", entry
-        pyproject_messages.add(message)
+        filter_action, filter_message, filter_category = parts
+        assert filter_action == "ignore" and filter_message, entry
+        assert (
+            filter_category == "statsmodels.tools.sm_exceptions.ConvergenceWarning"
+        ), entry
+        pyproject_messages.add(filter_message)
     assert saw_error, 'pyproject filterwarnings must start from "error"'
     assert pyproject_messages == ignored_messages, (
         pyproject_messages,

@@ -25,8 +25,8 @@
   "files": {
     "verification/generate_fixtures.py": {
       "statements": {
-        "total": 428,
-        "covered": 428,
+        "total": 447,
+        "covered": 447,
         "uncovered": 0,
         "percent": 100.0
       },
@@ -138,8 +138,8 @@
   },
   "overall": {
     "statements": {
-      "total": 1704,
-      "covered": 1704,
+      "total": 1723,
+      "covered": 1723,
       "uncovered": 0,
       "percent": 100.0
     },

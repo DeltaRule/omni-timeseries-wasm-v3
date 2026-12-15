@@ -19,6 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -862,7 +863,7 @@ def test_run_coverage_success_with_stubbed_tools(monkeypatch, tmp_path):
     # A pre-existing workdir is cleared before the fresh run.
     workdir.mkdir(parents=True)
     (workdir / "stale.txt").write_text("stale")
-    commands = []
+    commands: list[list[str]] = []
     _stub_run_coverage_steps(
         monkeypatch, tmp_path, workdir, create_profraw=True, commands=commands
     )
@@ -931,13 +932,17 @@ _SAMPLE_CURRENT = {
 
 
 def _sample_baseline():
+    # _SAMPLE_CURRENT is a JSON-shaped literal, so its inferred type
+    # is a heterogeneous dict; name the per-file shape explicitly
+    # instead of reaching through object-typed values.
+    files = cast("dict[str, dict[str, list[list[int]]]]", _SAMPLE_CURRENT["files"])
     return {
         "files": {
             name: {
                 "uncovered_ranges_non_test": summary["uncovered_ranges_non_test"],
                 "uncovered_regions_non_test": summary["uncovered_regions_non_test"],
             }
-            for name, summary in _SAMPLE_CURRENT["files"].items()
+            for name, summary in files.items()
         }
     }
 

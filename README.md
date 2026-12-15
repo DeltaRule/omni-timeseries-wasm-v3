@@ -815,6 +815,7 @@ commit stays quick:
 | `cargo-doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` (rustdoc, warnings denied) |
 | `node-check-demo-test` | `node verification/check_javascript.mjs` — runs `node --check` on each changed JS/CJS/MJS file, then `node --test demo/demo.test.mjs` (Node >= 20 standard library only; no npm, no `package.json`. The web-glue harness `demo/demo.web.test.mjs` is syntax-checked here but executed only in the pre-push release gate below, which builds the web package it needs) |
 | `ruff-check`, `ruff-format` | Python lint (with `--fix`; `E4`/`E7`/`E9`/`F` plus bugbear `B`, pyupgrade `UP`, import-order `I` and security `S` — style families such as `PLR`/`SIM`/`RET` deliberately excluded; see `pyproject.toml`) and format for `verification/`, configured in `pyproject.toml` (`[tool.ruff]`, target `py313`) |
+| `mypy` | Python static type check for `verification/` (`python3 -m mypy verification/`), configured in `pyproject.toml` (`[tool.mypy]`, target `py313`, `ignore_missing_imports` for the stub-less scientific stack, `check_untyped_defs` so test-helper bodies are checked too). Pinned by the `mirrors-mypy` hook rev `v1.18.2` (`mypy==1.18.2`) in `.pre-commit-config.yaml` (the Ruff precedent; the hook installs its own pinned environment, so no host install is needed for the hook — for the manual command install `mypy==1.18.2` into the verification interpreter). Dev-only: not in `requirements-verification.txt`, not in the Docker `verify` image, and no CI/CD |
 
 Some hooks fix files in place (`trailing-whitespace`,
 `end-of-file-fixer`, `ruff-check --fix`, `ruff-format`); when one
@@ -880,12 +881,13 @@ pre-commit run --hook-stage pre-push wasm-pack-test --all-files
 | `cargo-audit` | `python3 verification/audit_dependencies.py --cargo-only` — pinned `cargo-audit` over `Cargo.lock` (warnings also fail); see "Dependency vulnerability audit (local only)" below |
 | `pip-audit` | `python3 verification/audit_dependencies.py --pip-only` — pinned `pip-audit` over `requirements-verification.txt`; see below |
 
-Remote hook repositories (`pre-commit-hooks`, `ruff-pre-commit`) are
+Remote hook repositories (`pre-commit-hooks`, `ruff-pre-commit`,
+`mirrors-mypy`) are
 pinned to exact versions in the config; bump them with
 `pre-commit autoupdate`, then re-run `pre-commit run --all-files`
-(and the pre-push stage) before committing the bump. Ruff is pinned
-there, not in `requirements-verification.txt`: it is a local
-development tool, not part of the verification runtime stack.
+(and the pre-push stage) before committing the bump. Ruff and mypy
+are pinned there, not in `requirements-verification.txt`: they are
+local development tools, not part of the verification runtime stack.
 
 ## Dependency vulnerability audit (local only)
 

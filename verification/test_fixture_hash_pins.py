@@ -38,6 +38,7 @@ import sys
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -382,7 +383,7 @@ class _StubResponse:
     def __enter__(self) -> "_StubResponse":
         return self
 
-    def __exit__(self, *args: object) -> bool:
+    def __exit__(self, *args: object) -> Literal[False]:
         return False
 
 
@@ -501,7 +502,23 @@ def test_write_fixture_without_preverified_bytes(tmp_path: Path):
     # the CSV themselves; the bytes written are still the pinned ones.
     timestamps, values = committed_series("synthetic_seeded")
     generator.write_fixture(
-        tmp_path, {"id": "synthetic_seeded", "cases": []}, timestamps, values
+        tmp_path,
+        {
+            "id": "synthetic_seeded",
+            "title": "write_fixture stub dataset",
+            "description": "Minimal dataset for the render-it-yourself path.",
+            "units": "arbitrary units",
+            "frequency": "irregular (seeded)",
+            "period": "stub",
+            "timestamp_rule": "stub",
+            "seed": generator.SEED,
+            "source": {"name": "stub", "url": "stub", "citation": "stub"},
+            "licence": "stub",
+            "retrieved_via": "stub",
+            "cases": [],
+        },
+        timestamps,
+        values,
     )
     assert (tmp_path / "synthetic_seeded.csv").read_bytes() == committed_csv_bytes(
         "synthetic_seeded"
