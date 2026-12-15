@@ -223,7 +223,9 @@ def test_ruff_is_configured_for_the_verification_harness():
         "verification/test_coverage_audit.py": {"S603": 1},
         "verification/test_dependency_audit.py": {"S603": 1},
         "verification/test_fixture_hash_pins.py": {"S603": 1},
+        "verification/test_python_coverage_audit.py": {"S603": 1},
         "verification/test_release_artefact_check.py": {"S603": 1},
+        "verification/test_smoke_check.py": {"S603": 1},
     }
     for path, codes in expected_noqa.items():
         text = (ROOT / path).read_text()

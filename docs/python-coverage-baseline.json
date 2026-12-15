@@ -8,13 +8,16 @@
     "verification/generate_fixtures.py",
     "verification/check_release_artefact.py",
     "verification/audit_dependencies.py",
-    "verification/coverage_audit.py"
+    "verification/coverage_audit.py",
+    "verification/smoke_check.py",
+    "verification/python_coverage_audit.py"
   ],
   "suite": [
     "verification/test_fixture_hash_pins.py",
     "verification/test_release_artefact_check.py",
     "verification/test_dependency_audit.py",
     "verification/test_coverage_audit.py",
+    "verification/test_smoke_check.py",
     "verification/test_python_coverage_audit.py"
   ],
   "files": {
@@ -81,18 +84,50 @@
         "percent": 100.0
       },
       "uncovered_branches": []
+    },
+    "verification/smoke_check.py": {
+      "statements": {
+        "total": 38,
+        "covered": 38,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_ranges": [],
+      "branches": {
+        "total": 14,
+        "covered": 14,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_branches": []
+    },
+    "verification/python_coverage_audit.py": {
+      "statements": {
+        "total": 260,
+        "covered": 260,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_ranges": [],
+      "branches": {
+        "total": 90,
+        "covered": 90,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_branches": []
     }
   },
   "overall": {
     "statements": {
-      "total": 1082,
-      "covered": 1082,
+      "total": 1380,
+      "covered": 1380,
       "uncovered": 0,
       "percent": 100.0
     },
     "branches": {
-      "total": 350,
-      "covered": 350,
+      "total": 454,
+      "covered": 454,
       "uncovered": 0,
       "percent": 100.0
     }
