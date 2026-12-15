@@ -106,7 +106,8 @@ what the page exercises.
 | [`docs/data-contract.md`](docs/data-contract.md) | Normative data contract: axis, windows, gap/duplicate policy, resampling/rolling rules, per-export semantics (§10), deviations research note (§11) |
 | [`docs/parity-report.md`](docs/parity-report.md) (+ `.json`) | **Generated** parity report: max abs/rel error per function over the golden fixtures, with regeneration command |
 | [`docs/coverage-report.md`](docs/coverage-report.md) (+ `coverage-baseline.json`) | Rust line- and region-coverage audit of the production `src/*.rs` modules: recorded baseline (schema 3), manual command, and triage of every uncovered non-test line and region |
-| [`docs/python-coverage-report.md`](docs/python-coverage-report.md) (+ `python-coverage-baseline.json`) | Python line- and branch-coverage audit of the six verification gate scripts (including the Docker `verify` smoke check and the audit script itself): recorded baseline (schema 2), manual command, and triage of every uncovered line and partial branch |
+| [`docs/python-coverage-report.md`](docs/python-coverage-report.md) (+ `python-coverage-baseline.json`) | Python line- and branch-coverage audit of the seven verification gate scripts (including the Docker `verify` smoke check, the JavaScript coverage audit script and the audit script itself): recorded baseline (schema 2), manual command, and triage of every uncovered line and partial branch |
+| [`docs/javascript-coverage-report.md`](docs/javascript-coverage-report.md) (+ `javascript-coverage-baseline.json`) | JavaScript line- and branch-coverage audit of `demo/demo.js` and `verification/check_javascript.mjs` (Node V8 coverage union across the pure, web-glue and checker suites): recorded baseline (schema 1), manual command, and triage of every uncovered line and branch |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
@@ -420,7 +421,9 @@ The Python verification gate scripts that act as the trust anchor
 (`verification/generate_fixtures.py` with its `EXPECTED_CSV_SHA256`
 abort path, `verification/check_release_artefact.py`,
 `verification/audit_dependencies.py`, `verification/coverage_audit.py`,
-`verification/smoke_check.py` (the Docker `verify` CMD), and
+`verification/smoke_check.py` (the Docker `verify` CMD),
+`verification/javascript_coverage_audit.py` (the JavaScript
+audit's measuring tool), and
 `verification/python_coverage_audit.py` itself) have the
 mirror-image manual audit — likewise no percentage
 gate in the hooks, no CI/CD (see
@@ -436,6 +439,24 @@ Docker `verify` image):
 ```sh
 python3 -m pip install coverage==7.18.0   # once per machine, dev-only
 python3 verification/python_coverage_audit.py --compare docs/python-coverage-baseline.json
+```
+
+The two production JavaScript sources (`demo/demo.js` and
+`verification/check_javascript.mjs`) have the mirror-image manual
+audit — likewise no percentage gate in the hooks and no CI/CD
+(see [`docs/javascript-coverage-report.md`](docs/javascript-coverage-report.md)
+for the recorded baseline in
+`docs/javascript-coverage-baseline.json` (schema 1: line counts
+plus uncovered line ranges and UTF-16 code-unit-offset branch arcs) and the
+triage of every uncovered line and branch). It needs only Node
+>= 20 (standard library `NODE_V8_COVERAGE` merging across the
+pure, web-glue and checker suites — no npm, no `package.json`, no
+network) and a built web package whose `demo.js` copy it verifies
+is byte-identical:
+
+```sh
+./demo/build.sh   # once, and after any demo.js change
+python3 verification/javascript_coverage_audit.py --compare docs/javascript-coverage-baseline.json
 ```
 
 ## Browser demo

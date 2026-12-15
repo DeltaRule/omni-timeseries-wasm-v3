@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "tool": "Node V8 coverage (NODE_V8_COVERAGE merged union)",
+  "node_version": "20.19.2",
+  "command": "python3 verification/javascript_coverage_audit.py",
+  "sources": [
+    "demo/demo.js",
+    "verification/check_javascript.mjs"
+  ],
+  "suite": [
+    "demo/demo.test.mjs",
+    "demo/demo.web.test.mjs",
+    "verification/test_check_javascript.py"
+  ],
+  "files": {
+    "demo/demo.js": {
+      "lines": {
+        "total": 794,
+        "covered": 794,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_ranges": [],
+      "branches": {
+        "total": 161,
+        "covered": 161,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_branches": []
+    },
+    "verification/check_javascript.mjs": {
+      "lines": {
+        "total": 189,
+        "covered": 189,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_ranges": [],
+      "branches": {
+        "total": 61,
+        "covered": 61,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_branches": []
+    }
+  },
+  "overall": {
+    "lines": {
+      "total": 983,
+      "covered": 983,
+      "uncovered": 0,
+      "percent": 100.0
+    },
+    "branches": {
+      "total": 222,
+      "covered": 222,
+      "uncovered": 0,
+      "percent": 100.0
+    }
+  }
+}

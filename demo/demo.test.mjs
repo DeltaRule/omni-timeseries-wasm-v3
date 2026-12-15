@@ -21,6 +21,8 @@ import {
   buildLineChartSvg,
   computeMetrics,
   extractErrorCode,
+  formatMonth,
+  formatNumber,
   parseDatasetCsv,
   runAnalysis,
   runErrorChecks,
@@ -139,6 +141,28 @@ test("parseDatasetCsv accepts plain decimal forms and checks the i64 range", () 
   );
 });
 
+test("parseDatasetCsv rejects wrong column counts and a header-only dataset", () => {
+  // A row with one or three comma-separated fields is not a sample,
+  // and a header with no data rows must not become empty arrays the
+  // split would then reject with a less useful message.
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n0\n"),
+    /dataset line 2: expected "timestamp_ms,value", got "0"/,
+  );
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n0,10,20\n"),
+    /dataset line 2: expected "timestamp_ms,value", got "0,10,20"/,
+  );
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n"),
+    /dataset has a header but no data rows/,
+  );
+  assert.throws(
+    () => parseDatasetCsv("timestamp_ms,value\n\n\n"),
+    /dataset has a header but no data rows/,
+  );
+});
+
 test("parseDatasetCsv reports the physical line number past blank lines", () => {
   assert.throws(
     () => parseDatasetCsv("timestamp_ms,value\n\n0x10,10\n"),
@@ -163,6 +187,31 @@ test("splitSeries splits by time into typed-array slices", () => {
   assert.deepEqual([...split.testValues], [30]);
   assert.throws(() => splitSeries(timestamps, values, 3), /train count/);
   assert.throws(() => splitSeries(timestamps, values.slice(0, 2), 1), /mismatch/);
+});
+
+test("format helpers pass non-finite text through; splitSeries rejects an empty train slice", () => {
+  assert.equal(formatNumber(1.2345), "1.23");
+  assert.equal(formatNumber(Number.NaN), "NaN");
+  assert.equal(formatNumber(Infinity), "Infinity");
+  assert.equal(formatMonth(0n), "1970-01");
+  assert.equal(formatMonth(2678400000), "1970-02");
+  const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
+  assert.throws(() => splitSeries(timestamps, values, 0), /train count 0/);
+});
+
+test("computeMetrics rejects non-finite scores and empty inputs", () => {
+  assert.throws(
+    () => computeMetrics([100, Number.NaN], [90, 90]),
+    /non-finite value while scoring index 1/,
+  );
+  assert.throws(
+    () => computeMetrics([100, 200], [90, Infinity]),
+    /non-finite value while scoring index 1/,
+  );
+  assert.throws(
+    () => computeMetrics([], []),
+    /cannot score 0 forecasts against 0 actuals/,
+  );
 });
 
 test("computeMetrics matches hand-computed MAE/RMSE/MAPE and rejects zero actuals", () => {
@@ -217,14 +266,23 @@ function stubWasm() {
           "[INVALID_HORIZON] invalid horizon 0: horizon must be at least 1 forecast step",
         );
       }
+      assert.equal(period, 12);
       return [...Array.from({ length: horizon }, () => 42), 1, 2, 3];
     },
     holt_winters_forecast_series: (timestamps, values, period, horizon, model) => {
       assert.equal(period, 12);
-      assert.equal(model, "additive");
-      return [...Array.from({ length: horizon }, () => 100), 5, 6, 7];
+      assert.ok(
+        model === "additive" || model === "multiplicative",
+        `unexpected Holt-Winters model ${model}`,
+      );
+      return model === "additive"
+        ? [...Array.from({ length: horizon }, () => 100), 5, 6, 7]
+        : [...Array.from({ length: horizon }, () => 200), 8, 9, 10];
     },
-    ar_forecast_series: () => [...Array.from({ length: 24 }, () => 90), 1, 1, 1],
+    ar_forecast_series: (timestamps, values, order, horizon) => {
+      assert.equal(order, 3);
+      return [...Array.from({ length: horizon }, () => 90), 1, 1, 1];
+    },
     simple_exponential_smoothing_forecast_series: (t, v, horizon) => [
       ...Array.from({ length: horizon }, () => 80),
       1,
@@ -248,6 +306,112 @@ test("runAnalysis labels the descriptive stats and ADF outputs", () => {
   assert.equal(analysis.descriptive[4].label, "mean");
   assert.equal(analysis.adf.length, 5);
   assert.equal(analysis.adf[1].label, "p-value");
+});
+
+test("runAnalysis rejects wrong-length and non-finite WASM outputs", () => {
+  const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
+  // The finiteArray guards are the page's defence against a WASM
+  // export returning a flat layout other than the documented one.
+  assert.throws(
+    () =>
+      runAnalysis(
+        { ...stubWasm(), descriptive_stats_series: () => [1, 2, 3] },
+        timestamps,
+        values,
+      ),
+    /descriptive_stats_series: expected 8 outputs, got 3/,
+  );
+  assert.throws(
+    () =>
+      runAnalysis(
+        {
+          ...stubWasm(),
+          descriptive_stats_series: () => [4, 16, Number.NaN, 10, 4, 3.5, 1, -1],
+        },
+        timestamps,
+        values,
+      ),
+    /descriptive_stats_series: output 2 is not finite \(NaN\)/,
+  );
+  assert.throws(
+    () =>
+      runAnalysis(
+        { ...stubWasm(), augmented_dickey_fuller_series: () => [1, 2] },
+        timestamps,
+        values,
+      ),
+    /augmented_dickey_fuller_series: expected 5 outputs, got 2/,
+  );
+});
+
+function lagSeries() {
+  return {
+    timestamps: BigInt64Array.from(
+      Array.from({ length: 20 }, (_, i) => BigInt(i * 1000)),
+    ),
+    values: Float64Array.from(Array.from({ length: 20 }, (_, i) => i + 1)),
+  };
+}
+
+test("runFeatureSelection rejects malformed lag matrices, scores, and rankings", () => {
+  const { timestamps, values } = lagSeries();
+  assert.throws(
+    () =>
+      runFeatureSelection(
+        { ...stubWasm(), lag_features_series: () => [1, 2, 3] },
+        timestamps,
+        values,
+        "pearson",
+      ),
+    /lag_features_series: expected a 8x12 matrix, got 3 values/,
+  );
+  assert.throws(
+    () =>
+      runFeatureSelection(
+        { ...stubWasm(), feature_selection_series: () => [0.5, 0.4] },
+        timestamps,
+        values,
+        "pearson",
+      ),
+    /feature_selection_series: expected scores\+ranking \(24 values\), got 2/,
+  );
+  const nanScores = Array.from({ length: 12 }, () => 0.5);
+  nanScores[1] = Number.NaN;
+  const validRanking = Array.from({ length: 12 }, (_, i) => 11 - i);
+  assert.throws(
+    () =>
+      runFeatureSelection(
+        {
+          ...stubWasm(),
+          feature_selection_series: () => [...nanScores, ...validRanking],
+        },
+        timestamps,
+        values,
+        "pearson",
+      ),
+    /feature scores: output 1 is not finite \(NaN\)/,
+  );
+  // The ranking must be a permutation of 0..11: duplicate, out of
+  // range (high and low), and fractional entries are all rejected.
+  const withRanking = (ranking) => ({
+    ...stubWasm(),
+    feature_selection_series: () => [
+      ...Array.from({ length: 12 }, () => 0.5),
+      ...ranking,
+    ],
+  });
+  for (const ranking of [
+    [0, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12],
+    [-1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    [0.5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+  ]) {
+    assert.throws(
+      () => runFeatureSelection(withRanking(ranking), timestamps, values, "pearson"),
+      /is not a permutation of 0\.\.11/,
+      `ranking ${ranking}`,
+    );
+  }
 });
 
 test("runFeatureSelection ranks lag 12 first when the stub ranking is reversed", () => {
@@ -296,6 +460,71 @@ test("runForecast dispatches by model and scores the held-out slice", () => {
   );
 });
 
+test("runForecast dispatches every documented model to its WASM export", () => {
+  const timestamps = BigInt64Array.from(
+    Array.from({ length: 30 }, (_, i) => BigInt(i * 1000)),
+  );
+  const values = Float64Array.from(
+    Array.from({ length: 30 }, (_, i) => 100 + i),
+  );
+  const { trainTimestamps, trainValues, testValues } = splitSeries(
+    timestamps,
+    values,
+    28,
+  );
+  // Each stub export returns its own sentinel forecasts/metrics, so
+  // a dispatch to the wrong export (or wrong seasonal model string)
+  // fails here instead of silently forecasting with another model.
+  const expectations = [
+    ["holt-winters-multiplicative", [200, 200], { mae: 8, rmse: 9, mape: 10 }],
+    ["seasonal-naive", [42, 42], { mae: 1, rmse: 2, mape: 3 }],
+    ["ar", [90, 90], { mae: 1, rmse: 1, mape: 1 }],
+    ["ses", [80, 80], { mae: 1, rmse: 1, mape: 1 }],
+    ["holt", [70, 70], { mae: 1, rmse: 1, mape: 1 }],
+  ];
+  for (const [model, forecasts, trainMetrics] of expectations) {
+    const result = runForecast(
+      stubWasm(),
+      model,
+      trainTimestamps,
+      trainValues,
+      testValues,
+    );
+    assert.equal(result.model, model);
+    assert.deepEqual(result.forecasts, forecasts, model);
+    assert.deepEqual(result.trainMetrics, trainMetrics, model);
+  }
+  // Flat-layout guards on the forecast side, mirroring runAnalysis.
+  assert.throws(
+    () =>
+      runForecast(
+        {
+          ...stubWasm(),
+          holt_winters_forecast_series: () => [100],
+        },
+        "holt-winters-additive",
+        trainTimestamps,
+        trainValues,
+        testValues,
+      ),
+    /holt-winters-additive forecasts: expected 2 outputs, got 1/,
+  );
+  assert.throws(
+    () =>
+      runForecast(
+        {
+          ...stubWasm(),
+          holt_winters_forecast_series: () => [100, 100, 5],
+        },
+        "holt-winters-additive",
+        trainTimestamps,
+        trainValues,
+        testValues,
+      ),
+    /holt-winters-additive training metrics: expected 3 outputs, got 1/,
+  );
+});
+
 test("extractErrorCode parses the [<CODE>] prefix and tolerates its absence", () => {
   assert.equal(
     extractErrorCode("[EMPTY_INPUT] empty input: at least one sample is required"),
@@ -334,6 +563,32 @@ test("runErrorChecks catches every deliberately invalid call", () => {
       "INVALID_HORIZON",
     ],
   );
+});
+
+test("runErrorChecks reports unexpected success and stringifies non-Error throws", () => {
+  const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
+  // A boundary that stops throwing must surface as an explicit
+  // unexpected-success row, not silently pass as a caught error.
+  const succeeding = {
+    ...stubWasm(),
+    descriptive_stats_series: () => [1, 2, 3, 4, 5, 6, 7, 8],
+  };
+  const unexpected = runErrorChecks(succeeding, timestamps, values);
+  assert.equal(unexpected[0].outcome, "unexpected-success");
+  assert.equal(unexpected[0].code, null);
+  assert.match(unexpected[0].message, /unexpectedly succeeded/);
+  // WASM errors cross as strings; a non-Error throw is stringified
+  // and carries no machine-readable code.
+  const throwing = {
+    ...stubWasm(),
+    descriptive_stats_series: () => {
+      throw "plain string failure";
+    },
+  };
+  const caught = runErrorChecks(throwing, timestamps, values);
+  assert.equal(caught[0].outcome, "caught");
+  assert.equal(caught[0].code, null);
+  assert.equal(caught[0].message, "plain string failure");
 });
 
 test("buildLineChartSvg draws actual, dashed forecast, split line, and year labels", () => {
@@ -397,4 +652,73 @@ test("buildLineChartSvg rejects non-finite values and forecasts by input name", 
       }),
     /non-finite value in forecasts at index 0: forecasts\[0\] is not finite \(-Infinity\)/,
   );
+});
+
+test("buildLineChartSvg rejects mismatched inputs and non-finite timestamps", () => {
+  const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
+  // Misaligned arrays would draw the forecast over the wrong months;
+  // the builder refuses instead of plotting a shifted series.
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps: timestamps.slice(0, 2),
+        values,
+        forecasts: [35, 40],
+        trainCount: 1,
+      }),
+    /chart inputs disagree: 2 timestamps, 3 values, 2 forecasts, train count 1/,
+  );
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps,
+        values,
+        forecasts: [35],
+        trainCount: 1,
+      }),
+    /chart inputs disagree: 3 timestamps, 3 values, 1 forecasts, train count 1/,
+  );
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps,
+        values,
+        forecasts: [],
+        trainCount: 3,
+      }),
+    /chart inputs disagree: 3 timestamps, 3 values, 0 forecasts, train count 3/,
+  );
+  // A non-finite timestamp would corrupt every x coordinate and the
+  // year labels derived from it.
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps: [0, Number.NaN, 5097600000],
+        values,
+        forecasts: [35, 40],
+        trainCount: 1,
+      }),
+    /non-finite value in timestamps at index 1/,
+  );
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps: [Infinity, 2678400000, 5097600000],
+        values,
+        forecasts: [35, 40],
+        trainCount: 1,
+      }),
+    /non-finite value in timestamps at index 0: timestamps\[0\] is not finite \(Infinity\)/,
+  );
+});
+
+test("buildLineChartSvg handles a constant series (zero span)", () => {
+  const { timestamps } = parseDatasetCsv(SAMPLE_CSV);
+  const svg = buildLineChartSvg({
+    timestamps,
+    values: [10, 10, 10],
+    forecasts: [10, 10],
+    trainCount: 1,
+  });
+  assert.match(svg, /class="chart-actual"/);
 });

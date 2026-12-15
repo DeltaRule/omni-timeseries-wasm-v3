@@ -11,13 +11,21 @@ syntax errors in each module system, an invalid-ESM ``.js`` file
 a bad file that is not first in the list, missing/non-JS arguments,
 and demo-test failure propagation in a scratch tree whose web-glue
 sentinel proves ``demo/demo.web.test.mjs`` is not executed in the fast
-stage (it stays behind the pre-push release-artefact gate). The
-subprocess tests skip when Node >= 20 is absent; the static
+stage (it stays behind the pre-push release-artefact gate); and the
+guard branches that cannot be provoked through a real subprocess
+(Node < 20, no files found, a ``node --test`` spawn failure) are
+exercised through the checker's exported ``main`` overrides from an
+importing Node process, and the entry-point guard is exercised
+through symlinked file/directory invocations (which must run the
+checks, not silently exit 0) and through imports from another
+script / with an unrealpathable ``argv[1]`` (which must not
+auto-run). The subprocess tests skip when Node >= 20 is absent; the static
 stdlib/wiring check always runs. Run with:
 
 python3 -m pytest verification/test_check_javascript.py -q
 """
 
+import json
 import re
 import shutil
 import subprocess
@@ -59,6 +67,22 @@ def run_checker(node, args, cwd=ROOT, script=SCRIPT):
 
 def output(result) -> str:
     return result.stdout + result.stderr
+
+
+def run_node_snippet(node, code):
+    """Run an ESM snippet importing the real checker module."""
+    return subprocess.run(  # noqa: S603 - test helper runs the resolved node with --input-type=module and a test-supplied snippet; no shell
+        [node, "--input-type=module", "-e", code],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def checker_uri() -> str:
+    return json.dumps(SCRIPT.as_uri())
 
 
 def test_checker_is_node_stdlib_only_and_wired_as_the_fast_hook():
@@ -229,3 +253,172 @@ def test_passing_demo_tests_do_not_run_the_web_glue_sentinel(tmp_path):
     assert result.returncode == 0, combined
     assert "# fail 0" in combined
     assert "web-glue sentinel" not in combined
+
+
+def test_node_below_20_fails_loudly_before_any_check():
+    # A second, old Node binary cannot be assumed present, so the
+    # version guard is exercised through the exported main() with a
+    # nodeVersion override (importing the module must not itself run
+    # the checks: the snippet only exits via the explicit call).
+    node = node_or_skip()
+    code = (
+        f"import {{ main }} from {checker_uri()};\n"
+        'process.exitCode = main([], { nodeVersion: "18.19.0" });\n'
+    )
+    result = run_node_snippet(node, code)
+    combined = output(result)
+    assert result.returncode == 1, combined
+    assert "Node >= 20 is required (found 18.19.0)" in combined
+    assert "JavaScript syntax OK" not in combined
+
+
+def test_no_files_found_fails_loudly(tmp_path):
+    # An absent search root is skipped by discovery (partial tree),
+    # leaving nothing to check: that must fail, not pass vacuously.
+    node = node_or_skip()
+    code = (
+        f"import {{ main }} from {checker_uri()};\n"
+        'process.exitCode = main([], { searchRoots: ["no-such-search-root"] });\n'
+    )
+    result = run_node_snippet(node, code)
+    combined = output(result)
+    assert result.returncode == 1, combined
+    assert "no JavaScript files found to check" in combined
+
+
+def test_missing_demo_test_fails_after_syntax_passes(tmp_path):
+    node = node_or_skip()
+    verification_dir = tmp_path / "verification"
+    verification_dir.mkdir(parents=True)
+    script = verification_dir / "check_javascript.mjs"
+    script.write_text(SCRIPT.read_text())
+    (tmp_path / "demo").mkdir()  # deliberately no demo/demo.test.mjs
+    good_js = tmp_path / "good.js"
+    good_js.write_text("export const ok = 1;\n")
+    result = run_checker(node, [good_js], cwd=tmp_path, script=script)
+    combined = output(result)
+    assert result.returncode != 0, combined
+    assert "JavaScript syntax OK: 1 file(s) checked" in combined
+    assert "demo test file missing: demo/demo.test.mjs" in combined
+
+
+def test_spawn_error_running_demo_tests_fails_loudly(tmp_path):
+    # The real process.execPath cannot be made to fail spawning, so
+    # the spawnSync seam is stubbed: syntax checks delegate to the
+    # real spawn, the --test spawn reports an error instead.
+    node = node_or_skip()
+    good_mjs = tmp_path / "good.mjs"
+    good_mjs.write_text("export const ok = 1;\n")
+    code = (
+        'import { spawnSync } from "node:child_process";\n'
+        f"import {{ main }} from {checker_uri()};\n"
+        f"const good = {json.dumps(str(good_mjs))};\n"
+        "const spawn = (command, args, options) =>\n"
+        '  args.includes("--test")\n'
+        '    ? { error: new Error("spawn fake-node ENOENT"), status: null, stdout: null, stderr: null }\n'
+        "    : spawnSync(command, args, options);\n"
+        "process.exitCode = main([good], { spawnSync: spawn });\n"
+    )
+    result = run_node_snippet(node, code)
+    combined = output(result)
+    assert result.returncode == 1, combined
+    assert "JavaScript syntax OK: 1 file(s) checked" in combined
+    assert "failed to run node --test: spawn fake-node ENOENT" in combined
+
+
+def test_spawn_without_output_falls_back_to_empty_strings(tmp_path):
+    # A failed --check spawn yields null stdout/stderr; the checker
+    # must report the failure with empty output, not crash on null.
+    node = node_or_skip()
+    good_mjs = tmp_path / "good.mjs"
+    good_mjs.write_text("export const ok = 1;\n")
+    code = (
+        f"import {{ main }} from {checker_uri()};\n"
+        f"const good = {json.dumps(str(good_mjs))};\n"
+        "const spawn = () => ({ error: null, status: 1, stdout: null, stderr: null });\n"
+        "process.exitCode = main([good], { spawnSync: spawn });\n"
+    )
+    result = run_node_snippet(node, code)
+    combined = output(result)
+    assert result.returncode == 1, combined
+    assert "node --check failed:" in combined
+    assert "JavaScript syntax: 1 of 1 file(s) failed" in combined
+    assert "JavaScript syntax OK" not in combined
+
+
+def test_missing_js_file_fails_via_the_read_error_catch(tmp_path):
+    # A missing .mjs fails through the --check exit code, but a
+    # missing .js fails earlier (readFileSync) and is reported
+    # through main's catch around checkFile.
+    node = node_or_skip()
+    missing = tmp_path / "missing.js"
+    result = run_checker(node, [missing])
+    combined = output(result)
+    assert result.returncode != 0, combined
+    assert "node --check failed:" in combined
+    assert "ENOENT" in combined
+
+
+def test_checker_invoked_via_symlinked_paths_still_runs_checks(tmp_path):
+    # Regression: the entry-point guard compared import.meta.url
+    # (realpathed by Node) against the merely resolved argv[1]
+    # path, so invoking the checker through a symlinked file or a
+    # symlinked directory silently exited 0 running no checks at
+    # all. Realpathing argv[1] makes both links run the gate: a
+    # bad file fails (not a silent pass) and a good file is
+    # syntax-checked and runs the demo tests.
+    node = node_or_skip()
+    bad = tmp_path / "bad.mjs"
+    bad.write_text("const bad = ;\n")
+    good = tmp_path / "good.mjs"
+    good.write_text("export const ok = 1;\n")
+    file_link = tmp_path / "check_link.mjs"
+    file_link.symlink_to(SCRIPT)
+    dir_link = tmp_path / "repo-link"
+    dir_link.symlink_to(ROOT, target_is_directory=True)
+    dir_script = dir_link / "verification" / "check_javascript.mjs"
+    for script in (file_link, dir_script):
+        result = run_checker(node, [bad], script=script)
+        combined = output(result)
+        assert result.returncode != 0, (script, combined)
+        assert "node --check failed:" in combined, combined
+        assert "bad.mjs" in combined, combined
+    result = run_checker(node, [good], script=dir_script)
+    combined = output(result)
+    assert result.returncode == 0, combined
+    assert "JavaScript syntax OK: 1 file(s) checked" in combined
+    assert "# fail 0" in combined
+
+
+def test_importing_checker_from_another_script_does_not_auto_run(tmp_path):
+    # The entry point is this file only: importing it from a real
+    # script (argv[1] realpaths to a different file) must expose
+    # main without running the checks.
+    node = node_or_skip()
+    importer = tmp_path / "importer.mjs"
+    importer.write_text(
+        f"import {{ main }} from {checker_uri()};\n"
+        'console.log("main is", typeof main);\n'
+    )
+    result = run_checker(node, [], script=importer)
+    combined = output(result)
+    assert result.returncode == 0, combined
+    assert "main is function" in combined
+    assert "JavaScript syntax OK" not in combined
+
+
+def test_importing_checker_with_unrealpathable_argv1_does_not_crash():
+    # An importing process whose argv[1] points at a nonexistent
+    # path cannot be realpathed: the guard answers "not the entry
+    # point" instead of throwing on realpathSync during import.
+    node = node_or_skip()
+    code = (
+        'process.argv[1] = "/definitely/missing/check_javascript.mjs";\n'
+        f"const loaded = await import({checker_uri()});\n"
+        'console.log("main is", typeof loaded.main);\n'
+    )
+    result = run_node_snippet(node, code)
+    combined = output(result)
+    assert result.returncode == 0, combined
+    assert "main is function" in combined
+    assert "JavaScript syntax OK" not in combined

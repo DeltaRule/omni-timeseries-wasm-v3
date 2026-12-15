@@ -24,12 +24,20 @@
 // process per scenario so module/WASM state and globals never leak
 // between scenarios):
 //
-//   node demo/web-glue-harness.mjs <pkg-dir> [ready|no-subtle|fetch-404]
+//   node demo/web-glue-harness.mjs <pkg-dir> [scenario]
 //
 //   ready       full page load, rendered tables, submit/click handlers,
 //               caught run failure and recovery
 //   no-subtle   SubtleCrypto unavailable: SHA-256 falls back, rest works
 //   fetch-404   the .wasm fetch fails: startup error is shown, page lives
+//   short-dataset       served CSV is too short for the demo split:
+//               startup error is shown, page lives (stub package)
+//   loading-short-dataset  as short-dataset, but the document is still
+//               loading and init waits for DOMContentLoaded (stub package)
+//   stub-ready  stub WASM whose invalid calls unexpectedly succeed:
+//               codeless unexpected-success rows render (stub package)
+//   stub-init-throw  stub WASM init throws a plain string: the startup
+//               error stringifies it (stub package)
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -145,7 +153,7 @@ class MiniElement {
   }
 }
 
-function buildDomFromHtml(html) {
+function buildDomFromHtml(html, { readyState = "complete" } = {}) {
   const byId = new Map();
   for (const match of html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"[^>]*>/g)) {
     const [tagText, tagName, id] = match;
@@ -170,11 +178,24 @@ function buildDomFromHtml(html) {
       byId.get(id).value = selected[1];
     }
   }
+  const documentListeners = new Map();
   return {
-    readyState: "complete",
+    readyState,
     getElementById: (id) => byId.get(id) ?? null,
     createElement: (tagName) => new MiniElement(tagName),
-    addEventListener: () => {},
+    addEventListener: (type, handler) => {
+      const handlers = documentListeners.get(type) ?? [];
+      handlers.push(handler);
+      documentListeners.set(type, handlers);
+    },
+    // Test-only: fire a document-level event (e.g. DOMContentLoaded
+    // for the still-loading scenario). A real document listener
+    // registered by demo.js runs exactly as in a browser.
+    dispatchDocumentEvent: (type) => {
+      for (const handler of documentListeners.get(type) ?? []) {
+        handler({ type });
+      }
+    },
   };
 }
 
@@ -364,6 +385,36 @@ function assertInitialRender(getById, { wasmBytes, expectShaFallback }) {
   assert.equal(getById("run-error").textContent, "");
 }
 
+// Stub-package ready scenario: the stub WASM exports all succeed,
+// so the invalid-input table renders the codeless
+// unexpected-success fallback (code column "—") instead of the
+// caught `[CODE]` rows the real package produces.
+function assertStubReadyRender(getById) {
+  assert.equal(tableRows(getById("analysis-body")).length, 8);
+  assert.equal(tableRows(getById("adf-body")).length, 5);
+  assert.equal(
+    getById("feature-caption").textContent,
+    "Lag features ranked by pearson",
+  );
+  assert.equal(tableRows(getById("feature-body")).length, 12);
+  const forecasts = tableRows(getById("forecast-body"));
+  assert.equal(forecasts.length, 3);
+  assertNumericRows(forecasts, "forecast-body");
+  assert.match(getById("chart").innerHTML, /^<svg /);
+  const errors = tableRows(getById("error-body"));
+  assert.equal(errors.length, 5);
+  for (const row of errors) {
+    assert.equal(row[1], "—", `unexpected-success row code: ${row[0]}`);
+    assert.ok(
+      row[2].startsWith(
+        "UNEXPECTED SUCCESS: call unexpectedly succeeded (no error was thrown)",
+      ),
+      `unexpected-success row message: ${row[0]}`,
+    );
+  }
+  assert.equal(getById("run-error").hidden, true);
+}
+
 function assertInteractionPaths(getById) {
   const status = getById("demo-status");
   const controls = getById("demo-controls");
@@ -433,14 +484,49 @@ function assertInteractionPaths(getById) {
     ["RMSE", "11.19", "35.53"],
     ["MAPE (%)", "3.24", "6.73"],
   ]);
+
+  // A failing run whose error is a plain JS Error (an unknown
+  // forecast model rejected by the page itself, after feature
+  // selection has succeeded) is likewise caught and displayed,
+  // then a valid submit recovers.
+  getById("prediction-model").value = "bogus-model";
+  controls.dispatch("submit");
+  assert.equal(
+    status.textContent,
+    "The last run failed with a caught error; choose another method " +
+      "or model and try again.",
+  );
+  assert.equal(getById("run-error").hidden, false);
+  assert.match(
+    getById("run-error").textContent,
+    /^Run failed \(the page is still alive\): unknown forecast model "bogus-model"/,
+  );
+
+  getById("prediction-model").value = "holt-winters-additive";
+  controls.dispatch("submit");
+  assert.equal(status.textContent, READY_STATUS);
+  assert.equal(getById("run-error").hidden, true);
 }
+
+const STUB_SCENARIOS = [
+  "ready",
+  "no-subtle",
+  "fetch-404",
+  "short-dataset",
+  "loading-short-dataset",
+  "stub-ready",
+  "stub-init-throw",
+];
+
+// Two observations parse fine but cannot fill the 120+24 demo split.
+const SHORT_CSV = "timestamp_ms,value\n0,10\n2678400000,20\n";
 
 async function main() {
   const [pkgArg, scenario = "ready"] = process.argv.slice(2);
   assert.ok(
-    ["ready", "no-subtle", "fetch-404"].includes(scenario),
+    STUB_SCENARIOS.includes(scenario),
     `unknown scenario ${JSON.stringify(scenario)} ` +
-      "(expected ready, no-subtle, or fetch-404)",
+      `(expected one of ${STUB_SCENARIOS.join(", ")})`,
   );
   assert.ok(
     pkgArg,
@@ -469,9 +555,12 @@ async function main() {
   const csvText = packageFiles.get("air_passengers.csv").toString("utf8");
   const html = packageFiles.get("index.html").toString("utf8");
 
-  const document = buildDomFromHtml(html);
+  const document = buildDomFromHtml(html, {
+    readyState: scenario.startsWith("loading-") ? "loading" : "complete",
+  });
   const byId = (id) => document.getElementById(id);
   globalThis.document = document;
+  const servedCsv = scenario.includes("short-dataset") ? SHORT_CSV : csvText;
 
   if (scenario === "no-subtle") {
     // Force demo.js's SubtleCrypto fallback branch.
@@ -488,7 +577,7 @@ async function main() {
       return {
         ok: true,
         status: 200,
-        text: async () => csvText,
+        text: async () => servedCsv,
         arrayBuffer: async () =>
           new TextEncoder().encode(csvText).buffer,
       };
@@ -527,6 +616,12 @@ async function main() {
   // it and initialises it from the fetched bytes above.
   await import(path.join(pkgDir, "demo.js"));
 
+  if (scenario.startsWith("loading-")) {
+    // demo.js deferred initBrowser() until this event; a real
+    // browser fires it once parsing finishes.
+    document.dispatchDocumentEvent("DOMContentLoaded");
+  }
+
   const expectedFetches = [
     "./air_passengers.csv",
     "./time_series_wasm_v3_bg.wasm",
@@ -552,6 +647,30 @@ async function main() {
     return;
   }
 
+  if (scenario.includes("short-dataset") || scenario === "stub-init-throw") {
+    const status = await waitForStatus(
+      byId,
+      (text) => text.startsWith("Demo failed to start:"),
+      "the startup-failure status",
+    );
+    assert.deepEqual(fetchedUrls, expectedFetches);
+    if (scenario.includes("short-dataset")) {
+      assert.match(
+        status,
+        /dataset has 2 observations; the demo split needs at least 144/,
+      );
+    } else {
+      assert.match(status, /Demo failed to start: stub init boom/);
+    }
+    assert.equal(byId("run-error").hidden, false);
+    assert.match(
+      byId("run-error").textContent,
+      /^The demo could not start \(.*\)\. Serve the built pkg\/ directory/,
+    );
+    console.log(`web-glue-harness ${scenario}: OK`);
+    return;
+  }
+
   const status = await waitForStatus(
     byId,
     (text) => text === READY_STATUS || text.startsWith("Demo failed to start:"),
@@ -564,6 +683,11 @@ async function main() {
     await expectedCrateVersion(),
     "crate_version() must cross the web boundary unchanged",
   );
+  if (scenario === "stub-ready") {
+    assertStubReadyRender(byId);
+    console.log(`web-glue-harness ${scenario}: OK`);
+    return;
+  }
   assertInitialRender(byId, {
     wasmBytes,
     expectShaFallback: scenario === "no-subtle",

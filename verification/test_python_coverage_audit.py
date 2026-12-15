@@ -2,9 +2,10 @@
 
 The audit itself (``verification/python_coverage_audit.py``) is a
 manual, local-only command: it runs the offline pytest suite that
-exercises the six non-test gate scripts -- the original four, the
-Docker ``verify`` smoke check (``smoke_check.py``) and the audit
-script itself -- under a pinned, dev-only coverage.py (never in
+exercises the seven non-test gate scripts -- the original four, the
+Docker ``verify`` smoke check (``smoke_check.py``), the JavaScript
+coverage audit script (``javascript_coverage_audit.py``) and the
+audit script itself -- under a pinned, dev-only coverage.py (never in
 ``requirements-verification.txt`` or the Docker ``verify`` image),
 with branch measurement enabled, and is deliberately not a hook
 or gate. These tests stay fast like ``test_coverage_audit.py``
@@ -46,6 +47,7 @@ EXPECTED_SOURCES = [
     "verification/audit_dependencies.py",
     "verification/coverage_audit.py",
     "verification/smoke_check.py",
+    "verification/javascript_coverage_audit.py",
     "verification/python_coverage_audit.py",
 ]
 
@@ -61,6 +63,7 @@ BASELINE_PERCENT_FLOORS = {
     "verification/audit_dependencies.py": 98.0,
     "verification/coverage_audit.py": 98.0,
     "verification/smoke_check.py": 98.0,
+    "verification/javascript_coverage_audit.py": 98.0,
     "verification/python_coverage_audit.py": 98.0,
 }
 
@@ -75,6 +78,7 @@ BASELINE_BRANCH_PERCENT_FLOORS = {
     "verification/audit_dependencies.py": 98.0,
     "verification/coverage_audit.py": 98.0,
     "verification/smoke_check.py": 98.0,
+    "verification/javascript_coverage_audit.py": 98.0,
     "verification/python_coverage_audit.py": 98.0,
 }
 
@@ -150,15 +154,15 @@ def test_summarize_coverage_reads_only_the_measured_sources():
         }
         assert summary["files"][source]["uncovered_branches"] == [[3, 5], [4, 5]]
     assert summary["overall"]["statements"] == {
-        "total": 60,
-        "covered": 48,
-        "uncovered": 12,
+        "total": 70,
+        "covered": 56,
+        "uncovered": 14,
         "percent": 80.0,
     }
     assert summary["overall"]["branches"] == {
-        "total": 60,
-        "covered": 48,
-        "uncovered": 12,
+        "total": 70,
+        "covered": 56,
+        "uncovered": 14,
         "percent": 80.0,
     }
     with pytest.raises(audit.PythonCoverageFailure, match="no lines"):
@@ -461,9 +465,9 @@ def test_run_coverage_enables_branch_measurement_everywhere(monkeypatch, tmp_pat
     assert seen["rcfile"] == (workdir / "coveragepyrc").read_text()
     assert current["schema_version"] == audit.BASELINE_SCHEMA_VERSION == 2
     assert current["overall"]["branches"] == {
-        "total": 12,
-        "covered": 6,
-        "uncovered": 6,
+        "total": 14,
+        "covered": 7,
+        "uncovered": 7,
         "percent": 50.0,
     }
     for source in EXPECTED_SOURCES:
@@ -637,8 +641,9 @@ def test_run_coverage_clears_existing_workdir_and_preserves_pythonpath(
         str((workdir / "subprocess").resolve()) + os.pathsep + "/prior/path"
     )
     assert current["sources"] == EXPECTED_SOURCES
-    assert current["suite"][-2:] == [
+    assert current["suite"][-3:] == [
         "verification/test_smoke_check.py",
+        "verification/test_javascript_coverage_audit.py",
         "verification/test_python_coverage_audit.py",
     ]
 
@@ -656,6 +661,7 @@ def test_baseline_is_internally_consistent_and_matches_the_sources():
         "verification/test_dependency_audit.py",
         "verification/test_coverage_audit.py",
         "verification/test_smoke_check.py",
+        "verification/test_javascript_coverage_audit.py",
         "verification/test_python_coverage_audit.py",
     ]
     assert BASELINE["python_version"].startswith("3.13.")
@@ -814,15 +820,15 @@ def _sample_current() -> dict:
         "files": files,
         "overall": {
             "statements": {
-                "total": 60,
-                "covered": 54,
-                "uncovered": 6,
+                "total": 70,
+                "covered": 63,
+                "uncovered": 7,
                 "percent": 90.0,
             },
             "branches": {
-                "total": 36,
-                "covered": 30,
-                "uncovered": 6,
+                "total": 42,
+                "covered": 35,
+                "uncovered": 7,
                 "percent": 83.33,
             },
         },
@@ -1026,11 +1032,13 @@ def test_script_documents_the_pinned_dev_only_method():
         "new_uncovered_branches",
         "partial branch",
         "schema-1",
-        # Six measured sources: the Docker verify smoke check and
-        # this measuring script itself are named as measured.
+        # Seven measured sources: the Docker verify smoke check, the
+        # JavaScript coverage audit script and this measuring script
+        # itself are named as measured.
         "verification/smoke_check.py",
+        "verification/javascript_coverage_audit.py",
         "verification/python_coverage_audit.py (this script)",
-        "six",
+        "seven",
     ]:
         assert phrase in script, f"python_coverage_audit.py missing: {phrase!r}"
     # Every measured source and suite file exists, so a rename fails

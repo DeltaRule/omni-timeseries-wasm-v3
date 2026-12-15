@@ -1,18 +1,20 @@
 """Run the manual Python line- and branch-coverage audit for the gates.
 
-These six non-test scripts are the project's trust anchor -- they
+These seven non-test scripts are the project's trust anchor -- they
 decide whether fixtures may be regenerated, whether a release
 artefact matches its record, whether the pinned stacks are free of
 known vulnerabilities, whether the Rust coverage baseline is
 honest, whether the Docker ``verify`` image's smoke check (its
 default CMD) actually sees the pinned stack and the built WASM
-package, and whether this Python baseline itself is honest:
+package, whether the JavaScript coverage baseline is honest, and
+whether this Python baseline itself is honest:
 
     verification/generate_fixtures.py (EXPECTED_CSV_SHA256 abort path)
     verification/check_release_artefact.py
     verification/audit_dependencies.py
     verification/coverage_audit.py
     verification/smoke_check.py
+    verification/javascript_coverage_audit.py
     verification/python_coverage_audit.py (this script)
 
 Their failure branches (a hash mismatch that writes nothing, a
@@ -20,7 +22,7 @@ missing or wrong-version audit tool, an artefact size mismatch, a
 missing or incomplete WASM package, a stack import failure, a
 subprocess failure) are exactly the paths that must work when
 something goes wrong, so this script measures statement *and* branch
-coverage of those six files under the offline pytest suite that
+coverage of those seven files under the offline pytest suite that
 exercises them (``PYTEST_SUITE`` below, stubbed
 subprocesses/network included) and records a machine-readable
 baseline plus a human triage report in
@@ -66,8 +68,10 @@ data file and the coverage.py JSON export) land in
 unless ``--workdir`` says otherwise.
 
 This measuring script itself *is* one of the measured sources,
-as is ``coverage_audit.py`` (the measuring tool for the Rust
-baseline): the tool that produces the Python baseline should
+as are ``coverage_audit.py`` (the measuring tool for the Rust
+baseline) and ``javascript_coverage_audit.py`` (the measuring
+tool for the JavaScript baseline): the tool that produces the
+Python baseline should
 not be the one trust-anchor script with no statement/branch floor.
 Its helpers and failure paths are exercised (offline, with the
 tool and the subprocess boundary stubbed) by ``verification/
@@ -114,11 +118,13 @@ AUDIT_COMMAND = "python3 verification/python_coverage_audit.py"
 COVERAGE_VERSION = "7.18.0"
 COVERAGE_INSTALL = f"python3 -m pip install coverage=={COVERAGE_VERSION}"
 
-# The six non-test gate scripts this audit measures (the trust
+# The seven non-test gate scripts this audit measures (the trust
 # anchor named in docs/python-coverage-report.md): the original
-# four, the Docker ``verify`` smoke check, and this measuring
-# script itself (mirroring ``coverage_audit.py``, the Rust-baseline
-# measuring tool, which is likewise a measured source here).
+# four, the Docker ``verify`` smoke check, the JavaScript coverage
+# audit script, and this measuring script itself (mirroring
+# ``coverage_audit.py``, the Rust-baseline measuring tool, and
+# ``javascript_coverage_audit.py``, the JavaScript-baseline
+# measuring tool, which are likewise measured sources here).
 # Test files under verification/ are never measured sources.
 PYTHON_SOURCES = (
     "verification/generate_fixtures.py",
@@ -126,12 +132,13 @@ PYTHON_SOURCES = (
     "verification/audit_dependencies.py",
     "verification/coverage_audit.py",
     "verification/smoke_check.py",
+    "verification/javascript_coverage_audit.py",
     "verification/python_coverage_audit.py",
 )
 
 # The offline suite run under coverage: exactly the pytest files
 # that import, unit-test or run end-to-end (against stubbed tools)
-# the six measured scripts. No network, no Rust toolchain and no
+# the seven measured scripts. No network, no Rust toolchain and no
 # wasm-pack are needed; fixture regeneration itself stays manual.
 PYTEST_SUITE = (
     "verification/test_fixture_hash_pins.py",
@@ -139,6 +146,7 @@ PYTEST_SUITE = (
     "verification/test_dependency_audit.py",
     "verification/test_coverage_audit.py",
     "verification/test_smoke_check.py",
+    "verification/test_javascript_coverage_audit.py",
     "verification/test_python_coverage_audit.py",
 )
 
