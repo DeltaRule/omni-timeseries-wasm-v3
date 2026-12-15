@@ -531,7 +531,13 @@ never a crate dependency (`serde_json` is a test-only dev-dependency
 used to parse the fixture JSON; the release WASM artefact is
 unaffected). Regenerate locally with
 `python3 verification/generate_fixtures.py` (network needed only
-there) and review the diff.
+there) and review the diff; regeneration first checks every
+generated CSV against the pinned `EXPECTED_CSV_SHA256` hashes in
+that script and aborts with nothing written on a silent upstream
+revision — genuinely new upstream data is accepted only via the
+explicit `--accept-new-upstream-data` opt-in, with the pin update
+committed alongside the fixtures, parity report, and `NOTICE`
+(see `docs/verification-harness.md`).
 
 ## Parity / tolerance report (generated)
 

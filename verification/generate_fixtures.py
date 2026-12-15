@@ -11,6 +11,35 @@ Usage (from the repository root, inside the pinned verification
 environment -- see ``requirements-verification.txt``)::
 
     python3 verification/generate_fixtures.py [--output-dir PATH]
+    python3 verification/generate_fixtures.py --accept-new-upstream-data
+
+The SHA-256 of every generated CSV is pinned in
+``EXPECTED_CSV_SHA256`` below -- independently of the ``sha256_csv``
+recorded in each fixture JSON, which is computed from whatever was
+downloaded and is therefore self-consistent by construction. All
+datasets are loaded and their generated CSV bytes are checked
+against the pins *before any fixture file is overwritten*, so a
+silent upstream revision (Rdatasets CSVs can change, and NOAA
+publishes revised values for historical months) -- including a
+same-shape value revision that passes the shape/range/continuity
+checks in the loaders -- fails regeneration loudly with nothing
+written. The pins cover the two network-fetched datasets
+(AirPassengers, Mauna Loa CO2) taken from the committed fixtures,
+and also ``sunspots`` and ``synthetic_seeded``: neither is fetched
+over the network, but sunspots is bundled with the pinned
+statsmodels (a stack bump could change the bundled bytes) and the
+synthetic series depends on the pinned NumPy RNG stream and draw
+code, so pinning all four keeps every regeneration honest; there
+are no exempt datasets.
+
+Accepting genuinely new upstream data is a deliberate, explicit
+opt-in: pass ``--accept-new-upstream-data`` *and*, in the same
+change, update the ``EXPECTED_CSV_SHA256`` pin(s) to the new
+hash(es) printed by the run, the regenerated fixtures, ``NOTICE``
+(CSV SHA-256 lines, plus any source/citation/licence change), the
+parity report (``docs/parity-report.json`` / ``.md``), and
+``demo/air_passengers.csv`` if AirPassengers itself changed. The
+flag alone never updates a pin by itself.
 
 Each dataset produces a pair of files under ``verification/fixtures/``:
 
@@ -65,6 +94,144 @@ AIR_PASSENGERS_URL = (
 MAUNA_LOA_URL = "https://gml.noaa.gov/webdata/ccgg/trends/co2/co2_mm_mlo.txt"
 MAUNA_LOA_FIRST = (1959, 1)
 MAUNA_LOA_LAST = (1997, 12)
+
+# Independent expected SHA-256 pins for the *generated CSV bytes* of
+# every fixture (the exact bytes ``write_fixture`` writes). These are
+# deliberately NOT read from the fixture JSON manifests: the
+# ``sha256_csv`` recorded there is computed from whatever was
+# downloaded, so it cannot catch a silent upstream revision. The
+# values below were taken from the currently committed fixtures
+# (``verification/test_fixture_hash_pins.py`` asserts pin == committed
+# CSV == manifest ``sha256_csv`` for every dataset, offline).
+#
+# ``air_passengers`` and ``mauna_loa_co2`` are the network-fetched
+# datasets (Rdatasets / NOAA GML): both upstreams can publish revised
+# values for historical periods, and a same-shape revision would pass
+# every loader shape/range/continuity check. ``sunspots`` (bundled
+# offline with the pinned statsmodels) and ``synthetic_seeded``
+# (pinned ``SEED``/NumPy RNG) are pinned too rather than exempted: a
+# stack bump can change the bundled sunspots bytes or the RNG stream,
+# and a pin costs nothing -- regeneration then fails loudly and the
+# same explicit opt-in below applies.
+#
+# To accept new upstream data: re-run with
+# ``--accept-new-upstream-data``, update the affected pin(s) here to
+# the new hash(es) printed by that run, and commit the pin update in
+# the same change as the regenerated fixtures, the regenerated
+# parity report (``docs/parity-report.json`` / ``.md``), the updated
+# ``NOTICE`` CSV SHA-256 line(s), and ``demo/air_passengers.csv`` if
+# AirPassengers changed.
+EXPECTED_CSV_SHA256 = {
+    "air_passengers": "2065b059540aa317aa7199b315605542ca017e053f9d6336e84715153887df4d",
+    "mauna_loa_co2": "b68550dff6638190f929a6026414a7d9ff725c7e1a1b9e96e3d79726ffd46141",
+    "sunspots": "b60ba9560ea2cf1706d7a2d27bbb707fe1abd5e6b408524658730e6f60ff548d",
+    "synthetic_seeded": "c4ab08f319c67f649c398e89586ec1cf69b2f41dd26989ceef314426dae13fb5",
+}
+# The two datasets fetched over the network at regeneration time.
+# Kept as an explicit set (a subset of the pinned ids) so the
+# network/offline split stays greppable and testable.
+NETWORK_FETCHED_DATASET_IDS = frozenset({"air_passengers", "mauna_loa_co2"})
+
+ACCEPT_NEW_FLAG = "--accept-new-upstream-data"
+
+
+class PinnedHashMismatchError(ValueError):
+    """Generated CSV bytes do not match the pinned expected SHA-256.
+
+    Raised before any fixture file is overwritten (unless the caller
+    explicitly opted in via ``--accept-new-upstream-data``).
+    """
+
+
+def _hash_mismatch_message(dataset_id: str, expected: str, actual: str) -> str:
+    return (
+        f"{dataset_id}: generated CSV SHA-256 {actual} does not match "
+        f"the pinned expected hash {expected} in EXPECTED_CSV_SHA256 "
+        "(verification/generate_fixtures.py). This is the signature of "
+        "a silent upstream data revision (or a changed bundled/RNG "
+        "source): no fixture file has been overwritten. If the new "
+        f"data is genuinely intended, re-run with {ACCEPT_NEW_FLAG}, "
+        "update the pin(s) above to the new hash(es), and commit that "
+        "pin update in the same change as the regenerated fixtures, "
+        "the regenerated parity report (docs/parity-report.json/.md), "
+        "the updated NOTICE CSV SHA-256 line(s), and "
+        "demo/air_passengers.csv if AirPassengers changed."
+    )
+
+
+def verify_pinned_csv_hash(
+    dataset_id: str, csv_bytes: bytes, *, accept_new_upstream_data: bool = False
+) -> str:
+    """Return the SHA-256 of ``csv_bytes``, checking it against the pin.
+
+    Raises :class:`PinnedHashMismatchError` on a mismatch (or a
+    missing pin) unless ``accept_new_upstream_data`` is set -- the
+    explicit opt-in -- in which case a loud warning is printed to
+    stderr and the actual hash is returned. The pin itself is never
+    updated by this function; accepting new data requires editing
+    ``EXPECTED_CSV_SHA256`` in the same change (see its comment).
+    """
+    actual = hashlib.sha256(csv_bytes).hexdigest()
+    expected = EXPECTED_CSV_SHA256.get(dataset_id)
+    if expected is None:
+        message = (
+            f"{dataset_id}: no entry in EXPECTED_CSV_SHA256 "
+            "(verification/generate_fixtures.py); an unpinned fixture "
+            f"must not be generated silently (actual SHA-256 {actual}). "
+            f"Add a pin for it (or re-run with {ACCEPT_NEW_FLAG} only if "
+            "this new dataset is deliberate, then add the pin in the "
+            "same change)."
+        )
+        if not accept_new_upstream_data:
+            raise PinnedHashMismatchError(message)
+        print(f"WARNING: {message}", file=sys.stderr)
+        return actual
+    if actual != expected:
+        message = _hash_mismatch_message(dataset_id, expected, actual)
+        if not accept_new_upstream_data:
+            raise PinnedHashMismatchError(message)
+        print(f"WARNING: accepting new upstream data: {message}", file=sys.stderr)
+    return actual
+
+
+def verify_pinned_csv_hashes(
+    csv_bytes_by_dataset: dict[str, bytes],
+    *,
+    accept_new_upstream_data: bool = False,
+) -> dict[str, str]:
+    """Check every generated CSV against its pin; return actual hashes.
+
+    All mismatches are collected and reported in a single error so a
+    regeneration with several revised datasets fails once, loudly,
+    and -- because :func:`build_fixtures` runs this before writing
+    anything -- with no fixture file overwritten. With the explicit
+    opt-in, each mismatch is warned about on stderr instead.
+    """
+    failures: list[str] = []
+    actual_by_dataset: dict[str, str] = {}
+    for dataset_id in sorted(csv_bytes_by_dataset):
+        csv_bytes = csv_bytes_by_dataset[dataset_id]
+        actual = hashlib.sha256(csv_bytes).hexdigest()
+        actual_by_dataset[dataset_id] = actual
+        expected = EXPECTED_CSV_SHA256.get(dataset_id)
+        if expected is None:
+            failures.append(
+                f"{dataset_id}: no entry in EXPECTED_CSV_SHA256 "
+                f"(actual SHA-256 {actual})"
+            )
+        elif actual != expected:
+            failures.append(_hash_mismatch_message(dataset_id, expected, actual))
+    if failures:
+        if not accept_new_upstream_data:
+            raise PinnedHashMismatchError(
+                "pinned fixture hash mismatch:\n" + "\n".join(failures)
+            )
+        for failure in failures:
+            print(
+                f"WARNING: accepting new upstream data: {failure}",
+                file=sys.stderr,
+            )
+    return actual_by_dataset
 
 
 def require(condition: bool, message: str) -> None:
@@ -1105,15 +1272,28 @@ def format_value(value: float) -> str:
     return repr(float(value))
 
 
-def write_fixture(
-    output_dir: Path, dataset: dict, timestamps_ms: np.ndarray, values: np.ndarray
-) -> None:
+def csv_bytes_for(timestamps_ms: np.ndarray, values: np.ndarray) -> bytes:
+    """Exact CSV bytes for a series (the bytes the hash pins cover)."""
     csv_lines = ["timestamp_ms,value"]
     csv_lines.extend(
         f"{int(ts)},{format_value(float(value))}"
         for ts, value in zip(timestamps_ms, values, strict=True)
     )
-    csv_bytes = ("\n".join(csv_lines) + "\n").encode("utf-8")
+    return ("\n".join(csv_lines) + "\n").encode("utf-8")
+
+
+def write_fixture(
+    output_dir: Path,
+    dataset: dict,
+    timestamps_ms: np.ndarray,
+    values: np.ndarray,
+    csv_bytes: bytes | None = None,
+) -> None:
+    # ``csv_bytes`` may be passed by ``build_fixtures`` with the exact
+    # bytes already checked against EXPECTED_CSV_SHA256, so what was
+    # verified is byte-for-byte what is written.
+    if csv_bytes is None:
+        csv_bytes = csv_bytes_for(timestamps_ms, values)
     (output_dir / f"{dataset['id']}.csv").write_bytes(csv_bytes)
     cases = dataset["cases"]
     dataset = {
@@ -1134,10 +1314,34 @@ def write_fixture(
     print(f"{dataset['id']}: {len(values)} observations, {len(payload['cases'])} cases")
 
 
-def build_fixtures(output_dir: Path) -> None:
+def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) -> None:
+    # Phase 1 -- load every dataset, render every CSV, and check
+    # every generated CSV against its EXPECTED_CSV_SHA256 pin BEFORE
+    # any fixture file (or even the output directory) is touched. A
+    # silent upstream revision therefore fails loudly with nothing
+    # overwritten -- not even the datasets verified earlier.
+    loaders = {
+        "air_passengers": load_air_passengers,
+        "mauna_loa_co2": load_mauna_loa,
+        "sunspots": load_sunspots,
+        "synthetic_seeded": synthetic_series,
+    }
+    loaded: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    csv_bytes_by_dataset: dict[str, bytes] = {}
+    for dataset_id, loader in loaders.items():
+        timestamps_ms, values = loader()
+        loaded[dataset_id] = (timestamps_ms, values)
+        csv_bytes_by_dataset[dataset_id] = csv_bytes_for(timestamps_ms, values)
+    verify_pinned_csv_hashes(
+        csv_bytes_by_dataset, accept_new_upstream_data=accept_new_upstream_data
+    )
+
+    # Phase 2 -- every pin matched (or new data was explicitly
+    # accepted): compute the golden cases and write the fixtures,
+    # reusing the exact CSV bytes verified above.
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    ts, values = load_air_passengers()
+    ts, values = loaded["air_passengers"]
     air_start = int(ts[0])
     air_bucket = 365 * DAY_MS
     dataset = {
@@ -1202,9 +1406,11 @@ def build_fixtures(output_dir: Path) -> None:
         + forecast_cases(values, train_n=120, horizon=24, period=12, ar_order=3)
         + forecast_error_cases(train_n=120, period=12),
     }
-    write_fixture(output_dir, dataset, ts, values)
+    write_fixture(
+        output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]
+    )
 
-    ts, values = load_mauna_loa()
+    ts, values = loaded["mauna_loa_co2"]
     co2_start = int(ts[0])
     co2_bucket = 1461 * DAY_MS
     dataset = {
@@ -1267,9 +1473,11 @@ def build_fixtures(output_dir: Path) -> None:
         + forecast_cases(values, train_n=444, horizon=24, period=12, ar_order=3)
         + forecast_error_cases(train_n=444, period=12),
     }
-    write_fixture(output_dir, dataset, ts, values)
+    write_fixture(
+        output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]
+    )
 
-    ts, values = load_sunspots()
+    ts, values = loaded["sunspots"]
     sun_start = int(ts[0])
     sun_bucket = 3653 * DAY_MS
     dataset = {
@@ -1323,9 +1531,11 @@ def build_fixtures(output_dir: Path) -> None:
             diff_lags=[1, 11],
         ),
     }
-    write_fixture(output_dir, dataset, ts, values)
+    write_fixture(
+        output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]
+    )
 
-    ts, values = synthetic_series()
+    ts, values = loaded["synthetic_seeded"]
     check_series(ts, values)
     synth_start = int(ts[0])
     dataset = {
@@ -1371,7 +1581,9 @@ def build_fixtures(output_dir: Path) -> None:
             diff_lags=[1, 4],
         ),
     }
-    write_fixture(output_dir, dataset, ts, values)
+    write_fixture(
+        output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1382,8 +1594,28 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(__file__).resolve().parent / "fixtures",
         help="directory to write <id>.csv/<id>.json fixtures (default: alongside)",
     )
+    parser.add_argument(
+        "--accept-new-upstream-data",
+        action="store_true",
+        help=(
+            "explicit opt-in: accept generated CSVs whose SHA-256 differs "
+            "from the EXPECTED_CSV_SHA256 pins (e.g. a genuine upstream "
+            "revision) instead of failing before anything is written. "
+            "The run prints the new hash(es) loudly; update the pin(s), "
+            "and commit them in the same change as the regenerated "
+            "fixtures, parity report, and NOTICE. Without this flag a "
+            "pin mismatch aborts regeneration with no file overwritten."
+        ),
+    )
     args = parser.parse_args(argv)
-    build_fixtures(args.output_dir)
+    try:
+        build_fixtures(
+            args.output_dir,
+            accept_new_upstream_data=args.accept_new_upstream_data,
+        )
+    except PinnedHashMismatchError as error:
+        print(str(error), file=sys.stderr)
+        return 1
     return 0
 
 
