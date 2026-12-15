@@ -161,8 +161,8 @@ imports — generated JS/`.d.ts` unchanged, only panic-location line
 numbers moved; the previous re-measure was for the mechanical module
 split of the former single-file layout — see `README.md` "Exported
 API"):
-`time_series_wasm_v3_bg.wasm` is **220,795 bytes** (SHA-256
-`31428e21e248861d71f2bdf1253fea8e6546d015b2c9ec99e894115b202f737b`).
+`time_series_wasm_v3_bg.wasm` is **259,645 bytes** (SHA-256
+`f42b73cb7a2d5b19098b8a5557bffe025ed7c7226648c1068afb6da0965e4911`).
 The local pre-push `release-artefact-check` hook
 (`python3 verification/check_release_artefact.py`) re-measures this
 record on every push: it builds the release `--target nodejs` and

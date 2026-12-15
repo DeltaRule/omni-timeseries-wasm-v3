@@ -61,6 +61,13 @@ EXPECTED_EXPORTS = {
     "holt_forecast_series",
     "holt_winters_forecast_series",
     "ar_forecast_series",
+    "infer_frequency_series",
+    "has_regular_grid_series",
+    "iso_timestamp_to_epoch_ms",
+    "zoned_timestamp_to_epoch_ms",
+    "epoch_ms_to_iso_timestamp",
+    "business_day_grid_series",
+    "resample_onto_inferred_grid_series",
 }
 
 # Golden operations whose results are integers compared exactly; they
@@ -69,6 +76,12 @@ INTEGER_ONLY_OPERATIONS = {
     "count_in_window",
     "largest_gap_ms",
     "count_gaps_over_ms",
+    "infer_frequency",
+    "has_regular_grid",
+    "iso_to_epoch_ms",
+    "zoned_to_epoch_ms",
+    "epoch_to_iso",
+    "business_day_grid",
 }
 
 SMOOTHER_OPERATIONS = {
@@ -243,8 +256,54 @@ def test_unsupported_features_and_deviations_are_explicit():
         assert library in api, f"api-reference deviations missing: {library}"
 
 
+def test_api_reference_section5_matches_calendar_exports():
+    # Regression guard (review feedback on the calendar ticket): the
+    # §5 "unsupported" list previously stated that no timezone /
+    # calendar / frequency handling existed at all and that
+    # ``upsample_series_linear`` was the only interpolating export,
+    # contradicting the §2.7/§10.4 calendar exports. Pin the corrected
+    # supported-set wording instead, so the normative list cannot
+    # drift back to the stale blanket denial.
+    api = collapsed(API_REFERENCE)
+    assert "## 5. Unsupported features (explicit)" in api
+    section5 = api.split("## 5. Unsupported features (explicit)", 1)[1].split(
+        "## 6. Known deviations", 1
+    )[0]
+    for phrase in [
+        "No general timezone database",
+        "supported zone set",
+        "UNKNOWN_TIME_ZONE",
+        "INVALID_DATE_TIME",
+        "no holidays or custom weekmask",
+        "infer_frequency_series",
+        "IRREGULAR_FREQUENCY",
+        "never a guessed label",
+        "has_regular_grid_series",
+        "resample_onto_inferred_grid_series",
+    ]:
+        assert phrase in section5, f"api-reference §5 missing: {phrase!r}"
+    for stale in [
+        "No timezone, calendar, DST, leap-second, business-day, or "
+        "date-string handling",
+        "epoch-ms `i64` only, no frequency inference",
+        "no interpolation except the explicit `upsample_series_linear`",
+        "The **only** interpolating export",
+    ]:
+        assert stale not in api, f"api-reference still states stale claim: {stale!r}"
+    contract = collapsed(DATA_CONTRACT)
+    assert "**only** interpolating operation" not in contract, (
+        "data-contract §8 still claims a single interpolating operation"
+    )
+
+
 def test_real_data_sources_and_licences_are_recorded():
-    fixture_ids = {"air_passengers", "mauna_loa_co2", "sunspots", "synthetic_seeded"}
+    fixture_ids = {
+        "air_passengers",
+        "mauna_loa_co2",
+        "sunspots",
+        "synthetic_seeded",
+        "calendar_dst_business_day",
+    }
     licence_keywords = ["GPL-3", "Free public use", "Public domain"]
     for path in [README_MD, API_REFERENCE]:
         text = collapsed(path)

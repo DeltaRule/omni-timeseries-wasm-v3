@@ -547,3 +547,70 @@ fn scale_timing_report() {
         || compute_ar_forecast(&timestamps, &values, 100, 1_000_000).map(|r| r.forecasts.len()),
     );
 }
+
+#[wasm_bindgen_test]
+fn calendar_exports_end_to_end_in_wasm() {
+    let monthly = [1_704_067_200_000_i64, 1_706_745_600_000, 1_709_251_200_000];
+    let values = [10.0, 20.0, 30.0];
+    assert_eq!(
+        infer_frequency_series(&monthly, "UTC").unwrap_or_else(|err| panic!("{err:?}")),
+        "MS"
+    );
+    assert!(has_regular_grid_series(&monthly, "UTC").unwrap_or_else(|err| panic!("{err:?}")));
+    assert_eq!(
+        iso_timestamp_to_epoch_ms("2024-01-01").unwrap_or_else(|err| panic!("{err:?}")),
+        1_704_067_200_000
+    );
+    assert_eq!(
+        zoned_timestamp_to_epoch_ms("2024-03-07T00:00:00", "America/New_York")
+            .unwrap_or_else(|err| panic!("{err:?}")),
+        1_709_787_600_000
+    );
+    assert_eq!(
+        epoch_ms_to_iso_timestamp(1_710_129_600_000, "America/New_York")
+            .unwrap_or_else(|err| panic!("{err:?}")),
+        "2024-03-11T00:00:00-04:00"
+    );
+    let grid = business_day_grid_series(1_709_787_600_000, 1_710_302_400_000, "America/New_York")
+        .unwrap_or_else(|err| panic!("{err:?}"));
+    assert_eq!(
+        grid,
+        vec![
+            1_709_787_600_000,
+            1_709_874_000_000,
+            1_710_129_600_000,
+            1_710_216_000_000
+        ]
+    );
+    let resampled =
+        resample_onto_inferred_grid_series(&monthly, &values, "UTC", "aggregate", "mean", 0)
+            .unwrap_or_else(|err| panic!("{err:?}"));
+    assert_eq!(resampled, values);
+}
+
+#[wasm_bindgen_test]
+fn calendar_errors_carry_stable_codes_in_wasm() {
+    let leap = iso_timestamp_to_epoch_ms("2016-12-31T23:59:60Z")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(leap.starts_with("[INVALID_DATE_TIME] "), "{leap}");
+    let gap = zoned_timestamp_to_epoch_ms("2024-03-10T02:30:00", "America/New_York")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(gap.starts_with("[NONEXISTENT_LOCAL_TIME] "), "{gap}");
+    let irregular = infer_frequency_series(&[0, 86_400_000, 3 * 86_400_000], "UTC")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        irregular.starts_with("[IRREGULAR_FREQUENCY] "),
+        "{irregular}"
+    );
+    let zone = business_day_grid_series(0, 86_400_000, "Asia/Tokyo")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(zone.starts_with("[UNKNOWN_TIME_ZONE] "), "{zone}");
+}

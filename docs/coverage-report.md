@@ -48,7 +48,7 @@ per-function regions the LCOV record does not.
 - Suite: `cargo test --locked` (native), includes the golden-fixture
   parity tests and the deterministic boundary sweep.
 - Counted lines: every LCOV `DA` line of every production module
-  (`src/lib.rs` plus `src/error.rs`, `src/features.rs`, `src/ffi.rs`,
+  (`src/lib.rs` plus `src/calendar.rs`, `src/error.rs`, `src/features.rs`, `src/ffi.rs`,
   `src/forecast.rs`, `src/limits.rs`, `src/resampling.rs`,
   `src/special_functions.rs`, `src/stats.rs`, `src/validation.rs`).
   Within a file, non-test lines are those before its first
@@ -88,6 +88,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (this change, module split) | 2950 / 3001 | 98.30% | 51 |
 | Recorded baseline (region increment; lines unchanged) | 2950 / 3001 | 98.30% | 51 |
 | Recorded baseline (wildcard-import fix; counts unchanged) | 2950 / 3001 | 98.30% | 51 |
+| Recorded baseline (calendar/frequency increment) | 3938 / 4003 | 98.38% | 65 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -95,11 +96,15 @@ Region coverage (schema 3; no region number existed before):
 | --- | --- | --- | --- |
 | First region run (before region triage tests) | 3277 / 3550 | 92.31% | 273 |
 | Recorded baseline (this change) | 3281 / 3550 | 92.42% | 269 |
+| Recorded baseline (calendar/frequency increment) | 4444 / 4798 | 92.62% | 354 |
 
-Whole production files at the baseline: 2950 / 3001 lines (98.30%);
-the production modules contain no test code, so the whole-file and
-non-test totals coincide for lines and for regions (3281 / 3550,
-92.42%; test-only files are excluded above).
+Whole production files at the current (calendar/frequency)
+baseline: 3938 / 4003 lines (98.38%); the production modules
+contain no test code, so the whole-file and non-test totals
+coincide for lines and for regions (4444 / 4798, 92.62%;
+test-only files are excluded above). The earlier totals in the
+run tables above are kept as the historical record of their
+changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
 37 lines relative to the single-file baseline purely because
@@ -129,7 +134,7 @@ are unchanged (2950 / 3001 lines, 3281 / 3550 regions) and the same
 under their shifted `source:line` homes. No line or region changed
 coverage status.
 
-## Remaining uncovered non-test lines (51 lines, baseline ranges)
+## Remaining uncovered non-test lines (65 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
 once, rendered as `source:start` / `source:start-end`. Categories:
@@ -143,7 +148,7 @@ or panic).
 
 | Lines | Code | Why it stays uncovered |
 | --- | --- | --- |
-| src/error.rs:484-486 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
+| src/error.rs:545-547 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
 | src/validation.rs:159, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
 | src/stats.rs:203 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
 | src/stats.rs:970 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
@@ -151,6 +156,14 @@ or panic).
 | src/features.rs:861 | `finite_checked(…)?` MI target mean-abs | `?` error edge: sum of the bounded scaled-target magnitudes above over `rows` samples; overflow would need an infeasible sample count. |
 | src/validation.rs:232 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
 | src/resampling.rs:67 | `aggregate_slice` count-as-`f64` check | A real slice's length is always far below `f64::MAX`, so the cast count is always finite. |
+| src/calendar.rs:467, src/calendar.rs:473 | `parse_iso_time` hours/minutes `get(...).ok_or_else` slice edges | Slice-boundary guards retained after the length/`:` shape checks at the top of `parse_iso_time`: the hours field begins at a validated ASCII-digit boundary, and the minutes field can only fail to slice when a multi-byte character straddles its end boundary. Malformed-digit inputs (covered) fail in `parse_ascii_int` instead. |
+| src/calendar.rs:510 | fraction `get(...).ok_or_else` slice edge | The fraction scan advances only over ASCII digits, so both bounds are char boundaries inside the string; the guard is retained for shape completeness. |
+| src/calendar.rs:759, src/calendar.rs:811, src/calendar.rs:821, src/calendar.rs:835, src/calendar.rs:875 | closing braces in `consecutive_steps` / `infer_grid_pattern` candidate blocks | Region artifacts: `windows(2)` yields only full 2-slices, and the candidate blocks are entered only with the >= 2-part guard established by callers, so the pattern-failure edges attributed to the braces cannot be taken. |
+| src/calendar.rs:866 | `(Some(business), None)` selection arm in `infer_grid_pattern` | A business candidate requires all-midnight Monday-Friday dates, which also yield a calendar-daily lattice candidate (same local time of day) in every constructed case; the arm is retained so the selection match stays exhaustive. |
+| src/calendar.rs:964 | `first_irregular_index` fallback `1` | Callers ask only on known-irregular axes with >= 3 points: an incomplete pattern has a > 1-step interval, and a no-pattern axis has a differing gap (else the fixed-ms candidate would have matched), so the loop always returns first. |
+| src/calendar.rs:1076 | `fixed_label` post-loop fallback | The unit list ends with 1 ms, which divides every step, so the loop always returns; the fallback is retained for exhaustiveness. |
+| src/calendar.rs:1441 | inferred-grid interpolate `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0` (same guard as `src/resampling.rs:429`). |
+| src/calendar.rs:1460, src/calendar.rs:1467 | inferred-grid interpolate non-finite checks | Interpolation is the §8.2 weighted convex combination of two finite validated values (finite-checked here), and exact-sample/flat-segment returns are validated finite values directly (same guards as `src/resampling.rs:448`/`:455`). |
 | src/stats.rs:155-160, src/stats.rs:163 | `compute_population_moments` zero/non-finite `m2` | Positive scale means some `|u| = 1`, so the centred slice cannot be identically zero (already commented in code); `m2` arrives via `finite_checked` as a sum of squares over a positive count. |
 | src/resampling.rs:429 | upsample `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0`. |
 | src/resampling.rs:448, src/resampling.rs:455 | upsample interpolation non-finite checks | Interpolation is a convex combination (weights in `[0, 1]`) of two finite validated values, hence finite; the equal-values arm returns a validated finite value directly. |
@@ -174,7 +187,7 @@ or panic).
 | src/forecast.rs:803 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
 | src/forecast.rs:1072 | AR `predict` history shorter than `p` | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
 
-## Remaining uncovered non-test regions (269 regions, baseline spans)
+## Remaining uncovered non-test regions (354 regions, baseline spans)
 
 Region spans are rendered `source:start_line:start_col-end_line:end_col`
 (the trailing `#kind` form never occurs in the recorded baseline:
@@ -196,7 +209,7 @@ remaining regions fall into four groups.
 ### WASM-only regions (`src/error.rs`, `src/ffi.rs`)
 
 The `to_js_value` body (3 regions, already triaged at line level
-above) and every `src/ffi.rs` region (20): the 16
+above) and every `src/ffi.rs` region (21): the 17
 `.map_err(to_js_value)?` error edges can only be taken by
 constructing the thrown `JsValue` through a WASM extern, and the
 two `CountOutOfRange` closures (`src/ffi.rs:117`, `src/ffi.rs:154`)
@@ -204,16 +217,10 @@ both call `to_js_value` and can only run when a slice-length count
 exceeds `u32::MAX`. All are exercised under
 `wasm-pack test --node` by the wrapper error tests, not natively.
 
-  src/error.rs:484:1-484:57, src/error.rs:485:5-485:49,
-  src/error.rs:486:1-486:2
+  src/error.rs:545:1-545:57, src/error.rs:546:5-546:49,
+  src/error.rs:547:1-547:2
 
-  src/ffi.rs:63:78-63:79, src/ffi.rs:64:64-64:65, src/ffi.rs:116:86-116:87,
-  src/ffi.rs:117:38-117:49, src/ffi.rs:117:50-117:88, src/ffi.rs:153:89-153:90,
-  src/ffi.rs:154:38-154:49, src/ffi.rs:154:50-154:88, src/ffi.rs:224:26-224:27,
-  src/ffi.rs:263:26-263:27, src/ffi.rs:291:86-291:87, src/ffi.rs:419:30-419:31,
-  src/ffi.rs:464:30-464:31, src/ffi.rs:578:84-578:85, src/ffi.rs:626:93-626:94,
-  src/ffi.rs:668:30-668:31, src/ffi.rs:700:30-700:31, src/ffi.rs:729:92-729:93,
-  src/ffi.rs:765:30-765:31, src/ffi.rs:798:97-798:98
+  src/ffi.rs:68:78-68:79, src/ffi.rs:69:64-69:65, src/ffi.rs:121:86-121:87, src/ffi.rs:122:38-122:49, src/ffi.rs:122:50-122:88, src/ffi.rs:158:89-158:90, src/ffi.rs:159:38-159:49, src/ffi.rs:159:50-159:88, src/ffi.rs:229:26-229:27, src/ffi.rs:268:26-268:27, src/ffi.rs:296:86-296:87, src/ffi.rs:424:30-424:31, src/ffi.rs:469:30-469:31, src/ffi.rs:583:84-583:85, src/ffi.rs:631:93-631:94, src/ffi.rs:673:30-673:31, src/ffi.rs:705:30-705:31, src/ffi.rs:734:92-734:93, src/ffi.rs:770:30-770:31, src/ffi.rs:803:97-803:98, src/ffi.rs:972:26-972:27
 
 ### Regions on already-uncovered guard lines
 
@@ -416,6 +423,27 @@ four covered by the triage tests above.
   src/stats.rs:758:47-758:48, src/stats.rs:766:11-766:12,
   src/stats.rs:797:38-797:39, src/stats.rs:810:37-810:38,
   src/stats.rs:817:39-817:40, src/stats.rs:847:57-847:58
+
+### Calendar (`src/calendar.rs`) regions (84)
+
+The `src/calendar.rs` spans from the calendar/frequency increment,
+in baseline order. Categories: slice/parse `ok_or_else` and
+conversion `?` edges on covered lines (the `parse_fixed_offset`,
+`parse_iso`, and `parse_iso_time` field guards after their shape
+checks, the `i64::try_from` conversions of values already bounded
+below 86,400,000 ms or by the validated component ranges, and the
+resampling `get(...)`/`i64_from_i128` edges on validated
+equal-length slices and in-range grid points); closing-brace
+region artifacts in the `windows(2)` loops and candidate blocks;
+the `(Some(business), None)` selection arm and the
+`first_irregular_index`/`fixed_label` fallbacks triaged at line
+level above; and the `ZeroDuration`/finite-output guards in
+`interpolate_onto_points` on lines already triaged above. The
+reachable calendar branches (every label arm, DST gap/overlap,
+offsets, malformed fields, cap and gap paths) are covered by the
+native calendar tests and the boundary sweep.
+
+  src/calendar.rs:96:60-96:61, src/calendar.rs:96:77-96:78, src/calendar.rs:97:29-97:30, src/calendar.rs:97:46-97:47, src/calendar.rs:100:44-100:45, src/calendar.rs:315:94-315:95, src/calendar.rs:415:64-415:71, src/calendar.rs:415:72-415:84, src/calendar.rs:415:86-415:87, src/calendar.rs:417:69-417:76, src/calendar.rs:417:77-417:89, src/calendar.rs:417:91-417:92, src/calendar.rs:419:68-419:75, src/calendar.rs:419:76-419:88, src/calendar.rs:419:90-419:91, src/calendar.rs:421:54-421:61, src/calendar.rs:421:62-421:82, src/calendar.rs:421:84-421:85, src/calendar.rs:422:50-422:57, src/calendar.rs:422:58-422:76, src/calendar.rs:422:78-422:79, src/calendar.rs:431:48-431:55, src/calendar.rs:431:56-431:68, src/calendar.rs:431:70-431:71, src/calendar.rs:437:59-437:66, src/calendar.rs:437:67-437:79, src/calendar.rs:437:81-437:82, src/calendar.rs:467:28-467:35, src/calendar.rs:467:36-467:48, src/calendar.rs:467:50-467:51, src/calendar.rs:473:28-473:35, src/calendar.rs:473:36-473:48, src/calendar.rs:473:50-473:51, src/calendar.rs:510:32-510:39, src/calendar.rs:510:40-510:52, src/calendar.rs:510:54-510:55, src/calendar.rs:511:73-511:80, src/calendar.rs:511:81-511:93, src/calendar.rs:511:95-511:96, src/calendar.rs:523:62-523:69, src/calendar.rs:523:70-523:82, src/calendar.rs:523:84-523:85, src/calendar.rs:558:36-558:37, src/calendar.rs:600:65-600:66, src/calendar.rs:693:92-693:93, src/calendar.rs:695:94-695:95, src/calendar.rs:702:58-702:59, src/calendar.rs:712:50-712:51, src/calendar.rs:759:9-759:10, src/calendar.rs:811:9-811:10, src/calendar.rs:821:9-821:10, src/calendar.rs:835:13-835:14, src/calendar.rs:846:71-846:72, src/calendar.rs:866:35-866:56, src/calendar.rs:875:13-875:14, src/calendar.rs:964:5-964:6, src/calendar.rs:1076:5-1076:12, src/calendar.rs:1076:15-1076:22, src/calendar.rs:1102:69-1102:70, src/calendar.rs:1315:53-1315:54, src/calendar.rs:1321:70-1321:71, src/calendar.rs:1322:68-1322:69, src/calendar.rs:1323:73-1323:74, src/calendar.rs:1324:71-1324:72, src/calendar.rs:1325:89-1325:90, src/calendar.rs:1327:92-1327:93, src/calendar.rs:1335:86-1335:87, src/calendar.rs:1345:84-1345:85, src/calendar.rs:1383:58-1383:59, src/calendar.rs:1384:54-1384:55, src/calendar.rs:1387:92-1387:93, src/calendar.rs:1388:59-1388:60, src/calendar.rs:1389:55-1389:56, src/calendar.rs:1395:10-1395:11, src/calendar.rs:1417:48-1417:49, src/calendar.rs:1422:56-1422:57, src/calendar.rs:1426:60-1426:61, src/calendar.rs:1429:60-1429:61, src/calendar.rs:1432:60-1432:61, src/calendar.rs:1435:60-1435:61, src/calendar.rs:1438:60-1438:61, src/calendar.rs:1441:21-1441:58, src/calendar.rs:1460:25-1460:65, src/calendar.rs:1467:13-1467:53
 
 ### What the first run found (pre-split audit, kept for history)
 

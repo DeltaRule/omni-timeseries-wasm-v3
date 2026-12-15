@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 25 exports.
+//! never-panic / finite-or-error contract across all 32 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -47,6 +47,7 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use super::*;
+use crate::calendar::*;
 use crate::error::*;
 use crate::features::*;
 use crate::forecast::*;
@@ -65,7 +66,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 24] = [
+const FALLIBLE_EXPORTS: [&str; 31] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -90,6 +91,13 @@ const FALLIBLE_EXPORTS: [&str; 24] = [
     "holt_forecast_series",
     "holt_winters_forecast_series",
     "ar_forecast_series",
+    "infer_frequency_series",
+    "has_regular_grid_series",
+    "iso_timestamp_to_epoch_ms",
+    "zoned_timestamp_to_epoch_ms",
+    "epoch_ms_to_iso_timestamp",
+    "business_day_grid_series",
+    "resample_onto_inferred_grid_series",
 ];
 
 /// `i64` scalar parameters (windows, bounds, thresholds, steps) at
@@ -429,6 +437,57 @@ fn check_string(
     }
 }
 
+fn check_bool(
+    coverage: &mut Coverage,
+    export: &'static str,
+    context: &str,
+    result: Result<bool, String>,
+) -> Option<bool> {
+    match result {
+        Ok(value) => {
+            coverage.record(export, true);
+            Some(value)
+        }
+        Err(error) => {
+            coverage.record(export, false);
+            assert!(
+                !error.is_empty(),
+                "{context}: {export} returned an empty error message"
+            );
+            None
+        }
+    }
+}
+
+fn check_i64_vec(
+    coverage: &mut Coverage,
+    export: &'static str,
+    context: &str,
+    result: Result<Vec<i64>, String>,
+) -> Option<Vec<i64>> {
+    match result {
+        Ok(values) => {
+            coverage.record(export, true);
+            assert!(
+                values.windows(2).all(|pair| match pair {
+                    [previous, current] => current > previous,
+                    _ => true,
+                }),
+                "{context}: {export} grid is not strictly increasing: {values:?}"
+            );
+            Some(values)
+        }
+        Err(error) => {
+            coverage.record(export, false);
+            assert!(
+                !error.is_empty(),
+                "{context}: {export} returned an empty error message"
+            );
+            None
+        }
+    }
+}
+
 /// Normalized boundary used by the sweep driver. Each method mirrors
 /// one exported function but renders errors as `String`, so one
 /// driver serves both the native (`compute_*`) and WASM (exported)
@@ -546,6 +605,21 @@ trait SweepApi {
         values: &[f64],
         order: u32,
         horizon: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn infer_frequency_series(timestamps_ms: &[i64], zone: &str) -> Result<String, String>;
+    fn has_regular_grid_series(timestamps_ms: &[i64], zone: &str) -> Result<bool, String>;
+    fn iso_timestamp_to_epoch_ms(text: &str) -> Result<i64, String>;
+    fn zoned_timestamp_to_epoch_ms(text: &str, zone: &str) -> Result<i64, String>;
+    fn epoch_ms_to_iso_timestamp(timestamp_ms: i64, zone: &str) -> Result<String, String>;
+    fn business_day_grid_series(start_ms: i64, end_ms: i64, zone: &str)
+        -> Result<Vec<i64>, String>;
+    fn resample_onto_inferred_grid_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        zone: &str,
+        mode: &str,
+        aggregation: &str,
+        max_gap_ms: i64,
     ) -> Result<Vec<f64>, String>;
 }
 
@@ -832,6 +906,54 @@ impl SweepApi for NativeSweep {
             .map(|result| result.into_flat())
             .map_err(|error| error.boundary_message())
     }
+
+    fn infer_frequency_series(timestamps_ms: &[i64], zone: &str) -> Result<String, String> {
+        compute_infer_frequency(timestamps_ms, zone).map_err(|e| e.boundary_message())
+    }
+
+    fn has_regular_grid_series(timestamps_ms: &[i64], zone: &str) -> Result<bool, String> {
+        compute_has_regular_grid(timestamps_ms, zone).map_err(|e| e.boundary_message())
+    }
+
+    fn iso_timestamp_to_epoch_ms(text: &str) -> Result<i64, String> {
+        compute_iso_timestamp_to_epoch_ms(text).map_err(|e| e.boundary_message())
+    }
+
+    fn zoned_timestamp_to_epoch_ms(text: &str, zone: &str) -> Result<i64, String> {
+        compute_zoned_timestamp_to_epoch_ms(text, zone).map_err(|e| e.boundary_message())
+    }
+
+    fn epoch_ms_to_iso_timestamp(timestamp_ms: i64, zone: &str) -> Result<String, String> {
+        compute_epoch_ms_to_iso_timestamp(timestamp_ms, zone).map_err(|e| e.boundary_message())
+    }
+
+    fn business_day_grid_series(
+        start_ms: i64,
+        end_ms: i64,
+        zone: &str,
+    ) -> Result<Vec<i64>, String> {
+        compute_business_day_grid(start_ms, end_ms, zone).map_err(|e| e.boundary_message())
+    }
+
+    fn resample_onto_inferred_grid_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        zone: &str,
+        mode: &str,
+        aggregation: &str,
+        max_gap_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        compute_resample_onto_inferred_grid(
+            timestamps_ms,
+            values,
+            zone,
+            mode,
+            aggregation,
+            max_gap_ms,
+        )
+        .map(|resampled| resampled.values)
+        .map_err(|error| error.boundary_message())
+    }
 }
 
 /// WASM API: the real exported functions. Never instantiated on
@@ -1054,6 +1176,53 @@ impl SweepApi for ExportedSweep {
         horizon: u32,
     ) -> Result<Vec<f64>, String> {
         super::ar_forecast_series(timestamps_ms, values, order, horizon).map_err(js_error_to_string)
+    }
+
+    fn infer_frequency_series(timestamps_ms: &[i64], zone: &str) -> Result<String, String> {
+        super::infer_frequency_series(timestamps_ms, zone).map_err(js_error_to_string)
+    }
+
+    fn has_regular_grid_series(timestamps_ms: &[i64], zone: &str) -> Result<bool, String> {
+        super::has_regular_grid_series(timestamps_ms, zone).map_err(js_error_to_string)
+    }
+
+    fn iso_timestamp_to_epoch_ms(text: &str) -> Result<i64, String> {
+        super::iso_timestamp_to_epoch_ms(text).map_err(js_error_to_string)
+    }
+
+    fn zoned_timestamp_to_epoch_ms(text: &str, zone: &str) -> Result<i64, String> {
+        super::zoned_timestamp_to_epoch_ms(text, zone).map_err(js_error_to_string)
+    }
+
+    fn epoch_ms_to_iso_timestamp(timestamp_ms: i64, zone: &str) -> Result<String, String> {
+        super::epoch_ms_to_iso_timestamp(timestamp_ms, zone).map_err(js_error_to_string)
+    }
+
+    fn business_day_grid_series(
+        start_ms: i64,
+        end_ms: i64,
+        zone: &str,
+    ) -> Result<Vec<i64>, String> {
+        super::business_day_grid_series(start_ms, end_ms, zone).map_err(js_error_to_string)
+    }
+
+    fn resample_onto_inferred_grid_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        zone: &str,
+        mode: &str,
+        aggregation: &str,
+        max_gap_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        super::resample_onto_inferred_grid_series(
+            timestamps_ms,
+            values,
+            zone,
+            mode,
+            aggregation,
+            max_gap_ms,
+        )
+        .map_err(js_error_to_string)
     }
 }
 
@@ -2806,6 +2975,265 @@ fn sweep_forecast_cap_boundary<A: SweepApi>(coverage: &mut Coverage) {
     );
 }
 
+/// Calendar/frequency exports sweep: zone strings (documented,
+/// padded, unknown IANA, empty), ISO texts (valid, leap-second,
+/// DST gap/overlap, malformed), grid ranges at both `i64` ends, and
+/// resample modes on complete/gappy/irregular lattices.
+fn sweep_calendar<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let zones = [
+        "UTC",
+        "America/New_York",
+        "Europe/London",
+        "+05:30",
+        "-04:00",
+        "Asia/Tokyo",
+        "",
+        " UTC ",
+    ];
+    for case in pool {
+        let zone = rng.pick(&zones);
+        let context = format!("infer_frequency_series case={} zone={zone:?}", case.label);
+        check_string(
+            coverage,
+            "infer_frequency_series",
+            &context,
+            A::infer_frequency_series(&case.timestamps, zone),
+        );
+        let context = format!("has_regular_grid_series case={} zone={zone:?}", case.label);
+        check_bool(
+            coverage,
+            "has_regular_grid_series",
+            &context,
+            A::has_regular_grid_series(&case.timestamps, zone),
+        );
+    }
+    // Explicit complete lattices guarantee Ok outcomes in every zone
+    // whose local decomposition is regular (monthly UTC midnights,
+    // hourly epoch steps, New York business midnights across DST).
+    let monthly = [1_704_067_200_000, 1_706_745_600_000, 1_709_251_200_000];
+    let hourly = [0, 3_600_000, 7_200_000];
+    let ny_business = [
+        1_709_787_600_000,
+        1_709_874_000_000,
+        1_710_129_600_000,
+        1_710_216_000_000,
+    ];
+    for (stamps, zone) in [
+        (&monthly[..], "UTC"),
+        (&hourly[..], "UTC"),
+        (&ny_business[..], "America/New_York"),
+    ] {
+        let context = format!("infer_frequency_series explicit zone={zone}");
+        check_string(
+            coverage,
+            "infer_frequency_series",
+            &context,
+            A::infer_frequency_series(stamps, zone),
+        );
+        let context = format!("has_regular_grid_series explicit zone={zone}");
+        check_bool(
+            coverage,
+            "has_regular_grid_series",
+            &context,
+            A::has_regular_grid_series(stamps, zone),
+        );
+    }
+    let iso_texts = [
+        "2024-01-01",
+        "2024-02-29T12:00:00Z",
+        "1970-01-01T00:00:00.500+00:00",
+        "2016-12-31T23:59:60Z",
+        "2023-02-29",
+        "2024-01-01T24:00",
+        "",
+        "not-a-date",
+        "2024-03-10 02:30:00",
+    ];
+    for text in iso_texts {
+        let context = format!("iso_timestamp_to_epoch_ms text={text:?}");
+        check_i64(
+            coverage,
+            "iso_timestamp_to_epoch_ms",
+            &context,
+            A::iso_timestamp_to_epoch_ms(text),
+        );
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let text = rng.pick(&iso_texts);
+        let context = format!("iso_timestamp_to_epoch_ms seeded text={text:?}");
+        check_i64(
+            coverage,
+            "iso_timestamp_to_epoch_ms",
+            &context,
+            A::iso_timestamp_to_epoch_ms(text),
+        );
+    }
+    let zoned_cases: [(&str, &str); 10] = [
+        ("2024-01-15T12:00:00", "America/New_York"),
+        ("2024-07-15T12:00:00", "Europe/London"),
+        ("2024-03-10T02:30:00", "America/New_York"),
+        ("2024-11-03T01:30:00", "America/New_York"),
+        ("2024-03-31T01:30:00", "Europe/London"),
+        ("2024-01-15T12:00:00", "Asia/Tokyo"),
+        ("2024-01-15T12:00:00Z", "UTC"),
+        ("2024-01-15T12:00:00", "UTC"),
+        ("2024-01-15T12:00:00", "+05:30"),
+        ("2000-01-15T12:00:00", "America/New_York"),
+    ];
+    for (text, zone) in zoned_cases {
+        let context = format!("zoned_timestamp_to_epoch_ms text={text:?} zone={zone:?}");
+        check_i64(
+            coverage,
+            "zoned_timestamp_to_epoch_ms",
+            &context,
+            A::zoned_timestamp_to_epoch_ms(text, zone),
+        );
+    }
+    for stamp in [0_i64, -1, 1_704_067_200_000, i64::MIN, i64::MAX] {
+        for zone in ["UTC", "America/New_York", "+05:30", "Asia/Tokyo"] {
+            let context = format!("epoch_ms_to_iso_timestamp stamp={stamp} zone={zone:?}");
+            check_string(
+                coverage,
+                "epoch_ms_to_iso_timestamp",
+                &context,
+                A::epoch_ms_to_iso_timestamp(stamp, zone),
+            );
+        }
+    }
+    let grid_cases: [(i64, i64, &str); 7] = [
+        (1_709_856_000_000, 1_710_201_600_000, "UTC"),
+        (1_709_787_600_000, 1_710_302_400_000, "America/New_York"),
+        (10, 10, "UTC"),
+        (0, 86_400_000, "Asia/Tokyo"),
+        (0, i64::MAX, "UTC"),
+        (i64::MIN, i64::MIN + 86_400_000, "UTC"),
+        (1_710_028_800_000, 1_710_115_200_000, "UTC"),
+    ];
+    for (start_ms, end_ms, zone) in grid_cases {
+        let context = format!("business_day_grid_series [{start_ms}, {end_ms}) zone={zone:?}");
+        check_i64_vec(
+            coverage,
+            "business_day_grid_series",
+            &context,
+            A::business_day_grid_series(start_ms, end_ms, zone),
+        );
+    }
+    let monthly_values = [10.0, 20.0, 30.0];
+    let gappy_monthly = [1_704_067_200_000, 1_709_251_200_000, 1_710_979_200_000];
+    type ResampleCase<'a> = (&'a [i64], &'a [f64], &'a str, &'a str, &'a str, i64);
+    let resample_cases: [ResampleCase<'_>; 10] = [
+        (
+            &monthly[..],
+            &monthly_values[..],
+            "UTC",
+            "aggregate",
+            "mean",
+            0,
+        ),
+        (
+            &hourly[..],
+            &monthly_values[..],
+            "UTC",
+            "interpolate",
+            "mean",
+            7_200_000,
+        ),
+        (
+            &ny_business[..],
+            &[10.0, 20.0, 30.0, 40.0][..],
+            "America/New_York",
+            "aggregate",
+            "sum",
+            0,
+        ),
+        (
+            &gappy_monthly[..],
+            &monthly_values[..],
+            "UTC",
+            "interpolate",
+            "mean",
+            61 * 86_400_000,
+        ),
+        (
+            &gappy_monthly[..],
+            &monthly_values[..],
+            "UTC",
+            "aggregate",
+            "mean",
+            0,
+        ),
+        (
+            &gappy_monthly[..],
+            &monthly_values[..],
+            "UTC",
+            "interpolate",
+            "mean",
+            0,
+        ),
+        (
+            &hourly[..],
+            &monthly_values[..],
+            "UTC",
+            "interpolate",
+            "mean",
+            -1,
+        ),
+        (&hourly[..], &monthly_values[..], "UTC", "fill", "mean", 0),
+        (
+            &hourly[..],
+            &monthly_values[..],
+            "Asia/Tokyo",
+            "aggregate",
+            "mean",
+            0,
+        ),
+        (
+            &[0, 1_210_000_000, 2_678_400_000][..],
+            &monthly_values[..],
+            "UTC",
+            "aggregate",
+            "mean",
+            0,
+        ),
+    ];
+    for (stamps, vals, zone, mode, aggregation, max_gap) in resample_cases {
+        let context = format!("resample_onto_inferred_grid_series zone={zone:?} mode={mode:?}");
+        check_vec(
+            coverage,
+            "resample_onto_inferred_grid_series",
+            &context,
+            A::resample_onto_inferred_grid_series(stamps, vals, zone, mode, aggregation, max_gap),
+            None,
+        );
+    }
+    for case in pool.iter().take(6) {
+        let zone = rng.pick(&zones);
+        let mode = rng.pick(&["aggregate", "interpolate", "bogus"]);
+        let context = format!(
+            "resample_onto_inferred_grid_series case={} zone={zone:?} mode={mode:?}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            "resample_onto_inferred_grid_series",
+            &context,
+            A::resample_onto_inferred_grid_series(
+                &case.timestamps,
+                &case.values,
+                zone,
+                mode,
+                "mean",
+                86_400_000,
+            ),
+            None,
+        );
+    }
+}
+
 /// Run the whole sweep against one boundary implementation and
 /// return its coverage ledger.
 fn run_boundary_sweep<A: SweepApi>() -> Coverage {
@@ -2838,6 +3266,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_holt_winters::<A>(&mut rng, &pool, &mut coverage);
     sweep_ar::<A>(&mut rng, &pool, &mut coverage);
     sweep_forecast_cap_boundary::<A>(&mut coverage);
+    sweep_calendar::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

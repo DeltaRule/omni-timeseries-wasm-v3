@@ -38,6 +38,7 @@ EXPECTED_FIXTURE_IDS = {
     "mauna_loa_co2",
     "sunspots",
     "synthetic_seeded",
+    "calendar_dst_business_day",
 }
 
 MIT_MARKERS = [
