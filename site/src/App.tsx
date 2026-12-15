@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import {
   AlertTriangle,
   Database,
@@ -64,7 +64,12 @@ import {
   formatNumber,
   timestampsNeedTimeLabels,
 } from "@/lib/format";
-import { loadWasm, type LoadedWasm, type TimeSeriesWasm } from "@/lib/wasm";
+import {
+  dragLeaveClearsActive,
+  firstDroppedFile,
+  hasFileDrag,
+} from "@/lib/dropzone";
+import { createLoadOnce, loadWasm, type LoadedWasm, type TimeSeriesWasm } from "@/lib/wasm";
 
 interface DatasetMeta {
   id: string;
@@ -168,19 +173,11 @@ function KeyValueTable({
 
 // Cache the loader promise at module scope so React StrictMode's
 // double-mounted dev effect (and remounts) cannot initialise the
-// wasm-bindgen web module twice.
-let wasmLoadPromise: Promise<LoadedWasm> | null = null;
-function loadWasmOnce(): Promise<LoadedWasm> {
-  if (!wasmLoadPromise) {
-    wasmLoadPromise = loadWasm().catch((error: unknown) => {
-      // Do not cache a rejection forever: the next drop/select retries
-      // the load instead of failing every later attempt.
-      wasmLoadPromise = null;
-      throw error;
-    });
-  }
-  return wasmLoadPromise;
-}
+// wasm-bindgen web module twice. createLoadOnce does not cache a
+// rejection: the next drop/select retries the load instead of
+// failing every later attempt (and the file picker below stays
+// enabled after a failure so it can trigger that retry).
+const loadWasmOnce = createLoadOnce(loadWasm);
 
 export default function App() {
   const [wasm, setWasm] = useState<TimeSeriesWasm | null>(null);
@@ -201,18 +198,20 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Load the WASM module + artefact facts once.
-  useEffect(() => {
-    let cancelled = false;
-    loadWasmOnce()
-      .then(async (loaded) => {
-        if (cancelled) {
-          return;
-        }
-        setWasm(loaded.wasm);
-        setCrateVersion(loaded.wasm.crate_version());
-        const size = loaded.wasmBytes.byteLength;
-        let sha = "unavailable on this origin (see the README figure)";
+  // Publish a loaded WASM module: mark it ready, clear any earlier
+  // load error, and fill in the crate/artefact facts. Used both by
+  // the initial load effect and by handleFile, so a successful retry
+  // (choose/drop a file after the initial load failed) fully
+  // recovers the page instead of leaving the error banner and the
+  // "loading…" artefact facts stuck on screen.
+  const publishLoadedWasm = useCallback(
+    (loaded: LoadedWasm, isCancelled: () => boolean = () => false) => {
+      setWasm(loaded.wasm);
+      setWasmError(null);
+      setCrateVersion(loaded.wasm.crate_version());
+      const size = loaded.wasmBytes.byteLength;
+      let sha = "unavailable on this origin (see the README figure)";
+      void (async () => {
         try {
           const subtle = globalThis.crypto?.subtle;
           if (subtle) {
@@ -224,8 +223,21 @@ export default function App() {
         } catch {
           // Keep the fallback label above.
         }
-        if (!cancelled) {
+        if (!isCancelled()) {
           setArtefact({ size, sha });
+        }
+      })();
+    },
+    [],
+  );
+
+  // Load the WASM module + artefact facts once.
+  useEffect(() => {
+    let cancelled = false;
+    loadWasmOnce()
+      .then((loaded) => {
+        if (!cancelled) {
+          publishLoadedWasm(loaded, () => cancelled);
         }
       })
       .catch((error: unknown) => {
@@ -236,7 +248,85 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [publishLoadedWasm]);
+
+  // Analyse a chosen/dropped CSV. Awaiting loadWasmOnce here (rather
+  // than checking the `wasm` state) means this works — and retries a
+  // previously failed load — however the file arrives: file picker,
+  // drop on the card, or drop anywhere else on the page.
+  const handleFile = useCallback(
+    async (file: File) => {
+      setParseError(null);
+      let loaded: LoadedWasm;
+      try {
+        // Always parse ISO timestamps through the WASM export, even if
+        // the file is dropped while the module is still loading: await
+        // the (shared) load instead of falling back to a host parser
+        // whose naive-datetime reading depends on the machine timezone.
+        // The same CSV must give the same timestamps whenever it is
+        // dropped. createLoadOnce does not cache a rejection, so
+        // after a failed initial load this call retries the load.
+        loaded = await loadWasmOnce();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setWasmError(message);
+        setParseError(message);
+        return;
+      }
+      publishLoadedWasm(loaded);
+      try {
+        const text = await file.text();
+        const next = parseDroppedCsv(text, {
+          isoToEpochMs: (s) => loaded.wasm.iso_timestamp_to_epoch_ms(s),
+        });
+        setParsed(next);
+        setDroppedLabel(file.name);
+        setDatasetKey("custom");
+      } catch (error) {
+        setParseError(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [publishLoadedWasm],
+  );
+
+  // Intercept file drags/drops anywhere on the page, not just on the
+  // card: without this, a file dropped outside the card hits the
+  // browser default (navigating to / opening the file) and the CSV
+  // is lost. Drops on the card are handled by the card's own onDrop
+  // (which stops propagation), so this fires only for drops outside
+  // the card — and processes those files the same way.
+  useEffect(() => {
+    const onWindowDragOver = (event: DragEvent) => {
+      if (hasFileDrag(event.dataTransfer)) {
+        event.preventDefault();
+      }
+    };
+    const onWindowDrop = (event: DragEvent) => {
+      if (!hasFileDrag(event.dataTransfer)) {
+        return;
+      }
+      event.preventDefault();
+      setDragActive(false);
+      const file = firstDroppedFile(event.dataTransfer);
+      if (file) {
+        void handleFile(file);
+      }
+    };
+    const onWindowDragLeave = (event: DragEvent) => {
+      // Leaving the browser window entirely: no relatedTarget.
+      if (event.relatedTarget == null) {
+        setDragActive(false);
+      }
+    };
+    window.addEventListener("dragover", onWindowDragOver);
+    window.addEventListener("drop", onWindowDrop);
+    window.addEventListener("dragleave", onWindowDragLeave);
+    return () => {
+      window.removeEventListener("dragover", onWindowDragOver);
+      window.removeEventListener("drop", onWindowDrop);
+      window.removeEventListener("dragleave", onWindowDragLeave);
+    };
+  }, [handleFile]);
 
   // Dataset manifest generated by scripts/prepare-data.mjs.
   useEffect(() => {
@@ -335,33 +425,14 @@ export default function App() {
 
   const showcaseOk = showcaseResults.filter((r) => r.status === "ok").length;
 
-  async function handleFile(file: File) {
-    setParseError(null);
-    try {
-      const text = await file.text();
-      // Always parse ISO timestamps through the WASM export, even if
-      // the file is dropped while the module is still loading: await
-      // the (shared) load instead of falling back to a host parser
-      // whose naive-datetime reading depends on the machine timezone.
-      // The same CSV must give the same timestamps whenever it is
-      // dropped.
-      const loaded = await loadWasmOnce();
-      const next = parseDroppedCsv(text, {
-        isoToEpochMs: (s) => loaded.wasm.iso_timestamp_to_epoch_ms(s),
-      });
-      setWasm(loaded.wasm);
-      setParsed(next);
-      setDroppedLabel(file.name);
-      setDatasetKey("custom");
-    } catch (error) {
-      setParseError(error instanceof Error ? error.message : String(error));
-    }
-  }
-
-  function onDrop(event: DragEvent) {
+  function onDrop(event: ReactDragEvent) {
     event.preventDefault();
+    // Drops on the card are handled here; stopPropagation keeps the
+    // window-level drop handler (for drops outside the card) from
+    // handling the same file a second time.
+    event.stopPropagation();
     setDragActive(false);
-    const file = event.dataTransfer.files?.[0];
+    const file = firstDroppedFile(event.dataTransfer);
     if (file) {
       void handleFile(file);
     }
@@ -441,7 +512,9 @@ export default function App() {
           <Alert variant="destructive">
             <AlertTriangle className="h-4 w-4" aria-hidden />
             <AlertTitle>WebAssembly failed to load</AlertTitle>
-            <AlertDescription className="break-words">{wasmError}</AlertDescription>
+            <AlertDescription className="break-words">
+              {wasmError} Choose or drop a CSV file below to retry loading it.
+            </AlertDescription>
           </Alert>
         ) : null}
       </header>
@@ -454,11 +527,26 @@ export default function App() {
             ? "mb-6 border-primary border-dashed bg-accent/40"
             : "mb-6 border-dashed"
         }
-        onDragOver={(event) => {
-          event.preventDefault();
-          setDragActive(true);
+        onDragEnter={(event) => {
+          if (hasFileDrag(event.dataTransfer)) {
+            event.preventDefault();
+            setDragActive(true);
+          }
         }}
-        onDragLeave={() => setDragActive(false)}
+        onDragOver={(event) => {
+          if (hasFileDrag(event.dataTransfer)) {
+            event.preventDefault();
+            setDragActive(true);
+          }
+        }}
+        onDragLeave={(event) => {
+          // Only clear when the pointer really leaves the card.
+          // Moving between child elements fires dragleave with a
+          // relatedTarget inside the card; clearing then flickers.
+          if (dragLeaveClearsActive(event.currentTarget, event.relatedTarget)) {
+            setDragActive(false);
+          }
+        }}
         onDrop={onDrop}
       >
         <CardHeader>
@@ -476,18 +564,25 @@ export default function App() {
             samples that the pipeline fills explicitly. Rows may be unsorted
             or duplicated — cleaning is explicit, never silent. ISO text is
             always parsed by the WASM export: a file dropped while the
-            module is still loading waits for it, so the same CSV gives
-            the same timestamps whenever it is dropped.
+            module is still loading waits for it, and a file chosen or
+            dropped after a failed load retries it, so the same CSV gives
+            the same timestamps whenever it is dropped. A file dropped
+            anywhere on this page is analysed the same way.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="flex flex-wrap items-center gap-3">
+            {/* Not disabled while WASM is loading or after it failed:
+                handleFile awaits (and, after a failure, retries) the
+                shared load, so the picker is a working retry path. */}
             <Button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              disabled={!wasm}
             >
-              <Upload className="h-4 w-4" aria-hidden /> Choose a CSV file
+              <Upload className="h-4 w-4" aria-hidden />
+              {wasmError
+                ? "Choose a CSV file (retries WASM load)"
+                : "Choose a CSV file"}
             </Button>
             <Input
               ref={fileInputRef}
@@ -504,7 +599,7 @@ export default function App() {
               }}
             />
             <span className="text-sm text-muted-foreground">
-              or drag &amp; drop it anywhere on this card
+              or drag &amp; drop it anywhere on this page
             </span>
           </div>
 

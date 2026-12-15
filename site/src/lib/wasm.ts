@@ -215,6 +215,37 @@ export interface LoadedWasm {
 }
 
 /**
+ * Wrap an async loader so concurrent callers share one in-flight
+ * load and later callers reuse a successful result — but a rejection
+ * is never cached. The next call after a failure invokes the loader
+ * again, which is what makes "choose/drop a file to retry the WASM
+ * load" work instead of failing every later attempt forever.
+ */
+export function createLoadOnce<T>(load: () => Promise<T>): () => Promise<T> {
+  let cached: Promise<T> | null = null;
+  return () => {
+    if (!cached) {
+      let promise: Promise<T>;
+      try {
+        promise = Promise.resolve(load());
+      } catch (error: unknown) {
+        promise = Promise.reject(error);
+      }
+      promise = promise.catch((error: unknown) => {
+        // Clear only our own rejection: a retry may already have
+        // replaced the cache by the time a late awaiter resumes.
+        if (cached === promise) {
+          cached = null;
+        }
+        throw error;
+      });
+      cached = promise;
+    }
+    return cached;
+  };
+}
+
+/**
  * Load the wasm-pack web package sitting next to the built page
  * (`./wasm/time_series_wasm_v3.js` + `./wasm/time_series_wasm_v3_bg.wasm`,
  * produced by site/build.sh). Relative paths keep the page working from a
