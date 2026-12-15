@@ -141,6 +141,27 @@ export function lagSectionLabel(section: Section<readonly number[]>): string {
     : "lags 0 up to lag 20";
 }
 
+/**
+ * Message for the placeholder card shown before any dataset yields
+ * results (no cleaned series / bundle yet). The three states stay
+ * distinct, mirroring the header status precedence: a failed WASM
+ * load is terminal until the user retries by choosing/dropping a
+ * file, so it must never read as "Loading …" forever; a loaded
+ * module prompts for a dataset; only the still-loading state says
+ * loading.
+ */
+export function resultsPlaceholderMessage(
+  wasmReady: boolean,
+  wasmError: string | null,
+): string {
+  if (wasmError) {
+    return "WebAssembly failed to load — choose or drop a CSV file above to retry loading it.";
+  }
+  return wasmReady
+    ? "Load or drop a dataset above to run the analysis."
+    : "Loading WebAssembly…";
+}
+
 export function toChartSeries(
   name: string,
   values: readonly number[],
@@ -1171,7 +1192,11 @@ export default function App() {
         </CardContent>
       </Card>
 
-      {!wasm || !parsed ? (
+      {/* Loading skeleton only while actually loading/awaiting a
+          dataset: after a failed WASM load the header alert and the
+          results placeholder below explain the retry, so claiming
+          aria-busy here would say "loading" forever. */}
+      {!wasmError && (!wasm || !parsed) ? (
         <div className="space-y-3" aria-busy="true">
           <Skeleton className="h-40 w-full" />
           <Skeleton className="h-40 w-full" />
@@ -1966,9 +1991,7 @@ export default function App() {
       ) : (
         <Card>
           <CardContent className="pt-6 text-sm text-muted-foreground">
-            {wasm
-              ? "Load or drop a dataset above to run the analysis."
-              : "Loading WebAssembly…"}
+            {resultsPlaceholderMessage(wasm !== null, wasmError)}
           </CardContent>
         </Card>
       )}

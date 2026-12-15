@@ -1588,3 +1588,26 @@ def test_auto_mode_runs_nan_removal_then_features_then_prediction():
     real_wasm = (SITE / "src" / "lib" / "real-wasm.test.ts").read_text()
     assert "runAutoPipelineFromParsed" in real_wasm
     assert "rankForecastCandidates" in real_wasm
+
+
+def test_results_placeholder_distinguishes_loading_failed_and_ready():
+    # Regression: the fallback card branched only on `wasm`, so a
+    # failed load read "Loading WebAssembly…" forever, contradicting
+    # the header's failed-load status. Loading/failed/ready are now
+    # distinct via resultsPlaceholderMessage (error precedence,
+    # mirroring the header), and the skeleton no longer claims
+    # aria-busy after a failure.
+    app = (SITE / "src" / "App.tsx").read_text()
+    assert "export function resultsPlaceholderMessage(" in app
+    assert "resultsPlaceholderMessage(wasm !== null, wasmError)" in app
+    for message in [
+        "WebAssembly failed to load — choose or drop a CSV file above to retry loading it.",
+        "Load or drop a dataset above to run the analysis.",
+        "Loading WebAssembly…",
+    ]:
+        assert message in app, message
+    assert "!wasmError && (!wasm || !parsed)" in app
+    app_test = (SITE / "src" / "App.chart.test.tsx").read_text()
+    assert "resultsPlaceholderMessage(false, null)" in app_test
+    assert 'resultsPlaceholderMessage(false, "HTTP 404")' in app_test
+    assert "resultsPlaceholderMessage(true, null)" in app_test

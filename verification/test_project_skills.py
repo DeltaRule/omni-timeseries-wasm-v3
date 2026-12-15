@@ -87,6 +87,22 @@ def test_research_procedure_is_recorded():
     assert "record the outcome in this file" in text
 
 
+def test_ci_wording_allows_only_the_pages_workflow():
+    # The sole GitHub Actions workflow (.github/workflows/pages.yml)
+    # builds/deploys the site; it is not a CI/CD test pipeline. Stale
+    # "intentionally no CI workflow" / "no CI by convention" claims
+    # contradicted that exception, so they must not return.
+    text = " ".join(doc().split())
+    assert "no ci/cd test pipeline" in text
+    assert ".github/workflows/pages.yml" in text
+    for stale in [
+        "intentionally no ci workflow",
+        "(no ci by repo convention)",
+        "local-only pre-commit instead of ci)",
+    ]:
+        assert stale not in text, f"stale CI claim still present: {stale!r}"
+
+
 def test_readme_links_to_the_skills_doc():
     readme = (ROOT / "README.md").read_text()
     assert "docs/project-skills.md" in readme

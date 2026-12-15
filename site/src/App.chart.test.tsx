@@ -1,7 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { PipelineStepsList, lagRangeLabel, lagSectionLabel, toChartSeries } from "./App";
+import {
+  PipelineStepsList,
+  lagRangeLabel,
+  lagSectionLabel,
+  resultsPlaceholderMessage,
+  toChartSeries,
+} from "./App";
 
 describe("lag range labels (App ACF/PACF descriptions)", () => {
   it("derives the range from the returned array length, not a fixed 0…20", () => {
@@ -20,6 +26,25 @@ describe("lag range labels (App ACF/PACF descriptions)", () => {
     expect(
       lagSectionLabel({ status: "error", message: "boom", code: null }),
     ).toBe("lags 0 up to lag 20");
+  });
+});
+
+describe("resultsPlaceholderMessage (App results fallback card)", () => {
+  it("renders loading, failed and ready distinctly", () => {
+    // Regression: the fallback card branched only on `wasm`, so a
+    // failed load (wasmError set, wasm still null) read "Loading
+    // WebAssembly…" forever, contradicting the header's failed-load
+    // status. The error must win over both other states.
+    expect(resultsPlaceholderMessage(false, null)).toBe("Loading WebAssembly…");
+    expect(resultsPlaceholderMessage(true, null)).toBe(
+      "Load or drop a dataset above to run the analysis.",
+    );
+    expect(resultsPlaceholderMessage(false, "HTTP 404")).toBe(
+      "WebAssembly failed to load — choose or drop a CSV file above to retry loading it.",
+    );
+    expect(resultsPlaceholderMessage(true, "HTTP 404")).toBe(
+      "WebAssembly failed to load — choose or drop a CSV file above to retry loading it.",
+    );
   });
 });
 
