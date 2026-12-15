@@ -36,6 +36,32 @@ test("findCalledExports sees .name( call sites only", () => {
   assert.ok(!called.has("helper"));
 });
 
+test("findCalledExports ignores .name( in comments and string literals", () => {
+  const called = findCalledExports([
+    [
+      "// wasm.ghost_line() was removed",
+      "/* wasm.ghost_block() too */",
+      'const help = "call wasm.ghost_string() here";',
+      "const tpl = `and wasm.ghost_template()`;",
+      "wasm.crate_version(); // real call survives",
+    ].join("\n"),
+  ]);
+  assert.ok(called.has("crate_version"));
+  assert.ok(!called.has("ghost_line"));
+  assert.ok(!called.has("ghost_block"));
+  assert.ok(!called.has("ghost_string"));
+  assert.ok(!called.has("ghost_template"));
+});
+
+test("parseShowcaseNames ignores registry-looking text in comments", () => {
+  const text = [
+    '// { name: "ghost_commented" }',
+    "/* { name: \"ghost_block\" } */",
+    'export const X = [{ name: "crate_version" }];',
+  ].join("\n");
+  assert.deepEqual(parseShowcaseNames(text), ["crate_version"]);
+});
+
 test("checkCoverage passes when every export is showcased and called", () => {
   const problems = checkCoverage({
     exports: ["crate_version", "rolling_mean_series"],
