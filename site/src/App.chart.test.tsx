@@ -1,6 +1,26 @@
 import { describe, expect, it } from "vitest";
 
-import { toChartSeries } from "./App";
+import { lagRangeLabel, lagSectionLabel, toChartSeries } from "./App";
+
+describe("lag range labels (App ACF/PACF descriptions)", () => {
+  it("derives the range from the returned array length, not a fixed 0…20", () => {
+    // Regression: the ACF/PACF card descriptions hardcoded lags
+    // 0…20, but the bundle caps maxLag at n-1 (ACF) / floor(n/2)
+    // (PACF) — e.g. the bundled DST fixture (n=8) shows ACF 0…7
+    // and n=1 shows only lag 0.
+    expect(lagRangeLabel(0)).toBe("no lags");
+    expect(lagRangeLabel(1)).toBe("lag 0");
+    expect(lagRangeLabel(2)).toBe("lags 0…1");
+    expect(lagRangeLabel(8)).toBe("lags 0…7");
+    expect(lagRangeLabel(21)).toBe("lags 0…20");
+    expect(
+      lagSectionLabel({ status: "ok", value: [1, 0.5, 0.25, 0.125, 0.0625] }),
+    ).toBe("lags 0…4");
+    expect(
+      lagSectionLabel({ status: "error", message: "boom", code: null }),
+    ).toBe("lags 0 up to lag 20");
+  });
+});
 
 describe("toChartSeries (App main/seasonal/downsample charts)", () => {
   it("respects the 900-point cap and includes the final point at len=2000", () => {

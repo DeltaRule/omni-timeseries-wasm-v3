@@ -91,6 +91,109 @@ describe("createLatestRequestTracker", () => {
     expect(other.isCurrent(other.begin())).toBe(true);
     expect(tracker.isCurrent(second)).toBe(true);
   });
+
+  it("peek reports the latest token and finish releases only that token", () => {
+    const tracker = createLatestRequestTracker();
+    expect(tracker.peek()).toBe(0);
+    const first = tracker.begin();
+    expect(tracker.peek()).toBe(first);
+    const second = tracker.begin();
+    // Finishing a superseded token is a no-op: the newer request
+    // is still current and still peekable.
+    tracker.finish(first);
+    expect(tracker.peek()).toBe(second);
+    expect(tracker.isCurrent(second)).toBe(true);
+    // Finishing the latest token returns the tracker to
+    // "no request in flight".
+    tracker.finish(second);
+    expect(tracker.peek()).toBe(0);
+    expect(tracker.isCurrent(second)).toBe(false);
+    tracker.finish(0);
+    expect(tracker.peek()).toBe(0);
+    // Tokens stay monotonic/unique across finish(): a token begun
+    // after a finish never collides with the finished one.
+    const third = tracker.begin();
+    expect(third).toBe(second + 1);
+    expect(tracker.isCurrent(second)).toBe(false);
+    expect(tracker.isCurrent(third)).toBe(true);
+  });
+
+  it("a bundled selection begun after a drop supersedes it, and vice versa", async () => {
+    // Mirrors the App loaders sharing one tracker: handleFile
+    // begins a token for a drop still awaiting WASM/file.text();
+    // the dataset selector then begins (and stashes) its own
+    // token. The drop's late completion must be ignored instead
+    // of overwriting the bundled selection. The symmetric order
+    // (drop after a bundled fetch began) must ignore the bundled
+    // completion likewise.
+    const deferred = () => {
+      let resolve!: (value: string) => void;
+      const promise = new Promise<string>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const runner =
+      (tracker: ReturnType<typeof createLatestRequestTracker>, applied: string[]) =>
+      async (token: number, pending: Promise<string>) => {
+        const value = await pending;
+        if (tracker.isCurrent(token)) {
+          applied.push(value);
+          tracker.finish(token);
+        }
+      };
+
+    // Drop starts first, user then picks a bundled dataset. The
+    // bundled load finishes first; the slow drop finishes last
+    // and must not overwrite it.
+    const tracker = createLatestRequestTracker();
+    const applied: string[] = [];
+    const run = runner(tracker, applied);
+    const dropSlow = deferred();
+    const bundled = deferred();
+    const dropToken = tracker.begin();
+    const bundledToken = tracker.begin();
+    expect(tracker.peek()).toBe(bundledToken);
+    const dropRun = run(dropToken, dropSlow.promise);
+    const bundledRun = run(bundledToken, bundled.promise);
+    bundled.resolve("mauna_loa_co2.csv");
+    await bundledRun;
+    dropSlow.resolve("dropped.csv");
+    await dropRun;
+    expect(applied).toEqual(["mauna_loa_co2.csv"]);
+    expect(tracker.peek()).toBe(0);
+
+    // Reverse order on a fresh tracker: bundled fetch begins,
+    // then a drop supersedes it; the bundled completion (which
+    // resolves last) must not overwrite the dropped file.
+    const tracker2 = createLatestRequestTracker();
+    const applied2: string[] = [];
+    const run2 = runner(tracker2, applied2);
+    const bundled2 = deferred();
+    const drop2 = deferred();
+    const bundledToken2 = tracker2.begin();
+    const dropToken2 = tracker2.begin();
+    const bundledRun2 = run2(bundledToken2, bundled2.promise);
+    const dropRun2 = run2(dropToken2, drop2.promise);
+    drop2.resolve("dropped.csv");
+    await dropRun2;
+    bundled2.resolve("air_passengers.csv");
+    await bundledRun2;
+    expect(applied2).toEqual(["dropped.csv"]);
+    expect(tracker2.peek()).toBe(0);
+
+    // An automated bundled load begun while no user request is in
+    // flight takes the tracker (peek 0 -> begin), and a drop begun
+    // during WASM loading is not superseded by that automated
+    // load: the loader sees peek() belonging to the drop and
+    // starts no request of its own.
+    const tracker3 = createLatestRequestTracker();
+    const dropToken3 = tracker3.begin();
+    const automatedBegins =
+      tracker3.peek() === 0 ? tracker3.begin() : null;
+    expect(automatedBegins).toBeNull();
+    expect(tracker3.isCurrent(dropToken3)).toBe(true);
+  });
 });
 
 describe("dragLeaveClearsActive", () => {

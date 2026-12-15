@@ -302,4 +302,87 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     // here the tab file's "1,5" reads as 1.5.
     expect([...(tabbed.columns[0] as Float64Array)]).toEqual([1.5, 2]);
   }, 120_000);
+
+  it("small-n lag shapes match their labels against real WASM (n=2 lag-features, n=8 ACF/PACF)", () => {
+    // Regression: at n=2 the lag-features summary mapped a fixed
+    // 3 rows ("1.000 |  | ") and claimed "(lag1,lag2,lag3)" with
+    // maxLag=1; at n=8 the bundle ACF has lags 0..7 and PACF 0..4,
+    // not a hardcoded 0..20.
+    const cleanOf = (values: number[]): CleanSeries => ({
+      timestamps: BigInt64Array.from(
+        values.map((_, i) => BigInt(i) * 86_400_000n),
+      ),
+      values: Float64Array.from(values),
+      extraColumns: [],
+      columnNames: ["value"],
+      selectedColumnIndex: 0,
+      notes: [],
+      rawRows: values.length,
+      duplicatesCollapsed: 0,
+      missingFilledBy: null,
+      missingCount: 0,
+    });
+
+    const two = cleanOf([10, 20]);
+    const result = runShowcase(makeShowcaseContext(wasm, two)).find(
+      (r) => r.name === "lag_features_series",
+    );
+    expect(result?.status).toBe("ok");
+    expect(result?.summary).toContain("1 rows × 1 lags");
+    expect(result?.summary).toContain("(lag1)");
+    expect(result?.summary).not.toContain("lag2");
+    expect(result?.summary).not.toContain("lag3");
+    expect(result?.summary).not.toContain("|  |");
+    expect(result?.summary).not.toContain("undefined");
+
+    const eight = cleanOf([3, 5, 4, 6, 5, 7, 6, 8]);
+    const bundle = runAnalysisBundle(wasm, eight, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(bundle.acf.status).toBe("ok");
+    if (bundle.acf.status === "ok") {
+      expect(bundle.acf.value).toHaveLength(8); // lags 0..7
+    }
+    expect(bundle.pacf.status).toBe("ok");
+    if (bundle.pacf.status === "ok") {
+      expect(bundle.pacf.value).toHaveLength(5); // lags 0..4
+    }
+  }, 120_000);
+
+  it("decimal-comma fractional-seconds timestamps and distinct multi-column missing fills work against real WASM", () => {
+    // Regression: `timestamp_seconds;…` with `1700000000,5` threw
+    // because timestamp cells never got decimal-comma
+    // normalization; and a multi-column file whose columns are
+    // filled by different methods reported only the last method.
+    const parsed = parseDroppedCsv(
+      [
+        "timestamp_seconds;a;b",
+        "1700000000,5;10,5;",
+        "1700000001,5;;20",
+        "1700000002,5;30;30",
+        "1700000003,5;40;40",
+      ].join("\n"),
+      { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+    );
+    expect(parsed.timestamps).toEqual([
+      1700000000500n,
+      1700000001500n,
+      1700000002500n,
+      1700000003500n,
+    ]);
+    const clean = cleanSeries(wasm, parsed);
+    expect([...clean.values].every((v) => Number.isFinite(v))).toBe(true);
+    expect(
+      [...(clean.extraColumns[0]?.values ?? [])].every((v) =>
+        Number.isFinite(v),
+      ),
+    ).toBe(true);
+    // Column a interpolates its interior hole; column b zero-fills
+    // its leading hole. Both methods must be reported, in order.
+    expect(clean.missingFilledBy).toBe(
+      "interpolate_series(linear), impute_series(zero_fill)",
+    );
+    expect(clean.missingCount).toBe(2);
+  }, 120_000);
 });

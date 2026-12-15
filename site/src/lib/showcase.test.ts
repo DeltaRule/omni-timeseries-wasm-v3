@@ -218,6 +218,60 @@ describe("showcase registry", () => {
     }
   });
 
+  it("ACF/PACF blurbs say 'up to lag 20', not a fixed 0..20 range", () => {
+    // Regression: the runners cap maxLag at n-1 (ACF) / floor(n/2)
+    // (PACF), so "lags 0..20" misstated small datasets.
+    for (const name of ["autocorrelation_series", "partial_autocorrelation_series"]) {
+      const entry = SHOWCASE.find((e) => e.name === name);
+      expect(entry?.blurb, name).toContain("up to lag 20");
+      expect(entry?.blurb, name).not.toContain("0..20");
+      expect(entry?.blurb, name).not.toContain("lags 0…20");
+    }
+    // Same capped-range class: the lag-matrix runners cap at
+    // lag 12 and by series length, so "1..12" would overstate
+    // small datasets too.
+    for (const name of ["lag_features_series", "feature_selection_series"]) {
+      const entry = SHOWCASE.find((e) => e.name === name);
+      expect(entry?.blurb, name).toContain("up to lag 12");
+      expect(entry?.blurb, name).not.toContain("1..12");
+      expect(entry?.blurb, name).not.toContain("lag-1..12");
+    }
+  });
+
+  it("lag-features summary shows only the rows and lags that exist at small n", () => {
+    // Regression (real WASM, n=2): the head mapped a fixed 3 rows,
+    // producing empty segments ("1.000 |  | ") and still claimed
+    // "(lag1,lag2,lag3)" when maxLag=1.
+    const cases: { n: number; rows: number; maxLag: number; label: string; headRows: number }[] = [
+      { n: 2, rows: 1, maxLag: 1, label: "(lag1)", headRows: 1 },
+      { n: 3, rows: 1, maxLag: 2, label: "(lag1,lag2)", headRows: 1 },
+      { n: 4, rows: 1, maxLag: 3, label: "(lag1,lag2,lag3)", headRows: 1 },
+      { n: 20, rows: 8, maxLag: 12, label: "(lag1,lag2,lag3)", headRows: 3 },
+    ];
+    for (const { n, rows, maxLag, label, headRows } of cases) {
+      const clean = sampleClean(n);
+      const ctx = makeShowcaseContext(permissiveStub(n), clean);
+      const result = runShowcase(ctx).find((r) => r.name === "lag_features_series");
+      expect(result?.status, `n=${n}`).toBe("ok");
+      expect(result?.summary, `n=${n}`).toContain(`${rows} rows × ${maxLag} lags`);
+      expect(result?.summary, `n=${n}`).toContain(label);
+      expect(result?.summary, `n=${n}`).not.toContain("|  |");
+      expect(result?.summary, `n=${n}`).not.toContain("undefined");
+      const head = result?.summary.split(": ").slice(1).join(": ").split(" | ") ?? [];
+      expect(head, `n=${n}`).toHaveLength(headRows);
+      for (const rowText of head) {
+        expect(rowText.trim(), `n=${n}`).not.toBe("");
+        expect(rowText.split(", "), `n=${n}`).toHaveLength(Math.min(3, maxLag));
+      }
+      if (maxLag < 3) {
+        expect(result?.summary, `n=${n}`).not.toContain("lag3");
+      }
+      if (maxLag < 2) {
+        expect(result?.summary, `n=${n}`).not.toContain("lag2");
+      }
+    }
+  });
+
   it("chart points respect the 240 cap and include the final point at len=1000", () => {
     // Regression: floor(len/240) stride gave 250 points ending at 996.
     const clean = sampleClean(1000);

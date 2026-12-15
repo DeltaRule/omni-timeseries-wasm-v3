@@ -46,6 +46,11 @@ export interface CleanSeries {
   notes: string[];
   rawRows: number;
   duplicatesCollapsed: number;
+  /**
+   * Distinct missing-fill methods used across all value columns,
+   * joined in first-use order (e.g. "interpolate_series(linear),
+   * impute_series(zero_fill)"), or null when nothing was missing.
+   */
   missingFilledBy: string | null;
   missingCount: number;
 }
@@ -306,16 +311,25 @@ export function cleanSeries(
 
   const timestamps = BigInt64Array.from(cleanTimestamps);
   let missingCount = 0;
-  let missingFilledBy: string | null = null;
+  // Collect the distinct fill methods across ALL columns, in first-
+  // use order: overwriting per column reported only the last
+  // column's method when columns were filled differently (e.g. the
+  // primary via interpolation, another via zero-fill for a leading
+  // run), so the badge understated how missing values were filled.
+  const missingFilledByMethods = new Set<string>();
   const filledColumns = cleanColumns.map((column, c) => {
     const label = c === 0 ? "primary column" : `column "${parsed.columnNames[c]}"`;
     const result = fillMissing(wasm, timestamps, column, notes, label);
     if (result.filledBy !== null) {
       missingCount += [...column].filter((v) => Number.isNaN(v)).length;
-      missingFilledBy = result.filledBy;
+      missingFilledByMethods.add(result.filledBy);
     }
     return result.values;
   });
+  const missingFilledBy =
+    missingFilledByMethods.size > 0
+      ? [...missingFilledByMethods].join(", ")
+      : null;
 
   // Verify the cleaned axis through WASM, element-for-element (not
   // length-only): sorting it must be the identity on the values and

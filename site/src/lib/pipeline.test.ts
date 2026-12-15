@@ -310,6 +310,33 @@ describe("cleanSeries", () => {
     expect(clean.missingFilledBy).toContain("interpolate_series");
   });
 
+  it("reports every distinct missing-fill method across columns, not just the last column's", () => {
+    // Regression: missingFilledBy was overwritten per column, so a
+    // multi-column CSV filled by different methods (primary via
+    // interpolation, another via zero-fill for a leading run)
+    // reported only the last column's method in the badge.
+    const { wasm } = stubWasm();
+    const parsed = parseDroppedCsv(
+      "timestamp_ms,a,b\n0,10,\n1000,,20\n2000,30,30\n3000,40,40\n",
+    );
+    const clean = cleanSeries(wasm, parsed);
+    // a interpolates its interior hole; b zero-fills its leading hole.
+    expect([...clean.values]).toEqual([10, 20, 30, 40]);
+    expect([...(clean.extraColumns[0]?.values ?? [])]).toEqual([0, 20, 30, 40]);
+    expect(clean.missingFilledBy).toBe(
+      "interpolate_series(linear), impute_series(zero_fill)",
+    );
+    expect(clean.missingCount).toBe(2);
+
+    // The same method used by several columns is listed once.
+    const both = cleanSeries(
+      wasm,
+      parseDroppedCsv("timestamp_ms,a,b\n0,10,100\n1000,,\n2000,30,300\n3000,40,400\n"),
+    );
+    expect(both.missingFilledBy).toBe("interpolate_series(linear)");
+    expect(both.missingCount).toBe(2);
+  });
+
   it("keeps extra columns aligned through cleaning", () => {
     const { wasm } = stubWasm();
     const parsed = parseDroppedCsv(

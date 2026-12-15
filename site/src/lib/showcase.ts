@@ -486,7 +486,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
   {
     name: "autocorrelation_series",
     family: "Statistics & decomposition",
-    blurb: "ACF (adjusted=False) at observation lags 0..20.",
+    blurb: "ACF (adjusted=False) at observation lags 0 up to lag 20 (capped by series length).",
     run: (ctx) => {
       const maxLag = Math.min(20, Math.max(0, ctx.values.length - 1));
       if (maxLag < 1) {
@@ -512,7 +512,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
   {
     name: "partial_autocorrelation_series",
     family: "Statistics & decomposition",
-    blurb: "PACF (ywadjusted) at observation lags 0..20.",
+    blurb: "PACF (ywadjusted) at observation lags 0 up to lag 20 (capped by series length).",
     run: (ctx) => {
       const maxLag = Math.min(20, Math.floor(ctx.values.length / 2));
       if (maxLag < 1) {
@@ -574,7 +574,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
   {
     name: "lag_features_series",
     family: "Features",
-    blurb: "Past-only lag matrix (lags 1..12) aligned to its targets.",
+    blurb: "Past-only lag matrix (lags 1 up to lag 12, capped by series length) aligned to its targets.",
     run: (ctx) => {
       if (ctx.values.length < 2) {
         throw new Error(
@@ -584,9 +584,25 @@ export const SHOWCASE: ShowcaseEntry[] = [
       const maxLag = Math.min(12, ctx.values.length - 1);
       const matrix = [...ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag)];
       const rows = ctx.values.length - maxLag;
-      const head = [0, 1, 2].map((r) => matrix.slice(r * maxLag, r * maxLag + Math.min(3, maxLag)).map((v) => formatNumber(v)).join(", "));
+      // Show only rows/lags that exist: at small n the matrix can
+      // have a single row (n=2..12 give rows=1) and/or fewer than 3
+      // lag columns. Mapping a fixed [0, 1, 2] produced empty
+      // segments ("1.000 |  | ") and claimed "(lag1,lag2,lag3)"
+      // when maxLag=1.
+      const shownRows = Math.min(3, rows);
+      const shownLags = Math.min(3, maxLag);
+      const head = Array.from({ length: shownRows }, (_, r) =>
+        matrix
+          .slice(r * maxLag, r * maxLag + shownLags)
+          .map((v) => formatNumber(v))
+          .join(", "),
+      );
+      const lagLabel = Array.from(
+        { length: shownLags },
+        (_, i) => `lag${i + 1}`,
+      ).join(",");
       return {
-        summary: `${rows} rows × ${maxLag} lags; first rows (lag1,lag2,lag3): ${head.join(" | ")}`,
+        summary: `${rows} rows × ${maxLag} lags; first ${shownRows} row(s) (${lagLabel}): ${head.join(" | ")}`,
       };
     },
   },
@@ -637,7 +653,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
   {
     name: "feature_selection_series",
     family: "Features",
-    blurb: "Pearson ranking of the lag-1..12 columns against their target.",
+    blurb: "Pearson ranking of the lag columns (lag 1 up to lag 12, capped by series length) against their target.",
     run: (ctx) => {
       const maxLag = featureMaxLagForLength(ctx.values.length, "pearson");
       const matrix = ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag);

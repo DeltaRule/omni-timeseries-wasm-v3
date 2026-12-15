@@ -98,6 +98,31 @@ const FEATURE_METHODS = ["pearson", "spearman", "f_regression", "mutual_info"] a
 
 const MAX_CHART_POINTS = 900;
 
+/**
+ * Lag-range label derived from a returned ACF/PACF array, e.g.
+ * "lags 0…7" for an 8-element result, "lag 0" for a single value.
+ * The bundle caps the requested lag (ACF at n-1, PACF at floor(n/2),
+ * both at 20), so a description hardcoded to the full capped range
+ * misstates small datasets (the bundled DST fixture shows ACF
+ * lags 0…7).
+ */
+export function lagRangeLabel(length: number): string {
+  if (length <= 0) {
+    return "no lags";
+  }
+  if (length === 1) {
+    return "lag 0";
+  }
+  return `lags 0…${length - 1}`;
+}
+
+/** Lag-range phrase for a bundle section, falling back to the cap when it errored. */
+export function lagSectionLabel(section: Section<readonly number[]>): string {
+  return section.status === "ok"
+    ? lagRangeLabel(section.value.length)
+    : "lags 0 up to lag 20";
+}
+
 export function toChartSeries(
   name: string,
   values: readonly number[],
@@ -296,6 +321,17 @@ export default function App() {
   const fileRequestTrackerRef = useRef<LatestRequestTracker | null>(null);
   fileRequestTrackerRef.current ??= createLatestRequestTracker();
   const fileRequestTracker = fileRequestTrackerRef.current;
+  // The bundled-dataset loader shares fileRequestTracker with
+  // handleFile (see its effect below): the dataset selector's
+  // onValueChange begins a token and stashes it here for the loader
+  // effect to consume, and handleFile begins its own token, so a
+  // drop/pick and a bundled selection supersede each other instead
+  // of whichever finishes last overwriting the latest selection.
+  const pendingBundledSelectionRef = useRef<{
+    token: number;
+    datasetKey: string;
+  } | null>(null);
+  const bundledLoadTokenRef = useRef<number | null>(null);
 
   // Publish a loaded WASM module: mark it ready, clear any earlier
   // load error, and fill in the crate/artefact facts. Used both by
@@ -377,6 +413,7 @@ export default function App() {
         const message = error instanceof Error ? error.message : String(error);
         setWasmError(message);
         setParseError(message);
+        fileRequestTracker.finish(requestToken);
         return;
       }
       if (isStale()) {
@@ -402,11 +439,13 @@ export default function App() {
         setParsed(next);
         setDroppedLabel(file.name);
         setDatasetKey("custom");
+        fileRequestTracker.finish(requestToken);
       } catch (error) {
         if (isStale()) {
           return;
         }
         setParseError(error instanceof Error ? error.message : String(error));
+        fileRequestTracker.finish(requestToken);
       }
     },
     [publishLoadedWasm, fileRequestTracker],
@@ -477,6 +516,18 @@ export default function App() {
   }, []);
 
   // Load the selected bundled dataset (existing fixture datasets).
+  // This loader shares fileRequestTracker with handleFile: the
+  // selector handler begins a token for a user selection and stashes
+  // it in pendingBundledSelectionRef; this effect consumes that
+  // token (or, for the automated initial load when no user request
+  // is in flight, begins its own) and rechecks it after every await
+  // before publishing. A drop/pick begun after the selection
+  // supersedes this token, and a selection made while a drop is
+  // still awaiting the WASM load or file.text() supersedes the
+  // drop's token — neither completion overwrites the later choice.
+  // An automated effect rerun (wasm/datasets arrival) while a drop
+  // is in flight neither supersedes nor publishes over that drop:
+  // it returns without beginning a token and lets the drop publish.
   useEffect(() => {
     if (datasetKey === "custom" || !wasm) {
       return;
@@ -486,6 +537,38 @@ export default function App() {
       return;
     }
     let cancelled = false;
+    const pending = pendingBundledSelectionRef.current;
+    if (pending && pending.datasetKey !== datasetKey) {
+      pendingBundledSelectionRef.current = null;
+    }
+    let requestToken: number;
+    if (pending && pending.datasetKey === datasetKey) {
+      pendingBundledSelectionRef.current = null;
+      if (fileRequestTracker.isCurrent(pending.token)) {
+        requestToken = pending.token;
+      } else if (fileRequestTracker.peek() === 0) {
+        // The selector token was superseded by a request that has
+        // since finished (e.g. a failed drop before WASM loaded):
+        // begin afresh for this still-selected dataset.
+        requestToken = fileRequestTracker.begin();
+      } else {
+        // A newer drop/pick is in flight; it will publish (or fail)
+        // on its own. Do not supersede it or publish over it.
+        return;
+      }
+    } else if (
+      fileRequestTracker.peek() === 0 ||
+      fileRequestTracker.peek() === bundledLoadTokenRef.current
+    ) {
+      // Automated load: no user request in flight, or a rerun of
+      // this loader's own previous load (wasm/datasets arrival).
+      requestToken = fileRequestTracker.begin();
+    } else {
+      return;
+    }
+    bundledLoadTokenRef.current = requestToken;
+    const isStale = () =>
+      cancelled || !fileRequestTracker.isCurrent(requestToken);
     fetch(`./data/${meta.file}`)
       .then((response) => {
         if (!response.ok) {
@@ -494,7 +577,7 @@ export default function App() {
         return response.text();
       })
       .then((text) => {
-        if (cancelled) {
+        if (isStale()) {
           return;
         }
         try {
@@ -506,19 +589,24 @@ export default function App() {
           setParsed(next);
           setParseError(null);
           setDroppedLabel(null);
+          fileRequestTracker.finish(requestToken);
         } catch (error) {
-          setParseError(error instanceof Error ? error.message : String(error));
+          if (!isStale()) {
+            setParseError(error instanceof Error ? error.message : String(error));
+            fileRequestTracker.finish(requestToken);
+          }
         }
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
+        if (!isStale()) {
           setParseError(error instanceof Error ? error.message : String(error));
+          fileRequestTracker.finish(requestToken);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [datasetKey, datasets, wasm]);
+  }, [datasetKey, datasets, wasm, fileRequestTracker]);
 
   const cleanOutcome = useMemo(() => {
     if (!wasm || !parsed) {
@@ -771,6 +859,18 @@ export default function App() {
               <Select
                 value={datasetKey}
                 onValueChange={(value) => {
+                  // Begin a shared request token at the moment of
+                  // selection (not when the loader effect later
+                  // runs): this supersedes any drop/pick still
+                  // awaiting the WASM load or file.text(), whose
+                  // stale completion must not overwrite this
+                  // selection. The bundled loader effect consumes
+                  // the stashed token for this datasetKey.
+                  const token = fileRequestTracker.begin();
+                  pendingBundledSelectionRef.current = {
+                    token,
+                    datasetKey: value,
+                  };
                   setDatasetKey(value);
                   setParseError(null);
                 }}
@@ -1031,7 +1131,7 @@ export default function App() {
 
               <SectionCard
                 title="Autocorrelation (ACF)"
-                description="autocorrelation_series at observation lags 0…20 — chart and data table (exact values without hover)."
+                description={`autocorrelation_series at observation ${lagSectionLabel(bundle.acf)} — chart and data table (exact values without hover).`}
                 section={bundle.acf}
               >
                 {(value) => (
@@ -1053,7 +1153,7 @@ export default function App() {
 
               <SectionCard
                 title="Partial autocorrelation (PACF)"
-                description="partial_autocorrelation_series (ywadjusted) at lags 0…20 — chart and data table (exact values without hover)."
+                description={`partial_autocorrelation_series (ywadjusted) at ${lagSectionLabel(bundle.pacf)} — chart and data table (exact values without hover).`}
                 section={bundle.pacf}
               >
                 {(value) => (

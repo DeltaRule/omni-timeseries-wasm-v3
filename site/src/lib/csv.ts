@@ -32,9 +32,10 @@
 //
 // The delimiter is sniffed from the first non-blank line (`,` by
 // default/tie-break, else `;` or tab — European/semicolon exports
-// often use decimal commas too, accepted under a non-comma delimiter
-// only). Fields may be double-quoted, including quoted fields that
-// contain newlines (multiline records are tokenized as a whole, and
+// often use decimal commas too, accepted for value and timestamp
+// cells under a non-comma delimiter only). Fields may be
+// double-quoted, including quoted fields that contain newlines
+// (multiline records are tokenized as a whole, and
 // error line numbers name the physical line a record starts on).
 // Non-timestamp columns fall into two classes by their data: columns
 // whose every cell is numeric (or a missing marker) become value
@@ -572,9 +573,17 @@ function parseTimestampCell(
   lineNumber: number,
   secondsScale: boolean,
   isoToEpochMs?: IsoParser,
+  delimiter = ",",
 ): bigint {
-  if (DECIMAL_INTEGER_RE.test(text)) {
-    let value = BigInt(text);
+  // Decimal-comma timestamps under a semicolon/tab delimiter
+  // (`1700000000,5`): normalize before the decimal parse, exactly as
+  // value cells do. Without this a fractional epoch-seconds cell was
+  // rejected even though that delimiter + fractional-seconds
+  // combination is advertised. Under a comma delimiter a comma is a
+  // field separator, so normalization is a no-op there.
+  const normalizedText = normalizeDecimalComma(text, delimiter);
+  if (DECIMAL_INTEGER_RE.test(normalizedText)) {
+    let value = BigInt(normalizedText);
     if (secondsScale) {
       value *= 1000n;
     }
@@ -585,11 +594,11 @@ function parseTimestampCell(
     }
     return value;
   }
-  if (DECIMAL_NUMBER_RE.test(text)) {
+  if (DECIMAL_NUMBER_RE.test(normalizedText)) {
     // Decimal/exponent forms: epoch-seconds cells may be fractional
     // (converted to the nearest ms); epoch-ms cells must still be
     // exact integers (`1700000000000.0` from a spreadsheet is fine).
-    return parseDecimalTimestampToMs(text, lineNumber, secondsScale);
+    return parseDecimalTimestampToMs(normalizedText, lineNumber, secondsScale);
   }
   if (isIsoLikeDate(text)) {
     if (isoToEpochMs) {
@@ -620,7 +629,7 @@ function cellParsesAsData(
   delimiter = ",",
 ): boolean {
   try {
-    parseTimestampCell(timestampText, 0, false, isoToEpochMs);
+    parseTimestampCell(timestampText, 0, false, isoToEpochMs, delimiter);
   } catch {
     return false;
   }
@@ -738,6 +747,7 @@ export function parseDroppedCsv(
         lineNumber,
         secondsScale,
         isoToEpochMs,
+        delimiter,
       );
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);

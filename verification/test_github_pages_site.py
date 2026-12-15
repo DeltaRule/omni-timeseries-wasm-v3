@@ -1114,7 +1114,9 @@ def test_latest_review_fixes_acf_stride_dash_race_column_reset_vitest_fixtures()
     # (9) The site-build pre-commit hook also triggers on fixture
     # changes (prepare-data copies them into the hostable output).
     build = hook_block("site-build")
-    pattern = re.search(r"(?m)^\s*files:\s*(\S+)\s*$", build).group(1)
+    pattern_match = re.search(r"(?m)^\s*files:\s*(\S+)\s*$", build)
+    assert pattern_match, "site-build has no files filter"
+    pattern = pattern_match.group(1)
     for relevant in [
         "verification/fixtures/air_passengers.csv",
         "verification/fixtures/air_passengers.json",
@@ -1181,6 +1183,89 @@ def test_latest_review_fixes_zero_forecast_csv_zones_receiver_sort_noscript():
     index_html = (SITE / "index.html").read_text()
     assert "<noscript" in index_html
     assert "JavaScript is required" in index_html
+
+
+def test_latest_review_fixes_lag_labels_decimal_comma_timestamps_shared_sequencing_missing_filled_by():
+    csv_src = (SITE / "src" / "lib" / "csv.ts").read_text()
+    pipeline = (SITE / "src" / "lib" / "pipeline.ts").read_text()
+    showcase = (SITE / "src" / "lib" / "showcase.ts").read_text()
+    app = (SITE / "src" / "App.tsx").read_text()
+    dropzone = (SITE / "src" / "lib" / "dropzone.ts").read_text()
+
+    # (1)+(2) ACF/PACF descriptions derive their lag range from the
+    # returned array (App lagSectionLabel) or say "up to lag 20"
+    # (showcase blurbs); no hardcoded 0..20 / 0…20 range remains.
+    assert "export function lagRangeLabel" in app
+    assert "export function lagSectionLabel" in app
+    assert "lagSectionLabel(bundle.acf)" in app
+    assert "lagSectionLabel(bundle.pacf)" in app
+    assert "lags 0…20" not in app
+    assert "at observation lags 0..20" not in showcase
+    assert "at observation lags 0 up to lag 20" in showcase
+    assert showcase.count("up to lag 20") == 2
+    assert showcase.count("up to lag 12") == 2
+    assert '"lags 0 up to lag 20"' in app
+
+    # (3) lag_features head is limited to min(3, rows) rows and
+    # labels only min(3, maxLag) lags.
+    assert "const shownRows = Math.min(3, rows);" in showcase
+    assert "const shownLags = Math.min(3, maxLag);" in showcase
+    assert "first ${shownRows} row(s) (${lagLabel})" in showcase
+
+    # (4) Decimal-comma fractional epoch-seconds timestamps: the
+    # delimiter is threaded through parseTimestampCell and
+    # cellParsesAsData, and normalization happens before the
+    # decimal parse.
+    timestamp_fn = csv_src.split("function parseTimestampCell(", 1)[1].split(
+        "function cellParsesAsData(", 1
+    )[0]
+    assert 'delimiter = ","' in timestamp_fn
+    assert "normalizeDecimalComma(text, delimiter)" in timestamp_fn
+    assert "parseDecimalTimestampToMs(normalizedText" in timestamp_fn
+    assert (
+        "parseTimestampCell(timestampText, 0, false, isoToEpochMs, delimiter)"
+        in csv_src
+    )
+    assert "isoToEpochMs,\n        delimiter," in csv_src
+    csv_test = (SITE / "src" / "lib" / "csv.test.ts").read_text()
+    assert "decimal-comma fractional epoch-seconds" in csv_test
+    assert "1700000000,5" in csv_test
+
+    # (5) The bundled loader shares fileRequestTracker with
+    # handleFile: the selector handler begins/stashes a token and
+    # the loader effect consumes, rechecks, and finishes it, so a
+    # bundled selection supersedes an in-flight drop (and vice
+    # versa). peek/finish let an automated load avoid superseding
+    # a drop begun while WASM was loading.
+    assert "pendingBundledSelectionRef" in app
+    assert "bundledLoadTokenRef" in app
+    bundled_section = app.split("// Load the selected bundled dataset", 1)[1].split(
+        "const cleanOutcome", 1
+    )[0]
+    assert "fileRequestTracker.peek()" in bundled_section
+    assert "fileRequestTracker.begin()" in bundled_section
+    assert "fileRequestTracker.isCurrent(requestToken)" in bundled_section
+    assert "fileRequestTracker.finish(requestToken)" in bundled_section
+    selector_section = app.split("onValueChange={(value) => {", 1)[1].split("}}", 1)[0]
+    # The dataset selector is the first onValueChange; its handler
+    # must begin the shared token before setting the dataset key.
+    assert "fileRequestTracker.begin()" in selector_section
+    assert "pendingBundledSelectionRef.current" in selector_section
+    assert "peek(): number" in dropzone
+    assert "finish(token: number): void" in dropzone
+
+    # (6) missingFilledBy collects distinct methods across columns
+    # instead of overwriting per column.
+    assert "missingFilledByMethods" in pipeline
+    assert "missingFilledByMethods.add(result.filledBy)" in pipeline
+    assert '[...missingFilledByMethods].join(", ")' in pipeline
+    assert "missingFilledBy = result.filledBy" not in pipeline
+    pipeline_test = (SITE / "src" / "lib" / "pipeline.test.ts").read_text()
+    assert "every distinct missing-fill method" in pipeline_test
+    app_test = (SITE / "src" / "App.chart.test.tsx").read_text()
+    assert "lagRangeLabel" in app_test
+    showcase_test = (SITE / "src" / "lib" / "showcase.test.ts").read_text()
+    assert "lag-features summary shows only" in showcase_test
 
 
 def test_readme_documents_the_site_without_claiming_pages_is_enabled():

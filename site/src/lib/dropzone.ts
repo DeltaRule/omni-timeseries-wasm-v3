@@ -52,23 +52,58 @@ export function hasFileDrag(
  * Each call begins a new request (`begin()`); after every `await` the
  * caller checks `isCurrent(token)` and abandons stale completions —
  * including stale parse/load errors — instead of publishing them.
+ * The bundled-dataset loader shares the same tracker (its request is
+ * begun by the selector change that caused it), so a bundled load
+ * and a drop/pick also supersede each other instead of whichever
+ * finishes last overwriting the user's latest selection.
  */
 export interface LatestRequestTracker {
   /** Start a new request and return its token (superseding older ones). */
   begin(): number;
   /** True only while `token` is the most recently begun request. */
   isCurrent(token: number): boolean;
+  /**
+   * The most recently begun token, or 0 when none has begun. Lets a
+   * second loader sharing this tracker tell "no user request is in
+   * flight" (0, or its own last token) from "a different loader's
+   * request superseded mine" without beginning a new request itself
+   * — the bundled-dataset loader relies on this so an automated
+   * initial load cannot supersede a file dropped while WASM was
+   * still loading.
+   */
+  peek(): number;
+  /**
+   * Mark `token` finished. If it is still the latest token, the
+   * tracker returns to "no request in flight" (`peek() === 0`, and
+   * `isCurrent(token)` becomes false) so a later automated load may
+   * begin afresh; finishing a superseded token is a no-op and never
+   * clears a newer request.
+   */
+  finish(token: number): void;
 }
 
 export function createLatestRequestTracker(): LatestRequestTracker {
-  let latest = 0;
+  // `counter` only ever increases (tokens stay unique/monotonic
+  // even across finish()); `inFlight` is the latest begun token
+  // that has not finished, or 0 when none is in flight.
+  let counter = 0;
+  let inFlight = 0;
   return {
     begin() {
-      latest += 1;
-      return latest;
+      counter += 1;
+      inFlight = counter;
+      return counter;
     },
     isCurrent(token: number) {
-      return token === latest && token !== 0;
+      return token === inFlight && token !== 0;
+    },
+    peek() {
+      return inFlight;
+    },
+    finish(token: number) {
+      if (token !== 0 && token === inFlight) {
+        inFlight = 0;
+      }
     },
   };
 }

@@ -259,6 +259,41 @@ describe("parseDroppedCsv", () => {
     expect(parsed.ignoredColumns).toEqual([]);
   });
 
+  it("parses decimal-comma fractional epoch-seconds timestamps under semicolon and tab delimiters", () => {
+    // Regression (real-WASM probe): a semicolon `timestamp_seconds`
+    // file with `1700000000,5` threw at line 2 because
+    // parseTimestampCell never applied normalizeDecimalComma (unlike
+    // parseValueCell), despite semicolon sniffing plus fractional-
+    // seconds support both being advertised.
+    const semicolon = parseDroppedCsv(
+      "timestamp_seconds;value\n1700000000,5;1,5\n1700000001,25;2\n",
+    );
+    expect(semicolon.timestamps).toEqual([1700000000500n, 1700000001250n]);
+    expect([...(semicolon.columns[0] as Float64Array)]).toEqual([1.5, 2]);
+
+    const tab = parseDroppedCsv(
+      "timestamp_seconds\tvalue\n1700000000,5\t1\n1700000000,001\t2\n",
+    );
+    expect(tab.timestamps).toEqual([1700000000500n, 1700000000001n]);
+
+    // Integer-valued decimal-comma epoch-ms is accepted too, and a
+    // headerless decimal-comma row still parses as data (not a header)
+    // because cellParsesAsData threads the delimiter through.
+    const millis = parseDroppedCsv("timestamp_ms;value\n1700000000000,0;7\n");
+    expect(millis.timestamps).toEqual([1700000000000n]);
+    const headerless = parseDroppedCsv(
+      "1700000000000,0;5;6\n1700000001000,0;7;8\n",
+    );
+    expect(headerless.columnNames).toEqual(["value1", "value2"]);
+    expect(headerless.timestamps).toEqual([1700000000000n, 1700000001000n]);
+
+    // A fractional decimal-comma epoch-ms cell is still rejected as
+    // sub-millisecond, not silently rounded or mis-scaled.
+    expect(() =>
+      parseDroppedCsv("timestamp_ms;value\n1700000000000,5;1\n"),
+    ).toThrow(/not an integer epoch-ms value/);
+  });
+
   it("parses tab-delimited files", () => {
     const parsed = parseDroppedCsv("date\tvalue\n2024-01-01\t7\n2024-01-02\t8\n");
     expect(parsed.columnNames).toEqual(["value"]);
