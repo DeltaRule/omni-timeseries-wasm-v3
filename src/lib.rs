@@ -49,6 +49,18 @@
 //!   return a flat `[forecasts (horizon), mae, rmse, mape]` array:
 //!   point forecasts plus training metrics over a documented fitted
 //!   window (see `docs/data-contract.md` §10.3).
+//! * Super-linear exports carry deterministic work budgets checked
+//!   before the heavy computation (`TooMuchWork`): dominant FFT input
+//!   capped at `MAX_FFT_POINTS` samples (Bluestein `O(n log n)`
+//!   transform above 1,024 samples, direct DFT at/below), rolling
+//!   features capped at `MAX_ROLLING_FEATURE_WINDOW_SAMPLES` total
+//!   window samples, mutual information at
+//!   `MAX_MUTUAL_INFO_PAIR_VISITS` pair visits, and optimised
+//!   smoother fits at `MAX_FORECAST_FIT_SAMPLE_VISITS` worst-case
+//!   objective visits (streaming SSE, no per-evaluation fitted
+//!   allocation). Measured scale timings live in
+//!   `docs/api-reference.md` §2.6, reproducible via the ignored
+//!   `scale_timing_report` test.
 //! * Deterministic validation order: series structure (length, emptiness,
 //!   timestamp order, finite values), then scalar parameters, then
 //!   per-window/range computation.
@@ -65,7 +77,10 @@
 //! memory; `Vec<f64>` also allocates an owned buffer here. Resampling
 //! allocates one output element per bucket/grid point, capped at
 //! `MAX_RESAMPLED_POINTS` points checked *before* allocating so an
-//! absurd grid fails with a catchable error instead of aborting.
+//! absurd grid fails with a catchable error instead of aborting. The
+//! work-budgeted exports above are likewise checked before their
+//! heavy computation, because a WASM call runs synchronously to
+//! completion and cannot be cancelled mid-flight.
 //! Parsing `&str` options allocates only on the error path (the
 //! offending option is copied into the error message).
 //!
@@ -173,6 +188,44 @@ const MAX_FEATURE_ENTRIES: usize = 1_000_000;
 /// before allocating (and before recursive AR forecasting) so an absurd
 /// horizon fails with `TooManyForecasts` instead of exhausting memory.
 const MAX_FORECAST_POINTS: usize = 1_000_000;
+
+/// Upper bound on samples accepted by `dominant_fft_series` in one call.
+/// The transform itself is `O(n log n)` (Bluestein convolution for
+/// arbitrary `n`; see `fft_power_spectrum`), but the bounded input keeps
+/// the `2^ceil(log2(2n-1))`-point convolution buffers — and therefore
+/// the synchronous WASM call time — finite and documented. Checked
+/// before allocating the centred copy.
+const MAX_FFT_POINTS: usize = 1_000_000;
+
+/// At or below this many samples the dominant-FFT bin search uses the
+/// direct `O(n^2)` DFT (bit-identical to the historical implementation,
+/// so exact-tie behaviour on small series cannot drift); above it the
+/// Bluestein FFT path takes over.
+const FFT_DIRECT_MAX_POINTS: usize = 1_024;
+
+/// Upper bound on total rolling-feature window samples visited by one
+/// `rolling_features_series` call, i.e. the sum over anchors of the
+/// trailing-window sizes (`sum_i window_size_i`). The per-window
+/// statistics are recomputed from each window's own samples (no sliding
+/// subtraction), so this sum is the call's dominant work term; it is
+/// computed with an `O(n)` two-pointer scan and checked
+/// (`TooMuchWork`) *before* any window statistic is evaluated.
+const MAX_ROLLING_FEATURE_WINDOW_SAMPLES: usize = 16_000_000;
+
+/// Upper bound on pairwise point visits by one `mutual_info`
+/// feature-selection call, i.e. `n_features * rows * rows`. The Kraskov
+/// estimator is brute-force `O(n_features * rows^2)` (no KD-tree), so
+/// this product is checked (`TooMuchWork`) before any column is scored.
+const MAX_MUTUAL_INFO_PAIR_VISITS: usize = 40_000_000;
+
+/// Upper bound on worst-case objective sample visits by one optimised
+/// smoother fit (SES/Holt/Holt-Winters), i.e.
+/// `starts * evaluations_per_start * n` for the fixed multi-start
+/// Nelder-Mead budgets of each model. Actual fits usually converge far
+/// below the evaluation caps; the budget bounds the *worst* case a
+/// synchronous WASM call can be asked to run, and is checked
+/// (`TooMuchWork`) before optimisation starts.
+const MAX_FORECAST_FIT_SAMPLE_VISITS: usize = 40_000_000;
 
 /// Fixed neighbour count for the mutual-information estimator
 /// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
@@ -315,6 +368,18 @@ enum SeriesError {
     /// A training actual value in the metric window was zero, so MAPE
     /// (a mean of |error / actual| terms) is undefined at that index.
     ZeroActualValue { index: usize },
+    /// A deterministic work budget for a super-linear export was
+    /// exceeded (FFT input size, rolling-feature window samples,
+    /// mutual-information pair visits, or smoother-fit objective
+    /// visits). Checked before the heavy computation so an oversized
+    /// call fails fast with a catchable error instead of freezing the
+    /// synchronous WASM call; `work` is in the operation's documented
+    /// work units (see `docs/api-reference.md`).
+    TooMuchWork {
+        operation: &'static str,
+        work: u128,
+        limit: usize,
+    },
 }
 
 impl fmt::Display for SeriesError {
@@ -534,6 +599,16 @@ impl fmt::Display for SeriesError {
                 f,
                 "zero actual value at index {index}: MAPE is undefined for a \
                  zero actual (training metrics are an error, never NaN)"
+            ),
+            Self::TooMuchWork {
+                operation,
+                work,
+                limit,
+            } => write!(
+                f,
+                "too much work for {operation}: {work} work units requested, \
+                 limit is {limit}; reduce the input size (split or \
+                 downsample the series) before calling"
             ),
         }
     }
@@ -1288,7 +1363,13 @@ fn compute_rolling_mean(
     for index in 0..timestamps_ms.len() {
         let (lo, hi) = trailing_window_range(timestamps_ms, index, window_ms)?;
         let window_values = values.get(lo..hi).ok_or(SeriesError::ArithmeticOverflow)?;
-        let mean = mean_from_sum(finite_sum(window_values)?, window_values.len())?;
+        // Values were finite-validated once for the whole series
+        // above, so the per-window sum needs no re-validation pass
+        // (`finite_sum` would repeat it per window); the sequential
+        // summation order and the finite-sum error are unchanged
+        // (`mean_from_sum` checks the sum).
+        let sum: f64 = window_values.iter().sum();
+        let mean = mean_from_sum(sum, window_values.len())?;
         output.push(mean);
     }
     Ok(output)
@@ -1334,7 +1415,13 @@ fn compute_rolling_std(
     for index in 0..timestamps_ms.len() {
         let (lo, hi) = trailing_window_range(timestamps_ms, index, window_ms)?;
         let window_values = values.get(lo..hi).ok_or(SeriesError::ArithmeticOverflow)?;
-        output.push(compute_population_moments(window_values)?.std);
+        // Allocation-free population std via the shared window
+        // params (identical shifted/scaled arithmetic to
+        // `compute_population_moments`' std, without materialising
+        // scaled copies or the unused skew/kurtosis terms).
+        let params = window_centred_params(window_values)?;
+        let (std, _) = rolling_window_std_and_autocorrelation(window_values, &params)?;
+        output.push(std);
     }
     Ok(output)
 }
@@ -2237,6 +2324,24 @@ fn compute_seasonal_decomposition(
     })
 }
 
+/// Reject a deterministic work estimate above its budget.
+///
+/// `work` is computed in `u128` from already-validated shape counts
+/// (input sizes, window sizes, fixed optimiser budgets), so the check
+/// itself is `O(1)` or `O(n)` pointer scans only — never the heavy
+/// computation it guards. `operation` is the exported function name
+/// carried into the JS error message.
+fn checked_work(operation: &'static str, work: u128, limit: usize) -> Result<(), SeriesError> {
+    if work > limit as u128 {
+        return Err(SeriesError::TooMuchWork {
+            operation,
+            work,
+            limit,
+        });
+    }
+    Ok(())
+}
+
 /// Checked feature-matrix entry count (`rows * cols`), rejected
 /// before allocating when it exceeds `MAX_FEATURE_ENTRIES`.
 fn checked_feature_entries(rows: usize, cols: usize) -> Result<usize, SeriesError> {
@@ -2252,21 +2357,162 @@ fn checked_feature_entries(rows: usize, cols: usize) -> Result<usize, SeriesErro
 
 /// Median of a non-empty finite slice: the middle value, or the mean
 /// of the two middle values for an even count (the NumPy/pandas
-/// convention). Callers guarantee non-empty.
+/// convention). Callers guarantee non-empty. Selection
+/// (`select_nth_unstable`) replaces the historical full sort, so the
+/// cost is linear (expected) in the window size instead of
+/// `O(m log m)`; the returned values are exactly the sorted-order
+/// middle value(s).
 fn median_value(values: &[f64]) -> Result<f64, SeriesError> {
-    let mut sorted: Vec<f64> = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let middle = sorted.len() / 2;
-    if sorted.len() % 2 == 1 {
-        let value = *sorted.get(middle).ok_or(SeriesError::EmptyInput)?;
-        finite_checked(value)
+    if values.is_empty() {
+        return Err(SeriesError::EmptyInput);
+    }
+    let mut scratch: Vec<f64> = values.to_vec();
+    let middle = scratch.len() / 2;
+    if scratch.len() % 2 == 1 {
+        let (_, value, _) = scratch.select_nth_unstable_by(middle, |a, b| a.total_cmp(b));
+        finite_checked(*value)
     } else {
-        let lower = *sorted
-            .get(middle - 1)
+        // Partition at `middle`: scratch[middle] is the upper middle
+        // value, and the lower middle value is the maximum of the
+        // left partition `scratch[..middle]`.
+        let (_, upper, _) = scratch.select_nth_unstable_by(middle, |a, b| a.total_cmp(b));
+        let upper = *upper;
+        let lower = scratch[..middle]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.total_cmp(b))
             .ok_or(SeriesError::ArithmeticOverflow)?;
-        let upper = *sorted.get(middle).ok_or(SeriesError::ArithmeticOverflow)?;
         finite_checked(lower / 2.0 + upper / 2.0)
     }
+}
+
+/// Shift/scale/mean parameters of one rolling window, shared by the
+/// std/slope/autocorrelation statistics so each is evaluated without
+/// materialising centred copies: the centred value of `x` is
+/// `(x - shift) / scale - mean_scaled`, exactly the
+/// `centred_scaled_with_scale` formulation (and with the same
+/// sequential summation order), just recomputed on the fly.
+/// `scale == 0.0` exactly when the window is constant. The same
+/// first pass also accumulates the raw `sum` (for the mean column,
+/// in `finite_sum`'s sequential order — the window's values were
+/// already finite-validated once for the whole series) and the
+/// window `(min, max)`, so those columns need no extra pass.
+#[derive(Debug, Clone, Copy)]
+struct WindowCentredParams {
+    shift: f64,
+    scale: f64,
+    mean_scaled: f64,
+    sum: f64,
+    min: f64,
+    max: f64,
+}
+
+fn window_centred_params(values: &[f64]) -> Result<WindowCentredParams, SeriesError> {
+    let shift = *values.first().ok_or(SeriesError::EmptyInput)?;
+    let (mut scale, mut sum) = (0.0_f64, 0.0_f64);
+    let (mut min, mut max) = (shift, shift);
+    for &value in values {
+        sum += value;
+        if value < min {
+            min = value;
+        }
+        if value > max {
+            max = value;
+        }
+        let diff = value - shift;
+        if !diff.is_finite() {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        if diff.abs() > scale {
+            scale = diff.abs();
+        }
+    }
+    if scale == 0.0 {
+        return Ok(WindowCentredParams {
+            shift,
+            scale,
+            mean_scaled: 0.0,
+            sum,
+            min,
+            max,
+        });
+    }
+    let mut scaled_sum = 0.0_f64;
+    for &value in values {
+        scaled_sum += (value - shift) / scale;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let mean_scaled = finite_checked(scaled_sum / values.len() as f64)?;
+    Ok(WindowCentredParams {
+        shift,
+        scale,
+        mean_scaled,
+        sum,
+        min,
+        max,
+    })
+}
+
+/// Centred/scaled value under `params` (callers guarantee
+/// `params.scale > 0.0`).
+#[inline]
+fn window_centred_at(params: &WindowCentredParams, value: f64) -> f64 {
+    (value - params.shift) / params.scale - params.mean_scaled
+}
+
+/// Population (`ddof=0`) standard deviation and lag-1 autocorrelation
+/// of one rolling window in a single pass: the autocorrelation
+/// denominator `sum c^2` is exactly the std's raw second moment, and
+/// the numerator accumulates adjacent centred products in the same
+/// order as the separate helpers did. Arithmetic matches
+/// `compute_population_moments`' std and the window-restricted
+/// `adjusted=False` ACF exactly (only the second moment is evaluated,
+/// not the skew/kurtosis terms feature rows do not need); a constant
+/// window yields `(0.0, 0.0)`, and a one-sample window likewise.
+fn rolling_window_std_and_autocorrelation(
+    window_values: &[f64],
+    params: &WindowCentredParams,
+) -> Result<(f64, f64), SeriesError> {
+    if params.scale == 0.0 || window_values.len() < 2 {
+        return Ok((0.0, 0.0));
+    }
+    let mut denominator = 0.0_f64;
+    let mut numerator = 0.0_f64;
+    let mut previous: Option<f64> = None;
+    for &value in window_values {
+        let centred = window_centred_at(params, value);
+        if !centred.is_finite() {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        denominator += centred * centred;
+        if let Some(previous) = previous {
+            numerator += previous * centred;
+        }
+        previous = Some(centred);
+    }
+    if denominator == 0.0 {
+        // Defensive mirror of `compute_population_moments`: a positive
+        // scale means some centred value is non-zero.
+        return Ok((0.0, 0.0));
+    }
+    if !denominator.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let count = window_values.len() as f64;
+    let m2 = finite_checked(denominator / count)?;
+    if !m2.is_finite() || m2 < 0.0 {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    let std = finite_checked(params.scale * m2.sqrt())?;
+    let autocorrelation = finite_checked(numerator / denominator)?;
+    Ok((std, autocorrelation))
 }
 
 /// OLS slope of value on timestamp-ms inside one trailing window:
@@ -2280,32 +2526,28 @@ fn median_value(values: &[f64]) -> Result<f64, SeriesError> {
 fn rolling_window_slope(
     window_timestamps_ms: &[i64],
     window_values: &[f64],
+    params: &WindowCentredParams,
 ) -> Result<f64, SeriesError> {
-    if window_values.len() < 2 {
+    if window_values.len() < 2 || params.scale == 0.0 {
         return Ok(0.0);
     }
-    let (centred, scale) = match centred_scaled_with_scale(window_values) {
-        Ok(pair) => pair,
-        Err(SeriesError::ZeroVariance) => return Ok(0.0),
-        Err(error) => return Err(error),
-    };
     let anchor = *window_timestamps_ms
         .last()
         .ok_or(SeriesError::ArithmeticOverflow)?;
-    let offsets: Vec<f64> = window_timestamps_ms
-        .iter()
-        .map(|&timestamp| (timestamp as i128 - anchor as i128) as f64)
-        .collect();
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
-    )]
     let count = window_values.len() as f64;
-    let mean_offset = finite_checked(offsets.iter().sum::<f64>() / count)?;
-    let mut numerator = 0.0_f64;
-    let mut denominator = 0.0_f64;
-    for (&offset, &centred_value) in offsets.iter().zip(&centred) {
+    let mut offset_sum = 0.0_f64;
+    for &timestamp in window_timestamps_ms {
+        offset_sum += (timestamp as i128 - anchor as i128) as f64;
+    }
+    let mean_offset = finite_checked(offset_sum / count)?;
+    let (mut numerator, mut denominator) = (0.0_f64, 0.0_f64);
+    for (&timestamp, &value) in window_timestamps_ms.iter().zip(window_values) {
+        let offset = (timestamp as i128 - anchor as i128) as f64;
         let centred_offset = offset - mean_offset;
+        let centred_value = window_centred_at(params, value);
+        if !centred_value.is_finite() {
+            return Err(SeriesError::NonFiniteResult);
+        }
         numerator += centred_offset * centred_value;
         denominator += centred_offset * centred_offset;
     }
@@ -2315,36 +2557,7 @@ fn rolling_window_slope(
         return Ok(0.0);
     }
     let slope_scaled = finite_checked(numerator / denominator)?;
-    finite_checked(slope_scaled * scale)
-}
-
-/// Lag-1 autocorrelation of one trailing window in observation order
-/// (the `adjusted=False` ACF formula restricted to the window).
-/// Windows with fewer than two samples or zero variance yield `0.0`
-/// by the feature definition, so a feature row is always finite.
-fn rolling_window_autocorrelation(window_values: &[f64]) -> Result<f64, SeriesError> {
-    if window_values.len() < 2 {
-        return Ok(0.0);
-    }
-    let centred = match centred_scaled_values(window_values) {
-        Ok(centred) => centred,
-        Err(SeriesError::ZeroVariance) => return Ok(0.0),
-        Err(error) => return Err(error),
-    };
-    let denominator: f64 = centred.iter().map(|&c| c * c).sum();
-    if denominator == 0.0 {
-        return Ok(0.0);
-    }
-    if !denominator.is_finite() {
-        return Err(SeriesError::NonFiniteResult);
-    }
-    let mut numerator = 0.0_f64;
-    for pair in centred.windows(2) {
-        if let [a, b] = pair {
-            numerator += a * b;
-        }
-    }
-    finite_checked(numerator / denominator)
+    finite_checked(slope_scaled * params.scale)
 }
 
 /// Past-only lag feature matrix, flattened row-major: rows are
@@ -2414,6 +2627,14 @@ fn compute_differenced(
 /// the population (`ddof=0`) standard deviation; `slope` and
 /// `autocorr_lag1` are the custom helpers above. Atomic like the
 /// rolling mean: an overflowing window sum errors the whole call.
+///
+/// Work budget: each window is aggregated from its own samples, so
+/// the dominant cost is the sum of window sizes. That sum is computed
+/// first with an `O(n)` two-pointer scan (the trailing-window lower
+/// bound only moves forward) and rejected with `TooMuchWork` when it
+/// exceeds `MAX_ROLLING_FEATURE_WINDOW_SAMPLES` — before any window
+/// statistic runs. The same scan replaces the per-anchor binary
+/// search in the computation loop below.
 fn compute_rolling_features(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -2424,45 +2645,214 @@ fn compute_rolling_features(
         return Err(SeriesError::InvalidRollingWindow { window_ms });
     }
     let entries = checked_feature_entries(values.len(), 7)?;
+    // Work pre-scan: total window samples over all anchors, in `u128`,
+    // with the monotonic lower-bound pointer of the §7 window.
+    let window = i128::from(window_ms);
+    let mut lo = 0_usize;
+    let mut total_window_samples: u128 = 0;
+    for (index, &anchor) in timestamps_ms.iter().enumerate() {
+        let lower_bound = i128::from(anchor) - window;
+        while lo < index && i128::from(timestamps_ms[lo]) <= lower_bound {
+            lo += 1;
+        }
+        total_window_samples += (index + 1 - lo) as u128;
+    }
+    checked_work(
+        "rolling_features_series",
+        total_window_samples,
+        MAX_ROLLING_FEATURE_WINDOW_SAMPLES,
+    )?;
     let mut output = Vec::with_capacity(entries);
-    for index in 0..timestamps_ms.len() {
-        let (lo, hi) = trailing_window_range(timestamps_ms, index, window_ms)?;
+    lo = 0;
+    for (index, &anchor) in timestamps_ms.iter().enumerate() {
+        let lower_bound = i128::from(anchor) - window;
+        while lo < index && i128::from(timestamps_ms[lo]) <= lower_bound {
+            lo += 1;
+        }
+        let hi = index + 1;
         let window_timestamps = timestamps_ms
             .get(lo..hi)
             .ok_or(SeriesError::ArithmeticOverflow)?;
         let window_values = values.get(lo..hi).ok_or(SeriesError::ArithmeticOverflow)?;
-        let mean = mean_from_sum(finite_sum(window_values)?, window_values.len())?;
-        let std = compute_population_moments(window_values)?.std;
+        // `params` carries this window's raw sum/min/max from its
+        // first pass; `mean_from_sum` finite-checks the sum exactly
+        // as the rolling-mean overflow path always has.
+        let params = window_centred_params(window_values)?;
+        let mean = mean_from_sum(params.sum, window_values.len())?;
+        let (std, autocorrelation) =
+            rolling_window_std_and_autocorrelation(window_values, &params)?;
         output.push(mean);
         output.push(std);
-        output.push(min_value(window_values)?);
-        output.push(max_value(window_values)?);
+        output.push(params.min);
+        output.push(params.max);
         output.push(median_value(window_values)?);
-        output.push(rolling_window_slope(window_timestamps, window_values)?);
-        output.push(rolling_window_autocorrelation(window_values)?);
+        output.push(rolling_window_slope(
+            window_timestamps,
+            window_values,
+            &params,
+        )?);
+        output.push(autocorrelation);
     }
     Ok(output)
 }
 
-/// Dominant non-DC periodogram bin of the centred series:
-/// `P_k = |sum_t c_t exp(-2 pi i k t / n)|^2` for
-/// `k = 1..=floor(n/2)` on the centred series `c` (raw power, no
-/// normalisation — the NumPy/SciPy `rfft` scaling). The dominant bin
-/// maximises `P_k` with ties to the smallest `k`; the period is
-/// `n / k` observations and the frequency `k / n` cycles/observation
-/// (observation-order semantics, §10.1; no cadence is inferred).
-/// The DFT is computed directly on the centred/scaled series and the
-/// power rescaled by the squared scale factor.
-fn compute_dominant_fft(timestamps_ms: &[i64], values: &[f64]) -> Result<DominantFft, SeriesError> {
-    validate_series(timestamps_ms, values)?;
-    let n = values.len();
-    if n < 2 {
-        return Err(SeriesError::InsufficientSamples {
-            required: 2,
-            actual: n,
-        });
+/// Minimal complex number for the Bluestein FFT below (private; the
+/// public surface stays flat `f64` arrays).
+#[derive(Debug, Clone, Copy)]
+struct Complex {
+    re: f64,
+    im: f64,
+}
+
+impl Complex {
+    const ZERO: Self = Self { re: 0.0, im: 0.0 };
+    const ONE: Self = Self { re: 1.0, im: 0.0 };
+
+    fn mul(self, other: Self) -> Self {
+        Self {
+            re: self.re * other.re - self.im * other.im,
+            im: self.re * other.im + self.im * other.re,
+        }
     }
-    let (centred, scale) = centred_scaled_with_scale(values)?;
+}
+
+/// Iterative radix-2 FFT for power-of-two lengths (forward sign
+/// `exp(-2 pi i ...)`; `invert` uses the conjugate sign and divides
+/// by `n`). Internal invariant errors are `ArithmeticOverflow`, never
+/// panics; callers only pass power-of-two sizes they construct.
+fn fft_pow2(data: &mut [Complex], invert: bool) -> Result<(), SeriesError> {
+    let n = data.len();
+    if n == 0 || (n & (n - 1)) != 0 {
+        return Err(SeriesError::ArithmeticOverflow);
+    }
+    // Bit-reversal permutation.
+    let mut reversed = 0_usize;
+    for index in 1..n {
+        let mut bit = n >> 1;
+        while bit != 0 && (reversed & bit) != 0 {
+            reversed ^= bit;
+            bit >>= 1;
+        }
+        reversed ^= bit;
+        if index < reversed {
+            data.swap(index, reversed);
+        }
+    }
+    let sign = if invert { 1.0 } else { -1.0 };
+    let mut len = 2_usize;
+    while len <= n {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "FFT length is a power of two bounded by the input cap, far below 2^53"
+        )]
+        let angle = sign * 2.0 * core::f64::consts::PI / len as f64;
+        let wlen = Complex {
+            re: angle.cos(),
+            im: angle.sin(),
+        };
+        let half = len / 2;
+        let mut base = 0_usize;
+        while base < n {
+            let mut w = Complex::ONE;
+            for offset in 0..half {
+                let u = data[base + offset];
+                let v = data[base + offset + half].mul(w);
+                data[base + offset] = Complex {
+                    re: u.re + v.re,
+                    im: u.im + v.im,
+                };
+                data[base + offset + half] = Complex {
+                    re: u.re - v.re,
+                    im: u.im - v.im,
+                };
+                w = w.mul(wlen);
+            }
+            base += len;
+        }
+        len = len.checked_shl(1).ok_or(SeriesError::ArithmeticOverflow)?;
+    }
+    if invert {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "FFT length is a power of two bounded by the input cap, far below 2^53"
+        )]
+        let divisor = n as f64;
+        for entry in data.iter_mut() {
+            entry.re /= divisor;
+            entry.im /= divisor;
+        }
+    }
+    Ok(())
+}
+
+/// Bluestein chirp factor `exp(sign * pi * i * index^2 / n)` with the
+/// exponent reduced modulo `2n` (exact integer arithmetic) so the
+/// trig argument stays in `(-2 pi, 2 pi]`.
+fn bluestein_chirp(index: usize, n: usize, sign: f64) -> Complex {
+    let steps = (index as u128 * index as u128) % (2_u128 * n as u128);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "reduced chirp steps and n are far below 2^53 for inputs under the FFT cap"
+    )]
+    let angle = sign * core::f64::consts::PI * steps as f64 / n as f64;
+    let (sin, cos) = angle.sin_cos();
+    Complex { re: cos, im: sin }
+}
+
+/// Full DFT `X_k = sum_t c_t exp(-2 pi i k t / n)` for arbitrary `n`
+/// via Bluestein's convolution reduction: with
+/// `k t = (k^2 + t^2 - (k-t)^2) / 2` the DFT becomes the chirp
+/// `exp(-pi i k^2 / n)` times a convolution of
+/// `c_t exp(-pi i t^2 / n)` with the symmetric chirp
+/// `exp(pi i j^2 / n)`, evaluated as one power-of-two circular
+/// convolution of size `>= 2n - 1`. Mathematically the same DFT the
+/// direct path computes — same raw (unnormalised) scaling — at
+/// `O(n log n)` instead of `O(n^2)`.
+fn fft_power_spectrum(centred: &[f64]) -> Result<Vec<Complex>, SeriesError> {
+    let n = centred.len();
+    if n == 0 {
+        return Err(SeriesError::EmptyInput);
+    }
+    let needed = 2_usize
+        .checked_mul(n)
+        .and_then(|double| double.checked_sub(1))
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let mut size = 1_usize;
+    while size < needed {
+        size = size.checked_shl(1).ok_or(SeriesError::ArithmeticOverflow)?;
+    }
+    let mut fa = vec![Complex::ZERO; size];
+    for (t, &value) in centred.iter().enumerate() {
+        fa[t] = Complex { re: value, im: 0.0 }.mul(bluestein_chirp(t, n, -1.0));
+    }
+    // Wrapped symmetric chirp: fb[j] = fb[size-j] = exp(+pi i j^2/n).
+    let mut fb = vec![Complex::ZERO; size];
+    fb[0] = Complex::ONE;
+    for j in 1..n {
+        let chirp = bluestein_chirp(j, n, 1.0);
+        fb[j] = chirp;
+        fb[size - j] = chirp;
+    }
+    fft_pow2(&mut fa, false)?;
+    fft_pow2(&mut fb, false)?;
+    for (a, b) in fa.iter_mut().zip(&fb) {
+        *a = a.mul(*b);
+    }
+    fft_pow2(&mut fa, true)?;
+    let mut spectrum = Vec::with_capacity(n);
+    for (k, entry) in fa.iter().take(n).enumerate() {
+        spectrum.push(entry.mul(bluestein_chirp(k, n, -1.0)));
+    }
+    Ok(spectrum)
+}
+
+/// Dominant non-DC bin by the direct `O(n^2)` DFT — the historical
+/// computation, kept verbatim for `n <= FFT_DIRECT_MAX_POINTS` so
+/// small-series results (including exact ties) are bit-identical.
+/// Returns `(bin, scaled power)` with the same strict-`>` smallest
+/// bin tie-break as the FFT path.
+fn dominant_bin_direct(centred: &[f64]) -> Result<(usize, f64), SeriesError> {
+    let n = centred.len();
     #[allow(
         clippy::cast_precision_loss,
         reason = "slice-derived counts are far below 2^53 for any series that fits in memory here"
@@ -2493,6 +2883,65 @@ fn compute_dominant_fft(timestamps_ms: &[i64], values: &[f64]) -> Result<Dominan
         }
     }
     let power_scaled = best_power_scaled.ok_or(SeriesError::ArithmeticOverflow)?;
+    Ok((best_bin, power_scaled))
+}
+
+/// Dominant non-DC periodogram bin of the centred series:
+/// `P_k = |sum_t c_t exp(-2 pi i k t / n)|^2` for
+/// `k = 1..=floor(n/2)` on the centred series `c` (raw power, no
+/// normalisation — the NumPy/SciPy `rfft` scaling). The dominant bin
+/// maximises `P_k` with ties to the smallest `k`; the period is
+/// `n / k` observations and the frequency `k / n` cycles/observation
+/// (observation-order semantics, §10.1; no cadence is inferred).
+/// Small inputs use the direct DFT; larger ones use the Bluestein
+/// FFT (`fft_power_spectrum`) computing the same DFT in
+/// `O(n log n)` (powers within 1e-9 relative count as ties there,
+/// guarding exact mathematical ties against rounding noise).
+/// Powers are computed on the centred/scaled series
+/// and rescaled by the squared scale factor. Inputs beyond
+/// `MAX_FFT_POINTS` samples are rejected (`TooMuchWork`) before the
+/// centred copy is allocated.
+fn compute_dominant_fft(timestamps_ms: &[i64], values: &[f64]) -> Result<DominantFft, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let n = values.len();
+    if n < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: n,
+        });
+    }
+    checked_work("dominant_fft_series", n as u128, MAX_FFT_POINTS)?;
+    let (centred, scale) = centred_scaled_with_scale(values)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "slice-derived counts are far below 2^53 for any series that fits in memory here"
+    )]
+    let count = n as f64;
+    let (best_bin, power_scaled) = if n <= FFT_DIRECT_MAX_POINTS {
+        dominant_bin_direct(&centred)?
+    } else {
+        let spectrum = fft_power_spectrum(&centred)?;
+        let mut best_bin = 1_usize;
+        let mut best_power_scaled: Option<f64> = None;
+        for (bin, entry) in spectrum.iter().enumerate().skip(1).take(n / 2) {
+            let power_scaled = finite_checked(entry.re * entry.re + entry.im * entry.im)?;
+            // Tie-break: strict `>` keeps the smallest bin on ties.
+            // On the FFT path, powers within 1e-9 relative of the
+            // incumbent also count as ties — that is the Bluestein
+            // path's rounding-noise level, so an exact mathematical
+            // tie (two equal-amplitude components) still resolves
+            // to the smallest bin instead of whichever bin rounding
+            // happened to inflate. The direct path above needs no
+            // such tolerance and uses strict `>` verbatim.
+            let is_better = best_power_scaled.is_none_or(|best| power_scaled > best + best * 1e-9);
+            if is_better {
+                best_power_scaled = Some(power_scaled);
+                best_bin = bin;
+            }
+        }
+        let power_scaled = best_power_scaled.ok_or(SeriesError::ArithmeticOverflow)?;
+        (best_bin, power_scaled)
+    };
     let magnitude = finite_checked(power_scaled.sqrt() * scale)?;
     let power = finite_checked(magnitude * magnitude)?;
     #[allow(
@@ -2731,11 +3180,18 @@ fn mutual_info_scores(columns: &[Vec<f64>], target: &[f64]) -> Result<Vec<f64>, 
         harmonics.push(harmonic);
     }
     let mut scores = Vec::with_capacity(columns.len());
+    // Reused per-point scratch: the marginal differences `(dx, dy)`
+    // are computed once, the Chebyshev radius is selected from their
+    // maxima, and the strict-`< radius` counts read the stored pairs
+    // back — identical differences/counts to recomputing them, without
+    // the second subtraction pass over every pair.
+    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(rows - 1);
+    let mut distances: Vec<f64> = Vec::with_capacity(rows - 1);
     for column in &jittered_columns {
         let mut nx_harmonic_sum = 0.0_f64;
         let mut ny_harmonic_sum = 0.0_f64;
-        let mut distances: Vec<f64> = Vec::with_capacity(rows - 1);
         for i in 0..rows {
+            pairs.clear();
             distances.clear();
             for j in 0..rows {
                 if j == i {
@@ -2743,6 +3199,7 @@ fn mutual_info_scores(columns: &[Vec<f64>], target: &[f64]) -> Result<Vec<f64>, 
                 }
                 let dx = finite_checked(column[j] - column[i])?.abs();
                 let dy = finite_checked(jittered_target[j] - jittered_target[i])?.abs();
+                pairs.push((dx, dy));
                 distances.push(dx.max(dy));
             }
             // Radius: distance to the 3rd nearest *other* point
@@ -2752,14 +3209,11 @@ fn mutual_info_scores(columns: &[Vec<f64>], target: &[f64]) -> Result<Vec<f64>, 
             let radius = *kth;
             let mut nx = 0_usize;
             let mut ny = 0_usize;
-            for j in 0..rows {
-                if j == i {
-                    continue;
-                }
-                if (column[j] - column[i]).abs() < radius {
+            for &(dx, dy) in &pairs {
+                if dx < radius {
                     nx += 1;
                 }
-                if (jittered_target[j] - jittered_target[i]).abs() < radius {
+                if dy < radius {
                     ny += 1;
                 }
             }
@@ -2789,8 +3243,11 @@ fn mutual_info_scores(columns: &[Vec<f64>], target: &[f64]) -> Result<Vec<f64>, 
 /// ties broken by the lower feature index (absolute correlation is
 /// the criterion for Pearson/Spearman, the score itself for
 /// F/MI). Validation order: matrix shape, finiteness, method string,
-/// sample-count domain (`>= 3` rows, `>= 4` for MI), then per-column
-/// computation (constant columns/targets are `ZeroVariance`).
+/// sample-count domain (`>= 3` rows, `>= 4` for MI), the mutual-info
+/// work budget (`n_features * rows^2` pair visits, `TooMuchWork`),
+/// then per-column computation (constant columns/targets are
+/// `ZeroVariance`). The other methods are linear in the entry count
+/// and carry no work budget beyond the input itself.
 fn compute_feature_selection(
     features: &[f64],
     target: &[f64],
@@ -2829,6 +3286,15 @@ fn compute_feature_selection(
             required,
             actual: rows,
         });
+    }
+    if method == SelectionMethod::MutualInfo {
+        // Brute-force Kraskov estimation visits every ordered pair
+        // per column; bound that product before copying any column.
+        checked_work(
+            "feature_selection_series (mutual_info)",
+            rows as u128 * rows as u128 * ncols as u128,
+            MAX_MUTUAL_INFO_PAIR_VISITS,
+        )?;
     }
     let mut columns: Vec<Vec<f64>> = Vec::with_capacity(ncols);
     for column_index in 0..ncols {
@@ -3091,25 +3557,22 @@ where
     (simplex[best_index].clone(), values[best_index])
 }
 
-/// Sum of squared one-step errors, or `f64::INFINITY` when the fitted
-/// slice does not align or any term overflows (the optimiser's
-/// objective surface: invalid regions are simply very bad, never NaN).
-fn sse_of_fitted(values: &[f64], fitted: &[f64]) -> f64 {
-    if values.len() != fitted.len() {
-        return f64::INFINITY;
-    }
-    let mut total = 0.0_f64;
-    for (&actual, &prediction) in values.iter().zip(fitted) {
-        let error = actual - prediction;
-        if !error.is_finite() {
-            return f64::INFINITY;
-        }
-        total += error * error;
-        if !total.is_finite() {
-            return f64::INFINITY;
-        }
-    }
-    total
+/// Worst-case fit-work budget for one optimised smoother:
+/// `starts * evaluations_per_start * observations` objective sample
+/// visits. Checked against `MAX_FORECAST_FIT_SAMPLE_VISITS` before
+/// any optimisation (actual Nelder-Mead runs usually converge far
+/// below the per-start evaluation caps).
+fn checked_forecast_fit_work(
+    operation: &'static str,
+    starts: &[&[f64]],
+    max_evals_per_start: usize,
+    observations: usize,
+) -> Result<(), SeriesError> {
+    checked_work(
+        operation,
+        starts.len() as u128 * max_evals_per_start as u128 * observations as u128,
+        MAX_FORECAST_FIT_SAMPLE_VISITS,
+    )
 }
 
 /// Multi-start smoothing-parameter optimisation: run Nelder-Mead in
@@ -3187,20 +3650,63 @@ fn compute_seasonal_naive_forecast(
     })
 }
 
+/// SES recursion shared by the collecting runner and the streaming
+/// SSE objective: `on_fitted(index, value, prediction)` observes
+/// each one-step fitted value (the level before `index`) without
+/// necessarily storing it. Returns the final level.
+fn ses_core<F: FnMut(usize, f64, f64)>(
+    values: &[f64],
+    alpha: f64,
+    mut on_fitted: F,
+) -> Result<f64, SeriesError> {
+    let mut level = *values.first().ok_or(SeriesError::EmptyInput)?;
+    for (index, &value) in values.iter().enumerate() {
+        on_fitted(index, value, level);
+        let error = finite_checked(value - level)?;
+        level = finite_checked(level + alpha * error)?;
+    }
+    Ok(level)
+}
+
 /// Simple exponential smoothing recursion at a fixed `alpha`:
 /// the level before the first observation is `y_0`, the one-step
 /// fitted value at `t` is the level before `t`, and the level then
 /// moves `alpha` of the way to `y_t`. Returns the fitted values and
 /// the final level (the constant forecast at every horizon).
 fn ses_run(values: &[f64], alpha: f64) -> Result<(Vec<f64>, f64), SeriesError> {
-    let mut level = *values.first().ok_or(SeriesError::EmptyInput)?;
     let mut fitted = Vec::with_capacity(values.len());
-    for &value in values {
-        fitted.push(level);
-        let error = finite_checked(value - level)?;
-        level = finite_checked(level + alpha * error)?;
-    }
+    let level = ses_core(values, alpha, |_, _, prediction| {
+        fitted.push(prediction);
+    })?;
     Ok((fitted, level))
+}
+
+/// Streaming SES training SSE over `t = 1..n` (the `t = 0` fitted
+/// value is the initial level itself): the same terms, in the same
+/// order, as `sse_of_fitted(&values[1..], &fitted[1..])` on `ses_run`,
+/// but with no fitted-vector allocation per objective evaluation.
+/// Any invalid state/term maps to `f64::INFINITY`, as before.
+fn ses_sse(values: &[f64], alpha: f64) -> f64 {
+    let mut total = 0.0_f64;
+    let mut invalid = false;
+    let result = ses_core(values, alpha, |index, value, prediction| {
+        if index == 0 || invalid {
+            return;
+        }
+        let error = value - prediction;
+        if !error.is_finite() {
+            invalid = true;
+            return;
+        }
+        total += error * error;
+        if !total.is_finite() {
+            invalid = true;
+        }
+    });
+    match result {
+        Ok(_) if !invalid => total,
+        _ => f64::INFINITY,
+    }
 }
 
 /// SES fit with `alpha` optimised for training SSE (deterministic
@@ -3221,11 +3727,15 @@ fn compute_simple_exponential_smoothing_forecast(
         });
     }
     let starts: &[&[f64]] = &[&[0.1], &[0.5], &[0.9]];
-    let objective = |parameters: &[f64]| match ses_run(values, parameters[0]) {
-        Ok((fitted, _)) => sse_of_fitted(&values[1..], &fitted[1..]),
-        Err(_) => f64::INFINITY,
-    };
-    let (parameters, _) = optimise_smoothing_parameters(starts, 500, objective)?;
+    let max_evals_per_start = 500_usize;
+    checked_forecast_fit_work(
+        "simple_exponential_smoothing_forecast_series",
+        starts,
+        max_evals_per_start,
+        values.len(),
+    )?;
+    let objective = |parameters: &[f64]| ses_sse(values, parameters[0]);
+    let (parameters, _) = optimise_smoothing_parameters(starts, max_evals_per_start, objective)?;
     let alpha = parameters[0];
     let (fitted_all, level) = ses_run(values, alpha)?;
     let fitted = fitted_all[1..].to_vec();
@@ -3283,6 +3793,29 @@ fn holt_initial_state(values: &[f64]) -> Result<(f64, f64), SeriesError> {
     Ok((intercept, slope))
 }
 
+/// Holt recursion shared by the collecting runner and the streaming
+/// SSE objective (see `ses_core`): `on_fitted` observes each
+/// prediction `l + b`; returns the final level/trend state.
+fn holt_core<F: FnMut(usize, f64, f64)>(
+    values: &[f64],
+    alpha: f64,
+    beta: f64,
+    initial_level: f64,
+    initial_trend: f64,
+    mut on_fitted: F,
+) -> Result<(f64, f64), SeriesError> {
+    let (mut level, mut trend) = (initial_level, initial_trend);
+    for (index, &value) in values.iter().enumerate() {
+        let prediction = finite_checked(level + trend)?;
+        on_fitted(index, value, prediction);
+        let new_level = finite_checked(alpha * value + (1.0 - alpha) * prediction)?;
+        let new_trend = finite_checked(beta * (new_level - level) + (1.0 - beta) * trend)?;
+        level = new_level;
+        trend = new_trend;
+    }
+    Ok((level, trend))
+}
+
 /// Holt linear-trend recursion at fixed `alpha`/`beta` from the given
 /// initial level/trend state: fitted `l + b`, level moves `alpha`
 /// toward the observation, trend moves `beta` of the level change.
@@ -3294,17 +3827,51 @@ fn holt_run(
     initial_level: f64,
     initial_trend: f64,
 ) -> Result<(Vec<f64>, f64, f64), SeriesError> {
-    let (mut level, mut trend) = (initial_level, initial_trend);
     let mut fitted = Vec::with_capacity(values.len());
-    for &value in values {
-        let prediction = finite_checked(level + trend)?;
-        fitted.push(prediction);
-        let new_level = finite_checked(alpha * value + (1.0 - alpha) * prediction)?;
-        let new_trend = finite_checked(beta * (new_level - level) + (1.0 - beta) * trend)?;
-        level = new_level;
-        trend = new_trend;
-    }
+    let (level, trend) = holt_core(
+        values,
+        alpha,
+        beta,
+        initial_level,
+        initial_trend,
+        |_, _, prediction| {
+            fitted.push(prediction);
+        },
+    )?;
     Ok((fitted, level, trend))
+}
+
+/// Streaming Holt training SSE over `t = 1..n`: identical terms and
+/// order to `sse_of_fitted` on `holt_run`'s fitted slice, without a
+/// fitted-vector allocation per objective evaluation.
+fn holt_sse(values: &[f64], alpha: f64, beta: f64, initial_level: f64, initial_trend: f64) -> f64 {
+    let mut total = 0.0_f64;
+    let mut invalid = false;
+    let result = holt_core(
+        values,
+        alpha,
+        beta,
+        initial_level,
+        initial_trend,
+        |index, value, prediction| {
+            if index == 0 || invalid {
+                return;
+            }
+            let error = value - prediction;
+            if !error.is_finite() {
+                invalid = true;
+                return;
+            }
+            total += error * error;
+            if !total.is_finite() {
+                invalid = true;
+            }
+        },
+    );
+    match result {
+        Ok(_) if !invalid => total,
+        _ => f64::INFINITY,
+    }
 }
 
 /// Holt linear-trend fit with `alpha`/`beta` optimised for training
@@ -3324,19 +3891,25 @@ fn compute_holt_forecast(
             actual: values.len(),
         });
     }
-    let (initial_level, initial_trend) = holt_initial_state(values)?;
     let starts: &[&[f64]] = &[&[0.5, 0.1], &[0.9, 0.5], &[0.1, 0.05], &[0.8, 0.1]];
-    let objective = |parameters: &[f64]| match holt_run(
-        values,
-        parameters[0],
-        parameters[1],
-        initial_level,
-        initial_trend,
-    ) {
-        Ok((fitted, _, _)) => sse_of_fitted(&values[1..], &fitted[1..]),
-        Err(_) => f64::INFINITY,
+    let max_evals_per_start = 1_000_usize;
+    checked_forecast_fit_work(
+        "holt_forecast_series",
+        starts,
+        max_evals_per_start,
+        values.len(),
+    )?;
+    let (initial_level, initial_trend) = holt_initial_state(values)?;
+    let objective = |parameters: &[f64]| {
+        holt_sse(
+            values,
+            parameters[0],
+            parameters[1],
+            initial_level,
+            initial_trend,
+        )
     };
-    let (parameters, _) = optimise_smoothing_parameters(starts, 1_000, objective)?;
+    let (parameters, _) = optimise_smoothing_parameters(starts, max_evals_per_start, objective)?;
     let (fitted_all, level, trend) = holt_run(
         values,
         parameters[0],
@@ -3449,24 +4022,33 @@ fn holt_winters_initial_state(
     })
 }
 
-/// Holt-Winters recursion at fixed smoothing parameters from the
-/// given initial state, additive trend always: additive seasonal
-/// fitted `l + b + s`, multiplicative fitted `(l + b) * s`, with the
-/// corresponding level/trend/seasonal updates. Multiplicative runs
-/// error (`NonFiniteResult`) when a base or seasonal index leaves the
-/// positive domain. Returns fitted values and the final state.
-fn holt_winters_run(
+/// Holt-Winters recursion shared by the collecting runner and the
+/// streaming SSE objective (see `ses_core`): additive trend always;
+/// additive seasonal fitted `l + b + s`, multiplicative fitted
+/// `(l + b) * s`, with the corresponding level/trend/seasonal
+/// updates. `seasonal` is the caller's mutable seasonal-state buffer
+/// (reset to the initial indices by the caller before each run);
+/// `on_fitted(index, value, prediction)` observes each fitted value.
+/// Multiplicative runs error (`NonFiniteResult`) when a base or
+/// seasonal index leaves the positive domain. Returns the final
+/// level/trend state.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the recurrence state is flat scalars by design (mirrors the collecting runner's parameters plus the seasonal buffer/callback)"
+)]
+fn holt_winters_core<F: FnMut(usize, f64, f64)>(
     values: &[f64],
     period: usize,
     model: SeasonalModel,
     alpha: f64,
     beta: f64,
     gamma: f64,
-    initial: &HoltWintersInitialState,
-) -> Result<(Vec<f64>, f64, f64, Vec<f64>), SeriesError> {
-    let (mut level, mut trend) = (initial.level, initial.trend);
-    let mut seasonal = initial.seasonal.clone();
-    let mut fitted = Vec::with_capacity(values.len());
+    initial_level: f64,
+    initial_trend: f64,
+    seasonal: &mut [f64],
+    mut on_fitted: F,
+) -> Result<(f64, f64), SeriesError> {
+    let (mut level, mut trend) = (initial_level, initial_trend);
     for (index, &value) in values.iter().enumerate() {
         let phase = index % period;
         let seasonal_value = *seasonal.get(phase).ok_or(SeriesError::ArithmeticOverflow)?;
@@ -3478,7 +4060,7 @@ fn holt_winters_run(
             SeasonalModel::Additive => finite_checked(base + seasonal_value)?,
             SeasonalModel::Multiplicative => finite_checked(base * seasonal_value)?,
         };
-        fitted.push(prediction);
+        on_fitted(index, value, prediction);
         let new_level = match model {
             SeasonalModel::Additive => {
                 finite_checked(alpha * (value - seasonal_value) + (1.0 - alpha) * base)?
@@ -3516,7 +4098,94 @@ fn holt_winters_run(
         level = new_level;
         trend = new_trend;
     }
+    Ok((level, trend))
+}
+
+/// Holt-Winters recursion at fixed smoothing parameters from the
+/// given initial state. Returns fitted values and the final state.
+fn holt_winters_run(
+    values: &[f64],
+    period: usize,
+    model: SeasonalModel,
+    alpha: f64,
+    beta: f64,
+    gamma: f64,
+    initial: &HoltWintersInitialState,
+) -> Result<(Vec<f64>, f64, f64, Vec<f64>), SeriesError> {
+    let mut seasonal = initial.seasonal.clone();
+    let mut fitted = Vec::with_capacity(values.len());
+    let (level, trend) = holt_winters_core(
+        values,
+        period,
+        model,
+        alpha,
+        beta,
+        gamma,
+        initial.level,
+        initial.trend,
+        &mut seasonal,
+        |_, _, prediction| {
+            fitted.push(prediction);
+        },
+    )?;
     Ok((fitted, level, trend, seasonal))
+}
+
+/// Streaming Holt-Winters training SSE over all observations:
+/// identical terms and order to `sse_of_fitted` on `holt_winters_run`
+/// output, without a fitted-vector allocation per objective
+/// evaluation. `seasonal_scratch` is reset from `initial.seasonal`
+/// in place (its allocation is reused across evaluations; callers
+/// keep it behind a `RefCell` because objectives are `Fn`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the collecting runner's parameters plus the reused seasonal scratch buffer"
+)]
+fn holt_winters_sse(
+    values: &[f64],
+    period: usize,
+    model: SeasonalModel,
+    alpha: f64,
+    beta: f64,
+    gamma: f64,
+    initial: &HoltWintersInitialState,
+    seasonal_scratch: &mut Vec<f64>,
+) -> f64 {
+    if seasonal_scratch.len() != initial.seasonal.len() {
+        seasonal_scratch.resize(initial.seasonal.len(), 0.0);
+    }
+    seasonal_scratch.copy_from_slice(&initial.seasonal);
+    let mut total = 0.0_f64;
+    let mut invalid = false;
+    let result = holt_winters_core(
+        values,
+        period,
+        model,
+        alpha,
+        beta,
+        gamma,
+        initial.level,
+        initial.trend,
+        seasonal_scratch,
+        |_, value, prediction| {
+            if invalid {
+                return;
+            }
+            let error = value - prediction;
+            if !error.is_finite() {
+                invalid = true;
+                return;
+            }
+            total += error * error;
+            if !total.is_finite() {
+                invalid = true;
+            }
+        },
+    );
+    match result {
+        Ok(_) if !invalid => total,
+        _ => f64::INFINITY,
+    }
 }
 
 /// Holt-Winters fit (additive trend; additive or multiplicative
@@ -3550,26 +4219,38 @@ fn compute_holt_winters_forecast(
             }
         }
     }
-    let initial = holt_winters_initial_state(values, period_usize, model)?;
     let starts: &[&[f64]] = &[
         &[0.5, 0.1, 0.1],
         &[0.1, 0.1, 0.5],
         &[0.9, 0.3, 0.1],
         &[0.3, 0.05, 0.3],
     ];
-    let objective = |parameters: &[f64]| match holt_winters_run(
-        values,
-        period_usize,
-        model,
-        parameters[0],
-        parameters[1],
-        parameters[2],
-        &initial,
-    ) {
-        Ok((fitted, _, _, _)) => sse_of_fitted(values, &fitted),
-        Err(_) => f64::INFINITY,
+    let max_evals_per_start = 2_000_usize;
+    checked_forecast_fit_work(
+        "holt_winters_forecast_series",
+        starts,
+        max_evals_per_start,
+        values.len(),
+    )?;
+    let initial = holt_winters_initial_state(values, period_usize, model)?;
+    // Reused seasonal scratch for the streaming objective: reset in
+    // place per evaluation, so no fitted/seasonal allocation is made
+    // per objective call.
+    let seasonal_scratch = std::cell::RefCell::new(initial.seasonal.clone());
+    let objective = |parameters: &[f64]| {
+        let mut seasonal = seasonal_scratch.borrow_mut();
+        holt_winters_sse(
+            values,
+            period_usize,
+            model,
+            parameters[0],
+            parameters[1],
+            parameters[2],
+            &initial,
+            &mut seasonal,
+        )
     };
-    let (parameters, _) = optimise_smoothing_parameters(starts, 2_000, objective)?;
+    let (parameters, _) = optimise_smoothing_parameters(starts, max_evals_per_start, objective)?;
     let (fitted, level, trend, seasonal) = holt_winters_run(
         values,
         period_usize,
@@ -4091,6 +4772,8 @@ pub fn differenced_series(
 /// `adjusted=False` autocorrelation of the window in observation
 /// order (0 for < 2 samples or constant windows). Features use the
 /// anchor sample, so they target a strictly later sample (§10.2).
+/// Work budget: total window samples over all anchors must be at
+/// most 16,000,000, checked before any window is evaluated.
 /// Python reference: explicit NumPy rolling rows (generator) /
 /// pandas rolling aggregates + `numpy.polyfit` slopes + per-window
 /// statsmodels ACF (pytest recomputation).
@@ -4110,7 +4793,10 @@ pub fn rolling_features_series(
 /// largest raw periodogram power over non-DC bins `1..=floor(n/2)`
 /// (ties to the smallest bin), its period `n/bin` in observations,
 /// and its frequency `bin/n` cycles per observation. Periods count
-/// observations; no cadence is inferred from timestamps. Python
+/// observations; no cadence is inferred from timestamps. Above
+/// 1,024 samples the DFT is a Bluestein FFT (same scaling and
+/// tie-break); inputs over 1,000,000 samples error before
+/// allocating. Python
 /// reference: `numpy.fft.rfft` raw power (generator) / `scipy.fft.rfft`
 /// (pytest recomputation).
 #[wasm_bindgen]
@@ -4144,7 +4830,9 @@ pub fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<
 /// scores in feature order (signed for correlations), ranking
 /// best-first by descending criterion (absolute correlation, else
 /// the score) with exact ties broken by the lower feature index —
-/// SelectKBest top-k is the ranking prefix.
+/// SelectKBest top-k is the ranking prefix. The `"mutual_info"`
+/// method is budgeted at 40,000,000 pair visits
+/// (`n_features * rows^2`), checked before scoring.
 #[wasm_bindgen]
 pub fn feature_selection_series(
     features: &[f64],
@@ -4201,6 +4889,8 @@ pub fn seasonal_naive_forecast_series(
 /// and the metrics cover `t = 1..n-1` (see `seasonal_naive_forecast_series`
 /// for the flat layout and leakage rules; §10.3 documents the
 /// optimisation/initialisation differences from statsmodels).
+/// Fit-work budget: at most 26,666 observations (3 starts × 500
+/// evaluations × n <= 40,000,000), checked before optimising.
 /// Python reference: statsmodels
 /// `ExponentialSmoothing(initialization_method="heuristic").fit(optimized=True)`,
 /// compared at per-case 6% (forecasts) / 15% (metrics) relative tolerances.
@@ -4222,7 +4912,9 @@ pub fn simple_exponential_smoothing_forecast_series(
 /// `horizon: number`. Returns `[forecasts (horizon), mae, rmse,
 /// mape]`: step `h` is `level + h * trend` (undamped), and the
 /// metrics cover `t = 1..n-1` (§10.3 documents the initialisation
-/// and optimisation differences from statsmodels). Python reference:
+/// and optimisation differences from statsmodels). Fit-work budget:
+/// at most 10,000 observations (4 starts × 1,000 evaluations × n <=
+/// 40,000,000), checked before optimising. Python reference:
 /// statsmodels `ExponentialSmoothing` with heuristic initialisation
 /// (per-case 6% / 15% relative tolerances).
 #[wasm_bindgen]
@@ -4246,6 +4938,8 @@ pub fn holt_forecast_series(
 /// strictly positive values). Returns `[forecasts (horizon), mae,
 /// rmse, mape]` with metrics over all training observations
 /// (`t = 0..n-1`; §10.3 documents the differences from statsmodels).
+/// Fit-work budget: at most 5,000 observations (4 starts × 2,000
+/// evaluations × n <= 40,000,000), checked before optimising.
 /// Python reference: statsmodels `ExponentialSmoothing` with
 /// heuristic initialisation (per-case 6% / 15% relative tolerances).
 #[wasm_bindgen]
@@ -4882,6 +5576,26 @@ mod tests {
                 &format!("{context}[{index}]"),
             );
         }
+    }
+
+    /// Reference SSE over a collecting runner's fitted slice (test
+    /// only): the streaming objectives must reproduce this exactly.
+    fn sse_of_fitted(values: &[f64], fitted: &[f64]) -> f64 {
+        if values.len() != fitted.len() {
+            return f64::INFINITY;
+        }
+        let mut total = 0.0_f64;
+        for (&actual, &prediction) in values.iter().zip(fitted) {
+            let error = actual - prediction;
+            if !error.is_finite() {
+                return f64::INFINITY;
+            }
+            total += error * error;
+            if !total.is_finite() {
+                return f64::INFINITY;
+            }
+        }
+        total
     }
 
     #[test]
@@ -5595,6 +6309,268 @@ mod tests {
             compute_dominant_fft(&[0, 1], &[1.0, f64::NAN]),
             Err(SeriesError::NonFiniteValue { index: 1 })
         );
+    }
+
+    #[test]
+    fn fft_spectrum_matches_direct_dft_for_arbitrary_lengths() {
+        // Bluestein path vs the direct DFT definition, across
+        // prime/composite/odd lengths (the FFT path is only used
+        // above FFT_DIRECT_MAX_POINTS in production, but the
+        // spectrum helper itself must be correct for every n).
+        for n in [2_usize, 3, 4, 5, 17, 100, 101, 257] {
+            let centred: Vec<f64> = (0..n)
+                .map(|i| (((i * 37) % 11) as f64) - 5.0 + (i as f64) * 0.001)
+                .collect();
+            let spectrum = fft_power_spectrum(&centred).unwrap();
+            assert_eq!(spectrum.len(), n, "spectrum length n={n}");
+            for (bin, entry) in spectrum.iter().enumerate() {
+                let count = n as f64;
+                let (mut real, mut imag) = (0.0_f64, 0.0_f64);
+                for (t, &value) in centred.iter().enumerate() {
+                    let steps = (bin as u128 * t as u128) % n as u128;
+                    #[allow(clippy::cast_precision_loss)]
+                    let angle = 2.0 * core::f64::consts::PI * steps as f64 / count;
+                    let (sin, cos) = angle.sin_cos();
+                    real += value * cos;
+                    imag -= value * sin;
+                }
+                assert_close(entry.re, real, 1e-9, "fft real part");
+                assert_close(entry.im, imag, 1e-9, "fft imag part");
+            }
+        }
+    }
+
+    #[test]
+    fn dominant_fft_large_inputs_use_fft_path_with_known_bins() {
+        // n = 10,000 (composite, FFT path): period-4 pattern, bin
+        // 2500, raw power (n/2)^2 for unit-amplitude cosine.
+        let n = 10_000_usize;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let pattern = [1.0, 0.0, -1.0, 0.0];
+        let cosine: Vec<f64> = (0..n).map(|i| pattern[i % 4]).collect();
+        let dominant = compute_dominant_fft(&timestamps, &cosine).unwrap();
+        assert_eq!(dominant.bin_index, 2_500);
+        assert_close(dominant.period_samples, 4.0, 1e-9, "fft period n=10000");
+        assert_close(dominant.power, 25_000_000.0, 1e-9, "fft power n=10000");
+        // n = 10,007 (prime, FFT path): 137 whole cycles, bin 137.
+        let n = 10_007_usize;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        #[allow(clippy::cast_precision_loss)]
+        let count = n as f64;
+        let wave: Vec<f64> = (0..n)
+            .map(|t| (2.0 * core::f64::consts::PI * 137.0 * t as f64 / count).cos())
+            .collect();
+        let dominant = compute_dominant_fft(&timestamps, &wave).unwrap();
+        assert_eq!(dominant.bin_index, 137);
+        assert_close(
+            dominant.power,
+            (count / 2.0) * (count / 2.0),
+            1e-6,
+            "fft power prime",
+        );
+    }
+
+    #[test]
+    fn dominant_fft_large_tie_breaks_to_smallest_bin() {
+        // Two equal-amplitude components (bins 1000 and 2000 at
+        // n=10,000) tie mathematically; the FFT path must keep the
+        // smallest bin despite convolution rounding noise.
+        let n = 10_000_usize;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        #[allow(clippy::cast_precision_loss)]
+        let count = n as f64;
+        let wave: Vec<f64> = (0..n)
+            .map(|t| {
+                #[allow(clippy::cast_precision_loss)]
+                let step = t as f64;
+                (2.0 * core::f64::consts::PI * 1_000.0 * step / count).cos()
+                    + (2.0 * core::f64::consts::PI * 2_000.0 * step / count).cos()
+            })
+            .collect();
+        let dominant = compute_dominant_fft(&timestamps, &wave).unwrap();
+        assert_eq!(dominant.bin_index, 1_000);
+        assert_close(dominant.period_samples, 10.0, 1e-9, "fft tie period");
+        assert_close(dominant.power, 25_000_000.0, 1e-6, "fft tie power");
+    }
+
+    #[test]
+    fn dominant_fft_rejects_inputs_over_point_cap() {
+        let n = MAX_FFT_POINTS + 1;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..n).map(|i| (i % 2) as f64).collect();
+        let error = compute_dominant_fft(&timestamps, &values).unwrap_err();
+        assert_eq!(
+            error,
+            SeriesError::TooMuchWork {
+                operation: "dominant_fft_series",
+                work: n as u128,
+                limit: MAX_FFT_POINTS,
+            }
+        );
+        let message = error.to_string();
+        assert!(message.contains("dominant_fft_series"), "{message}");
+        assert!(message.contains(&MAX_FFT_POINTS.to_string()), "{message}");
+    }
+
+    #[test]
+    fn median_value_matches_sorted_definition() {
+        for n in 1..=40_usize {
+            let values: Vec<f64> = (0..n).map(|i| (((i * 29) % 7) as f64) - 3.0).collect();
+            let mut sorted = values.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let middle = n / 2;
+            let expected = if n % 2 == 1 {
+                sorted[middle]
+            } else {
+                sorted[middle - 1] / 2.0 + sorted[middle] / 2.0
+            };
+            assert_eq!(median_value(&values).unwrap(), expected, "median n={n}");
+        }
+        assert_eq!(median_value(&[]), Err(SeriesError::EmptyInput));
+    }
+
+    #[test]
+    fn rolling_features_reject_window_samples_over_budget() {
+        // Full-length window over n=6000: sum of window sizes is
+        // 6000*6001/2 = 18,003,000 > the budget; the pre-scan must
+        // reject with the exact total before any statistic runs.
+        let n = 6_000_usize;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+        let error = compute_rolling_features(&timestamps, &values, i64::MAX / 2).unwrap_err();
+        assert_eq!(
+            error,
+            SeriesError::TooMuchWork {
+                operation: "rolling_features_series",
+                work: 18_003_000,
+                limit: MAX_ROLLING_FEATURE_WINDOW_SAMPLES,
+            }
+        );
+        assert!(error.to_string().contains("rolling_features_series"));
+    }
+
+    #[test]
+    fn mutual_info_rejects_pair_visits_over_budget() {
+        // 5000 rows x 2 features = 50,000,000 pair visits > budget.
+        let rows = 5_000_usize;
+        let mut features = Vec::with_capacity(rows * 2);
+        let mut target = Vec::with_capacity(rows);
+        for i in 0..rows {
+            features.push(((i % 89) as f64) * 0.02);
+            features.push(((i % 53) as f64) * 0.03 + 1.0);
+            target.push(((i % 97) as f64) * 0.01);
+        }
+        let error = compute_feature_selection(&features, &target, 2, "mutual_info").unwrap_err();
+        assert_eq!(
+            error,
+            SeriesError::TooMuchWork {
+                operation: "feature_selection_series (mutual_info)",
+                work: 50_000_000,
+                limit: MAX_MUTUAL_INFO_PAIR_VISITS,
+            }
+        );
+    }
+
+    #[test]
+    fn optimised_smoothers_reject_fit_work_over_budget() {
+        // n chosen from the budget constant so each model's
+        // worst-case starts*evals*n product just exceeds it.
+        let ses_n = MAX_FORECAST_FIT_SAMPLE_VISITS / (3 * 500) + 1;
+        let timestamps: Vec<i64> = (0..ses_n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..ses_n).map(|i| 10.0 + (i % 7) as f64).collect();
+        assert_eq!(
+            compute_simple_exponential_smoothing_forecast(&timestamps, &values, 2),
+            Err(SeriesError::TooMuchWork {
+                operation: "simple_exponential_smoothing_forecast_series",
+                work: ses_n as u128 * 3 * 500,
+                limit: MAX_FORECAST_FIT_SAMPLE_VISITS,
+            })
+        );
+        let holt_n = MAX_FORECAST_FIT_SAMPLE_VISITS / (4 * 1_000) + 1;
+        let timestamps: Vec<i64> = (0..holt_n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..holt_n).map(|i| 10.0 + (i % 7) as f64).collect();
+        assert_eq!(
+            compute_holt_forecast(&timestamps, &values, 2),
+            Err(SeriesError::TooMuchWork {
+                operation: "holt_forecast_series",
+                work: holt_n as u128 * 4 * 1_000,
+                limit: MAX_FORECAST_FIT_SAMPLE_VISITS,
+            })
+        );
+        let hw_n = MAX_FORECAST_FIT_SAMPLE_VISITS / (4 * 2_000) + 1;
+        let timestamps: Vec<i64> = (0..hw_n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..hw_n).map(|i| 10.0 + (i % 7) as f64).collect();
+        assert_eq!(
+            compute_holt_winters_forecast(&timestamps, &values, 12, 2, "additive"),
+            Err(SeriesError::TooMuchWork {
+                operation: "holt_winters_forecast_series",
+                work: hw_n as u128 * 4 * 2_000,
+                limit: MAX_FORECAST_FIT_SAMPLE_VISITS,
+            })
+        );
+    }
+
+    #[test]
+    fn streaming_sse_matches_collecting_runners() {
+        // The allocation-free objectives must reproduce the
+        // collecting runners' SSE (same terms, same order) for every
+        // parameter point, including a reused Holt-Winters scratch
+        // buffer carrying the previous run's seasonal state.
+        let values: Vec<f64> = (0..40)
+            .map(|i| 20.0 + (i as f64 * 0.37).sin() * 3.0 + (i % 5) as f64)
+            .collect();
+        for alpha in [0.0_f64, 0.3, 1.0] {
+            let (fitted, _) = ses_run(&values, alpha).unwrap();
+            let expected = sse_of_fitted(&values[1..], &fitted[1..]);
+            assert_close(
+                ses_sse(&values, alpha),
+                expected,
+                1e-12,
+                "ses streaming sse",
+            );
+        }
+        let (initial_level, initial_trend) = holt_initial_state(&values).unwrap();
+        for (alpha, beta) in [(0.0_f64, 0.0_f64), (0.4, 0.2), (1.0, 1.0)] {
+            let (fitted, _, _) =
+                holt_run(&values, alpha, beta, initial_level, initial_trend).unwrap();
+            let expected = sse_of_fitted(&values[1..], &fitted[1..]);
+            assert_close(
+                holt_sse(&values, alpha, beta, initial_level, initial_trend),
+                expected,
+                1e-12,
+                "holt streaming sse",
+            );
+        }
+        for model in [SeasonalModel::Additive, SeasonalModel::Multiplicative] {
+            let initial = holt_winters_initial_state(&values, 12, model).unwrap();
+            let mut scratch: Vec<f64> = Vec::new();
+            for (alpha, beta, gamma) in [
+                (0.2_f64, 0.1_f64, 0.3_f64),
+                (0.9, 0.05, 0.8),
+                (1.0, 1.0, 1.0),
+            ] {
+                let expected =
+                    match holt_winters_run(&values, 12, model, alpha, beta, gamma, &initial) {
+                        Ok((fitted, _, _, _)) => sse_of_fitted(&values, &fitted),
+                        Err(_) => f64::INFINITY,
+                    };
+                let actual = holt_winters_sse(
+                    &values,
+                    12,
+                    model,
+                    alpha,
+                    beta,
+                    gamma,
+                    &initial,
+                    &mut scratch,
+                );
+                if expected.is_infinite() {
+                    assert!(actual.is_infinite(), "hw streaming sse should be infinite");
+                } else {
+                    assert_close(actual, expected, 1e-12, "hw streaming sse");
+                }
+            }
+        }
     }
 
     #[test]
@@ -6596,6 +7572,84 @@ mod wasm_tests {
             feature_selection_series(&[1.0, 2.0], &values, 2, "pearson").unwrap_err(),
         ] {
             assert!(error.as_string().is_some(), "error should be a message");
+        }
+    }
+
+    /// Local scale/timing report for the quadratic-cost exports.
+    ///
+    /// Ignored by default (owner non-goal: no CI bench service); run
+    /// manually with `cargo test --release --locked scale_timing_report
+    /// -- --ignored --nocapture` and read the printed timings. The
+    /// documented limits in `docs/api-reference.md` are calibrated
+    /// from this report, so re-run it after changing a budget.
+    #[test]
+    #[ignore = "local scale timing report; run manually with --ignored --nocapture"]
+    fn scale_timing_report() {
+        use std::time::Instant;
+
+        fn series(n: usize) -> (Vec<i64>, Vec<f64>) {
+            let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+            let values: Vec<f64> = (0..n)
+                .map(|i| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let t = i as f64;
+                    10.0 + (t * 0.017).sin() + ((i % 97) as f64) * 0.01 + (i % 7) as f64 * 0.001
+                })
+                .collect();
+            (timestamps, values)
+        }
+        fn report<T: fmt::Debug>(label: &str, run: impl FnOnce() -> Result<T, SeriesError>) {
+            let start = Instant::now();
+            let outcome = run();
+            let elapsed = start.elapsed();
+            match outcome {
+                Ok(_) => eprintln!("scale_timing {label}: OK in {elapsed:?}"),
+                Err(error) => eprintln!("scale_timing {label}: ERR {error} in {elapsed:?}"),
+            }
+        }
+
+        for n in [1_000_usize, 8_000, 100_007, 262_144] {
+            let (timestamps, values) = series(n);
+            report(&format!("dominant_fft_series n={n}"), || {
+                compute_dominant_fft(&timestamps, &values)
+            });
+        }
+        let (timestamps, values) = series(4_000);
+        report("rolling_features_series n=4000 full-length window", || {
+            compute_rolling_features(&timestamps, &values, i64::MAX / 2)
+        });
+        let (timestamps, values) = series(100_000);
+        report(
+            "rolling_features_series n=100000 window=100 samples (16M budget)",
+            || compute_rolling_features(&timestamps, &values, 100_000),
+        );
+        for rows in [1_600_usize, 4_000] {
+            let (_, target) = series(rows);
+            let mut features = Vec::with_capacity(rows * 2);
+            for i in 0..rows {
+                #[allow(clippy::cast_precision_loss)]
+                let t = i as f64;
+                features.push((t * 0.031).sin() + t * 0.000_1);
+                features.push(((i % 89) as f64) * 0.02 + (t * 0.007).cos());
+            }
+            report(
+                &format!("feature_selection_series mutual_info rows={rows} cols=2"),
+                || compute_feature_selection(&features, &target, 2, "mutual_info"),
+            );
+        }
+        for n in [444_usize, 2_000, 5_000] {
+            let (timestamps, values) = series(n);
+            report(&format!("ses_forecast n={n}"), || {
+                compute_simple_exponential_smoothing_forecast(&timestamps, &values, 4)
+                    .map(|r| r.forecasts.len())
+            });
+            report(&format!("holt_forecast n={n}"), || {
+                compute_holt_forecast(&timestamps, &values, 4).map(|r| r.forecasts.len())
+            });
+            report(&format!("holt_winters_forecast n={n} period=12"), || {
+                compute_holt_winters_forecast(&timestamps, &values, 12, 4, "additive")
+                    .map(|r| r.forecasts.len())
+            });
         }
     }
 }

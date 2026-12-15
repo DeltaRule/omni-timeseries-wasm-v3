@@ -361,6 +361,35 @@ assert.throws(
 );
 console.log("prediction exports threw catchably (horizon/samples/order/non-positive)");
 
+// Work budgets are catchable errors checked before the heavy
+// computation (docs/api-reference.md §2.6): a full-length rolling
+// window over 6,000 samples visits 18,003,000 window samples
+// (> 16,000,000), a 5,000-row x 2-column mutual-information matrix
+// visits 50,000,000 pairs (> 40,000,000), and a 5,001-observation
+// Holt-Winters fit budgets 40,008,000 objective visits
+// (> 40,000,000) — none of them runs the quadratic computation.
+{
+  const bigTs = Array.from({ length: 6000 }, (_, i) => BigInt(i * 1000));
+  const bigVs = Array.from({ length: 6000 }, (_, i) => i % 97);
+  assert.throws(
+    () => rolling_features_series(bigTs, bigVs, 9223372036854775807n),
+    /too much work for rolling_features_series: 18003000 work units requested, limit is 16000000/,
+  );
+  const miFeatures = Array.from({ length: 10000 }, (_, i) => i % 89);
+  const miTarget = Array.from({ length: 5000 }, (_, i) => i % 97);
+  assert.throws(
+    () => feature_selection_series(miFeatures, miTarget, 2, "mutual_info"),
+    /too much work for feature_selection_series \(mutual_info\): 50000000 work units requested, limit is 40000000/,
+  );
+  const hwBigTs = Array.from({ length: 5001 }, (_, i) => BigInt(i * 1000));
+  const hwBigVs = Array.from({ length: 5001 }, (_, i) => 10 + (i % 7));
+  assert.throws(
+    () => holt_winters_forecast_series(hwBigTs, hwBigVs, 12, 2, "additive"),
+    /too much work for holt_winters_forecast_series: 40008000 work units requested, limit is 40000000/,
+  );
+  console.log("work-budgeted exports threw catchably (rolling_features/mutual_info/holt_winters)");
+}
+
 // And execution demonstrably continues after the caught errors.
 assert.equal(placeholder_mean([4.0]), 4);
 console.log("node_placeholder: OK");

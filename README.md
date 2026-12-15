@@ -217,6 +217,12 @@ Contract of the placeholder exports (the data-contract exports implement
   returning `[scores, ranking]` with criterion-descending order and
   ties broken by the lower feature index. Constant columns/targets
   and perfect-correlation F-statistics are errors, never NaN/∞.
+  The super-linear feature exports are bounded (see "Input-size
+  limits and complexity" below): the FFT is a Bluestein `O(n log n)`
+  transform above 1,024 samples (`n <= 1,000,000`), rolling
+  features budget total window samples, and mutual information
+  budgets pair visits — all failing with a catchable `TooMuchWork`
+  error before the heavy computation.
 - Prediction exports (§10.3 of the contract): every forecast export
   returns `[forecasts (horizon), mae, rmse, mape]` fitted on the
   series as given — seasonal-naive repeats the last cycle; SES/Holt/
@@ -234,6 +240,10 @@ Contract of the placeholder exports (the data-contract exports implement
   deviation) rather than exact equality; AR-OLS matches statsmodels
   `AutoReg` exactly and `ARIMA(p,0,0)` by metrics within 0.2% train
   RMSE on the golden splits (see `docs/verification-harness.md`).
+  Optimisation objectives stream their SSE (no fitted-vector
+  allocation per evaluation) and each smoother fit is bounded by a
+  worst-case visit budget (`TooMuchWork` before optimising; see
+  below).
 - Internal types (`SeriesError`, `SeriesSummary`, `Aggregation`,
   `ResampledSeries`, `DescriptiveStats`, `AdfRegression`, `AdfResult`,
   `SeasonalModel`, `SeasonalDecomposition`, `SelectionMethod`,
@@ -266,21 +276,53 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **214,104 bytes** (SHA-256
-`508c1609eb9d21e3395aa014216807348f9f3c92af340d4520bf141b7ef0d8fd`; the
+`time_series_wasm_v3_bg.wasm` is **221,500 bytes** (SHA-256
+`5c35ebb3647cbf5f6a1b62ec5072db50b1a2747c4dc44249924d55c1dc2bf9fe`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
 bytes; the increase to the current figure is the analytics code
 (descriptive moments, ACF/PACF, the ADF QR solve with MacKinnon
 tables, seasonal decomposition), the feature code (lag/rolling
-matrices, direct DFT, Pearson/Spearman/F scores, the Kraskov MI
-estimator with its MT19937 jitter replication), and the prediction
+matrices, direct DFT + Bluestein FFT, Pearson/Spearman/F scores, the
+Kraskov MI estimator with its MT19937 jitter replication), the
+work-budget checks, and the prediction
 code (seasonal-naive, the exponential-smoothing recursions with the
 Nelder-Mead optimiser, and the OLS AR(p) recursions)
 and its error messages in `src/lib.rs`, with still only the single `wasm-bindgen`
 dependency. Re-record this figure (and `DOCKER.md`) whenever the
 exports or pins change.
+
+## Input-size limits and complexity
+
+WASM calls are synchronous and uncancellable, so super-linear
+exports carry deterministic work budgets checked from shape/window
+counts *before* the heavy computation (full table, constants, and
+measured timings: [`docs/api-reference.md`](docs/api-reference.md)
+§2.6; normative rules: [`docs/data-contract.md`](docs/data-contract.md)
+§9). Over-budget calls throw a catchable `TooMuchWork` error naming
+the export — split or downsample the series upstream and retry.
+
+| Export | Complexity | Limit |
+| --- | --- | --- |
+| `dominant_fft_series` | `O(n log n)` Bluestein FFT above 1,024 samples (direct DFT at/below) | `n <= 1,000,000` (`MAX_FFT_POINTS`) |
+| `rolling_features_series` | `O(sum of window sizes)` | total window samples `<= 16,000,000` (`MAX_ROLLING_FEATURE_WINDOW_SAMPLES`) |
+| `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
+| SES/Holt/Holt-Winters fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 |
+| resampled/design/feature/forecast outputs | linear in output | 1,000,000 entries each (`MAX_RESAMPLED_POINTS`, `MAX_DESIGN_ENTRIES`, `MAX_FEATURE_ENTRIES`, `MAX_FORECAST_POINTS`) |
+
+Measured on the development machine at release (2026-12-14,
+indicative): `dominant_fft_series` 2.1 ms native @8,000 (784 ms
+before the FFT) and 80 ms @262,144; `rolling_features_series`
+168 ms native / 334 ms Node WASM @4,000 full-length window (384 ms
+native before), 302 ms Node WASM @100,000 with ~100-sample windows;
+mutual information 27/184 ms native @1,600/4,000 rows × 2 columns.
+Reproduce locally (ignored by default — no CI bench service, by
+owner decision):
+
+```sh
+cargo test --release --locked scale_timing_report -- --ignored --nocapture
+```
 
 ## Browser demo
 
@@ -333,7 +375,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **214,104 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **221,500 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -379,6 +421,7 @@ cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo test --locked generate_parity_report -- --ignored --nocapture   # regenerate docs/parity-report.{json,md}
+cargo test --release --locked scale_timing_report -- --ignored --nocapture   # local scale timings for the work-budgeted exports
 cargo doc --locked --no-deps                                          # rustdoc (see src/lib.rs crate docs)
 wasm-pack test --node
 wasm-pack build --release --locked --target web

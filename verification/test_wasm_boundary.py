@@ -203,5 +203,5 @@ def test_readme_documents_pipelines_and_release_size():
     # Release artefact size is recorded (value itself is re-measured
     # per README instructions, so only its presence/shape is pinned here).
     assert re.search(r"time_series_wasm_v3_bg\.wasm` is \*\*\d[\d,]* bytes\*\*", README)
-    assert "214,104 bytes" in README
+    assert "221,500 bytes" in README
     assert "BigInt64Array" in README
