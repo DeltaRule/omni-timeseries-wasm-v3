@@ -28,15 +28,67 @@ export function attempt<T>(run: () => T): Section<T> {
 
 export interface CleanSeries {
   timestamps: BigInt64Array;
-  /** Primary (first) value column on the cleaned axis. */
+  /**
+   * The value column currently selected for analysis (the first
+   * column by default; see `selectCleanColumn`). `values` always
+   * holds the selected column.
+   */
   values: Float64Array;
-  /** Remaining value columns, aligned with `timestamps`. */
+  /**
+   * Every non-selected value column, in file order, aligned with
+   * `timestamps` (they feed the multi-series showcase runners).
+   */
   extraColumns: { name: string; values: Float64Array }[];
+  /** Names of ALL value columns in file order (at least one). */
+  columnNames: string[];
+  /** Index into `columnNames` of the column held by `values`. */
+  selectedColumnIndex: number;
   notes: string[];
   rawRows: number;
   duplicatesCollapsed: number;
   missingFilledBy: string | null;
   missingCount: number;
+}
+
+/** Every value column of a cleaned series, in file order. */
+export function cleanColumnOptions(
+  clean: CleanSeries,
+): { name: string; values: Float64Array }[] {
+  const options: { name: string; values: Float64Array }[] = [];
+  let extraIndex = 0;
+  clean.columnNames.forEach((name, index) => {
+    if (index === clean.selectedColumnIndex) {
+      options.push({ name, values: clean.values });
+    } else {
+      const extra = clean.extraColumns[extraIndex];
+      extraIndex += 1;
+      options.push({ name: extra?.name ?? name, values: extra?.values ?? clean.values });
+    }
+  });
+  return options;
+}
+
+/**
+ * A view of `clean` analysing value column `index` instead of the
+ * current selection: `values` becomes that column and the
+ * previously selected column joins `extraColumns` (file order), so
+ * both the analysis bundle and the showcase (including the
+ * two-series merge/align runners) run on the chosen column.
+ */
+export function selectCleanColumn(clean: CleanSeries, index: number): CleanSeries {
+  const options = cleanColumnOptions(clean);
+  const chosen = options[index];
+  if (!chosen) {
+    throw new Error(
+      `value column index ${index} out of range (0..${options.length - 1})`,
+    );
+  }
+  return {
+    ...clean,
+    values: chosen.values,
+    extraColumns: options.filter((_, i) => i !== index),
+    selectedColumnIndex: index,
+  };
 }
 
 /** Median consecutive gap (bigint ms); 0n for fewer than two samples. */
@@ -261,6 +313,10 @@ export function cleanSeries(
       name: parsed.columnNames[i + 1] ?? `value${i + 2}`,
       values,
     })),
+    columnNames: parsed.columnNames.map(
+      (name, i) => name || `value${i + 1}`,
+    ),
+    selectedColumnIndex: 0,
     notes,
     rawRows: parsed.rowCount,
     duplicatesCollapsed,
@@ -967,22 +1023,12 @@ export interface AnalysisBundle {
   acf: Section<number[]>;
   pacf: Section<number[]>;
   rollingMean: Section<number[]>;
-  rollingStd: Section<number[]>;
   differenced: Section<number[]>;
-  seasonal: Section<{ period: number; seasonal: number[]; trend: number[]; resid: number[]; offset: number }>;
+  seasonal: Section<{ period: number; seasonal: number[]; trend: number[]; offset: number }>;
   downsampled: Section<{ bucketMs: bigint; bucketStarts: bigint[]; values: number[] }>;
   upsampledLinear: Section<number[]>;
   upsampledNearest: Section<number[]>;
-  /**
-   * Grid timestamps for the two upsample sections above:
-   * `upsampledLinearTimestamps[k] = first + k*step` (the grid this
-   * bundle requested), so upsampled values can be plotted on a dated
-   * axis instead of bare indices. Empty when the section errored.
-   */
-  upsampledLinearTimestamps: bigint[];
-  upsampledNearestTimestamps: bigint[];
   inferredGridResample: Section<number[]>;
-  rollingFeaturesHead: Section<number[][]>;
   features: Section<FeatureRanking>;
   forecast: Section<ForecastOutcome>;
 }
@@ -1093,11 +1139,6 @@ export function runAnalysisBundle(
       ),
     ],
   );
-  const gridFor = (section: Section<number[]>): bigint[] =>
-    section.status === "ok"
-      ? gridStartTimestamps(first, upsampleStep, section.value.length)
-      : [];
-
   return {
     clean,
     period,
@@ -1134,7 +1175,6 @@ export function runAnalysisBundle(
       ],
     ),
     rollingMean: attempt(() => [...wasm.rolling_mean_series(timestamps, values, windowMs)]),
-    rollingStd: attempt(() => [...wasm.rolling_std_series(timestamps, values, windowMs)]),
     differenced: attempt(() => [...wasm.differenced_series(timestamps, values, 1)]),
     seasonal: attempt(() => {
       const raw = [...wasm.seasonal_decompose_series(timestamps, values, effectivePeriod, "additive")];
@@ -1145,7 +1185,6 @@ export function runAnalysisBundle(
         period: effectivePeriod,
         seasonal: raw.slice(0, n),
         trend: raw.slice(n, n + trendCount),
-        resid: raw.slice(n + trendCount, n + 2 * trendCount),
         offset,
       };
     }),
@@ -1163,8 +1202,6 @@ export function runAnalysisBundle(
     }),
     upsampledLinear: upsampledLinearSection,
     upsampledNearest: upsampledNearestSection,
-    upsampledLinearTimestamps: gridFor(upsampledLinearSection),
-    upsampledNearestTimestamps: gridFor(upsampledNearestSection),
     inferredGridResample: attempt(() =>
       [
         ...wasm.resample_onto_inferred_grid_series(
@@ -1177,14 +1214,6 @@ export function runAnalysisBundle(
         ),
       ],
     ),
-    rollingFeaturesHead: attempt(() => {
-      const flat = wasm.rolling_features_series(timestamps, values, windowMs);
-      const rows: number[][] = [];
-      for (let i = 0; i < Math.min(8, n); i += 1) {
-        rows.push([...flat.slice(i * 7, i * 7 + 7)]);
-      }
-      return rows;
-    }),
     features: attempt(() => runFeatureRanking(wasm, timestamps, values, options.method)),
     forecast: attempt(() =>
       runForecastModel(wasm, options.model, timestamps, values, effectivePeriod),

@@ -20,6 +20,28 @@ import {
 } from "@/components/ui/chart";
 import type { ChartSeries } from "@/lib/showcase";
 
+/**
+ * Dash pattern per series index: the primary series is solid and
+ * every other series gets a distinct pattern, so multi-series
+ * charts never differ by colour alone (observed vs rolling mean,
+ * observed/trend/seasonal, original vs filled, trend vs seasonal).
+ * Patterns past the end of the list are generated from the index
+ * (`${2i} ${i}`), which is distinct from every listed pattern and
+ * from every other generated one, so the guarantee has no cutoff.
+ */
+const SERIES_DASH_PATTERNS: readonly string[] = ["6 4", "2 3", "12 3 3 3", "1 3"];
+
+/** `strokeDasharray` for the series at `index` (`dashed` forces one on the primary). */
+export function strokeDasharrayForSeries(index: number, dashed?: boolean): string | undefined {
+  if (index === 0 && !dashed) {
+    return undefined;
+  }
+  if (index === 0) {
+    return SERIES_DASH_PATTERNS[0] as string;
+  }
+  return SERIES_DASH_PATTERNS[index - 1] ?? `${2 * index} ${index}`;
+}
+
 // Full hsl() colours: the --chart-* variables hold raw HSL components
 // (shadcn convention), so a bare var(--chart-1) is not a valid colour.
 const SERIES_COLORS = [
@@ -105,7 +127,7 @@ export function SeriesLineChart({ seriesList }: { seriesList: ChartSeries[] }) {
             type="monotone"
             stroke={`var(--color-s${i})`}
             strokeWidth={2}
-            strokeDasharray={chartSeries.dashed ? "6 4" : undefined}
+            strokeDasharray={strokeDasharrayForSeries(i, chartSeries.dashed)}
             dot={false}
             connectNulls
           />

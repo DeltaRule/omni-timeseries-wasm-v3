@@ -10,10 +10,13 @@
 //
 // The copies are build output (gitignored) regenerated from the
 // canonical fixtures on every build — the fixtures remain the single
-// source of truth and are never duplicated by hand. Node >= 20
+// source of truth and are never duplicated by hand. The generated
+// data directory is cleared before copying, so a renamed/removed
+// fixture cannot leave a stale CSV that Vite would ship forever.
+// Node >= 20
 // standard library only; run by the `predev`/`prebuild` npm hooks and
 // by site/build.sh.
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -48,12 +51,35 @@ export function collectDatasets(fixturesDir = FIXTURES_DIR) {
   return datasets;
 }
 
+/**
+ * Remove every regular file currently in the generated data
+ * directory. The directory is build output regenerated from the
+ * fixtures on every run, so a fixture that was renamed/removed
+ * would otherwise leave its stale CSV behind forever — and Vite
+ * would copy that stale file into every later `dist/` even though
+ * `datasets.json` no longer lists it. Returns the removed names.
+ */
+export function removeStaleDatasets(dataDir) {
+  if (!existsSync(dataDir)) {
+    return [];
+  }
+  const removed = [];
+  for (const name of readdirSync(dataDir).sort()) {
+    rmSync(path.join(dataDir, name), { recursive: true, force: true });
+    removed.push(name);
+  }
+  return removed;
+}
+
 export function prepareData(siteRoot = SITE_ROOT, repoRoot = REPO_ROOT) {
   const fixturesDir = path.join(repoRoot, "verification", "fixtures");
   const publicDir = path.join(siteRoot, "public");
   const dataDir = path.join(publicDir, "data");
-  mkdirSync(dataDir, { recursive: true });
+  // Collect first (fails loudly on a broken fixture set), then
+  // clear stale generated files before copying the current set.
   const datasets = collectDatasets(fixturesDir);
+  mkdirSync(dataDir, { recursive: true });
+  removeStaleDatasets(dataDir);
   for (const dataset of datasets) {
     copyFileSync(
       path.join(fixturesDir, dataset.file),

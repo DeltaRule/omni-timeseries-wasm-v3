@@ -221,6 +221,69 @@ test("parseShowcaseNames ignores registry-looking text in comments", () => {
   assert.deepEqual(parseShowcaseNames(text), ["crate_version"]);
 });
 
+test("findCalledExports is JSX-text aware in .tsx sources", () => {
+  const cases = [
+    // JSX text is not code: a `.name(` there is prose, not a call.
+    ["const el = <p>wasm.foo()</p>;", [], ["foo"]],
+    // An apostrophe in JSX text must not start a phantom string that
+    // hides the genuine call later on the same line.
+    ["const el = <p>don't call wasm.foo() here</p>; wasm.bar();", ["bar"], ["foo"]],
+    // Attribute strings are strings; attribute/children expression
+    // containers are code.
+    [
+      'const el = <div title="wasm.ghost()" data-x={wasm.attr()}>don\'t {wasm.child()}<span>{wasm.nested()}</span></div>; wasm.after();',
+      ["attr", "child", "nested", "after"],
+      ["ghost"],
+    ],
+    // Nested elements, fragments and dotted components.
+    ["const el = <section><p>wasm.ghost()</p>{wasm.real()}<Foo.Bar/></section>;", ["real"], ["ghost"]],
+    ["const el = <>wasm.ghost2(){wasm.frag()}</>;", ["frag"], ["ghost2"]],
+    // JSX returned from a callback, after `(`.
+    ["items.map((x) => (<li key={x.id}>{wasm.item(x)}</li>));", ["item"], []],
+    // A comparison after a value is not JSX, and code after it counts.
+    ["const ok = a < b ? wasm.cond() : wasm.other();", ["cond", "other"], []],
+    ["if (a < b) { wasm.guarded(); }", ["guarded"], []],
+    // Generic parameter lists are not JSX tags.
+    ["const f = <T,>(x: T) => wasm.generic(x);", ["generic"], []],
+    // Self-closing tags pop straight back to code.
+    ["const el = <div><br/>text</div>; wasm.after_br();", ["after_br"], []],
+    // A `>` inside a quoted attribute does not end the tag.
+    ['const el = <div title="a > b">{wasm.x()}</div>;', ["x"], []],
+    // JSX comments are comments; comparisons inside containers are code.
+    ["const el = <p>{/* wasm.ghost() */}text</p>; wasm.y();", ["y"], ["ghost"]],
+    ["const el = <div>{a < b ? wasm.cond() : null}</div>;", ["cond"], []],
+    // Nested JSX inside a container expression.
+    ["const el = <div>{items.map((x) => <span>{wasm.z(x)}</span>)}</div>;", ["z"], []],
+  ];
+  for (const [source, present, absent] of cases) {
+    const called = findCalledExports([source]);
+    for (const name of present) assert.ok(called.has(name), `${name} in: ${source}`);
+    for (const name of absent) assert.ok(!called.has(name), `${name} must not count in: ${source}`);
+  }
+});
+
+test("parseShowcaseNames ignores JSX text but sees expression containers", () => {
+  const text = [
+    'const el = <p>name: "ghost_jsx" don\'t</p>;',
+    'const el2 = <div>{ { name: "real_container" } }</div>;',
+    'export const X = [{ name: "crate_version" }];',
+  ].join("\n");
+  assert.deepEqual(parseShowcaseNames(text), ["real_container", "crate_version"]);
+});
+
+test("the JSX scanner still passes the real site sources (App.tsx et al.)", () => {
+  // Exercised end-to-end by runCheck in the gate itself; here the
+  // point is a type-only/generic-heavy snippet from real code shapes.
+  const called = findCalledExports([
+    "export function f(x: number): string { return x < 3 ? wasm.small() : wasm.big(); }",
+    "const s = useState<number | null>(null); wasm.after_state();",
+  ]);
+  assert.ok(called.has("small"));
+  assert.ok(called.has("big"));
+  assert.ok(called.has("after_state"));
+  assert.ok(!called.has("null"));
+});
+
 test("checkCoverage passes when every export is showcased and called", () => {
   const problems = checkCoverage({
     exports: ["crate_version", "rolling_mean_series"],

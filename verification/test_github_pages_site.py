@@ -336,10 +336,16 @@ def strip_ts_comments(
     """
     out: list[str] = []
     i = 0
-    # Frames: ["code", braces, is_interpolation] or ["template", 0, False].
+    # Frames: ["code", braces, is_interpolation], ["template", 0, False],
+    # ["jsxText", 0, False] or ["jsxTag", 0, False] (JSX children/tag).
     stack: list[list] = [["code", 0, False]]
 
     def emit_template_text(*parts: str) -> None:
+        if not strip_strings and not strip_template_text:
+            out.extend(parts)
+
+    def emit_jsx_text(*parts: str) -> None:
+        # JSX text/tag source behaves like template text.
         if not strip_strings and not strip_template_text:
             out.extend(parts)
 
@@ -377,6 +383,36 @@ def strip_ts_comments(
     def is_ident_char(c: str) -> bool:
         return bool(c) and (is_ident_start(c) or c.isdigit())
 
+    def looks_like_generic_params(src: str, start: int) -> bool:
+        # `<T,>(...) => ...` / `<T>(...) => ...` are type-parameter
+        # lists, not JSX tags (mirrors looksLikeGenericParams).
+        j = start + 1
+        if j >= len(src) or not is_ident_start(src[j]):
+            return False
+        while j < len(src) and is_ident_char(src[j]):
+            j += 1
+        while j < len(src) and src[j].isspace():
+            j += 1
+        if j < len(src) and src[j] == ",":
+            return True
+        if j >= len(src) or src[j] != "(":
+            return False
+        depth = 0
+        while j < len(src):
+            if src[j] == "(":
+                depth += 1
+            elif src[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    break
+            elif src[j] in ("\n", ";"):
+                return False
+            j += 1
+        while j < len(src) and src[j].isspace():
+            j += 1
+        return src.startswith("=>", j)
+
     while i < len(text):
         frame = stack[-1]
         ch = text[i]
@@ -398,6 +434,64 @@ def strip_ts_comments(
                 i += 2
             else:
                 emit_template_text(ch)
+                i += 1
+            continue
+        if frame[0] == "jsxText":
+            # Element children are text except `{...}` containers
+            # and nested tags; quotes/apostrophes here are characters.
+            if ch == "<" and nxt == "/":
+                j = i + 2
+                while j < len(text) and text[j] != ">":
+                    j += 1
+                emit_jsx_text(text[i : min(j + 1, len(text))])
+                i = j + 1 if j < len(text) else j
+                stack.pop()
+                state["last"] = "value"
+            elif ch == "<" and (is_ident_start(nxt) or nxt == ">"):
+                emit_jsx_text(ch)
+                stack.append(["jsxTag", 0, False])
+                state["last"] = "operator"
+                i += 1
+            elif ch == "{":
+                append_code(ch)
+                state["last"] = "operator"
+                stack.append(["code", 1, True])
+                i += 1
+            else:
+                emit_jsx_text(ch)
+                i += 1
+            continue
+        if frame[0] == "jsxTag":
+            # Inside `< ... >`: names are text, quoted attribute
+            # values are strings, `{...}` containers are code.
+            if ch in ('"', "'"):
+                quote = ch
+                j = i + 1
+                while j < len(text) and text[j] != quote and text[j] != "\n":
+                    j += 2 if text[j] == "\\" else 1
+                closed = j < len(text) and text[j] == quote
+                if not strip_strings:
+                    out.append(text[i : j + 1 if closed else j])
+                i = j + 1 if closed else j
+                append_placeholder()
+            elif ch == "{":
+                append_code(ch)
+                state["last"] = "operator"
+                stack.append(["code", 1, True])
+                i += 1
+            elif ch == "/" and nxt == ">":
+                emit_jsx_text("/>")
+                stack.pop()
+                state["last"] = "value"
+                i += 2
+            elif ch == ">":
+                emit_jsx_text(ch)
+                stack.pop()
+                stack.append(["jsxText", 0, False])
+                state["last"] = "value"
+                i += 1
+            else:
+                emit_jsx_text(ch)
                 i += 1
             continue
         # Code frame (top level, or inside a template interpolation).
@@ -460,6 +554,18 @@ def strip_ts_comments(
             stack.append(["template", 0, False])
             i += 1
             state["last"] = "operator"
+        elif (
+            ch == "<"
+            and state["last"] != "value"
+            and (is_ident_start(nxt) or nxt == ">")
+            and not looks_like_generic_params(text, i)
+        ):
+            # JSX element in expression position; a `<` after a
+            # value is a comparison / generic list (else branch).
+            emit_jsx_text(ch)
+            stack.append(["jsxTag", 0, False])
+            state["last"] = "operator"
+            i += 1
         elif ch == "{":
             if frame[2]:
                 frame[1] += 1
@@ -626,6 +732,39 @@ def test_ts_stripping_is_template_interpolation_aware():
     assert parse_showcase_names("export const X = [{ name: 'single_quoted' }];") == [
         "single_quoted"
     ]
+    # JSX text is not code (mirrors the Node gate): `.name(` in JSX
+    # children is prose, an apostrophe there starts no phantom
+    # string, and `{...}` containers / attribute expressions are code.
+    assert find_called_exports(["const el = <p>wasm.foo()</p>;"]) == set()
+    assert find_called_exports(
+        ["const el = <p>don't call wasm.foo() here</p>; wasm.bar();"]
+    ) == {"bar"}
+    assert find_called_exports(
+        [
+            'const el = <div title="wasm.ghost()" data-x={wasm.attr()}>'
+            "don't {wasm.child()}<span>{wasm.nested()}</span></div>; wasm.after();"
+        ]
+    ) == {"attr", "child", "nested", "after"}
+    assert find_called_exports(["const ok = a < b ? wasm.cond() : wasm.other();"]) == {
+        "cond",
+        "other",
+    }
+    assert find_called_exports(["const el = <>wasm.ghost2(){wasm.frag()}</>;"]) == {
+        "frag"
+    }
+    assert parse_showcase_names('const el = <p>name: "ghost_jsx"</p>;') == []
+    assert parse_showcase_names('const el = <div>{ { name: "real" } }</div>;') == [
+        "real"
+    ]
+    assert find_called_exports(['const el = <div title="a > b">{wasm.x()}</div>;']) == {
+        "x"
+    }
+    assert find_called_exports(
+        ["const el = <p>{/* wasm.ghost() */}text</p>; wasm.y();"]
+    ) == {"y"}
+    assert find_called_exports(
+        ["const el = <div>{items.map((x) => <span>{wasm.z(x)}</span>)}</div>;"]
+    ) == {"map", "z"}
 
 
 def site_source_texts() -> dict[Path, str]:
@@ -722,12 +861,24 @@ def test_build_script_produces_the_hostable_dist_directory():
         "wasm-pack build --release --locked --target web --out-dir site/public/wasm",
         "node site/scripts/prepare-data.mjs",
         "node site/scripts/check-wasm-coverage.mjs",
+        # The coverage checker's own Node tests (Vitest only covers
+        # site/src/**) run in every build, as does the real-WASM
+        # pipeline smoke test against the just-built package.
+        "node --test site/scripts/check-wasm-coverage.test.mjs",
+        "site/scripts/prepare-data.test.mjs",
+        "vitest run src/lib/real-wasm.test.ts",
         "npm --prefix site ci",
         "npm --prefix site test",
         "npm --prefix site run build",
         "site/dist",
     ]:
         assert marker in build, marker
+    # The real-WASM smoke suite exists and is skipped (not failed)
+    # only when the built package is absent.
+    real_wasm = (SITE / "src" / "lib" / "real-wasm.test.ts").read_text()
+    assert "runAnalysisBundle" in real_wasm and "runShowcase" in real_wasm
+    assert "skipIf" in real_wasm
+    assert "public/wasm/time_series_wasm_v3.js" in real_wasm
     # Build output is never committed.
     gitignore = (ROOT / ".gitignore").read_text()
     for entry in ["site/dist/", "site/node_modules/", "site/public/wasm/"]:
@@ -835,6 +986,48 @@ def test_review_fixes_main_landmark_iso_period_zones_and_fresh_deps():
     build = (SITE / "build.sh").read_text()
     assert "[ ! -d site/node_modules ]" not in build
     assert "\nnpm --prefix site ci\n" in build
+
+
+def test_latest_review_fixes_dash_jsx_stale_data_dead_bundle_columns_tables_years():
+    # (1) Chart series differ by dash pattern (by index), not colour alone.
+    charts = (SITE / "src" / "components" / "Charts.tsx").read_text()
+    assert "strokeDasharrayForSeries" in charts
+    assert "SERIES_DASH_PATTERNS" in charts
+    assert (SITE / "src" / "components" / "Charts.test.tsx").is_file()
+    # (2) The coverage scanner (and its Python mirror above) is JSX-aware.
+    checker = (SITE / "scripts" / "check-wasm-coverage.mjs").read_text()
+    assert "jsxText" in checker and "jsxTag" in checker
+    assert "looksLikeGenericParams" in checker
+    # (4) prepare-data clears stale generated datasets before copying.
+    prepare = (SITE / "scripts" / "prepare-data.mjs").read_text()
+    assert "removeStaleDatasets" in prepare and "rmSync" in prepare
+    assert (SITE / "scripts" / "prepare-data.test.mjs").is_file()
+    # (5) No dead bundle computations the page never renders.
+    pipeline = (SITE / "src" / "lib" / "pipeline.ts").read_text()
+    for dead in [
+        "rollingStd",
+        "rollingFeaturesHead",
+        "upsampledLinearTimestamps",
+        "upsampledNearestTimestamps",
+        "resid: raw.slice",
+    ]:
+        assert dead not in pipeline, dead
+    # (6) Multi-column CSVs: an explicit value-column selector
+    # threads the chosen column through bundle + showcase.
+    app = (SITE / "src" / "App.tsx").read_text()
+    assert "Value column to analyse" in app
+    assert "selectCleanColumn" in app
+    assert "runAnalysisBundle(wasm, activeClean" in app
+    assert "makeShowcaseContext(wasm, activeClean)" in app
+    assert "columnNames" in pipeline and "selectedColumnIndex" in pipeline
+    # (7) ACF/PACF/seasonal/downsampled charts have data tables.
+    for marker in ["LabelledValuesTable", "SeriesDataTable"]:
+        assert marker in app, marker
+    # (8) Date labels are component-built (expanded years), never sliced.
+    fmt = (SITE / "src" / "lib" / "format.ts").read_text()
+    assert "utcDateKeyOf" in fmt and "getUTCFullYear" in fmt
+    assert "toISOString().slice" not in fmt
+    assert "iso.slice(0, 10)" not in fmt and "iso.slice(11, 16)" not in fmt
 
 
 def test_readme_documents_the_site_without_claiming_pages_is_enabled():

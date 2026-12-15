@@ -131,6 +131,8 @@ function sampleClean(n = 30): CleanSeries {
     ),
     values: Float64Array.from(Array.from({ length: n }, (_, i) => 100 + i * 3)),
     extraColumns: [],
+    columnNames: ["value"],
+    selectedColumnIndex: 0,
     notes: [],
     rawRows: n,
     duplicatesCollapsed: 0,

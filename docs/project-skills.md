@@ -210,16 +210,23 @@ The GitHub Pages-ready site in `site/` (Vite + React + shadcn/ui +
 Recharts; see `site/README.md`) reuses the same skill, adapted to a
 framework stack instead of the demo's dependency-free page: semantic
 landmarks and a single `h1` in the React shell, a labelled
-drag-and-drop/file-picker control for dropped CSVs, score cards plus
-tables behind every chart (charts differ by dash pattern as well as
-colour, never colour alone), and an `aria-live` status line.
+drag-and-drop/file-picker control for dropped CSVs (plus a
+value-column selector for multi-column drops), score cards plus
+tables behind the analyse-tab charts (ACF/PACF, seasonal and
+downsampled included; multi-series charts differ by dash pattern
+per series index as well as colour, never colour alone), and an
+`aria-live` status line.
 `website-design`'s "dependency-light unless the project already has a
 framework" proviso is the parenthetical: the ticket explicitly
 requires Vite + shadcn building blocks, so the site pins its npm
 dependencies in `site/package-lock.json` while `demo/` keeps its
 no-npm constraint. Verification is the Vitest suite
-(`site/src/lib/*.test.ts`), the Node-stdlib WASM-coverage checker
-tests (`site/scripts/check-wasm-coverage.test.mjs`), the static
+(`site/src/lib/*.test.ts`, including `real-wasm.test.ts` which runs
+the real pipeline/showcase against the built WASM package over the
+bundled fixtures and is skipped only when that package is absent),
+the Node-stdlib WASM-coverage checker and prepare-data tests
+(`site/scripts/*.test.mjs`, run by `site/build.sh` since Vitest only
+covers `site/src/**`), the static
 Python gate (`verification/test_github_pages_site.py`), and the
 pre-commit `site-wasm-coverage`/`site-build` hooks, plus a manual
 serve-and-open pass over `site/dist/` (see `site/README.md`).

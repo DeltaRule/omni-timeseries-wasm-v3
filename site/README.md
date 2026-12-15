@@ -31,12 +31,18 @@ python3 -m http.server 8000 --directory site/dist   # serve the hostable directo
 
 `site/build.sh` runs, in order: `wasm-pack build --release --locked
 --target web` into `site/public/wasm/`, `node
-site/scripts/prepare-data.mjs` (copies every existing
-`verification/fixtures/*.csv` into `site/public/data/` with a
-generated `datasets.json` manifest, plus the root `LICENSE`/`NOTICE`),
-`node site/scripts/check-wasm-coverage.mjs`, `npm ci` on every build
-(pinned by `site/package-lock.json`; unconditional, so a stale
-`node_modules/` from an older lockfile can never satisfy a build), the site unit tests
+site/scripts/prepare-data.mjs` (clears stale generated files, then
+copies every existing `verification/fixtures/*.csv` into
+`site/public/data/` with a generated `datasets.json` manifest, plus
+the root `LICENSE`/`NOTICE`), `node
+site/scripts/check-wasm-coverage.mjs`, the Node-stdlib script tests
+(`node --test site/scripts/check-wasm-coverage.test.mjs
+site/scripts/prepare-data.test.mjs` — Vitest only covers `site/src/**`),
+`npm ci` on every build (pinned by `site/package-lock.json`;
+unconditional, so a stale `node_modules/` from an older lockfile can
+never satisfy a build), the real-WASM smoke suite
+(`src/lib/real-wasm.test.ts`: pipeline + showcase against the just
+built package over every bundled fixture), the site unit tests
 (`npm test`, Vitest), the TypeScript type-check, and the Vite
 production build into `site/dist/`.
 
@@ -67,7 +73,10 @@ datasets are gitignored build output; regenerate them with
   WASM `iso_timestamp_to_epoch_ms` export; a file dropped while the
   module is still loading waits for it, so ISO results never depend
   on load timing or host timezone) plus one or more numeric
-  value columns. Rows may be unsorted, duplicated or contain missing
+  value columns. With several numeric columns the “Value column to
+  analyse” selector picks which one is feature-selected and
+  predicted (default: the first); the rest feed the multi-series
+  showcase runners. Rows may be unsorted, duplicated or contain missing
   markers (`NA`, empty cells): the pipeline sorts/de-duplicates
   explicitly through `sort_series`/`deduplicate_series` and fills
   missing samples through `interpolate_series`/`impute_series`,
@@ -75,7 +84,8 @@ datasets are gitignored build output; regenerate them with
 - **Analyse, feature-select, predict, score.** Descriptive stats and
   the ADF test (largest lag valid for the sample size, up to 4, with
   a smaller labelled lag when that design is singular),
-  rolling mean/std, ACF/PACF, seasonal decomposition (period from the
+  rolling mean, ACF/PACF (chart and data table), seasonal
+  decomposition (chart and data table; period from the
   dominant FFT bin of the *detrended* series — linear, then quadratic,
   cubic and log retries when a trend bin still wins — so
   trend-dominated series report their true season; constant and

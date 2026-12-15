@@ -43,7 +43,6 @@ export function formatDateMs(
   if (Number.isNaN(date.getTime())) {
     return String(timestampMs);
   }
-  const iso = date.toISOString();
   const seconds = date.getUTCSeconds();
   const milliseconds = date.getUTCMilliseconds();
   const isMidnight =
@@ -53,9 +52,10 @@ export function formatDateMs(
     milliseconds === 0;
   const showTime = includeTime ?? !isMidnight;
   if (!showTime) {
-    return iso.slice(0, 10);
+    return utcDateKeyOf(date);
   }
-  let label = `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
+  const pad2 = (value: number): string => String(value).padStart(2, "0");
+  let label = `${utcDateKeyOf(date)} ${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}`;
   if (seconds !== 0 || milliseconds !== 0) {
     label += `:${String(seconds).padStart(2, "0")}`;
   }
@@ -66,6 +66,25 @@ export function formatDateMs(
 }
 
 const DAY_MS = 86_400_000;
+
+/**
+ * `YYYY-MM-DD` built from the UTC components (never by slicing
+ * `toISOString()`): expanded years (≥ 10000 or < 0) serialise with a
+ * sign and six digits (`+010000-01-15`, `-000001-01-15`), so fixed
+ * slices truncate the day and read garbage as the time. Years
+ * 0–9999 are zero-padded to four digits; outside that range the
+ * ISO expanded form is used (sign + at least six digits).
+ */
+export function utcDateKeyOf(date: Date): string {
+  const year = date.getUTCFullYear();
+  const yearText =
+    year >= 0 && year <= 9999
+      ? String(year).padStart(4, "0")
+      : `${year < 0 ? "-" : "+"}${String(Math.abs(year)).padStart(6, "0")}`;
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  return `${yearText}-${month}-${day}`;
+}
 
 /**
  * Whether chart labels for a chronological timestamp axis need the time of
@@ -94,7 +113,8 @@ export function timestampsNeedTimeLabels(
     const date = new Date(ms);
     // Finite-but-out-of-JS-range instants have no ISO date; formatDateMs
     // falls back to the raw value for those, so they never "share a date".
-    return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+    // Component-built (not sliced) so expanded years compare correctly.
+    return Number.isNaN(date.getTime()) ? null : utcDateKeyOf(date);
   };
   let previousMs = toMs(timestamps[0] as bigint | number);
   let previousDate = utcDateKey(previousMs);

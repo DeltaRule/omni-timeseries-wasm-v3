@@ -301,6 +301,16 @@ export function parseExports(ffiText) {
  *     `name: "ghost"` inside a quoted string, a template, a regex or
  *     a comment does not — the previous scanner preserved every
  *     quoted string, so `'name: "ghost"'` posed as an entry.
+ *
+ *   * JSX (in `.tsx` sources) is tracked too: a `<tag>` in an
+ *     expression position opens a tag frame, and its children are
+ *     *text* — blanked like string content when `stripStrings`, so
+ *     `<p>wasm.foo()</p>` is not a call and an apostrophe in JSX
+ *     text (`don't`) does not start a phantom string hiding a real
+ *     call later on the line. `{ ... }` expression containers (in
+ *     children or attributes) are real code, exactly like template
+ *     interpolations. A `<` after a value stays a comparison (or a
+ *     generic parameter list), never a JSX opener.
  */
 export function stripComments(
   text,
@@ -311,6 +321,13 @@ export function stripComments(
   } = {},
 ) {
   const emitTemplateText = (...parts) => {
+    if (!stripStrings && !stripTemplateText) {
+      out += parts.join("");
+    }
+  };
+  // JSX text/tag source behaves like template text: preserved only
+  // when bare string content is preserved, blanked otherwise.
+  const emitJsxText = (...parts) => {
     if (!stripStrings && !stripTemplateText) {
       out += parts.join("");
     }
@@ -353,7 +370,44 @@ export function stripComments(
     c === "$" ||
     c.charCodeAt(0) > 127;
   const isIdentChar = (c) => isIdentStart(c) || (c >= "0" && c <= "9");
-  // Frame stack: { kind: "code", braces, interpolation } | { kind: "template" }.
+  /**
+   * Whether the `<` at `start` opens a generic parameter list
+   * (`<T,>(...) => ...`, `<T>(...) => ...` in `.ts`) rather than a
+   * JSX tag: a comma right after the first parameter name, or a
+   * parenthesised list immediately followed by `=>`.
+   */
+  const looksLikeGenericParams = (src, start) => {
+    let j = start + 1;
+    if (!isIdentStart(src[j] ?? "")) {
+      return false;
+    }
+    while (j < src.length && isIdentChar(src[j])) j += 1;
+    while (j < src.length && /\s/.test(src[j])) j += 1;
+    if (src[j] === ",") {
+      return true;
+    }
+    if (src[j] !== "(") {
+      return false;
+    }
+    let depth = 0;
+    while (j < src.length) {
+      if (src[j] === "(") depth += 1;
+      else if (src[j] === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          j += 1;
+          break;
+        }
+      } else if (src[j] === "\n" || src[j] === ";") {
+        return false;
+      }
+      j += 1;
+    }
+    while (j < src.length && /\s/.test(src[j])) j += 1;
+    return src.startsWith("=>", j);
+  };
+  // Frame stack: { kind: "code", braces, interpolation } |
+  // { kind: "template" } | { kind: "jsxText" } | { kind: "jsxTag" }.
   // An interpolation code frame starts with braces=1 (its opening `${`);
   // `{`/`}` adjust the count and the frame pops at zero, returning to
   // the enclosing template.
@@ -382,6 +436,71 @@ export function stripComments(
         i += 2;
       } else {
         emitTemplateText(ch);
+        i += 1;
+      }
+      continue;
+    }
+    if (frame.kind === "jsxText") {
+      // Children of an element: everything is text (blanked with the
+      // strings) except `{...}` expression containers and nested
+      // tags. An apostrophe/quote/backtick here is just a character.
+      if (ch === "<" && next === "/") {
+        // Closing tag: consume through `>` and pop this element.
+        let j = i + 2;
+        while (j < text.length && text[j] !== ">") j += 1;
+        emitJsxText(text.slice(i, Math.min(j + 1, text.length)));
+        i = j < text.length ? j + 1 : j;
+        stack.pop();
+        lastToken = "value";
+      } else if (ch === "<" && (isIdentStart(next) || next === ">")) {
+        emitJsxText(ch);
+        stack.push({ kind: "jsxTag" });
+        lastToken = "operator";
+        i += 1;
+      } else if (ch === "{") {
+        appendCode(ch);
+        lastToken = "operator";
+        stack.push({ kind: "code", braces: 1, interpolation: true });
+        i += 1;
+      } else {
+        emitJsxText(ch);
+        i += 1;
+      }
+      continue;
+    }
+    if (frame.kind === "jsxTag") {
+      // Inside `< ... >`: tag/attribute names are text, quoted
+      // attribute values are strings, `{...}` containers are code.
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        let j = i + 1;
+        while (j < text.length && text[j] !== quote && text[j] !== "\n") {
+          j += text[j] === "\\" ? 2 : 1;
+        }
+        const closed = j < text.length && text[j] === quote;
+        if (!stripStrings) {
+          out += text.slice(i, closed ? j + 1 : j);
+        }
+        i = closed ? j + 1 : j;
+        appendPlaceholder();
+      } else if (ch === "{") {
+        appendCode(ch);
+        lastToken = "operator";
+        stack.push({ kind: "code", braces: 1, interpolation: true });
+        i += 1;
+      } else if (ch === "/" && next === ">") {
+        emitJsxText("/>");
+        stack.pop();
+        lastToken = "value";
+        i += 2;
+      } else if (ch === ">") {
+        emitJsxText(ch);
+        stack.pop();
+        stack.push({ kind: "jsxText" });
+        lastToken = "value";
+        i += 1;
+      } else {
+        emitJsxText(ch);
         i += 1;
       }
       continue;
@@ -447,6 +566,19 @@ export function stripComments(
       stack.push({ kind: "template" });
       i += 1;
       lastToken = "operator";
+    } else if (
+      ch === "<" &&
+      lastToken !== "value" &&
+      (isIdentStart(next) || next === ">") &&
+      !looksLikeGenericParams(text, i)
+    ) {
+      // JSX element in expression position (`return <div>...`,
+      // `cond && <span/>`, a fragment `<>...`). A `<` after a value
+      // is a comparison / generic list, handled by the else branch.
+      emitJsxText(ch);
+      stack.push({ kind: "jsxTag" });
+      lastToken = "operator";
+      i += 1;
     } else if (ch === "{") {
       if (frame.interpolation) frame.braces += 1;
       appendCode(ch);

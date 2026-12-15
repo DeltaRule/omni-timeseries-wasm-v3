@@ -6,13 +6,17 @@
 #   # then open http://localhost:8000/
 #
 # Steps: compile the WASM web package into site/public/wasm/, copy the
-# existing fixture datasets into site/public/data/, verify every WASM
-# export is called from the site (site/scripts/check-wasm-coverage.mjs),
+# existing fixture datasets into site/public/data/ (clearing stale
+# generated files first), verify every WASM export is called from the
+# site (site/scripts/check-wasm-coverage.mjs) and run that checker's
+# and prepare-data's Node-stdlib tests
+# (node --test site/scripts/*.test.mjs — Vitest only covers site/src/),
 # reinstall the pinned npm dependencies from the lockfile (npm ci —
 # unconditionally, on every build, so a node_modules/ left over from an
 # older package-lock.json can never silently satisfy a later build),
-# run the site unit tests, type-check, and build with Vite into
-# site/dist/.
+# run the real-WASM smoke test (pipeline + showcase against the just
+# built package over every bundled fixture), run the site unit tests,
+# type-check, and build with Vite into site/dist/.
 # site/dist/ is the self-contained directory that could be hosted as a
 # GitHub Pages site — this script does NOT enable GitHub Pages and
 # adds no Pages workflow (see site/README.md); dist/, node_modules/,
@@ -25,6 +29,11 @@ wasm-pack build --release --locked --target web --out-dir site/public/wasm
 
 node site/scripts/prepare-data.mjs
 node site/scripts/check-wasm-coverage.mjs
+# The gate's own tests are Node-stdlib only and NOT picked up by
+# Vitest (which only includes site/src/**): run them explicitly so
+# scanner/parser regressions fail the build (and the pre-commit
+# site-build hook) instead of passing silently.
+node --test site/scripts/check-wasm-coverage.test.mjs site/scripts/prepare-data.test.mjs
 
 # Always reinstall from the lockfile: `npm ci` deletes any existing
 # node_modules/ first, so dependencies can never go stale relative to
@@ -32,6 +41,14 @@ node site/scripts/check-wasm-coverage.mjs
 # guard let a lockfile change pass the pre-commit build against the
 # old dependency tree).
 npm --prefix site ci
+
+# Real-WASM smoke test: the pipeline/showcase suites above use
+# hand-written stubs, so run the one suite that executes the real
+# pipeline against the package wasm-pack just built (over every
+# bundled fixture) before the full stub-based run. Run it from
+# site/ (like `npm test` does): invoking Vitest from the repo root
+# makes its worker teardown try to signal the wrong process group.
+(cd site && ./node_modules/.bin/vitest run src/lib/real-wasm.test.ts)
 
 npm --prefix site test
 npm --prefix site run build

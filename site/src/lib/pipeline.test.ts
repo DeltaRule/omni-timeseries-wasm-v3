@@ -6,6 +6,7 @@ import {
   arForecastWithFallback,
   arOrderForTrainCount,
   bucketStartTimestamps,
+  cleanColumnOptions,
   cleanSeries,
   computeMetrics,
   detrendByIndex,
@@ -18,6 +19,7 @@ import {
   runAnalysisBundle,
   runFeatureRanking,
   runForecastModel,
+  selectCleanColumn,
 } from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -254,6 +256,53 @@ describe("cleanSeries", () => {
     expect(clean.extraColumns[0]?.name).toBe("b");
     // ts=1000 collapses b values 10 and 30 to their mean, 20.
     expect([...(clean.extraColumns[0]?.values ?? [])]).toEqual([20, 20]);
+    expect(clean.columnNames).toEqual(["a", "b"]);
+    expect(clean.selectedColumnIndex).toBe(0);
+  });
+
+  it("selectCleanColumn analyses the chosen column and keeps the rest as extras", () => {
+    const { wasm } = stubWasm();
+    const parsed = parseDroppedCsv(
+      "timestamp_ms,a,b,c\n0,1,100,7\n1000,2,200,8\n2000,3,300,9\n3000,4,400,10\n",
+    );
+    const clean = cleanSeries(wasm, parsed);
+    expect(cleanColumnOptions(clean).map((o) => o.name)).toEqual(["a", "b", "c"]);
+
+    const selected = selectCleanColumn(clean, 1);
+    expect(selected.selectedColumnIndex).toBe(1);
+    expect([...selected.values]).toEqual([100, 200, 300, 400]);
+    // Remaining columns stay available, in file order.
+    expect(selected.extraColumns.map((c) => c.name)).toEqual(["a", "c"]);
+    expect([...(selected.extraColumns[0]?.values ?? [])]).toEqual([1, 2, 3, 4]);
+    // Options still reconstruct the full file order.
+    expect(cleanColumnOptions(selected).map((o) => o.name)).toEqual(["a", "b", "c"]);
+    expect([...cleanColumnOptions(selected)[1]!.values]).toEqual([100, 200, 300, 400]);
+    // Selecting the last column, then back to the first, round-trips.
+    const last = selectCleanColumn(selected, 2);
+    expect([...last.values]).toEqual([7, 8, 9, 10]);
+    expect(last.extraColumns.map((c) => c.name)).toEqual(["a", "b"]);
+    const back = selectCleanColumn(last, 0);
+    expect([...back.values]).toEqual([1, 2, 3, 4]);
+    expect(back.extraColumns.map((c) => c.name)).toEqual(["b", "c"]);
+
+    expect(() => selectCleanColumn(clean, 3)).toThrow(/out of range/);
+    expect(() => selectCleanColumn(clean, -1)).toThrow(/out of range/);
+
+    // The analysis bundle runs on the selected column, not always
+    // the first: placeholder_mean is distinct per column here.
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.placeholder_mean = (vals: readonly number[]) =>
+      vals.reduce((a, b) => a + b, 0) / vals.length;
+    const bundleB = runAnalysisBundle(wasm, selected, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(bundleB.placeholderMean).toEqual({ status: "ok", value: 250 });
+    const bundleA = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(bundleA.placeholderMean).toEqual({ status: "ok", value: 2.5 });
   });
 });
 
@@ -476,7 +525,7 @@ describe("small-dataset parameter helpers", () => {
     expect(outcome.label).toBe("AR(1) by OLS");
   });
 
-  it("runAnalysisBundle carries dated grid timestamps for upsampled values", () => {
+  it("runAnalysisBundle carries no dead, unrendered computations", () => {
     const { wasm } = stubWasm();
     const stub = wasm as unknown as Record<string, unknown>;
     stub.upsample_series_linear = () => Float64Array.from([1, 2, 3, 4]);
@@ -495,13 +544,17 @@ describe("small-dataset parameter helpers", () => {
       model: "holt",
     });
     expect(bundle.upsampledLinear.status).toBe("ok");
-    expect(bundle.upsampledLinearTimestamps).toEqual([
-      0n,
-      86400000n,
-      172800000n,
-      259200000n,
-    ]);
-    expect(bundle.upsampledNearestTimestamps).toEqual([0n, 86400000n, 172800000n]);
+    // The bundle only carries what the page renders: rolling-std /
+    // rolling-features / seasonal-residual / upsample-grid fields
+    // were computed on every interaction and never displayed (the
+    // first two still run live in the showcase tab).
+    expect(bundle).not.toHaveProperty("rollingStd");
+    expect(bundle).not.toHaveProperty("rollingFeaturesHead");
+    expect(bundle).not.toHaveProperty("upsampledLinearTimestamps");
+    expect(bundle).not.toHaveProperty("upsampledNearestTimestamps");
+    if (bundle.seasonal.status === "ok") {
+      expect(bundle.seasonal.value).not.toHaveProperty("resid");
+    }
   });
 });
 

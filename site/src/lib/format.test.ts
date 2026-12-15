@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { formatDateMs, timestampsNeedTimeLabels } from "./format";
+import { formatDateMs, timestampsNeedTimeLabels, utcDateKeyOf } from "./format";
+
+/** A Date at an arbitrary (possibly expanded) UTC year. */
+function dateAtYear(year: number, month = 0, day = 15, hour = 0, minute = 0): Date {
+  const date = new Date(Date.UTC(2024, month, day, hour, minute));
+  date.setUTCFullYear(year);
+  return date;
+}
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -29,6 +36,35 @@ describe("formatDateMs", () => {
     );
     // Midnight with a time-aware axis stays consistently datetime-shaped.
     expect(formatDateMs(Date.UTC(2024, 0, 15), true)).toBe("2024-01-15 00:00");
+  });
+
+  it("builds labels from components for expanded years (>=10000, <0)", () => {
+    // toISOString() gives "+010000-01-15T..." here: slicing 0..10 would
+    // truncate the day and slicing 11..16 as the time reads "15T00".
+    const farFuture = dateAtYear(10000);
+    expect(farFuture.toISOString().startsWith("+010000-")).toBe(true);
+    expect(utcDateKeyOf(farFuture)).toBe("+010000-01-15");
+    expect(formatDateMs(farFuture.getTime())).toBe("+010000-01-15");
+    expect(formatDateMs(dateAtYear(10000, 0, 15, 9, 30).getTime(), true)).toBe(
+      "+010000-01-15 09:30",
+    );
+    expect(formatDateMs(dateAtYear(12345, 5, 2, 3, 4).getTime(), true)).toBe(
+      "+012345-06-02 03:04",
+    );
+    // Negative and zero years use the same expanded/4-digit forms.
+    expect(formatDateMs(dateAtYear(-1).getTime())).toBe("-000001-01-15");
+    expect(formatDateMs(dateAtYear(-1, 0, 15, 9, 30).getTime(), true)).toBe(
+      "-000001-01-15 09:30",
+    );
+    expect(formatDateMs(dateAtYear(0).getTime())).toBe("0000-01-15");
+    expect(formatDateMs(dateAtYear(9999).getTime())).toBe("9999-01-15");
+    // Intraday points in an expanded year stay distinguishable.
+    const withTime = dateAtYear(10000, 0, 15, 9, 30);
+    const axis = [withTime.getTime(), withTime.getTime() + HOUR];
+    expect(timestampsNeedTimeLabels(axis)).toBe(true);
+    const labels = axis.map((ts) => formatDateMs(ts, true));
+    expect(labels).toEqual(["+010000-01-15 09:30", "+010000-01-15 10:30"]);
+    expect(new Set(labels).size).toBe(2);
   });
 });
 
