@@ -77,8 +77,9 @@ docker run --rm time-series-wasm-v3-verify:0.1.0     # pinned Python stack + art
 
 # Native (Rust -> rlib) — unit + golden-fixture tests (1e-8 vs Python)
 cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal
 cargo test --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 
 # WASM — build for Node and exercise every export end-to-end from JS
 wasm-pack build --release --locked --target nodejs --out-dir pkg
@@ -325,8 +326,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **224,576 bytes** (SHA-256
-`572ef0f9527396e674d90384768c9b425e8ff70aba86271686ee639c517de950`; the
+`time_series_wasm_v3_bg.wasm` is **217,130 bytes** (SHA-256
+`e6ff709494a363d81b67b2217ee62c4202e17d4e706bcc5a331e90426ec3e9ba`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -338,8 +339,10 @@ Kraskov MI estimator with its MT19937 jitter replication), the
 work-budget checks, the prediction
 code (seasonal-naive, the exponential-smoothing recursions with the
 Nelder-Mead optimiser, and the OLS AR(p) recursions),
-its error messages, and the stable `[CODE]` error-code prefixes
-in `src/lib.rs`, with still only the single `wasm-bindgen`
+its error messages, the stable `[CODE]` error-code prefixes
+in `src/lib.rs`, and the pedantic/nursery lint-subset cleanups
+(overflow-safe midpoints, redundant-closure removal, lossless casts),
+with still only the single `wasm-bindgen`
 dependency. Re-record this figure (and `DOCKER.md`) whenever the
 exports or pins change — the slow pre-push `release-artefact-check`
 hook (`python3 verification/check_release_artefact.py`; see
@@ -459,7 +462,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **224,576 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **217,130 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -541,11 +544,11 @@ fallible export:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal
 cargo test --locked
 cargo test --locked generate_parity_report -- --ignored --nocapture   # regenerate docs/parity-report.{json,md}
 cargo test --release --locked scale_timing_report -- --ignored --nocapture   # local scale timings for the work-budgeted exports
-cargo doc --locked --no-deps                                          # rustdoc (see src/lib.rs crate docs)
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps               # rustdoc, warnings denied (see src/lib.rs crate docs)
 wasm-pack test --node
 wasm-pack build --release --locked --target web
 wasm-pack build --release --locked --target nodejs --out-dir pkg
@@ -754,8 +757,9 @@ commit stays quick:
 | --- | --- |
 | `trailing-whitespace`, `end-of-file-fixer` | no trailing whitespace; files end with a newline (plus `check-yaml` / `check-toml` syntax) |
 | `cargo-fmt` | `cargo fmt --all --check` |
-| `cargo-clippy` | `cargo clippy --locked --all-targets -- -D warnings` |
+| `cargo-clippy` | `cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal` (the `-D clippy::...` flags are the named pedantic/nursery subset denied on the non-test lib only; test code allows them under `cfg(test)` — see the paragraph below) |
 | `cargo-test` | `cargo test --locked` (native tests) |
+| `cargo-doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` (rustdoc, warnings denied) |
 | `node-check-demo-test` | `node verification/check_javascript.mjs` — runs `node --check` on each changed JS/CJS/MJS file, then `node --test demo/demo.test.mjs` (Node >= 20 standard library only; no npm, no `package.json`. The web-glue harness `demo/demo.web.test.mjs` is syntax-checked here but executed only in the pre-push release gate below, which builds the web package it needs) |
 | `ruff-check`, `ruff-format` | Python lint (with `--fix`) and format for `verification/`, configured in `pyproject.toml` (`[tool.ruff]`, target `py313`) |
 
@@ -763,6 +767,29 @@ Some hooks fix files in place (`trailing-whitespace`,
 `end-of-file-fixer`, `ruff-check --fix`, `ruff-format`); when one
 modifies a file it fails that commit — review the change,
 `git add` it, and commit again.
+
+The `cargo-clippy` hook's `-D clippy::...` flags are the named subset
+triaged from a full `-W clippy::pedantic -W clippy::nursery` probe of the
+non-test library (190 warnings before triage; every group in the subset
+is fixed or explicitly allowed, see below):
+it applies to the non-test lib only — test code is allowed these lints
+crate-wide under `cfg(test)` in `src/lib.rs`, so the `--all-targets` run
+stays green without churning test code. Correctness/perf items were fixed
+in the library (overflow-safe `f64::midpoint`, redundant
+closures/clones, lossless casts); deliberate exceptions inside the subset
+carry `#[allow(..., reason = "...")]` (exact float equality for
+constant-series/tie detection, cohesive long functions, the Numerical
+Recipes gamma transcription, the `map_err`/`wasm-bindgen` pass-by-value
+signatures, and cast precision losses at counts far below 2^53). The one
+pedantic/nursery group deliberately **not** enforced is
+`clippy::suboptimal_flops` (mul_add/FMA suggestions): a fused
+multiply-add changes rounding versus the separate multiply/add the
+Python golden references compute, and `wasm32-unknown-unknown` has no
+hardware FMA, so `f64::mul_add` would be a slower software fallback
+there; a full probe of the non-test lib now reports only that lint. The
+fast `cargo-doc` hook runs the documented rustdoc command with
+`-D warnings`, so broken doc links fail locally at commit time. All of
+this is local only, like every hook here — no CI/CD (owner non-goal).
 
 Slow hooks run only before a push (stage `pre-push`), never on a
 plain commit, so WASM/Python parity work does not slow down `git

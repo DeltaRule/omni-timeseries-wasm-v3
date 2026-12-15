@@ -109,7 +109,7 @@
 //!
 //! Goals: one boundary-validated, contract-first surface for JS
 //! callers (flat arrays, catchable errors, finite outputs), verified
-//! against the Python scientific stack (SciPy / statsmodels /
+//! against the Python scientific stack (`SciPy` / statsmodels /
 //! scikit-learn, with pandas/NumPy references) on real-data golden
 //! fixtures, with `wasm-bindgen` as the only runtime dependency.
 //!
@@ -139,7 +139,10 @@
 //! image instead carries the pinned Python stack).
 //!
 //! Native: `cargo test --locked` (unit + golden tests through the
-//! `rlib` at 1e-8), `cargo clippy --locked --all-targets -- -D warnings`,
+//! `rlib` at 1e-8), `cargo clippy --locked --all-targets -- -D warnings`
+//! plus the named non-test-lib lint subset the `cargo-clippy` pre-commit
+//! hook denies (see `.pre-commit-config.yaml`),
+//! `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`, and
 //! `cargo fmt --all --check`.
 //!
 //! WASM: `wasm-pack build --release --locked --target nodejs` +
@@ -179,7 +182,7 @@
 //!
 //! # Real-data sources and licences
 //!
-//! Golden fixtures use AirPassengers (R `datasets::AirPassengers` via
+//! Golden fixtures use `AirPassengers` (R `datasets::AirPassengers` via
 //! Rdatasets; GPL-3 redistribution terms recorded in the manifest),
 //! Mauna Loa monthly CO2 in ppm (NOAA GML; free public use with
 //! attribution/citation), yearly sunspots 1700–2008 (National
@@ -189,6 +192,41 @@
 //! (see `LICENSE`); bundled datasets keep their own terms (`NOTICE`).
 //! Per-fixture source/citation/licence/SHA-256: each
 //! `verification/fixtures/*.json` manifest; summary in `docs/api-reference.md` §4.
+
+// Lint-subset scope: the fast local `cargo-clippy` pre-commit hook denies a
+// named clippy subset (see `.pre-commit-config.yaml`) on the non-test library.
+// `clippy::suboptimal_flops` (mul_add/FMA suggestions) is deliberately not in
+// that subset: a fused multiply-add changes rounding versus the separate
+// multiply/add operations the Python golden references compute, and
+// `wasm32-unknown-unknown` has no hardware FMA, so `f64::mul_add` would fall
+// back to a slower software implementation there.
+// Test code — the `cfg(test)` modules in this file and the golden /
+// boundary-sweep modules — is deliberately out of scope for that subset, so
+// it is allowed crate-wide under `cfg(test)` only; the non-test library
+// compilation (the `--lib` target inside `--all-targets`) is unaffected.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_lossless,
+        clippy::cast_precision_loss,
+        clippy::doc_markdown,
+        clippy::explicit_iter_loop,
+        clippy::float_cmp,
+        clippy::manual_midpoint,
+        clippy::many_single_char_names,
+        clippy::missing_const_for_fn,
+        clippy::missing_errors_doc,
+        clippy::must_use_candidate,
+        clippy::needless_pass_by_value,
+        clippy::redundant_clone,
+        clippy::redundant_closure,
+        clippy::redundant_closure_for_method_calls,
+        clippy::similar_names,
+        clippy::too_many_lines,
+        clippy::unreadable_literal,
+        reason = "test code is out of scope for the non-test lib lint subset enforced by the cargo-clippy hook"
+    )
+)]
 
 use std::fmt;
 
@@ -457,6 +495,10 @@ enum SeriesError {
 }
 
 impl fmt::Display for SeriesError {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive match rendering every SeriesError variant; splitting it would scatter the variant-to-message mapping without adding reuse"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyInput => write!(f, "empty input: at least one sample is required"),
@@ -699,7 +741,7 @@ impl SeriesError {
     /// substring-matching the human message. The full
     /// variant → code → meaning/remediation table is in
     /// `docs/api-reference.md` §1.1.
-    fn code(&self) -> &'static str {
+    const fn code(&self) -> &'static str {
         match self {
             Self::EmptyInput => "EMPTY_INPUT",
             Self::LengthMismatch { .. } => "LENGTH_MISMATCH",
@@ -772,6 +814,10 @@ impl std::error::Error for SeriesError {}
 ///
 /// This is the single place where internal errors cross into JS, so no
 /// boundary function needs to format (or panic on) its own errors.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the owned error is consumed by map_err at every boundary call site; taking a reference would force a closure at each site and save no clone"
+)]
 fn to_js_value(error: SeriesError) -> JsValue {
     JsValue::from_str(&error.boundary_message())
 }
@@ -853,7 +899,7 @@ struct ResampledSeries {
 /// Descriptive statistics computed internally; never exposed as a struct.
 ///
 /// `std`, `skew`, and `kurtosis_excess` are the *population* (biased,
-/// `ddof=0`) moments matching SciPy's defaults (`scipy.stats.skew` /
+/// `ddof=0`) moments matching `SciPy`'s defaults (`scipy.stats.skew` /
 /// `kurtosis` with `bias=True`, Fisher excess kurtosis).
 #[derive(Debug, PartialEq)]
 struct DescriptiveStats {
@@ -897,7 +943,7 @@ enum AdfRegression {
 impl AdfRegression {
     /// Number of deterministic regressors appended after the lagged
     /// level and lagged differences (statsmodels' `ntrend`).
-    fn deterministic_count(self) -> usize {
+    const fn deterministic_count(self) -> usize {
         match self {
             Self::None => 0,
             Self::Constant => 1,
@@ -938,9 +984,9 @@ fn parse_seasonal_model(model: &str) -> Result<SeasonalModel, SeriesError> {
 /// Univariate feature-selection method (`&str` at the boundary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectionMethod {
-    /// `"pearson"`: SciPy `pearsonr` correlation coefficient.
+    /// `"pearson"`: `SciPy` `pearsonr` correlation coefficient.
     Pearson,
-    /// `"spearman"`: SciPy `spearmanr` rank correlation coefficient.
+    /// `"spearman"`: `SciPy` `spearmanr` rank correlation coefficient.
     Spearman,
     /// `"f_regression"`: scikit-learn univariate F-statistic.
     FRegression,
@@ -962,7 +1008,7 @@ fn parse_selection_method(method: &str) -> Result<SelectionMethod, SeriesError> 
 /// ADF result computed internally; never exposed as a struct.
 ///
 /// `observations` is the regression sample size (`n - maxlag - 1`) that
-/// statsmodels feeds to MacKinnon's critical-value surface; it is kept
+/// statsmodels feeds to `MacKinnon`'s critical-value surface; it is kept
 /// for native tests even though the flat export omits it.
 #[derive(Debug, PartialEq)]
 struct AdfResult {
@@ -1110,7 +1156,7 @@ fn validate_series(timestamps_ms: &[i64], values: &[f64]) -> Result<(), SeriesEr
 /// Require a half-open window `[start_ms, end_ms)` to be non-empty:
 /// `start_ms < end_ms`. An empty (`start == end`) or reversed window is
 /// an error everywhere in this contract, never a zero-length result.
-fn validate_window(start_ms: i64, end_ms: i64) -> Result<(), SeriesError> {
+const fn validate_window(start_ms: i64, end_ms: i64) -> Result<(), SeriesError> {
     if start_ms >= end_ms {
         return Err(SeriesError::InvalidWindow { start_ms, end_ms });
     }
@@ -1192,7 +1238,7 @@ fn max_value(values: &[f64]) -> Result<f64, SeriesError> {
 
 /// Return `value` if finite, else a `NonFiniteResult` error. The single
 /// finite-check used by the analytics below.
-fn finite_checked(value: f64) -> Result<f64, SeriesError> {
+const fn finite_checked(value: f64) -> Result<f64, SeriesError> {
     if value.is_finite() {
         Ok(value)
     } else {
@@ -1232,7 +1278,7 @@ fn shifted_scaled_values(values: &[f64]) -> Result<(Vec<f64>, f64), SeriesError>
 }
 
 /// Population (biased, `ddof=0`) standard deviation, skewness, and
-/// Fisher excess kurtosis of a non-empty finite slice — SciPy's
+/// Fisher excess kurtosis of a non-empty finite slice — `SciPy`'s
 /// `scipy.stats.skew` / `kurtosis` defaults (`bias=True`).
 ///
 /// Moments are taken of the shifted/scaled slice, which leaves
@@ -1375,8 +1421,8 @@ fn indices_in_window(timestamps_ms: &[i64], start_ms: i64, end_ms: i64) -> (usiz
 /// `i128` so full-range `i64` bounds cannot overflow; checked against
 /// `MAX_RESAMPLED_POINTS` before any allocation.
 fn checked_point_count(start_ms: i64, end_ms: i64, step_ms: i64) -> Result<usize, SeriesError> {
-    let duration = end_ms as i128 - start_ms as i128;
-    let step = step_ms as i128;
+    let duration = i128::from(end_ms) - i128::from(start_ms);
+    let step = i128::from(step_ms);
     // Callers guarantee start < end and step > 0, so duration > 0 and
     // the `+ step - 1` ceil adjustment cannot overflow i128 for an
     // i64-bounded duration.
@@ -1479,11 +1525,11 @@ fn compute_gap_count_over(timestamps_ms: &[i64], threshold_ms: i64) -> Result<us
     if threshold_ms < 0 {
         return Err(SeriesError::InvalidGapThreshold { threshold_ms });
     }
-    let threshold = threshold_ms as i128;
+    let threshold = i128::from(threshold_ms);
     let mut count: usize = 0;
     for pair in timestamps_ms.windows(2) {
         if let [previous, current] = pair {
-            let gap = *current as i128 - *previous as i128;
+            let gap = i128::from(*current) - i128::from(*previous);
             if gap > threshold {
                 count += 1;
             }
@@ -1646,8 +1692,8 @@ fn compute_downsample(
     let mut bucket_values = Vec::with_capacity(bucket_count);
     for index in 0..bucket_count {
         let offset = i128::try_from(index).map_err(|_| SeriesError::ArithmeticOverflow)?;
-        let bucket_start_128 = start_ms as i128 + offset * bucket_ms as i128;
-        let bucket_end_128 = (bucket_start_128 + bucket_ms as i128).min(end_ms as i128);
+        let bucket_start_128 = i128::from(start_ms) + offset * i128::from(bucket_ms);
+        let bucket_end_128 = (bucket_start_128 + i128::from(bucket_ms)).min(i128::from(end_ms));
         let bucket_start = i64_from_i128(bucket_start_128)?;
         let bucket_end = i64_from_i128(bucket_end_128)?;
         let (lo, hi) = indices_in_window(timestamps_ms, bucket_start, bucket_end);
@@ -1716,7 +1762,7 @@ fn compute_upsample_linear(
     let mut interpolated = Vec::with_capacity(point_count);
     for index in 0..point_count {
         let offset = i128::try_from(index).map_err(|_| SeriesError::ArithmeticOverflow)?;
-        let point_128 = grid_start_ms as i128 + offset * grid_step_ms as i128;
+        let point_128 = i128::from(grid_start_ms) + offset * i128::from(grid_step_ms);
         let point_ms = i64_from_i128(point_128)?;
         if point_ms < first_ms || point_ms > last_ms {
             return Err(SeriesError::GridPointOutOfRange {
@@ -1743,21 +1789,25 @@ fn compute_upsample_linear(
                     .get(prev_index)
                     .ok_or(SeriesError::ArithmeticOverflow)?;
                 let v1 = *values.get(pos).ok_or(SeriesError::ArithmeticOverflow)?;
-                let gap = t1 as i128 - t0 as i128;
+                let gap = i128::from(t1) - i128::from(t0);
                 if gap == 0 {
                     return Err(SeriesError::ZeroDuration);
                 }
-                if gap > max_gap_ms as i128 {
+                if gap > i128::from(max_gap_ms) {
                     return Err(SeriesError::GapTooLarge {
                         index: pos,
                         gap_ms: gap,
                         max_gap_ms,
                     });
                 }
+                #[allow(
+                    clippy::float_cmp,
+                    reason = "exact equality is the flat-segment shortcut: identical bracketing values interpolate to that value at any weight"
+                )]
                 if v0 == v1 {
                     v0
                 } else {
-                    let weight = ratio_i128(point_ms as i128 - t0 as i128, gap);
+                    let weight = ratio_i128(i128::from(point_ms) - i128::from(t0), gap);
                     let midpoint = v0 * (1.0 - weight) + v1 * weight;
                     if !midpoint.is_finite() {
                         return Err(SeriesError::NonFiniteResult);
@@ -1780,10 +1830,10 @@ fn compute_upsample_linear(
 
 /// Descriptive statistics over a validated series: count, sum, min,
 /// max, mean, population standard deviation, skewness, and Fisher
-/// excess kurtosis (SciPy `bias=True` defaults for the last three).
+/// excess kurtosis (`SciPy` `bias=True` defaults for the last three).
 ///
 /// A constant series (including a single point) has no defined
-/// skewness/kurtosis — SciPy returns NaN — so the whole call errors
+/// skewness/kurtosis — `SciPy` returns NaN — so the whole call errors
 /// with `ZeroVariance` instead of emitting non-finite values. The sum
 /// follows the crate rule: an overflowing sum is an error, never an
 /// infinite result.
@@ -1856,7 +1906,7 @@ fn autocovariance_sums_fft(centred: &[f64], max_lag: usize) -> Result<Vec<f64>, 
         *slot = Complex { re: value, im: 0.0 };
     }
     fft_pow2(&mut spectrum, false)?;
-    for entry in spectrum.iter_mut() {
+    for entry in &mut spectrum {
         let power = finite_checked(entry.re * entry.re + entry.im * entry.im)?;
         *entry = Complex { re: power, im: 0.0 };
     }
@@ -1898,7 +1948,7 @@ enum AutocovariancePath {
     Fft,
 }
 
-fn autocovariance_path(
+const fn autocovariance_path(
     operation: &'static str,
     n: usize,
     direct_work: u128,
@@ -2098,6 +2148,10 @@ fn compute_partial_autocorrelation(
 /// `x >= 0` (series / continued-fraction expansions in the style of
 /// Numerical Recipes, specialised to `a = 1/2` so `ln Gamma(1/2)` is
 /// the constant `ln(sqrt(pi))`). Accurate to near machine precision.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "single-letter names follow the Numerical Recipes continued-fraction transcription (modified Lentz: x, b, c, d, h); renaming would obscure parity with the published algorithm"
+)]
 fn gamma_q_half(x: f64) -> f64 {
     if x == 0.0 {
         return 1.0;
@@ -2129,11 +2183,7 @@ fn gamma_q_half(x: f64) -> f64 {
         let mut d = 1.0 / b;
         let mut h = d;
         for i in 1..=10_000 {
-            #[allow(
-                clippy::cast_precision_loss,
-                reason = "iteration counter is tiny relative to 2^53"
-            )]
-            let index = i as f64;
+            let index = f64::from(i);
             let an = -index * (index - 0.5);
             b += 2.0;
             d = an * d + b;
@@ -2169,8 +2219,8 @@ fn normal_cdf(z: f64) -> f64 {
     }
 }
 
-/// MacKinnon response-surface tables for one ADF regression type
-/// (MacKinnon 1994 p-value surfaces; MacKinnon 2010 critical-value
+/// `MacKinnon` response-surface tables for one ADF regression type
+/// (`MacKinnon` 1994 p-value surfaces; `MacKinnon` 2010 critical-value
 /// surfaces), as published in statsmodels `tsa/adfvalues.py` for the
 /// single-series case (`N = 1`). Coefficients are ordered by ascending
 /// power: critical values are polynomials in `1 / nobs`, p-value
@@ -2184,7 +2234,7 @@ struct MackinnonTables {
     large_p: [f64; 4],
 }
 
-fn mackinnon_tables(regression: AdfRegression) -> MackinnonTables {
+const fn mackinnon_tables(regression: AdfRegression) -> MackinnonTables {
     match regression {
         AdfRegression::Constant => MackinnonTables {
             critical_coefficients: [
@@ -2237,7 +2287,7 @@ fn mackinnon_tables(regression: AdfRegression) -> MackinnonTables {
     }
 }
 
-/// MacKinnon approximate p-value for an ADF t-statistic, mirroring
+/// `MacKinnon` approximate p-value for an ADF t-statistic, mirroring
 /// statsmodels `mackinnonp` exactly (bounds, star split, normal CDF of
 /// the response-surface polynomial).
 fn mackinnon_p_value(statistic: f64, tables: &MackinnonTables) -> f64 {
@@ -2257,7 +2307,7 @@ fn mackinnon_p_value(statistic: f64, tables: &MackinnonTables) -> f64 {
     normal_cdf(argument)
 }
 
-/// MacKinnon finite-sample critical values at 1%, 5%, 10%
+/// `MacKinnon` finite-sample critical values at 1%, 5%, 10%
 /// (`mackinnoncrit` with the ADF regression sample size as `nobs`).
 fn mackinnon_critical_values(
     tables: &MackinnonTables,
@@ -2290,6 +2340,10 @@ fn mackinnon_critical_values(
 /// A mathematically perfect fit is a `ZeroResidualVariance` error only
 /// when `reject_perfect_fit` is set (the ADF t-statistic needs a
 /// positive residual variance; an AR forecast does not).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive QR sweep (column norms, Householder elimination, back-substitution over the shared augmented matrix); splitting it would thread that state through helpers for no reuse"
+)]
 fn least_squares_qr(
     augmented: &mut [f64],
     rows: usize,
@@ -2411,7 +2465,7 @@ fn least_squares_qr(
 /// regression type (statsmodels `adfuller(x, maxlag, regression,
 /// autolag=None)`): OLS of `Delta y_t` on the lagged level
 /// `y_{t-1}`, `max_lag` lagged differences, and the deterministic
-/// regressors, with the t-statistic on the level plus MacKinnon's
+/// regressors, with the t-statistic on the level plus `MacKinnon`'s
 /// approximate p-value and finite-sample critical values.
 ///
 /// Deviations from statsmodels defaults, per this contract: the lag
@@ -2427,6 +2481,10 @@ fn least_squares_qr(
 /// `MAX_QR_WORK` (`TooMuchWork`) before the design is allocated —
 /// entry count alone would admit a ~1,000 x 1,000 design needing
 /// ~1e9 QR operations.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive ADF pipeline (validation, design-matrix build, QR solve, MacKinnon surface) over shared locals; the steps are not reused separately"
+)]
 fn compute_augmented_dickey_fuller(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -2448,6 +2506,10 @@ fn compute_augmented_dickey_fuller(
             max_allowed: reported,
         });
     }
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality: a series is constant iff min and max are the identical value; an epsilon margin would misclassify near-constant series"
+    )]
     if min_value(values)? == max_value(values)? {
         return Err(SeriesError::ZeroVariance);
     }
@@ -2536,14 +2598,14 @@ fn compute_augmented_dickey_fuller(
     let statistic = finite_checked(beta0 / standard_error)?;
     let tables = mackinnon_tables(regression);
     let p_value = finite_checked(mackinnon_p_value(statistic, &tables))?;
-    let [critical_1pct, critical_5pct, critical_10pct] =
+    let [critical_one_pct, critical_five_pct, critical_ten_pct] =
         mackinnon_critical_values(&tables, observations)?;
     Ok(AdfResult {
         statistic,
         p_value,
-        critical_1pct,
-        critical_5pct,
-        critical_10pct,
+        critical_1pct: critical_one_pct,
+        critical_5pct: critical_five_pct,
+        critical_10pct: critical_ten_pct,
         observations,
     })
 }
@@ -2566,6 +2628,10 @@ fn compute_augmented_dickey_fuller(
 /// `period` for odd); above `MAX_SEASONAL_FILTER_VISITS` the call is
 /// rejected with `TooMuchWork` before the trend loop (a period near
 /// `n / 2` would otherwise make the filter quadratic in `n`).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive decomposition (trend filter, seasonal tiling, residuals) over the shared trend window; the steps are not reused separately"
+)]
 fn compute_seasonal_decomposition(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -2688,7 +2754,11 @@ fn compute_seasonal_decomposition(
 /// itself is `O(1)` or `O(n)` pointer scans only — never the heavy
 /// computation it guards. `operation` is the exported function name
 /// carried into the JS error message.
-fn checked_work(operation: &'static str, work: u128, limit: usize) -> Result<(), SeriesError> {
+const fn checked_work(
+    operation: &'static str,
+    work: u128,
+    limit: usize,
+) -> Result<(), SeriesError> {
     if work > limit as u128 {
         return Err(SeriesError::TooMuchWork {
             operation,
@@ -2726,18 +2796,18 @@ fn median_value(values: &[f64]) -> Result<f64, SeriesError> {
     let mut scratch: Vec<f64> = values.to_vec();
     let middle = scratch.len() / 2;
     if scratch.len() % 2 == 1 {
-        let (_, value, _) = scratch.select_nth_unstable_by(middle, |a, b| a.total_cmp(b));
+        let (_, value, _) = scratch.select_nth_unstable_by(middle, f64::total_cmp);
         finite_checked(*value)
     } else {
         // Partition at `middle`: scratch[middle] is the upper middle
         // value, and the lower middle value is the maximum of the
         // left partition `scratch[..middle]`.
-        let (_, upper, _) = scratch.select_nth_unstable_by(middle, |a, b| a.total_cmp(b));
+        let (_, upper, _) = scratch.select_nth_unstable_by(middle, f64::total_cmp);
         let upper = *upper;
         let lower = scratch[..middle]
             .iter()
             .copied()
-            .max_by(|a, b| a.total_cmp(b))
+            .max_by(f64::total_cmp)
             .ok_or(SeriesError::ArithmeticOverflow)?;
         finite_checked(lower / 2.0 + upper / 2.0)
     }
@@ -2894,12 +2964,12 @@ fn rolling_window_slope(
     let count = window_values.len() as f64;
     let mut offset_sum = 0.0_f64;
     for &timestamp in window_timestamps_ms {
-        offset_sum += (timestamp as i128 - anchor as i128) as f64;
+        offset_sum += (i128::from(timestamp) - i128::from(anchor)) as f64;
     }
     let mean_offset = finite_checked(offset_sum / count)?;
     let (mut numerator, mut denominator) = (0.0_f64, 0.0_f64);
     for (&timestamp, &value) in window_timestamps_ms.iter().zip(window_values) {
-        let offset = (timestamp as i128 - anchor as i128) as f64;
+        let offset = (i128::from(timestamp) - i128::from(anchor)) as f64;
         let centred_offset = offset - mean_offset;
         let centred_value = window_centred_at(params, value);
         if !centred_value.is_finite() {
@@ -3141,8 +3211,11 @@ fn bluestein_chirp(index: usize, n: usize, sign: f64) -> Complex {
         reason = "reduced chirp steps and n are far below 2^53 for inputs under the FFT cap"
     )]
     let angle = sign * core::f64::consts::PI * steps as f64 / n as f64;
-    let (sin, cos) = angle.sin_cos();
-    Complex { re: cos, im: sin }
+    let (sine, cosine) = angle.sin_cos();
+    Complex {
+        re: cosine,
+        im: sine,
+    }
 }
 
 /// Full DFT `X_k = sum_t c_t exp(-2 pi i k t / n)` for arbitrary `n`
@@ -3303,10 +3376,10 @@ fn compute_dominant_fft(timestamps_ms: &[i64], values: &[f64]) -> Result<Dominan
     })
 }
 
-/// Pearson correlation of two equal-length finite slices (SciPy
+/// Pearson correlation of two equal-length finite slices (`SciPy`
 /// `pearsonr`'s coefficient), computed on centred/scaled copies and
 /// clamped to `[-1, 1]` against rounding. A constant slice is a
-/// `ZeroVariance` error (SciPy returns NaN there).
+/// `ZeroVariance` error (`SciPy` returns NaN there).
 fn pearson_correlation(x: &[f64], y: &[f64]) -> Result<f64, SeriesError> {
     let centred_x = centred_scaled_values(x)?;
     let centred_y = centred_scaled_values(y)?;
@@ -3336,6 +3409,10 @@ fn average_ranks(values: &[f64]) -> Vec<f64> {
     let mut start = 0_usize;
     while start < order.len() {
         let mut end = start + 1;
+        #[allow(
+            clippy::float_cmp,
+            reason = "exact equality defines rank ties: SciPy rankdata groups exactly-equal values, and an epsilon margin would merge distinct values"
+        )]
         while end < order.len() && values[order[end]] == values[order[start]] {
             end += 1;
         }
@@ -3352,7 +3429,7 @@ fn average_ranks(values: &[f64]) -> Vec<f64> {
     ranks
 }
 
-/// Legacy MT19937 with NumPy `RandomState`'s polar Gaussian — the
+/// Legacy MT19937 with `NumPy` `RandomState`'s polar Gaussian — the
 /// exact generator scikit-learn's `check_random_state(42)` draws its
 /// mutual-information jitter from. Reproduced so the Rust estimator
 /// matches scikit-learn bit-for-bit on the jittered counts (the
@@ -3376,7 +3453,7 @@ impl Mt19937 {
                 reason = "loop counter fits u32 by construction (i < 624)"
             )]
             let offset = i as u32;
-            state[i] = 1812433253_u32
+            state[i] = 1_812_433_253_u32
                 .wrapping_mul(previous ^ (previous >> 30))
                 .wrapping_add(offset);
         }
@@ -3413,17 +3490,13 @@ impl Mt19937 {
         y
     }
 
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "27-bit and 26-bit integers are exact in f64"
-    )]
     fn next_double(&mut self) -> f64 {
-        let high = (self.next_u32() >> 5) as f64;
-        let low = (self.next_u32() >> 6) as f64;
+        let high = f64::from(self.next_u32() >> 5);
+        let low = f64::from(self.next_u32() >> 6);
         (high * 67_108_864.0 + low) / 9_007_199_254_740_992.0
     }
 
-    /// Next standard normal, NumPy legacy polar method: the pair is
+    /// Next standard normal, `NumPy` legacy polar method: the pair is
     /// generated together, `f*x2` returned first, `f*x1` cached.
     fn next_standard_normal(&mut self) -> f64 {
         if self.has_gauss {
@@ -3456,8 +3529,16 @@ impl Mt19937 {
 /// at 0. For positive-integer arguments `psi(m) = H_{m-1} - gamma`,
 /// and the Euler constant cancels, leaving
 /// `H_{n-1} + 3/2 - mean H_{nx} - mean H_{ny}` (harmonic numbers).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive Kraskov estimator (scaling and jitter, neighbour counts, digamma identity) reproducing scikit-learn bit-for-bit; splitting it would thread the jittered columns and target through helpers"
+)]
 fn mutual_info_scores(columns: &[Vec<f64>], target: &[f64]) -> Result<Vec<f64>, SeriesError> {
     let rows = target.len();
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality: the target is constant iff min and max are the identical value; an epsilon margin would misclassify near-constant data"
+    )]
     if min_value(target)? == max_value(target)? {
         return Err(SeriesError::ZeroVariance);
     }
@@ -3466,6 +3547,10 @@ fn mutual_info_scores(columns: &[Vec<f64>], target: &[f64]) -> Result<Vec<f64>, 
     let mut jittered_columns: Vec<Vec<f64>> = Vec::with_capacity(columns.len());
     let mut amplitudes = Vec::with_capacity(columns.len());
     for column in columns {
+        #[allow(
+            clippy::float_cmp,
+            reason = "exact equality: a column is constant iff min and max are the identical value; an epsilon margin would misclassify near-constant data"
+        )]
         if min_value(column)? == max_value(column)? {
             return Err(SeriesError::ZeroVariance);
         }
@@ -3534,8 +3619,8 @@ fn mutual_info_scores(columns: &[Vec<f64>], target: &[f64]) -> Result<Vec<f64>, 
     let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(rows - 1);
     let mut distances: Vec<f64> = Vec::with_capacity(rows - 1);
     for column in &jittered_columns {
-        let mut nx_harmonic_sum = 0.0_f64;
-        let mut ny_harmonic_sum = 0.0_f64;
+        let mut feature_harmonic_sum = 0.0_f64;
+        let mut target_harmonic_sum = 0.0_f64;
         for i in 0..rows {
             pairs.clear();
             distances.clear();
@@ -3550,8 +3635,7 @@ fn mutual_info_scores(columns: &[Vec<f64>], target: &[f64]) -> Result<Vec<f64>, 
             }
             // Radius: distance to the 3rd nearest *other* point
             // (scikit-learn's `kneighbors` excludes the point itself).
-            let (_, kth, _) =
-                distances.select_nth_unstable_by(MI_N_NEIGHBORS - 1, |a, b| a.total_cmp(b));
+            let (_, kth, _) = distances.select_nth_unstable_by(MI_N_NEIGHBORS - 1, f64::total_cmp);
             let radius = *kth;
             let mut nx = 0_usize;
             let mut ny = 0_usize;
@@ -3563,8 +3647,8 @@ fn mutual_info_scores(columns: &[Vec<f64>], target: &[f64]) -> Result<Vec<f64>, 
                     ny += 1;
                 }
             }
-            nx_harmonic_sum += harmonics[nx];
-            ny_harmonic_sum += harmonics[ny];
+            feature_harmonic_sum += harmonics[nx];
+            target_harmonic_sum += harmonics[ny];
         }
         #[allow(
             clippy::cast_precision_loss,
@@ -3575,7 +3659,7 @@ fn mutual_info_scores(columns: &[Vec<f64>], target: &[f64]) -> Result<Vec<f64>, 
             .get(rows - 1)
             .ok_or(SeriesError::ArithmeticOverflow)?;
         let raw = finite_checked(
-            last_harmonic + 1.5 - nx_harmonic_sum / count - ny_harmonic_sum / count,
+            last_harmonic + 1.5 - feature_harmonic_sum / count - target_harmonic_sum / count,
         )?;
         scores.push(if raw > 0.0 { raw } else { 0.0 });
     }
@@ -3758,8 +3842,8 @@ fn compute_training_metrics(
     let count = actual.len() as f64;
     let mae = finite_checked(abs_sum / count)?;
     let rmse = finite_checked((sq_sum / count).sqrt())?;
-    let mape = finite_checked(100.0 * (mape_sum / count))?;
-    Ok((mae, rmse, mape))
+    let mean_abs_pct_error = finite_checked(100.0 * (mape_sum / count))?;
+    Ok((mae, rmse, mean_abs_pct_error))
 }
 
 /// Logistic map `1 / (1 + exp(-x))`, evaluated stably in both tails.
@@ -3789,6 +3873,10 @@ fn smoothing_logit(parameter: f64) -> f64 {
 /// `f64::INFINITY`, which the simplex simply avoids or shrinks away
 /// from); this is not a global optimiser, so drivers run it from
 /// several fixed starts and keep the best result.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single simplex state machine (ordering, reflect/expand/contract/shrink); splitting the iteration would obscure the loop without adding reuse"
+)]
 fn nelder_mead<F>(objective: &F, start: &[f64], step: f64, max_evals: usize) -> (Vec<f64>, f64)
 where
     F: Fn(&[f64]) -> f64,
@@ -3908,7 +3996,7 @@ where
 /// visits. Checked against `MAX_FORECAST_FIT_SAMPLE_VISITS` before
 /// any optimisation (actual Nelder-Mead runs usually converge far
 /// below the per-start evaluation caps).
-fn checked_forecast_fit_work(
+const fn checked_forecast_fit_work(
     operation: &'static str,
     starts: &[&[f64]],
     max_evals_per_start: usize,
@@ -3984,14 +4072,15 @@ fn compute_seasonal_naive_forecast(
         .map(|t| values[t - period_usize])
         .collect();
     let actual_window = &values[period_usize..];
-    let (mae, rmse, mape) = compute_training_metrics(actual_window, &fitted, period_usize)?;
+    let (mae, rmse, mean_abs_pct_error) =
+        compute_training_metrics(actual_window, &fitted, period_usize)?;
     Ok(ForecastResult {
         forecasts,
         fitted,
         fitted_start_index: period_usize,
         mae,
         rmse,
-        mape,
+        mape: mean_abs_pct_error,
         parameters: Vec::new(),
     })
 }
@@ -4085,14 +4174,14 @@ fn compute_simple_exponential_smoothing_forecast(
     let alpha = parameters[0];
     let (fitted_all, level) = ses_run(values, alpha)?;
     let fitted = fitted_all[1..].to_vec();
-    let (mae, rmse, mape) = compute_training_metrics(&values[1..], &fitted, 1)?;
+    let (mae, rmse, mean_abs_pct_error) = compute_training_metrics(&values[1..], &fitted, 1)?;
     Ok(ForecastResult {
         forecasts: vec![level; horizon_usize],
         fitted,
         fitted_start_index: 1,
         mae,
         rmse,
-        mape,
+        mape: mean_abs_pct_error,
         parameters,
     })
 }
@@ -4118,7 +4207,7 @@ fn holt_initial_state(values: &[f64]) -> Result<(f64, f64), SeriesError> {
         reason = "the first-10 window count is far below 2^53, so f64 is exact here"
     )]
     let count = k as f64;
-    let mean_u = (count + 1.0) / 2.0;
+    let mean_u = f64::midpoint(count, 1.0);
     let (mut numerator, mut denominator) = (0.0_f64, 0.0_f64);
     for (index, &value) in window.iter().enumerate() {
         #[allow(
@@ -4264,7 +4353,7 @@ fn compute_holt_forecast(
         initial_trend,
     )?;
     let fitted = fitted_all[1..].to_vec();
-    let (mae, rmse, mape) = compute_training_metrics(&values[1..], &fitted, 1)?;
+    let (mae, rmse, mean_abs_pct_error) = compute_training_metrics(&values[1..], &fitted, 1)?;
     let mut forecasts = Vec::with_capacity(horizon_usize);
     for step in 1..=horizon_usize {
         #[allow(
@@ -4280,7 +4369,7 @@ fn compute_holt_forecast(
         fitted_start_index: 1,
         mae,
         rmse,
-        mape,
+        mape: mean_abs_pct_error,
         parameters,
     })
 }
@@ -4322,7 +4411,7 @@ fn holt_winters_initial_state(
     )]
     let period_f = period as f64;
     let trend = finite_checked((second_mean - first_mean) / period_f)?;
-    let mut level = finite_checked(first_mean - trend * ((period_f + 1.0) / 2.0))?;
+    let mut level = finite_checked(first_mean - trend * f64::midpoint(period_f, 1.0))?;
     let mut seasonal = Vec::with_capacity(period);
     for (index, &index_value) in values.iter().enumerate().take(period) {
         #[allow(
@@ -4606,7 +4695,7 @@ fn compute_holt_winters_forecast(
         parameters[2],
         &initial,
     )?;
-    let (mae, rmse, mape) = compute_training_metrics(values, &fitted, 0)?;
+    let (mae, rmse, mean_abs_pct_error) = compute_training_metrics(values, &fitted, 0)?;
     let mut forecasts = Vec::with_capacity(horizon_usize);
     for step in 1..=horizon_usize {
         let phase = (n - 1 + step) % period_usize;
@@ -4629,7 +4718,7 @@ fn compute_holt_winters_forecast(
         fitted_start_index: 0,
         mae,
         rmse,
-        mape,
+        mape: mean_abs_pct_error,
         parameters,
     })
 }
@@ -4728,7 +4817,7 @@ fn compute_ar_forecast(
         let prediction = predict(&values[..window_end])?;
         fitted.push(prediction);
     }
-    let (mae, rmse, mape) = compute_training_metrics(&values[p..], &fitted, p)?;
+    let (mae, rmse, mean_abs_pct_error) = compute_training_metrics(&values[p..], &fitted, p)?;
     let mut history = values.to_vec();
     let mut forecasts = Vec::with_capacity(horizon_usize);
     for _ in 0..horizon_usize {
@@ -4742,7 +4831,7 @@ fn compute_ar_forecast(
         fitted_start_index: p,
         mae,
         rmse,
-        mape,
+        mape: mean_abs_pct_error,
         parameters: beta,
     })
 }
@@ -4753,6 +4842,7 @@ fn compute_ar_forecast(
 /// WebAssembly build pipeline. No Python equivalent (§3 of
 /// `docs/api-reference.md`); asserted exactly by the native
 /// `crate_version` test.
+#[must_use]
 #[wasm_bindgen]
 pub fn crate_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
@@ -4769,7 +4859,14 @@ pub fn crate_version() -> String {
 /// are not strictly increasing, and non-finite values/results.
 /// Note `end_ms` in the full summary is the last observed sample
 /// (inclusive), not an exclusive window bound. Python reference
-/// (verification harness): NumPy reductions for count/min/max/mean.
+/// (verification harness): `NumPy` reductions for count/min/max/mean.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty or length-mismatched series, non-strictly-increasing
+/// timestamps, non-finite values or an overflowing sum, or an unknown
+/// `options` value. It never panics.
 #[wasm_bindgen]
 pub fn placeholder_summary(
     timestamps_ms: &[i64],
@@ -4794,6 +4891,16 @@ pub fn placeholder_summary(
 /// Returns `Err` for an empty input, a non-finite value, or a sum that
 /// overflows to a non-finite result. Python reference (verification
 /// harness): `numpy.mean`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty input, a non-finite value, or a sum that overflows to a
+/// non-finite result. It never panics.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "wasm-bindgen boundary signature: the owned Vec<f64> is the documented JS Float64Array input shape (README Exported API table); &[f64] would change the generated .d.ts"
+)]
 #[wasm_bindgen]
 pub fn placeholder_mean(values: Vec<f64>) -> Result<f64, JsValue> {
     compute_mean(&values).map_err(to_js_value)
@@ -4806,8 +4913,14 @@ pub fn placeholder_mean(values: Vec<f64>) -> Result<f64, JsValue> {
 /// `start_ms`/`end_ms: bigint` UTC epoch-ms bounds. A timestamp at
 /// exactly `end_ms` is excluded. Returns `Err` for an empty or
 /// non-strictly-increasing axis, or when `start_ms >= end_ms`.
-/// Python reference (verification harness): NumPy count over
+/// Python reference (verification harness): `NumPy` count over
 /// `[start_ms, end_ms)` (exact integer comparison).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty or non-strictly-increasing timestamp axis, `start_ms >=
+/// end_ms`, or a count that does not fit in `u32`. It never panics.
 #[wasm_bindgen]
 pub fn placeholder_count_in_window(
     timestamps_ms: &[i64],
@@ -4825,6 +4938,12 @@ pub fn placeholder_count_in_window(
 /// an empty/duplicate/unsorted axis, and errors if the largest gap
 /// does not fit in `i64`. Python reference: `numpy.diff` maximum
 /// (exact integer comparison).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty or non-strictly-increasing timestamp axis, or a gap wider than
+/// `i64` can represent. It never panics.
 #[wasm_bindgen]
 pub fn largest_gap_ms(timestamps_ms: &[i64]) -> Result<i64, JsValue> {
     compute_largest_gap_ms(timestamps_ms).map_err(to_js_value)
@@ -4836,6 +4955,13 @@ pub fn largest_gap_ms(timestamps_ms: &[i64]) -> Result<i64, JsValue> {
 /// `threshold_ms: bigint` (must be >= 0). Gaps equal to the threshold
 /// are not counted. A single-point series has `0` such gaps. Python
 /// reference: strict-threshold count over `numpy.diff` (exact).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty or non-strictly-increasing timestamp axis, a negative
+/// `threshold_ms`, or a count that does not fit in `u32`. It never
+/// panics.
 #[wasm_bindgen]
 pub fn count_gaps_over_ms(timestamps_ms: &[i64], threshold_ms: i64) -> Result<u32, JsValue> {
     let count = compute_gap_count_over(timestamps_ms, threshold_ms).map_err(to_js_value)?;
@@ -4855,6 +4981,13 @@ pub fn count_gaps_over_ms(timestamps_ms: &[i64], threshold_ms: i64) -> Result<u3
 /// harness): NumPy searchsorted trailing windows (generator) and
 /// pandas time-based `rolling(window=Timedelta, min_periods=1)`
 /// (independent pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a non-positive window, a non-finite window sum, or
+/// total window samples over 16,000,000 (`TooMuchWork`). It never
+/// panics.
 #[wasm_bindgen]
 pub fn rolling_mean_series(
     timestamps_ms: &[i64],
@@ -4875,9 +5008,16 @@ pub fn rolling_mean_series(
 /// min(start_ms + (k+1)*bucket_ms, end_ms))` and is labelled by its
 /// start. Errors if any bucket in range is empty — downsampling never
 /// interpolates and never emits NaN or invented values. Python
-/// reference: explicit per-bucket NumPy aggregation (generator) and
+/// reference: explicit per-bucket `NumPy` aggregation (generator) and
 /// pandas `resample(closed="left", label="left", origin=start)`
 /// restricted to `[start_ms, end_ms)` (pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series or aggregation, an invalid range or non-positive
+/// `bucket_ms`, an empty bucket, or too many buckets (`TooManyPoints`).
+/// It never panics.
 #[wasm_bindgen]
 pub fn downsample_series(
     timestamps_ms: &[i64],
@@ -4908,8 +5048,15 @@ pub fn downsample_series(
 /// Errors (with no partial output) for grid points outside the
 /// observed range (no extrapolation), for a bracketing gap larger
 /// than `max_gap_ms`, or for any invalid series/parameter. Python
-/// reference: `numpy.interp` (generator) / SciPy
+/// reference: `numpy.interp` (generator) / `SciPy`
 /// `interp1d(kind="linear")` (pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series or parameter, a grid point outside the observed
+/// range, a bracketing gap over `max_gap_ms`, a non-finite interpolated
+/// value, or too many grid points (`TooManyPoints`). It never panics.
 #[wasm_bindgen]
 pub fn upsample_series_linear(
     timestamps_ms: &[i64],
@@ -4937,12 +5084,19 @@ pub fn upsample_series_linear(
 /// `values: Float64Array | number[]`. Returns a flat array in the
 /// documented order `[count, sum, min, max, mean, std, skew,
 /// kurtosis_excess]`, where `std`/`skew`/`kurtosis_excess` are the
-/// population moments matching SciPy's `scipy.stats.skew`/`kurtosis`
+/// population moments matching `SciPy`'s `scipy.stats.skew`/`kurtosis`
 /// defaults (`bias=True`; kurtosis is Fisher excess, so a uniform
 /// distribution gives -1.2, not 1.8). Errors for an invalid series, an
 /// overflowing sum, or a constant/single-point series (skewness and
-/// kurtosis are undefined there; SciPy returns NaN, this contract
+/// kurtosis are undefined there; `SciPy` returns NaN, this contract
 /// errors instead of emitting non-finite values).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an overflowing sum, or a constant or single-point
+/// series (`ZeroVariance`, where skewness/kurtosis are undefined). It
+/// never panics.
 #[wasm_bindgen]
 pub fn descriptive_stats_series(
     timestamps_ms: &[i64],
@@ -4977,6 +5131,13 @@ pub fn descriptive_stats_series(
 /// an invalid series, a non-positive window, or total window samples
 /// over 16,000,000 (`TooMuchWork`, checked before any window is
 /// evaluated).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a non-positive window, a non-finite window
+/// statistic, or total window samples over 16,000,000 (`TooMuchWork`).
+/// It never panics.
 #[wasm_bindgen]
 pub fn rolling_std_series(
     timestamps_ms: &[i64],
@@ -4996,6 +5157,13 @@ pub fn rolling_std_series(
 /// non-constant. Autocovariances are direct up to 40,000,000 pair
 /// visits and FFT-based above that (`n <= 1,000,000`); longer
 /// series over the visit budget error with `TooMuchWork`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a `max_lag` outside its domain, a constant series
+/// (`ZeroVariance`), or an over-budget series too large for the FFT
+/// path (`TooMuchWork`). It never panics.
 #[wasm_bindgen]
 pub fn autocorrelation_series(
     timestamps_ms: &[i64],
@@ -5015,6 +5183,13 @@ pub fn autocorrelation_series(
 /// is budgeted (`max_lag * (max_lag - 1)` visits `<= 40,000,000`)
 /// and the autocovariances follow the ACF direct/FFT selection;
 /// over-budget calls error with `TooMuchWork`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a `max_lag` over `n / 2`, a constant series, a
+/// singular Levinson-Durbin system, or over-budget work
+/// (`TooMuchWork`). It never panics.
 #[wasm_bindgen]
 pub fn partial_autocorrelation_series(
     timestamps_ms: &[i64],
@@ -5033,12 +5208,20 @@ pub fn partial_autocorrelation_series(
 /// the statsmodels default, `"ct"` constant+trend, `"ctt"`
 /// constant+linear+quadratic trend, `"n"` none). Returns the flat
 /// array `[statistic, p_value, critical_1pct, critical_5pct,
-/// critical_10pct]`; the p-value and critical values are MacKinnon's
+/// critical_10pct]`; the p-value and critical values are `MacKinnon`'s
 /// response-surface approximations exactly as in statsmodels. The
 /// null hypothesis is a unit root: `p_value` above the chosen level
 /// means the null cannot be rejected. The QR cost
 /// (`observations * parameters^2`) is budgeted at 40,000,000 units
 /// (`TooMuchWork`) on top of the 1,000,000 design-entry cap.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an unknown regression, a lag outside its domain, too
+/// few observations, a constant series, a singular or perfect-fit
+/// regression, an exceeded design/work budget, or a non-finite result.
+/// It never panics.
 #[wasm_bindgen]
 pub fn augmented_dickey_fuller_series(
     timestamps_ms: &[i64],
@@ -5076,6 +5259,14 @@ pub fn augmented_dickey_fuller_series(
 /// `observed[i] = trend[i] + seasonal[i] + resid[i]` (additive) or
 /// `trend[i] * seasonal[i] * resid[i]` (multiplicative) for
 /// `filter_len / 2 <= i < filter_len / 2 + trend.len()`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an unknown model, an invalid period (under two
+/// cycles or fewer than two cycles present), a non-positive value under
+/// the multiplicative model, over-budget filter work (`TooMuchWork`),
+/// or a non-finite component. It never panics.
 #[wasm_bindgen]
 pub fn seasonal_decompose_series(
     timestamps_ms: &[i64],
@@ -5102,8 +5293,15 @@ pub fn seasonal_decompose_series(
 /// matrix is leak-free for predicting `x_t`; overlapping rows still
 /// share samples across rows, so train/test splits must be by time,
 /// never shuffled (see `docs/data-contract.md` §10.2). Lags count
-/// observations. Python reference: explicit NumPy lag walks
+/// observations. Python reference: explicit `NumPy` lag walks
 /// (generator) / column-sliced shifted frames (pytest).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a `max_lag` of zero or at least the observation
+/// count, or a feature matrix over the entry cap (`TooManyFeatures`).
+/// It never panics.
 #[wasm_bindgen]
 pub fn lag_features_series(
     timestamps_ms: &[i64],
@@ -5119,8 +5317,15 @@ pub fn lag_features_series(
 /// Output length is `n - lag`, in target-index order. Each term uses
 /// the current sample `x_t`, so differenced features align to a
 /// target strictly after `t` (leakage rules in §10.2). Lags count
-/// observations. Python reference: NumPy lag subtraction (generator)
+/// observations. Python reference: `NumPy` lag subtraction (generator)
 /// / pandas `diff` (pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a `lag` of zero or at least the observation count,
+/// or a difference that overflows to a non-finite result. It never
+/// panics.
 #[wasm_bindgen]
 pub fn differenced_series(
     timestamps_ms: &[i64],
@@ -5143,9 +5348,16 @@ pub fn differenced_series(
 /// anchor sample, so they target a strictly later sample (§10.2).
 /// Work budget: total window samples over all anchors must be at
 /// most 16,000,000, checked before any window is evaluated.
-/// Python reference: explicit NumPy rolling rows (generator) /
+/// Python reference: explicit `NumPy` rolling rows (generator) /
 /// pandas rolling aggregates + `numpy.polyfit` slopes + per-window
 /// statsmodels ACF (pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a non-positive window, a non-finite window
+/// statistic, or total window samples over 16,000,000 (`TooMuchWork`).
+/// It never panics.
 #[wasm_bindgen]
 pub fn rolling_features_series(
     timestamps_ms: &[i64],
@@ -5168,6 +5380,13 @@ pub fn rolling_features_series(
 /// allocating. Python
 /// reference: `numpy.fft.rfft` raw power (generator) / `scipy.fft.rfft`
 /// (pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series with fewer than two samples, a constant series,
+/// inputs over the 1,000,000-sample cap, or a non-finite power. It
+/// never panics.
 #[wasm_bindgen]
 pub fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, JsValue> {
     let dominant = compute_dominant_fft(timestamps_ms, values).map_err(to_js_value)?;
@@ -5192,16 +5411,24 @@ pub fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<
 /// `target.length`), `target: Float64Array | number[]` (aligned
 /// samples — the caller built the matrix, e.g. from
 /// `lag_features_series`), and `method: string` (trimmed,
-/// case-sensitive: `"pearson"`/`"spearman"` SciPy correlations,
+/// case-sensitive: `"pearson"`/`"spearman"` `SciPy` correlations,
 /// `"f_regression"` scikit-learn F-statistics, `"mutual_info"`
 /// scikit-learn Kraskov MI with `n_neighbors=3`, `random_state=42`).
 /// Returns `[scores (n_features), ranking (n_features, as numbers)]`:
 /// scores in feature order (signed for correlations), ranking
 /// best-first by descending criterion (absolute correlation, else
 /// the score) with exact ties broken by the lower feature index —
-/// SelectKBest top-k is the ranking prefix. The `"mutual_info"`
+/// `SelectKBest` top-k is the ranking prefix. The `"mutual_info"`
 /// method is budgeted at 40,000,000 pair visits
 /// (`n_features * rows^2`), checked before scoring.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for a
+/// shape-mismatched or too-small feature matrix, non-finite entries, an
+/// unknown method, a constant column or target (`ZeroVariance`), a
+/// perfect-correlation F statistic, or mutual-information work over
+/// budget (`TooMuchWork`). It never panics.
 #[wasm_bindgen]
 pub fn feature_selection_series(
     features: &[f64],
@@ -5237,6 +5464,13 @@ pub fn feature_selection_series(
 /// `docs/data-contract.md` §10.3 for the leakage rules). Python
 /// reference: explicit last-cycle repeat / shifted series in the
 /// verification harness (exact formula, global tolerance).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a period of zero or at least the observation count,
+/// a zero or over-cap horizon, or a zero actual in the metric window
+/// (MAPE undefined). It never panics.
 #[wasm_bindgen]
 pub fn seasonal_naive_forecast_series(
     timestamps_ms: &[i64],
@@ -5263,6 +5497,13 @@ pub fn seasonal_naive_forecast_series(
 /// Python reference: statsmodels
 /// `ExponentialSmoothing(initialization_method="heuristic").fit(optimized=True)`,
 /// compared at per-case 6% (forecasts) / 15% (metrics) relative tolerances.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series with fewer than two observations, a zero or over-cap
+/// horizon, a zero actual in the metric window, or fit work over budget
+/// (`TooMuchWork`). It never panics.
 #[wasm_bindgen]
 pub fn simple_exponential_smoothing_forecast_series(
     timestamps_ms: &[i64],
@@ -5286,6 +5527,13 @@ pub fn simple_exponential_smoothing_forecast_series(
 /// 40,000,000), checked before optimising. Python reference:
 /// statsmodels `ExponentialSmoothing` with heuristic initialisation
 /// (per-case 6% / 15% relative tolerances).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series with fewer than two observations, a zero or over-cap
+/// horizon, a zero actual in the metric window, or fit work over budget
+/// (`TooMuchWork`). It never panics.
 #[wasm_bindgen]
 pub fn holt_forecast_series(
     timestamps_ms: &[i64],
@@ -5311,6 +5559,14 @@ pub fn holt_forecast_series(
 /// evaluations × n <= 40,000,000), checked before optimising.
 /// Python reference: statsmodels `ExponentialSmoothing` with
 /// heuristic initialisation (per-case 6% / 15% relative tolerances).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an invalid period, a zero or over-cap horizon, an
+/// unknown model, non-positive values under the multiplicative model, a
+/// zero actual in the metric window, or fit work over budget
+/// (`TooMuchWork`). It never panics.
 #[wasm_bindgen]
 pub fn holt_winters_forecast_series(
     timestamps_ms: &[i64],
@@ -5336,9 +5592,16 @@ pub fn holt_winters_forecast_series(
 /// Total work (`observations * parameters^2` QR units plus
 /// `(observations + horizon) * p` prediction visits) is budgeted at
 /// 40,000,000 (`TooMuchWork`) on top of the design-entry and
-/// forecast-point caps. Python reference: NumPy `lstsq` conditional OLS (generator) /
+/// forecast-point caps. Python reference: `NumPy` `lstsq` conditional OLS (generator) /
 /// statsmodels `AutoReg(trend="c")` (pytest recomputation), at a
 /// per-case 1e-6 pure relative tolerance.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an order of zero, too few regression observations, a
+/// singular design, a zero or over-cap horizon, a zero actual in the
+/// metric window, or design/work over budget. It never panics.
 #[wasm_bindgen]
 pub fn ar_forecast_series(
     timestamps_ms: &[i64],
