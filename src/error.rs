@@ -237,6 +237,28 @@ pub(crate) enum SeriesError {
     InvalidConfintAlpha { alpha: f64 },
     /// PACF method `&str` was not recognised (`partial_autocorrelation_series`).
     UnknownPacfMethod(String),
+    /// ADF autolag `&str` was not recognised
+    /// (`augmented_dickey_fuller_series`).
+    UnknownAutolagMethod(String),
+    /// Flat exogenous-regressor matrix shape did not match
+    /// `observations x n_exog` (ADF `exog`).
+    InvalidExogShape {
+        entries: usize,
+        observations: usize,
+        n_exog: u32,
+    },
+    /// KPSS regression `&str` was not recognised (`kpss_test_series`).
+    UnknownKpssRegression(String),
+    /// KPSS truncation-lag mode `&str` was not recognised
+    /// (`kpss_test_series`).
+    UnknownKpssLagsMode(String),
+    /// Seasonal `extrapolate_trend` argument was not recognised
+    /// (`seasonal_decompose_series`).
+    UnknownExtrapolateTrend(String),
+    /// An inferred frequency has no seasonal-period mapping
+    /// (statsmodels `freq_to_period` domain), so `period = 0`
+    /// inference cannot resolve a period from it.
+    FrequencyPeriodUnknown { label: String },
 }
 
 impl fmt::Display for SeriesError {
@@ -611,6 +633,45 @@ impl fmt::Display for SeriesError {
                 "unknown PACF method {method:?}: expected \"ywadjusted\" \
                  (or \"\" for the default), \"ols\" or \"ld\""
             ),
+            Self::UnknownAutolagMethod(method) => write!(
+                f,
+                "unknown ADF autolag method {method:?}: expected \"AIC\", \
+                 \"BIC\" or \"t-stat\", or \"\"/\"none\" for the explicit \
+                 lag (no autolag search)"
+            ),
+            Self::InvalidExogShape {
+                entries,
+                observations,
+                n_exog,
+            } => write!(
+                f,
+                "invalid exog shape: {entries} entries for {observations} \
+                 observations x {n_exog} exogenous regressors (row-major, \
+                 one row per series sample)"
+            ),
+            Self::UnknownKpssRegression(regression) => write!(
+                f,
+                "unknown KPSS regression {regression:?}: expected \"c\" \
+                 (level stationarity) or \"ct\" (trend stationarity)"
+            ),
+            Self::UnknownKpssLagsMode(mode) => write!(
+                f,
+                "unknown KPSS lags mode {mode:?}: expected \"auto\" (or \"\" \
+                 for the default), \"legacy\" or \"explicit\""
+            ),
+            Self::UnknownExtrapolateTrend(value) => write!(
+                f,
+                "unknown extrapolate_trend {value:?}: expected \"0\" (or \"\" \
+                 for no extrapolation), a positive decimal count, \"period\" \
+                 or the deprecated \"freq\" alias"
+            ),
+            Self::FrequencyPeriodUnknown { label } => write!(
+                f,
+                "inferred frequency {label:?} has no seasonal period: \
+                 period inference maps only yearly (1), quarterly (4), \
+                 monthly (12), weekly (52), daily (7), business-day (5) \
+                 and hourly (24) frequencies; pass an explicit period"
+            ),
         }
     }
 }
@@ -698,6 +759,12 @@ impl SeriesError {
             Self::InvalidDdof { .. } => "INVALID_DDOF",
             Self::InvalidConfintAlpha { .. } => "INVALID_CONFINT_ALPHA",
             Self::UnknownPacfMethod(_) => "UNKNOWN_PACF_METHOD",
+            Self::UnknownAutolagMethod(_) => "UNKNOWN_AUTOLAG_METHOD",
+            Self::InvalidExogShape { .. } => "INVALID_EXOG_SHAPE",
+            Self::UnknownKpssRegression(_) => "UNKNOWN_KPSS_REGRESSION",
+            Self::UnknownKpssLagsMode(_) => "UNKNOWN_KPSS_LAGS_MODE",
+            Self::UnknownExtrapolateTrend(_) => "UNKNOWN_EXTRAPOLATE_TREND",
+            Self::FrequencyPeriodUnknown { .. } => "FREQUENCY_PERIOD_UNKNOWN",
         }
     }
 

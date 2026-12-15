@@ -560,8 +560,12 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   (`adjusted=False`), rolling population std, and seasonal
   decomposition (explicit centred-filter convolution); a
   Levinson-Durbin recursion on adjusted autocovariances for PACF;
-  statsmodels `adfuller(autolag=None)` for ADF (the MacKinnon
-  surfaces are library-defined reference data).
+  statsmodels `adfuller(autolag=None)` for the explicit ADF cases
+  and `adfuller(autolag="AIC"/"BIC"/"t-stat")` for the §10.9
+  autolag cases (the MacKinnon surfaces are library-defined
+  reference data), an independent NumPy least-squares design for
+  the ADF `exog` cases (statsmodels 0.15 has no exog mode), and
+  statsmodels `kpss` for the KPSS cases.
 - Generator (features): explicit NumPy loops for the past-only lag
   matrix, rolling feature rows (direct centred slope/autocorrelation
   formulas) and lagged differences; `numpy.fft.rfft` raw power for
@@ -575,9 +579,14 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   statsmodels itself — `acf`/`pacf` under each case's §10.8 options
   (base cases: FFT-path/direct `acf(adjusted=False)` and default
   `ywadjusted` PACF against the generator's direct formulas),
-  `adfuller`,
-  and `seasonal_decompose` (whose NaN trend/resid edges are sliced
-  to the contract's valid indices before comparison).
+  `adfuller` (explicit and §10.9 autolag cases, with the flat
+  boundary's `maxlag=0` mapped back to statsmodels' inferred-cap
+  `maxlag=None`; `exog` cases via an independent NumPy design),
+  `kpss`, and `seasonal_decompose` under the §10.9
+  `two_sided`/`extrapolate_trend` options and its own
+  DatetimeIndex period inference for the `period=0` cases (whose
+  NaN trend/resid edges are sliced to the contract's valid indices
+  before comparison).
 - Pytest recomputation (independent paths, features): column-sliced
   lag matrices (against the generator's explicit walks), pandas
   `diff` for differencing, pandas rolling aggregates +

@@ -9,8 +9,9 @@ at the boundary. The placeholder exports prove the end-to-end pipeline
 (Rust -> WASM -> JS call), the core time-series data contract
 ([`docs/data-contract.md`](docs/data-contract.md)) defines the validated
 axis, gap/duplicate policy, and rolling/resampling primitives, the
-analytics exports (descriptive statistics, rolling std, ACF/PACF, ADF,
-seasonal decomposition) build on that contract, the feature exports
+analytics exports (descriptive statistics, rolling std, ACF/PACF, ADF
+(with autolag/exog options), KPSS, seasonal decomposition (with
+one-sided/extrapolation/period-inference options)) build on that contract, the feature exports
 (past-only lag features, rolling feature rows, differencing, dominant
 FFT period/power, and univariate feature selection) extend it, and the
 prediction exports (seasonal-naive, simple exponential smoothing,
@@ -137,7 +138,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-46-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-47-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -183,8 +184,9 @@ the `rlib`.
 | `rolling_std_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` |
 | `autocorrelation_series` | `fn(&[i64], &[f64], u32, bool, bool, f64, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, adjusted: boolean, fft: boolean, alpha: number, bartlett_confint: boolean): Float64Array` — lags `0..=max_lag`, plus flat `[lower, upper]` bands when `alpha > 0` |
 | `partial_autocorrelation_series` | `fn(&[i64], &[f64], u32, &str, f64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, method: string, alpha: number): Float64Array` — lags `0..=max_lag`, plus flat `[lower, upper]` bands when `alpha > 0` |
-| `augmented_dickey_fuller_series` | `fn(&[i64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, regression: string): Float64Array` — `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct]` |
-| `seasonal_decompose_series` | `fn(&[i64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, model: string): Float64Array` — `[seasonal (n), trend (m), resid (m)]` |
+| `augmented_dickey_fuller_series` | `fn(&[i64], &[f64], u32, &str, &str, &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, regression: string, autolag: string, exog: Float64Array \| number[], n_exog: number): Float64Array` — `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct, used_lag]` (defaults `""`/`[]`/`0` = explicit lag, no exog) |
+| `kpss_test_series` | `fn(&[i64], &[f64], &str, &str, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, regression: string, nlags_mode: string, nlags: number): Float64Array` — `[statistic, p_value, lags, critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]` |
+| `seasonal_decompose_series` | `fn(&[i64], &[f64], u32, &str, bool, &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, model: string, two_sided: boolean, extrapolate_trend: string, zone: string): Float64Array` — `[seasonal (n), trend (m), resid (m)]` (defaults `true`/`"0"`, explicit period) |
 | `lag_features_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` — flat `(n-max_lag) × max_lag` past-only matrix |
 | `differenced_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lag: number): Float64Array` — `x_t - x_{t-lag}` |
 | `rolling_features_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` — flat `n × 7` `[mean, std, min, max, median, slope, autocorr_lag1]` |
@@ -265,11 +267,18 @@ Contract of the placeholder exports (the data-contract exports implement
   (lags `0..=max_lag`, lag 0 = 1; contract §10.8);
   `augmented_dickey_fuller_series` takes an explicit lag and regression
   (`"c"`/`"ct"`/`"ctt"`/`"n"`) and returns MacKinnon's statistic,
-  p-value, and 1%/5%/10% critical values; and
+  p-value, 1%/5%/10% critical values, and the used lag at index 5;
+  its `autolag` option (`"AIC"`/`"BIC"`/`"t-stat"`, `max_lag=0` =
+  statsmodels' inferred cap) and flat `exog` matrix are explicit
+  §10.9 options with the explicit lag as the default, and
+  `kpss_test_series` (`"c"`/`"ct"`, auto/legacy/explicit lags)
+  tests the reverse (stationarity) null; and
   `seasonal_decompose_series` (`"additive"`/`"multiplicative"`,
   >= 2 cycles) returns `[seasonal, trend, resid]` with the trend/resid
-  edge indices omitted where statsmodels reports NaN, so every output
-  is finite.
+  edge indices omitted where statsmodels reports NaN (or filled
+  under `extrapolate_trend`), so every output is finite, with
+  one-sided filtering and `period=0` frequency inference as
+  explicit options.
 - Feature exports (§10.2 of the contract): `lag_features_series`
   returns the strictly past-only `(n-max_lag) × max_lag` matrix
   aligned to target `x_t` (leakage rules documented there — splits
@@ -356,7 +365,7 @@ Contract of the placeholder exports (the data-contract exports implement
   errors; no polynomial kind (no defensible stability bound).
 - Internal types (`SeriesError`, `SeriesSummary`, `Aggregation`,
   `ResampledSeries`, `DescriptiveStats`, `AdfRegression`, `AdfResult`,
-  `SeasonalModel`, `SeasonalDecomposition`, `SelectionMethod`,
+  `KpssResult`, `SeasonalModel`, `SeasonalDecomposition`, `SelectionMethod`,
   `FeatureSelection`, `DominantFft`, `ForecastResult`,
   `HoltWintersInitialState`, `Mt19937`, `Zone`, `GridPattern`, option parsing) are private
   and never appear in the generated `.d.ts`; callers only see flat
@@ -425,8 +434,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **319,353 bytes** (SHA-256
-`b5cbae33ab9c0db20f5da996700d06a95201f5435dba6d5f75e4493da3a6a313`; the
+`time_series_wasm_v3_bg.wasm` is **336,399 bytes** (SHA-256
+`282cc537316321cebd969b0a34299380d6e87638b1b848747d473e4f4a7548d5`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -450,6 +459,9 @@ trailing/centred/forward windows and EWMA mean/std),
 the §10.8 statistics variants (sample/bias-corrected moments, ACF/PACF
 options with confidence bands incl. the normal quantile and the OLS
 PACF regressions),
+the §10.9 options (ADF autolag search with the full inverse-diagonal
+QR, exogenous regressors, the KPSS test, and the one-sided /
+extrapolated / period-inferred seasonal decomposition),
 its error messages, the stable `[CODE]` error-code prefixes
 (now in `src/error.rs`), the mechanical split of the former
 single-file layout into focused modules (`src/error.rs`,
@@ -495,7 +507,8 @@ the export — split or downsample the series upstream and retry.
 | `ewma_std_series` | `O(n)` West incremental recurrence | `n * (n + 1) <= 16,000,000` (`MAX_EWMA_STD_VISITS`, retained admission ceiling) |
 | `autocorrelation_series` / `partial_autocorrelation_series` | `O(n * lag)` direct autocovariances, `O(n log n)` FFT above the visit budget; PACF adds Levinson-Durbin `O(lag^2)` (`"ywadjusted"`/`"ld"`) or per-lag QR regressions (`"ols"`, §10.8) | direct pair visits `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, FFT path for `n <= 1,000,000`); Levinson visits `<= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`); OLS total QR work `<= 40,000,000` (`MAX_QR_WORK`) |
 | `seasonal_decompose_series` | `O(trend_count * filter_len)` centred filter | filter visits `<= 40,000,000` (`MAX_SEASONAL_FILTER_VISITS`) |
-| `augmented_dickey_fuller_series` / `ar_forecast_series` | Householder QR `O(rows * params^2)` (+ AR prediction `O((rows + horizon) * order)`) | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap |
+| `augmented_dickey_fuller_series` / `ar_forecast_series` | Householder QR `O(rows * params^2)` (+ AR prediction `O((rows + horizon) * order)`; ADF autolag sums the QR product over search candidates plus the final fit) | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap |
+| `kpss_test_series` | `O(n * (covlags + lags))` autocovariance pair visits (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 |
 | resampled/design/feature/forecast outputs | linear in output | 1,000,000 entries each (`MAX_RESAMPLED_POINTS`, `MAX_DESIGN_ENTRIES`, `MAX_FEATURE_ENTRIES`, `MAX_FORECAST_POINTS`) |
@@ -644,7 +657,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **319,353 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **336,399 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -801,7 +814,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 46 exports — over 20,000 calls asserting `Ok` with
+all 47 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -962,17 +975,21 @@ Everything in this list is unsupported by every export (full list:
   opt-in §10.5 exports — every strict export still rejects
   unsorted/duplicated input and takes one series per call, and
   merge/alignment never fill a missing sample.
-- No `ddof=1`/`bias=False` variants, no ACF/PACF method options or
-  confidence bands, no ADF `autolag`, no one-sided seasonal filter
-  or `extrapolate_trend`, no Welch/windowed FFT variants — library
-  options are fixed to the documented values, not exposed.
+- No Welch/windowed FFT variants; no Phillips-Perron test
+  (researched follow-on — `arch` would need pinning + verification
+  first; see contract §10.9). The other library options are fixed
+  to documented values except where exposed explicitly (§§10.8–
+  10.9: moments/ACF/PACF variants, ADF autolag/exog, KPSS,
+  one-sided/extrapolated/inferred-period seasonal decomposition).
 - No lead/calendar/scaled features, no custom rolling-statistic
   sets, no univariate methods beyond
   pearson/spearman/f_regression/mutual_info, no discrete-data MI.
-- No automatic period/lag/order/model selection, no damped trend,
-  Box-Cox or other transforms, no internal scaling, no exogenous
-  regressors, no SARIMA/state-space/VAR/ETS selection, no MA/ARMA
-  terms (AR is conditional-OLS AR(p) only).
+- No automatic period/order/model selection (the ADF `autolag`
+  search is the one explicit, lag-returning exception, §10.9), no
+  damped trend, Box-Cox or other transforms, no internal scaling,
+  no SARIMA/state-space/VAR/ETS selection, no MA/ARMA terms (AR is
+  conditional-OLS AR(p) only; exogenous regressors exist only in
+  the ADF test).
 
 ## Known deviations from SciPy / statsmodels / scikit-learn
 
@@ -995,12 +1012,15 @@ The load-bearing ones:
 - **Rolling is time-based** `(t-window_ms, t]` with population std —
   not pandas count-based windows or sample `ddof=1` std.
 - **ACF/PACF/ADF domains are explicit**: oversized lags error instead
-  of statsmodels truncation/coercion; ADF lag/regression are always
-  explicit (no `autolag="AIC"`), singular/perfect fits error instead
-  of pseudo-inverse fallbacks; seasonal-decomposition NaN edges are
-  omitted (finite outputs) and that export never infers/auto-fills
-  its explicit period (inference is the separate explicit
-  `infer_frequency_series` call).
+  of statsmodels truncation/coercion; the explicit ADF lag stays
+  the default (`autolag` search and flat `exog` are explicit
+  options, MacKinnon surfaces regression-only/nominal with exog),
+  singular/perfect fits error instead of pseudo-inverse fallbacks;
+  seasonal-decomposition NaN edges are omitted (finite outputs)
+  unless `extrapolate_trend` is requested, and period inference
+  happens only via the explicit `period=0` + `zone` option (the
+  §10.4 inference). No Phillips-Perron test (researched follow-on:
+  `arch` would need pinning + verification first).
 - **Feature prefixes omit incomplete rows** rather than NaN padding;
   feature-selection ranking ties break deterministically by lower
   index (scikit-learn `SelectKBest` ties are unspecified), constant

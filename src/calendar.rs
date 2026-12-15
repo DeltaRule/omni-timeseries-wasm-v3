@@ -1108,6 +1108,81 @@ pub(crate) fn compute_infer_frequency(
     }
 }
 
+/// Seasonal period (observations per cycle) for an inferred lattice
+/// pattern, mirroring statsmodels `freq_to_period`: yearly -> 1,
+/// quarterly -> 4, monthly -> 12, weekly (7 calendar days) -> 52,
+/// daily -> 7, business-day (step 1) -> 5, hourly -> 24. Every other
+/// pattern/step (e.g. `2MS`, `15min`, `2h`) has no statsmodels
+/// mapping and returns `None`.
+pub(crate) const fn period_for_pattern(pattern: GridPattern) -> Option<u32> {
+    match pattern {
+        GridPattern::MonthBegin { step_months } | GridPattern::MonthEnd { step_months } => {
+            match step_months {
+                1 => Some(12),
+                3 => Some(4),
+                12 => Some(1),
+                _ => None,
+            }
+        }
+        GridPattern::BusinessDay {
+            step_business_days: 1,
+        } => Some(5),
+        GridPattern::CalendarDaily { step_days, .. } => match step_days {
+            1 => Some(7),
+            7 => Some(52),
+            _ => None,
+        },
+        GridPattern::FixedMs { step_ms } => match step_ms {
+            DAY_MS => Some(7),
+            HOUR_MS => Some(24),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Infer the seasonal period of an axis in `zone` for
+/// `seasonal_decompose_series(period = 0)`: the axis must be one
+/// complete regular lattice (exactly the [`compute_infer_frequency`]
+/// condition, including the at-least-three-timestamps rule), and its
+/// pattern must map through [`period_for_pattern`] — the same
+/// yearly/quarterly/monthly/weekly/daily/business/hourly table
+/// statsmodels `freq_to_period` applies to a pandas index frequency.
+/// An unmappable (but complete) frequency is a
+/// `FrequencyPeriodUnknown` error naming the inferred label, never a
+/// guessed period.
+pub(crate) fn compute_inferred_period(
+    timestamps_ms: &[i64],
+    zone_text: &str,
+) -> Result<u32, SeriesError> {
+    validate_timestamps(timestamps_ms)?;
+    let zone = parse_zone(zone_text)?;
+    if timestamps_ms.len() < 3 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 3,
+            actual: timestamps_ms.len(),
+        });
+    }
+    let parts = all_local_parts(timestamps_ms, zone)?;
+    let pattern = infer_grid_pattern(&parts, timestamps_ms);
+    match pattern {
+        Some(found) if is_complete_pattern(found, &parts, timestamps_ms) => {
+            match period_for_pattern(found) {
+                Some(period) => Ok(period),
+                None => {
+                    let first = parts.first().ok_or(SeriesError::EmptyInput)?;
+                    Err(SeriesError::FrequencyPeriodUnknown {
+                        label: frequency_label(found, first),
+                    })
+                }
+            }
+        }
+        other => Err(SeriesError::IrregularFrequency {
+            index: first_irregular_index(other, &parts, timestamps_ms),
+        }),
+    }
+}
+
 /// Whether the axis is a complete regular grid in `zone` (the same
 /// condition [`compute_infer_frequency`] succeeds under). This is
 /// the explicit gate for the observation-order statistics that

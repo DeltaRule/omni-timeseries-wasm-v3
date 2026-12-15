@@ -80,12 +80,25 @@ export interface TimeSeriesWasm {
     values: Values,
     maxLag: number,
     regression: string,
+    autolag: string,
+    exog: Values,
+    nExog: number,
+  ): Float64Array;
+  kpss_test_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    regression: string,
+    nlagsMode: string,
+    nlags: number,
   ): Float64Array;
   seasonal_decompose_series(
     timestampsMs: Timestamps,
     values: Values,
     period: number,
     model: string,
+    twoSided: boolean,
+    extrapolateTrend: string,
+    zone: string,
   ): Float64Array;
   lag_features_series(
     timestampsMs: Timestamps,

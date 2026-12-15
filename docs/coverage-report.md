@@ -94,6 +94,8 @@ per-function regions the LCOV record does not.
 | Recorded baseline (missing-data precedence fix) | 4923 / 4996 | 98.54% | 73 |
 | Recorded baseline (count-window/EWMA rolling increment) | 5288 / 5364 | 98.58% | 76 |
 | Recorded baseline (EWMA-std West recurrence + count-window plan fix) | 5282 / 5357 | 98.6% | 75 |
+| Recorded baseline (sample/bias-corrected stats, ACF/PACF variants + bands increment, §10.8) | 5519 / 5599 | 98.57% | 80 |
+| Recorded baseline (ADF autolag/exog, KPSS, seasonal options increment, §10.9) | 6074 / 6178 | 98.32% | 104 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -108,10 +110,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (count-window/EWMA rolling increment) | 5816 / 6286 | 92.52% | 470 |
 | Recorded baseline (EWMA-std West recurrence + count-window plan fix) | 5817 / 6292 | 92.45% | 475 |
 | Recorded baseline (sample/bias-corrected stats, ACF/PACF variants + bands increment, §10.8) | 6127 / 6631 | 92.40% | 504 |
+| Recorded baseline (ADF autolag/exog, KPSS, seasonal options increment, §10.9) | 6789 / 7378 | 92.02% | 589 |
 
-Whole production files at the current (§10.8 statistics/ACF/PACF
-variants) baseline: 6347 / 6476 lines
-(98.01%; whole-file regions 7711 / 8264, 93.31%). The earlier totals in the run tables above
+Whole production files at the current (§10.9 ADF autolag/exog,
+KPSS, seasonal options) baseline: 6902 / 7055 lines
+(97.83%; whole-file regions 8373 / 9011, 92.92%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -217,7 +220,31 @@ growth in `src/stats.rs` (the new options' `finite_checked`
 propagation edges, conversion edges, and the OLS QR call sites).
 No previously triaged line changed coverage status.
 
-## Remaining uncovered non-test lines (80 lines, baseline ranges)
+### ADF autolag/exog, KPSS, seasonal-options re-record
+
+Adding the §10.9 options (ADF autolag search + inferred-maxlag
+rule + flat exog design, the KPSS test with its three lag modes,
+the seasonal one-sided filter / `extrapolate_trend` fills /
+`period=0` frequency inference, the inferred-period mapping in
+`src/calendar.rs`, and the six new error variants) grew the
+non-test total by 579 lines (5599 -> 6178; covered 5519 -> 6074)
+and 747 regions (6631 -> 7378; covered 6127 -> 6789). Uncovered
+lines went 80 -> 104: every previously triaged span reappears
+exactly once at its shifted home (the QR inverse-diagonal
+generalisation in `src/stats.rs`, the new parser block in
+`src/validation.rs`, the period-inference helper in
+`src/calendar.rs`, and the seasonal function moving below the
+new KPSS code shift the later spans), and the genuinely new
+uncovered lines are the defensive guards triaged in the table
+below (autolag search guards, KPSS lag-selection/sigma guards,
+extrapolation segment guards, and one closing-brace region
+artifact in the extrapolate-trend parser). The KPSS FFI wrapper,
+the `freq_to_period` arms, the one-point extrapolation segment,
+the inferred-cap and autolag design-cap errors are covered by
+new native tests. Uncovered regions went 504 -> 589 (the new
+`?` edges of the §10.9 pipelines, grouped below).
+
+## Remaining uncovered non-test lines (104 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
 once, rendered as `source:start` / `source:start-end`. Categories:
@@ -231,19 +258,19 @@ or panic).
 
 | Lines | Code | Why it stays uncovered |
 | --- | --- | --- |
-| src/error.rs:732-734 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
+| src/error.rs:799-801 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
 | src/multiseries.rs:450 | `assemble_rows` entry-count conversion | Defensive `?` edge: `rows`/`series` counts come from in-memory slices, so the `usize -> u128` conversions cannot fail on any target this crate builds for. |
 | src/multiseries.rs:615-617 | off-lattice pooled timestamp guard in `compute_aligned_onto_inferred_grid` | Defensive guard retained for exhaustiveness: the inferred lattice is built from the pooled axis itself (every pooled step is a multiple of the evidenced lattice step), so every pooled timestamp lies on the generated grid by construction; the check can only fire if the lattice inference ever changes underneath it. |
 | src/missing.rs:225 | `CubicSpline::new` interval-loop closing brace | Region artifact: `windows(2)` yields only full 2-slices (same guard family as the timestamp loops above), so the pattern-failure edge attributed to the brace can never be taken. |
 | src/missing.rs:595 | dense-interpolate bracketing `ZeroDuration` | Defensive guard: observed timestamps are strictly increasing after validation, so every bracketing gap is `> 0` (same guard as `src/resampling.rs:429`). |
 | src/missing.rs:729 | grid-upsample bracketing `ZeroDuration` | Same defensive guard over the observed (NaN-dropped) strictly increasing axis. |
 | src/missing.rs:752 | grid-upsample post-evaluation finite check | Defensive safety net: every evaluation arm is finite-checked inside the evaluator (weighted linear / cubic) or returns a validated finite observed value (steps, nearest, exact points), so the check can only fire if an evaluator ever changes underneath it. |
-| src/validation.rs:323, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
-| src/stats.rs:260 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
-| src/stats.rs:1284 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
+| src/validation.rs:440, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
+| src/stats.rs:266 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
+| src/stats.rs:2024 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
 | src/features.rs:839, src/features.rs:853 | `collect()?` in mutual-information scaling | `?` error edges: the divisor is the column's/target's *own* population std (from shifted/scaled moments), so each quotient is bounded by the sample count's scale, not the data magnitude. |
 | src/features.rs:861 | `finite_checked(…)?` MI target mean-abs | `?` error edge: sum of the bounded scaled-target magnitudes above over `rows` samples; overflow would need an infeasible sample count. |
-| src/validation.rs:396 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
+| src/validation.rs:513 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
 | src/resampling.rs:67 | `aggregate_slice` count-as-`f64` check | A real slice's length is always far below `f64::MAX`, so the cast count is always finite. |
 | src/calendar.rs:467, src/calendar.rs:473 | `parse_iso_time` hours/minutes `get(...).ok_or_else` slice edges | Slice-boundary guards retained after the length/`:` shape checks at the top of `parse_iso_time`: the hours field begins at a validated ASCII-digit boundary, and the minutes field can only fail to slice when a multi-byte character straddles its end boundary. Malformed-digit inputs (covered) fail in `parse_ascii_int` instead. |
 | src/calendar.rs:510 | fraction `get(...).ok_or_else` slice edge | The fraction scan advances only over ASCII digits, so both bounds are char boundaries inside the string; the guard is retained for shape completeness. |
@@ -251,25 +278,25 @@ or panic).
 | src/calendar.rs:866 | `(Some(business), None)` selection arm in `infer_grid_pattern` | A business candidate requires all-midnight Monday-Friday dates, which also yield a calendar-daily lattice candidate (same local time of day) in every constructed case; the arm is retained so the selection match stays exhaustive. |
 | src/calendar.rs:964 | `first_irregular_index` fallback `1` | Callers ask only on known-irregular axes with >= 3 points: an incomplete pattern has a > 1-step interval, and a no-pattern axis has a differing gap (else the fixed-ms candidate would have matched), so the loop always returns first. |
 | src/calendar.rs:1076 | `fixed_label` post-loop fallback | The unit list ends with 1 ms, which divides every step, so the loop always returns; the fallback is retained for exhaustiveness. |
-| src/calendar.rs:1441 | inferred-grid interpolate `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0` (same guard as `src/resampling.rs:429`). |
-| src/calendar.rs:1460, src/calendar.rs:1467 | inferred-grid interpolate non-finite checks | Interpolation is the §8.2 weighted convex combination of two finite validated values (finite-checked here), and exact-sample/flat-segment returns are validated finite values directly (same guards as `src/resampling.rs:448`/`:455`). |
-| src/stats.rs:190-195, src/stats.rs:198 | `compute_moments` zero/non-finite `m2` | Positive scale means some `|u| = 1`, so the centred slice cannot be identically zero (already commented in code); `m2` arrives via `finite_checked` as a sum of squares over a positive count. |
+| src/calendar.rs:1516 | inferred-grid interpolate `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0` (same guard as `src/resampling.rs:429`). |
+| src/calendar.rs:1535, src/calendar.rs:1542 | inferred-grid interpolate non-finite checks | Interpolation is the §8.2 weighted convex combination of two finite validated values (finite-checked here), and exact-sample/flat-segment returns are validated finite values directly (same guards as `src/resampling.rs:448`/`:455`). |
+| src/stats.rs:196-201, src/stats.rs:204 | `compute_moments` zero/non-finite `m2` | Positive scale means some `|u| = 1`, so the centred slice cannot be identically zero (already commented in code); `m2` arrives via `finite_checked` as a sum of squares over a positive count. |
 | src/resampling.rs:429 | upsample `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0`. |
 | src/resampling.rs:448, src/resampling.rs:455 | upsample interpolation non-finite checks | Interpolation is a convex combination (weights in `[0, 1]`) of two finite validated values, hence finite; the equal-values arm returns a validated finite value directly. |
-| src/stats.rs:635, src/stats.rs:638 | ACF denominator zero/non-finite | `centred_scaled_values` already errors `ZeroVariance` for constant series before these lines; centred entries lie in `[−2, 2]`, so the sums are `≤ 4n`, finite and (non-constant ⇒ not all zero) positive. |
-| src/stats.rs:779, src/stats.rs:782 | PACF `gamma0` zero/non-finite | Same upstream `ZeroVariance` rejection and bounded centred entries as the ACF row above. |
-| src/stats.rs:859-862 | PACF `"ols"` per-lag design-entry cap (`DesignTooLarge`) | Budget guard checked from shape counts before any OLS design is allocated (contract §10.8): the golden/unit shapes (max lag <= n/2 on the fixture series) keep every per-lag design far below `MAX_DESIGN_ENTRIES`, so the cap is retained as the pre-allocation bound for oversized shapes, like the ADF/AR design caps. |
+| src/stats.rs:641, src/stats.rs:644 | ACF denominator zero/non-finite | `centred_scaled_values` already errors `ZeroVariance` for constant series before these lines; centred entries lie in `[−2, 2]`, so the sums are `≤ 4n`, finite and (non-constant ⇒ not all zero) positive. |
+| src/stats.rs:785, src/stats.rs:788 | PACF `gamma0` zero/non-finite | Same upstream `ZeroVariance` rejection and bounded centred entries as the ACF row above. |
+| src/stats.rs:865-868 | PACF `"ols"` per-lag design-entry cap (`DesignTooLarge`) | Budget guard checked from shape counts before any OLS design is allocated (contract §10.8): the golden/unit shapes (max lag <= n/2 on the fixture series) keep every per-lag design far below `MAX_DESIGN_ENTRIES`, so the cap is retained as the pre-allocation bound for oversized shapes, like the ADF/AR design caps. |
 | src/special_functions.rs:152 | `normal_ppf` Newton `pdf == 0` break | Defensive guard: the pdf underflows only for |z| beyond about 38, unreachable for the band caller's `p = 1 - alpha/2` from a validated `0 < alpha < 1` at ordinary magnitudes; at the subnormal-alpha extreme `p` rounds to 1, `normal_ppf` returns a non-finite value, and the caller's `finite_checked` rejects it — the break only prevents a division by zero inside the refinement. |
 | src/special_functions.rs:52, src/special_functions.rs:56 | Lentz continued-fraction `tiny` guards (`gamma_q_half`) | Standard Numerical Recipes safeguard, retained for the general algorithm. Scan evidence: replaying the identical recurrence over 100,000 sampled `x ≥ 1.5` never produced `|d| < 1e-300` or `|c| < 1e-300` (minima ≈ 3.75 and 4.0, both at the first iteration); for `a = ½`, `b` only grows. Unreachable in practice. |
-| src/stats.rs:940 | QR subcolumn `norm_sq` non-finite | Original columns are finite-checked in the pre-pass; Householder rotations are orthogonal (norm-preserving), so subcolumn energy stays finite. |
-| src/stats.rs:958 | QR `reflector_sq == 0` | `reflector[0] = x₀ ± ‖x‖` has magnitude `|x₀| + ‖x‖ > 0` because the norm was just checked `> 0`. |
-| src/stats.rs:977, src/stats.rs:980 | QR pivot non-finite / zero | `|pivot|` equals the subcolumn norm, already checked finite and `> 1e-12 ×` the original column norm in this sweep iteration. |
-| src/stats.rs:1004 | QR `xtx_inv_00 ≤ 0` | `inv_row[0] = 1/R₀₀` is `finite_checked` and non-zero; its square underflowing to 0 needs `|R₀₀| ≳ 1e154`, which the pre-pass column-norm check would already have rejected as non-finite. |
-| src/stats.rs:1011 | QR SSR non-finite | Tail (residual) energy is bounded by the response energy (orthogonal transforms preserve total energy), which is finite-checked in the pre-pass. |
-| src/stats.rs:1147 | ADF `sigma_sq == 0` | With `reject_perfect_fit`, QR returns `ZeroResidualVariance` for an exactly-zero SSR with positive response energy; zero response energy means constant differences (rejected earlier as `ZeroVariance`), and an underflowed-to-zero response gives zero column norms (`SingularDesign` in QR). |
-| src/stats.rs:1151, src/stats.rs:1154 | ADF standard-error zero / non-finite | Both factors (`sigma_sq`, `xtx_inv_00`) are positive and finite-checked upstream; these are the finite-output guards on the t-statistic for mixed-extreme scales no validated series in the sweep reaches. |
-| src/stats.rs:1268 | seasonal phase count `== 0` | `n ≥ 2·period` (checked) gives `trend_count ≥ period` consecutive trend indices (even: `n − period ≥ period`; odd: `n − period + 1 > period`), covering every phase at least once. |
-| src/stats.rs:1277 | seasonal `phase_mean == 0` (multiplicative) | Phases are means of positive ratios `value/trend`; in each trend window the largest value detrends to `≥ ~1` (weights are non-negative and sum to 1, trend finite-checked), so some phase is positive and all phases are `≥ 0`, hence the mean is `> 0`. |
+| src/stats.rs:951 | QR subcolumn `norm_sq` non-finite | Original columns are finite-checked in the pre-pass; Householder rotations are orthogonal (norm-preserving), so subcolumn energy stays finite. |
+| src/stats.rs:969 | QR `reflector_sq == 0` | `reflector[0] = x₀ ± ‖x‖` has magnitude `|x₀| + ‖x‖ > 0` because the norm was just checked `> 0`. |
+| src/stats.rs:988, src/stats.rs:991 | QR pivot non-finite / zero | `|pivot|` equals the subcolumn norm, already checked finite and `> 1e-12 ×` the original column norm in this sweep iteration. |
+| src/stats.rs:1026 | QR `xtx_inv_00 ≤ 0` | `(R^-1)[0][0] = 1/R₀₀` is `finite_checked` and non-zero, and every diagonal entry is a sum of squares including its own `1/R_jj` term; an entry underflowing to 0 needs `|R_jj| ≳ 1e154`, which the pre-pass column-norm check would already have rejected as non-finite. |
+| src/stats.rs:1040 | QR SSR non-finite | Tail (residual) energy is bounded by the response energy (orthogonal transforms preserve total energy), which is finite-checked in the pre-pass. |
+| src/stats.rs:1152 | ADF `sigma_sq == 0` | With `reject_perfect_fit`, QR returns `ZeroResidualVariance` for an exactly-zero SSR with positive response energy; zero response energy means constant differences (rejected earlier as `ZeroVariance`), and an underflowed-to-zero response gives zero column norms (`SingularDesign` in QR). |
+| src/stats.rs:1160, src/stats.rs:1163 | ADF standard-error zero / non-finite | Both factors (`sigma_sq`, `xtx_inv_00`) are positive and finite-checked upstream; these are the finite-output guards on the t-statistic for mixed-extreme scales no validated series in the sweep reaches. |
+| src/stats.rs:2008 | seasonal phase count `== 0` | `n ≥ 2·period` (checked) gives `trend_count ≥ period` consecutive trend indices (even: `n − period ≥ period`; odd: `n − period + 1 > period`), covering every phase at least once. |
+| src/stats.rs:2017 | seasonal `phase_mean == 0` (multiplicative) | Phases are means of positive ratios `value/trend`; in each trend window the largest value detrends to `≥ ~1` (weights are non-negative and sum to 1, trend finite-checked), so some phase is positive and all phases are `≥ 0`, hence the mean is `> 0`. |
 | src/features.rs:198, src/features.rs:201, src/features.rs:210 | rolling-window std/autocorrelation denominator & `m2` | Positive scale ⇒ some centred value is non-zero (already commented in code); centred entries lie in `[−2, 2]`, so the denominator is finite, and `m2` is its `finite_checked` quotient by a positive count. |
 | src/features.rs:256 | rolling slope denominator `== 0` | Already commented in code: `≥ 2` distinct (validated) timestamps give non-zero centred offsets. |
 | src/features.rs:668, src/features.rs:671 | Pearson correlation zero/non-finite sums | `centred_scaled_values` errors `ZeroVariance` on a constant slice before the sums; centred entries in `[−2, 2]` keep `sxx/syy/sxy` finite. |
@@ -280,65 +307,92 @@ or panic).
 
 | src/rolling.rs:464 | `compute_ewma_std` adjust=true denominator guard | Defensive guard: `D_t = 2 beta W_{t-1} + beta^2 D_{t-1}` is a sum of non-negative terms whose first step is `2 beta > 0` (`0 < alpha < 1` is validated first, so `beta = 1 - alpha > 0` in `f64`), hence `D_t > 0` for every `t >= 1` by construction; retained so no division by zero can occur. |
 | src/rolling.rs:472 | `compute_ewma_std` adjust=false denominator guard | Same defensive guard: `D_t = beta^2 D_{t-1} + 2 alpha beta` is a sum of non-negative terms whose first step is `2 alpha beta > 0` for the validated `0 < alpha < 1`, hence `D_t > 0` for every `t >= 1` by construction. |
+| src/stats.rs:1292 | ADF inferred-maxlag overflow guard | Defensive guard: the inferred value is checked finite and `<= 9e18` from the slice-derived `n` before the cast, so the conversion cannot fail. |
+| src/stats.rs:1371-1374 | ADF autolag search-sample `InsufficientObservations` | Defensive guard: the domain bound `lag <= n/2 - offset - 1` checked above implies `rows_search > search_params_max` for every candidate, so the guard retains the pre-allocation invariant without a reachable firing path. |
+| src/stats.rs:1432 | ADF autolag `None` match arm | Exhaustiveness arm: explicit mode (`None`) returns above, so the arm only keeps the match total without a panic path. |
+| src/stats.rs:1457 | ADF search perfect-fit information criterion (`-inf`) | Defensive guard: an exactly-zero QR tail sum needs a bit-exact perfect fit on the search sample; perfect fits in practice leave rounding-level residuals (the `1e-24` relative check in QR), so the arm retains the ordering rule statsmodels' divergent log-likelihood implies. |
+| src/stats.rs:1494, src/stats.rs:1497 | ADF t-stat search zero/non-finite standard error | Same perfect-fit guard family as the row above: a zero standard error needs that exact-zero residual sum. |
+| src/stats.rs:1642 | KPSS trend `ZeroDivisor` on `sum(u^2)` | The trend-residual branch runs only for `n >= 2` non-constant series (a single sample is constant and rejected), where `n(n^2-1)/12 > 0`. |
+| src/stats.rs:1664, src/stats.rs:1680, src/stats.rs:1716 | KPSS lag-selection non-finite guards (legacy raw value, automatic-lag `covlags`, automatic lag ratio) | Defensive guards: every input is the slice-derived count `n` or products of bounded scaled residuals, finite by the same boundedness premises as the ACF rows; retained so no non-finite lag can reach the estimator. |
+| src/stats.rs:1746, src/stats.rs:1749 | KPSS `s_hat` zero / negative guards | Degenerate-estimate guards: a zero Bartlett sum over non-zero residuals (constant and exactly-affine series are rejected earlier) or a rounding-negative sum at degenerate scale; statsmodels returns NaN/negative statistics there, this contract errors (§10.9). |
+| src/stats.rs:1781 | KPSS p-value interpolation `finite_checked` | Knot differences are fixed positive constants and the statistic is finite-checked before interpolation, so the quotient and result are finite. |
+| src/stats.rs:1810 | KPSS p-value interpolation fallback | Unreachable tail: the two clamps plus the three knot windows cover every finite statistic, so the loop always returns inside. |
+| src/stats.rs:1973 | Seasonal explicit-period `u32 -> usize` conversion | Defensive conversion edge: a `u32` period fits `usize` on every target this crate builds for. |
+| src/stats.rs:2074, src/stats.rs:2087 | Seasonal extrapolation empty-segment guards | Defensive guards: a defined trend holds at least 2 points (`n >= 2*period`) and the point count is at least 2, so both segment counts `min(npoints, back-front)` are at least 1; retained so an empty segment can never fabricate a zero-filled edge. |
+| src/stats.rs:2083 | Seasonal front-extrapolation closing brace | Region artifact of the `front > 0` block above (same family as the other closing-brace rows). |
+| src/stats.rs:2119 | Extrapolation one-point segment denominator | `start_x^2 + 1 >= 1` for every index, so the minimum-norm denominator checked here can never be zero. |
+| src/stats.rs:2138 | Extrapolation segment-line `sxx == 0` | Segments reaching this branch hold at least 2 points at distinct absolute indices, so the centred sum of squares is positive. |
+| src/validation.rs:369 | `parse_extrapolate_trend` inner-count closing brace | Region artifact: the positive-count return is covered by the `"1"`/`"period"` option tests; the brace line is attributed the untaken fall-through edge of the nested `if let`. |
 
-## Remaining uncovered non-test regions (504 regions, baseline spans)
+## Remaining uncovered non-test regions (589 regions, baseline spans)
 
 Region spans are rendered `source:start_line:start_col-end_line:end_col`
 (the trailing `#kind` form never occurs in the recorded baseline:
 every region kind is 0). Every span in
 `docs/coverage-baseline.json` (`files.<source>.uncovered_regions_non_test`)
-appears below exactly once. The first region run (before the triage
-tests in this change) found 273 uncovered regions, 225 of them on
-lines the line audit counts as covered; four of those `?` edges
-proved reachable through the internal layer and are now covered by
-native tests (`src/stats.rs:334`, raw-sum overflow in
-`compute_descriptive_stats`; `src/forecast.rs:363` and
-`src/forecast.rs:381`, `ses_run` on an empty slice; and
-`src/forecast.rs:679`, second-period mean overflow in
-`holt_winters_initial_state`). No other non-`?` arm on a covered
-line was left uncovered: outside the WASM-only group below, every
-uncovered region on a covered line is a `?` error edge. The 269
-remaining regions fall into four groups.
+appears below exactly once in the regrouped lists (the earlier
+increment-by-increment token lists in the historical subsections
+below are superseded by these groups at the §10.9 baseline). The
+first region run (before the triage tests in this change) found
+273 uncovered regions, 225 of them on lines the line audit counts
+as covered; four of those `?` edges proved reachable through the
+internal layer and are now covered by native tests. Outside the
+WASM-only group below, every uncovered region on a covered line
+is a `?` error edge or an untaken defensive arm, as grouped here.
 
-### WASM-only regions (`src/error.rs`, `src/ffi.rs`)
+### WASM-only regions (`src/error.rs`, `src/ffi.rs`) (32)
 
 The `to_js_value` body (3 regions, already triaged at line level
-above) and every `src/ffi.rs` region (28): the
-`.map_err(to_js_value)?` error edges (including the six added by
-the multi-series wrappers) can only be taken by constructing the
-thrown `JsValue` through a WASM extern, and the two
-`CountOutOfRange` closures (the two `u32` conversions in `placeholder_count_in_window`/`count_gaps_over_ms`)
-both call `to_js_value` and can only run when a slice-length count
-exceeds `u32::MAX`. All are exercised under
-`wasm-pack test --node` by the wrapper error tests, not natively.
-(The multi-series increment shifted `src/ffi.rs` lines by +4 from
-its import block; the missing-data increment shifted lines after
-`upsample_series_linear` by the three new wrappers and added their
-`.map_err(to_js_value)` edges; the EWMA-std West fix shifted
-lines at and after the EWMA wrappers by +7; the tokens below are
-the current line numbers.)
+above) and every `src/ffi.rs` region: the `.map_err(to_js_value)?`
+error edges can only be taken by constructing the thrown
+`JsValue` through a WASM extern, and the two `CountOutOfRange`
+closures (the two `u32` conversions in
+`placeholder_count_in_window`/`count_gaps_over_ms`) both call
+`to_js_value` and can only run when a slice-length count exceeds
+`u32::MAX`. All are exercised under `wasm-pack test --node` by
+the wrapper error tests, not natively. The KPSS wrapper's body
+is covered natively (the delegation test calls it); only its
+`.map_err` edge (`src/ffi.rs:693:30-693:31`) stays here.
 
-  src/error.rs:732:1-732:57, src/error.rs:733:5-733:49, src/error.rs:734:1-734:2
+  src/error.rs:799:1-799:57, src/error.rs:800:5-800:49,
+  src/error.rs:801:1-801:2
 
-  src/ffi.rs:77:78-77:79, src/ffi.rs:78:64-78:65, src/ffi.rs:130:86-130:87
-  src/ffi.rs:131:38-131:49, src/ffi.rs:131:50-131:88, src/ffi.rs:167:89-167:90
-  src/ffi.rs:168:38-168:49, src/ffi.rs:168:50-168:88, src/ffi.rs:238:26-238:27
-  src/ffi.rs:277:26-277:27, src/ffi.rs:393:26-393:27, src/ffi.rs:433:30-433:31
-  src/ffi.rs:609:30-609:31, src/ffi.rs:654:30-654:31, src/ffi.rs:938:84-938:85
-  src/ffi.rs:986:93-986:94, src/ffi.rs:1028:30-1028:31, src/ffi.rs:1060:30-1060:31
-  src/ffi.rs:1089:92-1089:93, src/ffi.rs:1125:30-1125:31, src/ffi.rs:1158:97-1158:98
-  src/ffi.rs:1327:26-1327:27, src/ffi.rs:1359:94-1359:95, src/ffi.rs:1391:88-1391:89
-  src/ffi.rs:1420:96-1420:97, src/ffi.rs:1463:26-1463:27, src/ffi.rs:1503:26-1503:27
-  src/ffi.rs:1544:26-1544:27
+  src/ffi.rs:78:78-78:79, src/ffi.rs:79:64-79:65, src/ffi.rs:131:86-131:87,
+  src/ffi.rs:132:38-132:49, src/ffi.rs:132:50-132:88,
+  src/ffi.rs:168:89-168:90, src/ffi.rs:169:38-169:49,
+  src/ffi.rs:169:50-169:88, src/ffi.rs:239:26-239:27,
+  src/ffi.rs:278:26-278:27, src/ffi.rs:394:26-394:27,
+  src/ffi.rs:434:30-434:31, src/ffi.rs:640:26-640:27,
+  src/ffi.rs:693:30-693:31, src/ffi.rs:774:26-774:27,
+  src/ffi.rs:1058:84-1058:85, src/ffi.rs:1106:93-1106:94,
+  src/ffi.rs:1148:30-1148:31, src/ffi.rs:1180:30-1180:31,
+  src/ffi.rs:1209:92-1209:93, src/ffi.rs:1245:30-1245:31,
+  src/ffi.rs:1278:97-1278:98, src/ffi.rs:1447:26-1447:27,
+  src/ffi.rs:1479:94-1479:95, src/ffi.rs:1511:88-1511:89,
+  src/ffi.rs:1540:96-1540:97, src/ffi.rs:1583:26-1583:27,
+  src/ffi.rs:1623:26-1623:27, src/ffi.rs:1664:26-1664:27
 
-### Regions on already-uncovered guard lines
+### Regions on already-uncovered guard lines (99)
 
-51 regions start on a line already in the 80-line table above and
-stay uncovered for the same reason as that line (a defensive
-`return Err(...)` guard, a region artifact at a closing brace, the
-zero-variance `PopulationMoments` return at `src/stats.rs:190`,
-the Lentz `tiny` assignments, or the `collect()?`/`})?` edges whose
-lines are already triaged there):
+Regions starting on a line already in the line table above stay
+uncovered for the same reason as that line (a defensive
+`return Err(...)` guard, a region artifact at a closing brace,
+or the collection/error-propagation edges whose lines are
+already triaged there), including the §10.9 guard lines
+(autolag search guards, KPSS lag/sigma guards, extrapolation
+segment guards):
+
+  src/calendar.rs:467:28-467:35, src/calendar.rs:467:36-467:48,
+  src/calendar.rs:467:50-467:51, src/calendar.rs:473:28-473:35,
+  src/calendar.rs:473:36-473:48, src/calendar.rs:473:50-473:51,
+  src/calendar.rs:510:32-510:39, src/calendar.rs:510:40-510:52,
+  src/calendar.rs:510:54-510:55, src/calendar.rs:759:9-759:10,
+  src/calendar.rs:811:9-811:10, src/calendar.rs:821:9-821:10,
+  src/calendar.rs:835:13-835:14, src/calendar.rs:866:35-866:56,
+  src/calendar.rs:875:13-875:14, src/calendar.rs:964:5-964:6,
+  src/calendar.rs:1076:5-1076:12, src/calendar.rs:1076:15-1076:22,
+  src/calendar.rs:1516:21-1516:58, src/calendar.rs:1535:25-1535:65,
+  src/calendar.rs:1542:13-1542:53
 
   src/features.rs:198:9-198:30, src/features.rs:201:9-201:49,
   src/features.rs:210:9-210:49, src/features.rs:256:9-256:23,
@@ -350,30 +404,48 @@ lines are already triaged there):
   src/forecast.rs:789:21-789:57, src/forecast.rs:803:13-803:56,
   src/forecast.rs:1072:13-1072:56
 
+  src/missing.rs:225:13-225:14, src/missing.rs:595:13-595:50,
+  src/missing.rs:729:21-729:58, src/missing.rs:752:13-752:53
+
+  src/multiseries.rs:450:54-450:55, src/multiseries.rs:615:13-617:15
+
   src/resampling.rs:67:17-67:57, src/resampling.rs:189:9-189:10,
   src/resampling.rs:216:9-216:10, src/resampling.rs:429:21-429:58,
   src/resampling.rs:448:25-448:65, src/resampling.rs:455:13-455:53
 
-  src/special_functions.rs:52:17-52:25, src/special_functions.rs:56:17-56:25
+  src/rolling.rs:464:17-464:57, src/rolling.rs:472:17-472:57
 
-  src/stats.rs:190:9-195:11, src/stats.rs:191:18-191:21,
-  src/stats.rs:192:19-192:22, src/stats.rs:198:9-198:49,
-  src/stats.rs:260:52-260:53, src/stats.rs:635:9-635:46,
-  src/stats.rs:638:9-638:49, src/stats.rs:779:9-779:46,
-  src/stats.rs:782:9-782:49, src/stats.rs:940:17-940:57,
-  src/stats.rs:958:13-958:52, src/stats.rs:977:13-977:53,
-  src/stats.rs:980:13-980:52, src/stats.rs:1004:9-1004:48,
-  src/stats.rs:1011:13-1011:53, src/stats.rs:1147:9-1147:54,
-  src/stats.rs:1151:9-1151:54, src/stats.rs:1154:9-1154:49,
-  src/stats.rs:1268:13-1268:49, src/stats.rs:1277:9-1277:45,
-  src/stats.rs:1284:11-1284:12
+  src/special_functions.rs:52:17-52:25,
+  src/special_functions.rs:56:17-56:25,
+  src/special_functions.rs:152:13-152:18
 
-  src/validation.rs:323:9-323:10, src/validation.rs:396:9-396:49
+  src/stats.rs:196:9-201:11, src/stats.rs:197:18-197:21,
+  src/stats.rs:198:19-198:22, src/stats.rs:204:9-204:49,
+  src/stats.rs:266:52-266:53, src/stats.rs:641:9-641:46,
+  src/stats.rs:644:9-644:49, src/stats.rs:785:9-785:46,
+  src/stats.rs:788:9-788:49, src/stats.rs:865:13-868:15,
+  src/stats.rs:951:17-951:57, src/stats.rs:969:13-969:52,
+  src/stats.rs:988:13-988:53, src/stats.rs:991:13-991:52,
+  src/stats.rs:1026:17-1026:57, src/stats.rs:1031:13-1031:52,
+  src/stats.rs:1040:13-1040:53, src/stats.rs:1152:9-1152:54,
+  src/stats.rs:1160:9-1160:54, src/stats.rs:1163:9-1163:49,
+  src/stats.rs:1292:13-1292:56, src/stats.rs:1371:9-1374:11,
+  src/stats.rs:1432:29-1432:31, src/stats.rs:1494:22-1494:33,
+  src/stats.rs:1494:36-1494:39, src/stats.rs:1494:49-1494:62,
+  src/stats.rs:1497:9-1497:49, src/stats.rs:1642:17-1642:53,
+  src/stats.rs:1664:17-1664:57, src/stats.rs:1680:17-1680:57,
+  src/stats.rs:1716:17-1716:57, src/stats.rs:1746:9-1746:46,
+  src/stats.rs:1749:9-1749:49, src/stats.rs:1781:13-1781:53,
+  src/stats.rs:1810:5-1810:20, src/stats.rs:1973:62-1973:63,
+  src/stats.rs:2008:13-2008:49, src/stats.rs:2017:9-2017:45,
+  src/stats.rs:2024:11-2024:12, src/stats.rs:2074:9-2074:45,
+  src/stats.rs:2083:5-2083:6, src/stats.rs:2087:9-2087:45,
+  src/stats.rs:2119:13-2119:49, src/stats.rs:2138:9-2138:45
 
-  src/missing.rs:225:13-225:14, src/missing.rs:595:13-595:50, src/missing.rs:729:21-729:58,
-  src/missing.rs:752:13-752:53, src/stats.rs:859:13-862:15, src/special_functions.rs:152:13-152:18
+  src/validation.rs:369:21-369:22, src/validation.rs:440:9-440:10,
+  src/validation.rs:513:9-513:49
 
-### `finite_checked(...)?` error edges on covered lines (108)
+### `finite_checked(...)?` error edges on covered lines (181)
 
 The single-character `?` region of each `finite_checked(...)` call:
 taking it requires that call's argument to be non-finite. The
@@ -418,37 +490,104 @@ claimed proven for every site; `--compare` flags any new one.
   src/forecast.rs:1065:68-1065:69, src/forecast.rs:1067:65-1067:66,
   src/forecast.rs:1080:80-1080:81, src/forecast.rs:1080:82-1080:83
 
+  src/missing.rs:224:53-224:54, src/missing.rs:231:92-231:93,
+  src/missing.rs:233:74-233:75, src/missing.rs:233:92-233:93,
+  src/missing.rs:234:71-234:72, src/missing.rs:256:94-256:95,
+  src/missing.rs:258:73-258:74, src/missing.rs:258:90-258:91,
+  src/missing.rs:259:75-259:76, src/missing.rs:263:81-263:82,
+  src/missing.rs:264:70-264:71, src/missing.rs:268:79-268:80,
+  src/missing.rs:270:98-270:99, src/missing.rs:273:88-273:89,
+  src/missing.rs:287:55-287:56, src/missing.rs:288:53-288:54,
+  src/missing.rs:290:86-290:87, src/missing.rs:295:66-295:67,
+  src/missing.rs:297:94-297:95, src/missing.rs:302:92-302:93,
+  src/missing.rs:308:82-308:83, src/missing.rs:312:98-312:99,
+  src/missing.rs:359:90-359:91
+
+  src/rolling.rs:364:66-364:67, src/rolling.rs:365:81-365:82,
+  src/rolling.rs:366:74-366:75, src/rolling.rs:368:60-368:61,
+  src/rolling.rs:454:49-454:50, src/rolling.rs:456:74-456:75,
+  src/rolling.rs:460:97-460:98, src/rolling.rs:461:65-461:66,
+  src/rolling.rs:466:67-466:68, src/rolling.rs:468:94-468:95,
+  src/rolling.rs:469:92-469:93, src/rolling.rs:470:56-470:57,
+  src/rolling.rs:474:54-474:55, src/rolling.rs:476:60-476:61
+
   src/special_functions.rs:265:84-265:85
 
-  src/stats.rs:175:73-175:74, src/stats.rs:184:44-184:45,
-  src/stats.rs:185:44-185:45, src/stats.rs:186:44-186:45,
-  src/stats.rs:390:48-390:49,
-  src/stats.rs:256:73-256:74,
-  src/stats.rs:364:38-364:39, src/stats.rs:401:78-401:79,
-  src/stats.rs:409:33-409:34, src/stats.rs:410:43-410:44,
-  src/stats.rs:775:49-775:50,
-  src/stats.rs:788:64-788:65, src/stats.rs:804:55-804:56,
-  src/stats.rs:813:66-813:67, src/stats.rs:817:64-817:65,
-  src/stats.rs:990:66-990:67, src/stats.rs:1000:77-1000:78,
-  src/stats.rs:1002:74-1002:75, src/stats.rs:524:62-524:63,
-  src/stats.rs:1135:64-1135:65, src/stats.rs:1157:59-1157:60,
-  src/stats.rs:1159:72-1159:73, src/stats.rs:1131:39-1131:40,
-  src/stats.rs:1257:56-1257:57, src/stats.rs:1259:56-1259:57,
-  src/stats.rs:1275:86-1275:87, src/stats.rs:1295:73-1295:74,
-  src/stats.rs:1297:73-1297:74, src/stats.rs:206:70-206:71, src/stats.rs:207:54-207:55, src/stats.rs:209:57-209:58, src/stats.rs:210:67-210:68, src/stats.rs:217:88-217:89, src/stats.rs:218:49-218:50, src/stats.rs:222:93-222:94, src/stats.rs:516:58-516:59, src/stats.rs:528:61-528:62, src/stats.rs:529:52-529:53, src/stats.rs:530:52-530:53, src/stats.rs:554:58-554:59, src/stats.rs:555:52-555:53, src/stats.rs:563:58-563:59, src/stats.rs:564:58-564:59, src/stats.rs:651:76-651:77, src/stats.rs:653:52-653:53, src/stats.rs:877:68-877:69, src/stats.rs:879:65-879:66, src/stats.rs:1135:62-1135:63, src/stats.rs:1246:39-1246:40
+  src/stats.rs:181:73-181:74, src/stats.rs:190:44-190:45,
+  src/stats.rs:191:44-191:45, src/stats.rs:192:44-192:45,
+  src/stats.rs:212:70-212:71, src/stats.rs:213:54-213:55,
+  src/stats.rs:215:57-215:58, src/stats.rs:216:67-216:68,
+  src/stats.rs:223:88-223:89, src/stats.rs:224:49-224:50,
+  src/stats.rs:228:93-228:94, src/stats.rs:262:73-262:74,
+  src/stats.rs:370:38-370:39, src/stats.rs:407:78-407:79,
+  src/stats.rs:415:33-415:34, src/stats.rs:416:43-416:44,
+  src/stats.rs:522:58-522:59, src/stats.rs:530:62-530:63,
+  src/stats.rs:532:38-532:39, src/stats.rs:534:61-534:62,
+  src/stats.rs:535:52-535:53, src/stats.rs:536:52-536:53,
+  src/stats.rs:538:70-538:71, src/stats.rs:560:58-560:59,
+  src/stats.rs:561:52-561:53, src/stats.rs:569:58-569:59,
+  src/stats.rs:570:58-570:59, src/stats.rs:657:76-657:77,
+  src/stats.rs:659:52-659:53, src/stats.rs:781:49-781:50,
+  src/stats.rs:794:64-794:65, src/stats.rs:810:55-810:56,
+  src/stats.rs:819:66-819:67, src/stats.rs:823:64-823:65,
+  src/stats.rs:883:68-883:69, src/stats.rs:885:65-885:66,
+  src/stats.rs:890:39-890:40, src/stats.rs:1001:66-1001:67,
+  src/stats.rs:1010:88-1010:89, src/stats.rs:1016:87-1016:88,
+  src/stats.rs:1029:43-1029:44, src/stats.rs:1122:62-1122:63,
+  src/stats.rs:1122:64-1122:65, src/stats.rs:1464:60-1464:61,
+  src/stats.rs:1466:53-1466:54, src/stats.rs:1512:72-1512:73,
+  src/stats.rs:1634:74-1634:75, src/stats.rs:1644:61-1644:62,
+  src/stats.rs:1649:55-1649:56, src/stats.rs:1700:68-1700:69,
+  src/stats.rs:1700:76-1700:77, src/stats.rs:1705:76-1705:77,
+  src/stats.rs:1705:84-1705:85, src/stats.rs:1706:47-1706:48,
+  src/stats.rs:1707:53-1707:54, src/stats.rs:1712:48-1712:49,
+  src/stats.rs:1713:85-1713:86, src/stats.rs:1714:70-1714:71,
+  src/stats.rs:1737:63-1737:64, src/stats.rs:1737:65-1737:66,
+  src/stats.rs:1741:77-1741:78, src/stats.rs:1741:79-1741:80,
+  src/stats.rs:1742:45-1742:46, src/stats.rs:1744:40-1744:41,
+  src/stats.rs:1755:44-1755:45, src/stats.rs:1756:60-1756:61,
+  src/stats.rs:1758:52-1758:53, src/stats.rs:1759:48-1759:49,
+  src/stats.rs:1805:72-1805:73, src/stats.rs:1806:76-1806:77,
+  src/stats.rs:1964:47-1964:48, src/stats.rs:1997:56-1997:57,
+  src/stats.rs:1999:56-1999:57, src/stats.rs:2015:86-2015:87,
+  src/stats.rs:2035:73-2035:74, src/stats.rs:2037:73-2037:74,
+  src/stats.rs:2081:58-2081:59, src/stats.rs:2099:58-2099:59,
+  src/stats.rs:2117:60-2117:61, src/stats.rs:2121:57-2121:58,
+  src/stats.rs:2122:51-2122:52, src/stats.rs:2125:65-2125:66,
+  src/stats.rs:2134:54-2134:55, src/stats.rs:2135:44-2135:45,
+  src/stats.rs:2140:42-2140:43
 
-### Conversion/index `?` edges on covered lines (72)
+### Conversion/index `?` edges on covered lines (182)
 
 `ok_or(...)`, `try_from`, `checked_shl`/`checked_add`/
 `checked_sub` and `checked_feature_entries` `?` regions: taking one
 requires a `None`/overflow/out-of-range conversion. Each source is
 a length, index, offset or count already bounded by the validated
-input caps and slice geometry just above it (first/last/next on a
-validated non-empty slice, `get(lo..hi)`/`get(pos)` inside the
-slice, lag/period/order values already range-checked, `n - 1`/
-`n / 2` conversions with `n >= 1`, gamma/beta/sums indexing within
-the vector just constructed). Recorded as uncovered; taking any
-would require violating those preceding validated bounds.
+input caps and slice geometry just above it.
+
+  src/calendar.rs:96:60-96:61, src/calendar.rs:96:77-96:78,
+  src/calendar.rs:97:29-97:30, src/calendar.rs:97:46-97:47,
+  src/calendar.rs:315:94-315:95, src/calendar.rs:415:86-415:87,
+  src/calendar.rs:417:91-417:92, src/calendar.rs:419:90-419:91,
+  src/calendar.rs:421:84-421:85, src/calendar.rs:422:78-422:79,
+  src/calendar.rs:431:70-431:71, src/calendar.rs:437:81-437:82,
+  src/calendar.rs:511:95-511:96, src/calendar.rs:523:84-523:85,
+  src/calendar.rs:693:92-693:93, src/calendar.rs:695:94-695:95,
+  src/calendar.rs:1102:69-1102:70, src/calendar.rs:1173:77-1173:78,
+  src/calendar.rs:1390:53-1390:54, src/calendar.rs:1396:70-1396:71,
+  src/calendar.rs:1397:68-1397:69, src/calendar.rs:1398:73-1398:74,
+  src/calendar.rs:1399:71-1399:72, src/calendar.rs:1400:89-1400:90,
+  src/calendar.rs:1402:92-1402:93, src/calendar.rs:1410:86-1410:87,
+  src/calendar.rs:1420:84-1420:85, src/calendar.rs:1462:92-1462:93,
+  src/calendar.rs:1463:59-1463:60, src/calendar.rs:1464:55-1464:56,
+  src/calendar.rs:1497:56-1497:57, src/calendar.rs:1501:60-1501:61,
+  src/calendar.rs:1504:60-1504:61, src/calendar.rs:1507:60-1507:61,
+  src/calendar.rs:1510:60-1510:61, src/calendar.rs:1513:60-1513:61,
+  src/calendar.rs:1582:70-1582:71, src/calendar.rs:1583:68-1583:69,
+  src/calendar.rs:1584:73-1584:74, src/calendar.rs:1585:71-1585:72,
+  src/calendar.rs:1586:89-1586:90, src/calendar.rs:1588:92-1588:93,
+  src/calendar.rs:1596:86-1596:87, src/calendar.rs:1600:84-1600:85,
+  src/calendar.rs:1601:91-1601:92, src/calendar.rs:1602:43-1602:44
 
   src/features.rs:83:52-83:53, src/features.rs:110:63-110:64,
   src/features.rs:235:48-235:49, src/features.rs:276:84-276:85,
@@ -468,46 +607,83 @@ would require violating those preceding validated bounds.
   src/forecast.rs:1074:77-1074:78, src/forecast.rs:1076:84-1076:85,
   src/forecast.rs:1079:56-1079:57
 
+  src/missing.rs:332:52-332:53, src/missing.rs:335:52-335:53,
+  src/missing.rs:338:52-338:53, src/missing.rs:342:52-342:53,
+  src/missing.rs:346:52-346:53, src/missing.rs:350:52-350:53,
+  src/missing.rs:379:48-379:49, src/missing.rs:382:48-382:49,
+  src/missing.rs:385:48-385:49, src/missing.rs:388:48-388:49,
+  src/missing.rs:413:79-413:80, src/missing.rs:465:48-465:49,
+  src/missing.rs:475:97-475:98, src/missing.rs:488:48-488:49,
+  src/missing.rs:499:95-499:96, src/missing.rs:562:78-562:79,
+  src/missing.rs:569:84-569:85, src/missing.rs:588:52-588:53,
+  src/missing.rs:592:52-592:53, src/missing.rs:602:60-602:61,
+  src/missing.rs:690:40-690:41, src/missing.rs:694:40-694:41,
+  src/missing.rs:699:88-699:89, src/missing.rs:701:48-701:49,
+  src/missing.rs:716:56-716:57, src/missing.rs:718:89-718:90,
+  src/missing.rs:722:60-722:61, src/missing.rs:726:60-726:61,
+  src/missing.rs:736:68-736:69
+
+  src/multiseries.rs:204:97-204:98, src/multiseries.rs:214:89-214:90,
+  src/multiseries.rs:217:52-217:53, src/multiseries.rs:220:52-220:53,
+  src/multiseries.rs:223:52-223:53, src/multiseries.rs:310:61-310:62,
+  src/multiseries.rs:314:67-314:68, src/multiseries.rs:382:52-382:53,
+  src/multiseries.rs:393:52-393:53, src/multiseries.rs:395:85-395:86,
+  src/multiseries.rs:451:84-451:85, src/multiseries.rs:453:95-453:96
+
   src/resampling.rs:105:90-105:91, src/resampling.rs:142:73-142:74,
   src/resampling.rs:143:70-143:71, src/resampling.rs:282:52-282:53,
   src/resampling.rs:329:88-329:89, src/resampling.rs:342:92-342:93,
   src/resampling.rs:394:73-394:74, src/resampling.rs:395:71-395:72,
-  src/resampling.rs:399:88-399:89, src/resampling.rs:413:72-413:73,
-  src/resampling.rs:416:91-416:92, src/resampling.rs:419:60-419:61,
-  src/resampling.rs:422:60-422:61, src/resampling.rs:425:60-425:61,
-  src/resampling.rs:426:81-426:82
+  src/resampling.rs:399:88-399:89, src/resampling.rs:401:48-401:49,
+  src/resampling.rs:413:72-413:73, src/resampling.rs:416:91-416:92,
+  src/resampling.rs:419:60-419:61, src/resampling.rs:422:60-422:61,
+  src/resampling.rs:425:60-425:61, src/resampling.rs:426:81-426:82
 
-  src/stats.rs:99:63-99:64, src/stats.rs:297:52-297:53,
-  src/stats.rs:393:74-393:75,
-  src/stats.rs:608:84-608:85, src/stats.rs:622:91-622:92,
-  src/stats.rs:633:75-633:76, src/stats.rs:658:84-658:85,
-  src/stats.rs:729:91-729:92, src/stats.rs:720:71-720:72,
-  src/stats.rs:532:70-532:71, src/stats.rs:795:75-795:76,
-  src/stats.rs:800:56-800:57, src/stats.rs:801:86-801:87,
-  src/stats.rs:809:56-809:57, src/stats.rs:812:56-812:57,
-  src/stats.rs:715:84-715:85, src/stats.rs:1062:91-1062:92,
-  src/stats.rs:1156:69-1156:70, src/stats.rs:1202:92-1202:93
+  src/rolling.rs:113:92-113:93, src/rolling.rs:114:94-114:95,
+  src/rolling.rs:208:86-208:87, src/rolling.rs:236:86-236:87,
+  src/rolling.rs:238:86-238:87, src/rolling.rs:271:59-271:60,
+  src/rolling.rs:281:52-281:53, src/rolling.rs:282:86-282:87,
+  src/rolling.rs:358:69-358:70, src/rolling.rs:445:66-445:67
 
-  src/validation.rs:411:62-411:63, src/validation.rs:426:62-426:63, src/stats.rs:777:71-777:72, src/stats.rs:787:70-787:71, src/stats.rs:865:76-865:77, src/stats.rs:882:71-882:72, src/stats.rs:1055:84-1055:85
+  src/stats.rs:105:63-105:64, src/stats.rs:303:52-303:53,
+  src/stats.rs:396:48-396:49, src/stats.rs:399:74-399:75,
+  src/stats.rs:614:84-614:85, src/stats.rs:628:91-628:92,
+  src/stats.rs:638:56-638:57, src/stats.rs:639:75-639:76,
+  src/stats.rs:721:84-721:85, src/stats.rs:735:91-735:92,
+  src/stats.rs:783:71-783:72, src/stats.rs:793:70-793:71,
+  src/stats.rs:801:75-801:76, src/stats.rs:806:56-806:57,
+  src/stats.rs:807:86-807:87, src/stats.rs:815:56-815:57,
+  src/stats.rs:818:56-818:57, src/stats.rs:871:76-871:77,
+  src/stats.rs:889:71-889:72, src/stats.rs:1089:48-1089:49,
+  src/stats.rs:1157:48-1157:49, src/stats.rs:1165:73-1165:74,
+  src/stats.rs:1258:86-1258:87, src/stats.rs:1281:88-1281:89,
+  src/stats.rs:1302:96-1302:97, src/stats.rs:1303:96-1303:97,
+  src/stats.rs:1306:77-1306:78, src/stats.rs:1312:91-1312:92,
+  src/stats.rs:1314:95-1314:96, src/stats.rs:1481:48-1481:49,
+  src/stats.rs:1485:48-1485:49, src/stats.rs:1600:92-1600:93,
+  src/stats.rs:1604:91-1604:92, src/stats.rs:1919:92-1919:93,
+  src/stats.rs:1975:56-1975:57, src/stats.rs:2116:73-2116:74
 
-### Callee-propagation `?` edges on covered lines (48)
+  src/validation.rs:528:62-528:63, src/validation.rs:543:62-543:63
+
+### Callee-propagation `?` edges on covered lines (77)
 
 `?` regions whose arm runs only when the callee returns `Err` at
-that site (multi-line calls render at their closing `?`). The
-callee error arms are the defensive guards triaged at line level
-above (rolling-window denominator/`m2` guards, zero-variance
-moments, the AR `predict` guards, `check_entry` finite guards,
-MacKinnon lookup bounds), or helpers whose preconditions the
-caller establishes: `fft_pow2` on caller-padded power-of-two
-buffers, `min_value`/`max_value`/`mean_from_sum` on validated
-non-empty finite slices (with `finite_sum` checked just above),
-`autocovariance_sums` with `lag < n` already checked, and the
-Nelder-Mead optimiser sites (`src/forecast.rs:619`,
-`src/forecast.rs:626`), whose error requires every start's SSE to
-be non-finite -- the documented `+inf` mapping for invalid states
-in the streaming objectives, exercised natively at the objective
-level. No reachable propagation edge was identified beyond the
-four covered by the triage tests above.
+that site. The callee error arms are the defensive guards triaged
+at line level above, or helpers whose preconditions the caller
+establishes (validated non-empty finite slices, caller-padded
+FFT buffers, lag/period domains checked above, the §10.9 search
+candidates whose singular/perfect-fit arms are the line-level
+guards above). No reachable propagation edge was identified
+beyond the four covered by the triage tests above.
+
+  src/calendar.rs:100:44-100:45, src/calendar.rs:558:36-558:37,
+  src/calendar.rs:600:65-600:66, src/calendar.rs:702:58-702:59,
+  src/calendar.rs:712:50-712:51, src/calendar.rs:846:71-846:72,
+  src/calendar.rs:1158:39-1158:40, src/calendar.rs:1159:37-1159:38,
+  src/calendar.rs:1166:53-1166:54, src/calendar.rs:1458:58-1458:59,
+  src/calendar.rs:1459:54-1459:55, src/calendar.rs:1470:10-1470:11,
+  src/calendar.rs:1492:48-1492:49, src/calendar.rs:1569:39-1569:40
 
   src/features.rs:371:75-371:76, src/features.rs:376:48-376:49,
   src/features.rs:381:10-381:11, src/features.rs:527:29-527:30,
@@ -523,39 +699,51 @@ four covered by the triage tests above.
   src/forecast.rs:969:6-969:7, src/forecast.rs:1089:56-1089:57,
   src/forecast.rs:1096:43-1096:44
 
+  src/missing.rs:630:14-630:15, src/missing.rs:748:18-748:19
+
   src/resampling.rs:138:32-138:33, src/resampling.rs:139:32-139:33,
-  src/resampling.rs:332:59-332:60, src/resampling.rs:333:55-333:56,
-  src/resampling.rs:401:48-401:49
+  src/resampling.rs:332:59-332:60, src/resampling.rs:333:55-333:56
 
-  src/stats.rs:303:86-303:87, src/stats.rs:338:31-338:32,
-  src/stats.rs:339:31-339:32, src/stats.rs:340:47-340:48,
-  src/stats.rs:399:35-399:36, src/stats.rs:404:34-404:35,
-  src/stats.rs:632:56-632:57, src/stats.rs:763:6-763:7,
-  src/stats.rs:765:56-765:57, src/stats.rs:837:25-837:26,
-  src/stats.rs:837:47-837:48, src/stats.rs:1080:11-1080:12,
-  src/stats.rs:526:38-526:39, src/stats.rs:1124:37-1124:38,
-  src/stats.rs:883:39-883:40, src/stats.rs:1161:57-1161:58, src/stats.rs:613:88-613:89, src/stats.rs:737:67-737:68, src/stats.rs:1072:25-1072:26, src/stats.rs:1072:47-1072:48, src/stats.rs:1111:38-1111:39
+  src/rolling.rs:233:6-233:7, src/rolling.rs:286:75-286:76,
+  src/rolling.rs:291:48-291:49, src/rolling.rs:296:10-296:11,
+  src/rolling.rs:459:14-459:15
 
-### Calendar (`src/calendar.rs`) regions (84 at that baseline; +11 multi-series helper edges below)
+  src/stats.rs:309:86-309:87, src/stats.rs:344:31-344:32,
+  src/stats.rs:345:31-345:32, src/stats.rs:346:47-346:48,
+  src/stats.rs:405:35-405:36, src/stats.rs:410:34-410:35,
+  src/stats.rs:619:88-619:89, src/stats.rs:664:84-664:85,
+  src/stats.rs:726:71-726:72, src/stats.rs:743:67-743:68,
+  src/stats.rs:769:6-769:7, src/stats.rs:771:56-771:57,
+  src/stats.rs:843:25-843:26, src/stats.rs:843:47-843:48,
+  src/stats.rs:1099:38-1099:39, src/stats.rs:1111:37-1111:38,
+  src/stats.rs:1118:39-1118:40, src/stats.rs:1126:79-1126:80,
+  src/stats.rs:1264:7-1264:8, src/stats.rs:1322:25-1322:26,
+  src/stats.rs:1322:47-1322:48, src/stats.rs:1336:19-1336:20,
+  src/stats.rs:1411:66-1411:67, src/stats.rs:1422:95-1422:96,
+  src/stats.rs:1424:65-1424:66, src/stats.rs:1443:6-1443:7,
+  src/stats.rs:1510:39-1510:40, src/stats.rs:1514:61-1514:62,
+  src/stats.rs:1765:71-1765:72, src/stats.rs:1982:77-1982:78
 
-The `src/calendar.rs` spans from the calendar/frequency increment,
-in baseline order. Categories: slice/parse `ok_or_else` and
-conversion `?` edges on covered lines (the `parse_fixed_offset`,
-`parse_iso`, and `parse_iso_time` field guards after their shape
-checks, the `i64::try_from` conversions of values already bounded
-below 86,400,000 ms or by the validated component ranges, and the
-resampling `get(...)`/`i64_from_i128` edges on validated
-equal-length slices and in-range grid points); closing-brace
-region artifacts in the `windows(2)` loops and candidate blocks;
-the `(Some(business), None)` selection arm and the
-`first_irregular_index`/`fixed_label` fallbacks triaged at line
-level above; and the `ZeroDuration`/finite-output guards in
-`interpolate_onto_points` on lines already triaged above. The
-reachable calendar branches (every label arm, DST gap/overlap,
-offsets, malformed fields, cap and gap paths) are covered by the
-native calendar tests and the boundary sweep.
+### Other untaken arms on covered lines (18)
 
-  src/calendar.rs:96:60-96:61, src/calendar.rs:96:77-96:78, src/calendar.rs:97:29-97:30, src/calendar.rs:97:46-97:47, src/calendar.rs:100:44-100:45, src/calendar.rs:315:94-315:95, src/calendar.rs:415:64-415:71, src/calendar.rs:415:72-415:84, src/calendar.rs:415:86-415:87, src/calendar.rs:417:69-417:76, src/calendar.rs:417:77-417:89, src/calendar.rs:417:91-417:92, src/calendar.rs:419:68-419:75, src/calendar.rs:419:76-419:88, src/calendar.rs:419:90-419:91, src/calendar.rs:421:54-421:61, src/calendar.rs:421:62-421:82, src/calendar.rs:421:84-421:85, src/calendar.rs:422:50-422:57, src/calendar.rs:422:58-422:76, src/calendar.rs:422:78-422:79, src/calendar.rs:431:48-431:55, src/calendar.rs:431:56-431:68, src/calendar.rs:431:70-431:71, src/calendar.rs:437:59-437:66, src/calendar.rs:437:67-437:79, src/calendar.rs:437:81-437:82, src/calendar.rs:467:28-467:35, src/calendar.rs:467:36-467:48, src/calendar.rs:467:50-467:51, src/calendar.rs:473:28-473:35, src/calendar.rs:473:36-473:48, src/calendar.rs:473:50-473:51, src/calendar.rs:510:32-510:39, src/calendar.rs:510:40-510:52, src/calendar.rs:510:54-510:55, src/calendar.rs:511:73-511:80, src/calendar.rs:511:81-511:93, src/calendar.rs:511:95-511:96, src/calendar.rs:523:62-523:69, src/calendar.rs:523:70-523:82, src/calendar.rs:523:84-523:85, src/calendar.rs:558:36-558:37, src/calendar.rs:600:65-600:66, src/calendar.rs:693:92-693:93, src/calendar.rs:695:94-695:95, src/calendar.rs:702:58-702:59, src/calendar.rs:712:50-712:51, src/calendar.rs:759:9-759:10, src/calendar.rs:811:9-811:10, src/calendar.rs:821:9-821:10, src/calendar.rs:835:13-835:14, src/calendar.rs:846:71-846:72, src/calendar.rs:866:35-866:56, src/calendar.rs:875:13-875:14, src/calendar.rs:964:5-964:6, src/calendar.rs:1076:5-1076:12, src/calendar.rs:1076:15-1076:22, src/calendar.rs:1102:69-1102:70, src/calendar.rs:1315:53-1315:54, src/calendar.rs:1321:70-1321:71, src/calendar.rs:1322:68-1322:69, src/calendar.rs:1323:73-1323:74, src/calendar.rs:1324:71-1324:72, src/calendar.rs:1325:89-1325:90, src/calendar.rs:1327:92-1327:93, src/calendar.rs:1335:86-1335:87, src/calendar.rs:1345:84-1345:85, src/calendar.rs:1383:58-1383:59, src/calendar.rs:1384:54-1384:55, src/calendar.rs:1387:92-1387:93, src/calendar.rs:1388:59-1388:60, src/calendar.rs:1389:55-1389:56, src/calendar.rs:1395:10-1395:11, src/calendar.rs:1417:48-1417:49, src/calendar.rs:1422:56-1422:57, src/calendar.rs:1426:60-1426:61, src/calendar.rs:1429:60-1429:61, src/calendar.rs:1432:60-1432:61, src/calendar.rs:1435:60-1435:61, src/calendar.rs:1438:60-1438:61, src/calendar.rs:1441:21-1441:58, src/calendar.rs:1460:25-1460:65, src/calendar.rs:1467:13-1467:53
+Multi-character spans that are neither single-character `?` edges
+nor on uncovered lines: untaken match arms, loop tails and
+catch-all arms whose conditions the preceding validated domains
+exclude (calendar pattern candidates and selection arms, PACF
+Levinson/OLS internal arms, forecast optimiser arms, and the
+§10.9 period-mapping arms). Each is retained so the match or
+loop stays exhaustive; taking one would require violating the
+domain checks named at line level above.
+
+  src/calendar.rs:415:64-415:71, src/calendar.rs:415:72-415:84,
+  src/calendar.rs:417:69-417:76, src/calendar.rs:417:77-417:89,
+  src/calendar.rs:419:68-419:75, src/calendar.rs:419:76-419:88,
+  src/calendar.rs:421:54-421:61, src/calendar.rs:421:62-421:82,
+  src/calendar.rs:422:50-422:57, src/calendar.rs:422:58-422:76,
+  src/calendar.rs:431:48-431:55, src/calendar.rs:431:56-431:68,
+  src/calendar.rs:437:59-437:66, src/calendar.rs:437:67-437:79,
+  src/calendar.rs:511:73-511:80, src/calendar.rs:511:81-511:93,
+  src/calendar.rs:523:62-523:69, src/calendar.rs:523:70-523:82
 
 ### What the first run found (pre-split audit, kept for history)
 

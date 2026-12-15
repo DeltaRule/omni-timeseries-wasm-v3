@@ -330,23 +330,57 @@ fn analytics_exports_end_to_end() {
     // (1..=10 is an arithmetic progression: a perfect ADF fit, so
     // use a zig-zag series here instead.)
     let adf_values = [2.0, 3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0];
-    let adf = augmented_dickey_fuller_series(&timestamps, &adf_values, 0, "c")
+    let adf = augmented_dickey_fuller_series(&timestamps, &adf_values, 0, "c", "", &[], 0)
         .unwrap_or_else(|err| panic!("adf failed: {err:?}"));
-    assert_eq!(adf.len(), 5);
+    assert_eq!(adf.len(), 6);
+    assert_eq!(adf[5], 0.0); // used_lag = explicit max_lag
     assert!(adf.iter().all(|v| v.is_finite()));
     assert!(adf[1] >= 0.0 && adf[1] <= 1.0, "p-value in [0, 1]");
+    // Autolag search + KPSS stationarity test over the same series.
+    let adf_auto = augmented_dickey_fuller_series(&timestamps, &adf_values, 0, "c", "AIC", &[], 0)
+        .unwrap_or_else(|err| panic!("adf autolag failed: {err:?}"));
+    assert_eq!(adf_auto.len(), 6);
+    assert!(adf_auto.iter().all(|v| v.is_finite()));
+    let kpss = kpss_test_series(&timestamps, &adf_values, "c", "", 0)
+        .unwrap_or_else(|err| panic!("kpss failed: {err:?}"));
+    assert_eq!(kpss.len(), 7);
+    assert!(kpss.iter().all(|v| v.is_finite()));
+    assert!(
+        kpss[1] >= 0.01 && kpss[1] <= 0.1,
+        "kpss p-value in table range"
+    );
     // Flat layout: [seasonal (16), trend (12), resid (12)].
     let seasonal_values = [
         12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0, 17.0,
         21.0,
     ];
     let seasonal_timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
-    let decomposed =
-        seasonal_decompose_series(&seasonal_timestamps, &seasonal_values, 4, "additive")
-            .unwrap_or_else(|err| panic!("seasonal decompose failed: {err:?}"));
+    let decomposed = seasonal_decompose_series(
+        &seasonal_timestamps,
+        &seasonal_values,
+        4,
+        "additive",
+        true,
+        "0",
+        "UTC",
+    )
+    .unwrap_or_else(|err| panic!("seasonal decompose failed: {err:?}"));
     assert_eq!(decomposed.len(), 16 + 12 + 12);
     assert_eq!(decomposed[16], 14.875);
     assert!(decomposed.iter().all(|v| v.is_finite()));
+    // One-sided filter + trend extrapolation: full-length trend/resid.
+    let decomposed_opts = seasonal_decompose_series(
+        &seasonal_timestamps,
+        &seasonal_values,
+        4,
+        "additive",
+        false,
+        "period",
+        "UTC",
+    )
+    .unwrap_or_else(|err| panic!("seasonal options failed: {err:?}"));
+    assert_eq!(decomposed_opts.len(), 16 + 16 + 16);
+    assert!(decomposed_opts.iter().all(|v| v.is_finite()));
 }
 
 #[wasm_bindgen_test]
@@ -360,10 +394,12 @@ fn analytics_errors_are_returned_not_panics() {
         autocorrelation_series(&timestamps, &values, 10, false, false, 0.0, true).unwrap_err(),
         autocorrelation_series(&timestamps, &constant, 1, false, false, 0.0, true).unwrap_err(),
         partial_autocorrelation_series(&timestamps, &values, 6, "ywadjusted", 0.0).unwrap_err(),
-        augmented_dickey_fuller_series(&timestamps, &values, 0, "C").unwrap_err(),
-        augmented_dickey_fuller_series(&timestamps, &values, 4, "c").unwrap_err(),
-        seasonal_decompose_series(&timestamps, &values, 6, "additive").unwrap_err(),
-        seasonal_decompose_series(&timestamps, &values, 2, "geometric").unwrap_err(),
+        augmented_dickey_fuller_series(&timestamps, &values, 0, "C", "", &[], 0).unwrap_err(),
+        augmented_dickey_fuller_series(&timestamps, &values, 4, "c", "", &[], 0).unwrap_err(),
+        seasonal_decompose_series(&timestamps, &values, 6, "additive", true, "0", "UTC")
+            .unwrap_err(),
+        seasonal_decompose_series(&timestamps, &values, 2, "geometric", true, "0", "UTC")
+            .unwrap_err(),
     ] {
         assert!(error.as_string().is_some(), "error should be a message");
     }
@@ -372,7 +408,16 @@ fn analytics_errors_are_returned_not_panics() {
     // not used for this check).
     let mut with_zero = values.clone();
     with_zero[3] = 0.0;
-    assert!(seasonal_decompose_series(&timestamps, &with_zero, 2, "multiplicative").is_err());
+    assert!(seasonal_decompose_series(
+        &timestamps,
+        &with_zero,
+        2,
+        "multiplicative",
+        true,
+        "0",
+        "UTC"
+    )
+    .is_err());
     assert_eq!(
         autocorrelation_series(&timestamps, &values, 0, false, false, 0.0, true),
         Ok(vec![1.0])

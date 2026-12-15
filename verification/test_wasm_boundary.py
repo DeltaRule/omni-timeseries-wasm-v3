@@ -200,7 +200,7 @@ def test_exports_are_the_small_typed_flat_surface():
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 46
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 47
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -310,7 +310,7 @@ def test_boundary_sweep_covers_every_export_deterministically():
     # The seeded boundary sweep (src/boundary_sweep_tests.rs) proves
     # the never-panic/finite-or-error contract at runtime; this
     # static guard keeps it wired into both test pipelines and
-    # covering all 46 exports so it cannot silently shrink away.
+    # covering all 47 exports so it cannot silently shrink away.
     assert SWEEP_RS.is_file(), "src/boundary_sweep_tests.rs is missing"
     sweep = SWEEP_RS.read_text()
     assert "mod boundary_sweep_tests;" in LIB_RS
@@ -406,7 +406,7 @@ def test_every_series_error_variant_has_one_stable_documented_code():
     # The documented code table covers every variant exactly once, the
     # Rust match is exhaustive over the same set, and each code is the
     # variant's SCREAMING_SNAKE spelling (unique, never reused).
-    assert len(variants) == 70, variants
+    assert len(variants) == 76, variants
     assert set(codes) == set(variants), (
         set(variants) - set(codes),
         set(codes) - set(variants),

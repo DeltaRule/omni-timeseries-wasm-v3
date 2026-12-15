@@ -15,8 +15,8 @@
   "files": {
     "demo/demo.js": {
       "lines": {
-        "total": 798,
-        "covered": 798,
+        "total": 802,
+        "covered": 802,
         "uncovered": 0,
         "percent": 100.0
       },
@@ -48,8 +48,8 @@
   },
   "overall": {
     "lines": {
-      "total": 987,
-      "covered": 987,
+      "total": 991,
+      "covered": 991,
       "uncovered": 0,
       "percent": 100.0
     },

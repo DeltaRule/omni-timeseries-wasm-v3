@@ -47,6 +47,7 @@ EXPECTED_EXPORTS = {
     "autocorrelation_series",
     "partial_autocorrelation_series",
     "augmented_dickey_fuller_series",
+    "kpss_test_series",
     "seasonal_decompose_series",
     "lag_features_series",
     "differenced_series",

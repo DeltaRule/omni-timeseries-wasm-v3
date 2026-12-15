@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 46 exports.
+//! never-panic / finite-or-error contract across all 47 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -655,12 +655,25 @@ trait SweepApi {
         values: &[f64],
         max_lag: u32,
         regression: &str,
+        autolag: &str,
+        exog: &[f64],
+        n_exog: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn kpss_test_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        regression: &str,
+        nlags_mode: &str,
+        nlags: u32,
     ) -> Result<Vec<f64>, String>;
     fn seasonal_decompose_series(
         timestamps_ms: &[i64],
         values: &[f64],
         period: u32,
         model: &str,
+        two_sided: bool,
+        extrapolate_trend: &str,
+        zone: &str,
     ) -> Result<Vec<f64>, String>;
     fn lag_features_series(
         timestamps_ms: &[i64],
@@ -1011,15 +1024,47 @@ impl SweepApi for NativeSweep {
         values: &[f64],
         max_lag: u32,
         regression: &str,
+        autolag: &str,
+        exog: &[f64],
+        n_exog: u32,
     ) -> Result<Vec<f64>, String> {
-        let result = compute_augmented_dickey_fuller(timestamps_ms, values, max_lag, regression)
-            .map_err(|error| error.boundary_message())?;
+        let result = compute_augmented_dickey_fuller_options(
+            timestamps_ms,
+            values,
+            max_lag,
+            regression,
+            autolag,
+            exog,
+            n_exog,
+        )
+        .map_err(|error| error.boundary_message())?;
         Ok(vec![
             result.statistic,
             result.p_value,
             result.critical_1pct,
             result.critical_5pct,
             result.critical_10pct,
+            result.used_lag as f64,
+        ])
+    }
+
+    fn kpss_test_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        regression: &str,
+        nlags_mode: &str,
+        nlags: u32,
+    ) -> Result<Vec<f64>, String> {
+        let result = compute_kpss_test(timestamps_ms, values, regression, nlags_mode, nlags)
+            .map_err(|error| error.boundary_message())?;
+        Ok(vec![
+            result.statistic,
+            result.p_value,
+            result.lags as f64,
+            result.critical_values[0],
+            result.critical_values[1],
+            result.critical_values[2],
+            result.critical_values[3],
         ])
     }
 
@@ -1028,9 +1073,20 @@ impl SweepApi for NativeSweep {
         values: &[f64],
         period: u32,
         model: &str,
+        two_sided: bool,
+        extrapolate_trend: &str,
+        zone: &str,
     ) -> Result<Vec<f64>, String> {
-        let decomposition = compute_seasonal_decomposition(timestamps_ms, values, period, model)
-            .map_err(|error| error.boundary_message())?;
+        let decomposition = compute_seasonal_decomposition_options(
+            timestamps_ms,
+            values,
+            period,
+            model,
+            two_sided,
+            extrapolate_trend,
+            zone,
+        )
+        .map_err(|error| error.boundary_message())?;
         let mut output =
             Vec::with_capacity(decomposition.seasonal.len() + 2 * decomposition.trend.len());
         output.extend(&decomposition.seasonal);
@@ -1515,8 +1571,30 @@ impl SweepApi for ExportedSweep {
         values: &[f64],
         max_lag: u32,
         regression: &str,
+        autolag: &str,
+        exog: &[f64],
+        n_exog: u32,
     ) -> Result<Vec<f64>, String> {
-        super::augmented_dickey_fuller_series(timestamps_ms, values, max_lag, regression)
+        super::augmented_dickey_fuller_series(
+            timestamps_ms,
+            values,
+            max_lag,
+            regression,
+            autolag,
+            exog,
+            n_exog,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn kpss_test_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        regression: &str,
+        nlags_mode: &str,
+        nlags: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::kpss_test_series(timestamps_ms, values, regression, nlags_mode, nlags)
             .map_err(js_error_to_string)
     }
 
@@ -1525,9 +1603,20 @@ impl SweepApi for ExportedSweep {
         values: &[f64],
         period: u32,
         model: &str,
+        two_sided: bool,
+        extrapolate_trend: &str,
+        zone: &str,
     ) -> Result<Vec<f64>, String> {
-        super::seasonal_decompose_series(timestamps_ms, values, period, model)
-            .map_err(js_error_to_string)
+        super::seasonal_decompose_series(
+            timestamps_ms,
+            values,
+            period,
+            model,
+            two_sided,
+            extrapolate_trend,
+            zone,
+        )
+        .map_err(js_error_to_string)
     }
 
     fn lag_features_series(
@@ -2943,8 +3032,16 @@ fn sweep_augmented_dickey_fuller<A: SweepApi>(
             coverage,
             export,
             &context,
-            A::augmented_dickey_fuller_series(&case.timestamps, &case.values, max_lag, regression),
-            Some(5),
+            A::augmented_dickey_fuller_series(
+                &case.timestamps,
+                &case.values,
+                max_lag,
+                regression,
+                "",
+                &[],
+                0,
+            ),
+            Some(6),
         );
         if let Some(values) = output {
             let p_value = values.get(1).copied().unwrap_or(f64::NAN);
@@ -2969,6 +3066,41 @@ fn sweep_augmented_dickey_fuller<A: SweepApi>(
     }
 }
 
+fn sweep_kpss_test<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "kpss_test_series";
+    let check = |case: &SeriesCase, regression: &str, coverage: &mut Coverage| {
+        let context = format!("{export} case={} regression={regression:?}", case.label);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::kpss_test_series(&case.timestamps, &case.values, regression, "", 0),
+            Some(7),
+        );
+        if let Some(values) = output {
+            let p_value = values.get(1).copied().unwrap_or(f64::NAN);
+            assert!(
+                (0.0..=1.0).contains(&p_value),
+                "{context}: KPSS p-value must lie in [0, 1], got {p_value}"
+            );
+        }
+    };
+    for case in pool {
+        for &regression in &["c", "ct"] {
+            check(case, regression, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let regression = pick_str(rng, &["c", "ct", "n", "bogus"]);
+        check(&case, regression, coverage);
+    }
+}
+
 fn sweep_seasonal_decompose<A: SweepApi>(
     rng: &mut XorShift64Star,
     pool: &[SeriesCase],
@@ -2985,7 +3117,15 @@ fn sweep_seasonal_decompose<A: SweepApi>(
             coverage,
             export,
             &context,
-            A::seasonal_decompose_series(&case.timestamps, &case.values, period, model),
+            A::seasonal_decompose_series(
+                &case.timestamps,
+                &case.values,
+                period,
+                model,
+                true,
+                "0",
+                "UTC",
+            ),
             Some(seasonal_len128(case.values.len(), period)),
         );
     };
@@ -4696,6 +4836,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_autocorrelation::<A>(&mut rng, &pool, &mut coverage);
     sweep_partial_autocorrelation::<A>(&mut rng, &pool, &mut coverage);
     sweep_augmented_dickey_fuller::<A>(&mut rng, &pool, &mut coverage);
+    sweep_kpss_test::<A>(&mut rng, &pool, &mut coverage);
     sweep_seasonal_decompose::<A>(&mut rng, &pool, &mut coverage);
     sweep_lag_features::<A>(&mut rng, &pool, &mut coverage);
     sweep_differenced::<A>(&mut rng, &pool, &mut coverage);

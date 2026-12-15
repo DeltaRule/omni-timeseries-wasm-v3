@@ -154,6 +154,7 @@ used the V8 offsets directly:
 | First union run (before triage tests) | 737 / 794 (92.82%) | 115 / 133 (86.47%) | 137 / 156 (87.82%) | 38 / 47 (80.85%) |
 | Recorded baseline (this change) | 794 / 794 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 | Recorded baseline (statistics-variants increment) | 798 / 798 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
+| Recorded baseline (ADF autolag/KPSS/seasonal-options increment, §10.9; demo ADF call widened) | 802 / 802 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 
 Branch totals grow between the first union run and the baseline
 without any measured-source logic changing in `demo.js`: the

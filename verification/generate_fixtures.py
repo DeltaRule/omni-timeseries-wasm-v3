@@ -79,10 +79,13 @@ import statsmodels.api as sm
 from scipy import stats as scipy_stats
 from sklearn.feature_selection import f_regression, mutual_info_regression
 from statsmodels.datasets.sunspots import data as sunspots_data
-from statsmodels.tools.sm_exceptions import ConvergenceWarning
+from statsmodels.tools.sm_exceptions import ConvergenceWarning, InterpolationWarning
+from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
+from statsmodels.tsa.seasonal import seasonal_decompose as sm_seasonal_decompose
 from statsmodels.tsa.stattools import acf as sm_acf
 from statsmodels.tsa.stattools import adfuller
+from statsmodels.tsa.stattools import kpss as sm_kpss
 from statsmodels.tsa.stattools import pacf as sm_pacf
 
 SEED = 42
@@ -377,9 +380,7 @@ def reference_descriptive(
         "mean": float(np.mean(values)),
         "std": float(np.std(values, ddof=ddof)),
         "skew": float(scipy_stats.skew(values, bias=not bias_corrected)),
-        "kurtosis_excess": float(
-            scipy_stats.kurtosis(values, bias=not bias_corrected)
-        ),
+        "kurtosis_excess": float(scipy_stats.kurtosis(values, bias=not bias_corrected)),
     }
 
 
@@ -497,20 +498,33 @@ def reference_pacf(values: np.ndarray, nlags: int) -> list[float]:
     return output
 
 
-def reference_adf(values: np.ndarray, maxlag: int, regression: str) -> dict:
+def reference_adf(
+    values: np.ndarray,
+    maxlag: int,
+    regression: str,
+    autolag: str | None = None,
+) -> dict:
     """ADF statistic/p-value/critical values via statsmodels.
 
     ``result_object=True`` opts into the ``ADFullerResult`` return
     now: statsmodels 0.15 deprecates the plain-tuple default (a
     FutureWarning that becomes the default in 0.16), and the
     result-object fields carry exactly the former tuple values, so
-    the fixture values are unaffected.
+    the fixture values are unaffected. ``autolag=None`` is the
+    explicit-lag mode; ``"AIC"``/``"BIC"``/``"t-stat"`` run the
+    statsmodels search (``maxlag=0`` there means statsmodels'
+    inferred cap). ``used_lag`` is the lag actually fitted.
     """
+    # The contract's flat boundary encodes statsmodels'
+    # ``maxlag=None`` (inferred cap) as ``maxlag=0`` in autolag
+    # modes; translate it back for the statsmodels call (its own
+    # ``maxlag=0`` would search only lag 0).
+    statsmodels_maxlag = None if (autolag is not None and maxlag == 0) else maxlag
     adf_result = adfuller(
         values,
-        maxlag=maxlag,
+        maxlag=statsmodels_maxlag,
         regression=regression,
-        autolag=None,
+        autolag=autolag,
         result_object=True,
     )
     return {
@@ -520,6 +534,78 @@ def reference_adf(values: np.ndarray, maxlag: int, regression: str) -> dict:
         "critical_5pct": float(adf_result.critical_values["5%"]),
         "critical_10pct": float(adf_result.critical_values["10%"]),
         "n_observations": int(adf_result.nobs),
+        "used_lag": int(adf_result.lags),
+    }
+
+
+def reference_adf_exog(
+    values: np.ndarray, maxlag: int, regression: str, exog: np.ndarray
+) -> dict:
+    """ADF with exogenous regressors under this contract's design.
+
+    Statsmodels 0.15 ``adfuller`` has no ``exog`` parameter, so this
+    reference implements the documented design directly with NumPy
+    least squares (level, lagged differences, deterministic terms,
+    then ``exog[t]`` per regression row ``t``) and applies
+    statsmodels' regression-only MacKinnon surfaces at the final
+    sample size — the same nominal handling the Rust contract
+    documents. Independent of the Rust QR path.
+    """
+    n = len(values)
+    rows: list[list[float]] = []
+    target: list[float] = []
+    for t in range(maxlag + 1, n):
+        row = [float(values[t - 1])]
+        row += [float(values[t - j] - values[t - j - 1]) for j in range(1, maxlag + 1)]
+        trend = float(t - (maxlag + 1) + 1)
+        if regression in ("c", "ct", "ctt"):
+            row.append(1.0)
+        if regression in ("ct", "ctt"):
+            row.append(trend)
+        if regression == "ctt":
+            row.append(trend * trend)
+        row += [float(v) for v in exog[t]]
+        rows.append(row)
+        target.append(float(values[t] - values[t - 1]))
+    design = np.array(rows, dtype=float)
+    outcome = np.array(target, dtype=float)
+    beta, _, _, _ = np.linalg.lstsq(design, outcome, rcond=None)
+    resid = outcome - design @ beta
+    dof = len(outcome) - design.shape[1]
+    sigma_sq = float(resid @ resid) / dof
+    xtx_inv_00 = float(np.linalg.inv(design.T @ design)[0, 0])
+    statistic = float(beta[0] / np.sqrt(sigma_sq * xtx_inv_00))
+    crit = mackinnoncrit(1, regression=regression, nobs=len(outcome))
+    return {
+        "statistic": statistic,
+        "p_value": float(mackinnonp(statistic, regression=regression, N=1)),
+        "critical_1pct": float(crit[0]),
+        "critical_5pct": float(crit[1]),
+        "critical_10pct": float(crit[2]),
+        "n_observations": int(len(outcome)),
+        "used_lag": int(maxlag),
+    }
+
+
+def reference_kpss(
+    values: np.ndarray, regression: str, nlags: str | int = "auto"
+) -> dict:
+    """KPSS statistic/p-value/lags/critical values via statsmodels."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=InterpolationWarning,
+            message="The test statistic is outside of the range of p-values available in the look-up table.*",
+        )
+        result = sm_kpss(values, regression=regression, nlags=nlags, result_object=True)
+    return {
+        "statistic": float(result.statistic),
+        "p_value": float(result.pvalue),
+        "lags": int(result.lags),
+        "critical_10pct": float(result.critical_values["10%"]),
+        "critical_5pct": float(result.critical_values["5%"]),
+        "critical_2p5pct": float(result.critical_values["2.5%"]),
+        "critical_1pct": float(result.critical_values["1%"]),
     }
 
 
@@ -571,6 +657,43 @@ def reference_seasonal_decompose(values: np.ndarray, period: int, model: str) ->
         "trend": [float(v) for v in trend],
         "resid": [float(v) for v in resid],
         "trend_start_index": int(start),
+    }
+
+
+def reference_seasonal_decompose_options(
+    values: np.ndarray,
+    period: int,
+    model: str,
+    *,
+    two_sided: bool = True,
+    extrapolate_trend: int | str = 0,
+) -> dict:
+    """Seasonal decomposition under the filter/extrapolation options.
+
+    Delegates the computation to statsmodels ``seasonal_decompose``
+    (the ``"freq"`` alias is normalised to ``"period"`` first, as
+    statsmodels 0.15 itself maps it) and slices the defined
+    (non-NaN) trend segment, mirroring the contract's flat output:
+    ``trend_start_index`` is the first defined index (0 when
+    extrapolated, since the trend is then full-length).
+    """
+    if extrapolate_trend == "freq":
+        extrapolate_trend = "period"
+    result = sm_seasonal_decompose(
+        values,
+        model=model,
+        period=period,
+        two_sided=two_sided,
+        extrapolate_trend=extrapolate_trend,
+    )
+    trend = np.asarray(result.trend, dtype=float)
+    valid = ~np.isnan(trend)
+    start = int(np.argmax(valid))
+    return {
+        "seasonal": [float(v) for v in np.asarray(result.seasonal, dtype=float)],
+        "trend": [float(v) for v in trend[valid]],
+        "resid": [float(v) for v in np.asarray(result.resid, dtype=float)[valid]],
+        "trend_start_index": start,
     }
 
 
@@ -2009,6 +2132,27 @@ def calendar_cases(timestamps_ms: np.ndarray, values: np.ndarray) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
+def seasonal_inferred_period_case(values: np.ndarray, resolved_period: int) -> dict:
+    """Seasonal case with ``period=0`` (infer from the UTC axis).
+
+    The expected values are the centred additive decomposition at
+    the resolved period; the case records ``resolved_period`` for
+    the independent recomputation, which instead lets statsmodels
+    infer the period from a pandas DatetimeIndex itself.
+    """
+    return {
+        "id": "seasonal_decompose_inferred_period",
+        "operation": "seasonal_decompose",
+        "period": 0,
+        "zone": "UTC",
+        "resolved_period": int(resolved_period),
+        "model": "additive",
+        "expected": reference_seasonal_decompose_options(
+            values, resolved_period, "additive"
+        ),
+    }
+
+
 def analytic_cases(
     timestamps_ms: np.ndarray,
     values: np.ndarray,
@@ -2066,9 +2210,7 @@ def analytic_cases(
             "operation": "acf",
             "nlags": int(min(3, acf_nlags)),
             "fft": True,
-            "expected": reference_acf_flat(
-                values, int(min(3, acf_nlags)), fft=True
-            ),
+            "expected": reference_acf_flat(values, int(min(3, acf_nlags)), fft=True),
         },
         {
             "id": "acf_confint_bartlett",
@@ -2133,6 +2275,84 @@ def analytic_cases(
             "regression": adf_regression,
             "expected": reference_adf(values, adf_maxlag, adf_regression),
         },
+        {
+            "id": "adf_autolag_aic_inferred",
+            "operation": "adf",
+            "maxlag": 0,
+            "regression": adf_regression,
+            "autolag": "AIC",
+            "expected": reference_adf(values, 0, adf_regression, autolag="AIC"),
+        },
+        {
+            "id": "adf_autolag_bic_inferred",
+            "operation": "adf",
+            "maxlag": 0,
+            "regression": adf_regression,
+            "autolag": "BIC",
+            "expected": reference_adf(values, 0, adf_regression, autolag="BIC"),
+        },
+        {
+            "id": "adf_autolag_tstat_inferred",
+            "operation": "adf",
+            "maxlag": 0,
+            "regression": adf_regression,
+            "autolag": "t-stat",
+            "expected": reference_adf(values, 0, adf_regression, autolag="t-stat"),
+        },
+        {
+            "id": "adf_autolag_bic_explicit_cap",
+            "operation": "adf",
+            "maxlag": int(adf_maxlag),
+            "regression": adf_regression,
+            "autolag": "BIC",
+            "expected": reference_adf(
+                values, adf_maxlag, adf_regression, autolag="BIC"
+            ),
+        },
+        {
+            "id": "adf_exog",
+            "operation": "adf",
+            "maxlag": 1,
+            "regression": "c",
+            "autolag": "",
+            "exog": [float((t % 5) * 0.3 - 0.5) for t in range(len(values))],
+            "n_exog": 1,
+            "expected": reference_adf_exog(
+                values,
+                1,
+                "c",
+                np.array(
+                    [[(t % 5) * 0.3 - 0.5] for t in range(len(values))], dtype=float
+                ),
+            ),
+        },
+        {
+            "id": "kpss_level_auto",
+            "operation": "kpss",
+            "regression": "c",
+            "expected": reference_kpss(values, "c", "auto"),
+        },
+        {
+            "id": "kpss_trend_auto",
+            "operation": "kpss",
+            "regression": "ct",
+            "expected": reference_kpss(values, "ct", "auto"),
+        },
+        {
+            "id": "kpss_level_legacy",
+            "operation": "kpss",
+            "regression": "c",
+            "nlags_mode": "legacy",
+            "expected": reference_kpss(values, "c", "legacy"),
+        },
+        {
+            "id": "kpss_trend_explicit",
+            "operation": "kpss",
+            "regression": "ct",
+            "nlags_mode": "explicit",
+            "nlags": 3,
+            "expected": reference_kpss(values, "ct", 3),
+        },
     ]
     for model in seasonal_models:
         cases.append(
@@ -2146,6 +2366,55 @@ def analytic_cases(
                 ),
             }
         )
+    cases.extend(
+        [
+            {
+                "id": "seasonal_decompose_one_sided",
+                "operation": "seasonal_decompose",
+                "period": int(seasonal_period),
+                "model": "additive",
+                "two_sided": False,
+                "expected": reference_seasonal_decompose_options(
+                    values, seasonal_period, "additive", two_sided=False
+                ),
+            },
+            {
+                "id": "seasonal_decompose_extrapolate_period",
+                "operation": "seasonal_decompose",
+                "period": int(seasonal_period),
+                "model": "additive",
+                "extrapolate_trend": "period",
+                "expected": reference_seasonal_decompose_options(
+                    values, seasonal_period, "additive", extrapolate_trend="period"
+                ),
+            },
+            {
+                "id": "seasonal_decompose_extrapolate_one",
+                "operation": "seasonal_decompose",
+                "period": int(seasonal_period),
+                "model": "additive",
+                "extrapolate_trend": "1",
+                "expected": reference_seasonal_decompose_options(
+                    values, seasonal_period, "additive", extrapolate_trend=1
+                ),
+            },
+            {
+                "id": "seasonal_decompose_one_sided_extrapolate_freq",
+                "operation": "seasonal_decompose",
+                "period": int(seasonal_period),
+                "model": "additive",
+                "two_sided": False,
+                "extrapolate_trend": "freq",
+                "expected": reference_seasonal_decompose_options(
+                    values,
+                    seasonal_period,
+                    "additive",
+                    two_sided=False,
+                    extrapolate_trend="freq",
+                ),
+            },
+        ]
+    )
     return cases
 
 
@@ -2706,6 +2975,7 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             diff_lags=[1, 12],
             expected_frequency=reference_inferred_frequency(ts),
         )
+        + [seasonal_inferred_period_case(values, 12)]
         + forecast_cases(values, train_n=120, horizon=24, period=12, ar_order=3)
         + forecast_error_cases(train_n=120, period=12),
     }
@@ -2774,6 +3044,7 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             diff_lags=[1, 12],
             expected_frequency=reference_inferred_frequency(ts),
         )
+        + [seasonal_inferred_period_case(values, 12)]
         + forecast_cases(values, train_n=444, horizon=24, period=12, ar_order=3)
         + forecast_error_cases(train_n=444, period=12),
     }
@@ -2834,7 +3105,21 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             feature_lag=11,
             diff_lags=[1, 11],
             expected_frequency=reference_inferred_frequency(ts),
-        ),
+        )
+        + [
+            {
+                # The yearly axis infers period 1 (YS-JAN), which the
+                # contract's period >= 2 domain rejects exactly like
+                # an explicit period 1 (documented deviation from
+                # statsmodels' trivial period-1 decomposition).
+                "id": "seasonal_decompose_inferred_yearly_error",
+                "operation": "seasonal_decompose",
+                "period": 0,
+                "zone": "UTC",
+                "model": "additive",
+                "expect_error": "invalid period",
+            }
+        ],
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

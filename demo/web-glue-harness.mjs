@@ -269,6 +269,7 @@ function assertInitialRender(getById, { wasmBytes, expectShaFallback }) {
     ["critical value (1%)", "-3.478"],
     ["critical value (5%)", "-2.883"],
     ["critical value (10%)", "-2.578"],
+    ["used lag", "4.000"],
   ]);
   assert.equal(
     getById("dataset-summary").textContent,
@@ -391,7 +392,7 @@ function assertInitialRender(getById, { wasmBytes, expectShaFallback }) {
 // caught `[CODE]` rows the real package produces.
 function assertStubReadyRender(getById) {
   assert.equal(tableRows(getById("analysis-body")).length, 8);
-  assert.equal(tableRows(getById("adf-body")).length, 5);
+  assert.equal(tableRows(getById("adf-body")).length, 6);
   assert.equal(
     getById("feature-caption").textContent,
     "Lag features ranked by pearson",

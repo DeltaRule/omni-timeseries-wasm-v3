@@ -55,6 +55,7 @@ const ADF_LABELS = [
   "critical value (1%)",
   "critical value (5%)",
   "critical value (10%)",
+  "used lag",
 ];
 
 /** Forecast models offered by demo/index.html, keyed by the <option> value. */
@@ -305,6 +306,9 @@ export function runAnalysis(wasm, timestamps, values) {
       values,
       ADF_MAX_LAG,
       ADF_REGRESSION,
+      "",
+      [],
+      0,
     ),
     ADF_LABELS.length,
     "augmented_dickey_fuller_series",

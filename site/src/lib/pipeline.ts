@@ -929,7 +929,7 @@ export function runAdfTest(
   const startLag = adfLagForLength(values.length);
   for (let lag = startLag; lag >= 0; lag -= 1) {
     try {
-      const raw = wasm.augmented_dickey_fuller_series(timestamps, values, lag, "c");
+      const raw = wasm.augmented_dickey_fuller_series(timestamps, values, lag, "c", "", [], 0);
       return { lag, values: [...raw] };
     } catch (error) {
       const code = extractErrorCode(errorMessage(error));
@@ -1561,7 +1561,7 @@ export function runAnalysisBundle(
     rollingMean: attempt(() => [...wasm.rolling_mean_series(timestamps, values, windowMs)]),
     differenced: attempt(() => [...wasm.differenced_series(timestamps, values, 1)]),
     seasonal: attempt(() => {
-      const raw = [...wasm.seasonal_decompose_series(timestamps, values, effectivePeriod, "additive")];
+      const raw = [...wasm.seasonal_decompose_series(timestamps, values, effectivePeriod, "additive", true, "0", "UTC")];
       const filterLength = effectivePeriod % 2 === 0 ? effectivePeriod + 1 : effectivePeriod;
       const offset = Math.floor(filterLength / 2);
       const trendCount = n - filterLength + 1;

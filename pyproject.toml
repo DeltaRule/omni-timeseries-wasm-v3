@@ -81,4 +81,6 @@ filterwarnings = [
     "ignore:Optimization failed to converge:statsmodels.tools.sm_exceptions.ConvergenceWarning",
     "ignore:Maximum Likelihood optimization failed to converge:statsmodels.tools.sm_exceptions.ConvergenceWarning",
     "ignore:Feasible GLS failed to converge:statsmodels.tools.sm_exceptions.ConvergenceWarning",
+    "ignore:The test statistic is outside of the range of p-values available in the look-up table:statsmodels.tools.sm_exceptions.InterpolationWarning",
+    "ignore:.*extrapolate_trend='freq'.*deprecated:FutureWarning",
 ]

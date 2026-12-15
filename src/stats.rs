@@ -8,8 +8,8 @@ use crate::features::{
     fft_pow2, rolling_window_std_and_autocorrelation, window_centred_params, Complex,
 };
 use crate::limits::{
-    MAX_AUTOCORRELATION_PAIR_VISITS, MAX_DESIGN_ENTRIES, MAX_FFT_POINTS, MAX_PACF_LEVINSON_VISITS,
-    MAX_QR_WORK, MAX_ROLLING_WINDOW_SAMPLES, MAX_SEASONAL_FILTER_VISITS,
+    MAX_AUTOCORRELATION_PAIR_VISITS, MAX_DESIGN_ENTRIES, MAX_FFT_POINTS, MAX_KPSS_PAIR_VISITS,
+    MAX_PACF_LEVINSON_VISITS, MAX_QR_WORK, MAX_ROLLING_WINDOW_SAMPLES, MAX_SEASONAL_FILTER_VISITS,
 };
 use crate::resampling::trailing_window_total_samples;
 use crate::special_functions::{
@@ -17,8 +17,10 @@ use crate::special_functions::{
 };
 use crate::validation::{
     checked_work, finite_checked, finite_sum, max_value, mean_from_sum, min_value,
-    parse_adf_regression, parse_confint_alpha, parse_pacf_method, parse_seasonal_model,
-    validate_series, AdfRegression, PacfMethod, SeasonalModel,
+    parse_adf_autolag, parse_adf_regression, parse_confint_alpha, parse_extrapolate_trend,
+    parse_kpss_lags_mode, parse_kpss_regression, parse_pacf_method, parse_seasonal_model,
+    validate_series, AdfAutolag, AdfRegression, ExtrapolateTrend, KpssLagsMode, KpssRegression,
+    PacfMethod, SeasonalModel,
 };
 
 /// Descriptive statistics computed internally; never exposed as a struct.
@@ -68,6 +70,10 @@ pub(crate) struct AdfResult {
     pub(crate) critical_5pct: f64,
     pub(crate) critical_10pct: f64,
     pub(crate) observations: usize,
+    /// Lag actually used: the explicit `max_lag` in explicit mode, or
+    /// the lag selected by the autolag search. The flat export returns
+    /// it at index 5 (after the five historical outputs).
+    pub(crate) used_lag: usize,
 }
 
 /// Seasonal decomposition computed internally; never exposed as a struct.
@@ -879,6 +885,7 @@ fn pacf_ols_values(values: &[f64], lag: usize) -> Result<Vec<f64>, SeriesError> 
             augmented[base + params] = finite_checked(values[t])?;
         }
         let (beta, _, _) = least_squares_qr(&mut augmented, rows, params, false)?;
+        // (third return: the (X^T X)^-1 diagonal, unused by PACF-OLS)
         let last = *beta.last().ok_or(SeriesError::ArithmeticOverflow)?;
         pacf.push(finite_checked(last)?);
     }
@@ -888,11 +895,15 @@ fn pacf_ols_values(values: &[f64], lag: usize) -> Result<Vec<f64>, SeriesError> 
 /// Least squares via Householder QR on an `rows x (params + 1)`
 /// row-major augmented matrix `[X | y]`, destroyed in place.
 ///
-/// Returns `(beta, ssr, xtx_inv_00)`: the coefficients, the residual
+/// Returns `(beta, ssr, xtx_inv_diag)`: the coefficients, the residual
 /// sum of squares (squared tail of the transformed response), and the
-/// `(0, 0)` entry of `(X^T X)^-1` recovered from the R factor as the
-/// squared norm of the first row of `R^-1`. A zero pivot is a
-/// `SingularDesign` error (statsmodels would pseudo-invert instead).
+/// diagonal of `(X^T X)^-1` recovered from the R factor as the squared
+/// row norms of `R^-1` (entry `0` is the historical `xtx_inv_00`: the
+/// squared norm of the first row of `R^-1`). The full diagonal backs
+/// the ADF `"t-stat"` autolag search, which needs the standard error
+/// of the last-lag coefficient, not only the level coefficient's. A
+/// zero pivot is a `SingularDesign` error (statsmodels would
+/// pseudo-invert instead).
 /// The Householder sweep costs `O(rows * params^2)`; both callers
 /// (ADF, AR) check that product against `MAX_QR_WORK` before
 /// allocating the design, so this helper never runs unbounded.
@@ -908,7 +919,7 @@ pub(crate) fn least_squares_qr(
     rows: usize,
     params: usize,
     reject_perfect_fit: bool,
-) -> Result<(Vec<f64>, f64, f64), SeriesError> {
+) -> Result<(Vec<f64>, f64, Vec<f64>), SeriesError> {
     let stride = params + 1;
     // Original column norms and response energy, for rank/perfect-fit
     // detection relative to each column's own scale (the analogue of
@@ -989,19 +1000,37 @@ pub(crate) fn least_squares_qr(
         }
         beta[i] = finite_checked(sum / augmented[i * stride + i])?;
     }
-    // First row of R^-1 via the forward solve R^T v = e_0.
-    let mut inv_row = vec![0.0_f64; params];
-    for i in 0..params {
-        let mut sum = 0.0_f64;
-        for j in 0..i {
-            sum += augmented[j * stride + i] * inv_row[j];
+    // Full R^-1 (upper triangular, column by column via back
+    // substitution R * u = e_c), then diag_j = sum_{c>=j} (R^-1)_{j,c}^2.
+    // Entry 0 is the historical xtx_inv_00 (squared norm of the first
+    // row of R^-1, the quantity the forward solve R^T v = e_0 used to
+    // produce); the remaining entries serve the ADF t-stat search.
+    let mut inv_r = vec![0.0_f64; params * params];
+    for col in 0..params {
+        inv_r[col * params + col] = finite_checked(1.0 / augmented[col * stride + col])?;
+        for i in (0..col).rev() {
+            let mut sum = 0.0_f64;
+            for k in (i + 1)..=col {
+                sum += augmented[i * stride + k] * inv_r[k * params + col];
+            }
+            inv_r[i * params + col] = finite_checked(-sum / augmented[i * stride + i])?;
         }
-        let rhs = if i == 0 { 1.0 } else { 0.0 };
-        inv_row[i] = finite_checked((rhs - sum) / augmented[i * stride + i])?;
     }
-    let xtx_inv_00 = finite_checked(inv_row.iter().map(|&v| v * v).sum())?;
-    if xtx_inv_00 <= 0.0 {
-        return Err(SeriesError::SingularDesign);
+    let mut xtx_inv_diag = Vec::with_capacity(params);
+    for row in 0..params {
+        let mut norm_sq = 0.0_f64;
+        for col in row..params {
+            let entry = inv_r[row * params + col];
+            norm_sq += entry * entry;
+            if !norm_sq.is_finite() {
+                return Err(SeriesError::NonFiniteResult);
+            }
+        }
+        let diag = finite_checked(norm_sq)?;
+        if diag <= 0.0 {
+            return Err(SeriesError::SingularDesign);
+        }
+        xtx_inv_diag.push(diag);
     }
     let mut ssr = 0.0_f64;
     for row in params..rows {
@@ -1017,92 +1046,51 @@ pub(crate) fn least_squares_qr(
     if reject_perfect_fit && response_energy > 0.0 && ssr <= 1e-24 * response_energy {
         return Err(SeriesError::ZeroResidualVariance);
     }
-    Ok((beta, ssr, xtx_inv_00))
+    Ok((beta, ssr, xtx_inv_diag))
 }
 
-/// Augmented Dickey-Fuller test with an *explicit* lag length and
-/// regression type (statsmodels `adfuller(x, maxlag, regression,
-/// autolag=None)`): OLS of `Delta y_t` on the lagged level
-/// `y_{t-1}`, `max_lag` lagged differences, and the deterministic
-/// regressors, with the t-statistic on the level plus `MacKinnon`'s
-/// approximate p-value and finite-sample critical values.
-///
-/// Deviations from statsmodels defaults, per this contract: the lag
-/// is always caller-supplied (no `autolag` search, no inferred
-/// `maxlag`), the domain matches statsmodels
-/// (`max_lag <= n/2 - ntrend - 1`, more observations than parameters,
-/// non-constant series), and singular/perfect-fit regressions error
-/// instead of falling back to a pseudo-inverse. Lags count
-/// observations, not milliseconds.
-///
-/// Work: besides the `MAX_DESIGN_ENTRIES` design-size cap, the QR
-/// cost `observations * parameters^2` is checked against
-/// `MAX_QR_WORK` (`TooMuchWork`) before the design is allocated —
-/// entry count alone would admit a ~1,000 x 1,000 design needing
-/// ~1e9 QR operations.
+/// One ADF regression fit: coefficients, residual sum of squares, and
+/// the `(X^T X)^-1` diagonal from [`least_squares_qr`], over rows
+/// `t = start_t..n` of the series.
+struct AdfFit {
+    beta: Vec<f64>,
+    ssr: f64,
+    xtx_inv_diag: Vec<f64>,
+    observations: usize,
+    parameters: usize,
+}
+
+/// Build and solve one ADF design `[X | Delta y]`: rows are series
+/// indices `t = start_t..n` (so `start_t = lag + 1` is the final fit
+/// for `lag`, and `start_t = search_maxlag + 1` is the common
+/// autolag-search sample); columns are the lagged level `y_{t-1}`,
+/// lagged differences `Delta y_{t-1}..Delta y_{t-lag}`, the
+/// deterministic regressors (trend variable = 1-based row index
+/// within this sample, matching statsmodels `add_trend`), then the
+/// exogenous columns `exog[t]` when present. Entry/design caps are
+/// the caller's (`DesignTooLarge`/`TooMuchWork` checked before any
+/// candidate is built); this helper only allocates the one design.
 #[allow(
-    clippy::too_many_lines,
-    reason = "one cohesive ADF pipeline (validation, design-matrix build, QR solve, MacKinnon surface) over shared locals; the steps are not reused separately"
+    clippy::too_many_arguments,
+    reason = "one cohesive design build threading values/lag/regression/exog/start_t/reject flag into the shared QR solve; a parameter struct would only hide the same fields"
 )]
-pub(crate) fn compute_augmented_dickey_fuller(
-    timestamps_ms: &[i64],
+fn adf_fit(
     values: &[f64],
-    max_lag: u32,
-    regression: &str,
-) -> Result<AdfResult, SeriesError> {
-    validate_series(timestamps_ms, values)?;
-    let regression = parse_adf_regression(regression)?;
-    let lag = usize::try_from(max_lag).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    lag: usize,
+    regression: AdfRegression,
+    exog: &[f64],
+    n_exog: usize,
+    start_t: usize,
+    reject_perfect_fit: bool,
+) -> Result<AdfFit, SeriesError> {
     let n = values.len();
-    let ntrend = regression.deterministic_count();
-    // statsmodels domain: maxlag <= nobs // 2 - ntrend - 1 (signed).
-    let max_allowed_signed = (n as i128) / 2 - ntrend as i128 - 1;
-    if (lag as i128) > max_allowed_signed {
-        let reported =
-            i64::try_from(max_allowed_signed).map_err(|_| SeriesError::ArithmeticOverflow)?;
-        return Err(SeriesError::LagTooLarge {
-            max_lag,
-            max_allowed: reported,
-        });
-    }
-    #[allow(
-        clippy::float_cmp,
-        reason = "exact equality: a series is constant iff min and max are the identical value; an epsilon margin would misclassify near-constant series"
-    )]
-    if min_value(values)? == max_value(values)? {
-        return Err(SeriesError::ZeroVariance);
-    }
     let observations = n
-        .checked_sub(lag + 1)
-        .ok_or(SeriesError::InsufficientObservations {
-            observations: 0,
-            parameters: ntrend + lag + 1,
-        })?;
-    let parameters = (lag + 1) + ntrend;
-    if observations <= parameters {
-        return Err(SeriesError::InsufficientObservations {
-            observations,
-            parameters,
-        });
-    }
-    let entries = (observations as u128) * (parameters as u128);
-    if entries > MAX_DESIGN_ENTRIES as u128 {
-        return Err(SeriesError::DesignTooLarge {
-            entries,
-            limit: MAX_DESIGN_ENTRIES,
-        });
-    }
-    checked_work(
-        "augmented_dickey_fuller_series",
-        observations as u128 * parameters as u128 * parameters as u128,
-        MAX_QR_WORK,
-    )?;
-    // Augmented design [X | y]: rows are t = lag+1..n (0-based series
-    // indices); trend regressors use the 1-based regression row index,
-    // matching statsmodels' add_trend.
+        .checked_sub(start_t)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let parameters = lag + 1 + regression.deterministic_count() + n_exog;
     let stride = parameters + 1;
     let mut augmented = vec![0.0_f64; observations * stride];
-    for (row_index, t) in (lag + 1..n).enumerate() {
+    for (row_index, t) in (start_t..n).enumerate() {
         let base = row_index * stride;
         let mut check_entry = |slot: usize, value: f64| -> Result<(), SeriesError> {
             augmented[base + slot] = finite_checked(value)?;
@@ -1113,7 +1101,6 @@ pub(crate) fn compute_augmented_dickey_fuller(
             let difference = values[t - j] - values[t - j - 1];
             check_entry(j, difference)?;
         }
-        // Deterministic regressors follow the lagged level/differences.
         #[allow(
             clippy::cast_precision_loss,
             reason = "regression row index is far below 2^53"
@@ -1134,79 +1121,802 @@ pub(crate) fn compute_augmented_dickey_fuller(
         if regression == AdfRegression::ConstantTrendQuadratic {
             check_entry(column, finite_checked(trend * trend)?)?;
         }
+        for k in 0..n_exog {
+            let entry = exog[t * n_exog + k];
+            check_entry(lag + 1 + regression.deterministic_count() + k, entry)?;
+        }
         check_entry(parameters, values[t] - values[t - 1])?;
     }
-    let (beta, ssr, xtx_inv_00) = least_squares_qr(&mut augmented, observations, parameters, true)?;
-    let degrees_of_freedom = observations - parameters;
+    let (beta, ssr, xtx_inv_diag) =
+        least_squares_qr(&mut augmented, observations, parameters, reject_perfect_fit)?;
+    Ok(AdfFit {
+        beta,
+        ssr,
+        xtx_inv_diag,
+        observations,
+        parameters,
+    })
+}
+
+/// ADF statistic (t-ratio on the lagged level) from a final
+/// [`AdfFit`]: `beta_0 / sqrt(sigma^2 * (X^T X)^-1_00)` with
+/// `sigma^2 = ssr / (observations - parameters)`.
+fn adf_statistic(fit: &AdfFit) -> Result<f64, SeriesError> {
+    let degrees_of_freedom = fit.observations - fit.parameters;
     #[allow(
         clippy::cast_precision_loss,
         reason = "degrees of freedom is a slice-derived count far below 2^53"
     )]
-    let sigma_sq = ssr / degrees_of_freedom as f64;
+    let sigma_sq = fit.ssr / degrees_of_freedom as f64;
     if sigma_sq == 0.0 {
         return Err(SeriesError::ZeroResidualVariance);
     }
-    let standard_error = (sigma_sq * xtx_inv_00).sqrt();
+    let inv00 = *fit
+        .xtx_inv_diag
+        .first()
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let standard_error = (sigma_sq * inv00).sqrt();
     if standard_error == 0.0 {
         return Err(SeriesError::ZeroResidualVariance);
     }
     if !standard_error.is_finite() || !sigma_sq.is_finite() {
         return Err(SeriesError::NonFiniteResult);
     }
-    let beta0 = *beta.first().ok_or(SeriesError::ArithmeticOverflow)?;
-    let statistic = finite_checked(beta0 / standard_error)?;
+    let beta0 = *fit.beta.first().ok_or(SeriesError::ArithmeticOverflow)?;
+    finite_checked(beta0 / standard_error)
+}
+
+/// Augmented Dickey-Fuller test with an *explicit* lag length and
+/// regression type (statsmodels `adfuller(x, maxlag, regression,
+/// autolag=None)`): the default-preserving entry point. Prefer
+/// [`compute_augmented_dickey_fuller_options`] for autolag search and
+/// exogenous regressors; this wrapper keeps the historical call
+/// (explicit lag, no exog) byte-identical.
+#[cfg(test)]
+pub(crate) fn compute_augmented_dickey_fuller(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    max_lag: u32,
+    regression: &str,
+) -> Result<AdfResult, SeriesError> {
+    compute_augmented_dickey_fuller_options(timestamps_ms, values, max_lag, regression, "", &[], 0)
+}
+
+/// Augmented Dickey-Fuller test under the explicit options
+/// (statsmodels `adfuller(x, maxlag, regression, autolag=...)`, plus
+/// the exogenous-regressor extension below): OLS of `Delta y_t` on
+/// the lagged level `y_{t-1}`, the used lag's lagged differences, the
+/// deterministic regressors, and any exogenous columns
+/// `exog[t, ..]`, with the t-statistic on the level plus
+/// `MacKinnon`'s approximate p-value and finite-sample critical
+/// values.
+///
+/// Autolag (`"AIC"`/`"BIC"`/`"t-stat"`; `""`/`"none"` = explicit lag,
+/// the default-preserving mode): candidates `0..=search_maxlag` are
+/// all fit on the *common* search sample `t = search_maxlag+1..n`
+/// (statsmodels `_autolag`), AIC/BIC choose the smallest information
+/// criterion (ties to the smallest lag), and `"t-stat"` scans down
+/// from `search_maxlag` for the first candidate whose last-lag
+/// coefficient (the level coefficient when the candidate lag is 0)
+/// has `|t| >= 1.6448536269514722`, falling back to lag 0. The
+/// reported statistic/p-value/critical values then come from a
+/// *rerun* at the used lag on its own sample `t = used_lag+1..n`
+/// with the trend variable renumbered from 1 — exactly statsmodels'
+/// two-stage procedure. `search_maxlag` is the caller's `max_lag`,
+/// except that `max_lag = 0` in an autolag mode selects statsmodels'
+/// inferred rule (Greene/Schwert): `ceil(12 * (n/100)^(1/4))`,
+/// capped at `n/2 - ntrend - nexog - 1` (integer `n/2`; the
+/// `nexog` term is this contract's extension, statsmodels having no
+/// exog parameter — see below).
+///
+/// Exogenous regressors: `exog` is a flat row-major
+/// `n x n_exog` matrix (one row per series sample; regression row
+/// `t` uses `exog[t, ..]`, appended after the deterministic
+/// regressors), validated finite and shape-exact. Statsmodels 0.15
+/// `adfuller` exposes *no* `exog` parameter, so this is a documented
+/// extension beyond the reference, not a verified statsmodels mode:
+/// the `MacKinnon` surfaces are the regression-only (`N = 1`) tables
+/// applied unchanged at the final regression sample size — exog and
+/// autolag do not adjust them, exactly as statsmodels applies them
+/// after an autolag search — so p-values/critical values with exog
+/// present are nominal (the tables do not account for the extra
+/// regressors). The lag domain generalises statsmodels'
+/// `maxlag <= n/2 - ntrend - 1` to `ntrend + n_exog` deterministic/
+/// exogenous columns.
+///
+/// Deviations shared with the explicit mode: singular designs and
+/// perfect final fits error (`SingularDesign`/
+/// `ZeroResidualVariance`) where statsmodels pseudo-inverts (a
+/// singular *search* candidate also errors the whole call);
+/// the returned lag is the used lag (flat index 5 at the boundary).
+/// Lags count observations, not milliseconds.
+///
+/// Work: explicit mode keeps the historical
+/// `observations * parameters^2` charge. Autolag mode charges the
+/// search fits `sum_L rows_search * parameters_L^2` plus the
+/// largest single final-fit product `rows_L * parameters_L^2` over
+/// candidate lags, checked against `MAX_QR_WORK` before any design
+/// is allocated, on top of the `MAX_DESIGN_ENTRIES` cap applied to
+/// the largest candidate/final design.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive ADF pipeline (validation, inferred-maxlag resolution, autolag search over shared fit locals, final rerun, MacKinnon surface); splitting it would thread that state through helpers for no reuse"
+)]
+pub(crate) fn compute_augmented_dickey_fuller_options(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    max_lag: u32,
+    regression: &str,
+    autolag: &str,
+    exog: &[f64],
+    n_exog: u32,
+) -> Result<AdfResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let regression = parse_adf_regression(regression)?;
+    let autolag = parse_adf_autolag(autolag)?;
+    let n = values.len();
+    let n_exog = usize::try_from(n_exog).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let n_exog_u32 = u32::try_from(n_exog).unwrap_or(u32::MAX);
+    let expected_entries = n.checked_mul(n_exog).ok_or(SeriesError::InvalidExogShape {
+        entries: exog.len(),
+        observations: n,
+        n_exog: n_exog_u32,
+    })?;
+    if exog.len() != expected_entries {
+        return Err(SeriesError::InvalidExogShape {
+            entries: exog.len(),
+            observations: n,
+            n_exog: n_exog_u32,
+        });
+    }
+    for (index, entry) in exog.iter().enumerate() {
+        if !entry.is_finite() {
+            return Err(SeriesError::NonFiniteValue { index });
+        }
+    }
+    let ntrend = regression.deterministic_count();
+    // statsmodels domain, generalised by the exog column count:
+    // search/explicit lag <= nobs // 2 - (ntrend + nexog) - 1 (signed).
+    let max_allowed_signed = (n as i128) / 2 - (ntrend + n_exog) as i128 - 1;
+    let lag_arg = usize::try_from(max_lag).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    // Resolve the search cap. Explicit mode: the caller's lag.
+    // Autolag mode with max_lag = 0: statsmodels' inferred rule
+    // ceil(12 * (n/100)^(1/4)) capped at the domain bound above.
+    let search_maxlag = if autolag != AdfAutolag::None && lag_arg == 0 {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "n is a slice-derived count far below 2^53, so its f64 image is exact"
+        )]
+        let inferred = (12.0 * (n as f64 / 100.0).powf(0.25)).ceil();
+        if !inferred.is_finite() || inferred > 9.0e18 {
+            return Err(SeriesError::ArithmeticOverflow);
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "inferred is finite, >= 0 and <= 9e18 (< i128::MAX) after the check above"
+        )]
+        let inferred_i = inferred as i128;
+        let capped = inferred_i.min(max_allowed_signed);
+        if capped < 0 {
+            return Err(SeriesError::LagTooLarge {
+                max_lag: u32::try_from(inferred_i).map_err(|_| SeriesError::ArithmeticOverflow)?,
+                max_allowed: i64::try_from(capped).map_err(|_| SeriesError::ArithmeticOverflow)?,
+            });
+        }
+        usize::try_from(capped).map_err(|_| SeriesError::ArithmeticOverflow)?
+    } else {
+        lag_arg
+    };
+    if (search_maxlag as i128) > max_allowed_signed {
+        let reported =
+            i64::try_from(max_allowed_signed).map_err(|_| SeriesError::ArithmeticOverflow)?;
+        return Err(SeriesError::LagTooLarge {
+            max_lag: u32::try_from(search_maxlag).map_err(|_| SeriesError::ArithmeticOverflow)?,
+            max_allowed: reported,
+        });
+    }
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality: a series is constant iff min and max are the identical value; an epsilon margin would misclassify near-constant series"
+    )]
+    if min_value(values)? == max_value(values)? {
+        return Err(SeriesError::ZeroVariance);
+    }
+    let offset = ntrend + n_exog;
+    if autolag == AdfAutolag::None {
+        // Explicit mode: identical charges/order to the historical
+        // export (design entries, then QR work), now with `offset`
+        // columns beyond level+lags.
+        let used_lag = search_maxlag;
+        let observations =
+            n.checked_sub(used_lag + 1)
+                .ok_or(SeriesError::InsufficientObservations {
+                    observations: 0,
+                    parameters: offset + used_lag + 1,
+                })?;
+        let parameters = used_lag + 1 + offset;
+        if observations <= parameters {
+            return Err(SeriesError::InsufficientObservations {
+                observations,
+                parameters,
+            });
+        }
+        let entries = (observations as u128) * (parameters as u128);
+        if entries > MAX_DESIGN_ENTRIES as u128 {
+            return Err(SeriesError::DesignTooLarge {
+                entries,
+                limit: MAX_DESIGN_ENTRIES,
+            });
+        }
+        checked_work(
+            "augmented_dickey_fuller_series",
+            observations as u128 * parameters as u128 * parameters as u128,
+            MAX_QR_WORK,
+        )?;
+        let fit = adf_fit(
+            values,
+            used_lag,
+            regression,
+            exog,
+            n_exog,
+            used_lag + 1,
+            true,
+        )?;
+        return adf_result_from_fit(&fit, regression, used_lag);
+    }
+    // Autolag mode: common search sample at the search cap.
+    let search_rows = n - search_maxlag - 1;
+    let search_params_max = search_maxlag + 1 + offset;
+    if search_rows <= search_params_max {
+        return Err(SeriesError::InsufficientObservations {
+            observations: search_rows,
+            parameters: search_params_max,
+        });
+    }
+    // Design-entry and QR-work charges over every candidate fit plus
+    // the final rerun allowance, from shape counts alone.
+    let mut max_entries: u128 = 0;
+    let mut total_work: u128 = 0;
+    let mut final_work_max: u128 = 0;
+    for candidate in 0..=search_maxlag {
+        let params = (candidate + 1 + offset) as u128;
+        let rows_search = search_rows as u128;
+        total_work += rows_search * params * params;
+        max_entries = max_entries.max(rows_search * params);
+        let rows_final = (n - candidate - 1) as u128;
+        max_entries = max_entries.max(rows_final * params);
+        final_work_max = final_work_max.max(rows_final * params * params);
+    }
+    if max_entries > MAX_DESIGN_ENTRIES as u128 {
+        return Err(SeriesError::DesignTooLarge {
+            entries: max_entries,
+            limit: MAX_DESIGN_ENTRIES,
+        });
+    }
+    checked_work(
+        "augmented_dickey_fuller_series",
+        total_work + final_work_max,
+        MAX_QR_WORK,
+    )?;
+    // Search. AIC/BIC scan ascending (ties keep the smallest lag);
+    // t-stat scans descending (first significant last-lag wins,
+    // else lag 0) — statsmodels `_autolag` exactly.
+    let start_t = search_maxlag + 1;
+    let mut used_lag = 0_usize;
+    match autolag {
+        AdfAutolag::Aic | AdfAutolag::Bic => {
+            let mut best_ic = f64::INFINITY;
+            for candidate in 0..=search_maxlag {
+                let fit = adf_fit(values, candidate, regression, exog, n_exog, start_t, false)?;
+                let ic = adf_information_criterion(&fit, autolag)?;
+                if ic < best_ic {
+                    best_ic = ic;
+                    used_lag = candidate;
+                }
+            }
+        }
+        AdfAutolag::TStat => {
+            // statsmodels: stop = norm.ppf(0.95) = 1.6448536269514722.
+            const STOP: f64 = 1.644_853_626_951_472_2;
+            for candidate in (0..=search_maxlag).rev() {
+                let fit = adf_fit(values, candidate, regression, exog, n_exog, start_t, false)?;
+                used_lag = candidate;
+                let t_last = adf_last_lag_tstat(&fit, candidate)?;
+                if t_last.abs() >= STOP {
+                    break;
+                }
+            }
+        }
+        // Explicit mode returned above, so this arm is unreachable in
+        // practice; keep the lag-0 initialisation rather than panic.
+        AdfAutolag::None => {}
+    }
+    // Final rerun at the used lag on its own sample (statsmodels).
+    let fit = adf_fit(
+        values,
+        used_lag,
+        regression,
+        exog,
+        n_exog,
+        used_lag + 1,
+        true,
+    )?;
+    adf_result_from_fit(&fit, regression, used_lag)
+}
+
+/// Ordering-equivalent AIC/BIC for one search fit: statsmodels'
+/// `OLS.aic`/`bic` are `-2 * loglikelihood + penalty * (df + 1)`;
+/// the log-likelihood's constant terms and any penalty offset common
+/// to every candidate cannot change the argmin, so the search uses
+/// `rows * ln(ssr/rows) + penalty * parameters` with penalty 2 (AIC)
+/// or `ln(rows)` (BIC). A perfect search fit (`ssr == 0`) scores
+/// `-inf` and wins, as its `-2 * loglikelihood` diverges in
+/// statsmodels too.
+fn adf_information_criterion(fit: &AdfFit, autolag: AdfAutolag) -> Result<f64, SeriesError> {
+    if fit.ssr == 0.0 {
+        return Ok(f64::NEG_INFINITY);
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "row/parameter counts are slice-derived and far below 2^53"
+    )]
+    let (rows, params) = (fit.observations as f64, fit.parameters as f64);
+    let base = finite_checked(rows * (fit.ssr / rows).ln())?;
+    let penalty = match autolag {
+        AdfAutolag::Bic => finite_checked(rows.ln())?,
+        _ => 2.0,
+    };
+    finite_checked(base + penalty * params)
+}
+
+/// t-statistic of the last included lag coefficient in a search fit
+/// (column `candidate`: the level for candidate 0, else the
+/// `candidate`-th lagged difference). `|t| = inf` for a perfect fit
+/// with a non-zero coefficient (significant by construction);
+/// `0.0` when both coefficient and standard error are zero.
+fn adf_last_lag_tstat(fit: &AdfFit, candidate: usize) -> Result<f64, SeriesError> {
+    let beta = *fit
+        .beta
+        .get(candidate)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let inv_diag = *fit
+        .xtx_inv_diag
+        .get(candidate)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let degrees_of_freedom = fit.observations - fit.parameters;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "degrees of freedom is a slice-derived count far below 2^53"
+    )]
+    let sigma_sq = fit.ssr / degrees_of_freedom as f64;
+    let standard_error = (sigma_sq * inv_diag).sqrt();
+    if standard_error == 0.0 {
+        return Ok(if beta == 0.0 { 0.0 } else { f64::INFINITY });
+    }
+    if !standard_error.is_finite() || !sigma_sq.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    finite_checked(beta / standard_error)
+}
+
+/// Assemble the public result from a final fit: statistic, `MacKinnon`
+/// p-value/critical values (regression-only tables at the final
+/// sample size — see the options docs on exog/autolag), used lag.
+fn adf_result_from_fit(
+    fit: &AdfFit,
+    regression: AdfRegression,
+    used_lag: usize,
+) -> Result<AdfResult, SeriesError> {
+    let statistic = adf_statistic(fit)?;
     let tables = mackinnon_tables(regression);
     let p_value = finite_checked(mackinnon_p_value(statistic, &tables))?;
     let [critical_one_pct, critical_five_pct, critical_ten_pct] =
-        mackinnon_critical_values(&tables, observations)?;
+        mackinnon_critical_values(&tables, fit.observations)?;
     Ok(AdfResult {
         statistic,
         p_value,
         critical_1pct: critical_one_pct,
         critical_5pct: critical_five_pct,
         critical_10pct: critical_ten_pct,
-        observations,
+        observations: fit.observations,
+        used_lag,
     })
+}
+
+/// KPSS result computed internally; never exposed as a struct.
+///
+/// Critical values are in statsmodels' dict order
+/// `[10%, 5%, 2.5%, 1%]`; `lags` is the resolved truncation lag.
+#[derive(Debug, PartialEq)]
+pub(crate) struct KpssResult {
+    pub(crate) statistic: f64,
+    pub(crate) p_value: f64,
+    pub(crate) lags: usize,
+    pub(crate) critical_values: [f64; 4],
+}
+
+/// KPSS stationarity test (statsmodels `kpss(x, regression, nlags)`):
+/// the null is level (`"c"`) or trend (`"ct"`) stationarity. The
+/// statistic is `eta / s_hat` with
+/// `eta = sum(cumsum(residuals)^2) / n^2` (Kwiatkowski et al. eq. 11)
+/// and `s_hat` the Bartlett/Newey-West long-run variance of the
+/// residuals at the truncation lag `L` (eq. 10):
+/// `s_hat = (sum r^2 + 2 * sum_{i=1..L} (1 - i/(L+1)) *
+/// sum_t r_t r_{t-i}) / n`. Residuals are `x - mean(x)` for `"c"` and
+/// the OLS residuals on `[1, t]` (`t = 1..=n`) for `"ct"`, computed
+/// on a shifted/scaled copy of the series — the statistic is
+/// invariant to that common positive scale, and the scaling keeps
+/// every product bounded for extreme values.
+///
+/// Truncation lag: `"auto"`/`""` (the statsmodels default) is the
+/// Hobijn et al. (1998) rule — with `covlags = int(n^(2/9))`,
+/// `s0 = gamma_0 + 2 * sum_{i<=covlags} gamma_i` and
+/// `s1 = 2 * sum i * gamma_i` (the `gamma_i` are the residual
+/// autocovariances `sum_t r_t r_{t-i} / n`),
+/// `lags = int(1.1447 * (s1/s0)^(2/3) * n^(1/3))`, capped at `n - 1`;
+/// `"legacy"` is `ceil(12 * (n/100)^(1/4))` capped at `n - 1`
+/// (Schwert 1989); `"explicit"` takes the caller's `nlags`
+/// (`< n`, else `LagTooLarge`). The p-value is statsmodels'
+/// piecewise-linear interpolation of the statistic in the
+/// Kwiatkowski et al. (1992) Table 1 critical values
+/// (`"c"`: `[0.347, 0.463, 0.574, 0.739]`,
+/// `"ct"`: `[0.119, 0.146, 0.176, 0.216]` at
+/// `[10%, 5%, 2.5%, 1%]`), clamped to `[0.01, 0.10]` outside the
+/// table — statsmodels warns there and reports the boundary value;
+/// this contract returns the same boundary value as a finite output.
+///
+/// Errors (never NaN): a constant series (or an exactly affine
+/// series under `"ct"` — constant first differences — whose trend
+/// residuals vanish) is `ZeroVariance`; a
+/// non-positive long-run-variance estimate is `ZeroVariance` at
+/// exactly zero and `NonFiniteResult` below (the Bartlett estimator
+/// is mathematically non-negative, so a negative value is a rounding
+/// artefact at degenerate scale) — statsmodels returns NaN/negative
+/// statistics there.
+///
+/// Work: autocovariance pair visits ([`MAX_KPSS_PAIR_VISITS`]) are
+/// charged as `sum_{i=1..covlags} (n-i)` for the automatic-lag scan
+/// plus `sum_{i=1..L} (n-i)` for the sigma estimator, each checked
+/// (`TooMuchWork`, operation `kpss_test_series`) before its loop.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive KPSS pipeline (residuals, lag selection, eta/sigma statistic, table interpolation) over shared locals; the steps are not reused separately"
+)]
+#[allow(
+    clippy::float_cmp,
+    reason = "exact equality: an exactly affine series is one whose first differences are bit-identical; an epsilon margin would misclassify near-linear series"
+)]
+pub(crate) fn compute_kpss_test(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    regression: &str,
+    nlags_mode: &str,
+    nlags: u32,
+) -> Result<KpssResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let regression = parse_kpss_regression(regression)?;
+    let mode = parse_kpss_lags_mode(nlags_mode)?;
+    let n = values.len();
+    let lags_explicit = usize::try_from(nlags).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    if mode == KpssLagsMode::Explicit && lags_explicit >= n {
+        return Err(SeriesError::LagTooLarge {
+            max_lag: nlags,
+            max_allowed: i64::try_from(n - 1).map_err(|_| SeriesError::ArithmeticOverflow)?,
+        });
+    }
+    // Residuals on the centred/scaled copy (constant -> ZeroVariance).
+    let centred = centred_scaled_values(values)?;
+    let residuals: Vec<f64> = match regression {
+        KpssRegression::Level => centred,
+        KpssRegression::Trend => {
+            // An exactly affine series (constant first differences)
+            // has identically zero trend residuals in exact
+            // arithmetic; detect it directly instead of relying on
+            // rounding-level residuals from the closed-form fit.
+            let first_diff = values[1] - values[0];
+            let exactly_affine = first_diff.is_finite()
+                && values.windows(2).all(
+                    |pair| matches!(pair, [previous, current] if current - previous == first_diff),
+                );
+            if exactly_affine {
+                return Err(SeriesError::ZeroVariance);
+            }
+            // OLS of the centred series on [1, t], t = 1..=n, in
+            // centred coordinates: slope = sum(u*y)/sum(u^2) with
+            // u_t = t - (n+1)/2; the intercept vanishes because both
+            // sides are centred. n >= 2 here (a single sample is
+            // constant, rejected above), so sum(u^2) > 0.
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "counts of an in-memory slice are far below 2^53, so f64 is exact here"
+            )]
+            let (n_f, half) = (n as f64, f64::midpoint(n as f64, 1.0));
+            let u_sq_sum = finite_checked(n_f * (n_f * n_f - 1.0) / 12.0)?;
+            let mut slope_num = 0.0_f64;
+            for (index, &y) in centred.iter().enumerate() {
+                #[allow(clippy::cast_precision_loss, reason = "sample index is far below 2^53")]
+                let u = (index as f64 + 1.0) - half;
+                slope_num += u * y;
+            }
+            if u_sq_sum == 0.0 {
+                return Err(SeriesError::ZeroDivisor);
+            }
+            let slope = finite_checked(slope_num / u_sq_sum)?;
+            let mut out = Vec::with_capacity(n);
+            for (index, &y) in centred.iter().enumerate() {
+                #[allow(clippy::cast_precision_loss, reason = "sample index is far below 2^53")]
+                let u = (index as f64 + 1.0) - half;
+                out.push(finite_checked(y - slope * u)?);
+            }
+            out
+        }
+    };
+    // Resolve the truncation lag.
+    let lags: usize = match mode {
+        KpssLagsMode::Explicit => lags_explicit,
+        KpssLagsMode::Legacy => {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "n is a slice-derived count far below 2^53"
+            )]
+            let raw = (12.0 * (n as f64 / 100.0).powf(0.25)).ceil();
+            if !raw.is_finite() || raw < 0.0 {
+                return Err(SeriesError::NonFiniteResult);
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "raw is a finite non-negative f64; the min with n - 1 below bounds the cast"
+            )]
+            let legacy = (raw as usize).min(n - 1);
+            legacy
+        }
+        KpssLagsMode::Auto => {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "n is a slice-derived count far below 2^53"
+            )]
+            let covlags_f = (n as f64).powf(2.0 / 9.0);
+            if !covlags_f.is_finite() || covlags_f < 0.0 {
+                return Err(SeriesError::NonFiniteResult);
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "covlags_f <= n^(2/9) for every in-memory n here, so the cast cannot overflow usize on any supported target"
+            )]
+            let covlags = covlags_f as usize;
+            // Pair-visit charge: sum_{i=1..covlags} (n-i).
+            let mut visits: u128 = 0;
+            for i in 1..=covlags {
+                visits += (n - i) as u128;
+            }
+            checked_work("kpss_test_series", visits, MAX_KPSS_PAIR_VISITS)?;
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "n is a slice-derived count far below 2^53"
+            )]
+            let n_f = n as f64;
+            // s0/s1 in autocovariance units (gamma_i = dot_i / n);
+            // statsmodels forms 2*dot_i/n directly, the same value.
+            let mut s0 = finite_checked(residual_dot(&residuals, 0)? / n_f)?;
+            let mut s1 = 0.0_f64;
+            for i in 1..=covlags {
+                #[allow(clippy::cast_precision_loss, reason = "lag count is far below 2^53")]
+                let i_f = i as f64;
+                let term = finite_checked(2.0 * residual_dot(&residuals, i)? / n_f)?;
+                s0 = finite_checked(s0 + term)?;
+                s1 = finite_checked(s1 + i_f * term)?;
+            }
+            if s0 == 0.0 {
+                return Err(SeriesError::ZeroVariance);
+            }
+            let ratio = finite_checked(s1 / s0)?;
+            let gamma_hat = finite_checked(1.1447 * (ratio * ratio).powf(1.0 / 3.0))?;
+            let raw = finite_checked(gamma_hat * n_f.powf(1.0 / 3.0))?;
+            if !raw.is_finite() || raw < 0.0 {
+                return Err(SeriesError::NonFiniteResult);
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "raw is finite and >= 0; the min with n - 1 below bounds the cast (statsmodels truncates, then caps)"
+            )]
+            let auto = (raw as usize).min(n - 1);
+            auto
+        }
+    };
+    // Sigma estimator (Bartlett/Newey-West) at the resolved lag.
+    let mut sigma_visits: u128 = 0;
+    for i in 1..=lags {
+        sigma_visits += (n - i) as u128;
+    }
+    checked_work("kpss_test_series", sigma_visits, MAX_KPSS_PAIR_VISITS)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "counts of an in-memory slice are far below 2^53"
+    )]
+    let n_f = n as f64;
+    let mut s_hat = finite_checked(residual_dot(&residuals, 0)?)?;
+    for i in 1..=lags {
+        #[allow(clippy::cast_precision_loss, reason = "lag count is far below 2^53")]
+        let weight = 1.0 - (i as f64) / (lags as f64 + 1.0);
+        let term = finite_checked(2.0 * weight * residual_dot(&residuals, i)?)?;
+        s_hat = finite_checked(s_hat + term)?;
+    }
+    s_hat = finite_checked(s_hat / n_f)?;
+    if s_hat == 0.0 {
+        return Err(SeriesError::ZeroVariance);
+    }
+    if s_hat < 0.0 {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    // eta = sum(cumsum(r)^2) / n^2.
+    let mut cumsum = 0.0_f64;
+    let mut eta_num = 0.0_f64;
+    for &r in &residuals {
+        cumsum = finite_checked(cumsum + r)?;
+        eta_num = finite_checked(eta_num + cumsum * cumsum)?;
+    }
+    let eta = finite_checked(eta_num / (n_f * n_f))?;
+    let statistic = finite_checked(eta / s_hat)?;
+    let critical_values: [f64; 4] = match regression {
+        KpssRegression::Level => [0.347, 0.463, 0.574, 0.739],
+        KpssRegression::Trend => [0.119, 0.146, 0.176, 0.216],
+    };
+    let p_values: [f64; 4] = [0.10, 0.05, 0.025, 0.01];
+    let p_value = kpss_p_value(statistic, &critical_values, &p_values)?;
+    Ok(KpssResult {
+        statistic,
+        p_value,
+        lags,
+        critical_values,
+    })
+}
+
+/// `sum_t r_t * r_{t+lag}` over a residual slice (`lag < n`; the
+/// `lag == 0` sum is the energy), finite-checked.
+fn residual_dot(residuals: &[f64], lag: usize) -> Result<f64, SeriesError> {
+    let mut sum = 0.0_f64;
+    for index in 0..(residuals.len() - lag) {
+        sum += residuals[index] * residuals[index + lag];
+        if !sum.is_finite() {
+            return Err(SeriesError::NonFiniteResult);
+        }
+    }
+    Ok(sum)
+}
+
+/// KPSS p-value by statsmodels' `numpy.interp` over the Table 1
+/// knots: linear between bracketing critical values, clamped to
+/// the end p-values outside the table.
+fn kpss_p_value(
+    statistic: f64,
+    critical: &[f64; 4],
+    p_values: &[f64; 4],
+) -> Result<f64, SeriesError> {
+    if statistic <= critical[0] {
+        return Ok(p_values[0]);
+    }
+    if statistic >= critical[3] {
+        return Ok(p_values[3]);
+    }
+    for index in 0..3 {
+        let (lo, hi) = (critical[index], critical[index + 1]);
+        let (plo, phi) = (p_values[index], p_values[index + 1]);
+        if statistic <= hi {
+            let fraction = finite_checked((statistic - lo) / (hi - lo))?;
+            let interpolated = finite_checked(plo + fraction * (phi - plo))?;
+            return finite_checked(interpolated.clamp(0.0, 1.0));
+        }
+    }
+    Ok(p_values[3])
 }
 
 /// Classical seasonal decomposition (statsmodels `seasonal_decompose`
 /// defaults: centred two-sided moving-average trend), additive or
-/// multiplicative.
-///
-/// Only the indices where the centred filter is defined are returned
-/// for trend/resid (statsmodels puts NaN at the edges; this contract
-/// omits them — see [`SeasonalDecomposition`]). The seasonal component
-/// is the per-phase mean of the detrended series over those indices,
-/// centred (additive: subtract the phase mean; multiplicative: divide
-/// by it), tiled to full length. `period` counts observations and at
-/// least two full cycles must be present. Multiplicative
-/// decomposition requires strictly positive values.
-///
-/// Work: the centred trend filter costs `trend_count * filter_len`
-/// weighted visits (`filter_len = period + 1` for even periods,
-/// `period` for odd); above `MAX_SEASONAL_FILTER_VISITS` the call is
-/// rejected with `TooMuchWork` before the trend loop (a period near
-/// `n / 2` would otherwise make the filter quadratic in `n`).
-#[allow(
-    clippy::too_many_lines,
-    reason = "one cohesive decomposition (trend filter, seasonal tiling, residuals) over the shared trend window; the steps are not reused separately"
-)]
+/// multiplicative: the default-preserving entry point. Prefer
+/// [`compute_seasonal_decomposition_options`] for the one-sided
+/// filter, trend extrapolation, and inferred period; this wrapper
+/// keeps the historical call (centred filter, no extrapolation,
+/// explicit period) byte-identical.
+#[cfg(test)]
 pub(crate) fn compute_seasonal_decomposition(
     timestamps_ms: &[i64],
     values: &[f64],
     period: u32,
     model: &str,
 ) -> Result<SeasonalDecomposition, SeriesError> {
+    compute_seasonal_decomposition_options(timestamps_ms, values, period, model, true, "0", "UTC")
+}
+
+/// Classical seasonal decomposition under the explicit options
+/// (statsmodels `seasonal_decompose(x, model, period, two_sided,
+/// extrapolate_trend)` plus period inference from the §10.4
+/// frequency): additive or multiplicative.
+///
+/// Trend filter: the moving-average weights are statsmodels'
+/// (`period + 1` weights with halved ends for even periods,
+/// `period` unit weights for odd ones; symmetric, so orientation is
+/// immaterial). `two_sided = true` (the default) centres the filter:
+/// trend is defined at indices `filter_len/2 .. n-filter_len/2`.
+/// `two_sided = false` uses the past-only (one-sided) filter: trend
+/// is defined at indices `filter_len-1 .. n-1` (window
+/// `[t-filter_len+1, t]`), so only the leading edge is undefined.
+///
+/// Extrapolation (`extrapolate_trend`): `""`/`"0"` (the default)
+/// keeps the historical omission of the undefined edges.
+/// A positive count `k` extrapolates each omitted edge by the
+/// least-squares line through the `k + 1` closest defined trend
+/// points (statsmodels `_extrapolate_trend(trend, k + 1)`, including
+/// its asymmetric ranges: the front segment is
+/// `[front, min(front+npoints, back))` and the back segment is
+/// `[max(front, back-npoints), back)` in slice terms, i.e. the back
+/// fit excludes the last defined point itself);
+/// `"period"` (and the deprecated statsmodels-0.15 `"freq"` alias,
+/// which 0.15 maps to `"period"`) uses `period` closest points.
+/// With extrapolation the trend/resid are full-length
+/// (`trend_start_index = 0`) and the seasonal phase means are taken
+/// over the full detrended series, exactly as statsmodels computes
+/// them after filling the trend. A one-point segment (only possible
+/// when the defined trend holds two points) uses statsmodels'
+/// minimum-norm `lstsq` line for a single `(index, value)` point.
+///
+/// Period inference: `period = 0` resolves the period from the
+/// inferred frequency of the timestamp axis in `zone`
+/// ([`crate::calendar::compute_inferred_period`], the statsmodels
+/// `freq_to_period` table over the §10.4 lattice patterns), instead
+/// of a caller-supplied count. `zone` is always validated/parsed
+/// but only consulted when `period = 0`. An inferred period of 1
+/// (yearly axes such as sunspots) then fails the same
+/// `period >= 2` domain as an explicit period 1 — a documented
+/// deviation from statsmodels, which decomposes trivially at
+/// period 1.
+///
+/// Seasonal indices are per-phase means of the detrended series
+/// over the trend-defined (or extrapolated full) indices, centred
+/// (additive: subtract the phase mean; multiplicative: divide by
+/// it), tiled to full length. At least two full cycles must be
+/// present; multiplicative requires strictly positive values, and a
+/// zero extrapolated trend under the multiplicative model is a
+/// `ZeroDivisor` error.
+///
+/// Work: the trend filter costs `trend_count * filter_len` weighted
+/// visits for the mode in use (`trend_count = n - filter_len + 1`
+/// two-sided, `n - filter_len + 1` one-sided as well — both count
+/// the defined windows); above `MAX_SEASONAL_FILTER_VISITS` the call
+/// is rejected with `TooMuchWork` before the trend loop.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive decomposition (period resolution, trend filter, extrapolation, seasonal tiling, residuals) over the shared trend window; the steps are not reused separately"
+)]
+pub(crate) fn compute_seasonal_decomposition_options(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    model: &str,
+    two_sided: bool,
+    extrapolate_trend: &str,
+    zone: &str,
+) -> Result<SeasonalDecomposition, SeriesError> {
     validate_series(timestamps_ms, values)?;
     let model = parse_seasonal_model(model)?;
-    let period_usize = usize::try_from(period).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let extrapolate = parse_extrapolate_trend(extrapolate_trend)?;
+    // The zone string is validated whenever inference could need it;
+    // parse_zone runs here so an unknown zone errors even with an
+    // explicit period (the caller's stated zone must be supported).
+    let zone_parsed = crate::calendar::parse_zone(zone)?;
+    let _ = zone_parsed;
     let n = values.len();
+    let period = if period == 0 {
+        crate::calendar::compute_inferred_period(timestamps_ms, zone)?
+    } else {
+        period
+    };
     if period < 2 || (n as u128) < 2 * u128::from(period) {
         return Err(SeriesError::InvalidPeriod {
             period,
             observations: n,
         });
     }
+    let period_usize = usize::try_from(period).map_err(|_| SeriesError::ArithmeticOverflow)?;
     if model == SeasonalModel::Multiplicative {
         for (index, &value) in values.iter().enumerate() {
             if value <= 0.0 {
@@ -1214,13 +1924,23 @@ pub(crate) fn compute_seasonal_decomposition(
             }
         }
     }
-    // Centred moving-average filter: period+1 weights with halved ends
-    // for even periods, period unit weights for odd periods.
+    // Moving-average filter: period+1 weights with halved ends for
+    // even periods, period unit weights for odd periods.
     let even = period_usize % 2 == 0;
     let filter_len = if even { period_usize + 1 } else { period_usize };
+    // Defined-trend window: centred filters start at filter_len/2;
+    // the one-sided (past-only) filter first defines a full window
+    // ending at t = filter_len - 1. Both define n - filter_len + 1
+    // trend values.
+    let trend_start = if two_sided {
+        filter_len / 2
+    } else {
+        filter_len - 1
+    };
+    let trend_count = n - filter_len + 1;
     checked_work(
         "seasonal_decompose_series",
-        (n - filter_len + 1) as u128 * filter_len as u128,
+        trend_count as u128 * filter_len as u128,
         MAX_SEASONAL_FILTER_VISITS,
     )?;
     #[allow(clippy::cast_precision_loss, reason = "period is far below 2^53")]
@@ -1234,22 +1954,42 @@ pub(crate) fn compute_seasonal_decomposition(
             }
         })
         .collect();
-    let trend_start = filter_len / 2;
-    let trend_count = n - filter_len + 1;
-    let mut trend = Vec::with_capacity(trend_count);
+    let mut defined_trend = Vec::with_capacity(trend_count);
     for start in trend_start..(trend_start + trend_count) {
         let window_start = start - trend_start;
         let mut sum = 0.0_f64;
         for (offset, &weight) in weights.iter().enumerate() {
             sum += weight * values[window_start + offset];
         }
-        trend.push(finite_checked(sum)?);
+        defined_trend.push(finite_checked(sum)?);
     }
-    // Per-phase means of the detrended series over trend-valid indices.
+    // Full-length trend when extrapolating (statsmodels fills the
+    // NaN edges before detrending/seasonal means); otherwise the
+    // defined segment only, starting at trend_start.
+    let (trend, out_start) = match extrapolate {
+        ExtrapolateTrend::None => (defined_trend, trend_start),
+        ExtrapolateTrend::Count(count) => {
+            let npoints = usize::try_from(count)
+                .map_err(|_| SeriesError::ArithmeticOverflow)?
+                .checked_add(1)
+                .ok_or(SeriesError::ArithmeticOverflow)?;
+            (
+                extrapolated_trend(&defined_trend, trend_start, n, npoints)?,
+                0,
+            )
+        }
+        ExtrapolateTrend::Period => (
+            extrapolated_trend(&defined_trend, trend_start, n, period_usize)?,
+            0,
+        ),
+    };
+    // Per-phase means of the detrended series over the indices the
+    // trend covers (defined segment, or the full series when
+    // extrapolated).
     let mut phase_sums = vec![0.0_f64; period_usize];
     let mut phase_counts = vec![0_usize; period_usize];
     for (offset, &trend_value) in trend.iter().enumerate() {
-        let index = trend_start + offset;
+        let index = out_start + offset;
         let detrended = if model == SeasonalModel::Multiplicative {
             if trend_value == 0.0 {
                 return Err(SeriesError::ZeroDivisor);
@@ -1284,9 +2024,9 @@ pub(crate) fn compute_seasonal_decomposition(
         })?;
     }
     let seasonal: Vec<f64> = (0..n).map(|index| phases[index % period_usize]).collect();
-    let mut resid = Vec::with_capacity(trend_count);
+    let mut resid = Vec::with_capacity(trend.len());
     for (offset, &trend_value) in trend.iter().enumerate() {
-        let index = trend_start + offset;
+        let index = out_start + offset;
         let seasonal_value = seasonal[index];
         let value = if model == SeasonalModel::Multiplicative {
             if trend_value == 0.0 || seasonal_value == 0.0 {
@@ -1302,6 +2042,102 @@ pub(crate) fn compute_seasonal_decomposition(
         seasonal,
         trend,
         resid,
-        trend_start_index: trend_start,
+        trend_start_index: out_start,
     })
+}
+
+/// Statsmodels `_extrapolate_trend`: fill the full-length trend by
+/// least-squares lines fitted on the closest defined points at each
+/// edge. `defined` covers absolute indices
+/// `front ..= back` (`back = front + defined.len() - 1`); the front
+/// segment is `[front, min(front + npoints, back))` and the back
+/// segment is `[max(front, back - npoints), back)` (slice ranges,
+/// replicating statsmodels including its exclusion of `back`
+/// itself from the back fit). Segment fits use absolute-index
+/// coordinates; a one-point segment uses the minimum-norm `lstsq`
+/// line through that point (`y = y0 * (x0*x + 1) / (x0^2 + 1)`),
+/// matching `numpy.linalg.lstsq` on the underdetermined system.
+fn extrapolated_trend(
+    defined: &[f64],
+    front: usize,
+    n: usize,
+    npoints: usize,
+) -> Result<Vec<f64>, SeriesError> {
+    let back = front + defined.len() - 1;
+    let mut trend = vec![0.0_f64; n];
+    for (offset, &value) in defined.iter().enumerate() {
+        trend[front + offset] = value;
+    }
+    let front_last = (front + npoints).min(back);
+    let front_segment = &defined[..front_last - front];
+    if front > 0 && front_segment.is_empty() {
+        return Err(SeriesError::ZeroDivisor);
+    }
+    if front > 0 {
+        let (slope, intercept) = segment_line(front_segment, front)?;
+        for (index, slot) in trend.iter_mut().enumerate().take(front) {
+            #[allow(clippy::cast_precision_loss, reason = "index is far below 2^53")]
+            let x = index as f64;
+            *slot = finite_checked(slope * x + intercept)?;
+        }
+    }
+    let back_first = back.saturating_sub(npoints).max(front);
+    let back_segment = &defined[back_first - front..back - front];
+    if back + 1 < n && back_segment.is_empty() {
+        return Err(SeriesError::ZeroDivisor);
+    }
+    if back + 1 < n {
+        let (slope, intercept) = segment_line(back_segment, back_first)?;
+        for (index, slot) in trend
+            .iter_mut()
+            .enumerate()
+            .skip(back + 1)
+            .take(n - back - 1)
+        {
+            #[allow(clippy::cast_precision_loss, reason = "index is far below 2^53")]
+            let x = index as f64;
+            *slot = finite_checked(slope * x + intercept)?;
+        }
+    }
+    Ok(trend)
+}
+
+/// Least-squares line `(slope, intercept)` in absolute-index
+/// coordinates for one trend segment starting at absolute index
+/// `start_x`. One point: minimum-norm line (see
+/// [`extrapolated_trend`]).
+fn segment_line(segment: &[f64], start_x: usize) -> Result<(f64, f64), SeriesError> {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "segment indices are far below 2^53"
+    )]
+    let (start_f, count_f) = (start_x as f64, segment.len() as f64);
+    if segment.len() == 1 {
+        let y0 = *segment.first().ok_or(SeriesError::ArithmeticOverflow)?;
+        let denom = finite_checked(start_f * start_f + 1.0)?;
+        if denom == 0.0 {
+            return Err(SeriesError::ZeroDivisor);
+        }
+        let slope = finite_checked(y0 * start_f / denom)?;
+        let intercept = finite_checked(y0 / denom)?;
+        return Ok((slope, intercept));
+    }
+    let mean_x = finite_checked(start_f + (count_f - 1.0) / 2.0)?;
+    let mean_y = finite_checked(segment.iter().sum::<f64>() / count_f)?;
+    let (mut sxy, mut sxx) = (0.0_f64, 0.0_f64);
+    for (offset, &y) in segment.iter().enumerate() {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "segment offset is far below 2^53"
+        )]
+        let dx = (start_x + offset) as f64 - mean_x;
+        sxy = finite_checked(sxy + dx * (y - mean_y))?;
+        sxx = finite_checked(sxx + dx * dx)?;
+    }
+    if sxx == 0.0 {
+        return Err(SeriesError::ZeroDivisor);
+    }
+    let slope = finite_checked(sxy / sxx)?;
+    let intercept = finite_checked(mean_y - slope * mean_x)?;
+    Ok((slope, intercept))
 }

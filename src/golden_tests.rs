@@ -473,13 +473,16 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
         )
         .unwrap_err()
         .to_string(),
-        Some("seasonal_decompose") => compute_seasonal_decomposition(
+        Some("seasonal_decompose") => compute_seasonal_decomposition_options(
             timestamps,
             values,
             required_u32(case, "period", context),
             case.get("model")
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| panic!("{context}: missing model")),
+            optional_bool(case, "two_sided", true, context),
+            optional_str(case, "extrapolate_trend", "0", context),
+            optional_str(case, "zone", "UTC", context),
         )
         .unwrap_err()
         .to_string(),
@@ -967,13 +970,20 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
             let expected = case
                 .get("expected")
                 .unwrap_or_else(|| panic!("{context}: missing expected ADF result"));
-            let actual = compute_augmented_dickey_fuller(
+            let exog_values: Vec<f64> = match case.get("exog") {
+                Some(_) => required_f64_array(case, "exog", &context),
+                None => Vec::new(),
+            };
+            let actual = compute_augmented_dickey_fuller_options(
                 timestamps,
                 values,
                 required_u32(case, "maxlag", &context),
                 case.get("regression")
                     .and_then(Value::as_str)
                     .unwrap_or_else(|| panic!("{context}: missing regression")),
+                optional_str(case, "autolag", "", &context),
+                &exog_values,
+                optional_u32(case, "n_exog", 0, &context),
             )
             .unwrap_or_else(|error| panic!("{context}: ADF failed: {error}"));
             assert_eq!(
@@ -981,6 +991,15 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 required_i64(expected, "n_observations", &context),
                 "{context}: ADF n_observations"
             );
+            if let Some(used_lag) = expected.get("used_lag") {
+                assert_eq!(
+                    actual.used_lag as i64,
+                    used_lag
+                        .as_i64()
+                        .unwrap_or_else(|| panic!("{context}: expected used_lag not integer")),
+                    "{context}: ADF used_lag"
+                );
+            }
             for (actual_value, key) in [
                 (actual.statistic, "statistic"),
                 (actual.p_value, "p_value"),
@@ -1004,13 +1023,16 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
             let expected = case
                 .get("expected")
                 .unwrap_or_else(|| panic!("{context}: missing expected decomposition"));
-            let actual = compute_seasonal_decomposition(
+            let actual = compute_seasonal_decomposition_options(
                 timestamps,
                 values,
                 required_u32(case, "period", &context),
                 case.get("model")
                     .and_then(Value::as_str)
                     .unwrap_or_else(|| panic!("{context}: missing model")),
+                optional_bool(case, "two_sided", true, &context),
+                optional_str(case, "extrapolate_trend", "0", &context),
+                optional_str(case, "zone", "UTC", &context),
             )
             .unwrap_or_else(|error| panic!("{context}: seasonal decompose failed: {error}"));
             assert_eq!(
@@ -1026,6 +1048,43 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 assert_close_slice(
                     actual_values,
                     &required_f64_array(expected, key, &context),
+                    tolerance,
+                    &format!("{context} {key}"),
+                );
+            }
+        }
+        Some("kpss") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected KPSS result"));
+            let actual = compute_kpss_test(
+                timestamps,
+                values,
+                required_str(case, "regression", &context),
+                optional_str(case, "nlags_mode", "", &context),
+                optional_u32(case, "nlags", 0, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: KPSS failed: {error}"));
+            assert_eq!(
+                actual.lags as i64,
+                required_i64(expected, "lags", &context),
+                "{context}: KPSS lags"
+            );
+            for (actual_value, key) in [
+                (actual.statistic, "statistic"),
+                (actual.p_value, "p_value"),
+                (actual.critical_values[0], "critical_10pct"),
+                (actual.critical_values[1], "critical_5pct"),
+                (actual.critical_values[2], "critical_2p5pct"),
+                (actual.critical_values[3], "critical_1pct"),
+            ] {
+                let expected_value = expected
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{context}: expected KPSS {key} not numeric"));
+                assert_close(
+                    actual_value,
+                    expected_value,
                     tolerance,
                     &format!("{context} {key}"),
                 );
@@ -1705,6 +1764,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "pacf" => "partial_autocorrelation_series",
         "adf" => "augmented_dickey_fuller_series",
         "seasonal_decompose" => "seasonal_decompose_series",
+        "kpss" => "kpss_test_series",
         "lag_features" => "lag_features_series",
         "rolling_features" => "rolling_features_series",
         "differenced" => "differenced_series",
