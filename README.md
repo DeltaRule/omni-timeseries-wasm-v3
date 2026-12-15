@@ -103,6 +103,7 @@ what the page exercises.
 | [`docs/api-reference.md`](docs/api-reference.md) | Full exported API reference (shapes/units/window & gap rules per export), per-function Python reference + tolerance table, real-data sources/licences, unsupported features, known deviations |
 | [`docs/data-contract.md`](docs/data-contract.md) | Normative data contract: axis, windows, gap/duplicate policy, resampling/rolling rules, per-export semantics (§10), deviations research note (§11) |
 | [`docs/parity-report.md`](docs/parity-report.md) (+ `.json`) | **Generated** parity report: max abs/rel error per function over the golden fixtures, with regeneration command |
+| [`docs/coverage-report.md`](docs/coverage-report.md) (+ `coverage-baseline.json`) | Rust line-coverage audit of `src/lib.rs`: recorded baseline, manual command, and triage of every uncovered non-test line |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
@@ -275,7 +276,7 @@ fallible operations return `Result` at the boundary instead of aborting.
 
 ### Release artefact size
 
-Measured 2026-12-14 with the pinned toolchain (Rust 1.100.1,
+Measured 2026-12-15 with the pinned toolchain (Rust 1.100.1,
 wasm-pack 0.15.1, `wasm-bindgen 0.2.130`):
 
 ```sh
@@ -284,7 +285,7 @@ ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
 `time_series_wasm_v3_bg.wasm` is **224,227 bytes** (SHA-256
-`c5e3a8b1503c69fbb08e0b75a7ae565b4ad95dac9bdbf4fa8d98ed62aec6dd68`; the
+`0d10f21c59c6520a7701013dd5dd1d231691b3488e11f41ab6a049640683eb7f`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -347,6 +348,17 @@ owner decision):
 
 ```sh
 cargo test --release --locked scale_timing_report -- --ignored --nocapture
+```
+
+Rust line coverage is likewise a manual, local-only audit (no
+percentage gate in the fast hooks — see
+[`docs/coverage-report.md`](docs/coverage-report.md) for the recorded
+baseline and the triage of every uncovered non-test line in
+`src/lib.rs`):
+
+```sh
+rustup component add llvm-tools-preview   # once per machine
+python3 verification/coverage_audit.py --compare docs/coverage-baseline.json
 ```
 
 ## Browser demo

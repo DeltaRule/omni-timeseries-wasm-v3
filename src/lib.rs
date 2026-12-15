@@ -159,6 +159,12 @@
 //! statsmodels' L-BFGS-B, so smoother parity is closeness, not
 //! equality; see `docs/data-contract.md` §10.3).
 //!
+//! Line coverage of the non-test code is audited manually (like
+//! `scale_timing_report`, never in the fast hooks) with
+//! `python3 verification/coverage_audit.py`; the recorded baseline
+//! and per-line triage live in `docs/coverage-report.md` /
+//! `docs/coverage-baseline.json`.
+//!
 //! # Real-data sources and licences
 //!
 //! Golden fixtures use AirPassengers (R `datasets::AirPassengers` via
@@ -3611,16 +3617,16 @@ fn validate_forecast_horizon(horizon: u32) -> Result<usize, SeriesError> {
     if horizon == 0 {
         return Err(SeriesError::InvalidHorizon { horizon });
     }
-    if usize::try_from(horizon).map_or(true, |value| value > MAX_FORECAST_POINTS) {
-        return Err(SeriesError::TooManyForecasts {
+    // One conversion, checked against the cap: on a 32-bit target a
+    // horizon above `usize::MAX` also lands in the cap error, exactly
+    // as the previous two-step check reported it.
+    match usize::try_from(horizon) {
+        Ok(value) if value <= MAX_FORECAST_POINTS => Ok(value),
+        _ => Err(SeriesError::TooManyForecasts {
             horizon,
             limit: MAX_FORECAST_POINTS,
-        });
+        }),
     }
-    usize::try_from(horizon).map_err(|_| SeriesError::TooManyForecasts {
-        horizon,
-        limit: MAX_FORECAST_POINTS,
-    })
 }
 
 /// Training metrics over one fitted window: MAE, RMSE, and MAPE
@@ -5834,6 +5840,36 @@ mod tests {
         assert!(SeriesError::UnknownAggregation("median".to_owned())
             .to_string()
             .contains("\"median\""));
+        // Variants the coverage audit found unreachable through the
+        // public boundary (defensive guards): pin their Display text
+        // directly so a wording regression is still caught.
+        assert!(SeriesError::EmptyWindow {
+            start_ms: 10,
+            end_ms: 20,
+        }
+        .to_string()
+        .contains("empty window [10, 20)"));
+        assert!(SeriesError::ZeroDivisor
+            .to_string()
+            .contains("division by zero"));
+        assert!(SeriesError::ZeroDuration
+            .to_string()
+            .contains("zero duration"));
+        assert!(SeriesError::CountOutOfRange { count: 5 }
+            .to_string()
+            .contains("count 5 does not fit in u32"));
+        assert!(SeriesError::DesignTooLarge {
+            entries: 2_000_000,
+            limit: MAX_DESIGN_ENTRIES,
+        }
+        .to_string()
+        .contains("design too large: 2000000 entries"));
+        assert!(SeriesError::TooManyFeatures {
+            count: 11,
+            limit: 10,
+        }
+        .to_string()
+        .contains("too many feature entries: 11 requested, limit is 10"));
     }
 
     fn assert_close(actual: f64, expected: f64, tolerance: f64, context: &str) {
@@ -6973,6 +7009,20 @@ mod tests {
                 limit: MAX_QR_WORK,
             })
         );
+        // Entry-cap-dominated: lag 300 over n=4,000 with "ctt" gives
+        // 3,699 observations x 304 parameters = 1,124,496 design
+        // entries, rejected before allocation (and before the QR
+        // work check, which is downstream of the entry cap).
+        let n = 4_000_usize;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+        assert_eq!(
+            compute_augmented_dickey_fuller(&timestamps, &values, 300, "ctt"),
+            Err(SeriesError::DesignTooLarge {
+                entries: 1_124_496,
+                limit: MAX_DESIGN_ENTRIES,
+            })
+        );
     }
 
     #[test]
@@ -7000,6 +7050,18 @@ mod tests {
                 operation: "ar_forecast_series",
                 work: 102_060_200,
                 limit: MAX_QR_WORK,
+            })
+        );
+        // Entry-cap-dominated: p=250 over n=5,000 gives 4,750
+        // observations x 251 parameters = 1,192,250 design entries,
+        // rejected before allocation.
+        let timestamps: Vec<i64> = (0..5_000).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..5_000).map(|i| (i % 97) as f64).collect();
+        assert_eq!(
+            compute_ar_forecast(&timestamps, &values, 250, 1),
+            Err(SeriesError::DesignTooLarge {
+                entries: 1_192_250,
+                limit: MAX_DESIGN_ENTRIES,
             })
         );
     }
@@ -7750,6 +7812,357 @@ mod tests {
         // their centred-scaled sums and error atomically.
         assert_eq!(
             compute_rolling_std(&timestamps, &values, i64::MAX),
+            Err(SeriesError::NonFiniteResult)
+        );
+    }
+
+    #[test]
+    fn exported_wrappers_delegate_on_valid_native_inputs() {
+        // The coverage audit (docs/coverage-report.md) found the
+        // `#[wasm_bindgen]` wrappers were never called by the native
+        // suite: the boundary sweep's native impl mirrors them via
+        // `compute_*` because their error paths construct a `JsValue`
+        // through a WASM extern and cannot run natively. Valid inputs
+        // take only the Ok path, which constructs no `JsValue`, so the
+        // wrappers delegate natively; wrapper error paths stay covered
+        // by `wasm_tests` under `wasm-pack test --node`.
+        let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+        let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        assert_eq!(
+            placeholder_summary(&timestamps, &values, "summary"),
+            Ok(
+                "count=8;start_ms=0;end_ms=7000;mean=4.500000;min=1.000000;max=8.000000"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            placeholder_summary(&timestamps, &values, "mean"),
+            Ok("mean=4.500000".to_string())
+        );
+        assert_eq!(placeholder_mean(vec![1.0, 2.0, 3.0, 4.0]), Ok(2.5));
+        assert_eq!(
+            placeholder_count_in_window(&timestamps, 1_000, 3_000),
+            Ok(2)
+        );
+        assert_eq!(largest_gap_ms(&timestamps), Ok(1_000));
+        assert_eq!(count_gaps_over_ms(&timestamps, 999), Ok(7));
+        assert_eq!(
+            rolling_mean_series(&timestamps, &values, 2_000),
+            Ok(vec![1.0, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+        );
+        assert_eq!(
+            downsample_series(&timestamps, &values, 0, 8_000, 2_000, "mean"),
+            Ok(vec![1.5, 3.5, 5.5, 7.5])
+        );
+        assert_eq!(
+            upsample_series_linear(&timestamps, &values, 0, 3_000, 1_000, 1_000),
+            Ok(vec![1.0, 2.0, 3.0])
+        );
+        let stats = descriptive_stats_series(&timestamps, &values).unwrap();
+        assert_eq!(stats.len(), 8);
+        assert_eq!(stats[0], 8.0);
+        assert_eq!(stats[4], 4.5);
+        let rolling_std = rolling_std_series(&timestamps, &values, 2_000).unwrap();
+        assert_eq!(rolling_std.len(), 8);
+        assert_eq!(rolling_std[0], 0.0);
+        let autocorrelation = autocorrelation_series(&timestamps, &values, 2).unwrap();
+        assert_eq!(autocorrelation.len(), 3);
+        assert_eq!(autocorrelation[0], 1.0);
+        assert_eq!(
+            partial_autocorrelation_series(&timestamps, &values, 2).map(|pacf| pacf.len()),
+            Ok(3)
+        );
+        // ADF needs a non-perfect-fit series (the literal series from
+        // `adf_matches_statsmodels_for_each_regression`).
+        let adf_values: Vec<f64> = vec![
+            3.1, 3.4, 3.2, 3.9, 4.2, 4.0, 4.6, 4.4, 5.1, 5.0, 5.6, 5.4, 6.0, 5.8, 6.1, 6.4, 6.2,
+            6.9, 7.1, 6.8, 7.4, 7.2, 7.8, 8.0, 7.7, 8.3, 8.1, 8.6, 8.4, 9.0,
+        ];
+        let adf_timestamps: Vec<i64> = (0..adf_values.len() as i64).map(|i| i * 1_000).collect();
+        let adf = augmented_dickey_fuller_series(&adf_timestamps, &adf_values, 0, "c").unwrap();
+        assert_eq!(adf.len(), 5);
+        assert!(adf.iter().all(|value| value.is_finite()));
+        // Period 2 (even): trend length 8 - 3 + 1 = 6, so the flat
+        // output is seasonal (8) + trend (6) + resid (6).
+        assert_eq!(
+            seasonal_decompose_series(&timestamps, &values, 2, "additive").map(|flat| flat.len()),
+            Ok(20)
+        );
+        assert_eq!(
+            lag_features_series(&timestamps, &values, 2),
+            Ok(vec![
+                2.0, 1.0, 3.0, 2.0, 4.0, 3.0, 5.0, 4.0, 6.0, 5.0, 7.0, 6.0
+            ])
+        );
+        assert_eq!(
+            differenced_series(&timestamps, &values, 1),
+            Ok(vec![1.0; 7])
+        );
+        assert_eq!(
+            rolling_features_series(&timestamps, &values, 2_000).map(|rows| rows.len()),
+            Ok(56)
+        );
+        let fft = dominant_fft_series(&timestamps, &values).unwrap();
+        assert_eq!(fft.len(), 4);
+        assert_eq!(fft[0], 8.0);
+        assert_eq!(fft[2], 1.0);
+        let selection = feature_selection_series(
+            &[1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 4.0, 8.0],
+            &[1.0, 2.0, 3.0, 4.0],
+            2,
+            "pearson",
+        )
+        .unwrap();
+        assert_close_slice(
+            &selection,
+            &[1.0, 1.0, 0.0, 1.0],
+            1e-12,
+            "feature selection",
+        );
+        // Forecast wrappers flatten `[forecasts (2), mae, rmse, mape]`;
+        // on the linear series every model continues `[9, 10]` except
+        // SES (flat level 8) and seasonal-naive (repeats `[7, 8]`).
+        let seasonal_naive = seasonal_naive_forecast_series(&timestamps, &values, 2, 2).unwrap();
+        assert_eq!(&seasonal_naive[..2], &[7.0, 8.0]);
+        let ses = simple_exponential_smoothing_forecast_series(&timestamps, &values, 2).unwrap();
+        assert_eq!(&ses[..2], &[8.0, 8.0]);
+        let holt = holt_forecast_series(&timestamps, &values, 2).unwrap();
+        assert_eq!(&holt[..2], &[9.0, 10.0]);
+        let holt_winters =
+            holt_winters_forecast_series(&timestamps, &values, 2, 2, "additive").unwrap();
+        assert_eq!(&holt_winters[..2], &[9.0, 10.0]);
+        let ar = ar_forecast_series(&timestamps, &values, 1, 2).unwrap();
+        assert_eq!(&ar[..2], &[9.0, 10.0]);
+        for flat in [&seasonal_naive, &ses, &holt, &holt_winters, &ar] {
+            assert_eq!(flat.len(), 5);
+            assert!(flat.iter().all(|value| value.is_finite()));
+        }
+    }
+
+    #[test]
+    fn private_helper_guards_reject_invalid_invariants() {
+        // Direct invariants the public boundary normally prevents by
+        // validation; the helpers still reject them rather than panic
+        // or emit non-finite results (coverage-audit triage).
+        assert_eq!(
+            min_value(&[f64::INFINITY, f64::INFINITY]),
+            Err(SeriesError::NonFiniteResult)
+        );
+        assert_eq!(
+            max_value(&[f64::NEG_INFINITY, f64::NEG_INFINITY]),
+            Err(SeriesError::NonFiniteResult)
+        );
+        assert_eq!(
+            compute_population_moments(&[]),
+            Err(SeriesError::EmptyInput)
+        );
+        assert_eq!(
+            aggregate_slice(&[], Aggregation::Mean, 10, 20),
+            Err(SeriesError::EmptyWindow {
+                start_ms: 10,
+                end_ms: 20
+            })
+        );
+        assert_eq!(
+            autocovariance_sums_fft(&[], 0),
+            Err(SeriesError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            autocovariance_sums_fft(&[1.0, 2.0], 2),
+            Err(SeriesError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            fft_pow2(&mut [], false),
+            Err(SeriesError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            fft_pow2(&mut [Complex::ZERO; 3], false),
+            Err(SeriesError::ArithmeticOverflow)
+        );
+        assert!(matches!(
+            fft_power_spectrum(&[]),
+            Err(SeriesError::EmptyInput)
+        ));
+        assert_eq!(
+            compute_training_metrics(&[1.0], &[1.0, 2.0], 0),
+            Err(SeriesError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            holt_initial_state(&[42.0]),
+            Err(SeriesError::InsufficientSamples {
+                required: 2,
+                actual: 1
+            })
+        );
+        let objective = |_: &[f64]| 7.0;
+        assert_eq!(nelder_mead(&objective, &[], 1.0, 10), (Vec::new(), 7.0));
+        // A collecting runner whose core prediction overflows
+        // propagates the core error instead of emitting infinities.
+        assert_eq!(
+            holt_run(&[1.0, 2.0], 0.5, 0.5, 1e308, 1e308),
+            Err(SeriesError::NonFiniteResult)
+        );
+        // Window helpers reject centred values that overflow when the
+        // caller-supplied scale is inconsistent with the window (the
+        // production caller derives the scale from the window itself,
+        // which keeps every centred value in [-2, 2]).
+        let params = WindowCentredParams {
+            shift: 0.0,
+            scale: f64::from_bits(1),
+            mean_scaled: 0.0,
+            sum: 0.0,
+            min: 0.0,
+            max: 0.0,
+        };
+        assert_eq!(
+            rolling_window_std_and_autocorrelation(&[1.0, 2.0], &params),
+            Err(SeriesError::NonFiniteResult)
+        );
+        assert_eq!(
+            rolling_window_slope(&[0, 1_000], &[1.0, 2.0], &params),
+            Err(SeriesError::NonFiniteResult)
+        );
+    }
+
+    #[test]
+    fn special_functions_handle_extreme_arguments() {
+        assert_eq!(gamma_q_half(f64::INFINITY), 0.0);
+        assert!(normal_cdf(f64::NAN).is_nan());
+        // MacKinnon bounds: beyond the response-surface range the
+        // p-value saturates at exactly 1 / 0 (statsmodels behaviour).
+        let tables = mackinnon_tables(AdfRegression::Constant);
+        assert_eq!(mackinnon_p_value(tables.upper_bound + 1.0, &tables), 1.0);
+        assert_eq!(mackinnon_p_value(tables.lower_bound - 1.0, &tables), 0.0);
+    }
+
+    #[test]
+    fn pacf_rejects_singular_perfectly_alternating_series() {
+        // [0, 1, 0, 1, ...] is exactly predictable at lag 1, so the
+        // Levinson-Durbin residual variance sigma is exactly zero and
+        // the lag-2 recursion would divide by it.
+        let timestamps: Vec<i64> = (0..6).map(|i| i * 1_000).collect();
+        assert_eq!(
+            compute_partial_autocorrelation(&timestamps, &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0], 2),
+            Err(SeriesError::SingularDesign)
+        );
+    }
+
+    #[test]
+    fn least_squares_qr_rejects_non_finite_response_energy() {
+        // The design column is tame, but the response squares overflow
+        // f64: the QR sweep must error before rotating infinities.
+        let mut augmented = vec![1.0, 1e200, 1.0, 1e200];
+        assert_eq!(
+            least_squares_qr(&mut augmented, 2, 1, false),
+            Err(SeriesError::NonFiniteResult)
+        );
+        // Reflector overflow: a single 1.2e154 entry squares to a
+        // finite 1.44e308 (passing the column-norm check), but the
+        // reflector's first entry doubles to 2.4e154, whose square
+        // overflows.
+        let mut augmented = vec![1.2e154, 0.0, 0.0, 0.0];
+        assert_eq!(
+            least_squares_qr(&mut augmented, 2, 1, false),
+            Err(SeriesError::NonFiniteResult)
+        );
+    }
+
+    #[test]
+    fn seasonal_multiplicative_rejects_underflowed_trend_and_seasonal() {
+        let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+        // The smallest positive subnormal: every weighted trend term
+        // (0.25 / 0.5 * 5e-324) underflows to 0.0, so the trend is a
+        // genuine zero divisor for the detrending ratio.
+        let tiny = f64::from_bits(1);
+        assert_eq!(
+            compute_seasonal_decomposition(&timestamps, &[tiny; 8], 2, "multiplicative"),
+            Err(SeriesError::ZeroDivisor)
+        );
+        // Alternating subnormal / huge values: the trend stays huge
+        // and finite, but the tiny phase's detrended ratios underflow
+        // to an exactly zero seasonal index, which the residual
+        // division must reject.
+        let alternating: Vec<f64> = (0..8)
+            .map(|i| if i % 2 == 0 { tiny } else { 1e308 })
+            .collect();
+        assert_eq!(
+            compute_seasonal_decomposition(&timestamps, &alternating, 2, "multiplicative"),
+            Err(SeriesError::ZeroDivisor)
+        );
+    }
+
+    #[test]
+    fn holt_winters_initial_state_rejects_zero_base_and_zero_seasonal_mean() {
+        // Period 2, means 2 then 10: trend 4, level -4, so the first
+        // trend base (level + trend) is exactly 0.
+        assert_eq!(
+            holt_winters_initial_state(&[2.0, 2.0, 10.0, 10.0], 2, SeasonalModel::Multiplicative),
+            Err(SeriesError::ZeroDivisor)
+        );
+        // Period 2, means 3 then 39: bases -6 and 12 give seasonal
+        // indices -1/3 and +1/3, whose mean is exactly 0.
+        assert_eq!(
+            holt_winters_initial_state(&[2.0, 4.0, 39.0, 39.0], 2, SeasonalModel::Multiplicative),
+            Err(SeriesError::ZeroDivisor)
+        );
+    }
+
+    #[test]
+    fn streaming_sse_objectives_return_infinity_for_extreme_states() {
+        // Opposite-extreme states make the SSE error / total overflow
+        // (or the core prediction itself non-finite); every failure
+        // mode maps to +infinity so Nelder-Mead simply avoids the point.
+        assert_eq!(
+            holt_sse(&[1e308, -1e308, 1e308], 0.5, 0.5, 0.0, 0.0),
+            f64::INFINITY
+        );
+        assert_eq!(
+            holt_sse(&[1e308, 1e308], 0.5, 0.5, -1e308, 0.0),
+            f64::INFINITY
+        );
+        // Alpha 0 keeps the level at -1e308 through the first
+        // observation, so the second error (-1e308 - 1e308) itself
+        // overflows to a non-finite error term.
+        assert_eq!(
+            holt_sse(&[0.0, 1e308], 0.0, 0.0, -1e308, 0.0),
+            f64::INFINITY
+        );
+        assert_eq!(holt_sse(&[1.0, 2.0], 0.5, 0.5, 1e308, 1e308), f64::INFINITY);
+        let initial = HoltWintersInitialState {
+            level: -1e308,
+            trend: 0.0,
+            seasonal: vec![1.0, 1.0],
+        };
+        let mut scratch = vec![0.0; 2];
+        assert_eq!(
+            holt_winters_sse(
+                &[1e308, 1e308, 1e308, 1e308],
+                2,
+                SeasonalModel::Additive,
+                0.5,
+                0.5,
+                0.5,
+                &initial,
+                &mut scratch
+            ),
+            f64::INFINITY
+        );
+    }
+
+    #[test]
+    fn holt_winters_multiplicative_rejects_nonpositive_base_in_run() {
+        // Growing then repeating pattern: the initial trend line
+        // crosses zero inside the run, leaving the positive
+        // multiplicative domain (`NonFiniteResult`, not a forecast).
+        let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+        assert_eq!(
+            compute_holt_winters_forecast(
+                &timestamps,
+                &[1.0, 2.0, 10.0, 20.0, 1.0, 2.0, 10.0, 20.0],
+                2,
+                2,
+                "multiplicative"
+            ),
             Err(SeriesError::NonFiniteResult)
         );
     }
