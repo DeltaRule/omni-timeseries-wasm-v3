@@ -1,0 +1,788 @@
+//! The `#[wasm_bindgen]` boundary: 25 exported wrappers over flat
+//! JS-friendly inputs. Every fallible wrapper maps the internal
+//! `SeriesError` through `to_js_value`; no wrapper can panic.
+
+use wasm_bindgen::prelude::*;
+
+use crate::error::{to_js_value, SeriesError};
+use crate::features::*;
+use crate::forecast::*;
+use crate::resampling::*;
+use crate::stats::*;
+use crate::validation::*;
+/// Return the crate version (`CARGO_PKG_VERSION`).
+///
+/// Exported alongside the time-series functions to prove the
+/// WebAssembly build pipeline. No Python equivalent (§3 of
+/// `docs/api-reference.md`); asserted exactly by the native
+/// `crate_version` test.
+#[must_use]
+#[wasm_bindgen]
+pub fn crate_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Placeholder end-to-end summary over a flat `(timestamps, values)` series.
+///
+/// JS inputs: `timestamps_ms: BigInt64Array | bigint[]` (UTC epoch-ms),
+/// `values: Float64Array | number[]`, and `options: string` (`""` /
+/// `"summary"` for the full summary, `"mean"` for the mean only).
+///
+/// Returns `Err` (thrown in JS) instead of panicking/aborting for:
+/// unknown options, empty or length-mismatched inputs, timestamps that
+/// are not strictly increasing, and non-finite values/results.
+/// Note `end_ms` in the full summary is the last observed sample
+/// (inclusive), not an exclusive window bound. Python reference
+/// (verification harness): `NumPy` reductions for count/min/max/mean.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty or length-mismatched series, non-strictly-increasing
+/// timestamps, non-finite values or an overflowing sum, or an unknown
+/// `options` value. It never panics.
+#[wasm_bindgen]
+pub fn placeholder_summary(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    options: &str,
+) -> Result<String, JsValue> {
+    // Series validation before option parsing (contract order, §3).
+    let summary = compute_summary(timestamps_ms, values).map_err(to_js_value)?;
+    let mode = parse_summary_mode(options).map_err(to_js_value)?;
+    Ok(match mode {
+        SummaryMode::Summary => format!(
+            "count={};start_ms={};end_ms={};mean={:.6};min={:.6};max={:.6}",
+            summary.count, summary.start_ms, summary.end_ms, summary.mean, summary.min, summary.max
+        ),
+        SummaryMode::Mean => format!("mean={:.6}", summary.mean),
+    })
+}
+
+/// Placeholder mean of an owned flat `Vec<f64>` (`Float64Array` / `number[]`
+/// in JS), demonstrating the owned-input shape at the boundary.
+///
+/// Returns `Err` for an empty input, a non-finite value, or a sum that
+/// overflows to a non-finite result. Python reference (verification
+/// harness): `numpy.mean`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty input, a non-finite value, or a sum that overflows to a
+/// non-finite result. It never panics.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "wasm-bindgen boundary signature: the owned Vec<f64> is the documented JS Float64Array input shape (README Exported API table); &[f64] would change the generated .d.ts"
+)]
+#[wasm_bindgen]
+pub fn placeholder_mean(values: Vec<f64>) -> Result<f64, JsValue> {
+    compute_mean(&values).map_err(to_js_value)
+}
+
+/// Placeholder count of timestamps in the half-open window
+/// `[start_ms, end_ms)`.
+///
+/// JS inputs: `timestamps_ms: BigInt64Array | bigint[]` and scalar
+/// `start_ms`/`end_ms: bigint` UTC epoch-ms bounds. A timestamp at
+/// exactly `end_ms` is excluded. Returns `Err` for an empty or
+/// non-strictly-increasing axis, or when `start_ms >= end_ms`.
+/// Python reference (verification harness): `NumPy` count over
+/// `[start_ms, end_ms)` (exact integer comparison).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty or non-strictly-increasing timestamp axis, `start_ms >=
+/// end_ms`, or a count that does not fit in `u32`. It never panics.
+#[wasm_bindgen]
+pub fn placeholder_count_in_window(
+    timestamps_ms: &[i64],
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<u32, JsValue> {
+    let count = count_in_window(timestamps_ms, start_ms, end_ms).map_err(to_js_value)?;
+    u32::try_from(count).map_err(|_| to_js_value(SeriesError::CountOutOfRange { count }))
+}
+
+/// Largest gap between consecutive timestamps, in UTC epoch milliseconds.
+///
+/// JS input: `timestamps_ms: BigInt64Array | bigint[]`. Returns `0` for
+/// a single-point series (no inter-sample interval exists), errors for
+/// an empty/duplicate/unsorted axis, and errors if the largest gap
+/// does not fit in `i64`. Python reference: `numpy.diff` maximum
+/// (exact integer comparison).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty or non-strictly-increasing timestamp axis, or a gap wider than
+/// `i64` can represent. It never panics.
+#[wasm_bindgen]
+pub fn largest_gap_ms(timestamps_ms: &[i64]) -> Result<i64, JsValue> {
+    compute_largest_gap_ms(timestamps_ms).map_err(to_js_value)
+}
+
+/// Count inter-sample gaps strictly greater than `threshold_ms`.
+///
+/// JS inputs: `timestamps_ms: BigInt64Array | bigint[]` and scalar
+/// `threshold_ms: bigint` (must be >= 0). Gaps equal to the threshold
+/// are not counted. A single-point series has `0` such gaps. Python
+/// reference: strict-threshold count over `numpy.diff` (exact).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// empty or non-strictly-increasing timestamp axis, a negative
+/// `threshold_ms`, or a count that does not fit in `u32`. It never
+/// panics.
+#[wasm_bindgen]
+pub fn count_gaps_over_ms(timestamps_ms: &[i64], threshold_ms: i64) -> Result<u32, JsValue> {
+    let count = compute_gap_count_over(timestamps_ms, threshold_ms).map_err(to_js_value)?;
+    u32::try_from(count).map_err(|_| to_js_value(SeriesError::CountOutOfRange { count }))
+}
+
+/// Trailing rolling mean aligned with the input timestamps.
+///
+/// JS inputs: `timestamps_ms: BigInt64Array | bigint[]`,
+/// `values: Float64Array | number[]`, `window_ms: bigint` (must be
+/// > 0). Output `i` is the mean over `(t_i - window_ms, t_i]`; the
+/// output array has the same length as the input. Errors for an
+/// invalid series, a non-positive window, a window sum that
+/// overflows to a non-finite result, or total window samples over
+/// 16,000,000 (`TooMuchWork`, checked before any window is summed).
+/// Python reference (verification
+/// harness): NumPy searchsorted trailing windows (generator) and
+/// pandas time-based `rolling(window=Timedelta, min_periods=1)`
+/// (independent pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a non-positive window, a non-finite window sum, or
+/// total window samples over 16,000,000 (`TooMuchWork`). It never
+/// panics.
+#[wasm_bindgen]
+pub fn rolling_mean_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    window_ms: i64,
+) -> Result<Vec<f64>, JsValue> {
+    compute_rolling_mean(timestamps_ms, values, window_ms).map_err(to_js_value)
+}
+
+/// Downsample by aggregating per half-open bucket `[start, end)`.
+///
+/// JS inputs: `timestamps_ms: BigInt64Array | bigint[]`,
+/// `values: Float64Array | number[]`, scalar `start_ms`/`end_ms`/
+/// `bucket_ms: bigint` (`bucket_ms > 0`), and `aggregation: string`
+/// (trimmed, case-sensitive, no empty default: `"mean"`, `"sum"`,
+/// `"min"`, `"max"` or `"count"`). Returns one aggregate per bucket in
+/// bucket order; bucket `k` covers `[start_ms + k*bucket_ms,
+/// min(start_ms + (k+1)*bucket_ms, end_ms))` and is labelled by its
+/// start. Errors if any bucket in range is empty — downsampling never
+/// interpolates and never emits NaN or invented values. Python
+/// reference: explicit per-bucket `NumPy` aggregation (generator) and
+/// pandas `resample(closed="left", label="left", origin=start)`
+/// restricted to `[start_ms, end_ms)` (pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series or aggregation, an invalid range or non-positive
+/// `bucket_ms`, an empty bucket, or too many buckets (`TooManyPoints`).
+/// It never panics.
+#[wasm_bindgen]
+pub fn downsample_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    start_ms: i64,
+    end_ms: i64,
+    bucket_ms: i64,
+    aggregation: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let resampled = compute_downsample(
+        timestamps_ms,
+        values,
+        start_ms,
+        end_ms,
+        bucket_ms,
+        aggregation,
+    )
+    .map_err(to_js_value)?;
+    Ok(resampled.values)
+}
+
+/// Upsample by explicit linear interpolation onto a half-open grid.
+///
+/// Calling this function is the explicit request to interpolate; no
+/// other export invents samples. JS inputs: as `downsample_series`,
+/// plus `grid_step_ms: bigint` (> 0) and `max_gap_ms: bigint` (>= 0).
+/// Grid points are `grid_start_ms + k*grid_step_ms < grid_end_ms`.
+/// Errors (with no partial output) for grid points outside the
+/// observed range (no extrapolation), for a bracketing gap larger
+/// than `max_gap_ms`, or for any invalid series/parameter. Python
+/// reference: `numpy.interp` (generator) / `SciPy`
+/// `interp1d(kind="linear")` (pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series or parameter, a grid point outside the observed
+/// range, a bracketing gap over `max_gap_ms`, a non-finite interpolated
+/// value, or too many grid points (`TooManyPoints`). It never panics.
+#[wasm_bindgen]
+pub fn upsample_series_linear(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    grid_start_ms: i64,
+    grid_end_ms: i64,
+    grid_step_ms: i64,
+    max_gap_ms: i64,
+) -> Result<Vec<f64>, JsValue> {
+    let resampled = compute_upsample_linear(
+        timestamps_ms,
+        values,
+        grid_start_ms,
+        grid_end_ms,
+        grid_step_ms,
+        max_gap_ms,
+    )
+    .map_err(to_js_value)?;
+    Ok(resampled.values)
+}
+
+/// Descriptive statistics over a validated series.
+///
+/// JS inputs: `timestamps_ms: BigInt64Array | bigint[]`,
+/// `values: Float64Array | number[]`. Returns a flat array in the
+/// documented order `[count, sum, min, max, mean, std, skew,
+/// kurtosis_excess]`, where `std`/`skew`/`kurtosis_excess` are the
+/// population moments matching `SciPy`'s `scipy.stats.skew`/`kurtosis`
+/// defaults (`bias=True`; kurtosis is Fisher excess, so a uniform
+/// distribution gives -1.2, not 1.8). Errors for an invalid series, an
+/// overflowing sum, or a constant/single-point series (skewness and
+/// kurtosis are undefined there; `SciPy` returns NaN, this contract
+/// errors instead of emitting non-finite values).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an overflowing sum, or a constant or single-point
+/// series (`ZeroVariance`, where skewness/kurtosis are undefined). It
+/// never panics.
+#[wasm_bindgen]
+pub fn descriptive_stats_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+) -> Result<Vec<f64>, JsValue> {
+    let stats = compute_descriptive_stats(timestamps_ms, values).map_err(to_js_value)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let count = stats.count as f64;
+    Ok(vec![
+        count,
+        stats.sum,
+        stats.min,
+        stats.max,
+        stats.mean,
+        stats.std,
+        stats.skew,
+        stats.kurtosis_excess,
+    ])
+}
+
+/// Trailing rolling population standard deviation aligned with the
+/// input timestamps.
+///
+/// JS inputs as `rolling_mean_series`. Output `i` is the population
+/// (`ddof=0`) standard deviation over `(t_i - window_ms, t_i]`; a
+/// window holding only its anchor yields `0.0`. (pandas' rolling
+/// `std` defaults to the sample `ddof=1`, undefined for such windows —
+/// a documented deviation, see `docs/data-contract.md`.) Errors for
+/// an invalid series, a non-positive window, or total window samples
+/// over 16,000,000 (`TooMuchWork`, checked before any window is
+/// evaluated).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a non-positive window, a non-finite window
+/// statistic, or total window samples over 16,000,000 (`TooMuchWork`).
+/// It never panics.
+#[wasm_bindgen]
+pub fn rolling_std_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    window_ms: i64,
+) -> Result<Vec<f64>, JsValue> {
+    compute_rolling_std(timestamps_ms, values, window_ms).map_err(to_js_value)
+}
+
+/// Sample autocorrelation at observation lags `0..=max_lag`
+/// (statsmodels `acf(..., adjusted=False)` semantics; lag 0 is `1.0`).
+///
+/// JS inputs: series as above plus `max_lag: number`. Lags count
+/// observations, not milliseconds — timestamps are validated but their
+/// spacing is never converted into a lag. `max_lag = 0` returns
+/// `[1.0]`; otherwise `max_lag` must be `< n` and the series
+/// non-constant. Autocovariances are direct up to 40,000,000 pair
+/// visits and FFT-based above that (`n <= 1,000,000`); longer
+/// series over the visit budget error with `TooMuchWork`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a `max_lag` outside its domain, a constant series
+/// (`ZeroVariance`), or an over-budget series too large for the FFT
+/// path (`TooMuchWork`). It never panics.
+#[wasm_bindgen]
+pub fn autocorrelation_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    max_lag: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_autocorrelation(timestamps_ms, values, max_lag).map_err(to_js_value)
+}
+
+/// Partial autocorrelation at observation lags `0..=max_lag`
+/// (statsmodels default `pacf`, method `ywadjusted`: Levinson-Durbin
+/// on the adjusted autocovariances; lag 0 is `1.0`).
+///
+/// JS inputs as `autocorrelation_series`. `max_lag = 0` returns
+/// `[1.0]`; otherwise `max_lag <= n / 2` (statsmodels' domain) and a
+/// non-constant series are required. The Levinson-Durbin recursion
+/// is budgeted (`max_lag * (max_lag - 1)` visits `<= 40,000,000`)
+/// and the autocovariances follow the ACF direct/FFT selection;
+/// over-budget calls error with `TooMuchWork`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a `max_lag` over `n / 2`, a constant series, a
+/// singular Levinson-Durbin system, or over-budget work
+/// (`TooMuchWork`). It never panics.
+#[wasm_bindgen]
+pub fn partial_autocorrelation_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    max_lag: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_partial_autocorrelation(timestamps_ms, values, max_lag).map_err(to_js_value)
+}
+
+/// Augmented Dickey-Fuller unit-root test with explicit lag length
+/// and regression type (statsmodels `adfuller(..., autolag=None)`).
+///
+/// JS inputs: series as above, `max_lag: number` (the exact number of
+/// lagged differences, no automatic selection), and
+/// `regression: string` (trimmed, case-sensitive: `"c"` constant —
+/// the statsmodels default, `"ct"` constant+trend, `"ctt"`
+/// constant+linear+quadratic trend, `"n"` none). Returns the flat
+/// array `[statistic, p_value, critical_1pct, critical_5pct,
+/// critical_10pct]`; the p-value and critical values are `MacKinnon`'s
+/// response-surface approximations exactly as in statsmodels. The
+/// null hypothesis is a unit root: `p_value` above the chosen level
+/// means the null cannot be rejected. The QR cost
+/// (`observations * parameters^2`) is budgeted at 40,000,000 units
+/// (`TooMuchWork`) on top of the 1,000,000 design-entry cap.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an unknown regression, a lag outside its domain, too
+/// few observations, a constant series, a singular or perfect-fit
+/// regression, an exceeded design/work budget, or a non-finite result.
+/// It never panics.
+#[wasm_bindgen]
+pub fn augmented_dickey_fuller_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    max_lag: u32,
+    regression: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_augmented_dickey_fuller(timestamps_ms, values, max_lag, regression)
+        .map_err(to_js_value)?;
+    Ok(vec![
+        result.statistic,
+        result.p_value,
+        result.critical_1pct,
+        result.critical_5pct,
+        result.critical_10pct,
+    ])
+}
+
+/// Classical seasonal decomposition (statsmodels
+/// `seasonal_decompose` with its centred two-sided filter), additive
+/// or multiplicative.
+///
+/// JS inputs: series as above, `period: number` (observations per
+/// cycle, >= 2, at least two complete cycles required), and
+/// `model: string` (trimmed, case-sensitive, no empty default:
+/// `"additive"` or `"multiplicative"`; multiplicative requires
+/// strictly positive values). Returns the flat concatenation
+/// `[seasonal (n), trend (n - filter_len + 1), resid (same length)]`,
+/// where `filter_len` is `period + 1` for even periods and `period`
+/// for odd ones. Trend/resid start at index `filter_len / 2` of the
+/// input — statsmodels reports those edges as NaN; this contract
+/// omits them so every returned value is finite. The centred trend
+/// filter is budgeted (`trend_count * filter_len` weighted visits
+/// `<= 40,000,000`, `TooMuchWork` above). Reconstruction:
+/// `observed[i] = trend[i] + seasonal[i] + resid[i]` (additive) or
+/// `trend[i] * seasonal[i] * resid[i]` (multiplicative) for
+/// `filter_len / 2 <= i < filter_len / 2 + trend.len()`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an unknown model, an invalid period (under two
+/// cycles or fewer than two cycles present), a non-positive value under
+/// the multiplicative model, over-budget filter work (`TooMuchWork`),
+/// or a non-finite component. It never panics.
+#[wasm_bindgen]
+pub fn seasonal_decompose_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    model: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let decomposition = compute_seasonal_decomposition(timestamps_ms, values, period, model)
+        .map_err(to_js_value)?;
+    let mut output =
+        Vec::with_capacity(decomposition.seasonal.len() + 2 * decomposition.trend.len());
+    output.extend(&decomposition.seasonal);
+    output.extend(&decomposition.trend);
+    output.extend(&decomposition.resid);
+    Ok(output)
+}
+
+/// Past-only lag feature matrix, flattened row-major.
+///
+/// JS inputs: series as above plus `max_lag: number` (>= 1, `< n`).
+/// Output has `(n - max_lag) * max_lag` entries: row for target index
+/// `t` is `[x_{t-1}, ..., x_{t-max_lag}]` and aligns to target `x_t`.
+/// Strictly past-only: no entry reads `x_t` or the future, so the
+/// matrix is leak-free for predicting `x_t`; overlapping rows still
+/// share samples across rows, so train/test splits must be by time,
+/// never shuffled (see `docs/data-contract.md` §10.2). Lags count
+/// observations. Python reference: explicit `NumPy` lag walks
+/// (generator) / column-sliced shifted frames (pytest).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a `max_lag` of zero or at least the observation
+/// count, or a feature matrix over the entry cap (`TooManyFeatures`).
+/// It never panics.
+#[wasm_bindgen]
+pub fn lag_features_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    max_lag: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_lag_features(timestamps_ms, values, max_lag).map_err(to_js_value)
+}
+
+/// Lagged first differences, `x_t - x_{t-lag}` for `t = lag..n-1`.
+///
+/// JS inputs: series as above plus `lag: number` (>= 1, `< n`).
+/// Output length is `n - lag`, in target-index order. Each term uses
+/// the current sample `x_t`, so differenced features align to a
+/// target strictly after `t` (leakage rules in §10.2). Lags count
+/// observations. Python reference: `NumPy` lag subtraction (generator)
+/// / pandas `diff` (pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a `lag` of zero or at least the observation count,
+/// or a difference that overflows to a non-finite result. It never
+/// panics.
+#[wasm_bindgen]
+pub fn differenced_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    lag: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_differenced(timestamps_ms, values, lag).map_err(to_js_value)
+}
+
+/// Rolling feature rows over the trailing `(t-window_ms, t]` window,
+/// flattened row-major (one row per sample, seven columns).
+///
+/// JS inputs as `rolling_mean_series`. Row `i` is
+/// `[mean, std, min, max, median, slope, autocorr_lag1]` over the
+/// window anchored at sample `i`: population std (`ddof=0`), median
+/// (mean of the two middles when even), OLS slope of value on
+/// timestamp-ms (0 for one-sample/constant windows), and lag-1
+/// `adjusted=False` autocorrelation of the window in observation
+/// order (0 for < 2 samples or constant windows). Features use the
+/// anchor sample, so they target a strictly later sample (§10.2).
+/// Work budget: total window samples over all anchors must be at
+/// most 16,000,000, checked before any window is evaluated.
+/// Python reference: explicit `NumPy` rolling rows (generator) /
+/// pandas rolling aggregates + `numpy.polyfit` slopes + per-window
+/// statsmodels ACF (pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a non-positive window, a non-finite window
+/// statistic, or total window samples over 16,000,000 (`TooMuchWork`).
+/// It never panics.
+#[wasm_bindgen]
+pub fn rolling_features_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    window_ms: i64,
+) -> Result<Vec<f64>, JsValue> {
+    compute_rolling_features(timestamps_ms, values, window_ms).map_err(to_js_value)
+}
+
+/// Dominant FFT period/power of the centred series.
+///
+/// JS inputs: series as above (at least two samples, non-constant).
+/// Returns `[period_samples, power, bin_index, frequency]`: the
+/// largest raw periodogram power over non-DC bins `1..=floor(n/2)`
+/// (ties to the smallest bin), its period `n/bin` in observations,
+/// and its frequency `bin/n` cycles per observation. Periods count
+/// observations; no cadence is inferred from timestamps. Above
+/// 1,024 samples the DFT is a Bluestein FFT (same scaling and
+/// tie-break); inputs over 1,000,000 samples error before
+/// allocating. Python
+/// reference: `numpy.fft.rfft` raw power (generator) / `scipy.fft.rfft`
+/// (pytest recomputation).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series with fewer than two samples, a constant series,
+/// inputs over the 1,000,000-sample cap, or a non-finite power. It
+/// never panics.
+#[wasm_bindgen]
+pub fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, JsValue> {
+    let dominant = compute_dominant_fft(timestamps_ms, values).map_err(to_js_value)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "bin index of an in-memory series is far below 2^53, so f64 is exact here"
+    )]
+    let bin = dominant.bin_index as f64;
+    Ok(vec![
+        dominant.period_samples,
+        dominant.power,
+        bin,
+        dominant.frequency,
+    ])
+}
+
+/// Univariate feature-selection scores and ranking over a flat
+/// row-major feature matrix.
+///
+/// JS inputs: `features: Float64Array | number[]` with
+/// `rows * n_features` entries (`n_features: number`, rows =
+/// `target.length`), `target: Float64Array | number[]` (aligned
+/// samples — the caller built the matrix, e.g. from
+/// `lag_features_series`), and `method: string` (trimmed,
+/// case-sensitive: `"pearson"`/`"spearman"` `SciPy` correlations,
+/// `"f_regression"` scikit-learn F-statistics, `"mutual_info"`
+/// scikit-learn Kraskov MI with `n_neighbors=3`, `random_state=42`).
+/// Returns `[scores (n_features), ranking (n_features, as numbers)]`:
+/// scores in feature order (signed for correlations), ranking
+/// best-first by descending criterion (absolute correlation, else
+/// the score) with exact ties broken by the lower feature index —
+/// `SelectKBest` top-k is the ranking prefix. The `"mutual_info"`
+/// method is budgeted at 40,000,000 pair visits
+/// (`n_features * rows^2`), checked before scoring.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for a
+/// shape-mismatched or too-small feature matrix, non-finite entries, an
+/// unknown method, a constant column or target (`ZeroVariance`), a
+/// perfect-correlation F statistic, or mutual-information work over
+/// budget (`TooMuchWork`). It never panics.
+#[wasm_bindgen]
+pub fn feature_selection_series(
+    features: &[f64],
+    target: &[f64],
+    n_features: u32,
+    method: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let selection =
+        compute_feature_selection(features, target, n_features, method).map_err(to_js_value)?;
+    let mut output = selection.scores;
+    for index in selection.ranking {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "feature index of an in-memory matrix is far below 2^53, so f64 is exact here"
+        )]
+        let value = index as f64;
+        output.push(value);
+    }
+    Ok(output)
+}
+
+/// Seasonal-naive point forecasts plus training metrics.
+///
+/// JS inputs: series as above, `period: number` (observations per
+/// seasonal cycle, at least 1 and less than the observation count)
+/// and `horizon: number` (forecast steps, at least 1). Returns the
+/// flat array `[forecasts (horizon), mae, rmse, mape]`: step `h`
+/// repeats `y_{n-period+((h-1) mod period)}`, and the metrics are
+/// over the fitted window `t = period..n-1` against `y_{t-period}`
+/// (MAPE in percent; a zero actual in the window is an error).
+/// Periods/horizons count observations/steps, never milliseconds;
+/// fit the model on the training slice only (see
+/// `docs/data-contract.md` §10.3 for the leakage rules). Python
+/// reference: explicit last-cycle repeat / shifted series in the
+/// verification harness (exact formula, global tolerance).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a period of zero or at least the observation count,
+/// a zero or over-cap horizon, or a zero actual in the metric window
+/// (MAPE undefined). It never panics.
+#[wasm_bindgen]
+pub fn seasonal_naive_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_seasonal_naive_forecast(timestamps_ms, values, period, horizon)
+        .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Simple exponential smoothing point forecasts plus training
+/// metrics, with the smoothing level optimised for training SSE.
+///
+/// JS inputs: series as above (at least 2 observations) and
+/// `horizon: number`. Returns `[forecasts (horizon), mae, rmse,
+/// mape]`: the forecast is the final smoothed level at every step,
+/// and the metrics cover `t = 1..n-1` (see `seasonal_naive_forecast_series`
+/// for the flat layout and leakage rules; §10.3 documents the
+/// optimisation/initialisation differences from statsmodels).
+/// Fit-work budget: at most 26,666 observations (3 starts × 500
+/// evaluations × n <= 40,000,000), checked before optimising.
+/// Python reference: statsmodels
+/// `ExponentialSmoothing(initialization_method="heuristic").fit(optimized=True)`,
+/// compared at per-case 6% (forecasts) / 15% (metrics) relative tolerances.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series with fewer than two observations, a zero or over-cap
+/// horizon, a zero actual in the metric window, or fit work over budget
+/// (`TooMuchWork`). It never panics.
+#[wasm_bindgen]
+pub fn simple_exponential_smoothing_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_simple_exponential_smoothing_forecast(timestamps_ms, values, horizon)
+        .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Holt linear-trend point forecasts plus training metrics, with
+/// the level/trend smoothing parameters optimised for training SSE.
+///
+/// JS inputs: series as above (at least 2 observations) and
+/// `horizon: number`. Returns `[forecasts (horizon), mae, rmse,
+/// mape]`: step `h` is `level + h * trend` (undamped), and the
+/// metrics cover `t = 1..n-1` (§10.3 documents the initialisation
+/// and optimisation differences from statsmodels). Fit-work budget:
+/// at most 10,000 observations (4 starts × 1,000 evaluations × n <=
+/// 40,000,000), checked before optimising. Python reference:
+/// statsmodels `ExponentialSmoothing` with heuristic initialisation
+/// (per-case 6% / 15% relative tolerances).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series with fewer than two observations, a zero or over-cap
+/// horizon, a zero actual in the metric window, or fit work over budget
+/// (`TooMuchWork`). It never panics.
+#[wasm_bindgen]
+pub fn holt_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_holt_forecast(timestamps_ms, values, horizon).map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Holt-Winters point forecasts plus training metrics (additive
+/// trend; additive or multiplicative seasonal), with level/trend/
+/// seasonal smoothing parameters optimised for training SSE.
+///
+/// JS inputs: series as above, `period: number` (observations per
+/// cycle, at least 2, at least two full cycles required), `horizon:
+/// number`, and `model: string` (trimmed, case-sensitive:
+/// `"additive"` or `"multiplicative"`; multiplicative requires
+/// strictly positive values). Returns `[forecasts (horizon), mae,
+/// rmse, mape]` with metrics over all training observations
+/// (`t = 0..n-1`; §10.3 documents the differences from statsmodels).
+/// Fit-work budget: at most 5,000 observations (4 starts × 2,000
+/// evaluations × n <= 40,000,000), checked before optimising.
+/// Python reference: statsmodels `ExponentialSmoothing` with
+/// heuristic initialisation (per-case 6% / 15% relative tolerances).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an invalid period, a zero or over-cap horizon, an
+/// unknown model, non-positive values under the multiplicative model, a
+/// zero actual in the metric window, or fit work over budget
+/// (`TooMuchWork`). It never panics.
+#[wasm_bindgen]
+pub fn holt_winters_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    model: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_holt_winters_forecast(timestamps_ms, values, period, horizon, model)
+        .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Autoregressive AR(p) point forecasts plus training metrics by
+/// conditional OLS (`order` selectable), forecast recursively.
+///
+/// JS inputs: series as above, `order: number` (AR lag order
+/// `p >= 1`; more regression observations than the `p + 1`
+/// parameters are required) and `horizon: number`. Returns
+/// `[forecasts (horizon), mae, rmse, mape]` with metrics over the
+/// regression window `t = p..n-1` (§10.3 documents how conditional
+/// OLS differs from statsmodels ARIMA(p, 0, 0) maximum likelihood).
+/// Total work (`observations * parameters^2` QR units plus
+/// `(observations + horizon) * p` prediction visits) is budgeted at
+/// 40,000,000 (`TooMuchWork`) on top of the design-entry and
+/// forecast-point caps. Python reference: `NumPy` `lstsq` conditional OLS (generator) /
+/// statsmodels `AutoReg(trend="c")` (pytest recomputation), at a
+/// per-case 1e-6 pure relative tolerance.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an order of zero, too few regression observations, a
+/// singular design, a zero or over-cap horizon, a zero actual in the
+/// metric window, or design/work over budget. It never panics.
+#[wasm_bindgen]
+pub fn ar_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    order: u32,
+    horizon: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_ar_forecast(timestamps_ms, values, order, horizon).map_err(to_js_value)?;
+    Ok(result.into_flat())
+}

@@ -28,7 +28,7 @@ Build, export, and test Rust code compiled to WebAssembly with
   `#[wasm_bindgen]` and keep internal types private. Accept flat,
   copyable inputs (`&[f64]`, `Vec<f64>`, `&str`) at the boundary where
   practical and document allocations. The current exports in
-  `src/lib.rs` are the placeholder `crate_version` plus
+  `src/lib.rs` (wrappers in `src/ffi.rs`) are the placeholder `crate_version` plus
   `placeholder_summary` (`&[i64]`, `&[f64]`, `&str`),
   `placeholder_mean` (`Vec<f64>`), and `placeholder_count_in_window`
   (`&[i64]`, scalar `i64` bounds), plus the data-contract primitives

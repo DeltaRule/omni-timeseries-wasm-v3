@@ -21,6 +21,12 @@ LIB_RS = (ROOT / "src" / "lib.rs").read_text()
 README = (ROOT / "README.md").read_text()
 JS_EXAMPLE = ROOT / "examples" / "node_placeholder.cjs"
 SWEEP_RS = ROOT / "src" / "boundary_sweep_tests.rs"
+TEST_ONLY_SOURCE_NAMES = {
+    "boundary_sweep_tests.rs",
+    "golden_tests.rs",
+    "tests.rs",
+    "wasm_tests.rs",
+}
 
 
 def load_release_checker():
@@ -34,8 +40,23 @@ def load_release_checker():
 
 
 def production_code() -> str:
-    """`src/lib.rs` with the `#[cfg(test)]` modules stripped off."""
-    return LIB_RS.split("#[cfg(test)]", 1)[0]
+    """All production `src/*.rs` files with test modules stripped off.
+
+    The crate root (`src/lib.rs`) re-exports the `#[wasm_bindgen]`
+    wrappers from `src/ffi.rs`; internal types live in their owning
+    modules (`src/error.rs` and so on). Test-only source files are
+    excluded, and each remaining file is cut at its first
+    `#[cfg(test)]` module declaration (only `src/lib.rs` has any).
+    """
+    parts = []
+    for path in sorted((ROOT / "src").glob("*.rs")):
+        if path.name in TEST_ONLY_SOURCE_NAMES:
+            continue
+        parts.append(path.read_text().split("\n#[cfg(test)]", 1)[0])
+    return "\n".join(parts)
+
+
+PRODUCTION_RS = production_code()
 
 
 def test_crate_types_and_single_pinned_dependency():
@@ -98,7 +119,7 @@ def test_exports_are_the_small_typed_flat_surface():
         "model: &str",
         "method: &str",
     ]:
-        assert signature in LIB_RS, f"exported signature missing: {signature}"
+        assert signature in PRODUCTION_RS, f"exported signature missing: {signature}"
     # Every fallible export returns Result at the boundary.
     fallible = [
         "placeholder_summary",
@@ -127,7 +148,7 @@ def test_exports_are_the_small_typed_flat_surface():
         "ar_forecast_series",
     ]
     for name in fallible:
-        assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", LIB_RS, re.S), name
+        assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
     assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 25
 
@@ -260,14 +281,14 @@ def test_boundary_sweep_covers_every_export_deterministically():
 
 
 def _series_error_variants() -> list[str]:
-    """Variant names declared by ``enum SeriesError`` in src/lib.rs."""
-    body = LIB_RS.split("enum SeriesError {", 1)[1].split("\n}\n", 1)[0]
+    """Variant names declared by ``enum SeriesError`` in src/error.rs."""
+    body = PRODUCTION_RS.split("enum SeriesError {", 1)[1].split("\n}\n", 1)[0]
     return re.findall(r"(?m)^    ([A-Z][A-Za-z]+)", body)
 
 
 def _series_error_codes() -> dict[str, str]:
     """Variant → code arms of ``SeriesError::code()``."""
-    body = LIB_RS.split("fn code(", 1)[1].split("fn boundary_message(", 1)[0]
+    body = PRODUCTION_RS.split("fn code(", 1)[1].split("fn boundary_message(", 1)[0]
     return dict(re.findall(r'Self::([A-Za-z]+)\b[^=]*=>\s*"([A-Z_]+)"', body))
 
 
@@ -291,10 +312,10 @@ def test_every_series_error_variant_has_one_stable_documented_code():
         assert code == _snake_code(variant), (variant, code)
     # Single source at the boundary: to_js_value renders `[CODE] message`
     # via boundary_message(), and Display stays the verbatim prose.
-    assert "fn boundary_message(&self) -> String" in LIB_RS
-    assert 'format!("[{}] {}", self.code(), self)' in LIB_RS
-    assert "fn to_js_value(error: SeriesError) -> JsValue" in LIB_RS
-    assert "error.boundary_message()" in LIB_RS
+    assert "fn boundary_message(&self) -> String" in PRODUCTION_RS
+    assert 'format!("[{}] {}", self.code(), self)' in PRODUCTION_RS
+    assert "fn to_js_value(error: SeriesError) -> JsValue" in PRODUCTION_RS
+    assert "error.boundary_message()" in PRODUCTION_RS
     # docs/api-reference.md §1.1 documents every variant and its code.
     api_reference = (ROOT / "docs" / "api-reference.md").read_text()
     for variant, code in codes.items():

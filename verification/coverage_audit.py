@@ -1,4 +1,4 @@
-"""Run the one-off Rust line-coverage audit for ``src/lib.rs``.
+"""Run the one-off Rust line-coverage audit for the ``src/*.rs`` modules.
 
 This is a manual, local-only command -- like the ignored
 ``scale_timing_report`` test, it is deliberately *not* part of the
@@ -24,16 +24,20 @@ same pinned toolchain::
 host binary needing its own pin; the toolchain-only route keeps this
 repository's "exact pins, deliberate bumps" rule to one toolchain.)
 
-Scope: the baseline counts *non-test* lines of ``src/lib.rs`` only --
-every line before the first ``#[cfg(test)]`` module declaration
-(``mod boundary_sweep_tests``). Test code, the golden/boundary-sweep
-modules and the wasm-only ``wasm_tests`` module are excluded: their
-lines say nothing about production coverage, and the wasm-only test
-code cannot run in the native suite at all. The whole-file numbers
-are still printed for context. Wrapper error paths that construct a
-``JsValue`` through a WASM extern cannot execute natively (see
-``src/boundary_sweep_tests.rs``); they are covered under
-``wasm-pack test --node`` instead, which the triage in
+Scope: the baseline counts *non-test* lines of every production
+``src/*.rs`` module (``src/lib.rs`` plus the internal modules it
+declares). Test-only source files (``src/tests.rs``,
+``src/wasm_tests.rs``, ``src/boundary_sweep_tests.rs`` and
+``src/golden_tests.rs``) are excluded entirely. Within a production
+file, non-test lines are every line before its first ``#[cfg(test)]``
+module declaration (only ``src/lib.rs`` still declares test modules);
+a production file with no such declaration counts in full. Test
+code lines say nothing about production coverage, and the wasm-only
+test code cannot run in the native suite at all. The whole-file
+numbers are still printed for context. Wrapper error paths that
+construct a ``JsValue`` through a WASM extern cannot execute
+natively (see ``src/boundary_sweep_tests.rs``); they are covered
+under ``wasm-pack test --node`` instead, which the triage in
 ``docs/coverage-report.md`` records line by line.
 
 Usage:
@@ -46,7 +50,7 @@ Artifacts (merged ``.profdata`` and LCOV) land in
 ``--workdir`` says otherwise. ``--compare`` exits non-zero only when
 the fresh run uncovers non-test lines that the baseline does not
 record; line numbers are revision-specific, so re-record the
-baseline in the same change that edits ``src/lib.rs``.
+baseline in the same change that edits production ``src/*.rs`` code.
 """
 
 import argparse
@@ -58,7 +62,14 @@ import sys
 from pathlib import Path
 
 LIB_RS_NAME = "src/lib.rs"
-BASELINE_SCHEMA_VERSION = 1
+BASELINE_SCHEMA_VERSION = 2
+BASELINE_SOURCE = "src/*.rs (non-test modules)"
+TEST_ONLY_SOURCE_NAMES = {
+    "boundary_sweep_tests.rs",
+    "golden_tests.rs",
+    "tests.rs",
+    "wasm_tests.rs",
+}
 LLVM_TOOLS_INSTALL = "rustup component add llvm-tools-preview"
 
 
@@ -126,6 +137,8 @@ def non_test_cutoff(source_lines: list[str]) -> int:
     the first module declaration guarded by ``#[cfg(test)]`` at
     column 0 (``mod boundary_sweep_tests`` in ``src/lib.rs``); plain
     ``#[cfg(test)]`` attributes elsewhere never declare a module.
+    Production module files without any such declaration have no
+    cutoff (the caller counts the whole file).
     """
     for index, line in enumerate(source_lines):
         if line.strip() != "#[cfg(test)]":
@@ -135,7 +148,7 @@ def non_test_cutoff(source_lines: list[str]) -> int:
             return index + 1
     raise CoverageFailure(
         "no #[cfg(test)] module declaration found; cannot delimit "
-        "non-test code in src/lib.rs"
+        "non-test code in this source file"
     )
 
 
@@ -159,6 +172,20 @@ def parse_lcov(text: str, suffix: str = LIB_RS_NAME) -> dict[int, int]:
             except ValueError:
                 continue
     return counts
+
+
+def parse_lcov_multi(text: str, suffixes: list[str]) -> dict[str, dict[int, int]]:
+    """Source name -> LCOV line map, one ``parse_lcov`` pass per source."""
+    return {suffix: parse_lcov(text, suffix) for suffix in suffixes}
+
+
+def production_source_files(root: Path) -> list[Path]:
+    """Every non-test ``src/*.rs`` file under ``root``, sorted by name."""
+    return sorted(
+        path
+        for path in (root / "src").glob("*.rs")
+        if path.name not in TEST_ONLY_SOURCE_NAMES
+    )
 
 
 def compress_ranges(lines: list[int]) -> list[list[int]]:
@@ -198,6 +225,35 @@ def summarize(counts: dict[int, int], cutoff: int) -> dict:
     }
 
 
+def summarize_sources(
+    per_source: dict[str, dict[int, int]], cutoffs: dict[str, int]
+) -> dict:
+    """Aggregate the per-source summaries of ``summarize`` over all files."""
+    files = {
+        name: summarize(counts, cutoffs[name]) for name, counts in per_source.items()
+    }
+    non_test = {
+        field: sum(summary["non_test_lines"][field] for summary in files.values())
+        for field in ("total", "covered", "uncovered")
+    }
+    whole = {
+        field: sum(summary["whole_file_lines"][field] for summary in files.values())
+        for field in ("total", "covered", "uncovered")
+    }
+    return {
+        "sources": sorted(files),
+        "files": files,
+        "non_test_lines": {
+            **non_test,
+            "percent": round(100.0 * non_test["covered"] / non_test["total"], 2),
+        },
+        "whole_file_lines": {
+            **whole,
+            "percent": round(100.0 * whole["covered"] / whole["total"], 2),
+        },
+    }
+
+
 def expand_ranges(ranges: list[list[int]]) -> set[int]:
     """``[[start, end], ...]`` inclusive ranges -> the covered line set."""
     lines: set[int] = set()
@@ -206,11 +262,18 @@ def expand_ranges(ranges: list[list[int]]) -> set[int]:
     return lines
 
 
-def new_uncovered_lines(current: dict, baseline: dict) -> list[int]:
-    """Non-test lines uncovered now but not recorded in ``baseline``."""
-    baseline_lines = expand_ranges(baseline.get("uncovered_ranges_non_test", []))
-    current_lines = expand_ranges(current.get("uncovered_ranges_non_test", []))
-    return sorted(current_lines - baseline_lines)
+def new_uncovered_lines(current: dict, baseline: dict) -> list[str]:
+    """``source:start[-end]`` ranges uncovered now but not in ``baseline`` (schema 2)."""
+    fresh = []
+    for name, summary in current.get("files", {}).items():
+        recorded = baseline.get("files", {}).get(name, {})
+        uncovered = expand_ranges(summary["uncovered_ranges_non_test"]) - expand_ranges(
+            recorded.get("uncovered_ranges_non_test", [])
+        )
+        for start, end in compress_ranges(sorted(uncovered)):
+            rendered = f"{start}" if start == end else f"{start}-{end}"
+            fresh.append(f"{name}:{rendered}")
+    return sorted(fresh)
 
 
 def _run_checked(
@@ -248,7 +311,7 @@ def _test_binary(stdout: str) -> str:
 
 
 def run_coverage(root: Path, workdir: Path) -> dict:
-    """Run the instrumented native suite and summarise ``src/lib.rs``.
+    """Run the instrumented native suite and summarise ``src/*.rs``.
 
     Returns the baseline-shaped dict (also suitable for
     ``--json-out``); raw artifacts stay in ``workdir``.
@@ -263,7 +326,15 @@ def run_coverage(root: Path, workdir: Path) -> dict:
         )
     llvm_profdata, llvm_cov = find_llvm_tools()
     version = rustc_version()
-    cutoff = non_test_cutoff(lib_rs.read_text().splitlines())
+    sources = production_source_files(root)
+    source_names = [f"src/{path.name}" for path in sources]
+    cutoffs = {}
+    for path, name in zip(sources, source_names, strict=True):
+        source_lines = path.read_text().splitlines()
+        try:
+            cutoffs[name] = non_test_cutoff(source_lines)
+        except CoverageFailure:
+            cutoffs[name] = len(source_lines) + 1
 
     if workdir.exists():
         shutil.rmtree(workdir)
@@ -315,7 +386,7 @@ def run_coverage(root: Path, workdir: Path) -> dict:
             binary,
             f"--instr-profile={merged}",
             "--format=lcov",
-            str(lib_rs),
+            *[str(path) for path in sources],
         ],
         root,
         "llvm-cov export",
@@ -326,13 +397,13 @@ def run_coverage(root: Path, workdir: Path) -> dict:
             f"{(export.stderr or export.stdout).strip()}"
         )
     lcov_path.write_text(export.stdout)
-    counts = parse_lcov(export.stdout)
-    if not counts:
+    per_source = parse_lcov_multi(export.stdout, source_names)
+    if not any(per_source.values()):
         raise CoverageFailure(
-            f"llvm-cov reported no lines for {LIB_RS_NAME}; "
+            f"llvm-cov reported no lines for {', '.join(source_names)}; "
             "check the binary/profile pairing"
         )
-    summary = summarize(counts, cutoff)
+    summary = summarize_sources(per_source, cutoffs)
     print(f"toolchain: {version}")
     print(f"test binary: {binary}")
     print(f"lcov: {lcov_path}")
@@ -340,7 +411,7 @@ def run_coverage(root: Path, workdir: Path) -> dict:
         "schema_version": BASELINE_SCHEMA_VERSION,
         "toolchain": version,
         "command": "python3 verification/coverage_audit.py",
-        "source": LIB_RS_NAME,
+        "source": BASELINE_SOURCE,
         **summary,
     }
 
@@ -388,22 +459,28 @@ def main() -> int:
     non_test = current["non_test_lines"]
     whole = current["whole_file_lines"]
     print(
-        f"non-test {LIB_RS_NAME}: {non_test['covered']}/{non_test['total']} "
+        f"non-test {BASELINE_SOURCE}: {non_test['covered']}/{non_test['total']} "
         f"lines covered ({non_test['percent']}%), "
         f"{non_test['uncovered']} uncovered"
     )
     print(
-        f"whole file (incl. test code): {whole['covered']}/{whole['total']} "
+        f"whole files (incl. test code in production files): "
+        f"{whole['covered']}/{whole['total']} "
         f"lines covered ({whole['percent']}%)"
     )
-    ranges = current["uncovered_ranges_non_test"]
-    if ranges:
-        rendered = ", ".join(
-            f"{start}" if start == end else f"{start}-{end}" for start, end in ranges
-        )
-        print(f"uncovered non-test ranges: {rendered}")
-    else:
-        print("uncovered non-test ranges: none")
+    rendered_parts = []
+    for name in sorted(current.get("files", {})):
+        ranges = current["files"][name]["uncovered_ranges_non_test"]
+        if ranges:
+            rendered = ", ".join(
+                f"{start}" if start == end else f"{start}-{end}"
+                for start, end in ranges
+            )
+            rendered_parts.append(f"{name}: {rendered}")
+    print(
+        "uncovered non-test ranges: "
+        + ("; ".join(rendered_parts) if rendered_parts else "none")
+    )
 
     if args.json_out is not None:
         out = args.json_out if args.json_out.is_absolute() else root / args.json_out
@@ -425,10 +502,7 @@ def main() -> int:
             return 1
         fresh = new_uncovered_lines(current, baseline)
         if fresh:
-            rendered = ", ".join(
-                f"{start}" if start == end else f"{start}-{end}"
-                for start, end in compress_ranges(fresh)
-            )
+            rendered = ", ".join(fresh)
             print(
                 "coverage audit: FAILED: newly uncovered non-test "
                 f"lines vs {compare_path.name}: {rendered}\n"

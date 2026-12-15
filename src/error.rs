@@ -1,0 +1,486 @@
+//! The crate's internal error type: every variant, its stable
+//! machine-readable code, its verbatim human message, and the single
+//! place where an error crosses into JS as a `[CODE] <message>`
+//! string. Split mechanically from the former single-file layout;
+//! behaviour is unchanged.
+
+use std::fmt;
+
+use wasm_bindgen::prelude::JsValue;
+
+/// Error type for the series operations.
+///
+/// Deliberately private: JS and native callers only ever see the
+/// `Result` at the boundary (`Err(JsValue)` carrying this message), so
+/// the internal representation can change without breaking the API.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SeriesError {
+    /// Input slice/vector was empty.
+    EmptyInput,
+    /// Timestamps and values had different lengths.
+    LengthMismatch { timestamps: usize, values: usize },
+    /// A value was NaN or infinite.
+    NonFiniteValue { index: usize },
+    /// A computed result overflowed to a non-finite value.
+    NonFiniteResult,
+    /// A timestamp repeated its predecessor (also covers the all-equal
+    /// case: the second sample is the first duplicate).
+    DuplicateTimestamp { index: usize, timestamp_ms: i64 },
+    /// A timestamp was earlier than its predecessor.
+    UnsortedTimestamp {
+        index: usize,
+        previous_ms: i64,
+        current_ms: i64,
+    },
+    /// Placeholder-summary `&str` option was not recognised.
+    UnknownOption(String),
+    /// Downsample aggregation `&str` was not recognised.
+    UnknownAggregation(String),
+    /// Window bound start was not before the (exclusive) end.
+    InvalidWindow { start_ms: i64, end_ms: i64 },
+    /// Downsample bucket width was zero or negative.
+    InvalidBucketWidth { bucket_ms: i64 },
+    /// Upsample grid step was zero or negative.
+    InvalidStep { step_ms: i64 },
+    /// Upsample `max_gap_ms` was negative.
+    InvalidMaxGap { max_gap_ms: i64 },
+    /// Rolling window length was zero or negative.
+    InvalidRollingWindow { window_ms: i64 },
+    /// Gap-count threshold was negative.
+    InvalidGapThreshold { threshold_ms: i64 },
+    /// A half-open window/bucket contained no samples, so a mean/min/max
+    /// style aggregate over it is undefined (never reported as NaN).
+    EmptyWindow { start_ms: i64, end_ms: i64 },
+    /// Downsample bucket `index` contained no samples.
+    EmptyBucket {
+        index: usize,
+        start_ms: i64,
+        end_ms: i64,
+    },
+    /// An upsample grid point lay outside `[first_ms, last_ms]`; the
+    /// contract is no extrapolation, so this is an error, not a guess.
+    GridPointOutOfRange {
+        timestamp_ms: i64,
+        first_ms: i64,
+        last_ms: i64,
+    },
+    /// Interpolation would have to bridge the gap before sample `index`,
+    /// which is larger than the caller explicitly allowed.
+    GapTooLarge {
+        index: usize,
+        gap_ms: i128,
+        max_gap_ms: i64,
+    },
+    /// A mean-like divisor was zero (guarded; division never happens).
+    ZeroDivisor,
+    /// Two bracketing timestamps were equal (defensive; validated series
+    /// have strictly increasing timestamps, so this cannot be reached
+    /// through the public boundary today).
+    ZeroDuration,
+    /// Checked `i64` arithmetic overflowed (e.g. a gap wider than the
+    /// `i64` return type can represent). Never silently wrapped.
+    ArithmeticOverflow,
+    /// A resampling grid/bucket count exceeded the safety cap.
+    TooManyPoints { count: u128, limit: usize },
+    /// A count did not fit in the `u32` returned to JS (checked, never
+    /// silently truncated).
+    CountOutOfRange { count: usize },
+    /// ADF regression `&str` was not recognised.
+    UnknownRegression(String),
+    /// Seasonal-decomposition model `&str` was not recognised.
+    UnknownSeasonalModel(String),
+    /// The series is constant, so a variance-normalised statistic
+    /// (skew/kurtosis, ACF/PACF, ADF) is undefined. SciPy/statsmodels
+    /// return NaN here; this contract errors instead (see
+    /// `docs/data-contract.md`).
+    ZeroVariance,
+    /// A lag exceeded the largest lag defined for this series/operation.
+    LagTooLarge { max_lag: u32, max_allowed: i64 },
+    /// Seasonal period was < 2 or the series holds fewer than two whole
+    /// cycles (`observations < 2 * period`).
+    InvalidPeriod { period: u32, observations: usize },
+    /// Too few regression observations for the parameter count
+    /// (non-positive residual degrees of freedom).
+    InsufficientObservations {
+        observations: usize,
+        parameters: usize,
+    },
+    /// A least-squares/Levinson system was exactly singular (zero pivot).
+    /// statsmodels falls back to a pseudo-inverse; this contract errors.
+    SingularDesign,
+    /// The ADF regression fit perfectly (zero residual variance), so the
+    /// t-statistic would be a division by a zero standard error.
+    ZeroResidualVariance,
+    /// A multiplicative decomposition met a zero/negative value.
+    NonPositiveValue { index: usize },
+    /// An ADF design matrix exceeded the safety cap on entries.
+    DesignTooLarge { entries: u128, limit: usize },
+    /// A feature/differencing lag was zero.
+    InvalidLag { lag: u32 },
+    /// Feature-selection method `&str` was not recognised.
+    UnknownSelectionMethod(String),
+    /// Flat feature matrix shape did not match rows x features.
+    InvalidFeatureShape {
+        entries: usize,
+        rows: usize,
+        n_features: u32,
+    },
+    /// Too few samples for the requested statistic.
+    InsufficientSamples { required: usize, actual: usize },
+    /// A feature matrix exceeded the safety cap on entries.
+    TooManyFeatures { count: u128, limit: usize },
+    /// Forecast horizon was zero.
+    InvalidHorizon { horizon: u32 },
+    /// Forecast horizon exceeded the safety cap on forecast points.
+    TooManyForecasts { horizon: u32, limit: usize },
+    /// AR order was zero (an AR(p) forecast here has p >= 1).
+    InvalidOrder { order: u32 },
+    /// Seasonal-naive period was zero or left no fitted observation
+    /// (period must be at least 1 and less than the observation count).
+    InvalidForecastPeriod { period: u32, observations: usize },
+    /// A training actual value in the metric window was zero, so MAPE
+    /// (a mean of |error / actual| terms) is undefined at that index.
+    ZeroActualValue { index: usize },
+    /// A deterministic work budget for a super-linear export was
+    /// exceeded (FFT input size, rolling window samples,
+    /// autocorrelation pair visits / PACF Levinson visits, seasonal
+    /// filter visits, ADF/AR QR work, mutual-information pair
+    /// visits, or smoother-fit objective visits). Checked before
+    /// the heavy computation so an oversized call fails fast with
+    /// a catchable error instead of freezing the synchronous WASM
+    /// call; `work` is in the operation's documented work units
+    /// (see `docs/api-reference.md`).
+    TooMuchWork {
+        operation: &'static str,
+        work: u128,
+        limit: usize,
+    },
+}
+
+impl fmt::Display for SeriesError {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive match rendering every SeriesError variant; splitting it would scatter the variant-to-message mapping without adding reuse"
+    )]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyInput => write!(f, "empty input: at least one sample is required"),
+            Self::LengthMismatch { timestamps, values } => write!(
+                f,
+                "length mismatch: {timestamps} timestamps for {values} values"
+            ),
+            Self::NonFiniteValue { index } => {
+                write!(f, "non-finite value at index {index}")
+            }
+            Self::NonFiniteResult => write!(f, "non-finite result: sum overflowed"),
+            Self::DuplicateTimestamp {
+                index,
+                timestamp_ms,
+            } => write!(
+                f,
+                "duplicate timestamp {timestamp_ms} at index {index}: timestamps must be \
+                 unique; deduplicate explicitly before calling"
+            ),
+            Self::UnsortedTimestamp {
+                index,
+                previous_ms,
+                current_ms,
+            } => write!(
+                f,
+                "timestamps must be strictly increasing (decrease at index {index}: \
+                 {previous_ms} -> {current_ms}); sort explicitly before calling"
+            ),
+            Self::UnknownOption(option) => write!(
+                f,
+                "unknown option {option:?}: expected \"\", \"summary\" or \"mean\""
+            ),
+            Self::UnknownAggregation(option) => write!(
+                f,
+                "unknown aggregation {option:?}: expected \"mean\", \"sum\", \"min\", \
+                 \"max\" or \"count\""
+            ),
+            Self::InvalidWindow { start_ms, end_ms } => write!(
+                f,
+                "invalid window [{start_ms}, {end_ms}): start must be before end"
+            ),
+            Self::InvalidBucketWidth { bucket_ms } => write!(
+                f,
+                "invalid bucket width {bucket_ms}: bucket_ms must be positive"
+            ),
+            Self::InvalidStep { step_ms } => {
+                write!(f, "invalid grid step {step_ms}: step_ms must be positive")
+            }
+            Self::InvalidMaxGap { max_gap_ms } => write!(
+                f,
+                "invalid max_gap_ms {max_gap_ms}: max_gap_ms must not be negative"
+            ),
+            Self::InvalidRollingWindow { window_ms } => write!(
+                f,
+                "invalid rolling window {window_ms}: window_ms must be positive"
+            ),
+            Self::InvalidGapThreshold { threshold_ms } => write!(
+                f,
+                "invalid gap threshold {threshold_ms}: threshold_ms must not be negative"
+            ),
+            Self::EmptyWindow { start_ms, end_ms } => write!(
+                f,
+                "empty window [{start_ms}, {end_ms}): no samples, aggregate is undefined"
+            ),
+            Self::EmptyBucket {
+                index,
+                start_ms,
+                end_ms,
+            } => write!(
+                f,
+                "empty bucket {index} [{start_ms}, {end_ms}): no samples in bucket"
+            ),
+            Self::GridPointOutOfRange {
+                timestamp_ms,
+                first_ms,
+                last_ms,
+            } => write!(
+                f,
+                "grid point {timestamp_ms} is outside the observed range \
+                 [{first_ms}, {last_ms}]: extrapolation is not supported"
+            ),
+            Self::GapTooLarge {
+                index,
+                gap_ms,
+                max_gap_ms,
+            } => write!(
+                f,
+                "gap of {gap_ms} ms before index {index} exceeds max_gap_ms \
+                 {max_gap_ms}: refusing to interpolate across a large gap"
+            ),
+            Self::ZeroDivisor => {
+                write!(
+                    f,
+                    "division by zero: aggregate over zero samples is undefined"
+                )
+            }
+            Self::ZeroDuration => {
+                write!(f, "zero duration: bracketing timestamps are equal")
+            }
+            Self::ArithmeticOverflow => {
+                write!(f, "arithmetic overflow: result does not fit in i64")
+            }
+            Self::TooManyPoints { count, limit } => write!(
+                f,
+                "too many resampled points: {count} requested, limit is {limit}"
+            ),
+            Self::CountOutOfRange { count } => {
+                write!(f, "count {count} does not fit in u32")
+            }
+            Self::UnknownRegression(option) => write!(
+                f,
+                "unknown regression {option:?}: expected \"c\", \"ct\", \"ctt\" or \"n\""
+            ),
+            Self::UnknownSeasonalModel(option) => write!(
+                f,
+                "unknown seasonal model {option:?}: expected \"additive\" or \
+                 \"multiplicative\""
+            ),
+            Self::ZeroVariance => write!(
+                f,
+                "zero variance: series is constant, so the statistic is undefined \
+                 (libraries return NaN here; this contract errors instead)"
+            ),
+            Self::LagTooLarge {
+                max_lag,
+                max_allowed,
+            } => write!(
+                f,
+                "lag {max_lag} exceeds the maximum allowed lag {max_allowed} \
+                 for this series"
+            ),
+            Self::InvalidPeriod {
+                period,
+                observations,
+            } => write!(
+                f,
+                "invalid period {period} for {observations} observations: \
+                 period must be at least 2 and the series must hold at least \
+                 two complete cycles"
+            ),
+            Self::InsufficientObservations {
+                observations,
+                parameters,
+            } => write!(
+                f,
+                "insufficient observations: {observations} regression \
+                 observations for {parameters} parameters"
+            ),
+            Self::SingularDesign => write!(
+                f,
+                "singular design: regression system has a zero pivot \
+                 (collinear regressors)"
+            ),
+            Self::ZeroResidualVariance => write!(
+                f,
+                "zero residual variance: regression fits perfectly, so the \
+                 test statistic is undefined"
+            ),
+            Self::NonPositiveValue { index } => write!(
+                f,
+                "non-positive value at index {index}: multiplicative \
+                 seasonality requires strictly positive values"
+            ),
+            Self::DesignTooLarge { entries, limit } => write!(
+                f,
+                "design too large: {entries} entries requested, limit is {limit}"
+            ),
+            Self::InvalidLag { lag } => {
+                write!(f, "invalid lag {lag}: lag must be at least 1 observation")
+            }
+            Self::UnknownSelectionMethod(method) => write!(
+                f,
+                "unknown selection method {method:?}: expected \"pearson\", \
+                 \"spearman\", \"f_regression\" or \"mutual_info\""
+            ),
+            Self::InvalidFeatureShape {
+                entries,
+                rows,
+                n_features,
+            } => write!(
+                f,
+                "invalid feature matrix shape: {entries} entries for {rows} \
+                 rows x {n_features} features (row-major)"
+            ),
+            Self::InsufficientSamples { required, actual } => write!(
+                f,
+                "insufficient samples: {actual} provided, at least {required} required"
+            ),
+            Self::TooManyFeatures { count, limit } => write!(
+                f,
+                "too many feature entries: {count} requested, limit is {limit}"
+            ),
+            Self::InvalidHorizon { horizon } => write!(
+                f,
+                "invalid horizon {horizon}: horizon must be at least 1 forecast step"
+            ),
+            Self::TooManyForecasts { horizon, limit } => write!(
+                f,
+                "too many forecast points: {horizon} requested, limit is {limit}"
+            ),
+            Self::InvalidOrder { order } => {
+                write!(f, "invalid AR order {order}: order must be at least 1 lag")
+            }
+            Self::InvalidForecastPeriod {
+                period,
+                observations,
+            } => write!(
+                f,
+                "invalid seasonal-naive period {period} for {observations} \
+                 observations: period must be at least 1 and less than the \
+                 observation count"
+            ),
+            Self::ZeroActualValue { index } => write!(
+                f,
+                "zero actual value at index {index}: MAPE is undefined for a \
+                 zero actual (training metrics are an error, never NaN)"
+            ),
+            Self::TooMuchWork {
+                operation,
+                work,
+                limit,
+            } => write!(
+                f,
+                "too much work for {operation}: {work} work units requested, \
+                 limit is {limit}; reduce the input size (split or \
+                 downsample the series) before calling"
+            ),
+        }
+    }
+}
+
+impl SeriesError {
+    /// Stable, machine-readable code for this error variant.
+    ///
+    /// One code per variant, defined here as the single source of truth
+    /// and never changed or reused for a different meaning (a new
+    /// variant gets a new code). JS callers branch on this code —
+    /// e.g. `TOO_MUCH_WORK` (reduce/split the input and retry) versus
+    /// the fixable-input codes (do not retry unchanged) — instead of
+    /// substring-matching the human message. The full
+    /// variant → code → meaning/remediation table is in
+    /// `docs/api-reference.md` §1.1.
+    pub(crate) const fn code(&self) -> &'static str {
+        match self {
+            Self::EmptyInput => "EMPTY_INPUT",
+            Self::LengthMismatch { .. } => "LENGTH_MISMATCH",
+            Self::NonFiniteValue { .. } => "NON_FINITE_VALUE",
+            Self::NonFiniteResult => "NON_FINITE_RESULT",
+            Self::DuplicateTimestamp { .. } => "DUPLICATE_TIMESTAMP",
+            Self::UnsortedTimestamp { .. } => "UNSORTED_TIMESTAMP",
+            Self::UnknownOption(_) => "UNKNOWN_OPTION",
+            Self::UnknownAggregation(_) => "UNKNOWN_AGGREGATION",
+            Self::InvalidWindow { .. } => "INVALID_WINDOW",
+            Self::InvalidBucketWidth { .. } => "INVALID_BUCKET_WIDTH",
+            Self::InvalidStep { .. } => "INVALID_STEP",
+            Self::InvalidMaxGap { .. } => "INVALID_MAX_GAP",
+            Self::InvalidRollingWindow { .. } => "INVALID_ROLLING_WINDOW",
+            Self::InvalidGapThreshold { .. } => "INVALID_GAP_THRESHOLD",
+            Self::EmptyWindow { .. } => "EMPTY_WINDOW",
+            Self::EmptyBucket { .. } => "EMPTY_BUCKET",
+            Self::GridPointOutOfRange { .. } => "GRID_POINT_OUT_OF_RANGE",
+            Self::GapTooLarge { .. } => "GAP_TOO_LARGE",
+            Self::ZeroDivisor => "ZERO_DIVISOR",
+            Self::ZeroDuration => "ZERO_DURATION",
+            Self::ArithmeticOverflow => "ARITHMETIC_OVERFLOW",
+            Self::TooManyPoints { .. } => "TOO_MANY_POINTS",
+            Self::CountOutOfRange { .. } => "COUNT_OUT_OF_RANGE",
+            Self::UnknownRegression(_) => "UNKNOWN_REGRESSION",
+            Self::UnknownSeasonalModel(_) => "UNKNOWN_SEASONAL_MODEL",
+            Self::ZeroVariance => "ZERO_VARIANCE",
+            Self::LagTooLarge { .. } => "LAG_TOO_LARGE",
+            Self::InvalidPeriod { .. } => "INVALID_PERIOD",
+            Self::InsufficientObservations { .. } => "INSUFFICIENT_OBSERVATIONS",
+            Self::SingularDesign => "SINGULAR_DESIGN",
+            Self::ZeroResidualVariance => "ZERO_RESIDUAL_VARIANCE",
+            Self::NonPositiveValue { .. } => "NON_POSITIVE_VALUE",
+            Self::DesignTooLarge { .. } => "DESIGN_TOO_LARGE",
+            Self::InvalidLag { .. } => "INVALID_LAG",
+            Self::UnknownSelectionMethod(_) => "UNKNOWN_SELECTION_METHOD",
+            Self::InvalidFeatureShape { .. } => "INVALID_FEATURE_SHAPE",
+            Self::InsufficientSamples { .. } => "INSUFFICIENT_SAMPLES",
+            Self::TooManyFeatures { .. } => "TOO_MANY_FEATURES",
+            Self::InvalidHorizon { .. } => "INVALID_HORIZON",
+            Self::TooManyForecasts { .. } => "TOO_MANY_FORECASTS",
+            Self::InvalidOrder { .. } => "INVALID_ORDER",
+            Self::InvalidForecastPeriod { .. } => "INVALID_FORECAST_PERIOD",
+            Self::ZeroActualValue { .. } => "ZERO_ACTUAL_VALUE",
+            Self::TooMuchWork { .. } => "TOO_MUCH_WORK",
+        }
+    }
+
+    /// The message thrown to JS: `[CODE] ` followed by the `Display`
+    /// message verbatim.
+    ///
+    /// The human message is preserved exactly as a substring (after
+    /// the prefix), so existing substring/`RegExp` matching on the
+    /// message keeps working; only the leading `[CODE] ` is new. JS
+    /// parses the code from the prefix (`/^\[([A-Z_]+)\] /`) and
+    /// branches on it without touching the prose. A documented prefix
+    /// was chosen over a `js_sys::Error` carrying a `code` property
+    /// because it keeps the thrown value a plain string (the shape
+    /// every existing JS caller already catches and stringifies) and
+    /// adds no `js-sys` runtime dependency — `wasm-bindgen` remains
+    /// the only runtime dependency.
+    pub(crate) fn boundary_message(&self) -> String {
+        format!("[{}] {}", self.code(), self)
+    }
+}
+
+impl std::error::Error for SeriesError {}
+
+/// Map an internal error to the JS value thrown at the boundary.
+///
+/// This is the single place where internal errors cross into JS, so no
+/// boundary function needs to format (or panic on) its own errors.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the owned error is consumed by map_err at every boundary call site; taking a reference would force a closure at each site and save no clone"
+)]
+pub(crate) fn to_js_value(error: SeriesError) -> JsValue {
+    JsValue::from_str(&error.boundary_message())
+}

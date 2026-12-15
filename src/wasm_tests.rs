@@ -1,0 +1,477 @@
+use std::fmt;
+use wasm_bindgen_test::wasm_bindgen_test;
+
+use super::*;
+use crate::error::*;
+use crate::features::*;
+use crate::forecast::*;
+use crate::resampling::*;
+use crate::stats::*;
+
+#[wasm_bindgen_test]
+fn crate_version_is_exposed_to_wasm() {
+    assert_eq!(crate_version(), env!("CARGO_PKG_VERSION"));
+}
+
+#[wasm_bindgen_test]
+fn placeholder_summary_end_to_end() {
+    let timestamps = [1_700_000_000_000_i64, 1_700_000_001_000, 1_700_000_002_000];
+    let values = [1.0, 2.0, 3.0];
+    let summary = placeholder_summary(&timestamps, &values, "summary")
+        .unwrap_or_else(|err| panic!("expected Ok summary, got {err:?}"));
+    assert_eq!(
+        summary,
+        "count=3;start_ms=1700000000000;end_ms=1700000002000;\
+         mean=2.000000;min=1.000000;max=3.000000"
+    );
+    let mean = placeholder_summary(&timestamps, &values, "mean")
+        .unwrap_or_else(|err| panic!("expected Ok mean, got {err:?}"));
+    assert_eq!(mean, "mean=2.000000");
+    let default = placeholder_summary(&timestamps, &values, "")
+        .unwrap_or_else(|err| panic!("expected Ok default, got {err:?}"));
+    assert_eq!(default, summary);
+}
+
+#[wasm_bindgen_test]
+fn placeholder_summary_errors_are_returned_not_thrown_panics() {
+    // Each failure must come back as Err(JsValue), so a JS caller can
+    // catch it and keep running (verified in the Node example).
+    for (timestamps, values, options) in [
+        (&[][..], &[1.0][..], "summary"),
+        (&[1_i64, 2][..], &[1.0][..], "summary"),
+        (&[1_i64, 1][..], &[1.0, 2.0][..], "summary"),
+        (&[1_i64, 2][..], &[1.0, f64::NAN][..], "summary"),
+        (&[1_i64, 2][..], &[1.0, 2.0][..], "median"),
+    ] {
+        let error = placeholder_summary(timestamps, values, options).unwrap_err();
+        assert!(error.as_string().is_some(), "error should be a message");
+    }
+}
+
+#[wasm_bindgen_test]
+fn boundary_errors_carry_stable_codes() {
+    // The thrown JS value is `[CODE] <message>`: the code is the
+    // stable branchable prefix, the prose follows verbatim.
+    let empty = placeholder_summary(&[], &[], "summary")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert_eq!(
+        empty,
+        "[EMPTY_INPUT] empty input: at least one sample is required"
+    );
+    let duplicate = rolling_mean_series(&[1_000, 1_000], &[1.0, 2.0], 1_000)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        duplicate.starts_with("[DUPLICATE_TIMESTAMP] duplicate timestamp 1000"),
+        "unexpected duplicate-timestamp error: {duplicate}"
+    );
+    let constant = descriptive_stats_series(&[0, 1_000, 2_000], &[5.0, 5.0, 5.0])
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        constant.starts_with("[ZERO_VARIANCE] zero variance"),
+        "unexpected zero-variance error: {constant}"
+    );
+}
+
+#[wasm_bindgen_test]
+fn placeholder_mean_accepts_owned_vec() {
+    assert_eq!(placeholder_mean(vec![1.0, 2.0, 3.0, 4.0]), Ok(2.5));
+    assert!(placeholder_mean(Vec::new()).is_err());
+    assert!(placeholder_mean(vec![f64::INFINITY]).is_err());
+}
+
+#[wasm_bindgen_test]
+fn placeholder_count_in_window_is_half_open() {
+    let timestamps = [0_i64, 1_000, 2_000, 3_000];
+    assert_eq!(
+        placeholder_count_in_window(&timestamps, 1_000, 3_000),
+        Ok(2)
+    );
+    assert!(placeholder_count_in_window(&timestamps, 3_000, 3_000).is_err());
+    assert!(placeholder_count_in_window(&[], 0, 1).is_err());
+}
+
+#[wasm_bindgen_test]
+fn data_contract_exports_end_to_end() {
+    let timestamps = [0_i64, 1_000, 2_000, 10_000];
+    let values = [1.0, 2.0, 3.0, 4.0];
+    assert_eq!(largest_gap_ms(&timestamps), Ok(8_000));
+    assert_eq!(count_gaps_over_ms(&timestamps, 1_000), Ok(1));
+    assert_eq!(
+        rolling_mean_series(&timestamps, &values, 2_000),
+        Ok(vec![1.0, 1.5, 2.5, 4.0])
+    );
+    // Buckets [0,1000), [1000,2000), [2000,3000) over the dense part.
+    assert_eq!(
+        downsample_series(&timestamps, &values, 0, 3_000, 1_000, "mean"),
+        Ok(vec![1.0, 2.0, 3.0])
+    );
+    // Explicit interpolation between the first two samples only.
+    assert_eq!(
+        upsample_series_linear(&[0, 2_000], &[0.0, 4.0], 0, 2_001, 1_000, 2_000),
+        Ok(vec![0.0, 2.0, 4.0])
+    );
+}
+
+#[wasm_bindgen_test]
+fn data_contract_errors_are_returned_not_panics() {
+    let timestamps = [0_i64, 1_000, 3_000];
+    let values = [1.0, 2.0, 4.0];
+    for error in [
+        largest_gap_ms(&[]).unwrap_err(),
+        largest_gap_ms(&[1, 1]).unwrap_err(),
+        count_gaps_over_ms(&timestamps, -1).unwrap_err(),
+        rolling_mean_series(&timestamps, &values, 0).unwrap_err(),
+        // Empty bucket [1000, 2000) is inside this range? No:
+        // samples at 1000 fill it; use a range with an empty bucket.
+        downsample_series(&[0, 3_000], &[1.0, 4.0], 0, 4_000, 1_000, "mean").unwrap_err(),
+        downsample_series(&timestamps, &values, 0, 3_000, 1_000, "").unwrap_err(),
+        downsample_series(&timestamps, &values, 0, 3_000, 0, "mean").unwrap_err(),
+        // Extrapolation before the first sample.
+        upsample_series_linear(&timestamps, &values, -1_000, 1_000, 500, 5_000).unwrap_err(),
+        // Bridging the 2000 ms gap with max_gap_ms = 1000.
+        upsample_series_linear(&timestamps, &values, 1_000, 3_001, 1_000, 1_000).unwrap_err(),
+    ] {
+        assert!(error.as_string().is_some(), "error should be a message");
+    }
+}
+
+#[wasm_bindgen_test]
+fn analytics_exports_end_to_end() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    // [count, sum, min, max, mean, std, skew, kurtosis_excess];
+    // for 1..=10 skew is 0 by symmetry.
+    let stats = descriptive_stats_series(&timestamps, &values)
+        .unwrap_or_else(|err| panic!("descriptive stats failed: {err:?}"));
+    assert_eq!(&stats[..5], &[10.0, 55.0, 1.0, 10.0, 5.5]);
+    assert!(stats[5].is_finite() && stats[6].abs() < 1e-12 && stats[7].is_finite());
+    assert_eq!(
+        rolling_std_series(&timestamps[..4], &values[..4], 2_000),
+        Ok(vec![0.0, 0.5, 0.5, 0.5])
+    );
+    let acf = autocorrelation_series(&timestamps, &values, 2)
+        .unwrap_or_else(|err| panic!("acf failed: {err:?}"));
+    assert_eq!(acf[0], 1.0);
+    assert!((acf[1] - 0.7).abs() < 1e-12);
+    let pacf = partial_autocorrelation_series(&timestamps, &values, 1)
+        .unwrap_or_else(|err| panic!("pacf failed: {err:?}"));
+    assert!((pacf[1] - 0.777_777_777_777_777_8).abs() < 1e-12);
+    // (1..=10 is an arithmetic progression: a perfect ADF fit, so
+    // use a zig-zag series here instead.)
+    let adf_values = [2.0, 3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0];
+    let adf = augmented_dickey_fuller_series(&timestamps, &adf_values, 0, "c")
+        .unwrap_or_else(|err| panic!("adf failed: {err:?}"));
+    assert_eq!(adf.len(), 5);
+    assert!(adf.iter().all(|v| v.is_finite()));
+    assert!(adf[1] >= 0.0 && adf[1] <= 1.0, "p-value in [0, 1]");
+    // Flat layout: [seasonal (16), trend (12), resid (12)].
+    let seasonal_values = [
+        12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0, 17.0,
+        21.0,
+    ];
+    let seasonal_timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let decomposed =
+        seasonal_decompose_series(&seasonal_timestamps, &seasonal_values, 4, "additive")
+            .unwrap_or_else(|err| panic!("seasonal decompose failed: {err:?}"));
+    assert_eq!(decomposed.len(), 16 + 12 + 12);
+    assert_eq!(decomposed[16], 14.875);
+    assert!(decomposed.iter().all(|v| v.is_finite()));
+}
+
+#[wasm_bindgen_test]
+fn analytics_errors_are_returned_not_panics() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    let constant = [5.0_f64; 10];
+    for error in [
+        descriptive_stats_series(&timestamps, &constant).unwrap_err(),
+        rolling_std_series(&timestamps, &values, 0).unwrap_err(),
+        autocorrelation_series(&timestamps, &values, 10).unwrap_err(),
+        autocorrelation_series(&timestamps, &constant, 1).unwrap_err(),
+        partial_autocorrelation_series(&timestamps, &values, 6).unwrap_err(),
+        augmented_dickey_fuller_series(&timestamps, &values, 0, "C").unwrap_err(),
+        augmented_dickey_fuller_series(&timestamps, &values, 4, "c").unwrap_err(),
+        seasonal_decompose_series(&timestamps, &values, 6, "additive").unwrap_err(),
+        seasonal_decompose_series(&timestamps, &values, 2, "geometric").unwrap_err(),
+    ] {
+        assert!(error.as_string().is_some(), "error should be a message");
+    }
+    // Multiplicative decomposition of a zero-containing series
+    // must error (the constant series above is positive, so it is
+    // not used for this check).
+    let mut with_zero = values.clone();
+    with_zero[3] = 0.0;
+    assert!(seasonal_decompose_series(&timestamps, &with_zero, 2, "multiplicative").is_err());
+    assert_eq!(
+        autocorrelation_series(&timestamps, &values, 0),
+        Ok(vec![1.0])
+    );
+}
+
+#[wasm_bindgen_test]
+fn feature_exports_end_to_end() {
+    let timestamps = [0_i64, 1_000, 2_000, 3_000];
+    let values = [10.0, 20.0, 30.0, 40.0];
+    assert_eq!(
+        lag_features_series(&timestamps, &values, 2),
+        Ok(vec![20.0, 10.0, 30.0, 20.0])
+    );
+    assert_eq!(
+        differenced_series(&timestamps, &values, 1),
+        Ok(vec![10.0, 10.0, 10.0])
+    );
+    // First rolling row is its anchor alone: [x, 0, x, x, x, 0, 0].
+    let rolling = rolling_features_series(&timestamps, &values, 2_000)
+        .unwrap_or_else(|err| panic!("rolling features failed: {err:?}"));
+    assert_eq!(rolling.len(), 28);
+    assert_eq!(&rolling[..7], &[10.0, 0.0, 10.0, 10.0, 10.0, 0.0, 0.0]);
+    // Period-4 cosine: [period, power, bin, frequency] = [4, 64, 4, 0.25].
+    let cos_ts: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let mut cosine = Vec::with_capacity(16);
+    for _ in 0..4 {
+        cosine.extend([1.0, 0.0, -1.0, 0.0]);
+    }
+    let dominant = dominant_fft_series(&cos_ts, &cosine)
+        .unwrap_or_else(|err| panic!("dominant fft failed: {err:?}"));
+    assert_eq!(dominant[0], 4.0);
+    assert!((dominant[1] - 64.0).abs() < 1e-9);
+    assert_eq!(dominant[2], 4.0);
+    assert_eq!(dominant[3], 0.25);
+    // Selection: [scores (3), ranking (3)] flat layout.
+    let features = [
+        1.1, 6.2, 2.0, 2.0, 4.9, 5.0, 2.9, 4.1, 1.0, 4.2, 2.8, 6.0, 4.8, 2.1, 3.0, 6.1, 0.9, 4.0,
+    ];
+    let target = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let selection = feature_selection_series(&features, &target, 3, "pearson")
+        .unwrap_or_else(|err| panic!("feature selection failed: {err:?}"));
+    assert_eq!(selection.len(), 6);
+    assert!((selection[0] - 0.996_902_831_533_563_5).abs() < 1e-12);
+    assert_eq!(&selection[3..], &[1.0, 0.0, 2.0]);
+}
+
+#[wasm_bindgen_test]
+fn prediction_exports_end_to_end() {
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=16).map(f64::from).collect();
+    // Flat layout everywhere: [forecasts (horizon), mae, rmse, mape].
+    let naive = seasonal_naive_forecast_series(&timestamps[..12], &values[..12], 4, 3)
+        .unwrap_or_else(|err| panic!("seasonal naive failed: {err:?}"));
+    assert_eq!(&naive[..3], &[9.0, 10.0, 11.0]);
+    assert_eq!(naive.len(), 3 + 3);
+    let ses = simple_exponential_smoothing_forecast_series(&timestamps[..8], &values[..8], 2)
+        .unwrap_or_else(|err| panic!("ses failed: {err:?}"));
+    assert_eq!(ses.len(), 2 + 3);
+    assert!(ses.iter().all(|v| v.is_finite()));
+    let holt = holt_forecast_series(&timestamps[..12], &values[..12], 3)
+        .unwrap_or_else(|err| panic!("holt failed: {err:?}"));
+    assert!((holt[0] - 13.0).abs() < 1e-6, "holt forecast: {}", holt[0]);
+    assert_eq!(holt.len(), 3 + 3);
+    let seasonal = [-3.0, -1.0, 1.0, 3.0];
+    let hw_values: Vec<f64> = (0..16).map(|t| 20.0 + t as f64 + seasonal[t % 4]).collect();
+    let hw = holt_winters_forecast_series(&timestamps, &hw_values, 4, 2, "additive")
+        .unwrap_or_else(|err| panic!("holt-winters failed: {err:?}"));
+    assert!((hw[0] - 33.0).abs() < 1e-6, "hw forecast: {}", hw[0]);
+    let ar = ar_forecast_series(
+        &timestamps[..10],
+        &[3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0],
+        2,
+        2,
+    )
+    .unwrap_or_else(|err| panic!("ar failed: {err:?}"));
+    assert!(
+        (ar[0] - 12.152_380_952_380_953).abs() < 1e-9,
+        "ar forecast: {}",
+        ar[0]
+    );
+    assert_eq!(ar.len(), 2 + 3);
+}
+
+#[wasm_bindgen_test]
+fn prediction_errors_are_returned_not_panics() {
+    let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=8).map(f64::from).collect();
+    for error in [
+        seasonal_naive_forecast_series(&timestamps, &values, 0, 1).unwrap_err(),
+        seasonal_naive_forecast_series(&timestamps, &values, 2, 0).unwrap_err(),
+        simple_exponential_smoothing_forecast_series(&timestamps[..1], &values[..1], 1)
+            .unwrap_err(),
+        holt_forecast_series(&timestamps, &values, 0).unwrap_err(),
+        holt_winters_forecast_series(&timestamps, &values, 9, 1, "additive").unwrap_err(),
+        holt_winters_forecast_series(&timestamps, &values, 2, 1, "geometric").unwrap_err(),
+        ar_forecast_series(&timestamps, &values, 0, 1).unwrap_err(),
+        ar_forecast_series(&timestamps, &values, 2, 0).unwrap_err(),
+    ] {
+        assert!(error.as_string().is_some(), "error should be a message");
+    }
+    let mut with_zero = values.clone();
+    with_zero[2] = 0.0;
+    assert!(holt_winters_forecast_series(&timestamps, &with_zero, 2, 1, "multiplicative").is_err());
+    // Regression: order = u32::MAX overflowed `order + 1` in a
+    // 32-bit `usize` on this target and surfaced as a misleading
+    // ArithmeticOverflow; it must be the same domain error as
+    // every smaller oversized order (and as on 64-bit native).
+    let error = ar_forecast_series(&timestamps, &values, u32::MAX, 1).unwrap_err();
+    let message = error
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        message.starts_with("[INSUFFICIENT_OBSERVATIONS] insufficient observations"),
+        "unexpected AR oversized-order error: {message}"
+    );
+}
+
+#[wasm_bindgen_test]
+fn feature_errors_are_returned_not_panics() {
+    let timestamps = [0_i64, 1_000, 2_000];
+    let values = [1.0, 2.0, 3.0];
+    for error in [
+        lag_features_series(&timestamps, &values, 0).unwrap_err(),
+        lag_features_series(&timestamps, &values, 3).unwrap_err(),
+        differenced_series(&timestamps, &values, 0).unwrap_err(),
+        rolling_features_series(&timestamps, &values, 0).unwrap_err(),
+        dominant_fft_series(&timestamps, &[5.0, 5.0, 5.0]).unwrap_err(),
+        feature_selection_series(&[1.0, 2.0], &values, 1, "kendall").unwrap_err(),
+        feature_selection_series(&[1.0, 2.0], &values, 2, "pearson").unwrap_err(),
+    ] {
+        assert!(error.as_string().is_some(), "error should be a message");
+    }
+}
+
+/// Local scale/timing report for the quadratic-cost exports.
+///
+/// Ignored by default (owner non-goal: no CI bench service); run
+/// manually with `cargo test --release --locked scale_timing_report
+/// -- --ignored --nocapture` and read the printed timings. The
+/// documented limits in `docs/api-reference.md` are calibrated
+/// from this report, so re-run it after changing a budget.
+#[test]
+#[ignore = "local scale timing report; run manually with --ignored --nocapture"]
+fn scale_timing_report() {
+    use std::time::Instant;
+
+    fn series(n: usize) -> (Vec<i64>, Vec<f64>) {
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..n)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let t = i as f64;
+                10.0 + (t * 0.017).sin() + ((i % 97) as f64) * 0.01 + (i % 7) as f64 * 0.001
+            })
+            .collect();
+        (timestamps, values)
+    }
+    fn report<T: fmt::Debug>(label: &str, run: impl FnOnce() -> Result<T, SeriesError>) {
+        let start = Instant::now();
+        let outcome = run();
+        let elapsed = start.elapsed();
+        match outcome {
+            Ok(_) => eprintln!("scale_timing {label}: OK in {elapsed:?}"),
+            Err(error) => eprintln!("scale_timing {label}: ERR {error} in {elapsed:?}"),
+        }
+    }
+
+    for n in [1_000_usize, 8_000, 100_007, 262_144] {
+        let (timestamps, values) = series(n);
+        report(&format!("dominant_fft_series n={n}"), || {
+            compute_dominant_fft(&timestamps, &values)
+        });
+    }
+    let (timestamps, values) = series(4_000);
+    report("rolling_features_series n=4000 full-length window", || {
+        compute_rolling_features(&timestamps, &values, i64::MAX / 2)
+    });
+    let (timestamps, values) = series(100_000);
+    report(
+        "rolling_features_series n=100000 window=100 samples (16M budget)",
+        || compute_rolling_features(&timestamps, &values, 100_000),
+    );
+    for rows in [1_600_usize, 4_000] {
+        let (_, target) = series(rows);
+        let mut features = Vec::with_capacity(rows * 2);
+        for i in 0..rows {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f64;
+            features.push((t * 0.031).sin() + t * 0.000_1);
+            features.push(((i % 89) as f64) * 0.02 + (t * 0.007).cos());
+        }
+        report(
+            &format!("feature_selection_series mutual_info rows={rows} cols=2"),
+            || compute_feature_selection(&features, &target, 2, "mutual_info"),
+        );
+    }
+    for n in [444_usize, 2_000, 5_000] {
+        let (timestamps, values) = series(n);
+        report(&format!("ses_forecast n={n}"), || {
+            compute_simple_exponential_smoothing_forecast(&timestamps, &values, 4)
+                .map(|r| r.forecasts.len())
+        });
+        report(&format!("holt_forecast n={n}"), || {
+            compute_holt_forecast(&timestamps, &values, 4).map(|r| r.forecasts.len())
+        });
+        report(&format!("holt_winters_forecast n={n} period=12"), || {
+            compute_holt_winters_forecast(&timestamps, &values, 12, 4, "additive")
+                .map(|r| r.forecasts.len())
+        });
+    }
+    // Rolling mean/std share the 16M window-sample budget.
+    let (timestamps, values) = series(4_000);
+    report("rolling_mean_series n=4000 full-length window", || {
+        compute_rolling_mean(&timestamps, &values, i64::MAX / 2)
+    });
+    report("rolling_std_series n=4000 full-length window", || {
+        compute_rolling_std(&timestamps, &values, i64::MAX / 2)
+    });
+    let (timestamps, values) = series(100_000);
+    report(
+        "rolling_mean_series n=100000 window=100 samples (16M budget)",
+        || compute_rolling_mean(&timestamps, &values, 100_000),
+    );
+    report(
+        "rolling_std_series n=100000 window=100 samples (16M budget)",
+        || compute_rolling_std(&timestamps, &values, 100_000),
+    );
+    // ACF/PACF: direct visits exceed 40M, so the FFT
+    // autocovariance path runs (PACF also fits Levinson).
+    report(
+        "autocorrelation_series n=100000 lag=1000 (FFT path)",
+        || compute_autocorrelation(&timestamps, &values, 1_000).map(|r| r.len()),
+    );
+    report(
+        "partial_autocorrelation_series n=100000 lag=1000 (FFT path)",
+        || compute_partial_autocorrelation(&timestamps, &values, 1_000).map(|r| r.len()),
+    );
+    // Seasonal trend filter near its visit budget.
+    let (timestamps, values) = series(20_000);
+    report("seasonal_decompose_series n=20000 period=1000", || {
+        compute_seasonal_decomposition(&timestamps, &values, 1_000, "additive")
+            .map(|r| r.trend.len())
+    });
+    // ADF/AR QR: one within-budget fit each, plus the
+    // over-budget shapes rejecting in pre-check time.
+    let (timestamps, values) = series(2_000);
+    report(
+        "augmented_dickey_fuller_series n=2000 lag=100 (QR in budget)",
+        || compute_augmented_dickey_fuller(&timestamps, &values, 100, "c").map(|r| r.observations),
+    );
+    let (timestamps, values) = series(1_201);
+    report(
+        "augmented_dickey_fuller_series n=1201 lag=200 (QR over budget)",
+        || compute_augmented_dickey_fuller(&timestamps, &values, 200, "c").map(|r| r.observations),
+    );
+    let (timestamps, values) = series(1_200);
+    report(
+        "ar_forecast_series n=1200 order=100 horizon=100 (QR in budget)",
+        || compute_ar_forecast(&timestamps, &values, 100, 100).map(|r| r.forecasts.len()),
+    );
+    let (timestamps, values) = series(300);
+    report(
+        "ar_forecast_series n=300 order=100 horizon=1000000 (over budget)",
+        || compute_ar_forecast(&timestamps, &values, 100, 1_000_000).map(|r| r.forecasts.len()),
+    );
+}

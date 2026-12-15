@@ -1,0 +1,117 @@
+//! Size caps and deterministic work budgets, checked before the
+//! heavy computation they bound so an absurd request fails with a
+//! catchable error instead of exhausting WASM memory or running
+//! synchronously past any chance of cancellation.
+
+/// Upper bound on resampled (downsampled bucket / upsampled grid) points
+/// produced by one call. Checked before allocating so a hostile or buggy
+/// range fails with `TooManyPoints` instead of exhausting WASM memory.
+pub(crate) const MAX_RESAMPLED_POINTS: usize = 1_000_000;
+
+/// Upper bound on ADF design-matrix entries (`observations x parameters`)
+/// built by one call. Checked before allocating so a hostile lag/series
+/// combination fails with `DesignTooLarge` instead of exhausting WASM
+/// memory; the QR solve is also quadratic in the parameter count.
+pub(crate) const MAX_DESIGN_ENTRIES: usize = 1_000_000;
+
+/// Upper bound on feature-matrix entries (lag/rolling feature rows)
+/// produced by one call. Checked before allocating so an absurd
+/// lag/series combination fails with `TooManyFeatures` instead of
+/// exhausting WASM memory.
+pub(crate) const MAX_FEATURE_ENTRIES: usize = 1_000_000;
+
+/// Upper bound on forecast horizon points produced by one call. Checked
+/// before allocating (and before recursive AR forecasting) so an absurd
+/// horizon fails with `TooManyForecasts` instead of exhausting memory.
+pub(crate) const MAX_FORECAST_POINTS: usize = 1_000_000;
+
+/// Upper bound on samples accepted by `dominant_fft_series` in one call.
+/// The transform itself is `O(n log n)` (Bluestein convolution for
+/// arbitrary `n`; see `fft_power_spectrum`), but the bounded input keeps
+/// the `2^ceil(log2(2n-1))`-point convolution buffers — and therefore
+/// the synchronous WASM call time — finite and documented. Checked
+/// before allocating the centred copy.
+pub(crate) const MAX_FFT_POINTS: usize = 1_000_000;
+
+/// At or below this many samples the dominant-FFT bin search uses the
+/// direct `O(n^2)` DFT (bit-identical to the historical implementation,
+/// so exact-tie behaviour on small series cannot drift); above it the
+/// Bluestein FFT path takes over.
+pub(crate) const FFT_DIRECT_MAX_POINTS: usize = 1_024;
+
+/// Upper bound on total trailing-rolling window samples visited by
+/// one `rolling_mean_series`, `rolling_std_series`, or
+/// `rolling_features_series` call, i.e. the sum over anchors of the
+/// trailing-window sizes (`sum_i window_size_i`). The per-window
+/// statistics are recomputed from each window's own samples (no
+/// sliding subtraction), so this sum is the call's dominant work
+/// term; it is computed with an `O(n)` two-pointer scan and checked
+/// (`TooMuchWork`) *before* any window statistic is evaluated.
+pub(crate) const MAX_ROLLING_WINDOW_SAMPLES: usize = 16_000_000;
+
+/// Upper bound on pairwise point visits by one `mutual_info`
+/// feature-selection call, i.e. `n_features * rows * rows`. The Kraskov
+/// estimator is brute-force `O(n_features * rows^2)` (no KD-tree), so
+/// this product is checked (`TooMuchWork`) before any column is scored.
+pub(crate) const MAX_MUTUAL_INFO_PAIR_VISITS: usize = 40_000_000;
+
+/// Upper bound on worst-case objective sample visits by one optimised
+/// smoother fit (SES/Holt/Holt-Winters), i.e.
+/// `starts * evaluations_per_start * n` for the fixed multi-start
+/// Nelder-Mead budgets of each model. Actual fits usually converge far
+/// below the evaluation caps; the budget bounds the *worst* case a
+/// synchronous WASM call can be asked to run, and is checked
+/// (`TooMuchWork`) before optimisation starts.
+pub(crate) const MAX_FORECAST_FIT_SAMPLE_VISITS: usize = 40_000_000;
+
+/// Upper bound on direct autocovariance pair visits by one
+/// `autocorrelation_series` call (the numerator sums plus the
+/// lag-0 denominator pass: `sum_{k=0..max_lag} (n-k)`) or
+/// adjusted-autocovariance gamma computation by one
+/// `partial_autocorrelation_series` call (the same sum). Above
+/// the bound the same sums are
+/// computed by an `O(n log n)` FFT convolution (zero-padded
+/// power-spectrum inversion, reusing `fft_pow2`) when
+/// `n <= MAX_FFT_POINTS`; a larger series whose direct sum exceeds
+/// the bound is rejected (`TooMuchWork`) before the centred copy is
+/// allocated. At or below the bound the historical direct summation
+/// order is kept bit-for-bit.
+pub(crate) const MAX_AUTOCORRELATION_PAIR_VISITS: usize = 40_000_000;
+
+/// Upper bound on Levinson-Durbin coefficient visits by one
+/// `partial_autocorrelation_series` call, i.e. `max_lag * (max_lag - 1)`
+/// (the numerator and coefficient-update loops together visit
+/// `2 * sum_{k=2..max_lag} (k-1)` coefficients). The recursion is
+/// inherently quadratic in the lag count, so this shapes the call
+/// even when the autocovariances come from the FFT path. Checked
+/// (`TooMuchWork`) before any autocovariance is computed.
+pub(crate) const MAX_PACF_LEVINSON_VISITS: usize = 40_000_000;
+
+/// Upper bound on centred-filter weighted visits by one
+/// `seasonal_decompose_series` call, i.e.
+/// `trend_count * filter_len` with `filter_len = period + 1` for
+/// even periods and `period` for odd ones. The trend filter is
+/// recomputed from each window's own samples (a prefix/sliding sum
+/// would change overflow behaviour for extreme values), so this
+/// product is the call's dominant work term when the period is a
+/// large fraction of `n`. Checked (`TooMuchWork`) before the trend
+/// loop, after the period/positivity validation.
+pub(crate) const MAX_SEASONAL_FILTER_VISITS: usize = 40_000_000;
+
+/// Upper bound on least-squares work units (`rows * params^2`, the
+/// Householder QR dominant term) for one ADF or AR fit. The
+/// `MAX_DESIGN_ENTRIES` cap bounds only the design size
+/// (`rows * params`): a 1,000 x 1,000 design fits under it yet
+/// needs ~1e9 QR operations, so the quadratic product is checked
+/// (`TooMuchWork`) before the design is allocated. For AR the
+/// counted work also includes the fitted-window and recursive
+/// forecast prediction loops, `(observations + horizon) * order`.
+pub(crate) const MAX_QR_WORK: usize = 40_000_000;
+
+/// Fixed neighbour count for the mutual-information estimator
+/// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
+pub(crate) const MI_N_NEIGHBORS: usize = 3;
+
+/// Fixed legacy-MT19937 seed for the mutual-information tie-breaking
+/// jitter (the harness calls scikit-learn with `random_state=42`).
+pub(crate) const MI_RANDOM_STATE_SEED: u32 = 42;

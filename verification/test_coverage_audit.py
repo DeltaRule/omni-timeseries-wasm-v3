@@ -96,16 +96,43 @@ def test_summarize_counts_only_non_test_lines():
     assert summary["whole_file_lines"]["total"] == 4
 
 
+def test_parse_lcov_multi_reads_each_source_block():
+    text = "\n".join(
+        [
+            "SF:/workspace/src/lib.rs",
+            "DA:1,3",
+            "end_of_record",
+            "SF:/workspace/src/stats.rs",
+            "DA:7,0",
+            "DA:8,1",
+            "end_of_record",
+        ]
+    )
+    assert audit.parse_lcov_multi(text, ["src/lib.rs", "src/stats.rs"]) == {
+        "src/lib.rs": {1: 3},
+        "src/stats.rs": {7: 0, 8: 1},
+    }
+
+
 def test_new_uncovered_lines_detects_only_unrecorded_lines():
-    current = {"uncovered_ranges_non_test": [[2, 4], [9, 9]]}
-    baseline = {"uncovered_ranges_non_test": [[2, 3]]}
-    assert audit.new_uncovered_lines(current, baseline) == [4, 9]
+    current = {
+        "files": {
+            "src/lib.rs": {"uncovered_ranges_non_test": [[2, 4]]},
+            "src/stats.rs": {"uncovered_ranges_non_test": [[9, 10]]},
+        }
+    }
+    baseline = {"files": {"src/lib.rs": {"uncovered_ranges_non_test": [[2, 3]]}}}
+    # src/stats.rs is absent from the baseline: all its ranges are new.
+    assert audit.new_uncovered_lines(current, baseline) == [
+        "src/lib.rs:4",
+        "src/stats.rs:9-10",
+    ]
     assert audit.new_uncovered_lines(baseline, baseline) == []
 
 
-def test_baseline_is_internally_consistent_and_matches_lib_rs():
-    assert BASELINE["schema_version"] == 1
-    assert BASELINE["source"] == "src/lib.rs"
+def test_baseline_is_internally_consistent_and_matches_sources():
+    assert BASELINE["schema_version"] == 2
+    assert BASELINE["source"] == "src/*.rs (non-test modules)"
     assert BASELINE["toolchain"].startswith("rustc 1.100.1")
     assert BASELINE["command"] == "python3 verification/coverage_audit.py"
     non_test = BASELINE["non_test_lines"]
@@ -113,22 +140,52 @@ def test_baseline_is_internally_consistent_and_matches_lib_rs():
     assert non_test["percent"] == round(
         100.0 * non_test["covered"] / non_test["total"], 2
     )
-    uncovered_lines = audit.expand_ranges(BASELINE["uncovered_ranges_non_test"])
-    assert len(uncovered_lines) == non_test["uncovered"]
-    # Every recorded uncovered line is non-test code in the current
-    # source, and the recorded cutoff is the real first test module.
-    source_lines = LIB_RS.read_text().splitlines()
-    assert BASELINE["non_test_cutoff_line"] == audit.non_test_cutoff(source_lines)
-    assert max(uncovered_lines) < BASELINE["non_test_cutoff_line"]
+    # The recorded sources are exactly the production modules: every
+    # src/*.rs file except the four test-only modules.
+    expected_sources = sorted(
+        f"src/{path.name}"
+        for path in (ROOT / "src").glob("*.rs")
+        if path.name
+        not in {
+            "boundary_sweep_tests.rs",
+            "golden_tests.rs",
+            "tests.rs",
+            "wasm_tests.rs",
+        }
+    )
+    assert BASELINE["sources"] == expected_sources
+    assert sorted(BASELINE["files"]) == expected_sources
+    total_uncovered = 0
+    for name in expected_sources:
+        summary = BASELINE["files"][name]
+        file_non_test = summary["non_test_lines"]
+        uncovered_lines = audit.expand_ranges(summary["uncovered_ranges_non_test"])
+        assert len(uncovered_lines) == file_non_test["uncovered"], name
+        total_uncovered += file_non_test["uncovered"]
+        # Every recorded uncovered line is non-test code in the current
+        # source, and the recorded cutoff is the real first test module
+        # (or whole-file + 1 for a module with no test declaration).
+        source_lines = (ROOT / name).read_text().splitlines()
+        try:
+            expected_cutoff = audit.non_test_cutoff(source_lines)
+        except audit.CoverageFailure:
+            expected_cutoff = len(source_lines) + 1
+        assert summary["non_test_cutoff_line"] == expected_cutoff, name
+        if uncovered_lines:
+            assert max(uncovered_lines) < expected_cutoff, name
+    assert total_uncovered == non_test["uncovered"]
     # The audit found the wrappers worth covering: the recorded
     # baseline must not silently regress to wrapper-scale gaps.
     assert non_test["percent"] >= 98.0
 
 
 def test_report_triages_every_baseline_range():
-    for start, end in BASELINE["uncovered_ranges_non_test"]:
-        rendered = f"{start}" if start == end else f"{start}-{end}"
-        assert rendered in REPORT, f"docs/coverage-report.md missing triage: {rendered}"
+    for name, summary in BASELINE["files"].items():
+        for start, end in summary["uncovered_ranges_non_test"]:
+            rendered = f"{name}:{start}" if start == end else f"{name}:{start}-{end}"
+            assert rendered in REPORT, (
+                f"docs/coverage-report.md missing triage: {rendered}"
+            )
     for phrase in [
         "python3 verification/coverage_audit.py --compare docs/coverage-baseline.json",
         "python3 verification/coverage_audit.py --json-out docs/coverage-baseline.json",
@@ -149,7 +206,7 @@ def test_coverage_audit_is_manual_only_not_a_hook():
     assert "python3 verification/coverage_audit.py" in readme
     assert "docs/coverage-report.md" in readme
     lib_text = LIB_RS.read_text()
-    crate_docs = lib_text.split("\nuse std::fmt;", 1)[0]
+    crate_docs = lib_text.split("\nmod error;", 1)[0]
     assert "python3 verification/coverage_audit.py" in crate_docs
     assert "docs/coverage-report.md" in crate_docs
 
@@ -295,6 +352,10 @@ def _fake_repo(tmp_path: Path) -> Path:
     (root / "src" / "lib.rs").write_text(
         "fn production() {}\n#[cfg(test)]\nmod tests {}\n"
     )
+    # A production module with no #[cfg(test)] declaration counts in
+    # full; a test-only module is excluded from the source list.
+    (root / "src" / "stats.rs").write_text("pub(crate) fn helper() {}\n")
+    (root / "src" / "tests.rs").write_text("#[test]\nfn it_works() {}\n")
     return root
 
 
@@ -313,7 +374,10 @@ def _stub_run_coverage_steps(monkeypatch, tmp_path, workdir, **outcomes):
             "profile": {"test": True},
         }
     )
-    lcov = "SF:/repo/src/lib.rs\nDA:1,3\nDA:2,0\nend_of_record\n"
+    lcov = (
+        "SF:/repo/src/lib.rs\nDA:1,3\nDA:2,0\nend_of_record\n"
+        "SF:/repo/src/stats.rs\nDA:1,2\nend_of_record\n"
+    )
 
     def fake_run_checked(command, root, label, **kwargs):
         if command[0] == "cargo":
@@ -378,26 +442,31 @@ def test_run_coverage_success_with_stubbed_tools(monkeypatch, tmp_path):
     (workdir / "stale.txt").write_text("stale")
     _stub_run_coverage_steps(monkeypatch, tmp_path, workdir, create_profraw=True)
     current = audit.run_coverage(root, workdir)
-    assert current["schema_version"] == 1
+    assert current["schema_version"] == 2
     assert current["toolchain"] == "rustc 1.100.1 (fake)"
     assert current["command"] == "python3 verification/coverage_audit.py"
-    # Line 1 (production) is covered; line 2 is the #[cfg(test)]
-    # cutoff itself, counted only in the whole-file totals.
+    assert current["sources"] == ["src/lib.rs", "src/stats.rs"]
+    # lib.rs line 1 (production) is covered; line 2 is the #[cfg(test)]
+    # cutoff itself, counted only in the whole-file totals. The
+    # stats.rs module has no test declaration, so its line counts.
     assert current["non_test_lines"] == {
-        "total": 1,
-        "covered": 1,
+        "total": 2,
+        "covered": 2,
         "uncovered": 0,
         "percent": 100.0,
     }
-    assert current["whole_file_lines"]["total"] == 2
+    assert current["whole_file_lines"]["total"] == 3
     assert (workdir / "coverage.lcov").is_file()
 
 
 _SAMPLE_CURRENT = {
-    "schema_version": 1,
+    "schema_version": 2,
     "non_test_lines": {"total": 3, "covered": 2, "uncovered": 1, "percent": 66.67},
     "whole_file_lines": {"total": 4, "covered": 3, "uncovered": 1, "percent": 75.0},
-    "uncovered_ranges_non_test": [[2, 3], [5, 5]],
+    "files": {
+        "src/lib.rs": {"uncovered_ranges_non_test": [[2, 3]]},
+        "src/stats.rs": {"uncovered_ranges_non_test": [[5, 6]]},
+    },
 }
 
 
@@ -418,10 +487,17 @@ def test_main_failure_and_success_paths(monkeypatch, tmp_path, capsys):
     _set_main_argv(monkeypatch, "--root", str(tmp_path))
     assert audit.main() == 0
     out = capsys.readouterr().out
-    assert "2-3, 5" in out
+    assert "src/lib.rs: 2-3" in out
+    assert "src/stats.rs: 5-6" in out
     assert "coverage audit: OK" in out
 
-    no_ranges = {**_SAMPLE_CURRENT, "uncovered_ranges_non_test": []}
+    no_ranges = {
+        **_SAMPLE_CURRENT,
+        "files": {
+            "src/lib.rs": {"uncovered_ranges_non_test": []},
+            "src/stats.rs": {"uncovered_ranges_non_test": []},
+        },
+    }
     monkeypatch.setattr(audit, "run_coverage", lambda root, workdir: no_ranges)
     _set_main_argv(monkeypatch, "--root", str(tmp_path))
     assert audit.main() == 0
@@ -457,12 +533,26 @@ def test_main_json_out_and_compare_paths(monkeypatch, tmp_path, capsys):
     assert written == _SAMPLE_CURRENT
 
     baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps({"uncovered_ranges_non_test": [[2, 2]]}))
+    baseline.write_text(
+        json.dumps({"files": {"src/lib.rs": {"uncovered_ranges_non_test": [[2, 2]]}}})
+    )
     _set_main_argv(monkeypatch, "--root", str(tmp_path), "--compare", str(baseline))
     assert audit.main() == 1
-    assert "newly uncovered" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "newly uncovered" in err
+    assert "src/lib.rs:3" in err
+    assert "src/stats.rs:5-6" in err
 
-    baseline.write_text(json.dumps({"uncovered_ranges_non_test": [[2, 3], [5, 5]]}))
+    baseline.write_text(
+        json.dumps(
+            {
+                "files": {
+                    "src/lib.rs": {"uncovered_ranges_non_test": [[2, 3]]},
+                    "src/stats.rs": {"uncovered_ranges_non_test": [[5, 6]]},
+                }
+            }
+        )
+    )
     _set_main_argv(monkeypatch, "--root", str(tmp_path), "--compare", str(baseline))
     assert audit.main() == 0
     assert "no newly uncovered" in capsys.readouterr().out

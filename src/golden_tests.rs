@@ -27,7 +27,11 @@ use std::path::Path;
 use serde_json::Value;
 use wasm_bindgen_test::wasm_bindgen_test;
 
-use super::*;
+use crate::features::*;
+use crate::forecast::*;
+use crate::resampling::*;
+use crate::stats::*;
+use crate::validation::*;
 
 const NATIVE_TOLERANCE: f64 = 1e-8;
 const WASM_TOLERANCE: f64 = 1e-6;

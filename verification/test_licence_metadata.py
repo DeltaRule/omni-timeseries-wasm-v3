@@ -187,7 +187,7 @@ def test_notice_and_readme_state_the_licence_split():
         assert phrase in readme, f"README missing: {phrase!r}"
     # The crate rustdoc carries the same split.
     lib = LIB_RS.read_text()
-    crate_docs = lib.split("\nuse std::fmt;", 1)[0]
+    crate_docs = lib.split("\nmod error;", 1)[0]
     stripped = "\n".join(
         line.removeprefix("//!").strip() for line in crate_docs.splitlines()
     )

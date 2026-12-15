@@ -11,7 +11,8 @@ feature selection; §10.2), and the prediction exports (seasonal-naive,
 simple exponential smoothing, Holt linear trend, Holt-Winters, AR(p);
 §10.3) — implements exactly
 the rules below, on the same validation instead of inventing its own. The
-rules are implemented in `src/lib.rs` (canonical validation in
+rules are implemented in the `src/*.rs` modules behind `src/lib.rs`
+(canonical validation in `src/validation.rs`:
 `validate_series` / `validate_timestamps` / `validate_window`) and
 exercised by the native and `#[wasm_bindgen_test]` suites; the static
 checks in `verification/test_data_contract.py` pin this document to the
