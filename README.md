@@ -78,7 +78,7 @@ docker run --rm time-series-wasm-v3-verify:0.1.0     # pinned Python stack + art
 
 # Native (Rust -> rlib) — unit + golden-fixture tests (1e-8 vs Python)
 cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal
+cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal -D clippy::wildcard_imports
 cargo test --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 
@@ -329,7 +329,7 @@ ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
 `time_series_wasm_v3_bg.wasm` is **220,795 bytes** (SHA-256
-`e305f3b5b7c8cc4af29bee8b865ab3250f04d08e62ba98977b865404ca61d466`; the
+`31428e21e248861d71f2bdf1253fea8e6546d015b2c9ec99e894115b202f737b`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -348,7 +348,10 @@ single-file layout into focused modules (`src/error.rs`,
 `src/special_functions.rs`, `src/features.rs`, `src/forecast.rs`,
 `src/ffi.rs`) — code motion only, generated `.d.ts` unchanged,
 and the pedantic/nursery lint-subset cleanups
-(overflow-safe midpoints, redundant-closure removal, lossless casts),
+(overflow-safe midpoints, redundant-closure removal, lossless casts)
+and the explicit-import expansion that removed the non-test lib's
+wildcard imports (generated JS/`.d.ts` unchanged; only
+panic-location line numbers moved, hence the hash),
 with still only the single `wasm-bindgen`
 dependency. Re-record this figure (and `DOCKER.md`) whenever the
 exports or pins change — the slow pre-push `release-artefact-check`
@@ -573,7 +576,7 @@ fallible export:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal
+cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal -D clippy::wildcard_imports
 cargo test --locked
 cargo test --locked generate_parity_report -- --ignored --nocapture   # regenerate docs/parity-report.{json,md}
 cargo test --release --locked scale_timing_report -- --ignored --nocapture   # local scale timings for the work-budgeted exports
@@ -786,7 +789,7 @@ commit stays quick:
 | --- | --- |
 | `trailing-whitespace`, `end-of-file-fixer` | no trailing whitespace; files end with a newline (plus `check-yaml` / `check-toml` syntax) |
 | `cargo-fmt` | `cargo fmt --all --check` |
-| `cargo-clippy` | `cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal` (the `-D clippy::...` flags are the named pedantic/nursery subset denied on the non-test lib only; test code allows them under `cfg(test)` — see the paragraph below) |
+| `cargo-clippy` | `cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal -D clippy::wildcard_imports` (the `-D clippy::...` flags are the named pedantic/nursery subset denied on the non-test lib only; test code allows them under `cfg(test)` — see the paragraph below) |
 | `cargo-test` | `cargo test --locked` (native tests) |
 | `cargo-doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` (rustdoc, warnings denied) |
 | `node-check-demo-test` | `node verification/check_javascript.mjs` — runs `node --check` on each changed JS/CJS/MJS file, then `node --test demo/demo.test.mjs` (Node >= 20 standard library only; no npm, no `package.json`. The web-glue harness `demo/demo.web.test.mjs` is syntax-checked here but executed only in the pre-push release gate below, which builds the web package it needs) |
@@ -799,8 +802,9 @@ modifies a file it fails that commit — review the change,
 
 The `cargo-clippy` hook's `-D clippy::...` flags are the named subset
 triaged from a full `-W clippy::pedantic -W clippy::nursery` probe of the
-non-test library (190 warnings before triage; every group in the subset
-is fixed or explicitly allowed, see below):
+non-test library (190 warnings before the original triage, on the
+pre-split single-file layout; re-probed after the split below; every
+group in the subset is fixed or explicitly allowed, see below):
 it applies to the non-test lib only — test code is allowed these lints
 crate-wide under `cfg(test)` in `src/lib.rs`, so the `--all-targets` run
 stays green without churning test code. Correctness/perf items were fixed
@@ -809,13 +813,28 @@ closures/clones, lossless casts); deliberate exceptions inside the subset
 carry `#[allow(..., reason = "...")]` (exact float equality for
 constant-series/tie detection, cohesive long functions, the Numerical
 Recipes gamma transcription, the `map_err`/`wasm-bindgen` pass-by-value
-signatures, and cast precision losses at counts far below 2^53). The one
-pedantic/nursery group deliberately **not** enforced is
+signatures, and cast precision losses at counts far below 2^53). Two
+pedantic/nursery groups are deliberately **not** enforced. The first is
 `clippy::suboptimal_flops` (mul_add/FMA suggestions): a fused
 multiply-add changes rounding versus the separate multiply/add the
 Python golden references compute, and `wasm32-unknown-unknown` has no
 hardware FMA, so `f64::mul_add` would be a slower software fallback
-there; a full probe of the non-test lib now reports only that lint. The
+there. The second is `clippy::redundant_pub_crate`: after the module
+split internal items carry explicit `pub(crate)` inside private
+modules, which the nursery lint calls redundant next to `pub`;
+retaining `pub(crate)` records the crate-internal intent independently
+of module privacy. Re-probed after the split, a full
+`cargo clippy --locked --lib -- -W clippy::pedantic -W clippy::nursery`
+run reported 213 warnings (71 `suboptimal_flops`, 128
+`redundant_pub_crate` — 92 functions, 15 constants, 14 structs,
+7 enums — and 14 `wildcard_imports` in `features`/`ffi`/`forecast`/
+`resampling`/`stats`). The non-test library now
+uses explicit imports throughout — also expanding the
+`pub use ffi::*` glob (not counted by the lint) to the explicit
+`pub use ffi::{...}` re-export in `src/lib.rs` — and
+`wildcard_imports` is in the gated subset above, so that probe now
+reports 199 warnings in the two deliberately unenforced groups and no
+wildcard imports. The
 fast `cargo-doc` hook runs the documented rustdoc command with
 `-D warnings`, so broken doc links fail locally at commit time. All of
 this is local only, like every hook here — no CI/CD (owner non-goal).

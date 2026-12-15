@@ -200,6 +200,19 @@
 // multiply/add operations the Python golden references compute, and
 // `wasm32-unknown-unknown` has no hardware FMA, so `f64::mul_add` would fall
 // back to a slower software implementation there.
+// `clippy::redundant_pub_crate` is also deliberately not in that subset:
+// after the module split internal items carry explicit `pub(crate)` inside
+// private modules, which the nursery lint calls redundant next to `pub`;
+// retaining `pub(crate)` records the crate-internal intent independently of
+// module privacy (it would not leak if a module's visibility ever widened).
+// Re-probed after the split, a full
+// `cargo clippy --locked --lib -- -W clippy::pedantic -W clippy::nursery`
+// run reported 213 warnings (71 `suboptimal_flops`, 128
+// `redundant_pub_crate`, 14 `wildcard_imports`). The non-test library now
+// uses explicit imports throughout — including the explicit
+// `pub use ffi::{...}` re-export below — and `wildcard_imports` is in the
+// gated subset, so that probe now reports 199 warnings in the two
+// deliberately unenforced groups above and no wildcard imports.
 // Test code — the `cfg(test)` modules (`src/tests.rs`,
 // `src/wasm_tests.rs`, and the golden / boundary-sweep modules) — is
 // deliberately out of scope for that subset, so
@@ -225,6 +238,7 @@
         clippy::similar_names,
         clippy::too_many_lines,
         clippy::unreadable_literal,
+        clippy::wildcard_imports,
         reason = "test code is out of scope for the non-test lib lint subset enforced by the cargo-clippy hook"
     )
 )]
@@ -239,7 +253,16 @@ mod special_functions;
 mod stats;
 mod validation;
 
-pub use ffi::*;
+pub use ffi::{
+    ar_forecast_series, augmented_dickey_fuller_series, autocorrelation_series, count_gaps_over_ms,
+    crate_version, descriptive_stats_series, differenced_series, dominant_fft_series,
+    downsample_series, feature_selection_series, holt_forecast_series,
+    holt_winters_forecast_series, lag_features_series, largest_gap_ms,
+    partial_autocorrelation_series, placeholder_count_in_window, placeholder_mean,
+    placeholder_summary, rolling_features_series, rolling_mean_series, rolling_std_series,
+    seasonal_decompose_series, seasonal_naive_forecast_series,
+    simple_exponential_smoothing_forecast_series, upsample_series_linear,
+};
 
 #[cfg(test)]
 mod boundary_sweep_tests;

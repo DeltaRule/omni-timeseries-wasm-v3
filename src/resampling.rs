@@ -3,8 +3,11 @@
 //! (aggregate per bucket / interpolate only between samples).
 
 use crate::error::SeriesError;
-use crate::limits::*;
-use crate::validation::*;
+use crate::limits::{MAX_RESAMPLED_POINTS, MAX_ROLLING_WINDOW_SAMPLES};
+use crate::validation::{
+    checked_work, compute_mean, finite_sum, max_value, mean_from_sum, min_value, parse_aggregation,
+    validate_series, validate_timestamps, validate_window, Aggregation,
+};
 
 /// Summary computed internally; never exposed across the boundary.
 ///

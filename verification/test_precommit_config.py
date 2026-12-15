@@ -92,8 +92,9 @@ def test_fast_hooks_cover_rust_python_and_whitespace():
     # The clippy hook additionally denies the named pedantic/nursery subset
     # for the non-test lib (the cfg(test) crate allow in src/lib.rs keeps
     # the --all-targets run green for test code). The subset's deliberate
-    # non-member (mul_add/FMA via suboptimal_flops) is documented in the
-    # config comment directly above the hook.
+    # non-members (mul_add/FMA via suboptimal_flops and the split's
+    # explicit pub(crate) visibility via redundant_pub_crate) are
+    # documented in the config comment directly above the hook.
     clippy_block = hook_block("cargo-clippy")
     for lint in [
         "clippy::manual_midpoint",
@@ -105,10 +106,13 @@ def test_fast_hooks_cover_rust_python_and_whitespace():
         "clippy::doc_markdown",
         "clippy::missing_errors_doc",
         "clippy::float_cmp",
+        "clippy::wildcard_imports",
     ]:
         assert f"-D {lint}" in clippy_block, lint
     assert "suboptimal_flops" in CONFIG
     assert "-D clippy::suboptimal_flops" not in clippy_block
+    assert "redundant_pub_crate" in CONFIG
+    assert "-D clippy::redundant_pub_crate" not in clippy_block
     assert "entry: cargo test --locked\n" in hook_block("cargo-test")
     # The fast rustdoc hook runs the documented command with warnings
     # denied, in the pre-commit stage like the other cargo hooks.
@@ -264,3 +268,46 @@ def test_readme_documents_install_and_the_fast_slow_split():
     assert "node --check" in README
     assert "node --test demo/demo.test.mjs" in README
     assert "not CI" in README or "no CI" in README
+
+
+def test_non_test_lib_has_no_wildcard_imports_and_probe_claim_is_current():
+    # Post-split re-probe pin: the non-test lib uses explicit imports
+    # (the one remaining glob is the wasm-bindgen prelude, which the
+    # wildcard_imports lint exempts), the ffi re-export is explicit,
+    # and the three places that used to claim a full pedantic/nursery
+    # probe reported a single lint now record the measured counts:
+    # 213 before the wildcard fix (71 suboptimal_flops, 128
+    # redundant_pub_crate, 14 wildcard_imports), 199 after it.
+    non_test_sources = [
+        "lib.rs",
+        "error.rs",
+        "features.rs",
+        "ffi.rs",
+        "forecast.rs",
+        "limits.rs",
+        "resampling.rs",
+        "special_functions.rs",
+        "stats.rs",
+        "validation.rs",
+    ]
+    for name in non_test_sources:
+        text = (ROOT / "src" / name).read_text()
+        for line in text.splitlines():
+            if "::*" in line:
+                assert name == "ffi.rs", (name, line)
+                assert line.strip() == "use wasm_bindgen::prelude::*;", line
+    lib_rs = (ROOT / "src" / "lib.rs").read_text()
+    assert "pub use ffi::*" not in lib_rs
+    assert "pub use ffi::{" in lib_rs
+    assert "clippy::wildcard_imports," in lib_rs
+    for documented, text in [
+        ("src/lib.rs", lib_rs),
+        (".pre-commit-config.yaml", CONFIG),
+        ("README.md", README),
+    ]:
+        assert "reports only that lint" not in text, documented
+        assert "213" in text, documented
+        assert "199" in text, documented
+        assert "wildcard_imports" in text, documented
+        assert "redundant_pub_crate" in text, documented
+        assert "suboptimal_flops" in text, documented

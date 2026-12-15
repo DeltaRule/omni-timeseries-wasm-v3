@@ -5,10 +5,16 @@
 //! its MT19937 jitter replication).
 
 use crate::error::SeriesError;
-use crate::limits::*;
+use crate::limits::{
+    FFT_DIRECT_MAX_POINTS, MAX_FEATURE_ENTRIES, MAX_FFT_POINTS, MAX_MUTUAL_INFO_PAIR_VISITS,
+    MAX_ROLLING_WINDOW_SAMPLES, MI_N_NEIGHBORS, MI_RANDOM_STATE_SEED,
+};
 use crate::resampling::trailing_window_total_samples;
 use crate::stats::{centred_scaled_values, centred_scaled_with_scale, compute_population_moments};
-use crate::validation::*;
+use crate::validation::{
+    checked_work, finite_checked, max_value, mean_from_sum, min_value, parse_selection_method,
+    validate_series, validate_values, SelectionMethod,
+};
 
 /// Dominant FFT result computed internally; never exposed as a struct.
 #[derive(Debug, PartialEq)]
