@@ -117,12 +117,43 @@ function skipAttributeInterlude(text, start) {
 }
 
 /**
- * Extract every `#[wasm_bindgen]` function export from the Rust boundary.
- * Tolerant of the valid spellings rustc accepts: arguments on the
- * attribute (`#[wasm_bindgen(js_name = "...")]`, possibly multi-line),
- * doc comments / other attributes between the attribute and the `fn`,
- * and `pub fn` on the same line. Attribute-looking text inside comments
- * or string literals is ignored. Mirrored by `parse_ffi_exports` in
+ * The JS-visible name from a `js_name = "..."` wasm-bindgen argument,
+ * or null when the attribute carries none. wasm-bindgen exports the
+ * function under `js_name`, NOT under the Rust fn name, so the gate
+ * must look for a showcase entry and call site of the *renamed*
+ * export (`wasm.<js_name>(`); returning the Rust name instead made a
+ * genuinely showcased renamed export fail the gate (and sourced the
+ * expected name from code JS can never call by that spelling).
+ * Rust string escapes are unescaped (`\"`, `\\`, `\n`, `\u{...}`,
+ * `\xNN`); real js_names are identifiers, so this is normally inert.
+ */
+function wasmBindgenJsName(content) {
+  const match = content.match(/\bjs_name\s*=\s*"((?:\\.|[^"\\])*)"/);
+  if (!match) {
+    return null;
+  }
+  const unescaped = match[1]
+    .replace(/\\u\{([0-9a-fA-F]+)\}/g, (_, hex) =>
+      String.fromCodePoint(Number.parseInt(hex, 16)),
+    )
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    )
+    .replace(/\\(.)/gs, (_, ch) =>
+      ch === "n" ? "\n" : ch === "t" ? "\t" : ch === "r" ? "\r" : ch,
+    );
+  return unescaped.length > 0 ? unescaped : null;
+}
+
+/**
+ * Extract every `#[wasm_bindgen]` function export from the Rust boundary,
+ * named by its JS-visible export name (`js_name` when present, else the
+ * Rust fn name). Tolerant of the valid spellings rustc accepts: arguments
+ * on the attribute (`#[wasm_bindgen(js_name = "...")]`, possibly
+ * multi-line, with other arguments around `js_name`), doc comments /
+ * other attributes between the attribute and the `fn`, and `pub fn` on
+ * the same line. Attribute-looking text inside comments or string
+ * literals is ignored. Mirrored by `parse_ffi_exports` in
  * verification/test_github_pages_site.py.
  */
 export function parseExports(ffiText) {
@@ -149,7 +180,7 @@ export function parseExports(ffiText) {
         .slice(itemStart)
         .match(/^pub\s*(?:\(\s*crate\s*\))?\s*(?:const\s+|unsafe\s+|async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/);
       if (match) {
-        names.add(match[1]);
+        names.add(wasmBindgenJsName(content) ?? match[1]);
         i = itemStart + match[0].length;
       } else {
         i = end;
@@ -162,40 +193,127 @@ export function parseExports(ffiText) {
 }
 
 /**
- * Remove `//` and `/* ... *\/` comments from TypeScript source,
- * honouring single/double/backtick string literals (a `//` inside a
- * string is not a comment). With `stripStrings`, string literal
- * contents are blanked too, so `.<name>(` inside a string cannot pose
- * as a call site. Template-literal `${...}` interpolations are treated
- * as string content (no call sites live there in this codebase).
+ * Remove `//` and `/* ... *\/` comments from TypeScript source with a
+ * small state-stack scanner, honouring string literals and — crucially
+ * — template-literal interpolations:
+ *
+ *   * template *text* is string content (a `//` or `.<name>(` there is
+ *     not a comment / call), but `${ ... }` interpolations are real
+ *     code: comments there are stripped and, with `stripStrings`,
+ *     calls inside them are preserved. The previous scanner treated a
+ *     whole template as one string, so a genuine call that lives only
+ *     inside `${wasm.foo()}` was invisible to the gate, and a nested
+ *     template's backtick ended the outer string early, leaking its
+ *     text as code.
+ *   * nested templates and strings/braces inside interpolations are
+ *     tracked with a frame stack (each `${` pushes a code frame that
+ *     pops at its matching `}`), so `` `${fn("`")} ${wasm.bar()}` ``
+ *     keeps `bar` (real code) and drops the quoted `wasm.` text.
+ *
+ * Options:
+ *   * `stripStrings` — blank single/double-quoted string contents and
+ *     template text, so `.<name>(` inside a literal cannot pose as a
+ *     call site. Interpolation code (and its `${}` delimiters) is kept.
+ *   * `stripTemplateText` — blank only template *text* (interpolation
+ *     code and quoted strings are preserved). Used by
+ *     `parseShowcaseNames`, so a `name: "ghost"` written as template
+ *     text cannot pose as a registry entry while real entries (and
+ *     entries inside interpolations) still count.
  */
-export function stripComments(text, { stripStrings = false } = {}) {
+export function stripComments(
+  text,
+  { stripStrings = false, stripTemplateText = false } = {},
+) {
+  const emitString = (...parts) => {
+    if (!stripStrings) {
+      out += parts.join("");
+    }
+  };
+  const emitTemplateText = (...parts) => {
+    if (!stripStrings && !stripTemplateText) {
+      out += parts.join("");
+    }
+  };
   let out = "";
   let i = 0;
+  // Frame stack: { kind: "code", braces, interpolation } | { kind: "template" }.
+  // An interpolation code frame starts with braces=1 (its opening `${`);
+  // `{`/`}` adjust the count and the frame pops at zero, returning to
+  // the enclosing template.
+  const stack = [{ kind: "code", braces: 0, interpolation: false }];
+  const top = () => stack[stack.length - 1];
   while (i < text.length) {
+    const frame = top();
     const ch = text[i];
     const next = text[i + 1] ?? "";
+    if (frame.kind === "template") {
+      if (ch === "\\") {
+        emitTemplateText(ch, next);
+        i += 2;
+      } else if (ch === "`") {
+        // Template delimiters are string syntax, not code.
+        emitTemplateText(ch);
+        stack.pop();
+        i += 1;
+      } else if (ch === "$" && next === "{") {
+        // Interpolation delimiters are code syntax: always kept.
+        out += "${";
+        stack.push({ kind: "code", braces: 1, interpolation: true });
+        i += 2;
+      } else {
+        emitTemplateText(ch);
+        i += 1;
+      }
+      continue;
+    }
+    // Code frame (top level, or inside a template interpolation).
     if (ch === "/" && next === "/") {
+      // A space keeps tokens on either side from fusing; the newline
+      // itself is emitted by the code branch next iteration.
+      out += " ";
       while (i < text.length && text[i] !== "\n") i += 1;
     } else if (ch === "/" && next === "*") {
       i += 2;
-      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
+        if (text[i] === "\n") out += "\n";
+        i += 1;
+      }
       i += 2;
-    } else if (ch === '"' || ch === "'" || ch === "`") {
+      out += " ";
+    } else if (ch === '"' || ch === "'") {
       const quote = ch;
-      if (!stripStrings) out += ch;
+      emitString(ch);
       i += 1;
-      while (i < text.length && text[i] !== quote) {
+      while (i < text.length && text[i] !== quote && text[i] !== "\n") {
         if (text[i] === "\\") {
-          if (!stripStrings) out += text[i] + (text[i + 1] ?? "");
+          emitString(text[i], text[i + 1] ?? "");
           i += 2;
         } else {
-          if (!stripStrings) out += text[i];
+          emitString(text[i]);
           i += 1;
         }
       }
-      if (!stripStrings && i < text.length) out += text[i];
+      if (i < text.length && text[i] === quote) {
+        emitString(text[i]);
+        i += 1;
+      }
+    } else if (ch === "`") {
+      emitTemplateText(ch);
+      stack.push({ kind: "template" });
       i += 1;
+    } else if (ch === "{") {
+      if (frame.interpolation) frame.braces += 1;
+      out += ch;
+      i += 1;
+    } else if (ch === "}") {
+      out += ch;
+      i += 1;
+      if (frame.interpolation) {
+        frame.braces -= 1;
+        if (frame.braces === 0) {
+          stack.pop();
+        }
+      }
     } else {
       out += ch;
       i += 1;
@@ -205,7 +323,9 @@ export function stripComments(text, { stripStrings = false } = {}) {
 }
 
 export function parseShowcaseNames(showcaseText) {
-  const code = stripComments(showcaseText);
+  // Template text blanked (it is string content, never a registry
+  // entry); quoted strings and interpolation code preserved.
+  const code = stripComments(showcaseText, { stripTemplateText: true });
   const names = [];
   for (const match of code.matchAll(/name:\s*"([a-z][a-z0-9_]*)"/g)) {
     names.push(match[1]);

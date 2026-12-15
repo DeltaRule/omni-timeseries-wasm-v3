@@ -11,8 +11,9 @@
 //   * a headerless file whose first row already parses as data.
 //
 // Timestamp cells may be decimal epoch milliseconds (the crate's axis),
-// decimal epoch seconds when the header says so, or ISO date/date-time
-// text — parsed through the WASM `iso_timestamp_to_epoch_ms` export when
+// decimal epoch seconds when the header says so (fractional seconds
+// such as `1700000000.5` convert to the nearest millisecond), or ISO
+// date/date-time text — parsed through the WASM `iso_timestamp_to_epoch_ms` export when
 // the module is loaded (the caller injects it), falling back to
 // `Date.parse`. Seconds headers are recognised explicitly: a known
 // timestamp stem (`timestamp`, `epoch`, `time`, `unix_timestamp`, ...)
@@ -158,6 +159,105 @@ function parseValueCell(
   return value;
 }
 
+const DECIMAL_PARTS_RE =
+  /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+
+/**
+ * Convert a non-integer decimal/exponent timestamp cell to epoch-ms
+ * with exact BigInt arithmetic (no double rounding of the mantissa).
+ *
+ * Epoch-seconds cells may be fractional (`1700000000.5`,
+ * `1700000000.123`, `1.7000000005e9`): they are scaled by 1000 and
+ * rounded to the nearest millisecond, ties away from zero — the
+ * previous implementation rejected every fractional-seconds cell.
+ * Epoch-ms cells must still be exact integers (`1700000000000.0` and
+ * `1.7e12` are accepted; a sub-millisecond fraction such as
+ * `1700000000000.5` ms is rejected, since the axis is integer ms).
+ */
+function parseDecimalTimestampToMs(
+  text: string,
+  lineNumber: number,
+  secondsScale: boolean,
+): bigint {
+  const match = DECIMAL_PARTS_RE.exec(text);
+  if (!match) {
+    throw new Error(
+      `CSV line ${lineNumber}: timestamp "${text}" is not a plain decimal number ` +
+        `or an ISO date/date-time`,
+    );
+  }
+  const negative = match[1] === "-";
+  const intPart = match[2] ?? "";
+  const fracPart = match[3] ?? match[4] ?? "";
+  const significantDigits = `${intPart}${fracPart}`.replace(/^0+/, "");
+  if (significantDigits.length === 0) {
+    return 0n;
+  }
+  const mantissa = BigInt(significantDigits);
+  const exponent = match[5] !== undefined ? Number(match[5]) : 0;
+  if (!Number.isSafeInteger(exponent)) {
+    throw new Error(
+      `CSV line ${lineNumber}: timestamp "${text}" is outside the i64 epoch-ms range`,
+    );
+  }
+  // value_in_ms = mantissa * 10^decimalExponent (sign applied later).
+  const decimalExponent = exponent - fracPart.length + (secondsScale ? 3 : 0);
+
+  const checkRange = (magnitude: bigint): bigint => {
+    const value = negative ? -magnitude : magnitude;
+    if (value < I64_MIN || value > I64_MAX) {
+      throw new Error(
+        `CSV line ${lineNumber}: timestamp "${text}" is outside the i64 epoch-ms range`,
+      );
+    }
+    return value;
+  };
+
+  if (decimalExponent >= 0) {
+    // mantissa >= 1, so an exponent of 19+ already exceeds i64 max
+    // (9.22e18 < 1e19); guard before computing a huge power of ten.
+    if (decimalExponent > 18) {
+      throw new Error(
+        `CSV line ${lineNumber}: timestamp "${text}" is outside the i64 epoch-ms range`,
+      );
+    }
+    return checkRange(mantissa * 10n ** BigInt(decimalExponent));
+  }
+
+  const divisorDigits = -decimalExponent;
+  if (!secondsScale) {
+    // Epoch-ms must be an exact integer: a fractional remainder is a
+    // sub-millisecond timestamp this integer-ms axis cannot hold.
+    if (divisorDigits > significantDigits.length + 1) {
+      throw new Error(
+        `CSV line ${lineNumber}: timestamp "${text}" is not an integer epoch-ms value`,
+      );
+    }
+    const divisor = 10n ** BigInt(divisorDigits);
+    if (mantissa % divisor !== 0n) {
+      throw new Error(
+        `CSV line ${lineNumber}: timestamp "${text}" is not an integer epoch-ms value`,
+      );
+    }
+    return checkRange(mantissa / divisor);
+  }
+
+  // Fractional epoch-seconds: round to the nearest millisecond, ties
+  // away from zero (0.0005s = 0.5ms rounds up in magnitude).
+  if (divisorDigits > significantDigits.length + 1) {
+    // Magnitude below 0.05ms: rounds to 0ms. (This also avoids
+    // computing 10**huge for absurd exponents like 1e-999999999.)
+    return 0n;
+  }
+  const divisor = 10n ** BigInt(divisorDigits);
+  let quotient = mantissa / divisor;
+  const remainder = mantissa % divisor;
+  if (remainder * 2n >= divisor) {
+    quotient += 1n;
+  }
+  return checkRange(quotient);
+}
+
 function isIsoLikeDate(text: string): boolean {
   return /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}.*)?$/.test(text) || /^\d{4}\/\d{2}\/\d{2}$/.test(text);
 }
@@ -181,24 +281,10 @@ function parseTimestampCell(
     return value;
   }
   if (DECIMAL_NUMBER_RE.test(text)) {
-    // A fractional/exponent numeric timestamp is only acceptable when it
-    // is an exact integer (e.g. `1700000000000.0` from a spreadsheet).
-    const numeric = Number(text);
-    if (Number.isFinite(numeric) && Number.isInteger(numeric)) {
-      let value = BigInt(Math.trunc(numeric));
-      if (secondsScale) {
-        value *= 1000n;
-      }
-      if (value < I64_MIN || value > I64_MAX) {
-        throw new Error(
-          `CSV line ${lineNumber}: timestamp "${text}" is outside the i64 epoch-ms range`,
-        );
-      }
-      return value;
-    }
-    throw new Error(
-      `CSV line ${lineNumber}: timestamp "${text}" is not an integer epoch-ms value`,
-    );
+    // Decimal/exponent forms: epoch-seconds cells may be fractional
+    // (converted to the nearest ms); epoch-ms cells must still be
+    // exact integers (`1700000000000.0` from a spreadsheet is fine).
+    return parseDecimalTimestampToMs(text, lineNumber, secondsScale);
   }
   if (isIsoLikeDate(text)) {
     if (isoToEpochMs) {

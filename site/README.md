@@ -59,7 +59,8 @@ datasets are gitignored build output; regenerate them with
 - **Drop in a CSV.** Drag & drop (or pick) any CSV with a timestamp
   header (`timestamp_ms`, `date`, `time`, …; epoch-ms, epoch-seconds
   with an explicit `_s`/`_seconds` header such as `timestamp_seconds`
-  or `unix_seconds`, or ISO date/date-time text parsed through the
+  or `unix_seconds` — fractional seconds convert to the nearest
+  millisecond — or ISO date/date-time text parsed through the
   WASM `iso_timestamp_to_epoch_ms` export) plus one or more numeric
   value columns. Rows may be unsorted, duplicated or contain missing
   markers (`NA`, empty cells): the pipeline sorts/de-duplicates
@@ -67,8 +68,12 @@ datasets are gitignored build output; regenerate them with
   missing samples through `interpolate_series`/`impute_series`,
   reporting exactly what it did.
 - **Analyse, feature-select, predict, score.** Descriptive stats and
-  the ADF test, rolling mean/std, ACF/PACF, seasonal decomposition,
-  down/upsampling and the inferred-grid resample; past-only lag
+  the ADF test (lag chosen valid for the sample size, up to 4),
+  rolling mean/std, ACF/PACF, seasonal decomposition (period from the
+  dominant FFT bin of the *detrended* series, so trend-dominated
+  series report their true season), down/upsampling (upsampled
+  charts are labelled with their grid dates) and the inferred-grid
+  resample; past-only lag
   features ranked by `feature_selection_series` (Pearson/Spearman/
   F/MI selector); and a forecast model selector (all six forecast
   variants) fitted on an 80% time split only, scored with held-out

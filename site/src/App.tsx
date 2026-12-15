@@ -598,7 +598,7 @@ export default function App() {
                   {formatInt(clean.rawRows)} rows → {formatInt(clean.values.length)} cleaned samples
                 </Badge>
                 <Badge variant="secondary">
-                  seasonal period ≈ {bundle.period} (dominant FFT)
+                  seasonal period ≈ {bundle.period} (dominant FFT of the detrended series)
                 </Badge>
                 {clean.missingFilledBy ? (
                   <Badge variant="secondary">missing filled by {clean.missingFilledBy}</Badge>
@@ -658,7 +658,7 @@ export default function App() {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  lag 4, regression “c”; above 0.05 does not reject a unit root
+                  lag {bundle.adfLag ?? "—"}, regression “c”; above 0.05 does not reject a unit root
                 </CardContent>
               </Card>
             </div>
@@ -696,7 +696,7 @@ export default function App() {
 
               <SectionCard
                 title="Augmented Dickey–Fuller test"
-                description="augmented_dickey_fuller_series — lag 4, regression “c”."
+                description={`augmented_dickey_fuller_series — lag ${bundle.adfLag ?? "—"} (largest valid for this n, up to 4), regression “c”.`}
                 section={bundle.adf}
               >
                 {(value) => (

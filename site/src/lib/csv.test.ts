@@ -73,6 +73,64 @@ describe("parseDroppedCsv", () => {
     }
   });
 
+  it("converts fractional epoch-seconds to the nearest millisecond", () => {
+    // Regression: fractional-seconds cells were rejected outright
+    // ("not an integer epoch-ms value") even under an explicit
+    // seconds header, so ordinary instrument CSVs could not be dropped in.
+    const cases: [string, string][] = [
+      ["1700000000.5", "1700000000500"],
+      ["1700000000.123", "1700000000123"],
+      ["1700000000.000", "1700000000000"],
+      ["1700000000.1234", "1700000000123"], // 0.4ms below .1235: rounds down
+      ["1700000000.1235", "1700000000124"], // exact .5ms tie: away from zero
+      ["1700000000.9999", "1700000001000"], // rounding carries into the second
+      ["-0.5", "-500"],
+      ["-1.2345", "-1235"], // pre-1970: tie rounds away from zero
+      ["1.7000000005e9", "1700000000500"],
+      ["1700000000.5e0", "1700000000500"],
+      [".5", "500"],
+      ["1700000000.", "1700000000000"],
+    ];
+    for (const [cell, expected] of cases) {
+      for (const header of ["timestamp_s", "timestamp_seconds", "unix_seconds"]) {
+        const parsed = parseDroppedCsv(`${header},value\n${cell},1\n`);
+        expect(parsed.timestamps, `${header} ${cell}`).toEqual([BigInt(expected)]);
+      }
+    }
+  });
+
+  it("still rejects fractional epoch-ms but accepts integer-valued decimal ms", () => {
+    for (const cell of ["1700000000000.5", "1700000000000.25", "1000.5"]) {
+      expect(
+        () => parseDroppedCsv(`timestamp_ms,value\n${cell},1\n`),
+        cell,
+      ).toThrow(/not an integer epoch-ms value/);
+      // An arbitrary *_s header is not a seconds header: no scaling,
+      // so a fractional cell is a fractional-ms error there too.
+      expect(() => parseDroppedCsv(`foo_s,value\n${cell},1\n`)).toThrow(
+        /not an integer epoch-ms value/,
+      );
+    }
+    // Spreadsheet-style integer-valued forms stay accepted (exact
+    // BigInt conversion, no double rounding of the mantissa).
+    expect(parseDroppedCsv("timestamp_ms,value\n1700000000000.0,1\n").timestamps).toEqual([
+      1700000000000n,
+    ]);
+    expect(parseDroppedCsv("timestamp_ms,value\n1.7e12,1\n").timestamps).toEqual([
+      1700000000000n,
+    ]);
+    expect(parseDroppedCsv("timestamp_s,value\n1700000000.0,1\n").timestamps).toEqual([
+      1700000000000n,
+    ]);
+    // Out-of-i64-range decimal timestamps are range errors, not crashes.
+    expect(() => parseDroppedCsv("timestamp_s,value\n9999999999999999.5,1\n")).toThrow(
+      /outside the i64 epoch-ms range/,
+    );
+    expect(() => parseDroppedCsv("timestamp_ms,value\n1e30,1\n")).toThrow(
+      /outside the i64 epoch-ms range/,
+    );
+  });
+
   it("turns missing markers into NaN instead of inventing zeroes", () => {
     const parsed = parseDroppedCsv(
       "timestamp_ms,value\n0,1\n1000,\n2000,NA\n3000,NaN\n4000,3\n",

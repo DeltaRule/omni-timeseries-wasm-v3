@@ -336,8 +336,135 @@ export interface ForecastOutcome {
 }
 
 /**
+ * Residuals after removing a polynomial trend in observation index
+ * (degree 1, or 2 for the retry below). The observation index — not
+ * milliseconds — is the argument because the FFT period is measured in
+ * observations; centred/scaled index keeps the normal equations
+ * well conditioned. Exported for tests.
+ */
+export function detrendByIndex(
+  values: ArrayLike<number>,
+  degree: 1 | 2,
+): Float64Array {
+  const n = values.length;
+  if (n === 0) {
+    return new Float64Array(0);
+  }
+  const centre = (n - 1) / 2;
+  const scale = Math.max(1, centre);
+  const size = degree + 1;
+  const basis = (i: number): number[] => {
+    const u = (i - centre) / scale;
+    return degree === 1 ? [1, u] : [1, u, u * u];
+  };
+  // Normal equations (A^T A) c = A^T y for the polynomial coefficients.
+  const ata: number[][] = Array.from({ length: size }, () =>
+    Array.from({ length: size }, () => 0),
+  );
+  const atb = Array.from({ length: size }, () => 0);
+  for (let i = 0; i < n; i += 1) {
+    const x = basis(i);
+    const y = values[i] as number;
+    for (let r = 0; r < size; r += 1) {
+      atb[r] = (atb[r] as number) + (x[r] as number) * y;
+      for (let c = 0; c < size; c += 1) {
+        (ata[r] as number[])[c] = (ata[r] as number[])[c] + (x[r] as number) * (x[c] as number);
+      }
+    }
+  }
+  // Gauss-Jordan with partial pivoting.
+  for (let col = 0; col < size; col += 1) {
+    let pivot = col;
+    for (let r = col + 1; r < size; r += 1) {
+      if (Math.abs((ata[r] as number[])[col] as number) > Math.abs((ata[pivot] as number[])[col] as number)) {
+        pivot = r;
+      }
+    }
+    if (pivot !== col) {
+      [ata[col], ata[pivot]] = [ata[pivot] as number[], ata[col] as number[]];
+      [atb[col], atb[pivot]] = [atb[pivot] as number, atb[col] as number];
+    }
+    const divisor = (ata[col] as number[])[col] as number;
+    if (!Number.isFinite(divisor) || divisor === 0) {
+      // Singular trend system (degenerate tiny input): fall back to
+      // mean-centring, which at least removes the DC level.
+      let sum = 0;
+      for (let i = 0; i < n; i += 1) {
+        sum += values[i] as number;
+      }
+      const mean = sum / n;
+      const centred = new Float64Array(n);
+      for (let i = 0; i < n; i += 1) {
+        centred[i] = (values[i] as number) - mean;
+      }
+      return centred;
+    }
+    for (let r = 0; r < size; r += 1) {
+      if (r === col) {
+        continue;
+      }
+      const factor = ((ata[r] as number[])[col] as number) / divisor;
+      if (factor === 0) {
+        continue;
+      }
+      for (let c = col; c < size; c += 1) {
+        (ata[r] as number[])[c] = (ata[r] as number[])[c] - factor * ((ata[col] as number[])[c] as number);
+      }
+      atb[r] = (atb[r] as number) - factor * (atb[col] as number);
+    }
+  }
+  const coefficients = atb.map((value, i) => value / ((ata[i] as number[])[i] as number));
+  return Float64Array.from(values, (value, i) => {
+    const x = basis(i);
+    let fitted = 0;
+    for (let j = 0; j < size; j += 1) {
+      fitted += (coefficients[j] as number) * (x[j] as number);
+    }
+    return value - fitted;
+  });
+}
+
+interface DominantFftCandidate {
+  period: number;
+  /** FFT bin index when the export reports it (element 2), else null. */
+  bin: number | null;
+}
+
+function dominantFftCandidate(
+  wasm: TimeSeriesWasm,
+  timestamps: BigInt64Array,
+  values: Float64Array,
+): DominantFftCandidate | null {
+  try {
+    const fft = wasm.dominant_fft_series(timestamps, values);
+    const period = Math.round(fft[0] as number);
+    if (!Number.isFinite(period) || period < 2) {
+      return null;
+    }
+    const binRaw = fft[2] as number;
+    const bin = Number.isFinite(binRaw) ? Math.round(binRaw) : null;
+    return { period, bin };
+  } catch {
+    // Constant/tiny series: caller keeps the documented fallback.
+    return null;
+  }
+}
+
+/**
  * Estimate a seasonal period (in observations) from the dominant FFT
- * bin, clamped to a sane range and to what the training slice can fit.
+ * bin of the *detrended* series, clamped to a sane range and to what
+ * the training slice can fit.
+ *
+ * Detrending is load-bearing: the raw FFT of a trend-dominated series
+ * (e.g. the bundled AirPassengers / Mauna Loa monthly fixtures, whose
+ * period is 12) is won by bin 1 — the trend leakage — giving period
+ * `n`, which then clamps to a wrong 24. Removing a linear trend in
+ * observation index first surfaces the true seasonal bin (12 for
+ * both fixtures). Differencing is NOT used: for AirPassengers it
+ * shifts power to the 6-sample harmonic. If the linearly-detrended
+ * spectrum is still won by a trend bin (period > 24, or bin <= 2),
+ * one quadratic-detrended retry is attempted; if that also looks
+ * like leakage the original candidate is kept (clamped as before).
  */
 export function estimatePeriod(
   wasm: TimeSeriesWasm,
@@ -346,14 +473,29 @@ export function estimatePeriod(
   trainCount: number,
 ): number {
   let period = 12;
-  try {
-    const fft = wasm.dominant_fft_series(timestamps, values);
-    const candidate = Math.round(fft[0] as number);
-    if (Number.isFinite(candidate) && candidate >= 2) {
-      period = candidate;
+  if (values.length >= 3) {
+    const linear = dominantFftCandidate(wasm, timestamps, detrendByIndex(values, 1));
+    if (linear !== null) {
+      period = linear.period;
+      const looksLikeTrendLeakage =
+        linear.period > 24 || (linear.bin !== null && linear.bin <= 2);
+      if (looksLikeTrendLeakage && values.length >= 8) {
+        const quadratic = dominantFftCandidate(
+          wasm,
+          timestamps,
+          detrendByIndex(values, 2),
+        );
+        if (
+          quadratic !== null &&
+          quadratic.period <= 24 &&
+          (quadratic.bin === null || quadratic.bin > 2)
+        ) {
+          period = quadratic.period;
+        }
+      }
     }
-  } catch {
-    // Constant/tiny series: keep the documented fallback below.
+  } else {
+    period = dominantFftCandidate(wasm, timestamps, values)?.period ?? period;
   }
   period = Math.max(2, Math.min(period, 24));
   const maxFeasible = Math.max(2, Math.floor(trainCount / 2));
@@ -362,6 +504,75 @@ export function estimatePeriod(
 
 export function forecastTrainCount(n: number): number {
   return Math.max(1, Math.floor(n * 0.8));
+}
+
+/** Preferred ADF lag length (regression "c") when the sample allows it. */
+export const ADF_PREFERRED_LAG = 4;
+
+/**
+ * Largest valid ADF lag for `n` samples, capped at the preferred lag.
+ *
+ * The WASM/statsmodels domain for regression "c" (one deterministic
+ * regressor) is `lag <= floor(n/2) - 2`, and the regression itself
+ * additionally needs observations (`n - lag - 1`) to exceed parameters
+ * (`lag + 2`) — the same bound. The old site formula
+ * `min(4, n - 3)` ignores the `n/2` domain: at n=8 (the bundled
+ * calendar fixture, and any small dropped CSV) it passed lag 4 and
+ * the export rejected it with `[LAG_TOO_LARGE]`, even though lag 2 is
+ * perfectly valid. Below 4 samples no valid lag exists (even lag 0
+ * exceeds the domain), so this throws a clear message the caller's
+ * error section can show instead of passing a doomed parameter.
+ */
+export function adfLagForLength(n: number): number {
+  const maxAllowed = Math.floor(n / 2) - 2;
+  if (maxAllowed < 0) {
+    throw new Error(
+      `ADF needs at least 4 samples (even lag 0 is outside the valid lag domain for n=${n})`,
+    );
+  }
+  return Math.min(ADF_PREFERRED_LAG, maxAllowed);
+}
+
+/**
+ * Largest lag-matrix width for feature selection on `n` samples.
+ *
+ * `feature_selection_series` needs at least 3 target rows (4 for
+ * `"mutual_info"`), and the lag matrix has `n - maxLag` rows. The old
+ * site formula `min(12, n - 2)` always left exactly 2 rows, so every
+ * dataset with fewer than 15 samples failed with
+ * `[INSUFFICIENT_SAMPLES]` — including the bundled n=8 fixture.
+ * Choosing `maxLag <= n - requiredRows` keeps the widest matrix that
+ * still leaves a valid number of rows. Below `requiredRows + 1`
+ * samples no valid width exists, so this throws a clear message.
+ */
+export function featureMaxLagForLength(n: number, method: string): number {
+  const requiredRows = method.trim() === "mutual_info" ? 4 : 3;
+  const maxLag = Math.min(12, n - requiredRows);
+  if (maxLag < 1) {
+    throw new Error(
+      `feature selection (${method}) needs at least ${requiredRows + 1} samples so the lag matrix keeps ${requiredRows} target rows (got ${n})`,
+    );
+  }
+  return maxLag;
+}
+
+/**
+ * AR order for a training slice of `trainCount` samples, capped at 3.
+ *
+ * AR(p) by conditional OLS needs more regression observations
+ * (`trainCount - p`) than parameters (`p + 1`), i.e.
+ * `p <= floor((trainCount - 2) / 2)`. Hard-coding p=3 therefore
+ * rejects every training slice shorter than 8 samples; shrinking p
+ * keeps small datasets forecastable. Other models have no such order.
+ */
+export function arOrderForTrainCount(trainCount: number): number {
+  const order = Math.min(3, Math.floor((trainCount - 2) / 2));
+  if (order < 1) {
+    throw new Error(
+      `AR needs a training slice of at least 4 samples (got ${trainCount})`,
+    );
+  }
+  return order;
 }
 
 /** Fit one forecast model on the training slice only and score it. */
@@ -394,7 +605,12 @@ export function runForecastModel(
       raw = wasm.seasonal_naive_forecast_series(trainTimestamps, trainValues, period, horizon);
       break;
     case "ar":
-      raw = wasm.ar_forecast_series(trainTimestamps, trainValues, 3, horizon);
+      raw = wasm.ar_forecast_series(
+        trainTimestamps,
+        trainValues,
+        arOrderForTrainCount(trainCount),
+        horizon,
+      );
       break;
     case "ses":
       raw = wasm.simple_exponential_smoothing_forecast_series(trainTimestamps, trainValues, horizon);
@@ -440,12 +656,17 @@ export function runFeatureRanking(
   values: Float64Array,
   method: string,
 ): FeatureRanking {
-  const maxLag = Math.max(1, Math.min(12, values.length - 2));
+  const maxLag = featureMaxLagForLength(values.length, method);
   const matrix = wasm.lag_features_series(timestamps, values, maxLag);
   const target = values.slice(maxLag);
   const raw = [...wasm.feature_selection_series(matrix, target, maxLag, method)];
   const scores = raw.slice(0, maxLag);
   const ranking = raw.slice(maxLag);
+  if (scores.length !== maxLag || ranking.length !== maxLag) {
+    throw new Error(
+      `feature_selection_series returned ${raw.length} values for ${maxLag} features (expected ${2 * maxLag})`,
+    );
+  }
   return {
     method,
     maxLag,
@@ -463,6 +684,8 @@ export function runFeatureRanking(
 export interface AnalysisBundle {
   clean: CleanSeries;
   period: number;
+  /** ADF lag actually used (valid for this n), or null when n < 4. */
+  adfLag: number | null;
   summary: Section<string>;
   placeholderMean: Section<number>;
   countInFirstWindow: Section<number>;
@@ -500,9 +723,26 @@ export function bucketStartTimestamps(
   bucketMs: bigint,
   count: number,
 ): bigint[] {
+  return gridStartTimestamps(startMs, bucketMs, count);
+}
+
+/**
+ * Timestamps of a uniform grid `startMs + k*stepMs` for `k = 0..count-1`.
+ *
+ * Upsample results live on exactly this grid (the caller chose the
+ * start and step), so their charts must be labelled with these times.
+ * Labelling upsampled values by bare index (0, 1, 2, …) — as the
+ * showcase previously did — produced a date-less axis that could not
+ * be compared with the observed series at all.
+ */
+export function gridStartTimestamps(
+  startMs: bigint,
+  stepMs: bigint,
+  count: number,
+): bigint[] {
   const starts: bigint[] = [];
   for (let k = 0; k < count; k += 1) {
-    starts.push(startMs + BigInt(k) * bucketMs);
+    starts.push(startMs + BigInt(k) * stepMs);
   }
   return starts;
 }
@@ -544,9 +784,12 @@ export function runAnalysisBundle(
   const gapGate =
     largestGapValue.status === "ok" ? largestGapValue.value : 0n;
 
+  const adfLagAttempt = attempt(() => adfLagForLength(n));
+
   return {
     clean,
     period,
+    adfLag: adfLagAttempt.status === "ok" ? adfLagAttempt.value : null,
     summary: attempt(() => wasm.placeholder_summary(timestamps, values, "summary")),
     placeholderMean: attempt(() => wasm.placeholder_mean([...values])),
     countInFirstWindow: attempt(() =>
@@ -558,7 +801,7 @@ export function runAnalysisBundle(
     ),
     descriptive: attempt(() => [...wasm.descriptive_stats_series(timestamps, values)]),
     adf: attempt(() =>
-      [...wasm.augmented_dickey_fuller_series(timestamps, values, Math.min(4, Math.max(0, n - 3)), "c")],
+      [...wasm.augmented_dickey_fuller_series(timestamps, values, adfLagForLength(n), "c")],
     ),
     frequency: attempt(() => wasm.infer_frequency_series(timestamps, "UTC")),
     regularGrid: attempt(() => wasm.has_regular_grid_series(timestamps, "UTC")),

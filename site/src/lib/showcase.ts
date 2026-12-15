@@ -13,9 +13,13 @@
 // card shows the caught code, which is itself the demonstration that
 // the boundary returns Result rather than aborting.
 import {
+  adfLagForLength,
+  arOrderForTrainCount,
   bucketStartTimestamps,
   estimatePeriod,
+  featureMaxLagForLength,
   forecastTrainCount,
+  gridStartTimestamps,
   medianGapMs,
   type CleanSeries,
 } from "./pipeline";
@@ -350,17 +354,22 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Linear interpolation back onto the median-gap grid.",
     run: (ctx) => {
       const last = ctx.timestamps[ctx.timestamps.length - 1] as bigint;
+      const first = ctx.timestamps[0] as bigint;
+      const step = ctx.medianGap > 0n ? ctx.medianGap : 1n;
       const out = ctx.wasm.upsample_series_linear(
         ctx.timestamps,
         ctx.values,
-        ctx.timestamps[0] as bigint,
+        first,
         last,
-        ctx.medianGap > 0n ? ctx.medianGap : 1n,
+        step,
         ctx.wasm.largest_gap_ms(ctx.timestamps),
       );
+      // Upsampled point k sits on the grid we requested (first + k*step):
+      // label it with that date, never a bare 0,1,2,... index.
+      const grid = gridStartTimestamps(first, step, out.length);
       return {
         summary: summarizeArray("upsampled (linear)", [...out]),
-        series: [series("upsampled linear", [...out])],
+        series: [series("upsampled linear", [...out], grid)],
       };
     },
   },
@@ -410,18 +419,23 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Nearest-neighbour upsampling onto the median-gap grid.",
     run: (ctx) => {
       const last = ctx.timestamps[ctx.timestamps.length - 1] as bigint;
+      const first = ctx.timestamps[0] as bigint;
+      const step = ctx.medianGap > 0n ? ctx.medianGap : 1n;
       const out = ctx.wasm.upsample_series(
         ctx.timestamps,
         ctx.values,
-        ctx.timestamps[0] as bigint,
+        first,
         last,
-        ctx.medianGap > 0n ? ctx.medianGap : 1n,
+        step,
         ctx.wasm.largest_gap_ms(ctx.timestamps),
         "nearest",
       );
+      // Same requested grid as upsample_series_linear: date labels,
+      // not bare indices.
+      const grid = gridStartTimestamps(first, step, out.length);
       return {
         summary: summarizeArray("upsampled (nearest)", [...out]),
-        series: [series("upsampled nearest", [...out])],
+        series: [series("upsampled nearest", [...out], grid)],
       };
     },
   },
@@ -481,14 +495,17 @@ export const SHOWCASE: ShowcaseEntry[] = [
   {
     name: "augmented_dickey_fuller_series",
     family: "Statistics & decomposition",
-    blurb: "ADF unit-root test, lag 4, regression \"c\" (MacKinnon p).",
-    run: (ctx) => ({
-      summary: "Unit-root test (null: non-stationary).",
-      details: labelledDetails(
-        ["statistic", "p-value", "critical 1%", "critical 5%", "critical 10%"],
-        [...ctx.wasm.augmented_dickey_fuller_series(ctx.timestamps, ctx.values, Math.min(4, Math.max(0, ctx.values.length - 3)), "c")],
-      ),
-    }),
+    blurb: "ADF unit-root test, lag up to 4 (valid for this n), regression \"c\" (MacKinnon p).",
+    run: (ctx) => {
+      const lag = adfLagForLength(ctx.values.length);
+      return {
+        summary: `Unit-root test, lag ${lag} (null: non-stationary).`,
+        details: labelledDetails(
+          ["statistic", "p-value", "critical 1%", "critical 5%", "critical 10%"],
+          [...ctx.wasm.augmented_dickey_fuller_series(ctx.timestamps, ctx.values, lag, "c")],
+        ),
+      };
+    },
   },
   {
     name: "seasonal_decompose_series",
@@ -516,7 +533,12 @@ export const SHOWCASE: ShowcaseEntry[] = [
     family: "Features",
     blurb: "Past-only lag matrix (lags 1..12) aligned to its targets.",
     run: (ctx) => {
-      const maxLag = Math.min(12, Math.max(1, ctx.values.length - 1));
+      if (ctx.values.length < 2) {
+        throw new Error(
+          `lag features need at least 2 samples (max_lag must be >= 1 and < n; got n=${ctx.values.length})`,
+        );
+      }
+      const maxLag = Math.min(12, ctx.values.length - 1);
       const matrix = [...ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag)];
       const rows = ctx.values.length - maxLag;
       const head = [0, 1, 2].map((r) => matrix.slice(r * maxLag, r * maxLag + Math.min(3, maxLag)).map((v) => formatNumber(v)).join(", "));
@@ -574,7 +596,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     family: "Features",
     blurb: "Pearson ranking of the lag-1..12 columns against their target.",
     run: (ctx) => {
-      const maxLag = Math.min(12, Math.max(1, ctx.values.length - 2));
+      const maxLag = featureMaxLagForLength(ctx.values.length, "pearson");
       const matrix = ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag);
       const raw = [...ctx.wasm.feature_selection_series(matrix, ctx.values.slice(maxLag), maxLag, "pearson")];
       const scores = raw.slice(0, maxLag);
@@ -643,11 +665,12 @@ export const SHOWCASE: ShowcaseEntry[] = [
   {
     name: "ar_forecast_series",
     family: "Forecasts",
-    blurb: "AR(3) by conditional OLS, 12-step forecast on the train slice.",
+    blurb: "AR(p≤3) by conditional OLS, 12-step forecast on the train slice.",
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const raw = [...ctx.wasm.ar_forecast_series(slice.trainTimestamps, slice.trainValues, 3, slice.horizon)];
-      return { summary: forecastSummary(raw, slice.horizon) };
+      const order = arOrderForTrainCount(slice.trainValues.length);
+      const raw = [...ctx.wasm.ar_forecast_series(slice.trainTimestamps, slice.trainValues, order, slice.horizon)];
+      return { summary: `AR(${order}) ${forecastSummary(raw, slice.horizon)}` };
     },
   },
 
@@ -722,7 +745,11 @@ export const SHOWCASE: ShowcaseEntry[] = [
         ctx.wasm.resample_onto_inferred_grid_series(ctx.timestamps, ctx.values, z, "aggregate", "mean", 0n),
       );
       return {
-        summary: `${summarizeArray("inferred-grid aggregates", [...value])} (zone ${zone})`,
+        // This export returns values only (its timestamps are the
+        // inferred lattice points, not a returned axis), so the chart
+        // x-axis is the lattice-step index — unlike the upsample
+        // runners above, whose grid we chose and can date exactly.
+        summary: `${summarizeArray("inferred-grid aggregates", [...value])} (zone ${zone}; x-axis is lattice index)`,
         series: [series("inferred-grid resample", [...value])],
       };
     },

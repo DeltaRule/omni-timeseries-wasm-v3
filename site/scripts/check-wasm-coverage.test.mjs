@@ -24,10 +24,15 @@ test("parseExports extracts wasm_bindgen wrappers in order", () => {
 
 test("parseExports tolerates valid wasm_bindgen spellings", () => {
   const cases = [
-    // Arguments on the attribute, pub fn on the same line.
-    ['#[wasm_bindgen(js_name = "renamed")] pub fn same_line() {}\n', ["same_line"]],
-    // Multi-line arguments.
-    ['#[wasm_bindgen(\n  js_name = "renamed",\n)]\npub fn multi_line() {}\n', ["multi_line"]],
+    // js_name renames the JS-visible export: the exported name is
+    // "renamed", NOT the Rust fn name. A gate expecting the Rust name
+    // would demand a showcase entry/call JS can never make.
+    ['#[wasm_bindgen(js_name = "renamed")] pub fn same_line() {}\n', ["renamed"]],
+    // Multi-line arguments, still js_name-visible.
+    ['#[wasm_bindgen(\n  js_name = "renamed",\n)]\npub fn multi_line() {}\n', ["renamed"]],
+    // Other arguments around js_name (before, after, tight spacing).
+    ['#[wasm_bindgen(inspectable, js_name = "renamed")] pub fn a() {}\n', ["renamed"]],
+    ['#[wasm_bindgen(js_name="renamed", inspectable)] pub fn b() {}\n', ["renamed"]],
     // Doc comment between attribute and fn.
     ["#[wasm_bindgen]\n/// Doc comment between.\npub fn doc_between() {}\n", ["doc_between"]],
     // Line comment and another attribute between attribute and fn.
@@ -36,12 +41,29 @@ test("parseExports tolerates valid wasm_bindgen spellings", () => {
     ["#[wasm_bindgen]\n/* Block. */\n#[allow(clippy::all)]\npub fn block_between() {}\n", ["block_between"]],
     // Attribute stacked before wasm_bindgen (the crate_version shape).
     ["#[must_use]\n#[wasm_bindgen]\npub fn stacked_before() {}\n", ["stacked_before"]],
-    // Arguments plus a doc comment plus same-line pub fn, combined.
-    ['#[wasm_bindgen(js_name = "x")] /// Docs.\npub fn combined() {}\n', ["combined"]],
+    // Arguments plus a doc comment plus same-line pub fn, combined:
+    // the js_name ("x") is the export name here too.
+    ['#[wasm_bindgen(js_name = "x")] /// Docs.\npub fn combined() {}\n', ["x"]],
   ];
   for (const [text, expected] of cases) {
     assert.deepEqual(parseExports(text), expected, text);
   }
+});
+
+test("a js_name-renamed export is showcased/called under its JS name", () => {
+  const problems = checkCoverage({
+    exports: parseExports('#[wasm_bindgen(js_name = "renamed")] pub fn orig() {}\n'),
+    showcaseNames: parseShowcaseNames('export const X = [{ name: "renamed" }];'),
+    called: findCalledExports(["wasm.renamed();"]),
+  });
+  assert.deepEqual(problems, []);
+  // The Rust name is not a valid showcase target for a renamed export.
+  const wrong = checkCoverage({
+    exports: parseExports('#[wasm_bindgen(js_name = "renamed")] pub fn orig() {}\n'),
+    showcaseNames: ["orig"],
+    called: new Set(["orig"]),
+  });
+  assert.match(wrong.join("\n"), /renamed.*missing from the showcase registry/);
 });
 
 test("parseExports ignores non-export attributes, comments and strings", () => {
@@ -87,6 +109,51 @@ test("findCalledExports ignores .name( in comments and string literals", () => {
   assert.ok(!called.has("ghost_block"));
   assert.ok(!called.has("ghost_string"));
   assert.ok(!called.has("ghost_template"));
+});
+
+test("findCalledExports sees real calls inside template interpolations", () => {
+  const cases = [
+    // The call lives ONLY inside ${...}: it is real, executed code.
+    ["const s = `${wasm.foo()}`;", "foo", []],
+    // Nested template: the inner interpolation is code again.
+    ["const s = `a ${`b ${wasm.inner()}`} c`;", "inner", []],
+    // Object braces inside the interpolation do not end it early.
+    ["const s = `${({ f: wasm.braced() }).f}`;", "braced", []],
+    // A brace/backtick inside a string in the interpolation is text.
+    ['const s = `${fn("} ` wasm.ghost()")} ${wasm.real()}`;', "real", ["ghost"]],
+    // Comments inside an interpolation are still comments.
+    ["const s = `${/* wasm.ghost() */ wasm.kept()}`;", "kept", ["ghost"]],
+    // Template text (even nested) never counts.
+    ["const s = `wasm.ghost() ${fn(`wasm.ghost_nested()`)}`;", null, ["ghost", "ghost_nested"]],
+  ];
+  for (const [source, present, absent] of cases) {
+    const called = findCalledExports([source]);
+    if (present !== null) {
+      assert.ok(called.has(present), `${present} in: ${source}`);
+    }
+    for (const name of absent) {
+      assert.ok(!called.has(name), `${name} must not count in: ${source}`);
+    }
+  }
+});
+
+test("findCalledExports still finds calls after a template literal", () => {
+  // Regression: the old scanner ended the template at the first inner
+  // backtick and leaked the rest as code (or swallowed real calls).
+  const called = findCalledExports([
+    "const s = `a ${`b`} c ${wasm.after()}`; wasm.plain();",
+  ]);
+  assert.ok(called.has("after"));
+  assert.ok(called.has("plain"));
+});
+
+test("parseShowcaseNames ignores template text but sees interpolations", () => {
+  const text = [
+    'const a = `name: "ghost_template"`;',
+    'const b = `x ${ { name: "real_interp" } }`;',
+    'export const X = [{ name: "crate_version" }];',
+  ].join("\n");
+  assert.deepEqual(parseShowcaseNames(text), ["real_interp", "crate_version"]);
 });
 
 test("parseShowcaseNames ignores registry-looking text in comments", () => {

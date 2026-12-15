@@ -2,12 +2,19 @@ import { describe, expect, it } from "vitest";
 
 import { parseDroppedCsv } from "./csv";
 import {
+  adfLagForLength,
+  arOrderForTrainCount,
   bucketStartTimestamps,
   cleanSeries,
   computeMetrics,
+  detrendByIndex,
   estimatePeriod,
+  featureMaxLagForLength,
   forecastTrainCount,
+  gridStartTimestamps,
   medianGapMs,
+  runAnalysisBundle,
+  runFeatureRanking,
   runForecastModel,
 } from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
@@ -116,6 +123,55 @@ function stubWasm() {
       calls.push("dominant_fft_series");
       return Float64Array.from([36.4, 10, 3, 0.1]);
     },
+    augmented_dickey_fuller_series: (
+      _ts: unknown,
+      vals: readonly number[],
+      lag: number,
+    ) => {
+      calls.push(`augmented_dickey_fuller_series:${lag}`);
+      // Mirror the real export's parameter domain so a too-large lag
+      // fails the test exactly as it fails against WASM.
+      const maxAllowed = Math.floor(vals.length / 2) - 2;
+      if (lag > maxAllowed) {
+        throw new Error(
+          `[LAG_TOO_LARGE] lag ${lag} exceeds the maximum allowed lag ${maxAllowed} for this series`,
+        );
+      }
+      return Float64Array.from([-1, 0.5, -3, -2, -1]);
+    },
+    lag_features_series: (
+      _ts: unknown,
+      vals: readonly number[],
+      maxLag: number,
+    ) => {
+      calls.push(`lag_features_series:${maxLag}`);
+      const rows: number[] = [];
+      for (let t = maxLag; t < vals.length; t += 1) {
+        for (let k = 1; k <= maxLag; k += 1) {
+          rows.push(vals[t - k] as number);
+        }
+      }
+      return Float64Array.from(rows);
+    },
+    feature_selection_series: (
+      _features: unknown,
+      target: readonly number[],
+      nFeatures: number,
+      method: string,
+    ) => {
+      calls.push(`feature_selection_series:${nFeatures}:${method}`);
+      const required = method === "mutual_info" ? 4 : 3;
+      if (target.length < required) {
+        throw new Error(
+          `[INSUFFICIENT_SAMPLES] insufficient samples: ${target.length} provided, at least ${required} required`,
+        );
+      }
+      // Deterministic scores (lag1 best) + ranking, flat layout.
+      return Float64Array.from([
+        ...Array.from({ length: nFeatures }, (_, i) => 1 - i / (nFeatures + 1)),
+        ...Array.from({ length: nFeatures }, (_, i) => i),
+      ]);
+    },
     seasonal_naive_forecast_series: (
       _ts: unknown,
       _vals: unknown,
@@ -136,8 +192,10 @@ function stubWasm() {
       horizon: number,
       model: string,
     ) => forecast(horizon, model === "additive" ? 100 : 200),
-    ar_forecast_series: (_ts: unknown, _vals: unknown, _order: number, horizon: number) =>
-      forecast(horizon, 90),
+    ar_forecast_series: (_ts: unknown, _vals: unknown, order: number, horizon: number) => {
+      calls.push(`ar_forecast_series:${order}`);
+      return forecast(horizon, 90);
+    },
   };
   return { wasm: wasm as unknown as TimeSeriesWasm, calls };
 }
@@ -194,6 +252,178 @@ describe("cleanSeries", () => {
     expect(clean.extraColumns[0]?.name).toBe("b");
     // ts=1000 collapses b values 10 and 30 to their mean, 20.
     expect([...(clean.extraColumns[0]?.values ?? [])]).toEqual([20, 20]);
+  });
+});
+
+describe("small-dataset parameter helpers", () => {
+  it("adfLagForLength stays inside the statsmodels/WASM lag domain", () => {
+    // Domain: lag <= floor(n/2) - 2 for regression "c", capped at 4.
+    expect(adfLagForLength(4)).toBe(0);
+    expect(adfLagForLength(5)).toBe(0);
+    expect(adfLagForLength(6)).toBe(1);
+    expect(adfLagForLength(8)).toBe(2); // bundled calendar fixture size
+    expect(adfLagForLength(10)).toBe(3);
+    expect(adfLagForLength(12)).toBe(4);
+    expect(adfLagForLength(468)).toBe(4);
+    for (const n of [0, 1, 2, 3]) {
+      expect(() => adfLagForLength(n), `n=${n}`).toThrow(/at least 4 samples/);
+    }
+  });
+
+  it("featureMaxLagForLength leaves a valid number of target rows", () => {
+    // Pearson/Spearman/F need >= 3 rows; mutual_info needs >= 4.
+    expect(featureMaxLagForLength(4, "pearson")).toBe(1);
+    expect(featureMaxLagForLength(8, "pearson")).toBe(5);
+    expect(featureMaxLagForLength(8, "mutual_info")).toBe(4);
+    expect(featureMaxLagForLength(15, "pearson")).toBe(12);
+    expect(featureMaxLagForLength(16, "mutual_info")).toBe(12);
+    expect(featureMaxLagForLength(100, "pearson")).toBe(12);
+    expect(() => featureMaxLagForLength(3, "pearson")).toThrow(/at least 4 samples/);
+    expect(() => featureMaxLagForLength(4, "mutual_info")).toThrow(/at least 5 samples/);
+  });
+
+  it("arOrderForTrainCount keeps observations above parameters", () => {
+    expect(arOrderForTrainCount(4)).toBe(1);
+    expect(arOrderForTrainCount(6)).toBe(2);
+    expect(arOrderForTrainCount(8)).toBe(3);
+    expect(arOrderForTrainCount(100)).toBe(3);
+    expect(() => arOrderForTrainCount(3)).toThrow(/at least 4/);
+  });
+
+  it("runFeatureRanking runs on a small series instead of leaving 2 rows", () => {
+    const { wasm, calls } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 1000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    const ranking = runFeatureRanking(wasm, timestamps, values, "pearson");
+    expect(ranking.maxLag).toBe(5);
+    expect(ranking.rows).toHaveLength(5);
+    expect(ranking.rows[0]?.lag).toBe(1);
+    expect(calls).toContain("feature_selection_series:5:pearson");
+    const mi = runFeatureRanking(wasm, timestamps, values, "mutual_info");
+    expect(mi.maxLag).toBe(4);
+    expect(mi.rows).toHaveLength(4);
+  });
+
+  it("runAnalysisBundle uses a valid ADF lag on an 8-sample dataset", () => {
+    const { wasm, calls } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    const csvText = [
+      "timestamp_ms,value",
+      ...Array.from(timestamps, (ts, i) => `${ts},${values[i]}`),
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csvText));
+    const bundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(bundle.adfLag).toBe(2);
+    expect(bundle.adf.status).toBe("ok");
+    expect(calls).toContain("augmented_dickey_fuller_series:2");
+    expect(bundle.features.status).toBe("ok");
+    if (bundle.features.status === "ok") {
+      expect(bundle.features.value.maxLag).toBe(5);
+    }
+  });
+
+  it("runForecastModel shrinks the AR order on a small training slice", () => {
+    const { wasm, calls } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 1000)),
+    );
+    const values = Float64Array.from([10, 12, 11, 14, 13, 15, 14, 16]);
+    runForecastModel(wasm, "ar", timestamps, values, 2);
+    expect(calls).toContain("ar_forecast_series:2"); // train=6 -> p=2, not 3
+  });
+});
+
+// A stub whose dominant_fft_series really computes the dominant
+// periodogram bin (O(n^2) DFT) of whatever series it is handed, so
+// these tests prove estimatePeriod detrends *before* calling it.
+function dftStubWasm(seen: Float64Array[]) {
+  const { wasm } = stubWasm();
+  const stub = wasm as unknown as Record<string, unknown>;
+  stub.dominant_fft_series = (_ts: unknown, vals: readonly number[]) => {
+    seen.push(Float64Array.from(vals));
+    const n = vals.length;
+    const mean = vals.reduce((a, b) => a + b, 0) / n;
+    let bestBin = 1;
+    let bestPower = -1;
+    for (let k = 1; k <= Math.floor(n / 2); k += 1) {
+      let re = 0;
+      let im = 0;
+      for (let t = 0; t < n; t += 1) {
+        const angle = (2 * Math.PI * k * t) / n;
+        re += ((vals[t] as number) - mean) * Math.cos(angle);
+        im -= ((vals[t] as number) - mean) * Math.sin(angle);
+      }
+      const power = re * re + im * im;
+      if (power > bestPower) {
+        bestPower = power;
+        bestBin = k;
+      }
+    }
+    if (bestPower === 0) {
+      throw new Error("[ZERO_VARIANCE] constant series");
+    }
+    return Float64Array.from([n / bestBin, bestPower, bestBin, bestBin / n]);
+  };
+  return wasm;
+}
+
+describe("trend-dominated seasonal period estimation", () => {
+  it("detrendByIndex removes a linear trend (residuals keep the season)", () => {
+    const values = Array.from({ length: 24 }, (_, i) => 50 + 3 * i + (i % 4));
+    const residuals = detrendByIndex(values, 1);
+    // The seasonal wiggle survives; the slope does not.
+    expect(residuals[4]).toBeCloseTo(residuals[0] as number, 0);
+    expect(residuals[5]).toBeCloseTo(residuals[1] as number, 0);
+  });
+
+  it("finds period 12 for a strongly trending monthly-style series", () => {
+    // AirPassengers shape: huge trend + 12-step season. The RAW FFT
+    // bin 1 (period n) would clamp to a wrong 24; detrended it is 12.
+    const seen: Float64Array[] = [];
+    const wasm = dftStubWasm(seen);
+    const n = 144;
+    const values = Float64Array.from(
+      Array.from({ length: n }, (_, i) => 100 + 2 * i + 15 * Math.sin((2 * Math.PI * i) / 12)),
+    );
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: n }, (_, i) => BigInt(i) * 2678400000n),
+    );
+    expect(estimatePeriod(wasm, timestamps, values, 115)).toBe(12);
+    // The FFT was called on the detrended series, not the raw values:
+    // its first/last residual gap no longer carries the +2/step trend.
+    const handed = seen[0] as Float64Array;
+    expect((handed[n - 1] as number) - (handed[0] as number)).toBeLessThan(40);
+    expect((values[n - 1] as number) - (values[0] as number)).toBeGreaterThan(250);
+  });
+
+  it("retries with quadratic detrending when a curved trend wins bin 1", () => {
+    const seen: Float64Array[] = [];
+    const wasm = dftStubWasm(seen);
+    const n = 84;
+    const pattern = [0, 6, 10, 6, 0, -6, -10]; // period-7 season
+    const values = Float64Array.from(
+      Array.from({ length: n }, (_, i) => 20 + 0.08 * i * i + (pattern[i % 7] as number)),
+    );
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: n }, (_, i) => BigInt(i * 86400000)),
+    );
+    expect(estimatePeriod(wasm, timestamps, values, 67)).toBe(7);
+    expect(seen.length).toBeGreaterThan(1); // quadratic retry happened
+  });
+});
+
+describe("gridStartTimestamps", () => {
+  it("labels uniform-grid point k by start + k*step", () => {
+    expect(gridStartTimestamps(1000n, 250n, 4)).toEqual([1000n, 1250n, 1500n, 1750n]);
+    expect(gridStartTimestamps(0n, 1n, 0)).toEqual([]);
   });
 });
 

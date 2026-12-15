@@ -230,6 +230,107 @@ describe("showcase registry", () => {
     expect(data[0]?.label).not.toBe("0");
   });
 
+  it("labels upsampled charts with grid dates, not bare indices", () => {
+    // Regression: the upsample runners passed no timestamps, so
+    // points() labelled them "0","1","2",… — a date-less axis that
+    // cannot be compared with the observed series. Point k must be
+    // labelled first + k*step (the grid the runner requested).
+    const clean = sampleClean(30);
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    const results = runShowcase(ctx);
+    const step = 2678400000n; // sampleClean's monthly gap
+    for (const name of ["upsample_series_linear", "upsample_series"]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("ok");
+      const data = result?.series?.[0]?.data ?? [];
+      expect(data.length, name).toBeGreaterThan(1);
+      expect(data.map((p) => p.label)).toEqual(
+        data.map((_, k) => formatDateMs(BigInt(k) * step)),
+      );
+      expect(data[0]?.label).not.toBe("0");
+    }
+  });
+
+  it("ADF and feature-selection runners use valid parameters at n=8", () => {
+    // Real-WASM domains: ADF lag <= floor(n/2)-2 (=2 at n=8) and
+    // feature selection needs >= 3 target rows (maxLag 5 at n=8).
+    // The stub enforces both, so passing today means the runners
+    // request parameters the real exports accept.
+    const clean = sampleClean(8);
+    const stub = permissiveStub(8) as unknown as Record<string, unknown>;
+    const seen: string[] = [];
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      _v: unknown,
+      lag: number,
+    ) => {
+      seen.push(`adf:${lag}`);
+      if (lag > 2) {
+        throw new Error(`[LAG_TOO_LARGE] lag ${lag} exceeds the maximum allowed lag 2`);
+      }
+      return Float64Array.from([0, 0.5, -3, -2, -1]);
+    };
+    stub.lag_features_series = (
+      _t: unknown,
+      _v: readonly number[],
+      maxLag: number,
+    ) => {
+      seen.push(`lag:${maxLag}`);
+      return Float64Array.from({ length: Math.max(0, (8 - maxLag) * maxLag) }, () => 1);
+    };
+    stub.feature_selection_series = (
+      _f: unknown,
+      target: readonly number[],
+      nf: number,
+    ) => {
+      seen.push(`feat:${nf}:${target.length}`);
+      if (target.length < 3) {
+        throw new Error("[INSUFFICIENT_SAMPLES] at least 3 required");
+      }
+      return Float64Array.from([
+        ...Array.from({ length: nf }, () => 0.5),
+        ...Array.from({ length: nf }, (_, i) => i),
+      ]);
+    };
+    stub.ar_forecast_series = (
+      _t: unknown,
+      _v: unknown,
+      order: number,
+      horizon: number,
+    ) => {
+      seen.push(`ar:${order}`);
+      if (order > 2) {
+        throw new Error("[INSUFFICIENT_SAMPLES] AR order too large for train slice");
+      }
+      return Float64Array.from([...Array.from({ length: horizon }, () => 5), 1, 2, 3]);
+    };
+    const results = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+    );
+    const byName = (name: string) => results.find((r) => r.name === name);
+    expect(byName("augmented_dickey_fuller_series")?.status).toBe("ok");
+    expect(byName("augmented_dickey_fuller_series")?.summary).toContain("lag 2");
+    expect(seen).toContain("adf:2");
+    expect(byName("feature_selection_series")?.status).toBe("ok");
+    expect(seen).toContain("feat:5:3");
+    expect(byName("ar_forecast_series")?.status).toBe("ok");
+    expect(seen).toContain("ar:2");
+  });
+
+  it("upsample runners keep date labels on hourly data too", () => {
+    const hourly: CleanSeries = {
+      ...sampleClean(30),
+      timestamps: BigInt64Array.from(
+        Array.from({ length: 30 }, (_, i) => BigInt(Date.UTC(2024, 0, 1) + i * 3_600_000)),
+      ),
+    };
+    const ctx = makeShowcaseContext(permissiveStub(30), hourly);
+    const result = runShowcase(ctx).find((r) => r.name === "upsample_series_linear");
+    const labels = result?.series?.[0]?.data.map((p) => p.label) ?? [];
+    expect(labels[0]).toBe("2024-01-01 00:00");
+    expect(labels[1]).toBe("2024-01-01 01:00");
+  });
+
   it("turns a throwing export into a coded error card, not a crash", () => {
     const clean = sampleClean();
     const stub = permissiveStub(clean.values.length);

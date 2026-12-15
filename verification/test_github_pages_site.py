@@ -172,17 +172,46 @@ def _skip_attribute_interlude(text: str, start: int) -> int:
         return i
 
 
+def _wasm_bindgen_js_name(content: str) -> str | None:
+    """JS-visible name from a ``js_name = "..."`` argument, else None.
+
+    wasm-bindgen exports the function under ``js_name``, not the Rust
+    fn name, so the gate must expect a showcase entry / call site for
+    the renamed export. Mirrors ``wasmBindgenJsName`` in the Node gate.
+    """
+    match = re.search(r'\bjs_name\s*=\s*"((?:\\.|[^"\\])*)"', content, re.DOTALL)
+    if not match:
+        return None
+    raw = match.group(1)
+
+    def _replace(m: re.Match) -> str:
+        esc = m.group(1)
+        if esc.startswith("u{") and esc.endswith("}"):
+            return chr(int(esc[2:-1], 16))
+        if esc.startswith("x"):
+            return chr(int(esc[1:], 16))
+        return {"n": "\n", "t": "\t", "r": "\r"}.get(esc, esc)
+
+    unescaped = re.sub(
+        r"\\(u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)", _replace, raw, flags=re.DOTALL
+    )
+    return unescaped or None
+
+
 def parse_ffi_exports(text: str) -> set[str]:
     """Every ``#[wasm_bindgen]`` function export in Rust source text.
 
-    Tolerant of the valid spellings rustc accepts: arguments on the
-    attribute (``#[wasm_bindgen(js_name = "...")]``, possibly
-    multi-line), doc comments / other attributes between the attribute
-    and the ``fn``, and ``pub fn`` on the same line. Attribute-looking
-    text inside comments or string literals is ignored. This mirrors
-    ``parseExports`` in ``site/scripts/check-wasm-coverage.mjs`` — the
-    pre-commit gate and this static test must agree on the export set,
-    or an export could be missed by both.
+    Named by the JS-visible export name (``js_name`` when present,
+    else the Rust fn name). Tolerant of the valid spellings rustc
+    accepts: arguments on the attribute
+    (``#[wasm_bindgen(js_name = "...")]``, possibly multi-line, with
+    other arguments around ``js_name``), doc comments / other
+    attributes between the attribute and the ``fn``, and ``pub fn``
+    on the same line. Attribute-looking text inside comments or
+    string literals is ignored. This mirrors ``parseExports`` in
+    ``site/scripts/check-wasm-coverage.mjs`` — the pre-commit gate
+    and this static test must agree on the export set, or an export
+    could be missed by both.
     """
     names: set[str] = set()
     i = 0
@@ -209,7 +238,7 @@ def parse_ffi_exports(text: str) -> set[str]:
                 text[item_start:],
             )
             if match:
-                names.add(match.group(1))
+                names.add(_wasm_bindgen_js_name(content) or match.group(1))
                 i = item_start + match.end()
             else:
                 i = end
@@ -222,16 +251,139 @@ def ffi_exports() -> set[str]:
     return parse_ffi_exports((ROOT / "src" / "ffi.rs").read_text())
 
 
+def strip_ts_comments(
+    text: str, *, strip_strings: bool = False, strip_template_text: bool = False
+) -> str:
+    """Comments removed from TS source, template-aware (mirrors the
+    ``stripComments`` scanner in ``check-wasm-coverage.mjs``).
+
+    Template *text* is string content, but ``${...}`` interpolations
+    are real code — kept (with comments stripped) even when
+    ``strip_strings`` blanks literal contents. Nested templates and
+    strings/braces inside interpolations are tracked with a frame
+    stack, so a genuine ``wasm.foo()`` that lives only inside an
+    interpolation counts, while ``.ghost(`` in template text, in a
+    quoted string, or in a comment does not.
+    """
+    out: list[str] = []
+    i = 0
+    # Frames: ["code", braces, is_interpolation] or ["template", 0, False].
+    stack: list[list] = [["code", 0, False]]
+
+    def emit_string(*parts: str) -> None:
+        if not strip_strings:
+            out.extend(parts)
+
+    def emit_template_text(*parts: str) -> None:
+        if not strip_strings and not strip_template_text:
+            out.extend(parts)
+
+    while i < len(text):
+        frame = stack[-1]
+        ch = text[i]
+        nxt = text[i + 1 : i + 2]
+        if frame[0] == "template":
+            if ch == "\\":
+                emit_template_text(ch, nxt)
+                i += 2
+            elif ch == "`":
+                emit_template_text(ch)
+                stack.pop()
+                i += 1
+            elif ch == "$" and nxt == "{":
+                out.append("${")
+                stack.append(["code", 1, True])
+                i += 2
+            else:
+                emit_template_text(ch)
+                i += 1
+            continue
+        # Code frame (top level, or inside a template interpolation).
+        if ch == "/" and nxt == "/":
+            out.append(" ")
+            while i < len(text) and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i < len(text) and not (text[i] == "*" and text[i + 1 : i + 2] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            out.append(" ")
+        elif ch in ('"', "'"):
+            quote = ch
+            emit_string(ch)
+            i += 1
+            while i < len(text) and text[i] != quote and text[i] != "\n":
+                if text[i] == "\\":
+                    emit_string(text[i], text[i + 1 : i + 2])
+                    i += 2
+                else:
+                    emit_string(text[i])
+                    i += 1
+            if i < len(text) and text[i] == quote:
+                emit_string(text[i])
+                i += 1
+        elif ch == "`":
+            emit_template_text(ch)
+            stack.append(["template", 0, False])
+            i += 1
+        elif ch == "{":
+            if frame[2]:
+                frame[1] += 1
+            out.append(ch)
+            i += 1
+        elif ch == "}":
+            out.append(ch)
+            i += 1
+            if frame[2]:
+                frame[1] -= 1
+                if frame[1] == 0:
+                    stack.pop()
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def parse_showcase_names(text: str) -> list[str]:
+    """Registry ``name: "..."`` literals (template text blanked)."""
+    code = strip_ts_comments(text, strip_template_text=True)
+    return re.findall(r'name:\s*"([a-z][a-z0-9_]*)"', code)
+
+
+def find_called_exports(texts) -> set[str]:
+    """``.<name>(`` call sites in real code (strings/templates blanked,
+    interpolation code kept). Mirrors ``findCalledExports`` in the Node gate."""
+    called: set[str] = set()
+    for text in texts:
+        code = strip_ts_comments(text, strip_strings=True)
+        called.update(re.findall(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", code))
+    return called
+
+
 def test_parse_ffi_exports_tolerates_valid_wasm_bindgen_spellings():
     # Mirror of site/scripts/check-wasm-coverage.test.mjs: the export
     # parser must not silently miss valid forms, or the coverage gate
     # could pass while an export is unshowcased.
     cases = [
         ("#[wasm_bindgen]\npub fn plain() {}\n", {"plain"}),
-        ('#[wasm_bindgen(js_name = "renamed")] pub fn same_line() {}\n', {"same_line"}),
+        # js_name is the JS-visible export name, not the Rust fn name:
+        # a renamed export is showcased/called as "renamed", and
+        # expecting the Rust name would demand a call JS cannot make.
+        ('#[wasm_bindgen(js_name = "renamed")] pub fn same_line() {}\n', {"renamed"}),
         (
             '#[wasm_bindgen(\n    js_name = "renamed",\n)]\npub fn multi_line() {}\n',
-            {"multi_line"},
+            {"renamed"},
+        ),
+        (
+            '#[wasm_bindgen(inspectable, js_name = "renamed")] pub fn a() {}\n',
+            {"renamed"},
+        ),
+        (
+            '#[wasm_bindgen(js_name="renamed", inspectable)] pub fn b() {}\n',
+            {"renamed"},
         ),
         (
             "#[wasm_bindgen]\n/// Doc comment between.\npub fn doc_between() {}\n",
@@ -255,6 +407,21 @@ def test_parse_ffi_exports_tolerates_valid_wasm_bindgen_spellings():
     ]
     for text, expected in cases:
         assert parse_ffi_exports(text) == expected, text
+
+
+def test_ts_stripping_is_template_interpolation_aware():
+    # Mirror of the Node gate's scanner: template text is string
+    # content, ${...} interpolations are real code.
+    assert find_called_exports(["const s = `${wasm.foo()}`;"]) == {"foo"}
+    assert find_called_exports(["const s = `a ${`b ${wasm.inner()}`} c`;"]) == {"inner"}
+    assert find_called_exports(
+        ['const s = `${fn("} ` wasm.ghost()")} ${wasm.real()}`;']
+    ) == {"real"}
+    assert find_called_exports(["const s = `wasm.ghost()`; wasm.plain();"]) == {"plain"}
+    assert find_called_exports(["// wasm.ghost()\nwasm.plain();"]) == {"plain"}
+    # Registry names: template text does not count, interpolations do.
+    assert parse_showcase_names('const a = `name: "ghost"`;') == []
+    assert parse_showcase_names('const b = `x ${ { name: "real" } }`;') == ["real"]
 
 
 def site_source_texts() -> dict[Path, str]:
@@ -384,13 +551,15 @@ def test_every_wasm_export_is_showcased_and_called_from_the_site():
     exports = ffi_exports()
     assert exports == EXPECTED_EXPORTS, sorted(exports ^ EXPECTED_EXPORTS)
     showcase = (SITE / "src" / "lib" / "showcase.ts").read_text()
-    names = re.findall(r'name:\s*"([a-z][a-z0-9_]*)"', showcase)
+    names = parse_showcase_names(showcase)
     assert set(names) == EXPECTED_EXPORTS, sorted(set(names) ^ EXPECTED_EXPORTS)
     assert len(names) == len(set(names)), "duplicate showcase entries"
-    sources = site_source_texts()
-    joined = "\n".join(sources.values())
+    # Template-aware call detection, mirroring the Node gate: a call
+    # that lives only in a comment, a string, or template *text* does
+    # not count; one inside a `${...}` interpolation does.
+    called = find_called_exports(site_source_texts().values())
     for name in sorted(EXPECTED_EXPORTS):
-        assert re.search(rf"\.{re.escape(name)}\s*\(", joined), name
+        assert name in called, name
 
 
 def test_precommit_auto_builds_and_checks_wasm_coverage():

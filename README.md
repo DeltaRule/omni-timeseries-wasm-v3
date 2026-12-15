@@ -681,7 +681,8 @@ python3 -m http.server 8000 --directory site/dist   # then open http://localhost
 
 **Drop in a CSV and it just works**: any CSV with a timestamp column
 (`timestamp_ms`, `date`, `time`, … — epoch-ms, epoch-seconds with a
-`_s` header, or ISO text parsed through `iso_timestamp_to_epoch_ms`)
+`_s` header including fractional seconds converted to the nearest
+millisecond, or ISO text parsed through `iso_timestamp_to_epoch_ms`)
 plus numeric value columns(s) is sorted/de-duplicated explicitly
 through WASM (`sort_series`/`deduplicate_series`), missing samples
 are filled through `interpolate_series`/`impute_series`, and the
