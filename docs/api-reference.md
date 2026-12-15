@@ -228,6 +228,11 @@ comparability is claimed (train RMSE within 0.2% on the golden splits,
 Every golden fixture records provenance in its JSON manifest
 (source, citation, licence, CSV SHA-256); licences below are copied
 from those manifests (normative copies: `verification/fixtures/*.json`).
+The redistributable attribution copy is [`NOTICE`](../NOTICE), which
+quotes each dataset's source, citation, and licence exactly from its
+manifest and is shipped with `LICENSE` in the `pkg/` package (see
+README "Licence and dataset attribution"); the crate's MIT licence
+(`LICENSE`) does not licence these datasets.
 
 | Fixture | Data | Source | Licence |
 | --- | --- | --- | --- |

@@ -11,7 +11,7 @@ below are run manually/locally.
 
 | Stage | Base | Contents | Use |
 | --- | --- | --- | --- |
-| `wasm-builder` | `rust:1.100.1-slim-bookworm` | Rust 1.100.1, `wasm32-unknown-unknown` target, wasm-pack 0.15.1; runs `wasm-pack build --release` into `/out/pkg` and copies the static browser demo (`demo/`) next to the WASM package | Builds the WASM crate + demo page |
+| `wasm-builder` | `rust:1.100.1-slim-bookworm` | Rust 1.100.1, `wasm32-unknown-unknown` target, wasm-pack 0.15.1; runs `wasm-pack build --release` into `/out/pkg` and copies the static browser demo (`demo/`) plus `LICENSE`/`NOTICE` next to the WASM package | Builds the WASM crate + demo page |
 | `python-verify` | `python:3.13.5-slim-bookworm` | CPython 3.13.5, pip 25.1.1, fully pinned stack from `requirements-verification.txt` (NumPy, SciPy, pandas, scikit-learn, statsmodels, …), `libgomp1`, non-root user | Separate target: environment for the later verification harness |
 | `verify` | `python-verify` + WASM pkg | `python-verify` plus the `wasm-pack` output and `verification/smoke_check.py` | `docker run` executes the smoke check by default |
 | `runtime` (default) | `debian:bookworm-slim` | No toolchain, no Python, no packages installed; the `wasm-pack` output under `/app/pkg`, owned by non-root `appuser` (uid/gid 10001) | The deliverable image |
@@ -61,9 +61,14 @@ as its own layer (stub `src/lib.rs`, `cargo fetch --locked`), then copies
 printing the artefact sizes and SHA-256 as it goes, then copies
 `demo/index.html`, `demo/styles.css`, `demo/demo.js`, and
 `demo/air_passengers.csv` into `/out/pkg/` (the same copy
-`demo/build.sh` makes locally), so the exported package is servable
-as-is at its root. If the crate later gains a `build.rs` or other assets
-outside `src/`, extend those `COPY`s (and `.dockerignore`) accordingly.
+`demo/build.sh` makes locally), plus the repository-root `LICENSE`
+(crate MIT licence) and `NOTICE` (bundled-dataset attributions) so the
+exported package carries its licence terms with it, so the exported
+package is servable as-is at its root. The `runtime` image also
+records `org.opencontainers.image.licenses="MIT"` and
+`org.opencontainers.image.source` (the canonical repository) labels.
+If the crate later gains a `build.rs` or other assets outside `src/`,
+extend those `COPY`s (and `.dockerignore`) accordingly.
 
 ## Run / export the artefact
 
@@ -86,7 +91,8 @@ ls -lh pkg-out/
 
 The exported package also contains the browser demo at its root
 (`index.html`, `demo.js`, `styles.css`, `air_passengers.csv` — see the
-README "Browser demo" section). Serve it and open the page:
+README "Browser demo" section) and the `LICENSE`/`NOTICE` files (see
+README "Licence and dataset attribution"). Serve it and open the page:
 
 ```sh
 python3 -m http.server 8000 --directory pkg-out
@@ -166,7 +172,8 @@ Nelder-Mead optimiser, OLS AR(p)) account for the latest increases.
 (The image-size table above predates the prediction exports and the
 browser-demo copy into `pkg/`; the shipped `.wasm` itself grows by
 ~70 KB for the prediction code and the demo adds only its four small
-static files beside it, far below the table's MB rounding — re-record
+static files (plus the small `LICENSE`/`NOTICE` files) beside it, far
+below the table's MB rounding — re-record
 on a Docker host per the commands below.)
 
 How these were recorded: the authoring environment for this change has no

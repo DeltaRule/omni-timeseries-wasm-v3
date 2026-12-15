@@ -49,18 +49,23 @@ RUN mkdir -p src \
  && : > src/lib.rs \
  && cargo fetch --locked --target wasm32-unknown-unknown
 
-# Copy the crate source and the static browser demo (demo/). If the crate
-# later gains a build script or other assets outside src/, extend these
-# COPYs (and .dockerignore) accordingly.
+# Copy the crate source, licence files, and the static browser demo
+# (demo/). If the crate later gains a build script or other assets outside
+# src/, extend these COPYs (and .dockerignore) accordingly.
 COPY src ./src
 COPY demo ./demo
+COPY LICENSE NOTICE ./
 
 # Release artifact. Record its size after building (rust-wasm skill check):
 # in the scaffold this is a 65,761-byte .wasm file; see DOCKER.md/README.md.
 # The demo page is copied next to the WASM package so /out/pkg (and the
-# exported runtime artefact) can be served as-is; see demo/build.sh.
+# exported runtime artefact) can be served as-is; LICENSE (crate MIT
+# licence) and NOTICE (bundled-dataset attributions) travel with it so
+# downstream recipients of the runtime image receive the licence terms;
+# see demo/build.sh.
 RUN wasm-pack build --release --locked --target web --out-dir /out/pkg \
  && cp demo/index.html demo/styles.css demo/demo.js demo/air_passengers.csv /out/pkg/ \
+ && cp LICENSE NOTICE /out/pkg/ \
  && ls -lh /out/pkg \
  && sha256sum /out/pkg/*.wasm
 
@@ -117,7 +122,9 @@ FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad
 
 LABEL org.opencontainers.image.title="time-series-wasm-v3" \
       org.opencontainers.image.description="Time series analyser in Rust compiled to WebAssembly (wasm-pack output)" \
-      org.opencontainers.image.version="0.1.0"
+      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.source="https://github.com/DeltaRule/omni-timeseries-wasm-v3"
 
 RUN groupadd --system --gid 10001 appuser \
  && useradd --system --uid 10001 --gid appuser --home-dir /app --no-create-home appuser

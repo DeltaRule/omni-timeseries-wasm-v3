@@ -3,6 +3,8 @@ name = "time-series-wasm-v3"
 version = "0.1.0"
 edition = "2021"
 description = "Time series analyser in Rust compiled to WebAssembly"
+license = "MIT"
+repository = "https://github.com/DeltaRule/omni-timeseries-wasm-v3"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

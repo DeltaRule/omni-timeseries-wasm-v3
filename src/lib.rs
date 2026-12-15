@@ -158,10 +158,10 @@
 //! attribution/citation), yearly sunspots 1700–2008 (National
 //! Geophysical Data Center via statsmodels; public domain), and a
 //! seeded (`seed=42`) synthetic irregular series generated for this
-//! project (no external data). Per-fixture source, citation, licence
-//! and CSV SHA-256 are recorded in each
-//! `verification/fixtures/*.json` manifest and summarised in
-//! `docs/api-reference.md` §4.
+//! project (no external data). The crate itself is MIT-licensed
+//! (see `LICENSE`); bundled datasets keep their own terms (`NOTICE`).
+//! Per-fixture source/citation/licence/SHA-256: each
+//! `verification/fixtures/*.json` manifest; summary in `docs/api-reference.md` §4.
 
 use std::fmt;
 
