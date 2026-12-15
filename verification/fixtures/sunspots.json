@@ -15,9 +15,9 @@
       "citation": "Yearly (1700-2008) data on sunspots from the National Geophysical Data Center."
     },
     "licence": "This data is public domain.",
-    "retrieved_via": "statsmodels==0.14.5 datasets.sunspots.load_pandas() (bundled with the package; offline)",
+    "retrieved_via": "statsmodels==0.15.0 datasets.sunspots.load_pandas() (bundled with the package; offline)",
     "n_observations": 309,
-    "generated_on": "2026-12-14",
+    "generated_on": "2026-12-15",
     "generated_by": "verification/generate_fixtures.py",
     "sha256_csv": "b60ba9560ea2cf1706d7a2d27bbb707fe1abd5e6b408524658730e6f60ff548d"
   },
@@ -492,7 +492,7 @@
         "mean": 49.75210355987054,
         "std": 40.387084638624245,
         "skew": 0.9857343925899044,
-        "kurtosis_excess": 0.41102334998273227
+        "kurtosis_excess": 0.4110233499827314
       }
     },
     {
@@ -853,8 +853,8 @@
       "maxlag": 2,
       "regression": "n",
       "expected": {
-        "statistic": -5.315783989106572,
-        "p_value": 2.488209625466024e-07,
+        "statistic": -5.31578398910657,
+        "p_value": 2.488209625466074e-07,
         "critical_1pct": -2.5730852710495964,
         "critical_5pct": -1.9419126251020151,
         "critical_10pct": -1.6159801254977904,
@@ -7876,15 +7876,15 @@
       "expected": {
         "scores": [
           0.8216326193500911,
-          0.44856269145695926,
-          0.031024610070671234,
-          -0.28946840766186566,
-          -0.4419318771079875,
-          -0.39718196705871545,
+          0.4485626914569592,
+          0.03102461007067123,
+          -0.2894684076618656,
+          -0.4419318771079876,
+          -0.3971819670587154,
           -0.17352079782675198,
           0.15257591878891064,
-          0.4818588240634299,
-          0.6779096138700498,
+          0.48185882406342984,
+          0.6779096138700499,
           0.6721213066213502
         ],
         "ranking": [

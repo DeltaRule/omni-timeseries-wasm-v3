@@ -45,7 +45,7 @@ Bundled datasets
    Licence: Rdatasets redistribution of R datasets::AirPassengers
       (Rdatasets repository licence GPL-3; Rdatasets records the
       underlying R data as believed free to redistribute)
-   Retrieved via: statsmodels==0.14.5
+   Retrieved via: statsmodels==0.15.0
       datasets.get_rdataset('AirPassengers', 'datasets')
    CSV SHA-256: 2065b059540aa317aa7199b315605542ca017e053f9d6336e84715153887df4d
 
@@ -83,7 +83,7 @@ Bundled datasets
    Citation: Yearly (1700-2008) data on sunspots from the National
       Geophysical Data Center.
    Licence: This data is public domain.
-   Retrieved via: statsmodels==0.14.5
+   Retrieved via: statsmodels==0.15.0
       datasets.sunspots.load_pandas() (bundled with the package;
       offline)
    CSV SHA-256: b60ba9560ea2cf1706d7a2d27bbb707fe1abd5e6b408524658730e6f60ff548d

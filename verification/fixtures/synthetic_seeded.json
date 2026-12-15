@@ -17,7 +17,7 @@
     "licence": "Generated for this project; no external data",
     "retrieved_via": "synthetic_seeded fixture definition in the generator",
     "n_observations": 23,
-    "generated_on": "2026-12-14",
+    "generated_on": "2026-12-15",
     "generated_by": "verification/generate_fixtures.py",
     "sha256_csv": "c4ab08f319c67f649c398e89586ec1cf69b2f41dd26989ceef314426dae13fb5"
   },
@@ -184,7 +184,7 @@
         "mean": 51.200278260869574,
         "std": 8.065157372892818,
         "skew": 0.548666788271991,
-        "kurtosis_excess": -0.3258416529517243
+        "kurtosis_excess": -0.32584165295172474
       }
     },
     {
@@ -249,7 +249,7 @@
       "maxlag": 2,
       "regression": "ctt",
       "expected": {
-        "statistic": -4.040693479476794,
+        "statistic": -4.040693479476795,
         "p_value": 0.028017601214705493,
         "critical_1pct": -5.081843375,
         "critical_5pct": -4.1736855,
@@ -732,10 +732,10 @@
       "max_lag": 4,
       "expected": {
         "scores": [
-          -0.04619045751206384,
-          -0.078832956470926,
+          -0.046190457512063826,
+          -0.07883295647092597,
           -0.4290238562437123,
-          0.07853629999423284
+          0.07853629999423282
         ],
         "ranking": [
           2,

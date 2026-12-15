@@ -162,7 +162,11 @@ def assert_metrics_close(
 
 
 def pandas_series(fixture: dict) -> pd.Series:
-    index = pd.to_datetime(fixture["_timestamps_ms"], unit="ms", utc=True)
+    # Pin the ns unit explicitly: pandas 3 preserves the resolution
+    # implied by ``unit="ms"`` (us here) instead of coercing every
+    # DatetimeIndex to ns, so ``asi8`` values are no longer ns counts
+    # unless the unit is normalised first (see the downsample case).
+    index = pd.to_datetime(fixture["_timestamps_ms"], unit="ms", utc=True).as_unit("ns")
     return pd.Series(fixture["_values"], index=index)
 
 
@@ -326,7 +330,10 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         grouped = getattr(resampled, case["aggregation"])()
         grouped = grouped[grouped.index < end]
         assert grouped.index[0] == start, context
-        starts = (grouped.index.asi8 // 10**6).tolist()
+        # ``asi8`` counts in the index's own resolution (pandas 3 no
+        # longer normalises every DatetimeIndex to ns), so convert to
+        # ns first; dividing by 10**6 then yields epoch milliseconds.
+        starts = (grouped.index.as_unit("ns").asi8 // 10**6).tolist()
         assert starts == case["expected_bucket_starts_ms"], context
         assert not grouped.isna().any(), f"{context}: success case has an empty bucket"
         assert_close_list(grouped.to_numpy(), case["expected"], context)

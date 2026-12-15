@@ -712,8 +712,9 @@ whole boundary result, while the internal `ForecastResult`
 
 ## 11. Research note: deviations from pandas / statsmodels
 
-Checked against the pinned verification environment (pandas 2.3.1,
-statsmodels 0.14.5) during this ticket. The deviations are deliberate:
+Checked against the pinned verification environment (pandas 3.1.2,
+statsmodels 0.15.0; re-verified 2026-12-15 on the updated stack, see
+`docs/verification-harness.md`). The deviations are deliberate:
 this crate is a boundary-validated primitive for a JS/WASM caller,
 not a DataFrame clone. Where pandas offers an option that coincides
 with our rule, we *fix* that option instead of exposing it, so the

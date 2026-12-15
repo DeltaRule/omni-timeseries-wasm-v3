@@ -20,8 +20,8 @@
       "error_cases": 0,
       "export": "augmented_dickey_fuller_series",
       "float_comparisons": 20,
-      "max_abs_error": 1.3944401189291966e-13,
-      "max_rel_error": 7.46674192765579e-13,
+      "max_abs_error": 1.3500311979441904e-13,
+      "max_rel_error": 7.134601631905015e-13,
       "operation": "adf",
       "success_cases": 4
     },
@@ -48,7 +48,7 @@
       "export": "descriptive_stats_series",
       "float_comparisons": 28,
       "max_abs_error": 5.820766091346741e-11,
-      "max_rel_error": 2.125742210197305e-14,
+      "max_rel_error": 2.0771538168213658e-14,
       "operation": "descriptive_stats",
       "success_cases": 4
     },
@@ -92,8 +92,8 @@
       "error_cases": 2,
       "export": "ar_forecast_series",
       "float_comparisons": 54,
-      "max_abs_error": 1.1311840353300795e-11,
-      "max_rel_error": 3.1453070902775e-14,
+      "max_abs_error": 1.0800249583553523e-11,
+      "max_rel_error": 3.00305702086778e-14,
       "operation": "forecast_ar",
       "success_cases": 2
     },
