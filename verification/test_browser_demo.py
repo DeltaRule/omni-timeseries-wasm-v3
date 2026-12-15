@@ -8,7 +8,11 @@ AirPassengers dataset, that invalid input is demonstrated as catchable
 errors, that the artefact size is read from the fetched .wasm bytes,
 and that the build/serve commands are documented. The demo's pure
 logic is additionally exercised by demo/demo.test.mjs under Node's
-built-in test runner (run below when Node is available).
+built-in test runner (run below when Node is available), and the real
+browser glue is exercised against the built web package by
+demo/demo.web.test.mjs (Node stdlib only, minimal DOM, no network;
+wired into the pre-push release-artefact gate, which builds the
+package it runs against).
 Run with: python3 -m pytest verification/test_browser_demo.py
 """
 
@@ -16,6 +20,7 @@ import csv
 import io
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -75,13 +80,18 @@ REQUIRED_IDS = [
 
 
 def test_demo_files_exist_and_pull_in_no_external_resources():
-    for name in DEMO_ASSETS + ["build.sh", "demo.test.mjs"]:
+    for name in DEMO_ASSETS + [
+        "build.sh",
+        "demo.test.mjs",
+        "demo.web.test.mjs",
+        "web-glue-harness.mjs",
+    ]:
         assert (DEMO / name).is_file(), f"demo/{name} is missing"
     # No framework, CDN, chart library, or any other external fetch: the
     # served page/styles/script/dataset reference no URLs at all (the
     # build script may mention the localhost serve address in a comment,
     # but it fetches nothing external either).
-    for name in DEMO_ASSETS:
+    for name in DEMO_ASSETS + ["demo.web.test.mjs", "web-glue-harness.mjs"]:
         text = (DEMO / name).read_text()
         assert "http://" not in text, name
         assert "https://" not in text, name
@@ -228,14 +238,101 @@ def test_readme_documents_how_to_build_serve_and_test_the_demo():
         "http://localhost:8000/",
         "demo/air_passengers.csv",
         "node --test demo/demo.test.mjs",
+        "node --test demo/demo.web.test.mjs",
         "python3 -m pytest verification/test_browser_demo.py",
     ]:
         assert snippet in README, snippet
+    # The manual real-browser check is replaced by the offline harness.
+    assert "remains the manual real-browser check" not in README
+    assert "not exercised by the Node tests" not in JS
     # The artefact size is documented in the recorded shape; the
     # figure itself is measured against the built .wasm by the
     # pre-push release-artefact-check hook, not pinned to a literal
     # here (see verification/test_release_artefact_check.py).
     assert re.search(r"time_series_wasm_v3_bg\.wasm` is \*\*\d[\d,]* bytes\*\*", README)
+
+
+def test_web_glue_harness_is_offline_stdlib_only_and_wired_into_release_gate():
+    harness = (DEMO / "web-glue-harness.mjs").read_text()
+    wrapper = (DEMO / "demo.web.test.mjs").read_text()
+    # Pinned tooling: Node >= 20 standard library only, no npm/browser
+    # downloads, no network at test time.
+    for marker in [
+        "node:assert/strict",
+        "node:crypto",
+        "web-glue-harness",
+        "time_series_wasm_v3_bg.wasm",
+        '"./time_series_wasm_v3_bg.wasm"',
+        "SHA-256",
+        "unavailable on this origin (see README figure)",
+        "no-subtle",
+        "fetch-404",
+        "Node >= 20",
+    ]:
+        assert marker in harness, marker
+    for banned in ["jsdom", "puppeteer", "playwright", "selenium"]:
+        assert banned not in harness.lower(), banned
+        assert banned not in wrapper.lower(), banned
+    for scenario in ["ready", "no-subtle", "fetch-404"]:
+        assert f'runHarness("{scenario}")' in wrapper, scenario
+    assert "DEMO_WEB_PKG_DIR" in wrapper
+    # The pre-push release gate builds the web package, copies the demo
+    # assets into it, and runs exactly this wrapper against it.
+    checker = (ROOT / "verification" / "check_release_artefact.py").read_text()
+    assert "--test" in checker and "demo/demo.web.test.mjs" in checker
+    assert "DEMO_WEB_PKG_DIR" in checker
+    assert "copy_demo_assets" in checker
+
+
+def test_web_glue_tests_fail_loudly_without_a_built_web_package(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed; demo web-glue tests need Node >= 20")
+    env = dict(os.environ)
+    env["DEMO_WEB_PKG_DIR"] = str(tmp_path / "no-such-pkg")
+    result = subprocess.run(
+        [node, "--test", "demo/demo.web.test.mjs"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    output = result.stdout + result.stderr
+    assert "demo/build.sh" in output
+    assert "is missing" in output
+
+
+def test_web_glue_tests_pass_against_a_built_web_package_when_present():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed; demo web-glue tests need Node >= 20")
+    pkg = ROOT / "pkg"
+    web_package_files = [
+        "index.html",
+        "demo.js",
+        "air_passengers.csv",
+        "time_series_wasm_v3.js",
+        "time_series_wasm_v3_bg.wasm",
+    ]
+    if not all((pkg / name).is_file() for name in web_package_files):
+        pytest.skip(
+            "web demo package not built in pkg/ (run ./demo/build.sh); "
+            "the pre-push release-artefact-check gate builds a scratch "
+            "web package and runs the same harness in the pre-push stage"
+        )
+    result = subprocess.run(
+        [node, "--test", "demo/demo.web.test.mjs"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "# fail 0" in result.stdout
 
 
 def test_node_demo_core_tests_pass_when_node_is_available():

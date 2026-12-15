@@ -10,12 +10,22 @@ release-only or JS-glue regressions in:
     wasm-pack build --release --locked --target nodejs --out-dir pkg
     node examples/node_placeholder.cjs
     wasm-pack build --release --locked --target web --out-dir <tmpdir>
+    node --test demo/demo.web.test.mjs   (against that scratch web pkg)
 
 It then measures the ``.wasm`` output of *both* release builds and
 compares each file's size and SHA-256 against the values recorded in
 ``README.md`` ("Release artefact size") and ``DOCKER.md`` (the same
 record). The recorded values are parsed from the documents rather
 than hard-coded here, so the documents are the single record.
+
+The web build is also *executed*, not just measured: the demo assets
+are copied into the scratch web package (the same copy
+``demo/build.sh`` makes) and ``demo/demo.web.test.mjs`` runs the real
+``demo.js`` browser glue against it in Node with a minimal DOM and no
+network (see ``demo/web-glue-harness.mjs``), so web-target loader and
+glue regressions (init signature, byte fetching, artefact-size/SHA
+display, rendered tables, submit/click handlers) fail this gate
+instead of needing a manual real-browser check.
 
 When the artefact legitimately changes (a code, dependency, or pin
 change), this check fails and prints the measured size/SHA-256:
@@ -26,8 +36,9 @@ workflow as the generated parity report
 check. The web and nodejs release binaries are expected to be
 identical, so both must match the one recorded value.
 
-Requires ``wasm-pack`` (pinned 0.15.1, see README) and Node on
-``PATH``; both are already required by the other pre-push hooks.
+Requires ``wasm-pack`` (pinned 0.15.1, see README) and Node >= 20 on
+``PATH`` (the web-glue harness is stdlib-only); both are already
+required by the other pre-push hooks.
 
 Usage:
     python3 verification/check_release_artefact.py [--root PATH]
@@ -35,6 +46,7 @@ Usage:
 
 import argparse
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -44,6 +56,12 @@ from pathlib import Path
 from typing import NamedTuple
 
 WASM_NAME = "time_series_wasm_v3_bg.wasm"
+
+# The static demo files demo/build.sh (and the Dockerfile) copy next to
+# the generated web package so pkg/ is servable as-is. The release gate
+# makes the same copy into its scratch web package before executing
+# the demo glue against it.
+DEMO_ASSETS = ("index.html", "styles.css", "demo.js", "air_passengers.csv")
 
 # README.md/DOCKER.md record the artefact as:
 #   `time_series_wasm_v3_bg.wasm` is **<N,NNN> bytes** (SHA-256 `<hex>`)
@@ -169,18 +187,26 @@ def require_tool(name: str, hint: str) -> str:
     return path
 
 
-def run_command(command: list[str], root: Path) -> subprocess.CompletedProcess:
+def run_command(
+    command: list[str],
+    root: Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     print(f"+ {' '.join(command)}", flush=True)
     try:
         return subprocess.run(
-            command, cwd=root, check=False, text=True, capture_output=True
+            command, cwd=root, check=False, text=True, capture_output=True, env=env
         )
     except OSError as exc:
         raise CheckFailure(f"could not run {' '.join(command)}: {exc}") from exc
 
 
-def run_checked(command: list[str], root: Path) -> subprocess.CompletedProcess:
-    result = run_command(command, root)
+def run_checked(
+    command: list[str],
+    root: Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    result = run_command(command, root, env=env)
     # Echo both streams either way: on failure they are the
     # diagnostic, and wasm-pack's progress lines (stderr) are useful
     # context on success too.
@@ -213,8 +239,43 @@ def require_package_files(pkg_dir: Path, label: str) -> None:
             )
 
 
+def copy_demo_assets(root: Path, web_out_dir: Path) -> None:
+    """Copy the static demo into a built web package (as demo/build.sh).
+
+    Mirrors the copy in ``demo/build.sh`` and the ``Dockerfile`` so the
+    scratch package the glue harness executes is the package that
+    ships, licence files included.
+    """
+    sources = [(root / "demo" / name, name) for name in DEMO_ASSETS]
+    sources += [(root / name, name) for name in ("LICENSE", "NOTICE")]
+    for source, name in sources:
+        if not source.is_file():
+            raise CheckFailure(
+                f"demo asset {source} is missing; the release gate copies "
+                "demo/index.html, demo/styles.css, demo/demo.js and "
+                "demo/air_passengers.csv (plus LICENSE/NOTICE) into the "
+                "web package so the browser glue can execute against it"
+            )
+        shutil.copyfile(source, web_out_dir / name)
+
+
+def run_demo_web_glue_tests(root: Path, web_out_dir: Path, node: str) -> None:
+    """Execute demo.js's browser glue against the scratch web package.
+
+    ``node --test demo/demo.web.test.mjs`` spawns
+    ``demo/web-glue-harness.mjs`` per scenario (ready, no-SubtleCrypto,
+    fetch-404) with ``DEMO_WEB_PKG_DIR`` pointing at the web build
+    above: real wasm-bindgen web loader, fetched-bytes init, rendered
+    tables, and submit/click handlers, offline and with no browser.
+    """
+    copy_demo_assets(root, web_out_dir)
+    env = dict(os.environ)
+    env["DEMO_WEB_PKG_DIR"] = str(web_out_dir)
+    run_checked([node, "--test", "demo/demo.web.test.mjs"], root, env=env)
+
+
 def check_release_artefact(root: Path) -> RecordedArtefact:
-    """Build both release packages, run the Node example, verify sizes."""
+    """Build both release packages, run JS checks, verify sizes."""
     wasm_pack = require_tool(
         "wasm-pack",
         "install the pinned wasm-pack 0.15.1 (see README.md Quickstart)",
@@ -272,12 +333,16 @@ def check_release_artefact(root: Path) -> RecordedArtefact:
         require_package_files(web_out_dir, "--target web release build")
         verify_wasm(root / "pkg" / WASM_NAME, recorded, "--target nodejs release build")
         verify_wasm(web_out_dir / WASM_NAME, recorded, "--target web release build")
+        # Execute the web package (not just measure it): the real demo
+        # glue must load it from fetched bytes and render every table.
+        run_demo_web_glue_tests(root, web_out_dir, node)
 
     print(
         f"release artefact check: OK ({WASM_NAME} from both release "
         f"builds is {recorded.size:,} bytes, SHA-256 {recorded.sha256}; "
         "node examples/node_placeholder.cjs printed "
-        "'node_placeholder: OK')"
+        "'node_placeholder: OK'; demo web glue harness passed against "
+        "the web build)"
     )
     return recorded
 

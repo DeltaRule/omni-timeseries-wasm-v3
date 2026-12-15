@@ -7,9 +7,10 @@
 //
 //   node --test demo/demo.test.mjs
 //
-// The real WASM build is exercised end-to-end in a browser by serving
-// pkg/ (see demo/build.sh and the README "Browser demo" section), and the
-// same exports are checked against golden fixtures by
+// The real WASM build's browser glue is exercised end-to-end (offline,
+// no browser) by demo/demo.web.test.mjs against the `--target web`
+// package in pkg/ (see demo/build.sh and the README "Browser demo"
+// section), and the same exports are checked against golden fixtures by
 // `wasm-pack test --node` / `examples/node_placeholder.cjs`.
 
 import assert from "node:assert/strict";

@@ -156,7 +156,11 @@ The local pre-push `release-artefact-check` hook
 (`python3 verification/check_release_artefact.py`) re-measures this
 record on every push: it builds the release `--target nodejs` and
 `--target web` packages, runs `node examples/node_placeholder.cjs`
-against the nodejs build, and fails if either built `.wasm` differs
+against the nodejs build, copies the demo assets into the scratch web
+build and runs the offline browser-glue harness against it
+(`node --test demo/demo.web.test.mjs`; Node >= 20 stdlib only, minimal
+DOM, no network — see `demo/web-glue-harness.mjs` and the README
+"Browser demo" section), and fails if either built `.wasm` differs
 from the size/SHA-256 recorded here and in `README.md` — so when the
 artefact legitimately changes, re-record the measured values in
 both documents in the same change (like the parity report).
