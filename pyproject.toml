@@ -19,3 +19,20 @@ line-length = 88
 # are deliberate. E501 (line length) stays off, as in Ruff's defaults:
 # `ruff format` owns line wrapping for code.
 select = ["E4", "E7", "E9", "F"]
+
+[tool.pytest.ini_options]
+# Surface unexpected warnings as errors instead of letting them scroll
+# past in a summary (the failure that mattered here was statsmodels'
+# adfuller FutureWarning, hidden until the plain tuple it warns about
+# is removed in 0.16). The sole exceptions are the message-specific
+# ConvergenceWarning ignores below, mirroring the scoped filters at
+# the statsmodels optimiser fit sites in verification/ (see
+# docs/verification-harness.md): those fits are judged by asserting
+# their fitted values/forecast bounds, so an optimiser stop short of
+# strict convergence that still lands within tolerance is not by
+# itself a failure -- every other warning category/message errors.
+filterwarnings = [
+    "error",
+    "ignore:Optimization failed to converge:statsmodels.tools.sm_exceptions.ConvergenceWarning",
+    "ignore:Feasible GLS failed to converge:statsmodels.tools.sm_exceptions.ConvergenceWarning",
+]
