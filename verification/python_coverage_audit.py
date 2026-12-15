@@ -1,0 +1,496 @@
+"""Run the manual Python line-coverage audit for the verification gates.
+
+These four non-test scripts are the project's trust anchor -- they
+decide whether fixtures may be regenerated, whether a release
+artefact matches its record, whether the pinned stacks are free of
+known vulnerabilities, and whether the Rust coverage baseline is
+honest:
+
+    verification/generate_fixtures.py (EXPECTED_CSV_SHA256 abort path)
+    verification/check_release_artefact.py
+    verification/audit_dependencies.py
+    verification/coverage_audit.py
+
+Their failure branches (a hash mismatch that writes nothing, a
+missing or wrong-version audit tool, an artefact size mismatch, a
+subprocess failure) are exactly the paths that must work when
+something goes wrong, so this script measures statement coverage of
+those four files under the offline pytest suite that exercises them
+(``PYTEST_SUITE`` below, stubbed subprocesses/network included) and
+records a machine-readable baseline plus a human triage report in
+``docs/python-coverage-baseline.json`` / ``docs/python-coverage-report.md``,
+mirroring the Rust audit in ``verification/coverage_audit.py`` /
+``docs/coverage-baseline.json`` / ``docs/coverage-report.md``.
+
+This is a manual, local-only command: it is deliberately *not* part
+of the pre-commit hooks and there is no CI/CD gate on it (owner
+decision there is no hosted pipeline at all). No percentage gate is
+enforced by the commit hooks; ``--compare`` exists so a developer
+who re-runs the audit can notice *newly* uncovered lines relative to
+the recorded baseline. It is never wired into a hook.
+
+Tooling: coverage.py is a pinned, dev-only host tool
+(``COVERAGE_VERSION`` below, checked before any measurement runs and
+failed loudly on a mismatch, like the pinned cargo-audit/pip-audit
+versions in ``verification/audit_dependencies.py``). Following the
+ruff precedent (pinned in ``.pre-commit-config.yaml``, not in
+``requirements-verification.txt``) it is deliberately *not* added to
+the pinned runtime verification stack in
+``requirements-verification.txt`` and *not* installed in the Docker
+``verify`` image (``Dockerfile``): install it once per machine, into
+the interpreter the verification suite runs under, with::
+
+    python3 -m pip install coverage==7.18.0
+
+Measurement runs pytest under ``coverage run`` with subprocess
+coverage enabled (a generated ``sitecustomize.py`` calling
+``coverage.process_startup()`` plus ``COVERAGE_PROCESS_START``
+pointing at a generated rcfile in the work directory), so the
+end-to-end subprocess tests -- the stubbed ``wasm-pack``/``node`` and
+``cargo``/``pip-audit`` runs -- are measured too, not only the
+in-process imports. Artifacts (parallel data files, the combined
+data file and the coverage.py JSON export) land in
+``<root>/target/python-coverage/`` (gitignored with ``target/``)
+unless ``--workdir`` says otherwise.
+
+This measuring script itself is not one of the measured sources:
+like ``coverage_audit.py`` for the Rust baseline, it is the tool,
+and its own helpers are exercised (offline, with the tool and the
+subprocess boundary stubbed) by ``verification/
+test_python_coverage_audit.py``.
+
+Usage:
+    python3 verification/python_coverage_audit.py
+    python3 verification/python_coverage_audit.py --json-out docs/python-coverage-baseline.json
+    python3 verification/python_coverage_audit.py --compare docs/python-coverage-baseline.json
+
+``--compare`` exits non-zero only when the fresh run uncovers lines
+in a measured source that the baseline does not record; line numbers
+are revision-specific, so re-record the baseline (and update the
+triage report) in the same change that edits a measured source.
+"""
+
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+BASELINE_SCHEMA_VERSION = 1
+AUDIT_COMMAND = "python3 verification/python_coverage_audit.py"
+
+# Exact coverage.py version, checked before any measurement runs. To
+# bump: install the new version, update this constant, the install
+# command in this docstring, docs/python-coverage-report.md and
+# README.md together, and re-record the baseline.
+COVERAGE_VERSION = "7.18.0"
+COVERAGE_INSTALL = f"python3 -m pip install coverage=={COVERAGE_VERSION}"
+
+# The four non-test gate scripts this audit measures (the trust
+# anchor named in docs/python-coverage-report.md). Test files under
+# verification/ are never measured sources.
+PYTHON_SOURCES = (
+    "verification/generate_fixtures.py",
+    "verification/check_release_artefact.py",
+    "verification/audit_dependencies.py",
+    "verification/coverage_audit.py",
+)
+
+# The offline suite run under coverage: exactly the pytest files
+# that import, unit-test or run end-to-end (against stubbed tools)
+# the four measured scripts. No network, no Rust toolchain and no
+# wasm-pack are needed; fixture regeneration itself stays manual.
+PYTEST_SUITE = (
+    "verification/test_fixture_hash_pins.py",
+    "verification/test_release_artefact_check.py",
+    "verification/test_dependency_audit.py",
+    "verification/test_coverage_audit.py",
+    "verification/test_python_coverage_audit.py",
+)
+
+_VERSION_RE = re.compile(r"Coverage\.py, version (\d+(?:\.\d+)+)")
+
+
+class PythonCoverageFailure(RuntimeError):
+    """A step of the Python coverage audit failed."""
+
+
+def parse_coverage_version(output: str) -> str:
+    """The ``x.y.z`` version from ``coverage --version`` output."""
+    match = _VERSION_RE.search(output)
+    if match is None:
+        raise PythonCoverageFailure(
+            f"could not parse a coverage.py version from {output!r}"
+        )
+    return match.group(1)
+
+
+def coverage_version() -> str:
+    """Installed coverage.py version, or a loud failure with the pin."""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "coverage", "--version"],
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+    except OSError as exc:
+        raise PythonCoverageFailure(
+            f"coverage.py not available ({exc}); install the pinned "
+            f"dev-only tool with: {COVERAGE_INSTALL}"
+        ) from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise PythonCoverageFailure(
+            f"{sys.executable} -m coverage --version failed with exit "
+            f"code {result.returncode} ({detail}); install the pinned "
+            f"dev-only tool with: {COVERAGE_INSTALL}"
+        )
+    return parse_coverage_version(result.stdout + result.stderr)
+
+
+def require_pinned_coverage() -> str:
+    """Fail unless the installed coverage.py is the pinned version."""
+    found = coverage_version()
+    if found != COVERAGE_VERSION:
+        raise PythonCoverageFailure(
+            f"coverage.py {found} does not match the pinned version "
+            f"{COVERAGE_VERSION}; install the pinned version with: "
+            f"{COVERAGE_INSTALL}"
+        )
+    return found
+
+
+def compress_ranges(lines: list[int]) -> list[list[int]]:
+    """Sorted line numbers -> ``[[start, end], ...]`` inclusive ranges."""
+    ranges: list[list[int]] = []
+    for number in sorted(lines):
+        if ranges and number == ranges[-1][1] + 1:
+            ranges[-1][1] = number
+        else:
+            ranges.append([number, number])
+    return ranges
+
+
+def expand_ranges(ranges: list[list[int]]) -> set[int]:
+    """``[[start, end], ...]`` inclusive ranges -> the covered line set."""
+    lines: set[int] = set()
+    for start, end in ranges:
+        lines.update(range(int(start), int(end) + 1))
+    return lines
+
+
+def render_ranges(lines: list[int]) -> str:
+    """Line numbers -> ``1-3, 5, 9-10`` (or ``none`` when empty)."""
+    ranges = compress_ranges(lines)
+    if not ranges:
+        return "none"
+    return ", ".join(
+        f"{start}" if start == end else f"{start}-{end}" for start, end in ranges
+    )
+
+
+def _statements(total: int, covered: int) -> dict:
+    return {
+        "total": total,
+        "covered": covered,
+        "uncovered": total - covered,
+        "percent": round(100.0 * covered / total, 2) if total else 0.0,
+    }
+
+
+def summarize_coverage(report: dict, sources: tuple[str, ...] = PYTHON_SOURCES) -> dict:
+    """Baseline-shaped per-file dict from a coverage.py JSON report.
+
+    coverage.py keys its ``files`` by paths as recorded from the
+    measured run (relative to the repository root here, absolute for
+    subprocesses launched from a stub root); matching is on the
+    ``/``-normalised suffix so either shape resolves to ``sources``.
+    """
+    files = report.get("files")
+    if not isinstance(files, dict):
+        raise PythonCoverageFailure("coverage.py JSON report has no 'files' object")
+    normalised = {
+        str(key).replace(os.sep, "/").removeprefix("./"): value
+        for key, value in files.items()
+    }
+    by_source: dict[str, dict] = {}
+    for source in sources:
+        entry = None
+        for key, value in normalised.items():
+            if key == source or key.endswith("/" + source):
+                entry = value
+                break
+        if entry is None:
+            raise PythonCoverageFailure(
+                f"coverage.py reported no lines for {source}; "
+                "check the suite actually imported/ran it"
+            )
+        try:
+            summary = entry["summary"]
+            total = int(summary["num_statements"])
+            covered = int(summary["covered_lines"])
+            missing = [int(line) for line in entry["missing_lines"]]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PythonCoverageFailure(
+                f"coverage.py JSON entry for {source} is malformed: {exc}"
+            ) from exc
+        if len(missing) != total - covered:
+            raise PythonCoverageFailure(
+                f"coverage.py JSON entry for {source} is malformed: "
+                f"{len(missing)} missing lines for {total - covered} uncovered "
+                "statements"
+            )
+        by_source[source] = {
+            "statements": _statements(total, covered),
+            "uncovered_ranges": compress_ranges(missing),
+        }
+    total = sum(item["statements"]["total"] for item in by_source.values())
+    covered = sum(item["statements"]["covered"] for item in by_source.values())
+    return {"files": by_source, "overall": {"statements": _statements(total, covered)}}
+
+
+def new_uncovered_lines(current: dict, baseline: dict) -> dict[str, list[int]]:
+    """Per-source lines uncovered now but not recorded in ``baseline``."""
+    fresh: dict[str, list[int]] = {}
+    current_files = current.get("files", {})
+    baseline_files = baseline.get("files", {})
+    for source, item in current_files.items():
+        current_lines = expand_ranges(item.get("uncovered_ranges", []))
+        baseline_item = baseline_files.get(source, {})
+        baseline_lines = expand_ranges(baseline_item.get("uncovered_ranges", []))
+        newly = sorted(current_lines - baseline_lines)
+        if newly:
+            fresh[source] = newly
+    return fresh
+
+
+def _run_checked(
+    command: list[str],
+    root: Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    print(f"+ {' '.join(command)}", flush=True)
+    try:
+        return subprocess.run(
+            command, cwd=root, check=False, text=True, capture_output=True, env=env
+        )
+    except OSError as exc:
+        raise PythonCoverageFailure(
+            f"could not run {' '.join(command)}: {exc}"
+        ) from exc
+
+
+def run_coverage(root: Path, workdir: Path) -> dict:
+    """Run the measured suite under coverage.py and summarise the gates.
+
+    Returns the baseline-shaped dict (also suitable for
+    ``--json-out``); raw artifacts stay in ``workdir``.
+    """
+    root = root.resolve()
+    workdir = workdir.resolve()
+    for source in PYTHON_SOURCES:
+        if not (root / source).is_file():
+            raise PythonCoverageFailure(f"{source} not found under {root}")
+    require_pinned_coverage()
+
+    if workdir.exists():
+        shutil.rmtree(workdir)
+    subprocess_dir = workdir / "subprocess"
+    subprocess_dir.mkdir(parents=True)
+    (subprocess_dir / "sitecustomize.py").write_text(
+        "import coverage\ncoverage.process_startup()\n"
+    )
+    data_file = workdir / ".coverage"
+    rcfile = workdir / "coveragepyrc"
+    include = "\n".join(f"    {root / source}" for source in PYTHON_SOURCES)
+    rcfile.write_text(
+        f"[run]\nparallel = True\ndata_file = {data_file}\ninclude =\n{include}\n"
+    )
+
+    env = dict(os.environ)
+    prior_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(subprocess_dir) + (
+        os.pathsep + prior_pythonpath if prior_pythonpath else ""
+    )
+    env["COVERAGE_PROCESS_START"] = str(rcfile)
+
+    result = _run_checked(
+        [
+            sys.executable,
+            "-m",
+            "coverage",
+            "run",
+            "--parallel-mode",
+            f"--rcfile={rcfile}",
+            "-m",
+            "pytest",
+            *PYTEST_SUITE,
+            "-q",
+        ],
+        root,
+        env=env,
+    )
+    if result.stdout:
+        print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
+    if result.stderr:
+        print(result.stderr, file=sys.stderr, end="")
+    if result.returncode != 0:
+        tail = "\n".join((result.stdout + result.stderr).splitlines()[-30:])
+        raise PythonCoverageFailure(
+            f"measured pytest suite failed with exit code "
+            f"{result.returncode}; coverage of a failing suite is "
+            f"meaningless.\n{tail}"
+        )
+
+    combine = _run_checked(
+        [sys.executable, "-m", "coverage", "combine", f"--rcfile={rcfile}"],
+        root,
+    )
+    if combine.returncode != 0:
+        raise PythonCoverageFailure(
+            f"coverage combine failed with exit code {combine.returncode}: "
+            f"{(combine.stderr or combine.stdout).strip()}"
+        )
+    json_path = workdir / "coverage.json"
+    export = _run_checked(
+        [
+            sys.executable,
+            "-m",
+            "coverage",
+            "json",
+            f"--rcfile={rcfile}",
+            "-o",
+            str(json_path),
+        ],
+        root,
+    )
+    if export.returncode != 0:
+        raise PythonCoverageFailure(
+            f"coverage json failed with exit code {export.returncode}: "
+            f"{(export.stderr or export.stdout).strip()}"
+        )
+    try:
+        report = json.loads(json_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PythonCoverageFailure(
+            f"could not read coverage.py JSON report {json_path}: {exc}"
+        ) from exc
+    summary = summarize_coverage(report)
+    return {
+        "schema_version": BASELINE_SCHEMA_VERSION,
+        "tool": "coverage.py",
+        "coverage_version": COVERAGE_VERSION,
+        "python_version": platform.python_version(),
+        "command": AUDIT_COMMAND,
+        "sources": list(PYTHON_SOURCES),
+        "suite": list(PYTEST_SUITE),
+        **summary,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Repository root (default: the parent of verification/)",
+    )
+    parser.add_argument(
+        "--workdir",
+        type=Path,
+        default=None,
+        help="Artifact directory (default: <root>/target/python-coverage)",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Write the baseline-shaped JSON summary to this path",
+    )
+    parser.add_argument(
+        "--compare",
+        type=Path,
+        default=None,
+        help=(
+            "Fail if a measured line is uncovered that this baseline "
+            "JSON does not record (manual check, never a hook)"
+        ),
+    )
+    args = parser.parse_args()
+    root = args.root
+    workdir = args.workdir or (root / "target" / "python-coverage")
+    if not workdir.is_absolute():
+        workdir = (root / workdir).resolve()
+    try:
+        current = run_coverage(root, workdir)
+    except PythonCoverageFailure as exc:
+        print(f"python coverage audit: FAILED: {exc}", file=sys.stderr)
+        return 1
+
+    for source in PYTHON_SOURCES:
+        item = current["files"][source]
+        statements = item["statements"]
+        print(
+            f"{source}: {statements['covered']}/{statements['total']} "
+            f"statements covered ({statements['percent']}%), "
+            f"{statements['uncovered']} uncovered"
+        )
+        print(
+            f"  uncovered ranges: {render_ranges(sorted(expand_ranges(item['uncovered_ranges'])))}"
+        )
+    overall = current["overall"]["statements"]
+    print(
+        f"overall: {overall['covered']}/{overall['total']} statements "
+        f"covered ({overall['percent']}%)"
+    )
+
+    if args.json_out is not None:
+        out = args.json_out if args.json_out.is_absolute() else root / args.json_out
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(current, indent=2) + "\n")
+        print(f"wrote {out}")
+
+    if args.compare is not None:
+        compare_path = (
+            args.compare if args.compare.is_absolute() else root / args.compare
+        )
+        try:
+            baseline = json.loads(compare_path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            print(
+                "python coverage audit: FAILED: cannot read baseline "
+                f"{compare_path}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        fresh = new_uncovered_lines(current, baseline)
+        if fresh:
+            rendered = "\n".join(
+                f"  {source}: {render_ranges(lines)}" for source, lines in fresh.items()
+            )
+            print(
+                "python coverage audit: FAILED: newly uncovered lines "
+                f"vs {compare_path.name}:\n{rendered}\n"
+                "add a targeted test, remove the dead code, or "
+                "re-record the baseline and update "
+                "docs/python-coverage-report.md in the same change",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"python coverage audit: no newly uncovered lines vs {compare_path.name}")
+
+    print(
+        "python coverage audit: OK (manual audit only; no percentage "
+        "gate is enforced by the commit hooks)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

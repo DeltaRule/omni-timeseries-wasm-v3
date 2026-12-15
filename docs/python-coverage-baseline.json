@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "tool": "coverage.py",
+  "coverage_version": "7.18.0",
+  "python_version": "3.13.5",
+  "command": "python3 verification/python_coverage_audit.py",
+  "sources": [
+    "verification/generate_fixtures.py",
+    "verification/check_release_artefact.py",
+    "verification/audit_dependencies.py",
+    "verification/coverage_audit.py"
+  ],
+  "suite": [
+    "verification/test_fixture_hash_pins.py",
+    "verification/test_release_artefact_check.py",
+    "verification/test_dependency_audit.py",
+    "verification/test_coverage_audit.py",
+    "verification/test_python_coverage_audit.py"
+  ],
+  "files": {
+    "verification/generate_fixtures.py": {
+      "statements": {
+        "total": 428,
+        "covered": 428,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_ranges": []
+    },
+    "verification/check_release_artefact.py": {
+      "statements": {
+        "total": 133,
+        "covered": 133,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_ranges": []
+    },
+    "verification/audit_dependencies.py": {
+      "statements": {
+        "total": 159,
+        "covered": 159,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_ranges": []
+    },
+    "verification/coverage_audit.py": {
+      "statements": {
+        "total": 194,
+        "covered": 194,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_ranges": []
+    }
+  },
+  "overall": {
+    "statements": {
+      "total": 914,
+      "covered": 914,
+      "uncovered": 0,
+      "percent": 100.0
+    }
+  }
+}

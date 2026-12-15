@@ -347,6 +347,69 @@ def test_end_to_end_fails_on_tool_version_mismatch(tmp_path):
     assert audit.CARGO_AUDIT_INSTALL in output
 
 
+def test_load_allowlist_rejects_non_object_and_bad_comment(tmp_path):
+    with pytest.raises(audit.AuditFailure, match="must be a JSON object"):
+        audit.load_allowlist(_write_allowlist(tmp_path, [1, 2]))
+    with pytest.raises(audit.AuditFailure, match='"_comment" must be a string'):
+        audit.load_allowlist(
+            _write_allowlist(tmp_path, {"_comment": 42, "cargo": [], "pip": []})
+        )
+
+
+def test_version_command_failures_name_the_install_hint(tmp_path):
+    # A tool that cannot even be executed fails with the pin hint,
+    # never as a bare OSError traceback.
+    with pytest.raises(audit.AuditFailure, match="could not run") as exc:
+        audit._run_version_command(
+            [str(tmp_path / "absent-tool")],
+            "cargo-audit",
+            audit.CARGO_AUDIT_INSTALL,
+        )
+    assert audit.CARGO_AUDIT_INSTALL in str(exc.value)
+    # A tool that runs but exits non-zero is likewise a loud failure
+    # carrying its stderr and the install hint.
+    with pytest.raises(audit.AuditFailure, match="failed with exit code 3") as exc:
+        audit._run_version_command(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('boom'); raise SystemExit(3)",
+            ],
+            "cargo-audit",
+            audit.CARGO_AUDIT_INSTALL,
+        )
+    assert "boom" in str(exc.value)
+    assert audit.CARGO_AUDIT_INSTALL in str(exc.value)
+
+
+def test_run_checked_echoes_stderr_and_wraps_oserror(tmp_path, capsys):
+    audit._run_checked(
+        [
+            sys.executable,
+            "-c",
+            "import sys; print('out'); print('err', file=sys.stderr)",
+        ],
+        tmp_path,
+        "stub tool",
+    )
+    captured = capsys.readouterr()
+    assert "out" in captured.out
+    assert "err" in captured.err
+    with pytest.raises(audit.AuditFailure, match="could not run"):
+        audit._run_checked([str(tmp_path / "absent-tool")], tmp_path, "stub")
+
+
+def test_missing_pip_tool_and_missing_input_fail_loudly(tmp_path, monkeypatch):
+    # The pinned input file itself must exist before any tool runs.
+    with pytest.raises(audit.AuditFailure, match="not found under"):
+        audit._require_input(tmp_path, "Cargo.lock", "cargo-audit")
+    (tmp_path / "requirements-verification.txt").write_text("stub==1.0\n")
+    monkeypatch.setattr(audit.shutil, "which", lambda _name: None)
+    with pytest.raises(audit.AuditFailure, match="pip-audit not found on PATH") as exc:
+        audit.audit_pip(tmp_path, [])
+    assert audit.PIP_AUDIT_INSTALL in str(exc.value)
+
+
 def test_missing_tools_fail_with_install_hint(tmp_path):
     if os.name != "posix":
         pytest.skip("PATH manipulation needs a POSIX shell")

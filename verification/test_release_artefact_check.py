@@ -181,12 +181,61 @@ def test_copy_demo_assets_mirrors_build_sh_and_fails_on_missing(tmp_path):
         checker.copy_demo_assets(root, web_pkg)
 
 
+def test_recorded_artefact_rejects_conflicting_shas_in_one_doc():
+    sha = hashlib.sha256(FAKE_WASM).hexdigest()
+    other = hashlib.sha256(b"different bytes").hexdigest()
+    good_size = len(FAKE_WASM)
+    with pytest.raises(
+        checker.CheckFailure, match="conflicting recorded artefact SHA-256"
+    ):
+        checker.parse_recorded_artefact(
+            doc_text(good_size, sha) + " " + doc_text(good_size, other),
+            doc_text(good_size, sha),
+        )
+
+
+def test_recorded_artefact_from_docs_rejects_a_missing_document(tmp_path):
+    with pytest.raises(checker.CheckFailure, match="README.md not found"):
+        checker.recorded_artefact_from_docs(tmp_path)
+
+
+def test_require_package_files_rejects_an_incomplete_package(tmp_path):
+    # A build that produced only a bare .wasm (no JS glue/types) must
+    # fail here rather than passing the size check with nothing usable.
+    (tmp_path / "time_series_wasm_v3.js").write_text("// stub\n")
+    with pytest.raises(checker.CheckFailure, match="time_series_wasm_v3.d.ts"):
+        checker.require_package_files(tmp_path, "test build")
+    (tmp_path / "time_series_wasm_v3.d.ts").write_text("// stub\n")
+    checker.require_package_files(tmp_path, "test build")
+
+
+def test_run_command_and_run_checked_failure_paths(tmp_path, capsys):
+    with pytest.raises(checker.CheckFailure, match="could not run"):
+        checker.run_command([str(tmp_path / "absent-tool")], tmp_path)
+    # Both streams are echoed either way; a non-zero exit fails loudly
+    # naming the command and its exit code.
+    result = checker.run_checked(
+        [
+            sys.executable,
+            "-c",
+            "import sys; print('out'); print('err', file=sys.stderr)",
+        ],
+        tmp_path,
+    )
+    assert result.returncode == 0
+    captured = capsys.readouterr()
+    assert "out" in captured.out
+    assert "err" in captured.err
+    with pytest.raises(checker.CheckFailure, match="failed with exit code 2"):
+        checker.run_checked([sys.executable, "-c", "import sys; sys.exit(2)"], tmp_path)
+
+
 def _write_executable(path: Path, body: str) -> None:
     path.write_text(body)
     path.chmod(0o755)
 
 
-def _stub_toolchain(tmp_path: Path) -> dict[str, str]:
+def _stub_toolchain(tmp_path: Path, placeholder_ok: bool = True) -> dict[str, str]:
     """Fake wasm-pack/node on PATH producing a known .wasm."""
     if os.name != "posix":
         pytest.skip("stub executables need a POSIX shell")
@@ -209,7 +258,12 @@ def _stub_toolchain(tmp_path: Path) -> dict[str, str]:
     )
     _write_executable(
         bin_dir / "node",
-        '#!/bin/sh\necho "stub node ran $@"\necho "node_placeholder: OK"\n',
+        '#!/bin/sh\necho "stub node ran $@"\n'
+        + (
+            'echo "node_placeholder: OK"\n'
+            if placeholder_ok
+            else 'echo "placeholder ran without the OK marker"\n'
+        ),
     )
     env = dict(os.environ)
     env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
@@ -285,6 +339,23 @@ def test_end_to_end_fails_when_record_is_stale(tmp_path):
     assert f"{len(measured):,} bytes" in output  # measured value printed
     assert "README.md" in output and "DOCKER.md" in output
     assert "same change" in output
+
+
+def test_end_to_end_fails_when_node_example_does_not_confirm(tmp_path):
+    # `node examples/node_placeholder.cjs` exiting 0 without printing
+    # its OK marker means the JS example did not run to completion
+    # against the release package; the gate must fail, not pass on
+    # exit code alone.
+    env = _stub_toolchain(tmp_path, placeholder_ok=False)
+    measured = FAKE_WASM + b"\n"
+    measured_sha = hashlib.sha256(measured).hexdigest()
+    root = _stub_root(tmp_path, len(measured), measured_sha)
+
+    result = _run_checker(root, env)
+    assert result.returncode != 0, result.stdout + result.stderr
+    output = result.stdout + result.stderr
+    assert "FAILED" in output
+    assert "did not print 'node_placeholder: OK'" in output
 
 
 def test_missing_tools_fail_with_install_hint(tmp_path):

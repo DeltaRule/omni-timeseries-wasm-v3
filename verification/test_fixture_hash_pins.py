@@ -33,10 +33,14 @@ Run with:  python3 -m pytest verification/test_fixture_hash_pins.py
 import hashlib
 import importlib.util
 import json
+import subprocess
+import sys
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -328,6 +332,204 @@ def test_cli_help_advertises_the_explicit_opt_in(capsys: pytest.CaptureFixture):
     help_text = capsys.readouterr().out
     assert "--accept-new-upstream-data" in help_text
     assert "EXPECTED_CSV_SHA256" in help_text
+
+
+def test_full_offline_rebuild_reproduces_the_committed_fixtures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    # The whole Phase-2 pipeline (every reference computation, the
+    # forecast cases and write_fixture) run offline against the
+    # committed series (loaders stubbed, as above) must reproduce the
+    # committed CSV bytes and JSON manifests exactly -- the one
+    # difference allowed is generated_on (today's date). This is the
+    # test that makes a generator regression fail in the fast suite
+    # instead of surfacing only at live-network regeneration time.
+    stub_loaders(monkeypatch, tampered_id=None)
+    generator.build_fixtures(tmp_path)
+    for dataset_id in ALL_DATASET_IDS:
+        assert (tmp_path / f"{dataset_id}.csv").read_bytes() == committed_csv_bytes(
+            dataset_id
+        ), dataset_id
+        rebuilt = json.loads((tmp_path / f"{dataset_id}.json").read_text())
+        committed = json.loads((FIXTURES_DIR / f"{dataset_id}.json").read_text())
+        rebuilt["dataset"].pop("generated_on")
+        committed["dataset"].pop("generated_on")
+        assert rebuilt == committed, dataset_id
+
+
+def test_offline_loaders_match_the_committed_series():
+    # The two loaders that need no network run for real here (bundled
+    # statsmodels sunspots; the seeded synthetic draw).
+    for dataset_id, loader_name in [
+        ("sunspots", "load_sunspots"),
+        ("synthetic_seeded", "synthetic_series"),
+    ]:
+        timestamps, values = getattr(generator, loader_name)()
+        expected_ts, expected_values = committed_series(dataset_id)
+        assert np.array_equal(timestamps, expected_ts), dataset_id
+        assert np.array_equal(values, expected_values), dataset_id
+
+
+class _StubResponse:
+    """Minimal urlopen() response: a context manager yielding bytes."""
+
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_StubResponse":
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+
+def _noaa_text(values: np.ndarray) -> bytes:
+    # A synthetic NOAA GML monthly file (comments, a blank line and
+    # out-of-range months included) whose in-range rows are exactly
+    # the committed Mauna Loa series.
+    lines = [
+        "# NOAA GML monthly file (offline stub)",
+        "",
+        "1958 12 0 300.0 0 0",
+    ]
+    year, month = 1959, 1
+    for value in values:
+        lines.append(f"{year} {month} 0 {float(value)!r} 0 0")
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+    lines.append("1998 1 0 999.0 0 0")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def test_load_mauna_loa_parses_stubbed_noaa_text(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    expected_ts, expected_values = committed_series("mauna_loa_co2")
+    monkeypatch.setattr(
+        generator.urllib.request,
+        "urlopen",
+        lambda request, timeout=None: _StubResponse(_noaa_text(expected_values)),
+    )
+    timestamps, values = generator.load_mauna_loa()
+    assert np.array_equal(timestamps, expected_ts)
+    assert np.array_equal(values, expected_values)
+    # A truncated upstream file fails the row-count guard loudly
+    # instead of generating a short fixture.
+    monkeypatch.setattr(
+        generator.urllib.request,
+        "urlopen",
+        lambda request, timeout=None: _StubResponse(b"1959 1 0 315.0\n"),
+    )
+    with pytest.raises(ValueError, match="expected 468 months"):
+        generator.load_mauna_loa()
+
+
+def test_load_air_passengers_parses_stubbed_rdataset(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    expected_ts, expected_values = committed_series("air_passengers")
+
+    def stub_dataset(times):
+        return SimpleNamespace(
+            data=pd.DataFrame({"time": times, "value": expected_values})
+        )
+
+    monthly_times = [1949.0 + index / 12 for index in range(len(expected_values))]
+    monkeypatch.setattr(
+        generator.sm.datasets,
+        "get_rdataset",
+        lambda *args, **kwargs: stub_dataset(monthly_times),
+    )
+    timestamps, values = generator.load_air_passengers()
+    assert np.array_equal(timestamps, expected_ts)
+    assert np.array_equal(values, expected_values)
+    # Fractional (non-monthly) upstream times fail the loader guard.
+    fractional_times = list(monthly_times)
+    fractional_times[1] = 1949.0 + 1.5 / 12
+    monkeypatch.setattr(
+        generator.sm.datasets,
+        "get_rdataset",
+        lambda *args, **kwargs: stub_dataset(fractional_times),
+    )
+    with pytest.raises(ValueError, match="fractional times are not monthly"):
+        generator.load_air_passengers()
+
+
+def test_reference_edge_branches_fail_loudly():
+    # require() is the generator's loud-failure primitive.
+    with pytest.raises(ValueError, match="boom"):
+        generator.require(False, "boom")
+    timestamps, values = committed_series("synthetic_seeded")
+    with pytest.raises(ValueError, match="strictly increasing"):
+        generator.check_series(
+            np.array([timestamps[0], timestamps[0]]), np.array([1.0, 2.0])
+        )
+    # Single-point / zero-lag edges the committed cases (all longer
+    # series, positive lags) never take.
+    assert generator.reference_largest_gap_ms(np.array([123])) == 0
+    assert generator.reference_pacf(values, 0) == [1.0]
+    # Unknown aggregation / selection method are explicit errors, not
+    # silent defaults.
+    with pytest.raises(ValueError, match="unknown aggregation"):
+        generator.reference_downsample(
+            timestamps,
+            values,
+            int(timestamps[0]),
+            int(timestamps[9]) + 1,
+            2000,
+            "bogus",
+        )
+    with pytest.raises(ValueError, match="unknown selection method"):
+        generator.reference_selection(values, 2, "bogus")
+    # A constant rolling window has defined 0.0 slope/autocorrelation.
+    rows = generator.reference_rolling_features(
+        np.array([0, 1000, 2000]), np.array([7.0, 7.0, 7.0]), 10_000
+    )
+    assert len(rows) == 21
+    assert rows[5] == 0.0 and rows[6] == 0.0
+    # The plural verifier reports a missing pin by name too.
+    with pytest.raises(
+        generator.PinnedHashMismatchError, match="no entry in EXPECTED_CSV_SHA256"
+    ):
+        generator.verify_pinned_csv_hashes({"brand_new_dataset": b"x\n"})
+
+
+def test_write_fixture_without_preverified_bytes(tmp_path: Path):
+    # Direct callers (build_fixtures passes pre-verified bytes) render
+    # the CSV themselves; the bytes written are still the pinned ones.
+    timestamps, values = committed_series("synthetic_seeded")
+    generator.write_fixture(
+        tmp_path, {"id": "synthetic_seeded", "cases": []}, timestamps, values
+    )
+    assert (tmp_path / "synthetic_seeded.csv").read_bytes() == committed_csv_bytes(
+        "synthetic_seeded"
+    )
+
+
+def test_cli_success_returns_zero(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    stub_loaders(monkeypatch, tampered_id=None)
+    monkeypatch.setattr(generator, "success_cases", lambda *a, **k: [])
+    monkeypatch.setattr(generator, "forecast_cases", lambda *a, **k: [])
+    monkeypatch.setattr(generator, "forecast_error_cases", lambda *a, **k: [])
+    assert generator.main(["--output-dir", str(tmp_path)]) == 0
+    for dataset_id in ALL_DATASET_IDS:
+        assert (tmp_path / f"{dataset_id}.csv").is_file(), dataset_id
+
+
+def test_generator_runs_as_a_script_for_help():
+    # The __main__ entry point (manual regeneration) at least starts
+    # and advertises the opt-in; the live run itself stays manual.
+    result = subprocess.run(
+        [sys.executable, str(GENERATOR_PATH), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "--accept-new-upstream-data" in result.stdout
 
 
 def test_harness_docs_describe_the_pin_opt_in_workflow():
