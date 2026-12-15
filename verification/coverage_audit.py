@@ -1,4 +1,4 @@
-"""Run the one-off Rust line-coverage audit for the ``src/*.rs`` modules.
+"""Run the one-off Rust line- and region-coverage audit for ``src/*.rs``.
 
 This is a manual, local-only command -- like the ignored
 ``scale_timing_report`` test, it is deliberately *not* part of the
@@ -8,14 +8,16 @@ drift with the toolchain and with test timing, so a hard percentage
 gate in the commit hooks would be flaky; instead this script records
 a baseline (``docs/coverage-baseline.json``) and can optionally
 compare a fresh run against it, failing only when a *new* non-test
-line becomes uncovered relative to that recorded baseline.
+line or region becomes uncovered relative to that recorded baseline.
 
 Method (pinned toolchain only, no extra host tools to pin):
 ``cargo test --locked`` under ``RUSTFLAGS="-C instrument-coverage"``
 (built into the Rust 1.100.1 toolchain pinned by
 ``rust-toolchain.toml``), profile data merged with the toolchain's
-own ``llvm-profdata`` and exported as LCOV with ``llvm-cov``. Those
-two tools ship in the ``llvm-tools-preview`` rustup component of the
+own ``llvm-profdata`` and exported as LCOV with ``llvm-cov``, plus a
+second ``llvm-cov export`` (its default JSON format, emitted when no
+``--format`` is given) carrying per-function regions. Those two
+tools ship in the ``llvm-tools-preview`` rustup component of the
 same pinned toolchain::
 
     rustup component add llvm-tools-preview
@@ -23,6 +25,20 @@ same pinned toolchain::
 (cargo-llvm-cov would do the same steps, but it is a third-party
 host binary needing its own pin; the toolchain-only route keeps this
 repository's "exact pins, deliberate bumps" rule to one toolchain.)
+
+Regions are the finer-grained edges the pinned export does emit:
+line coverage alone cannot see a region that never runs on a line
+counted as covered (an untaken ``if``/``match`` arm, a loop exit, a
+short-circuit operand, or the error edge of a ``?``). ``llvm-cov``
+still exports no branch records for this Rust build (``Branches
+0`` in its summaries), so regions are not branches -- they are the
+per-function spans (start/end line and column, plus kind) the JSON
+export reports, deduplicated across generic instantiations by span
+and kind and covered when any instantiation executed the span. The
+baseline (schema 3) records those region counts and every uncovered
+non-test region alongside the schema-2 line data; a schema-2
+baseline records no regions, so every uncovered region reads as new
+against it until the baseline is re-recorded.
 
 Scope: the baseline counts *non-test* lines of every production
 ``src/*.rs`` module (``src/lib.rs`` plus the internal modules it
@@ -45,12 +61,13 @@ Usage:
     python3 verification/coverage_audit.py --json-out docs/coverage-baseline.json
     python3 verification/coverage_audit.py --compare docs/coverage-baseline.json
 
-Artifacts (merged ``.profdata`` and LCOV) land in
+Artifacts (merged ``.profdata``, LCOV and JSON) land in
 ``<root>/target/coverage/`` (gitignored with ``target/``) unless
 ``--workdir`` says otherwise. ``--compare`` exits non-zero only when
-the fresh run uncovers non-test lines that the baseline does not
-record; line numbers are revision-specific, so re-record the
-baseline in the same change that edits production ``src/*.rs`` code.
+the fresh run uncovers non-test lines or regions that the baseline
+does not record; line numbers are revision-specific, so re-record
+the baseline in the same change that edits production ``src/*.rs``
+code.
 """
 
 import argparse
@@ -62,7 +79,10 @@ import sys
 from pathlib import Path
 
 LIB_RS_NAME = "src/lib.rs"
-BASELINE_SCHEMA_VERSION = 2
+# Schema 3 (region coverage): per-file ``non_test_regions`` /
+# ``whole_file_regions`` counts and ``uncovered_regions_non_test``
+# spans alongside the schema-2 line data.
+BASELINE_SCHEMA_VERSION = 3
 BASELINE_SOURCE = "src/*.rs (non-test modules)"
 TEST_ONLY_SOURCE_NAMES = {
     "boundary_sweep_tests.rs",
@@ -179,6 +199,160 @@ def parse_lcov_multi(text: str, suffixes: list[str]) -> dict[str, dict[int, int]
     return {suffix: parse_lcov(text, suffix) for suffix in suffixes}
 
 
+# One deduplicated region: (start_line, start_col, end_line, end_col,
+# kind), mapped to its greatest execution count over instantiations.
+RegionKey = tuple[int, int, int, int, int]
+
+
+def parse_llvm_cov_regions(
+    text: str, suffixes: list[str]
+) -> dict[str, dict[RegionKey, int]]:
+    """Source name -> deduplicated region spans from an ``llvm-cov`` JSON export.
+
+    The JSON export (``llvm-cov export`` with no ``--format``) lists
+    every function in the binary -- dependencies included -- under
+    ``data[].functions``, each with per-function ``regions`` of the
+    shape ``[start_line, start_col, end_line, end_col, count,
+    file_id, expanded_file_id, kind]`` where ``file_id`` indexes the
+    function's ``filenames``. Only files the export was asked for
+    appear under ``data[].files``; a region counts only when its
+    resolved file is one of those emitted files matching a requested
+    ``suffix`` (matched at a ``/`` boundary), so a dependency file
+    that merely ends in ``src/lib.rs`` can never be mistaken for the
+    crate's own. The same span reached through several generic
+    instantiations is one region, covered when any instantiation's
+    count is positive (the greatest count is kept).
+
+    A JSON document of the wrong shape (invalid JSON, no ``data``
+    list, a region that is not eight ints, a ``file_id`` outside
+    ``filenames``) is malformed input and fails with
+    ``CoverageFailure`` naming the shape, never a raw traceback.
+    """
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise CoverageFailure(
+            f"malformed llvm-cov JSON export: invalid JSON ({exc})"
+        ) from exc
+    if not isinstance(document, dict):
+        raise CoverageFailure("malformed llvm-cov JSON export: expected a JSON object")
+    data = document.get("data")
+    if not isinstance(data, list) or not data:
+        raise CoverageFailure(
+            "malformed llvm-cov JSON export: 'data' must be a non-empty list"
+        )
+    regions_by_source: dict[str, dict[RegionKey, int]] = {
+        suffix: {} for suffix in suffixes
+    }
+    for entry in data:
+        if not isinstance(entry, dict):
+            raise CoverageFailure(
+                "malformed llvm-cov JSON export: 'data' entries must be objects"
+            )
+        files = entry.get("files")
+        functions = entry.get("functions")
+        if not isinstance(files, list) or not isinstance(functions, list):
+            raise CoverageFailure(
+                "malformed llvm-cov JSON export: 'files' and 'functions' must be lists"
+            )
+        emitted: dict[str, str] = {}
+        for file_entry in files:
+            if not isinstance(file_entry, dict) or not isinstance(
+                file_entry.get("filename"), str
+            ):
+                raise CoverageFailure(
+                    "malformed llvm-cov JSON export: "
+                    "file entries need a 'filename' string"
+                )
+            filename = file_entry["filename"].replace(os.sep, "/")
+            for suffix in suffixes:
+                if filename == suffix or filename.endswith("/" + suffix):
+                    emitted[filename] = suffix
+                    break
+        for function in functions:
+            if not isinstance(function, dict):
+                raise CoverageFailure(
+                    "malformed llvm-cov JSON export: function entries must be objects"
+                )
+            filenames = function.get("filenames")
+            regions = function.get("regions")
+            if (
+                not isinstance(filenames, list)
+                or not filenames
+                or not all(isinstance(name, str) for name in filenames)
+                or not isinstance(regions, list)
+            ):
+                raise CoverageFailure(
+                    "malformed llvm-cov JSON export: functions need a "
+                    "non-empty 'filenames' list and a 'regions' list"
+                )
+            for region in regions:
+                if (
+                    not isinstance(region, list)
+                    or len(region) != 8
+                    or not all(
+                        isinstance(value, int) and not isinstance(value, bool)
+                        for value in region
+                    )
+                ):
+                    raise CoverageFailure(
+                        "malformed llvm-cov JSON export: regions must be "
+                        "[start_line, start_col, end_line, end_col, count, "
+                        "file_id, expanded_file_id, kind] int lists"
+                    )
+                file_id = region[5]
+                if not 0 <= file_id < len(filenames):
+                    raise CoverageFailure(
+                        "malformed llvm-cov JSON export: region file_id "
+                        f"{file_id} is outside the function's filenames"
+                    )
+                resolved = filenames[file_id].replace(os.sep, "/")
+                source = emitted.get(resolved)
+                if source is None:
+                    continue
+                key: RegionKey = (
+                    region[0],
+                    region[1],
+                    region[2],
+                    region[3],
+                    region[7],
+                )
+                counts = regions_by_source[source]
+                if region[4] > counts.get(key, -1):
+                    counts[key] = region[4]
+    return regions_by_source
+
+
+def render_region(region) -> str:
+    """One region span -> ``start_line:start_col-end_line:end_col``.
+
+    A non-zero region ``kind`` (llvm-cov expansion/skip regions) is
+    appended as ``#kind`` so the rendering stays unique; every region
+    this toolchain emits for the crate has kind 0.
+    """
+    start_line, start_col, end_line, end_col, kind = region
+    rendered = f"{start_line}:{start_col}-{end_line}:{end_col}"
+    return rendered if kind == 0 else f"{rendered}#{kind}"
+
+
+def render_regions(regions) -> str:
+    """Region spans -> ``12:9-12:30, 20:1-21:2`` (or ``none`` when empty)."""
+    rendered = [render_region(region) for region in sorted({tuple(r) for r in regions})]
+    return ", ".join(rendered) if rendered else "none"
+
+
+def _region_totals(regions: dict[RegionKey, int]) -> dict:
+    """Total/covered/uncovered/percent for one deduplicated region map."""
+    total = len(regions)
+    covered = sum(1 for count in regions.values() if count > 0)
+    return {
+        "total": total,
+        "covered": covered,
+        "uncovered": total - covered,
+        "percent": round(100.0 * covered / total, 2) if total else 0.0,
+    }
+
+
 def production_source_files(root: Path) -> list[Path]:
     """Every non-test ``src/*.rs`` file under ``root``, sorted by name."""
     return sorted(
@@ -199,14 +373,25 @@ def compress_ranges(lines: list[int]) -> list[list[int]]:
     return ranges
 
 
-def summarize(counts: dict[int, int], cutoff: int) -> dict:
-    """Whole-file and non-test line totals from an LCOV line map."""
+def summarize(
+    counts: dict[int, int], cutoff: int, regions: dict[RegionKey, int] | None = None
+) -> dict:
+    """Whole-file and non-test line totals from an LCOV line map.
+
+    ``regions`` is the deduplicated region map of
+    ``parse_llvm_cov_regions`` for the same source (empty when not
+    given). A region is non-test when its *start* line precedes the
+    cutoff -- the same delimitation lines use -- so a function region
+    declared in non-test code counts even if it spans later lines.
+    """
     non_test = {n: c for n, c in counts.items() if n < cutoff}
     uncovered = [n for n, c in non_test.items() if c == 0]
     covered = len(non_test) - len(uncovered)
     all_uncovered = [n for n, c in counts.items() if c == 0]
     total = len(counts)
     all_covered = total - len(all_uncovered)
+    region_map = regions or {}
+    non_test_regions = {k: c for k, c in region_map.items() if k[0] < cutoff}
     return {
         "non_test_cutoff_line": cutoff,
         "non_test_lines": {
@@ -222,15 +407,24 @@ def summarize(counts: dict[int, int], cutoff: int) -> dict:
             "percent": round(100.0 * all_covered / total, 2) if total else 0.0,
         },
         "uncovered_ranges_non_test": compress_ranges(uncovered),
+        "non_test_regions": _region_totals(non_test_regions),
+        "whole_file_regions": _region_totals(region_map),
+        "uncovered_regions_non_test": [
+            list(key) for key, count in sorted(non_test_regions.items()) if count == 0
+        ],
     }
 
 
 def summarize_sources(
-    per_source: dict[str, dict[int, int]], cutoffs: dict[str, int]
+    per_source: dict[str, dict[int, int]],
+    cutoffs: dict[str, int],
+    per_source_regions: dict[str, dict[RegionKey, int]] | None = None,
 ) -> dict:
     """Aggregate the per-source summaries of ``summarize`` over all files."""
+    region_map = per_source_regions or {}
     files = {
-        name: summarize(counts, cutoffs[name]) for name, counts in per_source.items()
+        name: summarize(counts, cutoffs[name], region_map.get(name, {}))
+        for name, counts in per_source.items()
     }
     non_test = {
         field: sum(summary["non_test_lines"][field] for summary in files.values())
@@ -238,6 +432,14 @@ def summarize_sources(
     }
     whole = {
         field: sum(summary["whole_file_lines"][field] for summary in files.values())
+        for field in ("total", "covered", "uncovered")
+    }
+    non_test_regions = {
+        field: sum(summary["non_test_regions"][field] for summary in files.values())
+        for field in ("total", "covered", "uncovered")
+    }
+    whole_regions = {
+        field: sum(summary["whole_file_regions"][field] for summary in files.values())
         for field in ("total", "covered", "uncovered")
     }
     return {
@@ -250,6 +452,22 @@ def summarize_sources(
         "whole_file_lines": {
             **whole,
             "percent": round(100.0 * whole["covered"] / whole["total"], 2),
+        },
+        "non_test_regions": {
+            **non_test_regions,
+            "percent": round(
+                100.0 * non_test_regions["covered"] / non_test_regions["total"], 2
+            )
+            if non_test_regions["total"]
+            else 0.0,
+        },
+        "whole_file_regions": {
+            **whole_regions,
+            "percent": round(
+                100.0 * whole_regions["covered"] / whole_regions["total"], 2
+            )
+            if whole_regions["total"]
+            else 0.0,
         },
     }
 
@@ -288,7 +506,7 @@ def expand_ranges(ranges: list[list[int]]) -> set[int]:
 
 
 def new_uncovered_lines(current: dict, baseline: dict) -> list[str]:
-    """``source:start[-end]`` ranges uncovered now but not in ``baseline`` (schema 2).
+    """``source:start[-end]`` ranges uncovered now but not in ``baseline``.
 
     ``baseline`` is a parsed JSON document, so a valid-JSON document
     of the wrong shape (a list instead of an object, ``files`` not an
@@ -327,6 +545,94 @@ def new_uncovered_lines(current: dict, baseline: dict) -> list[str]:
         for start, end in compress_ranges(sorted(uncovered)):
             rendered = f"{start}" if start == end else f"{start}-{end}"
             fresh.append(f"{name}:{rendered}")
+    return sorted(fresh)
+
+
+def _region_set(value: object, source: str, label: str) -> set[RegionKey]:
+    """``[[start_line, start_col, end_line, end_col, kind], ...]`` -> span set.
+
+    The spans usually come from a baseline JSON document, so a
+    syntactically valid document with the wrong shape (a string where
+    a span belongs, a boolean coordinate) is malformed input: fail
+    with ``CoverageFailure`` naming the shape, never a raw traceback.
+    """
+    if not isinstance(value, list):
+        raise CoverageFailure(
+            f"malformed uncovered regions for {source} in {label}: "
+            "expected a list of "
+            "[start_line, start_col, end_line, end_col, kind] lists"
+        )
+    regions: set[RegionKey] = set()
+    for entry in value:
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 5
+            or not all(
+                isinstance(coordinate, int) and not isinstance(coordinate, bool)
+                for coordinate in entry
+            )
+        ):
+            raise CoverageFailure(
+                f"malformed uncovered region {entry!r} for {source} in "
+                f"{label}: expected a "
+                "[start_line, start_col, end_line, end_col, kind] list of ints"
+            )
+        regions.add(tuple(entry))
+    return regions
+
+
+def _document_files(document: dict, label: str) -> dict:
+    """The ``files`` object of a summary/baseline document (regions compare).
+
+    Both documents arrive as parsed JSON, so valid JSON of the wrong
+    shape (a list instead of an object, ``files`` not an object) is
+    malformed input: fail with ``CoverageFailure``, not an
+    ``AttributeError`` traceback. A missing ``files`` key still
+    records no sources, as in ``new_uncovered_lines``.
+    """
+    if not isinstance(document, dict):
+        raise CoverageFailure(
+            f"malformed coverage {label}: expected a JSON object, "
+            f"got {type(document).__name__}"
+        )
+    files = document.get("files", {})
+    if not isinstance(files, dict):
+        raise CoverageFailure(f"malformed coverage {label}: 'files' must be an object")
+    return files
+
+
+def _source_entry(files: dict, source: str, label: str) -> dict:
+    """The per-source entry (absent entry = no recorded regions)."""
+    entry = files.get(source, {})
+    if not isinstance(entry, dict):
+        raise CoverageFailure(
+            f"malformed coverage {label} for {source}: expected an object"
+        )
+    return entry
+
+
+def new_uncovered_regions(current: dict, baseline: dict) -> list[str]:
+    """``source:start_line:start_col-end_line:end_col`` regions new vs ``baseline``.
+
+    A baseline predating region measurement (schema 2, with no
+    ``uncovered_regions_non_test`` key) records no regions, so every
+    currently uncovered region reads as new against it: re-record
+    the baseline rather than silently grandfathering uncovered
+    regions.
+    """
+    current_files = _document_files(current, "summary")
+    baseline_files = _document_files(baseline, "baseline")
+    fresh = []
+    for name in current_files:
+        summary = _source_entry(current_files, name, "summary")
+        recorded = _source_entry(baseline_files, name, "baseline")
+        uncovered = _region_set(
+            summary.get("uncovered_regions_non_test", []), name, "summary"
+        ) - _region_set(
+            recorded.get("uncovered_regions_non_test", []), name, "baseline"
+        )
+        for region in sorted(uncovered):
+            fresh.append(f"{name}:{render_region(region)}")
     return sorted(fresh)
 
 
@@ -463,10 +769,39 @@ def run_coverage(root: Path, workdir: Path) -> dict:
             f"llvm-cov reported no lines for {', '.join(source_names)}; "
             "check the binary/profile pairing"
         )
-    summary = summarize_sources(per_source, cutoffs)
+    # Second export of the same profile: with no --format the pinned
+    # llvm-cov emits its default JSON export, whose per-function
+    # regions expose the untaken edges line coverage cannot see.
+    json_path = workdir / "coverage.json"
+    json_export = _run_checked(
+        [
+            str(llvm_cov),
+            "export",
+            binary,
+            f"--instr-profile={merged}",
+            *[str(path) for path in sources],
+        ],
+        root,
+        "llvm-cov JSON export",
+    )
+    if json_export.returncode != 0:
+        raise CoverageFailure(
+            f"llvm-cov JSON export failed with exit code "
+            f"{json_export.returncode}: "
+            f"{(json_export.stderr or json_export.stdout).strip()}"
+        )
+    json_path.write_text(json_export.stdout)
+    per_source_regions = parse_llvm_cov_regions(json_export.stdout, source_names)
+    if not any(per_source_regions.values()):
+        raise CoverageFailure(
+            f"llvm-cov JSON reported no regions for "
+            f"{', '.join(source_names)}; check the binary/profile pairing"
+        )
+    summary = summarize_sources(per_source, cutoffs, per_source_regions)
     print(f"toolchain: {version}")
     print(f"test binary: {binary}")
     print(f"lcov: {lcov_path}")
+    print(f"json: {json_path}")
     return {
         "schema_version": BASELINE_SCHEMA_VERSION,
         "toolchain": version,
@@ -501,8 +836,8 @@ def main() -> int:
         type=Path,
         default=None,
         help=(
-            "Fail if a non-test line is uncovered that this baseline "
-            "JSON does not record (manual check, never a hook)"
+            "Fail if a non-test line or region is uncovered that this "
+            "baseline JSON does not record (manual check, never a hook)"
         ),
     )
     args = parser.parse_args()
@@ -541,6 +876,28 @@ def main() -> int:
         "uncovered non-test ranges: "
         + ("; ".join(rendered_parts) if rendered_parts else "none")
     )
+    non_test_regions = current["non_test_regions"]
+    whole_regions = current["whole_file_regions"]
+    print(
+        f"non-test regions: {non_test_regions['covered']}/"
+        f"{non_test_regions['total']} regions covered "
+        f"({non_test_regions['percent']}%), "
+        f"{non_test_regions['uncovered']} uncovered"
+    )
+    print(
+        f"whole files (incl. test code in production files): "
+        f"{whole_regions['covered']}/{whole_regions['total']} "
+        f"regions covered ({whole_regions['percent']}%)"
+    )
+    rendered_region_parts = []
+    for name in sorted(current.get("files", {})):
+        spans = current["files"][name].get("uncovered_regions_non_test", [])
+        if spans:
+            rendered_region_parts.append(f"{name}: {render_regions(spans)}")
+    print(
+        "uncovered non-test regions: "
+        + ("; ".join(rendered_region_parts) if rendered_region_parts else "none")
+    )
 
     if args.json_out is not None:
         out = args.json_out if args.json_out.is_absolute() else root / args.json_out
@@ -562,6 +919,7 @@ def main() -> int:
             return 1
         try:
             fresh = new_uncovered_lines(current, baseline)
+            fresh_regions = new_uncovered_regions(current, baseline)
         except CoverageFailure as exc:
             print(
                 f"coverage audit: FAILED: cannot compare against "
@@ -569,19 +927,30 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        if fresh:
-            rendered = ", ".join(fresh)
+        if fresh or fresh_regions:
+            sections: list[str] = []
+            if fresh:
+                sections.append(
+                    f"newly uncovered non-test lines vs "
+                    f"{compare_path.name}: {', '.join(fresh)}"
+                )
+            if fresh_regions:
+                sections.append(
+                    f"newly uncovered non-test regions vs "
+                    f"{compare_path.name}: {', '.join(fresh_regions)}"
+                )
             print(
-                "coverage audit: FAILED: newly uncovered non-test "
-                f"lines vs {compare_path.name}: {rendered}\n"
-                "add a targeted test, remove the dead code, or "
+                "coverage audit: FAILED: "
+                + "\n".join(sections)
+                + "\nadd a targeted test, remove the dead code, or "
                 "re-record the baseline and update "
                 "docs/coverage-report.md in the same change",
                 file=sys.stderr,
             )
             return 1
         print(
-            f"coverage audit: no newly uncovered non-test lines vs {compare_path.name}"
+            f"coverage audit: no newly uncovered non-test lines or "
+            f"regions vs {compare_path.name}"
         )
 
     print(

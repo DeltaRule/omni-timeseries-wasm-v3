@@ -179,9 +179,9 @@ hash pins, the release-artefact gate, the dependency audit and the
 Rust coverage audit itself — so their failure branches (hash
 mismatch writes nothing, missing/wrong-version audit tool, artefact
 size mismatch, subprocess failure) get the same treatment as the
-Rust baseline: a manual, local-only line- and branch-coverage
-audit, no percentage gate in the hooks, and no CI/CD (owner
-non-goal). The
+Rust baseline (line- and region-coverage, schema 3): a manual,
+local-only line- and branch-coverage audit, no percentage gate in
+the hooks, and no CI/CD (owner non-goal). The
 measurement tool is coverage.py, pinned exact in
 `verification/python_coverage_audit.py` as a dev-only host tool
 (the ruff precedent: pinned for local development, deliberately

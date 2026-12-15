@@ -1,14 +1,15 @@
-"""Static checks for the Rust line-coverage audit.
+"""Static checks for the Rust line- and region-coverage audit.
 
 The audit itself (``verification/coverage_audit.py``) is a manual,
 local-only command: it runs the instrumented native suite under the
 pinned toolchain and is deliberately not a hook or gate. These tests
 stay fast and toolchain-free, like ``test_dependency_audit.py``:
-they exercise the wrapper's LCOV parsing, range compression,
-non-test scope delimitation and baseline comparison directly, and
-pin the recorded baseline (``docs/coverage-baseline.json``), the
-triage report (``docs/coverage-report.md``) and the documented
-command (README + crate rustdoc) to each other. Run with:
+they exercise the wrapper's LCOV and ``llvm-cov`` JSON parsing,
+range/region compression, non-test scope delimitation and baseline
+comparison directly, and pin the recorded baseline
+(``docs/coverage-baseline.json``), the triage report
+(``docs/coverage-report.md``) and the documented command (README +
+crate rustdoc) to each other. Run with:
 python3 -m pytest verification/test_coverage_audit.py
 """
 
@@ -114,6 +115,234 @@ def test_parse_lcov_multi_reads_each_source_block():
     }
 
 
+def _llvm_cov_json(files, functions):
+    return json.dumps(
+        {
+            "data": [{"files": files, "functions": functions, "totals": {}}],
+            "type": "llvm.coverage.json.export",
+            "version": "3.1.0",
+        }
+    )
+
+
+def test_parse_llvm_cov_regions_deduplicates_and_filters_to_emitted_files():
+    # Only files listed under data[].files are measured: a dependency
+    # function whose file merely ends in src/lib.rs is ignored, the
+    # same span from two instantiations is one region (covered when
+    # any count is positive), and file_id selects multi-file functions.
+    text = _llvm_cov_json(
+        [
+            {"filename": "/repo/src/lib.rs"},
+            {"filename": "/repo/src/stats.rs"},
+        ],
+        [
+            {
+                "filenames": ["/repo/src/lib.rs"],
+                "regions": [[1, 5, 1, 20, 3, 0, 0, 0], [2, 5, 2, 9, 0, 0, 0, 0]],
+            },
+            {
+                "filenames": ["/repo/src/lib.rs"],
+                "regions": [[1, 5, 1, 20, 0, 0, 0, 0], [3, 1, 3, 2, 7, 0, 0, 0]],
+            },
+            {
+                "filenames": ["/cargo/serde/src/lib.rs"],
+                "regions": [[1, 1, 1, 9, 5, 0, 0, 0]],
+            },
+            {
+                "filenames": ["/repo/src/lib.rs", "/repo/src/stats.rs"],
+                "regions": [[9, 1, 9, 8, 2, 1, 1, 0], [7, 9, 7, 30, 0, 0, 0, 0]],
+            },
+        ],
+    )
+    assert audit.parse_llvm_cov_regions(text, ["src/lib.rs", "src/stats.rs"]) == {
+        "src/lib.rs": {
+            (1, 5, 1, 20, 0): 3,
+            (2, 5, 2, 9, 0): 0,
+            (3, 1, 3, 2, 0): 7,
+            (7, 9, 7, 30, 0): 0,
+        },
+        "src/stats.rs": {(9, 1, 9, 8, 0): 2},
+    }
+    # A requested source with no emitted file simply has no regions.
+    assert audit.parse_llvm_cov_regions(text, ["src/lib.rs", "src/limits.rs"]) == {
+        "src/lib.rs": {
+            (1, 5, 1, 20, 0): 3,
+            (2, 5, 2, 9, 0): 0,
+            (3, 1, 3, 2, 0): 7,
+            (7, 9, 7, 30, 0): 0,
+        },
+        "src/limits.rs": {},
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "not json",
+        "[]",
+        "{}",
+        '{"data": {}}',
+        '{"data": []}',
+        '{"data": [[]]}',
+        '{"data": [{"files": {}, "functions": []}]}',
+        '{"data": [{"files": [[]], "functions": []}]}',
+        '{"data": [{"files": [{}], "functions": []}]}',
+        '{"data": [{"files": [{"filename": 3}], "functions": []}]}',
+        '{"data": [{"files": [], "functions": [[]]}]}',
+        '{"data": [{"files": [], "functions": [{"filenames": [], "regions": []}]}]}',
+        '{"data": [{"files": [], "functions": [{"filenames": ["/r/src/lib.rs"]}]}]}',
+        '{"data": [{"files": [], "functions": [{"filenames": [3], "regions": []}]}]}',
+        '{"data": [{"files": [], "functions": [{"filenames": ["/r/src/lib.rs"], "regions": [[1, 2, 3]]}]}]}',
+        '{"data": [{"files": [], "functions": [{"filenames": ["/r/src/lib.rs"], "regions": [[1, 2, 3, 4, 0, 0, 0, true]]}]}]}',
+        '{"data": [{"files": [], "functions": [{"filenames": ["/r/src/lib.rs"], "regions": [[1, 2, 3, 4, 0, 9, 0, 0]]}]}]}',
+    ],
+)
+def test_parse_llvm_cov_regions_rejects_malformed_documents(text):
+    with pytest.raises(audit.CoverageFailure, match="malformed"):
+        audit.parse_llvm_cov_regions(text, ["src/lib.rs"])
+
+
+def test_render_region_and_regions():
+    assert audit.render_region([2, 9, 2, 30, 0]) == "2:9-2:30"
+    assert audit.render_region([2, 9, 3, 30, 1]) == "2:9-3:30#1"
+    assert audit.render_regions(
+        [[5, 1, 5, 2, 0], [2, 9, 2, 30, 0], [2, 9, 2, 30, 0]]
+    ) == ("2:9-2:30, 5:1-5:2")
+    assert audit.render_regions([]) == "none"
+
+
+def test_summarize_counts_regions_by_non_test_cutoff():
+    counts = {1: 4, 2: 0, 100: 0}
+    regions = {(1, 5, 1, 9, 0): 3, (2, 5, 2, 9, 0): 0, (100, 1, 100, 2, 0): 5}
+    summary = audit.summarize(counts, cutoff=50, regions=regions)
+    assert summary["non_test_regions"] == {
+        "total": 2,
+        "covered": 1,
+        "uncovered": 1,
+        "percent": 50.0,
+    }
+    assert summary["whole_file_regions"] == {
+        "total": 3,
+        "covered": 2,
+        "uncovered": 1,
+        "percent": 66.67,
+    }
+    assert summary["uncovered_regions_non_test"] == [[2, 5, 2, 9, 0]]
+    # No regions at all: zero totals with a 0.0 percent, never a
+    # division by zero (the lib.rs/limits.rs shape in the baseline).
+    empty = audit.summarize({}, cutoff=50)
+    assert empty["non_test_regions"] == {
+        "total": 0,
+        "covered": 0,
+        "uncovered": 0,
+        "percent": 0.0,
+    }
+    assert empty["uncovered_regions_non_test"] == []
+
+
+def test_summarize_sources_aggregates_regions():
+    summary = audit.summarize_sources(
+        {"src/lib.rs": {1: 1}, "src/stats.rs": {1: 0}},
+        {"src/lib.rs": 10, "src/stats.rs": 10},
+        {
+            "src/lib.rs": {(1, 1, 1, 5, 0): 2},
+            "src/stats.rs": {(1, 1, 1, 5, 0): 0, (2, 1, 2, 5, 0): 1},
+        },
+    )
+    assert summary["non_test_regions"] == {
+        "total": 3,
+        "covered": 2,
+        "uncovered": 1,
+        "percent": 66.67,
+    }
+    assert summary["whole_file_regions"]["total"] == 3
+    assert summary["files"]["src/stats.rs"]["uncovered_regions_non_test"] == [
+        [1, 1, 1, 5, 0]
+    ]
+    # Region-free sources aggregate to a 0.0 region percent, not a crash.
+    assert audit.summarize_sources({"src/lib.rs": {1: 1}}, {"src/lib.rs": 10})[
+        "non_test_regions"
+    ] == {
+        "total": 0,
+        "covered": 0,
+        "uncovered": 0,
+        "percent": 0.0,
+    }
+
+
+def test_new_uncovered_regions_detects_only_unrecorded_regions():
+    current = {
+        "files": {
+            "src/lib.rs": {
+                "uncovered_regions_non_test": [[2, 9, 2, 30, 0], [5, 1, 5, 2, 0]]
+            },
+            "src/stats.rs": {"uncovered_regions_non_test": [[9, 1, 9, 8, 0]]},
+        }
+    }
+    baseline = {
+        "files": {"src/lib.rs": {"uncovered_regions_non_test": [[2, 9, 2, 30, 0]]}}
+    }
+    # src/stats.rs is absent from the baseline: its region is new.
+    assert audit.new_uncovered_regions(current, baseline) == [
+        "src/lib.rs:5:1-5:2",
+        "src/stats.rs:9:1-9:8",
+    ]
+    assert audit.new_uncovered_regions(current, current) == []
+
+
+def test_new_uncovered_regions_schema2_baseline_records_none():
+    current = {
+        "files": {"src/lib.rs": {"uncovered_regions_non_test": [[2, 9, 2, 30, 0]]}}
+    }
+    schema2 = {"files": {"src/lib.rs": {"uncovered_ranges_non_test": [[2, 2]]}}}
+    assert audit.new_uncovered_regions(current, schema2) == ["src/lib.rs:2:9-2:30"]
+    assert audit.new_uncovered_regions({"files": {}}, schema2) == []
+
+
+@pytest.mark.parametrize(
+    "current,baseline",
+    [
+        ([], {"files": {}}),
+        ({"files": {}}, []),
+        ({"files": []}, {"files": {}}),
+        ({"files": {}}, {"files": []}),
+        ({"files": {"src/lib.rs": []}}, {"files": {}}),
+        ({"files": {"src/lib.rs": {}}}, {"files": {"src/lib.rs": []}}),
+        (
+            {"files": {"src/lib.rs": {"uncovered_regions_non_test": "2:9-2:30"}}},
+            {"files": {}},
+        ),
+        (
+            {"files": {"src/lib.rs": {"uncovered_regions_non_test": [[2, 9, 2, 30]]}}},
+            {"files": {}},
+        ),
+        (
+            {
+                "files": {
+                    "src/lib.rs": {"uncovered_regions_non_test": [[2, 9, 2, "30", 0]]}
+                }
+            },
+            {"files": {}},
+        ),
+        (
+            {
+                "files": {
+                    "src/lib.rs": {"uncovered_regions_non_test": [[2, 9, 2, 30, True]]}
+                }
+            },
+            {"files": {}},
+        ),
+        (
+            {"files": {"src/lib.rs": {}}},
+            {"files": {"src/lib.rs": {"uncovered_regions_non_test": [[2, 9]]}}},
+        ),
+    ],
+)
+def test_new_uncovered_regions_rejects_malformed_documents(current, baseline):
+    with pytest.raises(audit.CoverageFailure, match="malformed"):
+        audit.new_uncovered_regions(current, baseline)
+
+
 def test_new_uncovered_lines_detects_only_unrecorded_lines():
     current = {
         "files": {
@@ -187,7 +416,8 @@ def test_new_uncovered_lines_missing_keys_record_no_ranges():
 
 
 def test_baseline_is_internally_consistent_and_matches_sources():
-    assert BASELINE["schema_version"] == 2
+    assert BASELINE["schema_version"] == 3
+    assert BASELINE["schema_version"] == audit.BASELINE_SCHEMA_VERSION
     assert BASELINE["source"] == "src/*.rs (non-test modules)"
     assert BASELINE["toolchain"].startswith("rustc 1.100.1")
     assert BASELINE["command"] == "python3 verification/coverage_audit.py"
@@ -196,6 +426,19 @@ def test_baseline_is_internally_consistent_and_matches_sources():
     assert non_test["percent"] == round(
         100.0 * non_test["covered"] / non_test["total"], 2
     )
+    non_test_regions = BASELINE["non_test_regions"]
+    assert (
+        non_test_regions["covered"] + non_test_regions["uncovered"]
+        == non_test_regions["total"]
+    )
+    assert non_test_regions["percent"] == round(
+        100.0 * non_test_regions["covered"] / non_test_regions["total"], 2
+    )
+    # Region floor on the recorded baseline (the analogue of the 98%
+    # line floor below): a re-record that silently drops region
+    # coverage tests must fail here. Regions sit well below lines
+    # because every `?` error edge is its own region (see the report).
+    assert non_test_regions["percent"] >= 92.0
     # The recorded sources are exactly the production modules: every
     # src/*.rs file except the four test-only modules.
     expected_sources = sorted(
@@ -212,6 +455,7 @@ def test_baseline_is_internally_consistent_and_matches_sources():
     assert BASELINE["sources"] == expected_sources
     assert sorted(BASELINE["files"]) == expected_sources
     total_uncovered = 0
+    total_uncovered_regions = 0
     for name in expected_sources:
         summary = BASELINE["files"][name]
         file_non_test = summary["non_test_lines"]
@@ -229,7 +473,39 @@ def test_baseline_is_internally_consistent_and_matches_sources():
         assert summary["non_test_cutoff_line"] == expected_cutoff, name
         if uncovered_lines:
             assert max(uncovered_lines) < expected_cutoff, name
+        # Regions: counts agree with the uncovered span list, spans are
+        # the canonical sorted/unique form, and every span starts in
+        # non-test code and ends inside the current source.
+        for key in ("non_test_regions", "whole_file_regions"):
+            regions = summary[key]
+            assert regions["covered"] + regions["uncovered"] == regions["total"], (
+                name,
+                key,
+            )
+            expected_percent = (
+                round(100.0 * regions["covered"] / regions["total"], 2)
+                if regions["total"]
+                else 0.0
+            )
+            assert regions["percent"] == expected_percent, (name, key)
+        spans = [tuple(span) for span in summary["uncovered_regions_non_test"]]
+        assert len(spans) == summary["non_test_regions"]["uncovered"], name
+        assert spans == sorted(set(spans)), name
+        total_uncovered_regions += len(spans)
+        for start_line, _start_col, end_line, _end_col, _kind in spans:
+            assert 1 <= start_line < expected_cutoff, (name, start_line)
+            assert end_line <= len(source_lines), (name, end_line)
     assert total_uncovered == non_test["uncovered"]
+    assert total_uncovered_regions == non_test_regions["uncovered"]
+    whole_regions = BASELINE["whole_file_regions"]
+    assert whole_regions["percent"] == round(
+        100.0 * whole_regions["covered"] / whole_regions["total"], 2
+    )
+    for key in ("non_test_regions", "whole_file_regions"):
+        for field in ("total", "covered", "uncovered"):
+            assert BASELINE[key][field] == sum(
+                BASELINE["files"][name][key][field] for name in expected_sources
+            ), (key, field)
     # The audit found the wrappers worth covering: the recorded
     # baseline must not silently regress to wrapper-scale gaps.
     assert non_test["percent"] >= 98.0
@@ -242,6 +518,11 @@ def test_report_triages_every_baseline_range():
             assert rendered in REPORT, (
                 f"docs/coverage-report.md missing triage: {rendered}"
             )
+        for span in summary["uncovered_regions_non_test"]:
+            rendered = f"{name}:{audit.render_region(span)}"
+            assert rendered in REPORT, (
+                f"docs/coverage-report.md missing region triage: {rendered}"
+            )
     for phrase in [
         "python3 verification/coverage_audit.py --compare docs/coverage-baseline.json",
         "python3 verification/coverage_audit.py --json-out docs/coverage-baseline.json",
@@ -249,6 +530,13 @@ def test_report_triages_every_baseline_range():
         "rustc 1.100.1" if "rustc 1.100.1" in REPORT else "1.100.1",
         "not** a gate",
         "wasm-pack test --node",
+        # Region increment (schema 3): the JSON export, the recorded
+        # keys and the Branches-0 caveat the regions close around.
+        "schema 3",
+        "uncovered_regions_non_test",
+        "llvm-cov",
+        "Branches 0",
+        "per-function regions",
     ]:
         assert phrase in REPORT, f"coverage report missing: {phrase!r}"
 
@@ -479,8 +767,26 @@ def _stub_run_coverage_steps(monkeypatch, tmp_path, workdir, **outcomes):
         "SF:/repo/src/lib.rs\nDA:1,3\nDA:2,0\nend_of_record\n"
         "SF:/repo/src/stats.rs\nDA:1,2\nend_of_record\n"
     )
+    # The JSON export is the same llvm-cov export without
+    # --format=lcov. lib.rs line 2 is its non-test cutoff, so the
+    # region starting there counts only in the whole-file totals.
+    llvm_json = _llvm_cov_json(
+        [{"filename": "/repo/src/lib.rs"}, {"filename": "/repo/src/stats.rs"}],
+        [
+            {
+                "filenames": ["/repo/src/lib.rs"],
+                "regions": [[1, 5, 1, 20, 3, 0, 0, 0], [2, 5, 2, 9, 0, 0, 0, 0]],
+            },
+            {
+                "filenames": ["/repo/src/stats.rs"],
+                "regions": [[1, 5, 1, 20, 2, 0, 0, 0]],
+            },
+        ],
+    )
 
     def fake_run_checked(command, root, label, **kwargs):
+        if "commands" in outcomes:
+            outcomes["commands"].append(list(command))
         if command[0] == "cargo":
             if outcomes.get("create_profraw"):
                 (workdir / "cov.profraw").write_bytes(b"stub")
@@ -495,10 +801,16 @@ def _stub_run_coverage_steps(monkeypatch, tmp_path, workdir, **outcomes):
                 stdout="",
                 stderr="merge boom",
             )
+        if "--format=lcov" in command:
+            return _fake_result(
+                returncode=outcomes.get("export_rc", 0),
+                stdout=outcomes.get("export_stdout", lcov),
+                stderr="export boom",
+            )
         return _fake_result(
-            returncode=outcomes.get("export_rc", 0),
-            stdout=outcomes.get("export_stdout", lcov),
-            stderr="export boom",
+            returncode=outcomes.get("json_export_rc", 0),
+            stdout=outcomes.get("json_export_stdout", llvm_json),
+            stderr="json export boom",
         )
 
     monkeypatch.setattr(audit, "_run_checked", fake_run_checked)
@@ -525,6 +837,15 @@ def test_run_coverage_missing_lib_and_missing_cargo(monkeypatch, tmp_path):
         ({"create_profraw": True, "merge_rc": 1}, "llvm-profdata merge failed"),
         ({"create_profraw": True, "export_rc": 1}, "llvm-cov export failed"),
         ({"create_profraw": True, "export_stdout": ""}, "reported no lines"),
+        ({"create_profraw": True, "json_export_rc": 1}, "llvm-cov JSON export failed"),
+        ({"create_profraw": True, "json_export_stdout": ""}, "malformed llvm-cov JSON"),
+        (
+            {
+                "create_profraw": True,
+                "json_export_stdout": '{"data": [{"files": [], "functions": []}]}',
+            },
+            "reported no regions",
+        ),
     ],
 )
 def test_run_coverage_failure_paths(monkeypatch, tmp_path, outcomes, match):
@@ -541,9 +862,12 @@ def test_run_coverage_success_with_stubbed_tools(monkeypatch, tmp_path):
     # A pre-existing workdir is cleared before the fresh run.
     workdir.mkdir(parents=True)
     (workdir / "stale.txt").write_text("stale")
-    _stub_run_coverage_steps(monkeypatch, tmp_path, workdir, create_profraw=True)
+    commands = []
+    _stub_run_coverage_steps(
+        monkeypatch, tmp_path, workdir, create_profraw=True, commands=commands
+    )
     current = audit.run_coverage(root, workdir)
-    assert current["schema_version"] == 2
+    assert current["schema_version"] == 3
     assert current["toolchain"] == "rustc 1.100.1 (fake)"
     assert current["command"] == "python3 verification/coverage_audit.py"
     assert current["sources"] == ["src/lib.rs", "src/stats.rs"]
@@ -557,18 +881,65 @@ def test_run_coverage_success_with_stubbed_tools(monkeypatch, tmp_path):
         "percent": 100.0,
     }
     assert current["whole_file_lines"]["total"] == 3
+    # Regions follow the same cutoff by start line: the lib.rs region
+    # starting on line 2 is whole-file only, so both non-test regions
+    # (lib.rs line 1, stats.rs line 1) are covered.
+    assert current["non_test_regions"] == {
+        "total": 2,
+        "covered": 2,
+        "uncovered": 0,
+        "percent": 100.0,
+    }
+    assert current["whole_file_regions"] == {
+        "total": 3,
+        "covered": 2,
+        "uncovered": 1,
+        "percent": 66.67,
+    }
+    assert current["files"]["src/lib.rs"]["uncovered_regions_non_test"] == []
     assert (workdir / "coverage.lcov").is_file()
+    assert (workdir / "coverage.json").is_file()
+    # Two exports of the same binary/profile/sources: LCOV with
+    # --format=lcov, JSON with no --format at all.
+    exports = [cmd for cmd in commands if "export" in cmd]
+    assert len(exports) == 2
+    assert any("--format=lcov" in cmd for cmd in exports)
+    assert any("--format=lcov" not in cmd for cmd in exports)
+    for cmd in exports:
+        assert "/bin/testbin" in cmd
+        assert any("merged.profdata" in arg for arg in cmd)
+        assert any(arg.endswith("lib.rs") for arg in cmd)
 
 
 _SAMPLE_CURRENT = {
-    "schema_version": 2,
+    "schema_version": 3,
     "non_test_lines": {"total": 3, "covered": 2, "uncovered": 1, "percent": 66.67},
     "whole_file_lines": {"total": 4, "covered": 3, "uncovered": 1, "percent": 75.0},
+    "non_test_regions": {"total": 10, "covered": 8, "uncovered": 2, "percent": 80.0},
+    "whole_file_regions": {"total": 12, "covered": 9, "uncovered": 3, "percent": 75.0},
     "files": {
-        "src/lib.rs": {"uncovered_ranges_non_test": [[2, 3]]},
-        "src/stats.rs": {"uncovered_ranges_non_test": [[5, 6]]},
+        "src/lib.rs": {
+            "uncovered_ranges_non_test": [[2, 3]],
+            "uncovered_regions_non_test": [[2, 9, 2, 30, 0]],
+        },
+        "src/stats.rs": {
+            "uncovered_ranges_non_test": [[5, 6]],
+            "uncovered_regions_non_test": [[5, 1, 5, 2, 0]],
+        },
     },
 }
+
+
+def _sample_baseline():
+    return {
+        "files": {
+            name: {
+                "uncovered_ranges_non_test": summary["uncovered_ranges_non_test"],
+                "uncovered_regions_non_test": summary["uncovered_regions_non_test"],
+            }
+            for name, summary in _SAMPLE_CURRENT["files"].items()
+        }
+    }
 
 
 def _set_main_argv(monkeypatch, *args):
@@ -590,19 +961,30 @@ def test_main_failure_and_success_paths(monkeypatch, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "src/lib.rs: 2-3" in out
     assert "src/stats.rs: 5-6" in out
+    assert "non-test regions: 8/10 regions covered (80.0%)" in out
+    assert "src/lib.rs: 2:9-2:30" in out
+    assert "src/stats.rs: 5:1-5:2" in out
     assert "coverage audit: OK" in out
 
     no_ranges = {
         **_SAMPLE_CURRENT,
         "files": {
-            "src/lib.rs": {"uncovered_ranges_non_test": []},
-            "src/stats.rs": {"uncovered_ranges_non_test": []},
+            "src/lib.rs": {
+                "uncovered_ranges_non_test": [],
+                "uncovered_regions_non_test": [],
+            },
+            "src/stats.rs": {
+                "uncovered_ranges_non_test": [],
+                "uncovered_regions_non_test": [],
+            },
         },
     }
     monkeypatch.setattr(audit, "run_coverage", lambda root, workdir: no_ranges)
     _set_main_argv(monkeypatch, "--root", str(tmp_path))
     assert audit.main() == 0
-    assert "uncovered non-test ranges: none" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "uncovered non-test ranges: none" in out
+    assert "uncovered non-test regions: none" in out
 
     # A relative --workdir resolves under the root.
     seen = {}
@@ -633,30 +1015,37 @@ def test_main_json_out_and_compare_paths(monkeypatch, tmp_path, capsys):
     written = json.loads((tmp_path / "baseline-out.json").read_text())
     assert written == _SAMPLE_CURRENT
 
+    # Lines-only regression: the regions match, so only the line
+    # section is reported.
     baseline = tmp_path / "baseline.json"
-    baseline.write_text(
-        json.dumps({"files": {"src/lib.rs": {"uncovered_ranges_non_test": [[2, 2]]}}})
-    )
+    lines_only = _sample_baseline()
+    lines_only["files"]["src/lib.rs"]["uncovered_ranges_non_test"] = [[2, 2]]
+    lines_only["files"]["src/stats.rs"]["uncovered_ranges_non_test"] = []
+    baseline.write_text(json.dumps(lines_only))
     _set_main_argv(monkeypatch, "--root", str(tmp_path), "--compare", str(baseline))
     assert audit.main() == 1
     err = capsys.readouterr().err
-    assert "newly uncovered" in err
+    assert "newly uncovered non-test lines" in err
     assert "src/lib.rs:3" in err
     assert "src/stats.rs:5-6" in err
+    assert "newly uncovered non-test regions" not in err
 
-    baseline.write_text(
-        json.dumps(
-            {
-                "files": {
-                    "src/lib.rs": {"uncovered_ranges_non_test": [[2, 3]]},
-                    "src/stats.rs": {"uncovered_ranges_non_test": [[5, 6]]},
-                }
-            }
-        )
-    )
+    # Regions-only regression: the lines match, so only the region
+    # section is reported (the Branches-0 blind spot, now visible).
+    regions_only = _sample_baseline()
+    regions_only["files"]["src/lib.rs"]["uncovered_regions_non_test"] = []
+    baseline.write_text(json.dumps(regions_only))
+    _set_main_argv(monkeypatch, "--root", str(tmp_path), "--compare", str(baseline))
+    assert audit.main() == 1
+    err = capsys.readouterr().err
+    assert "newly uncovered non-test regions" in err
+    assert "src/lib.rs:2:9-2:30" in err
+    assert "newly uncovered non-test lines" not in err
+
+    baseline.write_text(json.dumps(_sample_baseline()))
     _set_main_argv(monkeypatch, "--root", str(tmp_path), "--compare", str(baseline))
     assert audit.main() == 0
-    assert "no newly uncovered" in capsys.readouterr().out
+    assert "no newly uncovered non-test lines or regions" in capsys.readouterr().out
 
 
 def test_main_compare_rejects_malformed_baseline_shapes(monkeypatch, tmp_path, capsys):
@@ -670,6 +1059,10 @@ def test_main_compare_rejects_malformed_baseline_shapes(monkeypatch, tmp_path, c
         ('{"files": []}', "malformed"),
         (
             '{"files": {"src/lib.rs": {"uncovered_ranges_non_test": [["a", "b"]]}}}',
+            "malformed",
+        ),
+        (
+            '{"files": {"src/lib.rs": {"uncovered_regions_non_test": [[2, 9, 2]]}}}',
             "malformed",
         ),
         ("{not json", "cannot read baseline"),
@@ -702,5 +1095,12 @@ def test_script_documents_pinned_toolchain_method():
         "cargo test --locked",
         "non-test",
         "no percentage gate",
+        # Region increment (schema 3): the JSON export, its keys and
+        # the deduplication contract.
+        "per-function regions",
+        "parse_llvm_cov_regions",
+        "uncovered_regions_non_test",
+        "new_uncovered_regions",
+        "coverage.json",
     ]:
         assert phrase in script, f"coverage_audit.py missing: {phrase!r}"
