@@ -9,10 +9,12 @@ ACF/PACF, ADF, seasonal decomposition; §10.1), the feature
 exports (lag features, rolling features, differencing, dominant FFT,
 feature selection; §10.2), and the prediction exports (seasonal-naive,
 simple exponential smoothing, Holt linear trend, Holt-Winters, AR(p);
-§10.3), and the calendar/frequency exports (frequency inference, the
+§10.3), the calendar/frequency exports (frequency inference, the
 regular-grid gate, ISO date-time parsing/formatting in explicit
 zones, business-day grids, and resampling onto an inferred grid;
-§10.4) — implements exactly
+§10.4), and the opt-in missing-data exports (NaN-as-missing,
+explicit imputation, and generalized interpolation kinds; §10.5) —
+implements exactly
 the rules below, on the same validation instead of inventing its own. The
 rules are implemented in the `src/*.rs` modules behind `src/lib.rs`
 (canonical validation in `src/validation.rs`:
@@ -70,7 +72,10 @@ per bucket/grid point and rejects more than `MAX_RESAMPLED_POINTS`
 catchable error rather than a memory abort (see §9). The
 super-linear exports carry additional deterministic work budgets
 (§9), also checked before their heavy computation, because a WASM
-call cannot be cancelled once it starts.
+call cannot be cancelled once it starts. Values must be finite in
+every export except the §10.5 opt-in missing-data exports, where
+NaN — and only NaN — marks a missing sample (§10.5); `±∞` is an
+error everywhere.
 
 ## 3. Validation order and errors
 
@@ -81,6 +86,7 @@ first stage in this order determines the error:
    timestamp order (duplicate vs unsorted, §4), then finite values.
 2. **Scalar parameters** — window bounds, bucket width, grid step,
    `max_gap_ms`, rolling window, gap threshold, aggregation string,
+   imputation method string and interpolation kind string (§10.5),
    calendar zone string and resample-onto-inferred mode string,
    ISO text shape and zone-era/DST wall-time resolution (§10.4),
    lag/period counts, ADF regression string, seasonal model string,
@@ -123,7 +129,8 @@ the generated `.d.ts`.
 | Unsorted input (a decrease) | **Error** (`timestamps must be strictly increasing (decrease …)`), distinct from duplicates. No silent sort or reorder. | Sorting silently would reorder the caller's data without them asking; sorting explicitly is a one-liner upstream. |
 | Missing samples / gaps | **Not an error by themselves.** A gap is simply the absence of rows between two observed timestamps. Nothing is filled, forward-filled, or carried across a gap. Aggregation windows just contain fewer (possibly zero) samples — see §5–§8 for what each operation does then. | Missingness is a property of the window's contents, not of series validity. Invalidating the whole series would lose every good sample around a hole. |
 | Large gaps | Reported, not filled and not fatal — except that interpolation refuses to bridge a gap larger than the caller's `max_gap_ms` (§8.2) and a downsample bucket inside a gap is an empty-bucket error (§8.1). `largest_gap_ms` / `count_gaps_over_ms` quantify gaps; the threshold comparison is strict (`gap > threshold`). | A large gap is exactly where invented data would be most misleading, so the bridging decision is pushed to an explicit parameter. |
-| NaN / ±∞ values | **Error** with the offending index. NaN is *not* accepted as a missing-sample marker. | Missing samples are represented by absent timestamps (gaps). A NaN sentinel would either poison aggregates or be silently skipped by them — both are silent data invention/deletion. |
+| NaN / ±∞ values | **Error** with the offending index in every pre-existing export. NaN is *not* accepted as a missing-sample marker there. The §10.5 opt-in exports (`impute_series`, `upsample_series`) are the sole exception: NaN marks a missing sample, `±∞` still errors, and timestamp structure is still validated first (a duplicate adjacent to a NaN is a duplicate error). | Missing samples are represented by absent timestamps (gaps) by default. A NaN sentinel would either poison aggregates or be silently skipped by them — both are silent data invention/deletion — so accepting it is an explicit per-export opt-in with per-method edge semantics (§10.5), never a silent default. |
+| Missing (NaN) runs in §10.5 exports | Leading run: `forward_fill`/`back_fill` differ (error vs filled from the next observed); trailing run mirrors it; all-missing errors under forward/back-fill and interpolation but is defined under `zero_fill`; a single observed point fills only in its scan direction. Full per-method table in §10.5. | pandas leaves unfillable positions as NaN; this contract's finite-or-error guarantee turns each unfillable position into a named `UNFILLABLE_MISSING` error instead of an inherited sentinel. |
 | Pre-epoch (negative) timestamps | **Valid**, ordered normally. | They are ordinary epoch-ms values. |
 | Extreme `i64` bounds (e.g. `i64::MIN`/`MAX`) | Duration/bucket/grid arithmetic is done in `i128` and checked; a result that cannot fit the `i64` return type (e.g. the gap from `i64::MIN` to `i64::MAX`) is an `ArithmeticOverflow` error, never a wrap or saturation. | No silent integer truncation or wraparound in data paths. |
 | Empty or reversed window (`start >= end`) | **Error** everywhere, including grids and buckets. | `[t, t)` is not a meaningful measurement window in this contract (see §11 for the mapping to library conventions). |
@@ -236,14 +243,17 @@ in each bucket:
 grid_step_ms, max_gap_ms)` is an explicit interpolating operation in
 the crate — together with the §10.4
 `resample_onto_inferred_grid_series` `"interpolate"` mode, which
-reuses these rules verbatim on its inferred lattice, the only kind
-of interpolating operation offered. Calling either is the explicit
+reuses these rules verbatim on its inferred lattice, and the §10.5
+`upsample_series` export, which generalizes the kind under the same
+gate. Calling any of them is the explicit
 request; no other function, default, or option interpolates, fills,
 or extrapolates. Grid points
 are `grid_start_ms + k·grid_step_ms < grid_end_ms` (half-open grid).
 
 - **No extrapolation.** Any grid point outside `[first, last]` errors
   (`GridPointOutOfRange`). Points exactly at `first`/`last` are inside.
+  (In the §10.5 generalized export, `first`/`last` are the first/last
+  *observed* — non-NaN — samples; §10.5.)
 - A grid point exactly on a sample returns the **observed** value,
   unchanged.
 - Between samples `t0 < t < t1`, linear interpolation uses weight
@@ -268,14 +278,16 @@ are `grid_start_ms + k·grid_step_ms < grid_end_ms` (half-open grid).
 
 ### 8.3 Never silently invent data
 
-Downsampling aggregates, upsampling (explicit §8.2, or the §10.4
-inferred-grid `"interpolate"` mode reusing §8.2) interpolates between
+Downsampling aggregates, upsampling (explicit §8.2, the §10.4
+inferred-grid `"interpolate"` mode reusing §8.2, or the §10.5
+generalized kinds) interpolates between
 observed endpoints, and everything else — summaries, counts, gap
 diagnostics, rolling means — computes solely from observed samples.
-No operation forward-fills, back-fills, zero-fills, repeats the last
+No default operation forward-fills, back-fills, zero-fills, repeats the last
 value, or otherwise creates a sample at a timestamp where none was
-observed, except for the explicitly requested linear interpolation
-grids of §8.2 and §10.4.
+observed, except for the explicitly requested interpolation
+grids of §8.2/§10.4 and the explicitly requested §10.5 imputation
+methods applied to NaN-marked samples on the caller's own axis.
 
 ## 9. Finite outputs, division by zero, overflow
 
@@ -290,7 +302,9 @@ grids of §8.2 and §10.4.
   the guard is in code, not just in prose.
 - Interpolation is guarded against a zero bracketing duration
   (`ZeroDuration`), unreachable after validation but checked anyway,
-  and its output is finite-checked (weighted form, §8.2).
+  and its output is finite-checked (weighted form, §8.2). The §10.5
+  cubic spline likewise zero-guards every pivot (`SingularDesign`)
+  and finite-checks every moment and output.
 - Integer durations (window lengths, bucket/grid counts, gap
   comparisons) are computed in `i128` from `i64` bounds and converted
   back with checked conversions. Gaps/counts returned to JS are
@@ -394,6 +408,8 @@ bench service (owner non-goal) and the audit is never a hook.
 | `epoch_ms_to_iso_timestamp` | `(timestamp_ms, zone) => string` | ISO text in `zone` with the offset in effect (§10.4) |
 | `business_day_grid_series` | `(start_ms, end_ms, zone) => BigInt64Array` | zone-local Mon-Fri midnights in `[start_ms, end_ms)` (§10.4) |
 | `resample_onto_inferred_grid_series` | `(timestamps_ms, values, zone, mode, aggregation, max_gap_ms) => Float64Array` | aggregate/interpolate onto the inferred lattice (§10.4) |
+| `impute_series` | `(timestamps_ms, values, method) => Float64Array` | same length as input; NaN filled per explicit method (§10.5) |
+| `upsample_series` | `(timestamps_ms, values, grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms, kind) => Float64Array` | one value per grid point from observed samples; kind-selected (§10.5) |
 
 ### 10.1 Analytics exports: observation-order semantics
 
@@ -887,6 +903,108 @@ instant never has this problem (the offset in effect is unique).
   generating.
 
 
+### 10.5 Missing-data exports: NaN-as-missing, imputation, interpolation kinds
+
+These two exports are the **opt-in** missing-data surface.
+Every pre-existing export keeps its finite-or-error default
+unchanged: NaN there is still a `NonFiniteValue` error, and no
+existing signature gains a missing-data parameter. Only
+`impute_series` and `upsample_series` accept NaN, where it marks a
+missing sample on the caller's own (dense) axis — the caller no
+longer has to choose between omitting the timestamp (a gap) and
+erroring. `±∞` is an error in these exports too: only NaN is the
+missing marker. Validation order is series structure first —
+length, emptiness, timestamp order (duplicate vs unsorted), then
+values (NaN = missing, infinite = `NonFiniteValue`) — so a NaN
+adjacent to a duplicate timestamp is a `DuplicateTimestamp` error,
+never a fillable missing sample; then scalar parameters (window,
+step, `max_gap_ms`, method/kind string); then computation.
+
+**Imputation (`impute_series(ts, values, method)`)** returns one
+value per input sample on the input axis. `method` is explicit,
+trimmed, case-sensitive, with no empty default:
+`"forward_fill"`, `"back_fill"`, or `"zero_fill"` (unknown strings
+error `UNKNOWN_IMPUTATION_METHOD`). Per-method edge semantics —
+defined here, not inherited from pandas `fillna`/`ffill`/`bfill`,
+which leave unfillable positions as NaN:
+
+| Case | `"forward_fill"` | `"back_fill"` | `"zero_fill"` |
+| --- | --- | --- | --- |
+| Interior missing run | last observed value | next observed value | `0.0` |
+| Leading missing run | **error** `UNFILLABLE_MISSING` at the first index | next observed value | `0.0` |
+| Trailing missing run | last observed value | **error** at the last index | `0.0` |
+| All-missing series | **error** at index 0 | **error** at the last index | all `0.0` (defined: the fill needs no observed value) |
+| Single observed point | fills later positions only | fills earlier positions only | fills every other position with `0.0` |
+
+**Generalized interpolation (`upsample_series(ts, values,
+grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms, kind)`)**
+interpolates onto the half-open grid from the *observed* samples
+only, under `kind` ∈ `"linear"`, `"nearest"`, `"previous"`,
+`"next"`, `"cubic"` (trimmed, case-sensitive; unknown strings
+error `UNKNOWN_INTERPOLATION_KIND`). It reuses the §8.2 gate
+verbatim, applied to observed neighbours:
+
+- **No extrapolation (by default and always here).** Any grid
+  point outside the *observed range* `[first_observed,
+  last_observed]` errors (`GRID_POINT_OUT_OF_RANGE` naming those
+  bounds). Leading/trailing missing runs therefore shrink the
+  range: a grid point on a leading missing timestamp errors
+  instead of being filled from the first observed sample.
+- A grid point exactly on an observed sample returns its value,
+  under every kind and regardless of `max_gap_ms`.
+- **Bracketing-gap gate.** Any other grid point whose bracketing
+  observed gap exceeds `max_gap_ms` errors (`GAP_TOO_LARGE`,
+  indexing the next observed sample in the caller's arrays) —
+  for the step kinds too: holding a value across a hole the
+  caller did not allow is still bridging it.
+- Kinds: `"linear"` is the §8.2 weighted form. `"nearest"` takes
+  the nearer bracketing observed value, with an exact midpoint
+  tie taking the *previous* value (verified against SciPy
+  `interp1d(kind="nearest")`; `nearest-up` is not offered).
+  `"previous"`/`"next"` are the step kinds (hold the previous /
+  take the next observed value). `"cubic"` is the not-a-knot
+  cubic spline through all observed points — SciPy
+  `CubicSpline`'s default boundary condition, verified against
+  it — requiring at least two observed points (two give the
+  straight line, three the single parabola through them).
+  The spline coefficients are global, exactly as in SciPy;
+  the gate above is per evaluated bracketing interval, exactly
+  as for linear, and is stated here rather than silently
+  implying segment-local fitting.
+- A single observed point serves only a grid containing exactly
+  that point (for `"cubic"`, even that needs a second observed
+  point: `INSUFFICIENT_SAMPLES`). An all-missing series errors
+  `UNFILLABLE_MISSING` at index 0 under every kind. A grid point
+  on a *missing* interior timestamp is an ordinary interior
+  point between its observed neighbours.
+
+**Polynomial kinds are deliberately not offered.** A single
+global interpolating polynomial (the `numpy.polyfit`-style fit a
+caller might reach for) is numerically unstable at the series
+lengths this crate accepts — Runge oscillation grows with node
+count and spacing irregularity, and no honest stability bound
+(e.g. a maximum degree or a spacing-ratio cap that still admits
+the real monthly/yearly fixtures) exists to state in this
+contract. The cubic spline above is local-piecewise (each
+segment depends on neighbouring moments, not a global degree-`n`
+polynomial), which is the stable form of the same request; if a
+bounded polynomial kind is ever wanted it needs its own contract
+amendment with a SciPy reference and explicit degree/spacing
+bounds first.
+
+**Verification.** Golden cases on every real fixture
+(AirPassengers, Mauna Loa CO2, sunspots) plus the irregular
+`synthetic_seeded` series inject deterministic missingness —
+interior indices drawn with seed `20261215`
+(`MISSINGNESS_SEED` in `verification/generate_fixtures.py`),
+recorded per case as `missing_seed`/`missing_indices` in the
+fixture manifest — and check pandas `fillna`/`ffill`/`bfill` for
+imputation and SciPy `interp1d`/`CubicSpline` for interpolation
+(`verification/test_golden_fixtures.py` re-derives the seeded
+draw independently). The deliberate contract divergences from
+pandas are exactly the unfillable-edge errors above (pandas
+leaves NaN) and the finite-or-error guarantee everywhere else.
+
 Resampling wrappers return values only, because bucket/grid
 timestamps are deterministic functions of the arguments (§7/§8
 alignment column) and the flat WASM surface keeps internal types
@@ -913,12 +1031,13 @@ contract cannot drift per call site.
 | --- | --- | --- | --- |
 | Duplicate timestamps | Error; caller deduplicates explicitly. | `resample` aggregates duplicates (verified: two samples at `0 ms` resample to their mean). | Averaging two values at one instant invents an unobserved value and hides double-writes. |
 | Unsorted input | Error with the decrease index; caller sorts explicitly. | `resample` on an unsorted example returns time-ordered buckets; other operations require `sort_index()` first. Behaviour varies by operation. | One uniform rule (reject) beats per-operation surprise sorting. |
-| Missing values | NaN/∞ input is an error; missing = absent row (gap). | NaN is a first-class missing marker: `mean(skipna=True)` silently skips it, resample propagates it per bucket (verified). | A sentinel that is sometimes skipped and sometimes propagated makes aggregates non-deterministic to reason about; gaps make missingness structural. |
+| Missing values | NaN/∞ input is an error in every pre-existing export; missing = absent row (gap). The opt-in §10.5 exports accept NaN as an explicit missing marker (∞ still errors) with per-method unfillable-edge errors. | NaN is a first-class missing marker everywhere: `mean(skipna=True)` silently skips it, resample propagates it per bucket (verified). | A sentinel that is sometimes skipped and sometimes propagated makes aggregates non-deterministic to reason about; gaps make missingness structural by default, and the NaN opt-in is confined to two exports whose edge semantics are defined per method (§10.5) instead of inherited from pandas' leave-as-NaN fills. |
 | Empty buckets/windows | Error naming the bucket; whole call fails atomically. `count` over an empty window of a valid series is the sole `0` exception. | `resample` emits NaN rows for empty buckets (verified); `rolling` needs `min_periods` bookkeeping. | Emitting NaN would break the finite-output guarantee and silently renumber/shift downstream results if dropped. |
 | Empty series | Error in every operation. | Empty-series reductions return NaN / empty results (verified: `Series([]).mean()` is NaN). | NaN-out conflates "no data" with "data existed but aggregate undefined"; an error forces the caller to handle absence explicitly. |
 | Bucket closure/label/origin | Fixed `[start, end)`, label = bucket start, origin = explicit `start_ms`. | `resample` exposes `closed`/`label`/`origin`/`offset` options with frequency-dependent anchoring defaults. | Fixing the one combination that partitions time without overlap/gaps removes a whole class of off-by-one-boundary bugs at call sites. |
 | Rolling windows | Duration-based only, anchored `(t−w, t]`; no count-based mode. | `rolling(window=int)` counts *observations*, ignoring wall-clock gaps; `rolling(window='2s')` is time-based with its own `closed` option. | Count-based rolling pretends samples across a large gap are contiguous. Time is the only axis this contract defines, so it is the only rolling mode offered. |
-| Upsampling/interpolation | One explicit linear function; gated by `max_gap_ms`; no extrapolation; atomic failure. | `reindex(...).interpolate()`/`ffill`/`bfill` fill grids by chaining calls, with `limit_direction='both'` extrapolation available; nothing stops bridging an arbitrarily large hole unless the caller remembers `limit`. | Interpolation is data invention and must be opt-in, gap-bounded, and fail loudly rather than partially. |
+| Upsampling/interpolation | Explicit functions only (`upsample_series_linear`, §10.4 `"interpolate"`, §10.5 `upsample_series` kinds); gated by `max_gap_ms`; no extrapolation; atomic failure. Imputation likewise explicit (`impute_series`). | `reindex(...).interpolate()`/`ffill`/`bfill` fill grids by chaining calls, with `limit_direction='both'` extrapolation available; nothing stops bridging an arbitrarily large hole unless the caller remembers `limit`. | Interpolation is data invention and must be opt-in, gap-bounded, and fail loudly rather than partially. |
+| Polynomial interpolation | Not offered at any degree (§10.5): no SciPy reference with stated stability bounds is pinned for a global polynomial kind. | `interp1d`/`make_interp_spline` and `polyfit` recipes offer global polynomial fits whose Runge instability grows with node count. | A kind without a defensible stability bound would silently return oscillating invented data on long real series; the not-a-knot cubic spline is the stable local-piecewise form. |
 | Frequency inference | Explicit §10.4 exports only: a complete regular axis labels deterministically (`MS`/`YS-JAN`/`B`/`W-MON`/fixed units, matching pandas `inferred_freq` on the golden fixtures); irregular, gappy, or <3-point axes error `IRREGULAR_FREQUENCY`/`INSUFFICIENT_SAMPLES`, never a guessed label. The pre-existing epoch-ms exports still never infer bucket/step/window arguments. | pandas `DatetimeIndex.inferred_freq` returns the same labels on complete axes and `None` on irregular ones; `resample(freq=...)` then bridges/fills by caller-chosen rules. | Labelling only complete patterns (and erroring otherwise) keeps inference from silently re-interpreting gaps as missing grid points; resampling onto the inferred lattice makes any gap handling an explicit mode with the §8 atomic/gated rules. |
 | Time zones / DST / holidays | Two named zones with embedded modern DST rules plus UTC/fixed offsets, eras 2007-2099 (New York) / 1996-2099 (London); unknown IANA names error. Monday-Friday business mask only, no holidays. | pandas/zoneinfo resolve every IANA zone from a tz database and `CustomBusinessDay` accepts holiday calendars/weekmasks. | No tz database is embedded (single-dependency budget, §10.4), so zones outside the supported set — and holiday calendars — are explicit caller filtering/error cases instead of silent approximations. |
 | Leap seconds | `:60` in ISO text is an `INVALID_DATE_TIME` error; no smearing/clamping. | pandas' parser also rejects `:60` (verified); some time scales (TAI, leap-smearing services) assign it a distinct or smeared value. | The axis is POSIX epoch-ms, where a leap second has no distinct value; rejecting is the only deterministic finite-or-error option. |
@@ -980,6 +1099,8 @@ rolling_mean_series(ts, vs, 2000n);                          // [1, 1.5, 2.5]
 upsample_series_linear(ts, vs, 0n, 2001n, 1000n, 2000n);     // [1, 2, 3] (explicit)
 upsample_series_linear([0n, 2000n], [1.0, 3.0], 0n, 2001n, 1000n, 1000n);
 // throws: 2000 ms gap > max_gap_ms 1000 (refuses to bridge it)
+impute_series([0n, 1000n, 2000n], [1.0, NaN, 3.0], "forward_fill"); // [1, 1, 3] (§10.5 opt-in)
+upsample_series([0n, 1000n, 2000n], [0.0, 10.0, 20.0], 0n, 2001n, 500n, 2000n, "nearest"); // [0, 0, 10, 10, 20]
 descriptive_stats_series(ts, vs);                            // [3, 6, 1, 3, 2, std, 0, kurt]
 autocorrelation_series(ts, vs, 1);                           // [1, 0] for [1, 2, 3]
 partial_autocorrelation_series(ts, vs, 1);                   // [1, 0]
@@ -1010,7 +1131,8 @@ where they are defined.
 Future analytics built on this crate must:
 
 1. Reuse `validate_series`/`validate_window` (or their deliberate
-   successors) — no ad-hoc re-validation, sorting, deduplication, or
+   successors, such as the §10.5 NaN-as-missing validation) — no
+   ad-hoc re-validation, sorting, deduplication, or
    NaN skipping in new code.
 2. State any new window shape against §5 (half-open, or a documented
    anchored exception like §7) and any new resampling as aggregate or

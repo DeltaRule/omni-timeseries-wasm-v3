@@ -178,6 +178,18 @@ pub(crate) enum SeriesError {
     NonexistentLocalTime { input: String },
     /// Resample-onto-inferred-grid mode string was not recognised.
     UnknownResampleMode(String),
+    /// Explicit imputation method string was not recognised.
+    UnknownImputationMethod(String),
+    /// Interpolation-kind string was not recognised.
+    UnknownInterpolationKind(String),
+    /// A NaN (missing) sample cannot be filled by the requested
+    /// opt-in missing-data method: a leading run under forward-fill,
+    /// a trailing run under back-fill, or an all-missing series under
+    /// either. The index is the first unfillable missing sample in
+    /// the method's scan direction (forward for forward-fill and
+    /// interpolation, backward for back-fill). Never emitted as an
+    /// output value: the whole call errors instead.
+    UnfillableMissing { index: usize },
 }
 
 impl fmt::Display for SeriesError {
@@ -444,6 +456,23 @@ impl fmt::Display for SeriesError {
                 "unknown resample mode {mode:?}: expected \"aggregate\" or \
                  \"interpolate\""
             ),
+            Self::UnknownImputationMethod(method) => write!(
+                f,
+                "unknown imputation method {method:?}: expected \"forward_fill\", \
+                 \"back_fill\" or \"zero_fill\""
+            ),
+            Self::UnknownInterpolationKind(kind) => write!(
+                f,
+                "unknown interpolation kind {kind:?}: expected \"linear\", \
+                 \"nearest\", \"previous\", \"next\" or \"cubic\""
+            ),
+            Self::UnfillableMissing { index } => write!(
+                f,
+                "unfillable missing value at index {index}: no observed value \
+                 can fill this position under the requested method (leading, \
+                 trailing and all-missing runs are errors under \
+                 forward/back-fill and interpolation, never left as NaN)"
+            ),
         }
     }
 }
@@ -511,6 +540,9 @@ impl SeriesError {
             Self::AmbiguousLocalTime { .. } => "AMBIGUOUS_LOCAL_TIME",
             Self::NonexistentLocalTime { .. } => "NONEXISTENT_LOCAL_TIME",
             Self::UnknownResampleMode(_) => "UNKNOWN_RESAMPLE_MODE",
+            Self::UnknownImputationMethod(_) => "UNKNOWN_IMPUTATION_METHOD",
+            Self::UnknownInterpolationKind(_) => "UNKNOWN_INTERPOLATION_KIND",
+            Self::UnfillableMissing { .. } => "UNFILLABLE_MISSING",
         }
     }
 

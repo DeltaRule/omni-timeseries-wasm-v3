@@ -161,6 +161,15 @@
       "success_cases": 5
     },
     {
+      "error_cases": 8,
+      "export": "impute_series",
+      "float_comparisons": 2832,
+      "max_abs_error": 0.0,
+      "max_rel_error": 0.0,
+      "operation": "impute",
+      "success_cases": 12
+    },
+    {
       "error_cases": 1,
       "export": "infer_frequency_series",
       "float_comparisons": 0,
@@ -267,6 +276,15 @@
       "max_rel_error": 7.140831089735224e-16,
       "operation": "summary",
       "success_cases": 4
+    },
+    {
+      "error_cases": 8,
+      "export": "upsample_series",
+      "float_comparisons": 295,
+      "max_abs_error": 5.684341886080802e-14,
+      "max_rel_error": 2.793852332142372e-16,
+      "operation": "upsample",
+      "success_cases": 20
     },
     {
       "error_cases": 8,

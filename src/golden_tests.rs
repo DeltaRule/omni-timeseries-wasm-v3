@@ -30,6 +30,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 use crate::calendar::*;
 use crate::features::*;
 use crate::forecast::*;
+use crate::missing::*;
 use crate::resampling::*;
 use crate::stats::*;
 use crate::validation::*;
@@ -295,6 +296,31 @@ fn assert_close_slice(actual: &[f64], expected: &[f64], tolerance: f64, context:
     }
 }
 
+/// Fixture values with deterministic missingness injected: the
+/// case's recorded `missing_indices` (seeded in the generator and
+/// recorded in this manifest) become NaN markers for the opt-in
+/// §10.5 exports.
+fn masked_values(fixture: &Fixture, case: &Value, context: &str) -> Vec<f64> {
+    let mut masked = fixture.values.clone();
+    let indices = case
+        .get("missing_indices")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("{context}: missing missing_indices array"));
+    for item in indices {
+        let raw = item
+            .as_i64()
+            .unwrap_or_else(|| panic!("{context}: missing index is not an integer"));
+        let index = usize::try_from(raw)
+            .unwrap_or_else(|_| panic!("{context}: missing index {raw} does not fit in usize"));
+        assert!(
+            index < masked.len(),
+            "{context}: missing index {index} out of range"
+        );
+        masked[index] = f64::NAN;
+    }
+    masked
+}
+
 /// Training-slice length of a forecast case (strict train/test split).
 fn train_length(case: &Value, context: &str) -> usize {
     let train_n = required_i64(case, "train_n", context);
@@ -419,6 +445,28 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| panic!("{context}: missing aggregation")),
             required_i64(case, "max_gap_ms", context),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("impute") => compute_impute(
+            timestamps,
+            &masked_values(fixture, case, context),
+            case.get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing method")),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("upsample") => compute_upsample_series(
+            timestamps,
+            &masked_values(fixture, case, context),
+            required_i64(case, "grid_start_ms", context),
+            required_i64(case, "grid_end_ms", context),
+            required_i64(case, "grid_step_ms", context),
+            required_i64(case, "max_gap_ms", context),
+            case.get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing kind")),
         )
         .unwrap_err()
         .to_string(),
@@ -1058,6 +1106,47 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 &context,
             );
         }
+        Some("impute") => {
+            let actual = compute_impute(
+                timestamps,
+                &masked_values(fixture, case, &context),
+                case.get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing method")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: impute failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("upsample") => {
+            let actual = compute_upsample_series(
+                timestamps,
+                &masked_values(fixture, case, &context),
+                required_i64(case, "grid_start_ms", &context),
+                required_i64(case, "grid_end_ms", &context),
+                required_i64(case, "grid_step_ms", &context),
+                required_i64(case, "max_gap_ms", &context),
+                case.get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing kind")),
+            )
+            .unwrap_or_else(|error| panic!("{context}: upsample failed: {error}"));
+            assert_eq!(
+                actual.timestamps_ms,
+                required_i64_array(case, "expected_grid_ms", &context),
+                "{context}: upsample grid timestamps"
+            );
+            assert_close_slice(
+                &actual.values,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
         other => panic!("{context}: unsupported operation {other:?}"),
     }
 }
@@ -1221,6 +1310,8 @@ fn export_for_operation(operation: &str) -> &'static str {
         "epoch_to_iso" => "epoch_ms_to_iso_timestamp",
         "business_day_grid" => "business_day_grid_series",
         "resample_inferred" => "resample_onto_inferred_grid_series",
+        "impute" => "impute_series",
+        "upsample" => "upsample_series",
         _ => "unknown",
     }
 }

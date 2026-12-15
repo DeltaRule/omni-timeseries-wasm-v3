@@ -68,6 +68,8 @@ EXPECTED_EXPORTS = {
     "epoch_ms_to_iso_timestamp",
     "business_day_grid_series",
     "resample_onto_inferred_grid_series",
+    "impute_series",
+    "upsample_series",
 }
 
 # Golden operations whose results are integers compared exactly; they

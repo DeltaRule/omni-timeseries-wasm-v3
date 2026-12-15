@@ -39,7 +39,7 @@ import pandas as pd
 import pytest
 from scipy import stats as scipy_stats
 from scipy.fft import rfft as scipy_rfft
-from scipy.interpolate import interp1d
+from scipy.interpolate import CubicSpline, interp1d
 from sklearn.feature_selection import (
     SelectKBest,
     f_regression,
@@ -83,7 +83,13 @@ REQUIRED_OPERATIONS = {
     "differenced",
     "dominant_fft",
     "feature_selection",
+    "impute",
+    "upsample",
 }
+# Seeded missingness for the §10.5 cases (mirrors the generator's
+# MISSINGNESS_SEED; the draw itself is re-derived below, never taken
+# on trust from the recorded indices).
+MISSINGNESS_SEED = 20261215
 CALENDAR_OPERATIONS = {
     "infer_frequency",
     "has_regular_grid",
@@ -185,6 +191,48 @@ def pandas_series(fixture: dict) -> pd.Series:
     # unless the unit is normalised first (see the downsample case).
     index = pd.to_datetime(fixture["_timestamps_ms"], unit="ms", utc=True).as_unit("ns")
     return pd.Series(fixture["_values"], index=index)
+
+
+def seeded_interior_missing(count_points: int) -> list[int]:
+    """The generator's seeded interior draw, re-derived independently."""
+    rng = np.random.default_rng(MISSINGNESS_SEED)
+    draw_count = min(8, max(2, count_points // 20))
+    drawn = rng.choice(np.arange(1, count_points - 1), size=draw_count, replace=False)
+    return sorted(int(index) for index in drawn)
+
+
+def assert_recorded_missingness(
+    case: dict, values: np.ndarray, context: str
+) -> list[int]:
+    """Check the recorded seed/indices against the seeded draw."""
+    assert case["missing_seed"] == MISSINGNESS_SEED, context
+    interior = seeded_interior_missing(len(values))
+    recorded = [int(index) for index in case["missing_indices"]]
+    operation = case["operation"]
+    if operation == "impute":
+        last = len(values) - 1
+        expected_by_method = {
+            "forward_fill": sorted(set(interior) | {last}),
+            "back_fill": sorted(set(interior) | {0}),
+            "zero_fill": sorted(set(interior) | {0, last}),
+        }
+        # Error cases reuse the opposite endpoint set (a leading run
+        # under forward-fill, a trailing run under back-fill).
+        if "expect_error" in case:
+            expected_by_method = {
+                "forward_fill": expected_by_method["back_fill"],
+                "back_fill": expected_by_method["forward_fill"],
+            }
+        assert recorded == expected_by_method[case["method"]], context
+    else:
+        assert recorded == interior or recorded == sorted(set(interior) | {0}), context
+    return recorded
+
+
+def masked_copy(values: np.ndarray, missing_indices: list[int]) -> np.ndarray:
+    masked = np.asarray(values, dtype=float).copy()
+    masked[np.asarray(missing_indices, dtype=int)] = np.nan
+    return masked
 
 
 def test_fixture_files_are_exactly_the_recorded_datasets():
@@ -620,6 +668,49 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 hi = int(np.searchsorted(timestamps, boundaries[bucket + 1], side="left"))
                 expected_values.append(float(np.mean(values[lo:hi])))
         assert_close_list(expected_values, case["expected"], context)
+    elif operation == "impute":
+        recorded = assert_recorded_missingness(case, values, context)
+        series = pd.Series(masked_copy(values, recorded))
+        if case["method"] == "forward_fill":
+            result = series.ffill()
+        elif case["method"] == "back_fill":
+            result = series.bfill()
+        else:
+            result = series.fillna(0.0)
+        assert not result.isna().any(), f"{context}: success case leaves NaN"
+        assert_close_list(result.to_numpy(), case["expected"], context)
+    elif operation == "upsample":
+        recorded = assert_recorded_missingness(case, values, context)
+        masked = masked_copy(values, recorded)
+        observed = ~np.isnan(masked)
+        observed_ts = timestamps[observed]
+        observed_values = masked[observed]
+        grid = np.arange(
+            case["grid_start_ms"], case["grid_end_ms"], case["grid_step_ms"]
+        )
+        assert grid.tolist() == case["expected_grid_ms"], context
+        assert grid[0] >= observed_ts[0] and grid[-1] <= observed_ts[-1], context
+        observed_set = {int(point) for point in observed_ts}
+        for point in grid:
+            if int(point) not in observed_set:
+                position = int(np.searchsorted(observed_ts, point))
+                assert (
+                    int(observed_ts[position] - observed_ts[position - 1])
+                    <= case["max_gap_ms"]
+                ), f"{context}: success grid bridges a large observed gap"
+        if case["kind"] == "cubic":
+            expected_values = CubicSpline(observed_ts.astype(float), observed_values)(
+                grid.astype(float)
+            )
+        else:
+            expected_values = interp1d(
+                observed_ts.astype(float),
+                observed_values,
+                kind=case["kind"],
+                assume_sorted=True,
+                bounds_error=True,
+            )(grid.astype(float))
+        assert_close_list(expected_values, case["expected"], context)
     elif operation.startswith("forecast_"):
         # Strict temporal split: every fit below sees the training
         # slice only; the held-out slice is used solely to recompute
@@ -879,6 +970,41 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
         # pandas tz_localize raises on the DST gap Rust rejects.
         with pytest.raises(Exception):
             pd.Timestamp(case["text"]).tz_localize(case["zone"])
+    elif case["operation"] == "impute":
+        recorded = assert_recorded_missingness(case, fixture["_values"], context)
+        masked = masked_copy(fixture["_values"], recorded)
+        # Rust errors where pandas ffill/bfill would leave NaN: a
+        # leading run under forward-fill, a trailing run under back-fill.
+        if case["method"] == "forward_fill":
+            assert bool(np.isnan(masked[0])), f"{context}: no leading missing run"
+        else:
+            assert bool(np.isnan(masked[-1])), f"{context}: no trailing missing run"
+        series = pd.Series(masked)
+        filled = series.ffill() if case["method"] == "forward_fill" else series.bfill()
+        assert bool(filled.isna().any()), f"{context}: pandas fill leaves no NaN"
+    elif case["operation"] == "upsample":
+        recorded = assert_recorded_missingness(case, fixture["_values"], context)
+        masked = masked_copy(fixture["_values"], recorded)
+        observed_ts = timestamps[~np.isnan(masked)]
+        grid = np.arange(
+            case["grid_start_ms"], case["grid_end_ms"], case["grid_step_ms"]
+        )
+        if "outside the observed range" in case["expect_error"]:
+            assert grid[0] < observed_ts[0] or grid[-1] > observed_ts[-1], (
+                f"{context}: grid is inside the observed range"
+            )
+        else:
+            observed_set = {int(point) for point in observed_ts}
+            gap_too_large = False
+            for point in grid:
+                if int(point) not in observed_set:
+                    position = int(np.searchsorted(observed_ts, point))
+                    if (
+                        int(observed_ts[position] - observed_ts[position - 1])
+                        > case["max_gap_ms"]
+                    ):
+                        gap_too_large = True
+            assert gap_too_large, f"{context}: no bracketing gap exceeds max_gap_ms"
     else:  # pragma: no cover
         raise AssertionError(f"{context}: error case for unknown operation")
 

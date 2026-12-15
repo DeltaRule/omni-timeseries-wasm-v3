@@ -142,6 +142,84 @@ fn data_contract_errors_are_returned_not_panics() {
 }
 
 #[wasm_bindgen_test]
+fn missing_data_exports_end_to_end() {
+    let timestamps = [0_i64, 1_000, 2_000, 3_000];
+    let values = [f64::NAN, 2.0, f64::NAN, 8.0];
+    assert_eq!(
+        impute_series(&timestamps[1..], &values[1..], "forward_fill"),
+        Ok(vec![2.0, 2.0, 8.0])
+    );
+    assert_eq!(
+        impute_series(&timestamps, &values, "zero_fill"),
+        Ok(vec![0.0, 2.0, 0.0, 8.0])
+    );
+    assert_eq!(
+        upsample_series(&timestamps, &values, 1_000, 3_001, 1_000, 2_000, "linear"),
+        Ok(vec![2.0, 5.0, 8.0])
+    );
+    assert_eq!(
+        upsample_series(
+            &[0, 1_000, 2_000],
+            &[0.0, 10.0, 20.0],
+            0,
+            2_001,
+            500,
+            2_000,
+            "previous"
+        ),
+        Ok(vec![0.0, 0.0, 10.0, 10.0, 20.0])
+    );
+    let cubic = upsample_series(
+        &[0, 1_000, 2_000, 3_000, 4_000],
+        &[0.0, 10.0, 0.0, 10.0, 0.0],
+        500,
+        3_501,
+        1_000,
+        1_000,
+        "cubic",
+    )
+    .unwrap_or_else(|err| panic!("cubic upsample failed: {err:?}"));
+    assert!(
+        (cubic[0] - 11.25).abs() < 1e-9,
+        "cubic midpoint: {}",
+        cubic[0]
+    );
+    assert!(
+        (cubic[1] - 3.75).abs() < 1e-9,
+        "cubic midpoint: {}",
+        cubic[1]
+    );
+}
+
+#[wasm_bindgen_test]
+fn missing_data_errors_carry_stable_codes_in_wasm() {
+    let leading = impute_series(&[0, 1_000], &[f64::NAN, 2.0], "forward_fill")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(leading.starts_with("[UNFILLABLE_MISSING] "), "{leading}");
+    let unknown_kind =
+        upsample_series(&[0, 1_000], &[1.0, 2.0], 0, 1_001, 500, 1_000, "polynomial")
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        unknown_kind.starts_with("[UNKNOWN_INTERPOLATION_KIND] "),
+        "{unknown_kind}"
+    );
+    let unknown_method = impute_series(&[0, 1_000], &[1.0, 2.0], "median")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        unknown_method.starts_with("[UNKNOWN_IMPUTATION_METHOD] "),
+        "{unknown_method}"
+    );
+    // The legacy export keeps its finite-or-error default on NaN.
+    assert!(upsample_series_linear(&[0, 1_000], &[f64::NAN, 2.0], 0, 1_001, 500, 1_000).is_err());
+}
+
+#[wasm_bindgen_test]
 fn analytics_exports_end_to_end() {
     let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (1..=10).map(f64::from).collect();

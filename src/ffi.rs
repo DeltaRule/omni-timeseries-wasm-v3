@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 32 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 34 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -18,6 +18,7 @@ use crate::forecast::{
     compute_ar_forecast, compute_holt_forecast, compute_holt_winters_forecast,
     compute_seasonal_naive_forecast, compute_simple_exponential_smoothing_forecast,
 };
+use crate::missing::{compute_impute, compute_upsample_series};
 use crate::resampling::{
     compute_downsample, compute_gap_count_over, compute_largest_gap_ms, compute_rolling_mean,
     compute_summary, compute_upsample_linear, count_in_window,
@@ -264,6 +265,87 @@ pub fn upsample_series_linear(
         grid_end_ms,
         grid_step_ms,
         max_gap_ms,
+    )
+    .map_err(to_js_value)?;
+    Ok(resampled.values)
+}
+
+/// Impute missing samples by an explicit method (opt-in NaN-as-missing,
+/// contract §10.5).
+///
+/// JS inputs: series as above plus `method: string` (`"forward_fill"`,
+/// `"back_fill"` or `"zero_fill"`, trimmed, case-sensitive). In this
+/// export only, NaN marks a missing sample (`±∞` remains a
+/// `NON_FINITE_VALUE` error, and duplicate/unsorted timestamps remain
+/// errors ahead of any value check). The output has the same length
+/// as the input, aligned to the input timestamps:
+/// `"forward_fill"` takes the last observed value and errors
+/// (`UNFILLABLE_MISSING`) on a leading missing run; `"back_fill"`
+/// takes the next observed value and errors on a trailing run;
+/// `"zero_fill"` takes `0.0` and is defined even when all samples are
+/// missing. Python reference: pandas `Series.ffill`/`bfill`/`fillna(0.0)`
+/// on the non-degenerate positions (where pandas would leave a
+/// leading/trailing NaN, this contract errors instead — §10.5).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an unknown method, a non-finite (infinite) value,
+/// or a missing run the method cannot fill. It never panics.
+#[wasm_bindgen]
+pub fn impute_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    method: &str,
+) -> Result<Vec<f64>, JsValue> {
+    compute_impute(timestamps_ms, values, method).map_err(to_js_value)
+}
+
+/// Upsample by explicit interpolation of a chosen kind onto a
+/// half-open grid (opt-in NaN-as-missing, contract §10.5).
+///
+/// JS inputs as `upsample_series_linear`, plus `kind: string`
+/// (`"linear"`, `"nearest"`, `"previous"`, `"next"` or `"cubic"`,
+/// trimmed, case-sensitive). In this export only, NaN marks a
+/// missing sample and interpolation uses the observed samples;
+/// `±∞` remains an error. The `upsample_series_linear` gate is
+/// reused verbatim for every kind: a grid point exactly on an
+/// observed sample returns its value; any other point inside the
+/// *observed* range (leading/trailing missing runs shrink it)
+/// errors when its bracketing observed gap exceeds `max_gap_ms`,
+/// and points outside the observed range error (no extrapolation with
+/// any kind). `"nearest"` ties take the previous value; `"previous"`/
+/// `"next"` are the step kinds; `"cubic"` is `SciPy` `CubicSpline`'s
+/// not-a-knot spline through the observed points (two points give a
+/// line). Python reference: `SciPy` `interp1d` for linear/nearest/
+/// previous/next and `CubicSpline` for cubic.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series or parameter, an unknown kind, an all-missing
+/// series, fewer than two observed points under `"cubic"`, a grid
+/// point outside the observed range, a bracketing gap over
+/// `max_gap_ms`, a singular spline system, or a non-finite
+/// interpolated value. It never panics.
+#[wasm_bindgen]
+pub fn upsample_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    grid_start_ms: i64,
+    grid_end_ms: i64,
+    grid_step_ms: i64,
+    max_gap_ms: i64,
+    kind: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let resampled = compute_upsample_series(
+        timestamps_ms,
+        values,
+        grid_start_ms,
+        grid_end_ms,
+        grid_step_ms,
+        max_gap_ms,
+        kind,
     )
     .map_err(to_js_value)?;
     Ok(resampled.values)

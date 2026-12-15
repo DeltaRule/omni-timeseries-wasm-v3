@@ -77,6 +77,7 @@ import pandas as pd
 import statsmodels
 import statsmodels.api as sm
 from scipy import stats as scipy_stats
+from scipy.interpolate import CubicSpline, interp1d
 from sklearn.feature_selection import f_regression, mutual_info_regression
 from statsmodels.datasets.sunspots import data as sunspots_data
 from statsmodels.tools.sm_exceptions import ConvergenceWarning
@@ -84,6 +85,11 @@ from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.stattools import adfuller
 
 SEED = 42
+# Deterministic missingness injected into the §10.5 golden cases:
+# interior indices drawn with this seed are recorded per case in the
+# fixture manifest (`missing_seed` / `missing_indices`), so the Rust
+# and pytest recomputations inject exactly the same NaNs.
+MISSINGNESS_SEED = 20261215
 DAY_MS = 86_400_000
 TOLERANCES = {
     "native": {"absolute": 1e-8, "relative": 1e-8},
@@ -895,6 +901,225 @@ def reference_upsample(
     return [int(point) for point in grid], [float(v) for v in interpolated]
 
 
+def seeded_interior_missing_indices(count_points: int) -> list[int]:
+    """Interior missing indices for the §10.5 cases (seeded, recorded).
+
+    Drawn without replacement from the interior indices only, so the
+    observed range is unchanged unless a case deliberately adds an
+    endpoint. ``test_golden_fixtures.py`` re-derives this exact set
+    from ``MISSINGNESS_SEED`` and the series length.
+    """
+    require(count_points >= 5, "missingness needs at least five points")
+    rng = np.random.default_rng(MISSINGNESS_SEED)
+    draw_count = min(8, max(2, count_points // 20))
+    drawn = rng.choice(np.arange(1, count_points - 1), size=draw_count, replace=False)
+    return sorted(int(index) for index in drawn)
+
+
+def masked_values(values: np.ndarray, missing_indices: list[int]) -> np.ndarray:
+    """Copy of ``values`` with the recorded indices set to NaN."""
+    masked = np.asarray(values, dtype=float).copy()
+    masked[np.asarray(missing_indices, dtype=int)] = np.nan
+    return masked
+
+
+def reference_impute(values_masked: np.ndarray, method: str) -> list[float]:
+    """pandas fillna/ffill/bfill over the masked series.
+
+    Only success positions are generated here: the Rust contract
+    errors where pandas would leave a leading/trailing NaN (see
+    ``docs/data-contract.md`` §10.5), and those positions are golden
+    error cases instead.
+    """
+    series = pd.Series(values_masked)
+    if method == "forward_fill":
+        result = series.ffill()
+    elif method == "back_fill":
+        result = series.bfill()
+    elif method == "zero_fill":
+        result = series.fillna(0.0)
+    else:
+        raise ValueError(f"unknown imputation method {method!r}")
+    require(not bool(result.isna().any()), "impute success case leaves NaN")
+    return [float(value) for value in result]
+
+
+def reference_upsample_general(
+    timestamps_ms: np.ndarray,
+    values_masked: np.ndarray,
+    grid_start_ms: int,
+    grid_end_ms: int,
+    grid_step_ms: int,
+    max_gap_ms: int,
+    kind: str,
+) -> tuple[list[int], list[float]]:
+    """SciPy interpolation of the observed points under the §10.5 gate.
+
+    Linear/nearest/previous/next use ``interp1d``; cubic uses
+    ``CubicSpline`` with its default not-a-knot boundary condition.
+    The grid must sit inside the observed range and every
+    non-exact grid point's bracketing observed gap must fit
+    ``max_gap_ms`` (the gate the Rust side enforces).
+    """
+    require(grid_start_ms < grid_end_ms and grid_step_ms > 0, "invalid grid")
+    require(max_gap_ms >= 0, "invalid max_gap_ms")
+    observed = ~np.isnan(values_masked)
+    observed_ts = timestamps_ms[observed]
+    observed_values = values_masked[observed]
+    require(len(observed_values) >= 1, "no observed points")
+    grid = np.arange(grid_start_ms, grid_end_ms, grid_step_ms, dtype=np.int64)
+    require(
+        grid[0] >= observed_ts[0] and grid[-1] <= observed_ts[-1],
+        "upsample success grid extrapolates beyond the observed data",
+    )
+    observed_set = {int(point) for point in observed_ts}
+    for point in grid:
+        if int(point) not in observed_set:
+            position = int(np.searchsorted(observed_ts, point))
+            gap = int(observed_ts[position] - observed_ts[position - 1])
+            require(gap <= max_gap_ms, "upsample success grid bridges a large gap")
+    points = observed_ts.astype(float)
+    if kind == "cubic":
+        require(len(observed_values) >= 2, "cubic needs two observed points")
+        interpolated = CubicSpline(points, observed_values)(grid.astype(float))
+    elif kind in {"linear", "nearest", "previous", "next"}:
+        interpolated = interp1d(
+            points,
+            observed_values,
+            kind=kind,
+            assume_sorted=True,
+            bounds_error=True,
+        )(grid.astype(float))
+    else:
+        raise ValueError(f"unknown interpolation kind {kind!r}")
+    return [int(point) for point in grid], [float(v) for v in interpolated]
+
+
+def missing_data_cases(timestamps_ms: np.ndarray, values: np.ndarray) -> list[dict]:
+    """§10.5 golden cases: seeded missingness on the real series.
+
+    Imputation covers forward/back/zero fill (each with the run it
+    can fill plus the endpoint run only it handles); generalized
+    upsampling covers every kind (linear/nearest/previous/next/
+    cubic) over one interior grid window; the error cases pin the
+    leading forward-fill run, the trailing back-fill run, the
+    ``max_gap_ms`` gate, and extrapolation past a leading missing
+    run. Every case records ``missing_seed`` and ``missing_indices``.
+    """
+    count_points = len(values)
+    interior = seeded_interior_missing_indices(count_points)
+    forward_indices = sorted(set(interior) | {count_points - 1})
+    back_indices = sorted(set(interior) | {0})
+    zero_indices = sorted(set(interior) | {0, count_points - 1})
+    cases: list[dict] = []
+    for case_id, method, indices in [
+        ("impute_forward_fill_missing", "forward_fill", forward_indices),
+        ("impute_back_fill_missing", "back_fill", back_indices),
+        ("impute_zero_fill_missing", "zero_fill", zero_indices),
+    ]:
+        cases.append(
+            {
+                "id": case_id,
+                "operation": "impute",
+                "method": method,
+                "missing_seed": int(MISSINGNESS_SEED),
+                "missing_indices": indices,
+                "expected": reference_impute(masked_values(values, indices), method),
+            }
+        )
+    # One interior grid window for the interpolation kinds: a fixed
+    # half-step cadence from the second sample, reproduced exactly
+    # by the Rust half-open grid arithmetic.
+    window_end_index = min(count_points - 1, 8)
+    grid_step = max(1, int((int(timestamps_ms[2]) - int(timestamps_ms[1])) // 2))
+    grid_start = int(timestamps_ms[1])
+    grid_points = np.arange(
+        grid_start, int(timestamps_ms[window_end_index]) + 1, grid_step, dtype=np.int64
+    )
+    grid_end = int(grid_points[-1]) + 1
+    masked_interior = masked_values(values, interior)
+    observed_ts = timestamps_ms[~np.isnan(masked_interior)]
+    observed_set = {int(point) for point in observed_ts}
+    bracketing_gaps = []
+    for point in grid_points:
+        if int(point) not in observed_set:
+            position = int(np.searchsorted(observed_ts, point))
+            bracketing_gaps.append(
+                int(observed_ts[position] - observed_ts[position - 1])
+            )
+    max_gap_needed = max(bracketing_gaps) if bracketing_gaps else 0
+    for kind in ["linear", "nearest", "previous", "next", "cubic"]:
+        grid_ms, interpolated = reference_upsample_general(
+            timestamps_ms,
+            masked_interior,
+            grid_start,
+            grid_end,
+            grid_step,
+            max_gap_needed,
+            kind,
+        )
+        cases.append(
+            {
+                "id": f"upsample_{kind}_missing",
+                "operation": "upsample",
+                "kind": kind,
+                "missing_seed": int(MISSINGNESS_SEED),
+                "missing_indices": interior,
+                "grid_start_ms": grid_start,
+                "grid_end_ms": grid_end,
+                "grid_step_ms": int(grid_step),
+                "max_gap_ms": int(max_gap_needed),
+                "expected_grid_ms": grid_ms,
+                "expected": interpolated,
+            }
+        )
+    cases.extend(
+        [
+            {
+                "id": "impute_forward_fill_leading_error",
+                "operation": "impute",
+                "method": "forward_fill",
+                "missing_seed": int(MISSINGNESS_SEED),
+                "missing_indices": back_indices,
+                "expect_error": "unfillable missing",
+            },
+            {
+                "id": "impute_back_fill_trailing_error",
+                "operation": "impute",
+                "method": "back_fill",
+                "missing_seed": int(MISSINGNESS_SEED),
+                "missing_indices": forward_indices,
+                "expect_error": "unfillable missing",
+            },
+            {
+                "id": "upsample_gap_too_large_missing_error",
+                "operation": "upsample",
+                "kind": "cubic",
+                "missing_seed": int(MISSINGNESS_SEED),
+                "missing_indices": interior,
+                "grid_start_ms": grid_start,
+                "grid_end_ms": grid_end,
+                "grid_step_ms": int(grid_step),
+                "max_gap_ms": int(max(0, max_gap_needed - 1)),
+                "expect_error": "exceeds max_gap_ms",
+            },
+            {
+                "id": "upsample_extrapolation_leading_missing_error",
+                "operation": "upsample",
+                "kind": "nearest",
+                "missing_seed": int(MISSINGNESS_SEED),
+                "missing_indices": back_indices,
+                "grid_start_ms": int(timestamps_ms[0]),
+                "grid_end_ms": int(timestamps_ms[0]) + int(grid_step),
+                "grid_step_ms": int(grid_step),
+                "max_gap_ms": int(max_gap_needed),
+                "expect_error": "outside the observed range",
+            },
+        ]
+    )
+    return cases
+
+
 # ---------------------------------------------------------------------------
 # Dataset loaders. Network access happens only in the first two.
 # ---------------------------------------------------------------------------
@@ -1405,6 +1630,7 @@ def success_cases(
             diff_lags=diff_lags,
         )
     )
+    cases.extend(missing_data_cases(timestamps_ms, values))
     cases.extend(error_cases(timestamps_ms, upsample))
     return cases
 

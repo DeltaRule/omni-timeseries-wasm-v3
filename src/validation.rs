@@ -105,6 +105,66 @@ pub(crate) fn parse_seasonal_model(model: &str) -> Result<SeasonalModel, SeriesE
     }
 }
 
+/// Explicit imputation method for the opt-in NaN-as-missing export
+/// (`impute_series`, contract §10.5). No empty-string default: the
+/// caller must state how missing samples are filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImputationMethod {
+    /// `"forward_fill"`: each missing sample takes the last observed
+    /// value; a leading missing run is an `UnfillableMissing` error.
+    Forward,
+    /// `"back_fill"`: each missing sample takes the next observed
+    /// value; a trailing missing run is an `UnfillableMissing` error.
+    Back,
+    /// `"zero_fill"`: each missing sample takes `0.0`; defined even
+    /// when no sample is observed.
+    Zero,
+}
+
+/// Parse the imputation method argument (trimmed, case-sensitive).
+pub(crate) fn parse_imputation_method(method: &str) -> Result<ImputationMethod, SeriesError> {
+    match method.trim() {
+        "forward_fill" => Ok(ImputationMethod::Forward),
+        "back_fill" => Ok(ImputationMethod::Back),
+        "zero_fill" => Ok(ImputationMethod::Zero),
+        other => Err(SeriesError::UnknownImputationMethod(other.to_owned())),
+    }
+}
+
+/// Interpolation kind for the opt-in generalized upsampling export
+/// (`upsample_series`, contract §10.5). `"previous"`/`"next"` are the
+/// step kinds; `"cubic"` is the `SciPy` `CubicSpline` not-a-knot spline.
+/// A global polynomial kind is deliberately not offered (see the
+/// contract §10.5 stability note).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterpolationKind {
+    /// `"linear"`: weighted linear interpolation (the legacy kind).
+    Linear,
+    /// `"nearest"`: the nearer bracketing observed value; an exact
+    /// midpoint tie takes the previous value (`SciPy` `interp1d`
+    /// `kind="nearest"` behaviour, verified in the harness).
+    Nearest,
+    /// `"previous"`: step holding the previous observed value.
+    Previous,
+    /// `"next"`: step taking the next observed value.
+    Next,
+    /// `"cubic"`: not-a-knot cubic spline (`SciPy` `CubicSpline`
+    /// default boundary condition).
+    Cubic,
+}
+
+/// Parse the interpolation-kind argument (trimmed, case-sensitive).
+pub(crate) fn parse_interpolation_kind(kind: &str) -> Result<InterpolationKind, SeriesError> {
+    match kind.trim() {
+        "linear" => Ok(InterpolationKind::Linear),
+        "nearest" => Ok(InterpolationKind::Nearest),
+        "previous" => Ok(InterpolationKind::Previous),
+        "next" => Ok(InterpolationKind::Next),
+        "cubic" => Ok(InterpolationKind::Cubic),
+        other => Err(SeriesError::UnknownInterpolationKind(other.to_owned())),
+    }
+}
+
 /// Univariate feature-selection method (`&str` at the boundary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SelectionMethod {

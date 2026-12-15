@@ -520,6 +520,12 @@ attributions, and their `pkg/`/Docker packaging.
 Fixed-seed policy: the only stochastic element anywhere is the
 synthetic fixture, pinned to seed `42` above. Real-data cases are
 deterministic (no sampling), so their `seed` is recorded as `null`.
+The one later addition is the §10.5 missing-data cases: interior
+missing indices are drawn with the fixed seed `20261215`
+(`MISSINGNESS_SEED`) on every real fixture and on
+`synthetic_seeded`, and each case records its `missing_seed` and
+`missing_indices` in the fixture manifest for the Rust and pytest
+recomputations to inject identically.
 
 ## Which Python libraries compute what
 
@@ -537,7 +543,10 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   semantics match the contract's `(t - window, t]` (verified during
   development) — pandas `resample(closed="left", label="left",
   origin=start)` for downsampling, SciPy `interp1d(kind="linear")`
-  for upsampling. The downsample recomputation restricts the series
+  for upsampling, pandas `ffill`/`bfill`/`fillna(0.0)` for the §10.5
+  imputation cases and SciPy `interp1d` (linear/nearest/previous/
+  next) plus `CubicSpline` (not-a-knot) for the §10.5 interpolation
+  cases, both over the seeded-masked observed points. The downsample recomputation restricts the series
   to `[start, end)` first, because pandas resampling alone would let
   the final truncated bucket absorb samples at/after `end`.
 - Generator (analytics): SciPy `stats.skew`/`kurtosis` (defaults) for

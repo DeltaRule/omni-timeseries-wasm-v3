@@ -89,6 +89,8 @@ def test_exports_are_the_small_typed_flat_surface():
         "window_ms: i64",
         "pub fn downsample_series(",
         "pub fn upsample_series_linear(",
+        "pub fn impute_series(",
+        "pub fn upsample_series(",
         "aggregation: &str",
         "max_gap_ms: i64",
         "pub fn descriptive_stats_series(",
@@ -127,6 +129,7 @@ def test_exports_are_the_small_typed_flat_surface():
         "regression: &str",
         "model: &str",
         "method: &str",
+        "kind: &str",
     ]:
         assert signature in PRODUCTION_RS, f"exported signature missing: {signature}"
     # Every fallible export returns Result at the boundary.
@@ -162,11 +165,13 @@ def test_exports_are_the_small_typed_flat_surface():
         "epoch_ms_to_iso_timestamp",
         "business_day_grid_series",
         "resample_onto_inferred_grid_series",
+        "impute_series",
+        "upsample_series",
     ]
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 32
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 34
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -193,6 +198,9 @@ def test_internal_types_stay_private_and_boundary_never_panics():
         "ForecastResult",
         "HoltWintersInitialState",
         "Mt19937",
+        "ImputationMethod",
+        "InterpolationKind",
+        "ObservedPoint",
     ]:
         assert f"enum {internal}" in code or f"struct {internal}" in code
     # Non-panicking boundary: no unwrap/expect/panic macros in production code.
@@ -236,6 +244,8 @@ def test_js_example_calls_exports_end_to_end():
         "epoch_ms_to_iso_timestamp",
         "business_day_grid_series",
         "resample_onto_inferred_grid_series",
+        "impute_series",
+        "upsample_series",
     ]:
         assert name in script, name
     # i64 epoch-ms values must cross the JS boundary as bigint.
@@ -250,7 +260,7 @@ def test_boundary_sweep_covers_every_export_deterministically():
     # The seeded boundary sweep (src/boundary_sweep_tests.rs) proves
     # the never-panic/finite-or-error contract at runtime; this
     # static guard keeps it wired into both test pipelines and
-    # covering all 32 exports so it cannot silently shrink away.
+    # covering all 34 exports so it cannot silently shrink away.
     assert SWEEP_RS.is_file(), "src/boundary_sweep_tests.rs is missing"
     sweep = SWEEP_RS.read_text()
     assert "mod boundary_sweep_tests;" in LIB_RS
@@ -295,6 +305,8 @@ def test_boundary_sweep_covers_every_export_deterministically():
         "epoch_ms_to_iso_timestamp",
         "business_day_grid_series",
         "resample_onto_inferred_grid_series",
+        "impute_series",
+        "upsample_series",
     ]:
         assert name in sweep, name
     # Adversarial corners the sweep must keep generating.
@@ -332,7 +344,7 @@ def test_every_series_error_variant_has_one_stable_documented_code():
     # The documented code table covers every variant exactly once, the
     # Rust match is exhaustive over the same set, and each code is the
     # variant's SCREAMING_SNAKE spelling (unique, never reused).
-    assert len(variants) == 50, variants
+    assert len(variants) == 53, variants
     assert set(codes) == set(variants), (
         set(variants) - set(codes),
         set(codes) - set(variants),

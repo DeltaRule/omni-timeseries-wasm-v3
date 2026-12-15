@@ -49,7 +49,7 @@ per-function regions the LCOV record does not.
   parity tests and the deterministic boundary sweep.
 - Counted lines: every LCOV `DA` line of every production module
   (`src/lib.rs` plus `src/calendar.rs`, `src/error.rs`, `src/features.rs`, `src/ffi.rs`,
-  `src/forecast.rs`, `src/limits.rs`, `src/resampling.rs`,
+  `src/forecast.rs`, `src/limits.rs`, `src/missing.rs`, `src/resampling.rs`,
   `src/special_functions.rs`, `src/stats.rs`, `src/validation.rs`).
   Within a file, non-test lines are those before its first
   `#[cfg(test)]` module declaration (`src/lib.rs` is the only
@@ -89,6 +89,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (region increment; lines unchanged) | 2950 / 3001 | 98.30% | 51 |
 | Recorded baseline (wildcard-import fix; counts unchanged) | 2950 / 3001 | 98.30% | 51 |
 | Recorded baseline (calendar/frequency increment) | 3938 / 4003 | 98.38% | 65 |
+| Recorded baseline (missing-data increment) | 4254 / 4329 | 98.27% | 75 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -97,11 +98,12 @@ Region coverage (schema 3; no region number existed before):
 | First region run (before region triage tests) | 3277 / 3550 | 92.31% | 273 |
 | Recorded baseline (this change) | 3281 / 3550 | 92.42% | 269 |
 | Recorded baseline (calendar/frequency increment) | 4444 / 4798 | 92.62% | 354 |
+| Recorded baseline (missing-data increment) | 4840 / 5212 | 92.86% | 372 |
 
-Whole production files at the current (calendar/frequency)
-baseline: 3938 / 4003 lines (98.38%); the production modules
+Whole production files at the current (missing-data)
+baseline: 4254 / 4329 lines (98.27%); the production modules
 contain no test code, so the whole-file and non-test totals
-coincide for lines and for regions (4444 / 4798, 92.62%;
+coincide for lines and for regions (4840 / 5212, 92.86%;
 test-only files are excluded above). The earlier totals in the
 run tables above are kept as the historical record of their
 changes.
@@ -134,7 +136,7 @@ are unchanged (2950 / 3001 lines, 3281 / 3550 regions) and the same
 under their shifted `source:line` homes. No line or region changed
 coverage status.
 
-## Remaining uncovered non-test lines (65 lines, baseline ranges)
+## Remaining uncovered non-test lines (75 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
 once, rendered as `source:start` / `source:start-end`. Categories:
@@ -148,13 +150,18 @@ or panic).
 
 | Lines | Code | Why it stays uncovered |
 | --- | --- | --- |
-| src/error.rs:545-547 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
-| src/validation.rs:159, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
+| src/error.rs:577-579 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
+| src/validation.rs:219, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
 | src/stats.rs:203 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
 | src/stats.rs:970 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
 | src/features.rs:839, src/features.rs:853 | `collect()?` in mutual-information scaling | `?` error edges: the divisor is the column's/target's *own* population std (from shifted/scaled moments), so each quotient is bounded by the sample count's scale, not the data magnitude. |
 | src/features.rs:861 | `finite_checked(…)?` MI target mean-abs | `?` error edge: sum of the bounded scaled-target magnitudes above over `rows` samples; overflow would need an infeasible sample count. |
-| src/validation.rs:232 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
+| src/validation.rs:292 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
+| src/missing.rs:145 | cubic span `windows(2)` match fallback | Region artifact: `windows(2)` yields only full 2-slices, and the spline is built only from >= 2 observed points, so the pattern-failure edge can never be taken. |
+| src/missing.rs:156 | cubic three-point non-finite moment | Defensive finite-output guard: slopes are quotients of finite value differences over validated >= 1 ms spans; opposite-sign extremes can overflow a slope, and the guard is the finite-or-error mechanism for that case. |
+| src/missing.rs:194, src/missing.rs:197, src/missing.rs:204, src/missing.rs:213, src/missing.rs:217, src/missing.rs:230 | cubic Thomas pivot / moment non-finite guards | Defensive guards: spans are validated positive integers (>= 1 ms as `f64`), and every pivot/moment is checked before use, so a singular or non-finite spline system can never emit a value; retained as the finite-or-error mechanism for extreme span ratios and values. |
+| src/missing.rs:356 | generalized upsample `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing observed gap is `> 0` (same guard as `src/resampling.rs:429`). |
+| src/missing.rs:385 | generalized upsample non-finite check | Step/nearest return validated finite observed values and linear is a convex combination of them; the cubic form is finite-checked here because extreme values/spans can overflow a moment product. |
 | src/resampling.rs:67 | `aggregate_slice` count-as-`f64` check | A real slice's length is always far below `f64::MAX`, so the cast count is always finite. |
 | src/calendar.rs:467, src/calendar.rs:473 | `parse_iso_time` hours/minutes `get(...).ok_or_else` slice edges | Slice-boundary guards retained after the length/`:` shape checks at the top of `parse_iso_time`: the hours field begins at a validated ASCII-digit boundary, and the minutes field can only fail to slice when a multi-byte character straddles its end boundary. Malformed-digit inputs (covered) fail in `parse_ascii_int` instead. |
 | src/calendar.rs:510 | fraction `get(...).ok_or_else` slice edge | The fraction scan advances only over ASCII digits, so both bounds are char boundaries inside the string; the guard is retained for shape completeness. |
@@ -204,27 +211,27 @@ native tests (`src/stats.rs:270`, raw-sum overflow in
 `holt_winters_initial_state`). No other non-`?` arm on a covered
 line was left uncovered: outside the WASM-only group below, every
 uncovered region on a covered line is a `?` error edge. The 269
-remaining regions fall into four groups.
+remaining regions fall into the groups below (372 at the missing-data baseline).
 
 ### WASM-only regions (`src/error.rs`, `src/ffi.rs`)
 
 The `to_js_value` body (3 regions, already triaged at line level
-above) and every `src/ffi.rs` region (21): the 17
+above) and every `src/ffi.rs` region (22): the 18
 `.map_err(to_js_value)?` error edges can only be taken by
 constructing the thrown `JsValue` through a WASM extern, and the
-two `CountOutOfRange` closures (`src/ffi.rs:117`, `src/ffi.rs:154`)
+two `CountOutOfRange` closures (`src/ffi.rs:123`, `src/ffi.rs:160`)
 both call `to_js_value` and can only run when a slice-length count
 exceeds `u32::MAX`. All are exercised under
 `wasm-pack test --node` by the wrapper error tests, not natively.
 
-  src/error.rs:545:1-545:57, src/error.rs:546:5-546:49,
-  src/error.rs:547:1-547:2
+  src/error.rs:577:1-577:57, src/error.rs:578:5-578:49,
+  src/error.rs:579:1-579:2
 
-  src/ffi.rs:68:78-68:79, src/ffi.rs:69:64-69:65, src/ffi.rs:121:86-121:87, src/ffi.rs:122:38-122:49, src/ffi.rs:122:50-122:88, src/ffi.rs:158:89-158:90, src/ffi.rs:159:38-159:49, src/ffi.rs:159:50-159:88, src/ffi.rs:229:26-229:27, src/ffi.rs:268:26-268:27, src/ffi.rs:296:86-296:87, src/ffi.rs:424:30-424:31, src/ffi.rs:469:30-469:31, src/ffi.rs:583:84-583:85, src/ffi.rs:631:93-631:94, src/ffi.rs:673:30-673:31, src/ffi.rs:705:30-705:31, src/ffi.rs:734:92-734:93, src/ffi.rs:770:30-770:31, src/ffi.rs:803:97-803:98, src/ffi.rs:972:26-972:27
+  src/ffi.rs:69:78-69:79, src/ffi.rs:70:64-70:65, src/ffi.rs:122:86-122:87, src/ffi.rs:123:38-123:49, src/ffi.rs:123:50-123:88, src/ffi.rs:159:89-159:90, src/ffi.rs:160:38-160:49, src/ffi.rs:160:50-160:88, src/ffi.rs:230:26-230:27, src/ffi.rs:269:26-269:27, src/ffi.rs:350:26-350:27, src/ffi.rs:378:86-378:87, src/ffi.rs:506:30-506:31, src/ffi.rs:551:30-551:31, src/ffi.rs:665:84-665:85, src/ffi.rs:713:93-713:94, src/ffi.rs:755:30-755:31, src/ffi.rs:787:30-787:31, src/ffi.rs:816:92-816:93, src/ffi.rs:852:30-852:31, src/ffi.rs:885:97-885:98, src/ffi.rs:1054:26-1054:27
 
 ### Regions on already-uncovered guard lines
 
-45 regions start on a line already in the 51-line table above and
+55 regions start on a line already in the 75-line table above and
 stay uncovered for the same reason as that line (a defensive
 `return Err(...)` guard, a region artifact at a closing brace, the
 zero-variance `PopulationMoments` return at `src/stats.rs:155`,
@@ -259,7 +266,13 @@ lines are already triaged there):
   src/stats.rs:954:13-954:49, src/stats.rs:963:9-963:45,
   src/stats.rs:970:11-970:12
 
-  src/validation.rs:159:9-159:10, src/validation.rs:232:9-232:49
+  src/validation.rs:219:9-219:10, src/validation.rs:292:9-292:49
+
+  src/missing.rs:145:18-145:21, src/missing.rs:156:13-156:53,
+  src/missing.rs:194:13-194:52, src/missing.rs:197:13-197:53,
+  src/missing.rs:204:9-204:48, src/missing.rs:213:13-213:52,
+  src/missing.rs:217:13-217:53, src/missing.rs:230:9-230:49,
+  src/missing.rs:356:21-356:58, src/missing.rs:385:13-385:53
 
 ### `finite_checked(...)?` error edges on covered lines (90)
 
@@ -325,7 +338,7 @@ claimed proven for every site; `--compare` flags any new one.
   src/stats.rs:961:86-961:87, src/stats.rs:981:73-981:74,
   src/stats.rs:983:73-983:74
 
-### Conversion/index `?` edges on covered lines (68)
+### Conversion/index `?` edges on covered lines (75)
 
 `ok_or(...)`, `try_from`, `checked_shl`/`checked_add`/
 `checked_sub` and `checked_feature_entries` `?` regions: taking one
@@ -376,7 +389,12 @@ would require violating those preceding validated bounds.
   src/stats.rs:741:84-741:85, src/stats.rs:748:91-748:92,
   src/stats.rs:842:69-842:70, src/stats.rs:888:92-888:93
 
-  src/validation.rs:247:62-247:63, src/validation.rs:262:62-262:63
+  src/validation.rs:307:62-307:63, src/validation.rs:322:62-322:63
+
+  src/missing.rs:327:40-327:41, src/missing.rs:331:40-331:41,
+  src/missing.rs:335:88-335:89, src/missing.rs:337:48-337:49,
+  src/missing.rs:349:91-349:92, src/missing.rs:352:60-352:61,
+  src/missing.rs:353:86-353:87
 
 ### Callee-propagation `?` edges on covered lines (43)
 

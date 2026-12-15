@@ -19,7 +19,11 @@ AR(p)), and the calendar/frequency exports (deterministic frequency
 inference with an irregular-axis error, the regular-grid gate, ISO
 date-time parsing/formatting in explicit zones with DST rules for
 `UTC`/fixed offsets/`America/New_York`/`Europe/London`,
-business-day grids, and resampling onto an inferred grid) complete
+business-day grids, and resampling onto an inferred grid), and the
+opt-in missing-data exports (explicit NaN-as-missing conditioning
+in `impute_series`/`upsample_series` only: forward/back/zero-fill
+imputation and linear/nearest/previous/next/cubic interpolation
+under the same `max_gap_ms` gate, contract §10.5) complete
 the verified surface — all checked against
 SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependency is
 `wasm-bindgen = "=0.2.130"` — no heavy dependencies are pulled in.
@@ -54,8 +58,8 @@ SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependen
   else.
 - Not a DataFrame/library clone: no labelled outputs, no general
   IANA tz database or holiday calendars (the §10.4 supported zone
-  set only), no NaN-as-missing, no silent
-  sort/dedupe/fill (full unsupported list below and in
+  set only), no NaN-as-missing outside the explicit §10.5 opt-ins,
+  no silent sort/dedupe/fill (full unsupported list below and in
   [`docs/api-reference.md`](docs/api-reference.md) §5).
 - No automatic model/lag/order selection, no transforms/scaling
   inside exports, no prediction intervals, no server/CLI/file-I/O,
@@ -128,12 +132,15 @@ In short: timestamps are UTC epoch milliseconds (`i64`; `bigint` in JS);
 windows are half-open `[start_ms, end_ms)` (inclusive start, exclusive
 end); a valid series is non-empty, strictly increasing (duplicates and
 unsorted input are distinct errors; all-equal timestamps are duplicates),
-and finite-valued (NaN is an error, never a missing-sample marker);
+and finite-valued (NaN is an error, never a missing-sample marker —
+except in the §10.5 opt-in exports, where NaN explicitly marks a
+missing sample and `±∞` still errors);
 missing samples are gaps that are reported (`largest_gap_ms`,
-`count_gaps_over_ms`) but never filled; downsampling only aggregates
+`count_gaps_over_ms`) but never filled by default; downsampling only aggregates
 observed samples per bucket (empty bucket = atomic error, never NaN);
 upsampling interpolates linearly only when `upsample_series_linear` is
-called explicitly, never extrapolates, and refuses to bridge a gap larger
+called explicitly (the §10.5 `upsample_series` generalizes the kind),
+never extrapolates, and refuses to bridge a gap larger
 than the caller's `max_gap_ms`; every float output is finite-checked and
 every division is zero-guarded. Deviations from pandas/statsmodels
 conventions (duplicate handling, NaN/empty-bucket semantics, count-based
@@ -157,6 +164,8 @@ the `rlib`.
 | `rolling_mean_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` |
 | `downsample_series` | `fn(&[i64], &[f64], i64, i64, i64, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, start_ms: bigint, end_ms: bigint, bucket_ms: bigint, aggregation: string): Float64Array` |
 | `upsample_series_linear` | `fn(&[i64], &[f64], i64, i64, i64, i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, grid_start_ms: bigint, grid_end_ms: bigint, grid_step_ms: bigint, max_gap_ms: bigint): Float64Array` |
+| `impute_series` | `fn(&[i64], &[f64], &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, method: string): Float64Array` — opt-in NaN-as-missing; `"forward_fill"`/`"back_fill"`/`"zero_fill"` (§10.5) |
+| `upsample_series` | `fn(&[i64], &[f64], i64, i64, i64, i64, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, grid_start_ms: bigint, grid_end_ms: bigint, grid_step_ms: bigint, max_gap_ms: bigint, kind: string): Float64Array` — `"linear"`/`"nearest"`/`"previous"`/`"next"`/`"cubic"` over observed samples (§10.5) |
 | `descriptive_stats_series` | `fn(&[i64], &[f64]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values): Float64Array` — `[count, sum, min, max, mean, std, skew, kurtosis_excess]` |
 | `rolling_std_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` |
 | `autocorrelation_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` |
@@ -207,9 +216,14 @@ Contract of the placeholder exports (the data-contract exports implement
   `(t - window_ms, t]` window (time-based, never count-based);
   `downsample_series` aggregates (`"mean"`/`"sum"`/`"min"`/`"max"`/
   `"count"`, explicit — no empty default) per half-open bucket labelled by
-  bucket start, erroring atomically on any empty bucket; and
-  `upsample_series_linear` is the only interpolating export (explicit
-  call only, no extrapolation, refuses gaps over `max_gap_ms`). Resampled
+  bucket start, erroring atomically on any empty bucket;
+  `upsample_series_linear` interpolates linearly only on explicit
+  call (no extrapolation, refuses gaps over `max_gap_ms`), and the
+  opt-in §10.5 exports are the only NaN-accepting ones:
+  `impute_series` fills NaN by forward/back/zero-fill with defined
+  leading/trailing/all-missing edges, and `upsample_series`
+  interpolates the observed samples by an explicit kind under the
+  same gate. Resampled
   outputs align deterministically with bucket/grid indices derived from
   the arguments; see `docs/data-contract.md` §10.
 - Analytics exports (all lags/periods count *observations*, never
@@ -362,8 +376,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **259,645 bytes** (SHA-256
-`f42b73cb7a2d5b19098b8a5557bffe025ed7c7226648c1068afb6da0965e4911`; the
+`time_series_wasm_v3_bg.wasm` is **268,407 bytes** (SHA-256
+`e2b11a8ea60c8076835cce923d0449b21ad81c16bf0d5baddbe449ce7decb7a1`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -378,12 +392,14 @@ Nelder-Mead optimiser, and the OLS AR(p) recursions),
 the calendar/frequency code (`src/calendar.rs`: civil-date
 arithmetic, the supported-set DST rules, frequency inference, and
 inferred-grid resampling — hand-rolled, no new dependency),
+the opt-in missing-data code (`src/missing.rs`: NaN-as-missing
+validation, imputation, and the not-a-knot cubic-spline solver),
 its error messages, the stable `[CODE]` error-code prefixes
 (now in `src/error.rs`), the mechanical split of the former
 single-file layout into focused modules (`src/error.rs`,
 `src/validation.rs`, `src/resampling.rs`, `src/stats.rs`,
 `src/special_functions.rs`, `src/features.rs`, `src/forecast.rs`,
-`src/calendar.rs`, `src/ffi.rs`) — code motion only in that earlier
+`src/calendar.rs`, `src/missing.rs`, `src/ffi.rs`) — code motion only in that earlier
 step, generated `.d.ts` unchanged then,
 and the pedantic/nursery lint-subset cleanups
 (overflow-safe midpoints, redundant-closure removal, lossless casts)
@@ -570,7 +586,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **259,645 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **268,407 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -645,7 +661,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 32 exports — over 20,000 calls asserting `Ok` with
+all 34 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -795,10 +811,13 @@ Everything in this list is unsupported by every export (full list:
   (the §10.4 supported zone set only; `:60` errors); the
   pre-existing epoch-ms exports still do no calendar or frequency
   inference internally; no count-based or centred rolling
-  windows; no interpolation kinds besides explicit linear (and the
-  §10.4 inferred-grid interpolate mode), and no
-  extrapolation, filling, deduplication, sorting, or multi-series
-  alignment anywhere.
+  windows; no interpolation besides the explicit §8.2/§10.4 exports
+  and the §10.5 `upsample_series` kinds
+  (`linear`/`nearest`/`previous`/`next`/`cubic` — no global
+  polynomial kind), and no extrapolation anywhere; no filling,
+  deduplication, sorting, or multi-series alignment in any
+  pre-existing export (imputation exists only as the explicit
+  §10.5 `impute_series`).
 - No `ddof=1`/`bias=False` variants, no ACF/PACF method options or
   confidence bands, no ADF `autolag`, no one-sided seasonal filter
   or `extrapolate_trend`, no Welch/windowed FFT variants — library
@@ -818,10 +837,15 @@ deliberate and tabulated row-by-row in
 `docs/data-contract.md` §11 (summary: `docs/api-reference.md` §6).
 The load-bearing ones:
 
-- **NaN/constant/empty inputs error** instead of returning NaN
+- **NaN/constant/empty inputs error** in every pre-existing export
+  instead of returning NaN
   (SciPy/statsmodels/pandas) or force-finite caps (scikit-learn F);
   duplicates/unsorted input error instead of pandas-style aggregate/
   sort; empty buckets error atomically instead of emitting NaN rows.
+  The §10.5 opt-ins are the sole NaN exception: unfillable
+  leading/trailing missing runs error instead of pandas'
+  leave-as-NaN `ffill`/`bfill`, and interpolation refuses to
+  extrapolate past the observed range under every kind.
 - **Rolling is time-based** `(t-window_ms, t]` with population std —
   not pandas count-based windows or sample `ddof=1` std.
 - **ACF/PACF/ADF domains are explicit**: oversized lags error instead

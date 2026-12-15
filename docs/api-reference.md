@@ -16,7 +16,7 @@ data contract wins and this file is the next authority.
 | Input | Rust | JS / WASM | Unit / meaning |
 | --- | --- | --- | --- |
 | Timestamps | `&[i64]` | `BigInt64Array \| bigint[]` | UTC epoch **milliseconds**. Plain JS `number`s throw before entering WASM (epoch-ms exceeds the exactly-representable integer range of `number`). Negative (pre-1970) values are valid. |
-| Values | `&[f64]` (`Vec<f64>` for `placeholder_mean` only) | `Float64Array \| number[]` | The series' own unit (passengers, ppm, sunspots, …). Must be finite; NaN is an error, never a missing-sample marker. |
+| Values | `&[f64]` (`Vec<f64>` for `placeholder_mean` only) | `Float64Array \| number[]` | The series' own unit (passengers, ppm, sunspots, …). Must be finite; NaN is an error, never a missing-sample marker — except in the §2.8 opt-in exports, where NaN marks a missing sample (`±∞` still errors everywhere). |
 | Window/bucket/grid bounds, durations | `i64` (`bigint` in JS) | `bigint` | Epoch-ms bounds, or a **duration in ms** (`window_ms`, `bucket_ms`, `grid_step_ms`, `max_gap_ms`, `threshold_ms`). |
 | Counts (lags, periods, orders, horizons, features) | `u32` (`number` in JS) | `number` | **Observations/steps**, never milliseconds (analytics/features/prediction). |
 | Options | `&str` | `string` | Trimmed, case-sensitive; no empty-string default except `placeholder_summary` (`""` = `"summary"`). |
@@ -47,7 +47,10 @@ Rules that apply to every export (contract §§1–9):
   exports: `has_regular_grid_series` is the gate and
   `resample_onto_inferred_grid_series` the explicit remedy — the
   observation-order exports themselves keep their signatures and
-  behaviour unchanged (contract §10.4).
+  behaviour unchanged (contract §10.4). The sole NaN-accepting
+  exports are the §2.8 opt-ins (`impute_series`, `upsample_series`),
+  where NaN marks a missing sample on the caller's axis and `±∞`
+  still errors (contract §10.5).
 - **Outputs:** flat arrays/strings/numbers only (internal types stay
   private). Every float output is finite or the whole call errors
   atomically. Resampled/forecast timestamps are **not** returned by
@@ -154,6 +157,9 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `AmbiguousLocalTime` | `AMBIGUOUS_LOCAL_TIME` | Local wall time occurs twice at a fall-back DST transition. | Fixable input: pass the instant with an explicit UTC offset (`iso_timestamp_to_epoch_ms`) instead of guessing a fold. |
 | `NonexistentLocalTime` | `NONEXISTENT_LOCAL_TIME` | Local wall time is skipped at a spring-forward DST transition. | Fixable input: choose a wall time that exists in the zone (or give an offset). |
 | `UnknownResampleMode` | `UNKNOWN_RESAMPLE_MODE` | Resample-onto-inferred-grid mode string not recognised. | Fixable input: pass `"aggregate"` or `"interpolate"`. |
+| `UnknownImputationMethod` | `UNKNOWN_IMPUTATION_METHOD` | Imputation method string not recognised. | Fixable input: pass `"forward_fill"`, `"back_fill"`, or `"zero_fill"`. |
+| `UnknownInterpolationKind` | `UNKNOWN_INTERPOLATION_KIND` | Interpolation kind string not recognised (a global `"polynomial"` kind is deliberately not offered). | Fixable input: pass `"linear"`, `"nearest"`, `"previous"`, `"next"`, or `"cubic"`. |
+| `UnfillableMissing` | `UNFILLABLE_MISSING` | A NaN sample cannot be filled under the requested §2.8 method (leading run / forward-fill, trailing run / back-fill, all-missing under either or under interpolation; index in message). | Fixable input: supply an observed anchor on the fill side, choose `"zero_fill"` (defined even all-missing), or narrow the grid to the observed range. |
 
 ## 2. Exported functions
 
@@ -334,6 +340,18 @@ decision for why the logic is Rust-side, not a JS `Intl` helper).
 | `business_day_grid_series` | `start_ms`, `end_ms` (`bigint`) + `zone` | `BigInt64Array` | Zone-local Mon-Fri midnights in `[start_ms, end_ms)`; no holidays; empty array when none |
 | `resample_onto_inferred_grid_series` | series + `zone` + `mode` + `aggregation` + `max_gap_ms` | `Float64Array` | `"aggregate"` = per-lattice-bucket aggregation, empty bucket atomic error; `"interpolate"` = linear on lattice points, `max_gap_ms` gate; both reuse the §8 gap rules |
 
+### 2.8 Missing-data exports (opt-in NaN-as-missing, contract §10.5)
+
+All pre-existing exports keep the finite-or-error default; only
+these two accept NaN (as the missing marker — `±∞` errors, and
+timestamp structure is validated before values, so a duplicate
+adjacent to a NaN is a duplicate error).
+
+| Export | Inputs | Output | Semantics |
+| --- | --- | --- | --- |
+| `impute_series(ts, values, method)` | series + `"forward_fill"\|"back_fill"\|"zero_fill"` | `Float64Array`, same length as input | Forward/back fill take the nearest observed value in their direction and **error** `UNFILLABLE_MISSING` on a leading/trailing run resp. (pandas leaves NaN there); all-missing errors under both. `"zero_fill"` fills `0.0` and is defined even all-missing. A single observed point fills only in its scan direction. |
+| `upsample_series(ts, values, grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms, kind)` | series + grid + `"linear"\|"nearest"\|"previous"\|"next"\|"cubic"` | `Float64Array`, one value per grid point | Observed (non-NaN) samples only; §8.2 gate reused for every kind: no extrapolation past the *observed* range, exact observed samples bypass the gate, any other point errors `GAP_TOO_LARGE` when its bracketing observed gap exceeds `max_gap_ms`. `"nearest"` ties take the previous value; `"previous"`/`"next"` are steps; `"cubic"` is SciPy `CubicSpline`'s not-a-knot spline (≥2 observed points; 2 = line, 3 = parabola). All-missing errors; a global `"polynomial"` kind is deliberately not offered (no stability bound — contract §10.5). |
+
 ## 3. Per-function Python reference and tolerances
 
 Golden fixtures (`verification/fixtures/`) store Python-computed
@@ -357,6 +375,8 @@ results (counts, gaps, timestamps, rankings, indices) are compared
 | `rolling_mean_series` | Generator: NumPy searchsorted trailing windows. Pytest: pandas time-based `rolling(window=Timedelta, min_periods=1)` | Global |
 | `downsample_series` | Generator: explicit per-bucket NumPy aggregation. Pytest: pandas `resample(closed="left", label="left", origin=start)` restricted to `[start, end)` | Global |
 | `upsample_series_linear` | Generator: `numpy.interp`. Pytest: SciPy `interp1d(kind="linear")` | Global |
+| `impute_series` | Generator + pytest: pandas `Series.ffill`/`bfill`/`fillna(0.0)` on the seeded-masked series (success positions only; unfillable edges are golden error cases) | Global (exact copies/fills) |
+| `upsample_series` | Generator + pytest: SciPy `interp1d(kind=...)` for linear/nearest/previous/next and `CubicSpline` (not-a-knot default) for cubic, on the observed points of the seeded-masked series | Global |
 | `infer_frequency_series` / `has_regular_grid_series` | pandas `DatetimeIndex.inferred_freq` (generator and pytest, in `zone`) | Exact (string/boolean) |
 | `iso_timestamp_to_epoch_ms` / `zoned_timestamp_to_epoch_ms` | pandas `Timestamp` parsing / `tz_localize(zone)` | Exact (integer ms) |
 | `epoch_ms_to_iso_timestamp` | pandas `Timestamp.tz_convert(zone).isoformat()` | Exact (string) |
@@ -459,10 +479,15 @@ needs a contract change first.
   `has_regular_grid_series` or resampling onto the inferred grid
   (§2.7) first. Callers who rely on one row per expected sample
   must gate or resample explicitly.
-- No NaN-as-missing, no imputation of any kind (no forward/back/zero
-  fill, no interpolation except the explicit linear
-  `upsample_series_linear` and `resample_onto_inferred_grid_series`
-  with mode `"interpolate"` (§2.7), no extrapolation in any export).
+- No NaN-as-missing or imputation in any pre-existing export: the
+  sole exceptions are the explicit §2.8 opt-ins `impute_series`
+  (`"forward_fill"`/`"back_fill"`/`"zero_fill"` only) and
+  `upsample_series` (NaN marks a missing sample; `±∞` still
+  errors). No extrapolation in any export, including §2.8 (the
+  observed range bounds every grid). Interpolation exists only
+  in the explicit `upsample_series_linear`,
+  `resample_onto_inferred_grid_series` `"interpolate"` mode
+  (§2.7), and `upsample_series` (§2.8).
 - No deduplication, sorting, merging/joining/concatenation/alignment
   of multiple series. (Resampling onto an inferred grid *is*
   supported as the explicit §10.4 export.) One series
@@ -470,8 +495,10 @@ needs a contract change first.
   `feature_selection_series`).
 - No count-based rolling windows, no centred/forward rolling windows,
   no exponential-weighted rolling: rolling is trailing time windows
-  in ms only. No interpolation kinds besides linear in either
-  interpolating export (no nearest/step/cubic/spline/polynomial).
+  in ms only. Interpolation kinds are exactly the §2.8 set
+  (`linear`/`nearest`/`previous`/`next`/`cubic` not-a-knot spline);
+  no global polynomial kind (no stability bound — contract §10.5),
+  and no other spline boundary condition.
 
 **Statistics / features**
 
@@ -517,7 +544,8 @@ needs a contract change first.
   training slice silently compresses time unless the caller first
   gates it with `has_regular_grid_series` or resamples onto the
   inferred grid (§2.7). Missing samples are explicit caller
-  preprocessing, never a forecast-internal fill.
+  preprocessing (the §2.8 `impute_series`/`upsample_series`
+  opt-ins may be applied upstream), never a forecast-internal fill.
 
 ## 6. Known deviations from SciPy / statsmodels / scikit-learn / pandas
 
@@ -531,6 +559,8 @@ options so every output is finite and reproducible:
 | --- | --- |
 | NaN / constant / empty inputs | Error (`ZeroVariance`, empty-input, non-finite) → SciPy/statsmodels/pandas return NaN; scikit-learn `force_finite` caps F at `0`/`f64::MAX` (perfect correlation errors here instead) |
 | Duplicates / unsorted / gaps | Error, caller fixes upstream → pandas resample aggregates duplicates, may sort, emits NaN empty buckets, skips/propagates NaN |
+| Missing data (§2.8 opt-ins only) | NaN marks missing only where explicitly opted in; unfillable leading/trailing runs error `UNFILLABLE_MISSING`; `zero_fill` alone is defined all-missing; interpolation never extrapolates past the observed range → pandas `ffill`/`bfill` leave NaN at unfillable edges and `interpolate(limit_direction="both")` extrapolates |
+| Polynomial interpolation | Not offered (no pinned SciPy reference with stability bounds) → global polynomial/`polyfit` fits oscillate (Runge) at these lengths |
 | Rolling | Time-based `(t-w, t]` only, population std → pandas count-based `rolling(N)`, sample `ddof=1` std (NaN for 1-observation windows) |
 | ACF/PACF domains | `max_lag=0 → [1.0]`; oversized lags error → statsmodels truncates `nlags >= n`, coerces PACF `nlags=0` to 1, pseudo-inverts constant inputs |
 | ADF | Explicit lag/regression, QR solve, singular/perfect fits error → statsmodels defaults to `autolag="AIC"` with inferred `maxlag`, OLS pseudo-inverse fallbacks |

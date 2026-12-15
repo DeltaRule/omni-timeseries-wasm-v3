@@ -4,6 +4,7 @@ use crate::error::*;
 use crate::features::*;
 use crate::forecast::*;
 use crate::limits::*;
+use crate::missing::*;
 use crate::resampling::*;
 use crate::special_functions::*;
 use crate::stats::*;
@@ -538,6 +539,380 @@ fn upsample_rejects_invalid_parameters() {
 }
 
 #[test]
+fn parse_imputation_and_interpolation_kinds_are_explicit() {
+    assert_eq!(
+        parse_imputation_method("forward_fill"),
+        Ok(ImputationMethod::Forward)
+    );
+    assert_eq!(
+        parse_imputation_method(" back_fill "),
+        Ok(ImputationMethod::Back)
+    );
+    assert_eq!(
+        parse_imputation_method("zero_fill"),
+        Ok(ImputationMethod::Zero)
+    );
+    assert_eq!(
+        parse_imputation_method(""),
+        Err(SeriesError::UnknownImputationMethod(String::new()))
+    );
+    assert_eq!(
+        parse_imputation_method("median"),
+        Err(SeriesError::UnknownImputationMethod("median".to_owned()))
+    );
+    assert_eq!(
+        parse_interpolation_kind("linear"),
+        Ok(InterpolationKind::Linear)
+    );
+    assert_eq!(
+        parse_interpolation_kind(" nearest "),
+        Ok(InterpolationKind::Nearest)
+    );
+    assert_eq!(
+        parse_interpolation_kind("previous"),
+        Ok(InterpolationKind::Previous)
+    );
+    assert_eq!(
+        parse_interpolation_kind("next"),
+        Ok(InterpolationKind::Next)
+    );
+    assert_eq!(
+        parse_interpolation_kind("cubic"),
+        Ok(InterpolationKind::Cubic)
+    );
+    // A global polynomial kind is deliberately not offered.
+    assert_eq!(
+        parse_interpolation_kind("polynomial"),
+        Err(SeriesError::UnknownInterpolationKind(
+            "polynomial".to_owned()
+        ))
+    );
+    assert_eq!(
+        parse_interpolation_kind(""),
+        Err(SeriesError::UnknownInterpolationKind(String::new()))
+    );
+}
+
+#[test]
+fn impute_forward_back_and_zero_fill_match_definitions() {
+    let timestamps = [0, 1_000, 2_000, 3_000, 4_000, 5_000];
+    let values = [f64::NAN, 2.0, f64::NAN, f64::NAN, 5.0, f64::NAN];
+    assert_eq!(
+        compute_impute(&timestamps[1..], &values[1..], "forward_fill"),
+        Ok(vec![2.0, 2.0, 2.0, 5.0, 5.0])
+    );
+    assert_eq!(
+        compute_impute(&timestamps[..5], &values[..5], "back_fill"),
+        Ok(vec![2.0, 2.0, 5.0, 5.0, 5.0])
+    );
+    assert_eq!(
+        compute_impute(&timestamps, &values, "zero_fill"),
+        Ok(vec![0.0, 2.0, 0.0, 0.0, 5.0, 0.0])
+    );
+    // No missing values: identity under every method.
+    let dense = [1.0, 2.0, 3.0];
+    for method in ["forward_fill", "back_fill", "zero_fill"] {
+        assert_eq!(
+            compute_impute(&timestamps[..3], &dense, method),
+            Ok(dense.to_vec())
+        );
+    }
+}
+
+#[test]
+fn impute_leading_trailing_all_missing_and_single_point_edges() {
+    let timestamps = [0, 1_000, 2_000];
+    // Leading run: forward-fill cannot fill it (pandas would leave
+    // NaN; this contract errors at the first leading index).
+    assert_eq!(
+        compute_impute(&timestamps, &[f64::NAN, f64::NAN, 3.0], "forward_fill"),
+        Err(SeriesError::UnfillableMissing { index: 0 })
+    );
+    // Trailing run: back-fill cannot fill it, reported at the last index.
+    assert_eq!(
+        compute_impute(&timestamps, &[1.0, f64::NAN, f64::NAN], "back_fill"),
+        Err(SeriesError::UnfillableMissing { index: 2 })
+    );
+    // All-missing: forward/back error, zero-fill is defined.
+    let all_missing = [f64::NAN, f64::NAN, f64::NAN];
+    assert_eq!(
+        compute_impute(&timestamps, &all_missing, "forward_fill"),
+        Err(SeriesError::UnfillableMissing { index: 0 })
+    );
+    assert_eq!(
+        compute_impute(&timestamps, &all_missing, "back_fill"),
+        Err(SeriesError::UnfillableMissing { index: 2 })
+    );
+    assert_eq!(
+        compute_impute(&timestamps, &all_missing, "zero_fill"),
+        Ok(vec![0.0, 0.0, 0.0])
+    );
+    // Single observed point fills in its scan direction only.
+    assert_eq!(
+        compute_impute(&[0, 1_000], &[7.0, f64::NAN], "forward_fill"),
+        Ok(vec![7.0, 7.0])
+    );
+    assert_eq!(
+        compute_impute(&[0, 1_000], &[f64::NAN, 7.0], "back_fill"),
+        Ok(vec![7.0, 7.0])
+    );
+    assert_eq!(
+        compute_impute(&[0], &[f64::NAN], "forward_fill"),
+        Err(SeriesError::UnfillableMissing { index: 0 })
+    );
+    assert_eq!(compute_impute(&[0], &[7.0], "zero_fill"), Ok(vec![7.0]));
+}
+
+#[test]
+fn impute_rejects_inf_unknown_method_and_duplicate_adjacent_nan() {
+    // Infinity is never a missing marker, even in the opt-in exports.
+    assert_eq!(
+        compute_impute(&[0, 1_000], &[1.0, f64::INFINITY], "zero_fill"),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+    assert_eq!(
+        compute_impute(&[0, 1_000], &[1.0, 2.0], "median"),
+        Err(SeriesError::UnknownImputationMethod("median".to_owned()))
+    );
+    // Timestamp structure is validated before values: a NaN next to
+    // a duplicate timestamp is a duplicate error, not a fill.
+    assert_eq!(
+        compute_impute(&[0, 0], &[f64::NAN, 2.0], "zero_fill"),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0,
+        })
+    );
+    assert_eq!(
+        compute_impute(&[], &[], "zero_fill"),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_impute(&[0, 1_000], &[1.0], "zero_fill"),
+        Err(SeriesError::LengthMismatch {
+            timestamps: 2,
+            values: 1,
+        })
+    );
+    // The pre-existing exports keep the finite-or-error default:
+    // the same NaN input is an error there.
+    assert_eq!(
+        compute_summary(&[0, 1_000], &[1.0, f64::NAN]),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+}
+
+#[test]
+fn upsample_series_kinds_match_scipy_definitions() {
+    let timestamps = [0, 1_000, 2_000];
+    let values = [0.0, 10.0, 20.0];
+    let linear =
+        compute_upsample_series(&timestamps, &values, 0, 2_001, 250, 2_000, "linear").unwrap();
+    assert_eq!(
+        linear.values,
+        vec![0.0, 2.5, 5.0, 7.5, 10.0, 12.5, 15.0, 17.5, 20.0]
+    );
+    // Nearest: midpoints are ties and take the previous value
+    // (SciPy interp1d kind="nearest", verified in the harness).
+    let nearest =
+        compute_upsample_series(&timestamps, &values, 0, 2_001, 500, 2_000, "nearest").unwrap();
+    assert_eq!(nearest.values, vec![0.0, 0.0, 10.0, 10.0, 20.0]);
+    let previous =
+        compute_upsample_series(&timestamps, &values, 0, 2_001, 500, 2_000, "previous").unwrap();
+    assert_eq!(previous.values, vec![0.0, 0.0, 10.0, 10.0, 20.0]);
+    let next = compute_upsample_series(&timestamps, &values, 0, 2_001, 500, 2_000, "next").unwrap();
+    assert_eq!(next.values, vec![0.0, 10.0, 10.0, 20.0, 20.0]);
+    // The generalized linear kind reproduces the legacy export on
+    // finite input, grid timestamps included.
+    let legacy = compute_upsample_linear(&timestamps, &values, 0, 2_001, 500, 2_000).unwrap();
+    let generalized =
+        compute_upsample_series(&timestamps, &values, 0, 2_001, 500, 2_000, "linear").unwrap();
+    assert_eq!(generalized, legacy);
+    assert_eq!(
+        compute_upsample_series(&timestamps, &values, 0, 2_001, 500, 2_000, "spline"),
+        Err(SeriesError::UnknownInterpolationKind("spline".to_owned()))
+    );
+}
+
+#[test]
+fn upsample_series_cubic_matches_cubic_spline() {
+    // Symmetric five-point case: SciPy CubicSpline (not-a-knot)
+    // midpoints are exactly [11.25, 3.75, 3.75, 11.25].
+    let timestamps = [0, 1_000, 2_000, 3_000, 4_000];
+    let values = [0.0, 10.0, 0.0, 10.0, 0.0];
+    let cubic =
+        compute_upsample_series(&timestamps, &values, 0, 4_001, 500, 1_000, "cubic").unwrap();
+    assert_close_slice(
+        &cubic.values,
+        &[0.0, 11.25, 10.0, 3.75, 0.0, 3.75, 10.0, 11.25, 0.0],
+        1e-9,
+        "cubic symmetric midpoints",
+    );
+    // Three observed points reproduce the parabola through them.
+    let parabola = compute_upsample_series(
+        &[0, 1_000, 2_000],
+        &[0.0, 1.0, 4.0],
+        0,
+        2_001,
+        500,
+        1_000,
+        "cubic",
+    )
+    .unwrap();
+    assert_close_slice(
+        &parabola.values,
+        &[0.0, 0.25, 1.0, 2.25, 4.0],
+        1e-12,
+        "cubic three-point",
+    );
+    // Two observed points give the straight line.
+    let line =
+        compute_upsample_series(&[0, 2_000], &[1.0, 3.0], 0, 2_001, 1_000, 2_000, "cubic").unwrap();
+    assert_eq!(line.values, vec![1.0, 2.0, 3.0]);
+    // One observed point cannot define a spline.
+    assert_eq!(
+        compute_upsample_series(&[0], &[1.0], 0, 1, 1, 0, "cubic"),
+        Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: 1,
+        })
+    );
+}
+
+#[test]
+fn upsample_series_nan_missing_shrinks_observed_range_and_gates_gaps() {
+    // A missing interior sample drops out: interpolation bridges
+    // the observed neighbours, and the gap gate measures that
+    // observed gap (2000 ms here, before the original index 2).
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    let values = [0.0, 10.0, f64::NAN, 30.0];
+    let filled =
+        compute_upsample_series(&timestamps, &values, 0, 3_001, 1_000, 2_000, "linear").unwrap();
+    assert_eq!(filled.values, vec![0.0, 10.0, 20.0, 30.0]);
+    assert_eq!(
+        compute_upsample_series(&timestamps, &values, 0, 3_001, 1_000, 1_999, "previous"),
+        Err(SeriesError::GapTooLarge {
+            index: 3,
+            gap_ms: 2_000,
+            max_gap_ms: 1_999,
+        })
+    );
+    // Exact observed samples bypass the gate under every kind.
+    let exact = compute_upsample_series(&timestamps, &values, 0, 1_001, 1_000, 0, "next").unwrap();
+    assert_eq!(exact.values, vec![0.0, 10.0]);
+    // Leading/trailing missing runs shrink the observed range:
+    // grid points there are extrapolation, reported against the
+    // observed bounds, for every kind.
+    let edged = [f64::NAN, 10.0, 20.0, f64::NAN];
+    assert_eq!(
+        compute_upsample_series(&timestamps, &edged, 0, 3_001, 1_000, 10_000, "nearest"),
+        Err(SeriesError::GridPointOutOfRange {
+            timestamp_ms: 0,
+            first_ms: 1_000,
+            last_ms: 2_000,
+        })
+    );
+    // The legacy linear export still rejects the same NaN input.
+    assert_eq!(
+        compute_upsample_linear(&timestamps, &values, 0, 3_001, 1_000, 10_000),
+        Err(SeriesError::NonFiniteValue { index: 2 })
+    );
+}
+
+#[test]
+fn upsample_series_missing_edges_single_point_and_invalid_inputs() {
+    let timestamps = [0, 1_000, 2_000];
+    // All-missing errors under every kind.
+    let all_missing = [f64::NAN, f64::NAN, f64::NAN];
+    for kind in ["linear", "nearest", "previous", "next", "cubic"] {
+        assert_eq!(
+            compute_upsample_series(&timestamps, &all_missing, 0, 2_001, 1_000, 10_000, kind),
+            Err(SeriesError::UnfillableMissing { index: 0 }),
+            "{kind}"
+        );
+    }
+    // Single observed point: only a grid containing exactly it works.
+    let single = [f64::NAN, 42.0, f64::NAN];
+    assert_eq!(
+        compute_upsample_series(&timestamps, &single, 1_000, 2_000, 1_000, 0, "nearest")
+            .map(|r| r.values),
+        Ok(vec![42.0])
+    );
+    assert_eq!(
+        compute_upsample_series(&timestamps, &single, 0, 2_001, 1_000, 10_000, "previous"),
+        Err(SeriesError::GridPointOutOfRange {
+            timestamp_ms: 0,
+            first_ms: 1_000,
+            last_ms: 1_000,
+        })
+    );
+    // Infinity, duplicates adjacent to NaN, and bad scalars.
+    assert_eq!(
+        compute_upsample_series(
+            &timestamps,
+            &[1.0, f64::NEG_INFINITY, 3.0],
+            0,
+            2_001,
+            1_000,
+            2_000,
+            "linear"
+        ),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+    assert_eq!(
+        compute_upsample_series(&[0, 0], &[f64::NAN, 1.0], 0, 1, 1, 0, "linear"),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0,
+        })
+    );
+    assert_eq!(
+        compute_upsample_series(&timestamps, &[1.0, 2.0, 3.0], 0, 2_001, 0, 2_000, "linear"),
+        Err(SeriesError::InvalidStep { step_ms: 0 })
+    );
+    assert_eq!(
+        compute_upsample_series(&timestamps, &[1.0, 2.0, 3.0], 0, 2_001, 1_000, -1, "cubic"),
+        Err(SeriesError::InvalidMaxGap { max_gap_ms: -1 })
+    );
+    assert_eq!(
+        compute_upsample_series(&[], &[], 0, 1, 1, 0, "linear"),
+        Err(SeriesError::EmptyInput)
+    );
+    // The gap gate applies to cubic intervals too.
+    assert_eq!(
+        compute_upsample_series(
+            &[0, 1_000, 2_000, 3_000],
+            &[0.0, 10.0, 0.0, 10.0],
+            0,
+            3_001,
+            500,
+            999,
+            "cubic"
+        ),
+        Err(SeriesError::GapTooLarge {
+            index: 1,
+            gap_ms: 1_000,
+            max_gap_ms: 999,
+        })
+    );
+}
+
+#[test]
+fn missing_data_wrappers_execute_natively_on_success_paths() {
+    // The exported wrappers themselves (not just the compute layer)
+    // run natively on their success paths; their error paths need
+    // the WASM `JsValue` extern and are covered by the WASM tests.
+    assert_eq!(
+        impute_series(&[0, 1_000], &[f64::NAN, 2.0], "zero_fill"),
+        Ok(vec![0.0, 2.0])
+    );
+    assert_eq!(
+        upsample_series(&[0, 1_000], &[1.0, 3.0], 0, 1_001, 500, 1_000, "linear"),
+        Ok(vec![1.0, 2.0, 3.0])
+    );
+}
+
+#[test]
 fn errors_carry_actionable_context() {
     assert!(SeriesError::LengthMismatch {
         timestamps: 2,
@@ -821,8 +1196,51 @@ fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
             },
             "TOO_MUCH_WORK",
         ),
+        (
+            SeriesError::IrregularFrequency { index: 2 },
+            "IRREGULAR_FREQUENCY",
+        ),
+        (
+            SeriesError::UnknownTimeZone("Asia/Tokyo".to_owned()),
+            "UNKNOWN_TIME_ZONE",
+        ),
+        (
+            SeriesError::InvalidDateTime {
+                input: "2016-12-31T23:59:60Z".to_owned(),
+                reason: "leap second",
+            },
+            "INVALID_DATE_TIME",
+        ),
+        (
+            SeriesError::AmbiguousLocalTime {
+                input: "2024-11-03T01:30:00".to_owned(),
+            },
+            "AMBIGUOUS_LOCAL_TIME",
+        ),
+        (
+            SeriesError::NonexistentLocalTime {
+                input: "2024-03-10T02:30:00".to_owned(),
+            },
+            "NONEXISTENT_LOCAL_TIME",
+        ),
+        (
+            SeriesError::UnknownResampleMode("fill".to_owned()),
+            "UNKNOWN_RESAMPLE_MODE",
+        ),
+        (
+            SeriesError::UnknownImputationMethod("median".to_owned()),
+            "UNKNOWN_IMPUTATION_METHOD",
+        ),
+        (
+            SeriesError::UnknownInterpolationKind("polynomial".to_owned()),
+            "UNKNOWN_INTERPOLATION_KIND",
+        ),
+        (
+            SeriesError::UnfillableMissing { index: 0 },
+            "UNFILLABLE_MISSING",
+        ),
     ];
-    assert_eq!(cases.len(), 44, "one row per SeriesError variant");
+    assert_eq!(cases.len(), 53, "one row per SeriesError variant");
     let mut codes: Vec<&str> = cases.iter().map(|(_, code)| *code).collect();
     codes.sort_unstable();
     codes.dedup();

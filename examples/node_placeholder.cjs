@@ -49,6 +49,8 @@ const {
   seasonal_decompose_series,
   seasonal_naive_forecast_series,
   simple_exponential_smoothing_forecast_series,
+  impute_series,
+  upsample_series,
   upsample_series_linear,
   infer_frequency_series,
   has_regular_grid_series,
@@ -157,6 +159,65 @@ const upsampled = upsample_series_linear(
 );
 console.log(`upsample_series_linear(..., 500n step) = ${upsampled}`);
 assert.deepEqual([...upsampled], [0, 1, 2]);
+
+// --- Missing-data exports (opt-in NaN-as-missing, §10.5) ---
+// Only these two exports accept NaN (as the missing marker; ±∞ still
+// errors). Every pre-existing export above/below keeps the
+// finite-or-error default. Imputation runs on the caller's axis:
+// forward-fill takes the last observed value (a leading run errors
+// instead of leaving NaN as pandas does), zero-fill is defined even
+// for leading/trailing/all-missing runs.
+const imputed = impute_series([0n, 1000n, 2000n, 3000n], [1.0, NaN, NaN, 4.0], "forward_fill");
+console.log(`impute_series(..., "forward_fill") = ${imputed}`);
+assert.deepEqual([...imputed], [1, 1, 1, 4]);
+const imputedZero = impute_series([0n, 1000n, 2000n], [NaN, 2.0, NaN], "zero_fill");
+console.log(`impute_series(..., "zero_fill") = ${imputedZero}`);
+assert.deepEqual([...imputedZero], [0, 2, 0]);
+assertThrowsCode(
+  () => impute_series([0n, 1000n], [NaN, 2.0], "forward_fill"),
+  "UNFILLABLE_MISSING",
+);
+// Generalized interpolation reuses the max_gap_ms gate and the
+// no-extrapolation rule for every kind, over observed samples only.
+// "nearest" ties take the previous value; "previous"/"next" are steps.
+const nearest = upsample_series([0n, 1000n, 2000n], [0.0, 10.0, 20.0], 0n, 2001n, 500n, 2000n, "nearest");
+console.log(`upsample_series(..., "nearest") = ${nearest}`);
+assert.deepEqual([...nearest], [0, 0, 10, 10, 20]);
+const stepNext = upsample_series([0n, 1000n, 2000n], [0.0, 10.0, 20.0], 0n, 2001n, 500n, 2000n, "next");
+assert.deepEqual([...stepNext], [0, 10, 10, 20, 20]);
+// NaN samples drop out of the observed set: the midpoint below
+// interpolates between the observed neighbours at 1000n and 3000n.
+const maskedLinear = upsample_series(
+  [0n, 1000n, 2000n, 3000n],
+  [0.0, 10.0, NaN, 30.0],
+  0n,
+  3001n,
+  1000n,
+  2000n,
+  "linear",
+);
+assert.deepEqual([...maskedLinear], [0, 10, 20, 30]);
+// Cubic = SciPy CubicSpline's not-a-knot spline.
+const cubic = upsample_series(
+  [0n, 1000n, 2000n, 3000n, 4000n],
+  [0.0, 10.0, 0.0, 10.0, 0.0],
+  500n,
+  3501n,
+  1000n,
+  1000n,
+  "cubic",
+);
+console.log(`upsample_series(..., "cubic") = ${cubic}`);
+assert.ok(Math.abs(cubic[0] - 11.25) < 1e-9, "cubic midpoint vs SciPy CubicSpline");
+assertThrowsCode(
+  () => upsample_series([0n, 1000n], [1.0, 2.0], 0n, 1001n, 500n, 1000n, "polynomial"),
+  "UNKNOWN_INTERPOLATION_KIND",
+);
+assertThrowsCode(
+  () => upsample_series([0n, 2000n], [1.0, 3.0], 0n, 2001n, 1000n, 1000n, "previous"),
+  "GAP_TOO_LARGE",
+);
+console.log("missing-data exports impute/upsample + catchable errors");
 
 // --- Analytics exports (verified against SciPy/statsmodels) ---
 

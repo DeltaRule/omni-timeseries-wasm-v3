@@ -26,11 +26,15 @@
 //!   strictly increasing timestamps (duplicates and unsorted input are
 //!   distinct errors), and finite (`f64`) values. Missing samples are
 //!   gaps between observed timestamps, never NaN sentinels and never
-//!   filled in silently.
+//!   filled in silently — with one opt-in exception: the §10.5
+//!   missing-data exports (`impute_series`, `upsample_series`), where
+//!   NaN explicitly marks a missing sample and `±∞` still errors.
 //! * Downsampling aggregates observed samples per bucket; upsampling
 //!   interpolates linearly only when `upsample_series_linear` is called
 //!   explicitly, never extrapolates, and refuses to bridge a gap larger
-//!   than the caller's `max_gap_ms`. No operation silently invents data.
+//!   than the caller's `max_gap_ms`. The §10.5 `upsample_series` export
+//!   generalizes the kind (linear/nearest/previous/next/cubic) under
+//!   the same gate. No operation silently invents data.
 //! * Every floating-point output is checked finite before it is returned
 //!   and every division is guarded against a zero divisor.
 //! * The analytics exports (descriptive statistics, rolling standard
@@ -129,9 +133,12 @@
 //! outside the stated eras, holiday calendars, or leap-second
 //! representation (the §10.4 supported zone set only); no
 //! NaN-as-missing, filling, deduplication, sorting, or multi-series
-//! alignment; no count-based rolling windows; no interpolation
-//! besides the explicit [`upsample_series_linear`] and no
-//! extrapolation; no automatic lag/period/order/model selection
+//! alignment in any pre-existing export (the §10.5 opt-in exports
+//! are the sole exception); no count-based rolling windows; no
+//! interpolation besides the explicit [`upsample_series_linear`],
+//! the §10.4 inferred-grid interpolate mode, and the §10.5
+//! `upsample_series` kinds, and no extrapolation; no automatic
+//! lag/period/order/model selection
 //! (no ADF `autolag`); no damped trend, transforms, internal
 //! scaling, exogenous regressors, prediction intervals, or
 //! SARIMA/state-space/VAR/ETS fitting. Library options are fixed to
@@ -261,6 +268,7 @@ mod features;
 mod ffi;
 mod forecast;
 mod limits;
+mod missing;
 mod resampling;
 mod special_functions;
 mod stats;
@@ -271,12 +279,12 @@ pub use ffi::{
     business_day_grid_series, count_gaps_over_ms, crate_version, descriptive_stats_series,
     differenced_series, dominant_fft_series, downsample_series, epoch_ms_to_iso_timestamp,
     feature_selection_series, has_regular_grid_series, holt_forecast_series,
-    holt_winters_forecast_series, infer_frequency_series, iso_timestamp_to_epoch_ms,
+    holt_winters_forecast_series, impute_series, infer_frequency_series, iso_timestamp_to_epoch_ms,
     lag_features_series, largest_gap_ms, partial_autocorrelation_series,
     placeholder_count_in_window, placeholder_mean, placeholder_summary,
     resample_onto_inferred_grid_series, rolling_features_series, rolling_mean_series,
     rolling_std_series, seasonal_decompose_series, seasonal_naive_forecast_series,
-    simple_exponential_smoothing_forecast_series, upsample_series_linear,
+    simple_exponential_smoothing_forecast_series, upsample_series, upsample_series_linear,
     zoned_timestamp_to_epoch_ms,
 };
 
