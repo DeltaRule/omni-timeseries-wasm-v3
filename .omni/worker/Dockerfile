@@ -21,11 +21,16 @@ ENV HOME="/home/worker" PATH="/home/worker/.cargo/bin:/home/worker/.local/bin:$P
 # prerelease formulaic's specifier otherwise resolves to on Python 3.13),
 # plus the local-only lint/format tooling pinned in .pre-commit-config.yaml
 # (ruff v0.17.7; pre-commit at its minimum supported version 4.0.0), plus
-# pip-audit pinned in verification/audit_dependencies.py (2.10.1).
-RUN pip install --no-cache-dir --break-system-packages --user certifi==2026.11.20 charset-normalizer==3.5.3 cloudpickle==3.1.3 contourpy==1.4.0 cycler==0.12.1 fonttools==4.69.1 formulaic==1.2.2 idna==3.22 iniconfig==2.3.1 interface_meta==2.0.1 joblib==1.6.0 kiwisolver==1.5.1 matplotlib==3.11.2 narwhals==2.31.0 numpy==2.5.5 packaging==26.4 pandas==3.1.2 patsy==1.0.3 pillow==13.0.0 pluggy==1.7.0 Pygments==2.21.0 pyparsing==3.3.3 pytest==9.2.0 python-dateutil==4.0.0 requests==2.34.2 scikit-learn==1.10.0 scipy==1.18.1 statsmodels==0.15.0 threadpoolctl==3.8.0 typing_extensions==4.16.0 tzdata==2026.6 urllib3==2.8.0 wrapt==2.5.2 ruff==0.17.7 pre-commit==4.0.0 pip-audit==2.10.1
+# pip-audit pinned in verification/audit_dependencies.py (2.10.1), plus
+# coverage.py pinned in verification/python_coverage_audit.py (7.18.0; the
+# dev-only host tool for the manual Python coverage audit, deliberately not
+# in requirements-verification.txt or the project verify image).
+RUN pip install --no-cache-dir --break-system-packages --user certifi==2026.11.20 charset-normalizer==3.5.3 cloudpickle==3.1.3 contourpy==1.4.0 cycler==0.12.1 fonttools==4.69.1 formulaic==1.2.2 idna==3.22 iniconfig==2.3.1 interface_meta==2.0.1 joblib==1.6.0 kiwisolver==1.5.1 matplotlib==3.11.2 narwhals==2.31.0 numpy==2.5.5 packaging==26.4 pandas==3.1.2 patsy==1.0.3 pillow==13.0.0 pluggy==1.7.0 Pygments==2.21.0 pyparsing==3.3.3 pytest==9.2.0 python-dateutil==4.0.0 requests==2.34.2 scikit-learn==1.10.0 scipy==1.18.1 statsmodels==0.15.0 threadpoolctl==3.8.0 typing_extensions==4.16.0 tzdata==2026.6 urllib3==2.8.0 wrapt==2.5.2 ruff==0.17.7 pre-commit==4.0.0 pip-audit==2.10.1 coverage==7.18.0
 
-# Rust toolchain with the WebAssembly target, plus formatting/lint components.
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal --no-modify-path && /home/worker/.cargo/bin/rustup target add wasm32-unknown-unknown && /home/worker/.cargo/bin/rustup component add clippy rustfmt
+# Rust toolchain with the WebAssembly target, plus formatting/lint
+# components and llvm-tools-preview (llvm-profdata/llvm-cov for the manual
+# Rust coverage audit in verification/coverage_audit.py).
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal --no-modify-path && /home/worker/.cargo/bin/rustup target add wasm32-unknown-unknown && /home/worker/.cargo/bin/rustup component add clippy rustfmt llvm-tools-preview
 
 # WebAssembly packaging tools for building and testing the crate in a browser/Node,
 # plus cargo-audit pinned in verification/audit_dependencies.py (0.23.0) for
