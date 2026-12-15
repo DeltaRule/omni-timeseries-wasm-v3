@@ -350,6 +350,16 @@ fn feature_errors_are_returned_not_panics() {
 /// -- --ignored --nocapture` and read the printed timings. The
 /// documented limits in `docs/api-reference.md` are calibrated
 /// from this report, so re-run it after changing a budget.
+///
+/// Each deterministic shape below (including the two over-budget
+/// ADF/AR reject shapes) runs `TIMING_AUDIT_REPETITIONS` times
+/// (default 5) and reports the median wall-clock time of those
+/// runs twice: the human `scale_timing` line, and a machine-readable
+/// `timing_audit_json: {...}` line that
+/// `python3 verification/timing_audit.py` parses into the recorded
+/// baseline in `docs/timing-baseline.json` (see
+/// `docs/timing-report.md`). The median is the recorded statistic:
+/// a single run is not a baseline.
 #[test]
 #[ignore = "local scale timing report; run manually with --ignored --nocapture"]
 fn scale_timing_report() {
@@ -366,14 +376,76 @@ fn scale_timing_report() {
             .collect();
         (timestamps, values)
     }
-    fn report<T: fmt::Debug>(label: &str, run: impl FnOnce() -> Result<T, SeriesError>) {
-        let start = Instant::now();
-        let outcome = run();
-        let elapsed = start.elapsed();
-        match outcome {
-            Ok(_) => eprintln!("scale_timing {label}: OK in {elapsed:?}"),
-            Err(error) => eprintln!("scale_timing {label}: ERR {error} in {elapsed:?}"),
+    fn repetitions() -> usize {
+        std::env::var("TIMING_AUDIT_REPETITIONS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|count| *count >= 1)
+            .unwrap_or(5)
+    }
+    fn median_ms(mut runs_ms: Vec<f64>) -> f64 {
+        runs_ms.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+        let middle = runs_ms.len() / 2;
+        if runs_ms.len() % 2 == 1 {
+            runs_ms[middle]
+        } else {
+            (runs_ms[middle - 1] + runs_ms[middle]) / 2.0
         }
+    }
+    fn json_string(text: &str) -> String {
+        let mut escaped = String::with_capacity(text.len() + 2);
+        escaped.push('"');
+        for ch in text.chars() {
+            match ch {
+                '"' => escaped.push_str("\\\""),
+                '\\' => escaped.push_str("\\\\"),
+                '\n' => escaped.push_str("\\n"),
+                '\r' => escaped.push_str("\\r"),
+                '\t' => escaped.push_str("\\t"),
+                ch if ch.is_control() => {
+                    escaped.push_str(&format!("\\u{:04x}", ch as u32));
+                }
+                ch => escaped.push(ch),
+            }
+        }
+        escaped.push('"');
+        escaped
+    }
+    fn report<T: fmt::Debug>(label: &str, mut run: impl FnMut() -> Result<T, SeriesError>) {
+        let runs = repetitions();
+        let mut runs_ms: Vec<f64> = Vec::with_capacity(runs);
+        let mut first_error: Option<String> = None;
+        for _ in 0..runs {
+            let start = Instant::now();
+            let outcome = run();
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            runs_ms.push(elapsed_ms);
+            if let Err(error) = outcome {
+                if first_error.is_none() {
+                    first_error = Some(error.to_string());
+                }
+            }
+        }
+        let median = median_ms(runs_ms.clone());
+        let (outcome, error_json) = match &first_error {
+            None => ("ok", "null".to_string()),
+            Some(error) => ("err", json_string(error)),
+        };
+        match &first_error {
+            None => eprintln!("scale_timing {label}: OK in {median:.6} ms (median of {runs} runs)"),
+            Some(error) => eprintln!(
+                "scale_timing {label}: ERR {error} in {median:.6} ms (median of {runs} runs)"
+            ),
+        }
+        let runs_json = runs_ms
+            .iter()
+            .map(|value| format!("{value:.6}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        eprintln!(
+            "timing_audit_json: {{\"target\":\"native\",\"label\":{},\"outcome\":\"{outcome}\",\"error\":{error_json},\"repetitions\":{runs},\"runs_ms\":[{runs_json}],\"median_ms\":{median:.6}}}",
+            json_string(label)
+        );
     }
 
     for n in [1_000_usize, 8_000, 100_007, 262_144] {

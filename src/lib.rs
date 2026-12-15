@@ -68,8 +68,8 @@
 //!   smoother fits at `MAX_FORECAST_FIT_SAMPLE_VISITS` worst-case
 //!   objective visits (streaming SSE, no per-evaluation fitted
 //!   allocation). Measured scale timings live in
-//!   `docs/api-reference.md` §2.6, reproducible via the ignored
-//!   `scale_timing_report` test.
+//!   `docs/api-reference.md` §2.6 and the manual timing audit
+//!   (`docs/timing-report.md`), reproducible via `scale_timing_report`.
 //! * Deterministic validation order: series structure (length, emptiness,
 //!   timestamp order, finite values), then scalar parameters, then
 //!   per-window/range computation.

@@ -329,8 +329,12 @@ not approximated. Measured
 timings at scale (native release and Node WASM) are recorded in
 `docs/api-reference.md` §2.6, reproducible with the ignored local
 `scale_timing_report` test
-(`cargo test --release --locked scale_timing_report -- --ignored --nocapture`);
-there is deliberately no CI bench service (owner non-goal).
+(`cargo test --release --locked scale_timing_report -- --ignored --nocapture`)
+and, as a median-of-k recorded baseline with a manual `--compare`
+mode, via `python3 verification/timing_audit.py`
+(`docs/timing-baseline.json` / `docs/timing-report.md`, Node shapes
+from `examples/node_timing.cjs`); there is deliberately no CI
+bench service (owner non-goal) and the audit is never a hook.
 
 ## 10. Exported API under this contract
 

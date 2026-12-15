@@ -36,6 +36,10 @@ outputs); see `docs/project-skills.md`.
 | `verification/javascript_coverage_audit.py` | Manual, local-only JavaScript line- and branch-coverage audit of the two production JS sources (`demo/demo.js` — pure suite, real web package and stub-package harness scenarios unioned — and `verification/check_javascript.mjs`) via Node >= 20 `NODE_V8_COVERAGE` merging (stdlib only, no npm/`package.json`, no network); writes the baseline below. Not a hook, no percentage gate. This measuring script is itself one of the seven Python-audit sources above. |
 | `docs/javascript-coverage-baseline.json` / `docs/javascript-coverage-report.md` | Recorded JavaScript-coverage baseline (schema 1, machine-readable: line counts + uncovered ranges, branch counts + uncovered UTF-16 code-unit arcs) and human triage report (mirror of the Python/Rust baselines above). |
 | `verification/test_javascript_coverage_audit.py` | Fast static pins for the JavaScript audit: baseline/report/command consistency, per-source floors on the recorded baseline, manual-only wiring (no hook), and the audit wrapper's V8 summarising/helpers with subprocesses stubbed. |
+| `verification/timing_audit.py` | Manual, local-only timing-baseline audit of the work-budgeted exports: median-of-5 native release shapes from the ignored `scale_timing_report` test (incl. the over-budget ADF/AR rejects) plus the Node WASM subset from `examples/node_timing.cjs`; writes the baseline below and `--compare`s with generous factor-plus-floor thresholds. Not a hook, no bench service. (A manual measuring tool, not one of the seven hook trust-anchor gate scripts the Python coverage audit measures.) |
+| `docs/timing-baseline.json` / `docs/timing-report.md` | Recorded timing baseline (schema 1, machine-readable: per-shape outcome/runs/median) and **generated** human report (mirror of the coverage baselines above, in the parity-report generated style). |
+| `verification/test_timing_audit.py` | Fast static pins for the timing audit: baseline/report/command consistency, exact native/Node shape lists incl. the reject outcomes, manual-only wiring (no hook), compare/median/validation logic offline with subprocesses stubbed, and `examples/node_timing.cjs` against a stub package. No wall-clock timing in the fast suite. |
+| `examples/node_timing.cjs` | Committed Node script behind the Node WASM column of `docs/api-reference.md` §2.6: `performance.now()` median-of-k timings over the release `--target nodejs` package for the tabulated subset, same deterministic generator as `scale_timing_report`. Syntax-checked by the fast JavaScript hook like every `examples/*.cjs`. |
 | `verification/smoke_check.py` | Docker `verify` image's default CMD: imports the pinned verification stack (reporting each package version) and checks the built WASM package in the image is complete (`.wasm`/`.js`/`.d.ts` present, hashed). |
 | `verification/test_smoke_check.py` | Offline checks of the smoke check with the import boundary stubbed: stack versions/`unknown`/import failure, missing/incomplete/complete WASM package, `main()` success and failure propagation, `--help` subprocess entry. |
 | `LICENSE` / `NOTICE` (repo root) | Crate MIT licence text, and the redistributable dataset attributions (source, citation, and licence per dataset, exact from `verification/fixtures/*.json`); copied into `pkg/` by `demo/build.sh` and the `Dockerfile`. |
@@ -307,6 +311,54 @@ fabricated uncovered closing-brace lines) is
 `verification/test_javascript_coverage_audit.py` pins the
 baseline/report/command consistency statically in the fast
 suite.
+
+## Timing baseline (manual, local only)
+
+The work-budgeted exports (`src/limits.rs`) are correctness-tested
+by the golden fixtures, but a constant-factor regression (per-window
+allocation creeping back into rolling/seasonal code, a budget check
+bypassed) would pass every fast check — visit budgets bound counts,
+not constant factors. The manual timing audit mirrors the coverage
+audits: deterministic shapes mirroring the ignored
+`scale_timing_report` test (now median-of-`TIMING_AUDIT_REPETITIONS`,
+default 5, with one machine-readable `timing_audit_json` line per
+shape) for native release, and the Node WASM subset tabulated in
+`docs/api-reference.md` §2.6 from the committed
+`examples/node_timing.cjs` (`performance.now()`, same generator,
+same median rule). The two over-budget reject shapes (ADF `n=1201`
+lag 200; AR `n=300` order 100 horizon 1,000,000) are recorded with
+their `err` outcome, so a check that silently stops rejecting —
+or starts rejecting an in-budget shape — fails the compare.
+
+```sh
+wasm-pack build --release --locked --target nodejs --out-dir pkg
+python3 verification/timing_audit.py --compare docs/timing-baseline.json
+python3 verification/timing_audit.py --json-out docs/timing-baseline.json --md-out docs/timing-report.md  # re-record after a measured-code change
+python3 -m pytest verification/test_timing_audit.py -q
+```
+
+The recorded baseline is `docs/timing-baseline.json` (schema
+version 1: top-level repetitions/thresholds/toolchain versions
+plus per-target/per-shape outcome, error, every run in ms, and
+the median); `docs/timing-report.md` is **generated** from it by
+`render_markdown` (deterministic, no timestamps) — never edit
+either by hand alone. `--compare` thresholds are generous by
+design: a median must exceed both 2.0× the baseline median *and*
+it by more than 25 ms (calibrated against the documented
+pre-optimisation regressions: FFT 784 ms @8,000 was 373× the
+2.1 ms post-change figure, rolling features 384 ms @4,000 was
+2.3× the 168 ms figure), an outcome flip or a missing/new shape
+always fails, and improvements never do — a regression signal on
+the recording machine, not a flaky gate. The baseline is
+machine-specific (its rustc/Node versions are recorded): compare
+on the recording machine, and re-record deliberately in the same
+change as any intentional performance change, after reviewing
+the timing diff. Timing itself stays manual/opt-in: the fast
+suite pins only the audit's offline logic (median/validation/
+compare with subprocesses stubbed, the Node script against a
+stub package, baseline↔report consistency) and measures no
+wall-clock time; nothing here is wired into a hook and there is
+no CI/CD bench service (owner non-goals).
 
 ## Regenerating fixtures
 
@@ -632,6 +684,8 @@ the golden tests themselves and is not re-aggregated into the report.
 | `python3 -m mypy verification/` (pinned `mypy==1.18.2`; also the fast `mypy` pre-commit hook) | Static type check of the whole harness (`[tool.mypy]`: py313, `ignore_missing_imports`, `check_untyped_defs`; dev-only, not in `requirements-verification.txt`/Docker `verify`, no CI/CD) | seconds |
 | `./demo/build.sh && python3 verification/javascript_coverage_audit.py --compare docs/javascript-coverage-baseline.json` | JavaScript line/branch coverage of `demo.js` + checker (manual audit only; Node >= 20 stdlib `NODE_V8_COVERAGE` union, built web package required) | seconds |
 | `python3 -m pytest verification/test_javascript_coverage_audit.py -q` | JavaScript-coverage audit static pins: baseline/report/command consistency, manual-only wiring, V8 summarising helpers with stubbed subprocesses | <1 s |
+| `wasm-pack build --release --locked --target nodejs --out-dir pkg && python3 verification/timing_audit.py --compare docs/timing-baseline.json` | Timing-baseline audit (manual only, never a hook): median-of-5 native release + Node WASM (`examples/node_timing.cjs`) shapes incl. over-budget rejects vs the recorded baseline (2.0× + 25 ms thresholds) | seconds |
+| `python3 -m pytest verification/test_timing_audit.py -q` | Timing-audit static pins: baseline/report/shape consistency, manual-only wiring, median/validation/compare logic offline (subprocesses stubbed, Node script vs stub package); no wall-clock timing | <1 s |
 | `python3 -m pytest verification/test_smoke_check.py -q` | Docker `verify` smoke check offline: stubbed stack imports (versions/`unknown`/failure), missing/incomplete/complete WASM package, `main()` paths, `--help` entry | <1 s |
 | `python3 verification/check_release_artefact.py` | Release gate itself — the pre-push `release-artefact-check` hook: release `--target nodejs` build + `node examples/node_placeholder.cjs`, release `--target web` build + offline demo web-glue harness (`node --test demo/demo.web.test.mjs`) against that scratch build, measured `.wasm` size/SHA-256 vs the record in `README.md`/`DOCKER.md` | seconds after the first release compile |
 | `node --test demo/demo.test.mjs` | Browser-demo pure logic (CSV parsing, time split, metrics, export wrappers, SVG chart) against a stub WASM module; no build needed | <1 s |
