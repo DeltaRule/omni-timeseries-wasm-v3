@@ -4271,7 +4271,20 @@ fn rolling_window_exports_reject_over_budget_work() {
             limit: 16_000_000,
         }
     );
-    // EWMA std visits n * (n + 1) = 36,006,000 weighted pairs.
+    // The feature-rows export rejects the same total from its
+    // allocation-free plan scan (entries 6000 * 7 stay under the
+    // feature cap, so the work budget is the rejecting check).
+    let error = compute_rolling_features_window(&timestamps, &values, "trailing_count", 6_000, 1)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        SeriesError::TooMuchWork {
+            operation: "rolling_features_window_series",
+            work: 18_003_000,
+            limit: 16_000_000,
+        }
+    );
+    // EWMA std counted work is n * (n + 1) = 36,006,000 units.
     let error = compute_ewma_std(&timestamps, &values, "alpha", 0.3, true).unwrap_err();
     assert_eq!(
         error,
@@ -4378,5 +4391,86 @@ fn ewma_std_matches_pandas_bias_corrected_values() {
                 parameter,
             })
         );
+    }
+}
+
+#[test]
+fn ewma_std_near_alpha_one_stays_accurate_under_both_adjust_rules() {
+    // Regression for the bias-correction cancellation at alpha -> 1:
+    // the direct `1 - sum w^2` denominator rounds to zero at
+    // alpha = 0.9999999999999999 (adjust = true) and loses roughly
+    // eps/beta of its value at alpha = 0.999999999999, while pandas
+    // `ewm(...).std()` stays finite and accurate there. Expected
+    // values are pandas' output for this series (first NaN -> 0.0);
+    // the West recurrence must match well inside the 1e-8 relative
+    // tolerance (asserted here at 1e-9 absolute on values ~7).
+    let timestamps = [0_i64, 1_000, 2_000, 3_000, 4_000, 5_000];
+    let values = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    let cases: [(f64, bool, [f64; 6]); 4] = [
+        (
+            0.999_999_999_999,
+            true,
+            [
+                0.0,
+                7.071_067_811_865_475_5,
+                7.071_067_811_879_619,
+                7.071_067_811_879_619,
+                7.071_067_811_879_616,
+                7.071_067_811_879_616,
+            ],
+        ),
+        (
+            0.999_999_999_999,
+            false,
+            [
+                0.0,
+                7.071_067_811_861_94,
+                7.071_067_811_872_547,
+                7.071_067_811_872_547,
+                7.071_067_811_872_55,
+                7.071_067_811_872_55,
+            ],
+        ),
+        (
+            0.999_999_999_999_999_9,
+            true,
+            [
+                0.0,
+                7.071_067_811_865_475_5,
+                7.071_067_811_865_477,
+                7.071_067_811_865_48,
+                7.071_067_811_865_481,
+                7.071_067_811_865_483,
+            ],
+        ),
+        (
+            0.999_999_999_999_999_9,
+            false,
+            [
+                0.0,
+                7.071_067_811_865_475_5,
+                7.071_067_811_865_475_5,
+                7.071_067_811_865_479,
+                7.071_067_811_865_479,
+                7.071_067_811_865_481,
+            ],
+        ),
+    ];
+    for (alpha, adjust, expected) in cases {
+        let actual = compute_ewma_std(&timestamps, &values, "alpha", alpha, adjust)
+            .unwrap_or_else(|error| panic!("alpha={alpha} adjust={adjust}: {error:?}"));
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "alpha={alpha} adjust={adjust}"
+        );
+        for (index, (&actual_value, &expected_value)) in
+            actual.iter().zip(expected.iter()).enumerate()
+        {
+            assert!(
+                (actual_value - expected_value).abs() < 1e-9,
+                "alpha={alpha} adjust={adjust} index={index}: {actual_value} vs {expected_value}"
+            );
+        }
     }
 }

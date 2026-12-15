@@ -86,9 +86,11 @@
 //!   transform above 1,024 samples, direct DFT at/below), every
 //!   rolling export (the §7 trailing-time exports and the §10.7
 //!   count-window exports) capped at `MAX_ROLLING_WINDOW_SAMPLES`
-//!   total window samples from an `O(n)` pre-scan, the EWMA
-//!   standard deviation at `MAX_EWMA_STD_VISITS` weighted pair
-//!   visits, ACF/PACF autocovariances direct
+//!   total window samples from an allocation-free `O(n)` pre-scan,
+//!   the EWMA standard deviation under the retained
+//!   `MAX_EWMA_STD_VISITS` admission ceiling (`n * (n + 1)`
+//!   counted work units; the recurrence itself is one pass),
+//!   ACF/PACF autocovariances direct
 //!   up to `MAX_AUTOCORRELATION_PAIR_VISITS` pair visits and
 //!   FFT-based (`O(n log n)`, `n <= MAX_FFT_POINTS`) above it, PACF
 //!   Levinson-Durbin at `MAX_PACF_LEVINSON_VISITS` coefficient

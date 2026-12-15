@@ -700,7 +700,9 @@ pub fn rolling_features_series(
 /// NaN-padded, so reconstruct emitted anchors by applying the same
 /// nominal/clip/minimum rule. The trailing-time
 /// `rolling_mean_series` stays the default. Work budget: emitted
-/// window samples over 16,000,000 (`TooMuchWork`, checked first).
+/// window samples over 16,000,000 (`TooMuchWork`, from an
+/// allocation-free pre-scan checked before allocating or
+/// evaluating any window).
 /// Python reference: pandas `rolling(window, min_periods,
 /// center=...)` means (forward is the reversed trailing rolling),
 /// NaN edges dropped the same way.
@@ -824,10 +826,15 @@ pub fn ewma_series(
 /// deviation, `sqrt(var_pop / (1 - sum w^2))` around the EWMA mean
 /// with the matching adjust weights — a sample-style estimator,
 /// unlike the population (`ddof=0`) count-window standard
-/// deviations. The first output is `0.0` where pandas reports NaN
-/// (one effective sample); constant series yield all zeros. Work
-/// budget: `n * (n + 1)` pair visits over 16,000,000
-/// (`TooMuchWork`, checked before any statistic runs).
+/// deviations. Evaluated by a one-pass incremental (West)
+/// recurrence, so the bias correction stays accurate as
+/// `alpha -> 1` under both adjust rules (the direct
+/// `1 - sum w^2` denominator cancels there). The first output is
+/// `0.0` where pandas reports NaN (one effective sample);
+/// constant series yield all zeros. Work budget: the retained
+/// admission ceiling `n * (n + 1)` over 16,000,000
+/// (`TooMuchWork`, checked before the scaled copy or any
+/// statistic runs).
 ///
 /// # Errors
 ///

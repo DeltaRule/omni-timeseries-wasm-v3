@@ -358,7 +358,7 @@ the budget still caps the path that replaces it:
 | `dominant_fft_series` | input samples `n` | 1,000,000 (`MAX_FFT_POINTS`) |
 | `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` | `sum_i window_size_i` over all anchors | 16,000,000 (`MAX_ROLLING_WINDOW_SAMPLES`) |
 | `rolling_mean_window_series` / `rolling_std_window_series` / `rolling_features_window_series` (§10.7) | `sum` of emitted clipped window sizes | 16,000,000 (`MAX_ROLLING_WINDOW_SAMPLES`, shared) |
-| `ewma_std_series` (§10.7) | `n * (n + 1)` weighted pair visits (two passes) | 16,000,000 (`MAX_EWMA_STD_VISITS`) |
+| `ewma_std_series` (§10.7) | `n * (n + 1)` counted work units (retained admission ceiling; evaluation is one West pass) | 16,000,000 (`MAX_EWMA_STD_VISITS`) |
 | `autocorrelation_series` (direct sums) | direct pair visits `sum_{k=0..max_lag} (n-k)` (lag-0 denominator pass included) | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`); above it, FFT autocovariances for `n <= MAX_FFT_POINTS`, else `TooMuchWork` |
 | `partial_autocorrelation_series` (gamma sums) | direct pair visits `sum_{k=0..max_lag} (n-k)` | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`); FFT selection as ACF |
 | `partial_autocorrelation_series` (Levinson-Durbin) | `max_lag * (max_lag - 1)` coefficient visits | 40,000,000 (`MAX_PACF_LEVINSON_VISITS`) |
@@ -1305,9 +1305,12 @@ the rows are capped at `MAX_FEATURE_ENTRIES` before allocating.
 strictly later, §10.2); centred/forward rows read future samples
 relative to the anchor and leak if paired with the anchor as
 target. **Work:** the emitted window samples are summed over all
-anchors in an `O(n)` scan and budgeted at
-`MAX_ROLLING_WINDOW_SAMPLES` (shared with §7, §9) before any
-window is evaluated; an overflowing window sum errors atomically.
+anchors in an allocation-free `O(n)` plan scan (emitted count
+and total samples only) and budgeted at
+`MAX_ROLLING_WINDOW_SAMPLES` (shared with §7, §9) — feature rows
+first against `MAX_FEATURE_ENTRIES` — before any range is
+iterated, any output allocated, or any window evaluated; an
+overflowing window sum errors atomically.
 
 **EWMA** (`ewma_series`, `ewma_std_series`; `mode`, `parameter`,
 `adjust`). One output per observation, in observation order.
@@ -1348,10 +1351,24 @@ pandas reports NaN, and `alpha = 1` errors
 constant series still yields all zeros. Computation runs on the
 shift/scale-normalised series (as the population moments do) and
 rescales, so centred squares cannot overflow for ordinary
-extremes. Work is the direct two-pass weighted evaluation,
-`n·(n+1)` pair visits budgeted at `MAX_EWMA_STD_VISITS` (§9)
-before any statistic runs. EWMA defines no finite window slice,
-so there are no EWMA feature rows (§10.2).
+extremes. Evaluation is West's one-pass incremental recurrence
+(mean, weighted sum of squared deviations, and a positively
+recursed bias-correction denominator — `D_t = 2βW_{t−1} +
+β²D_{t−1}` with `var_t = S_tW_t/D_t` under `adjust = true`;
+`D_t = β²D_{t−1} + 2αβ` with `var_t = S_t/D_t` under
+`adjust = false`, where `β = 1−α`), never the direct
+`1 − Σ_j w_j²` subtraction: as `α → 1` the numerator and
+denominator above are both proportional to `β` and their ratio
+stays accurate, whereas the direct denominator rounds to `0` at
+`α = 0.9999999999999999` (`adjust = true`) and loses roughly
+`eps/β` of its value at `α = 0.999999999999` (a native regression
+test pins pandas agreement at both alphas under both adjust
+rules). Work is one pass over the samples; the `n·(n+1)`
+admission ceiling at `MAX_EWMA_STD_VISITS` (§9, the former
+direct evaluation's visit count) is retained unchanged and
+checked before the scaled copy is allocated or any statistic
+runs. EWMA defines no finite window slice, so there are no
+EWMA feature rows (§10.2).
 
 **Verification.** Golden cases on AirPassengers, Mauna Loa CO2,
 sunspots, and the irregular `synthetic_seeded` series (count
@@ -1367,7 +1384,8 @@ center=...)` aggregates (forward via the reversed series) with
 normalised-weight formulas for EWMA. All at the global 1e-8
 native / 1e-6 WASM tolerances. Unit/WASM tests pin the emission
 tables, even-window centred alignment, `alpha`/`span`/`halflife`
-conversions, both adjust rules, invalid shapes, and both work
+conversions, both adjust rules, near-`alpha = 1` EWMA-std
+accuracy under both adjust rules, invalid shapes, and both work
 budgets.
 
 ## 11. Research note: deviations from pandas / statsmodels

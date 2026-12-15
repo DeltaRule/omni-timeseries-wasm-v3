@@ -52,13 +52,16 @@ pub(crate) const FFT_DIRECT_MAX_POINTS: usize = 1_024;
 /// (`TooMuchWork`) *before* any window statistic is evaluated.
 pub(crate) const MAX_ROLLING_WINDOW_SAMPLES: usize = 16_000_000;
 
-/// Upper bound on weighted pair visits by one `ewma_std_series`
-/// call, i.e. `n * (n + 1)`: the direct weighted mean/variance at
-/// sample `t` visits the `t + 1` samples up to `t`, in two passes
-/// (mean, then centred squares), so the total is
-/// `2 * sum_t (t + 1) = n * (n + 1)`. The EWMA mean is a linear
-/// recurrence and needs no budget. Checked (`TooMuchWork`) before
-/// any weighted statistic is evaluated.
+/// Admission ceiling for one `ewma_std_series` call, counted as
+/// `n * (n + 1)` work units: the pair-visit count of the former
+/// direct two-pass weighted evaluation (`2 * sum_t (t + 1)`).
+/// The deviation now evaluates by West's one-pass incremental
+/// recurrence, but the ceiling formula and value are retained
+/// unchanged (conservatively, so over-budget inputs error
+/// exactly as before, capping `n` at about 3,999). The EWMA mean
+/// is a linear recurrence and needs no budget. Checked
+/// (`TooMuchWork`) before the scaled copy is allocated or any
+/// weighted statistic is evaluated.
 pub(crate) const MAX_EWMA_STD_VISITS: usize = 16_000_000;
 
 /// Upper bound on pairwise point visits by one `mutual_info`

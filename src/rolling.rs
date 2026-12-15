@@ -66,12 +66,22 @@ fn clipped_count_range(
     )
 }
 
+/// Allocation-free count-window plan: how many anchors emit, the
+/// total emitted sample count (the work-budget quantity), and the
+/// validated `usize` window shape the range iterator reuses.
+#[derive(Debug, Clone, Copy)]
+struct CountWindowPlan {
+    emitted: usize,
+    total_samples: u128,
+    window: usize,
+    min_periods: usize,
+}
+
 /// Validate the count-window shape (`window >= 1`,
 /// `1 <= min_periods <= window`, and `min_periods <= n` so at least
-/// one anchor can ever emit) and return the emitted windows: one
-/// clipped `[lo, hi)` range per anchor whose clipped sample count
-/// is at least `min_periods`, in anchor order, plus their total
-/// sample count (the work-budget quantity).
+/// one anchor can ever emit) and return its plan in one
+/// allocation-free scan: the count of anchors whose clipped sample
+/// count is at least `min_periods`, plus their total sample count.
 ///
 /// Boundary rule (§10.7): anchors whose clipped window holds fewer
 /// than `min_periods` samples are *omitted* — never emitted as NaN
@@ -82,12 +92,18 @@ fn clipped_count_range(
 /// edge anchors, and the final `window - 1` forward anchors drop
 /// out. `window > n` is allowed with `min_periods <= n`: every
 /// emitted window is then the clipped range.
-fn emitted_count_windows(
+///
+/// Callers run the work-budget check (and, for feature rows, the
+/// entry-cap check) on this plan *before* iterating ranges with
+/// [`EmittedCountWindows`] or allocating the output, so an
+/// over-budget request fails with `TooMuchWork`/`TooManyFeatures`
+/// without any `O(n)` range allocation having happened.
+fn count_window_plan(
     n: usize,
     kind: RollingKind,
     window: u32,
     min_periods: u32,
-) -> Result<(Vec<(usize, usize)>, u128), SeriesError> {
+) -> Result<CountWindowPlan, SeriesError> {
     if window == 0 || min_periods == 0 || min_periods > window {
         return Err(SeriesError::InvalidRollingCount {
             window,
@@ -102,29 +118,76 @@ fn emitted_count_windows(
             actual: n,
         });
     }
-    let mut ranges = Vec::new();
+    let mut emitted: usize = 0;
     let mut total: u128 = 0;
     for anchor in 0..n {
         let (lo, hi) = clipped_count_range(kind, anchor, n, window_usize);
         let size = hi - lo;
         if size >= min_usize {
-            ranges.push((lo, hi));
+            emitted += 1;
             total += size as u128;
         }
     }
-    Ok((ranges, total))
+    Ok(CountWindowPlan {
+        emitted,
+        total_samples: total,
+        window: window_usize,
+        min_periods: min_usize,
+    })
+}
+
+/// Allocation-free iterator over the emitted clipped `[lo, hi)`
+/// ranges of a validated [`CountWindowPlan`], in anchor order.
+/// Constructed only after the caller has run its budget checks on
+/// the plan, so iterating (and the output allocation it feeds)
+/// never precedes a `TooMuchWork`/`TooManyFeatures` rejection.
+struct EmittedCountWindows {
+    kind: RollingKind,
+    n: usize,
+    window: usize,
+    min_periods: usize,
+    anchor: usize,
+}
+
+impl EmittedCountWindows {
+    fn new(kind: RollingKind, n: usize, plan: &CountWindowPlan) -> Self {
+        Self {
+            kind,
+            n,
+            window: plan.window,
+            min_periods: plan.min_periods,
+            anchor: 0,
+        }
+    }
+}
+
+impl Iterator for EmittedCountWindows {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.anchor < self.n {
+            let anchor = self.anchor;
+            self.anchor += 1;
+            let (lo, hi) = clipped_count_range(self.kind, anchor, self.n, self.window);
+            if hi - lo >= self.min_periods {
+                return Some((lo, hi));
+            }
+        }
+        None
+    }
 }
 
 /// Count-based rolling mean: one mean per *emitted* anchor (see
-/// [`emitted_count_windows`] for the emission/boundary rule), over
+/// [`count_window_plan`] for the emission/boundary rule), over
 /// the clipped observation-count window of the requested `kind`.
 /// Windows count observations, never milliseconds, so irregular
 /// spacing (including across large gaps) changes nothing. Each
 /// window is aggregated purely from its own samples (sequential
 /// sum, no sliding subtraction), so an overflowing window sum
 /// errors the whole call. Work budget: the emitted total window
-/// samples, checked against `MAX_ROLLING_WINDOW_SAMPLES` before any
-/// window is summed.
+/// samples, from the allocation-free plan scan, checked against
+/// `MAX_ROLLING_WINDOW_SAMPLES` before any window is summed or the
+/// output is allocated.
 pub(crate) fn compute_rolling_mean_window(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -134,14 +197,14 @@ pub(crate) fn compute_rolling_mean_window(
 ) -> Result<Vec<f64>, SeriesError> {
     validate_series(timestamps_ms, values)?;
     let kind = parse_rolling_kind(kind)?;
-    let (ranges, total) = emitted_count_windows(values.len(), kind, window, min_periods)?;
+    let plan = count_window_plan(values.len(), kind, window, min_periods)?;
     checked_work(
         "rolling_mean_window_series",
-        total,
+        plan.total_samples,
         MAX_ROLLING_WINDOW_SAMPLES,
     )?;
-    let mut output = Vec::with_capacity(ranges.len());
-    for &(lo, hi) in &ranges {
+    let mut output = Vec::with_capacity(plan.emitted);
+    for (lo, hi) in EmittedCountWindows::new(kind, values.len(), &plan) {
         let window_values = values.get(lo..hi).ok_or(SeriesError::ArithmeticOverflow)?;
         let sum: f64 = window_values.iter().sum();
         output.push(mean_from_sum(sum, window_values.len())?);
@@ -162,14 +225,14 @@ pub(crate) fn compute_rolling_std_window(
 ) -> Result<Vec<f64>, SeriesError> {
     validate_series(timestamps_ms, values)?;
     let kind = parse_rolling_kind(kind)?;
-    let (ranges, total) = emitted_count_windows(values.len(), kind, window, min_periods)?;
+    let plan = count_window_plan(values.len(), kind, window, min_periods)?;
     checked_work(
         "rolling_std_window_series",
-        total,
+        plan.total_samples,
         MAX_ROLLING_WINDOW_SAMPLES,
     )?;
-    let mut output = Vec::with_capacity(ranges.len());
-    for &(lo, hi) in &ranges {
+    let mut output = Vec::with_capacity(plan.emitted);
+    for (lo, hi) in EmittedCountWindows::new(kind, values.len(), &plan) {
         let window_values = values.get(lo..hi).ok_or(SeriesError::ArithmeticOverflow)?;
         let params = window_centred_params(window_values)?;
         let (std, _) = rolling_window_std_and_autocorrelation(window_values, &params)?;
@@ -204,15 +267,15 @@ pub(crate) fn compute_rolling_features_window(
 ) -> Result<Vec<f64>, SeriesError> {
     validate_series(timestamps_ms, values)?;
     let kind = parse_rolling_kind(kind)?;
-    let (ranges, total) = emitted_count_windows(values.len(), kind, window, min_periods)?;
-    let entries = checked_feature_entries(ranges.len(), 7)?;
+    let plan = count_window_plan(values.len(), kind, window, min_periods)?;
+    let entries = checked_feature_entries(plan.emitted, 7)?;
     checked_work(
         "rolling_features_window_series",
-        total,
+        plan.total_samples,
         MAX_ROLLING_WINDOW_SAMPLES,
     )?;
     let mut output = Vec::with_capacity(entries);
-    for &(lo, hi) in &ranges {
+    for (lo, hi) in EmittedCountWindows::new(kind, values.len(), &plan) {
         let window_timestamps = timestamps_ms
             .get(lo..hi)
             .ok_or(SeriesError::ArithmeticOverflow)?;
@@ -285,8 +348,11 @@ pub(crate) fn compute_ewma(
     ewma_mean_values(values, alpha, adjust)
 }
 
-/// EWMA mean of already-validated finite values (shared by the
-/// mean export and the scaled deviation computation).
+/// EWMA mean of already-validated finite values. Used by the mean
+/// export only: `compute_ewma_std` maintains its own mean state on
+/// the shift/scale-normalised series alongside its weighted
+/// sum-of-squares and bias-correction recurrences (below), because
+/// it needs the previous mean at every step.
 fn ewma_mean_values(values: &[f64], alpha: f64, adjust: bool) -> Result<Vec<f64>, SeriesError> {
     let mut output = Vec::with_capacity(values.len());
     let mut current = *values.first().ok_or(SeriesError::EmptyInput)?;
@@ -304,66 +370,6 @@ fn ewma_mean_values(values: &[f64], alpha: f64, adjust: bool) -> Result<Vec<f64>
         output.push(current);
     }
     Ok(output)
-}
-
-/// Backward EWMA weight iterator for the deviation computation:
-/// yields `(index, weight)` for `j = t, t-1, .., 0` at anchor `t`
-/// (callers use `t >= 1`). For `adjust = true` the weights are the
-/// *unnormalised* `(1-alpha)^(t-j)` (the caller divides by their
-/// sum); for `adjust = false` they are the normalised weights of
-/// the recursive mean — `alpha * (1-alpha)^(t-j)` for `j >= 1` and
-/// `(1-alpha)^t` for `j = 0` — generated backwards so no `powf` is
-/// needed and old weights simply underflow to `0.0` exactly as the
-/// direct formula's would.
-struct EwmaWeights {
-    next_index: usize,
-    weight: f64,
-    weight_at_one: f64,
-    alpha: f64,
-    decay: f64,
-    adjust: bool,
-    finished: bool,
-}
-
-impl EwmaWeights {
-    fn new(anchor: usize, alpha: f64, adjust: bool) -> Self {
-        Self {
-            next_index: anchor,
-            weight: if adjust { 1.0 } else { alpha },
-            weight_at_one: 0.0,
-            alpha,
-            decay: 1.0 - alpha,
-            adjust,
-            finished: false,
-        }
-    }
-}
-
-impl Iterator for EwmaWeights {
-    type Item = (usize, f64);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.finished {
-            return None;
-        }
-        if self.next_index == 0 {
-            self.finished = true;
-            let weight = if self.adjust {
-                self.weight
-            } else {
-                self.weight_at_one * self.decay / self.alpha
-            };
-            return Some((0, weight));
-        }
-        let index = self.next_index;
-        let weight = self.weight;
-        if index == 1 {
-            self.weight_at_one = weight;
-        }
-        self.next_index -= 1;
-        self.weight = weight * self.decay;
-        Some((index, weight))
-    }
 }
 
 /// Exponentially-weighted standard deviation (pandas
@@ -385,9 +391,38 @@ impl Iterator for EwmaWeights {
 /// Computed on the shift/scale-normalised series (as the
 /// population moments are) so centred squares cannot overflow for
 /// ordinary extremes; the result is rescaled and finite-checked.
-/// Direct evaluation visits every prefix sample twice (mean, then
-/// centred squares) per anchor: work `n * (n + 1)` pair visits,
-/// budgeted at `MAX_EWMA_STD_VISITS` before any statistic runs.
+///
+/// Evaluation is West's one-pass incremental weighted recurrence
+/// (beta = `1 - alpha`, `d_t = x_t - mu_{t-1}`), never the direct
+/// `1 - sum_j w_j^2` subtraction:
+///
+/// * `adjust = true` (unnormalised weights `u_j = beta^(t-j)`,
+///   `W_t = sum_j u_j`, `S_t = sum_j u_j (x_j - mu_t)^2`,
+///   `D_t = W_t^2 - sum_j u_j^2`): `W_t = 1 + beta * W_{t-1}`,
+///   `S_t = beta * S_{t-1} + (beta * W_{t-1} / W_t) * d_t^2`,
+///   `D_t = 2 * beta * W_{t-1} + beta^2 * D_{t-1}`,
+///   `mu_t = mu_{t-1} + d_t / W_t`, and
+///   `var_t = S_t * W_t / D_t` (= `var_pop_t / (1 - sum w_j^2)`).
+/// * `adjust = false` (normalised weights, `S_t` their weighted
+///   sum of squared deviations, `D_t = 1 - sum_j w_j^2`):
+///   `S_t = beta * S_{t-1} + alpha * beta * d_t^2`,
+///   `D_t = beta^2 * D_{t-1} + 2 * alpha * beta`,
+///   `mu_t = mu_{t-1} + alpha * d_t`, and `var_t = S_t / D_t`.
+///
+/// Every update is a sum of non-negative terms, so as
+/// `alpha -> 1` (`beta -> 0`) the quantities that cancel in the
+/// direct formula (`S_t` and `D_t` are both proportional to
+/// `beta` there, and their ratio is the variance) keep full
+/// relative accuracy instead of rounding `1 - sum_j w_j^2` to
+/// zero (`alpha = 0.9999999999999999`, `adjust = true`) or losing
+/// roughly `eps / beta` of it (`alpha = 0.999999999999`).
+///
+/// Work: one pass over the samples. The §9 admission ceiling is
+/// nevertheless retained unchanged — counted work
+/// `n * (n + 1) <= MAX_EWMA_STD_VISITS`, the former direct
+/// evaluation's pair-visit count, kept so over-budget inputs
+/// error exactly as before — and is checked before the scaled
+/// copy is allocated or any statistic runs.
 pub(crate) fn compute_ewma_std(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -406,40 +441,38 @@ pub(crate) fn compute_ewma_std(
     }
     let mut output = Vec::with_capacity(n);
     output.push(0.0);
-    for anchor in 1..n {
-        // Pass 1: weight sum (adjust only; the adjust=false weights
-        // are already normalised) and the direct weighted mean, so
-        // the centred squares below are taken around the very mean
-        // the same weights imply.
-        let mut weight_sum = 0.0_f64;
-        let mut weighted_sum = 0.0_f64;
-        for (index, weight) in EwmaWeights::new(anchor, alpha, adjust) {
-            weight_sum += weight;
-            weighted_sum += weight * scaled[index];
-        }
-        if !weight_sum.is_finite() || weight_sum <= 0.0 {
-            return Err(SeriesError::NonFiniteResult);
-        }
-        let mean = finite_checked(weighted_sum / weight_sum)?;
-        let mut variance_pop = 0.0_f64;
-        let mut squared_weight_sum = 0.0_f64;
-        for (index, weight) in EwmaWeights::new(anchor, alpha, adjust) {
-            let normalised = finite_checked(weight / weight_sum)?;
-            let centred = finite_checked(scaled[index] - mean)?;
-            variance_pop += normalised * centred * centred;
-            squared_weight_sum += normalised * normalised;
-        }
-        if !variance_pop.is_finite() || !squared_weight_sum.is_finite() {
-            return Err(SeriesError::NonFiniteResult);
-        }
-        let denominator = 1.0 - squared_weight_sum;
-        if denominator <= 0.0 {
-            return Err(SeriesError::NonFiniteResult);
-        }
-        let variance = finite_checked(variance_pop / denominator)?;
-        if variance < 0.0 {
-            return Err(SeriesError::NonFiniteResult);
-        }
+    let decay = 1.0 - alpha;
+    let mut mean = *scaled.first().ok_or(SeriesError::EmptyInput)?;
+    // West state (see the doc comment): `weighted_ss` is `S_t`
+    // (unnormalised under `adjust = true`, normalised under
+    // `adjust = false`), `denominator` is `D_t`, and `weight_sum`
+    // is `W_t` under `adjust = true` (unused otherwise).
+    let mut weighted_ss = 0.0_f64;
+    let mut denominator = 0.0_f64;
+    let mut weight_sum = 1.0_f64;
+    for &value in &scaled[1..] {
+        let delta = finite_checked(value - mean)?;
+        let variance = if adjust {
+            let new_weight_sum = finite_checked(1.0 + decay * weight_sum)?;
+            weighted_ss = finite_checked(
+                decay * weighted_ss + (decay * weight_sum / new_weight_sum) * delta * delta,
+            )?;
+            denominator = finite_checked(2.0 * decay * weight_sum + decay * decay * denominator)?;
+            mean = finite_checked(mean + delta / new_weight_sum)?;
+            weight_sum = new_weight_sum;
+            if denominator <= 0.0 {
+                return Err(SeriesError::NonFiniteResult);
+            }
+            finite_checked(weighted_ss * weight_sum / denominator)?
+        } else {
+            weighted_ss = finite_checked(decay * weighted_ss + alpha * decay * delta * delta)?;
+            denominator = finite_checked(decay * decay * denominator + 2.0 * alpha * decay)?;
+            mean = finite_checked(mean + alpha * delta)?;
+            if denominator <= 0.0 {
+                return Err(SeriesError::NonFiniteResult);
+            }
+            finite_checked(weighted_ss / denominator)?
+        };
         output.push(finite_checked(scale * variance.sqrt())?);
     }
     Ok(output)

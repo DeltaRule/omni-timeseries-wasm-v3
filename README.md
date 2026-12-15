@@ -418,8 +418,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **312,770 bytes** (SHA-256
-`f36674629997587be1dce045887428e84746194aaed6d74c89aa18cb5e88fe93`; the
+`time_series_wasm_v3_bg.wasm` is **311,944 bytes** (SHA-256
+`766be2fd4f781dda748ad9136727ea00bc5b8875392cadc427599190457bb526`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -482,7 +482,7 @@ the export — split or downsample the series upstream and retry.
 | --- | --- | --- |
 | `dominant_fft_series` | `O(n log n)` Bluestein FFT above 1,024 samples (direct DFT at/below) | `n <= 1,000,000` (`MAX_FFT_POINTS`) |
 | `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` / `rolling_*_window_series` | `O(sum of window sizes)` | total (emitted, for count windows) window samples `<= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`, shared) |
-| `ewma_std_series` | `O(n^2)` direct weighted pairs (two passes) | `n * (n + 1) <= 16,000,000` (`MAX_EWMA_STD_VISITS`) |
+| `ewma_std_series` | `O(n)` West incremental recurrence | `n * (n + 1) <= 16,000,000` (`MAX_EWMA_STD_VISITS`, retained admission ceiling) |
 | `autocorrelation_series` / `partial_autocorrelation_series` | `O(n * lag)` direct autocovariances, `O(n log n)` FFT above the visit budget; PACF adds Levinson-Durbin `O(lag^2)` | direct pair visits `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, FFT path for `n <= 1,000,000`); Levinson visits `<= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`) |
 | `seasonal_decompose_series` | `O(trend_count * filter_len)` centred filter | filter visits `<= 40,000,000` (`MAX_SEASONAL_FILTER_VISITS`) |
 | `augmented_dickey_fuller_series` / `ar_forecast_series` | Householder QR `O(rows * params^2)` (+ AR prediction `O((rows + horizon) * order)`) | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap |
@@ -634,7 +634,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **312,770 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **311,944 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the

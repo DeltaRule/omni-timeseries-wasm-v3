@@ -93,6 +93,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (missing-data increment) | 4922 / 4995 | 98.54% | 73 |
 | Recorded baseline (missing-data precedence fix) | 4923 / 4996 | 98.54% | 73 |
 | Recorded baseline (count-window/EWMA rolling increment) | 5288 / 5364 | 98.58% | 76 |
+| Recorded baseline (EWMA-std West recurrence + count-window plan fix) | 5282 / 5357 | 98.6% | 75 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -105,10 +106,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (missing-data increment) | 5422 / 5866 | 92.43% | 444 |
 | Recorded baseline (missing-data precedence fix; regions unchanged) | 5422 / 5866 | 92.43% | 444 |
 | Recorded baseline (count-window/EWMA rolling increment) | 5816 / 6286 | 92.52% | 470 |
+| Recorded baseline (EWMA-std West recurrence + count-window plan fix) | 5817 / 6292 | 92.45% | 475 |
 
-Whole production files at the current (count-window/EWMA
-rolling) baseline: 6116 / 6241 lines (98.0%; whole-file
-regions 7400 / 7919, 93.45%). The earlier totals in the run tables above
+Whole production files at the current (EWMA-std West
+recurrence + count-window plan fix) baseline: 6110 / 6234 lines
+(98.01%; whole-file regions 7401 / 7925, 93.39%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -172,7 +174,29 @@ lines; 444 → 470 uncovered regions, the 26 new ones in
 once at its shifted home with columns unchanged; no previously
 triaged line or region changed coverage status.
 
-## Remaining uncovered non-test lines (76 lines, baseline ranges)
+### EWMA-std West recurrence / count-window plan re-record
+
+Replacing the direct two-pass EWMA-std evaluation (whose
+`1 - sum w^2` bias correction cancelled as `alpha -> 1` under
+`adjust = true`) with West's one-pass incremental recurrence,
+and the count windows' materialised range vector with an
+allocation-free plan scan followed by budget checks and only
+then range iteration, shrank the non-test total by 7 lines
+(5364 → 5357; covered 5288 → 5282) and grew regions by 6
+(6286 → 6292; covered 5816 → 5817). Uncovered lines went
+76 → 75: the three former EWMA-std guards are replaced by the
+two West denominator guards triaged below (the old
+weight-sum/variance-sum/negative-variance guards no longer
+exist). Uncovered regions went 470 → 475, all of the change in
+`src/rolling.rs` (26 → 31: the former direct-pass `?` edges are
+replaced by the West recurrence's, plus the plan/iterator
+conversions). The 14 `src/ffi.rs` spans at and after the EWMA
+wrappers shift by +7 (documentation edits in `src/ffi.rs`);
+`src/lib.rs` (cutoff 322 → 324) and `src/limits.rs` (cutoff
+140 → 143) shifted by documentation only. No other file's
+triaged line or region changed coverage status.
+
+## Remaining uncovered non-test lines (75 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
 once, rendered as `source:start` / `source:start-end`. Categories:
@@ -231,11 +255,10 @@ or panic).
 | src/forecast.rs:803 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
 | src/forecast.rs:1072 | AR `predict` history shorter than `p` | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
 
-| src/rolling.rs:421 | `compute_ewma_std` weight-sum guard | Defensive guard: the (scaled) weights are non-negative, at least the current sample's positive weight is present (`alpha < 1` is validated first), and every scaled value is in `[-1, 1]`, so the weight sum is finite and positive by construction. |
-| src/rolling.rs:433 | `compute_ewma_std` variance/squared-weight sum guard | Defensive safety net: normalised weights sum to 1 and centred squares are bounded on the scaled series, so both sums are finite by construction. |
-| src/rolling.rs:441 | `compute_ewma_std` negative-variance guard | Defensive guard: `variance_pop` is a sum of non-negative normalised-weight × square terms, so it cannot be negative; retained as the finite-output guard before the square root. |
+| src/rolling.rs:464 | `compute_ewma_std` adjust=true denominator guard | Defensive guard: `D_t = 2 beta W_{t-1} + beta^2 D_{t-1}` is a sum of non-negative terms whose first step is `2 beta > 0` (`0 < alpha < 1` is validated first, so `beta = 1 - alpha > 0` in `f64`), hence `D_t > 0` for every `t >= 1` by construction; retained so no division by zero can occur. |
+| src/rolling.rs:472 | `compute_ewma_std` adjust=false denominator guard | Same defensive guard: `D_t = beta^2 D_{t-1} + 2 alpha beta` is a sum of non-negative terms whose first step is `2 alpha beta > 0` for the validated `0 < alpha < 1`, hence `D_t > 0` for every `t >= 1` by construction. |
 
-## Remaining uncovered non-test regions (470 regions, baseline spans)
+## Remaining uncovered non-test regions (475 regions, baseline spans)
 
 Region spans are rendered `source:start_line:start_col-end_line:end_col`
 (the trailing `#kind` form never occurs in the recorded baseline:
@@ -268,8 +291,9 @@ exceeds `u32::MAX`. All are exercised under
 (The multi-series increment shifted `src/ffi.rs` lines by +4 from
 its import block; the missing-data increment shifted lines after
 `upsample_series_linear` by the three new wrappers and added their
-`.map_err(to_js_value)` edges; the tokens below are the current
-line numbers.)
+`.map_err(to_js_value)` edges; the EWMA-std West fix shifted
+lines at and after the EWMA wrappers by +7; the tokens below are
+the current line numbers.)
 
   src/error.rs:705:1-705:57, src/error.rs:706:5-706:49, src/error.rs:707:1-707:2
 
@@ -277,12 +301,12 @@ line numbers.)
   src/ffi.rs:131:38-131:49, src/ffi.rs:131:50-131:88, src/ffi.rs:167:89-167:90,
   src/ffi.rs:168:38-168:49, src/ffi.rs:168:50-168:88, src/ffi.rs:238:26-238:27,
   src/ffi.rs:277:26-277:27, src/ffi.rs:393:26-393:27, src/ffi.rs:421:86-421:87,
-  src/ffi.rs:549:30-549:31, src/ffi.rs:594:30-594:31, src/ffi.rs:871:84-871:85,
-  src/ffi.rs:919:93-919:94, src/ffi.rs:961:30-961:31, src/ffi.rs:993:30-993:31,
-  src/ffi.rs:1022:92-1022:93, src/ffi.rs:1058:30-1058:31, src/ffi.rs:1091:97-1091:98,
-  src/ffi.rs:1260:26-1260:27, src/ffi.rs:1292:94-1292:95, src/ffi.rs:1324:88-1324:89,
-  src/ffi.rs:1353:96-1353:97, src/ffi.rs:1396:26-1396:27, src/ffi.rs:1436:26-1436:27,
-  src/ffi.rs:1477:26-1477:27
+  src/ffi.rs:549:30-549:31, src/ffi.rs:594:30-594:31, src/ffi.rs:878:84-878:85,
+  src/ffi.rs:926:93-926:94, src/ffi.rs:968:30-968:31, src/ffi.rs:1000:30-1000:31,
+  src/ffi.rs:1029:92-1029:93, src/ffi.rs:1065:30-1065:31, src/ffi.rs:1098:97-1098:98,
+  src/ffi.rs:1267:26-1267:27, src/ffi.rs:1299:94-1299:95, src/ffi.rs:1331:88-1331:89,
+  src/ffi.rs:1360:96-1360:97, src/ffi.rs:1403:26-1403:27, src/ffi.rs:1443:26-1443:27,
+  src/ffi.rs:1484:26-1484:27
 
 ### Regions on already-uncovered guard lines
 
@@ -667,22 +691,26 @@ remaining spans are:
   src/missing.rs:716:56-716:57, src/missing.rs:718:89-718:90, src/missing.rs:722:60-722:61,
   src/missing.rs:726:60-726:61, src/missing.rs:736:68-736:69, src/missing.rs:748:18-748:19
 
-### Count-window/EWMA rolling increment edges (`src/rolling.rs`) (26)
+### Count-window/EWMA rolling increment edges (`src/rolling.rs`) (31)
 
-The 26 new uncovered regions, all in `src/rolling.rs`:
-src/rolling.rs:97:92-97:93, src/rolling.rs:98:94-98:95, src/rolling.rs:145:86-145:87, src/rolling.rs:170:6-170:7, src/rolling.rs:173:86-173:87, src/rolling.rs:175:86-175:87, src/rolling.rs:208:59-208:60, src/rolling.rs:213:6-213:7, src/rolling.rs:218:52-218:53, src/rolling.rs:219:86-219:87, src/rolling.rs:223:75-223:76, src/rolling.rs:228:48-228:49, src/rolling.rs:233:10-233:11, src/rolling.rs:292:69-292:70, src/rolling.rs:298:66-298:67, src/rolling.rs:299:81-299:82, src/rolling.rs:300:74-300:75, src/rolling.rs:302:60-302:61, src/rolling.rs:421:13-421:53, src/rolling.rs:423:61-423:62, src/rolling.rs:427:65-427:66, src/rolling.rs:428:63-428:64, src/rolling.rs:433:13-433:53, src/rolling.rs:439:66-439:67, src/rolling.rs:441:13-441:53, src/rolling.rs:443:60-443:61.
+The 31 uncovered regions in `src/rolling.rs` (26 from the
+count-window/EWMA increment, re-pointed and grown to 31 by the
+EWMA-std West / count-window plan fix):
+src/rolling.rs:113:92-113:93, src/rolling.rs:114:94-114:95, src/rolling.rs:208:86-208:87, src/rolling.rs:233:6-233:7, src/rolling.rs:236:86-236:87, src/rolling.rs:238:86-238:87, src/rolling.rs:271:59-271:60, src/rolling.rs:281:52-281:53, src/rolling.rs:282:86-282:87, src/rolling.rs:286:75-286:76, src/rolling.rs:291:48-291:49, src/rolling.rs:296:10-296:11, src/rolling.rs:358:69-358:70, src/rolling.rs:364:66-364:67, src/rolling.rs:365:81-365:82, src/rolling.rs:366:74-366:75, src/rolling.rs:368:60-368:61, src/rolling.rs:445:66-445:67, src/rolling.rs:454:49-454:50, src/rolling.rs:456:74-456:75, src/rolling.rs:459:14-459:15, src/rolling.rs:460:97-460:98, src/rolling.rs:461:65-461:66, src/rolling.rs:464:17-464:57, src/rolling.rs:466:67-466:68, src/rolling.rs:468:94-468:95, src/rolling.rs:469:92-469:93, src/rolling.rs:470:56-470:57, src/rolling.rs:472:17-472:57, src/rolling.rs:474:54-474:55, src/rolling.rs:476:60-476:61.
 They break down as: conversion/index `?` edges in
-`emitted_count_windows` and the window getters (the
+`count_window_plan` and the window getters (the
 `usize`/`i128` conversions of already-validated `u32` counts and
 the in-range slice lookups), the `finite_checked(...)?` edges of
-the EWMA recurrences and the direct weighted mean/variance passes
-(each operand is a convex combination or a bounded scaled term),
-and the three defensive guards already triaged at line level
-above (weight-sum, variance-sum, and negative-variance checks in
-`compute_ewma_std`, whose regions are the guard arms themselves).
-The shifted `src/error.rs` (+45), `src/validation.rs` (+107), and
-`src/ffi.rs` (+4/+167) spans keep their existing category homes
-above at their new line numbers, columns unchanged.
+the EWMA mean recurrence and of `compute_ewma_std`'s West
+recurrence (each operand is a convex combination or a bounded
+scaled term), and the two defensive denominator guards already
+triaged at line level above (`compute_ewma_std` under both
+adjust rules, whose regions are the guard arms themselves).
+The shifted spans from the original increment
+(`src/error.rs` (+45), `src/validation.rs` (+107), and
+`src/ffi.rs` (+4/+167, then +7 at the EWMA wrappers) keep their
+existing category homes above at their new line numbers,
+columns unchanged.
 
 ## Re-recording the baseline
 

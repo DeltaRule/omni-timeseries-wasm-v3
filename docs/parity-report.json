@@ -146,8 +146,8 @@
       "error_cases": 0,
       "export": "ewma_std_series",
       "float_comparisons": 1888,
-      "max_abs_error": 1.2789769243681803e-13,
-      "max_rel_error": 5.346902663309366e-14,
+      "max_abs_error": 1.2168044349891716e-13,
+      "max_rel_error": 5.3269515339686594e-14,
       "operation": "ewma_std",
       "success_cases": 8
     },

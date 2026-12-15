@@ -67,7 +67,7 @@ masking any material drift; case/comparison counts are exact.
 | `downsample` | `downsample_series` | 11 | 4 | 41 | 1.136868e-13 | 3.510121e-16 |
 | `epoch_to_iso` | `epoch_ms_to_iso_timestamp` | 1 | 0 | 0 | 0 | n/a |
 | `ewma` | `ewma_series` | 16 | 4 | 3776 | 2.273737e-13 | 8.299257e-16 |
-| `ewma_std` | `ewma_std_series` | 8 | 0 | 1888 | 1.278977e-13 | 5.346903e-14 |
+| `ewma_std` | `ewma_std_series` | 8 | 0 | 1888 | 1.216804e-13 | 5.326952e-14 |
 | `feature_selection` | `feature_selection_series` | 16 | 0 | 156 | 2.379128e-5 | 8.337431e-11 |
 | `forecast_ar` | `ar_forecast_series` | 2 | 2 | 54 | 1.080025e-11 | 3.003057e-14 |
 | `forecast_holt` | `holt_forecast_series` | 2 | 0 | 54 | 7.799281e-7 | 1.199856e-8 |
