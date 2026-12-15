@@ -191,10 +191,35 @@ def compress_ranges(lines: list[int]) -> list[list[int]]:
 
 
 def expand_ranges(ranges: list[list[int]]) -> set[int]:
-    """``[[start, end], ...]`` inclusive ranges -> the covered line set."""
+    """``[[start, end], ...]`` inclusive ranges -> the covered line set.
+
+    The ranges usually come from a baseline JSON document, so a
+    syntactically valid document with the wrong shape (a string where
+    a pair belongs, a reversed pair, a boolean) is malformed input:
+    fail with ``PythonCoverageFailure`` naming the shape, never a raw
+    ``ValueError``/``TypeError`` traceback from unpacking it.
+    """
+    if not isinstance(ranges, list):
+        raise PythonCoverageFailure(
+            f"malformed uncovered ranges {ranges!r}: "
+            "expected a list of [start, end] pairs"
+        )
     lines: set[int] = set()
-    for start, end in ranges:
-        lines.update(range(int(start), int(end) + 1))
+    for entry in ranges:
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 2
+            or not all(
+                isinstance(value, int) and not isinstance(value, bool)
+                for value in entry
+            )
+            or entry[0] > entry[1]
+        ):
+            raise PythonCoverageFailure(
+                f"malformed uncovered range {entry!r}: "
+                "expected a [start, end] pair of ints with start <= end"
+            )
+        lines.update(range(entry[0], entry[1] + 1))
     return lines
 
 
@@ -258,6 +283,11 @@ def summarize_coverage(report: dict, sources: tuple[str, ...] = PYTHON_SOURCES) 
     file entry) is malformed for this audit, never silently recorded
     as zero branches.
     """
+    if not isinstance(report, dict):
+        raise PythonCoverageFailure(
+            "coverage.py JSON report is malformed: expected a JSON object, "
+            f"got {type(report).__name__}"
+        )
     meta = report.get("meta")
     if isinstance(meta, dict) and meta.get("branch_coverage") is False:
         raise PythonCoverageFailure(
@@ -329,14 +359,72 @@ def summarize_coverage(report: dict, sources: tuple[str, ...] = PYTHON_SOURCES) 
     }
 
 
+def _files_by_source(document: dict, label: str) -> dict:
+    """The ``files`` object of a summary/baseline-shaped document.
+
+    Both documents arrive as parsed JSON, so valid JSON of the wrong
+    shape (a list instead of an object, ``files`` not an object) is
+    malformed input: fail with ``PythonCoverageFailure``, not an
+    ``AttributeError`` traceback. A missing ``files`` key still
+    records no sources, as before.
+    """
+    if not isinstance(document, dict):
+        raise PythonCoverageFailure(
+            f"malformed coverage {label}: expected a JSON object, "
+            f"got {type(document).__name__}"
+        )
+    files = document.get("files", {})
+    if not isinstance(files, dict):
+        raise PythonCoverageFailure(
+            f"malformed coverage {label}: 'files' must be an object"
+        )
+    return files
+
+
+def _item_by_source(files: dict, source: str, label: str) -> dict:
+    """The per-source entry (absent entry = no recorded ranges/arcs)."""
+    item = files.get(source, {})
+    if not isinstance(item, dict):
+        raise PythonCoverageFailure(
+            f"malformed coverage {label} for {source}: expected an object"
+        )
+    return item
+
+
+def _branch_arcs(value: object, source: str, label: str) -> set[tuple[int, int]]:
+    """``[[from, to], ...]`` branch arcs from a summary/baseline entry."""
+    if not isinstance(value, list):
+        raise PythonCoverageFailure(
+            f"malformed uncovered branches for {source} in {label}: "
+            "expected a list of [from, to] pairs"
+        )
+    arcs: set[tuple[int, int]] = set()
+    for entry in value:
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 2
+            or not all(
+                isinstance(endpoint, int) and not isinstance(endpoint, bool)
+                for endpoint in entry
+            )
+        ):
+            raise PythonCoverageFailure(
+                f"malformed uncovered branch {entry!r} for {source} in "
+                f"{label}: expected a [from, to] pair of ints"
+            )
+        arcs.add((entry[0], entry[1]))
+    return arcs
+
+
 def new_uncovered_lines(current: dict, baseline: dict) -> dict[str, list[int]]:
     """Per-source lines uncovered now but not recorded in ``baseline``."""
     fresh: dict[str, list[int]] = {}
-    current_files = current.get("files", {})
-    baseline_files = baseline.get("files", {})
-    for source, item in current_files.items():
+    current_files = _files_by_source(current, "summary")
+    baseline_files = _files_by_source(baseline, "baseline")
+    for source in current_files:
+        item = _item_by_source(current_files, source, "summary")
         current_lines = expand_ranges(item.get("uncovered_ranges", []))
-        baseline_item = baseline_files.get(source, {})
+        baseline_item = _item_by_source(baseline_files, source, "baseline")
         baseline_lines = expand_ranges(baseline_item.get("uncovered_ranges", []))
         newly = sorted(current_lines - baseline_lines)
         if newly:
@@ -353,17 +441,17 @@ def new_uncovered_branches(current: dict, baseline: dict) -> dict[str, list[list
     rather than silently grandfathering partial branches.
     """
     fresh: dict[str, list[list[int]]] = {}
-    current_files = current.get("files", {})
-    baseline_files = baseline.get("files", {})
-    for source, item in current_files.items():
-        current_branches = {
-            (int(start), int(end)) for start, end in item.get("uncovered_branches", [])
-        }
-        baseline_item = baseline_files.get(source, {})
-        baseline_branches = {
-            (int(start), int(end))
-            for start, end in baseline_item.get("uncovered_branches", [])
-        }
+    current_files = _files_by_source(current, "summary")
+    baseline_files = _files_by_source(baseline, "baseline")
+    for source in current_files:
+        item = _item_by_source(current_files, source, "summary")
+        current_branches = _branch_arcs(
+            item.get("uncovered_branches", []), source, "summary"
+        )
+        baseline_item = _item_by_source(baseline_files, source, "baseline")
+        baseline_branches = _branch_arcs(
+            baseline_item.get("uncovered_branches", []), source, "baseline"
+        )
         newly = sorted(current_branches - baseline_branches)
         if newly:
             fresh[source] = [list(pair) for pair in newly]
@@ -587,8 +675,16 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        fresh_lines = new_uncovered_lines(current, baseline)
-        fresh_branches = new_uncovered_branches(current, baseline)
+        try:
+            fresh_lines = new_uncovered_lines(current, baseline)
+            fresh_branches = new_uncovered_branches(current, baseline)
+        except PythonCoverageFailure as exc:
+            print(
+                "python coverage audit: FAILED: cannot compare against "
+                f"baseline {compare_path}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
         if fresh_lines or fresh_branches:
             sections: list[str] = []
             if fresh_lines:

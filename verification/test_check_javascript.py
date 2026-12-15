@@ -97,7 +97,14 @@ def test_no_arguments_checks_every_shipped_js_file_and_runs_demo_tests():
     # demo/web-glue-harness.mjs, examples/node_placeholder.cjs, and
     # the checker itself.
     assert int(checked.group(1)) >= 6, combined
-    assert "# pass 10" in combined
+    # Lower bound only, like the file count above: the demo suite grew
+    # from 10 to 16 tests when dataset-parsing cases were added, and
+    # the previous exact "# pass 10" pin then failed on main for
+    # adding a test. The count must stay at least the original 10 so
+    # a silently dropped demo test still fails here.
+    passed = re.search(r"# pass (\d+)", combined)
+    assert passed, combined
+    assert int(passed.group(1)) >= 10, combined
     assert "# fail 0" in combined
 
 

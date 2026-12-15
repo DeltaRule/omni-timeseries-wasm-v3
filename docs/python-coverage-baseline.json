@@ -68,15 +68,15 @@
     },
     "verification/coverage_audit.py": {
       "statements": {
-        "total": 220,
-        "covered": 220,
+        "total": 240,
+        "covered": 240,
         "uncovered": 0,
         "percent": 100.0
       },
       "uncovered_ranges": [],
       "branches": {
-        "total": 72,
-        "covered": 72,
+        "total": 86,
+        "covered": 86,
         "uncovered": 0,
         "percent": 100.0
       },
@@ -85,14 +85,14 @@
   },
   "overall": {
     "statements": {
-      "total": 940,
-      "covered": 940,
+      "total": 960,
+      "covered": 960,
       "uncovered": 0,
       "percent": 100.0
     },
     "branches": {
-      "total": 274,
-      "covered": 274,
+      "total": 288,
+      "covered": 288,
       "uncovered": 0,
       "percent": 100.0
     }

@@ -130,6 +130,62 @@ def test_new_uncovered_lines_detects_only_unrecorded_lines():
     assert audit.new_uncovered_lines(baseline, baseline) == []
 
 
+@pytest.mark.parametrize(
+    "ranges",
+    [
+        None,
+        {"1": [1, 2]},
+        "1-3",
+        [1],
+        [None],
+        [[1]],
+        [[1, 2, 3]],
+        [["1", 2]],
+        [[1.5, 2]],
+        [[True, 2]],
+        [[5, 2]],
+    ],
+)
+def test_expand_ranges_rejects_malformed_ranges(ranges):
+    # Valid JSON of the wrong shape must fail as CoverageFailure,
+    # not as a raw ValueError/TypeError traceback.
+    with pytest.raises(audit.CoverageFailure, match="malformed"):
+        audit.expand_ranges(ranges)
+
+
+@pytest.mark.parametrize(
+    "current,baseline",
+    [
+        ([], {"files": {}}),
+        ({"files": {}}, []),
+        ({"files": {}}, None),
+        ({"files": []}, {"files": {}}),
+        ({"files": {}}, {"files": []}),
+        ({"files": {"src/lib.rs": []}}, {"files": {}}),
+        ({"files": {"src/lib.rs": {}}}, {"files": {"src/lib.rs": []}}),
+        (
+            {"files": {"src/lib.rs": {"uncovered_ranges_non_test": [["a", "b"]]}}},
+            {"files": {}},
+        ),
+        (
+            {"files": {"src/lib.rs": {"uncovered_ranges_non_test": [[1, 2]]}}},
+            {"files": {"src/lib.rs": {"uncovered_ranges_non_test": [[2, 1]]}}},
+        ),
+    ],
+)
+def test_new_uncovered_lines_rejects_malformed_documents(current, baseline):
+    with pytest.raises(audit.CoverageFailure, match="malformed"):
+        audit.new_uncovered_lines(current, baseline)
+
+
+def test_new_uncovered_lines_missing_keys_record_no_ranges():
+    # Absent per-source entries / range keys keep the previous
+    # semantics: nothing recorded, so nothing is newly uncovered
+    # from an empty current summary.
+    assert audit.new_uncovered_lines({"files": {"src/lib.rs": {}}}, {}) == []
+    assert audit.new_uncovered_lines({}, {"files": {"src/lib.rs": []}}) == []
+
+
 def test_baseline_is_internally_consistent_and_matches_sources():
     assert BASELINE["schema_version"] == 2
     assert BASELINE["source"] == "src/*.rs (non-test modules)"
@@ -346,6 +402,51 @@ def test_test_binary_parsing():
         audit._test_binary("nothing here\n")
 
 
+def test_test_binary_skips_non_object_json_lines():
+    # Cargo lines that are valid JSON but not message objects (bare
+    # scalars/lists from interleaved output), compiler-artifact
+    # messages with a non-object/missing profile, and one with no
+    # executable are all skipped -- never an AttributeError -- and
+    # the real test artifact still wins.
+    stdout = "\n".join(
+        [
+            "123",
+            '"just a string"',
+            "null",
+            "[]",
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "executable": "/bin/no-profile",
+                }
+            ),
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "executable": "/bin/list-profile",
+                    "profile": [],
+                }
+            ),
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "profile": {"test": True},
+                }
+            ),
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "executable": "/bin/testbin",
+                    "profile": {"test": True},
+                }
+            ),
+        ]
+    )
+    assert audit._test_binary(stdout) == "/bin/testbin"
+    with pytest.raises(audit.CoverageFailure, match="no test executable"):
+        audit._test_binary('123\n"text"\nnull\n[]\n')
+
+
 def _fake_repo(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
     (root / "src").mkdir(parents=True)
@@ -556,6 +657,29 @@ def test_main_json_out_and_compare_paths(monkeypatch, tmp_path, capsys):
     _set_main_argv(monkeypatch, "--root", str(tmp_path), "--compare", str(baseline))
     assert audit.main() == 0
     assert "no newly uncovered" in capsys.readouterr().out
+
+
+def test_main_compare_rejects_malformed_baseline_shapes(monkeypatch, tmp_path, capsys):
+    # A baseline that is valid JSON of the wrong shape (or invalid
+    # JSON) fails loudly with exit 1 and no traceback, like a
+    # missing baseline already does.
+    monkeypatch.setattr(audit, "run_coverage", lambda root, workdir: _SAMPLE_CURRENT)
+    baseline = tmp_path / "baseline.json"
+    for text, phrase in [
+        ("[]", "cannot compare against baseline"),
+        ('{"files": []}', "malformed"),
+        (
+            '{"files": {"src/lib.rs": {"uncovered_ranges_non_test": [["a", "b"]]}}}',
+            "malformed",
+        ),
+        ("{not json", "cannot read baseline"),
+    ]:
+        baseline.write_text(text)
+        _set_main_argv(monkeypatch, "--root", str(tmp_path), "--compare", str(baseline))
+        assert audit.main() == 1, text
+        err = capsys.readouterr().err
+        assert phrase in err, text
+        assert "Traceback" not in err, text
 
 
 def test_coverage_audit_runs_as_a_script_for_help():
