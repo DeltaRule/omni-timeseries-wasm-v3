@@ -18,11 +18,12 @@ outputs); see `docs/project-skills.md`.
 | Path | Role |
 | --- | --- |
 | `requirements-verification.txt` | Pinned Python environment (harness only; never a runtime dependency of the crate). Every direct and transitive package is `==`-pinned for CPython 3.13. Direct stack: NumPy, SciPy, pandas, scikit-learn, statsmodels (plus matplotlib/requests/pytest used by the Docker `verify` smoke check). |
-| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments/correlations and FFT, scikit-learn `f_regression`/`mutual_info_regression`, statsmodels `adfuller` where those libraries define the reference statistic, and statsmodels `ExponentialSmoothing` (heuristic initialisation) plus NumPy OLS for the prediction cases (contract §10.3). |
+| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments/correlations and FFT, scikit-learn `f_regression`/`mutual_info_regression`, statsmodels `adfuller` where those libraries define the reference statistic, and statsmodels `ExponentialSmoothing` (heuristic initialisation) plus NumPy OLS for the prediction cases (contract §10.3). Before writing anything it checks every generated CSV against the independent `EXPECTED_CSV_SHA256` pins in the same file (see *Regenerating fixtures*). |
 | `verification/fixtures/<id>.csv` | Dataset on the contract axis: `timestamp_ms,value` rows, period-start UTC epoch ms. |
 | `verification/fixtures/<id>.json` | Provenance/licence manifest, CSV SHA-256, tolerances, and golden cases. |
 | `src/golden_tests.rs` | Rust tests (`#[cfg(test)]`, native **and** `#[wasm_bindgen_test]`): embed the fixtures with `include_str!` and compare every case against the Rust implementations. |
 | `verification/test_golden_fixtures.py` | Pytest integrity checks plus a fully independent recomputation of every case (pandas time-based rolling/`resample`, SciPy `interp1d`/`stats`, statsmodels `acf`/`pacf`/`adfuller`/`seasonal_decompose`, NumPy reductions). |
+| `verification/test_fixture_hash_pins.py` | Offline checks of the `EXPECTED_CSV_SHA256` pins: pin == committed CSV == manifest hash per dataset, a same-shape revision fails regeneration with nothing overwritten, and the explicit `--accept-new-upstream-data` opt-in warns and writes the new data without editing any pin by itself. |
 | `docs/parity-report.json` / `docs/parity-report.md` | **Generated** parity report: max abs/rel error per golden operation (exported function) between native Rust actuals and Python fixture `expected` values. Written only by `cargo test --locked generate_parity_report -- --ignored --nocapture` (`src/golden_tests.rs`); do not hand-edit. |
 | `verification/test_documentation.py` | Static documentation checks: every export appears in README/`api-reference`/parity report/rustdoc, goals/non-goals (incl. no CI/CD), quickstart, unsupported list, deviation summaries, licences, and parity JSON↔Markdown consistency. |
 | `verification/test_licence_metadata.py` | Static licence-metadata checks: `Cargo.toml` licence/repository, `LICENSE` text matching the declared SPDX expression, `NOTICE` dataset attributions copied exactly from the fixture manifests, README/rustdoc licence split, and `LICENSE`/`NOTICE` travelling into `pkg/`/the Docker image. |
@@ -97,11 +98,56 @@ files; a static check in `test_golden_fixtures.py` fails if network
 APIs appear in the Rust golden tests.
 
 Regeneration is deterministic for a given pinned stack except
-`dataset.generated_on` (today's date) and any upstream data revision;
-review the diff before committing, exactly like a golden-file update
-anywhere else. Out-of-range or empty-bucket *success* cases are
-impossible by construction: the generator raises instead of writing
-them.
+`dataset.generated_on` (today's date); review the diff before
+committing, exactly like a golden-file update anywhere else.
+Out-of-range or empty-bucket *success* cases are impossible by
+construction: the generator raises instead of writing them.
+
+**Pinned upstream hashes.** The `sha256_csv` recorded in each
+fixture JSON is computed from whatever was downloaded, so it is
+self-consistent by construction and cannot catch a silent upstream
+revision — NOAA publishes revised values for historical months and
+the Rdatasets CSVs can change, and a same-shape revision passes the
+loaders' shape/range/continuity checks. To close that gap,
+`generate_fixtures.py` carries independent expected SHA-256 pins
+for the generated CSV bytes in `EXPECTED_CSV_SHA256` (taken from the
+currently committed fixtures; `verification/test_fixture_hash_pins.py`
+asserts pin == committed CSV == manifest hash offline, so a
+hand-edited fixture that bypasses the generator also fails). All
+four datasets are loaded, rendered, and checked against their pins
+**before any fixture file is overwritten** — a mismatch aborts
+regeneration with exit code 1, lists every mismatched dataset with
+its expected and actual hashes, and writes nothing at all. The two
+network-fetched datasets (`air_passengers`, `mauna_loa_co2`) are the
+point of the pins, but `sunspots` and `synthetic_seeded` are pinned
+too rather than exempt: sunspots is bundled with the pinned
+statsmodels (a stack bump could change the bundled bytes) and the
+synthetic series depends on the pinned NumPy RNG stream/draw code,
+so there are no exempt datasets. (Git-diff review remains a backstop,
+not the safeguard.)
+
+**Accepting new upstream data (explicit opt-in).** If a mismatch is
+a genuine, intended upstream revision, re-run with the deliberate
+`--accept-new-upstream-data` flag:
+
+```sh
+.venv-verification/bin/python verification/generate_fixtures.py --accept-new-upstream-data
+```
+
+The run warns loudly on stderr for each new hash and writes the
+regenerated fixtures, but never edits a pin by itself. In the *same
+change* you must then: (1) update the affected pin(s) in
+`EXPECTED_CSV_SHA256` in `verification/generate_fixtures.py` to the
+new hash(es) printed by the run; (2) review and commit the
+regenerated `verification/fixtures/`; (3) regenerate and commit the
+parity report (`cargo test --locked generate_parity_report --
+--ignored --nocapture`, committing both `docs/parity-report.json`
+and `docs/parity-report.md`); (4) update the CSV SHA-256 line(s) in
+`NOTICE` (and any source/citation/licence text that changed — the
+licence-metadata tests enforce the exact-copy rule); and
+(5) copy a changed AirPassengers CSV to `demo/air_passengers.csv`
+(byte-identical to the fixture). Re-running without the flag must
+then pass cleanly — that is the check that the pin update landed.
 
 ## Fixture format
 
@@ -351,13 +397,15 @@ the golden tests themselves and is not re-aggregated into the report.
 | `python3 -m pytest verification/test_licence_metadata.py -q` | Licence/repository metadata, `LICENSE`↔SPDX match, exact `NOTICE` dataset attributions, `pkg/`/Docker licence packaging | <1 s |
 | `wasm-pack test --node` | WASM golden cases at 1e-6 (fixtures embedded, no network) + boundary sweep over the real exports | ~40 s first compile, seconds after |
 | `python3 -m pytest verification/test_golden_fixtures.py -q` | Fixture integrity, provenance, seeded-series pin, independent recomputation (incl. statsmodels smoother/ARIMA fits) | ~4 s |
+| `python3 -m pytest verification/test_fixture_hash_pins.py -q` | Pinned CSV hashes: pin == committed CSV == manifest, same-shape revision fails with nothing overwritten, `--accept-new-upstream-data` opt-in path (all offline) | <1 s |
 | `python3 -m pytest verification/ -q` | Whole Python suite (includes the above) — the pre-push hook | a few seconds |
 | `python3 -m pytest verification/test_release_artefact_check.py -q` | Release-artefact gate logic: record parsing (README/DOCKER agreement), measuring/verification, and the script end-to-end against stub `wasm-pack`/`node` (no toolchain) | <1 s |
 | `python3 verification/check_release_artefact.py` | Release gate itself — the pre-push `release-artefact-check` hook: release `--target nodejs` build + `node examples/node_placeholder.cjs`, release `--target web` build + offline demo web-glue harness (`node --test demo/demo.web.test.mjs`) against that scratch build, measured `.wasm` size/SHA-256 vs the record in `README.md`/`DOCKER.md` | seconds after the first release compile |
 | `node --test demo/demo.test.mjs` | Browser-demo pure logic (CSV parsing, time split, metrics, export wrappers, SVG chart) against a stub WASM module; no build needed | <1 s |
 | `node --test demo/demo.web.test.mjs` | Browser-demo glue (`fetchChecked`/`initBrowser`, wasm init from fetched bytes, SubtleCrypto + fallback, DOM tables, submit/click handlers, error display, fetch-failure startup error) against the real `--target web` package in `pkg/` (after `./demo/build.sh`, or `DEMO_WEB_PKG_DIR`): Node >= 20 stdlib only, minimal DOM parsed from the package `index.html`, fetch stub serving only the bundled CSV/`.wasm` from disk; no browser, no network | <1 s |
 | `python3 -m pytest verification/test_browser_demo.py -q` | Browser-demo static wiring (HTML ids ↔ JS, exported API, dataset identity with the AirPassengers fixture, build/Docker packaging) plus the Node core tests above when Node is present | <1 s |
-| `.venv-verification/bin/python verification/generate_fixtures.py` | Regenerate fixtures (network; review the diff) | a few seconds |
+| `.venv-verification/bin/python verification/generate_fixtures.py` | Regenerate fixtures (network; pinned-hash check runs first and aborts with nothing written on a mismatch; review the diff) | a few seconds |
+| `.venv-verification/bin/python verification/generate_fixtures.py --accept-new-upstream-data` | Explicit opt-in regeneration accepting new upstream data (warns per new hash; update `EXPECTED_CSV_SHA256`, parity report, and `NOTICE` in the same change) | a few seconds |
 
 The fast `cargo-test` pre-commit hook already runs the native golden
 tests; the pre-push `wasm-pack-test`, `release-artefact-check`, and
@@ -396,7 +444,10 @@ against stub toolchains so the fast suite needs no Rust toolchain.
 
 1. Add a loader in `generate_fixtures.py` with full provenance
    (source, citation, licence, retrieval method) and a `check_series`
-   call; pin any range/seed constants in code.
+   call; pin any range/seed constants in code, and add the dataset's
+   generated-CSV SHA-256 to `EXPECTED_CSV_SHA256` (regeneration
+   refuses unpinned datasets). For a network-fetched dataset, record
+   it in `NETWORK_FETCHED_DATASET_IDS` too.
 2. Pick case parameters from the series itself (count windows inside
    the data, buckets that are non-empty, grids inside the observed
    range) and add the three generic error cases; the generator
