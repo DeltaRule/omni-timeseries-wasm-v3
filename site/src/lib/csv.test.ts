@@ -248,4 +248,69 @@ describe("parseDroppedCsv", () => {
   it("honours quoted fields in splitCsvLine", () => {
     expect(splitCsvLine('a,"b,c","d""e"')).toEqual(["a", "b,c", 'd"e']);
   });
+
+  it("parses semicolon-delimited files (incl. decimal commas)", () => {
+    // Regression: only comma was recognised, so `;`-delimited exports
+    // (common in European locales) were rejected outright.
+    const parsed = parseDroppedCsv("timestamp_ms;value\n0;1,5\n1000;2,25\n");
+    expect(parsed.columnNames).toEqual(["value"]);
+    expect(parsed.timestamps).toEqual([0n, 1000n]);
+    expect([...(parsed.columns[0] as Float64Array)]).toEqual([1.5, 2.25]);
+    expect(parsed.ignoredColumns).toEqual([]);
+  });
+
+  it("parses tab-delimited files", () => {
+    const parsed = parseDroppedCsv("date\tvalue\n2024-01-01\t7\n2024-01-02\t8\n");
+    expect(parsed.columnNames).toEqual(["value"]);
+    expect(parsed.timestamps).toEqual([
+      BigInt(Date.UTC(2024, 0, 1)),
+      BigInt(Date.UTC(2024, 0, 2)),
+    ]);
+    expect([...(parsed.columns[0] as Float64Array)]).toEqual([7, 8]);
+  });
+
+  it("parses quoted multiline fields in an extra text column", () => {
+    // Regression: records were split per physical line, so a quoted
+    // field containing a newline broke the row (and every line after).
+    const text =
+      'timestamp_ms,value,label\n0,10,"first line\nsecond, with comma"\n1000,20,plain\n2000,30,"also ""quoted"""\n';
+    const parsed = parseDroppedCsv(text);
+    expect(parsed.columnNames).toEqual(["value"]);
+    expect(parsed.ignoredColumns).toEqual(["label"]);
+    expect(parsed.timestamps).toEqual([0n, 1000n, 2000n]);
+    expect([...(parsed.columns[0] as Float64Array)]).toEqual([10, 20, 30]);
+  });
+
+  it("reports the record-start line for errors after a multiline field", () => {
+    // Record 2 spans physical lines 2-3 (quoted newline in the label),
+    // so the ragged record after it starts on line 4 — and the width
+    // error must name that line, not a line-shifted one.
+    const text = 'timestamp_ms;value;label\n0;10;"a\nb"\n1000;20\n';
+    expect(() => parseDroppedCsv(text)).toThrow(/CSV line 4/);
+  });
+
+  it("ignores an extra text column anywhere when a numeric column exists", () => {
+    // Regression: every non-timestamp column was treated as numeric,
+    // so a label/notes column rejected the whole file.
+    const parsed = parseDroppedCsv(
+      "id,timestamp_ms,label,value,source\nrow-a,1000,alpha,1.5,lab\nrow-b,2000,beta,2.5,lab\n",
+    );
+    expect(parsed.columnNames).toEqual(["value"]);
+    expect(parsed.ignoredColumns).toEqual(["id", "label", "source"]);
+    expect(parsed.timestamps).toEqual([1000n, 2000n]);
+    expect([...(parsed.columns[0] as Float64Array)]).toEqual([1.5, 2.5]);
+    // Headerless with a text column: first column is still the axis.
+    const bare = parseDroppedCsv("1000,hello,5\n2000,world,6\n");
+    expect(bare.columnNames).toEqual(["value1"]);
+    expect(bare.ignoredColumns).toEqual(["column2"]);
+    expect([...(bare.columns[0] as Float64Array)]).toEqual([5, 6]);
+  });
+
+  it("keeps strict per-cell errors when no numeric value column exists", () => {
+    // With no numeric column to fall back on, a bad cell is a data
+    // error by line — not a silently empty analysis.
+    expect(() => parseDroppedCsv("timestamp_ms,value\n0,hello\n")).toThrow(
+      /CSV line 2/,
+    );
+  });
 });

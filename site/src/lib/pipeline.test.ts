@@ -219,6 +219,70 @@ describe("cleanSeries", () => {
     expect(clean.notes.join(" ")).toMatch(/not in timestamp order|duplicate/);
   });
 
+  it("cleanSeries orders through sort_series on the original rows and uses its result", () => {
+    // Regression: cleanSeries used to call sort_series on the already
+    // JS-sorted axis and discard (`void`) its result, doing the real
+    // ordering in JS. It must now feed the original row order to
+    // sort_series and build the cleaned columns from its output.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const originalSort = stub.sort_series as (
+      ts: readonly bigint[],
+      vals: readonly number[],
+      dir: string,
+    ) => Float64Array;
+    const seenAxes: bigint[][] = [];
+    stub.sort_series = (ts: readonly bigint[], vals: readonly number[], dir: string) => {
+      seenAxes.push([...ts]);
+      return originalSort(ts, vals, dir);
+    };
+    const parsed = parseDroppedCsv(
+      "timestamp_ms,value\n2000,20\n1000,10\n2000,40\n3000,30\n",
+    );
+    const clean = cleanSeries(wasm, parsed);
+    // First sort call receives the original (unsorted) row order.
+    expect(seenAxes[0]).toEqual([2000n, 1000n, 2000n, 3000n]);
+    expect([...clean.values]).toEqual([10, 30, 30]);
+  });
+
+  it("cleanSeries rejects a sort_series result that disagrees with the stable-sorted axis", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.sort_series = () => Float64Array.from([999, 999, 999, 999]);
+    const parsed = parseDroppedCsv(
+      "timestamp_ms,value\n2000,20\n1000,10\n2000,40\n3000,30\n",
+    );
+    expect(() => cleanSeries(wasm, parsed)).toThrow(/stable-sorted axis/);
+  });
+
+  it("cleanSeries verification is element-for-element, not length-only", () => {
+    // Regression: verification only compared lengths, so a permuted/
+    // altered sort of the cleaned axis passed. A same-length but
+    // wrong-valued verification sort must now fail cleaning.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const originalSort = stub.sort_series as (
+      ts: readonly bigint[],
+      vals: readonly number[],
+      dir: string,
+    ) => Float64Array;
+    stub.sort_series = (ts: readonly bigint[], vals: readonly number[], dir: string) => {
+      const strictlyIncreasing = ts.every(
+        (t, i) => i === 0 || t > (ts[i - 1] as bigint),
+      );
+      // The final verification call sorts the already-clean axis:
+      // lie with same-length wrong values.
+      if (strictlyIncreasing && ts.length > 0 && vals.length === ts.length && ts.length === 3) {
+        return Float64Array.from(vals.map(() => 999));
+      }
+      return originalSort(ts, vals, dir);
+    };
+    const parsed = parseDroppedCsv(
+      "timestamp_ms,value\n2000,20\n1000,10\n2000,40\n3000,30\n",
+    );
+    expect(() => cleanSeries(wasm, parsed)).toThrow(/verification/);
+  });
+
   it("fills leading missing samples with explicit zero-fill when interpolation refuses", () => {
     const { wasm, calls } = stubWasm();
     const parsed = parseDroppedCsv(
@@ -769,7 +833,12 @@ describe("forecast helpers", () => {
     expect(metrics.mae).toBe(10);
     expect(metrics.rmse).toBe(10);
     expect(metrics.mape).toBeCloseTo(7.5, 10);
-    expect(() => computeMetrics([0], [1])).toThrow(/zero actual/);
+    // Zero actual: MAPE is undefined (null) but MAE/RMSE still score —
+    // a zero-containing series must not lose its whole held-out score.
+    const withZero = computeMetrics([0, 100], [50, 110]);
+    expect(withZero.mae).toBe(30);
+    expect(withZero.rmse).toBeCloseTo(Math.sqrt(1300), 10);
+    expect(withZero.mape).toBeNull();
   });
 
   it("medianGapMs and forecastTrainCount follow the documented rules", () => {
@@ -806,5 +875,137 @@ describe("forecast helpers", () => {
     expect(outcome.testMetrics?.mae).toBeCloseTo(75.5, 10);
     const hw = runForecastModel(wasm, "holt-winters-multiplicative", timestamps, values, 12);
     expect(hw.forecasts[0]).toBe(200);
+  });
+
+  it("runForecastModel recovers forecasts and scores for zero-containing series (shift retry)", () => {
+    // Regression (real WASM): every forecast export fails the WHOLE
+    // call with [ZERO_ACTUAL_VALUE] when a zero actual sits in the
+    // training metric window (bundled sunspots), so no model produced
+    // a forecast or a score. Additive models are shift-equivariant:
+    // fit on values+offset, shift forecasts back, keep MAE/RMSE,
+    // report training MAPE as unavailable (null).
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const flat = (horizon: number, fill: number) =>
+      Float64Array.from([...Array.from({ length: horizon }, () => fill), 1, 2, 3]);
+    const rejectZeros = (vals: readonly number[], horizon: number, fill: number) => {
+      if ([...vals].some((v) => v === 0)) {
+        throw new Error("[ZERO_ACTUAL_VALUE] zero actual value at index 3: MAPE is undefined for a zero actual");
+      }
+      return flat(horizon, fill);
+    };
+    stub.simple_exponential_smoothing_forecast_series = (
+      _t: unknown,
+      vals: readonly number[],
+      horizon: number,
+    ) => rejectZeros(vals, horizon, 80);
+    stub.holt_forecast_series = (_t: unknown, vals: readonly number[], horizon: number) =>
+      rejectZeros(vals, horizon, 70);
+    stub.holt_winters_forecast_series = (
+      _t: unknown,
+      vals: readonly number[],
+      _p: number,
+      horizon: number,
+      model: string,
+    ) => {
+      if (model === "multiplicative" && [...vals].some((v) => v <= 0)) {
+        throw new Error("[NON_POSITIVE_VALUE] non-positive value at index 3: multiplicative seasonality requires strictly positive values");
+      }
+      return rejectZeros(vals, horizon, 100);
+    };
+
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 20 }, (_, i) => BigInt(i * 1000)),
+    );
+    // Zero in the training window (index 3) and in the held-out tail
+    // (index 18): training MAPE and held-out MAPE are both undefined,
+    // but forecasts + MAE/RMSE scores must still be produced.
+    const values = Float64Array.from(
+      Array.from({ length: 20 }, (_, i) => (i === 3 || i === 18 ? 0 : 100 + i)),
+    );
+    for (const model of ["ses", "holt", "holt-winters-additive"] as const) {
+      const outcome = runForecastModel(wasm, model, timestamps, values, 2);
+      expect(outcome.zeroActualShift, model).toBe(1); // offset = 1 - min(0)
+      expect(outcome.trainMetrics.mape, model).toBeNull();
+      expect(Number.isFinite(outcome.trainMetrics.mae), model).toBe(true);
+      expect(Number.isFinite(outcome.trainMetrics.rmse), model).toBe(true);
+      expect(outcome.forecasts.every((v) => Number.isFinite(v)), model).toBe(true);
+      expect(outcome.testMetrics, model).not.toBeNull();
+      expect(outcome.testMetrics?.mape, model).toBeNull(); // zero at index 18
+      expect(Number.isFinite(outcome.testMetrics?.mae ?? Number.NaN), model).toBe(true);
+    }
+    // SES stub fill is 80 on the shifted series -> 79 after shifting back.
+    const ses = runForecastModel(wasm, "ses", timestamps, values, 2);
+    expect(ses.forecasts).toEqual([79, 79, 79, 79]);
+    // Holt-Winters multiplicative legitimately requires strictly
+    // positive values: no shift can recover it, the coded error stands.
+    expect(() =>
+      runForecastModel(wasm, "holt-winters-multiplicative", timestamps, values, 2),
+    ).toThrow(/NON_POSITIVE_VALUE/);
+  });
+
+  it("runForecastModel keeps the raw path (no shift, real MAPE) when no zero actual is present", () => {
+    const { wasm } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 20 }, (_, i) => BigInt(i * 1000)),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: 20 }, (_, i) => 100 + i),
+    );
+    const outcome = runForecastModel(wasm, "ses", timestamps, values, 2);
+    expect(outcome.zeroActualShift).toBeNull();
+    expect(outcome.trainMetrics).toEqual({ mae: 1, rmse: 2, mape: 3 });
+    expect(outcome.testMetrics?.mape).not.toBeNull();
+  });
+
+  it("runAnalysisBundle trials calendar zones so a DST axis succeeds in its own zone", () => {
+    // Regression (real WASM, bundled NY fixture): the bundle hardcoded
+    // UTC, where the NY business-day axis is [IRREGULAR_FREQUENCY] —
+    // its headline calendar sections all errored. Zones are now
+    // trialled (UTC first) and the successful zone is reported.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.infer_frequency_series = (_t: unknown, zone: string) => {
+      if (zone === "UTC") throw new Error("[IRREGULAR_FREQUENCY] irregular frequency in UTC");
+      if (zone === "America/New_York") return "B";
+      throw new Error("[IRREGULAR_FREQUENCY] irregular frequency");
+    };
+    stub.has_regular_grid_series = (_t: unknown, zone: string) => {
+      if (zone === "UTC") return false;
+      return zone === "America/New_York";
+    };
+    stub.resample_onto_inferred_grid_series = (
+      _t: unknown,
+      vals: readonly number[],
+      zone: string,
+    ) => {
+      if (zone !== "America/New_York") {
+        throw new Error("[IRREGULAR_FREQUENCY] irregular frequency");
+      }
+      return Float64Array.from(vals);
+    };
+    const clean = cleanSeries(
+      wasm,
+      parseDroppedCsv(
+        [
+          "timestamp_ms,value",
+          "1709787600000,3",
+          "1709874000000,5",
+          "1710129600000,4",
+          "1710216000000,7",
+          "1710302400000,6",
+          "1710388800000,8",
+          "1710475200000,9",
+          "1710734400000,11",
+        ].join("\n"),
+      ),
+    );
+    const bundle = runAnalysisBundle(wasm, clean, { method: "pearson", model: "holt" });
+    expect(bundle.frequency).toEqual({ status: "ok", value: "B" });
+    expect(bundle.frequencyZone).toBe("America/New_York");
+    expect(bundle.regularGrid).toEqual({ status: "ok", value: true });
+    expect(bundle.regularGridZone).toBe("America/New_York");
+    expect(bundle.inferredGridResample.status).toBe("ok");
+    expect(bundle.inferredGridZone).toBe("America/New_York");
   });
 });

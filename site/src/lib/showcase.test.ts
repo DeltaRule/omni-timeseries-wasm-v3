@@ -426,25 +426,35 @@ describe("showcase registry", () => {
     expect(labels[1]).toBe("2024-01-01 01:00");
   });
 
-  it("tryZones does not mask a non-zone error behind another zone", () => {
-    // Regression: tryZones used to swallow the UTC error and retry in
-    // later zones, so an irregular-in-UTC axis quietly succeeded (or
-    // failed with a different zone's error) elsewhere. Only a
-    // zone-availability error may trigger a retry.
+  it("tryZones discovers the axis's own zone when UTC fails (DST regression)", () => {
+    // Regression (real WASM, bundled NY fixture): tryZones used to
+    // abort on the first non-zone error, so an axis that is irregular
+    // in UTC but a clean business-day axis in America/New_York never
+    // reached the New York trial. The first successful zone now wins
+    // and is reported; when every zone fails the FIRST error is
+    // thrown (never a later zone's), so failures are not masked.
     const seen: string[] = [];
+    const discovered = tryZones((zone) => {
+      seen.push(zone);
+      if (zone === "UTC") {
+        throw new Error("[IRREGULAR_FREQUENCY] irregular axis in UTC");
+      }
+      return "B";
+    });
+    expect(discovered).toEqual({ value: "B", zone: "America/New_York" });
+    expect(seen).toEqual(["UTC", "America/New_York"]);
+
+    const allZones: string[] = [];
     expect(() =>
       tryZones((zone) => {
-        seen.push(zone);
-        if (zone === "UTC") {
-          throw new Error("[IRREGULAR_FREQUENCY] irregular axis in UTC");
-        }
-        return "MS";
+        allZones.push(zone);
+        throw new Error(`[IRREGULAR_FREQUENCY] irregular in ${zone}`);
       }),
-    ).toThrow(/IRREGULAR_FREQUENCY/);
-    expect(seen).toEqual(["UTC"]);
+    ).toThrow(/irregular in UTC/); // first zone's error, not the last
+    expect(allZones).toEqual(["UTC", "America/New_York", "Europe/London"]);
   });
 
-  it("tryZones retries only on UNKNOWN_TIME_ZONE and otherwise throws the first error", () => {
+  it("tryZones still retries on UNKNOWN_TIME_ZONE and throws the first error when all zones fail", () => {
     const seen: string[] = [];
     const retried = tryZones((zone) => {
       seen.push(zone);

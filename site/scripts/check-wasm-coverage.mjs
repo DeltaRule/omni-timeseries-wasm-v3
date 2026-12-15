@@ -6,11 +6,14 @@
 //      export without showcasing it fails the commit.
 //   2. The showcase registry (site/src/lib/showcase.ts) must list
 //      every export exactly once (`name: "<export>"` entries).
-//   3. Every export must be genuinely called from a non-test source
-//      file under site/src (a `.<name>(` call site) — a registry entry
-//      that never calls its export still fails. Comments (and, for the
-//      call search, string literals) are stripped first, so a commented
-//      -out or merely quoted `.<name>(` does not count as a call.
+//   3. Every export must be genuinely called ON THE WASM MODULE from a
+//      non-test source file under site/src (a `wasm.<name>(` call site,
+//      including `ctx.wasm.<name>(` / `loaded.wasm.<name>(`) — a call on
+//      any other receiver (`other.<name>(`) does not count, and a
+//      registry entry that never calls its export still fails.
+//      Comments (and, for the call search, string literals) are
+//      stripped first, so a commented-out or merely quoted
+//      `wasm.<name>(` does not count as a call either.
 //
 // Node >= 20 standard library only (no npm install needed), so the
 // fast pre-commit `site-wasm-coverage` hook can run it anywhere.
@@ -645,7 +648,11 @@ export function findCalledExports(sourceTexts) {
   const called = new Set();
   for (const text of sourceTexts) {
     const code = stripComments(text, { stripStrings: true });
-    for (const match of code.matchAll(/\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+    // Only calls on the WASM module receiver count: `wasm.<name>(`,
+    // `ctx.wasm.<name>(`, `loaded.wasm.<name>(`. A `.<name>(` on any
+    // other receiver (or on an identifier merely containing "wasm",
+    // like `notwasm.<name>(`) must not pose as showcase coverage.
+    for (const match of code.matchAll(/\bwasm\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
       called.add(match[1]);
     }
   }

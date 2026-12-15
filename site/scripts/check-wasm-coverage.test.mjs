@@ -104,13 +104,34 @@ test("parseShowcaseNames extracts registry name literals", () => {
   assert.deepEqual(parseShowcaseNames(text), ["crate_version", "rolling_mean_series"]);
 });
 
-test("findCalledExports sees .name( call sites only", () => {
+test("findCalledExports sees wasm.<name>( call sites only", () => {
   const called = findCalledExports([
     "wasm.crate_version(); helper(crate_version); x.rolling_mean_series (a);",
   ]);
   assert.ok(called.has("crate_version"));
-  assert.ok(called.has("rolling_mean_series"));
+  // A call on any other receiver is not WASM coverage.
+  assert.ok(!called.has("rolling_mean_series"));
   assert.ok(!called.has("helper"));
+});
+
+test("findCalledExports counts only calls on the wasm receiver (any other receiver does not count)", () => {
+  // Regression: the gate used to count `.<name>(` on ANY receiver, so
+  // `other.sort_series()` (or `notwasm.sort_series()`) posed as proof
+  // the export is showcased. Only the WASM module receiver counts —
+  // including the `ctx.wasm.` / `loaded.wasm.` shapes the site uses.
+  const called = findCalledExports([
+    [
+      "other.sort_series(a); notwasm.deduplicate_series(b); my_wasm.merge_series(c);",
+      "wasm.crate_version(); ctx.wasm.rolling_mean_series(d); loaded.wasm.lag_features_series(e);",
+      "obj.wasm.concat_series(f); wasm .placeholder_mean(g);",
+    ].join("\n"),
+  ]);
+  for (const name of ["crate_version", "rolling_mean_series", "lag_features_series", "concat_series"]) {
+    assert.ok(called.has(name), name);
+  }
+  for (const name of ["sort_series", "deduplicate_series", "merge_series", "placeholder_mean"]) {
+    assert.ok(!called.has(name), `${name} must not count`);
+  }
 });
 
 test("findCalledExports ignores .name( in comments and string literals", () => {

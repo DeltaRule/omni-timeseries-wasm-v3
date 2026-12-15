@@ -624,12 +624,14 @@ def parse_showcase_names(text: str) -> list[str]:
 
 
 def find_called_exports(texts) -> set[str]:
-    """``.<name>(`` call sites in real code (strings/templates blanked,
-    interpolation code kept). Mirrors ``findCalledExports`` in the Node gate."""
+    """``wasm.<name>(`` call sites on the WASM module receiver in real
+    code (strings/templates blanked, interpolation code kept; calls on
+    any other receiver do not count). Mirrors ``findCalledExports``
+    in the Node gate."""
     called: set[str] = set()
     for text in texts:
         code = strip_ts_comments(text, strip_strings=True)
-        called.update(re.findall(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", code))
+        called.update(re.findall(r"\bwasm\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", code))
     return called
 
 
@@ -764,7 +766,13 @@ def test_ts_stripping_is_template_interpolation_aware():
     ) == {"y"}
     assert find_called_exports(
         ["const el = <div>{items.map((x) => <span>{wasm.z(x)}</span>)}</div>;"]
-    ) == {"map", "z"}
+    ) == {"z"}
+    # Only calls on the wasm receiver count (mirrors the Node gate):
+    # another receiver's `.name(` — or an identifier merely containing
+    # "wasm" — never poses as showcase coverage.
+    assert find_called_exports(
+        ["other.sort_series(a); notwasm.foo(b); wasm.bar(); ctx.wasm.baz();"]
+    ) == {"bar", "baz"}
 
 
 def site_source_texts() -> dict[Path, str]:
@@ -978,9 +986,12 @@ def test_review_fixes_main_landmark_iso_period_zones_and_fresh_deps():
         re.DOTALL,
     )
     assert "hasDetectableVariation" in pipeline_src
-    # tryZones retries only zone-availability failures.
+    # tryZones (now in pipeline.ts, shared by bundle + showcase)
+    # trials zones until one succeeds; showcase imports it.
+    pipeline_src = (SITE / "src" / "lib" / "pipeline.ts").read_text()
     showcase_src = (SITE / "src" / "lib" / "showcase.ts").read_text()
-    assert '"UNKNOWN_TIME_ZONE"' in showcase_src
+    assert "export function tryZones" in pipeline_src
+    assert "tryZones" in showcase_src
     # Dependencies are reinstalled from the lockfile on every build:
     # no "install only if node_modules is missing" stale-tree guard.
     build = (SITE / "build.sh").read_text()
@@ -1109,6 +1120,67 @@ def test_latest_review_fixes_acf_stride_dash_race_column_reset_vitest_fixtures()
         "verification/fixtures/air_passengers.json",
     ]:
         assert re.search(pattern, relevant), relevant
+
+
+def test_latest_review_fixes_zero_forecast_csv_zones_receiver_sort_noscript():
+    csv_src = (SITE / "src" / "lib" / "csv.ts").read_text()
+    pipeline = (SITE / "src" / "lib" / "pipeline.ts").read_text()
+    showcase = (SITE / "src" / "lib" / "showcase.ts").read_text()
+    app = (SITE / "src" / "App.tsx").read_text()
+    checker = (SITE / "scripts" / "check-wasm-coverage.mjs").read_text()
+
+    # (1) Zero-containing series still forecast + score: the
+    # [ZERO_ACTUAL_VALUE] shift retry and nullable MAPE live in the
+    # pipeline (and its real-WASM regression test names sunspots).
+    assert "ZERO_ACTUAL_VALUE" in pipeline
+    assert "callForecastWithZeroActualShift" in pipeline
+    assert "zeroActualShift" in pipeline
+    assert "mape: number | null" in pipeline
+    assert "callForecastWithZeroActualShift" in showcase
+    real_wasm = (SITE / "src" / "lib" / "real-wasm.test.ts").read_text()
+    assert "zero-containing sunspots" in real_wasm
+    assert "NON_POSITIVE_VALUE" in real_wasm
+
+    # (2) Drop-in CSV: delimiter sniffing (; / tab), whole-text
+    # tokenizing for quoted multiline fields, ignored text columns.
+    assert "detectCsvDelimiter" in csv_src
+    assert "tokenizeCsvRecords" in csv_src
+    assert '";"' in csv_src and "\\t" in csv_src
+    assert "ignoredColumns" in csv_src
+    assert "DECIMAL_COMMA" in csv_src
+    csv_test = (SITE / "src" / "lib" / "csv.test.ts").read_text()
+    for marker in [
+        "semicolon-delimited",
+        "tab-delimited",
+        "quoted multiline",
+        "extra text column",
+    ]:
+        assert marker in csv_test, marker
+
+    # (3) Calendar zones are trialled (UTC first, first success wins)
+    # in both the bundle and the showcase; the bundle reports zones.
+    assert "export function tryZones" in pipeline
+    assert "hasRegularGridInAnyZone" in pipeline
+    assert "frequencyZone" in pipeline and "inferredGridZone" in pipeline
+    assert '"America/New_York"' in pipeline
+    assert "tryZones" in showcase and "hasRegularGridInAnyZone" in showcase
+    assert "frequencyZone" in app
+
+    # (4) The coverage gate (Node checker here; the Python mirror is
+    # exercised above) counts only `wasm.<name>(` receiver calls.
+    assert r"\bwasm\.(" in checker
+    assert "ctx.wasm" in checker
+
+    # (5) cleanSeries uses the sort_series result (no discarded
+    # `void wasmSorted`) and verifies element-for-element.
+    assert "void wasmSorted" not in pipeline
+    assert "sameValues" in pipeline
+    assert "stable-sorted axis" in pipeline
+
+    # (6) index.html explains the no-JavaScript case.
+    index_html = (SITE / "index.html").read_text()
+    assert "<noscript" in index_html
+    assert "JavaScript is required" in index_html
 
 
 def test_readme_documents_the_site_without_claiming_pages_is_enabled():

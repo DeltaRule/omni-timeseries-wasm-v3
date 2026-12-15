@@ -17,14 +17,23 @@ import {
   arForecastWithFallback,
   arOrderForTrainCount,
   bucketStartTimestamps,
+  callForecastWithZeroActualShift,
   estimatePeriod,
   featureMaxLagForLength,
   forecastTrainCount,
   gridStartTimestamps,
+  hasRegularGridInAnyZone,
   medianGapMs,
   runAdfTest,
+  tryZones,
   type CleanSeries,
+  type WasmForecastFlat,
 } from "./pipeline";
+
+// Re-exported so existing imports from "./showcase" keep working; the
+// implementation lives in pipeline.ts (shared with the analysis
+// bundle's calendar sections, avoiding an import cycle).
+export { tryZones };
 import {
   errorMessage,
   extractErrorCode,
@@ -215,37 +224,8 @@ function twoSeries(ctx: ShowcaseContext): {
   };
 }
 
-/**
- * Call `call` in UTC, retrying another zone only when the failure is
- * about the zone itself (`[UNKNOWN_TIME_ZONE]`). Any other error
- * (irregular frequency, out-of-range timestamp, …) propagates
- * immediately from the first call: retrying in later zones and
- * surfacing only the last zone's result/error would mask the real
- * failure — e.g. an axis that is irregular in UTC must report its
- * `[IRREGULAR_FREQUENCY]` error, not quietly succeed (or fail
- * differently) in Europe/London. If every zone is unknown, the
- * *first* zone's error is thrown, not the last.
- */
-export function tryZones<T>(
-  call: (zone: string) => T,
-): { value: T; zone: string } {
-  let firstError: unknown = null;
-  let sawError = false;
-  for (const zone of ["UTC", "America/New_York", "Europe/London"]) {
-    try {
-      return { value: call(zone), zone };
-    } catch (error) {
-      if (!sawError) {
-        firstError = error;
-        sawError = true;
-      }
-      if (extractErrorCode(errorMessage(error)) !== "UNKNOWN_TIME_ZONE") {
-        throw error;
-      }
-    }
-  }
-  throw firstError instanceof Error ? firstError : new Error(String(firstError));
-}
+// tryZones is implemented in pipeline.ts (first successful zone wins,
+// the first error is thrown when every zone fails) and imported above.
 
 /** Period actually passed to period-requiring exports for this context. */
 function effectivePeriod(ctx: ShowcaseContext): number {
@@ -271,13 +251,15 @@ function forecastSlice(ctx: ShowcaseContext, horizon = 12): {
   };
 }
 
-function forecastSummary(raw: readonly number[], horizon: number): string {
-  const forecasts = raw.slice(0, horizon);
-  const [mae, rmse, mape] = raw.slice(horizon, horizon + 3);
-  return (
-    `${summarizeArray("forecasts", forecasts)}; training MAE=${formatNumber(mae as number)}, ` +
-    `RMSE=${formatNumber(rmse as number)}, MAPE=${formatNumber(mape as number)}%`
-  );
+function forecastSummary(flat: WasmForecastFlat): string {
+  const mapeText =
+    flat.mape !== null ? `${formatNumber(flat.mape)}%` : "unavailable (zero actual in training window)";
+  const base =
+    `${summarizeArray("forecasts", flat.forecasts)}; training MAE=${formatNumber(flat.mae)}, ` +
+    `RMSE=${formatNumber(flat.rmse)}, MAPE=${mapeText}`;
+  return flat.shiftedBy !== null
+    ? `${base}; zero actual in training window: fitted on the series shifted by +${formatNumber(flat.shiftedBy)} and shifted back (exact for additive models)`
+    : base;
 }
 
 export const SHOWCASE_FAMILIES = [
@@ -693,8 +675,12 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Seasonal-naive 12-step forecast fitted on the 80% train slice.",
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const raw = [...ctx.wasm.seasonal_naive_forecast_series(slice.trainTimestamps, slice.trainValues, effectivePeriod(ctx), slice.horizon)];
-      return { summary: `${forecastSummary(raw, slice.horizon)}; seasonal-naive period${periodNote(ctx)}` };
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.seasonal_naive_forecast_series(slice.trainTimestamps, vals, effectivePeriod(ctx), slice.horizon),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: `${forecastSummary(flat)}; seasonal-naive period${periodNote(ctx)}` };
     },
   },
   {
@@ -703,8 +689,12 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "SES 12-step forecast fitted on the 80% train slice.",
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const raw = [...ctx.wasm.simple_exponential_smoothing_forecast_series(slice.trainTimestamps, slice.trainValues, slice.horizon)];
-      return { summary: forecastSummary(raw, slice.horizon) };
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.simple_exponential_smoothing_forecast_series(slice.trainTimestamps, vals, slice.horizon),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: forecastSummary(flat) };
     },
   },
   {
@@ -713,8 +703,12 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Holt linear-trend 12-step forecast on the train slice.",
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const raw = [...ctx.wasm.holt_forecast_series(slice.trainTimestamps, slice.trainValues, slice.horizon)];
-      return { summary: forecastSummary(raw, slice.horizon) };
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.holt_forecast_series(slice.trainTimestamps, vals, slice.horizon),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: forecastSummary(flat) };
     },
   },
   {
@@ -723,8 +717,12 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Holt-Winters additive 12-step forecast on the train slice.",
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const raw = [...ctx.wasm.holt_winters_forecast_series(slice.trainTimestamps, slice.trainValues, effectivePeriod(ctx), slice.horizon, "additive")];
-      return { summary: `${forecastSummary(raw, slice.horizon)}; Holt-Winters period${periodNote(ctx)}` };
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.holt_winters_forecast_series(slice.trainTimestamps, vals, effectivePeriod(ctx), slice.horizon, "additive"),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: `${forecastSummary(flat)}; Holt-Winters period${periodNote(ctx)}` };
     },
   },
   {
@@ -733,15 +731,24 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "AR(p≤3) by conditional OLS, 12-step forecast on the train slice.",
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const fitted = arForecastWithFallback(
-        ctx.wasm,
-        slice.trainTimestamps,
+      let fittedOrder: number | null = null;
+      const flat = callForecastWithZeroActualShift(
+        (vals) => {
+          const fitted = arForecastWithFallback(
+            ctx.wasm,
+            slice.trainTimestamps,
+            vals,
+            arOrderForTrainCount(slice.trainValues.length),
+            slice.horizon,
+          );
+          fittedOrder = fitted.order;
+          return fitted.raw;
+        },
         slice.trainValues,
-        arOrderForTrainCount(slice.trainValues.length),
         slice.horizon,
       );
       return {
-        summary: `AR(${fitted.order}) ${forecastSummary([...fitted.raw], slice.horizon)}`,
+        summary: `AR(${fittedOrder}) ${forecastSummary(flat)}`,
       };
     },
   },
@@ -760,9 +767,10 @@ export const SHOWCASE: ShowcaseEntry[] = [
     name: "has_regular_grid_series",
     family: "Calendar & frequency",
     blurb: "The regular-grid gate over the observation-order exports.",
-    run: (ctx) => ({
-      summary: `regular grid in UTC: ${ctx.wasm.has_regular_grid_series(ctx.timestamps, "UTC")}`,
-    }),
+    run: (ctx) => {
+      const { value, zone } = hasRegularGridInAnyZone(ctx.wasm, ctx.timestamps);
+      return { summary: `regular grid in ${zone}: ${value}` };
+    },
   },
   {
     name: "iso_timestamp_to_epoch_ms",

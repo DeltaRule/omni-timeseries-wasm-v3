@@ -197,19 +197,30 @@ function fillMissing(
 /**
  * Turn raw parsed rows (any order, duplicates and NaN markers allowed)
  * into the strict series every export requires. Cleaning is explicit
- * WASM work, not silent JS munging: with finite values the axis is
- * ordered by `sort_series` and collapsed by `deduplicate_series`
- * (`"mean"`); with NaN markers present those exports (correctly)
- * refuse the input, so rows are stable-sorted and mean-collapsed in
- * JS first and the WASM missing-data exports fill the gaps. Either
- * way the cleaned axis is then verified through WASM itself
- * (sort is the identity, dedup with `"error"` finds no duplicates).
+ * WASM work, not silent JS munging: with finite values each column is
+ * ordered by `sort_series` on the *original* row order (its returned
+ * values are the sorted column, checked element-for-element against
+ * the stable JS sort that reconstructs the axis — the documented
+ * `sort_series` caller contract) and collapsed by
+ * `deduplicate_series` (`"mean"`); with NaN markers present those
+ * exports (correctly) refuse the input, so rows are stable-sorted and
+ * mean-collapsed in JS first and the WASM missing-data exports fill
+ * the gaps. Either way the cleaned axis is then verified through
+ * WASM itself, element-for-element: sorting it must be the identity
+ * and strict dedup (`"error"`) must reproduce the values unchanged.
  */
 export function cleanSeries(
   wasm: TimeSeriesWasm,
   parsed: ParsedCsv,
 ): CleanSeries {
   const notes: string[] = [];
+  if (parsed.ignoredColumns && parsed.ignoredColumns.length > 0) {
+    notes.push(
+      `Ignored non-numeric column(s) ${parsed.ignoredColumns
+        .map((name) => `"${name}"`)
+        .join(", ")} (text columns are not analysed).`,
+    );
+  }
   const order = parsed.timestamps
     .map((ts, index) => ({ ts, index }))
     .sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : a.index - b.index));
@@ -227,13 +238,32 @@ export function cleanSeries(
   let duplicatesCollapsed: number;
 
   if (allFinite) {
-    // WASM ordering path: sort_series ascending + deduplicate mean.
-    const wasmSorted = wasm.sort_series(
-      BigInt64Array.from(sortedTimestamps),
-      primarySorted,
-      "ascending",
+    // WASM ordering path: sort_series ascending on the ORIGINAL row
+    // order, and its returned values ARE the sorted columns fed to
+    // deduplicate below (it returns values only; the axis is the
+    // stable-sorted timestamps reconstructed here — the export's
+    // documented caller contract). The primary column's WASM result
+    // is checked element-for-element against that stable sort, so a
+    // misaligned sort result fails cleaning instead of silently
+    // pairing values with the wrong timestamps.
+    const wasmSortedColumns = parsed.columns.map((column) =>
+      Float64Array.from(
+        wasm.sort_series(
+          BigInt64Array.from(parsed.timestamps),
+          column,
+          "ascending",
+        ),
+      ),
     );
-    void wasmSorted;
+    const wasmPrimary = wasmSortedColumns[0] as Float64Array;
+    const sameAsStableSort =
+      wasmPrimary.length === primarySorted.length &&
+      [...wasmPrimary].every((value, i) => value === (primarySorted[i] as number));
+    if (!sameAsStableSort) {
+      throw new Error(
+        "sort_series result does not match the stable-sorted axis; refusing to clean with a misaligned sort",
+      );
+    }
     const uniqueTimestamps: bigint[] = [];
     for (const ts of sortedTimestamps) {
       if (
@@ -243,7 +273,7 @@ export function cleanSeries(
         uniqueTimestamps.push(ts);
       }
     }
-    cleanColumns = sortedColumns.map((column) =>
+    cleanColumns = wasmSortedColumns.map((column) =>
       Float64Array.from(
         wasm.deduplicate_series(
           BigInt64Array.from(sortedTimestamps),
@@ -287,22 +317,23 @@ export function cleanSeries(
     return result.values;
   });
 
-  // Verify the cleaned axis through WASM: sorting it must be the
-  // identity and strict dedup must succeed with identical length.
-  const verifiedSorted = wasm.sort_series(
-    timestamps,
-    filledColumns[0] as Float64Array,
-    "ascending",
-  );
+  // Verify the cleaned axis through WASM, element-for-element (not
+  // length-only): sorting it must be the identity on the values and
+  // strict dedup ("error") must reproduce them unchanged. A length
+  // match alone would pass a permuted or altered result.
+  const primaryFilled = filledColumns[0] as Float64Array;
+  const verifiedSorted = wasm.sort_series(timestamps, primaryFilled, "ascending");
   const verifiedDeduped = wasm.deduplicate_series(
     timestamps,
-    filledColumns[0] as Float64Array,
+    primaryFilled,
     "error",
   );
-  if (
-    verifiedSorted.length !== cleanTimestamps.length ||
-    verifiedDeduped.length !== cleanTimestamps.length
-  ) {
+  const sameValues = (candidate: ArrayLike<number>): boolean =>
+    candidate.length === primaryFilled.length &&
+    Array.from({ length: candidate.length }, (_, i) => candidate[i] as number).every(
+      (value, i) => value === (primaryFilled[i] as number),
+    );
+  if (!sameValues(verifiedSorted) || !sameValues(verifiedDeduped)) {
     throw new Error("cleaned-axis verification through WASM failed");
   }
 
@@ -346,11 +377,18 @@ export const FORECAST_MODEL_LABELS: Record<ForecastModelKey, string> = {
   holt: "Holt linear trend",
 };
 
-/** MAE/RMSE/MAPE (%) of forecasts vs actuals (held-out scoring in page). */
+/**
+ * MAE/RMSE/MAPE (%) of forecasts vs actuals (held-out scoring in page).
+ *
+ * MAE/RMSE are well defined for zero actuals; only MAPE divides by the
+ * actual. A zero actual therefore yields `mape: null` (MAPE undefined
+ * at that index) instead of discarding the whole score — bundled
+ * zero-containing series (sunspots) still get an MAE/RMSE score.
+ */
 export function computeMetrics(
   actual: readonly number[],
   forecast: readonly number[],
-): { mae: number; rmse: number; mape: number } {
+): { mae: number; rmse: number; mape: number | null } {
   if (actual.length !== forecast.length || actual.length === 0) {
     throw new Error(
       `cannot score ${forecast.length} forecasts against ${actual.length} actuals`,
@@ -359,25 +397,27 @@ export function computeMetrics(
   let absolute = 0;
   let squared = 0;
   let percentage = 0;
+  let mapeDefined = true;
   for (let i = 0; i < actual.length; i += 1) {
     const a = actual[i] as number;
     const f = forecast[i] as number;
     if (!Number.isFinite(a) || !Number.isFinite(f)) {
       throw new Error(`non-finite value while scoring index ${i}`);
     }
-    if (a === 0) {
-      throw new Error(`zero actual at index ${i}: MAPE is undefined`);
-    }
     const error = a - f;
     absolute += Math.abs(error);
     squared += error * error;
-    percentage += Math.abs(error / a);
+    if (a === 0) {
+      mapeDefined = false;
+    } else {
+      percentage += Math.abs(error / a);
+    }
   }
   const n = actual.length;
   return {
     mae: absolute / n,
     rmse: Math.sqrt(squared / n),
-    mape: (100 * percentage) / n,
+    mape: mapeDefined ? (100 * percentage) / n : null,
   };
 }
 
@@ -385,12 +425,102 @@ export interface ForecastOutcome {
   model: ForecastModelKey;
   label: string;
   forecasts: number[];
-  trainMetrics: { mae: number; rmse: number; mape: number };
-  testMetrics: { mae: number; rmse: number; mape: number } | null;
+  /**
+   * Training MAE/RMSE from the WASM flat result. `mape` is null when a
+   * zero actual in the fitted window makes the WASM training MAPE
+   * undefined (`[ZERO_ACTUAL_VALUE]` — see
+   * `callForecastWithZeroActualShift`); MAE/RMSE are unaffected.
+   */
+  trainMetrics: { mae: number; rmse: number; mape: number | null };
+  testMetrics: { mae: number; rmse: number; mape: number | null } | null;
   horizon: number;
   trainCount: number;
   /** AR order actually fitted (after any singular-design fallback), else null. */
   order: number | null;
+  /**
+   * Constant added to the training values before the WASM forecast call
+   * (and subtracted from its forecasts) when the raw call failed with
+   * `[ZERO_ACTUAL_VALUE]`; null when the raw call succeeded. Exact for
+   * the shift-equivariant additive models — never used for
+   * Holt-Winters multiplicative, which legitimately requires strictly
+   * positive values.
+   */
+  zeroActualShift: number | null;
+}
+
+/** One flat WASM forecast result, unpacked (forecasts already un-shifted). */
+export interface WasmForecastFlat {
+  forecasts: number[];
+  mae: number;
+  rmse: number;
+  /** Null when a zero actual made the training MAPE undefined. */
+  mape: number | null;
+  /** Shift applied for the `[ZERO_ACTUAL_VALUE]` retry, else null. */
+  shiftedBy: number | null;
+}
+
+/**
+ * Call a forecast `fit` (which returns the flat
+ * `[forecasts…, mae, rmse, mape]` layout), recovering from
+ * `[ZERO_ACTUAL_VALUE]` when a zero actual sits in the training metric
+ * window.
+ *
+ * The WASM exports bundle training metrics with the forecasts, so a
+ * zero actual (bundled sunspots contain zeros) discards the forecasts
+ * too — every model errored and no score was possible. The additive
+ * models (seasonal-naive, SES, Holt, Holt-Winters additive, AR with
+ * intercept) are exactly equivariant under a constant shift, so the
+ * retry fits `values + offset` (offset chosen so no shifted value is
+ * zero: `1 - min`, valid whenever a zero is present, hence
+ * `min <= 0`) and subtracts the offset from the forecasts. Training
+ * MAE/RMSE are shift-invariant and kept; the shifted MAPE (computed
+ * against shifted actuals) is discarded and reported as null. Any
+ * other error — including Holt-Winters multiplicative's
+ * `[NON_POSITIVE_VALUE]`, for which a shifted fit would be a different
+ * model — propagates unchanged.
+ */
+export function callForecastWithZeroActualShift(
+  fit: (trainValues: Float64Array) => Float64Array,
+  trainValues: Float64Array,
+  horizon: number,
+): WasmForecastFlat {
+  const unpack = (
+    raw: Float64Array,
+    shiftedBy: number | null,
+  ): WasmForecastFlat => {
+    const all = [...raw];
+    const [mae, rmse, mape] = all.slice(horizon, horizon + 3) as [
+      number,
+      number,
+      number,
+    ];
+    return {
+      forecasts: all
+        .slice(0, horizon)
+        .map((value) => (shiftedBy !== null ? value - shiftedBy : value)),
+      mae,
+      rmse,
+      mape: shiftedBy !== null ? null : mape,
+      shiftedBy,
+    };
+  };
+  try {
+    return unpack(fit(trainValues), null);
+  } catch (error) {
+    if (extractErrorCode(errorMessage(error)) !== "ZERO_ACTUAL_VALUE") {
+      throw error;
+    }
+    let min = Number.POSITIVE_INFINITY;
+    for (const value of trainValues) {
+      if (value < min) min = value;
+    }
+    const offset = 1 - min;
+    if (!Number.isFinite(offset) || offset === 0) {
+      throw error;
+    }
+    const shifted = Float64Array.from(trainValues, (value) => value + offset);
+    return unpack(fit(shifted), offset);
+  }
 }
 
 /**
@@ -878,46 +1008,39 @@ export function runForecastModel(
   const horizon = Math.min(testLength, 48);
   const trainTimestamps = timestamps.slice(0, trainCount);
   const trainValues = values.slice(0, trainCount);
-  let raw: Float64Array;
   let fittedOrder: number | null = null;
-  switch (model) {
-    case "holt-winters-additive":
-      raw = wasm.holt_winters_forecast_series(trainTimestamps, trainValues, period, horizon, "additive");
-      break;
-    case "holt-winters-multiplicative":
-      raw = wasm.holt_winters_forecast_series(trainTimestamps, trainValues, period, horizon, "multiplicative");
-      break;
-    case "seasonal-naive":
-      raw = wasm.seasonal_naive_forecast_series(trainTimestamps, trainValues, period, horizon);
-      break;
-    case "ar": {
-      const fitted = arForecastWithFallback(
-        wasm,
-        trainTimestamps,
-        trainValues,
-        arOrderForTrainCount(trainCount),
-        horizon,
-      );
-      raw = fitted.raw;
-      fittedOrder = fitted.order;
-      break;
+  const fit = (vals: Float64Array): Float64Array => {
+    switch (model) {
+      case "holt-winters-additive":
+        return wasm.holt_winters_forecast_series(trainTimestamps, vals, period, horizon, "additive");
+      case "holt-winters-multiplicative":
+        return wasm.holt_winters_forecast_series(trainTimestamps, vals, period, horizon, "multiplicative");
+      case "seasonal-naive":
+        return wasm.seasonal_naive_forecast_series(trainTimestamps, vals, period, horizon);
+      case "ar": {
+        const fitted = arForecastWithFallback(
+          wasm,
+          trainTimestamps,
+          vals,
+          arOrderForTrainCount(trainCount),
+          horizon,
+        );
+        fittedOrder = fitted.order;
+        return fitted.raw;
+      }
+      case "ses":
+        return wasm.simple_exponential_smoothing_forecast_series(trainTimestamps, vals, horizon);
+      case "holt":
+        return wasm.holt_forecast_series(trainTimestamps, vals, horizon);
+      default:
+        throw new Error(`unknown forecast model "${String(model)}"`);
     }
-    case "ses":
-      raw = wasm.simple_exponential_smoothing_forecast_series(trainTimestamps, trainValues, horizon);
-      break;
-    case "holt":
-      raw = wasm.holt_forecast_series(trainTimestamps, trainValues, horizon);
-      break;
-    default:
-      throw new Error(`unknown forecast model "${String(model)}"`);
-  }
-  const all = [...raw];
-  const forecasts = all.slice(0, horizon);
-  const [mae, rmse, mape] = all.slice(horizon, horizon + 3) as [
-    number,
-    number,
-    number,
-  ];
+  };
+  // A zero actual in the fitted window fails the whole WASM call
+  // ([ZERO_ACTUAL_VALUE], MAPE undefined) — recover additive-capable
+  // models via the exact constant-shift retry; multiplicative keeps
+  // its [NON_POSITIVE_VALUE] error (see the helper's documentation).
+  const flat = callForecastWithZeroActualShift(fit, trainValues, horizon);
   const testValues = [...values.slice(trainCount, trainCount + horizon)];
   return {
     model,
@@ -925,14 +1048,15 @@ export function runForecastModel(
       model === "ar" && fittedOrder !== null
         ? `AR(${fittedOrder}) by OLS`
         : FORECAST_MODEL_LABELS[model],
-    forecasts,
-    trainMetrics: { mae, rmse, mape },
-    testMetrics: attempt(() => computeMetrics(testValues, forecasts)).status === "ok"
-      ? computeMetrics(testValues, forecasts)
+    forecasts: flat.forecasts,
+    trainMetrics: { mae: flat.mae, rmse: flat.rmse, mape: flat.mape },
+    testMetrics: attempt(() => computeMetrics(testValues, flat.forecasts)).status === "ok"
+      ? computeMetrics(testValues, flat.forecasts)
       : null,
     horizon,
     trainCount,
     order: fittedOrder,
+    zeroActualShift: flat.shiftedBy,
   };
 }
 
@@ -991,6 +1115,73 @@ export function runFeatureRanking(
   throw new Error("feature-selection lag search exhausted");
 }
 
+/**
+ * Trial calendar zones in order (UTC, America/New_York, Europe/London)
+ * and return the first success, with the zone that succeeded.
+ *
+ * An axis can be irregular in one zone yet perfectly regular in
+ * another — the bundled New York business-day fixture is a business
+ * (B) axis in America/New_York but `[IRREGULAR_FREQUENCY]` in UTC —
+ * so a failure in UTC must not abort the trial: succeeding in a later
+ * zone is a (labelled) discovery about the axis's own calendar, not
+ * error masking. If every zone fails, the *first* (UTC) error is
+ * thrown, so the reported failure is never a later zone's instead.
+ */
+export function tryZones<T>(
+  call: (zone: string) => T,
+): { value: T; zone: string } {
+  const zones = ["UTC", "America/New_York", "Europe/London"] as const;
+  let firstError: unknown = null;
+  let sawError = false;
+  for (const zone of zones) {
+    try {
+      return { value: call(zone), zone };
+    } catch (error) {
+      if (!sawError) {
+        firstError = error;
+        sawError = true;
+      }
+    }
+  }
+  throw firstError instanceof Error ? firstError : new Error(String(firstError));
+}
+
+/**
+ * `has_regular_grid_series` across the trialled zones, preferring a
+ * zone where the axis IS regular. Unlike the error-driven calls
+ * above, this export *returns false* (not an error) for an axis that
+ * is irregular in the given zone, so first-success trialling would
+ * stop at UTC's false for a DST axis that is regular in its own zone.
+ * Reports the first regular zone; if no zone is regular, reports
+ * false in the first zone that answered; if every zone threw, throws
+ * the first error.
+ */
+export function hasRegularGridInAnyZone(
+  wasm: TimeSeriesWasm,
+  timestamps: BigInt64Array,
+): { value: boolean; zone: string } {
+  let firstError: unknown = null;
+  let sawError = false;
+  let firstFalseZone: string | null = null;
+  for (const zone of ["UTC", "America/New_York", "Europe/London"] as const) {
+    try {
+      if (wasm.has_regular_grid_series(timestamps, zone)) {
+        return { value: true, zone };
+      }
+      firstFalseZone ??= zone;
+    } catch (error) {
+      if (!sawError) {
+        firstError = error;
+        sawError = true;
+      }
+    }
+  }
+  if (firstFalseZone !== null) {
+    return { value: false, zone: firstFalseZone };
+  }
+  throw firstError instanceof Error ? firstError : new Error(String(firstError));
+}
+
 // --- Full analysis bundle ------------------------------------------------
 
 export interface AnalysisBundle {
@@ -1019,6 +1210,15 @@ export interface AnalysisBundle {
   adf: Section<number[]>;
   frequency: Section<string>;
   regularGrid: Section<boolean>;
+  /**
+   * Zone each calendar section succeeded in (UTC is trialled first —
+   * see `tryZones`), or null when that section failed in every zone.
+   * A non-UTC zone here is how a DST axis (the bundled New York
+   * fixture) is reported instead of an irregular-in-UTC error.
+   */
+  frequencyZone: string | null;
+  regularGridZone: string | null;
+  inferredGridZone: string | null;
   fft: Section<number[]>;
   acf: Section<number[]>;
   pacf: Section<number[]>;
@@ -1139,6 +1339,27 @@ export function runAnalysisBundle(
       ),
     ],
   );
+  // Calendar sections trial zones (UTC first) instead of hardcoding
+  // UTC: a DST axis is irregular in UTC but regular in its own zone,
+  // and that zone is reported back (frequencyZone &c.).
+  const frequencyOutcome = attempt(() =>
+    tryZones((zone) => wasm.infer_frequency_series(timestamps, zone)),
+  );
+  const regularGridOutcome = attempt(() =>
+    hasRegularGridInAnyZone(wasm, timestamps),
+  );
+  const inferredGridOutcome = attempt(() =>
+    tryZones((zone) => [
+      ...wasm.resample_onto_inferred_grid_series(
+        timestamps,
+        values,
+        zone,
+        "aggregate",
+        "mean",
+        0n,
+      ),
+    ]),
+  );
   return {
     clean,
     period,
@@ -1159,8 +1380,18 @@ export function runAnalysisBundle(
     ),
     descriptive: attempt(() => [...wasm.descriptive_stats_series(timestamps, values)]),
     adf: adfSection,
-    frequency: attempt(() => wasm.infer_frequency_series(timestamps, "UTC")),
-    regularGrid: attempt(() => wasm.has_regular_grid_series(timestamps, "UTC")),
+    frequency:
+      frequencyOutcome.status === "ok"
+        ? { status: "ok", value: frequencyOutcome.value.value }
+        : frequencyOutcome,
+    regularGrid:
+      regularGridOutcome.status === "ok"
+        ? { status: "ok", value: regularGridOutcome.value.value }
+        : regularGridOutcome,
+    frequencyZone:
+      frequencyOutcome.status === "ok" ? frequencyOutcome.value.zone : null,
+    regularGridZone:
+      regularGridOutcome.status === "ok" ? regularGridOutcome.value.zone : null,
     fft: attempt(() => [...wasm.dominant_fft_series(timestamps, values)]),
     acf: attempt(() =>
       [...wasm.autocorrelation_series(timestamps, values, Math.min(20, Math.max(0, n - 1)))],
@@ -1202,18 +1433,12 @@ export function runAnalysisBundle(
     }),
     upsampledLinear: upsampledLinearSection,
     upsampledNearest: upsampledNearestSection,
-    inferredGridResample: attempt(() =>
-      [
-        ...wasm.resample_onto_inferred_grid_series(
-          timestamps,
-          values,
-          "UTC",
-          "aggregate",
-          "mean",
-          0n,
-        ),
-      ],
-    ),
+    inferredGridResample:
+      inferredGridOutcome.status === "ok"
+        ? { status: "ok", value: inferredGridOutcome.value.value }
+        : inferredGridOutcome,
+    inferredGridZone:
+      inferredGridOutcome.status === "ok" ? inferredGridOutcome.value.zone : null,
     features: attempt(() => runFeatureRanking(wasm, timestamps, values, options.method)),
     forecast: attempt(() =>
       runForecastModel(wasm, options.model, timestamps, values, effectivePeriod),

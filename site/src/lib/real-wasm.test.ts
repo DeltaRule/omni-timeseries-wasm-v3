@@ -17,6 +17,7 @@ import {
   cleanColumnOptions,
   cleanSeries,
   runAnalysisBundle,
+  runForecastModel,
   selectCleanColumn,
 } from "./pipeline";
 import { makeShowcaseContext, runShowcase } from "./showcase";
@@ -171,4 +172,134 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     },
     120_000,
   );
+
+  it("zero-containing sunspots still forecast and score under every additive-capable model (real WASM)", () => {
+    // Regression: sunspots contain zero actuals in the training
+    // window, so EVERY forecast export failed the whole call with
+    // [ZERO_ACTUAL_VALUE] and the page showed no forecast/score from
+    // any model. Additive-capable models now recover via the exact
+    // shift retry (training MAPE null, MAE/RMSE kept, held-out score
+    // kept); Holt-Winters multiplicative still correctly refuses
+    // non-positive values.
+    const text = readFileSync(path.join(fixturesDir, "sunspots.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    expect([...clean.values].some((v) => v === 0)).toBe(true);
+    for (const model of [
+      "holt-winters-additive",
+      "seasonal-naive",
+      "ar",
+      "ses",
+      "holt",
+    ] as const) {
+      const outcome = runForecastModel(
+        wasm,
+        model,
+        clean.timestamps,
+        clean.values,
+        11,
+      );
+      expect(outcome.zeroActualShift, model).not.toBeNull();
+      expect(outcome.trainMetrics.mape, model).toBeNull();
+      expect(Number.isFinite(outcome.trainMetrics.mae), model).toBe(true);
+      expect(Number.isFinite(outcome.trainMetrics.rmse), model).toBe(true);
+      expect(outcome.forecasts.length, model).toBe(outcome.horizon);
+      expect(
+        outcome.forecasts.every((v) => Number.isFinite(v)),
+        model,
+      ).toBe(true);
+      // Held-out sunspots contain no zero: full MAPE score present.
+      expect(outcome.testMetrics, model).not.toBeNull();
+      expect(outcome.testMetrics?.mape, model).not.toBeNull();
+    }
+    expect(() =>
+      runForecastModel(wasm, "holt-winters-multiplicative", clean.timestamps, clean.values, 11),
+    ).toThrow(/NON_POSITIVE_VALUE/);
+    // The showcase forecast runners recover the same way.
+    const results = runShowcase(makeShowcaseContext(wasm, clean));
+    for (const name of [
+      "seasonal_naive_forecast_series",
+      "simple_exponential_smoothing_forecast_series",
+      "holt_forecast_series",
+      "holt_winters_forecast_series",
+      "ar_forecast_series",
+    ]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("ok");
+      expect(result?.summary, name).toContain("MAPE=unavailable");
+    }
+  }, 120_000);
+
+  it("New York DST fixture calendar sections succeed in America/New_York (real WASM)", () => {
+    // Regression: the bundle hardcoded UTC (irregular there) and the
+    // showcase zone trial aborted on the UTC error, so the bundled
+    // DST dataset's headline calendar functions all errored even
+    // though the axis is a clean "B" grid in America/New_York.
+    const text = readFileSync(
+      path.join(fixturesDir, "calendar_dst_business_day.csv"),
+      "utf8",
+    );
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    const bundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(bundle.frequency).toEqual({ status: "ok", value: "B" });
+    expect(bundle.frequencyZone).toBe("America/New_York");
+    expect(bundle.regularGrid).toEqual({ status: "ok", value: true });
+    expect(bundle.regularGridZone).toBe("America/New_York");
+    expect(bundle.inferredGridResample.status).toBe("ok");
+    expect(bundle.inferredGridZone).toBe("America/New_York");
+    if (bundle.inferredGridResample.status === "ok") {
+      expect(bundle.inferredGridResample.value).toHaveLength(8);
+    }
+    const results = runShowcase(makeShowcaseContext(wasm, clean));
+    for (const name of [
+      "infer_frequency_series",
+      "has_regular_grid_series",
+      "resample_onto_inferred_grid_series",
+    ]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("ok");
+      expect(result?.summary, name).toContain("America/New_York");
+    }
+  }, 120_000);
+
+  it("dropped semicolon/tab/multiline/text-column CSVs analyse end-to-end (real WASM)", () => {
+    // Regression: the parser rejected `;`/tab-delimited files, quoted
+    // multiline fields and files with an extra text column.
+    const semi = [
+      "timestamp_ms;value;label",
+      '1700000000000;10;"first line',
+      'second line"',
+      "1700086400000;20;plain",
+      "1700172800000;30;plain",
+      "1700259200000;40;plain",
+      "1700345600000;50;plain",
+      "1700432000000;60;plain",
+    ].join("\n");
+    const parsedSemi = parseDroppedCsv(semi, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    expect(parsedSemi.ignoredColumns).toEqual(["label"]);
+    const cleanSemi = cleanSeries(wasm, parsedSemi);
+    expect([...cleanSemi.values]).toEqual([10, 20, 30, 40, 50, 60]);
+    const bundleSemi = runAnalysisBundle(wasm, cleanSemi, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(bundleSemi.descriptive.status).toBe("ok");
+
+    const tabbed = parseDroppedCsv(
+      "timestamp_ms\tvalue\n1700000000000\t1,5\n1700086400000\t2\n",
+    );
+    // Decimal comma is only normalised under a non-comma delimiter:
+    // here the tab file's "1,5" reads as 1.5.
+    expect([...(tabbed.columns[0] as Float64Array)]).toEqual([1.5, 2]);
+  }, 120_000);
 });

@@ -158,6 +158,11 @@ function SectionCard<T>({
   );
 }
 
+/** Metric cell: a null MAPE (zero actual — undefined) renders as an em dash. */
+function fmtMetric(value: number | null | undefined): string {
+  return value === null || value === undefined ? "—" : formatNumber(value);
+}
+
 /** Label/value data table rendered under a bar chart (exact values, no hover needed). */
 function LabelledValuesTable({
   rowLabel,
@@ -705,7 +710,11 @@ export default function App() {
           <CardDescription>
             A header row naming a timestamp column (<code>timestamp_ms</code>,{" "}
             <code>date</code>, <code>time</code>, …) plus one or more numeric
-            value columns. If the file has several numeric value columns,
+            value columns. Comma, semicolon and tab delimiters are sniffed
+            automatically, quoted fields (even ones containing newlines) are
+            honoured, and extra non-numeric text columns (labels, notes)
+            are ignored and named in the cleaning notes. If the file has
+            several numeric value columns,
             the “Value column to analyse” selector below chooses which one
             is feature-selected and predicted (default: the first); the
             remaining columns feed the multi-series showcase runners.
@@ -939,7 +948,11 @@ export default function App() {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  {holdout ? `held-out MAPE ${formatNumber(holdout.mape)}%` : "from the same held-out slice"}
+                  {holdout
+                    ? holdout.mape !== null
+                      ? `held-out MAPE ${formatNumber(holdout.mape)}%`
+                      : "held-out MAPE unavailable (zero actual in held-out slice)"
+                    : "from the same held-out slice"}
                 </CardContent>
               </Card>
               <Card>
@@ -1154,6 +1167,9 @@ export default function App() {
                         ? `seasonal period ≈ ${bundle.period}`
                         : `no seasonal period detected, fallback period ${FALLBACK_SEASONAL_PERIOD}`}
                       ).
+                      {value.zeroActualShift !== null
+                        ? ` A zero actual in the training window makes the WASM training MAPE undefined ([ZERO_ACTUAL_VALUE]), so this additive model was fitted on the series shifted by +${formatNumber(value.zeroActualShift)} and the forecasts shifted back (exact for additive models); training MAE/RMSE are shift-invariant and held-out scores below are unaffected.`
+                        : null}
                     </p>
                     <Table>
                       <TableHeader>
@@ -1173,9 +1189,9 @@ export default function App() {
                         ).map(([label, train, test]) => (
                           <TableRow key={label}>
                             <TableCell>{label}</TableCell>
-                            <TableCell className="text-right font-mono">{formatNumber(train)}</TableCell>
+                            <TableCell className="text-right font-mono">{fmtMetric(train)}</TableCell>
                             <TableCell className="text-right font-mono">
-                              {test !== undefined ? formatNumber(test) : "—"}
+                              {fmtMetric(test)}
                             </TableCell>
                           </TableRow>
                         ))}
@@ -1230,14 +1246,14 @@ export default function App() {
                           : bundle.gapsOverMedian.message,
                     },
                     {
-                      label: "infer_frequency_series (UTC)",
+                      label: `infer_frequency_series (${bundle.frequencyZone ?? "UTC first"})`,
                       value:
                         bundle.frequency.status === "ok"
                           ? bundle.frequency.value
                           : bundle.frequency.message,
                     },
                     {
-                      label: "has_regular_grid_series (UTC)",
+                      label: `has_regular_grid_series (${bundle.regularGridZone ?? "UTC first"})`,
                       value:
                         bundle.regularGrid.status === "ok"
                           ? String(bundle.regularGrid.value)
@@ -1274,7 +1290,7 @@ export default function App() {
                           : bundle.upsampledNearest.message,
                     },
                     {
-                      label: "resample_onto_inferred_grid_series",
+                      label: `resample_onto_inferred_grid_series (${bundle.inferredGridZone ?? "UTC first"})`,
                       value:
                         bundle.inferredGridResample.status === "ok"
                           ? `${bundle.inferredGridResample.value.length} aggregates`

@@ -30,6 +30,21 @@
 // epoch-ms like any other unrecognised header instead of being silently
 // multiplied by 1000.
 //
+// The delimiter is sniffed from the first non-blank line (`,` by
+// default/tie-break, else `;` or tab — European/semicolon exports
+// often use decimal commas too, accepted under a non-comma delimiter
+// only). Fields may be double-quoted, including quoted fields that
+// contain newlines (multiline records are tokenized as a whole, and
+// error line numbers name the physical line a record starts on).
+// Non-timestamp columns fall into two classes by their data: columns
+// whose every cell is numeric (or a missing marker) become value
+// series, while columns carrying other text (labels, notes, sources)
+// are ignored and reported in `ignoredColumns` — but only when at
+// least one numeric value column remains; a file whose non-timestamp
+// columns are ALL non-numeric keeps the strict per-cell errors (line
+// numbers naming the offending cell) instead of silently analysing
+// nothing.
+//
 // Value cells may be plain decimal numbers or a missing marker (`""`,
 // `NA`, `N/A`, `NaN`, `null`, `none`) which becomes `NaN`: the pipeline
 // then fills missing samples explicitly through the WASM
@@ -45,6 +60,13 @@ export interface ParsedCsv {
   columnNames: string[];
   /** One Float64Array per value column, aligned with `timestamps`. */
   columns: Float64Array[];
+  /**
+   * Names of non-numeric columns (labels/notes/…) that were present in
+   * the file but are not analysed. Empty when every non-timestamp
+   * column was numeric. Only populated when at least one numeric
+   * value column exists (see the module comment).
+   */
+  ignoredColumns: string[];
   rowCount: number;
 }
 
@@ -141,7 +163,7 @@ function classifyTimestampHeader(
 }
 
 /** Split one CSV line, honouring double-quoted fields and `""` escapes. */
-export function splitCsvLine(line: string): string[] {
+export function splitCsvLine(line: string, delimiter = ","): string[] {
   const fields: string[] = [];
   let current = "";
   let inQuotes = false;
@@ -160,7 +182,7 @@ export function splitCsvLine(line: string): string[] {
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ",") {
+    } else if (ch === delimiter) {
       fields.push(current);
       current = "";
     } else {
@@ -171,24 +193,199 @@ export function splitCsvLine(line: string): string[] {
   return fields;
 }
 
+const DECIMAL_COMMA_RE =
+  /^[+-]?(?:\d+,\d*|,\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * Whether a (trimmed) cell reads as a numeric value or a missing
+ * marker under `delimiter` — decimal-comma cells count only under a
+ * non-comma delimiter (under `,` they were field separators).
+ */
+function cellIsNumericOrMissing(text: string, delimiter: string): boolean {
+  return (
+    MISSING_TOKENS.has(text.toLowerCase()) ||
+    DECIMAL_NUMBER_RE.test(text) ||
+    (delimiter !== "," && DECIMAL_COMMA_RE.test(text))
+  );
+}
+
+/** Rewrite a decimal-comma cell to dot form under a non-comma delimiter. */
+function normalizeDecimalComma(text: string, delimiter: string): string {
+  return delimiter !== "," && DECIMAL_COMMA_RE.test(text)
+    ? text.replace(",", ".")
+    : text;
+}
+
 function parseValueCell(
   text: string,
   lineNumber: number,
+  delimiter = ",",
 ): number {
   if (MISSING_TOKENS.has(text.toLowerCase())) {
     return Number.NaN;
   }
-  if (!DECIMAL_NUMBER_RE.test(text)) {
+  const normalized = normalizeDecimalComma(text, delimiter);
+  if (!DECIMAL_NUMBER_RE.test(normalized)) {
     throw new Error(
       `CSV line ${lineNumber}: value "${text}" is not a plain decimal number ` +
         `(or a missing marker such as NA / an empty cell)`,
     );
   }
-  const value = Number(text);
+  const value = Number(normalized);
   if (!Number.isFinite(value)) {
     throw new Error(`CSV line ${lineNumber}: value "${text}" is not finite`);
   }
   return value;
+}
+
+/**
+ * Count occurrences of each candidate delimiter outside double quotes
+ * in the first non-blank physical line. Exported for tests.
+ */
+export function detectCsvDelimiter(text: string): string {
+  const src = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  // First non-blank physical line (newlines inside quotes do not end
+  // a line for this sniff — the header/record start is what matters).
+  let line = "";
+  let inQuotes = false;
+  let found = "";
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i] as string;
+    if (inQuotes) {
+      line += ch;
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          line += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      line += ch;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && src[i + 1] === "\n") i += 1;
+      if (line.trim().length > 0) {
+        found = line;
+        break;
+      }
+      line = "";
+      continue;
+    }
+    line += ch;
+  }
+  if (!found) {
+    found = line;
+  }
+  const candidates = [",", ";", "\t"] as const;
+  let best: string = ",";
+  let bestCount = -1;
+  for (const candidate of candidates) {
+    let count = 0;
+    let quoted = false;
+    for (let i = 0; i < found.length; i += 1) {
+      const ch = found[i] as string;
+      if (quoted) {
+        if (ch === '"') {
+          if (found[i + 1] === '"') i += 1;
+          else quoted = false;
+        }
+      } else if (ch === '"') {
+        quoted = true;
+      } else if (ch === candidate) {
+        count += 1;
+      }
+    }
+    if (count > bestCount) {
+      best = candidate;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+interface CsvRecord {
+  fields: string[];
+  /** Physical line (1-based) the record starts on. */
+  lineNumber: number;
+}
+
+/**
+ * Tokenize whole CSV text into records, honouring double-quoted
+ * fields (which may contain the delimiter, `""` escapes and literal
+ * newlines), CRLF/CR/LF endings, and a leading BOM. A trailing
+ * newline does not produce a phantom record.
+ */
+export function tokenizeCsvRecords(
+  text: string,
+  delimiter = ",",
+): CsvRecord[] {
+  const src = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  const records: CsvRecord[] = [];
+  let fields: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let line = 1;
+  let recordLine = 1;
+  const endRecord = () => {
+    fields.push(current);
+    current = "";
+    records.push({ fields, lineNumber: recordLine });
+    fields = [];
+  };
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i] as string;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          current += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        current += ch;
+        if (ch === "\n") {
+          line += 1;
+        } else if (ch === "\r" && src[i + 1] !== "\n") {
+          line += 1;
+        }
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      continue;
+    }
+    if (ch === delimiter) {
+      fields.push(current);
+      current = "";
+      continue;
+    }
+    if (ch === "\r") {
+      if (src[i + 1] === "\n") i += 1;
+      endRecord();
+      line += 1;
+      recordLine = line;
+      continue;
+    }
+    if (ch === "\n") {
+      endRecord();
+      line += 1;
+      recordLine = line;
+      continue;
+    }
+    current += ch;
+  }
+  if (inQuotes || current.length > 0 || fields.length > 0) {
+    endRecord();
+  }
+  return records;
 }
 
 const DECIMAL_PARTS_RE =
@@ -420,16 +617,15 @@ function cellParsesAsData(
   timestampText: string,
   valueTexts: string[],
   isoToEpochMs?: IsoParser,
+  delimiter = ",",
 ): boolean {
   try {
     parseTimestampCell(timestampText, 0, false, isoToEpochMs);
   } catch {
     return false;
   }
-  return valueTexts.some(
-    (valueText) =>
-      MISSING_TOKENS.has(valueText.toLowerCase()) ||
-      DECIMAL_NUMBER_RE.test(valueText),
+  return valueTexts.some((valueText) =>
+    cellIsNumericOrMissing(valueText, delimiter),
   );
 }
 
@@ -443,26 +639,29 @@ export function parseDroppedCsv(
   options?: { isoToEpochMs?: IsoParser },
 ): ParsedCsv {
   const isoToEpochMs = options?.isoToEpochMs;
-  const lines: { lineNumber: number; text: string }[] = [];
-  text.split(/\r?\n/).forEach((line, index) => {
-    if (line.trim().length > 0) {
-      lines.push({ lineNumber: index + 1, text: line });
-    }
-  });
-  if (lines.length === 0) {
+  const delimiter = detectCsvDelimiter(text);
+  const delimiterLabel =
+    delimiter === "\t" ? "tab" : delimiter === ";" ? "semicolon" : "comma";
+  const records = tokenizeCsvRecords(text, delimiter).filter(
+    (record) =>
+      !(record.fields.length === 1 && (record.fields[0] ?? "").trim() === ""),
+  );
+  if (records.length === 0) {
     throw new Error("CSV is empty: no header or rows found");
   }
 
-  const firstCells = splitCsvLine((lines[0] as { text: string }).text).map((c) =>
-    c.trim(),
+  const first = records[0] as CsvRecord;
+  const firstCells = first.fields.map((c) => c.trim());
+  const firstLineNumber = first.lineNumber;
+  const headerless = cellParsesAsData(
+    firstCells[0] ?? "",
+    firstCells.slice(1),
+    isoToEpochMs,
+    delimiter,
   );
-  const firstLineNumber = (lines[0] as { lineNumber: number }).lineNumber;
-  const headerless = cellParsesAsData(firstCells[0] ?? "", firstCells.slice(1), isoToEpochMs);
 
   let timestampIndex = 0;
-  let columnNames: string[] = [];
   let secondsScale = false;
-  let dataStart = 0;
 
   if (!headerless) {
     const normalized = firstCells.map((name) => normalizeHeaderName(name));
@@ -473,35 +672,64 @@ export function parseDroppedCsv(
     // unrecognised fallback header (timestampIndex 0 by position) never
     // scales, whatever suffix it happens to end with.
     secondsScale = found >= 0 && scales[found] === "seconds";
-    columnNames = firstCells
-      .map((name, index) => (index === timestampIndex ? null : name || `value${index}`))
-      .filter((name): name is string => name !== null);
-    dataStart = 1;
+  }
+
+  const dataRecords = headerless ? records : records.slice(1);
+  const expected = firstCells.length;
+
+  // Validate widths up front (line numbers are record-start lines, so a
+  // quoted multiline field reports the line its record began on).
+  const dataRows: { lineNumber: number; cells: string[] }[] = [];
+  for (const record of dataRecords) {
+    const cells = record.fields.map((c) => c.trim());
+    if (cells.length !== expected || cells.length < 2) {
+      throw new Error(
+        `CSV line ${record.lineNumber}: expected ${expected} ${delimiterLabel}-separated fields, got ${cells.length}: "${cells.join(delimiter)}"`,
+      );
+    }
+    dataRows.push({ lineNumber: record.lineNumber, cells });
+  }
+
+  // Classify non-timestamp columns by their data (see module comment):
+  // fully numeric (or all-missing) columns are value series; any other
+  // column is text and ignored — unless no numeric column remains, in
+  // which case every non-timestamp column stays a value column so the
+  // strict per-cell errors below name the offending line.
+  const columnNameAt = (index: number): string => {
+    if (!headerless) {
+      return firstCells[index] || `value${index}`;
+    }
+    return `column${index + 1}`;
+  };
+  const nonTimestampIndices = firstCells
+    .map((_, index) => index)
+    .filter((index) => index !== timestampIndex);
+  const numericIndices = nonTimestampIndices.filter((index) =>
+    dataRows.every((row) =>
+      cellIsNumericOrMissing(row.cells[index] ?? "", delimiter),
+    ),
+  );
+  const valueIndices =
+    numericIndices.length > 0 ? numericIndices : nonTimestampIndices;
+  const ignoredColumns =
+    numericIndices.length > 0
+      ? nonTimestampIndices
+          .filter((index) => !numericIndices.includes(index))
+          .map((index) => columnNameAt(index))
+      : [];
+  const columnNames = valueIndices.map((index, position) =>
+    headerless ? `value${position + 1}` : columnNameAt(index),
+  );
+
+  if (dataRows.length > MAX_ROWS) {
+    throw new Error(
+      `CSV has more than ${MAX_ROWS} data rows; split or downsample the file first`,
+    );
   }
 
   const timestamps: bigint[] = [];
-  const columnValues: number[][] = [];
-  for (let i = dataStart; i < lines.length; i += 1) {
-    const { lineNumber, text: line } = lines[i] as {
-      lineNumber: number;
-      text: string;
-    };
-    if (timestamps.length >= MAX_ROWS) {
-      throw new Error(
-        `CSV has more than ${MAX_ROWS} data rows; split or downsample the file first`,
-      );
-    }
-    const cells = splitCsvLine(line).map((c) => c.trim());
-    const expected = headerless
-      ? firstCells.length
-      : timestampIndex >= 0
-        ? columnNames.length + 1
-        : 0;
-    if (cells.length !== expected || cells.length < 2) {
-      throw new Error(
-        `CSV line ${lineNumber}: expected ${headerless ? expected : "the header's column count"} comma-separated fields, got ${cells.length}: "${line}"`,
-      );
-    }
+  const columnValues: number[][] = valueIndices.map(() => []);
+  for (const { lineNumber, cells } of dataRows) {
     const timestampText = cells[timestampIndex] ?? "";
     let timestamp: bigint;
     try {
@@ -520,24 +748,11 @@ export function parseDroppedCsv(
       }
       throw error;
     }
-    const values: number[] = [];
-    for (let c = 0; c < cells.length; c += 1) {
-      if (c === timestampIndex) {
-        continue;
-      }
-      values.push(parseValueCell(cells[c] ?? "", lineNumber));
-    }
-    if (columnValues.length === 0) {
-      for (let c = 0; c < values.length; c += 1) {
-        columnValues.push([]);
-        if (headerless) {
-          columnNames.push(`value${c + 1}`);
-        }
-      }
-    }
     timestamps.push(timestamp);
-    values.forEach((value, c) => {
-      (columnValues[c] as number[]).push(value);
+    valueIndices.forEach((columnIndex, c) => {
+      (columnValues[c] as number[]).push(
+        parseValueCell(cells[columnIndex] ?? "", lineNumber, delimiter),
+      );
     });
   }
 
@@ -556,6 +771,7 @@ export function parseDroppedCsv(
     timestamps,
     columnNames,
     columns: columnValues.map((values) => Float64Array.from(values)),
+    ignoredColumns,
     rowCount: timestamps.length,
   };
 }
