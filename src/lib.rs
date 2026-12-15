@@ -137,11 +137,11 @@
 //!
 //! Non-goals — explicitly unsupported (full list in
 //! `docs/api-reference.md` §5 and `README.md`): **no CI/CD test
-//! pipeline by owner decision** (no hosted test pipeline exists in
-//! this repository — the sole GitHub Actions workflow,
-//! `.github/workflows/pages.yml`, only deploys `site/` to GitHub
-//! Pages; checks are local pre-commit hooks and manual commands
-//! only); no server/CLI/file I/O, streaming, or model
+//! pipeline by owner decision** (no hosted general test
+//! pipeline exists — the sole GitHub Actions workflow,
+//! `.github/workflows/pages.yml`, builds `site/` via build.sh
+//! (site-test-gated) and deploys it; full checks are local
+//! pre-commit hooks/manual commands only); no server/CLI/file I/O, streaming, or model
 //! persistence; no general IANA tz database, historical DST rules
 //! outside the stated eras, holiday calendars, or leap-second
 //! representation (the §10.4 supported zone set only); no

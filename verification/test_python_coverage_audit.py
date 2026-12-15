@@ -778,7 +778,7 @@ def test_python_coverage_audit_is_manual_only_and_tool_is_dev_only():
     # Deliberately outside the commit/push hooks: a percentage gate
     # would be flaky, and the project has no CI/CD by owner decision.
     assert "python_coverage_audit" not in CONFIG
-    # The sole workflow (pages.yml) only deploys site/ to GitHub Pages.
+    # The sole workflow (pages.yml) builds site/ (site-test-gated) and deploys it.
     pages = (ROOT / ".github" / "workflows" / "pages.yml").read_text()
     assert "python_coverage_audit" not in pages
     # The ruff precedent: coverage.py is a pinned dev-only host tool,

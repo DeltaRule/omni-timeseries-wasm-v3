@@ -10,8 +10,10 @@ framework at all, while this site is the full showcase.
 **Hosted on GitHub Pages by `.github/workflows/pages.yml`** (added
 at the owner's request so the page can be hosted). That workflow is
 the repository's *only* GitHub Actions workflow and it is a hosting
-deploy, not a CI/test pipeline (checks still run locally via
-pre-commit — see the root README): on every push to `main` (or a
+deploy, not a general CI/test pipeline: the full Rust/Python checks
+still run locally via pre-commit (see the root README), but the
+deploy *is* gated by the site tests `build.sh` runs — on every push
+to `main` (or a
 manual `workflow_dispatch` from the Actions tab) it installs the
 pinned Rust toolchain (1.100.1 + `wasm32-unknown-unknown`),
 `wasm-pack` 0.15.1 and Node 20, runs `./site/build.sh`, uploads
@@ -97,8 +99,11 @@ datasets are gitignored build output; regenerate them with
   mutual information on series of ≤ 2,000 samples) and reports the
   consensus winner by mean rank; prediction fits **all six** forecast
   models on the 80% training slice, scores each on the held-out tail,
-  and auto-selects the best by held-out RMSE (labelled a *selection*
-  score in the UI, since the winner was chosen on that slice). Manual
+  and auto-selects the best by held-out RMSE among models that have
+  one (training RMSEs are never ranked against held-out ones; a
+  training-only pick is labelled as such, and a held-out winner's
+  score is labelled a *selection* score in the UI, since the winner
+  was chosen on that slice). Manual
   mode keeps the method/model selectors for users who want to pick.
 - **Analyse, feature-select, predict, score.** Descriptive stats and
   the ADF test (largest lag valid for the sample size, up to 4, with

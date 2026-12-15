@@ -499,11 +499,13 @@ needs a contract change first.
 **Platform / process**
 
 - **No CI/CD test pipeline.** By owner decision there is no hosted
-  test pipeline anywhere in this repository; checks run only via
-  local pre-commit hooks and the manual commands in `README.md`
-  (see `docs/verification-harness.md`). The sole GitHub Actions
-  workflow (`.github/workflows/pages.yml`) only deploys `site/` to
-  GitHub Pages and runs none of those checks.
+  general test pipeline anywhere in this repository; the full checks
+  run only via local pre-commit hooks and the manual commands in
+  `README.md` (see `docs/verification-harness.md`). The sole GitHub
+  Actions workflow (`.github/workflows/pages.yml`) builds `site/`
+  via `site/build.sh` — whose site tests/type-check gate the deploy
+  — and deploys it to GitHub Pages; it runs none of the Rust/Python
+  verification checks above.
 - No server/daemon, no HTTP API, no CLI, no file/CSV/JSON I/O inside
   the crate (the browser demo does CSV parsing in JS), no streaming
   or incremental updates, no parallel/async execution guarantees.

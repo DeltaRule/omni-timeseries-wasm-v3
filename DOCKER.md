@@ -6,7 +6,8 @@ later SciPy/statsmodels/scikit-learn verification harness, and ships a
 minimal non-root runtime image containing only the built WASM package.
 No CI/CD test pipeline is used; all commands below are run
 manually/locally. (The sole GitHub Actions workflow,
-`.github/workflows/pages.yml`, only deploys `site/` to GitHub Pages.)
+`.github/workflows/pages.yml`, builds `site/` via `site/build.sh` —
+site-test-gated — and deploys it to GitHub Pages.)
 
 ## Stages and targets
 

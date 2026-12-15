@@ -563,14 +563,23 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     expect(result.featureRankings.filter((s) => s.status === "ok").length).toBeGreaterThanOrEqual(3);
     expect(result.forecastCandidates).toHaveLength(6);
     expect(result.bestForecast).not.toBeNull();
-    const bestScore = result.bestForecast?.testMetrics?.rmse;
-    expect(Number.isFinite(bestScore)).toBe(true);
+    // The pick must be the head of the ranked leaderboard, on its
+    // declared basis — never a training RMSE compared against other
+    // models' held-out RMSEs (see rankForecastCandidates).
+    const { rankForecastCandidates } = await import("./auto-pipeline");
+    const ranked = rankForecastCandidates(result.forecastCandidates);
+    expect(result.bestForecast?.basis).toBe(ranked[0]?.basis);
+    expect(result.bestForecast?.score).toBe(ranked[0]?.score);
+    expect(result.bestForecast?.outcome).toBe(
+      ranked[0]?.candidate.outcome.status === "ok"
+        ? ranked[0].candidate.outcome.value
+        : undefined,
+    );
+    if (result.bestForecast?.basis === "held-out") {
+      expect(Number.isFinite(result.bestForecast?.outcome.testMetrics?.rmse)).toBe(true);
+    }
     for (const candidate of result.forecastCandidates) {
       if (candidate.outcome.status === "ok") {
-        const score =
-          candidate.outcome.value.testMetrics?.rmse ??
-          candidate.outcome.value.trainMetrics.rmse;
-        expect(score).toBeGreaterThanOrEqual(bestScore as number);
         expect(candidate.outcome.value.forecasts.every((v) => Number.isFinite(v))).toBe(true);
       }
     }

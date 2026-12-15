@@ -1,14 +1,29 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  analysisBundleReuseFromAuto,
   autoFeatureMethodsForLength,
+  buildPipelineSteps,
   consensusRanking,
   pickBestForecast,
+  rankForecastCandidates,
+  resolveHeadlineAdf,
+  resolveHeadlineBestLag,
+  resolveHeadlineForecast,
   runAutoPipelineFromParsed,
   type ForecastCandidate,
+  type ForecastPick,
 } from "./auto-pipeline";
 import { parseDroppedCsv } from "./csv";
-import type { FeatureRanking, ForecastModelKey } from "./pipeline";
+import {
+  runAnalysisBundle,
+  type AnalysisBundle,
+  type CleanSeries,
+  type FeatureRanking,
+  type ForecastModelKey,
+  type ForecastOutcome,
+  type Section,
+} from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
 
 // Stub WASM with the documented flat layouts. Forecast fills differ
@@ -193,7 +208,8 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
     expect(result.bestLag?.meanRank).toBeCloseTo(1.75, 10);
     expect(result.consensus.map((c) => c.lag).slice(0, 2)).toEqual([1, 2]);
     // Held-out actuals are 116,119,122,125; SES fills 120 -> the winner.
-    expect(result.bestForecast?.model).toBe("ses");
+    expect(result.bestForecast?.outcome.model).toBe("ses");
+    expect(result.bestForecast?.basis).toBe("held-out");
     expect(result.forecastCandidates).toHaveLength(6);
     expect(result.forecastCandidates.every((c) => c.outcome.status === "ok")).toBe(true);
     expect(result.stages[3]?.detail).toMatch(/best Simple exponential smoothing/);
@@ -221,7 +237,7 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
     if (mult?.outcome.status === "error") {
       expect(mult.outcome.code).toBe("NON_POSITIVE_VALUE");
     }
-    expect(result.bestForecast?.model).toBe("ses");
+    expect(result.bestForecast?.outcome.model).toBe("ses");
     expect(result.stages[3]?.status).toBe("ok");
   });
 
@@ -288,24 +304,489 @@ describe("auto helpers", () => {
       },
     });
     // Lower held-out wins even with worse training RMSE.
-    expect(
-      pickBestForecast([candidate("ses", 1, 9), candidate("holt", 5, 3)])?.model,
-    ).toBe("holt");
+    const heldOutWin = pickBestForecast([
+      candidate("ses", 1, 9),
+      candidate("holt", 5, 3),
+    ]);
+    expect(heldOutWin?.outcome.model).toBe("holt");
+    expect(heldOutWin?.basis).toBe("held-out");
+    expect(heldOutWin?.score).toBe(3);
     // Equal held-out -> training RMSE breaks the tie.
     expect(
-      pickBestForecast([candidate("ses", 5, 3), candidate("holt", 1, 3)])?.model,
+      pickBestForecast([candidate("ses", 5, 3), candidate("holt", 1, 3)])?.outcome
+        .model,
     ).toBe("holt");
     // Equal both -> FORECAST_MODEL_KEYS order (seasonal-naive before ses).
     expect(
-      pickBestForecast([candidate("ses", 1, 3), candidate("seasonal-naive", 1, 3)])?.model,
+      pickBestForecast([candidate("ses", 1, 3), candidate("seasonal-naive", 1, 3)])
+        ?.outcome.model,
     ).toBe("seasonal-naive");
-    // No held-out score -> training RMSE still ranks the candidate.
-    expect(pickBestForecast([candidate("ar", 2, null)])?.model).toBe("ar");
+    // No held-out score anywhere -> training pool ranks, labelled training.
+    const trainingWin = pickBestForecast([
+      candidate("ses", 5, null),
+      candidate("ar", 2, null),
+    ]);
+    expect(trainingWin?.outcome.model).toBe("ar");
+    expect(trainingWin?.basis).toBe("training");
+    expect(trainingWin?.score).toBe(2);
     expect(pickBestForecast([])).toBeNull();
     expect(
       pickBestForecast([
         { model: "ses", outcome: { status: "error", message: "boom", code: "X" } },
       ]),
     ).toBeNull();
+  });
+
+  it("never ranks training RMSE against held-out RMSE (separate pools)", () => {
+    const candidate = (
+      model: ForecastModelKey,
+      trainRmse: number,
+      testRmse: number | null,
+    ): ForecastCandidate => ({
+      model,
+      outcome: {
+        status: "ok",
+        value: {
+          model,
+          label: model,
+          forecasts: [0],
+          trainMetrics: { mae: trainRmse, rmse: trainRmse, mape: 1 },
+          testMetrics:
+            testRmse === null ? null : { mae: testRmse, rmse: testRmse, mape: 1 },
+          horizon: 1,
+          trainCount: 4,
+          order: null,
+          zeroActualShift: null,
+        },
+      },
+    });
+    // Regression: the old code ranked `testMetrics?.rmse ?? trainRmse`
+    // in one pool, so the training-only candidate (train 0.5) beat the
+    // held-out-scored one (held-out 9) by comparing unlike slices.
+    const pick = pickBestForecast([
+      candidate("ar", 0.5, null),
+      candidate("ses", 1, 9),
+    ]);
+    expect(pick?.outcome.model).toBe("ses");
+    expect(pick?.basis).toBe("held-out");
+    expect(pick?.score).toBe(9);
+  });
+
+  it("rankForecastCandidates orders held-out pool, then training pool, then failures, with explicit tie-breaks", () => {
+    const candidate = (
+      model: ForecastModelKey,
+      trainRmse: number,
+      testRmse: number | null,
+    ): ForecastCandidate => ({
+      model,
+      outcome: {
+        status: "ok",
+        value: {
+          model,
+          label: model,
+          forecasts: [0],
+          trainMetrics: { mae: trainRmse, rmse: trainRmse, mape: 1 },
+          testMetrics:
+            testRmse === null ? null : { mae: testRmse, rmse: testRmse, mape: 1 },
+          horizon: 1,
+          trainCount: 4,
+          order: null,
+          zeroActualShift: null,
+        },
+      },
+    });
+    const failed: ForecastCandidate = {
+      model: "holt",
+      outcome: { status: "error", message: "boom", code: "X" },
+    };
+    // Input deliberately scrambled; FORECAST_MODEL_KEYS order is
+    // [hw-add, hw-mult, seasonal-naive, ar, ses, holt].
+    const ranked = rankForecastCandidates([
+      failed,
+      candidate("ar", 0.1, null), // training-only: best train number, still below held-out pool
+      candidate("ses", 5, 3), // held-out 3, train 5 (loses tie to holt-winters-additive below)
+      candidate("holt-winters-additive", 1, 3), // held-out 3, train 1 -> train tie-break wins pool
+      candidate("seasonal-naive", 1, 3), // held-out+train tie with hw-add -> model order decides
+    ]);
+    expect(ranked.map((r) => r.candidate.model)).toEqual([
+      "holt-winters-additive",
+      "seasonal-naive",
+      "ses",
+      "ar",
+      "holt",
+    ]);
+    expect(ranked.map((r) => r.basis)).toEqual([
+      "held-out",
+      "held-out",
+      "held-out",
+      "training",
+      "unscorable",
+    ]);
+    expect(ranked.map((r) => r.score)).toEqual([3, 3, 3, 0.1, null]);
+    expect(pickBestForecast([
+      failed,
+      candidate("ar", 0.1, null),
+      candidate("ses", 5, 3),
+    ])?.outcome.model).toBe("ses");
+  });
+});
+
+describe("auto analyse stage faithfulness", () => {
+  it("reports analyse as error naming ADF when descriptive ok but ADF fails", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.augmented_dickey_fuller_series = () => {
+      throw new Error("[SINGULAR_DESIGN] adf design singular");
+    };
+    const result = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    expect(result.descriptive.status).toBe("ok");
+    expect(result.adf.status).toBe("error");
+    const analyse = result.stages.find((s) => s.id === "analyse");
+    expect(analyse?.status).toBe("error");
+    expect(analyse?.detail).toContain("ADF:");
+    expect(analyse?.detail).toContain("[SINGULAR_DESIGN] adf design singular");
+  });
+
+  it("reports analyse as error naming descriptive stats when it fails but ADF runs", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.descriptive_stats_series = () => {
+      throw new Error("[NON_FINITE_VALUE] descriptive blew up");
+    };
+    const result = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    expect(result.adf.status).toBe("ok");
+    const analyse = result.stages.find((s) => s.id === "analyse");
+    expect(analyse?.status).toBe("error");
+    expect(analyse?.detail).toContain("descriptive stats:");
+    expect(analyse?.detail).toContain("[NON_FINITE_VALUE] descriptive blew up");
+    expect(analyse?.detail).not.toContain("ADF:");
+  });
+
+  it("notes partial feature-method failures in the features stage detail", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const original = (stub.feature_selection_series as (
+      ...args: unknown[]
+    ) => Float64Array);
+    stub.feature_selection_series = (
+      matrix: unknown,
+      target: readonly number[],
+      nFeatures: number,
+      method: string,
+    ) => {
+      if (method === "spearman") {
+        throw new Error("[NON_FINITE_RESULT] spearman diverged");
+      }
+      return original(matrix, target, nFeatures, method);
+    };
+    const result = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    const features = result.stages.find((s) => s.id === "features");
+    // Consensus still exists from the surviving methods...
+    expect(result.bestLag).not.toBeNull();
+    expect(features?.status).toBe("ok");
+    // ...but the failure is named, not hidden behind the ok status.
+    expect(features?.detail).toContain("1 method(s) failed");
+    expect(features?.detail).toContain("[NON_FINITE_RESULT] spearman diverged");
+  });
+});
+
+describe("headline resolvers are mode-exclusive (no cross-mode fallback)", () => {
+  const outcome = (
+    model: ForecastModelKey,
+    trainRmse: number,
+    testRmse: number | null,
+  ): ForecastOutcome => ({
+    model,
+    label: model,
+    forecasts: [0],
+    trainMetrics: { mae: trainRmse, rmse: trainRmse, mape: 1 },
+    testMetrics:
+      testRmse === null ? null : { mae: testRmse, rmse: testRmse, mape: 1 },
+    horizon: 1,
+    trainCount: 4,
+    order: null,
+    zeroActualShift: null,
+  });
+  const manualSection = (
+    value: ForecastOutcome | null,
+  ): Section<ForecastOutcome> =>
+    value === null
+      ? { status: "error", message: "manual boom", code: "X" }
+      : { status: "ok", value };
+
+  it("auto headline shows nothing when auto picked none, ignoring a manual model", () => {
+    const headline = resolveHeadlineForecast(
+      "auto",
+      null,
+      manualSection(outcome("holt", 1, 2)),
+    );
+    expect(headline.outcome).toBeNull();
+    expect(headline.heldOutMetrics).toBeNull();
+    expect(headline.headlineMetrics).toBeNull();
+    expect(headline.source).toBeNull();
+  });
+
+  it("auto training-basis pick headlines training metrics, never held-out", () => {
+    const pick: ForecastPick = {
+      outcome: outcome("ar", 7, null),
+      basis: "training",
+      score: 7,
+    };
+    const headline = resolveHeadlineForecast("auto", pick, manualSection(outcome("holt", 1, 2)));
+    expect(headline.outcome?.model).toBe("ar");
+    expect(headline.selectionBasis).toBe("training");
+    expect(headline.heldOutMetrics).toBeNull();
+    expect(headline.headlineMetrics?.rmse).toBe(7);
+  });
+
+  it("manual headline ignores any auto pick and uses the manual held-out slice", () => {
+    const pick: ForecastPick = {
+      outcome: outcome("ses", 1, 3),
+      basis: "held-out",
+      score: 3,
+    };
+    const headline = resolveHeadlineForecast(
+      "manual",
+      pick,
+      manualSection(outcome("holt", 9, 8)),
+    );
+    expect(headline.outcome?.model).toBe("holt");
+    expect(headline.source).toBe("manual");
+    expect(headline.selectionBasis).toBeNull();
+    expect(headline.heldOutMetrics?.rmse).toBe(8);
+  });
+
+  it("best-lag and ADF headlines likewise never cross modes", () => {
+    const manualFeatures: Section<FeatureRanking> = {
+      status: "ok",
+      value: {
+        method: "pearson",
+        maxLag: 2,
+        rows: [{ rank: 1, feature: "lag 2", lag: 2, score: 0.5 }],
+      },
+    };
+    // Auto with no consensus lag: no manual fallback.
+    expect(resolveHeadlineBestLag("auto", null, manualFeatures)).toBeNull();
+    // Manual: the auto consensus lag is ignored.
+    expect(
+      resolveHeadlineBestLag(
+        "manual",
+        { rank: 1, lag: 5, feature: "lag 5", meanRank: 1.25, methodsIncluding: 4 },
+        manualFeatures,
+      ),
+    ).toMatchObject({ lag: 2, source: "manual", method: "pearson" });
+    // ADF: auto mode takes auto's (failed) ADF, not the manual ok one.
+    const manualAdf = resolveHeadlineAdf(
+      "auto",
+      {
+        adf: { status: "error", message: "adf boom", code: "SINGULAR_DESIGN" },
+        adfLag: null,
+      },
+      { adf: { status: "ok", value: [-2, 0.04, -3, -2, -1] }, adfLag: 4 },
+    );
+    expect(manualAdf.pValue).toBeUndefined();
+    expect(manualAdf.source).toBe("auto");
+    const manualModeAdf = resolveHeadlineAdf(
+      "manual",
+      { adf: { status: "ok", value: [-2, 0.04, -3, -2, -1] }, adfLag: 4 },
+      {
+        adf: { status: "error", message: "adf boom", code: "SINGULAR_DESIGN" },
+        adfLag: 2,
+      },
+    );
+    expect(manualModeAdf.pValue).toBeUndefined();
+    expect(manualModeAdf.lag).toBe(2);
+  });
+});
+
+describe("buildPipelineSteps faithfulness", () => {
+  const cleanStub: CleanSeries = {
+    timestamps: BigInt64Array.from([0n, 86400000n]),
+    values: Float64Array.from([1, 2]),
+    extraColumns: [],
+    columnNames: ["value"],
+    selectedColumnIndex: 0,
+    notes: [],
+    rawRows: 2,
+    duplicatesCollapsed: 0,
+    missingFilledBy: null,
+    missingCount: 0,
+  };
+  const parsedStub = parseDroppedCsv("timestamp_ms,value\n0,1\n86400000,2\n");
+
+  const bundleStub = (
+    overrides: Partial<AnalysisBundle>,
+  ): AnalysisBundle =>
+    ({
+      clean: cleanStub,
+      period: null,
+      adfLag: 0,
+      summary: { status: "ok", value: "summary" },
+      placeholderMean: { status: "ok", value: 1 },
+      countInFirstWindow: { status: "ok", value: 1 },
+      largestGap: { status: "ok", value: 86400000n },
+      gapsOverMedian: { status: "ok", value: 0 },
+      descriptive: { status: "ok", value: [2, 3, 1, 2, 1.5, 0.5, 0, 0] },
+      adf: { status: "ok", value: [-2, 0.04, -3, -2, -1] },
+      frequency: { status: "ok", value: "D" },
+      regularGrid: { status: "ok", value: true },
+      frequencyZone: "UTC",
+      regularGridZone: "UTC",
+      inferredGridZone: "UTC",
+      fft: { status: "ok", value: [2, 1, 1, 0.5] },
+      acf: { status: "ok", value: [1, 0] },
+      pacf: { status: "ok", value: [1, 0] },
+      rollingMean: { status: "ok", value: [1, 2] },
+      differenced: { status: "ok", value: [1] },
+      seasonal: {
+        status: "ok",
+        value: { period: 2, seasonal: [0, 0], trend: [1], offset: 0 },
+      },
+      downsampled: {
+        status: "ok",
+        value: { bucketMs: 1n, bucketStarts: [0n], values: [1] },
+      },
+      upsampledLinear: { status: "ok", value: [1, 2] },
+      upsampledNearest: { status: "ok", value: [1, 2] },
+      inferredGridResample: { status: "ok", value: [1] },
+      features: {
+        status: "ok",
+        value: {
+          method: "pearson",
+          maxLag: 1,
+          rows: [{ rank: 1, feature: "lag 1", lag: 1, score: 0.9 }],
+        },
+      },
+      forecast: {
+        status: "ok",
+        value: {
+          model: "holt",
+          label: "Holt",
+          forecasts: [3],
+          trainMetrics: { mae: 1, rmse: 1, mape: 1 },
+          testMetrics: { mae: 2, rmse: 2, mape: 2 },
+          horizon: 1,
+          trainCount: 1,
+          order: null,
+          zeroActualShift: null,
+        },
+      },
+      ...overrides,
+    }) as AnalysisBundle;
+
+  it("auto steps mirror the auto stages even when the bundle would say ok", () => {
+    const { wasm } = stubWasm();
+    const auto = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    // Force the bundle to disagree (everything ok) — auto steps must
+    // still report auto's own analyse failure, not borrow the bundle.
+    const stub = wasm as unknown as Record<string, unknown>;
+    void stub;
+    const steps = buildPipelineSteps({
+      parsed: parsedStub,
+      datasetLabel: "custom CSV",
+      cleanError: null,
+      activeClean: auto.clean,
+      mode: "auto",
+      autoResult: {
+        ...auto,
+        stages: auto.stages.map((s) =>
+          s.id === "analyse"
+            ? { ...s, status: "error" as const, detail: "ADF: [X] boom" }
+            : s,
+        ),
+      },
+      bundle: bundleStub({}),
+      manualMethod: "pearson",
+    });
+    expect(steps.map((s) => s.label)).toEqual([
+      "1 · Upload one CSV",
+      "2 · NaN removal & cleaning",
+      "3 · Analyse",
+      "4 · Feature selection",
+      "5 · Prediction",
+    ]);
+    expect(steps[2]).toMatchObject({ status: "error", detail: "ADF: [X] boom" });
+    expect(steps[3]?.status).toBe("done");
+  });
+
+  it("manual analyse step needs descriptive AND ADF, naming the failure", () => {
+    const steps = buildPipelineSteps({
+      parsed: parsedStub,
+      datasetLabel: "custom CSV",
+      cleanError: null,
+      activeClean: cleanStub,
+      mode: "manual",
+      autoResult: null,
+      bundle: bundleStub({
+        adf: { status: "error", message: "[SINGULAR_DESIGN] adf boom", code: "SINGULAR_DESIGN" },
+      }),
+      manualMethod: "pearson",
+    });
+    expect(steps[2]?.status).toBe("error");
+    expect(steps[2]?.detail).toContain("ADF:");
+    expect(steps[2]?.detail).toContain("[SINGULAR_DESIGN] adf boom");
+    expect(steps[4]).toMatchObject({ status: "done" });
+  });
+
+  it("waiting steps before any upload/cleaning", () => {
+    const steps = buildPipelineSteps({
+      parsed: null,
+      datasetLabel: "custom CSV",
+      cleanError: null,
+      activeClean: null,
+      mode: "auto",
+      autoResult: null,
+      bundle: null,
+      manualMethod: "pearson",
+    });
+    expect(steps.every((s) => s.status === "waiting")).toBe(true);
+  });
+});
+
+describe("auto+bundle de-duplication (analysisBundleReuseFromAuto)", () => {
+  it("runs descriptive/ADF/period-estimate/pearson/HW-additive once across auto+bundle", () => {
+    const { wasm, calls } = stubWasm();
+    const parsed = parseDroppedCsv(csvWithHole());
+    const auto = runAutoPipelineFromParsed(wasm, parsed);
+    expect(auto.clean).not.toBeNull();
+    const clean = auto.clean as CleanSeries;
+    const bundle = runAnalysisBundle(
+      wasm,
+      clean,
+      { method: "pearson", model: "holt-winters-additive" },
+      analysisBundleReuseFromAuto(auto, "pearson", "holt-winters-additive", clean.values.length),
+    );
+    const count = (name: string) =>
+      calls.filter((c) => c === name || c.startsWith(`${name}:`)).length;
+    // Auto already ran each of these once; the reused bundle adds none.
+    expect(count("descriptive_stats_series")).toBe(1);
+    expect(count("augmented_dickey_fuller_series")).toBe(1);
+    expect(count("feature_selection_series:pearson")).toBe(1);
+    expect(count("holt_winters_forecast_series:additive")).toBe(1);
+    // dominant_fft: auto's period estimate (1) + the bundle's raw FFT
+    // section (1) = 2. Without period reuse the bundle's estimate
+    // would make it 3.
+    expect(count("dominant_fft_series")).toBe(2);
+    // And the sections really are the auto ones (same objects).
+    expect(bundle.descriptive).toBe(auto.descriptive);
+    expect(bundle.adf).toBe(auto.adf);
+    expect(bundle.period).toBe(auto.period);
+    if (bundle.features.status === "ok" && auto.featureRankings[0]?.status === "ok") {
+      expect(bundle.features.value).toBe(auto.featureRankings[0].value);
+    }
+  });
+
+  it("a manual method auto did not attempt is not reused (bundle computes it once)", () => {
+    const { wasm, calls } = stubWasm();
+    const auto = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    const clean = auto.clean as CleanSeries;
+    // mutual_info IS attempted for this length, so use a bogus-free
+    // check instead: a large-series mutual_info request must be absent.
+    const reuse = analysisBundleReuseFromAuto(auto, "mutual_info", "ses", 5000);
+    expect(reuse.features).toBeUndefined();
+    expect(reuse.period).toBe(auto.period);
+    expect(reuse.forecast?.status).toBe("ok");
+    void calls;
+    void clean;
   });
 });

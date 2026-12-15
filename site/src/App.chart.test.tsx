@@ -1,6 +1,7 @@
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { lagRangeLabel, lagSectionLabel, toChartSeries } from "./App";
+import { PipelineStepsList, lagRangeLabel, lagSectionLabel, toChartSeries } from "./App";
 
 describe("lag range labels (App ACF/PACF descriptions)", () => {
   it("derives the range from the returned array length, not a fixed 0…20", () => {
@@ -19,6 +20,42 @@ describe("lag range labels (App ACF/PACF descriptions)", () => {
     expect(
       lagSectionLabel({ status: "error", message: "boom", code: null }),
     ).toBe("lags 0 up to lag 20");
+  });
+});
+
+describe("PipelineStepsList (App auto/manual stepper rendering)", () => {
+  it("renders every step's label, text status and detail (never colour alone)", () => {
+    // Behavioural render (SSR markup, like Charts.test.tsx): the
+    // stepper the page shows for upload -> clean -> analyse ->
+    // features -> prediction, with faithful per-step statuses.
+    const markup = renderToStaticMarkup(
+      <PipelineStepsList
+        steps={[
+          { label: "1 · Upload one CSV", status: "done", detail: "data.csv · 20 rows" },
+          { label: "2 · NaN removal & cleaning", status: "done", detail: "1 missing sample(s) removed/filled" },
+          { label: "3 · Analyse", status: "error", detail: "ADF: [SINGULAR_DESIGN] boom" },
+          { label: "4 · Feature selection", status: "waiting", detail: "Waiting for cleaning." },
+          { label: "5 · Prediction", status: "waiting", detail: "Waiting for cleaning." },
+        ]}
+      />,
+    );
+    for (const label of [
+      "1 · Upload one CSV",
+      // SSR markup HTML-escapes the ampersand in the label text.
+      "2 · NaN removal &amp; cleaning",
+      "3 · Analyse",
+      "4 · Feature selection",
+      "5 · Prediction",
+    ]) {
+      expect(markup, label).toContain(label);
+    }
+    expect(markup).toContain("Done");
+    expect(markup).toContain("Needs attention — see below");
+    expect(markup).toContain("Waiting");
+    expect(markup).toContain("ADF: [SINGULAR_DESIGN] boom");
+    expect(markup).toContain("1 missing sample(s) removed/filled");
+    // Exactly one error step is announced as needing attention.
+    expect(markup.split("Needs attention — see below")).toHaveLength(2);
   });
 });
 

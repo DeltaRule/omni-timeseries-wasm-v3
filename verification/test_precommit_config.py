@@ -9,8 +9,8 @@ keeps the slow WASM/Python checks and
 the dependency-vulnerability audits (cargo-audit/pip-audit over the
 exact pins) in the separate ``pre-push`` stage, pins every remote
 hook repository,
-and is local-only (the sole workflow, pages.yml, only deploys the
-site to GitHub Pages). PyYAML is not part of the pinned
+and is local-only (the sole workflow, pages.yml, builds the site
+site-test-gated and deploys it to GitHub Pages). PyYAML is not part of the pinned
 verification stack, so the config is checked textually, like
 ``test_dockerfile.py`` checks the Dockerfile. Run with:
 python3 -m pytest verification/test_precommit_config.py
@@ -60,7 +60,7 @@ def test_config_is_local_only_and_not_ci():
     assert "local-only" in CONFIG.lower()
     assert "not ci/cd" in CONFIG.lower()
     # The hooks themselves are never hosted: the sole workflow
-    # (pages.yml) only deploys site/ to GitHub Pages.
+    # (pages.yml) builds site/ (site-test-gated) and deploys it.
     workflows = ROOT / ".github" / "workflows"
     assert {path.name for path in workflows.iterdir()} == {"pages.yml"}
     assert "pre-commit run" not in (workflows / "pages.yml").read_text()
@@ -274,7 +274,7 @@ def test_mypy_is_a_pinned_fast_hook_and_a_dev_only_tool():
     assert "mypy" not in requirements
     dockerfile = (ROOT / "Dockerfile").read_text().lower()
     assert "mypy" not in dockerfile
-    # The sole workflow (pages.yml) only deploys site/ to GitHub Pages.
+    # The sole workflow (pages.yml) builds site/ (site-test-gated) and deploys it.
     pages = (ROOT / ".github" / "workflows" / "pages.yml").read_text()
     assert "mypy" not in pages
     # The [tool.mypy] settings are pinned exactly: py313 target,

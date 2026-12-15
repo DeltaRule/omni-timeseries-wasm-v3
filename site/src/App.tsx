@@ -44,9 +44,15 @@ import {
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  cleanStageDetail,
+  analysisBundleReuseFromAuto,
+  buildPipelineSteps,
+  rankForecastCandidates,
+  resolveHeadlineAdf,
+  resolveHeadlineBestLag,
+  resolveHeadlineForecast,
   runAutoPipeline,
   type AutoPipelineResult,
+  type PipelineStep,
 } from "@/lib/auto-pipeline";
 import { parseDroppedCsv, type ParsedCsv } from "@/lib/csv";
 import {
@@ -292,6 +298,44 @@ function KeyValueTable({
         ))}
       </TableBody>
     </Table>
+  );
+}
+
+/**
+ * Five-step pipeline stepper (upload -> NaN removal -> analyse ->
+ * feature selection -> prediction). Pure presentation of the steps
+ * `buildPipelineSteps` derives: status is always text (Done / Needs
+ * attention / Waiting), never colour alone. Exported for the SSR
+ * render test in App.chart.test.tsx.
+ */
+export function PipelineStepsList({ steps }: { steps: PipelineStep[] }) {
+  return (
+    <ol className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      {steps.map((step) => (
+        <li key={step.label} className="min-w-0 rounded-md border p-3">
+          <p className="flex items-center gap-1.5 text-sm font-medium">
+            {step.status === "done" ? (
+              <Check className="h-4 w-4 shrink-0" aria-hidden />
+            ) : step.status === "error" ? (
+              <X className="h-4 w-4 shrink-0" aria-hidden />
+            ) : (
+              <Clock className="h-4 w-4 shrink-0" aria-hidden />
+            )}
+            {step.label}
+          </p>
+          <p className="mt-1 text-xs font-medium text-muted-foreground">
+            {step.status === "done"
+              ? "Done"
+              : step.status === "error"
+                ? "Needs attention — see below"
+                : "Waiting"}
+          </p>
+          <p className="mt-1 break-words text-xs text-muted-foreground">
+            {step.detail}
+          </p>
+        </li>
+      ))}
+    </ol>
   );
 }
 
@@ -657,23 +701,39 @@ export default function App() {
     }
   }, [clean, effectiveColumnIndex]);
 
-  const bundle = useMemo(() => {
-    if (!wasm || !activeClean) {
-      return null;
-    }
-    return runAnalysisBundle(wasm, activeClean, { method, model });
-  }, [wasm, activeClean, method, model]);
-
   // Auto mode: `activeClean` already went through NaN removal &
   // cleaning (cleanSeries above), then the auto pipeline analyses,
   // feature-selects (every auto method, consensus) and predicts
-  // (every model, best by held-out RMSE) — in that order.
+  // (every model, best by held-out RMSE) — in that order. It runs
+  // *before* the bundle below so the bundle can reuse its period,
+  // descriptive/ADF sections, the selected method's ranking and the
+  // selected model's forecast (analysisBundleReuseFromAuto) instead
+  // of repeating that synchronous WASM work a second time.
   const autoResult: AutoPipelineResult | null = useMemo(() => {
     if (!wasm || !activeClean || mode !== "auto") {
       return null;
     }
     return runAutoPipeline(wasm, activeClean);
   }, [wasm, activeClean, mode]);
+
+  const bundle = useMemo(() => {
+    if (!wasm || !activeClean) {
+      return null;
+    }
+    return runAnalysisBundle(
+      wasm,
+      activeClean,
+      { method, model },
+      mode === "auto" && autoResult !== null
+        ? analysisBundleReuseFromAuto(
+            autoResult,
+            method,
+            model,
+            activeClean.values.length,
+          )
+        : undefined,
+    );
+  }, [wasm, activeClean, method, model, mode, autoResult]);
 
   const showcaseResults = useMemo(() => {
     if (!wasm || !activeClean) {
@@ -705,22 +765,33 @@ export default function App() {
     }
   }
 
-  const forecastSection = bundle?.forecast;
-  const autoBestForecast =
-    mode === "auto" ? (autoResult?.bestForecast ?? null) : null;
-  const holdout =
-    autoBestForecast?.testMetrics ??
-    (forecastSection?.status === "ok" ? forecastSection.value.testMetrics : null);
+  // Headline cards/chart are strictly mode-exclusive (see
+  // resolveHeadline* in auto-pipeline.ts): in auto mode they show the
+  // auto pick or nothing — the manual model's metrics are never
+  // substituted — and vice versa in manual mode.
+  const headlineForecast = resolveHeadlineForecast(
+    mode,
+    mode === "auto" ? (autoResult?.bestForecast ?? null) : null,
+    bundle?.forecast ?? null,
+  );
+  const headlineOutcome = headlineForecast.outcome;
   const autoBestLag = mode === "auto" ? (autoResult?.bestLag ?? null) : null;
-  const bestLag = autoBestLag
-    ? { lag: autoBestLag.lag, score: autoBestLag.meanRank }
-    : bundle?.features.status === "ok"
-      ? bundle.features.value.rows[0]
-      : undefined;
-  const adfP =
-    bundle?.adf.status === "ok"
-      ? (bundle.adf.value[1] as number)
-      : undefined;
+  const headlineBestLag = resolveHeadlineBestLag(
+    mode,
+    autoBestLag,
+    bundle?.features ?? null,
+  );
+  const headlineAdf = resolveHeadlineAdf(
+    mode,
+    autoResult,
+    bundle === null
+      ? null
+      : { adf: bundle.adf, adfLag: bundle.adfLag },
+  );
+  const adfP = headlineAdf.pValue;
+  const isAutoTrainingSelection =
+    headlineForecast.source === "auto" &&
+    headlineForecast.selectionBasis === "training";
 
   const mainChartSeries: ChartSeries[] = useMemo(() => {
     if (!activeClean) {
@@ -734,29 +805,24 @@ export default function App() {
         toChartSeries("rolling mean", bundle.rollingMean.value, [...activeClean.timestamps]),
       );
     }
-    if (autoBestForecast) {
-      const forecastValues = [
-        activeClean.values[autoBestForecast.trainCount - 1] as number,
-        ...autoBestForecast.forecasts,
-      ];
-      seriesList.push(
-        toChartSeries(
-          `${autoBestForecast.label} forecast (auto-selected best)`,
-          forecastValues,
-          [...activeClean.timestamps],
-          autoBestForecast.trainCount - 1,
-          true,
-        ),
-      );
-    } else if (bundle?.forecast.status === "ok") {
-      const outcome = bundle.forecast.value;
+    // The chart's forecast is the headline outcome only: in auto mode
+    // the auto pick (or no forecast line when auto picked none), in
+    // manual mode the selected model — never the other mode's model.
+    if (headlineOutcome) {
+      const outcome = headlineOutcome;
       const forecastValues = [
         activeClean.values[outcome.trainCount - 1] as number,
         ...outcome.forecasts,
       ];
+      const chartLabel =
+        headlineForecast.source === "auto"
+          ? headlineForecast.selectionBasis === "training"
+            ? `${outcome.label} forecast (auto-selected on training RMSE)`
+            : `${outcome.label} forecast (auto-selected best)`
+          : `${outcome.label} forecast`;
       seriesList.push(
         toChartSeries(
-          `${outcome.label} forecast`,
+          chartLabel,
           forecastValues,
           [...activeClean.timestamps],
           outcome.trainCount - 1,
@@ -765,79 +831,27 @@ export default function App() {
       );
     }
     return seriesList;
-  }, [activeClean, bundle, autoBestForecast]);
+  }, [activeClean, bundle, headlineOutcome, headlineForecast.source, headlineForecast.selectionBasis]);
 
   // Stepper shown above the results: upload -> NaN removal & cleaning
-  // -> analyse -> feature selection -> prediction. In auto mode the
-  // last three come from runAutoPipeline's own stage list; in manual
-  // mode they summarise the bundle sections. Status is always text
-  // (Done / Check below / Waiting), never colour alone.
-  const autoStageById = (id: string) =>
-    autoResult?.stages.find((stage) => stage.id === id);
-  const pipelineSteps: {
-    label: string;
-    status: "done" | "error" | "waiting";
-    detail: string;
-  }[] = [
-    {
-      label: "1 · Upload one CSV",
-      status: parsed ? "done" : "waiting",
-      detail: parsed
-        ? `${droppedLabel ?? datasets.find((d) => d.id === datasetKey)?.title ?? "custom CSV"} · ${formatInt(parsed.rowCount)} rows · value column(s): ${parsed.columnNames.join(", ")}`
-        : "Drop or choose a CSV above (timestamp column + value column(s)) — everything else runs automatically.",
-    },
-    {
-      label: "2 · NaN removal & cleaning",
-      status: cleanOutcome?.error ? "error" : activeClean ? "done" : "waiting",
-      detail: cleanOutcome?.error
-        ? cleanOutcome.error
-        : activeClean
-          ? cleanStageDetail(activeClean)
-          : "Runs first, before any analysis: sort, de-duplicate, fill missing samples explicitly.",
-    },
-    {
-      label: "3 · Analyse",
-      status: !activeClean
-        ? "waiting"
-        : (autoStageById("analyse")?.status ?? (bundle?.descriptive.status === "ok" ? "ok" : "error")) === "ok"
-          ? "done"
-          : "error",
-      detail: !activeClean
-        ? "Waiting for cleaning."
-        : (autoStageById("analyse")?.detail ??
-          (bundle?.descriptive.status === "ok"
-            ? `${activeClean.values.length} samples described.`
-            : bundle?.descriptive.message ?? "—")),
-    },
-    {
-      label: "4 · Feature selection",
-      status: !activeClean
-        ? "waiting"
-        : (autoStageById("features")?.status ?? (bundle?.features.status === "ok" ? "ok" : "error")) === "ok"
-          ? "done"
-          : "error",
-      detail: !activeClean
-        ? "Waiting for cleaning."
-        : (autoStageById("features")?.detail ??
-          (bundle?.features.status === "ok"
-            ? `best lag ${bundle.features.value.rows[0]?.lag ?? "—"} by ${method}`
-            : bundle?.features.message ?? "—")),
-    },
-    {
-      label: "5 · Prediction",
-      status: !activeClean
-        ? "waiting"
-        : (autoStageById("forecast")?.status ?? (bundle?.forecast.status === "ok" ? "ok" : "error")) === "ok"
-          ? "done"
-          : "error",
-      detail: !activeClean
-        ? "Waiting for cleaning."
-        : (autoStageById("forecast")?.detail ??
-          (bundle?.forecast.status === "ok"
-            ? `${bundle.forecast.value.label} selected manually.`
-            : bundle?.forecast.message ?? "—")),
-    },
-  ];
+  // -> analyse -> feature selection -> prediction. Derivation lives
+  // in buildPipelineSteps (auto-pipeline.ts) so it is unit-tested
+  // behaviourally: auto steps come only from the auto stage list,
+  // manual steps only from the bundle, and manual analyse requires
+  // both descriptive stats and ADF.
+  const pipelineSteps = buildPipelineSteps({
+    parsed,
+    datasetLabel:
+      droppedLabel ??
+      datasets.find((d) => d.id === datasetKey)?.title ??
+      "custom CSV",
+    cleanError: cleanOutcome?.error ?? null,
+    activeClean,
+    mode,
+    autoResult,
+    bundle,
+    manualMethod: method,
+  });
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
@@ -1001,7 +1015,7 @@ export default function App() {
             </div>
             <p className="text-xs text-muted-foreground">
               {mode === "auto"
-                ? "Auto mode (default): upload one CSV and everything runs in order — NaN removal & cleaning first, then feature selection (all auto methods, consensus winner), then prediction (all models, best by held-out RMSE). The method/model selectors below are disabled; switch to Manual to choose them yourself."
+                ? "Auto mode (default): upload one CSV and everything runs in order — NaN removal & cleaning first, then feature selection (all auto methods, consensus winner), then prediction (all models, best by held-out RMSE when held-out scores exist). The method/model selectors below are disabled; switch to Manual to choose them yourself."
                 : "Manual mode: the feature-selection method and forecast model selectors below apply, exactly as before. Auto mode runs the same exports in the same order without asking you to pick."}
             </p>
           </div>
@@ -1142,32 +1156,7 @@ export default function App() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <ol className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-            {pipelineSteps.map((step) => (
-              <li key={step.label} className="min-w-0 rounded-md border p-3">
-                <p className="flex items-center gap-1.5 text-sm font-medium">
-                  {step.status === "done" ? (
-                    <Check className="h-4 w-4 shrink-0" aria-hidden />
-                  ) : step.status === "error" ? (
-                    <X className="h-4 w-4 shrink-0" aria-hidden />
-                  ) : (
-                    <Clock className="h-4 w-4 shrink-0" aria-hidden />
-                  )}
-                  {step.label}
-                </p>
-                <p className="mt-1 text-xs font-medium text-muted-foreground">
-                  {step.status === "done"
-                    ? "Done"
-                    : step.status === "error"
-                      ? "Needs attention — see below"
-                      : "Waiting"}
-                </p>
-                <p className="mt-1 break-words text-xs text-muted-foreground">
-                  {step.detail}
-                </p>
-              </li>
-            ))}
-          </ol>
+          <PipelineStepsList steps={pipelineSteps} />
         </CardContent>
       </Card>
 
@@ -1225,47 +1214,77 @@ export default function App() {
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <Card>
                 <CardHeader className="pb-2">
-                  <CardDescription>Held-out MAE (forecast score)</CardDescription>
+                  <CardDescription>
+                    {isAutoTrainingSelection
+                      ? "Training MAE (selection score)"
+                      : headlineForecast.source === "auto"
+                        ? "Held-out MAE (selection score)"
+                        : "Held-out MAE (forecast score)"}
+                  </CardDescription>
                   <CardTitle className="text-2xl">
-                    {holdout ? formatNumber(holdout.mae) : "—"}
+                    {headlineForecast.headlineMetrics
+                      ? formatNumber(headlineForecast.headlineMetrics.mae)
+                      : "—"}
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  {autoBestForecast
-                    ? `${autoBestForecast.label} (auto-selected best), fitted on the first ${autoBestForecast.trainCount} samples only`
-                    : forecastSection?.status === "ok"
-                      ? `${forecastSection.value.label}, fitted on the first ${forecastSection.value.trainCount} samples only`
-                      : "score the selected forecast model to see it"}
+                  {headlineOutcome && headlineForecast.source === "auto" && isAutoTrainingSelection
+                    ? `${headlineOutcome.label} (auto-selected on training RMSE because no model had a held-out score — training metrics, not held-out), fitted on the first ${headlineOutcome.trainCount} samples only`
+                    : headlineOutcome && headlineForecast.source === "auto"
+                      ? `${headlineOutcome.label} (auto-selected best on held-out RMSE — a selection score), fitted on the first ${headlineOutcome.trainCount} samples only`
+                      : headlineOutcome
+                        ? `${headlineOutcome.label}, fitted on the first ${headlineOutcome.trainCount} samples only`
+                        : mode === "auto"
+                          ? "No auto-selected model produced a score — no manual-model fallback is shown. Switch to Manual to pick a model."
+                          : "score the selected forecast model to see it"}
                 </CardContent>
               </Card>
               <Card>
                 <CardHeader className="pb-2">
-                  <CardDescription>Held-out RMSE</CardDescription>
+                  <CardDescription>
+                    {isAutoTrainingSelection
+                      ? "Training RMSE (selection score)"
+                      : headlineForecast.source === "auto"
+                        ? "Held-out RMSE (selection score)"
+                        : "Held-out RMSE"}
+                  </CardDescription>
                   <CardTitle className="text-2xl">
-                    {holdout ? formatNumber(holdout.rmse) : "—"}
+                    {headlineForecast.headlineMetrics
+                      ? formatNumber(headlineForecast.headlineMetrics.rmse)
+                      : "—"}
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  {holdout
-                    ? holdout.mape !== null
-                      ? `held-out MAPE ${formatNumber(holdout.mape)}%`
+                  {headlineForecast.heldOutMetrics
+                    ? headlineForecast.heldOutMetrics.mape !== null
+                      ? `held-out MAPE ${formatNumber(headlineForecast.heldOutMetrics.mape)}%`
                       : "held-out MAPE unavailable (zero actual in held-out slice)"
-                    : "from the same held-out slice"}
+                    : isAutoTrainingSelection && headlineOutcome
+                      ? headlineOutcome.trainMetrics.mape !== null
+                        ? `training MAPE ${formatNumber(headlineOutcome.trainMetrics.mape)}% — no held-out score was available for any model`
+                        : "training MAPE unavailable (zero actual in training slice) — no held-out score was available for any model"
+                      : headlineOutcome
+                        ? "held-out score unavailable for this model"
+                        : mode === "auto"
+                          ? "no auto model ran with a usable score"
+                          : "from the same held-out slice"}
                 </CardContent>
               </Card>
               <Card>
                 <CardHeader className="pb-2">
                   <CardDescription>Best lag feature</CardDescription>
                   <CardTitle className="text-2xl">
-                    {bestLag ? `lag ${bestLag.lag}` : "—"}
+                    {headlineBestLag ? `lag ${headlineBestLag.lag}` : "—"}
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
                   {autoBestLag
                     ? `auto consensus: mean rank ${formatNumber(autoBestLag.meanRank)} across ${autoResult?.featureRankings.filter((s) => s.status === "ok").length ?? 0} methods`
-                    : bestLag
-                      ? `${method} score ${formatNumber(bestLag.score)} against its target`
-                      : "from feature selection below"}
+                    : headlineBestLag
+                      ? `${headlineBestLag.method ?? method} score ${formatNumber(headlineBestLag.score)} against its target`
+                      : mode === "auto"
+                        ? "Auto feature selection produced no consensus lag — no manual fallback is shown."
+                        : "from feature selection below"}
                 </CardContent>
               </Card>
               <Card>
@@ -1276,7 +1295,7 @@ export default function App() {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  lag {bundle.adfLag ?? "—"}, regression “c”; above 0.05 does not reject a unit root
+                  lag {headlineAdf.lag ?? "—"}, regression “c”; above 0.05 does not reject a unit root
                 </CardContent>
               </Card>
             </div>
@@ -1505,24 +1524,35 @@ export default function App() {
                     <CardTitle>Prediction — automatically picked best model</CardTitle>
                     <CardDescription>
                       All six forecast models were fitted on the training slice
-                      only and scored on the same held-out tail; the winner card
-                      above and the dashed forecast on the chart use the model
-                      with the lowest held-out RMSE. That makes the winner&apos;s
-                      held-out score a <em>selection</em> score — switch to
-                      Manual and pick a model to score it on a slice it was not
-                      selected on.
+                      only and scored on the same held-out tail. Models with a
+                      held-out score are ranked by that score (training RMSE,
+                      then model order, break ties) — held-out and training
+                      RMSEs are never ranked against each other, so a model
+                      with only a training score sits below every held-out-
+                      scored model. The winner card above and the dashed
+                      forecast on the chart use the top-ranked model; when it
+                      was picked on the held-out slice that score is a{" "}
+                      <em>selection</em> score (switch to Manual and pick a
+                      model to score it on a slice it was not selected on),
+                      and when no model had a held-out score the pick is
+                      labelled training-selected instead.
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-4">
                     {autoResult.bestForecast ? (
                       <p className="text-sm text-muted-foreground">
-                        Best: <strong>{autoResult.bestForecast.label}</strong> (
-                        {autoResult.bestForecast.forecasts.length}-step forecast
-                        from the first {autoResult.bestForecast.trainCount}{" "}
-                        samples
+                        Best:{" "}
+                        <strong>{autoResult.bestForecast.outcome.label}</strong> (
+                        {autoResult.bestForecast.outcome.forecasts.length}-step
+                        forecast from the first{" "}
+                        {autoResult.bestForecast.outcome.trainCount} samples
                         {autoResult.period !== null
                           ? `, seasonal period ≈ ${autoResult.period}`
                           : `, no detected period (fallback ${FALLBACK_SEASONAL_PERIOD})`}
+                        ; selected on{" "}
+                        {autoResult.bestForecast.basis === "held-out"
+                          ? `held-out RMSE ${formatNumber(autoResult.bestForecast.score)} (selection score)`
+                          : `training RMSE ${formatNumber(autoResult.bestForecast.score)} because no model had a held-out score (not a held-out score)`}
                         ).
                       </p>
                     ) : null}
@@ -1537,17 +1567,8 @@ export default function App() {
                         </TableRow>
                       </TableHeader>
                       <TableBody>
-                        {[...autoResult.forecastCandidates]
-                          .map((candidate) => ({
-                            candidate,
-                            score:
-                              candidate.outcome.status === "ok"
-                                ? (candidate.outcome.value.testMetrics?.rmse ??
-                                  candidate.outcome.value.trainMetrics.rmse)
-                                : Number.POSITIVE_INFINITY,
-                          }))
-                          .sort((a, b) => a.score - b.score)
-                          .map(({ candidate }) => (
+                        {rankForecastCandidates(autoResult.forecastCandidates)
+                          .map(({ candidate, basis }) => (
                             <TableRow key={candidate.model}>
                               <TableCell>
                                 {candidate.outcome.status === "ok"
@@ -1555,9 +1576,15 @@ export default function App() {
                                   : `${FORECAST_MODEL_LABELS[candidate.model]} — failed`}
                                 {autoResult.bestForecast !== null &&
                                 candidate.outcome.status === "ok" &&
-                                candidate.outcome.value === autoResult.bestForecast
-                                  ? " ★ best (auto-selected)"
-                                  : ""}
+                                candidate.outcome.value ===
+                                  autoResult.bestForecast.outcome
+                                  ? basis === "training"
+                                    ? " ★ best (auto-selected on training RMSE — no held-out scores)"
+                                    : " ★ best (auto-selected on held-out RMSE)"
+                                  : basis === "training" &&
+                                      candidate.outcome.status === "ok"
+                                    ? " (training score only — ranked below held-out scores)"
+                                    : ""}
                               </TableCell>
                               {candidate.outcome.status === "ok" ? (
                                 <>
@@ -1832,7 +1859,9 @@ export default function App() {
                   Actions workflow (<code>.github/workflows/pages.yml</code>)
                   builds <code>site/dist/</code> and deploys it to GitHub Pages
                   on every push to <code>main</code> (or manually via{" "}
-                  <code>workflow_dispatch</code>) — there is no other hosted CI;
+                  <code>workflow_dispatch</code>). The deploy is gated by the
+                  site tests <code>site/build.sh</code> runs (script tests,
+                  real-WASM smoke, Vitest, type-check); the full Rust/Python
                   checks still run locally via pre-commit.
                 </CardDescription>
               </CardHeader>

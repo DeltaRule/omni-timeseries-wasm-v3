@@ -1336,17 +1336,39 @@ export const ADF_LABELS = [
   "critical value (10%)",
 ] as const;
 
+/**
+ * Sections a previous pipeline run (auto mode) already computed on
+ * exactly this cleaned series, supplied so `runAnalysisBundle` does
+ * not repeat the same synchronous WASM work a second time in the
+ * same render. Presence is significant: `period` may legitimately be
+ * `null` (detected none), which must not trigger a re-estimate, so
+ * callers set the key to reuse it (see `"period" in reuse` below).
+ * Any section not supplied is computed exactly as before.
+ */
+export interface AnalysisBundleReuse {
+  period?: number | null;
+  descriptive?: Section<number[]>;
+  adf?: Section<number[]>;
+  adfLag?: number | null;
+  features?: Section<FeatureRanking>;
+  forecast?: Section<ForecastOutcome>;
+}
+
 export function runAnalysisBundle(
   wasm: TimeSeriesWasm,
   clean: CleanSeries,
   options: { method: string; model: ForecastModelKey },
+  reuse?: AnalysisBundleReuse,
 ): AnalysisBundle {
   const { timestamps, values } = clean;
   const n = values.length;
   const medianGap = medianGapMs([...timestamps]);
   const windowMs = medianGap > 0n ? medianGap * 3n : 1n;
   const trainCount = forecastTrainCount(n);
-  const period = estimatePeriod(wasm, timestamps, values, trainCount);
+  const period =
+    reuse !== undefined && "period" in reuse
+      ? (reuse.period ?? null)
+      : estimatePeriod(wasm, timestamps, values, trainCount);
   const effectivePeriod = period ?? FALLBACK_SEASONAL_PERIOD;
   const first = timestamps[0] as bigint;
   const last = timestamps[n - 1] as bigint;
@@ -1356,11 +1378,15 @@ export function runAnalysisBundle(
     largestGapValue.status === "ok" ? largestGapValue.value : 0n;
 
   const adfLagAttempt = attempt(() => adfLagForLength(n));
-  const adfOutcome = attempt(() => runAdfTest(wasm, timestamps, values));
+  const adfOutcome =
+    reuse?.adf !== undefined
+      ? null
+      : attempt(() => runAdfTest(wasm, timestamps, values));
   const adfSection: Section<number[]> =
-    adfOutcome.status === "ok"
+    reuse?.adf ??
+    (adfOutcome !== null && adfOutcome.status === "ok"
       ? { status: "ok", value: adfOutcome.value.values }
-      : adfOutcome;
+      : (adfOutcome as Section<number[]>));
   const upsampleStep = medianGap > 0n ? medianGap : 1n;
   // The upsample grids are half-open (`grid_start + k*step <
   // grid_end`): passing `last` would drop the final grid point.
@@ -1416,11 +1442,13 @@ export function runAnalysisBundle(
     clean,
     period,
     adfLag:
-      adfOutcome.status === "ok"
-        ? adfOutcome.value.lag
-        : adfLagAttempt.status === "ok"
-          ? adfLagAttempt.value
-          : null,
+      reuse !== undefined && "adfLag" in reuse
+        ? (reuse.adfLag ?? null)
+        : adfOutcome !== null && adfOutcome.status === "ok"
+          ? adfOutcome.value.lag
+          : adfLagAttempt.status === "ok"
+            ? adfLagAttempt.value
+            : null,
     summary: attempt(() => wasm.placeholder_summary(timestamps, values, "summary")),
     placeholderMean: attempt(() => wasm.placeholder_mean([...values])),
     countInFirstWindow: attempt(() =>
@@ -1430,7 +1458,9 @@ export function runAnalysisBundle(
     gapsOverMedian: attempt(() =>
       wasm.count_gaps_over_ms(timestamps, medianGap),
     ),
-    descriptive: attempt(() => [...wasm.descriptive_stats_series(timestamps, values)]),
+    descriptive:
+      reuse?.descriptive ??
+      attempt(() => [...wasm.descriptive_stats_series(timestamps, values)]),
     adf: adfSection,
     frequency:
       frequencyOutcome.status === "ok"
@@ -1491,9 +1521,13 @@ export function runAnalysisBundle(
         : inferredGridOutcome,
     inferredGridZone:
       inferredGridOutcome.status === "ok" ? inferredGridOutcome.value.zone : null,
-    features: attempt(() => runFeatureRanking(wasm, timestamps, values, options.method)),
-    forecast: attempt(() =>
-      runForecastModel(wasm, options.model, timestamps, values, effectivePeriod),
-    ),
+    features:
+      reuse?.features ??
+      attempt(() => runFeatureRanking(wasm, timestamps, values, options.method)),
+    forecast:
+      reuse?.forecast ??
+      attempt(() =>
+        runForecastModel(wasm, options.model, timestamps, values, effectivePeriod),
+      ),
   };
 }

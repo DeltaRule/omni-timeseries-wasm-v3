@@ -2,15 +2,26 @@
 #
 # This is the ONLY GitHub Actions workflow in this repository, added at
 # the owner's request so the site can be hosted (§ ticket "Commit the
-# hostable github page"). It deliberately is not a general CI/test
-# pipeline: tests and checks still run locally via pre-commit (see the
-# root README "Goals and non-goals"). All this workflow does is build
-# the same hostable directory `./site/build.sh` produces locally and
-# publish it with the official Pages actions.
+# hostable github page"). It is a hosting deploy, not a general CI/test
+# pipeline: it never runs the full local Rust/Python verification suite
+# (the Rust tests/lints, the Python suite, the pre-commit hooks — those
+# stay local).
+# But it is *test-gated by the site build*: it runs ./site/build.sh,
+# whose steps (`set -eu`) include the Node script tests, the real-WASM
+# smoke suite, the Vitest unit tests and the TypeScript type-check, so
+# a failing site test fails this build job and nothing is deployed.
 #
 # One-time setup: repository Settings -> Pages -> Source: "GitHub
 # Actions". After that, every push to main (or a manual trigger from
 # the Actions tab) rebuilds and redeploys the site.
+#
+# Toolchain pinning: every action below is pinned to a full commit SHA
+# (the version tag is kept in the trailing comment), the runner is a
+# versioned image (ubuntu-24.04, not the floating ubuntu-latest), and
+# the "Verify pinned toolchain versions" guard step fails the build on
+# any drift between the versions installed here and the pins recorded
+# in rust-toolchain.toml (channel), the Dockerfile (wasm-pack) and
+# Node 20. Bump a pin in all of those places together.
 name: Deploy GitHub Pages
 
 on:
@@ -29,49 +40,68 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Set up Node (pinned by site/package-lock.json via npm ci in build.sh)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
           cache: npm
           cache-dependency-path: site/package-lock.json
 
       # Pinned by rust-toolchain.toml (channel 1.100.1 + the wasm32
-      # target); keep the two in sync when bumping the toolchain.
+      # target); keep the two in sync when bumping the toolchain. The
+      # action itself is pinned by commit SHA (comment: the branch-tip
+      # commit that adds Rust 1.100.1) instead of a floating branch ref.
       - name: Set up the pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack (pinned, matching rust-wasm)
-        uses: jetli/wasm-pack-action@v0.4.0
+        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
         with:
           version: "v0.15.1"
 
       - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+
+      # Guard: fail loudly (before building anything) if the installed
+      # toolchain is not exactly the pinned one — rustc/cargo must
+      # match rust-toolchain.toml's channel, the wasm32 target must be
+      # installed, Node must be major 20, and wasm-pack must be the
+      # Dockerfile-pinned release. A toolchain bump that updates only
+      # one of these places stops the deploy instead of silently
+      # building with a different toolchain than the pins claim.
+      - name: Verify pinned toolchain versions
+        run: |
+          set -eu
+          grep -F 'channel = "1.100.1"' rust-toolchain.toml
+          rustc --version | grep -F "rustc 1.100.1"
+          cargo --version | grep -F "cargo 1.100.1"
+          rustup target list --installed | grep -Fx "wasm32-unknown-unknown"
+          node --version | grep -E '^v20\.'
+          wasm-pack --version | grep -F "wasm-pack 0.15.1"
 
       - name: Build the hostable site into site/dist/
         run: ./site/build.sh
 
       - name: Upload the Pages artefact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           path: site/dist
 
   deploy:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

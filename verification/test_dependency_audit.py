@@ -73,7 +73,7 @@ def test_pinned_tool_versions_match_docs_config_and_install_commands():
     assert f"cargo-audit --version {audit.CARGO_AUDIT_VERSION}" in dockerfile
     assert f"pip-audit=={audit.PIP_AUDIT_VERSION}" in dockerfile
     # Local only: the audit is a pre-push hook, never hosted CI. The
-    # sole workflow (pages.yml) only deploys site/ to GitHub Pages.
+    # sole workflow (pages.yml) builds site/ (site-test-gated) and deploys it.
     pages = (ROOT / ".github" / "workflows" / "pages.yml").read_text()
     assert "audit_dependencies" not in pages and "cargo-audit" not in pages
     assert "--fix" not in audit.pip_audit_command("pip-audit", [])

@@ -20,7 +20,7 @@
 // export. Feature selection and prediction therefore only ever see
 // the cleaned, finite, strictly-increasing series.
 import type { ParsedCsv } from "./csv";
-import { errorMessage } from "./format";
+import { errorMessage, formatInt } from "./format";
 import {
   FALLBACK_SEASONAL_PERIOD,
   FORECAST_MODEL_KEYS,
@@ -32,6 +32,8 @@ import {
   runFeatureRanking,
   runForecastModel,
   selectCleanColumn,
+  type AnalysisBundle,
+  type AnalysisBundleReuse,
   type CleanSeries,
   type FeatureRanking,
   type ForecastModelKey,
@@ -50,6 +52,27 @@ export interface AutoStage {
   detail: string;
 }
 
+export type ForecastMetricValues = NonNullable<ForecastOutcome["testMetrics"]>;
+
+/**
+ * How the auto winner was ranked. `"held-out"`: every ranked pool
+ * member had a held-out RMSE and the winner minimises it (that score
+ * is therefore a *selection* score). `"training"`: no model produced
+ * a held-out score, so the winner minimises training RMSE instead —
+ * the UI must say so and must never present that number as held-out.
+ * The two pools are never compared against each other: a training
+ * RMSE and a held-out RMSE measure different slices and are not
+ * commensurate ranking keys.
+ */
+export type ForecastSelectionBasis = "held-out" | "training";
+
+export interface ForecastPick {
+  outcome: ForecastOutcome;
+  basis: ForecastSelectionBasis;
+  /** RMSE that ranked this outcome (held-out slice, or training slice when basis is "training"). */
+  score: number;
+}
+
 export interface AutoPipelineResult {
   /** Cleaned series (all value columns), or null when cleaning failed. */
   clean: CleanSeries | null;
@@ -66,13 +89,12 @@ export interface AutoPipelineResult {
   /** Every forecast model attempted, in FORECAST_MODEL_KEYS order. */
   forecastCandidates: ForecastCandidate[];
   /**
-   * Winning forecast: lowest held-out RMSE among successful models
-   * (training RMSE breaks ties; see pickBestForecast), or null when
-   * no model ran. Labelled in the UI as selected *on* the held-out
-   * slice, so that score is a selection score, not an untouched
-   * test score.
+   * Winning forecast pick, or null when no model produced a usable
+   * score. `basis` says which slice ranked it (see
+   * ForecastSelectionBasis); when it is "held-out" the score is a
+   * selection score, labelled as such in the UI.
    */
-  bestForecast: ForecastOutcome | null;
+  bestForecast: ForecastPick | null;
   /** Descriptive statistics (analyse stage), when it ran. */
   descriptive: Section<number[]>;
   /** ADF result + lag actually used (analyse stage), when it ran. */
@@ -169,43 +191,390 @@ export function consensusRanking(
     .map((entry, i) => ({ ...entry, rank: i + 1 }));
 }
 
+export interface RankedForecastCandidate {
+  candidate: ForecastCandidate;
+  /**
+   * Ranking pool: held-out-scored models first, then models with only
+   * a training score, then failed/unscorable attempts. Pools are
+   * never interleaved — see ForecastSelectionBasis.
+   */
+  basis: ForecastSelectionBasis | "unscorable";
+  /** Ranking RMSE within its pool (null when failed/unscorable). */
+  score: number | null;
+  /** Index in FORECAST_MODEL_KEYS (final deterministic tie-break). */
+  order: number;
+}
+
+const FORECAST_POOL_ORDER: Record<RankedForecastCandidate["basis"], number> = {
+  "held-out": 0,
+  training: 1,
+  unscorable: 2,
+};
+
+function finiteOrInfinity(value: number): number {
+  return Number.isFinite(value) ? value : Number.POSITIVE_INFINITY;
+}
+
 /**
- * Pick the winning forecast among attempted candidates: lowest
- * held-out (test-slice) RMSE wins — that is the score a user asks
- * "which model predicted best?" — with training RMSE breaking ties
- * and FORECAST_MODEL_KEYS order as the final deterministic
- * tie-break. Candidates whose held-out scoring itself failed
- * (testMetrics null) fall back to their training RMSE so a scored
- * model is never discarded over an unscorable tail. Non-finite
- * scores are skipped (the WASM boundary already guarantees finite
- * outputs, so this is defence in depth, tested with stubs).
+ * Order every attempted forecast candidate the way the leaderboard
+ * must show it, faithful to `pickBestForecast`'s rules:
+ *
+ * 1. Held-out pool (finite held-out RMSE): ascending held-out RMSE,
+ *    then ascending training RMSE, then FORECAST_MODEL_KEYS order.
+ * 2. Training-only pool (ran, but no usable held-out score):
+ *    ascending training RMSE, then model order. Every member ranks
+ *    below every held-out-pool member regardless of the numbers —
+ *    held-out and training RMSEs are never compared directly.
+ * 3. Failed/unscorable attempts: model order, last.
+ *
+ * The comparator is total and explicit (every tie-break is a key),
+ * so the table order never depends on sort stability.
+ */
+export function rankForecastCandidates(
+  candidates: readonly ForecastCandidate[],
+): RankedForecastCandidate[] {
+  const ranked: RankedForecastCandidate[] = candidates.map((candidate, index) => {
+    const keyIndex = FORECAST_MODEL_KEYS.indexOf(candidate.model);
+    const order = keyIndex >= 0 ? keyIndex : FORECAST_MODEL_KEYS.length + index;
+    if (candidate.outcome.status !== "ok") {
+      return { candidate, basis: "unscorable" as const, score: null, order };
+    }
+    const outcome = candidate.outcome.value;
+    const heldOutRmse = outcome.testMetrics?.rmse;
+    if (heldOutRmse !== undefined && Number.isFinite(heldOutRmse)) {
+      return { candidate, basis: "held-out" as const, score: heldOutRmse, order };
+    }
+    if (Number.isFinite(outcome.trainMetrics.rmse)) {
+      return {
+        candidate,
+        basis: "training" as const,
+        score: outcome.trainMetrics.rmse,
+        order,
+      };
+    }
+    return { candidate, basis: "unscorable" as const, score: null, order };
+  });
+  const trainTieBreak = (entry: RankedForecastCandidate): number =>
+    entry.candidate.outcome.status === "ok"
+      ? finiteOrInfinity(entry.candidate.outcome.value.trainMetrics.rmse)
+      : Number.POSITIVE_INFINITY;
+  return ranked.sort((a, b) => {
+    const pool = FORECAST_POOL_ORDER[a.basis] - FORECAST_POOL_ORDER[b.basis];
+    if (pool !== 0) {
+      return pool;
+    }
+    if (a.basis === "held-out") {
+      return (
+        (a.score as number) - (b.score as number) ||
+        trainTieBreak(a) - trainTieBreak(b) ||
+        a.order - b.order
+      );
+    }
+    if (a.basis === "training") {
+      return (a.score as number) - (b.score as number) || a.order - b.order;
+    }
+    return a.order - b.order;
+  });
+}
+
+/**
+ * Pick the winning forecast among attempted candidates, on a single
+ * declared basis: if any candidate has a finite held-out RMSE, the
+ * winner is the held-out pool's best (lowest held-out RMSE, then
+ * lowest training RMSE, then FORECAST_MODEL_KEYS order) — candidates
+ * without a held-out score are *not* ranked against it on their
+ * training RMSE. Only when no candidate has a held-out score does
+ * the pick fall back to the training pool, and then `basis` says
+ * `"training"` so callers label it as such. Null when nothing ran
+ * with a finite score. Non-finite scores are skipped (the WASM
+ * boundary already guarantees finite outputs, so this is defence in
+ * depth, tested with stubs).
  */
 export function pickBestForecast(
   candidates: readonly ForecastCandidate[],
-): ForecastOutcome | null {
-  const scored: { outcome: ForecastOutcome; heldOut: number; order: number }[] = [];
-  for (const candidate of candidates) {
-    if (candidate.outcome.status !== "ok") {
-      continue;
-    }
-    const outcome = candidate.outcome.value;
-    const heldOut = outcome.testMetrics?.rmse ?? outcome.trainMetrics.rmse;
-    if (!Number.isFinite(heldOut) || !Number.isFinite(outcome.trainMetrics.rmse)) {
-      continue;
-    }
-    scored.push({
-      outcome,
-      heldOut,
-      order: FORECAST_MODEL_KEYS.indexOf(candidate.model),
-    });
+): ForecastPick | null {
+  const [first] = rankForecastCandidates(candidates);
+  if (first === undefined || first.basis === "unscorable" || first.score === null) {
+    return null;
   }
-  scored.sort(
-    (a, b) =>
-      a.heldOut - b.heldOut ||
-      a.outcome.trainMetrics.rmse - b.outcome.trainMetrics.rmse ||
-      a.order - b.order,
-  );
-  return scored[0]?.outcome ?? null;
+  if (first.candidate.outcome.status !== "ok") {
+    return null;
+  }
+  return {
+    outcome: first.candidate.outcome.value,
+    basis: first.basis,
+    score: first.score,
+  };
+}
+
+/**
+ * The bundle sections an auto run already computed on this series,
+ * for `runAnalysisBundle(..., reuse)` in auto mode: reusing them
+ * means the synchronous period estimate, descriptive stats, ADF,
+ * the manual method's ranking, and the manual model's forecast run
+ * once (inside the auto pipeline), not twice (auto + bundle). A
+ * manual method auto mode did not attempt (mutual_info on a large
+ * series) is simply absent, and the bundle computes just that one.
+ */
+export function analysisBundleReuseFromAuto(
+  auto: AutoPipelineResult,
+  method: string,
+  model: ForecastModelKey,
+  sampleCount: number,
+): AnalysisBundleReuse {
+  const reuse: AnalysisBundleReuse = {
+    period: auto.period,
+    descriptive: auto.descriptive,
+    adf: auto.adf,
+    adfLag: auto.adfLag,
+  };
+  const methodIndex = autoFeatureMethodsForLength(sampleCount).indexOf(method);
+  const ranking =
+    methodIndex >= 0 ? auto.featureRankings[methodIndex] : undefined;
+  if (ranking !== undefined) {
+    reuse.features = ranking;
+  }
+  const candidate = auto.forecastCandidates.find((c) => c.model === model);
+  if (candidate !== undefined) {
+    reuse.forecast = candidate.outcome;
+  }
+  return reuse;
+}
+
+export interface HeadlineForecast {
+  outcome: ForecastOutcome | null;
+  source: "auto" | "manual" | null;
+  /** Auto ranking basis; null in manual mode (the user picked the model). */
+  selectionBasis: ForecastSelectionBasis | null;
+  /** Genuine held-out metrics (auto held-out pick, or a manual model's slice it was not selected on); null for a training-basis pick/none. */
+  heldOutMetrics: ForecastMetricValues | null;
+  /** Metrics to headline: held-out when available, else the training metrics that selected an auto training-basis pick. */
+  headlineMetrics: ForecastMetricValues | null;
+}
+
+/**
+ * Headline forecast for the active mode — strictly mode-exclusive:
+ * in auto mode the headline is the auto pick (or nothing when auto
+ * produced none); the manual model's metrics are never substituted.
+ * In manual mode the headline is the manually selected model's
+ * outcome and the auto pick (which does not run) is ignored.
+ */
+export function resolveHeadlineForecast(
+  mode: "auto" | "manual",
+  autoPick: ForecastPick | null,
+  manualForecast: Section<ForecastOutcome> | null | undefined,
+): HeadlineForecast {
+  if (mode === "auto") {
+    if (autoPick === null) {
+      return {
+        outcome: null,
+        source: null,
+        selectionBasis: null,
+        heldOutMetrics: null,
+        headlineMetrics: null,
+      };
+    }
+    const heldOutMetrics =
+      autoPick.basis === "held-out" ? (autoPick.outcome.testMetrics ?? null) : null;
+    return {
+      outcome: autoPick.outcome,
+      source: "auto",
+      selectionBasis: autoPick.basis,
+      heldOutMetrics,
+      headlineMetrics: heldOutMetrics ?? autoPick.outcome.trainMetrics,
+    };
+  }
+  const outcome =
+    manualForecast?.status === "ok" ? manualForecast.value : null;
+  const heldOutMetrics = outcome?.testMetrics ?? null;
+  return {
+    outcome,
+    source: outcome !== null ? "manual" : null,
+    selectionBasis: null,
+    heldOutMetrics,
+    headlineMetrics: heldOutMetrics,
+  };
+}
+
+export interface HeadlineBestLag {
+  lag: number;
+  score: number;
+  source: "auto" | "manual";
+  /** Auto consensus mean rank (auto only). */
+  meanRank: number | null;
+  /** Manual method that produced the ranking (manual only). */
+  method: string | null;
+}
+
+/**
+ * Headline best lag for the active mode — strictly mode-exclusive
+ * (see `resolveHeadlineForecast`): auto shows the consensus winner
+ * or nothing, manual shows the selected method's top row or nothing.
+ */
+export function resolveHeadlineBestLag(
+  mode: "auto" | "manual",
+  autoBestLag: ConsensusFeature | null,
+  manualFeatures: Section<FeatureRanking> | null | undefined,
+): HeadlineBestLag | null {
+  if (mode === "auto") {
+    return autoBestLag === null
+      ? null
+      : {
+          lag: autoBestLag.lag,
+          score: autoBestLag.meanRank,
+          source: "auto",
+          meanRank: autoBestLag.meanRank,
+          method: null,
+        };
+  }
+  const top =
+    manualFeatures?.status === "ok" ? manualFeatures.value.rows[0] : undefined;
+  return top === undefined
+    ? null
+    : {
+        lag: top.lag,
+        score: top.score,
+        source: "manual",
+        meanRank: null,
+        method:
+          manualFeatures?.status === "ok" ? manualFeatures.value.method : null,
+      };
+}
+
+export interface HeadlineAdf {
+  lag: number | null;
+  /** ADF p-value (index 1) when the active mode's ADF ran, else undefined. */
+  pValue: number | undefined;
+  source: "auto" | "manual" | null;
+}
+
+/** Headline ADF p-value/lag for the active mode (never the other mode's). */
+export function resolveHeadlineAdf(
+  mode: "auto" | "manual",
+  autoAdf: { adf: Section<number[]>; adfLag: number | null } | null,
+  manualAdf: { adf: Section<number[]>; adfLag: number | null } | null,
+): HeadlineAdf {
+  const active = mode === "auto" ? autoAdf : manualAdf;
+  if (active === null) {
+    return { lag: null, pValue: undefined, source: null };
+  }
+  return {
+    lag: active.adfLag,
+    pValue: active.adf.status === "ok" ? (active.adf.value[1] as number) : undefined,
+    source: mode,
+  };
+}
+
+export interface PipelineStep {
+  label: string;
+  status: "done" | "error" | "waiting";
+  detail: string;
+}
+
+export interface PipelineStepsInput {
+  parsed: ParsedCsv | null;
+  /** Display name for the uploaded/bundled dataset (step 1 detail). */
+  datasetLabel: string;
+  cleanError: string | null;
+  activeClean: CleanSeries | null;
+  mode: "auto" | "manual";
+  autoResult: AutoPipelineResult | null;
+  bundle: AnalysisBundle | null;
+  /** Manual feature-selection method (manual-mode step details). */
+  manualMethod: string;
+}
+
+/**
+ * The five-step stepper derivation, faithful to the active mode:
+ * auto steps 3–5 come only from the auto pipeline's own stage list
+ * (which itself requires every analyse sub-step to have run — see
+ * `runAutoPipeline`), manual steps only from the bundle sections,
+ * and neither mode borrows the other's results. Manual "analyse"
+ * needs both descriptive stats *and* ADF ok, naming whichever failed.
+ */
+export function buildPipelineSteps(input: PipelineStepsInput): PipelineStep[] {
+  const { parsed, datasetLabel, cleanError, activeClean, mode, autoResult, bundle } =
+    input;
+  const autoStage = (id: AutoStageId) =>
+    mode === "auto" ? autoResult?.stages.find((stage) => stage.id === id) : undefined;
+  const stageStep = (
+    label: string,
+    id: AutoStageId,
+    manualOk: boolean | null,
+    manualDetail: string,
+    waitingDetail = "Waiting for cleaning.",
+  ): PipelineStep => {
+    if (!activeClean) {
+      return { label, status: "waiting", detail: waitingDetail };
+    }
+    const auto = autoStage(id);
+    if (mode === "auto") {
+      return auto !== undefined
+        ? { label, status: auto.status === "ok" ? "done" : "error", detail: auto.detail }
+        : { label, status: "waiting", detail: "Waiting for automatic analysis." };
+    }
+    return manualOk === null
+      ? { label, status: "waiting", detail: "Waiting for analysis." }
+      : {
+          label,
+          status: manualOk ? "done" : "error",
+          detail: manualDetail,
+        };
+  };
+  const manualAnalyseDetail = (): { ok: boolean | null; detail: string } => {
+    if (bundle === null) {
+      return { ok: null, detail: "Waiting for analysis." };
+    }
+    const failures: string[] = [];
+    if (bundle.descriptive.status === "error") {
+      failures.push(`descriptive stats: ${bundle.descriptive.message}`);
+    }
+    if (bundle.adf.status === "error") {
+      failures.push(`ADF: ${bundle.adf.message}`);
+    }
+    return failures.length > 0
+      ? { ok: false, detail: failures.join("; ") }
+      : {
+          ok: true,
+          detail: `${activeClean?.values.length ?? 0} samples described; ADF(p=${bundle.adfLag ?? "—"}) = ${formatStageNumber(bundle.adf.status === "ok" ? bundle.adf.value[0] : undefined)}.`,
+        };
+  };
+  const analyse = manualAnalyseDetail();
+  return [
+    {
+      label: "1 · Upload one CSV",
+      status: parsed ? "done" : "waiting",
+      detail: parsed
+        ? `${datasetLabel} · ${formatInt(parsed.rowCount)} rows · value column(s): ${parsed.columnNames.join(", ")}`
+        : "Drop or choose a CSV above (timestamp column + value column(s)) — everything else runs automatically.",
+    },
+    {
+      label: "2 · NaN removal & cleaning",
+      status: cleanError !== null ? "error" : activeClean ? "done" : "waiting",
+      detail:
+        cleanError ??
+        (activeClean
+          ? cleanStageDetail(activeClean)
+          : "Runs first, before any analysis: sort, de-duplicate, fill missing samples explicitly."),
+    },
+    stageStep("3 · Analyse", "analyse", analyse.ok, analyse.detail),
+    stageStep(
+      "4 · Feature selection",
+      "features",
+      bundle === null ? null : bundle.features.status === "ok",
+      bundle?.features.status === "ok"
+        ? `best lag ${bundle.features.value.rows[0]?.lag ?? "—"} by ${input.manualMethod}`
+        : (bundle?.features.message ?? "—"),
+    ),
+    stageStep(
+      "5 · Prediction",
+      "forecast",
+      bundle === null ? null : bundle.forecast.status === "ok",
+      bundle?.forecast.status === "ok"
+        ? `${bundle.forecast.value.label} selected manually.`
+        : (bundle?.forecast.message ?? "—"),
+    ),
+  ];
 }
 
 /** Stage 1 detail from a cleaned series (what NaN removal did). */
@@ -260,6 +629,9 @@ export function runAutoPipeline(
   const effectivePeriod = period ?? FALLBACK_SEASONAL_PERIOD;
 
   // --- Analyse -------------------------------------------------------
+  // Faithful to *both* sub-steps: descriptive stats ok alone does not
+  // make the stage "ok" when ADF failed (or vice versa); the detail
+  // names every failing sub-step with its caught message.
   const descriptive = attempt(() => [...wasm.descriptive_stats_series(timestamps, values)]);
   const adfAttempt = attempt(() => runAdfTest(wasm, timestamps, values));
   const adf: Section<number[]> =
@@ -267,18 +639,25 @@ export function runAutoPipeline(
       ? { status: "ok", value: adfAttempt.value.values }
       : adfAttempt;
   const adfLag = adfAttempt.status === "ok" ? adfAttempt.value.lag : null;
-  const analyseOk = descriptive.status === "ok";
+  const analyseFailures: string[] = [];
+  if (descriptive.status === "error") {
+    analyseFailures.push(`descriptive stats: ${descriptive.message}`);
+  }
+  if (adf.status === "error") {
+    analyseFailures.push(`ADF: ${adf.message}`);
+  }
+  const analyseOk = analyseFailures.length === 0;
+  const periodDetail =
+    period !== null
+      ? `seasonal period ≈ ${period}`
+      : `no seasonal period detected (fallback ${FALLBACK_SEASONAL_PERIOD} only where an export requires one)`;
   const analyseStage: AutoStage = {
     id: "analyse",
     label: "Analyse",
     status: analyseOk ? "ok" : "error",
     detail: analyseOk
-      ? `${values.length} samples; ${
-          period !== null
-            ? `seasonal period ≈ ${period}`
-            : `no seasonal period detected (fallback ${FALLBACK_SEASONAL_PERIOD} only where an export requires one)`
-        }${adf.status === "ok" ? `; ADF(p=${adfLag}) = ${formatStageNumber(adf.value[0])}` : ""}`
-      : errorDetail(descriptive),
+      ? `${values.length} samples; ${periodDetail}; ADF(p=${adfLag}) = ${formatStageNumber(adf.status === "ok" ? adf.value[0] : undefined)}`
+      : `${analyseFailures.join("; ")} (${periodDetail})`,
   };
 
   // --- Feature selection (before prediction, per the ticket order) ---
@@ -288,14 +667,19 @@ export function runAutoPipeline(
   const okRankings = featureRankings.flatMap((s) => (s.status === "ok" ? [s.value] : []));
   const consensus = consensusRanking(okRankings);
   const bestLag = consensus[0] ?? null;
-  const firstFeatureError = featureRankings.find((s) => s.status === "error");
+  const failedRankings = featureRankings.filter((s) => s.status === "error");
+  const firstFeatureError = failedRankings[0];
   const featuresStage: AutoStage = {
     id: "features",
     label: "Feature selection",
     status: bestLag !== null ? "ok" : "error",
     detail:
       bestLag !== null
-        ? `best lag ${bestLag.lag} (mean rank ${formatStageNumber(bestLag.meanRank)} across ${okRankings.length} method(s): ${okRankings.map((r) => r.method).join(", ")})`
+        ? `best lag ${bestLag.lag} (mean rank ${formatStageNumber(bestLag.meanRank)} across ${okRankings.length} method(s): ${okRankings.map((r) => r.method).join(", ")})${
+            failedRankings.length > 0 && firstFeatureError?.status === "error"
+              ? `; ${failedRankings.length} method(s) failed (${firstFeatureError.message})`
+              : ""
+          }`
         : firstFeatureError !== undefined
           ? errorDetail(firstFeatureError)
           : "no feature ranking produced",
@@ -307,6 +691,7 @@ export function runAutoPipeline(
     outcome: attempt(() => runForecastModel(wasm, model, timestamps, values, effectivePeriod)),
   }));
   const bestForecast = pickBestForecast(forecastCandidates);
+  const ranCount = forecastCandidates.filter((c) => c.outcome.status === "ok").length;
   const firstForecastError = forecastCandidates.find(
     (c) => c.outcome.status === "error",
   );
@@ -316,10 +701,12 @@ export function runAutoPipeline(
     status: bestForecast !== null ? "ok" : "error",
     detail:
       bestForecast !== null
-        ? `best ${bestForecast.label} — held-out RMSE ${formatStageNumber(bestForecast.testMetrics?.rmse ?? bestForecast.trainMetrics.rmse)} (of ${forecastCandidates.filter((c) => c.outcome.status === "ok").length}/${forecastCandidates.length} models that ran)`
+        ? bestForecast.basis === "held-out"
+          ? `best ${bestForecast.outcome.label} — held-out RMSE ${formatStageNumber(bestForecast.score)} (selection score; of ${ranCount}/${forecastCandidates.length} models that ran)`
+          : `best ${bestForecast.outcome.label} — training RMSE ${formatStageNumber(bestForecast.score)} selected it because no model had a held-out score (not a held-out score; of ${ranCount}/${forecastCandidates.length} models that ran)`
         : firstForecastError?.outcome.status === "error"
           ? errorDetail(firstForecastError.outcome)
-          : "no forecast model ran",
+          : "no forecast model ran with a usable score",
   };
 
   return {

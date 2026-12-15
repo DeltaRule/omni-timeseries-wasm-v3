@@ -778,7 +778,7 @@ def test_report_triages_every_baseline_range_per_file():
 
 def test_javascript_coverage_audit_is_manual_only():
     assert "javascript_coverage_audit" not in CONFIG
-    # The sole workflow (pages.yml) only deploys site/ to GitHub Pages.
+    # The sole workflow (pages.yml) builds site/ (site-test-gated) and deploys it.
     pages = (ROOT / ".github" / "workflows" / "pages.yml").read_text()
     assert "javascript_coverage_audit" not in pages
     readme = README.read_text()

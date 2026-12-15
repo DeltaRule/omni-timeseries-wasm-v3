@@ -441,7 +441,7 @@ def test_report_is_the_rendered_baseline():
 def test_timing_audit_is_manual_only_not_a_hook():
     assert "timing_audit" not in CONFIG
     assert "node_timing" not in CONFIG
-    # The sole workflow (pages.yml) only deploys site/ to GitHub Pages.
+    # The sole workflow (pages.yml) builds site/ (site-test-gated) and deploys it.
     pages = (ROOT / ".github" / "workflows" / "pages.yml").read_text()
     assert "timing_audit" not in pages and "node_timing" not in pages
     for path, phrases in [

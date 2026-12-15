@@ -60,8 +60,11 @@ SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependen
   exception is hosting, added at the owner's request: the only
   GitHub Actions workflow in this repository is
   `.github/workflows/pages.yml`, which builds `site/dist/` and
-  deploys it to GitHub Pages on pushes to `main` — it runs no test
-  gate, and no other hosted pipeline exists.
+  deploys it to GitHub Pages on pushes to `main`. That deploy *is*
+  gated by the site tests `site/build.sh` runs (script tests,
+  real-WASM smoke, Vitest, type-check — a failure blocks the
+  deploy), but it is not a general CI/test pipeline and no other
+  hosted pipeline exists.
 - Not a DataFrame/library clone: no labelled outputs, no general
   IANA tz database or holiday calendars (the §10.4 supported zone
   set only), no NaN-as-missing or filling inside strict exports
@@ -670,9 +673,11 @@ A Vite + React + TypeScript showcase of the same exports lives in
 
 **Hosted on GitHub Pages.** The repository's sole GitHub Actions
 workflow, `.github/workflows/pages.yml` (added at the owner's
-request; it is a hosting deploy, not a CI/test pipeline — see
-"Goals and non-goals"), installs the pinned Rust toolchain and
-`wasm-pack` plus Node 20, runs `./site/build.sh`, and deploys the
+request; it is a hosting deploy, not a general CI/test pipeline —
+its build is gated by the site tests `site/build.sh` runs, so a
+failing site test blocks the deploy; see "Goals and non-goals"),
+installs the pinned Rust toolchain and `wasm-pack` plus Node 20,
+runs `./site/build.sh`, and deploys the
 result to GitHub Pages on every push to `main` (or manually via
 `workflow_dispatch`). One-time setup: repository **Settings →
 Pages → Source: GitHub Actions**. `./site/build.sh` produces the
@@ -704,7 +709,9 @@ even those choices: upload one CSV and it runs, in order — NaN
 removal & cleaning first, then analysis, feature selection across
 every auto method with a consensus (mean-rank) winner, then
 prediction with all six models fitted and scored on the held-out
-tail and the best (lowest held-out RMSE) auto-selected — shown as a
+tail and the best auto-selected (lowest held-out RMSE among models
+that have one — training RMSEs are never ranked against held-out
+ones; a training-only pick is labelled as such) — shown as a
 five-step stepper above the results (`site/src/lib/auto-pipeline.ts`;
 the crate exports themselves still do no automatic selection, this
 is site-level orchestration of the same explicit calls). Manual
@@ -906,10 +913,11 @@ normative copies in `verification/fixtures/*.json`):
 Everything in this list is unsupported by every export (full list:
 `docs/api-reference.md` §5):
 
-- **No CI/CD test pipeline by owner decision** — no hosted test
-  pipeline exists in this repository and all checks are local; the
-  sole GitHub Actions workflow (`.github/workflows/pages.yml`) only
-  deploys `site/` to GitHub Pages.
+- **No CI/CD test pipeline by owner decision** — no hosted general
+  test pipeline exists in this repository and the full checks are
+  local; the sole GitHub Actions workflow
+  (`.github/workflows/pages.yml`) builds `site/` (gated by the site
+  tests its build script runs) and deploys it to GitHub Pages.
 - No server/CLI/file, CSV or JSON I/O inside the crate, no
   streaming/incremental updates, no model persistence or returned
   fitted values/parameters/intervals.
@@ -995,9 +1003,10 @@ The load-bearing ones:
 
 `.pre-commit-config.yaml` runs local git hooks only. This is
 explicitly not CI/CD: the sole GitHub Actions workflow
-(`.github/workflows/pages.yml`) only deploys `site/` to GitHub
-Pages and never runs these checks, and nothing runs the hooks
-anywhere except a developer's own machine.
+(`.github/workflows/pages.yml`) builds `site/` via `site/build.sh`
+(whose site tests/type-check gate the Pages deploy) and deploys it;
+it never runs this hook suite, and nothing runs the hooks anywhere
+except a developer's own machine.
 
 Install once per clone (requires Python/pip, plus the host Rust
 toolchain from `rust-toolchain.toml` for the cargo hooks, plus

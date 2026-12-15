@@ -546,7 +546,7 @@ def test_coverage_audit_is_manual_only_not_a_hook():
     # Deliberately outside the commit/push hooks: a percentage gate
     # would be flaky, and the project has no CI/CD by owner decision.
     assert "coverage_audit" not in CONFIG
-    # The sole workflow (pages.yml) only deploys site/ to GitHub Pages.
+    # The sole workflow (pages.yml) builds site/ (site-test-gated) and deploys it.
     pages = (ROOT / ".github" / "workflows" / "pages.yml").read_text()
     assert "coverage_audit" not in pages
     readme = README.read_text()
