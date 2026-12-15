@@ -2,14 +2,18 @@
 
 The audit itself (``verification/python_coverage_audit.py``) is a
 manual, local-only command: it runs the offline pytest suite that
-exercises the four non-test gate scripts under a pinned, dev-only
-coverage.py (never in ``requirements-verification.txt`` or the Docker
-``verify`` image), with branch measurement enabled, and is
-deliberately not a hook or gate. These tests stay fast like
-``test_coverage_audit.py`` (the Rust counterpart): they exercise the
-wrapper's JSON summarising (statements and branches), range/branch
-rendering, version pinning and baseline comparison directly (with
-``subprocess`` stubbed), and pin the recorded baseline
+exercises the six non-test gate scripts -- the original four, the
+Docker ``verify`` smoke check (``smoke_check.py``) and the audit
+script itself -- under a pinned, dev-only coverage.py (never in
+``requirements-verification.txt`` or the Docker ``verify`` image),
+with branch measurement enabled, and is deliberately not a hook
+or gate. These tests stay fast like ``test_coverage_audit.py``
+(the Rust counterpart): they exercise the wrapper's JSON
+summarising (statements and branches), range/branch rendering,
+version pinning, subprocess-runner and ``run_coverage`` failure
+paths, and baseline comparison directly (with ``subprocess``
+stubbed), run the script as a ``--help`` subprocess for its
+``__main__`` entry, and pin the recorded baseline
 (``docs/python-coverage-baseline.json``), the triage report
 (``docs/python-coverage-report.md``) and the documented command
 (README + verification harness) to each other. Run with:
@@ -18,6 +22,8 @@ python3 -m pytest verification/test_python_coverage_audit.py
 
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,6 +45,8 @@ EXPECTED_SOURCES = [
     "verification/check_release_artefact.py",
     "verification/audit_dependencies.py",
     "verification/coverage_audit.py",
+    "verification/smoke_check.py",
+    "verification/python_coverage_audit.py",
 ]
 
 # Floors recorded from the triaged baseline: a re-recorded baseline
@@ -52,6 +60,8 @@ BASELINE_PERCENT_FLOORS = {
     "verification/check_release_artefact.py": 98.0,
     "verification/audit_dependencies.py": 98.0,
     "verification/coverage_audit.py": 98.0,
+    "verification/smoke_check.py": 98.0,
+    "verification/python_coverage_audit.py": 98.0,
 }
 
 # Branch-percent floors on the recorded baseline, pinned the same
@@ -64,6 +74,8 @@ BASELINE_BRANCH_PERCENT_FLOORS = {
     "verification/check_release_artefact.py": 98.0,
     "verification/audit_dependencies.py": 98.0,
     "verification/coverage_audit.py": 98.0,
+    "verification/smoke_check.py": 98.0,
+    "verification/python_coverage_audit.py": 98.0,
 }
 
 
@@ -138,15 +150,15 @@ def test_summarize_coverage_reads_only_the_measured_sources():
         }
         assert summary["files"][source]["uncovered_branches"] == [[3, 5], [4, 5]]
     assert summary["overall"]["statements"] == {
-        "total": 40,
-        "covered": 32,
-        "uncovered": 8,
+        "total": 60,
+        "covered": 48,
+        "uncovered": 12,
         "percent": 80.0,
     }
     assert summary["overall"]["branches"] == {
-        "total": 40,
-        "covered": 32,
-        "uncovered": 8,
+        "total": 60,
+        "covered": 48,
+        "uncovered": 12,
         "percent": 80.0,
     }
     with pytest.raises(audit.PythonCoverageFailure, match="no lines"):
@@ -193,6 +205,40 @@ def test_summarize_coverage_reads_only_the_measured_sources():
                 },
             }
         )
+
+
+def test_summarize_coverage_zero_totals_use_the_documented_percents():
+    # A branchless/empty fabricated entry: statements report 0.0%
+    # (no statements are covered) while branches report 100.0%
+    # (there is no partial branch to triage), exactly as
+    # coverage.py itself reports a branchless file.
+    files = {
+        source: _coverage_entry(
+            0,
+            0,
+            [],
+            branch_total=0,
+            branch_covered=0,
+            missing_branches=[],
+        )
+        for source in EXPECTED_SOURCES
+    }
+    summary = audit.summarize_coverage({"files": files})
+    for source in EXPECTED_SOURCES:
+        assert summary["files"][source]["statements"] == {
+            "total": 0,
+            "covered": 0,
+            "uncovered": 0,
+            "percent": 0.0,
+        }
+        assert summary["files"][source]["branches"] == {
+            "total": 0,
+            "covered": 0,
+            "uncovered": 0,
+            "percent": 100.0,
+        }
+    assert summary["overall"]["statements"]["percent"] == 0.0
+    assert summary["overall"]["branches"]["percent"] == 100.0
 
 
 def test_new_uncovered_lines_detects_only_unrecorded_lines():
@@ -404,6 +450,7 @@ def test_run_coverage_enables_branch_measurement_everywhere(monkeypatch, tmp_pat
         audit, "require_pinned_coverage", lambda: audit.COVERAGE_VERSION
     )
     monkeypatch.setattr(audit, "_run_checked", fake_run_checked)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
     current = audit.run_coverage(root, workdir)
 
     run_command = seen["commands"][0]
@@ -414,13 +461,186 @@ def test_run_coverage_enables_branch_measurement_everywhere(monkeypatch, tmp_pat
     assert seen["rcfile"] == (workdir / "coveragepyrc").read_text()
     assert current["schema_version"] == audit.BASELINE_SCHEMA_VERSION == 2
     assert current["overall"]["branches"] == {
-        "total": 8,
-        "covered": 4,
-        "uncovered": 4,
+        "total": 12,
+        "covered": 6,
+        "uncovered": 6,
         "percent": 50.0,
     }
     for source in EXPECTED_SOURCES:
         assert current["files"][source]["uncovered_branches"] == [[1, 2]]
+
+
+def test_run_checked_prints_the_command_and_returns_the_result(
+    monkeypatch, tmp_path, capsys
+):
+    def fake_run(command, **kwargs):
+        assert kwargs["cwd"] == tmp_path
+        assert kwargs["check"] is False
+        return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(audit.subprocess, "run", fake_run)
+    result = audit._run_checked(
+        [sys.executable, "-m", "coverage", "--version"], tmp_path
+    )
+    assert result.returncode == 0
+    assert result.stdout == "ok\n"
+    assert f"+ {sys.executable} -m coverage --version" in capsys.readouterr().out
+
+
+def test_run_checked_oserror_fails_loudly(monkeypatch, tmp_path):
+    def fake_run(command, **kwargs):
+        raise OSError("no such executable")
+
+    monkeypatch.setattr(audit.subprocess, "run", fake_run)
+    with pytest.raises(audit.PythonCoverageFailure, match="could not run") as exc:
+        audit._run_checked([sys.executable, "-m", "coverage", "run"], tmp_path)
+    assert "no such executable" in str(exc.value)
+
+
+def _stub_root(tmp_path) -> Path:
+    root = tmp_path / "repo"
+    for source in EXPECTED_SOURCES:
+        path = root / source
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# stub source\n")
+    return root
+
+
+def _full_coverage_report() -> dict:
+    return {
+        "meta": {"branch_coverage": True},
+        "files": {
+            source: _coverage_entry(
+                2, 2, [], branch_total=2, branch_covered=2, missing_branches=[]
+            )
+            for source in EXPECTED_SOURCES
+        },
+    }
+
+
+def _install_fake_run_checked(
+    monkeypatch,
+    *,
+    run_result=None,
+    combine_returncode=0,
+    export_returncode=0,
+    json_text=None,
+    write_json=True,
+    seen=None,
+):
+    def fake_run_checked(command, _root, env=None):
+        if seen is not None:
+            seen["commands"].append(list(command))
+            seen["envs"].append(dict(env) if env is not None else None)
+        if "combine" in command:
+            return SimpleNamespace(
+                returncode=combine_returncode,
+                stdout="",
+                stderr="combine boom" if combine_returncode else "",
+            )
+        if "json" in command:
+            if write_json and not export_returncode:
+                out_path = Path(command[command.index("-o") + 1])
+                out_path.write_text(
+                    json_text
+                    if json_text is not None
+                    else json.dumps(_full_coverage_report())
+                )
+            return SimpleNamespace(
+                returncode=export_returncode,
+                stdout="",
+                stderr="export boom" if export_returncode else "",
+            )
+        return run_result or SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        audit, "require_pinned_coverage", lambda: audit.COVERAGE_VERSION
+    )
+    monkeypatch.setattr(audit, "_run_checked", fake_run_checked)
+
+
+def test_run_coverage_fails_loudly_when_the_measured_suite_fails(
+    monkeypatch, tmp_path, capsys
+):
+    root = _stub_root(tmp_path)
+    _install_fake_run_checked(
+        monkeypatch,
+        run_result=SimpleNamespace(
+            returncode=1,
+            stdout="suite stdout without a trailing newline",
+            stderr="suite stderr\n",
+        ),
+    )
+    with pytest.raises(
+        audit.PythonCoverageFailure, match="measured pytest suite failed"
+    ) as exc:
+        audit.run_coverage(root, tmp_path / "work")
+    captured = capsys.readouterr()
+    # The suite's own output is echoed before the raise, and its
+    # tail is carried in the failure message.
+    assert "suite stdout without a trailing newline" in captured.out
+    assert "suite stderr" in captured.err
+    assert "suite stdout without a trailing newline" in str(exc.value)
+    assert "exit code 1" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "kwargs,phrase",
+    [
+        ({"combine_returncode": 3}, "coverage combine failed"),
+        ({"export_returncode": 4}, "coverage json failed"),
+    ],
+)
+def test_run_coverage_fails_loudly_when_combine_or_export_fails(
+    monkeypatch, tmp_path, kwargs, phrase
+):
+    root = _stub_root(tmp_path)
+    _install_fake_run_checked(monkeypatch, **kwargs)
+    with pytest.raises(audit.PythonCoverageFailure, match=phrase) as exc:
+        audit.run_coverage(root, tmp_path / "work")
+    assert "boom" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "json_text,write_json",
+    [
+        ("{not json", True),
+        (None, False),
+    ],
+)
+def test_run_coverage_fails_loudly_when_the_json_report_is_unreadable(
+    monkeypatch, tmp_path, json_text, write_json
+):
+    root = _stub_root(tmp_path)
+    _install_fake_run_checked(monkeypatch, json_text=json_text, write_json=write_json)
+    with pytest.raises(
+        audit.PythonCoverageFailure, match="could not read coverage.py JSON report"
+    ):
+        audit.run_coverage(root, tmp_path / "work")
+
+
+def test_run_coverage_clears_existing_workdir_and_preserves_pythonpath(
+    monkeypatch, tmp_path
+):
+    root = _stub_root(tmp_path)
+    workdir = tmp_path / "work"
+    workdir.mkdir(parents=True)
+    (workdir / "stale.txt").write_text("stale\n")
+    monkeypatch.setenv("PYTHONPATH", "/prior/path")
+    seen: dict = {"commands": [], "envs": []}
+    _install_fake_run_checked(monkeypatch, seen=seen)
+    current = audit.run_coverage(root, workdir)
+    assert not (workdir / "stale.txt").exists()
+    assert (workdir / "subprocess" / "sitecustomize.py").is_file()
+    run_env = seen["envs"][0]
+    assert run_env["PYTHONPATH"] == (
+        str((workdir / "subprocess").resolve()) + os.pathsep + "/prior/path"
+    )
+    assert current["sources"] == EXPECTED_SOURCES
+    assert current["suite"][-2:] == [
+        "verification/test_smoke_check.py",
+        "verification/test_python_coverage_audit.py",
+    ]
 
 
 def test_baseline_is_internally_consistent_and_matches_the_sources():
@@ -435,6 +655,7 @@ def test_baseline_is_internally_consistent_and_matches_the_sources():
         "verification/test_release_artefact_check.py",
         "verification/test_dependency_audit.py",
         "verification/test_coverage_audit.py",
+        "verification/test_smoke_check.py",
         "verification/test_python_coverage_audit.py",
     ]
     assert BASELINE["python_version"].startswith("3.13.")
@@ -593,15 +814,15 @@ def _sample_current() -> dict:
         "files": files,
         "overall": {
             "statements": {
-                "total": 40,
-                "covered": 36,
-                "uncovered": 4,
+                "total": 60,
+                "covered": 54,
+                "uncovered": 6,
                 "percent": 90.0,
             },
             "branches": {
-                "total": 24,
-                "covered": 20,
-                "uncovered": 4,
+                "total": 36,
+                "covered": 30,
+                "uncovered": 6,
                 "percent": 83.33,
             },
         },
@@ -672,6 +893,119 @@ def test_main_compare_rejects_malformed_baseline_shapes(monkeypatch, tmp_path, c
         assert "Traceback" not in err, text
 
 
+def test_main_fails_loudly_when_run_coverage_fails(monkeypatch, tmp_path, capsys):
+    def boom(root, workdir):
+        raise audit.PythonCoverageFailure("coverage.py is not available")
+
+    monkeypatch.setattr(audit, "run_coverage", boom)
+    monkeypatch.setattr(
+        sys, "argv", ["python_coverage_audit.py", "--root", str(tmp_path)]
+    )
+    assert audit.main() == 1
+    err = capsys.readouterr().err
+    assert "FAILED: coverage.py is not available" in err
+    assert "Traceback" not in err
+
+
+def test_main_writes_json_out_and_resolves_relative_paths(
+    monkeypatch, tmp_path, capsys
+):
+    current = _sample_current()
+    seen: dict = {}
+
+    def fake_run_coverage(root, workdir):
+        seen["root"] = root
+        seen["workdir"] = Path(workdir)
+        return current
+
+    monkeypatch.setattr(audit, "run_coverage", fake_run_coverage)
+
+    # Relative --workdir and --json-out resolve under --root.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "python_coverage_audit.py",
+            "--root",
+            str(tmp_path),
+            "--workdir",
+            "relative-work",
+            "--json-out",
+            "relative/out.json",
+        ],
+    )
+    assert audit.main() == 0
+    assert seen["workdir"] == (tmp_path / "relative-work").resolve()
+    written = tmp_path / "relative" / "out.json"
+    assert json.loads(written.read_text()) == current
+    out = capsys.readouterr().out
+    assert f"wrote {written}" in out
+    assert "verification/smoke_check.py: 9/10 statements covered" in out
+    assert "verification/python_coverage_audit.py: 9/10" in out
+
+    # An absolute --json-out is used as given (and no --compare is
+    # a clean run, not an error).
+    absolute = tmp_path / "absolute.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "python_coverage_audit.py",
+            "--root",
+            str(tmp_path),
+            "--json-out",
+            str(absolute),
+        ],
+    )
+    assert audit.main() == 0
+    assert json.loads(absolute.read_text()) == current
+    assert "python coverage audit: OK" in capsys.readouterr().out
+
+
+def test_main_compare_relative_path_fails_on_newly_uncovered_lines_only(
+    monkeypatch, tmp_path, capsys
+):
+    current = _sample_current()
+    monkeypatch.setattr(audit, "run_coverage", lambda root, workdir: current)
+    # Same branches as current, but the baseline records no
+    # uncovered lines, so only the lines section is newly uncovered.
+    baseline = json.loads(json.dumps(current))
+    for item in baseline["files"].values():
+        item["uncovered_ranges"] = []
+    (tmp_path / "baseline.json").write_text(json.dumps(baseline))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "python_coverage_audit.py",
+            "--root",
+            str(tmp_path),
+            "--compare",
+            "baseline.json",
+        ],
+    )
+    assert audit.main() == 1
+    err = capsys.readouterr().err
+    assert "newly uncovered lines vs baseline.json" in err
+    assert "verification/smoke_check.py: 4" in err
+    assert "newly uncovered branches" not in err
+
+
+def test_python_coverage_audit_runs_as_a_script_for_help():
+    # The __main__ entry point at least starts; the measured run
+    # itself stays the manual command documented in the report.
+    result = subprocess.run(  # noqa: S603 - test runs sys.executable on the harness script with a fixed argv list; no shell
+        [sys.executable, str(SCRIPT_PATH), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "--compare" in result.stdout
+    assert "--json-out" in result.stdout
+
+
 def test_script_documents_the_pinned_dev_only_method():
     script = SCRIPT_PATH.read_text()
     for phrase in [
@@ -692,6 +1026,11 @@ def test_script_documents_the_pinned_dev_only_method():
         "new_uncovered_branches",
         "partial branch",
         "schema-1",
+        # Six measured sources: the Docker verify smoke check and
+        # this measuring script itself are named as measured.
+        "verification/smoke_check.py",
+        "verification/python_coverage_audit.py (this script)",
+        "six",
     ]:
         assert phrase in script, f"python_coverage_audit.py missing: {phrase!r}"
     # Every measured source and suite file exists, so a rename fails
