@@ -19,10 +19,144 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+/**
+ * Skip a Rust string literal starting at `text[start] === '"'`. Returns the
+ * index just past the closing quote (or end of text if unterminated).
+ */
+function skipRustString(text, start) {
+  let i = start + 1;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      i += 2;
+    } else if (text[i] === '"') {
+      return i + 1;
+    } else {
+      i += 1;
+    }
+  }
+  return text.length;
+}
+
+/** Skip a (possibly nested) block comment starting at `start` (`/*`). */
+function skipRustBlockComment(text, start) {
+  let depth = 0;
+  let i = start;
+  while (i < text.length) {
+    if (text[i] === "/" && text[i + 1] === "*") {
+      depth += 1;
+      i += 2;
+    } else if (text[i] === "*" && text[i + 1] === "/") {
+      depth -= 1;
+      i += 2;
+      if (depth === 0) {
+        return i;
+      }
+    } else {
+      i += 1;
+    }
+  }
+  return text.length;
+}
+
+/**
+ * Parse an attribute starting at `start` (`#[`). Returns the attribute
+ * content (between `#[` and the matching `]`, honouring string literals,
+ * comments and nested brackets) and the index just past the `]`.
+ */
+function parseRustAttribute(text, start) {
+  let depth = 1;
+  let i = start + 2;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      while (i < text.length && text[i] !== "\n") i += 1;
+    } else if (ch === "/" && next === "*") {
+      i = skipRustBlockComment(text, i);
+    } else if (ch === '"') {
+      i = skipRustString(text, i);
+    } else if (ch === "[") {
+      depth += 1;
+      i += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      i += 1;
+      if (depth === 0) {
+        return { content: text.slice(start + 2, i - 1), end: i };
+      }
+    } else {
+      i += 1;
+    }
+  }
+  return { content: text.slice(start + 2), end: text.length };
+}
+
+/**
+ * Skip whitespace, comments (including doc comments) and further outer
+ * attributes between a `#[wasm_bindgen]` attribute and its item. Returns
+ * the index of the first significant token after the interlude.
+ */
+function skipAttributeInterlude(text, start) {
+  let i = start;
+  for (;;) {
+    while (i < text.length && /\s/.test(text[i])) i += 1;
+    if (text[i] === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i += 1;
+      continue;
+    }
+    if (text[i] === "/" && text[i + 1] === "*") {
+      i = skipRustBlockComment(text, i);
+      continue;
+    }
+    if (text[i] === "#" && text[i + 1] === "[") {
+      i = parseRustAttribute(text, i).end;
+      continue;
+    }
+    return i;
+  }
+}
+
+/**
+ * Extract every `#[wasm_bindgen]` function export from the Rust boundary.
+ * Tolerant of the valid spellings rustc accepts: arguments on the
+ * attribute (`#[wasm_bindgen(js_name = "...")]`, possibly multi-line),
+ * doc comments / other attributes between the attribute and the `fn`,
+ * and `pub fn` on the same line. Attribute-looking text inside comments
+ * or string literals is ignored. Mirrored by `parse_ffi_exports` in
+ * verification/test_github_pages_site.py.
+ */
 export function parseExports(ffiText) {
   const names = new Set();
-  for (const match of ffiText.matchAll(/#\[wasm_bindgen\]\s*\npub fn (\w+)/g)) {
-    names.add(match[1]);
+  let i = 0;
+  while (i < ffiText.length) {
+    const ch = ffiText[i];
+    const next = ffiText[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      while (i < ffiText.length && ffiText[i] !== "\n") i += 1;
+    } else if (ch === "/" && next === "*") {
+      i = skipRustBlockComment(ffiText, i);
+    } else if (ch === '"') {
+      i = skipRustString(ffiText, i);
+    } else if (ch === "#" && next === "[") {
+      const { content, end } = parseRustAttribute(ffiText, i);
+      const path = content.trim().split(/[\s(=]/, 1)[0] ?? "";
+      if (path !== "wasm_bindgen") {
+        i = end;
+        continue;
+      }
+      const itemStart = skipAttributeInterlude(ffiText, end);
+      const match = ffiText
+        .slice(itemStart)
+        .match(/^pub\s*(?:\(\s*crate\s*\))?\s*(?:const\s+|unsafe\s+|async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/);
+      if (match) {
+        names.add(match[1]);
+        i = itemStart + match[0].length;
+      } else {
+        i = end;
+      }
+    } else {
+      i += 1;
+    }
   }
   return [...names].sort();
 }

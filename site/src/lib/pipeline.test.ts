@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { parseDroppedCsv } from "./csv";
 import {
+  bucketStartTimestamps,
   cleanSeries,
   computeMetrics,
   estimatePeriod,
@@ -193,6 +194,16 @@ describe("cleanSeries", () => {
     expect(clean.extraColumns[0]?.name).toBe("b");
     // ts=1000 collapses b values 10 and 30 to their mean, 20.
     expect([...(clean.extraColumns[0]?.values ?? [])]).toEqual([20, 20]);
+  });
+});
+
+describe("bucketStartTimestamps", () => {
+  it("labels bucket k by first + k*bucketMs, not by observation k", () => {
+    expect(bucketStartTimestamps(1000n, 4000n, 3)).toEqual([1000n, 5000n, 9000n]);
+    expect(bucketStartTimestamps(0n, 1n, 0)).toEqual([]);
+    expect(bucketStartTimestamps(1700000000000n, 86400000n, 1)).toEqual([
+      1700000000000n,
+    ]);
   });
 });
 

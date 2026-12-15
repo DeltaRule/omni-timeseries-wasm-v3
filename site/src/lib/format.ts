@@ -18,8 +18,23 @@ export function formatInt(value: number): string {
   return Math.round(value).toLocaleString("en-GB");
 }
 
-/** Format epoch-ms (bigint or number) as a UTC `YYYY-MM-DD` label. */
-export function formatDateMs(timestampMs: bigint | number): string {
+/**
+ * Format epoch-ms (bigint or number) as a UTC date label.
+ *
+ * The label is date-only (`YYYY-MM-DD`) for midnight instants, and
+ * includes the time of day at escalating precision otherwise: always
+ * `HH:MM`, plus `:SS` when the seconds component is non-zero and `.sss`
+ * when milliseconds are non-zero, so minute/hourly/secondly points stay
+ * distinguishable instead of collapsing onto one repeated date. Pass
+ * `includeTime` explicitly to override the per-instant default — the
+ * chart builders do, using `timestampsNeedTimeLabels` so a
+ * daily-or-coarser series keeps compact date-only labels even when its
+ * samples sit at a fixed time of day.
+ */
+export function formatDateMs(
+  timestampMs: bigint | number,
+  includeTime?: boolean,
+): string {
   const ms = typeof timestampMs === "bigint" ? Number(timestampMs) : timestampMs;
   if (!Number.isFinite(ms)) {
     return String(timestampMs);
@@ -28,7 +43,77 @@ export function formatDateMs(timestampMs: bigint | number): string {
   if (Number.isNaN(date.getTime())) {
     return String(timestampMs);
   }
-  return date.toISOString().slice(0, 10);
+  const iso = date.toISOString();
+  const seconds = date.getUTCSeconds();
+  const milliseconds = date.getUTCMilliseconds();
+  const isMidnight =
+    date.getUTCHours() === 0 &&
+    date.getUTCMinutes() === 0 &&
+    seconds === 0 &&
+    milliseconds === 0;
+  const showTime = includeTime ?? !isMidnight;
+  if (!showTime) {
+    return iso.slice(0, 10);
+  }
+  let label = `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
+  if (seconds !== 0 || milliseconds !== 0) {
+    label += `:${String(seconds).padStart(2, "0")}`;
+  }
+  if (milliseconds !== 0) {
+    label += `.${String(milliseconds).padStart(3, "0")}`;
+  }
+  return label;
+}
+
+const DAY_MS = 86_400_000;
+
+/**
+ * Whether chart labels for a chronological timestamp axis need the time of
+ * day. True when the axis is sub-daily: two samples share a UTC date, or a
+ * consecutive gap is shorter than a day (minute/hourly/secondly data). A
+ * daily-or-coarser axis (including daily samples at a fixed time of day)
+ * keeps compact date-only labels. A lone non-midnight sample still gets a
+ * time label so its position is not silently truncated.
+ */
+export function timestampsNeedTimeLabels(
+  timestamps: readonly (bigint | number)[],
+): boolean {
+  if (timestamps.length === 0) {
+    return false;
+  }
+  const toMs = (value: bigint | number): number =>
+    typeof value === "bigint" ? Number(value) : value;
+  if (timestamps.length === 1) {
+    const only = toMs(timestamps[0] as bigint | number);
+    return Number.isFinite(only) && ((only % DAY_MS) + DAY_MS) % DAY_MS !== 0;
+  }
+  const utcDateKey = (ms: number): string | null => {
+    if (!Number.isFinite(ms)) {
+      return null;
+    }
+    const date = new Date(ms);
+    // Finite-but-out-of-JS-range instants have no ISO date; formatDateMs
+    // falls back to the raw value for those, so they never "share a date".
+    return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+  };
+  let previousMs = toMs(timestamps[0] as bigint | number);
+  let previousDate = utcDateKey(previousMs);
+  for (let i = 1; i < timestamps.length; i += 1) {
+    const currentMs = toMs(timestamps[i] as bigint | number);
+    if (!Number.isFinite(currentMs)) {
+      continue;
+    }
+    const currentDate = utcDateKey(currentMs);
+    if (currentDate !== null && currentDate === previousDate) {
+      return true;
+    }
+    previousDate = currentDate;
+    if (Number.isFinite(previousMs) && currentMs - previousMs > 0 && currentMs - previousMs < DAY_MS) {
+      return true;
+    }
+    previousMs = currentMs;
+  }
+  return false;
 }
 
 /** Human label for a millisecond duration (gaps, windows, buckets). */

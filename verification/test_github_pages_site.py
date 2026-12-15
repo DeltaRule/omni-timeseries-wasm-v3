@@ -87,9 +87,174 @@ SHADCN_COMPONENTS = [
 ]
 
 
+def _skip_rust_string(text: str, start: int) -> int:
+    """Index just past the Rust string literal starting at ``start``."""
+    i = start + 1
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+        elif text[i] == '"':
+            return i + 1
+        else:
+            i += 1
+    return len(text)
+
+
+def _skip_rust_block_comment(text: str, start: int) -> int:
+    """Index just past the (possibly nested) block comment at ``start``."""
+    depth = 0
+    i = start
+    while i < len(text):
+        if text[i] == "/" and text[i + 1 : i + 2] == "*":
+            depth += 1
+            i += 2
+        elif text[i] == "*" and text[i + 1 : i + 2] == "/":
+            depth -= 1
+            i += 2
+            if depth == 0:
+                return i
+        else:
+            i += 1
+    return len(text)
+
+
+def _parse_rust_attribute(text: str, start: int) -> tuple[str, int]:
+    """``(content, end)`` for the attribute at ``start`` (``#[...]``).
+
+    Honours string literals, comments and nested brackets when finding
+    the matching ``]``; ``end`` is just past it.
+    """
+    depth = 1
+    i = start + 2
+    while i < len(text):
+        ch = text[i]
+        nxt = text[i + 1 : i + 2]
+        if ch == "/" and nxt == "/":
+            while i < len(text) and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i = _skip_rust_block_comment(text, i)
+        elif ch == '"':
+            i = _skip_rust_string(text, i)
+        elif ch == "[":
+            depth += 1
+            i += 1
+        elif ch == "]":
+            depth -= 1
+            i += 1
+            if depth == 0:
+                return text[start + 2 : i - 1], i
+        else:
+            i += 1
+    return text[start + 2 :], len(text)
+
+
+def _skip_attribute_interlude(text: str, start: int) -> int:
+    """Index of the first significant token after ``start``.
+
+    Skips whitespace, comments (including doc comments) and further outer
+    attributes between a ``#[wasm_bindgen]`` attribute and its item.
+    """
+    i = start
+    while True:
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if text[i : i + 2] == "//":
+            while i < len(text) and text[i] != "\n":
+                i += 1
+            continue
+        if text[i : i + 2] == "/*":
+            i = _skip_rust_block_comment(text, i)
+            continue
+        if text[i : i + 2] == "#[":
+            i = _parse_rust_attribute(text, i)[1]
+            continue
+        return i
+
+
+def parse_ffi_exports(text: str) -> set[str]:
+    """Every ``#[wasm_bindgen]`` function export in Rust source text.
+
+    Tolerant of the valid spellings rustc accepts: arguments on the
+    attribute (``#[wasm_bindgen(js_name = "...")]``, possibly
+    multi-line), doc comments / other attributes between the attribute
+    and the ``fn``, and ``pub fn`` on the same line. Attribute-looking
+    text inside comments or string literals is ignored. This mirrors
+    ``parseExports`` in ``site/scripts/check-wasm-coverage.mjs`` — the
+    pre-commit gate and this static test must agree on the export set,
+    or an export could be missed by both.
+    """
+    names: set[str] = set()
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        nxt = text[i + 1 : i + 2]
+        if ch == "/" and nxt == "/":
+            while i < len(text) and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i = _skip_rust_block_comment(text, i)
+        elif ch == '"':
+            i = _skip_rust_string(text, i)
+        elif ch == "#" and nxt == "[":
+            content, end = _parse_rust_attribute(text, i)
+            path = re.split(r"[\s(=]", content.strip(), maxsplit=1)[0]
+            if path != "wasm_bindgen":
+                i = end
+                continue
+            item_start = _skip_attribute_interlude(text, end)
+            match = re.match(
+                r"pub\s*(?:\(\s*crate\s*\))?\s*(?:const\s+|unsafe\s+|async\s+)?"
+                r"fn\s+([A-Za-z_][A-Za-z0-9_]*)",
+                text[item_start:],
+            )
+            if match:
+                names.add(match.group(1))
+                i = item_start + match.end()
+            else:
+                i = end
+        else:
+            i += 1
+    return names
+
+
 def ffi_exports() -> set[str]:
-    text = (ROOT / "src" / "ffi.rs").read_text()
-    return set(re.findall(r"#\[wasm_bindgen\]\s*\npub fn (\w+)", text))
+    return parse_ffi_exports((ROOT / "src" / "ffi.rs").read_text())
+
+
+def test_parse_ffi_exports_tolerates_valid_wasm_bindgen_spellings():
+    # Mirror of site/scripts/check-wasm-coverage.test.mjs: the export
+    # parser must not silently miss valid forms, or the coverage gate
+    # could pass while an export is unshowcased.
+    cases = [
+        ("#[wasm_bindgen]\npub fn plain() {}\n", {"plain"}),
+        ('#[wasm_bindgen(js_name = "renamed")] pub fn same_line() {}\n', {"same_line"}),
+        (
+            '#[wasm_bindgen(\n    js_name = "renamed",\n)]\npub fn multi_line() {}\n',
+            {"multi_line"},
+        ),
+        (
+            "#[wasm_bindgen]\n/// Doc comment between.\npub fn doc_between() {}\n",
+            {"doc_between"},
+        ),
+        (
+            "#[wasm_bindgen]\n// Line comment between.\n#[must_use]\npub fn attr_between() {}\n",
+            {"attr_between"},
+        ),
+        (
+            "#[wasm_bindgen]\n/* Block comment. */\n#[allow(clippy::all)]\npub fn block_between() {}\n",
+            {"block_between"},
+        ),
+        (
+            "#[must_use]\n#[wasm_bindgen]\npub fn stacked_before() {}\n",
+            {"stacked_before"},
+        ),
+        ("#[inline]\npub fn not_an_export() {}\n", set()),
+        ("// #[wasm_bindgen]\n// pub fn commented_out() {}\n", set()),
+        ('const S: &str = "#[wasm_bindgen] pub fn in_string()";\n', set()),
+    ]
+    for text, expected in cases:
+        assert parse_ffi_exports(text) == expected, text
 
 
 def site_source_texts() -> dict[Path, str]:

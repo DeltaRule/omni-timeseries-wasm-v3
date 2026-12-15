@@ -13,12 +13,19 @@
 // card shows the caught code, which is itself the demonstration that
 // the boundary returns Result rather than aborting.
 import {
+  bucketStartTimestamps,
   estimatePeriod,
   forecastTrainCount,
   medianGapMs,
   type CleanSeries,
 } from "./pipeline";
-import { errorMessage, extractErrorCode, formatDateMs, formatNumber } from "./format";
+import {
+  errorMessage,
+  extractErrorCode,
+  formatDateMs,
+  formatNumber,
+  timestampsNeedTimeLabels,
+} from "./format";
 import type { TimeSeriesWasm } from "./wasm";
 
 export interface ChartPoint {
@@ -76,12 +83,13 @@ function points(
   offset = 0,
 ): ChartPoint[] {
   const stride = Math.max(1, Math.floor(values.length / MAX_CHART_POINTS));
+  const includeTime = timestamps ? timestampsNeedTimeLabels(timestamps) : false;
   const out: ChartPoint[] = [];
   for (let i = 0; i < values.length; i += stride) {
     const index = offset + i;
     out.push({
       index,
-      label: timestamps?.[index] !== undefined ? formatDateMs(timestamps[index] as bigint) : String(index),
+      label: timestamps?.[index] !== undefined ? formatDateMs(timestamps[index] as bigint, includeTime) : String(index),
       value: values[i] as number,
     });
   }
@@ -98,18 +106,57 @@ function series(
   return { name, dashed, data: points(values, timestamps, offset) };
 }
 
-function summarizeArray(label: string, values: readonly number[]): string {
+/**
+ * One-line summary of a (possibly very large) result array. Min/max are
+ * found with an explicit loop: spreading a large dropped CSV's worth of
+ * values into `Math.min(...values)` overflows the call stack
+ * (`RangeError: Maximum call stack size exceeded`), which would turn a
+ * legitimate large input into a spurious error card.
+ */
+export function summarizeArray(label: string, values: readonly number[]): string {
   if (values.length === 0) {
     return `${label}: empty`;
   }
-  const finite = [...values].filter((v) => Number.isFinite(v));
-  const min = Math.min(...finite);
-  const max = Math.max(...finite);
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  let hasFinite = false;
+  for (const value of values) {
+    if (Number.isFinite(value)) {
+      hasFinite = true;
+      if (value < min) min = value;
+      if (value > max) max = value;
+    }
+  }
+  const minText = hasFinite ? formatNumber(min) : "none";
+  const maxText = hasFinite ? formatNumber(max) : "none";
   return (
     `${label}: n=${values.length}, first=${formatNumber(values[0] as number)}, ` +
     `last=${formatNumber(values[values.length - 1] as number)}, ` +
-    `min=${formatNumber(min)}, max=${formatNumber(max)}`
+    `min=${minText}, max=${maxText}`
   );
+}
+
+/**
+ * Copy of the series with two interior samples holed to NaN, for the
+ * missing-data showcase runners. Needs at least four samples so the hole
+ * keeps an observed sample on both sides (`mid-1` and `mid+2`): with
+ * fewer, writing `holed[mid+1]` falls off the end of the typed array and
+ * reading the fill back yields `undefined`, which must never be reported
+ * as a successful ("ok") result — throw here and let the runner's error
+ * card carry the explanation instead. For larger series the hole stays
+ * near the middle but never so far along that `mid+2` runs past the end.
+ */
+function holedInteriorPair(values: Float64Array): { holed: Float64Array; mid: number } {
+  if (values.length < 4) {
+    throw new Error(
+      `needs at least 4 samples to hole two interior samples with observed brackets on both sides (got ${values.length})`,
+    );
+  }
+  const mid = Math.min(Math.floor(values.length / 2), values.length - 3);
+  const holed = Float64Array.from(values);
+  holed[mid] = Number.NaN;
+  holed[mid + 1] = Number.NaN;
+  return { holed, mid };
 }
 
 function labelledDetails(
@@ -285,11 +332,15 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Mean per 4×median-gap bucket (empty buckets are errors).",
     run: (ctx) => {
       const bucket = ctx.medianGap > 0n ? ctx.medianGap * 4n : 1n;
+      const firstTs = ctx.timestamps[0] as bigint;
       const end = (ctx.timestamps[ctx.timestamps.length - 1] as bigint) + (ctx.medianGap > 0n ? ctx.medianGap : 1n);
-      const out = ctx.wasm.downsample_series(ctx.timestamps, ctx.values, ctx.timestamps[0] as bigint, end, bucket, "mean");
+      const out = ctx.wasm.downsample_series(ctx.timestamps, ctx.values, firstTs, end, bucket, "mean");
+      // Bucket k is labelled by its bucket start (first + k*bucket), not
+      // by observation k: pass the starts so the chart axis is bucket time.
+      const bucketStarts = bucketStartTimestamps(firstTs, bucket, out.length);
       return {
         summary: summarizeArray("bucket means", [...out]),
-        series: [series("downsampled mean", [...out])],
+        series: [series("downsampled mean", [...out], bucketStarts)],
       };
     },
   },
@@ -320,10 +371,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     family: "Missing data",
     blurb: "Forward-fill an artificially holed copy (middle samples set NaN).",
     run: (ctx) => {
-      const holed = Float64Array.from(ctx.values);
-      const mid = Math.floor(holed.length / 2);
-      holed[mid] = Number.NaN;
-      holed[mid + 1] = Number.NaN;
+      const { holed, mid } = holedInteriorPair(ctx.values);
       const filled = ctx.wasm.impute_series(ctx.timestamps, holed, "forward_fill");
       return {
         summary: `recovered holed samples ${formatNumber(filled[mid] as number)} and ${formatNumber(filled[mid + 1] as number)} (originals ${formatNumber(ctx.values[mid] as number)}, ${formatNumber(ctx.values[mid + 1] as number)})`,
@@ -339,15 +387,11 @@ export const SHOWCASE: ShowcaseEntry[] = [
     family: "Missing data",
     blurb: "Linear interpolation of an artificially holed copy.",
     run: (ctx) => {
-      const holed = Float64Array.from(ctx.values);
-      const mid = Math.floor(holed.length / 2);
-      holed[mid] = Number.NaN;
-      holed[mid + 1] = Number.NaN;
-      // The gate must cover the bracket around the two holed samples.
+      const { holed, mid } = holedInteriorPair(ctx.values);
+      // The gate must cover the bracket around the two holed samples;
+      // holedInteriorPair guarantees observed samples at mid-1 and mid+2.
       const bracket =
-        mid - 1 >= 0 && mid + 2 < ctx.timestamps.length
-          ? (ctx.timestamps[mid + 2] as bigint) - (ctx.timestamps[mid - 1] as bigint)
-          : ctx.wasm.largest_gap_ms(ctx.timestamps);
+        (ctx.timestamps[mid + 2] as bigint) - (ctx.timestamps[mid - 1] as bigint);
       const filled = ctx.wasm.interpolate_series(
         ctx.timestamps,
         holed,

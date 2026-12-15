@@ -479,13 +479,32 @@ export interface AnalysisBundle {
   rollingStd: Section<number[]>;
   differenced: Section<number[]>;
   seasonal: Section<{ period: number; seasonal: number[]; trend: number[]; resid: number[]; offset: number }>;
-  downsampled: Section<{ bucketMs: bigint; values: number[] }>;
+  downsampled: Section<{ bucketMs: bigint; bucketStarts: bigint[]; values: number[] }>;
   upsampledLinear: Section<number[]>;
   upsampledNearest: Section<number[]>;
   inferredGridResample: Section<number[]>;
   rollingFeaturesHead: Section<number[][]>;
   features: Section<FeatureRanking>;
   forecast: Section<ForecastOutcome>;
+}
+
+/**
+ * Bucket-start timestamps for a `downsample_series` result: bucket `k`
+ * covers `[startMs + k*bucketMs, ...)` and is labelled by its start (see
+ * the export's documented half-open bucket rule). Downsampled aggregates
+ * must be plotted against these starts, never against observation
+ * indices/timestamps — bucket `k` is not observation `k`.
+ */
+export function bucketStartTimestamps(
+  startMs: bigint,
+  bucketMs: bigint,
+  count: number,
+): bigint[] {
+  const starts: bigint[] = [];
+  for (let k = 0; k < count; k += 1) {
+    starts.push(startMs + BigInt(k) * bucketMs);
+  }
+  return starts;
 }
 
 export const DESCRIPTIVE_LABELS = [
@@ -575,11 +594,13 @@ export function runAnalysisBundle(
     downsampled: attempt(() => {
       const bucketMs = medianGap > 0n ? medianGap * 4n : 1n;
       const end = last + (medianGap > 0n ? medianGap : 1n);
+      const bucketValues = [
+        ...wasm.downsample_series(timestamps, values, first, end, bucketMs, "mean"),
+      ];
       return {
         bucketMs,
-        values: [
-          ...wasm.downsample_series(timestamps, values, first, end, bucketMs, "mean"),
-        ],
+        bucketStarts: bucketStartTimestamps(first, bucketMs, bucketValues.length),
+        values: bucketValues,
       };
     }),
     upsampledLinear: attempt(() =>

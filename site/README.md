@@ -58,7 +58,8 @@ datasets are gitignored build output; regenerate them with
 
 - **Drop in a CSV.** Drag & drop (or pick) any CSV with a timestamp
   header (`timestamp_ms`, `date`, `time`, …; epoch-ms, epoch-seconds
-  with a `_s` header, or ISO date/date-time text parsed through the
+  with an explicit `_s`/`_seconds` header such as `timestamp_seconds`
+  or `unix_seconds`, or ISO date/date-time text parsed through the
   WASM `iso_timestamp_to_epoch_ms` export) plus one or more numeric
   value columns. Rows may be unsorted, duplicated or contain missing
   markers (`NA`, empty cells): the pipeline sorts/de-duplicates

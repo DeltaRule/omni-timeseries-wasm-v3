@@ -11,10 +11,16 @@
 //   * a headerless file whose first row already parses as data.
 //
 // Timestamp cells may be decimal epoch milliseconds (the crate's axis),
-// decimal epoch seconds when the header says so (`timestamp_s`,
-// `epoch_s`, ...), or ISO date/date-time text — parsed through the WASM
-// `iso_timestamp_to_epoch_ms` export when the module is loaded (the
-// caller injects it), falling back to `Date.parse`.
+// decimal epoch seconds when the header says so, or ISO date/date-time
+// text — parsed through the WASM `iso_timestamp_to_epoch_ms` export when
+// the module is loaded (the caller injects it), falling back to
+// `Date.parse`. Seconds headers are recognised explicitly: a known
+// timestamp stem (`timestamp`, `epoch`, `time`, `unix_timestamp`, ...)
+// with a `_s`/`_second(s)`/`_sec(s)` suffix (`timestamp_s`,
+// `epoch_seconds`, `unix_seconds`, ...). An arbitrary first-column header
+// that merely ends in `_s` (e.g. `foo_s`) is NOT scaled — it is parsed as
+// epoch-ms like any other unrecognised header instead of being silently
+// multiplied by 1000.
 //
 // Value cells may be plain decimal numbers or a missing marker (`""`,
 // `NA`, `N/A`, `NaN`, `null`, `none`) which becomes `NaN`: the pipeline
@@ -43,19 +49,63 @@ const DECIMAL_NUMBER_RE =
 const I64_MIN = -(2n ** 63n);
 const I64_MAX = 2n ** 63n - 1n;
 const MISSING_TOKENS = new Set(["", "na", "n/a", "nan", "null", "none"]);
-const TIMESTAMP_HEADER_NAMES = new Set([
-  "timestamp_ms",
+
+/**
+ * Known timestamp-column stems. A header is a timestamp column when it is
+ * exactly one of these stems, or a stem plus an explicit unit suffix
+ * below. Stems are whitelisted so an unrelated header that merely ends in
+ * `_s` never triggers epoch-seconds scaling.
+ */
+const TIMESTAMP_STEMS = new Set([
   "timestamp",
+  "epoch",
   "time",
   "date",
   "datetime",
   "ts",
-  "epoch_ms",
-  "epoch",
-  "timestamp_s",
-  "epoch_s",
-  "time_s",
+  "unix",
+  "unix_timestamp",
+  "unix_time",
 ]);
+const SECONDS_SUFFIXES = ["_seconds", "_second", "_secs", "_sec", "_s"] as const;
+const MILLIS_SUFFIXES = ["_milliseconds", "_millisecond", "_ms"] as const;
+
+type TimestampHeaderScale = "seconds" | "milliseconds";
+
+/**
+ * Classify a normalised (lower-cased, trimmed) header cell. Returns the
+ * numeric scale for recognised timestamp headers — bare stems and
+ * millisecond suffixes are epoch-ms, seconds suffixes are epoch-seconds —
+ * or `null` when the header does not name a timestamp column.
+ */
+function classifyTimestampHeader(
+  normalizedName: string,
+): TimestampHeaderScale | null {
+  if (TIMESTAMP_STEMS.has(normalizedName)) {
+    return "milliseconds";
+  }
+  for (const suffix of SECONDS_SUFFIXES) {
+    if (
+      normalizedName.endsWith(suffix) &&
+      TIMESTAMP_STEMS.has(
+        normalizedName.slice(0, normalizedName.length - suffix.length),
+      )
+    ) {
+      return "seconds";
+    }
+  }
+  for (const suffix of MILLIS_SUFFIXES) {
+    if (
+      normalizedName.endsWith(suffix) &&
+      TIMESTAMP_STEMS.has(
+        normalizedName.slice(0, normalizedName.length - suffix.length),
+      )
+    ) {
+      return "milliseconds";
+    }
+  }
+  return null;
+}
 
 /** Split one CSV line, honouring double-quoted fields and `""` escapes. */
 export function splitCsvLine(line: string): string[] {
@@ -218,15 +268,13 @@ export function parseDroppedCsv(
 
   if (!headerless) {
     const normalized = firstCells.map((name) => name.toLowerCase());
-    const found = normalized.findIndex((name) =>
-      TIMESTAMP_HEADER_NAMES.has(name),
-    );
+    const scales = normalized.map(classifyTimestampHeader);
+    const found = scales.findIndex((scale) => scale !== null);
     timestampIndex = found >= 0 ? found : 0;
-    const timestampHeader =
-      normalized[timestampIndex] ?? "timestamp_ms";
-    secondsScale =
-      timestampHeader.endsWith("_s") &&
-      timestampHeader !== "timestamp_ms";
+    // Only an explicitly recognised seconds header scales by 1000. An
+    // unrecognised fallback header (timestampIndex 0 by position) never
+    // scales, whatever suffix it happens to end with.
+    secondsScale = found >= 0 && scales[found] === "seconds";
     columnNames = firstCells
       .map((name, index) => (index === timestampIndex ? null : name || `value${index}`))
       .filter((name): name is string => name !== null);

@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import type { CleanSeries } from "./pipeline";
+import { bucketStartTimestamps, type CleanSeries } from "./pipeline";
+import { formatDateMs } from "./format";
 import {
   SHOWCASE,
   makeShowcaseContext,
   runShowcase,
+  summarizeArray,
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -153,6 +155,79 @@ describe("showcase registry", () => {
       expect(result.status, result.name).toBe("ok");
       expect(result.summary.length, result.name).toBeGreaterThan(0);
     }
+  });
+
+  it("summarizeArray handles a parser-maximum-size array without spreading it", () => {
+    // 1_000_000 rows is the CSV parser's cap; Math.min(...values) throws
+    // RangeError well below this size, the loop must not.
+    const values = Array.from({ length: 1_000_000 }, (_, i) => i - 500_000);
+    values[123] = -999_999;
+    values[999_999] = 888_888;
+    const summary = summarizeArray("large", values);
+    expect(summary).toContain("n=1000000");
+    expect(summary).toContain("min=-999,999");
+    expect(summary).toContain("max=888,888");
+    expect(() => summarizeArray("empty", [])).not.toThrow();
+    expect(summarizeArray("empty", [])).toBe("empty: empty");
+    expect(summarizeArray("holes", [Number.NaN, Number.NaN])).toContain("min=none");
+  });
+
+  it("missing-data runners error clearly on n=1..3 instead of reporting ok/undefined", () => {
+    for (const n of [1, 2, 3]) {
+      const clean = sampleClean(n);
+      const ctx = makeShowcaseContext(permissiveStub(n), clean);
+      const results = runShowcase(ctx);
+      for (const name of ["impute_series", "interpolate_series"]) {
+        const result = results.find((r) => r.name === name);
+        expect(result?.status, `${name} n=${n}`).toBe("error");
+        expect(result?.summary, `${name} n=${n}`).toMatch(/at least 4 samples/);
+        expect(result?.summary, `${name} n=${n}`).not.toContain("undefined");
+      }
+    }
+  });
+
+  it("missing-data runners run cleanly at n=4 with the hole bracketed on both sides", () => {
+    const clean = sampleClean(4);
+    const ctx = makeShowcaseContext(permissiveStub(4), clean);
+    const results = runShowcase(ctx);
+    for (const name of ["impute_series", "interpolate_series"]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("ok");
+      expect(result?.summary, name).not.toContain("undefined");
+    }
+  });
+
+  it("chart labels carry intraday time for hourly data and stay date-only for daily data", () => {
+    const hourly: CleanSeries = {
+      ...sampleClean(30),
+      timestamps: BigInt64Array.from(
+        Array.from({ length: 30 }, (_, i) => BigInt(Date.UTC(2024, 0, 1) + i * 3_600_000)),
+      ),
+    };
+    const hourlyCtx = makeShowcaseContext(permissiveStub(30), hourly);
+    const rolling = runShowcase(hourlyCtx).find((r) => r.name === "rolling_mean_series");
+    const labels = rolling?.series?.[0]?.data.map((p) => p.label) ?? [];
+    expect(labels[0]).toBe("2024-01-01 00:00");
+    expect(labels[1]).toBe("2024-01-01 01:00");
+    expect(new Set(labels).size).toBe(labels.length);
+
+    const daily = sampleClean(30);
+    const dailyCtx = makeShowcaseContext(permissiveStub(30), daily);
+    const dailyRolling = runShowcase(dailyCtx).find((r) => r.name === "rolling_mean_series");
+    expect(dailyRolling?.series?.[0]?.data[0]?.label).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+
+  it("downsample showcase plots bucket aggregates at bucket-start times", () => {
+    const clean = sampleClean(30);
+    const ctx = makeShowcaseContext(permissiveStub(30), clean);
+    const result = runShowcase(ctx).find((r) => r.name === "downsample_series");
+    const data = result?.series?.[0]?.data ?? [];
+    // The stub returns 8 bucket values; bucket starts are first + k*bucket
+    // (bucket = 4 monthly gaps), so labels must be those dates, not "0","1",...
+    const bucket = 4n * 2678400000n;
+    const starts = bucketStartTimestamps(0n, bucket, data.length);
+    expect(data.map((p) => p.label)).toEqual(starts.map((s) => formatDateMs(s)));
+    expect(data[0]?.label).not.toBe("0");
   });
 
   it("turns a throwing export into a coded error card, not a crash", () => {

@@ -56,7 +56,13 @@ import {
   runShowcase,
   type ChartSeries,
 } from "@/lib/showcase";
-import { formatDateMs, formatDurationMs, formatInt, formatNumber } from "@/lib/format";
+import {
+  formatDateMs,
+  formatDurationMs,
+  formatInt,
+  formatNumber,
+  timestampsNeedTimeLabels,
+} from "@/lib/format";
 import { loadWasm, type LoadedWasm, type TimeSeriesWasm } from "@/lib/wasm";
 
 interface DatasetMeta {
@@ -90,6 +96,7 @@ function toChartSeries(
   dashed = false,
 ): ChartSeries {
   const stride = Math.max(1, Math.floor(values.length / MAX_CHART_POINTS));
+  const includeTime = timestamps ? timestampsNeedTimeLabels(timestamps) : false;
   const data: ChartSeries["data"] = [];
   for (let i = 0; i < values.length; i += stride) {
     const index = offset + i;
@@ -97,7 +104,7 @@ function toChartSeries(
       index,
       label:
         timestamps?.[index] !== undefined
-          ? formatDateMs(timestamps[index] as bigint)
+          ? formatDateMs(timestamps[index] as bigint, includeTime)
           : String(index),
       value: values[i] as number,
     });
@@ -445,7 +452,9 @@ export default function App() {
             A header row naming a timestamp column (<code>timestamp_ms</code>,{" "}
             <code>date</code>, <code>time</code>, …) plus one or more numeric
             value columns. Timestamps may be epoch milliseconds, an ISO
-            date/date-time, or epoch seconds (with a <code>_s</code> header);
+            date/date-time, or epoch seconds (with a <code>_s</code>/
+            <code>_seconds</code> header such as <code>timestamp_seconds</code>
+            or <code>unix_seconds</code>);
             empty cells and <code>NA</code>/<code>NaN</code> become missing
             samples that the pipeline fills explicitly. Rows may be unsorted
             or duplicated — cleaning is explicit, never silent.
@@ -746,14 +755,13 @@ export default function App() {
 
               <SectionCard
                 title="Resampling"
-                description="downsample_series bucket means (4× median gap) vs the observed series."
+                description="downsample_series bucket means (4× median gap), plotted on their own chart at bucket-start times (first + k·bucket) — bucket k is not observation k, so this series is never merged onto the observed series by index."
                 section={bundle.downsampled}
               >
                 {(value) => (
                   <SeriesLineChart
                     seriesList={[
-                      toChartSeries("observed", [...clean.values], [...clean.timestamps]),
-                      toChartSeries("downsampled mean", value.values),
+                      toChartSeries("downsampled mean", value.values, value.bucketStarts),
                     ]}
                   />
                 )}

@@ -41,6 +41,38 @@ describe("parseDroppedCsv", () => {
     expect(millis.timestamps).toEqual([1700000000n]);
   });
 
+  it("recognises the common *_seconds/*_second and unix epoch-seconds headers", () => {
+    for (const header of [
+      "timestamp_seconds",
+      "timestamp_second",
+      "epoch_seconds",
+      "epoch_second",
+      "unix_seconds",
+      "unix_second",
+      "unix_timestamp_s",
+      "unix_timestamp_seconds",
+      "unix_time_s",
+      "time_seconds",
+      "ts_s",
+    ]) {
+      const parsed = parseDroppedCsv(`${header},value\n1700000000,1\n`);
+      expect(parsed.timestamps, header).toEqual([1700000000000n]);
+    }
+    // Millisecond spellings of the same stems stay unscaled.
+    for (const header of ["epoch_ms", "unix_ms", "unix_timestamp_ms", "time_ms"]) {
+      const parsed = parseDroppedCsv(`${header},value\n1700000000,1\n`);
+      expect(parsed.timestamps, header).toEqual([1700000000n]);
+    }
+  });
+
+  it("does not scale arbitrary first-column headers that merely end in _s", () => {
+    for (const header of ["foo_s", "elapsed_s", "units_s"]) {
+      const parsed = parseDroppedCsv(`${header},value\n1700000000,1\n`);
+      expect(parsed.timestamps, header).toEqual([1700000000n]);
+      expect(parsed.columnNames).toEqual(["value"]);
+    }
+  });
+
   it("turns missing markers into NaN instead of inventing zeroes", () => {
     const parsed = parseDroppedCsv(
       "timestamp_ms,value\n0,1\n1000,\n2000,NA\n3000,NaN\n4000,3\n",

@@ -22,6 +22,42 @@ test("parseExports extracts wasm_bindgen wrappers in order", () => {
   assert.deepEqual(parseExports(FFI), ["crate_version", "rolling_mean_series"]);
 });
 
+test("parseExports tolerates valid wasm_bindgen spellings", () => {
+  const cases = [
+    // Arguments on the attribute, pub fn on the same line.
+    ['#[wasm_bindgen(js_name = "renamed")] pub fn same_line() {}\n', ["same_line"]],
+    // Multi-line arguments.
+    ['#[wasm_bindgen(\n  js_name = "renamed",\n)]\npub fn multi_line() {}\n', ["multi_line"]],
+    // Doc comment between attribute and fn.
+    ["#[wasm_bindgen]\n/// Doc comment between.\npub fn doc_between() {}\n", ["doc_between"]],
+    // Line comment and another attribute between attribute and fn.
+    ["#[wasm_bindgen]\n// Line comment.\n#[must_use]\npub fn attr_between() {}\n", ["attr_between"]],
+    // Block comment and an allow attribute between.
+    ["#[wasm_bindgen]\n/* Block. */\n#[allow(clippy::all)]\npub fn block_between() {}\n", ["block_between"]],
+    // Attribute stacked before wasm_bindgen (the crate_version shape).
+    ["#[must_use]\n#[wasm_bindgen]\npub fn stacked_before() {}\n", ["stacked_before"]],
+    // Arguments plus a doc comment plus same-line pub fn, combined.
+    ['#[wasm_bindgen(js_name = "x")] /// Docs.\npub fn combined() {}\n', ["combined"]],
+  ];
+  for (const [text, expected] of cases) {
+    assert.deepEqual(parseExports(text), expected, text);
+  }
+});
+
+test("parseExports ignores non-export attributes, comments and strings", () => {
+  const text = [
+    "#[inline]",
+    "pub fn not_an_export() {}",
+    "// #[wasm_bindgen]",
+    "// pub fn commented_out() {}",
+    "/* #[wasm_bindgen] pub fn block_commented() {} */",
+    'const S: &str = "#[wasm_bindgen] pub fn in_string()";',
+    "#[wasm_bindgen]",
+    "pub fn real_export() {}",
+  ].join("\n");
+  assert.deepEqual(parseExports(text), ["real_export"]);
+});
+
 test("parseShowcaseNames extracts registry name literals", () => {
   const text = 'export const X = [{ name: "crate_version" }, { name: "rolling_mean_series" }]';
   assert.deepEqual(parseShowcaseNames(text), ["crate_version", "rolling_mean_series"]);
