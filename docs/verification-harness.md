@@ -311,14 +311,29 @@ the golden tests themselves and is not re-aggregated into the report.
 | `wasm-pack test --node` | WASM golden cases at 1e-6 (fixtures embedded, no network) | ~40 s first compile, seconds after |
 | `python3 -m pytest verification/test_golden_fixtures.py -q` | Fixture integrity, provenance, seeded-series pin, independent recomputation (incl. statsmodels smoother/ARIMA fits) | ~4 s |
 | `python3 -m pytest verification/ -q` | Whole Python suite (includes the above) — the pre-push hook | a few seconds |
+| `python3 -m pytest verification/test_release_artefact_check.py -q` | Release-artefact gate logic: record parsing (README/DOCKER agreement), measuring/verification, and the script end-to-end against stub `wasm-pack`/`node` (no toolchain) | <1 s |
+| `python3 verification/check_release_artefact.py` | Release gate itself — the pre-push `release-artefact-check` hook: release `--target nodejs` build + `node examples/node_placeholder.cjs`, release `--target web` build, measured `.wasm` size/SHA-256 vs the record in `README.md`/`DOCKER.md` | seconds after the first release compile |
 | `node --test demo/demo.test.mjs` | Browser-demo pure logic (CSV parsing, time split, metrics, export wrappers, SVG chart) against a stub WASM module; no build needed | <1 s |
 | `python3 -m pytest verification/test_browser_demo.py -q` | Browser-demo static wiring (HTML ids ↔ JS, exported API, dataset identity with the AirPassengers fixture, build/Docker packaging) plus the Node core tests above when Node is present | <1 s |
 | `.venv-verification/bin/python verification/generate_fixtures.py` | Regenerate fixtures (network; review the diff) | a few seconds |
 
 The fast `cargo-test` pre-commit hook already runs the native golden
-tests; the pre-push `wasm-pack-test` and `verification-pytest` hooks
-run the WASM and Python sides. No hook configuration change was
-needed — there is intentionally no CI/CD anywhere in this repository.
+tests; the pre-push `wasm-pack-test`, `release-artefact-check`, and
+`verification-pytest` hooks run the WASM, release-artefact, and
+Python sides. The fast cargo hooks carry `--locked`, matching the
+commands documented above and in `README.md`. There is intentionally
+no CI/CD anywhere in this repository.
+
+The release-artefact record (size/SHA-256 in `README.md` and
+`DOCKER.md`) has the same freshness workflow as the parity report:
+when a change legitimately moves the built `.wasm`, update both
+documents with the measured values in the same change — the
+`release-artefact-check` hook fails (printing the measured values)
+while they are stale. Unlike the parity report it is not generated
+code; `verification/check_release_artefact.py` parses the record and
+compares it against both release builds, and
+`verification/test_release_artefact_check.py` pins that logic
+against stub toolchains so the fast suite needs no Rust toolchain.
 
 ## Adding a dataset or case
 

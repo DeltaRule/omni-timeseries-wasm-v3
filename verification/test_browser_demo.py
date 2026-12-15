@@ -229,9 +229,13 @@ def test_readme_documents_how_to_build_serve_and_test_the_demo():
         "demo/air_passengers.csv",
         "node --test demo/demo.test.mjs",
         "python3 -m pytest verification/test_browser_demo.py",
-        "221,500 bytes",
     ]:
         assert snippet in README, snippet
+    # The artefact size is documented in the recorded shape; the
+    # figure itself is measured against the built .wasm by the
+    # pre-push release-artefact-check hook, not pinned to a literal
+    # here (see verification/test_release_artefact_check.py).
+    assert re.search(r"time_series_wasm_v3_bg\.wasm` is \*\*\d[\d,]* bytes\*\*", README)
 
 
 def test_node_demo_core_tests_pass_when_node_is_available():

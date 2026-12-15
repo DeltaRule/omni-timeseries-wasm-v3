@@ -58,9 +58,13 @@ Build, export, and test Rust code compiled to WebAssembly with
 - **size budget** — check the release artefact size with
   `wasm-pack build --release --locked --target web` and avoid pulling
   heavy dependencies into the crate (currently only
-  `wasm-bindgen = "=0.2.130"`). The recorded baseline (214,104 B
-  for `time_series_wasm_v3_bg.wasm`, measured 2026-12-14) and how to
-  re-record it are in [`DOCKER.md`](../DOCKER.md) and `README.md`.
+  `wasm-bindgen = "=0.2.130"`). The recorded size/SHA-256 for
+  `time_series_wasm_v3_bg.wasm` and how to re-record them are in
+  [`DOCKER.md`](../DOCKER.md) and `README.md` (the canonical record —
+  not duplicated here, where it would go stale); the local pre-push
+  `release-artefact-check` hook
+  (`python3 verification/check_release_artefact.py`) re-measures the
+  built release artefacts against that record on every push.
 - Keep panics at the boundary: fallible operations return `Result`
   instead of aborting (see also `rust-code-quality` below).
 
@@ -109,11 +113,11 @@ clippy. Applied to every Rust change here:
 - **no unwrap outside tests** — avoid `unwrap`/`expect` outside tests
   (and startup invariants).
 - **fmt/clippy baseline** — run `cargo fmt --all` and
-  `cargo clippy --all-targets -- -D warnings`, treating clippy as the
+  `cargo clippy --locked --all-targets -- -D warnings`, treating clippy as the
   review baseline; report the fmt/clippy/test commands run and any
   remaining warnings. The local pre-commit hooks in
   `.pre-commit-config.yaml` encode this (`cargo-fmt`,
-  `cargo-clippy` with `-D warnings`).
+  `cargo-clippy` with `--locked` and `-D warnings`).
 - No silent integer truncation: use checked/saturating arithmetic in
   data paths. Keep modules focused, with many small, clearly named
   functions over deep nesting.
@@ -134,7 +138,8 @@ pre-commit setup — there is intentionally no CI workflow, see
   few integration tests over many duplicated unit tests when the
   boundary is the contract.
 - Wire the suite into the project's existing commands so it runs before
-  merge: `cargo test`, the pre-push `wasm-pack test --node` hook, and
+  merge: `cargo test --locked`, the pre-push `wasm-pack test --node`
+  and `release-artefact-check` hooks, and
   `python3 -m pytest verification/ -q` for the verification harness.
   List the commands that run new tests and their expected runtime in
   the change that adds them.
