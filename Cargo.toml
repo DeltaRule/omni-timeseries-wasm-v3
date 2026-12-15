@@ -20,7 +20,7 @@ wasm-bindgen-test = "=0.3.80"
 # src/golden_tests.rs. Never linked into the release WASM artefact
 # (the golden module is #[cfg(test)]), so [dependencies] stays
 # wasm-bindgen alone. Pinned exactly like the other dependencies.
-serde_json = "=1.0.149"
+serde_json = "=1.0.157"
 
 # Size is a release-artifact concern for this crate (see DOCKER.md); keep the
 # release profile at the defaults so `wasm-pack test --node`/native tests keep

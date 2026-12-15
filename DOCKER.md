@@ -36,6 +36,8 @@ Digests below were verified against Docker Hub on 2026-12-14.
 | `debian:bookworm-slim` | `sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
 | wasm-pack | `0.15.1` (`cargo install --locked wasm-pack --version 0.15.1`) |
 | pip | `25.1.1` |
+| cargo-audit (host tool, not in image) | `0.23.0` (`cargo install --locked cargo-audit --version 0.23.0`) |
+| pip-audit (host tool, not in image) | `2.10.1` (`python3 -m pip install pip-audit==2.10.1`) |
 | Dockerfile frontend (`# syntax=`) | `docker/dockerfile:1.17@sha256:38387523653efa0039f8e1c89bb74a30504e76ee9f565e25c9a09841f9427b05` |
 
 ## Build
@@ -129,6 +131,11 @@ docker run --rm time-series-wasm-v3-verify:0.1.0
 # static Dockerfile tests (pinning, stage layout, non-root runtime):
 python3 verification/smoke_check.py --pkg pkg
 python3 -m pytest verification/test_dockerfile.py -q
+
+# Dependency-vulnerability audit over the exact pins (pinned host
+# tools cargo-audit 0.23.0/pip-audit 2.10.1; network for the advisory
+# databases; the pre-push cargo-audit/pip-audit hooks):
+python3 verification/audit_dependencies.py
 
 # Format / lint (host toolchain):
 cargo fmt --check
@@ -229,7 +236,12 @@ Then update the table above (and the date) with the measured values.
 3. Python: install the new direct versions into a CPython 3.13 venv, run
    `pip freeze` into `requirements-verification.txt`, rebuild `--target verify`.
 4. Re-record the image-size table above.
-5. Re-run the test commands above, including
+5. Audit the new pins before committing the bump:
+   `python3 verification/audit_dependencies.py` (pinned host tools;
+   remediate by bumping, or record a reasoned allowlist entry in
+   `verification/dependency_audit_allowlist.json` — see README.md
+   "Dependency vulnerability audit (local only)").
+6. Re-run the test commands above, including
    `python3 -m pytest verification/test_dockerfile.py -q`
 
 ## Notes

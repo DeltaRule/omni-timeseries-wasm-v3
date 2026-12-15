@@ -62,7 +62,10 @@ channel 1.100.1 including the `wasm32-unknown-unknown` target) and,
 for the WASM pipelines, `wasm-pack` 0.15.1 and Node. The Python
 verification stack is pinned in `requirements-verification.txt`
 (see "Python verification harness" below); Docker pins everything
-again inside the image (see [`DOCKER.md`](DOCKER.md)).
+again inside the image (see [`DOCKER.md`](DOCKER.md)). The
+dependency-vulnerability audit (see "Dependency vulnerability
+audit (local only)" below) additionally needs the pinned host tools
+`cargo-audit` 0.23.0 and `pip-audit` 2.10.1.
 
 ```sh
 # Docker — runtime image carrying the built WASM package (default target)
@@ -493,6 +496,7 @@ node --test demo/demo.test.mjs       # browser demo pure-logic tests (stub WASM)
 node --test demo/demo.web.test.mjs   # browser demo glue against the real web package in pkg/ (after ./demo/build.sh; Node >= 20, offline, <1 s)
 python3 -m pytest verification/test_browser_demo.py -q   # browser demo static checks
 python3 -m pytest verification/ -q
+python3 verification/audit_dependencies.py               # cargo-audit + pip-audit over the exact pins (network; the pre-push cargo-audit/pip-audit hooks)
 ```
 
 ## Python verification harness & golden fixtures
@@ -716,6 +720,8 @@ pre-commit run --hook-stage pre-push wasm-pack-test --all-files
 | `wasm-pack-test` | `wasm-pack test --node` |
 | `release-artefact-check` | `python3 verification/check_release_artefact.py` — builds the release `--target nodejs` package and runs `node examples/node_placeholder.cjs` against it, builds the release `--target web` package, copies the demo assets into that scratch web build and runs the offline browser-glue harness (`node --test demo/demo.web.test.mjs`, Node >= 20 stdlib only, minimal DOM, no network) against it, and verifies the measured `.wasm` size/SHA-256 of both against the values recorded above and in `DOCKER.md` (re-record both documents in the same change when the artefact moves, like the parity report; the failure message prints the measured values) |
 | `verification-pytest` | `python3 -m pytest verification/ -q` (the future WASM/Python parity harness extends this hook) |
+| `cargo-audit` | `python3 verification/audit_dependencies.py --cargo-only` — pinned `cargo-audit` over `Cargo.lock` (warnings also fail); see "Dependency vulnerability audit (local only)" below |
+| `pip-audit` | `python3 verification/audit_dependencies.py --pip-only` — pinned `pip-audit` over `requirements-verification.txt`; see below |
 
 Remote hook repositories (`pre-commit-hooks`, `ruff-pre-commit`) are
 pinned to exact versions in the config; bump them with
@@ -723,3 +729,61 @@ pinned to exact versions in the config; bump them with
 (and the pre-push stage) before committing the bump. Ruff is pinned
 there, not in `requirements-verification.txt`: it is a local
 development tool, not part of the verification runtime stack.
+
+## Dependency vulnerability audit (local only)
+
+Every dependency is pinned exactly (`wasm-bindgen =0.2.130` plus the
+dev-dependencies in `Cargo.toml`/`Cargo.lock`; the full Python stack
+in `requirements-verification.txt`), which gives reproducibility —
+but pins age silently between deliberate stack bumps. The local
+pre-push `cargo-audit`/`pip-audit` hooks (above) check the pins
+against the advisory databases on every push, with no hosted CI
+involved. The tools are host-installed and pinned exactly in
+`verification/audit_dependencies.py` (the wrapper fails on a missing
+or differently-versioned tool, with the install command):
+
+```sh
+cargo install --locked cargo-audit --version 0.23.0
+python3 -m pip install pip-audit==2.10.1
+
+python3 verification/audit_dependencies.py              # both stacks
+python3 verification/audit_dependencies.py --cargo-only # the cargo-audit hook
+python3 verification/audit_dependencies.py --pip-only   # the pip-audit hook
+# raw equivalents (the wrapper additionally checks the tool versions):
+cargo audit --file Cargo.lock
+pip-audit -r requirements-verification.txt
+```
+
+Unlike the offline test suites the audit needs the network:
+cargo-audit clones/fetches the RustSec advisory database under
+`~/.cargo/advisory-db`, and pip-audit queries the PyPI
+vulnerability service for the 33 pinned verification packages. It
+never fixes anything itself (`pip-audit --fix` and unpinned upgrades
+are deliberately not used): pins change only in reviewed changes.
+
+**Remediation.** When the audit finds an advisory, bump the affected
+pin deliberately in the same change — Rust: `Cargo.toml` exact pin
+plus `cargo update -p <crate>` for the new `Cargo.lock`; Python:
+`requirements-verification.txt` (re-freeze on CPython 3.13.5, rebuild
+the `verify` target, regenerate fixtures/parity report as the stack
+bump workflow requires) — then re-run the audit until clean. When
+no fixed release exists yet, record the advisory in
+`verification/dependency_audit_allowlist.json` (one entry per id,
+with a non-empty reason: why the pinned version stays and what
+removes it); the wrapper passes entries to the tools
+(`--ignore`/`--ignore-vuln`), prints them with their reasons on
+every run, and rejects malformed entries (`verification/
+test_dependency_audit.py` guards the schema with stub tools, so the
+fast suite stays offline). Remove an entry as soon as the pin is
+bumped past it.
+
+**Record (2026-12-15, first run against the then-current pins).**
+cargo-audit reported three `serde_json` 1.0.149 advisories —
+RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659
+(patched in >= 1.0.157/>= 1.0.156). Remediated, not allowlisted, by
+bumping the exact dev-dependency pin to `serde_json = "=1.0.157"`
+(`Cargo.lock` updated; `serde_json` is test-only and never reaches
+the release WASM artefact, so the recorded artefact size is
+unchanged). pip-audit over the 33 pinned verification packages
+found no known vulnerabilities. The committed allowlist is
+therefore empty, and both audits pass clean as run above.

@@ -27,6 +27,9 @@ outputs); see `docs/project-skills.md`.
 | `docs/parity-report.json` / `docs/parity-report.md` | **Generated** parity report: max abs/rel error per golden operation (exported function) between native Rust actuals and Python fixture `expected` values. Written only by `cargo test --locked generate_parity_report -- --ignored --nocapture` (`src/golden_tests.rs`); do not hand-edit. |
 | `verification/test_documentation.py` | Static documentation checks: every export appears in README/`api-reference`/parity report/rustdoc, goals/non-goals (incl. no CI/CD), quickstart, unsupported list, deviation summaries, licences, and parity JSON↔Markdown consistency. |
 | `verification/test_licence_metadata.py` | Static licence-metadata checks: `Cargo.toml` licence/repository, `LICENSE` text matching the declared SPDX expression, `NOTICE` dataset attributions copied exactly from the fixture manifests, README/rustdoc licence split, and `LICENSE`/`NOTICE` travelling into `pkg/`/the Docker image. |
+| `verification/audit_dependencies.py` | Local, manual/pre-push dependency-vulnerability audit (the `cargo-audit`/`pip-audit` hooks): checks the host tools are the exact pinned versions, then runs cargo-audit over `Cargo.lock` and pip-audit over `requirements-verification.txt`, applying the reviewed allowlist. The only harness component besides fixture regeneration that needs the network (advisory databases). |
+| `verification/dependency_audit_allowlist.json` | Reviewed audit allowlist: one `{"id": ..., "reason": ...}` entry per advisory that cannot yet be remediated by a pin bump, per stack (`cargo`/`pip`); empty when both pinned stacks audit clean. |
+| `verification/test_dependency_audit.py` | Offline checks of the audit wrapper: pinned tool versions vs README/config/worker image, pre-push hook wiring, allowlist schema, and end-to-end runs against stub `cargo`/`pip-audit` (clean, vulnerability-exit, version-mismatch, and missing-tool paths). |
 | `LICENSE` / `NOTICE` (repo root) | Crate MIT licence text, and the redistributable dataset attributions (source, citation, and licence per dataset, exact from `verification/fixtures/*.json`); copied into `pkg/` by `demo/build.sh` and the `Dockerfile`. |
 
 Three independent implementations must agree: the generator's explicit
@@ -106,6 +109,65 @@ builds. The
 generator is a standalone script with no pytest filter, so it
 carries the same scoped filter at its smoother fit and prints
 everything else to stderr.
+
+## Dependency vulnerability audit (local only)
+
+Exact pins give reproducibility, not safety: `Cargo.lock` (45 crates)
+and the 33-package `requirements-verification.txt` stack age between
+deliberate bumps, and a CVE entering through either tree would go
+unnoticed without an advisory check. `verification/
+audit_dependencies.py` — the local-only project's slow-hook answer
+to the automated-testing skill's "wire the suite into the existing
+command so regressions fail before merge", adapted to the explicit
+no-CI/CD non-goal (there is deliberately no GitHub Actions workflow;
+the audit is a `pre-push` hook plus the documented manual command) —
+closes that gap:
+
+```sh
+cargo install --locked cargo-audit --version 0.23.0    # once per machine
+python3 -m pip install pip-audit==2.10.1                # once per machine
+python3 verification/audit_dependencies.py              # both stacks
+python3 verification/audit_dependencies.py --cargo-only # cargo-audit hook
+python3 verification/audit_dependencies.py --pip-only   # pip-audit hook
+cargo audit --file Cargo.lock                           # raw equivalents
+pip-audit -r requirements-verification.txt
+```
+
+The tools are host-installed (`language: system`, like the cargo/
+wasm-pack hooks) and exact-version pinned as constants in the
+wrapper: a missing or differently-versioned tool fails the run with
+the exact install command above, so "the audit ran with some other
+tool version" is impossible to miss. cargo-audit scans `Cargo.lock`
+against the RustSec database (warnings also fail: `--deny warnings`);
+pip-audit scans every line of `requirements-verification.txt`
+against the PyPI vulnerability service. Both fetch advisory data —
+this audit, like fixture regeneration, is a network operation,
+unlike the offline test suites — and neither is ever run with an
+auto-fix flag: pins change deliberately only.
+
+Remediation is the ordinary pin-bump workflow (Rust: exact pin in
+`Cargo.toml` + `cargo update -p <crate>`; Python: re-freeze
+`requirements-verification.txt`, rebuild the `verify` target,
+regenerate fixtures/parity report, re-record artefacts where they
+move), re-running the audit until clean. An advisory with no fixed
+release goes in `verification/dependency_audit_allowlist.json`
+instead — `{"id": "RUSTSEC-YYYY-NNNN"}` for Rust,
+`{"id": "GHSA-..."}`/`PYSEC-...` for Python, each with a non-empty
+reason — which the wrapper validates strictly, passes to the tools
+(`--ignore`/`--ignore-vuln`), and prints with its reason on every
+run. Delete the entry when the bump lands.
+
+**First run (2026-12-15).** cargo-audit found three `serde_json`
+1.0.149 advisories (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+RUSTSEC-2026-0659; patched in 1.0.157/1.0.156): remediated by
+bumping the exact test-only pin to `serde_json = "=1.0.157"`
+(lockfile only otherwise; the release artefact does not link
+`serde_json`, so its recorded size/SHA-256 is unchanged).
+pip-audit found no known vulnerabilities in the 33 pinned packages.
+The allowlist is therefore committed empty, and
+`verification/test_dependency_audit.py` pins that empty state with
+the stub-tool coverage described in the layout table — allowlisting
+a future finding is a conscious change to both files.
 
 ## Regenerating fixtures
 
@@ -424,6 +486,8 @@ the golden tests themselves and is not re-aggregated into the report.
 | `python3 -m pytest verification/test_fixture_hash_pins.py -q` | Pinned CSV hashes: pin == committed CSV == manifest, same-shape revision fails with nothing overwritten, `--accept-new-upstream-data` opt-in path (all offline) | <1 s |
 | `python3 -m pytest verification/ -q` | Whole Python suite (includes the above) — the pre-push hook | a few seconds |
 | `python3 -m pytest verification/test_release_artefact_check.py -q` | Release-artefact gate logic: record parsing (README/DOCKER agreement), measuring/verification, and the script end-to-end against stub `wasm-pack`/`node` (no toolchain) | <1 s |
+| `python3 verification/audit_dependencies.py` | Dependency-vulnerability audit — the pre-push `cargo-audit`/`pip-audit` hooks: pinned cargo-audit 0.23.0 over `Cargo.lock` + pinned pip-audit 2.10.1 over `requirements-verification.txt`, with tool-version checks and the reviewed allowlist (network: advisory databases) | seconds (first cargo-audit run clones the RustSec DB) |
+| `python3 -m pytest verification/test_dependency_audit.py -q` | Audit wrapper logic offline: pinned-version/doc agreement, pre-push wiring, allowlist schema, end-to-end against stub `cargo`/`pip-audit` (clean/vulnerable/mismatched/missing paths) | <1 s |
 | `python3 verification/check_release_artefact.py` | Release gate itself — the pre-push `release-artefact-check` hook: release `--target nodejs` build + `node examples/node_placeholder.cjs`, release `--target web` build + offline demo web-glue harness (`node --test demo/demo.web.test.mjs`) against that scratch build, measured `.wasm` size/SHA-256 vs the record in `README.md`/`DOCKER.md` | seconds after the first release compile |
 | `node --test demo/demo.test.mjs` | Browser-demo pure logic (CSV parsing, time split, metrics, export wrappers, SVG chart) against a stub WASM module; no build needed | <1 s |
 | `node --test demo/demo.web.test.mjs` | Browser-demo glue (`fetchChecked`/`initBrowser`, wasm init from fetched bytes, SubtleCrypto + fallback, DOM tables, submit/click handlers, error display, fetch-failure startup error) against the real `--target web` package in `pkg/` (after `./demo/build.sh`, or `DEMO_WEB_PKG_DIR`): Node >= 20 stdlib only, minimal DOM parsed from the package `index.html`, fetch stub serving only the bundled CSV/`.wasm` from disk; no browser, no network | <1 s |
@@ -432,11 +496,12 @@ the golden tests themselves and is not re-aggregated into the report.
 | `.venv-verification/bin/python verification/generate_fixtures.py --accept-new-upstream-data` | Explicit opt-in regeneration accepting new upstream data (warns per new hash; update `EXPECTED_CSV_SHA256`, parity report, and `NOTICE` in the same change) | a few seconds |
 
 The fast `cargo-test` pre-commit hook already runs the native golden
-tests; the pre-push `wasm-pack-test`, `release-artefact-check`, and
-`verification-pytest` hooks run the WASM, release-artefact, and
-Python sides. The fast cargo hooks carry `--locked`, matching the
-commands documented above and in `README.md`. There is intentionally
-no CI/CD anywhere in this repository.
+tests; the pre-push `wasm-pack-test`, `release-artefact-check`,
+`verification-pytest`, `cargo-audit`, and `pip-audit` hooks run the
+WASM, release-artefact, Python, and dependency-audit sides. The fast
+cargo hooks carry `--locked`, matching the commands documented above
+and in `README.md`. There is intentionally no CI/CD anywhere in this
+repository.
 
 Both Rust pipelines above also run the deterministic boundary
 sweep (`src/boundary_sweep_tests.rs`, part of `cargo test --locked`

@@ -3,8 +3,10 @@
 These tests need no network, Docker daemon, or installed pre-commit:
 they assert that ``.pre-commit-config.yaml`` runs the documented fast
 checks (cargo fmt/clippy/test, trailing-whitespace/end-of-file, and
-Ruff lint/format) by default, keeps the slow WASM/Python checks in
-the separate ``pre-push`` stage, pins every remote hook repository,
+Ruff lint/format) by default, keeps the slow WASM/Python checks and
+the dependency-vulnerability audits (cargo-audit/pip-audit over the
+exact pins) in the separate ``pre-push`` stage, pins every remote
+hook repository,
 and is local-only (no CI workflows). PyYAML is not part of the pinned
 verification stack, so the config is checked textually, like
 ``test_dockerfile.py`` checks the Dockerfile. Run with:
@@ -40,7 +42,13 @@ def hook_stages(hook_id: str) -> list[str]:
 
 
 FAST_LOCAL_HOOKS = ["cargo-fmt", "cargo-clippy", "cargo-test"]
-SLOW_HOOKS = ["wasm-pack-test", "release-artefact-check", "verification-pytest"]
+SLOW_HOOKS = [
+    "wasm-pack-test",
+    "release-artefact-check",
+    "verification-pytest",
+    "cargo-audit",
+    "pip-audit",
+]
 
 
 def test_config_is_local_only_and_not_ci():
@@ -99,6 +107,15 @@ def test_slow_wasm_and_python_checks_stay_out_of_the_commit_stage():
     assert "entry: python3 -m pytest verification/ -q" in hook_block(
         "verification-pytest"
     )
+    # The dependency audits are host-toolchain slow hooks over the
+    # pinned files (exact tool versions checked by the wrapper; see
+    # verification/audit_dependencies.py).
+    assert "entry: python3 verification/audit_dependencies.py --cargo-only" in (
+        hook_block("cargo-audit")
+    )
+    assert "entry: python3 verification/audit_dependencies.py --pip-only" in (
+        hook_block("pip-audit")
+    )
     for hook_id in SLOW_HOOKS:
         assert hook_stages(hook_id) == ["pre-push"], hook_id
         assert "always_run: true" in hook_block(hook_id), hook_id
@@ -126,5 +143,7 @@ def test_readme_documents_install_and_the_fast_slow_split():
     # ... and the slow stage's release gate.
     assert "release-artefact-check" in README
     assert "verification/check_release_artefact.py" in README
+    assert "cargo-audit" in README and "pip-audit" in README
+    assert "verification/audit_dependencies.py" in README
     assert "node examples/node_placeholder.cjs" in README
     assert "not CI" in README or "no CI" in README
