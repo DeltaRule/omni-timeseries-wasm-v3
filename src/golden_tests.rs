@@ -30,6 +30,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 use crate::calendar::*;
 use crate::features::*;
 use crate::forecast::*;
+use crate::multiseries::*;
 use crate::resampling::*;
 use crate::stats::*;
 use crate::validation::*;
@@ -295,6 +296,72 @@ fn assert_close_slice(actual: &[f64], expected: &[f64], tolerance: f64, context:
     }
 }
 
+fn required_str<'a>(case: &'a Value, key: &str, context: &str) -> &'a str {
+    case.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{context}: missing string field {key}"))
+}
+
+/// Flat `(timestamps, values, series_lengths)` partition built from a
+/// multi-series case's `slices` (index ranges into the fixture series)
+/// plus optional per-series `series_value_offsets`.
+fn case_partition(
+    fixture: &Fixture,
+    case: &Value,
+    context: &str,
+) -> (Vec<i64>, Vec<f64>, Vec<u32>) {
+    let slices = case
+        .get("slices")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("{context}: missing slices array"));
+    let offsets: Vec<f64> = if case.get("series_value_offsets").is_some() {
+        required_f64_array(case, "series_value_offsets", context)
+    } else {
+        vec![0.0; slices.len()]
+    };
+    assert_eq!(
+        offsets.len(),
+        slices.len(),
+        "{context}: series_value_offsets/slices length mismatch"
+    );
+    let mut timestamps_ms = Vec::new();
+    let mut values = Vec::new();
+    let mut lengths = Vec::new();
+    for (pair, offset) in slices.iter().zip(offsets.iter().copied()) {
+        let bounds = pair
+            .as_array()
+            .unwrap_or_else(|| panic!("{context}: slice is not a [start, end] pair"));
+        assert_eq!(bounds.len(), 2, "{context}: slice pair must have 2 entries");
+        let start_value = bounds
+            .first()
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| panic!("{context}: slice start is not an integer"));
+        let start = usize::try_from(start_value)
+            .unwrap_or_else(|_| panic!("{context}: slice start does not fit in usize"));
+        let end_value = bounds
+            .get(1)
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| panic!("{context}: slice end is not an integer"));
+        let end = usize::try_from(end_value)
+            .unwrap_or_else(|_| panic!("{context}: slice end does not fit in usize"));
+        let slice_timestamps = fixture
+            .timestamps_ms
+            .get(start..end)
+            .unwrap_or_else(|| panic!("{context}: slice [{start}, {end}) out of range"));
+        let slice_values = fixture
+            .values
+            .get(start..end)
+            .unwrap_or_else(|| panic!("{context}: slice [{start}, {end}) out of range"));
+        timestamps_ms.extend_from_slice(slice_timestamps);
+        values.extend(slice_values.iter().map(|value| value + offset));
+        lengths.push(
+            u32::try_from(end - start)
+                .unwrap_or_else(|_| panic!("{context}: slice length does not fit in u32")),
+        );
+    }
+    (timestamps_ms, values, lengths)
+}
+
 /// Training-slice length of a forecast case (strict train/test split).
 fn train_length(case: &Value, context: &str) -> usize {
     let train_n = required_i64(case, "train_n", context);
@@ -422,6 +489,49 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
         )
         .unwrap_err()
         .to_string(),
+        Some("deduplicate_series") => compute_deduplicated_series(
+            &required_i64_array(case, "input_timestamps_ms", context),
+            &required_f64_array(case, "input_values", context),
+            required_str(case, "policy", context),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("merge_series") => {
+            let (flat_ts, flat_values, lengths) = case_partition(fixture, case, context);
+            compute_merged_series(
+                &flat_ts,
+                &flat_values,
+                &lengths,
+                required_str(case, "join_mode", context),
+                required_str(case, "missing_policy", context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
+        Some("align_series") => {
+            let (flat_ts, flat_values, lengths) = case_partition(fixture, case, context);
+            compute_aligned_series(
+                &flat_ts,
+                &flat_values,
+                &lengths,
+                &required_i64_array(case, "grid_timestamps_ms", context),
+                required_str(case, "missing_policy", context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
+        Some("align_inferred_series") => {
+            let (flat_ts, flat_values, lengths) = case_partition(fixture, case, context);
+            compute_aligned_onto_inferred_grid(
+                &flat_ts,
+                &flat_values,
+                &lengths,
+                required_str(case, "zone", context),
+                required_str(case, "missing_policy", context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
         other => panic!("{context}: error case for unsupported operation {other:?}"),
     };
     assert!(
@@ -1058,6 +1168,126 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 &context,
             );
         }
+        Some("sort_series") => {
+            let actual = compute_sorted_series(
+                &required_i64_array(case, "input_timestamps_ms", &context),
+                &required_f64_array(case, "input_values", &context),
+                required_str(case, "direction", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: sort_series failed: {error}"));
+            assert_eq!(
+                actual.timestamps_ms,
+                required_i64_array(case, "expected_timestamps_ms", &context),
+                "{context}: sorted timestamps"
+            );
+            assert_close_slice(
+                &actual.values,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("deduplicate_series") => {
+            let actual = compute_deduplicated_series(
+                &required_i64_array(case, "input_timestamps_ms", &context),
+                &required_f64_array(case, "input_values", &context),
+                required_str(case, "policy", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: deduplicate_series failed: {error}"));
+            assert_eq!(
+                actual.timestamps_ms,
+                required_i64_array(case, "expected_timestamps_ms", &context),
+                "{context}: deduplicated timestamps"
+            );
+            assert_close_slice(
+                &actual.values,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("concat_series") => {
+            let (flat_ts, flat_values, lengths) = case_partition(fixture, case, &context);
+            let actual = compute_concatenated_series(&flat_ts, &flat_values, &lengths)
+                .unwrap_or_else(|error| panic!("{context}: concat_series failed: {error}"));
+            assert_eq!(
+                actual.timestamps_ms,
+                required_i64_array(case, "expected_timestamps_ms", &context),
+                "{context}: concatenated timestamps"
+            );
+            assert_close_slice(
+                &actual.values,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("merge_series") => {
+            let (flat_ts, flat_values, lengths) = case_partition(fixture, case, &context);
+            let actual = compute_merged_series(
+                &flat_ts,
+                &flat_values,
+                &lengths,
+                required_str(case, "join_mode", &context),
+                required_str(case, "missing_policy", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: merge_series failed: {error}"));
+            assert_eq!(
+                actual.timestamps_ms,
+                required_i64_array(case, "expected_timestamps_ms", &context),
+                "{context}: merged row timestamps"
+            );
+            assert_close_slice(
+                &actual.values,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("align_series") => {
+            let (flat_ts, flat_values, lengths) = case_partition(fixture, case, &context);
+            let actual = compute_aligned_series(
+                &flat_ts,
+                &flat_values,
+                &lengths,
+                &required_i64_array(case, "grid_timestamps_ms", &context),
+                required_str(case, "missing_policy", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: align_series failed: {error}"));
+            assert_eq!(
+                actual.timestamps_ms,
+                required_i64_array(case, "expected_timestamps_ms", &context),
+                "{context}: aligned row timestamps"
+            );
+            assert_close_slice(
+                &actual.values,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("align_inferred_series") => {
+            let (flat_ts, flat_values, lengths) = case_partition(fixture, case, &context);
+            let actual = compute_aligned_onto_inferred_grid(
+                &flat_ts,
+                &flat_values,
+                &lengths,
+                required_str(case, "zone", &context),
+                required_str(case, "missing_policy", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: align_inferred failed: {error}"));
+            assert_eq!(
+                actual.timestamps_ms,
+                required_i64_array(case, "expected_timestamps_ms", &context),
+                "{context}: inferred-grid row timestamps"
+            );
+            assert_close_slice(
+                &actual.values,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
         other => panic!("{context}: unsupported operation {other:?}"),
     }
 }
@@ -1221,6 +1451,12 @@ fn export_for_operation(operation: &str) -> &'static str {
         "epoch_to_iso" => "epoch_ms_to_iso_timestamp",
         "business_day_grid" => "business_day_grid_series",
         "resample_inferred" => "resample_onto_inferred_grid_series",
+        "sort_series" => "sort_series",
+        "deduplicate_series" => "deduplicate_series",
+        "concat_series" => "concat_series",
+        "merge_series" => "merge_series",
+        "align_series" => "align_series",
+        "align_inferred_series" => "align_series_onto_inferred_grid",
         _ => "unknown",
     }
 }

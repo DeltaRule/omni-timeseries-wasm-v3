@@ -12,8 +12,9 @@ simple exponential smoothing, Holt linear trend, Holt-Winters, AR(p);
 §10.3), and the calendar/frequency exports (frequency inference, the
 regular-grid gate, ISO date-time parsing/formatting in explicit
 zones, business-day grids, and resampling onto an inferred grid;
-§10.4) — implements exactly
-the rules below, on the same validation instead of inventing its own. The
+§10.4), and the sorting/deduplication/multi-series exports
+(sort, deduplicate, concat, merge/join, alignment; §10.5) —
+implements exactly the rules below, on the same validation instead of inventing its own. The
 rules are implemented in the `src/*.rs` modules behind `src/lib.rs`
 (canonical validation in `src/validation.rs`:
 `validate_series` / `validate_timestamps` / `validate_window`) and
@@ -82,6 +83,9 @@ first stage in this order determines the error:
 2. **Scalar parameters** — window bounds, bucket width, grid step,
    `max_gap_ms`, rolling window, gap threshold, aggregation string,
    calendar zone string and resample-onto-inferred mode string,
+   sort direction, deduplication policy, join mode and missing-policy
+   strings (§10.5; the flat `series_lengths` partition shape is checked
+   with the series structure, before per-sub-series ordering),
    ISO text shape and zone-era/DST wall-time resolution (§10.4),
    lag/period counts, ADF regression string, seasonal model string,
    feature/difference lags, feature-matrix shape, selection method
@@ -118,9 +122,9 @@ the generated `.d.ts`.
 | Empty series (both arrays empty) | **Error** (`empty input`) in every operation, including counts and gap diagnostics. | There is nothing to measure; returning `0`/empty would disguise a missing series as a valid measurement. Callers who want empty-input semantics must check length explicitly upstream. |
 | Length mismatch | **Error**, reported before emptiness/order/finiteness. | Pairing timestamps with values would otherwise be a guess. |
 | Single point | **Valid.** Summary: `count=1`, mean=min=max=value, start=end=that timestamp. Rolling mean: `[value]`. Downsample: one bucket. `largest_gap_ms = 0`, `count_gaps_over_ms = 0`. Upsample: only a grid containing exactly that point (see §8.2). | A single observation is real data; only operations needing an interval are constrained. |
-| Duplicate timestamps | **Error** (`duplicate timestamp … at index i`). No aggregation, averaging, first/last-wins, or deduplication is performed. | Two values at one instant are ambiguous; averaging them would invent a value never observed and hide a double-write upstream. Deduplicate explicitly before calling. |
+| Duplicate timestamps | **Error** (`duplicate timestamp … at index i`) in every strict export. No aggregation, averaging, or first/last-wins is performed by them. The opt-in `deduplicate_series` export (§10.5) is the explicit alternative, with the caller-chosen policy stated per call. | Two values at one instant are ambiguous; averaging them inside an unrelated statistic would invent a value never observed and hide a double-write upstream. Aggregation is legitimate only as the caller's stated deduplication policy. |
 | All-equal timestamps (length ≥ 2) | **Error** as a duplicate at index 1. | Same rule as duplicates; also guarantees no zero-duration division is ever reachable from validated input. |
-| Unsorted input (a decrease) | **Error** (`timestamps must be strictly increasing (decrease …)`), distinct from duplicates. No silent sort or reorder. | Sorting silently would reorder the caller's data without them asking; sorting explicitly is a one-liner upstream. |
+| Unsorted input (a decrease) | **Error** (`timestamps must be strictly increasing (decrease …)`) in every strict export, distinct from duplicates. No silent sort or reorder happens there; the opt-in `sort_series` export (§10.5) is the explicit sort. | Sorting silently would reorder the caller's data without them asking; sorting explicitly is one call upstream (`sort_series`), with the stability rule of §10.5. |
 | Missing samples / gaps | **Not an error by themselves.** A gap is simply the absence of rows between two observed timestamps. Nothing is filled, forward-filled, or carried across a gap. Aggregation windows just contain fewer (possibly zero) samples — see §5–§8 for what each operation does then. | Missingness is a property of the window's contents, not of series validity. Invalidating the whole series would lose every good sample around a hole. |
 | Large gaps | Reported, not filled and not fatal — except that interpolation refuses to bridge a gap larger than the caller's `max_gap_ms` (§8.2) and a downsample bucket inside a gap is an empty-bucket error (§8.1). `largest_gap_ms` / `count_gaps_over_ms` quantify gaps; the threshold comparison is strict (`gap > threshold`). | A large gap is exactly where invented data would be most misleading, so the bridging decision is pushed to an explicit parameter. |
 | NaN / ±∞ values | **Error** with the offending index. NaN is *not* accepted as a missing-sample marker. | Missing samples are represented by absent timestamps (gaps). A NaN sentinel would either poison aggregates or be silently skipped by them — both are silent data invention/deletion. |
@@ -275,7 +279,9 @@ diagnostics, rolling means — computes solely from observed samples.
 No operation forward-fills, back-fills, zero-fills, repeats the last
 value, or otherwise creates a sample at a timestamp where none was
 observed, except for the explicitly requested linear interpolation
-grids of §8.2 and §10.4.
+grids of §8.2 and §10.4. Merge/alignment (§10.5) are exact-match
+operations: a missing sample is an error or a dropped row, never a
+filled value.
 
 ## 9. Finite outputs, division by zero, overflow
 
@@ -323,6 +329,7 @@ the budget still caps the path that replaces it:
 | `ar_forecast_series` (QR + prediction) | `observations * parameters^2 + (observations + horizon) * order` | 40,000,000 (`MAX_QR_WORK`), plus design-entry and forecast-point caps |
 | `feature_selection_series` with `"mutual_info"` | `n_features * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters fits | `starts * evaluations_per_start * n` worst-case objective visits | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
+| merge/alignment outputs (§10.5) | output entries `rows x series` | 1,000,000 (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
 
 The implied per-model sample ceilings for the optimised smoothers
 are SES `n <= 26,666` (3 starts × 500 evaluations), Holt
@@ -394,6 +401,12 @@ bench service (owner non-goal) and the audit is never a hook.
 | `epoch_ms_to_iso_timestamp` | `(timestamp_ms, zone) => string` | ISO text in `zone` with the offset in effect (§10.4) |
 | `business_day_grid_series` | `(start_ms, end_ms, zone) => BigInt64Array` | zone-local Mon-Fri midnights in `[start_ms, end_ms)` (§10.4) |
 | `resample_onto_inferred_grid_series` | `(timestamps_ms, values, zone, mode, aggregation, max_gap_ms) => Float64Array` | aggregate/interpolate onto the inferred lattice (§10.4) |
+| `sort_series` | `(timestamps_ms, values, direction) => Float64Array` | values in stable-sorted order; axis = sorted input axis (§10.5) |
+| `deduplicate_series` | `(timestamps_ms, values, policy) => Float64Array` | one value per sorted unique timestamp (§10.5) |
+| `concat_series` | `(timestamps_ms, values, series_lengths) => Float64Array` | stacked values in partition order (§10.5) |
+| `merge_series` | `(timestamps_ms, values, series_lengths, join_mode, missing_policy) => Float64Array` | flat row-major `rows x series`; rows = join set ascending (§10.5) |
+| `align_series` | `(timestamps_ms, values, series_lengths, grid_timestamps_ms, missing_policy) => Float64Array` | flat row-major on the explicit grid (§10.5) |
+| `align_series_onto_inferred_grid` | `(timestamps_ms, values, series_lengths, zone, missing_policy) => Float64Array` | flat row-major on the pooled inferred lattice (§10.5) |
 
 ### 10.1 Analytics exports: observation-order semantics
 
@@ -887,6 +900,110 @@ instant never has this problem (the offset in effect is unique).
   generating.
 
 
+
+### 10.5 Sorting, deduplication, and multi-series merge/concat/alignment
+
+These exports are the *only* ones that accept unsorted or
+duplicated timestamps, or more than one series. Every other export
+keeps the strict single-series validation of §4 unchanged; callers
+compose (sort, then deduplicate, then feed the one strict series to
+the established exports — the golden cases chain exactly this way on
+overlapping fixture slices). No operation here fills a gap, and none
+emits NaN: the multi-series missing policy is `"error"` or
+`"drop_row"` only (below), so imputation stays an explicit upstream
+step (`upsample_series_linear`, the §10.4 `"interpolate"` resample,
+or a future imputation export) whose output is then aligned exactly.
+
+**Flat partition encoding.** The multi-series exports take one flat
+`(timestamps_ms, values)` pair holding every sub-series back-to-back
+plus `series_lengths` (`&[u32]`, JS `number[]`/`Uint32Array`) naming
+each sub-series' sample count in order. The partition must be
+non-empty, every entry positive (`EMPTY_SERIES`), and sum exactly to
+the flat length (`INVALID_SERIES_PARTITION`); each sub-series must
+then be a valid strict series (`validate_series`). Error indices
+inside a sub-series are relative to that sub-series. Wrappers return
+values only: row timestamps are the deterministic functions stated
+per export, which callers reconstruct from the inputs.
+
+- **Sort** (`sort_series(ts, values, direction)`): `direction` is
+  `"ascending"`/`"descending"` (trimmed, case-sensitive, no empty
+  default). The sort is **stable in both directions**: equal
+  timestamps keep their original relative order, and descending
+  reverses only the timestamp comparison — it is not a reversed
+  ascending sort (pandas `sort_index(kind="stable")`). Duplicates are
+  retained. Output timestamps reconstruct as the input axis sorted
+  in the same direction (descending: the exact reverse; equal
+  timestamps are indistinguishable, so stability bites only in the
+  values). Empty/length-mismatched/non-finite input errors as usual.
+- **Deduplicate** (`deduplicate_series(ts, values, policy)`):
+  `policy` is `"error"`, `"first"`, `"last"`, `"mean"`, `"sum"`,
+  `"min"`, `"max"` or `"count"` (trimmed, case-sensitive, no empty
+  default). The series is stable-sorted ascending first, then each
+  maximal run of equal timestamps collapses to one row, so output
+  timestamps are strictly increasing (reconstructible as the sorted
+  unique input timestamps) and feed the strict exports directly.
+  `"first"`/`"last"` keep the group's first/last sample in original
+  relative order (pandas `drop_duplicates(keep=...)` after a stable
+  sort, equivalently sorted-index `groupby.first()/last()`);
+  `"mean"`/`"sum"`/`"min"`/`"max"`/`"count"` aggregate the group
+  (pandas `groupby(level=0).agg(...)`, whose sorted index matches
+  the output order; `count` is the group size as a float, `1` for a
+  singleton). `"error"` errors on the first duplicated group
+  ascending (`DUPLICATE_TIMESTAMP`, index = the original input index
+  of the group's second sample). Aggregates are finite-checked: an
+  overflowing group sum errors the whole call (`"min"` over the same
+  group still succeeds, exactly as in §6).
+- **Concatenate** (`concat_series(ts, values, lengths)`): stacks the
+  partition in order (pandas `concat(axis=0)`). Each sub-series must
+  be strictly valid, but the stack is *not* sorted or deduplicated
+  across seams — overlapping windows stay overlapping until the
+  caller sorts/deduplicates. The export's value is the explicit
+  partition validation; output timestamps are the concatenated axes.
+- **Merge/join** (`merge_series(ts, values, lengths, join_mode,
+  missing_policy)`): N-way join on timestamps (pandas `merge`/
+  `join` on the index). `join_mode` is `"inner"` (timestamps in
+  every series), `"outer"` (in any) or `"left"` (in the first
+  series); rows ascend, columns follow partition order, output is
+  flat row-major (`rows x series`). Row timestamps reconstruct as
+  that set operation over the input axes. Missing samples follow
+  `missing_policy` (below).
+- **Align onto an explicit grid** (`align_series(ts, values,
+  lengths, grid_timestamps_ms, missing_policy)`): the pandas
+  `reindex(grid)` shape — rows are the grid (itself a strict axis),
+  values exact matches only. Alignment never interpolates: to align
+  interpolated series, run `upsample_series_linear` per series onto
+  the same grid first, then align with `"error"`.
+- **Align onto the inferred grid**
+  (`align_series_onto_inferred_grid(ts, values, lengths, zone,
+  missing_policy)`): the common grid is the lattice inferred (§10.4
+  precedence, missing points allowed) from the *pooled* timestamps
+  (sorted union of all axes) in `zone`, from the earliest to the
+  latest pooled sample inclusive, capped at `MAX_RESAMPLED_POINTS`
+  grid points before generation. Every pooled timestamp must lie on
+  that lattice (checked; otherwise `IRREGULAR_FREQUENCY` at its
+  pooled index). Row timestamps reconstruct as the lattice points
+  counting from the earliest pooled sample (§10.4). Rows/values then
+  follow the explicit-grid rule exactly.
+
+**Missing policy (merge/alignment).** `"error"`: the first row (in
+output order) missing a sample in any series errors atomically
+(`MISSING_SAMPLE` naming series index and timestamp). `"drop_row"`:
+incomplete rows are omitted — for `"outer"`/`"left"` joins and for
+grid alignment this is the pandas merge/reindex-then-`dropna`
+result (so outer/left with `"drop_row"` keeps exactly the jointly
+observed rows; that collapse is the documented consequence, not a
+bug). A result with no complete rows is an `EMPTY_RESULT` error in
+both policies. There is no fill value policy by design: filling is
+imputation and belongs to an explicit upstream step, after which
+alignment with `"error"` succeeds on the imputed values.
+
+**Limits.** Merge/alignment outputs are capped at
+`MAX_MULTISERIES_ENTRIES` (1,000,000) entries (`TOO_MANY_ENTRIES`,
+checked before allocating/looking up). Sort, deduplication, and
+concatenation outputs are bounded by the input length (already in
+memory), so they carry no entry cap; all three are linearithmic
+(sort) or linear (the rest) in the input.
+
 Resampling wrappers return values only, because bucket/grid
 timestamps are deterministic functions of the arguments (§7/§8
 alignment column) and the flat WASM surface keeps internal types
@@ -911,8 +1028,8 @@ contract cannot drift per call site.
 
 | Topic | This contract | pandas / statsmodels behaviour | Why we differ |
 | --- | --- | --- | --- |
-| Duplicate timestamps | Error; caller deduplicates explicitly. | `resample` aggregates duplicates (verified: two samples at `0 ms` resample to their mean). | Averaging two values at one instant invents an unobserved value and hides double-writes. |
-| Unsorted input | Error with the decrease index; caller sorts explicitly. | `resample` on an unsorted example returns time-ordered buckets; other operations require `sort_index()` first. Behaviour varies by operation. | One uniform rule (reject) beats per-operation surprise sorting. |
+| Duplicate timestamps | Error in every strict export; the opt-in `deduplicate_series` (§10.5) aggregates only under the caller's stated policy (`first`/`last`/`mean`/`sum`/`min`/`max`/`count`/`error`, pandas `groupby(level=0)` semantics on the stable-sorted index). | `resample` aggregates duplicates (verified: two samples at `0 ms` resample to their mean); pandas `drop_duplicates`/`groupby` offer the same policy menu. | Averaging two values at one instant inside an unrelated statistic invents an unobserved value and hides double-writes; as the *stated* deduplication policy it is the caller's explicit decision. |
+| Unsorted input | Error with the decrease index in every strict export; the opt-in `sort_series` (§10.5) sorts stably (equal keys keep original order in both directions, pandas `sort_values(kind="stable")`). | `resample` on an unsorted example returns time-ordered buckets; other operations require `sort_index()` first. Behaviour varies by operation. | One uniform rule (reject) plus one explicit stable sort beats per-operation surprise sorting. |
 | Missing values | NaN/∞ input is an error; missing = absent row (gap). | NaN is a first-class missing marker: `mean(skipna=True)` silently skips it, resample propagates it per bucket (verified). | A sentinel that is sometimes skipped and sometimes propagated makes aggregates non-deterministic to reason about; gaps make missingness structural. |
 | Empty buckets/windows | Error naming the bucket; whole call fails atomically. `count` over an empty window of a valid series is the sole `0` exception. | `resample` emits NaN rows for empty buckets (verified); `rolling` needs `min_periods` bookkeeping. | Emitting NaN would break the finite-output guarantee and silently renumber/shift downstream results if dropped. |
 | Empty series | Error in every operation. | Empty-series reductions return NaN / empty results (verified: `Series([]).mean()` is NaN). | NaN-out conflates "no data" with "data existed but aggregate undefined"; an error forces the caller to handle absence explicitly. |
@@ -924,6 +1041,7 @@ contract cannot drift per call site.
 | Leap seconds | `:60` in ISO text is an `INVALID_DATE_TIME` error; no smearing/clamping. | pandas' parser also rejects `:60` (verified); some time scales (TAI, leap-smearing services) assign it a distinct or smeared value. | The axis is POSIX epoch-ms, where a leap second has no distinct value; rejecting is the only deterministic finite-or-error option. |
 | Output values | Guaranteed finite or the call errors (§9). | NaN/∞ propagate through reductions, rolling, and resampling routinely. | JS callers receiving a bare `number` cannot distinguish a NaN result from a bug; finite-or-error is checkable at the boundary. |
 | Labelled results | Flat arrays aligned by deterministic index rules (§10); internal timestamps asserted in native tests. | Returns labelled `Series`/`DataFrame` carrying the index with every result. | The `wasm-bindgen` surface is deliberately flat typed arrays/strings with private internal types; alignment is contractual instead of carried. A future ticket may add a labelled export without changing these rules. |
+| Multi-series operations (§10.5) | Opt-in flat-partition merge/join/concat/alignment with `inner`/`outer`/`left` row sets and an explicit `"error"`/`"drop_row"` missing policy; never a fill, never NaN. Existing exports stay strictly single-series. | pandas `merge`/`join`/`concat`/`reindex` align on the index and mark missing cells NaN (then `dropna`/fill as the caller chooses). | A NaN cell would break the finite-output guarantee and silently renumber downstream rows; error-or-drop keeps every returned value observed exact, and imputation composes upstream explicitly instead. |
 | Summary `end_ms` naming | Legacy placeholder field = last sample (inclusive); documented, not renamed. | (No analogue; pandas windows/resample ends are exclusive labels.) | Renaming would break the scaffold API for cosmetics; the trap is documented here and in `placeholder_summary`'s docs instead. |
 | Descriptive moments | Population (`ddof=0`, `bias=True`) std/skew/kurtosis fixed; constant series is a `ZeroVariance` error. | SciPy defaults are the same population moments, but constant/single inputs return NaN (verified); pandas `std`/`skew` use sample (`ddof=1`) variants. | Matching SciPy's *values* while replacing its NaN sentinel with an error keeps the finite-output guarantee (§9) without changing any finite result. |
 | Rolling std | Population std over the §7 time window; anchor-only window = 0. | pandas `rolling.std` defaults to sample `ddof=1` (NaN for one-observation windows). | One std convention (`ddof=0`) across descriptive and rolling statistics, defined on every trailing window the contract admits. |
@@ -1010,8 +1128,9 @@ where they are defined.
 Future analytics built on this crate must:
 
 1. Reuse `validate_series`/`validate_window` (or their deliberate
-   successors) — no ad-hoc re-validation, sorting, deduplication, or
-   NaN skipping in new code.
+   successors) — no ad-hoc re-validation or NaN skipping in new code;
+   sorting/deduplication/multi-series handling belongs only to the
+   explicit §10.5 exports, never inside a strict export.
 2. State any new window shape against §5 (half-open, or a documented
    anchored exception like §7) and any new resampling as aggregate or
    explicit interpolation per §8.

@@ -549,6 +549,99 @@ fn scale_timing_report() {
 }
 
 #[wasm_bindgen_test]
+fn multiseries_exports_end_to_end_in_wasm() {
+    // Stable sort both ways (equal timestamps keep original order).
+    let timestamps = [2_000_i64, 1_000, 2_000, 1_000];
+    let values = [21.0, 11.0, 22.0, 12.0];
+    assert_eq!(
+        sort_series(&timestamps, &values, "ascending"),
+        Ok(vec![11.0, 12.0, 21.0, 22.0])
+    );
+    assert_eq!(
+        sort_series(&timestamps, &values, "descending"),
+        Ok(vec![21.0, 22.0, 11.0, 12.0])
+    );
+    // Deduplication policies over the ts-2000 group [21, 22] + ts-1000 [11, 12].
+    assert_eq!(
+        deduplicate_series(&timestamps, &values, "mean"),
+        Ok(vec![11.5, 21.5])
+    );
+    assert_eq!(
+        deduplicate_series(&timestamps, &values, "count"),
+        Ok(vec![2.0, 2.0])
+    );
+    // Concat + merge + align over two overlapping windows.
+    let flat_ts = [0_i64, 1_000, 2_000, 1_000, 2_000, 3_000];
+    let flat_values = [1.0, 2.0, 3.0, 20.0, 30.0, 40.0];
+    assert_eq!(
+        concat_series(&flat_ts, &flat_values, &[3, 3]),
+        Ok(flat_values.to_vec())
+    );
+    assert_eq!(
+        merge_series(&flat_ts, &flat_values, &[3, 3], "inner", "error"),
+        Ok(vec![2.0, 20.0, 3.0, 30.0])
+    );
+    assert_eq!(
+        align_series(&flat_ts, &flat_values, &[3, 3], &[1_000, 2_000], "error"),
+        Ok(vec![2.0, 20.0, 3.0, 30.0])
+    );
+    // Monthly inferred alignment: A Jan-Mar, B Feb-Apr -> Feb/Mar rows.
+    let january = 1_704_067_200_000_i64;
+    let february = 1_706_745_600_000;
+    let march = 1_709_251_200_000;
+    let april = 1_711_929_600_000;
+    let monthly_ts = [january, february, march, february, march, april];
+    let monthly_values = [1.0, 2.0, 3.0, 20.0, 30.0, 40.0];
+    assert_eq!(
+        align_series_onto_inferred_grid(&monthly_ts, &monthly_values, &[3, 3], "UTC", "drop_row"),
+        Ok(vec![2.0, 20.0, 3.0, 30.0])
+    );
+}
+
+#[wasm_bindgen_test]
+fn multiseries_errors_carry_stable_codes_in_wasm() {
+    let direction = sort_series(&[0], &[1.0], "sideways")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        direction.starts_with("[UNKNOWN_SORT_DIRECTION] "),
+        "{direction}"
+    );
+    let policy = deduplicate_series(&[0], &[1.0], "median")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(policy.starts_with("[UNKNOWN_DEDUPE_POLICY] "), "{policy}");
+    let duplicate = deduplicate_series(&[0, 0], &[1.0, 2.0], "error")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        duplicate.starts_with("[DUPLICATE_TIMESTAMP] "),
+        "{duplicate}"
+    );
+    let partition = concat_series(&[0, 1_000], &[1.0, 2.0], &[1])
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        partition.starts_with("[INVALID_SERIES_PARTITION] "),
+        "{partition}"
+    );
+    let missing = merge_series(&[0, 1_000], &[1.0, 2.0], &[1, 1], "outer", "error")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(missing.starts_with("[MISSING_SAMPLE] "), "{missing}");
+    let empty = merge_series(&[0, 1_000], &[1.0, 2.0], &[1, 1], "inner", "error")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(empty.starts_with("[EMPTY_RESULT] "), "{empty}");
+}
+
+#[wasm_bindgen_test]
 fn calendar_exports_end_to_end_in_wasm() {
     let monthly = [1_704_067_200_000_i64, 1_706_745_600_000, 1_709_251_200_000];
     let values = [10.0, 20.0, 30.0];

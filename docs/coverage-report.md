@@ -49,7 +49,7 @@ per-function regions the LCOV record does not.
   parity tests and the deterministic boundary sweep.
 - Counted lines: every LCOV `DA` line of every production module
   (`src/lib.rs` plus `src/calendar.rs`, `src/error.rs`, `src/features.rs`, `src/ffi.rs`,
-  `src/forecast.rs`, `src/limits.rs`, `src/resampling.rs`,
+  `src/forecast.rs`, `src/limits.rs`, `src/multiseries.rs`, `src/resampling.rs`,
   `src/special_functions.rs`, `src/stats.rs`, `src/validation.rs`).
   Within a file, non-test lines are those before its first
   `#[cfg(test)]` module declaration (`src/lib.rs` is the only
@@ -89,6 +89,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (region increment; lines unchanged) | 2950 / 3001 | 98.30% | 51 |
 | Recorded baseline (wildcard-import fix; counts unchanged) | 2950 / 3001 | 98.30% | 51 |
 | Recorded baseline (calendar/frequency increment) | 3938 / 4003 | 98.38% | 65 |
+| Recorded baseline (multi-series increment) | 4420 / 4489 | 98.46% | 69 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -97,14 +98,12 @@ Region coverage (schema 3; no region number existed before):
 | First region run (before region triage tests) | 3277 / 3550 | 92.31% | 273 |
 | Recorded baseline (this change) | 3281 / 3550 | 92.42% | 269 |
 | Recorded baseline (calendar/frequency increment) | 4444 / 4798 | 92.62% | 354 |
+| Recorded baseline (multi-series increment) | 4872 / 5257 | 92.68% | 385 |
 
-Whole production files at the current (calendar/frequency)
-baseline: 3938 / 4003 lines (98.38%); the production modules
-contain no test code, so the whole-file and non-test totals
-coincide for lines and for regions (4444 / 4798, 92.62%;
-test-only files are excluded above). The earlier totals in the
-run tables above are kept as the historical record of their
-changes.
+Whole production files at the current (multi-series)
+baseline: 4717 / 4804 lines (98.19%; whole-file regions
+5467 / 5870, 93.13%). The earlier totals in the run tables above
+are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
 37 lines relative to the single-file baseline purely because
@@ -134,7 +133,7 @@ are unchanged (2950 / 3001 lines, 3281 / 3550 regions) and the same
 under their shifted `source:line` homes. No line or region changed
 coverage status.
 
-## Remaining uncovered non-test lines (65 lines, baseline ranges)
+## Remaining uncovered non-test lines (69 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
 once, rendered as `source:start` / `source:start-end`. Categories:
@@ -148,7 +147,9 @@ or panic).
 
 | Lines | Code | Why it stays uncovered |
 | --- | --- | --- |
-| src/error.rs:545-547 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
+| src/error.rs:622-624 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
+| src/multiseries.rs:450 | `assemble_rows` entry-count conversion | Defensive `?` edge: `rows`/`series` counts come from in-memory slices, so the `usize -> u128` conversions cannot fail on any target this crate builds for. |
+| src/multiseries.rs:615-617 | off-lattice pooled timestamp guard in `compute_aligned_onto_inferred_grid` | Defensive guard retained for exhaustiveness: the inferred lattice is built from the pooled axis itself (every pooled step is a multiple of the evidenced lattice step), so every pooled timestamp lies on the generated grid by construction; the check can only fire if the lattice inference ever changes underneath it. |
 | src/validation.rs:159, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
 | src/stats.rs:203 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
 | src/stats.rs:970 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
@@ -187,7 +188,7 @@ or panic).
 | src/forecast.rs:803 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
 | src/forecast.rs:1072 | AR `predict` history shorter than `p` | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
 
-## Remaining uncovered non-test regions (354 regions, baseline spans)
+## Remaining uncovered non-test regions (385 regions, baseline spans)
 
 Region spans are rendered `source:start_line:start_col-end_line:end_col`
 (the trailing `#kind` form never occurs in the recorded baseline:
@@ -209,18 +210,21 @@ remaining regions fall into four groups.
 ### WASM-only regions (`src/error.rs`, `src/ffi.rs`)
 
 The `to_js_value` body (3 regions, already triaged at line level
-above) and every `src/ffi.rs` region (21): the 17
-`.map_err(to_js_value)?` error edges can only be taken by
-constructing the thrown `JsValue` through a WASM extern, and the
-two `CountOutOfRange` closures (`src/ffi.rs:117`, `src/ffi.rs:154`)
+above) and every `src/ffi.rs` region (27): the
+`.map_err(to_js_value)?` error edges (including the six added by
+the multi-series wrappers) can only be taken by constructing the
+thrown `JsValue` through a WASM extern, and the two
+`CountOutOfRange` closures (`src/ffi.rs:126`, `src/ffi.rs:163`)
 both call `to_js_value` and can only run when a slice-length count
 exceeds `u32::MAX`. All are exercised under
 `wasm-pack test --node` by the wrapper error tests, not natively.
+(The multi-series increment shifted `src/ffi.rs` lines by +4 from
+its import block; the tokens below are the current line numbers.)
 
-  src/error.rs:545:1-545:57, src/error.rs:546:5-546:49,
-  src/error.rs:547:1-547:2
+  src/error.rs:622:1-622:57, src/error.rs:623:5-623:49,
+  src/error.rs:624:1-624:2
 
-  src/ffi.rs:68:78-68:79, src/ffi.rs:69:64-69:65, src/ffi.rs:121:86-121:87, src/ffi.rs:122:38-122:49, src/ffi.rs:122:50-122:88, src/ffi.rs:158:89-158:90, src/ffi.rs:159:38-159:49, src/ffi.rs:159:50-159:88, src/ffi.rs:229:26-229:27, src/ffi.rs:268:26-268:27, src/ffi.rs:296:86-296:87, src/ffi.rs:424:30-424:31, src/ffi.rs:469:30-469:31, src/ffi.rs:583:84-583:85, src/ffi.rs:631:93-631:94, src/ffi.rs:673:30-673:31, src/ffi.rs:705:30-705:31, src/ffi.rs:734:92-734:93, src/ffi.rs:770:30-770:31, src/ffi.rs:803:97-803:98, src/ffi.rs:972:26-972:27
+  src/ffi.rs:72:78-72:79, src/ffi.rs:73:64-73:65, src/ffi.rs:125:86-125:87, src/ffi.rs:126:38-126:49, src/ffi.rs:126:50-126:88, src/ffi.rs:162:89-162:90, src/ffi.rs:163:38-163:49, src/ffi.rs:163:50-163:88, src/ffi.rs:233:26-233:27, src/ffi.rs:272:26-272:27, src/ffi.rs:300:86-300:87, src/ffi.rs:428:30-428:31, src/ffi.rs:473:30-473:31, src/ffi.rs:587:84-587:85, src/ffi.rs:635:93-635:94, src/ffi.rs:677:30-677:31, src/ffi.rs:709:30-709:31, src/ffi.rs:738:92-738:93, src/ffi.rs:774:30-774:31, src/ffi.rs:807:97-807:98, src/ffi.rs:976:26-976:27, src/ffi.rs:1008:94-1008:95, src/ffi.rs:1040:88-1040:89, src/ffi.rs:1069:96-1069:97, src/ffi.rs:1112:26-1112:27, src/ffi.rs:1152:26-1152:27, src/ffi.rs:1193:26-1193:27
 
 ### Regions on already-uncovered guard lines
 
@@ -424,7 +428,7 @@ four covered by the triage tests above.
   src/stats.rs:797:38-797:39, src/stats.rs:810:37-810:38,
   src/stats.rs:817:39-817:40, src/stats.rs:847:57-847:58
 
-### Calendar (`src/calendar.rs`) regions (84)
+### Calendar (`src/calendar.rs`) regions (84 at that baseline; +11 multi-series helper edges below)
 
 The `src/calendar.rs` spans from the calendar/frequency increment,
 in baseline order. Categories: slice/parse `ok_or_else` and
@@ -531,6 +535,39 @@ covered natively by
 `every_variant_has_a_unique_stable_code_with_verbatim_message` (all
 44 variants) and by the boundary sweep's native mirror of the
 boundary message.
+
+
+### Multi-series increment edges (calendar helper + `src/multiseries.rs`)
+
+The inferred-grid helper shared with alignment
+(`compute_inferred_grid_timestamps`, appended to `src/calendar.rs`)
+adds only defensive `?` edges of the same kinds triaged above:
+`EmptyInput`/`ArithmeticOverflow` guards after
+`validate_timestamps` and the >= 2-point check, the
+`TooManyPoints` cap arm, and the per-point conversion guards:
+
+  src/calendar.rs:1494:39-1494:40, src/calendar.rs:1507:70-1507:71,
+  src/calendar.rs:1508:68-1508:69, src/calendar.rs:1509:73-1509:74,
+  src/calendar.rs:1510:71-1510:72, src/calendar.rs:1511:89-1511:90,
+  src/calendar.rs:1513:92-1513:93, src/calendar.rs:1521:86-1521:87,
+  src/calendar.rs:1525:84-1525:85, src/calendar.rs:1526:91-1526:92,
+  src/calendar.rs:1527:43-1527:44
+
+`src/multiseries.rs` (14 regions) is the same defensive pattern
+throughout: partition slicing/conversion guards that cannot fail
+after the sum validation (204/214/217/220/223), group-index guards
+in deduplication whose indices are in bounds by the loop condition
+(310/314/382/393/395), the entry-count conversions at line level
+above (450/451/453), and the off-lattice guard (615, triaged with
+its lines above):
+
+  src/multiseries.rs:204:97-204:98, src/multiseries.rs:214:89-214:90,
+  src/multiseries.rs:217:52-217:53, src/multiseries.rs:220:52-220:53,
+  src/multiseries.rs:223:52-223:53, src/multiseries.rs:310:61-310:62,
+  src/multiseries.rs:314:67-314:68, src/multiseries.rs:382:52-382:53,
+  src/multiseries.rs:393:52-393:53, src/multiseries.rs:395:85-395:86,
+  src/multiseries.rs:450:54-450:55, src/multiseries.rs:451:84-451:85,
+  src/multiseries.rs:453:95-453:96, src/multiseries.rs:615:13-617:15
 
 ## Re-recording the baseline
 
