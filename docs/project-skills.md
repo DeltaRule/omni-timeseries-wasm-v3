@@ -146,6 +146,13 @@ pre-commit setup — there is intentionally no CI workflow, see
   `python3 -m pytest verification/ -q` for the verification harness.
   List the commands that run new tests and their expected runtime in
   the change that adds them.
+- Dependency-vulnerability audits follow the same local pre-push
+  pattern (no CI by repo convention): the pinned `cargo-audit`/
+  `pip-audit` hooks run `verification/audit_dependencies.py` over
+  `Cargo.lock`/`requirements-verification.txt` before merge, failing
+  loudly on advisories, wrong tool versions, or a malformed
+  allowlist, with the fast suite covering the wrapper offline
+  against stub tools (`verification/test_dependency_audit.py`).
 
 ## `website-design`
 

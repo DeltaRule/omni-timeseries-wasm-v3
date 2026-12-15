@@ -1,0 +1,5 @@
+{
+  "_comment": "Dependency-audit allowlist for verification/audit_dependencies.py (the cargo-audit/pip-audit pre-push hooks). One entry per advisory id that cannot yet be remediated by a pin bump: {\"id\": \"RUSTSEC-YYYY-NNNN\" or \"GHSA-...\"/\"PYSEC-...\", \"reason\": \"why this pinned vulnerable version stays, and what removes it\"}. Entries are passed to the tools (--ignore / --ignore-vuln) and printed with their reasons on every run; load_allowlist() in audit_dependencies.py rejects malformed entries. Remove an entry as soon as the pin is bumped past it. Empty today: after the 2026-12-15 serde_json bump (see README.md 'Dependency vulnerability audit') both pinned stacks audit clean.",
+  "cargo": [],
+  "pip": []
+}

@@ -9,7 +9,10 @@
 # format/lint/unit-test checks. Slow hooks (stage `pre-push`) run the
 # WASM test, the release-artefact check (release nodejs/web builds, the
 # Node example, measured .wasm size/SHA-256 vs README.md/DOCKER.md),
-# and the Python verification suite, so a normal commit stays fast;
+# the Python verification suite, and the dependency-vulnerability
+# audits (cargo-audit over Cargo.lock, pip-audit over
+# requirements-verification.txt; both pinned host tools, see
+# verification/audit_dependencies.py), so a normal commit stays fast;
 # run them by hand with:
 #
 #   pre-commit run --hook-stage pre-push --all-files
@@ -78,11 +81,12 @@ repos:
 
       # --- Slow hooks: pre-push only, never on commit -----------------
       # WASM test under Node (needs node + wasm-pack; see rust-wasm
-      # commands in README.md), the release-artefact check, and the
-      # Python verification suite. The cargo hooks above carry
-      # --locked to match the documented commands in README.md. The
-      # future WASM/Python parity harness should extend the
-      # verification hook here rather than the fast stage above.
+      # commands in README.md), the release-artefact check, the
+      # Python verification suite, and the dependency-vulnerability
+      # audits. The cargo hooks above carry --locked to match the
+      # documented commands in README.md. The future WASM/Python
+      # parity harness should extend the verification hook here
+      # rather than the fast stage above.
       - id: wasm-pack-test
         name: wasm-pack test --node (slow, pre-push)
         entry: wasm-pack test --node
@@ -112,6 +116,32 @@ repos:
       - id: verification-pytest
         name: python verification tests (slow, pre-push)
         entry: python3 -m pytest verification/ -q
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      # Dependency-vulnerability audits over the exact pins. The
+      # wrapper script checks the host-installed tools are the
+      # pinned versions (cargo-audit 0.23.0, pip-audit 2.10.1; see
+      # verification/audit_dependencies.py for install commands)
+      # before running them, and applies the reviewed allowlist in
+      # verification/dependency_audit_allowlist.json. Unlike the
+      # offline test hooks these need the network: cargo-audit
+      # fetches the RustSec advisory database and pip-audit queries
+      # the PyPI vulnerability service. Never --fix: pins change
+      # deliberately, with the bump committed alongside.
+      - id: cargo-audit
+        name: cargo audit over Cargo.lock (slow, pre-push)
+        entry: python3 verification/audit_dependencies.py --cargo-only
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: pip-audit
+        name: pip-audit over requirements-verification.txt (slow, pre-push)
+        entry: python3 verification/audit_dependencies.py --pip-only
         language: system
         pass_filenames: false
         always_run: true
