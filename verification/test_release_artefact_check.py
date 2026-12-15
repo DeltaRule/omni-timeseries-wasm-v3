@@ -215,7 +215,6 @@ def _run_checker(root: Path, env: dict[str, str]) -> subprocess.CompletedProcess
 
 def test_end_to_end_with_stubbed_toolchain(tmp_path):
     env = _stub_toolchain(tmp_path)
-    sha = hashlib.sha256(FAKE_WASM).hexdigest()
     # The stub wasm-pack writes FAKE_WASM plus the heredoc newline.
     measured = FAKE_WASM + b"\n"
     measured_sha = hashlib.sha256(measured).hexdigest()
