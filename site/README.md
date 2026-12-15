@@ -96,7 +96,11 @@ datasets are gitignored build output; regenerate them with
   `runAutoPipelineFromParsed` refuses to feature-select or predict
   until cleaning has produced a finite series). Feature selection
   tries every auto method (Pearson, Spearman, F-regression, plus
-  mutual information on series of ≤ 2,000 samples) and reports the
+  mutual information on series of ≤ 1,837 samples — the
+  `AUTO_MUTUAL_INFO_MAX_SAMPLES` value in
+  `src/lib/auto-pipeline.ts`, derived from the WASM mutual-info
+  pair-visit budget at the full 12-lag width, so 1,838+ samples
+  are not attempted in auto mode) and reports the
   consensus winner by mean rank; prediction fits **all six** forecast
   models on the 80% training slice, scores each on the held-out tail,
   and auto-selects the best by held-out RMSE among models that have

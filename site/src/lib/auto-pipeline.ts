@@ -26,6 +26,7 @@ import {
   FORECAST_MODEL_KEYS,
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
+  adfLagForLength,
   attempt,
   cleanSeries,
   estimatePeriod,
@@ -114,8 +115,16 @@ export interface AutoPipelineResult {
   bestForecast: ForecastPick | null;
   /** Descriptive statistics (analyse stage), when it ran. */
   descriptive: Section<number[]>;
-  /** ADF result + lag actually used (analyse stage), when it ran. */
+  /** ADF result (analyse stage), when it ran. */
   adf: Section<number[]>;
+  /**
+   * ADF lag under the same contract as `AnalysisBundle.adfLag`:
+   * the successful lag when the test ran (possibly below the
+   * largest valid lag after a singular-design fallback), else the
+   * largest valid lag for this series length, or null when n < 4
+   * (or cleaning failed and no series exists). Auto and manual
+   * therefore label the same failed ADF with the same lag.
+   */
   adfLag: number | null;
 }
 
@@ -361,8 +370,18 @@ export function analysisBundleReuseFromAuto(
     period: auto.period,
     descriptive: auto.descriptive,
     adf: auto.adf,
-    adfLag: auto.adfLag,
   };
+  // Supply the lag actually used only when the ADF ran ok. On
+  // failure the key is omitted (not set to null): the bundle then
+  // applies the shared fallback in runAnalysisBundle — largest
+  // valid lag for this length, or null when n < 4 — exactly as the
+  // manual path does, instead of forcing null. runAutoPipeline
+  // already computes that same fallback in `auto.adfLag`, so the
+  // two routes agree; omitting also keeps a hand-built/stale
+  // failed-ADF result (adfLag null) from reintroducing the split.
+  if (auto.adf.status === "ok" && auto.adfLag !== null) {
+    reuse.adfLag = auto.adfLag;
+  }
   const methodIndex = autoFeatureMethodsForLength(sampleCount).indexOf(method);
   const ranking =
     methodIndex >= 0 ? auto.featureRankings[methodIndex] : undefined;
@@ -727,7 +746,19 @@ export function runAutoPipeline(
     adfAttempt.status === "ok"
       ? { status: "ok", value: adfAttempt.value.values }
       : adfAttempt;
-  const adfLag = adfAttempt.status === "ok" ? adfAttempt.value.lag : null;
+  // Same lag contract as the manual bundle (AnalysisBundle.adfLag):
+  // successful lag when the test ran, else the largest valid lag
+  // for this length — never null merely because the ADF failed
+  // (null only when n < 4 has no valid lag). Without this fallback
+  // auto labelled a failed ADF `--` while manual showed the
+  // largest valid lag for the identical test.
+  const adfLagFallback = attempt(() => adfLagForLength(values.length));
+  const adfLag =
+    adfAttempt.status === "ok"
+      ? adfAttempt.value.lag
+      : adfLagFallback.status === "ok"
+        ? adfLagFallback.value
+        : null;
   const analyseFailures: string[] = [];
   if (descriptive.status === "error") {
     analyseFailures.push(`descriptive stats: ${descriptive.message}`);

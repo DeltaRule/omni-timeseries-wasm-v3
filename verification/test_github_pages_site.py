@@ -21,6 +21,7 @@ Run with: python3 -m pytest verification/test_github_pages_site.py
 """
 
 import json
+import math
 import re
 import stat
 import tomllib
@@ -1611,3 +1612,54 @@ def test_results_placeholder_distinguishes_loading_failed_and_ready():
     assert "resultsPlaceholderMessage(false, null)" in app_test
     assert 'resultsPlaceholderMessage(false, "HTTP 404")' in app_test
     assert "resultsPlaceholderMessage(true, null)" in app_test
+
+
+def test_latest_review_fixes_readme_mutual_info_threshold_adf_lag_and_mode_label():
+    # (1) site/README mutual-info threshold: derived from the WASM
+    # pair-visit budget (pipeline.ts constants) exactly as
+    # AUTO_MUTUAL_INFO_MAX_SAMPLES derives it in auto-pipeline.ts —
+    # not a hardcoded round number that can drift (the stale
+    # "<= 2,000 samples" claim, where 1838..2000 always failed).
+    pipeline_src = (SITE / "src" / "lib" / "pipeline.ts").read_text()
+    budget_match = re.search(
+        r"MAX_MUTUAL_INFO_PAIR_VISITS\s*=\s*([0-9_]+)", pipeline_src
+    )
+    lag_match = re.search(r"MAX_FEATURE_LAG\s*=\s*([0-9_]+)", pipeline_src)
+    assert budget_match and lag_match
+    budget = int(budget_match.group(1).replace("_", ""))
+    max_lag = int(lag_match.group(1).replace("_", ""))
+    expected = math.isqrt(budget // max_lag) + max_lag
+    assert expected == 1837, expected
+    assert f"≤ {expected:,} samples" in SITE_README
+    assert "≤ 2,000 samples" not in SITE_README
+    assert "AUTO_MUTUAL_INFO_MAX_SAMPLES" in SITE_README
+    auto_src = (SITE / "src" / "lib" / "auto-pipeline.ts").read_text()
+    definition = auto_src.split("AUTO_MUTUAL_INFO_MAX_SAMPLES =", 1)[1].split(";", 1)[0]
+    assert "MAX_MUTUAL_INFO_PAIR_VISITS" in definition
+    assert "MAX_FEATURE_LAG" in definition
+    assert definition.count("MAX_FEATURE_LAG") >= 2
+
+    # (2) ADF-lag contract (behavioural coverage in the Vitest
+    # suites): a failed ADF labels the largest valid lag in auto,
+    # in reuse, and in the bundle alike — never auto-only null.
+    for marker in [
+        "labels a failed ADF with the largest valid lag in auto, headline, reuse and bundle alike",
+        "an ok ADF reuse supplies the lag actually used",
+    ]:
+        assert marker in (SITE / "src" / "lib" / "auto-pipeline.test.ts").read_text(), marker
+    for marker in [
+        "falls back to the largest valid ADF lag for a reused failed ADF",
+        "honours a reused ok ADF lag below the largest valid lag",
+    ]:
+        assert marker in (SITE / "src" / "lib" / "pipeline.test.ts").read_text(), marker
+    assert "adfLagForLength(values.length)" in auto_src
+
+    # (3) Analysis-mode label is associated with its group: the
+    # visible label carries the id, the group points at it with
+    # aria-labelledby, and neither the orphan <Label> nor the
+    # duplicate aria-label remains.
+    app = (SITE / "src" / "App.tsx").read_text()
+    assert '<Label id="analysis-mode-label">Analysis mode</Label>' in app
+    assert 'aria-labelledby="analysis-mode-label"' in app
+    assert "<Label>Analysis mode</Label>" not in app
+    assert 'aria-label="Analysis mode"' not in app

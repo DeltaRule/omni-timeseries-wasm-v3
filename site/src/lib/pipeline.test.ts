@@ -755,6 +755,72 @@ describe("small-dataset parameter helpers", () => {
     expect(bundle.adfLag).toBe(1);
   });
 
+  it("runAnalysisBundle falls back to the largest valid ADF lag for a reused failed ADF", () => {
+    // Regression (auto+bundle reuse): a reused failed ADF supplied
+    // with adfLag null used to force bundle.adfLag null, while the
+    // manual path labelled the same failure with the largest valid
+    // lag (adfLagForLength). The reuse branch must apply the same
+    // fallback instead of honouring that null.
+    const { wasm, calls } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    const csvText = [
+      "timestamp_ms,value",
+      ...Array.from(timestamps, (ts, i) => `${ts},${values[i]}`),
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csvText));
+    const failedAdf = {
+      status: "error",
+      message: "[ZERO_VARIANCE] series is constant",
+      code: "ZERO_VARIANCE",
+    } as const;
+    const bundle = runAnalysisBundle(
+      wasm,
+      clean,
+      { method: "pearson", model: "holt" },
+      { adf: failedAdf, adfLag: null },
+    );
+    expect(bundle.adf).toBe(failedAdf);
+    expect(bundle.adfLag).toBe(adfLagForLength(8)); // 2, not null
+    // The reused ADF section is not recomputed.
+    expect(
+      calls.some((c) => c.startsWith("augmented_dickey_fuller_series")),
+    ).toBe(false);
+  });
+
+  it("runAnalysisBundle honours a reused ok ADF lag below the largest valid lag", () => {
+    // The other half of the contract: when the reused ADF ran ok
+    // at a smaller (fallback) lag, that lag — not the largest
+    // valid one — is the bundle's adfLag.
+    const { wasm, calls } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    const csvText = [
+      "timestamp_ms,value",
+      ...Array.from(timestamps, (ts, i) => `${ts},${values[i]}`),
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csvText));
+    const okAdf: { status: "ok"; value: number[] } = {
+      status: "ok",
+      value: [-1, 0.5, -3, -2, -1],
+    };
+    const bundle = runAnalysisBundle(
+      wasm,
+      clean,
+      { method: "pearson", model: "holt" },
+      { adf: okAdf, adfLag: 1 },
+    );
+    expect(bundle.adf).toBe(okAdf);
+    expect(bundle.adfLag).toBe(1); // supplied lag, not adfLagForLength(8) === 2
+    expect(
+      calls.some((c) => c.startsWith("augmented_dickey_fuller_series")),
+    ).toBe(false);
+  });
+
   it("arForecastWithFallback shrinks the order past a singular design", () => {
     const { wasm } = stubWasm();
     const stub = wasm as unknown as Record<string, unknown>;

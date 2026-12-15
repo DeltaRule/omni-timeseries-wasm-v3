@@ -19,6 +19,7 @@ import { parseDroppedCsv } from "./csv";
 import {
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
+  adfLagForLength,
   mutualInfoPairVisits,
   runAnalysisBundle,
   type AnalysisBundle,
@@ -922,10 +923,83 @@ describe("auto+bundle de-duplication (analysisBundleReuseFromAuto)", () => {
     // And the sections really are the auto ones (same objects).
     expect(bundle.descriptive).toBe(auto.descriptive);
     expect(bundle.adf).toBe(auto.adf);
+    expect(bundle.adfLag).toBe(auto.adfLag);
     expect(bundle.period).toBe(auto.period);
     if (bundle.features.status === "ok" && auto.featureRankings[0]?.status === "ok") {
       expect(bundle.features.value).toBe(auto.featureRankings[0].value);
     }
+  });
+
+  it("labels a failed ADF with the largest valid lag in auto, headline, reuse and bundle alike", () => {
+    // Regression: auto set adfLag null on ADF failure and the
+    // reuse always supplied that null, so the ADF card/headline
+    // showed `--` in auto but the largest valid lag in manual for
+    // the identical failed test (e.g. a constant series, n >= 4).
+    const { wasm, calls } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.augmented_dickey_fuller_series = () => {
+      calls.push("augmented_dickey_fuller_series");
+      throw new Error("[ZERO_VARIANCE] series is constant");
+    };
+    const auto = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    const clean = auto.clean as CleanSeries;
+    const expectedLag = adfLagForLength(clean.values.length);
+    expect(expectedLag).toBe(4); // n=20: largest valid lag
+    expect(auto.adf.status).toBe("error");
+    if (auto.adf.status === "error") {
+      expect(auto.adf.code).toBe("ZERO_VARIANCE");
+    }
+    // Auto itself (not just the bundle) carries the fallback lag,
+    // and the auto headline ADF surfaces it with no p-value.
+    expect(auto.adfLag).toBe(expectedLag);
+    expect(resolveHeadlineAdf("auto", auto, null)).toEqual({
+      lag: expectedLag,
+      pValue: undefined,
+      source: "auto",
+    });
+    // Reuse omits adfLag on failure (never supplies null), so the
+    // bundle applies the shared fallback.
+    const reuse = analysisBundleReuseFromAuto(
+      auto,
+      "pearson",
+      "ses",
+      clean.values.length,
+    );
+    expect("adfLag" in reuse).toBe(false);
+    const bundle = runAnalysisBundle(
+      wasm,
+      clean,
+      { method: "pearson", model: "ses" },
+      reuse,
+    );
+    expect(bundle.adf).toBe(auto.adf);
+    expect(bundle.adfLag).toBe(expectedLag);
+    // ADF ran once (in auto); reuse prevented a second attempt.
+    expect(
+      calls.filter((c) => c === "augmented_dickey_fuller_series"),
+    ).toHaveLength(1);
+    // Manual (no reuse) labels the same failed ADF identically.
+    const manualBundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "ses",
+    });
+    expect(manualBundle.adf.status).toBe("error");
+    expect(manualBundle.adfLag).toBe(expectedLag);
+  });
+
+  it("an ok ADF reuse supplies the lag actually used", () => {
+    const { wasm } = stubWasm();
+    const auto = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    const clean = auto.clean as CleanSeries;
+    const reuse = analysisBundleReuseFromAuto(
+      auto,
+      "pearson",
+      "ses",
+      clean.values.length,
+    );
+    expect(auto.adf.status).toBe("ok");
+    expect(reuse.adfLag).toBe(auto.adfLag);
+    expect(reuse.adfLag).toBe(adfLagForLength(clean.values.length));
   });
 
   it("a manual method auto did not attempt is not reused (bundle computes it once)", () => {

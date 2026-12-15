@@ -1025,8 +1025,8 @@ export default function App() {
           </div>
 
           <div className="space-y-2">
-            <Label>Analysis mode</Label>
-            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Analysis mode">
+            <Label id="analysis-mode-label">Analysis mode</Label>
+            <div className="flex flex-wrap items-center gap-2" role="group" aria-labelledby="analysis-mode-label">
               <Button
                 type="button"
                 variant={mode === "auto" ? "default" : "outline"}

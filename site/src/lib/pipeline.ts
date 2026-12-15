@@ -1393,6 +1393,16 @@ export const ADF_LABELS = [
  * `null` (detected none), which must not trigger a re-estimate, so
  * callers set the key to reuse it (see `"period" in reuse` below).
  * Any section not supplied is computed exactly as before.
+ *
+ * `adfLag` follows the `AnalysisBundle.adfLag` contract even when
+ * the ADF section itself is reused: it is honoured only when the
+ * reused ADF ran ok (it is the lag that run actually used, possibly
+ * below the largest valid lag); when the reused ADF failed — or no
+ * lag was supplied with an ok result — the bundle falls back to
+ * the largest valid lag for this length, or null when n < 4. A
+ * failed ADF therefore labels the same lag in auto mode (via
+ * reuse) and manual mode, never `--` in one and the largest valid
+ * lag in the other.
  */
 export interface AnalysisBundleReuse {
   period?: number | null;
@@ -1490,11 +1500,21 @@ export function runAnalysisBundle(
   return {
     clean,
     period,
+    // ADF-lag contract (see AnalysisBundle.adfLag): the lag that
+    // actually ran when the ADF test succeeded — fresh (from the
+    // outcome) or reused (the supplied `adfLag`) — else the largest
+    // valid lag, or null when n < 4. In particular a reused *failed*
+    // ADF must not force a supplied null lag: auto and manual then
+    // disagree on the same failed test (auto `--`, manual largest
+    // valid), which is the reuse bug this ordering fixes.
     adfLag:
-      reuse !== undefined && "adfLag" in reuse
-        ? (reuse.adfLag ?? null)
-        : adfOutcome !== null && adfOutcome.status === "ok"
-          ? adfOutcome.value.lag
+      adfOutcome !== null && adfOutcome.status === "ok"
+        ? adfOutcome.value.lag
+        : adfSection.status === "ok" &&
+            reuse !== undefined &&
+            "adfLag" in reuse &&
+            reuse.adfLag != null
+          ? reuse.adfLag
           : adfLagAttempt.status === "ok"
             ? adfLagAttempt.value
             : null,
