@@ -394,31 +394,43 @@ pub fn upsample_series(
     Ok(resampled.values)
 }
 
-/// Descriptive statistics over a validated series.
+/// Descriptive statistics over a validated series, under explicit
+/// `SciPy` moment options.
 ///
 /// JS inputs: `timestamps_ms: BigInt64Array | bigint[]`,
-/// `values: Float64Array | number[]`. Returns a flat array in the
-/// documented order `[count, sum, min, max, mean, std, skew,
-/// kurtosis_excess]`, where `std`/`skew`/`kurtosis_excess` are the
-/// population moments matching `SciPy`'s `scipy.stats.skew`/`kurtosis`
-/// defaults (`bias=True`; kurtosis is Fisher excess, so a uniform
-/// distribution gives -1.2, not 1.8). Errors for an invalid series, an
-/// overflowing sum, or a constant/single-point series (skewness and
+/// `values: Float64Array | number[]`, `ddof: number` (`0` =
+/// population standard deviation, the default-preserving value, or
+/// `1` = sample standard deviation as in `numpy.std(ddof=1)`), and
+/// `bias_corrected: boolean` (`false` = `SciPy`'s `bias=True`
+/// defaults, `true` = `bias=False` for skew/kurtosis). Returns a
+/// flat array in the documented order `[count, sum, min, max, mean,
+/// std, skew, kurtosis_excess]` (kurtosis is Fisher excess, so a
+/// uniform distribution gives -1.2, not 1.8, under the defaults).
+/// With `bias_corrected`, `SciPy`'s small-sample gates apply:
+/// skewness corrects only for `n > 2` and kurtosis only for
+/// `n > 3`, keeping the biased value below them. Errors for an
+/// invalid series, an overflowing sum, a `ddof` other than 0/1, a
+/// single sample under `ddof=1` (`InsufficientSamples` — never a
+/// NaN std), or a constant/single-point series (skewness and
 /// kurtosis are undefined there; `SciPy` returns NaN, this contract
 /// errors instead of emitting non-finite values).
 ///
 /// # Errors
 ///
 /// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
-/// invalid series, an overflowing sum, or a constant or single-point
-/// series (`ZeroVariance`, where skewness/kurtosis are undefined). It
+/// invalid series, an invalid `ddof`, an overflowing sum, too few
+/// samples for `ddof=1`, or a constant or single-point series
+/// (`ZeroVariance`, where skewness/kurtosis are undefined). It
 /// never panics.
 #[wasm_bindgen]
 pub fn descriptive_stats_series(
     timestamps_ms: &[i64],
     values: &[f64],
+    ddof: u32,
+    bias_corrected: bool,
 ) -> Result<Vec<f64>, JsValue> {
-    let stats = compute_descriptive_stats(timestamps_ms, values).map_err(to_js_value)?;
+    let stats = compute_descriptive_stats(timestamps_ms, values, ddof, bias_corrected)
+        .map_err(to_js_value)?;
     #[allow(
         clippy::cast_precision_loss,
         reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
@@ -463,56 +475,104 @@ pub fn rolling_std_series(
     compute_rolling_std(timestamps_ms, values, window_ms).map_err(to_js_value)
 }
 
-/// Sample autocorrelation at observation lags `0..=max_lag`
-/// (statsmodels `acf(..., adjusted=False)` semantics; lag 0 is `1.0`).
+/// Sample autocorrelation at observation lags `0..=max_lag` under
+/// the explicit statsmodels `acf` options (lag 0 is `1.0`).
 ///
-/// JS inputs: series as above plus `max_lag: number`. Lags count
-/// observations, not milliseconds — timestamps are validated but their
-/// spacing is never converted into a lag. `max_lag = 0` returns
-/// `[1.0]`; otherwise `max_lag` must be `< n` and the series
-/// non-constant. Autocovariances are direct up to 40,000,000 pair
-/// visits and FFT-based above that (`n <= 1,000,000`); longer
-/// series over the visit budget error with `TooMuchWork`.
+/// JS inputs: series as above plus `max_lag: number`, `adjusted:
+/// boolean` (`false` = the historical `n` denominators, `true` =
+/// per-lag `n - k` denominators), `fft: boolean` (`true` forces the
+/// FFT autocovariance sums within the FFT cap, `false` keeps the
+/// budget-driven direct/FFT selection), `alpha: number` (`0` = no
+/// confidence bands, the default-preserving value; a finite
+/// `0 < alpha < 1` appends 95%-style bands at level `1 - alpha`),
+/// and `bartlett_confint: boolean` (statsmodels' Bartlett variance
+/// formula when `true`, the white-noise `1/n` variance when
+/// `false`; consulted only when `alpha > 0`). Without bands the
+/// output is the ACF at lags `0..=max_lag` (length `max_lag + 1`);
+/// with bands it is the flat concatenation `[acf (max_lag+1), lower
+/// (max_lag+1), upper (max_lag+1)]`, bands centred on the ACF
+/// values and aligned lag-for-lag. Lags count observations, not
+/// milliseconds — timestamps are validated but their spacing is
+/// never converted into a lag. `max_lag = 0` returns `[1.0]` (plus
+/// its length-1 bands when `alpha > 0`); otherwise `max_lag` must
+/// be `< n` and the series non-constant. Autocovariance work is
+/// budgeted as before (direct up to 40,000,000 pair visits,
+/// FFT-based above that for `n <= 1,000,000` under `fft=false`);
+/// longer series over the visit budget error with `TooMuchWork`.
 ///
 /// # Errors
 ///
 /// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
-/// invalid series, a `max_lag` outside its domain, a constant series
-/// (`ZeroVariance`), or an over-budget series too large for the FFT
-/// path (`TooMuchWork`). It never panics.
+/// invalid series, a `max_lag` outside its domain, an invalid
+/// `alpha`, a constant series (`ZeroVariance`), or an over-budget
+/// series too large for the FFT path (`TooMuchWork`). It never
+/// panics.
 #[wasm_bindgen]
 pub fn autocorrelation_series(
     timestamps_ms: &[i64],
     values: &[f64],
     max_lag: u32,
+    adjusted: bool,
+    fft: bool,
+    alpha: f64,
+    bartlett_confint: bool,
 ) -> Result<Vec<f64>, JsValue> {
-    compute_autocorrelation(timestamps_ms, values, max_lag).map_err(to_js_value)
+    compute_autocorrelation(
+        timestamps_ms,
+        values,
+        max_lag,
+        adjusted,
+        fft,
+        alpha,
+        bartlett_confint,
+    )
+    .map_err(to_js_value)
 }
 
-/// Partial autocorrelation at observation lags `0..=max_lag`
-/// (statsmodels default `pacf`, method `ywadjusted`: Levinson-Durbin
-/// on the adjusted autocovariances; lag 0 is `1.0`).
+/// Partial autocorrelation at observation lags `0..=max_lag` under
+/// the explicit statsmodels `pacf(method=...)` options (lag 0 is
+/// `1.0`).
 ///
-/// JS inputs as `autocorrelation_series`. `max_lag = 0` returns
-/// `[1.0]`; otherwise `max_lag <= n / 2` (statsmodels' domain) and a
-/// non-constant series are required. The Levinson-Durbin recursion
-/// is budgeted (`max_lag * (max_lag - 1)` visits `<= 40,000,000`)
-/// and the autocovariances follow the ACF direct/FFT selection;
-/// over-budget calls error with `TooMuchWork`.
+/// JS inputs as `autocorrelation_series`, plus `method: string`
+/// (trimmed, case-sensitive: `"ywadjusted"` — also `""`, the
+/// default-preserving spelling — for Levinson-Durbin on the
+/// adjusted autocovariances matching statsmodels' Yule-Walker
+/// solver, `"ld"` for statsmodels' adjusted Levinson-Durbin (the
+/// same values to rounding), or `"ols"` for per-lag OLS regressions
+/// of `x_t` on a constant and lags `1..=k`), and `alpha: number`
+/// (`0` = no bands; a finite `0 < alpha < 1` appends bands at level
+/// `1 - alpha` with variance `1/n` at lags `>= 1` and a degenerate
+/// `[1.0, 1.0]` lag-0 band). Without bands the output is the PACF
+/// at lags `0..=max_lag` (length `max_lag + 1`); with bands it is
+/// the flat concatenation `[pacf (max_lag+1), lower (max_lag+1),
+/// upper (max_lag+1)]`, aligned lag-for-lag. `max_lag = 0` returns
+/// `[1.0]` (plus its length-1 bands when `alpha > 0`); otherwise
+/// `max_lag <= n / 2` (statsmodels' domain) and a non-constant
+/// series are required, and `"ols"` additionally requires
+/// `n - max_lag >= max_lag + 1` rows-vs-parameters. The
+/// Levinson-Durbin recursion is budgeted (`max_lag * (max_lag - 1)`
+/// visits `<= 40,000,000`) and the autocovariances follow the ACF
+/// direct/FFT selection; `"ols"` fits are budgeted by total QR
+/// work and design entries; over-budget calls error with
+/// `TooMuchWork`.
 ///
 /// # Errors
 ///
 /// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
-/// invalid series, a `max_lag` over `n / 2`, a constant series, a
-/// singular Levinson-Durbin system, or over-budget work
-/// (`TooMuchWork`). It never panics.
+/// invalid series, an unknown method, an invalid `alpha`, a
+/// `max_lag` over `n / 2`, too few OLS rows, a constant series, a
+/// singular system, or over-budget work (`TooMuchWork`). It never
+/// panics.
 #[wasm_bindgen]
 pub fn partial_autocorrelation_series(
     timestamps_ms: &[i64],
     values: &[f64],
     max_lag: u32,
+    method: &str,
+    alpha: f64,
 ) -> Result<Vec<f64>, JsValue> {
-    compute_partial_autocorrelation(timestamps_ms, values, max_lag).map_err(to_js_value)
+    compute_partial_autocorrelation(timestamps_ms, values, max_lag, method, alpha)
+        .map_err(to_js_value)
 }
 
 /// Augmented Dickey-Fuller unit-root test with explicit lag length

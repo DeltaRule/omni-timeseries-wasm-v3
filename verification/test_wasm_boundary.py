@@ -406,7 +406,7 @@ def test_every_series_error_variant_has_one_stable_documented_code():
     # The documented code table covers every variant exactly once, the
     # Rust match is exhaustive over the same set, and each code is the
     # variant's SCREAMING_SNAKE spelling (unique, never reused).
-    assert len(variants) == 67, variants
+    assert len(variants) == 70, variants
     assert set(codes) == set(variants), (
         set(variants) - set(codes),
         set(codes) - set(variants),

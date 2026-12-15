@@ -892,7 +892,8 @@ fn descriptive_stats_match_scipy_population_moments() {
     // scipy.stats.skew([1,2,3,10]) = 1.0182337649086284,
     // kurtosis(fisher=True) = -0.7696, population std = 3.5355339059327378.
     let stats =
-        compute_descriptive_stats(&[0, 1_000, 2_000, 3_000], &[1.0, 2.0, 3.0, 10.0]).unwrap();
+        compute_descriptive_stats(&[0, 1_000, 2_000, 3_000], &[1.0, 2.0, 3.0, 10.0], 0, false)
+            .unwrap();
     assert_eq!(stats.count, 4);
     assert_eq!(stats.sum, 16.0);
     assert_eq!(stats.min, 1.0);
@@ -908,7 +909,8 @@ fn descriptive_stats_match_scipy_population_moments() {
     );
     // Symmetric [1,2,3,4]: skew 0, excess kurtosis -1.36 exactly in
     // exact arithmetic (m2 = 1.25, m4 = 2.5625).
-    let symmetric = compute_descriptive_stats(&[0, 1, 2, 3], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let symmetric =
+        compute_descriptive_stats(&[0, 1, 2, 3], &[1.0, 2.0, 3.0, 4.0], 0, false).unwrap();
     assert_close(symmetric.std, 1.118_033_988_749_895, 1e-12, "symmetric std");
     assert_close(symmetric.skew, 0.0, 1e-12, "symmetric skew");
     assert_close(
@@ -924,36 +926,36 @@ fn descriptive_stats_reject_constant_single_and_invalid() {
     // Constant and single-point series: skew/kurtosis undefined
     // (SciPy returns NaN); the contract errors with ZeroVariance.
     assert_eq!(
-        compute_descriptive_stats(&[0, 1, 2], &[7.0, 7.0, 7.0]),
+        compute_descriptive_stats(&[0, 1, 2], &[7.0, 7.0, 7.0], 0, false),
         Err(SeriesError::ZeroVariance)
     );
     assert_eq!(
-        compute_descriptive_stats(&[1_700], &[42.0]),
+        compute_descriptive_stats(&[1_700], &[42.0], 0, false),
         Err(SeriesError::ZeroVariance)
     );
     assert_eq!(
-        compute_descriptive_stats(&[0, 1], &[1.0e308, 1.0e308]),
+        compute_descriptive_stats(&[0, 1], &[1.0e308, 1.0e308], 0, false),
         Err(SeriesError::ZeroVariance)
     );
     // Non-constant, so the moments pass; the raw sum then overflows
     // in finite_sum (the scaled moments above stay finite).
     assert_eq!(
-        compute_descriptive_stats(&[0, 1, 2], &[1.0e308, 1.0e308, 0.0]),
+        compute_descriptive_stats(&[0, 1, 2], &[1.0e308, 1.0e308, 0.0], 0, false),
         Err(SeriesError::NonFiniteResult)
     );
     assert_eq!(
-        compute_descriptive_stats(&[], &[]),
+        compute_descriptive_stats(&[], &[], 0, false),
         Err(SeriesError::EmptyInput)
     );
     assert_eq!(
-        compute_descriptive_stats(&[0, 0], &[1.0, 2.0]),
+        compute_descriptive_stats(&[0, 0], &[1.0, 2.0], 0, false),
         Err(SeriesError::DuplicateTimestamp {
             index: 1,
             timestamp_ms: 0,
         })
     );
     assert_eq!(
-        compute_descriptive_stats(&[0, 1], &[1.0, f64::NAN]),
+        compute_descriptive_stats(&[0, 1], &[1.0, f64::NAN], 0, false),
         Err(SeriesError::NonFiniteValue { index: 1 })
     );
 }
@@ -1035,7 +1037,7 @@ fn rolling_std_is_population_std_over_trailing_window() {
 fn autocorrelation_matches_statsmodels_adjusted_false() {
     let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (1..=10).map(f64::from).collect();
-    let actual = compute_autocorrelation(&timestamps, &values, 5).unwrap();
+    let actual = compute_autocorrelation(&timestamps, &values, 5, false, false, 0.0, true).unwrap();
     assert_close_slice(
         &actual,
         &[
@@ -1055,30 +1057,33 @@ fn autocorrelation_matches_statsmodels_adjusted_false() {
 fn autocorrelation_edge_cases_and_lag_domain() {
     // Lag 0 is defined ([1.0]) even for constant/single series.
     assert_eq!(
-        compute_autocorrelation(&[0, 1, 2], &[5.0, 5.0, 5.0], 0),
+        compute_autocorrelation(&[0, 1, 2], &[5.0, 5.0, 5.0], 0, false, false, 0.0, true),
         Ok(vec![1.0])
     );
-    assert_eq!(compute_autocorrelation(&[7], &[3.0], 0), Ok(vec![1.0]));
+    assert_eq!(
+        compute_autocorrelation(&[7], &[3.0], 0, false, false, 0.0, true),
+        Ok(vec![1.0])
+    );
     // Lag >= 1 needs lag < n: error, not statsmodels' silent clamp.
     let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (1..=10).map(f64::from).collect();
     assert_eq!(
-        compute_autocorrelation(&timestamps, &values, 10),
+        compute_autocorrelation(&timestamps, &values, 10, false, false, 0.0, true),
         Err(SeriesError::LagTooLarge {
             max_lag: 10,
             max_allowed: 9,
         })
     );
     assert_eq!(
-        compute_autocorrelation(&[0, 1, 2], &[1.0, 1.0, 1.0], 1),
+        compute_autocorrelation(&[0, 1, 2], &[1.0, 1.0, 1.0], 1, false, false, 0.0, true),
         Err(SeriesError::ZeroVariance)
     );
     assert_eq!(
-        compute_autocorrelation(&[], &[], 0),
+        compute_autocorrelation(&[], &[], 0, false, false, 0.0, true),
         Err(SeriesError::EmptyInput)
     );
     assert_eq!(
-        compute_autocorrelation(&[0, 0], &[1.0, 2.0], 1),
+        compute_autocorrelation(&[0, 0], &[1.0, 2.0], 1, false, false, 0.0, true),
         Err(SeriesError::DuplicateTimestamp {
             index: 1,
             timestamp_ms: 0,
@@ -1090,7 +1095,8 @@ fn autocorrelation_edge_cases_and_lag_domain() {
 fn pacf_matches_statsmodels_ywadjusted_default() {
     let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (1..=10).map(f64::from).collect();
-    let actual = compute_partial_autocorrelation(&timestamps, &values, 5).unwrap();
+    let actual =
+        compute_partial_autocorrelation(&timestamps, &values, 5, "ywadjusted", 0.0).unwrap();
     assert_close_slice(
         &actual,
         &[
@@ -1109,30 +1115,416 @@ fn pacf_matches_statsmodels_ywadjusted_default() {
 #[test]
 fn pacf_edge_cases_and_lag_domain() {
     assert_eq!(
-        compute_partial_autocorrelation(&[0, 1, 2], &[5.0, 5.0, 5.0], 0),
+        compute_partial_autocorrelation(&[0, 1, 2], &[5.0, 5.0, 5.0], 0, "ywadjusted", 0.0),
         Ok(vec![1.0])
     );
     let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (1..=10).map(f64::from).collect();
     // statsmodels domain: nlags <= n // 2.
     assert_eq!(
-        compute_partial_autocorrelation(&timestamps, &values, 6),
+        compute_partial_autocorrelation(&timestamps, &values, 6, "ywadjusted", 0.0),
         Err(SeriesError::LagTooLarge {
             max_lag: 6,
             max_allowed: 5,
         })
     );
     assert_eq!(
-        compute_partial_autocorrelation(&[0, 1, 2], &[1.0, 1.0, 1.0], 1),
+        compute_partial_autocorrelation(&[0, 1, 2], &[1.0, 1.0, 1.0], 1, "ywadjusted", 0.0),
         Err(SeriesError::ZeroVariance)
     );
     assert_eq!(
-        compute_partial_autocorrelation(&[7], &[3.0], 1),
+        compute_partial_autocorrelation(&[7], &[3.0], 1, "ywadjusted", 0.0),
         Err(SeriesError::LagTooLarge {
             max_lag: 1,
             max_allowed: 0,
         })
     );
+}
+
+#[test]
+fn descriptive_stats_sample_and_bias_corrected_match_scipy() {
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    let values = [1.0, 2.0, 3.0, 10.0];
+    // SciPy: std(ddof=1) = 4.08248290463863,
+    // skew(bias=False) = 1.763632614803888,
+    // kurtosis(bias=False) = 3.228 (Fisher excess).
+    let both = compute_descriptive_stats(&timestamps, &values, 1, true).unwrap();
+    assert_close(both.std, 4.082_482_904_638_63, 1e-12, "sample std");
+    assert_close(both.skew, 1.763_632_614_803_888, 1e-12, "bias-free skew");
+    assert_close(
+        both.kurtosis_excess,
+        3.228_000_000_000_001,
+        1e-12,
+        "bias-free kurtosis",
+    );
+    // The options are independent: ddof=1 alone keeps the biased
+    // skew/kurtosis, bias correction alone keeps the population std.
+    let sample_only = compute_descriptive_stats(&timestamps, &values, 1, false).unwrap();
+    assert_close(
+        sample_only.std,
+        4.082_482_904_638_63,
+        1e-12,
+        "sample std only",
+    );
+    assert_close(
+        sample_only.skew,
+        1.018_233_764_908_628_4,
+        1e-12,
+        "biased skew",
+    );
+    assert_close(
+        sample_only.kurtosis_excess,
+        -0.769_600_000_000_000_1,
+        1e-12,
+        "biased kurtosis",
+    );
+    let bias_only = compute_descriptive_stats(&timestamps, &values, 0, true).unwrap();
+    assert_close(
+        bias_only.std,
+        3.535_533_905_932_737_8,
+        1e-12,
+        "population std",
+    );
+    assert_close(
+        bias_only.skew,
+        1.763_632_614_803_888,
+        1e-12,
+        "bias-free skew",
+    );
+    // Symmetric series: bias-free kurtosis -1.2 (n=4 gate applies).
+    let symmetric =
+        compute_descriptive_stats(&[0, 1, 2, 3], &[1.0, 2.0, 3.0, 4.0], 1, true).unwrap();
+    assert_close(
+        symmetric.kurtosis_excess,
+        -1.2,
+        1e-12,
+        "symmetric bias-free kurtosis",
+    );
+}
+
+#[test]
+fn descriptive_stats_bias_correction_small_sample_gates_match_scipy() {
+    // SciPy gates: skew corrects only for n > 2 (here [0,0,1] biased
+    // skew 0.7071... corrects to sqrt(6) * that = 1.7320508...),
+    // kurtosis only for n > 3 (n=3 keeps the biased -1.5).
+    let three = compute_descriptive_stats(&[0, 1, 2], &[0.0, 0.0, 1.0], 0, true).unwrap();
+    assert_close(three.skew, 1.732_050_807_568_877_2, 1e-12, "n=3 skew");
+    assert_close(three.kurtosis_excess, -1.5, 1e-12, "n=3 kurtosis gate");
+    // n=2: neither correction applies (SciPy returns the biased
+    // values 0 and -2).
+    let two = compute_descriptive_stats(&[0, 1], &[1.0, 3.0], 1, true).unwrap();
+    assert_close(two.std, core::f64::consts::SQRT_2, 1e-12, "n=2 sample std");
+    assert_close(two.skew, 0.0, 1e-12, "n=2 skew gate");
+    assert_close(two.kurtosis_excess, -2.0, 1e-12, "n=2 kurtosis gate");
+}
+
+#[test]
+fn descriptive_stats_reject_invalid_ddof_and_single_sample_sample_std() {
+    assert_eq!(
+        compute_descriptive_stats(&[0, 1, 2], &[1.0, 2.0, 3.0], 2, false),
+        Err(SeriesError::InvalidDdof { ddof: 2 })
+    );
+    // n=1 under ddof=1: a defined error, never NaN (SciPy returns
+    // NaN for the sample std of one sample).
+    assert_eq!(
+        compute_descriptive_stats(&[1_700], &[42.0], 1, false),
+        Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: 1
+        })
+    );
+    assert_eq!(
+        compute_descriptive_stats(&[1_700], &[42.0], 1, true),
+        Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: 1
+        })
+    );
+    // Constant series under ddof=1 still reports zero variance.
+    assert_eq!(
+        compute_descriptive_stats(&[0, 1, 2], &[7.0, 7.0, 7.0], 1, true),
+        Err(SeriesError::ZeroVariance)
+    );
+    // The stable code + message rendering for the new variants.
+    assert!(
+        compute_descriptive_stats(&[0, 1, 2], &[1.0, 2.0, 3.0], 2, false)
+            .unwrap_err()
+            .boundary_message()
+            .starts_with("[INVALID_DDOF] invalid ddof 2")
+    );
+}
+
+#[test]
+fn autocorrelation_adjusted_and_fft_match_statsmodels() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    // statsmodels acf(adjusted=True, fft=False) on 1..=10.
+    let adjusted =
+        compute_autocorrelation(&timestamps, &values, 5, true, false, 0.0, true).unwrap();
+    assert_close_slice(
+        &adjusted,
+        &[
+            1.0,
+            0.777_777_777_777_777_8,
+            0.515_151_515_151_515_1,
+            0.212_121_212_121_212_13,
+            -0.131_313_131_313_131_33,
+            -0.515_151_515_151_515_1,
+        ],
+        1e-12,
+        "acf adjusted",
+    );
+    // fft=True computes the same sums via FFT: adjusted=False
+    // values to FFT rounding.
+    let via_fft = compute_autocorrelation(&timestamps, &values, 5, false, true, 0.0, true).unwrap();
+    assert_close_slice(
+        &via_fft,
+        &[
+            1.0,
+            0.7,
+            0.412_121_212_121_212_05,
+            0.148_484_848_484_848_47,
+            -0.078_787_878_787_878_82,
+            -0.257_575_757_575_757_6,
+        ],
+        1e-12,
+        "acf fft",
+    );
+    // fft=True with adjusted=True combines both options.
+    let both = compute_autocorrelation(&timestamps, &values, 5, true, true, 0.0, true).unwrap();
+    assert_close_slice(&both, &adjusted, 1e-12, "acf adjusted+fft");
+}
+
+#[test]
+fn autocorrelation_confint_bands_match_statsmodels() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    // statsmodels acf(alpha=0.05, bartlett_confint=True): flat
+    // [acf, lower, upper], bands centred on the ACF values.
+    let bartlett =
+        compute_autocorrelation(&timestamps, &values, 5, false, false, 0.05, true).unwrap();
+    assert_eq!(bartlett.len(), 18);
+    assert_close_slice(
+        &bartlett[6..12],
+        &[
+            1.0,
+            0.080_204_967_695_438_4,
+            -0.460_007_704_093_264_1,
+            -0.795_495_294_869_655_6,
+            -1.031_697_956_374_823_6,
+            -1.212_984_994_511_148_8,
+        ],
+        1e-9,
+        "acf Bartlett lower",
+    );
+    assert_close_slice(
+        &bartlett[12..18],
+        &[
+            1.0,
+            1.319_795_032_304_561_5,
+            1.284_250_128_335_688_2,
+            1.092_464_991_839_352_5,
+            0.874_122_198_799_066,
+            0.697_833_479_359_633_7,
+        ],
+        1e-9,
+        "acf Bartlett upper",
+    );
+    // White-noise (bartlett_confint=False): lag-0 band is
+    // 1 +/- z/sqrt(n), statsmodels' scalar-variance behaviour.
+    let white =
+        compute_autocorrelation(&timestamps, &values, 5, false, false, 0.05, false).unwrap();
+    assert_close(
+        white[6],
+        0.380_204_967_695_438_4,
+        1e-9,
+        "acf white lag0 lower",
+    );
+    assert_close(
+        white[12],
+        1.619_795_032_304_561_6,
+        1e-9,
+        "acf white lag0 upper",
+    );
+    assert_close(white[7], bartlett[7], 1e-12, "lag1 bands agree");
+    // Lag 0 with bands: Bartlett degenerates to [1, 1]; white keeps
+    // the 1 +/- z/sqrt(n) lag-0 band. Defined even for constant
+    // series, like the bare lag-0 convention.
+    assert_eq!(
+        compute_autocorrelation(&[0, 1, 2], &[5.0, 5.0, 5.0], 0, false, false, 0.05, true),
+        Ok(vec![1.0, 1.0, 1.0])
+    );
+    let lag0_white =
+        compute_autocorrelation(&timestamps, &values, 0, false, false, 0.05, false).unwrap();
+    assert_eq!(lag0_white.len(), 3);
+    assert_close(
+        lag0_white[1],
+        0.380_204_967_695_438_4,
+        1e-9,
+        "lag0 white lower",
+    );
+    assert_close(
+        lag0_white[2],
+        1.619_795_032_304_561_6,
+        1e-9,
+        "lag0 white upper",
+    );
+}
+
+#[test]
+fn autocorrelation_rejects_invalid_alpha() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    for alpha in [1.0, 1.5, -0.05, f64::INFINITY] {
+        assert_eq!(
+            compute_autocorrelation(&timestamps, &values, 2, false, false, alpha, true),
+            Err(SeriesError::InvalidConfintAlpha { alpha }),
+            "alpha {alpha}"
+        );
+    }
+    // NaN alpha carries no comparable payload: match on the variant.
+    assert!(matches!(
+        compute_autocorrelation(&timestamps, &values, 2, false, false, f64::NAN, true),
+        Err(SeriesError::InvalidConfintAlpha { .. })
+    ));
+    // Invalid alpha is rejected even before the lag domain.
+    assert!(matches!(
+        compute_autocorrelation(&timestamps, &values, 10, false, false, 2.0, true),
+        Err(SeriesError::InvalidConfintAlpha { .. })
+    ));
+    assert!(
+        compute_autocorrelation(&timestamps, &values, 2, false, false, 1.0, true)
+            .unwrap_err()
+            .boundary_message()
+            .starts_with("[INVALID_CONFINT_ALPHA] invalid confidence alpha 1")
+    );
+}
+
+#[test]
+fn pacf_ols_and_ld_match_statsmodels() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    // statsmodels pacf(method="ols") lag 1 on 1..=10 is an exact
+    // linear-trend fit (coefficient 1.0); lag >= 2 on this series is
+    // exactly collinear (x_{t-2} = x_{t-1} - 1), so the contract
+    // errors SingularDesign where statsmodels' SVD solve returns a
+    // minimum-norm coefficient (documented deviation).
+    let ols1 = compute_partial_autocorrelation(&timestamps, &values, 1, "ols", 0.0).unwrap();
+    assert_close_slice(&ols1, &[1.0, 1.0], 1e-12, "pacf ols lag1");
+    assert_eq!(
+        compute_partial_autocorrelation(&timestamps, &values, 3, "ols", 0.0),
+        Err(SeriesError::SingularDesign)
+    );
+    // statsmodels pacf(method="ols") on a non-degenerate series.
+    let sci_values = [2.0, 8.0, 0.0, 4.0, 1.0, 9.0, 9.0, 0.0];
+    let sci_ts: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let sci_ols = compute_partial_autocorrelation(&sci_ts, &sci_values, 3, "ols", 0.0).unwrap();
+    assert_close_slice(
+        &sci_ols,
+        &[
+            1.0,
+            -0.395_312_5,
+            -0.283_840_066_638_901,
+            -1.593_848_776_022_762_4,
+        ],
+        1e-9,
+        "pacf ols series",
+    );
+    // "ld" and "ywadjusted" (and "" for the default) agree exactly:
+    // same adjusted autocovariances, same recursion.
+    let ld = compute_partial_autocorrelation(&timestamps, &values, 5, "ld", 0.0).unwrap();
+    let yw = compute_partial_autocorrelation(&timestamps, &values, 5, "ywadjusted", 0.0).unwrap();
+    let default = compute_partial_autocorrelation(&timestamps, &values, 5, "", 0.0).unwrap();
+    assert_eq!(ld, yw);
+    assert_eq!(default, yw);
+}
+
+#[test]
+fn pacf_confint_bands_match_statsmodels() {
+    let values = [2.0, 8.0, 0.0, 4.0, 1.0, 9.0, 9.0, 0.0];
+    let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    // statsmodels pacf(method="ols", alpha=0.05): flat
+    // [pacf, lower, upper], lag-0 band degenerate.
+    let banded = compute_partial_autocorrelation(&timestamps, &values, 3, "ols", 0.05).unwrap();
+    assert_eq!(banded.len(), 12);
+    assert_close_slice(
+        &banded[4..8],
+        &[
+            1.0,
+            -1.088_264_412_174_839_3,
+            -0.976_791_978_813_74,
+            -2.286_800_688_197_601_5,
+        ],
+        1e-9,
+        "pacf lower",
+    );
+    assert_close_slice(
+        &banded[8..12],
+        &[
+            1.0,
+            0.297_639_412_174_838_8,
+            0.409_111_845_535_938,
+            -0.900_896_863_847_923_4,
+        ],
+        1e-9,
+        "pacf upper",
+    );
+    assert_eq!(
+        compute_partial_autocorrelation(&[0, 1, 2], &[5.0, 5.0, 5.0], 0, "ols", 0.05),
+        Ok(vec![1.0, 1.0, 1.0])
+    );
+}
+
+#[test]
+fn pacf_methods_reject_unknown_constant_and_short_ols() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    assert_eq!(
+        compute_partial_autocorrelation(&timestamps, &values, 2, "burg", 0.0),
+        Err(SeriesError::UnknownPacfMethod("burg".to_owned()))
+    );
+    assert!(
+        compute_partial_autocorrelation(&timestamps, &values, 2, "burg", 0.0)
+            .unwrap_err()
+            .boundary_message()
+            .starts_with("[UNKNOWN_PACF_METHOD] unknown PACF method \"burg\"")
+    );
+    // Constant series: every method errors (never NaN).
+    for method in ["ywadjusted", "ld", "ols"] {
+        assert_eq!(
+            compute_partial_autocorrelation(&[0, 1, 2, 3], &[4.0, 4.0, 4.0, 4.0], 1, method, 0.0),
+            Err(SeriesError::ZeroVariance),
+            "method {method}"
+        );
+    }
+    // OLS short series: lag 5 on n=10 leaves 5 rows for 6 parameters.
+    assert_eq!(
+        compute_partial_autocorrelation(&timestamps, &values, 5, "ols", 0.0),
+        Err(SeriesError::InsufficientObservations {
+            observations: 5,
+            parameters: 6
+        })
+    );
+    // Invalid alpha under every method.
+    assert!(matches!(
+        compute_partial_autocorrelation(&timestamps, &values, 2, "ld", 1.0),
+        Err(SeriesError::InvalidConfintAlpha { .. })
+    ));
+}
+
+#[test]
+fn normal_ppf_matches_scipy() {
+    for (p, expected) in [
+        (0.5, 0.0),
+        (0.975, 1.959_963_984_540_054),
+        (0.025, -1.959_963_984_540_054_5),
+        (0.95, 1.644_853_626_951_472_2),
+        (0.999, 3.090_232_306_167_813),
+        (0.001, -3.090_232_306_167_813),
+    ] {
+        assert_close(normal_ppf(p), expected, 1e-12, "norm.ppf");
+        assert_close(normal_cdf(normal_ppf(p)), p, 1e-12, "Phi(ppf(p))");
+    }
 }
 
 #[test]
@@ -1867,7 +2259,8 @@ fn autocorrelation_fft_path_matches_direct_spot_lags() {
             10.0 + (t * 0.017).sin() + ((i % 97) as f64) * 0.01
         })
         .collect();
-    let actual = compute_autocorrelation(&timestamps, &values, 1_000).unwrap();
+    let actual =
+        compute_autocorrelation(&timestamps, &values, 1_000, false, false, 0.0, true).unwrap();
     assert_eq!(actual.len(), 1_001);
     assert_eq!(actual[0], 1.0);
     let centred = centred_scaled_values(&values).unwrap();
@@ -1896,7 +2289,7 @@ fn autocorrelation_rejects_direct_work_over_budget_for_long_series() {
     let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
     let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
     assert_eq!(
-        compute_autocorrelation(&timestamps, &values, lag),
+        compute_autocorrelation(&timestamps, &values, lag, false, false, 0.0, true),
         Err(SeriesError::TooMuchWork {
             operation: "autocorrelation_series",
             work: autocovariance_direct_work(n, n - 1, true),
@@ -1913,7 +2306,7 @@ fn pacf_rejects_levinson_visits_over_budget() {
     let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
     let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
     assert_eq!(
-        compute_partial_autocorrelation(&timestamps, &values, 10_000),
+        compute_partial_autocorrelation(&timestamps, &values, 10_000, "ywadjusted", 0.0),
         Err(SeriesError::TooMuchWork {
             operation: "partial_autocorrelation_series",
             work: 99_990_000,
@@ -1937,7 +2330,8 @@ fn partial_autocorrelation_fft_path_matches_direct_spot_lags() {
             10.0 + (t * 0.017).sin() + ((i % 97) as f64) * 0.01
         })
         .collect();
-    let actual = compute_partial_autocorrelation(&timestamps, &values, 1_000).unwrap();
+    let actual =
+        compute_partial_autocorrelation(&timestamps, &values, 1_000, "ywadjusted", 0.0).unwrap();
     assert_eq!(actual.len(), 1_001);
     assert_eq!(actual[0], 1.0);
     let centred = centred_scaled_values(&values).unwrap();
@@ -2656,14 +3050,14 @@ fn extreme_u32_parameters_are_domain_errors_not_overflows() {
     let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (1..=8).map(f64::from).collect();
     assert_eq!(
-        compute_autocorrelation(&timestamps, &values, u32::MAX),
+        compute_autocorrelation(&timestamps, &values, u32::MAX, false, false, 0.0, true),
         Err(SeriesError::LagTooLarge {
             max_lag: u32::MAX,
             max_allowed: 7
         })
     );
     assert_eq!(
-        compute_partial_autocorrelation(&timestamps, &values, u32::MAX),
+        compute_partial_autocorrelation(&timestamps, &values, u32::MAX, "ywadjusted", 0.0),
         Err(SeriesError::LagTooLarge {
             max_lag: u32::MAX,
             max_allowed: 4
@@ -2828,18 +3222,20 @@ fn exported_wrappers_delegate_on_valid_native_inputs() {
         upsample_series_linear(&timestamps, &values, 0, 3_000, 1_000, 1_000),
         Ok(vec![1.0, 2.0, 3.0])
     );
-    let stats = descriptive_stats_series(&timestamps, &values).unwrap();
+    let stats = descriptive_stats_series(&timestamps, &values, 0, false).unwrap();
     assert_eq!(stats.len(), 8);
     assert_eq!(stats[0], 8.0);
     assert_eq!(stats[4], 4.5);
     let rolling_std = rolling_std_series(&timestamps, &values, 2_000).unwrap();
     assert_eq!(rolling_std.len(), 8);
     assert_eq!(rolling_std[0], 0.0);
-    let autocorrelation = autocorrelation_series(&timestamps, &values, 2).unwrap();
+    let autocorrelation =
+        autocorrelation_series(&timestamps, &values, 2, false, false, 0.0, true).unwrap();
     assert_eq!(autocorrelation.len(), 3);
     assert_eq!(autocorrelation[0], 1.0);
     assert_eq!(
-        partial_autocorrelation_series(&timestamps, &values, 2).map(|pacf| pacf.len()),
+        partial_autocorrelation_series(&timestamps, &values, 2, "ywadjusted", 0.0)
+            .map(|pacf| pacf.len()),
         Ok(3)
     );
     // ADF needs a non-perfect-fit series (the literal series from
@@ -3035,7 +3431,13 @@ fn pacf_rejects_singular_perfectly_alternating_series() {
     // the lag-2 recursion would divide by it.
     let timestamps: Vec<i64> = (0..6).map(|i| i * 1_000).collect();
     assert_eq!(
-        compute_partial_autocorrelation(&timestamps, &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0], 2),
+        compute_partial_autocorrelation(
+            &timestamps,
+            &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+            2,
+            "ywadjusted",
+            0.0
+        ),
         Err(SeriesError::SingularDesign)
     );
 }

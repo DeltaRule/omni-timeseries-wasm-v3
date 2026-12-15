@@ -1529,7 +1529,7 @@ export function runAnalysisBundle(
     ),
     descriptive:
       reuse?.descriptive ??
-      attempt(() => [...wasm.descriptive_stats_series(timestamps, values)]),
+      attempt(() => [...wasm.descriptive_stats_series(timestamps, values, 0, false)]),
     adf: adfSection,
     frequency:
       frequencyOutcome.status === "ok"
@@ -1545,7 +1545,7 @@ export function runAnalysisBundle(
       regularGridOutcome.status === "ok" ? regularGridOutcome.value.zone : null,
     fft: attempt(() => [...wasm.dominant_fft_series(timestamps, values)]),
     acf: attempt(() =>
-      [...wasm.autocorrelation_series(timestamps, values, Math.min(20, Math.max(0, n - 1)))],
+      [...wasm.autocorrelation_series(timestamps, values, Math.min(20, Math.max(0, n - 1)), false, false, 0, true)],
     ),
     pacf: attempt(() =>
       [
@@ -1553,6 +1553,8 @@ export function runAnalysisBundle(
           timestamps,
           values,
           Math.min(20, Math.floor(n / 2)),
+          "ywadjusted",
+          0,
         ),
       ],
     ),

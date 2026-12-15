@@ -107,10 +107,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (missing-data precedence fix; regions unchanged) | 5422 / 5866 | 92.43% | 444 |
 | Recorded baseline (count-window/EWMA rolling increment) | 5816 / 6286 | 92.52% | 470 |
 | Recorded baseline (EWMA-std West recurrence + count-window plan fix) | 5817 / 6292 | 92.45% | 475 |
+| Recorded baseline (sample/bias-corrected stats, ACF/PACF variants + bands increment, §10.8) | 6127 / 6631 | 92.40% | 504 |
 
-Whole production files at the current (EWMA-std West
-recurrence + count-window plan fix) baseline: 6110 / 6234 lines
-(98.01%; whole-file regions 7401 / 7925, 93.39%). The earlier totals in the run tables above
+Whole production files at the current (§10.8 statistics/ACF/PACF
+variants) baseline: 6347 / 6476 lines
+(98.01%; whole-file regions 7711 / 8264, 93.31%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -196,7 +197,27 @@ wrappers shift by +7 (documentation edits in `src/ffi.rs`);
 140 → 143) shifted by documentation only. No other file's
 triaged line or region changed coverage status.
 
-## Remaining uncovered non-test lines (75 lines, baseline ranges)
+### Sample/bias-corrected statistics, ACF/PACF variants re-record
+
+Adding the §10.8 explicit options (`ddof`/`bias_corrected`
+descriptive variants, ACF `adjusted`/`fft` and Bartlett/white
+confidence bands, PACF `ywadjusted`/`ld`/`ols` methods with bands,
+the `normal_ppf` quantile, and the three new error variants) grew
+the non-test total by 242 lines (5357 -> 5599; covered 5282 ->
+5519) and 339 regions (6292 -> 6631; covered 5817 -> 6127).
+Uncovered lines went 75 -> 80: the shifted defensive spans in
+`src/stats.rs`/`src/validation.rs`/`src/error.rs` reappear at
+their new homes (columns unchanged), and the only genuinely new
+uncovered lines are the PACF-`ols` design-entry cap guard
+(`src/stats.rs:859-862`) and the `normal_ppf` pdf-underflow break
+(`src/special_functions.rs:152`) triaged above; the new error
+variants' Display/code arms are covered natively by the
+boundary-message tests. Uncovered regions went 475 -> 504, the
+growth in `src/stats.rs` (the new options' `finite_checked`
+propagation edges, conversion edges, and the OLS QR call sites).
+No previously triaged line changed coverage status.
+
+## Remaining uncovered non-test lines (80 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
 once, rendered as `source:start` / `source:start-end`. Categories:
@@ -210,19 +231,19 @@ or panic).
 
 | Lines | Code | Why it stays uncovered |
 | --- | --- | --- |
-| src/error.rs:705-707 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
+| src/error.rs:732-734 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
 | src/multiseries.rs:450 | `assemble_rows` entry-count conversion | Defensive `?` edge: `rows`/`series` counts come from in-memory slices, so the `usize -> u128` conversions cannot fail on any target this crate builds for. |
 | src/multiseries.rs:615-617 | off-lattice pooled timestamp guard in `compute_aligned_onto_inferred_grid` | Defensive guard retained for exhaustiveness: the inferred lattice is built from the pooled axis itself (every pooled step is a multiple of the evidenced lattice step), so every pooled timestamp lies on the generated grid by construction; the check can only fire if the lattice inference ever changes underneath it. |
 | src/missing.rs:225 | `CubicSpline::new` interval-loop closing brace | Region artifact: `windows(2)` yields only full 2-slices (same guard family as the timestamp loops above), so the pattern-failure edge attributed to the brace can never be taken. |
 | src/missing.rs:595 | dense-interpolate bracketing `ZeroDuration` | Defensive guard: observed timestamps are strictly increasing after validation, so every bracketing gap is `> 0` (same guard as `src/resampling.rs:429`). |
 | src/missing.rs:729 | grid-upsample bracketing `ZeroDuration` | Same defensive guard over the observed (NaN-dropped) strictly increasing axis. |
 | src/missing.rs:752 | grid-upsample post-evaluation finite check | Defensive safety net: every evaluation arm is finite-checked inside the evaluator (weighted linear / cubic) or returns a validated finite observed value (steps, nearest, exact points), so the check can only fire if an evaluator ever changes underneath it. |
-| src/validation.rs:266, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
-| src/stats.rs:203 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
-| src/stats.rs:970 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
+| src/validation.rs:323, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
+| src/stats.rs:260 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
+| src/stats.rs:1284 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
 | src/features.rs:839, src/features.rs:853 | `collect()?` in mutual-information scaling | `?` error edges: the divisor is the column's/target's *own* population std (from shifted/scaled moments), so each quotient is bounded by the sample count's scale, not the data magnitude. |
 | src/features.rs:861 | `finite_checked(…)?` MI target mean-abs | `?` error edge: sum of the bounded scaled-target magnitudes above over `rows` samples; overflow would need an infeasible sample count. |
-| src/validation.rs:339 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
+| src/validation.rs:396 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
 | src/resampling.rs:67 | `aggregate_slice` count-as-`f64` check | A real slice's length is always far below `f64::MAX`, so the cast count is always finite. |
 | src/calendar.rs:467, src/calendar.rs:473 | `parse_iso_time` hours/minutes `get(...).ok_or_else` slice edges | Slice-boundary guards retained after the length/`:` shape checks at the top of `parse_iso_time`: the hours field begins at a validated ASCII-digit boundary, and the minutes field can only fail to slice when a multi-byte character straddles its end boundary. Malformed-digit inputs (covered) fail in `parse_ascii_int` instead. |
 | src/calendar.rs:510 | fraction `get(...).ok_or_else` slice edge | The fraction scan advances only over ASCII digits, so both bounds are char boundaries inside the string; the guard is retained for shape completeness. |
@@ -232,21 +253,23 @@ or panic).
 | src/calendar.rs:1076 | `fixed_label` post-loop fallback | The unit list ends with 1 ms, which divides every step, so the loop always returns; the fallback is retained for exhaustiveness. |
 | src/calendar.rs:1441 | inferred-grid interpolate `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0` (same guard as `src/resampling.rs:429`). |
 | src/calendar.rs:1460, src/calendar.rs:1467 | inferred-grid interpolate non-finite checks | Interpolation is the §8.2 weighted convex combination of two finite validated values (finite-checked here), and exact-sample/flat-segment returns are validated finite values directly (same guards as `src/resampling.rs:448`/`:455`). |
-| src/stats.rs:155-160, src/stats.rs:163 | `compute_population_moments` zero/non-finite `m2` | Positive scale means some `|u| = 1`, so the centred slice cannot be identically zero (already commented in code); `m2` arrives via `finite_checked` as a sum of squares over a positive count. |
+| src/stats.rs:190-195, src/stats.rs:198 | `compute_moments` zero/non-finite `m2` | Positive scale means some `|u| = 1`, so the centred slice cannot be identically zero (already commented in code); `m2` arrives via `finite_checked` as a sum of squares over a positive count. |
 | src/resampling.rs:429 | upsample `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0`. |
 | src/resampling.rs:448, src/resampling.rs:455 | upsample interpolation non-finite checks | Interpolation is a convex combination (weights in `[0, 1]`) of two finite validated values, hence finite; the equal-values arm returns a validated finite value directly. |
-| src/stats.rs:452, src/stats.rs:455 | ACF denominator zero/non-finite | `centred_scaled_values` already errors `ZeroVariance` for constant series before these lines; centred entries lie in `[−2, 2]`, so the sums are `≤ 4n`, finite and (non-constant ⇒ not all zero) positive. |
-| src/stats.rs:530, src/stats.rs:533 | PACF `gamma0` zero/non-finite | Same upstream `ZeroVariance` rejection and bounded centred entries as the ACF row above. |
+| src/stats.rs:635, src/stats.rs:638 | ACF denominator zero/non-finite | `centred_scaled_values` already errors `ZeroVariance` for constant series before these lines; centred entries lie in `[−2, 2]`, so the sums are `≤ 4n`, finite and (non-constant ⇒ not all zero) positive. |
+| src/stats.rs:779, src/stats.rs:782 | PACF `gamma0` zero/non-finite | Same upstream `ZeroVariance` rejection and bounded centred entries as the ACF row above. |
+| src/stats.rs:859-862 | PACF `"ols"` per-lag design-entry cap (`DesignTooLarge`) | Budget guard checked from shape counts before any OLS design is allocated (contract §10.8): the golden/unit shapes (max lag <= n/2 on the fixture series) keep every per-lag design far below `MAX_DESIGN_ENTRIES`, so the cap is retained as the pre-allocation bound for oversized shapes, like the ADF/AR design caps. |
+| src/special_functions.rs:152 | `normal_ppf` Newton `pdf == 0` break | Defensive guard: the pdf underflows only for |z| beyond about 38, unreachable for the band caller's `p = 1 - alpha/2` from a validated `0 < alpha < 1` at ordinary magnitudes; at the subnormal-alpha extreme `p` rounds to 1, `normal_ppf` returns a non-finite value, and the caller's `finite_checked` rejects it — the break only prevents a division by zero inside the refinement. |
 | src/special_functions.rs:52, src/special_functions.rs:56 | Lentz continued-fraction `tiny` guards (`gamma_q_half`) | Standard Numerical Recipes safeguard, retained for the general algorithm. Scan evidence: replaying the identical recurrence over 100,000 sampled `x ≥ 1.5` never produced `|d| < 1e-300` or `|c| < 1e-300` (minima ≈ 3.75 and 4.0, both at the first iteration); for `a = ½`, `b` only grows. Unreachable in practice. |
-| src/stats.rs:626 | QR subcolumn `norm_sq` non-finite | Original columns are finite-checked in the pre-pass; Householder rotations are orthogonal (norm-preserving), so subcolumn energy stays finite. |
-| src/stats.rs:644 | QR `reflector_sq == 0` | `reflector[0] = x₀ ± ‖x‖` has magnitude `|x₀| + ‖x‖ > 0` because the norm was just checked `> 0`. |
-| src/stats.rs:663, src/stats.rs:666 | QR pivot non-finite / zero | `|pivot|` equals the subcolumn norm, already checked finite and `> 1e-12 ×` the original column norm in this sweep iteration. |
-| src/stats.rs:690 | QR `xtx_inv_00 ≤ 0` | `inv_row[0] = 1/R₀₀` is `finite_checked` and non-zero; its square underflowing to 0 needs `|R₀₀| ≳ 1e154`, which the pre-pass column-norm check would already have rejected as non-finite. |
-| src/stats.rs:697 | QR SSR non-finite | Tail (residual) energy is bounded by the response energy (orthogonal transforms preserve total energy), which is finite-checked in the pre-pass. |
-| src/stats.rs:833 | ADF `sigma_sq == 0` | With `reject_perfect_fit`, QR returns `ZeroResidualVariance` for an exactly-zero SSR with positive response energy; zero response energy means constant differences (rejected earlier as `ZeroVariance`), and an underflowed-to-zero response gives zero column norms (`SingularDesign` in QR). |
-| src/stats.rs:837, src/stats.rs:840 | ADF standard-error zero / non-finite | Both factors (`sigma_sq`, `xtx_inv_00`) are positive and finite-checked upstream; these are the finite-output guards on the t-statistic for mixed-extreme scales no validated series in the sweep reaches. |
-| src/stats.rs:954 | seasonal phase count `== 0` | `n ≥ 2·period` (checked) gives `trend_count ≥ period` consecutive trend indices (even: `n − period ≥ period`; odd: `n − period + 1 > period`), covering every phase at least once. |
-| src/stats.rs:963 | seasonal `phase_mean == 0` (multiplicative) | Phases are means of positive ratios `value/trend`; in each trend window the largest value detrends to `≥ ~1` (weights are non-negative and sum to 1, trend finite-checked), so some phase is positive and all phases are `≥ 0`, hence the mean is `> 0`. |
+| src/stats.rs:940 | QR subcolumn `norm_sq` non-finite | Original columns are finite-checked in the pre-pass; Householder rotations are orthogonal (norm-preserving), so subcolumn energy stays finite. |
+| src/stats.rs:958 | QR `reflector_sq == 0` | `reflector[0] = x₀ ± ‖x‖` has magnitude `|x₀| + ‖x‖ > 0` because the norm was just checked `> 0`. |
+| src/stats.rs:977, src/stats.rs:980 | QR pivot non-finite / zero | `|pivot|` equals the subcolumn norm, already checked finite and `> 1e-12 ×` the original column norm in this sweep iteration. |
+| src/stats.rs:1004 | QR `xtx_inv_00 ≤ 0` | `inv_row[0] = 1/R₀₀` is `finite_checked` and non-zero; its square underflowing to 0 needs `|R₀₀| ≳ 1e154`, which the pre-pass column-norm check would already have rejected as non-finite. |
+| src/stats.rs:1011 | QR SSR non-finite | Tail (residual) energy is bounded by the response energy (orthogonal transforms preserve total energy), which is finite-checked in the pre-pass. |
+| src/stats.rs:1147 | ADF `sigma_sq == 0` | With `reject_perfect_fit`, QR returns `ZeroResidualVariance` for an exactly-zero SSR with positive response energy; zero response energy means constant differences (rejected earlier as `ZeroVariance`), and an underflowed-to-zero response gives zero column norms (`SingularDesign` in QR). |
+| src/stats.rs:1151, src/stats.rs:1154 | ADF standard-error zero / non-finite | Both factors (`sigma_sq`, `xtx_inv_00`) are positive and finite-checked upstream; these are the finite-output guards on the t-statistic for mixed-extreme scales no validated series in the sweep reaches. |
+| src/stats.rs:1268 | seasonal phase count `== 0` | `n ≥ 2·period` (checked) gives `trend_count ≥ period` consecutive trend indices (even: `n − period ≥ period`; odd: `n − period + 1 > period`), covering every phase at least once. |
+| src/stats.rs:1277 | seasonal `phase_mean == 0` (multiplicative) | Phases are means of positive ratios `value/trend`; in each trend window the largest value detrends to `≥ ~1` (weights are non-negative and sum to 1, trend finite-checked), so some phase is positive and all phases are `≥ 0`, hence the mean is `> 0`. |
 | src/features.rs:198, src/features.rs:201, src/features.rs:210 | rolling-window std/autocorrelation denominator & `m2` | Positive scale ⇒ some centred value is non-zero (already commented in code); centred entries lie in `[−2, 2]`, so the denominator is finite, and `m2` is its `finite_checked` quotient by a positive count. |
 | src/features.rs:256 | rolling slope denominator `== 0` | Already commented in code: `≥ 2` distinct (validated) timestamps give non-zero centred offsets. |
 | src/features.rs:668, src/features.rs:671 | Pearson correlation zero/non-finite sums | `centred_scaled_values` errors `ZeroVariance` on a constant slice before the sums; centred entries in `[−2, 2]` keep `sxx/syy/sxy` finite. |
@@ -258,7 +281,7 @@ or panic).
 | src/rolling.rs:464 | `compute_ewma_std` adjust=true denominator guard | Defensive guard: `D_t = 2 beta W_{t-1} + beta^2 D_{t-1}` is a sum of non-negative terms whose first step is `2 beta > 0` (`0 < alpha < 1` is validated first, so `beta = 1 - alpha > 0` in `f64`), hence `D_t > 0` for every `t >= 1` by construction; retained so no division by zero can occur. |
 | src/rolling.rs:472 | `compute_ewma_std` adjust=false denominator guard | Same defensive guard: `D_t = beta^2 D_{t-1} + 2 alpha beta` is a sum of non-negative terms whose first step is `2 alpha beta > 0` for the validated `0 < alpha < 1`, hence `D_t > 0` for every `t >= 1` by construction. |
 
-## Remaining uncovered non-test regions (475 regions, baseline spans)
+## Remaining uncovered non-test regions (504 regions, baseline spans)
 
 Region spans are rendered `source:start_line:start_col-end_line:end_col`
 (the trailing `#kind` form never occurs in the recorded baseline:
@@ -268,7 +291,7 @@ appears below exactly once. The first region run (before the triage
 tests in this change) found 273 uncovered regions, 225 of them on
 lines the line audit counts as covered; four of those `?` edges
 proved reachable through the internal layer and are now covered by
-native tests (`src/stats.rs:270`, raw-sum overflow in
+native tests (`src/stats.rs:334`, raw-sum overflow in
 `compute_descriptive_stats`; `src/forecast.rs:363` and
 `src/forecast.rs:381`, `ses_run` on an empty slice; and
 `src/forecast.rs:679`, second-period mean overflow in
@@ -295,25 +318,25 @@ its import block; the missing-data increment shifted lines after
 lines at and after the EWMA wrappers by +7; the tokens below are
 the current line numbers.)
 
-  src/error.rs:705:1-705:57, src/error.rs:706:5-706:49, src/error.rs:707:1-707:2
+  src/error.rs:732:1-732:57, src/error.rs:733:5-733:49, src/error.rs:734:1-734:2
 
-  src/ffi.rs:77:78-77:79, src/ffi.rs:78:64-78:65, src/ffi.rs:130:86-130:87,
-  src/ffi.rs:131:38-131:49, src/ffi.rs:131:50-131:88, src/ffi.rs:167:89-167:90,
-  src/ffi.rs:168:38-168:49, src/ffi.rs:168:50-168:88, src/ffi.rs:238:26-238:27,
-  src/ffi.rs:277:26-277:27, src/ffi.rs:393:26-393:27, src/ffi.rs:421:86-421:87,
-  src/ffi.rs:549:30-549:31, src/ffi.rs:594:30-594:31, src/ffi.rs:878:84-878:85,
-  src/ffi.rs:926:93-926:94, src/ffi.rs:968:30-968:31, src/ffi.rs:1000:30-1000:31,
-  src/ffi.rs:1029:92-1029:93, src/ffi.rs:1065:30-1065:31, src/ffi.rs:1098:97-1098:98,
-  src/ffi.rs:1267:26-1267:27, src/ffi.rs:1299:94-1299:95, src/ffi.rs:1331:88-1331:89,
-  src/ffi.rs:1360:96-1360:97, src/ffi.rs:1403:26-1403:27, src/ffi.rs:1443:26-1443:27,
-  src/ffi.rs:1484:26-1484:27
+  src/ffi.rs:77:78-77:79, src/ffi.rs:78:64-78:65, src/ffi.rs:130:86-130:87
+  src/ffi.rs:131:38-131:49, src/ffi.rs:131:50-131:88, src/ffi.rs:167:89-167:90
+  src/ffi.rs:168:38-168:49, src/ffi.rs:168:50-168:88, src/ffi.rs:238:26-238:27
+  src/ffi.rs:277:26-277:27, src/ffi.rs:393:26-393:27, src/ffi.rs:433:30-433:31
+  src/ffi.rs:609:30-609:31, src/ffi.rs:654:30-654:31, src/ffi.rs:938:84-938:85
+  src/ffi.rs:986:93-986:94, src/ffi.rs:1028:30-1028:31, src/ffi.rs:1060:30-1060:31
+  src/ffi.rs:1089:92-1089:93, src/ffi.rs:1125:30-1125:31, src/ffi.rs:1158:97-1158:98
+  src/ffi.rs:1327:26-1327:27, src/ffi.rs:1359:94-1359:95, src/ffi.rs:1391:88-1391:89
+  src/ffi.rs:1420:96-1420:97, src/ffi.rs:1463:26-1463:27, src/ffi.rs:1503:26-1503:27
+  src/ffi.rs:1544:26-1544:27
 
 ### Regions on already-uncovered guard lines
 
-49 regions start on a line already in the 73-line table above and
+51 regions start on a line already in the 80-line table above and
 stay uncovered for the same reason as that line (a defensive
 `return Err(...)` guard, a region artifact at a closing brace, the
-zero-variance `PopulationMoments` return at `src/stats.rs:155`,
+zero-variance `PopulationMoments` return at `src/stats.rs:190`,
 the Lentz `tiny` assignments, or the `collect()?`/`})?` edges whose
 lines are already triaged there):
 
@@ -333,24 +356,24 @@ lines are already triaged there):
 
   src/special_functions.rs:52:17-52:25, src/special_functions.rs:56:17-56:25
 
-  src/stats.rs:155:9-160:11, src/stats.rs:156:18-156:21,
-  src/stats.rs:157:19-157:22, src/stats.rs:163:9-163:49,
-  src/stats.rs:203:52-203:53, src/stats.rs:452:9-452:46,
-  src/stats.rs:455:9-455:49, src/stats.rs:530:9-530:46,
-  src/stats.rs:533:9-533:49, src/stats.rs:626:17-626:57,
-  src/stats.rs:644:13-644:52, src/stats.rs:663:13-663:53,
-  src/stats.rs:666:13-666:52, src/stats.rs:690:9-690:48,
-  src/stats.rs:697:13-697:53, src/stats.rs:833:9-833:54,
-  src/stats.rs:837:9-837:54, src/stats.rs:840:9-840:49,
-  src/stats.rs:954:13-954:49, src/stats.rs:963:9-963:45,
-  src/stats.rs:970:11-970:12
+  src/stats.rs:190:9-195:11, src/stats.rs:191:18-191:21,
+  src/stats.rs:192:19-192:22, src/stats.rs:198:9-198:49,
+  src/stats.rs:260:52-260:53, src/stats.rs:635:9-635:46,
+  src/stats.rs:638:9-638:49, src/stats.rs:779:9-779:46,
+  src/stats.rs:782:9-782:49, src/stats.rs:940:17-940:57,
+  src/stats.rs:958:13-958:52, src/stats.rs:977:13-977:53,
+  src/stats.rs:980:13-980:52, src/stats.rs:1004:9-1004:48,
+  src/stats.rs:1011:13-1011:53, src/stats.rs:1147:9-1147:54,
+  src/stats.rs:1151:9-1151:54, src/stats.rs:1154:9-1154:49,
+  src/stats.rs:1268:13-1268:49, src/stats.rs:1277:9-1277:45,
+  src/stats.rs:1284:11-1284:12
 
-  src/validation.rs:266:9-266:10, src/validation.rs:339:9-339:49
+  src/validation.rs:323:9-323:10, src/validation.rs:396:9-396:49
 
   src/missing.rs:225:13-225:14, src/missing.rs:595:13-595:50, src/missing.rs:729:21-729:58,
-  src/missing.rs:752:13-752:53
+  src/missing.rs:752:13-752:53, src/stats.rs:859:13-862:15, src/special_functions.rs:152:13-152:18
 
-### `finite_checked(...)?` error edges on covered lines (90)
+### `finite_checked(...)?` error edges on covered lines (108)
 
 The single-character `?` region of each `finite_checked(...)` call:
 taking it requires that call's argument to be non-finite. The
@@ -395,26 +418,26 @@ claimed proven for every site; `--compare` flags any new one.
   src/forecast.rs:1065:68-1065:69, src/forecast.rs:1067:65-1067:66,
   src/forecast.rs:1080:80-1080:81, src/forecast.rs:1080:82-1080:83
 
-  src/special_functions.rs:185:84-185:85
+  src/special_functions.rs:265:84-265:85
 
-  src/stats.rs:140:73-140:74, src/stats.rs:149:44-149:45,
-  src/stats.rs:150:44-150:45, src/stats.rs:151:44-151:45,
-  src/stats.rs:165:48-165:49, src/stats.rs:167:53-167:54,
-  src/stats.rs:168:63-168:64, src/stats.rs:199:73-199:74,
-  src/stats.rs:300:38-300:39, src/stats.rs:337:78-337:79,
-  src/stats.rs:345:33-345:34, src/stats.rs:346:43-346:44,
-  src/stats.rs:460:60-460:61, src/stats.rs:526:49-526:50,
-  src/stats.rs:539:64-539:65, src/stats.rs:555:55-555:56,
-  src/stats.rs:564:66-564:67, src/stats.rs:568:64-568:65,
-  src/stats.rs:676:66-676:67, src/stats.rs:686:77-686:78,
-  src/stats.rs:688:74-688:75, src/stats.rs:821:62-821:63,
-  src/stats.rs:821:64-821:65, src/stats.rs:843:59-843:60,
-  src/stats.rs:845:72-845:73, src/stats.rs:932:39-932:40,
-  src/stats.rs:943:56-943:57, src/stats.rs:945:56-945:57,
-  src/stats.rs:961:86-961:87, src/stats.rs:981:73-981:74,
-  src/stats.rs:983:73-983:74
+  src/stats.rs:175:73-175:74, src/stats.rs:184:44-184:45,
+  src/stats.rs:185:44-185:45, src/stats.rs:186:44-186:45,
+  src/stats.rs:390:48-390:49,
+  src/stats.rs:256:73-256:74,
+  src/stats.rs:364:38-364:39, src/stats.rs:401:78-401:79,
+  src/stats.rs:409:33-409:34, src/stats.rs:410:43-410:44,
+  src/stats.rs:775:49-775:50,
+  src/stats.rs:788:64-788:65, src/stats.rs:804:55-804:56,
+  src/stats.rs:813:66-813:67, src/stats.rs:817:64-817:65,
+  src/stats.rs:990:66-990:67, src/stats.rs:1000:77-1000:78,
+  src/stats.rs:1002:74-1002:75, src/stats.rs:524:62-524:63,
+  src/stats.rs:1135:64-1135:65, src/stats.rs:1157:59-1157:60,
+  src/stats.rs:1159:72-1159:73, src/stats.rs:1131:39-1131:40,
+  src/stats.rs:1257:56-1257:57, src/stats.rs:1259:56-1259:57,
+  src/stats.rs:1275:86-1275:87, src/stats.rs:1295:73-1295:74,
+  src/stats.rs:1297:73-1297:74, src/stats.rs:206:70-206:71, src/stats.rs:207:54-207:55, src/stats.rs:209:57-209:58, src/stats.rs:210:67-210:68, src/stats.rs:217:88-217:89, src/stats.rs:218:49-218:50, src/stats.rs:222:93-222:94, src/stats.rs:516:58-516:59, src/stats.rs:528:61-528:62, src/stats.rs:529:52-529:53, src/stats.rs:530:52-530:53, src/stats.rs:554:58-554:59, src/stats.rs:555:52-555:53, src/stats.rs:563:58-563:59, src/stats.rs:564:58-564:59, src/stats.rs:651:76-651:77, src/stats.rs:653:52-653:53, src/stats.rs:877:68-877:69, src/stats.rs:879:65-879:66, src/stats.rs:1135:62-1135:63, src/stats.rs:1246:39-1246:40
 
-### Conversion/index `?` edges on covered lines (68)
+### Conversion/index `?` edges on covered lines (72)
 
 `ok_or(...)`, `try_from`, `checked_shl`/`checked_add`/
 `checked_sub` and `checked_feature_entries` `?` regions: taking one
@@ -454,20 +477,20 @@ would require violating those preceding validated bounds.
   src/resampling.rs:422:60-422:61, src/resampling.rs:425:60-425:61,
   src/resampling.rs:426:81-426:82
 
-  src/stats.rs:93:63-93:64, src/stats.rs:240:52-240:53,
-  src/stats.rs:326:48-326:49, src/stats.rs:329:74-329:75,
-  src/stats.rs:432:84-432:85, src/stats.rs:440:91-440:92,
-  src/stats.rs:450:75-450:76, src/stats.rs:490:84-490:85,
-  src/stats.rs:498:91-498:92, src/stats.rs:528:71-528:72,
-  src/stats.rs:538:70-538:71, src/stats.rs:546:75-546:76,
-  src/stats.rs:551:56-551:57, src/stats.rs:552:86-552:87,
-  src/stats.rs:560:56-560:57, src/stats.rs:563:56-563:57,
-  src/stats.rs:741:84-741:85, src/stats.rs:748:91-748:92,
-  src/stats.rs:842:69-842:70, src/stats.rs:888:92-888:93
+  src/stats.rs:99:63-99:64, src/stats.rs:297:52-297:53,
+  src/stats.rs:393:74-393:75,
+  src/stats.rs:608:84-608:85, src/stats.rs:622:91-622:92,
+  src/stats.rs:633:75-633:76, src/stats.rs:658:84-658:85,
+  src/stats.rs:729:91-729:92, src/stats.rs:720:71-720:72,
+  src/stats.rs:532:70-532:71, src/stats.rs:795:75-795:76,
+  src/stats.rs:800:56-800:57, src/stats.rs:801:86-801:87,
+  src/stats.rs:809:56-809:57, src/stats.rs:812:56-812:57,
+  src/stats.rs:715:84-715:85, src/stats.rs:1062:91-1062:92,
+  src/stats.rs:1156:69-1156:70, src/stats.rs:1202:92-1202:93
 
-  src/validation.rs:354:62-354:63, src/validation.rs:369:62-369:63
+  src/validation.rs:411:62-411:63, src/validation.rs:426:62-426:63, src/stats.rs:777:71-777:72, src/stats.rs:787:70-787:71, src/stats.rs:865:76-865:77, src/stats.rs:882:71-882:72, src/stats.rs:1055:84-1055:85
 
-### Callee-propagation `?` edges on covered lines (43)
+### Callee-propagation `?` edges on covered lines (48)
 
 `?` regions whose arm runs only when the callee returns `Err` at
 that site (multi-line calls render at their closing `?`). The
@@ -504,14 +527,14 @@ four covered by the triage tests above.
   src/resampling.rs:332:59-332:60, src/resampling.rs:333:55-333:56,
   src/resampling.rs:401:48-401:49
 
-  src/stats.rs:246:86-246:87, src/stats.rs:274:31-274:32,
-  src/stats.rs:275:31-275:32, src/stats.rs:276:47-276:48,
-  src/stats.rs:335:35-335:36, src/stats.rs:340:34-340:35,
-  src/stats.rs:449:56-449:57, src/stats.rs:514:6-514:7,
-  src/stats.rs:516:56-516:57, src/stats.rs:758:25-758:26,
-  src/stats.rs:758:47-758:48, src/stats.rs:766:11-766:12,
-  src/stats.rs:797:38-797:39, src/stats.rs:810:37-810:38,
-  src/stats.rs:817:39-817:40, src/stats.rs:847:57-847:58
+  src/stats.rs:303:86-303:87, src/stats.rs:338:31-338:32,
+  src/stats.rs:339:31-339:32, src/stats.rs:340:47-340:48,
+  src/stats.rs:399:35-399:36, src/stats.rs:404:34-404:35,
+  src/stats.rs:632:56-632:57, src/stats.rs:763:6-763:7,
+  src/stats.rs:765:56-765:57, src/stats.rs:837:25-837:26,
+  src/stats.rs:837:47-837:48, src/stats.rs:1080:11-1080:12,
+  src/stats.rs:526:38-526:39, src/stats.rs:1124:37-1124:38,
+  src/stats.rs:883:39-883:40, src/stats.rs:1161:57-1161:58, src/stats.rs:613:88-613:89, src/stats.rs:737:67-737:68, src/stats.rs:1072:25-1072:26, src/stats.rs:1072:47-1072:48, src/stats.rs:1111:38-1111:39
 
 ### Calendar (`src/calendar.rs`) regions (84 at that baseline; +11 multi-series helper edges below)
 

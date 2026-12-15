@@ -452,8 +452,12 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `rolling_mean`, `downsample` (with `expected_bucket_starts_ms`),
   `upsample_linear` (with `expected_grid_ms`),
   `descriptive_stats` (expected object
-  `count/sum/min/max/mean/std/skew/kurtosis_excess`), `rolling_std`
-  (with `window_ms`), `acf`/`pacf` (with `nlags`), `adf` (with
+  `count/sum/min/max/mean/std/skew/kurtosis_excess`; §10.8 variant
+  cases add `ddof`/`bias_corrected`, absent = defaults), `rolling_std`
+  (with `window_ms`), `acf`/`pacf` (with `nlags`; §10.8 variant cases
+  add `adjusted`/`fft`/`alpha`/`bartlett_confint` resp.
+  `method`/`alpha`, absent = defaults, banded cases recording the
+  flat `[values, lower, upper]` expected layout), `adf` (with
   `maxlag`/`regression`; expected object
   `statistic/p_value/critical_1pct/critical_5pct/critical_10pct/n_observations`),
   `seasonal_decompose` (with `period`/`model`; expected object
@@ -568,9 +572,10 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   documented criterion/tie-break rule.
 - Pytest recomputation (independent paths, analytics): pandas
   `rolling(...).std(ddof=0)`; SciPy `stats.skew`/`kurtosis`; and
-  statsmodels itself — `acf` (FFT path, against the generator's
-  direct formula), `pacf` (default `ywadjusted` Yule-Walker solver,
-  against the generator's Levinson-Durbin recursion), `adfuller`,
+  statsmodels itself — `acf`/`pacf` under each case's §10.8 options
+  (base cases: FFT-path/direct `acf(adjusted=False)` and default
+  `ywadjusted` PACF against the generator's direct formulas),
+  `adfuller`,
   and `seasonal_decompose` (whose NaN trend/resid edges are sliced
   to the contract's valid indices before comparison).
 - Pytest recomputation (independent paths, features): column-sliced

@@ -547,7 +547,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       summary: "Population moments over the cleaned series.",
       details: labelledDetails(
         ["count", "sum", "min", "max", "mean", "std", "skew", "kurtosis excess"],
-        [...ctx.wasm.descriptive_stats_series(ctx.timestamps, ctx.values)],
+        [...ctx.wasm.descriptive_stats_series(ctx.timestamps, ctx.values, 0, false)],
       ),
     }),
   },
@@ -578,7 +578,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
           `ACF needs at least 2 samples for a lag-1 value (got n=${ctx.values.length})`,
         );
       }
-      const acf = [...ctx.wasm.autocorrelation_series(ctx.timestamps, ctx.values, maxLag)];
+      const acf = [...ctx.wasm.autocorrelation_series(ctx.timestamps, ctx.values, maxLag, false, false, 0, true)];
       if (acf[1] === undefined) {
         throw new Error(
           `ACF returned no lag-1 value for n=${ctx.values.length} (maxLag=${maxLag})`,
@@ -603,7 +603,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
           `PACF needs at least 2 samples for a lag-1 value (got n=${ctx.values.length})`,
         );
       }
-      const pacf = [...ctx.wasm.partial_autocorrelation_series(ctx.timestamps, ctx.values, maxLag)];
+      const pacf = [...ctx.wasm.partial_autocorrelation_series(ctx.timestamps, ctx.values, maxLag, "ywadjusted", 0)];
       if (pacf[1] === undefined) {
         throw new Error(
           `PACF returned no lag-1 value for n=${ctx.values.length} (maxLag=${maxLag})`,

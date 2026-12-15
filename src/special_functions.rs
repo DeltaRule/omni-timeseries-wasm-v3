@@ -80,6 +80,86 @@ pub(crate) fn normal_cdf(z: f64) -> f64 {
     }
 }
 
+/// Standard normal quantile `Phi^{-1}(p)` for `0 < p < 1` (the
+/// `scipy.stats.norm.ppf` / statsmodels `norm.ppf` inverse behind the
+/// ACF/PACF confidence bands).
+///
+/// `Acklam`'s rational approximation (absolute error about 1e-9)
+/// followed by Newton refinement against [`normal_cdf`] brings the
+/// result to near machine precision over the probability range the
+/// confidence-band caller can supply (`p = 1 - alpha / 2` with
+/// `0 < alpha < 1`, refined for general `p` here too). Callers
+/// guarantee the domain; out-of-domain inputs return NaN from the
+/// refinement arithmetic and are rejected by the caller's
+/// finite check.
+#[allow(
+    clippy::float_cmp,
+    reason = "exact zero check on the Newton pdf: a zero pdf means the correction would divide by zero, so refinement stops"
+)]
+pub(crate) fn normal_ppf(p: f64) -> f64 {
+    // Acklam's coefficients: central rational in (p - 1/2)^2, tail
+    // rational in sqrt(-2 ln p) (mirrored for the upper tail).
+    const A: [f64; 6] = [
+        -3.969_683_028_665_376e+01,
+        2.209_460_984_245_205e+02,
+        -2.759_285_984_469_534e+02,
+        1.383_577_518_672_69e2,
+        -3.066_479_806_614_716e+01,
+        2.506_628_277_459_239e+00,
+    ];
+    const B: [f64; 5] = [
+        -5.447_609_879_822_406e+01,
+        1.615_858_368_580_409e+02,
+        -1.556_989_798_598_866e+02,
+        6.680_131_188_771_972e+01,
+        -1.328_068_155_288_572e+01,
+    ];
+    const C: [f64; 6] = [
+        -7.784_894_002_430_293e-03,
+        -3.223_964_580_411_365e-01,
+        -2.400_758_277_161_838e+00,
+        -2.549_732_539_343_734e+00,
+        4.374_664_141_464_968e+00,
+        2.938_163_982_698_783e+00,
+    ];
+    const D: [f64; 4] = [
+        7.784_695_709_041_462e-03,
+        3.224_671_290_700_398e-01,
+        2.445_134_137_142_996e+00,
+        3.754_408_661_907_416e+00,
+    ];
+    const P_LOW: f64 = 0.024_25;
+    let mut z = if p < P_LOW {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= 1.0 - P_LOW {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    };
+    // Newton refinement against the exact CDF above: two steps are
+    // ample from Acklam's starting point (the iterates stop early
+    // once the correction is at rounding level).
+    for _ in 0..3 {
+        let pdf = (-0.5 * z * z).exp() / (2.0 * core::f64::consts::PI).sqrt();
+        if pdf == 0.0 || !pdf.is_finite() {
+            break;
+        }
+        let correction = (normal_cdf(z) - p) / pdf;
+        z -= correction;
+        if correction.abs() <= 1e-15 * z.abs().max(1.0) {
+            break;
+        }
+    }
+    z
+}
+
 /// `MacKinnon` response-surface tables for one ADF regression type
 /// (`MacKinnon` 1994 p-value surfaces; `MacKinnon` 2010 critical-value
 /// surfaces), as published in statsmodels `tsa/adfvalues.py` for the

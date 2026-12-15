@@ -10,11 +10,11 @@
     {
       "error_cases": 4,
       "export": "autocorrelation_series",
-      "float_comparisons": 43,
-      "max_abs_error": 1.6653345369377348e-15,
-      "max_rel_error": 1.7495285790178677e-15,
+      "float_comparisons": 303,
+      "max_abs_error": 1.7763568394002505e-15,
+      "max_rel_error": 4.383210277668094e-15,
       "operation": "acf",
-      "success_cases": 4
+      "success_cases": 20
     },
     {
       "error_cases": 0,
@@ -91,11 +91,11 @@
     {
       "error_cases": 0,
       "export": "descriptive_stats_series",
-      "float_comparisons": 28,
+      "float_comparisons": 84,
       "max_abs_error": 5.820766091346741e-11,
       "max_rel_error": 2.0771538168213658e-14,
       "operation": "descriptive_stats",
-      "success_cases": 4
+      "success_cases": 12
     },
     {
       "error_cases": 4,
@@ -289,11 +289,11 @@
     {
       "error_cases": 0,
       "export": "partial_autocorrelation_series",
-      "float_comparisons": 43,
+      "float_comparisons": 201,
       "max_abs_error": 2.7768065624655947e-13,
-      "max_rel_error": 1.2356245080697723e-11,
+      "max_rel_error": 1.6990879247508493e-11,
       "operation": "pacf",
-      "success_cases": 4
+      "success_cases": 16
     },
     {
       "error_cases": 0,

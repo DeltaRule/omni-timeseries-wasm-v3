@@ -236,6 +236,63 @@ pub(crate) fn ewma_alpha(mode: EwmaMode, parameter: f64) -> Result<f64, SeriesEr
     Ok(alpha)
 }
 
+/// Partial-autocorrelation estimation method (`&str` at the boundary,
+/// statsmodels `pacf(method=...)` spellings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PacfMethod {
+    /// `"ywadjusted"` (also `""`, the default): Yule-Walker on the
+    /// adjusted (`n - k` denominator) autocovariances. Evaluated by
+    /// the Levinson-Durbin recursion, which solves the same Toeplitz
+    /// systems order by order.
+    YwAdjusted,
+    /// `"ols"`: coefficient on the `k`-th lag in the per-lag OLS
+    /// regression of `x_t` on a constant and lags `1..=k`, each fit on
+    /// its maximal sample `t = k..n-1` (statsmodels' efficient OLS).
+    Ols,
+    /// `"ld"`: Levinson-Durbin recursion on the adjusted
+    /// autocovariances. statsmodels routes this method through
+    /// `acovf(adjusted=True)` plus `levinson_durbin`, i.e. the same
+    /// adjusted autocovariances and recursion as `"ywadjusted"`, so
+    /// the two methods agree to rounding.
+    Ld,
+}
+
+/// Parse the PACF method argument (trimmed, case-sensitive). `""`
+/// selects the `"ywadjusted"` default, preserving the pre-option
+/// behaviour; anything else outside `"ywadjusted"`/`"ols"`/`"ld"` is
+/// an error.
+pub(crate) fn parse_pacf_method(method: &str) -> Result<PacfMethod, SeriesError> {
+    match method.trim() {
+        "" | "ywadjusted" => Ok(PacfMethod::YwAdjusted),
+        "ols" => Ok(PacfMethod::Ols),
+        "ld" => Ok(PacfMethod::Ld),
+        other => Err(SeriesError::UnknownPacfMethod(other.to_owned())),
+    }
+}
+
+/// Parse the ACF/PACF confidence-band significance level `alpha`
+/// (statsmodels `acf(alpha=...)` / `pacf(alpha=...)`).
+///
+/// The flat numeric boundary has no `None`, so `0.0` is the documented
+/// no-bands sentinel (the default) and any finite `0 < alpha < 1`
+/// requests bands at level `1 - alpha`. Everything else — negatives,
+/// `alpha >= 1`, NaN, infinities — is an error rather than a
+/// non-finite band (statsmodels returns inf/NaN bands there).
+pub(crate) fn parse_confint_alpha(alpha: f64) -> Result<Option<f64>, SeriesError> {
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality against the documented 0.0 no-bands sentinel; any nonzero alpha must lie in (0, 1)"
+    )]
+    if alpha == 0.0 {
+        return Ok(None);
+    }
+    if alpha.is_finite() && alpha > 0.0 && alpha < 1.0 {
+        Ok(Some(alpha))
+    } else {
+        Err(SeriesError::InvalidConfintAlpha { alpha })
+    }
+}
+
 /// Require a non-empty, strictly increasing timestamp axis.
 ///
 /// Duplicates and decreases are distinct errors so callers can tell a

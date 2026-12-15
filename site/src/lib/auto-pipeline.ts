@@ -740,7 +740,7 @@ export function runAutoPipeline(
   // Faithful to *both* sub-steps: descriptive stats ok alone does not
   // make the stage "ok" when ADF failed (or vice versa); the detail
   // names every failing sub-step with its caught message.
-  const descriptive = attempt(() => [...wasm.descriptive_stats_series(timestamps, values)]);
+  const descriptive = attempt(() => [...wasm.descriptive_stats_series(timestamps, values, 0, false)]);
   const adfAttempt = attempt(() => runAdfTest(wasm, timestamps, values));
   const adf: Section<number[]> =
     adfAttempt.status === "ok"

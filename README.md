@@ -179,10 +179,10 @@ the `rlib`.
 | `rolling_mean_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` |
 | `downsample_series` | `fn(&[i64], &[f64], i64, i64, i64, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, start_ms: bigint, end_ms: bigint, bucket_ms: bigint, aggregation: string): Float64Array` |
 | `upsample_series_linear` | `fn(&[i64], &[f64], i64, i64, i64, i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, grid_start_ms: bigint, grid_end_ms: bigint, grid_step_ms: bigint, max_gap_ms: bigint): Float64Array` |
-| `descriptive_stats_series` | `fn(&[i64], &[f64]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values): Float64Array` — `[count, sum, min, max, mean, std, skew, kurtosis_excess]` |
+| `descriptive_stats_series` | `fn(&[i64], &[f64], u32, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, ddof: number, bias_corrected: boolean): Float64Array` — `[count, sum, min, max, mean, std, skew, kurtosis_excess]` (defaults `(0, false)` = population/bias=True) |
 | `rolling_std_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` |
-| `autocorrelation_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` |
-| `partial_autocorrelation_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` |
+| `autocorrelation_series` | `fn(&[i64], &[f64], u32, bool, bool, f64, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, adjusted: boolean, fft: boolean, alpha: number, bartlett_confint: boolean): Float64Array` — lags `0..=max_lag`, plus flat `[lower, upper]` bands when `alpha > 0` |
+| `partial_autocorrelation_series` | `fn(&[i64], &[f64], u32, &str, f64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, method: string, alpha: number): Float64Array` — lags `0..=max_lag`, plus flat `[lower, upper]` bands when `alpha > 0` |
 | `augmented_dickey_fuller_series` | `fn(&[i64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, regression: string): Float64Array` — `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct]` |
 | `seasonal_decompose_series` | `fn(&[i64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, model: string): Float64Array` — `[seasonal (n), trend (m), resid (m)]` |
 | `lag_features_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` — flat `(n-max_lag) × max_lag` past-only matrix |
@@ -250,12 +250,19 @@ Contract of the placeholder exports (the data-contract exports implement
   the arguments; see `docs/data-contract.md` §10.
 - Analytics exports (all lags/periods count *observations*, never
   milliseconds — see `docs/data-contract.md` §10.1):
-  `descriptive_stats_series` returns population moments matching SciPy
-  defaults (constant series = `zero variance` error, not NaN);
+  `descriptive_stats_series` takes explicit SciPy options
+  (`ddof` 0/1, `bias_corrected`) whose defaults `(0, false)` are the
+  population moments matching SciPy defaults (constant series =
+  `zero variance` error, not NaN; `n=1` under `ddof=1` =
+  `insufficient samples`);
   `rolling_std_series` is the population std over the same trailing
-  window as the rolling mean; `autocorrelation_series` is statsmodels
-  `acf(adjusted=False)` and `partial_autocorrelation_series` its
-  default `ywadjusted` PACF (lags `0..=max_lag`, lag 0 = 1);
+  window as the rolling mean; `autocorrelation_series` takes
+  statsmodels' `adjusted`/`fft`/`alpha`/`bartlett_confint` options
+  (defaults reproduce `acf(adjusted=False)` with budget-selected
+  sums, bands appended flat when `alpha > 0`) and
+  `partial_autocorrelation_series` takes statsmodels'
+  `method` (`"ywadjusted"` default/`"ld"`/`"ols"`) and `alpha`
+  (lags `0..=max_lag`, lag 0 = 1; contract §10.8);
   `augmented_dickey_fuller_series` takes an explicit lag and regression
   (`"c"`/`"ct"`/`"ctt"`/`"n"`) and returns MacKinnon's statistic,
   p-value, and 1%/5%/10% critical values; and
@@ -418,8 +425,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **311,944 bytes** (SHA-256
-`766be2fd4f781dda748ad9136727ea00bc5b8875392cadc427599190457bb526`; the
+`time_series_wasm_v3_bg.wasm` is **319,353 bytes** (SHA-256
+`b5cbae33ab9c0db20f5da996700d06a95201f5435dba6d5f75e4493da3a6a313`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -440,6 +447,9 @@ the missing-data code (`src/missing.rs`: NaN-as-missing fills,
 dense interpolation, and the not-a-knot cubic spline),
 the count-window/EWMA rolling code (`src/rolling.rs`: observation-count
 trailing/centred/forward windows and EWMA mean/std),
+the §10.8 statistics variants (sample/bias-corrected moments, ACF/PACF
+options with confidence bands incl. the normal quantile and the OLS
+PACF regressions),
 its error messages, the stable `[CODE]` error-code prefixes
 (now in `src/error.rs`), the mechanical split of the former
 single-file layout into focused modules (`src/error.rs`,
@@ -483,7 +493,7 @@ the export — split or downsample the series upstream and retry.
 | `dominant_fft_series` | `O(n log n)` Bluestein FFT above 1,024 samples (direct DFT at/below) | `n <= 1,000,000` (`MAX_FFT_POINTS`) |
 | `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` / `rolling_*_window_series` | `O(sum of window sizes)` | total (emitted, for count windows) window samples `<= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`, shared) |
 | `ewma_std_series` | `O(n)` West incremental recurrence | `n * (n + 1) <= 16,000,000` (`MAX_EWMA_STD_VISITS`, retained admission ceiling) |
-| `autocorrelation_series` / `partial_autocorrelation_series` | `O(n * lag)` direct autocovariances, `O(n log n)` FFT above the visit budget; PACF adds Levinson-Durbin `O(lag^2)` | direct pair visits `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, FFT path for `n <= 1,000,000`); Levinson visits `<= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`) |
+| `autocorrelation_series` / `partial_autocorrelation_series` | `O(n * lag)` direct autocovariances, `O(n log n)` FFT above the visit budget; PACF adds Levinson-Durbin `O(lag^2)` (`"ywadjusted"`/`"ld"`) or per-lag QR regressions (`"ols"`, §10.8) | direct pair visits `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, FFT path for `n <= 1,000,000`); Levinson visits `<= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`); OLS total QR work `<= 40,000,000` (`MAX_QR_WORK`) |
 | `seasonal_decompose_series` | `O(trend_count * filter_len)` centred filter | filter visits `<= 40,000,000` (`MAX_SEASONAL_FILTER_VISITS`) |
 | `augmented_dickey_fuller_series` / `ar_forecast_series` | Householder QR `O(rows * params^2)` (+ AR prediction `O((rows + horizon) * order)`) | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
@@ -634,7 +644,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **311,944 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **319,353 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the

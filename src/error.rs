@@ -229,6 +229,14 @@ pub(crate) enum SeriesError {
     /// `"halflife"`: `halflife > 0`; the resolved alpha must lie in
     /// `(0, 1]`, and below `1` for the EWMA standard deviation).
     InvalidEwmaParameter { mode: String, parameter: f64 },
+    /// Descriptive-statistics `ddof` was not 0 or 1 (`descriptive_stats_series`
+    /// exposes the population `ddof=0` and sample `ddof=1` variants only).
+    InvalidDdof { ddof: u32 },
+    /// ACF/PACF confidence-band `alpha` was neither the no-bands sentinel
+    /// `0.0` nor a finite significance level in `(0, 1)`.
+    InvalidConfintAlpha { alpha: f64 },
+    /// PACF method `&str` was not recognised (`partial_autocorrelation_series`).
+    UnknownPacfMethod(String),
 }
 
 impl fmt::Display for SeriesError {
@@ -587,6 +595,22 @@ impl fmt::Display for SeriesError {
                  halflife > 0 (all finite); the EWMA standard deviation \
                  additionally requires the resolved alpha to be below 1"
             ),
+            Self::InvalidDdof { ddof } => write!(
+                f,
+                "invalid ddof {ddof}: expected 0 (population standard \
+                 deviation) or 1 (sample standard deviation)"
+            ),
+            Self::InvalidConfintAlpha { alpha } => write!(
+                f,
+                "invalid confidence alpha {alpha}: expected 0 for no \
+                 confidence bands, or a finite alpha in (0, 1) for bands \
+                 at level 1 - alpha"
+            ),
+            Self::UnknownPacfMethod(method) => write!(
+                f,
+                "unknown PACF method {method:?}: expected \"ywadjusted\" \
+                 (or \"\" for the default), \"ols\" or \"ld\""
+            ),
         }
     }
 }
@@ -671,6 +695,9 @@ impl SeriesError {
             Self::InvalidRollingCount { .. } => "INVALID_ROLLING_COUNT",
             Self::UnknownEwmaMode(_) => "UNKNOWN_EWMA_MODE",
             Self::InvalidEwmaParameter { .. } => "INVALID_EWMA_PARAMETER",
+            Self::InvalidDdof { .. } => "INVALID_DDOF",
+            Self::InvalidConfintAlpha { .. } => "INVALID_CONFINT_ALPHA",
+            Self::UnknownPacfMethod(_) => "UNKNOWN_PACF_METHOD",
         }
     }
 
