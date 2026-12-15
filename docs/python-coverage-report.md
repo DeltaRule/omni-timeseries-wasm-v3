@@ -117,14 +117,14 @@ the branch increment, which changed no measured source):
 | Run | `generate_fixtures.py` | `check_release_artefact.py` | `audit_dependencies.py` | `coverage_audit.py` | Overall |
 | --- | --- | --- | --- | --- | --- |
 | First audit (before triage tests) | 165 / 428 (38.55%) | 125 / 133 (93.98%) | 148 / 159 (93.08%) | 66 / 194 (34.02%) | 504 / 914 (55.14%) |
-| Recorded baseline (statement increment; `coverage_audit.py` re-recorded for the module split) | 428 / 428 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 220 / 220 (100.0%) | 940 / 940 (100.0%) |
+| Recorded baseline (statement increment; `coverage_audit.py` re-recorded for the module split and again for its malformed-JSON validation) | 428 / 428 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 240 / 240 (100.0%) | 960 / 960 (100.0%) |
 
 Branch coverage (this increment; branch arcs covered per file):
 
 | Run | `generate_fixtures.py` | `check_release_artefact.py` | `audit_dependencies.py` | `coverage_audit.py` | Overall |
 | --- | --- | --- | --- | --- | --- |
 | First branch audit (before branch triage tests) | 98 / 98 (100.0%) | 44 / 44 (100.0%) | 56 / 60 (93.33%) | 63 / 64 (98.44%) | 261 / 266 (98.12%) |
-| Recorded baseline (this change) | 98 / 98 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 72 / 72 (100.0%) | 274 / 274 (100.0%) |
+| Recorded baseline (this change; `coverage_audit.py` re-recorded again for its malformed-JSON validation) | 98 / 98 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 86 / 86 (100.0%) | 288 / 288 (100.0%) |
 
 No measured source changed in either triage — only tests (and, for
 this increment, the measuring tool itself, which is not a measured
@@ -133,7 +133,13 @@ the same revisions the baseline records; counts moved solely
 because the new stubbed tests execute. (The later module-split
 re-record did change `coverage_audit.py` itself — multi-source
 audit, schema 2 — and regenerated this baseline at 100% for the
-grown file; see its per-file section below.) Two consecutive audit runs
+grown file; see its per-file section below.) The malformed-JSON
+validation change likewise changed `coverage_audit.py` itself
+(wrong-shape cargo message lines and baseline documents/ranges now
+fail with `CoverageFailure` instead of a traceback; +20 statements,
++14 branch arcs, every new branch covered by the new malformed-shape
+tests in `test_coverage_audit.py`), so the baseline was re-recorded
+at 100% for the grown file again. Two consecutive audit runs
 (generate, then `--compare`) produced identical counts
 (deterministic offline suite, no network/timing input) for the
 statement increment; the branch increment's recorded baseline was
@@ -289,19 +295,21 @@ same stub boundaries):
 - The measuring tool itself (`verification/python_coverage_audit.py`,
   not a measured source; `test_python_coverage_audit.py`):
   branch-aware JSON summarising (counts + `uncovered_branches`
-  arcs, malformed/statement-only reports rejected),
+  arcs, malformed/statement-only reports rejected, and wrong-shape
+  JSON documents -- non-object reports, malformed baseline
+  ranges/arcs/entries -- rejected with `PythonCoverageFailure`),
   `render_branches`/`new_uncovered_branches` helpers including
   the `-1`/`exit` arc and schema-1-baseline behaviour, a stubbed
   `run_coverage` pinning `--branch` + `branch = True` in the
   rcfile that `COVERAGE_PROCESS_START` points at, and a stubbed
   `main --compare` failing on a newly uncovered branch against a
-  schema-1-style baseline.
+  schema-1-style baseline and on a malformed-shape baseline.
 
 ## Remaining uncovered lines and branches
 
 None: every measured file is at 100.0% for both statements and
-branches in the recorded baseline (940 / 940 statements and
-274 / 274 branch arcs overall), so there are no uncovered ranges
+branches in the recorded baseline (960 / 960 statements and
+288 / 288 branch arcs overall), so there are no uncovered ranges
 or partial branches to triage per file — every partial branch the
 first branch run found is covered by the triage tests above, and
 none had to be documented away as unreachable. The per-file
@@ -335,14 +343,19 @@ branch-triage tests above.
 
 ### `verification/coverage_audit.py`
 
-No uncovered statement ranges (220 / 220 statements covered) and
-no uncovered branches (72 / 72 branch arcs covered,
+No uncovered statement ranges (240 / 240 statements covered) and
+no uncovered branches (86 / 86 branch arcs covered,
 `uncovered_branches`: none). The statement/branch growth since the
 194 / 64 baseline is `coverage_audit.py`'s multi-source (schema 2)
-audit added for the Rust module split; the new helpers and their
-branches are covered by the updated `test_coverage_audit.py`
-stubbed runs (multi-file LCOV, per-source summaries, per-source
-compare), keeping the file at 100%.
+audit added for the Rust module split, plus its malformed-JSON
+validation (non-object cargo message lines skipped in
+`_test_binary`; wrong-shape baseline documents, `files` objects,
+per-source entries and uncovered ranges rejected with
+`CoverageFailure` in `expand_ranges`/`new_uncovered_lines` and in
+`main --compare`); the new helpers and their branches are covered
+by the updated `test_coverage_audit.py` stubbed runs (multi-file
+LCOV, per-source summaries, per-source compare, and the
+parametrized malformed-shape cases), keeping the file at 100%.
 
 ## Manual-only executions (covered at the stub boundary, live by design)
 

@@ -255,21 +255,75 @@ def summarize_sources(
 
 
 def expand_ranges(ranges: list[list[int]]) -> set[int]:
-    """``[[start, end], ...]`` inclusive ranges -> the covered line set."""
+    """``[[start, end], ...]`` inclusive ranges -> the covered line set.
+
+    The ranges usually come from a baseline JSON document, so a
+    syntactically valid document with the wrong shape (a string where
+    a pair belongs, a reversed pair, a boolean) is malformed input:
+    fail with ``CoverageFailure`` naming the shape, never a raw
+    ``ValueError``/``TypeError`` traceback from unpacking it.
+    """
+    if not isinstance(ranges, list):
+        raise CoverageFailure(
+            f"malformed uncovered ranges {ranges!r}: "
+            "expected a list of [start, end] pairs"
+        )
     lines: set[int] = set()
-    for start, end in ranges:
-        lines.update(range(int(start), int(end) + 1))
+    for entry in ranges:
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 2
+            or not all(
+                isinstance(value, int) and not isinstance(value, bool)
+                for value in entry
+            )
+            or entry[0] > entry[1]
+        ):
+            raise CoverageFailure(
+                f"malformed uncovered range {entry!r}: "
+                "expected a [start, end] pair of ints with start <= end"
+            )
+        lines.update(range(entry[0], entry[1] + 1))
     return lines
 
 
 def new_uncovered_lines(current: dict, baseline: dict) -> list[str]:
-    """``source:start[-end]`` ranges uncovered now but not in ``baseline`` (schema 2)."""
-    fresh = []
-    for name, summary in current.get("files", {}).items():
-        recorded = baseline.get("files", {}).get(name, {})
-        uncovered = expand_ranges(summary["uncovered_ranges_non_test"]) - expand_ranges(
-            recorded.get("uncovered_ranges_non_test", [])
+    """``source:start[-end]`` ranges uncovered now but not in ``baseline`` (schema 2).
+
+    ``baseline`` is a parsed JSON document, so a valid-JSON document
+    of the wrong shape (a list instead of an object, ``files`` not an
+    object, a per-source entry that is not an object) is malformed
+    input and fails with ``CoverageFailure`` -- the same loud failure
+    as unparseable JSON, not an ``AttributeError`` traceback. A
+    missing per-source entry (or a missing range key) still records
+    no ranges, as before, so every current range reads as new.
+    """
+    if not isinstance(current, dict) or not isinstance(baseline, dict):
+        raise CoverageFailure(
+            "malformed coverage summary/baseline: expected JSON objects, "
+            f"got summary={type(current).__name__}, "
+            f"baseline={type(baseline).__name__}"
         )
+    current_files = current.get("files", {})
+    baseline_files = baseline.get("files", {})
+    if not isinstance(current_files, dict) or not isinstance(baseline_files, dict):
+        raise CoverageFailure(
+            "malformed coverage summary/baseline: 'files' must be an object"
+        )
+    fresh = []
+    for name, summary in current_files.items():
+        if not isinstance(summary, dict):
+            raise CoverageFailure(
+                f"malformed coverage summary for {name}: expected an object"
+            )
+        recorded = baseline_files.get(name, {})
+        if not isinstance(recorded, dict):
+            raise CoverageFailure(
+                f"malformed coverage baseline for {name}: expected an object"
+            )
+        uncovered = expand_ranges(
+            summary.get("uncovered_ranges_non_test", [])
+        ) - expand_ranges(recorded.get("uncovered_ranges_non_test", []))
         for start, end in compress_ranges(sorted(uncovered)):
             rendered = f"{start}" if start == end else f"{start}-{end}"
             fresh.append(f"{name}:{rendered}")
@@ -296,11 +350,17 @@ def _test_binary(stdout: str) -> str:
             message = json.loads(raw)
         except json.JSONDecodeError:
             continue
+        # A line can be valid JSON without being a cargo message
+        # object (a bare number/string/list from interleaved output):
+        # like a non-JSON line, it simply is not a compiler-artifact
+        # message, so skip it instead of crashing on ``.get``.
+        if not isinstance(message, dict):
+            continue
         if message.get("reason") != "compiler-artifact":
             continue
         executable = message.get("executable")
-        profile = message.get("profile") or {}
-        if executable and profile.get("test"):
+        profile = message.get("profile")
+        if executable and isinstance(profile, dict) and profile.get("test"):
             binaries.append(executable)
     if not binaries:
         raise CoverageFailure(
@@ -500,7 +560,15 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        fresh = new_uncovered_lines(current, baseline)
+        try:
+            fresh = new_uncovered_lines(current, baseline)
+        except CoverageFailure as exc:
+            print(
+                f"coverage audit: FAILED: cannot compare against "
+                f"baseline {compare_path}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
         if fresh:
             rendered = ", ".join(fresh)
             print(

@@ -207,6 +207,80 @@ def test_new_uncovered_lines_detects_only_unrecorded_lines():
     assert audit.new_uncovered_lines(baseline, baseline) == {}
 
 
+@pytest.mark.parametrize(
+    "ranges",
+    [
+        None,
+        {"1": [1, 2]},
+        "1-3",
+        [1],
+        [None],
+        [[1]],
+        [[1, 2, 3]],
+        [["1", 2]],
+        [[1.5, 2]],
+        [[True, 2]],
+        [[5, 2]],
+    ],
+)
+def test_expand_ranges_rejects_malformed_ranges(ranges):
+    # Valid JSON of the wrong shape must fail as
+    # PythonCoverageFailure, not a raw ValueError/TypeError.
+    with pytest.raises(audit.PythonCoverageFailure, match="malformed"):
+        audit.expand_ranges(ranges)
+
+
+@pytest.mark.parametrize("report", [[], None, "x", 42])
+def test_summarize_coverage_rejects_non_object_report(report):
+    with pytest.raises(audit.PythonCoverageFailure, match="malformed"):
+        audit.summarize_coverage(report)
+
+
+@pytest.mark.parametrize(
+    "current,baseline",
+    [
+        ([], {"files": {}}),
+        ({"files": {}}, []),
+        ({"files": {}}, None),
+        ({"files": []}, {"files": {}}),
+        ({"files": {}}, {"files": []}),
+        ({"files": {EXPECTED_SOURCES[0]: []}}, {"files": {}}),
+        ({"files": {EXPECTED_SOURCES[0]: {}}}, {"files": {EXPECTED_SOURCES[0]: []}}),
+    ],
+)
+def test_new_uncovered_lines_rejects_malformed_documents(current, baseline):
+    with pytest.raises(audit.PythonCoverageFailure, match="malformed"):
+        audit.new_uncovered_lines(current, baseline)
+
+
+def test_new_uncovered_branches_rejects_malformed_arcs():
+    source = EXPECTED_SOURCES[0]
+    current = {"files": {source: {"uncovered_branches": [[2, 4]]}}}
+    for baseline in [
+        [],
+        {"files": []},
+        {"files": {source: []}},
+        {"files": {source: {"uncovered_branches": "2->4"}}},
+        {"files": {source: {"uncovered_branches": [23]}}},
+        {"files": {source: {"uncovered_branches": [[2]]}}},
+        {"files": {source: {"uncovered_branches": [["2", 4]]}}},
+        {"files": {source: {"uncovered_branches": [[True, 4]]}}},
+    ]:
+        with pytest.raises(audit.PythonCoverageFailure, match="malformed"):
+            audit.new_uncovered_branches(current, baseline)
+    # The same shapes on the current side are malformed too.
+    with pytest.raises(audit.PythonCoverageFailure, match="malformed"):
+        audit.new_uncovered_branches(
+            {"files": {source: {"uncovered_branches": [[2.5, 4]]}}},
+            {"files": {}},
+        )
+    with pytest.raises(audit.PythonCoverageFailure, match="malformed"):
+        audit.new_uncovered_branches(
+            {"files": {source: []}},
+            {"files": {}},
+        )
+
+
 def test_render_branches_renders_arcs_and_exit():
     # Sorted/deduplicated canonical rendering; -1 is coverage.py's
     # function-exit arc and renders as ``exit`` (as coverage report).
@@ -567,6 +641,35 @@ def test_main_compare_fails_on_newly_uncovered_branch(monkeypatch, tmp_path, cap
     argv("--compare", str(tmp_path / "absent.json"))
     assert audit.main() == 1
     assert "cannot read baseline" in capsys.readouterr().err
+
+
+def test_main_compare_rejects_malformed_baseline_shapes(monkeypatch, tmp_path, capsys):
+    # Valid JSON of the wrong shape (and invalid JSON) fails loudly
+    # with exit 1 and no traceback, like a missing baseline does.
+    monkeypatch.setattr(audit, "run_coverage", lambda root, workdir: _sample_current())
+    baseline_path = tmp_path / "baseline.json"
+
+    def argv(*extra):
+        monkeypatch.setattr(
+            sys, "argv", ["python_coverage_audit.py", "--root", str(tmp_path), *extra]
+        )
+
+    for text, phrase in [
+        ("[]", "cannot compare against baseline"),
+        ('{"files": []}', "malformed"),
+        (
+            '{"files": {"verification/coverage_audit.py": '
+            '{"uncovered_ranges": [["a", "b"]]}}}',
+            "malformed",
+        ),
+        ("{not json", "cannot read baseline"),
+    ]:
+        baseline_path.write_text(text)
+        argv("--compare", str(baseline_path))
+        assert audit.main() == 1, text
+        err = capsys.readouterr().err
+        assert phrase in err, text
+        assert "Traceback" not in err, text
 
 
 def test_script_documents_the_pinned_dev_only_method():
