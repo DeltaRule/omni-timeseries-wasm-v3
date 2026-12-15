@@ -3,8 +3,10 @@
 The gate itself (``verification/check_release_artefact.py``, run by the
 ``release-artefact-check`` pre-push hook) builds the release nodejs
 and web packages with the real toolchain, executes
-``node examples/node_placeholder.cjs``, and verifies the measured
-``.wasm`` size/SHA-256 against the record in ``README.md``/``DOCKER.md``.
+``node examples/node_placeholder.cjs``, verifies the measured
+``.wasm`` size/SHA-256 against the record in ``README.md``/``DOCKER.md``,
+copies the demo assets into the scratch web package, and executes the
+demo browser glue against it (``node --test demo/demo.web.test.mjs``).
 
 These tests stay fast and toolchain-free, like the other static
 verification tests: they exercise the checker's parsing/measuring
@@ -61,6 +63,8 @@ def test_script_wires_the_documented_release_commands():
         "wasm-pack build --release --locked --target nodejs --out-dir pkg",
         "node examples/node_placeholder.cjs",
         "wasm-pack build --release --locked --target web",
+        "demo/demo.web.test.mjs",
+        "DEMO_WEB_PKG_DIR",
     ]:
         assert command in script, command
     # The check measures the artefact: it hashes and sizes the file
@@ -156,6 +160,27 @@ def test_verify_wasm_measures_size_and_sha(tmp_path):
         checker.verify_wasm(tmp_path / "absent.wasm", recorded, "test build")
 
 
+def test_copy_demo_assets_mirrors_build_sh_and_fails_on_missing(tmp_path):
+    root = _stub_root(tmp_path, len(FAKE_WASM), hashlib.sha256(FAKE_WASM).hexdigest())
+    web_pkg = tmp_path / "web-pkg"
+    web_pkg.mkdir()
+    checker.copy_demo_assets(root, web_pkg)
+    for name in [
+        "index.html",
+        "styles.css",
+        "demo.js",
+        "air_passengers.csv",
+        "LICENSE",
+        "NOTICE",
+    ]:
+        assert (web_pkg / name).is_file(), name
+    # A missing demo asset is a loud failure, not a silent skip of the
+    # web-glue execution.
+    (root / "demo" / "demo.js").unlink()
+    with pytest.raises(checker.CheckFailure, match="demo asset"):
+        checker.copy_demo_assets(root, web_pkg)
+
+
 def _write_executable(path: Path, body: str) -> None:
     path.write_text(body)
     path.chmod(0o755)
@@ -195,6 +220,15 @@ def _stub_root(tmp_path: Path, size: int, sha256: str) -> Path:
     root = tmp_path / "repo"
     (root / "examples").mkdir(parents=True)
     (root / "examples" / "node_placeholder.cjs").write_text("// stub\n")
+    # The gate copies the demo assets into its scratch web package
+    # before running the web-glue tests, so the stub root carries them.
+    demo = root / "demo"
+    demo.mkdir()
+    for name in ("index.html", "styles.css", "demo.js", "air_passengers.csv"):
+        (demo / name).write_text("// stub demo asset\n")
+    (root / "demo" / "demo.web.test.mjs").write_text("// stub web glue tests\n")
+    (root / "LICENSE").write_text("stub licence\n")
+    (root / "NOTICE").write_text("stub notice\n")
     text = doc_text(size, sha256)
     (root / "README.md").write_text(text + "\n")
     (root / "DOCKER.md").write_text(text + "\n")
@@ -229,6 +263,10 @@ def test_end_to_end_with_stubbed_toolchain(tmp_path):
     # commands, and the nodejs build landed in pkg/ for the example.
     assert "--target nodejs --out-dir pkg" in result.stdout
     assert "--target web" in result.stdout
+    # The web package was executed, not just measured: demo assets were
+    # copied into the scratch build and the glue tests were invoked.
+    assert "--test demo/demo.web.test.mjs" in result.stdout
+    assert "demo web glue harness passed" in result.stdout
     assert (root / "pkg" / "time_series_wasm_v3_bg.wasm").is_file()
 
 

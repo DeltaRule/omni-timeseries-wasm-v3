@@ -93,13 +93,16 @@ repos:
 
       # Release gate: build the release nodejs package, run the
       # end-to-end JS example against it, build the release web
-      # package, and verify both measured .wasm files against the
-      # size/SHA-256 recorded in README.md/DOCKER.md. When the
-      # artefact legitimately changes, re-record the measured values
-      # in both documents in the same change (like the parity
-      # report) or this hook fails before the push.
+      # package, execute the demo browser glue against that web build
+      # (node --test demo/demo.web.test.mjs; Node >= 20 stdlib only,
+      # minimal DOM, no network/browser), and verify both measured
+      # .wasm files against the size/SHA-256 recorded in
+      # README.md/DOCKER.md. When the artefact legitimately changes,
+      # re-record the measured values in both documents in the same
+      # change (like the parity report) or this hook fails before the
+      # push.
       - id: release-artefact-check
-        name: release WASM builds + Node example + artefact size/SHA-256 (slow, pre-push)
+        name: release WASM builds + Node example + web glue + artefact size/SHA-256 (slow, pre-push)
         entry: python3 verification/check_release_artefact.py
         language: system
         pass_filenames: false

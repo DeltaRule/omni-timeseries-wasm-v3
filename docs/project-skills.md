@@ -54,7 +54,10 @@ Build, export, and test Rust code compiled to WebAssembly with
   native unit tests keep working through the `rlib` type.
 - **`wasm-pack test --node`** — run the logic under Node
   (`wasm-pack test --node`), plus the native equivalents
-  (`cargo test --locked`); test any browser glue manually.
+  (`cargo test --locked`); the browser glue is exercised against the
+  real `--target web` package offline by `demo/demo.web.test.mjs`
+  (Node >= 20 stdlib only, minimal DOM — see `demo/web-glue-harness.mjs`),
+  wired into the pre-push `release-artefact-check` hook.
 - **size budget** — check the release artefact size with
   `wasm-pack build --release --locked --target web` and avoid pulling
   heavy dependencies into the crate (currently only
@@ -171,9 +174,14 @@ the browser-demo ticket and loaded before implementing the page in
 - **verification** — the pure demo logic is unit-tested under Node
   (`demo/demo.test.mjs`), the HTML/JS wiring is checked statically
   (`verification/test_browser_demo.py`, including an HTML-id ↔
-  `getElementById` cross-check), and the built page was exercised
-  end-to-end over a local HTTP server during development. A keyboard
-  pass uses native Tab/Enter/Space on the real controls.
+  `getElementById` cross-check), and the browser glue itself is
+  executed against the real `--target web` package offline by
+  `demo/demo.web.test.mjs` (Node >= 20 stdlib only, minimal DOM parsed
+  from the package `index.html`, fetch stubbed to the bundled
+  CSV/`.wasm`; no browser engine, so layout/painting stay manual).
+  The built page was also exercised end-to-end over a local HTTP
+  server during development. A keyboard pass uses native
+  Tab/Enter/Space on the real controls.
 
 `omni-skill-search "ui design review"` also returns `ui-design-review`,
 but it was **not** adopted for this change: that skill reviews rendered

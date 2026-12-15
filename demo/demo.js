@@ -15,9 +15,13 @@
 // The pure helpers (CSV parsing, splitting, metrics, export wrappers, and
 // the inline-SVG chart builder) take the WASM module as an argument and do
 // not touch the DOM, so `demo/demo.test.mjs` (Node's built-in test runner)
-// exercises them without a browser. Importing this file under Node does
-// not load WASM or run the demo: the browser entry point is guarded by
-// `typeof document !== "undefined"` at the bottom.
+// exercises them without a browser. The browser glue at the bottom is
+// exercised against the real `--target web` package (the copy of this
+// file inside pkg/) by `demo/demo.web.test.mjs`, which drives it under
+// Node with a minimal DOM and no network (see demo/web-glue-harness.mjs).
+// Importing this file under Node does not load WASM or run the demo: the
+// browser entry point is guarded by `typeof document !== "undefined"` at
+// the bottom.
 //
 // Typing notes (see pkg/time_series_wasm_v3.d.ts):
 // - i64 timestamps cross as BigInt64Array / bigint[] (never plain numbers).
@@ -508,7 +512,8 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount })
   );
 }
 
-// --- Browser glue (not exercised by the Node tests above) -----------------
+// --- Browser glue (exercised against the real web package by --------------
+//     demo/demo.web.test.mjs; see demo/web-glue-harness.mjs) ----------------
 
 function renderRows(tbodyId, rows) {
   const tbody = document.getElementById(tbodyId);

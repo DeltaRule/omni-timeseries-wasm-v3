@@ -83,6 +83,7 @@ wasm-pack test --node                               # same golden cases in WASM 
 
 # WASM — browser package + demo (serve pkg/ over HTTP, open /)
 ./demo/build.sh                                     # wasm-pack --target web into pkg/ + demo files
+node --test demo/demo.web.test.mjs                  # offline Node harness: real web pkg + browser glue (no browser/network)
 python3 -m http.server 8000 --directory pkg
 ```
 
@@ -298,7 +299,9 @@ hook (`python3 verification/check_release_artefact.py`; see
 "Pre-commit (local only)" below) enforces it: it builds both release
 packages (`--target nodejs` into `pkg/`, then `--target web`),
 executing `node examples/node_placeholder.cjs` against the nodejs
-build in between, and fails if either measured `.wasm` size/SHA-256
+build in between and the offline demo web-glue harness
+(`node --test demo/demo.web.test.mjs`, Node >= 20 stdlib only) against
+the web build, and fails if either measured `.wasm` size/SHA-256
 differs from the values recorded here and in `DOCKER.md`. Update
 both documents with the measured values in the same change — the
 same update-in-the-same-change workflow as the generated parity
@@ -407,8 +410,35 @@ so it is tested without a browser by `node --test demo/demo.test.mjs`
 (stub WASM, deterministic) and statically by
 `python3 -m pytest verification/test_browser_demo.py -q` (file/ID/export
 wiring, dataset-vs-fixture identity, build-script and Docker packaging,
-README commands). Serving the page and reading the rendered tables
-remains the manual real-browser check.
+README commands).
+
+The browser glue at the bottom of `demo.js` (`fetchChecked`,
+`initBrowser`, wasm init from fetched bytes, SubtleCrypto SHA-256 with
+fallback, DOM rendering, submit/click handlers, error display) is
+exercised — against the real `--target web` package, offline and with
+no browser download — by `node --test demo/demo.web.test.mjs`. The
+tooling is pinned explicitly: **Node >= 20 standard library only**
+(no npm packages, no CDN, no network at test time) driving
+`demo/web-glue-harness.mjs`, which installs a minimal DOM parsed from
+the package's own `index.html`, stubs `fetch` to serve only the
+bundled CSV and `.wasm` from the package directory, imports the
+package's `demo.js` copy so its dynamic import and
+`wasm.default({ module_or_path: wasmBytes })` init take the browser
+path, and asserts the rendered tables (count 144, mean 280.30, ADF
+statistic −0.986, Pearson lag 12 first at 0.991), the displayed
+artefact size/SHA-256 recomputed from the fetched bytes, the chart,
+the caught invalid-input rows from the real WASM boundary, the
+submit/click handlers (including a caught failing run and recovery),
+the SubtleCrypto-unavailable fallback, and the startup error when the
+`.wasm` fetch fails. Run it after `./demo/build.sh`; the pre-push
+`release-artefact-check` hook
+(`python3 verification/check_release_artefact.py`) also builds a
+scratch web package, copies the demo assets into it, and runs the
+same harness against that build, so web-loader/glue regressions fail
+the local gate. This replaces the manual real-browser check for
+artefact loading and rendered-table/handler behaviour; the Node DOM
+is not a browser engine, so layout/painting remain out of scope for
+the automated check (open the served page above to eyeball those).
 
 Agent skills for this project (found via `omni-skill-search`, with the
 re-search procedure for future topics) are recorded in
@@ -460,6 +490,7 @@ wasm-pack build --release --locked --target nodejs --out-dir pkg
 node examples/node_placeholder.cjs   # Rust -> WASM -> JS end-to-end call
 python3 verification/check_release_artefact.py   # both release builds + Node example + measured .wasm size/SHA-256 vs README/DOCKER.md (the pre-push release-artefact-check hook)
 node --test demo/demo.test.mjs       # browser demo pure-logic tests (stub WASM)
+node --test demo/demo.web.test.mjs   # browser demo glue against the real web package in pkg/ (after ./demo/build.sh; Node >= 20, offline, <1 s)
 python3 -m pytest verification/test_browser_demo.py -q   # browser demo static checks
 python3 -m pytest verification/ -q
 ```
@@ -677,7 +708,7 @@ pre-commit run --hook-stage pre-push wasm-pack-test --all-files
 | Hook | Check |
 | --- | --- |
 | `wasm-pack-test` | `wasm-pack test --node` |
-| `release-artefact-check` | `python3 verification/check_release_artefact.py` — builds the release `--target nodejs` package and runs `node examples/node_placeholder.cjs` against it, builds the release `--target web` package, and verifies the measured `.wasm` size/SHA-256 of both against the values recorded above and in `DOCKER.md` (re-record both documents in the same change when the artefact moves, like the parity report; the failure message prints the measured values) |
+| `release-artefact-check` | `python3 verification/check_release_artefact.py` — builds the release `--target nodejs` package and runs `node examples/node_placeholder.cjs` against it, builds the release `--target web` package, copies the demo assets into that scratch web build and runs the offline browser-glue harness (`node --test demo/demo.web.test.mjs`, Node >= 20 stdlib only, minimal DOM, no network) against it, and verifies the measured `.wasm` size/SHA-256 of both against the values recorded above and in `DOCKER.md` (re-record both documents in the same change when the artefact moves, like the parity report; the failure message prints the measured values) |
 | `verification-pytest` | `python3 -m pytest verification/ -q` (the future WASM/Python parity harness extends this hook) |
 
 Remote hook repositories (`pre-commit-hooks`, `ruff-pre-commit`) are
