@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import {
   AlertTriangle,
+  Check,
+  Clock,
   Database,
   Globe,
   Info,
+  Sparkles,
   Upload,
+  X,
 } from "lucide-react";
 
 import { LabelledBarChart, SeriesLineChart } from "@/components/Charts";
@@ -39,6 +43,11 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  cleanStageDetail,
+  runAutoPipeline,
+  type AutoPipelineResult,
+} from "@/lib/auto-pipeline";
 import { parseDroppedCsv, type ParsedCsv } from "@/lib/csv";
 import {
   ADF_LABELS,
@@ -307,6 +316,11 @@ export default function App() {
   const [parseError, setParseError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
+  // Auto mode (default) runs the whole pipeline in a fixed order —
+  // NaN removal & cleaning, analyse, feature selection, prediction —
+  // picking the consensus lag and best model itself. Manual mode
+  // exposes the method/model selectors as before.
+  const [mode, setMode] = useState<"auto" | "manual">("auto");
   const [method, setMethod] = useState<string>("pearson");
   // Value column to analyse for multi-column CSVs (null = first column).
   const [selectedColumnIndex, setSelectedColumnIndex] = useState<number | null>(null);
@@ -650,6 +664,17 @@ export default function App() {
     return runAnalysisBundle(wasm, activeClean, { method, model });
   }, [wasm, activeClean, method, model]);
 
+  // Auto mode: `activeClean` already went through NaN removal &
+  // cleaning (cleanSeries above), then the auto pipeline analyses,
+  // feature-selects (every auto method, consensus) and predicts
+  // (every model, best by held-out RMSE) — in that order.
+  const autoResult: AutoPipelineResult | null = useMemo(() => {
+    if (!wasm || !activeClean || mode !== "auto") {
+      return null;
+    }
+    return runAutoPipeline(wasm, activeClean);
+  }, [wasm, activeClean, mode]);
+
   const showcaseResults = useMemo(() => {
     if (!wasm || !activeClean) {
       return [];
@@ -681,10 +706,17 @@ export default function App() {
   }
 
   const forecastSection = bundle?.forecast;
+  const autoBestForecast =
+    mode === "auto" ? (autoResult?.bestForecast ?? null) : null;
   const holdout =
-    forecastSection?.status === "ok" ? forecastSection.value.testMetrics : null;
-  const bestLag =
-    bundle?.features.status === "ok" ? bundle.features.value.rows[0] : undefined;
+    autoBestForecast?.testMetrics ??
+    (forecastSection?.status === "ok" ? forecastSection.value.testMetrics : null);
+  const autoBestLag = mode === "auto" ? (autoResult?.bestLag ?? null) : null;
+  const bestLag = autoBestLag
+    ? { lag: autoBestLag.lag, score: autoBestLag.meanRank }
+    : bundle?.features.status === "ok"
+      ? bundle.features.value.rows[0]
+      : undefined;
   const adfP =
     bundle?.adf.status === "ok"
       ? (bundle.adf.value[1] as number)
@@ -702,7 +734,21 @@ export default function App() {
         toChartSeries("rolling mean", bundle.rollingMean.value, [...activeClean.timestamps]),
       );
     }
-    if (bundle?.forecast.status === "ok") {
+    if (autoBestForecast) {
+      const forecastValues = [
+        activeClean.values[autoBestForecast.trainCount - 1] as number,
+        ...autoBestForecast.forecasts,
+      ];
+      seriesList.push(
+        toChartSeries(
+          `${autoBestForecast.label} forecast (auto-selected best)`,
+          forecastValues,
+          [...activeClean.timestamps],
+          autoBestForecast.trainCount - 1,
+          true,
+        ),
+      );
+    } else if (bundle?.forecast.status === "ok") {
       const outcome = bundle.forecast.value;
       const forecastValues = [
         activeClean.values[outcome.trainCount - 1] as number,
@@ -719,7 +765,79 @@ export default function App() {
       );
     }
     return seriesList;
-  }, [activeClean, bundle]);
+  }, [activeClean, bundle, autoBestForecast]);
+
+  // Stepper shown above the results: upload -> NaN removal & cleaning
+  // -> analyse -> feature selection -> prediction. In auto mode the
+  // last three come from runAutoPipeline's own stage list; in manual
+  // mode they summarise the bundle sections. Status is always text
+  // (Done / Check below / Waiting), never colour alone.
+  const autoStageById = (id: string) =>
+    autoResult?.stages.find((stage) => stage.id === id);
+  const pipelineSteps: {
+    label: string;
+    status: "done" | "error" | "waiting";
+    detail: string;
+  }[] = [
+    {
+      label: "1 · Upload one CSV",
+      status: parsed ? "done" : "waiting",
+      detail: parsed
+        ? `${droppedLabel ?? datasets.find((d) => d.id === datasetKey)?.title ?? "custom CSV"} · ${formatInt(parsed.rowCount)} rows · value column(s): ${parsed.columnNames.join(", ")}`
+        : "Drop or choose a CSV above (timestamp column + value column(s)) — everything else runs automatically.",
+    },
+    {
+      label: "2 · NaN removal & cleaning",
+      status: cleanOutcome?.error ? "error" : activeClean ? "done" : "waiting",
+      detail: cleanOutcome?.error
+        ? cleanOutcome.error
+        : activeClean
+          ? cleanStageDetail(activeClean)
+          : "Runs first, before any analysis: sort, de-duplicate, fill missing samples explicitly.",
+    },
+    {
+      label: "3 · Analyse",
+      status: !activeClean
+        ? "waiting"
+        : (autoStageById("analyse")?.status ?? (bundle?.descriptive.status === "ok" ? "ok" : "error")) === "ok"
+          ? "done"
+          : "error",
+      detail: !activeClean
+        ? "Waiting for cleaning."
+        : (autoStageById("analyse")?.detail ??
+          (bundle?.descriptive.status === "ok"
+            ? `${activeClean.values.length} samples described.`
+            : bundle?.descriptive.message ?? "—")),
+    },
+    {
+      label: "4 · Feature selection",
+      status: !activeClean
+        ? "waiting"
+        : (autoStageById("features")?.status ?? (bundle?.features.status === "ok" ? "ok" : "error")) === "ok"
+          ? "done"
+          : "error",
+      detail: !activeClean
+        ? "Waiting for cleaning."
+        : (autoStageById("features")?.detail ??
+          (bundle?.features.status === "ok"
+            ? `best lag ${bundle.features.value.rows[0]?.lag ?? "—"} by ${method}`
+            : bundle?.features.message ?? "—")),
+    },
+    {
+      label: "5 · Prediction",
+      status: !activeClean
+        ? "waiting"
+        : (autoStageById("forecast")?.status ?? (bundle?.forecast.status === "ok" ? "ok" : "error")) === "ok"
+          ? "done"
+          : "error",
+      detail: !activeClean
+        ? "Waiting for cleaning."
+        : (autoStageById("forecast")?.detail ??
+          (bundle?.forecast.status === "ok"
+            ? `${bundle.forecast.value.label} selected manually.`
+            : bundle?.forecast.message ?? "—")),
+    },
+  ];
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
@@ -735,13 +853,16 @@ export default function App() {
           Time-series analysis in your browser
         </h1>
         <p className="max-w-3xl text-muted-foreground">
-          Drop in a CSV and it is analysed, feature-selected and predicted locally
-          by the Rust/WASM exports in this repository — no server round-trip.
-          Bundled datasets are the existing verified fixtures, every one of the
-          crate&apos;s WASM functions is showcased live below, and every graph is
-          drawn with Recharts. This directory (<code>site/</code>, built to{" "}
-          <code>site/dist/</code>) is ready to host as a GitHub Pages site; it is{" "}
-          <strong>not</strong> enabled as one.
+          Upload one CSV and auto mode does everything for you, in order:{" "}
+          <strong>NaN removal &amp; cleaning</strong> → analyse →{" "}
+          <strong>feature selection</strong> → <strong>prediction</strong> (best
+          model picked automatically), all locally by the Rust/WASM exports in
+          this repository — no server round-trip. Bundled datasets are the
+          existing verified fixtures, every one of the crate&apos;s WASM
+          functions is showcased live below, and every graph is drawn with
+          Recharts. This directory (<code>site/</code>, built to{" "}
+          <code>site/dist/</code>) is hosted on GitHub Pages by the{" "}
+          <code>.github/workflows/pages.yml</code> workflow.
         </p>
         <p role="status" aria-live="polite" className="text-sm font-medium">
           {wasmError
@@ -857,6 +978,34 @@ export default function App() {
             </span>
           </div>
 
+          <div className="space-y-2">
+            <Label>Analysis mode</Label>
+            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Analysis mode">
+              <Button
+                type="button"
+                variant={mode === "auto" ? "default" : "outline"}
+                aria-pressed={mode === "auto"}
+                onClick={() => setMode("auto")}
+              >
+                <Sparkles className="h-4 w-4" aria-hidden />
+                Auto — do everything for me
+              </Button>
+              <Button
+                type="button"
+                variant={mode === "manual" ? "default" : "outline"}
+                aria-pressed={mode === "manual"}
+                onClick={() => setMode("manual")}
+              >
+                Manual — pick method &amp; model
+              </Button>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {mode === "auto"
+                ? "Auto mode (default): upload one CSV and everything runs in order — NaN removal & cleaning first, then feature selection (all auto methods, consensus winner), then prediction (all models, best by held-out RMSE). The method/model selectors below are disabled; switch to Manual to choose them yourself."
+                : "Manual mode: the feature-selection method and forecast model selectors below apply, exactly as before. Auto mode runs the same exports in the same order without asking you to pick."}
+            </p>
+          </div>
+
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="min-w-0 space-y-2">
               <Label htmlFor="dataset-select">Bundled dataset (existing fixtures)</Label>
@@ -898,7 +1047,7 @@ export default function App() {
             </div>
             <div className="min-w-0 space-y-2">
               <Label htmlFor="method-select">Feature-selection method</Label>
-              <Select value={method} onValueChange={setMethod}>
+              <Select value={method} onValueChange={setMethod} disabled={mode === "auto"}>
                 <SelectTrigger id="method-select">
                   <SelectValue />
                 </SelectTrigger>
@@ -945,6 +1094,7 @@ export default function App() {
               <Select
                 value={model}
                 onValueChange={(value) => setModel(value as ForecastModelKey)}
+                disabled={mode === "auto"}
               >
                 <SelectTrigger id="model-select">
                   <SelectValue />
@@ -976,6 +1126,48 @@ export default function App() {
               </AlertDescription>
             </Alert>
           ) : null}
+        </CardContent>
+      </Card>
+
+      <Card className="mb-6">
+        <CardHeader className="pb-3">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Sparkles className="h-5 w-5" aria-hidden />
+            Automatic pipeline — one CSV, complete analysis
+          </CardTitle>
+          <CardDescription>
+            {mode === "auto"
+              ? "Auto mode runs every step in this order with no further choices: NaN removal & cleaning first, then analysis, feature selection, and finally prediction with the best model picked for you. Upload above and watch each step complete."
+              : "Manual mode: the same steps, but you pick the feature-selection method and forecast model. Switch to Auto to let the page pick the consensus lag and best model itself."}
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <ol className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            {pipelineSteps.map((step) => (
+              <li key={step.label} className="min-w-0 rounded-md border p-3">
+                <p className="flex items-center gap-1.5 text-sm font-medium">
+                  {step.status === "done" ? (
+                    <Check className="h-4 w-4 shrink-0" aria-hidden />
+                  ) : step.status === "error" ? (
+                    <X className="h-4 w-4 shrink-0" aria-hidden />
+                  ) : (
+                    <Clock className="h-4 w-4 shrink-0" aria-hidden />
+                  )}
+                  {step.label}
+                </p>
+                <p className="mt-1 text-xs font-medium text-muted-foreground">
+                  {step.status === "done"
+                    ? "Done"
+                    : step.status === "error"
+                      ? "Needs attention — see below"
+                      : "Waiting"}
+                </p>
+                <p className="mt-1 break-words text-xs text-muted-foreground">
+                  {step.detail}
+                </p>
+              </li>
+            ))}
+          </ol>
         </CardContent>
       </Card>
 
@@ -1039,9 +1231,11 @@ export default function App() {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  {forecastSection?.status === "ok"
-                    ? `${forecastSection.value.label}, fitted on the first ${forecastSection.value.trainCount} samples only`
-                    : "score the selected forecast model to see it"}
+                  {autoBestForecast
+                    ? `${autoBestForecast.label} (auto-selected best), fitted on the first ${autoBestForecast.trainCount} samples only`
+                    : forecastSection?.status === "ok"
+                      ? `${forecastSection.value.label}, fitted on the first ${forecastSection.value.trainCount} samples only`
+                      : "score the selected forecast model to see it"}
                 </CardContent>
               </Card>
               <Card>
@@ -1067,9 +1261,11 @@ export default function App() {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  {bestLag
-                    ? `${method} score ${formatNumber(bestLag.score)} against its target`
-                    : "from feature selection below"}
+                  {autoBestLag
+                    ? `auto consensus: mean rank ${formatNumber(autoBestLag.meanRank)} across ${autoResult?.featureRankings.filter((s) => s.status === "ok").length ?? 0} methods`
+                    : bestLag
+                      ? `${method} score ${formatNumber(bestLag.score)} against its target`
+                      : "from feature selection below"}
                 </CardContent>
               </Card>
               <Card>
@@ -1220,6 +1416,178 @@ export default function App() {
               </SectionCard>
             </div>
 
+            {mode === "auto" && autoResult ? (
+              <div className="grid gap-6 lg:grid-cols-2">
+                <Card>
+                  <CardHeader className="pb-3">
+                    <CardTitle>Feature selection — auto consensus</CardTitle>
+                    <CardDescription>
+                      Every auto method (pearson, spearman, f_regression
+                      {autoResult.featureRankings.some(
+                        (s) => s.status === "ok" && s.value.method === "mutual_info",
+                      )
+                        ? ", mutual_info"
+                        : ""}) ranked the past-only lag features; the winner is
+                      the lag with the best mean rank across methods (scores on
+                      different scales are never compared directly).
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    {autoResult.consensus.length > 0 ? (
+                      <>
+                        <LabelledBarChart
+                          name="mean rank (lower is better)"
+                          labels={autoResult.consensus.map((row) => `lag ${row.lag}`)}
+                          values={autoResult.consensus.map((row) => row.meanRank)}
+                        />
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead>Consensus rank</TableHead>
+                              <TableHead>Feature</TableHead>
+                              <TableHead className="text-right">Mean rank</TableHead>
+                              <TableHead className="text-right">Methods ranking it</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {autoResult.consensus.map((row) => (
+                              <TableRow key={row.rank}>
+                                <TableCell>{row.rank}</TableCell>
+                                <TableCell>{row.feature}</TableCell>
+                                <TableCell className="text-right font-mono">
+                                  {formatNumber(row.meanRank)}
+                                </TableCell>
+                                <TableCell className="text-right font-mono">
+                                  {row.methodsIncluding}/
+                                  {autoResult.featureRankings.filter((s) => s.status === "ok").length}
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                        <div className="space-y-1 text-xs text-muted-foreground">
+                          {autoResult.featureRankings.map((section, i) =>
+                            section.status === "ok" ? (
+                              <p key={section.value.method}>
+                                {section.value.method}: top lag{" "}
+                                {section.value.rows[0]?.lag ?? "—"}
+                                {section.value.rows[1]
+                                  ? `, then lag ${section.value.rows[1].lag}`
+                                  : ""}
+                                {section.value.maxLag !== 12
+                                  ? ` (matrix shrunk to ${section.value.maxLag} lags — see manual mode for details)`
+                                  : ""}
+                              </p>
+                            ) : (
+                              <p key={i}>
+                                method failed:{" "}
+                                <span className="break-words">{section.message}</span>
+                              </p>
+                            ),
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <Alert variant="destructive">
+                        <AlertTriangle className="h-4 w-4" aria-hidden />
+                        <AlertTitle>Feature selection could not run</AlertTitle>
+                        <AlertDescription className="break-words">
+                          {autoResult.featureRankings.find((s) => s.status === "error")?.message ??
+                            "no ranking produced"}
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-3">
+                    <CardTitle>Prediction — automatically picked best model</CardTitle>
+                    <CardDescription>
+                      All six forecast models were fitted on the training slice
+                      only and scored on the same held-out tail; the winner card
+                      above and the dashed forecast on the chart use the model
+                      with the lowest held-out RMSE. That makes the winner&apos;s
+                      held-out score a <em>selection</em> score — switch to
+                      Manual and pick a model to score it on a slice it was not
+                      selected on.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    {autoResult.bestForecast ? (
+                      <p className="text-sm text-muted-foreground">
+                        Best: <strong>{autoResult.bestForecast.label}</strong> (
+                        {autoResult.bestForecast.forecasts.length}-step forecast
+                        from the first {autoResult.bestForecast.trainCount}{" "}
+                        samples
+                        {autoResult.period !== null
+                          ? `, seasonal period ≈ ${autoResult.period}`
+                          : `, no detected period (fallback ${FALLBACK_SEASONAL_PERIOD})`}
+                        ).
+                      </p>
+                    ) : null}
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Model</TableHead>
+                          <TableHead className="text-right">Held-out MAE</TableHead>
+                          <TableHead className="text-right">Held-out RMSE</TableHead>
+                          <TableHead className="text-right">Held-out MAPE (%)</TableHead>
+                          <TableHead className="text-right">Training RMSE</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {[...autoResult.forecastCandidates]
+                          .map((candidate) => ({
+                            candidate,
+                            score:
+                              candidate.outcome.status === "ok"
+                                ? (candidate.outcome.value.testMetrics?.rmse ??
+                                  candidate.outcome.value.trainMetrics.rmse)
+                                : Number.POSITIVE_INFINITY,
+                          }))
+                          .sort((a, b) => a.score - b.score)
+                          .map(({ candidate }) => (
+                            <TableRow key={candidate.model}>
+                              <TableCell>
+                                {candidate.outcome.status === "ok"
+                                  ? candidate.outcome.value.label
+                                  : `${FORECAST_MODEL_LABELS[candidate.model]} — failed`}
+                                {autoResult.bestForecast !== null &&
+                                candidate.outcome.status === "ok" &&
+                                candidate.outcome.value === autoResult.bestForecast
+                                  ? " ★ best (auto-selected)"
+                                  : ""}
+                              </TableCell>
+                              {candidate.outcome.status === "ok" ? (
+                                <>
+                                  <TableCell className="text-right font-mono">
+                                    {fmtMetric(candidate.outcome.value.testMetrics?.mae)}
+                                  </TableCell>
+                                  <TableCell className="text-right font-mono">
+                                    {fmtMetric(candidate.outcome.value.testMetrics?.rmse)}
+                                  </TableCell>
+                                  <TableCell className="text-right font-mono">
+                                    {fmtMetric(candidate.outcome.value.testMetrics?.mape)}
+                                  </TableCell>
+                                  <TableCell className="text-right font-mono">
+                                    {fmtMetric(candidate.outcome.value.trainMetrics.rmse)}
+                                  </TableCell>
+                                </>
+                              ) : (
+                                <TableCell colSpan={4} className="break-words text-xs">
+                                  {candidate.outcome.message}
+                                </TableCell>
+                              )}
+                            </TableRow>
+                          ))}
+                      </TableBody>
+                    </Table>
+                  </CardContent>
+                </Card>
+              </div>
+            ) : (
+              <>
             <div className="grid gap-6 lg:grid-cols-2">
               <SectionCard
                 title={`Feature selection — ${method}`}
@@ -1305,6 +1673,8 @@ export default function App() {
                 )}
               </SectionCard>
             </div>
+              </>
+            )}
 
             <Card>
               <CardHeader className="pb-3">
@@ -1447,8 +1817,8 @@ export default function App() {
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
-                  <Globe className="h-5 w-5" aria-hidden /> This directory is GitHub
-                  Pages-ready — but Pages is not set up
+                  <Globe className="h-5 w-5" aria-hidden /> Hosted on GitHub Pages
+                  by the Pages workflow
                 </CardTitle>
                 <CardDescription>
                   <code>site/build.sh</code> builds everything into{" "}
@@ -1458,9 +1828,12 @@ export default function App() {
                   <code>data/</code>, a <code>.nojekyll</code> marker and the
                   licence files. Vite is configured with a relative base (
                   <code>base: "./"</code>), so <code>dist/</code> works from a
-                  repository sub-path and from a domain root. Nothing in this
-                  repository enables GitHub Pages or adds a Pages workflow —
-                  hosting is a deliberate later step by the repository owner.
+                  repository sub-path and from a domain root. The sole GitHub
+                  Actions workflow (<code>.github/workflows/pages.yml</code>)
+                  builds <code>site/dist/</code> and deploys it to GitHub Pages
+                  on every push to <code>main</code> (or manually via{" "}
+                  <code>workflow_dispatch</code>) — there is no other hosted CI;
+                  checks still run locally via pre-commit.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4 text-sm">
@@ -1472,22 +1845,26 @@ export default function App() {
                 </div>
                 <Separator />
                 <div>
-                  <p className="font-medium">To host later (not done here)</p>
+                  <p className="font-medium">How hosting works</p>
                   <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted-foreground">
                     <li>
-                      Run <code>./site/build.sh</code> to produce{" "}
-                      <code>site/dist/</code>.
+                      One-time: in the repository&apos;s{" "}
+                      <strong>Settings → Pages</strong>, set the source to{" "}
+                      <strong>GitHub Actions</strong>.
                     </li>
                     <li>
-                      Either publish that directory with a GitHub Actions
-                      <code> deploy-pages</code> upload (the owner&apos;s call —
-                      this repo deliberately has no hosted CI), or serve any
-                      static host from <code>site/dist/</code>.
+                      Every push to <code>main</code> runs{" "}
+                      <code>.github/workflows/pages.yml</code>: it installs the
+                      pinned Rust toolchain + <code>wasm-pack</code> and Node,
+                      runs <code>./site/build.sh</code> to produce{" "}
+                      <code>site/dist/</code>, uploads it with{" "}
+                      <code>upload-pages-artifact</code> and deploys it with{" "}
+                      <code>deploy-pages</code>. You can also start it manually
+                      from the Actions tab (<code>workflow_dispatch</code>).
                     </li>
                     <li>
-                      If using project-site Pages
-                      (<code>owner.github.io/repo/</code>), no change is needed:
-                      all asset paths are relative.
+                      Project-site Pages (<code>owner.github.io/repo/</code>)
+                      needs no change: all asset paths are relative.
                     </li>
                   </ol>
                 </div>
@@ -1516,7 +1893,7 @@ export default function App() {
                       },
                       {
                         label: "Hostable directory",
-                        value: "site/dist/ (build output; not enabled on GitHub Pages)",
+                        value: "site/dist/ (deployed to GitHub Pages by .github/workflows/pages.yml)",
                       },
                     ]}
                   />

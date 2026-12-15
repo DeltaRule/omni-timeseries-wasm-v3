@@ -1,10 +1,12 @@
-"""Static checks for the GitHub Pages-ready site (site/).
+"""Static checks for the GitHub Pages site (site/).
 
 These tests need no network, npm install, or browser: they assert
 that ``site/`` is a Vite + React + shadcn-style app whose build output
-(``site/dist/``) is a self-contained, relative-base directory that
-*could* be hosted on GitHub Pages (GitHub Pages itself is deliberately
-NOT enabled: no workflow, no `.github/` hosting config), that the
+(``site/dist/``) is a self-contained, relative-base directory hosted
+on GitHub Pages by the sole GitHub Actions workflow
+(``.github/workflows/pages.yml``: builds ``site/dist/`` and deploys
+it with the official Pages actions on pushes to ``main``; it is a
+hosting deploy, not a CI/test pipeline), that the
 build script wires the WASM web package and the existing fixture
 datasets into that directory, that the pre-commit hooks auto-build
 the site and check every WASM export is used from it, and that the
@@ -839,16 +841,50 @@ def test_site_is_a_vite_react_shadcn_app():
     assert "@tailwind" in (SITE / "src" / "index.css").read_text()
 
 
-def test_github_pages_itself_is_not_enabled():
-    # Ready to host, not hosted: no workflow and no Pages config.
-    assert not (ROOT / ".github" / "workflows").exists()
-    assert not (ROOT / ".github").exists()
+def test_github_pages_workflow_deploys_the_hostable_dist_directory():
+    # The sole hosted workflow builds site/dist/ and deploys it to
+    # GitHub Pages (owner-requested hosting; still no CI/test pipeline:
+    # pages.yml runs no checks beyond the build's own test steps).
+    workflows = ROOT / ".github" / "workflows"
+    assert {path.name for path in workflows.iterdir()} == {"pages.yml"}
+    workflow = (workflows / "pages.yml").read_text()
+    for marker in [
+        "push:",
+        "branches: [main]",
+        "workflow_dispatch:",
+        "pages: write",
+        "id-token: write",
+        "actions/checkout@v4",
+        "actions/setup-node@v4",
+        'node-version: "20"',
+        "dtolnay/rust-toolchain@master",
+        'toolchain: "1.100.1"',
+        "wasm32-unknown-unknown",
+        "jetli/wasm-pack-action@v0.4.0",
+        'version: "v0.15.1"',
+        "actions/configure-pages@v5",
+        "./site/build.sh",
+        "actions/upload-pages-artifact@v3",
+        "path: site/dist",
+        "actions/deploy-pages@v4",
+        "environment:",
+        "github-pages",
+    ]:
+        assert marker in workflow, marker
+    # It deploys only: no test/check commands of its own beyond the
+    # build script it invokes (checks stay in local pre-commit).
+    for forbidden in [
+        "cargo test",
+        "cargo clippy",
+        "pytest",
+        "pre-commit run",
+        "npm test",
+    ]:
+        assert forbidden not in workflow, forbidden
     for text in [README, SITE_README]:
         assert "site/dist" in text
-    assert (
-        "not" in SITE_README.lower()
-        and "github pages is not set up" in SITE_README.lower()
-    )
+        assert ".github/workflows/pages.yml" in text
+    assert "hosted on github pages" in SITE_README.lower()
     # The hostable directory carries the no-Jekyll marker and relative
     # asset paths (index.html references the bundle relatively via the
     # Vite base; the WASM/dataset fetches are `./`-relative in source).
@@ -1344,11 +1380,12 @@ def test_latest_review_fixes_upsample_endpoint_unterminated_quote_sniffing_heade
     assert "parser probes (unterminated quote" in real_wasm
 
 
-def test_readme_documents_the_site_without_claiming_pages_is_enabled():
+def test_readme_documents_the_site_and_its_pages_hosting():
     for marker in [
-        "GitHub Pages-ready site",
+        "## GitHub Pages site",
         "./site/build.sh",
         "site/dist",
+        ".github/workflows/pages.yml",
         "site-wasm-coverage",
         "site-build",
         "node site/scripts/check-wasm-coverage.mjs",
@@ -1356,3 +1393,65 @@ def test_readme_documents_the_site_without_claiming_pages_is_enabled():
     ]:
         assert marker in README, marker
     assert "site/README.md" in README
+
+
+def test_auto_mode_runs_nan_removal_then_features_then_prediction():
+    # Auto mode (ticket: upload one CSV, analyse completely, everything
+    # automatic): the pure pipeline module exists, is wired into App,
+    # and executes clean -> features -> forecast in that order.
+    auto = (SITE / "src" / "lib" / "auto-pipeline.ts").read_text()
+    for marker in [
+        "export function runAutoPipeline(",
+        "export function runAutoPipelineFromParsed(",
+        "export function consensusRanking(",
+        "export function pickBestForecast(",
+        "export function autoFeatureMethodsForLength(",
+        "cleanSeries(wasm, parsed)",
+        "runFeatureRanking(wasm, timestamps, values, method)",
+        "runForecastModel(wasm, model, timestamps, values, effectivePeriod)",
+        "FORECAST_MODEL_KEYS.map(",
+        "NaN removal & cleaning",
+    ]:
+        assert marker in auto, marker
+    # Inside runAutoPipeline the feature stage runs before prediction:
+    # the runFeatureRanking call textually precedes the forecast map,
+    # and both precede nothing that cleans (cleaning is stage 1,
+    # derived from the already-cleaned series / FromParsed wrapper).
+    assert auto.index(
+        "runFeatureRanking(wasm, timestamps, values, method)"
+    ) < auto.index("runForecastModel(wasm, model, timestamps, values, effectivePeriod)")
+    # The stage list is emitted clean -> analyse -> features -> forecast.
+    stages_start = auto.index('id: "clean"', auto.index("clean,\n    period,"))
+    stages_block = auto[stages_start : auto.index("],", stages_start)]
+    assert stages_block.index("analyseStage") < stages_block.index("featuresStage")
+    assert stages_block.index("featuresStage") < stages_block.index("forecastStage")
+    # An all-missing column skips every later stage (no invented data).
+    assert "skipped — ${reason}" in auto
+    assert 'skippedStages("clean", "cleaning failed")' in auto
+
+    app = (SITE / "src" / "App.tsx").read_text()
+    for marker in [
+        "runAutoPipeline(wasm, activeClean)",
+        "Auto — do everything for me",
+        "Automatic pipeline — one CSV, complete analysis",
+        "2 · NaN removal & cleaning",
+        "4 · Feature selection",
+        "5 · Prediction",
+        "Feature selection — auto consensus",
+        "Prediction — automatically picked best model",
+        "auto-selected best",
+        'disabled={mode === "auto"}',
+    ]:
+        assert marker in app, marker
+
+    # The stub suite proves the call order + consensus/best picks; the
+    # real-WASM suite proves the same against the built package.
+    auto_test = (SITE / "src" / "lib" / "auto-pipeline.test.ts").read_text()
+    for marker in [
+        "cleans/fills missing first, then feature-selects, then forecasts",
+        "picks the consensus lag and the best held-out model",
+        "all-missing column as a cleaning error",
+    ]:
+        assert marker in auto_test, marker
+    real_wasm = (SITE / "src" / "lib" / "real-wasm.test.ts").read_text()
+    assert "runAutoPipelineFromParsed" in real_wasm

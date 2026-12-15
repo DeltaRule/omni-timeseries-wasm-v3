@@ -1,8 +1,9 @@
 # Local-only pre-commit configuration.
 #
-# This file is deliberately NOT CI/CD: there is no hosted workflow
-# (.github/workflows/ or similar) running these checks. They run only on
-# a developer's machine, via the git hooks installed by
+# This file is deliberately NOT CI/CD: no hosted workflow runs these
+# checks (the sole workflow, .github/workflows/pages.yml, only deploys
+# site/ to GitHub Pages). They run only on a developer's machine, via
+# the git hooks installed by
 # `pre-commit install` (see "Pre-commit (local only)" in README.md).
 #
 # Fast hooks (stage `pre-commit`, the default on every commit) are quick

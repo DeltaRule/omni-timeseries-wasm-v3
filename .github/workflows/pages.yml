@@ -1,0 +1,77 @@
+# Deploy the hostable GitHub Pages site (site/dist/) to GitHub Pages.
+#
+# This is the ONLY GitHub Actions workflow in this repository, added at
+# the owner's request so the site can be hosted (§ ticket "Commit the
+# hostable github page"). It deliberately is not a general CI/test
+# pipeline: tests and checks still run locally via pre-commit (see the
+# root README "Goals and non-goals"). All this workflow does is build
+# the same hostable directory `./site/build.sh` produces locally and
+# publish it with the official Pages actions.
+#
+# One-time setup: repository Settings -> Pages -> Source: "GitHub
+# Actions". After that, every push to main (or a manual trigger from
+# the Actions tab) rebuilds and redeploys the site.
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node (pinned by site/package-lock.json via npm ci in build.sh)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      # Pinned by rust-toolchain.toml (channel 1.100.1 + the wasm32
+      # target); keep the two in sync when bumping the toolchain.
+      - name: Set up the pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack (pinned, matching rust-wasm)
+        uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: "v0.15.1"
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Build the hostable site into site/dist/
+        run: ./site/build.sh
+
+      - name: Upload the Pages artefact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

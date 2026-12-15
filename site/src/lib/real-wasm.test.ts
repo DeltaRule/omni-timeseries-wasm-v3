@@ -531,4 +531,48 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     const cleanText = cleanSeries(wasm, withText);
     expect([...cleanText.values]).toEqual([10, 20, 30, 40]);
   }, 120_000);
+
+  it("auto pipeline runs NaN removal -> features -> best prediction end-to-end (real WASM)", async () => {
+    const { runAutoPipelineFromParsed } = await import("./auto-pipeline");
+    // One dropped CSV with a missing interior sample: auto mode must
+    // fill it (stage 1), rank lag features by consensus (stage 3),
+    // and fit/score every forecast model, picking a best (stage 4) —
+    // against the real exports, over the bundled AirPassengers shape
+    // plus a hole.
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const lines = text.trim().split("\n");
+    const holeAt = 60;
+    const [ts, val] = (lines[1 + holeAt] ?? "").split(",");
+    lines[1 + holeAt] = `${ts},`;
+    void val;
+    const parsed = parseDroppedCsv(lines.join("\n"), {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const result = runAutoPipelineFromParsed(wasm, parsed);
+    expect(result.clean?.missingCount).toBeGreaterThanOrEqual(1);
+    expect([...(result.clean?.values ?? [])].every((v) => Number.isFinite(v))).toBe(true);
+    expect(result.stages.map((s) => s.id)).toEqual([
+      "clean",
+      "analyse",
+      "features",
+      "forecast",
+    ]);
+    expect(result.stages[0]?.status).toBe("ok");
+    expect(result.stages[0]?.detail).toMatch(/missing sample/);
+    expect(result.bestLag?.lag).toBeGreaterThanOrEqual(1);
+    expect(result.featureRankings.filter((s) => s.status === "ok").length).toBeGreaterThanOrEqual(3);
+    expect(result.forecastCandidates).toHaveLength(6);
+    expect(result.bestForecast).not.toBeNull();
+    const bestScore = result.bestForecast?.testMetrics?.rmse;
+    expect(Number.isFinite(bestScore)).toBe(true);
+    for (const candidate of result.forecastCandidates) {
+      if (candidate.outcome.status === "ok") {
+        const score =
+          candidate.outcome.value.testMetrics?.rmse ??
+          candidate.outcome.value.trainMetrics.rmse;
+        expect(score).toBeGreaterThanOrEqual(bestScore as number);
+        expect(candidate.outcome.value.forecasts.every((v) => Number.isFinite(v))).toBe(true);
+      }
+    }
+  }, 120_000);
 });

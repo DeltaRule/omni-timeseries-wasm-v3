@@ -162,8 +162,8 @@ def test_readme_states_goals_quickstart_and_non_goals():
     text = collapsed(README_MD)
     for phrase in [
         "## Goals and non-goals",
-        "No CI/CD, by owner decision",
-        "no GitHub Actions workflow",
+        "No CI/CD test pipeline, by owner decision",
+        ".github/workflows/pages.yml",
         "## Quickstart",
         "docker build -t time-series-wasm-v3:0.1.0",
         "docker build --target verify",
@@ -189,7 +189,7 @@ def test_rustdoc_states_goals_quickstart_and_parity():
     text = " ".join(stripped.split())
     for phrase in [
         "# Goals and non-goals",
-        "no CI/CD by owner decision",
+        "no CI/CD test pipeline by owner decision",
         "GitHub Actions workflow",
         "# Quickstart",
         "docker build -t time-series-wasm-v3:0.1.0",
