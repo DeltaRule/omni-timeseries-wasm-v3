@@ -174,6 +174,12 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `InvalidDdof` | `INVALID_DDOF` | Descriptive `ddof` is neither 0 nor 1. | Fixable input: pass `ddof=0` (population) or `ddof=1` (sample). |
 | `InvalidConfintAlpha` | `INVALID_CONFINT_ALPHA` | ACF/PACF band `alpha` is negative, `>= 1`, NaN, or infinite. | Fixable input: pass `alpha=0` for no bands or a finite `0 < alpha < 1`. |
 | `UnknownPacfMethod` | `UNKNOWN_PACF_METHOD` | PACF method string not recognised. | Fixable input: pass `"ywadjusted"` (or `""`), `"ols"`, or `"ld"`. |
+| `UnknownAutolagMethod` | `UNKNOWN_AUTOLAG_METHOD` | ADF autolag string not recognised. | Fixable input: pass `"AIC"`, `"BIC"` or `"t-stat"`, or `""`/`"none"` for the explicit lag. |
+| `InvalidExogShape` | `INVALID_EXOG_SHAPE` | Flat exog matrix shape ≠ observations × `n_exog`. | Fixable input: pass exactly `n * n_exog` row-major entries (one row per series sample). |
+| `UnknownKpssRegression` | `UNKNOWN_KPSS_REGRESSION` | KPSS regression string not recognised. | Fixable input: pass `"c"` (level) or `"ct"` (trend). |
+| `UnknownKpssLagsMode` | `UNKNOWN_KPSS_LAGS_MODE` | KPSS lags-mode string not recognised. | Fixable input: pass `"auto"` (or `""`), `"legacy"`, or `"explicit"` (with `nlags < n`). |
+| `UnknownExtrapolateTrend` | `UNKNOWN_EXTRAPOLATE_TREND` | Seasonal `extrapolate_trend` value not recognised. | Fixable input: pass `"0"` (or `""`), a positive decimal count, `"period"`, or `"freq"`. |
+| `FrequencyPeriodUnknown` | `FREQUENCY_PERIOD_UNKNOWN` | Inferred frequency has no seasonal-period mapping. | Fixable input: pass an explicit `period`, or use a yearly/quarterly/monthly/weekly/daily/business/hourly axis. |
 
 ## 2. Exported functions
 
@@ -204,8 +210,9 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `rolling_std_series(ts, values, window_ms)` | series + duration (ms) | Population std per sample | Same `(t-window_ms, t]` window as the rolling mean; anchor-only window → `0.0` |
 | `autocorrelation_series(ts, values, max_lag, adjusted, fft, alpha, bartlett_confint)` | series + `max_lag` (observations) + `adjusted`/`fft`/`bartlett_confint` (booleans) + `alpha` (`0` = no bands, else `0 < alpha < 1`) | ACF lags `0..=max_lag`, lag 0 = 1; with `alpha > 0`, flat `[acf, lower, upper]` (each `max_lag+1`, aligned lag-for-lag) | statsmodels `acf(adjusted=, fft=, alpha=, bartlett_confint=)`; defaults reproduce `adjusted=False` budget-selected sums; `max_lag=0 → [1.0]` (+ length-1 bands); otherwise `max_lag < n`, non-constant (contract §10.8) |
 | `partial_autocorrelation_series(ts, values, max_lag, method, alpha)` | series + `max_lag` (observations) + `method` (`"ywadjusted"`\|`"ld"`\|`"ols"`, `""` = default) + `alpha` (`0` = no bands) | PACF lags `0..=max_lag`, lag 0 = 1; with `alpha > 0`, flat `[pacf, lower, upper]` | statsmodels `pacf(method=, alpha=)`; `max_lag=0 → [1.0]` (+ length-1 bands); otherwise `max_lag <= n/2`, non-constant; `"ols"` also needs `n - max_lag >= max_lag + 1` and a non-singular design (contract §10.8) |
-| `augmented_dickey_fuller_series(ts, values, max_lag, regression)` | series + explicit lag + `"c"\|"ct"\|"ctt"\|"n"` | `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct]` | statsmodels `adfuller(autolag=None)`; MacKinnon surfaces; **no autolag search**; singular/perfect fits error |
-| `seasonal_decompose_series(ts, values, period, model)` | series + `period` (observations/cycle) + `"additive"\|"multiplicative"` | Flat `[seasonal (n), trend (m), resid (m)]` | Centred two-sided filter; `period >= 2`, ≥ 2 complete cycles; trend/resid omit the `filter_len/2` NaN edges (start index documented in contract §10.1); multiplicative needs strictly positive values |
+| `augmented_dickey_fuller_series(ts, values, max_lag, regression, autolag, exog, n_exog)` | series + `max_lag` (observations; `0` = inferred cap in autolag modes) + `"c"\|"ct"\|"ctt"\|"n"` + `autolag` (`""`/`"none"` explicit, `"AIC"`/`"BIC"`/`"t-stat"`) + flat row-major `exog` (`n × n_exog`) | `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct, used_lag]` | statsmodels `adfuller` incl. autolag search + inferred-maxlag rule (contract §10.9; defaults = `autolag=None` at the explicit lag); exog is a documented extension (statsmodels 0.15 has none) with regression-only MacKinnon surfaces (nominal with exog); singular/perfect fits error |
+| `kpss_test_series(ts, values, regression, nlags_mode, nlags)` | series + `"c"\|"ct"` + `nlags_mode` (`""`/`"auto"` Hobijn, `"legacy"` Schwert, `"explicit"` with `nlags < n`) | `[statistic, p_value, lags, critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]` | statsmodels `kpss` (level/trend); Table-1 interpolation clamped to `[0.01, 0.10]`; constant/exactly-affine series error (contract §10.9) |
+| `seasonal_decompose_series(ts, values, period, model, two_sided, extrapolate_trend, zone)` | series + `period` (observations/cycle, `0` = infer from frequency in `zone`) + `"additive"\|"multiplicative"` + `two_sided` (bool) + `extrapolate_trend` (`""`/`"0"`, count, `"period"`/`"freq"`) + supported `zone` | Flat `[seasonal (n), trend (m), resid (m)]` | Defaults = centred two-sided filter at an explicit period; one-sided filter, least-squares edge extrapolation (full-length trend/resid), and `period=0` inference via the §10.4 frequency + statsmodels `freq_to_period` table are explicit options (§10.9); `period >= 2`, ≥ 2 complete cycles; multiplicative needs strictly positive values |
 
 ### 2.4 Feature exports (contract §10.2)
 
@@ -268,8 +275,9 @@ window sizes, `R` = feature-matrix rows, `C` = features.
 | `autocorrelation_series` | `O(n * max_lag)` direct; `O(n log n)` FFT autocovariances above the visit budget | direct pair visits `sum_{k=0..max_lag} (n-k) <= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, lag-0 denominator pass included); FFT path requires `n <= 1,000,000` (`MAX_FFT_POINTS`), else `TooMuchWork` | FFT: zero-padded power spectrum inverted via the radix-2 FFT (same sums, FFT rounding; cross-checked against the direct sums in unit tests); lag 0 always exactly `1.0` |
 | `partial_autocorrelation_series` (`"ywadjusted"`/`"ld"`) | FFT/direct autocovariances as ACF, plus Levinson-Durbin `O(max_lag^2)` | gamma pair visits as ACF (`MAX_AUTOCORRELATION_PAIR_VISITS`) **and** Levinson visits `max_lag * (max_lag - 1) <= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`) | Levinson check first (lag-only, before any autocovariance); implied `max_lag <= 6,325` |
 | `partial_autocorrelation_series` (`"ols"`) | Per-lag QR regressions `O(sum_k (n-k)(k+1)^2)` | total QR work `<= 40,000,000` (`MAX_QR_WORK`), per-design entries `<= 1,000,000` (`MAX_DESIGN_ENTRIES`) | Both checked from shape counts before any design is allocated (contract §10.8) |
-| `seasonal_decompose_series` | `O(trend_count * filter_len)` centred-filter visits (`filter_len = period + 1` even, `period` odd) | visits `<= 40,000,000` (`MAX_SEASONAL_FILTER_VISITS`) | Filter recomputed per window (no prefix/sliding sum, so extreme-value overflow behaviour is unchanged); a period near `n/2` is quadratic without the budget |
-| `augmented_dickey_fuller_series` | QR `O(observations * parameters^2)` | QR work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` | Entries alone admit a ~1,000×1,000 design at ~1e9 QR operations; the quadratic product is checked before allocating |
+| `seasonal_decompose_series` | `O(trend_count * filter_len)` filter visits, centred or one-sided (`filter_len = period + 1` even, `period` odd) | visits `<= 40,000,000` (`MAX_SEASONAL_FILTER_VISITS`) | Filter recomputed per window (no prefix/sliding sum, so extreme-value overflow behaviour is unchanged); a period near `n/2` is quadratic without the budget; extrapolation adds only the two `O(npoints)` edge-line fits |
+| `augmented_dickey_fuller_series` | QR `O(observations * parameters^2)` explicit; autolag sums that product over every search candidate plus the final rerun allowance | QR work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` | Entries alone admit a ~1,000×1,000 design at ~1e9 QR operations; products are checked before allocating |
+| `kpss_test_series` | `O(n * (covlags + lags))` autocovariance pair visits (automatic-lag scan + long-run-variance estimator) | each scan `<= 40,000,000` visits (`MAX_KPSS_PAIR_VISITS`), checked before its loop | Explicit lags near `n` are quadratic without the budget; the trend-residual fit is linear |
 | `ar_forecast_series` | QR `O(observations * parameters^2)` + fitted/forecast prediction `O((observations + horizon) * order)` | total work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` / `MAX_FORECAST_POINTS` | `horizon * order` is unbounded without the budget (horizon alone may be 1,000,000) |
 | resampling / lag / differencing / seasonal-naive | linear in input + output | `MAX_RESAMPLED_POINTS` / `MAX_FEATURE_ENTRIES` / `MAX_FORECAST_POINTS` (1,000,000 each) | Checked before allocating |
 | `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input (set ops + exact lookups) | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`); inferred grid points additionally capped by `MAX_RESAMPLED_POINTS` | Checked before allocating/looking up; `sort_series`/`deduplicate_series`/`concat_series` outputs are bounded by the input length (no entry cap) |
@@ -475,8 +483,9 @@ results (counts, gaps, timestamps, rankings, indices) are compared
 | `rolling_std_series` | pandas `rolling(...).std(ddof=0)` over the time window; NumPy direct moments in the generator | Global |
 | `autocorrelation_series` | statsmodels `acf(adjusted=, fft=, alpha=, bartlett_confint=)` (generator and pytest; flat `[acf, lower, upper]` when banded) | Global |
 | `partial_autocorrelation_series` | statsmodels `pacf(method=ywadjusted\|ld\|ols, alpha=)` (generator and pytest; flat `[pacf, lower, upper]` when banded) | Global |
-| `augmented_dickey_fuller_series` | statsmodels `adfuller(autolag=None)` incl. MacKinnon p-values/critical values | Global |
-| `seasonal_decompose_series` | statsmodels `seasonal_decompose` (two-sided default); NaN trend/resid edges sliced to the contract's valid indices | Global |
+| `augmented_dickey_fuller_series` | statsmodels `adfuller(autolag=None)` explicit cases and `adfuller(autolag="AIC"/"BIC"/"t-stat", maxlag=None-or-explicit)` search cases, incl. MacKinnon p-values/critical values and the used lag; `exog` cases vs an independent NumPy recomputation of the documented design (statsmodels 0.15 has no exog mode) | Global |
+| `kpss_test_series` | statsmodels `kpss(regression="c"/"ct", nlags="auto"/"legacy"/explicit)` incl. Table-1 p-value interpolation | Global |
+| `seasonal_decompose_series` | statsmodels `seasonal_decompose(two_sided=, extrapolate_trend=)` for the explicit-period cases (NaN edges sliced to the contract's valid indices; extrapolated cases full-length); `period=0` cases vs statsmodels' own DatetimeIndex-frequency inference | Global |
 | `lag_features_series` | Explicit NumPy walks (generator); column-sliced shifted frames (pytest) | Global (values copied exactly in practice) |
 | `rolling_features_series` | Explicit NumPy rolling rows (generator); pandas rolling aggregates + `numpy.polyfit` slopes + per-window statsmodels ACF (pytest) | Global |
 | `rolling_mean_window_series` | Generator: explicit nominal-range loops. Pytest: pandas `rolling(window=N, min_periods=m, center=...)` (forward via reversed series), NaN rows dropped | Global |
@@ -614,12 +623,19 @@ needs a contract change first.
   `ols-inefficient`, …), and `ols` errors instead of returning
   statsmodels' minimum-norm/pseudo-inverse coefficients on
   short/singular designs.
-- ADF: no `autolag` (AIC/BIC/t-stat selection), no inferred `maxlag`,
-  no custom exogenous regressors; lag and regression are explicit.
-  No other unit-root/stationarity tests (KPSS, Phillips-Perron, …).
-- Seasonal decomposition: centred two-sided filter only (no one-sided
-  filter, no `extrapolate_trend`), period never auto-filled from an
-  inferred frequency (`seasonal_decompose_series` still takes an explicit period), models additive/multiplicative only.
+- ADF offers `autolag` (`"AIC"`/`"BIC"`/`"t-stat"`, §10.9) and
+  exogenous regressors, but no other ADF variants (no GLS-detrended
+  DF-GLS, no extra MacKinnon covariate adjustments — the surfaces
+  stay regression-only, nominal with exog). No Phillips-Perron
+  test: statsmodels 0.15 has none, and the maintained `arch`
+  implementation is not in the pinned verification stack; PP is a
+  researched follow-on (contract §10.9/§11) requiring `arch`
+  pinned + verified before it can ship. KPSS is the only
+  stationarity-null test offered.
+- Seasonal decomposition models are additive/multiplicative only
+  (no custom `filt` filter, no STL/LOESS decomposition); period
+  inference maps only the statsmodels `freq_to_period` frequencies
+  (yearly period 1 then fails the `period >= 2` domain).
 - Features (the §2.4 feature exports): contiguous past-only lags
   `1..=max_lag` only (no lead/future features, no
   calendar/time-derived features — the §2.7 calendar exports are not
@@ -670,8 +686,9 @@ options so every output is finite and reproducible:
 | Multi-series merge/alignment | Flat-partition `inner`/`outer`/`left` joins and exact-match grid alignment with `"error"`/`"drop_row"` missing policies, never NaN/fill (§2.8) → pandas merge/reindex emit NaN cells for missing combinations |
 | Rolling | Time-based `(t-w, t]` by default; opt-in count windows (§2.10) omit unemitted edges instead of NaN-padding, population (`ddof=0`) std, EWMA std matching pandas' bias-corrected formula with first output `0.0` (pandas NaN) → pandas count-based `rolling(N)` NaN-pads edges, sample `ddof=1` std (NaN for 1-observation windows), `ewm` std NaN at index 0 and at alpha 1 |
 | ACF/PACF domains | `max_lag=0 → [1.0]`; oversized lags error → statsmodels truncates `nlags >= n`, coerces PACF `nlags=0` to 1, pseudo-inverts constant inputs |
-| ADF | Explicit lag/regression, QR solve, singular/perfect fits error → statsmodels defaults to `autolag="AIC"` with inferred `maxlag`, OLS pseudo-inverse fallbacks |
-| Seasonal decomposition | NaN filter edges omitted (documented start offset), `seasonal_decompose_series` never infers/auto-fills its explicit period (inference is the separate explicit `infer_frequency_series` call, §2.7), no one-sided/`extrapolate_trend` options → statsmodels reports NaN edges, infers period from index frequency, offers those options |
+| ADF | Explicit lag remains the default; `autolag` search/inferred cap and flat `exog` are explicit options (§10.9), QR solve, singular/perfect fits error → statsmodels defaults to `autolag="AIC"` with inferred `maxlag`, OLS pseudo-inverse fallbacks, and has no `exog` parameter (MacKinnon surfaces stay regression-only/nominal with exog here) |
+| KPSS / Phillips-Perron | KPSS Table-1 p-values clamped as finite boundary values (statsmodels warns instead); constant/exactly-affine inputs error (→ NaN there). Phillips-Perron not offered (researched follow-on: `arch` would need pinning + verification; statsmodels 0.15 has no PP) → statsmodels has no PP test to match |
+| Seasonal decomposition | NaN filter edges omitted without extrapolation (documented start offsets, centred and one-sided); `extrapolate_trend` fills edges with statsmodels' least-squares lines only when explicitly requested; `period=0` infers from the §10.4 frequency + `freq_to_period` table, inferred yearly period 1 errors → statsmodels reports NaN edges, infers period from index frequency, offers those options, and decomposes at period 1 |
 | Lag/difference prefixes | Incomplete rows omitted, every value finite → pandas `shift`/`diff` keep NaN prefixes |
 | Dominant FFT | Fixed raw-power scaling, DC exclusion, smallest-bin ties; constant series errors → NumPy/SciPy users choose normalisation/DC/ties; constant input gives an all-zero spectrum |
 | Feature-selection ranking | Deterministic criterion-descending order, ties to lower index → scikit-learn `SelectKBest` tie handling via `argpartition` is unspecified |

@@ -53,7 +53,7 @@ masking any material drift; case/comparison counts are exact.
 | Golden operation | Exported function | Success cases | Error cases | Float comparisons | Max abs error | Max rel error |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `acf` | `autocorrelation_series` | 20 | 4 | 303 | 1.776357e-15 | 4.383210e-15 |
-| `adf` | `augmented_dickey_fuller_series` | 4 | 0 | 20 | 1.350031e-13 | 7.134602e-13 |
+| `adf` | `augmented_dickey_fuller_series` | 24 | 0 | 120 | 3.856915e-13 | 7.134602e-13 |
 | `align_inferred_series` | `align_series_onto_inferred_grid` | 3 | 4 | 368 | 2.273737e-13 | 1.711687e-16 |
 | `align_series` | `align_series` | 8 | 4 | 1730 | 2.273737e-13 | 1.718765e-16 |
 | `business_day_grid` | `business_day_grid_series` | 1 | 0 | 0 | 0 | n/a |
@@ -79,6 +79,7 @@ masking any material drift; case/comparison counts are exact.
 | `infer_frequency` | `infer_frequency_series` | 4 | 1 | 0 | 0 | n/a |
 | `interpolate_series` | `interpolate_series` | 20 | 12 | 4720 | 7.673862e-13 | 7.362830e-15 |
 | `iso_to_epoch_ms` | `iso_timestamp_to_epoch_ms` | 1 | 1 | 0 | 0 | n/a |
+| `kpss` | `kpss_test_series` | 16 | 0 | 96 | 5.160317e-13 | 4.346775e-13 |
 | `lag_features` | `lag_features_series` | 4 | 4 | 10410 | 0 | 0 |
 | `largest_gap_ms` | `largest_gap_ms` | 4 | 0 | 0 | 0 | n/a |
 | `mean` | `placeholder_mean` | 4 | 0 | 4 | 1.136868e-13 | 7.140831e-16 |
@@ -91,7 +92,7 @@ masking any material drift; case/comparison counts are exact.
 | `rolling_mean_window` | `rolling_mean_window_series` | 24 | 4 | 5600 | 5.684342e-14 | 1.945626e-16 |
 | `rolling_std` | `rolling_std_series` | 4 | 0 | 944 | 1.421085e-14 | 4.824684e-16 |
 | `rolling_std_window` | `rolling_std_window_series` | 12 | 0 | 2792 | 1.421085e-14 | 4.634402e-16 |
-| `seasonal_decompose` | `seasonal_decompose_series` | 7 | 4 | 4605 | 5.684342e-14 | 7.200166e-13 |
+| `seasonal_decompose` | `seasonal_decompose_series` | 25 | 5 | 17645 | 5.115908e-13 | 1.072109e-11 |
 | `sort_series` | `sort_series` | 8 | 0 | 1888 | 0 | 0 |
 | `summary` | `placeholder_summary` | 4 | 0 | 12 | 1.136868e-13 | 7.140831e-16 |
 | `upsample_linear` | `upsample_series_linear` | 4 | 8 | 396 | 1.136868e-13 | 2.389027e-16 |

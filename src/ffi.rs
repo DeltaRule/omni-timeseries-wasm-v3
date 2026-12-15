@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 46 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 47 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -32,8 +32,9 @@ use crate::rolling::{
     compute_rolling_std_window,
 };
 use crate::stats::{
-    compute_augmented_dickey_fuller, compute_autocorrelation, compute_descriptive_stats,
-    compute_partial_autocorrelation, compute_rolling_std, compute_seasonal_decomposition,
+    compute_augmented_dickey_fuller_options, compute_autocorrelation, compute_descriptive_stats,
+    compute_kpss_test, compute_partial_autocorrelation, compute_rolling_std,
+    compute_seasonal_decomposition_options,
 };
 use crate::validation::{compute_mean, parse_summary_mode, SummaryMode};
 /// Return the crate version (`CARGO_PKG_VERSION`).
@@ -575,83 +576,202 @@ pub fn partial_autocorrelation_series(
         .map_err(to_js_value)
 }
 
-/// Augmented Dickey-Fuller unit-root test with explicit lag length
-/// and regression type (statsmodels `adfuller(..., autolag=None)`).
+/// Augmented Dickey-Fuller unit-root test with explicit lag or
+/// automatic lag selection, regression type, and optional exogenous
+/// regressors (statsmodels `adfuller(..., autolag=...)` plus the
+/// documented exog extension; see `docs/data-contract.md` §10.9).
 ///
-/// JS inputs: series as above, `max_lag: number` (the exact number of
-/// lagged differences, no automatic selection), and
-/// `regression: string` (trimmed, case-sensitive: `"c"` constant —
-/// the statsmodels default, `"ct"` constant+trend, `"ctt"`
-/// constant+linear+quadratic trend, `"n"` none). Returns the flat
-/// array `[statistic, p_value, critical_1pct, critical_5pct,
-/// critical_10pct]`; the p-value and critical values are `MacKinnon`'s
-/// response-surface approximations exactly as in statsmodels. The
-/// null hypothesis is a unit root: `p_value` above the chosen level
-/// means the null cannot be rejected. The QR cost
-/// (`observations * parameters^2`) is budgeted at 40,000,000 units
-/// (`TooMuchWork`) on top of the 1,000,000 design-entry cap.
+/// JS inputs: series as above, `max_lag: number`, `regression:
+/// string` (trimmed, case-sensitive: `"c"` constant — the
+/// statsmodels default, `"ct"` constant+trend, `"ctt"`
+/// constant+linear+quadratic trend, `"n"` none), `autolag: string`
+/// (trimmed, case-sensitive: `""`/`"none"` = no search, the exact
+/// `max_lag` is used — the pre-autolag behaviour; `"AIC"`/`"BIC"` =
+/// smallest information criterion over lags `0..=max_lag` on the
+/// common search sample; `"t-stat"` = largest lag whose last-lag
+/// coefficient is significant at 5%; in an autolag mode
+/// `max_lag = 0` selects statsmodels' inferred cap
+/// `ceil(12 * (n/100)^(1/4))` bounded by the lag domain),
+/// `exog: Float64Array | number[]` (flat row-major `n x n_exog`,
+/// one row per series sample, empty when `n_exog = 0`), and
+/// `n_exog: number`. Returns the flat array `[statistic, p_value,
+/// critical_1pct, critical_5pct, critical_10pct, used_lag]`: the
+/// sixth element is the lag actually used (the explicit `max_lag`,
+/// or the autolag-selected lag after statsmodels' rerun on that
+/// lag's own sample). Statsmodels 0.15 `adfuller` has no `exog`
+/// parameter, so exog is an extension: the `MacKinnon` p-value and
+/// critical values are the regression-only response surfaces at the
+/// final sample size, unadjusted for exog/autolag (exactly as
+/// statsmodels applies them after its autolag search), hence nominal
+/// when exog is present. The null hypothesis is a unit root:
+/// `p_value` above the chosen level means the null cannot be
+/// rejected. QR work is budgeted (`TooMuchWork`, 40,000,000 units:
+/// the single fit in explicit mode; all search fits plus the final
+/// fit allowance in autolag mode) on top of the 1,000,000
+/// design-entry cap.
 ///
 /// # Errors
 ///
 /// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
-/// invalid series, an unknown regression, a lag outside its domain, too
+/// invalid series, an unknown regression or autolag method, a
+/// malformed/non-finite exog matrix, a lag outside its domain, too
 /// few observations, a constant series, a singular or perfect-fit
-/// regression, an exceeded design/work budget, or a non-finite result.
-/// It never panics.
+/// regression (including a singular search candidate), an exceeded
+/// design/work budget, or a non-finite result. It never panics.
 #[wasm_bindgen]
 pub fn augmented_dickey_fuller_series(
     timestamps_ms: &[i64],
     values: &[f64],
     max_lag: u32,
     regression: &str,
+    autolag: &str,
+    exog: &[f64],
+    n_exog: u32,
 ) -> Result<Vec<f64>, JsValue> {
-    let result = compute_augmented_dickey_fuller(timestamps_ms, values, max_lag, regression)
-        .map_err(to_js_value)?;
+    let result = compute_augmented_dickey_fuller_options(
+        timestamps_ms,
+        values,
+        max_lag,
+        regression,
+        autolag,
+        exog,
+        n_exog,
+    )
+    .map_err(to_js_value)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "used lag is a count derived from the u32 max_lag / inferred cap, far below 2^53"
+    )]
+    let used_lag = result.used_lag as f64;
     Ok(vec![
         result.statistic,
         result.p_value,
         result.critical_1pct,
         result.critical_5pct,
         result.critical_10pct,
+        used_lag,
     ])
 }
 
-/// Classical seasonal decomposition (statsmodels
-/// `seasonal_decompose` with its centred two-sided filter), additive
-/// or multiplicative.
+/// KPSS stationarity test (statsmodels `kpss`): the null is level
+/// or trend stationarity (the reverse null of the ADF test).
 ///
-/// JS inputs: series as above, `period: number` (observations per
-/// cycle, >= 2, at least two complete cycles required), and
-/// `model: string` (trimmed, case-sensitive, no empty default:
-/// `"additive"` or `"multiplicative"`; multiplicative requires
-/// strictly positive values). Returns the flat concatenation
-/// `[seasonal (n), trend (n - filter_len + 1), resid (same length)]`,
-/// where `filter_len` is `period + 1` for even periods and `period`
-/// for odd ones. Trend/resid start at index `filter_len / 2` of the
-/// input — statsmodels reports those edges as NaN; this contract
-/// omits them so every returned value is finite. The centred trend
-/// filter is budgeted (`trend_count * filter_len` weighted visits
-/// `<= 40,000,000`, `TooMuchWork` above). Reconstruction:
-/// `observed[i] = trend[i] + seasonal[i] + resid[i]` (additive) or
-/// `trend[i] * seasonal[i] * resid[i]` (multiplicative) for
-/// `filter_len / 2 <= i < filter_len / 2 + trend.len()`.
+/// JS inputs: series as above, `regression: string` (trimmed,
+/// case-sensitive: `"c"` = level stationarity about a constant,
+/// `"ct"` = trend stationarity about a linear trend), `nlags_mode:
+/// string` (trimmed, case-sensitive: `""`/`"auto"` = Hobijn et al.
+/// data-dependent truncation lag, the statsmodels default;
+/// `"legacy"` = Schwert `ceil(12 * (n/100)^(1/4))`; `"explicit"` =
+/// the `nlags` argument), and `nlags: number` (the explicit
+/// truncation lag, `< n`; consulted only in `"explicit"` mode).
+/// Returns the flat array `[statistic, p_value, lags,
+/// critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]`;
+/// `lags` is the resolved truncation lag. The p-value is
+/// statsmodels' piecewise-linear interpolation in the Kwiatkowski
+/// et al. (1992) Table 1 critical values, clamped to `[0.01, 0.10]`
+/// outside the table (statsmodels warns and returns the same
+/// boundary). Autocovariance pair visits for the automatic-lag scan
+/// and the long-run-variance estimator are each budgeted at
+/// 40,000,000 (`TooMuchWork`).
 ///
 /// # Errors
 ///
 /// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
-/// invalid series, an unknown model, an invalid period (under two
-/// cycles or fewer than two cycles present), a non-positive value under
-/// the multiplicative model, over-budget filter work (`TooMuchWork`),
-/// or a non-finite component. It never panics.
+/// invalid series, an unknown regression or lags mode, an explicit
+/// `nlags >= n`, a constant series (or an exactly affine series
+/// under `"ct"`), a degenerate long-run-variance estimate,
+/// over-budget pair visits, or a non-finite result. It never panics.
+#[wasm_bindgen]
+pub fn kpss_test_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    regression: &str,
+    nlags_mode: &str,
+    nlags: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_kpss_test(timestamps_ms, values, regression, nlags_mode, nlags)
+        .map_err(to_js_value)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "resolved lag is bounded by the series length, far below 2^53"
+    )]
+    let lags = result.lags as f64;
+    Ok(vec![
+        result.statistic,
+        result.p_value,
+        lags,
+        result.critical_values[0],
+        result.critical_values[1],
+        result.critical_values[2],
+        result.critical_values[3],
+    ])
+}
+
+/// Classical seasonal decomposition (statsmodels
+/// `seasonal_decompose`), additive or multiplicative, with the
+/// centred or one-sided trend filter, optional trend extrapolation,
+/// and optional period inference from the inferred frequency.
+///
+/// JS inputs: series as above, `period: number` (observations per
+/// cycle, >= 2, at least two complete cycles required; `0` infers
+/// the period from the axis frequency in `zone` — statsmodels'
+/// `period=None` on a frequency-bearing index, via the §10.4
+/// inference and its `freq_to_period` table), `model: string`
+/// (trimmed, case-sensitive, no empty default: `"additive"` or
+/// `"multiplicative"`; multiplicative requires strictly positive
+/// values), `two_sided: boolean` (`true` = centred filter, the
+/// default-preserving value; `false` = past-only one-sided filter),
+/// `extrapolate_trend: string` (trimmed, case-sensitive: `""`/`"0"`
+/// = no extrapolation, the default-preserving value; a positive
+/// decimal count `k` = least-squares extrapolation from the `k + 1`
+/// closest defined trend points; `"period"`/`"freq"` = from
+/// `period` closest points, `"freq"` being statsmodels 0.15's
+/// deprecated alias), and `zone: string` (a supported zone; always
+/// validated, consulted only when `period = 0`). Returns the flat
+/// concatenation `[seasonal (n), trend (m), resid (m)]` where
+/// `filter_len` is `period + 1` for even periods and `period` for
+/// odd ones. Without extrapolation `m = n - filter_len + 1` and
+/// trend/resid start at index `filter_len / 2` (two-sided) or
+/// `filter_len - 1` (one-sided) — statsmodels reports those edges
+/// as NaN; this contract omits them so every returned value is
+/// finite. With extrapolation `m = n` (trend/resid start at 0,
+/// filled by the least-squares edge lines, and the seasonal means
+/// run over the full series). The trend filter is budgeted
+/// (`trend_count * filter_len` weighted visits `<= 40,000,000`,
+/// `TooMuchWork` above). Reconstruction at covered indices:
+/// `observed[i] = trend[i] + seasonal[i] + resid[i]` (additive) or
+/// `trend[i] * seasonal[i] * resid[i]` (multiplicative).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an unknown model, zone, or `extrapolate_trend`
+/// value, an irregular/unmappable inferred frequency
+/// (`period = 0`), an invalid period (under two, or fewer than two
+/// cycles present — including an inferred yearly period of 1), a
+/// non-positive value under the multiplicative model, over-budget
+/// filter work (`TooMuchWork`), a zero extrapolated trend under the
+/// multiplicative model, or a non-finite component. It never panics.
 #[wasm_bindgen]
 pub fn seasonal_decompose_series(
     timestamps_ms: &[i64],
     values: &[f64],
     period: u32,
     model: &str,
+    two_sided: bool,
+    extrapolate_trend: &str,
+    zone: &str,
 ) -> Result<Vec<f64>, JsValue> {
-    let decomposition = compute_seasonal_decomposition(timestamps_ms, values, period, model)
-        .map_err(to_js_value)?;
+    let decomposition = compute_seasonal_decomposition_options(
+        timestamps_ms,
+        values,
+        period,
+        model,
+        two_sided,
+        extrapolate_trend,
+        zone,
+    )
+    .map_err(to_js_value)?;
     let mut output =
         Vec::with_capacity(decomposition.seasonal.len() + 2 * decomposition.trend.len());
     output.extend(&decomposition.seasonal);

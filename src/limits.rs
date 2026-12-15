@@ -123,6 +123,18 @@ pub(crate) const MAX_SEASONAL_FILTER_VISITS: usize = 40_000_000;
 /// forecast prediction loops, `(observations + horizon) * order`.
 pub(crate) const MAX_QR_WORK: usize = 40_000_000;
 
+/// Upper bound on autocovariance pair visits by one `kpss_test_series`
+/// call: the Hobijn et al. automatic-lag scan
+/// (`sum_{i=1..covlags} (n-i)` visits, `covlags = int(n^(2/9))`) plus
+/// the Newey-West long-run-variance estimator
+/// (`sum_{i=1..lags} (n-i)` visits at the resolved truncation lag).
+/// Both sums are computed in `u128` from shape counts and checked
+/// (`TooMuchWork`) before the corresponding dot-product loop runs;
+/// the automatic-lag scan is checked before any of its products are
+/// formed, and the sigma scan before the estimator loop. The trend
+/// residual regression for `"ct"` is linear and unbudgeted.
+pub(crate) const MAX_KPSS_PAIR_VISITS: usize = 40_000_000;
+
 /// Upper bound on multi-series output entries (`rows x series`) produced
 /// by one `merge_series`, `align_series`, or
 /// `align_series_onto_inferred_grid` call. Checked before allocating the

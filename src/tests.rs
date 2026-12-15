@@ -822,8 +822,38 @@ fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
             },
             "TOO_MUCH_WORK",
         ),
+        (
+            SeriesError::UnknownAutolagMethod("aic".to_owned()),
+            "UNKNOWN_AUTOLAG_METHOD",
+        ),
+        (
+            SeriesError::InvalidExogShape {
+                entries: 3,
+                observations: 10,
+                n_exog: 2,
+            },
+            "INVALID_EXOG_SHAPE",
+        ),
+        (
+            SeriesError::UnknownKpssRegression("n".to_owned()),
+            "UNKNOWN_KPSS_REGRESSION",
+        ),
+        (
+            SeriesError::UnknownKpssLagsMode("fixed".to_owned()),
+            "UNKNOWN_KPSS_LAGS_MODE",
+        ),
+        (
+            SeriesError::UnknownExtrapolateTrend("all".to_owned()),
+            "UNKNOWN_EXTRAPOLATE_TREND",
+        ),
+        (
+            SeriesError::FrequencyPeriodUnknown {
+                label: "15min".to_owned(),
+            },
+            "FREQUENCY_PERIOD_UNKNOWN",
+        ),
     ];
-    assert_eq!(cases.len(), 44, "one row per SeriesError variant");
+    assert_eq!(cases.len(), 50, "one row per SeriesError variant");
     let mut codes: Vec<&str> = cases.iter().map(|(_, code)| *code).collect();
     codes.sort_unstable();
     codes.dedup();
@@ -1653,6 +1683,644 @@ fn adf_rejects_constant_singular_perfect_and_invalid() {
     assert_eq!(
         compute_augmented_dickey_fuller(&[], &[], 0, "c"),
         Err(SeriesError::EmptyInput)
+    );
+}
+
+#[test]
+fn adf_autolag_matches_statsmodels_inferred_and_explicit_caps() {
+    // Expected values from statsmodels adfuller(autolag=...) on this
+    // literal series; max_lag=0 in autolag mode is the inferred cap
+    // ceil(12 * (30/100)^(1/4)) = ceil(8.87..) = 9 (domain-capped
+    // identically), and the search reruns at the used lag.
+    let values: Vec<f64> = vec![
+        3.1, 3.4, 3.2, 3.9, 4.2, 4.0, 4.6, 4.4, 5.1, 5.0, 5.6, 5.4, 6.0, 5.8, 6.1, 6.4, 6.2, 6.9,
+        7.1, 6.8, 7.4, 7.2, 7.8, 8.0, 7.7, 8.3, 8.1, 8.6, 8.4, 9.0,
+    ];
+    let timestamps: Vec<i64> = (0..values.len() as i64).map(|i| i * 1_000).collect();
+    // (autolag, max_lag, statistic, p_value, used_lag, observations)
+    let cases: [(&str, u32, f64, f64, usize, usize); 6] = [
+        (
+            "AIC",
+            0,
+            -2.764_066_831_140_901_6,
+            0.063_592_710_767_797_36,
+            5,
+            24,
+        ),
+        (
+            "BIC",
+            0,
+            -1.971_481_883_985_312_5,
+            0.299_215_551_062_605_67,
+            2,
+            27,
+        ),
+        (
+            "t-stat",
+            0,
+            -2.764_066_831_140_901_6,
+            0.063_592_710_767_797_36,
+            5,
+            24,
+        ),
+        (
+            "AIC",
+            4,
+            -1.993_510_136_553_403_6,
+            0.289_425_908_089_326_5,
+            4,
+            25,
+        ),
+        (
+            "BIC",
+            4,
+            -1.971_481_883_985_312_5,
+            0.299_215_551_062_605_67,
+            2,
+            27,
+        ),
+        (
+            "t-stat",
+            4,
+            -1.993_510_136_553_403_6,
+            0.289_425_908_089_326_5,
+            4,
+            25,
+        ),
+    ];
+    for (autolag, max_lag, statistic, p_value, used_lag, observations) in cases {
+        let result = compute_augmented_dickey_fuller_options(
+            &timestamps,
+            &values,
+            max_lag,
+            "c",
+            autolag,
+            &[],
+            0,
+        )
+        .unwrap_or_else(|error| panic!("ADF autolag {autolag}/{max_lag} failed: {error}"));
+        let context = format!("adf autolag {autolag}/{max_lag}");
+        assert_close(result.statistic, statistic, 1e-8, &context);
+        assert_close(result.p_value, p_value, 1e-8, &context);
+        assert_eq!(result.used_lag, used_lag, "{context}: used lag");
+        assert_eq!(result.observations, observations, "{context}: nobs");
+        // The fencepost search result equals the explicit-lag fit at
+        // the used lag exactly (same rerun design).
+        let explicit =
+            compute_augmented_dickey_fuller(&timestamps, &values, used_lag as u32, "c").unwrap();
+        assert_close(result.statistic, explicit.statistic, 1e-12, &context);
+    }
+    // Explicit mode via the options entry point is the historical fit.
+    let explicit =
+        compute_augmented_dickey_fuller_options(&timestamps, &values, 2, "c", "none", &[], 0)
+            .unwrap();
+    assert_eq!(explicit.used_lag, 2);
+    assert_close(
+        explicit.statistic,
+        -1.971_481_883_985_314,
+        1e-8,
+        "adf explicit none",
+    );
+    // Unknown / mis-cased autolag spellings are errors.
+    assert_eq!(
+        compute_augmented_dickey_fuller_options(&timestamps, &values, 2, "c", "aic", &[], 0),
+        Err(SeriesError::UnknownAutolagMethod("aic".to_owned()))
+    );
+    // Autolag search cap outside the domain: n=30, "c" allows
+    // lag <= 15 - 1 - 1 = 13.
+    assert_eq!(
+        compute_augmented_dickey_fuller_options(&timestamps, &values, 14, "c", "AIC", &[], 0),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 14,
+            max_allowed: 13,
+        })
+    );
+    // Inferred cap below zero on a 3-point series: the Schwert rule
+    // gives ceil(12 * (3/100)^(1/4)) = 5, the domain cap is -1.
+    assert_eq!(
+        compute_augmented_dickey_fuller_options(
+            &[0, 1_000, 2_000],
+            &[1.0, 3.0, 2.0],
+            0,
+            "c",
+            "AIC",
+            &[],
+            0
+        ),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 5,
+            max_allowed: -1,
+        })
+    );
+    // Autolag design cap: n=3000 at search lag 1000 fits ~2e6 design
+    // entries in the largest candidate, over the 1,000,000 cap
+    // (checked from shape counts before any fit runs).
+    let big_ts: Vec<i64> = (0..3_000).map(|i| i * 1_000).collect();
+    let big_values: Vec<f64> = (0..3_000)
+        .map(|i| (i as f64 * 0.01).sin() + i as f64 * 0.001)
+        .collect();
+    assert!(matches!(
+        compute_augmented_dickey_fuller_options(&big_ts, &big_values, 1_000, "c", "AIC", &[], 0),
+        Err(SeriesError::DesignTooLarge { .. })
+    ));
+    // Autolag QR-work budget: n=1201 at search lag 200 fits the
+    // entry cap per candidate but the summed search work exceeds
+    // MAX_QR_WORK before any fit runs.
+    let work_ts: Vec<i64> = (0..1_201).map(|i| i * 1_000).collect();
+    let work_values: Vec<f64> = (0..1_201).map(|i| (i as f64 * 0.01).sin()).collect();
+    assert!(matches!(
+        compute_augmented_dickey_fuller_options(&work_ts, &work_values, 200, "c", "AIC", &[], 0),
+        Err(SeriesError::TooMuchWork { .. })
+    ));
+    // A singular search candidate errors the whole autolag call
+    // (2^t at lag 1 under regression "n": level = 2 * lagged diff).
+    let exp_ts: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+    let exp_values: Vec<f64> = (0..12).map(|i| f64::from(1 << i)).collect();
+    assert_eq!(
+        compute_augmented_dickey_fuller_options(&exp_ts, &exp_values, 2, "n", "AIC", &[], 0),
+        Err(SeriesError::SingularDesign)
+    );
+}
+
+#[test]
+fn adf_exog_matches_documented_design_and_rejects_bad_shapes() {
+    // Documented exog extension (statsmodels 0.15 adfuller has no
+    // exog parameter): one column exog[t] = (t % 5) * 0.3 - 0.5,
+    // appended after the constant; expected statistic/p-value from
+    // an independent NumPy lstsq on that design with statsmodels'
+    // MacKinnon surface (regression-only tables, nobs = 28).
+    let values: Vec<f64> = vec![
+        3.1, 3.4, 3.2, 3.9, 4.2, 4.0, 4.6, 4.4, 5.1, 5.0, 5.6, 5.4, 6.0, 5.8, 6.1, 6.4, 6.2, 6.9,
+        7.1, 6.8, 7.4, 7.2, 7.8, 8.0, 7.7, 8.3, 8.1, 8.6, 8.4, 9.0,
+    ];
+    let timestamps: Vec<i64> = (0..values.len() as i64).map(|i| i * 1_000).collect();
+    let exog: Vec<f64> = (0..values.len())
+        .map(|t| (t % 5) as f64 * 0.3 - 0.5)
+        .collect();
+    let result =
+        compute_augmented_dickey_fuller_options(&timestamps, &values, 1, "c", "", &exog, 1)
+            .unwrap();
+    assert_close(
+        result.statistic,
+        -0.857_267_299_905_382_8,
+        1e-8,
+        "adf exog statistic",
+    );
+    assert_close(
+        result.p_value,
+        0.801_719_127_016_547_4,
+        1e-8,
+        "adf exog p_value",
+    );
+    assert_eq!(result.used_lag, 1);
+    assert_eq!(result.observations, 28);
+    // Shape: entries must be exactly n * n_exog.
+    assert_eq!(
+        compute_augmented_dickey_fuller_options(&timestamps, &values, 1, "c", "", &[1.0, 2.0], 1),
+        Err(SeriesError::InvalidExogShape {
+            entries: 2,
+            observations: 30,
+            n_exog: 1,
+        })
+    );
+    // Non-empty exog with n_exog = 0 is a shape error too.
+    assert!(matches!(
+        compute_augmented_dickey_fuller_options(&timestamps, &values, 1, "c", "", &[1.0], 0),
+        Err(SeriesError::InvalidExogShape { .. })
+    ));
+    // Non-finite exog entries are errors (flat index).
+    let mut bad = exog.clone();
+    bad[7] = f64::NAN;
+    assert_eq!(
+        compute_augmented_dickey_fuller_options(&timestamps, &values, 1, "c", "", &bad, 1),
+        Err(SeriesError::NonFiniteValue { index: 7 })
+    );
+    // The exog column count tightens the domain: n=30, "c" + 1 exog
+    // allows lag <= 15 - 2 - 1 = 12.
+    assert_eq!(
+        compute_augmented_dickey_fuller_options(&timestamps, &values, 13, "c", "", &exog, 1),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 13,
+            max_allowed: 12,
+        })
+    );
+    // Autolag with exog on the same search sample runs and reports a
+    // lag within the cap.
+    let auto =
+        compute_augmented_dickey_fuller_options(&timestamps, &values, 4, "c", "BIC", &exog, 1)
+            .unwrap();
+    assert!(auto.used_lag <= 4);
+    assert!(auto.statistic.is_finite() && auto.p_value.is_finite());
+}
+
+#[test]
+fn kpss_matches_statsmodels_level_trend_and_lag_modes() {
+    // Expected values from statsmodels kpss(...) on this series.
+    let values: Vec<f64> = vec![
+        3.1, 3.4, 3.2, 3.9, 4.2, 4.0, 4.6, 4.4, 5.1, 5.0, 5.6, 5.4, 6.0, 5.8, 6.1, 6.4, 6.2, 6.9,
+        7.1, 6.8, 7.4, 7.2, 7.8, 8.0, 7.7, 8.3, 8.1, 8.6, 8.4, 9.0,
+    ];
+    let timestamps: Vec<i64> = (0..values.len() as i64).map(|i| i * 1_000).collect();
+    // (regression, mode, nlags, statistic, p_value, lags)
+    let cases: [(&str, &str, u32, f64, f64, usize); 6] = [
+        ("c", "auto", 0, 0.855_996_666_486_670_6, 0.01, 3),
+        (
+            "c",
+            "legacy",
+            0,
+            0.443_879_336_353_792_73,
+            0.058_241_665_364_744_524,
+            9,
+        ),
+        ("c", "explicit", 3, 0.855_996_666_486_670_6, 0.01, 3),
+        (
+            "ct",
+            "",
+            0,
+            0.194_680_192_584_813_84,
+            0.017_994_927_780_694_808,
+            2,
+        ),
+        (
+            "ct",
+            "legacy",
+            0,
+            0.145_086_891_196_830_94,
+            0.051_690_942_228_090_84,
+            9,
+        ),
+        (
+            "ct",
+            "explicit",
+            3,
+            0.178_073_509_643_098_93,
+            0.024_222_433_883_837_9,
+            3,
+        ),
+    ];
+    for (regression, mode, nlags, statistic, p_value, lags) in cases {
+        let result = compute_kpss_test(&timestamps, &values, regression, mode, nlags)
+            .unwrap_or_else(|error| panic!("kpss {regression}/{mode} failed: {error}"));
+        let context = format!("kpss {regression}/{mode}");
+        assert_close(result.statistic, statistic, 1e-8, &context);
+        assert_close(result.p_value, p_value, 1e-8, &context);
+        assert_eq!(result.lags, lags, "{context}: lags");
+        let expected_crit: [f64; 4] = if regression == "c" {
+            [0.347, 0.463, 0.574, 0.739]
+        } else {
+            [0.119, 0.146, 0.176, 0.216]
+        };
+        assert_eq!(result.critical_values, expected_crit, "{context}: crit");
+    }
+    // Explicit lag must be < n.
+    assert_eq!(
+        compute_kpss_test(&timestamps, &values, "c", "explicit", 30),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 30,
+            max_allowed: 29,
+        })
+    );
+    // Unknown regression / mode spellings are errors.
+    assert_eq!(
+        compute_kpss_test(&timestamps, &values, "n", "auto", 0),
+        Err(SeriesError::UnknownKpssRegression("n".to_owned()))
+    );
+    assert_eq!(
+        compute_kpss_test(&timestamps, &values, "c", "fixed", 0),
+        Err(SeriesError::UnknownKpssLagsMode("fixed".to_owned()))
+    );
+    // Constant series: residuals vanish (statsmodels NaN; here an error).
+    assert_eq!(
+        compute_kpss_test(&timestamps[..10], &[4.0; 10], "c", "auto", 0),
+        Err(SeriesError::ZeroVariance)
+    );
+    // Perfectly linear series under "ct": zero trend residuals.
+    let linear: Vec<f64> = (1..=12).map(f64::from).collect();
+    let linear_ts: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+    assert_eq!(
+        compute_kpss_test(&linear_ts, &linear, "ct", "explicit", 2),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_kpss_test(&[], &[], "c", "auto", 0),
+        Err(SeriesError::EmptyInput)
+    );
+    // Sigma-estimator work budget: explicit lags near n on a
+    // 10,000-point series charge ~50M pair visits before the loop.
+    let big_ts: Vec<i64> = (0..10_000).map(|i| i * 1_000).collect();
+    let big_values: Vec<f64> = (0..10_000).map(|i| (i as f64 * 0.01).sin() + 2.0).collect();
+    assert!(matches!(
+        compute_kpss_test(&big_ts, &big_values, "c", "explicit", 9_999),
+        Err(SeriesError::TooMuchWork { .. })
+    ));
+    // Automatic-lag scan budget: at n=2,000,000 the Hobijn scan
+    // (`covlags ~ n^(2/9)` lags of pair visits) exceeds the same
+    // cap before any autocovariance product is formed.
+    let huge_ts: Vec<i64> = (0..2_000_000).map(|i| i * 1_000).collect();
+    let huge_values: Vec<f64> = (0..2_000_000).map(|i| (i % 7) as f64).collect();
+    assert!(matches!(
+        compute_kpss_test(&huge_ts, &huge_values, "c", "auto", 0),
+        Err(SeriesError::TooMuchWork { .. })
+    ));
+}
+
+#[test]
+fn inferred_period_maps_every_freq_to_period_arm() {
+    // statsmodels freq_to_period table over the §10.4 patterns:
+    // yearly 1, quarterly 4, monthly 12, weekly 52, daily 7,
+    // business-day 5, hourly 24; every other complete pattern errors.
+    let day = 86_400_000_i64;
+    let monthly = |months: &[(i64, u32)]| -> Vec<i64> {
+        months
+            .iter()
+            .map(|&(year, month)| {
+                (days_from_civil(i128::from(year), month, 1) * i128::from(day)) as i64
+            })
+            .collect()
+    };
+    // Quarterly month-begin (step 3) and yearly month-begin (step 12).
+    assert_eq!(
+        compute_inferred_period(
+            &monthly(&[(2020, 1), (2020, 4), (2020, 7), (2020, 10)]),
+            "UTC"
+        ),
+        Ok(4)
+    );
+    assert_eq!(
+        compute_inferred_period(&monthly(&[(2020, 1), (2021, 1), (2022, 1)]), "UTC"),
+        Ok(1)
+    );
+    // Two-month steps have no statsmodels mapping.
+    assert!(matches!(
+        compute_inferred_period(&monthly(&[(2020, 1), (2020, 3), (2020, 5)]), "UTC"),
+        Err(SeriesError::FrequencyPeriodUnknown { .. })
+    ));
+    // Business-day grid (Mon-Fri midnights, UTC).
+    let business =
+        compute_business_day_grid(epoch_of("2024-03-04"), epoch_of("2024-03-15"), "UTC").unwrap();
+    assert!(business.len() >= 3);
+    assert_eq!(compute_inferred_period(&business, "UTC"), Ok(5));
+    // Calendar-daily step 1 -> 7, step 7 (weekly) -> 52, step 2 -> error.
+    let daily: Vec<i64> = (0..10).map(|i| i * day).collect();
+    assert_eq!(compute_inferred_period(&daily, "UTC"), Ok(7));
+    let weekly: Vec<i64> = (0..6).map(|i| i * 7 * day).collect();
+    assert_eq!(compute_inferred_period(&weekly, "UTC"), Ok(52));
+    let two_daily: Vec<i64> = (0..6).map(|i| i * 2 * day).collect();
+    assert!(matches!(
+        compute_inferred_period(&two_daily, "UTC"),
+        Err(SeriesError::FrequencyPeriodUnknown { .. })
+    ));
+    // Two-business-day spacing (Mon/Wed/Fri/Tue midnights) has no
+    // statsmodels mapping either (only step-1 `B` maps to 5).
+    let two_business: Vec<i64> = ["2024-03-04", "2024-03-06", "2024-03-08", "2024-03-12"]
+        .iter()
+        .map(|day| epoch_of(day))
+        .collect();
+    assert!(matches!(
+        compute_inferred_period(&two_business, "UTC"),
+        Err(SeriesError::FrequencyPeriodUnknown { .. })
+    ));
+    // Fixed-ms hourly steps -> 24; 15-minute steps have no mapping.
+    let hourly: Vec<i64> = (0..30).map(|i| i * 3_600_000).collect();
+    assert_eq!(compute_inferred_period(&hourly, "UTC"), Ok(24));
+    let quarter_hourly: Vec<i64> = (0..10).map(|i| i * 900_000).collect();
+    assert!(matches!(
+        compute_inferred_period(&quarter_hourly, "UTC"),
+        Err(SeriesError::FrequencyPeriodUnknown { .. })
+    ));
+    // Fixed-ms daily steps across a DST transition (local time of
+    // day shifts, so no calendar-daily pattern): epoch_ms at a
+    // fixed UTC time of day, 2024-03-08T12:00Z + k days in New York.
+    let fixed_daily: Vec<i64> = (0..5)
+        .map(|k| epoch_of("2024-03-08") + 43_200_000 + k * day)
+        .collect();
+    assert_eq!(
+        compute_inferred_period(&fixed_daily, "America/New_York"),
+        Ok(7)
+    );
+}
+
+#[test]
+fn seasonal_options_one_sided_extrapolate_and_inferred_period() {
+    // The exactly trend+seasonal fixture series: the centred trend
+    // is 14.875 + 0.25 * (i - 2) over its defined window, the
+    // one-sided filter sees the same windows ending later, and the
+    // least-squares edge lines are the same arithmetic progression.
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let values = [
+        12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0, 17.0,
+        21.0,
+    ];
+    let centred = compute_seasonal_decomposition_options(
+        &timestamps,
+        &values,
+        4,
+        "additive",
+        true,
+        "0",
+        "UTC",
+    )
+    .unwrap();
+    assert_eq!(centred.trend_start_index, 2);
+    // One-sided: defined from index filter_len - 1 = 4, same values.
+    let one_sided = compute_seasonal_decomposition_options(
+        &timestamps,
+        &values,
+        4,
+        "additive",
+        false,
+        "0",
+        "UTC",
+    )
+    .unwrap();
+    assert_eq!(one_sided.trend_start_index, 4);
+    // Same windows, later anchors: the one-sided trend values are
+    // the centred trend values in the same order.
+    assert_close_slice(&one_sided.trend, &centred.trend, 1e-12, "one-sided trend");
+    assert_close_slice(
+        &one_sided.seasonal[..4],
+        &[-2.375, 0.375, -0.875, 2.875],
+        1e-12,
+        "one-sided seasonal",
+    );
+    // Extrapolation fills both edges: full-length trend continuing
+    // the 0.25-per-step line, trend_start_index 0.
+    for mode in ["1", "period", "freq"] {
+        let filled = compute_seasonal_decomposition_options(
+            &timestamps,
+            &values,
+            4,
+            "additive",
+            true,
+            mode,
+            "UTC",
+        )
+        .unwrap_or_else(|error| panic!("extrapolate {mode} failed: {error}"));
+        assert_eq!(filled.trend_start_index, 0, "extrapolate {mode}");
+        assert_eq!(filled.trend.len(), 16, "extrapolate {mode}");
+        assert_close_slice(
+            &filled.trend,
+            &[
+                14.375, 14.625, 14.875, 15.125, 15.375, 15.625, 15.875, 16.125, 16.375, 16.625,
+                16.875, 17.125, 17.375, 17.625, 17.875, 18.125,
+            ],
+            1e-12,
+            "extrapolated trend",
+        );
+        assert_close_slice(&filled.resid, &[0.0; 16], 1e-12, "extrapolated resid");
+    }
+    // One-sided + extrapolation from the back edge only needs the
+    // leading edge filled (the defined trend already reaches n-1);
+    // count "2" uses 3 closest points.
+    let one_filled = compute_seasonal_decomposition_options(
+        &timestamps,
+        &values,
+        4,
+        "additive",
+        false,
+        "2",
+        "UTC",
+    )
+    .unwrap();
+    assert_eq!(one_filled.trend_start_index, 0);
+    assert_close_slice(
+        &one_filled.trend[..4],
+        &[13.875, 14.125, 14.375, 14.625],
+        1e-12,
+        "one-sided extrapolated leading edge",
+    );
+    assert_close_slice(
+        &one_filled.trend[4..],
+        &one_sided.trend,
+        1e-12,
+        "defined part",
+    );
+    // Unknown extrapolate_trend values are errors.
+    for bad in ["all", "-1", "1.5", "999999999999999999999"] {
+        assert_eq!(
+            compute_seasonal_decomposition_options(
+                &timestamps,
+                &values,
+                4,
+                "additive",
+                true,
+                bad,
+                "UTC",
+            ),
+            Err(SeriesError::UnknownExtrapolateTrend(bad.to_owned())),
+            "extrapolate {bad}"
+        );
+    }
+    // Period inference: a monthly UTC axis (period starts) infers
+    // MS -> period 12; 24 samples of a repeating 12-pattern decompose.
+    let monthly: Vec<i64> = (0..24)
+        .map(|month| {
+            let year = 2020 + i64::from(month) / 12;
+            let mon = 1 + i64::from(month) % 12;
+            (crate::calendar::days_from_civil(i128::from(year), mon as u32, 1) * 86_400_000) as i64
+        })
+        .collect();
+    let pattern: Vec<f64> = (0..24).map(|i| 10.0 + (i % 12) as f64).collect();
+    let inferred =
+        compute_seasonal_decomposition_options(&monthly, &pattern, 0, "additive", true, "0", "UTC")
+            .unwrap();
+    let explicit = compute_seasonal_decomposition_options(
+        &monthly, &pattern, 12, "additive", true, "0", "UTC",
+    )
+    .unwrap();
+    assert_eq!(inferred.trend_start_index, explicit.trend_start_index);
+    assert_close_slice(&inferred.trend, &explicit.trend, 1e-12, "inferred trend");
+    assert_close_slice(
+        &inferred.seasonal,
+        &explicit.seasonal,
+        1e-12,
+        "inferred seasonal",
+    );
+    // Irregular axis with period 0: inference errors, never guesses.
+    let mut irregular = monthly.clone();
+    irregular[5] += 1_000;
+    assert!(matches!(
+        compute_seasonal_decomposition_options(
+            &irregular, &pattern, 0, "additive", true, "0", "UTC",
+        ),
+        Err(SeriesError::IrregularFrequency { .. })
+    ));
+    // Unknown zone errors even when the period is explicit.
+    assert_eq!(
+        compute_seasonal_decomposition_options(
+            &timestamps,
+            &values,
+            4,
+            "additive",
+            true,
+            "0",
+            "Mars/Olympus",
+        ),
+        Err(SeriesError::UnknownTimeZone("Mars/Olympus".to_owned()))
+    );
+    // One-point extrapolation segment: n=4, period 2, one-sided.
+    // The defined trend holds 2 points, so both segment fits see a
+    // single point and use statsmodels' minimum-norm lstsq line
+    // (verified against statsmodels seasonal_decompose).
+    let tiny = compute_seasonal_decomposition_options(
+        &[0, 1_000, 2_000, 3_000],
+        &[10.0, 20.0, 30.0, 40.0],
+        2,
+        "additive",
+        false,
+        "period",
+        "UTC",
+    )
+    .unwrap();
+    assert_eq!(tiny.trend_start_index, 0);
+    assert_close_slice(
+        &tiny.trend,
+        &[4.0, 12.0, 20.0, 30.0],
+        1e-12,
+        "one-point segment trend",
+    );
+    assert_close_slice(
+        &tiny.seasonal,
+        &[-0.5, 0.5, -0.5, 0.5],
+        1e-12,
+        "one-point segment seasonal",
+    );
+    assert_close_slice(
+        &tiny.resid,
+        &[6.5, 7.5, 10.5, 9.5],
+        1e-12,
+        "one-point segment resid",
+    );
+    // Extreme trend magnitudes: the defined trend is finite (a
+    // convex combination), but the front segment's mean overflows
+    // in the extrapolation line fit, so the whole call errors
+    // instead of emitting a non-finite extrapolated trend.
+    let huge_ts: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    assert_eq!(
+        compute_seasonal_decomposition_options(
+            &huge_ts,
+            &[1.0e308; 16],
+            4,
+            "additive",
+            true,
+            "1",
+            "UTC",
+        ),
+        Err(SeriesError::NonFiniteResult)
+    );
+    // The trend filter itself finite-checks each weighted window
+    // sum: at f64::MAX the sequential weighted sum overflows.
+    // A late jump to f64::MAX makes the back extrapolation segment
+    // line overflow its intercept, so the call errors instead of
+    // emitting a non-finite extrapolated trend.
+    let mut jump = vec![0.0_f64; 16];
+    jump[12] = f64::MAX;
+    jump[13] = f64::MAX;
+    jump[14] = f64::MAX;
+    jump[15] = f64::MAX;
+    assert_eq!(
+        compute_seasonal_decomposition_options(&huge_ts, &jump, 4, "additive", true, "1", "UTC",),
+        Err(SeriesError::NonFiniteResult)
     );
 }
 
@@ -3245,13 +3913,19 @@ fn exported_wrappers_delegate_on_valid_native_inputs() {
         7.1, 6.8, 7.4, 7.2, 7.8, 8.0, 7.7, 8.3, 8.1, 8.6, 8.4, 9.0,
     ];
     let adf_timestamps: Vec<i64> = (0..adf_values.len() as i64).map(|i| i * 1_000).collect();
-    let adf = augmented_dickey_fuller_series(&adf_timestamps, &adf_values, 0, "c").unwrap();
-    assert_eq!(adf.len(), 5);
+    let adf =
+        augmented_dickey_fuller_series(&adf_timestamps, &adf_values, 0, "c", "", &[], 0).unwrap();
+    assert_eq!(adf.len(), 6);
+    assert_eq!(adf[5], 0.0); // used_lag = the explicit max_lag
+    let kpss = kpss_test_series(&adf_timestamps, &adf_values, "c", "", 0).unwrap();
+    assert_eq!(kpss.len(), 7);
+    assert!(kpss.iter().all(|value| value.is_finite()));
     assert!(adf.iter().all(|value| value.is_finite()));
     // Period 2 (even): trend length 8 - 3 + 1 = 6, so the flat
     // output is seasonal (8) + trend (6) + resid (6).
     assert_eq!(
-        seasonal_decompose_series(&timestamps, &values, 2, "additive").map(|flat| flat.len()),
+        seasonal_decompose_series(&timestamps, &values, 2, "additive", true, "0", "UTC")
+            .map(|flat| flat.len()),
         Ok(20)
     );
     assert_eq!(
@@ -4343,6 +5017,32 @@ fn resample_inferred_month_end_flat_and_cap_branches() {
         matches!(capped, SeriesError::TooManyPoints { .. }),
         "{capped}"
     );
+    // The interpolate mode hits the same cap in grid generation.
+    let grid_capped_resample = compute_resample_onto_inferred_grid(
+        &[0, 1, 2_000_000],
+        &[1.0, 2.0, 3.0],
+        "UTC",
+        "interpolate",
+        "mean",
+        2_000_000,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(grid_capped_resample, SeriesError::TooManyPoints { .. }),
+        "{grid_capped_resample}"
+    );
+    // The shared inferred-grid generation (alignment) hits the same
+    // cap before generating any lattice point.
+    assert!(matches!(
+        crate::multiseries::compute_aligned_onto_inferred_grid(
+            &[0, 1, 2_000_000],
+            &[1.0, 2.0, 3.0],
+            &[3],
+            "UTC",
+            "drop_row",
+        ),
+        Err(SeriesError::TooManyPoints { .. })
+    ));
     let grid_capped = compute_business_day_grid(0, 2_000_000 * 86_400_000, "UTC").unwrap_err();
     assert!(
         matches!(grid_capped, SeriesError::TooManyPoints { .. }),

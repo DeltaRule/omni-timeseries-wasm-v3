@@ -26,6 +26,7 @@ const assert = require("node:assert/strict");
 
 const {
   augmented_dickey_fuller_series,
+  kpss_test_series,
   autocorrelation_series,
   count_gaps_over_ms,
   crate_version,
@@ -287,15 +288,23 @@ assert.throws(
   /\[INVALID_CONFINT_ALPHA\] invalid confidence alpha/,
 );
 
-// ADF with explicit lag/regression: [statistic, p_value, crit1, crit5, crit10].
-const adf = augmented_dickey_fuller_series(
-  tenTs,
-  [2.0, 3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0],
-  0,
-  "c",
-);
-console.log(`augmented_dickey_fuller_series(..., 0, "c") = ${adf}`);
-assert.equal(adf.length, 5);
+// ADF with explicit lag/regression: [statistic, p_value, crit1, crit5,
+// crit10, used_lag]. Autolag "" is the explicit-lag mode; "AIC" with
+// max_lag 0 selects statsmodels' inferred cap and searches it.
+const adfValues = [2.0, 3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0];
+const adf = augmented_dickey_fuller_series(tenTs, adfValues, 0, "c", "", [], 0);
+console.log(`augmented_dickey_fuller_series(..., 0, "c", "", [], 0) = ${adf}`);
+assert.equal(adf.length, 6);
+assert.equal(adf[5], 0, "explicit mode reports the requested lag");
+const adfAuto = augmented_dickey_fuller_series(tenTs, adfValues, 0, "c", "AIC", [], 0);
+console.log(`augmented_dickey_fuller_series(..., 0, "c", "AIC", [], 0) = ${adfAuto}`);
+assert.ok(adfAuto.every(Number.isFinite), "adf autolag outputs finite");
+// KPSS stationarity test: [statistic, p_value, lags, crit10, crit5, crit2.5, crit1].
+const kpss = kpss_test_series(tenTs, adfValues, "c", "", 0);
+console.log(`kpss_test_series(..., "c", "", 0) = ${kpss}`);
+assert.equal(kpss.length, 7);
+assert.ok(kpss.every(Number.isFinite), "kpss outputs finite");
+assert.ok(kpss[1] >= 0.01 && kpss[1] <= 0.1, "kpss p-value in table range");
 assert.ok(adf.every(Number.isFinite), "adf outputs finite");
 assert.ok(adf[1] >= 0 && adf[1] <= 1, "adf p-value in [0, 1]");
 assert.ok(adf[2] < adf[3] && adf[3] < adf[4], "adf critical values ordered");
@@ -304,8 +313,13 @@ assert.ok(adf[2] < adf[3] && adf[3] < adf[4], "adf critical values ordered");
 // trend/resid edge indices (where statsmodels reports NaN) omitted.
 const seasValues = [12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0, 17.0, 21.0];
 const seasTs = Array.from({ length: 16 }, (_, i) => BigInt(i * 1000));
-const decomposed = seasonal_decompose_series(seasTs, seasValues, 4, "additive");
-console.log(`seasonal_decompose_series(..., 4, "additive") length = ${decomposed.length}`);
+const decomposed = seasonal_decompose_series(seasTs, seasValues, 4, "additive", true, "0", "UTC");
+console.log(`seasonal_decompose_series(..., 4, "additive", true, "0", "UTC") length = ${decomposed.length}`);
+// One-sided filter with trend extrapolation: full-length trend/resid.
+const decomposedOpts = seasonal_decompose_series(seasTs, seasValues, 4, "additive", false, "period", "UTC");
+console.log(`seasonal_decompose_series(..., false, "period", "UTC") length = ${decomposedOpts.length}`);
+assert.equal(decomposedOpts.length, 16 + 16 + 16);
+assert.ok(decomposedOpts.every(Number.isFinite), "seasonal option outputs finite");
 assert.equal(decomposed.length, 16 + 12 + 12);
 assert.ok(Math.abs(decomposed[0] - -2.375) < 1e-12, "seasonal phase 0 vs statsmodels");
 assert.equal(decomposed[16], 14.875);
@@ -456,11 +470,11 @@ assert.throws(
   /exceeds the maximum allowed lag/,
 );
 assert.throws(
-  () => augmented_dickey_fuller_series(tenTs, tenVs, 0, "C"),
+  () => augmented_dickey_fuller_series(tenTs, tenVs, 0, "C", "", [], 0),
   /unknown regression/,
 );
 assert.throws(
-  () => seasonal_decompose_series(tenTs, tenVs, 6, "additive"),
+  () => seasonal_decompose_series(tenTs, tenVs, 6, "additive", true, "0", "UTC"),
   /invalid period/,
 );
 console.log("analytics exports threw catchably (zero variance/lag/regression/period)");
@@ -520,11 +534,11 @@ assertThrowsCode(
   "LAG_TOO_LARGE",
 );
 assertThrowsCode(
-  () => augmented_dickey_fuller_series(tenTs, tenVs, 0, "C"),
+  () => augmented_dickey_fuller_series(tenTs, tenVs, 0, "C", "", [], 0),
   "UNKNOWN_REGRESSION",
 );
 assertThrowsCode(
-  () => seasonal_decompose_series(tenTs, tenVs, 6, "additive"),
+  () => seasonal_decompose_series(tenTs, tenVs, 6, "additive", true, "0", "UTC"),
   "INVALID_PERIOD",
 );
 assertThrowsCode(() => lag_features_series(tenTs, tenVs, 0), "INVALID_LAG");

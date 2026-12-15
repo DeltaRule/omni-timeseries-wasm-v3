@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 46), each executed against the currently loaded cleaned series
+// (all 47), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -631,12 +631,27 @@ export const SHOWCASE: ShowcaseEntry[] = [
     },
   },
   {
+    name: "kpss_test_series",
+    family: "Statistics & decomposition",
+    blurb: "KPSS stationarity test (null: level-stationary), automatic truncation lag (statsmodels kpss).",
+    run: (ctx) => {
+      const raw = [...ctx.wasm.kpss_test_series(ctx.timestamps, ctx.values, "c", "", 0)];
+      return {
+        summary: `Stationarity test, lags ${raw[2]} (null: level-stationary).`,
+        details: labelledDetails(
+          ["statistic", "p-value", "lags", "critical 10%", "critical 5%", "critical 2.5%", "critical 1%"],
+          raw,
+        ),
+      };
+    },
+  },
+  {
     name: "seasonal_decompose_series",
     family: "Statistics & decomposition",
     blurb: "Classical additive decomposition at the estimated period.",
     run: (ctx) => {
       const period = effectivePeriod(ctx);
-      const raw = [...ctx.wasm.seasonal_decompose_series(ctx.timestamps, ctx.values, period, "additive")];
+      const raw = [...ctx.wasm.seasonal_decompose_series(ctx.timestamps, ctx.values, period, "additive", true, "0", "UTC")];
       const n = ctx.values.length;
       const filterLength = period % 2 === 0 ? period + 1 : period;
       const offset = Math.floor(filterLength / 2);

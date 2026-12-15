@@ -150,7 +150,7 @@ struct EmittedCountWindows {
 }
 
 impl EmittedCountWindows {
-    fn new(kind: RollingKind, n: usize, plan: &CountWindowPlan) -> Self {
+    const fn new(kind: RollingKind, n: usize, plan: &CountWindowPlan) -> Self {
         Self {
             kind,
             n,

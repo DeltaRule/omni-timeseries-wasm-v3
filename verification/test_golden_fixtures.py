@@ -45,14 +45,17 @@ from sklearn.feature_selection import (
     f_regression,
     mutual_info_regression,
 )
-from statsmodels.tools.sm_exceptions import ConvergenceWarning
+from statsmodels.tools.sm_exceptions import ConvergenceWarning, InterpolationWarning
+from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
 from statsmodels.tsa.ar_model import AutoReg
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.stattools import acf as sm_acf
 from statsmodels.tsa.stattools import adfuller
+from statsmodels.tsa.stattools import kpss as sm_kpss
 from statsmodels.tsa.stattools import pacf as sm_pacf
+from statsmodels.tsa.tsatools import freq_to_period
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = ROOT / "verification" / "fixtures"
@@ -77,6 +80,7 @@ REQUIRED_OPERATIONS = {
     "acf",
     "pacf",
     "adf",
+    "kpss",
     "seasonal_decompose",
     "lag_features",
     "rolling_features",
@@ -679,18 +683,71 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close_list(flat, case["expected"], context)
     elif operation == "adf":
         expected = case["expected"]
+        if "exog" in case:
+            # Documented exog extension (statsmodels adfuller has no
+            # exog parameter): independent NumPy lstsq on the
+            # documented design + statsmodels MacKinnon surfaces.
+            exog = np.asarray(case["exog"], dtype=float).reshape(-1, case["n_exog"])
+            maxlag = case["maxlag"]
+            rows, target = [], []
+            for index in range(maxlag + 1, len(values)):
+                row = [float(values[index - 1])]
+                row += [
+                    float(values[index - j] - values[index - j - 1])
+                    for j in range(1, maxlag + 1)
+                ]
+                trend = float(index - maxlag)
+                if case["regression"] in ("c", "ct", "ctt"):
+                    row.append(1.0)
+                if case["regression"] in ("ct", "ctt"):
+                    row.append(trend)
+                if case["regression"] == "ctt":
+                    row.append(trend * trend)
+                row += [float(v) for v in exog[index]]
+                rows.append(row)
+                target.append(float(values[index] - values[index - 1]))
+            design = np.array(rows, dtype=float)
+            outcome = np.array(target, dtype=float)
+            beta, _, _, _ = np.linalg.lstsq(design, outcome, rcond=None)
+            resid = outcome - design @ beta
+            dof = len(outcome) - design.shape[1]
+            sigma_sq = float(resid @ resid) / dof
+            xtx_inv_00 = float(np.linalg.inv(design.T @ design)[0, 0])
+            statistic = float(beta[0] / np.sqrt(sigma_sq * xtx_inv_00))
+            crit = mackinnoncrit(1, regression=case["regression"], nobs=len(outcome))
+            assert len(outcome) == expected["n_observations"], context
+            assert_close(statistic, expected["statistic"], context)
+            assert_close(
+                float(mackinnonp(statistic, regression=case["regression"], N=1)),
+                expected["p_value"],
+                context,
+            )
+            assert_close(float(crit[0]), expected["critical_1pct"], context)
+            assert_close(float(crit[1]), expected["critical_5pct"], context)
+            assert_close(float(crit[2]), expected["critical_10pct"], context)
+            assert int(case["maxlag"]) == expected["used_lag"], context
+            return
         # result_object=True opts into the ADFullerResult return now:
         # statsmodels 0.15 deprecates the plain-tuple default (a
         # FutureWarning that becomes the default in 0.16), and the
         # result-object fields carry exactly the former tuple values.
+        # The flat boundary's autolag ``maxlag=0`` is statsmodels'
+        # inferred cap (``maxlag=None``); ``""``/``"none"`` is
+        # statsmodels' ``autolag=None``.
+        autolag_field = case.get("autolag", "")
+        autolag = None if autolag_field in ("", "none") else autolag_field
+        sm_maxlag = (
+            None if (autolag is not None and case["maxlag"] == 0) else case["maxlag"]
+        )
         adf_result = adfuller(
             values,
-            maxlag=case["maxlag"],
+            maxlag=sm_maxlag,
             regression=case["regression"],
-            autolag=None,
+            autolag=autolag,
             result_object=True,
         )
         assert adf_result.nobs == expected["n_observations"], context
+        assert adf_result.lags == expected["used_lag"], context
         assert_close(float(adf_result.statistic), expected["statistic"], context)
         assert_close(float(adf_result.pvalue), expected["p_value"], context)
         assert_close(
@@ -708,14 +765,89 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             expected["critical_10pct"],
             context,
         )
+    elif operation == "kpss":
+        expected = case["expected"]
+        mode = case.get("nlags_mode", "")
+        nlags_arg = (
+            "auto"
+            if mode in ("", "auto")
+            else "legacy"
+            if mode == "legacy"
+            else case["nlags"]
+        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                category=InterpolationWarning,
+                message="The test statistic is outside of the range of p-values available in the look-up table.*",
+            )
+            kpss_result = sm_kpss(
+                values,
+                regression=case["regression"],
+                nlags=nlags_arg,
+                result_object=True,
+            )
+        assert kpss_result.lags == expected["lags"], context
+        assert_close(float(kpss_result.statistic), expected["statistic"], context)
+        assert_close(float(kpss_result.pvalue), expected["p_value"], context)
+        assert_close(
+            float(kpss_result.critical_values["10%"]),
+            expected["critical_10pct"],
+            context,
+        )
+        assert_close(
+            float(kpss_result.critical_values["5%"]),
+            expected["critical_5pct"],
+            context,
+        )
+        assert_close(
+            float(kpss_result.critical_values["2.5%"]),
+            expected["critical_2p5pct"],
+            context,
+        )
+        assert_close(
+            float(kpss_result.critical_values["1%"]),
+            expected["critical_1pct"],
+            context,
+        )
     elif operation == "seasonal_decompose":
         expected = case["expected"]
-        result = seasonal_decompose(values, model=case["model"], period=case["period"])
-        trend = np.asarray(result.trend, dtype=float)
-        valid = ~np.isnan(trend)
+        extrapolate_field = case.get("extrapolate_trend", "0")
+        if extrapolate_field in ("", "0"):
+            extrapolate_arg = 0
+        elif extrapolate_field in ("period", "freq"):
+            extrapolate_arg = extrapolate_field
+        else:
+            extrapolate_arg = int(extrapolate_field)
+        decompose_kwargs = {
+            "model": case["model"],
+            "two_sided": case.get("two_sided", True),
+            "extrapolate_trend": extrapolate_arg,
+        }
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                category=FutureWarning,
+                message=".*extrapolate_trend='freq'.*deprecated.*",
+            )
+            if case["period"] == 0:
+                # Period inference: let statsmodels infer it from a
+                # pandas DatetimeIndex (its own period=None path).
+                with pd.option_context("future.infer_freq_returns_offset", False):
+                    index = pd.DatetimeIndex(
+                        pd.to_datetime(timestamps, unit="ms", utc=True)
+                    )
+                    series = pd.Series(values, index=index)
+                    result = seasonal_decompose(series, period=None, **decompose_kwargs)
+            else:
+                result = seasonal_decompose(
+                    values, period=case["period"], **decompose_kwargs
+                )
+        trend_values = np.asarray(result.trend, dtype=float)
+        valid = ~np.isnan(trend_values)
         assert int(np.argmax(valid)) == expected["trend_start_index"], context
         assert_close_list(result.seasonal, expected["seasonal"], context)
-        assert_close_list(trend[valid], expected["trend"], context)
+        assert_close_list(trend_values[valid], expected["trend"], context)
         assert_close_list(
             np.asarray(result.resid, dtype=float)[valid], expected["resid"], context
         )
@@ -1253,10 +1385,21 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
         # Rust errors for nlags >= n (statsmodels would truncate).
         assert case["nlags"] >= len(timestamps), f"{context}: lag is within domain"
     elif case["operation"] == "seasonal_decompose":
-        # Rust (and statsmodels) require two complete cycles.
-        assert 2 * case["period"] > len(timestamps), (
-            f"{context}: period has two complete cycles"
-        )
+        if case["period"] == 0:
+            # Inferred yearly period 1: below the contract's
+            # period >= 2 domain (statsmodels decomposes trivially).
+            with pd.option_context("future.infer_freq_returns_offset", False):
+                index = pd.DatetimeIndex(
+                    pd.to_datetime(timestamps, unit="ms", utc=True)
+                )
+                assert freq_to_period(index.inferred_freq) == 1, (
+                    f"{context}: inferred period is not yearly"
+                )
+        else:
+            # Rust (and statsmodels) require two complete cycles.
+            assert 2 * case["period"] > len(timestamps), (
+                f"{context}: period has two complete cycles"
+            )
     elif case["operation"] == "rolling_mean_window":
         assert case["window"] == 0 or not (
             1 <= case["min_periods"] <= case["window"]
@@ -1493,10 +1636,11 @@ def test_harness_warning_policy_is_scoped_and_pytest_surfaces_warnings():
                     f"{path.name}: warning suppression without a category"
                 )
                 category = keywords["category"]
-                assert (
-                    isinstance(category, ast.Name)
-                    and category.id == "ConvergenceWarning"
-                ), f"{path.name}: warning suppression for a non-ConvergenceWarning"
+                assert isinstance(category, ast.Name) and category.id in (
+                    "ConvergenceWarning",
+                    "InterpolationWarning",
+                    "FutureWarning",
+                ), f"{path.name}: warning suppression for an unscoped category"
                 assert "message" in keywords, (
                     f"{path.name}: warning suppression without a message="
                 )
@@ -1539,8 +1683,10 @@ def test_harness_warning_policy_is_scoped_and_pytest_surfaces_warnings():
         assert len(parts) == 3, entry
         filter_action, filter_message, filter_category = parts
         assert filter_action == "ignore" and filter_message, entry
-        assert (
-            filter_category == "statsmodels.tools.sm_exceptions.ConvergenceWarning"
+        assert filter_category in (
+            "statsmodels.tools.sm_exceptions.ConvergenceWarning",
+            "statsmodels.tools.sm_exceptions.InterpolationWarning",
+            "FutureWarning",
         ), entry
         pyproject_messages.add(filter_message)
     assert saw_error, 'pyproject filterwarnings must start from "error"'

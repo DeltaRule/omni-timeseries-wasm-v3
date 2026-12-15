@@ -172,15 +172,19 @@
 //! (centred/forward exist only as count windows, §10.7); no
 //! interpolation besides the explicit [`upsample_series_linear`],
 //! [`interpolate_series`], [`upsample_series`], and the §10.4
-//! inferred-grid `"interpolate"` mode, and no
-//! extrapolation anywhere; no polynomial interpolation (no
-//! defensible stability bound — §10.6); no automatic lag/period/order/model selection
-//! (no ADF `autolag`); no damped trend, transforms, internal
-//! scaling, exogenous regressors, prediction intervals, or
+//! inferred-grid `"interpolate"` mode, and no series
+//! extrapolation anywhere (the §10.9 seasonal `extrapolate_trend`
+//! edge-line fill is a decomposition option, not new samples); no
+//! polynomial interpolation (no
+//! defensible stability bound — §10.6); no automatic
+//! period/order/model selection beyond the explicit ADF
+//! `autolag` search (§10.9); no damped trend, transforms, internal
+//! scaling, Phillips-Perron test (researched follow-on, §10.9),
+//! prediction intervals, or
 //! SARIMA/state-space/VAR/ETS fitting. Library options are fixed to
 //! the documented values in `docs/data-contract.md` (§§10–11), or
 //! exposed as the explicit documented options there (the §10.5–
-//! §10.8 opt-ins), not as open menus; known deviations from SciPy/statsmodels/
+//! §10.9 opt-ins), not as open menus; known deviations from SciPy/statsmodels/
 //! scikit-learn/pandas are tabulated there (summary in
 //! `docs/api-reference.md` §6).
 //!
@@ -320,13 +324,14 @@ pub use ffi::{
     differenced_series, dominant_fft_series, downsample_series, epoch_ms_to_iso_timestamp,
     ewma_series, ewma_std_series, feature_selection_series, has_regular_grid_series,
     holt_forecast_series, holt_winters_forecast_series, impute_series, infer_frequency_series,
-    interpolate_series, iso_timestamp_to_epoch_ms, lag_features_series, largest_gap_ms,
-    merge_series, partial_autocorrelation_series, placeholder_count_in_window, placeholder_mean,
-    placeholder_summary, resample_onto_inferred_grid_series, rolling_features_series,
-    rolling_features_window_series, rolling_mean_series, rolling_mean_window_series,
-    rolling_std_series, rolling_std_window_series, seasonal_decompose_series,
-    seasonal_naive_forecast_series, simple_exponential_smoothing_forecast_series, sort_series,
-    upsample_series, upsample_series_linear, zoned_timestamp_to_epoch_ms,
+    interpolate_series, iso_timestamp_to_epoch_ms, kpss_test_series, lag_features_series,
+    largest_gap_ms, merge_series, partial_autocorrelation_series, placeholder_count_in_window,
+    placeholder_mean, placeholder_summary, resample_onto_inferred_grid_series,
+    rolling_features_series, rolling_features_window_series, rolling_mean_series,
+    rolling_mean_window_series, rolling_std_series, rolling_std_window_series,
+    seasonal_decompose_series, seasonal_naive_forecast_series,
+    simple_exponential_smoothing_forecast_series, sort_series, upsample_series,
+    upsample_series_linear, zoned_timestamp_to_epoch_ms,
 };
 
 #[cfg(test)]

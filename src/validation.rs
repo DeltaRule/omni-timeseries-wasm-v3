@@ -257,6 +257,123 @@ pub(crate) enum PacfMethod {
     Ld,
 }
 
+/// ADF automatic lag-length selection (`&str` at the boundary,
+/// statsmodels `adfuller(autolag=...)` spellings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdfAutolag {
+    /// `""` / `"none"`: no search; the caller's explicit `max_lag` is
+    /// the lag used (statsmodels `autolag=None`). This preserves the
+    /// pre-autolag export behaviour exactly.
+    None,
+    /// `"AIC"`: lag in `0..=maxlag` minimising the Akaike information
+    /// criterion over the common search sample.
+    Aic,
+    /// `"BIC"`: lag in `0..=maxlag` minimising the Bayesian
+    /// information criterion over the common search sample.
+    Bic,
+    /// `"t-stat"`: largest lag whose last-lag coefficient is
+    /// significant at 5% (`|t| >= 1.6448536269514722`), scanning down
+    /// from `maxlag` (statsmodels `_autolag`).
+    TStat,
+}
+
+/// Parse the ADF autolag argument (trimmed, case-sensitive). `""` and
+/// `"none"` select the explicit-lag mode (the default); `"AIC"`,
+/// `"BIC"` and `"t-stat"` select the statsmodels searches. Anything
+/// else is an error.
+pub(crate) fn parse_adf_autolag(autolag: &str) -> Result<AdfAutolag, SeriesError> {
+    match autolag.trim() {
+        "" | "none" => Ok(AdfAutolag::None),
+        "AIC" => Ok(AdfAutolag::Aic),
+        "BIC" => Ok(AdfAutolag::Bic),
+        "t-stat" => Ok(AdfAutolag::TStat),
+        other => Err(SeriesError::UnknownAutolagMethod(other.to_owned())),
+    }
+}
+
+/// KPSS deterministic-regressor specification (`&str` at the
+/// boundary, statsmodels `kpss(regression=...)` spellings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KpssRegression {
+    /// `"c"`: level stationarity (residuals about the mean).
+    Level,
+    /// `"ct"`: trend stationarity (residuals about a linear trend).
+    Trend,
+}
+
+/// Parse the KPSS regression argument (trimmed, case-sensitive).
+pub(crate) fn parse_kpss_regression(regression: &str) -> Result<KpssRegression, SeriesError> {
+    match regression.trim() {
+        "c" => Ok(KpssRegression::Level),
+        "ct" => Ok(KpssRegression::Trend),
+        other => Err(SeriesError::UnknownKpssRegression(other.to_owned())),
+    }
+}
+
+/// KPSS long-run-variance truncation-lag selection (`&str` at the
+/// boundary, statsmodels `kpss(nlags=...)` spellings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KpssLagsMode {
+    /// `""` / `"auto"`: Hobijn et al. (1998) data-dependent lag
+    /// (the statsmodels default).
+    Auto,
+    /// `"legacy"`: Schwert (1989) `ceil(12 * (n / 100)^(1/4))`
+    /// (statsmodels `nlags="legacy"`).
+    Legacy,
+    /// `"explicit"`: the caller's `nlags` value verbatim.
+    Explicit,
+}
+
+/// Parse the KPSS lags-mode argument (trimmed, case-sensitive).
+pub(crate) fn parse_kpss_lags_mode(mode: &str) -> Result<KpssLagsMode, SeriesError> {
+    match mode.trim() {
+        "" | "auto" => Ok(KpssLagsMode::Auto),
+        "legacy" => Ok(KpssLagsMode::Legacy),
+        "explicit" => Ok(KpssLagsMode::Explicit),
+        other => Err(SeriesError::UnknownKpssLagsMode(other.to_owned())),
+    }
+}
+
+/// Seasonal trend extrapolation (`&str` at the boundary, statsmodels
+/// `seasonal_decompose(extrapolate_trend=...)` values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtrapolateTrend {
+    /// `"0"` (or `""`): no extrapolation; trend/resid edges are
+    /// omitted as before (the pre-option behaviour).
+    None,
+    /// A positive decimal count `k`: least-squares extrapolation
+    /// from the `k + 1` closest defined trend points at each edge
+    /// that has omitted edges (statsmodels' `extrapolate_trend + 1`
+    /// point count).
+    Count(u32),
+    /// `"period"` (and its deprecated `"freq"` alias in statsmodels
+    /// 0.15): `period` closest defined trend points at each edge.
+    Period,
+}
+
+/// Parse the seasonal `extrapolate_trend` argument (trimmed,
+/// case-sensitive): `""`/`"0"` for none, a non-empty ASCII decimal
+/// count for `Count`, `"period"`/`"freq"` for `Period`. Anything
+/// else (signs, decimals, out-of-range counts) is an error.
+pub(crate) fn parse_extrapolate_trend(value: &str) -> Result<ExtrapolateTrend, SeriesError> {
+    let trimmed = value.trim();
+    match trimmed {
+        "" | "0" => Ok(ExtrapolateTrend::None),
+        "period" | "freq" => Ok(ExtrapolateTrend::Period),
+        other => {
+            let digits_only = !other.is_empty() && other.bytes().all(|byte| byte.is_ascii_digit());
+            if digits_only {
+                if let Ok(count) = other.parse::<u32>() {
+                    if count > 0 {
+                        return Ok(ExtrapolateTrend::Count(count));
+                    }
+                }
+            }
+            Err(SeriesError::UnknownExtrapolateTrend(trimmed.to_owned()))
+        }
+    }
+}
+
 /// Parse the PACF method argument (trimmed, case-sensitive). `""`
 /// selects the `"ywadjusted"` default, preserving the pre-option
 /// behaviour; anything else outside `"ywadjusted"`/`"ols"`/`"ld"` is

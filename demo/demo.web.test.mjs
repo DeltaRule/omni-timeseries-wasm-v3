@@ -122,7 +122,7 @@ const STUB_INIT_THROW = stubWasmSource([
 const STUB_READY = stubWasmSource([
   "export default async function init() {}",
   "export function descriptive_stats_series() { return [144, 40363, 104, 622, 280.3, 119.55, 0.58, -0.39]; }",
-  "export function augmented_dickey_fuller_series() { return [-0.986, 0.758, -3.478, -2.883, -2.578]; }",
+  "export function augmented_dickey_fuller_series() { return [-0.986, 0.758, -3.478, -2.883, -2.578, 4]; }",
   "export function rolling_mean_series() { return [1, 2, 3]; }",
   "export function lag_features_series(timestamps, values, maxLag) { return new Array((timestamps.length - maxLag) * maxLag).fill(1); }",
   "export function feature_selection_series(features, target, nFeatures, method) {",

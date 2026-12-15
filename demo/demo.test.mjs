@@ -240,7 +240,7 @@ function stubWasm() {
       }
       return [4, 16, 1, 10, 4, 3.5, 1.01, -0.77];
     },
-    augmented_dickey_fuller_series: () => [-1.0, 0.7, -3.4, -2.9, -2.6],
+    augmented_dickey_fuller_series: () => [-1.0, 0.7, -3.4, -2.9, -2.6, 4],
     rolling_mean_series: () => {
       throw new Error(
         "[DUPLICATE_TIMESTAMP] duplicate timestamp 1000 at index 1: timestamps must be strictly increasing",
@@ -304,7 +304,8 @@ test("runAnalysis labels the descriptive stats and ADF outputs", () => {
   assert.equal(analysis.descriptive.length, 8);
   assert.deepEqual(analysis.descriptive[0], { label: "count", value: 4 });
   assert.equal(analysis.descriptive[4].label, "mean");
-  assert.equal(analysis.adf.length, 5);
+  assert.equal(analysis.adf.length, 6);
+  assert.equal(analysis.adf[5].label, "used lag");
   assert.equal(analysis.adf[1].label, "p-value");
 });
 
@@ -340,7 +341,7 @@ test("runAnalysis rejects wrong-length and non-finite WASM outputs", () => {
         timestamps,
         values,
       ),
-    /augmented_dickey_fuller_series: expected 5 outputs, got 2/,
+    /augmented_dickey_fuller_series: expected 6 outputs, got 2/,
   );
 });
 
