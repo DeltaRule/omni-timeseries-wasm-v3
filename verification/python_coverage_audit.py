@@ -1,4 +1,4 @@
-"""Run the manual Python line-coverage audit for the verification gates.
+"""Run the manual Python line- and branch-coverage audit for the gates.
 
 These four non-test scripts are the project's trust anchor -- they
 decide whether fixtures may be regenerated, whether a release
@@ -14,20 +14,25 @@ honest:
 Their failure branches (a hash mismatch that writes nothing, a
 missing or wrong-version audit tool, an artefact size mismatch, a
 subprocess failure) are exactly the paths that must work when
-something goes wrong, so this script measures statement coverage of
-those four files under the offline pytest suite that exercises them
-(``PYTEST_SUITE`` below, stubbed subprocesses/network included) and
-records a machine-readable baseline plus a human triage report in
+something goes wrong, so this script measures statement *and* branch
+coverage of those four files under the offline pytest suite that
+exercises them (``PYTEST_SUITE`` below, stubbed
+subprocesses/network included) and records a machine-readable
+baseline plus a human triage report in
 ``docs/python-coverage-baseline.json`` / ``docs/python-coverage-report.md``,
 mirroring the Rust audit in ``verification/coverage_audit.py`` /
 ``docs/coverage-baseline.json`` / ``docs/coverage-report.md``.
+Branch coverage is the point of the second schema: statement
+coverage alone cannot see a partial branch (an ``if`` whose else arm
+never runs, a short-circuit path never taken), which is exactly a
+failure branch silently not exercising its other direction.
 
 This is a manual, local-only command: it is deliberately *not* part
 of the pre-commit hooks and there is no CI/CD gate on it (owner
 decision there is no hosted pipeline at all). No percentage gate is
 enforced by the commit hooks; ``--compare`` exists so a developer
-who re-runs the audit can notice *newly* uncovered lines relative to
-the recorded baseline. It is never wired into a hook.
+who re-runs the audit can notice *newly* uncovered lines or branches
+relative to the recorded baseline. It is never wired into a hook.
 
 Tooling: coverage.py is a pinned, dev-only host tool
 (``COVERAGE_VERSION`` below, checked before any measurement runs and
@@ -42,13 +47,15 @@ the interpreter the verification suite runs under, with::
 
     python3 -m pip install coverage==7.18.0
 
-Measurement runs pytest under ``coverage run`` with subprocess
-coverage enabled (a generated ``sitecustomize.py`` calling
+Measurement runs pytest under ``coverage run --branch`` with
+subprocess coverage enabled (a generated ``sitecustomize.py`` calling
 ``coverage.process_startup()`` plus ``COVERAGE_PROCESS_START``
-pointing at a generated rcfile in the work directory), so the
-end-to-end subprocess tests -- the stubbed ``wasm-pack``/``node`` and
-``cargo``/``pip-audit`` runs -- are measured too, not only the
-in-process imports. Artifacts (parallel data files, the combined
+pointing at a generated rcfile carrying ``branch = True``, so
+subprocess runs record branch arcs too), so the end-to-end subprocess
+tests -- the stubbed ``wasm-pack``/``node`` and ``cargo``/``pip-audit``
+runs -- are measured too, not only the in-process imports. A JSON
+report without branch data is rejected loudly rather than recorded
+as zero branches. Artifacts (parallel data files, the combined
 data file and the coverage.py JSON export) land in
 ``<root>/target/python-coverage/`` (gitignored with ``target/``)
 unless ``--workdir`` says otherwise.
@@ -65,9 +72,14 @@ Usage:
     python3 verification/python_coverage_audit.py --compare docs/python-coverage-baseline.json
 
 ``--compare`` exits non-zero only when the fresh run uncovers lines
-in a measured source that the baseline does not record; line numbers
-are revision-specific, so re-record the baseline (and update the
-triage report) in the same change that edits a measured source.
+or branches in a measured source that the baseline does not record;
+line numbers are revision-specific, so re-record the baseline (and
+update the triage report) in the same change that edits a measured
+source. Baseline schema version 2 adds per-file ``branches`` counts
+and ``uncovered_branches`` arcs (``[from_line, to_line]``, with
+``to_line == -1`` meaning exit, as in coverage.py's JSON); a schema-1
+baseline records no branches, so every partial branch reads as new
+against it until the baseline is re-recorded.
 """
 
 import argparse
@@ -80,7 +92,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-BASELINE_SCHEMA_VERSION = 1
+# Schema 2 (branch coverage): per-file ``branches`` counts and
+# ``uncovered_branches`` arcs alongside the schema-1 statement data.
+BASELINE_SCHEMA_VERSION = 2
 AUDIT_COMMAND = "python3 verification/python_coverage_audit.py"
 
 # Exact coverage.py version, checked before any measurement runs. To
@@ -194,12 +208,40 @@ def render_ranges(lines: list[int]) -> str:
     )
 
 
+def render_branches(branches: list[list[int]]) -> str:
+    """Branch arcs ``[from, to]`` -> ``257->259, 2->exit``.
+
+    Sorted for a canonical rendering; coverage.py encodes falling
+    off the end of a function/file as a destination of ``-1``, which
+    renders as ``exit`` (matching ``coverage report``). ``none`` when
+    empty.
+    """
+    arcs = sorted({(int(start), int(end)) for start, end in branches})
+    if not arcs:
+        return "none"
+    return ", ".join(f"{start}->{'exit' if end == -1 else end}" for start, end in arcs)
+
+
 def _statements(total: int, covered: int) -> dict:
     return {
         "total": total,
         "covered": covered,
         "uncovered": total - covered,
         "percent": round(100.0 * covered / total, 2) if total else 0.0,
+    }
+
+
+def _branches(total: int, covered: int) -> dict:
+    # A branchless file reports 100.0 here (as coverage.py itself
+    # does): there is no partial branch to triage, unlike the
+    # statement percent above where an empty file is not 100%-covered
+    # code. Every measured source currently has branches, so the
+    # distinction is only visible to fabricated reports.
+    return {
+        "total": total,
+        "covered": covered,
+        "uncovered": total - covered,
+        "percent": round(100.0 * covered / total, 2) if total else 100.0,
     }
 
 
@@ -210,7 +252,19 @@ def summarize_coverage(report: dict, sources: tuple[str, ...] = PYTHON_SOURCES) 
     measured run (relative to the repository root here, absolute for
     subprocesses launched from a stub root); matching is on the
     ``/``-normalised suffix so either shape resolves to ``sources``.
+
+    Branch data is required: a report produced without ``--branch``
+    (``meta.branch_coverage`` false, or no branch counts/arcs in a
+    file entry) is malformed for this audit, never silently recorded
+    as zero branches.
     """
+    meta = report.get("meta")
+    if isinstance(meta, dict) and meta.get("branch_coverage") is False:
+        raise PythonCoverageFailure(
+            "coverage.py JSON report has no branch data "
+            "(meta.branch_coverage is false); re-run with branch "
+            "measurement enabled (coverage run --branch)"
+        )
     files = report.get("files")
     if not isinstance(files, dict):
         raise PythonCoverageFailure("coverage.py JSON report has no 'files' object")
@@ -235,6 +289,11 @@ def summarize_coverage(report: dict, sources: tuple[str, ...] = PYTHON_SOURCES) 
             total = int(summary["num_statements"])
             covered = int(summary["covered_lines"])
             missing = [int(line) for line in entry["missing_lines"]]
+            branch_total = int(summary["num_branches"])
+            branch_covered = int(summary["covered_branches"])
+            missing_branches = sorted(
+                {(int(start), int(end)) for start, end in entry["missing_branches"]}
+            )
         except (KeyError, TypeError, ValueError) as exc:
             raise PythonCoverageFailure(
                 f"coverage.py JSON entry for {source} is malformed: {exc}"
@@ -245,13 +304,29 @@ def summarize_coverage(report: dict, sources: tuple[str, ...] = PYTHON_SOURCES) 
                 f"{len(missing)} missing lines for {total - covered} uncovered "
                 "statements"
             )
+        if len(missing_branches) != branch_total - branch_covered:
+            raise PythonCoverageFailure(
+                f"coverage.py JSON entry for {source} is malformed: "
+                f"{len(missing_branches)} missing branches for "
+                f"{branch_total - branch_covered} uncovered branches"
+            )
         by_source[source] = {
             "statements": _statements(total, covered),
             "uncovered_ranges": compress_ranges(missing),
+            "branches": _branches(branch_total, branch_covered),
+            "uncovered_branches": [list(pair) for pair in missing_branches],
         }
     total = sum(item["statements"]["total"] for item in by_source.values())
     covered = sum(item["statements"]["covered"] for item in by_source.values())
-    return {"files": by_source, "overall": {"statements": _statements(total, covered)}}
+    branch_total = sum(item["branches"]["total"] for item in by_source.values())
+    branch_covered = sum(item["branches"]["covered"] for item in by_source.values())
+    return {
+        "files": by_source,
+        "overall": {
+            "statements": _statements(total, covered),
+            "branches": _branches(branch_total, branch_covered),
+        },
+    }
 
 
 def new_uncovered_lines(current: dict, baseline: dict) -> dict[str, list[int]]:
@@ -266,6 +341,32 @@ def new_uncovered_lines(current: dict, baseline: dict) -> dict[str, list[int]]:
         newly = sorted(current_lines - baseline_lines)
         if newly:
             fresh[source] = newly
+    return fresh
+
+
+def new_uncovered_branches(current: dict, baseline: dict) -> dict[str, list[list[int]]]:
+    """Per-source branch arcs uncovered now but not in ``baseline``.
+
+    A baseline predating branch measurement (schema 1, with no
+    ``uncovered_branches`` key) records none, so every currently
+    partial branch reads as new against it: re-record the baseline
+    rather than silently grandfathering partial branches.
+    """
+    fresh: dict[str, list[list[int]]] = {}
+    current_files = current.get("files", {})
+    baseline_files = baseline.get("files", {})
+    for source, item in current_files.items():
+        current_branches = {
+            (int(start), int(end)) for start, end in item.get("uncovered_branches", [])
+        }
+        baseline_item = baseline_files.get(source, {})
+        baseline_branches = {
+            (int(start), int(end))
+            for start, end in baseline_item.get("uncovered_branches", [])
+        }
+        newly = sorted(current_branches - baseline_branches)
+        if newly:
+            fresh[source] = [list(pair) for pair in newly]
     return fresh
 
 
@@ -308,8 +409,12 @@ def run_coverage(root: Path, workdir: Path) -> dict:
     data_file = workdir / ".coverage"
     rcfile = workdir / "coveragepyrc"
     include = "\n".join(f"    {root / source}" for source in PYTHON_SOURCES)
+    # ``branch = True`` in the rcfile (read by both this process and
+    # subprocess ``process_startup()`` runs) plus ``--branch`` below,
+    # so in-process and subprocess arcs are recorded identically.
     rcfile.write_text(
-        f"[run]\nparallel = True\ndata_file = {data_file}\ninclude =\n{include}\n"
+        f"[run]\nbranch = True\nparallel = True\ndata_file = {data_file}\n"
+        f"include =\n{include}\n"
     )
 
     env = dict(os.environ)
@@ -325,6 +430,7 @@ def run_coverage(root: Path, workdir: Path) -> dict:
             "-m",
             "coverage",
             "run",
+            "--branch",
             "--parallel-mode",
             f"--rcfile={rcfile}",
             "-m",
@@ -418,8 +524,8 @@ def main() -> int:
         type=Path,
         default=None,
         help=(
-            "Fail if a measured line is uncovered that this baseline "
-            "JSON does not record (manual check, never a hook)"
+            "Fail if a measured line or branch is uncovered that this "
+            "baseline JSON does not record (manual check, never a hook)"
         ),
     )
     args = parser.parse_args()
@@ -444,10 +550,22 @@ def main() -> int:
         print(
             f"  uncovered ranges: {render_ranges(sorted(expand_ranges(item['uncovered_ranges'])))}"
         )
+        branches = item["branches"]
+        print(
+            f"  branches: {branches['covered']}/{branches['total']} "
+            f"covered ({branches['percent']}%), "
+            f"{branches['uncovered']} uncovered"
+        )
+        print(f"  uncovered branches: {render_branches(item['uncovered_branches'])}")
     overall = current["overall"]["statements"]
     print(
         f"overall: {overall['covered']}/{overall['total']} statements "
         f"covered ({overall['percent']}%)"
+    )
+    overall_branches = current["overall"]["branches"]
+    print(
+        f"overall: {overall_branches['covered']}/{overall_branches['total']} "
+        f"branches covered ({overall_branches['percent']}%)"
     )
 
     if args.json_out is not None:
@@ -469,21 +587,40 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        fresh = new_uncovered_lines(current, baseline)
-        if fresh:
-            rendered = "\n".join(
-                f"  {source}: {render_ranges(lines)}" for source, lines in fresh.items()
-            )
+        fresh_lines = new_uncovered_lines(current, baseline)
+        fresh_branches = new_uncovered_branches(current, baseline)
+        if fresh_lines or fresh_branches:
+            sections: list[str] = []
+            if fresh_lines:
+                rendered_lines = "\n".join(
+                    f"  {source}: {render_ranges(lines)}"
+                    for source, lines in fresh_lines.items()
+                )
+                sections.append(
+                    f"newly uncovered lines vs {compare_path.name}:\n{rendered_lines}"
+                )
+            if fresh_branches:
+                rendered_branches = "\n".join(
+                    f"  {source}: {render_branches(arcs)}"
+                    for source, arcs in fresh_branches.items()
+                )
+                sections.append(
+                    f"newly uncovered branches vs {compare_path.name}:\n"
+                    f"{rendered_branches}"
+                )
             print(
-                "python coverage audit: FAILED: newly uncovered lines "
-                f"vs {compare_path.name}:\n{rendered}\n"
-                "add a targeted test, remove the dead code, or "
+                "python coverage audit: FAILED: "
+                + "\n".join(sections)
+                + "\nadd a targeted test, remove the dead code, or "
                 "re-record the baseline and update "
                 "docs/python-coverage-report.md in the same change",
                 file=sys.stderr,
             )
             return 1
-        print(f"python coverage audit: no newly uncovered lines vs {compare_path.name}")
+        print(
+            f"python coverage audit: no newly uncovered lines or branches "
+            f"vs {compare_path.name}"
+        )
 
     print(
         "python coverage audit: OK (manual audit only; no percentage "

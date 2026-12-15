@@ -30,8 +30,8 @@ outputs); see `docs/project-skills.md`.
 | `verification/audit_dependencies.py` | Local, manual/pre-push dependency-vulnerability audit (the `cargo-audit`/`pip-audit` hooks): checks the host tools are the exact pinned versions, then runs cargo-audit over `Cargo.lock` and pip-audit over `requirements-verification.txt`, applying the reviewed allowlist. The only harness component besides fixture regeneration that needs the network (advisory databases). |
 | `verification/dependency_audit_allowlist.json` | Reviewed audit allowlist: one `{"id": ..., "reason": ...}` entry per advisory that cannot yet be remediated by a pin bump, per stack (`cargo`/`pip`); empty when both pinned stacks audit clean. |
 | `verification/test_dependency_audit.py` | Offline checks of the audit wrapper: pinned tool versions vs README/config/worker image, pre-push hook wiring, allowlist schema, and end-to-end runs against stub `cargo`/`pip-audit` (clean, vulnerability-exit, version-mismatch, and missing-tool paths). |
-| `verification/python_coverage_audit.py` | Manual, local-only Python line-coverage audit of the four non-test gate scripts (`generate_fixtures.py`, `check_release_artefact.py`, `audit_dependencies.py`, `coverage_audit.py`) under the pinned dev-only coverage.py; writes the baseline below. Not a hook, no percentage gate. coverage.py is deliberately not in `requirements-verification.txt` or the Docker `verify` image (ruff precedent). |
-| `docs/python-coverage-baseline.json` / `docs/python-coverage-report.md` | Recorded Python-coverage baseline (machine-readable) and human triage report for the gate scripts (mirror of `docs/coverage-baseline.json` / `docs/coverage-report.md` for Rust). |
+| `verification/python_coverage_audit.py` | Manual, local-only Python line- and branch-coverage audit of the four non-test gate scripts (`generate_fixtures.py`, `check_release_artefact.py`, `audit_dependencies.py`, `coverage_audit.py`) under the pinned dev-only coverage.py (`--branch`); writes the baseline below. Not a hook, no percentage gate. coverage.py is deliberately not in `requirements-verification.txt` or the Docker `verify` image (ruff precedent). |
+| `docs/python-coverage-baseline.json` / `docs/python-coverage-report.md` | Recorded Python-coverage baseline (schema 2, machine-readable: statement + branch counts and uncovered branch arcs) and human triage report for the gate scripts (mirror of `docs/coverage-baseline.json` / `docs/coverage-report.md` for Rust). |
 | `verification/test_python_coverage_audit.py` | Fast static pins for the Python audit: baseline/report/command consistency, per-file floors on the recorded baseline, manual-only/dev-only wiring (no hook, no `requirements-verification.txt`, no Docker `verify` image), and the audit wrapper's helpers with `subprocess` stubbed. |
 | `LICENSE` / `NOTICE` (repo root) | Crate MIT licence text, and the redistributable dataset attributions (source, citation, and licence per dataset, exact from `verification/fixtures/*.json`); copied into `pkg/` by `demo/build.sh` and the `Dockerfile`. |
 
@@ -179,8 +179,9 @@ hash pins, the release-artefact gate, the dependency audit and the
 Rust coverage audit itself — so their failure branches (hash
 mismatch writes nothing, missing/wrong-version audit tool, artefact
 size mismatch, subprocess failure) get the same treatment as the
-Rust baseline: a manual, local-only line-coverage audit, no
-percentage gate in the hooks, and no CI/CD (owner non-goal). The
+Rust baseline: a manual, local-only line- and branch-coverage
+audit, no percentage gate in the hooks, and no CI/CD (owner
+non-goal). The
 measurement tool is coverage.py, pinned exact in
 `verification/python_coverage_audit.py` as a dev-only host tool
 (the ruff precedent: pinned for local development, deliberately
@@ -194,17 +195,23 @@ python3 verification/python_coverage_audit.py --json-out docs/python-coverage-ba
 python3 -m pytest verification/test_python_coverage_audit.py -q
 ```
 
-The recorded baseline is `docs/python-coverage-baseline.json`; the
-human triage (first-run findings, the stubbed tests each uncovered
-branch got, and why every remaining uncovered line is manual-only —
-e.g. live-network fixture regeneration, which the offline suite
-stubs at the transport) is `docs/python-coverage-report.md`.
+The recorded baseline is `docs/python-coverage-baseline.json`
+(schema version 2: per-file statement and branch counts plus
+`uncovered_branches` arcs, with `[from, to]` branch arcs and
+`to == -1` for exit); the human triage (first statement- and
+first branch-run findings, the stubbed tests each uncovered line
+and partial branch got, and why every remaining uncovered line or
+branch is manual-only — e.g. live-network fixture regeneration,
+which the offline suite stubs at the transport) is
+`docs/python-coverage-report.md`.
 `verification/test_python_coverage_audit.py` pins the
 baseline/report/command consistency statically in the fast suite.
-Subprocess coverage is enabled
-(`COVERAGE_PROCESS_START` + a generated `sitecustomize.py`), so the
-stubbed end-to-end `wasm-pack`/`node` and `cargo`/`pip-audit` runs
-count, not just the in-process imports.
+Subprocess coverage is enabled, with branch measurement on as
+well (`--branch` for the measured process and `branch = True` in
+the generated rcfile read via `COVERAGE_PROCESS_START`, plus a
+generated `sitecustomize.py`), so the stubbed end-to-end
+`wasm-pack`/`node` and `cargo`/`pip-audit` runs count — branches
+included — not just the in-process imports.
 
 ## Regenerating fixtures
 
@@ -525,7 +532,7 @@ the golden tests themselves and is not re-aggregated into the report.
 | `python3 -m pytest verification/test_release_artefact_check.py -q` | Release-artefact gate logic: record parsing (README/DOCKER agreement), measuring/verification, and the script end-to-end against stub `wasm-pack`/`node` (no toolchain) | <1 s |
 | `python3 verification/audit_dependencies.py` | Dependency-vulnerability audit — the pre-push `cargo-audit`/`pip-audit` hooks: pinned cargo-audit 0.23.0 over `Cargo.lock` + pinned pip-audit 2.10.1 over `requirements-verification.txt`, with tool-version checks and the reviewed allowlist (network: advisory databases) | seconds (first cargo-audit run clones the RustSec DB) |
 | `python3 -m pytest verification/test_dependency_audit.py -q` | Audit wrapper logic offline: pinned-version/doc agreement, pre-push wiring, allowlist schema, end-to-end against stub `cargo`/`pip-audit` (clean/vulnerable/mismatched/missing paths) | <1 s |
-| `python3 verification/python_coverage_audit.py --compare docs/python-coverage-baseline.json` | Python gate-script line coverage (manual audit only; pinned dev-only coverage.py, not in `requirements-verification.txt`/Docker `verify`; subprocess runs measured via `COVERAGE_PROCESS_START`) | seconds |
+| `python3 verification/python_coverage_audit.py --compare docs/python-coverage-baseline.json` | Python gate-script line- and branch-coverage (manual audit only; pinned dev-only coverage.py `--branch`, not in `requirements-verification.txt`/Docker `verify`; subprocess runs measured via `COVERAGE_PROCESS_START`) | seconds |
 | `python3 -m pytest verification/test_python_coverage_audit.py -q` | Python-coverage audit static pins: baseline/report/command consistency, manual-only/dev-only wiring, wrapper helpers with stubbed `subprocess` | <1 s |
 | `python3 verification/check_release_artefact.py` | Release gate itself — the pre-push `release-artefact-check` hook: release `--target nodejs` build + `node examples/node_placeholder.cjs`, release `--target web` build + offline demo web-glue harness (`node --test demo/demo.web.test.mjs`) against that scratch build, measured `.wasm` size/SHA-256 vs the record in `README.md`/`DOCKER.md` | seconds after the first release compile |
 | `node --test demo/demo.test.mjs` | Browser-demo pure logic (CSV parsing, time split, metrics, export wrappers, SVG chart) against a stub WASM module; no build needed | <1 s |
