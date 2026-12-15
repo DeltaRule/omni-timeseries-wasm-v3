@@ -933,6 +933,12 @@ fn descriptive_stats_reject_constant_single_and_invalid() {
         compute_descriptive_stats(&[0, 1], &[1.0e308, 1.0e308]),
         Err(SeriesError::ZeroVariance)
     );
+    // Non-constant, so the moments pass; the raw sum then overflows
+    // in finite_sum (the scaled moments above stay finite).
+    assert_eq!(
+        compute_descriptive_stats(&[0, 1, 2], &[1.0e308, 1.0e308, 0.0]),
+        Err(SeriesError::NonFiniteResult)
+    );
     assert_eq!(
         compute_descriptive_stats(&[], &[]),
         Err(SeriesError::EmptyInput)
@@ -2411,6 +2417,8 @@ fn ses_run_matches_recursion_at_fixed_alpha() {
     let (fitted, level) = ses_run(&[2.0, 4.0, 3.0], 0.5).unwrap();
     assert_eq!(fitted, vec![2.0, 2.0, 3.0]);
     assert_eq!(level, 3.0);
+    // The shared recursion has no level to start from when empty.
+    assert_eq!(ses_run(&[], 0.5), Err(SeriesError::EmptyInput));
 }
 
 #[test]
@@ -3064,6 +3072,20 @@ fn holt_winters_initial_state_rejects_zero_base_and_zero_seasonal_mean() {
     assert_eq!(
         holt_winters_initial_state(&[2.0, 4.0, 39.0, 39.0], 2, SeasonalModel::Multiplicative),
         Err(SeriesError::ZeroDivisor)
+    );
+}
+
+#[test]
+fn holt_winters_initial_state_rejects_second_period_mean_overflow() {
+    // First period mean is fine (2.0); the second period's raw sum
+    // overflows in compute_mean, so the initial state has no trend.
+    assert_eq!(
+        holt_winters_initial_state(
+            &[1.0, 2.0, 3.0, 1.0e308, 1.0e308, 0.0],
+            3,
+            SeasonalModel::Additive,
+        ),
+        Err(SeriesError::NonFiniteResult)
     );
 }
 

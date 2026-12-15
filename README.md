@@ -105,7 +105,7 @@ what the page exercises.
 | [`docs/api-reference.md`](docs/api-reference.md) | Full exported API reference (shapes/units/window & gap rules per export), per-function Python reference + tolerance table, real-data sources/licences, unsupported features, known deviations |
 | [`docs/data-contract.md`](docs/data-contract.md) | Normative data contract: axis, windows, gap/duplicate policy, resampling/rolling rules, per-export semantics (§10), deviations research note (§11) |
 | [`docs/parity-report.md`](docs/parity-report.md) (+ `.json`) | **Generated** parity report: max abs/rel error per function over the golden fixtures, with regeneration command |
-| [`docs/coverage-report.md`](docs/coverage-report.md) (+ `coverage-baseline.json`) | Rust line-coverage audit of the production `src/*.rs` modules: recorded baseline, manual command, and triage of every uncovered non-test line |
+| [`docs/coverage-report.md`](docs/coverage-report.md) (+ `coverage-baseline.json`) | Rust line- and region-coverage audit of the production `src/*.rs` modules: recorded baseline (schema 3), manual command, and triage of every uncovered non-test line and region |
 | [`docs/python-coverage-report.md`](docs/python-coverage-report.md) (+ `python-coverage-baseline.json`) | Python line- and branch-coverage audit of the four verification gate scripts: recorded baseline (schema 2), manual command, and triage of every uncovered line and partial branch |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
@@ -402,11 +402,11 @@ owner decision):
 cargo test --release --locked scale_timing_report -- --ignored --nocapture
 ```
 
-Rust line coverage is likewise a manual, local-only audit (no
-percentage gate in the fast hooks — see
+Rust line and region coverage is likewise a manual, local-only audit
+(no percentage gate in the fast hooks — see
 [`docs/coverage-report.md`](docs/coverage-report.md) for the recorded
-baseline and the triage of every uncovered non-test line in the
-production `src/*.rs` modules):
+baseline and the triage of every uncovered non-test line and region
+in the production `src/*.rs` modules):
 
 ```sh
 rustup component add llvm-tools-preview   # once per machine

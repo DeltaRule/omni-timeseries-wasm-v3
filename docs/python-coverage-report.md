@@ -15,11 +15,14 @@ pre-commit hooks, and there is no CI/CD (owner decision, see the
 crate docs). The audit is a manual command in the same spirit as
 the Rust audit (`verification/coverage_audit.py` /
 `docs/coverage-report.md`), whose pattern this mirrors (the Rust
-side is still statement-only — `Branches 0` in
-`docs/coverage-report.md` — because its pinned `llvm-cov` export
-carries no branch data; this Python increment does not change
-that). `--compare` exists so a developer who re-runs the audit
-can notice *newly* uncovered lines or branches relative to the
+side now measures lines *and* regions — schema 3 — from its pinned
+`llvm-cov` LCOV and JSON exports; it still carries no branch
+records, `Branches 0`, because the pinned export does not emit
+branch data, and regions are the finer-grained edges it does emit;
+the region re-record of `coverage_audit.py` below likewise leaves
+this Python measurement unchanged). `--compare` exists so a
+developer who re-runs the audit can notice *newly* uncovered lines
+or branches relative to the
 recorded baseline; it is never wired into a hook.
 
 Why branches as well as statements: 100% statement coverage can
@@ -88,8 +91,9 @@ arcs are recorded the same way as in-process ones.
   end-to-end (against stubbed tools/network) the four scripts —
   `test_fixture_hash_pins.py`, `test_release_artefact_check.py`,
   `test_dependency_audit.py`, `test_coverage_audit.py`,
-  `test_python_coverage_audit.py` (110 tests at the recorded
-  branch baseline; 105 at the earlier statement-only baseline).
+  `test_python_coverage_audit.py` (195 tests at the current
+  recorded baseline; 110 at the branch baseline; 105 at the earlier
+  statement-only baseline).
   It needs no network, no Rust toolchain and no wasm-pack: every
   external system is stubbed at the transport or subprocess
   boundary, as in the pre-existing stub patterns.
@@ -117,14 +121,14 @@ the branch increment, which changed no measured source):
 | Run | `generate_fixtures.py` | `check_release_artefact.py` | `audit_dependencies.py` | `coverage_audit.py` | Overall |
 | --- | --- | --- | --- | --- | --- |
 | First audit (before triage tests) | 165 / 428 (38.55%) | 125 / 133 (93.98%) | 148 / 159 (93.08%) | 66 / 194 (34.02%) | 504 / 914 (55.14%) |
-| Recorded baseline (statement increment; `coverage_audit.py` re-recorded for the module split and again for its malformed-JSON validation) | 428 / 428 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 240 / 240 (100.0%) | 960 / 960 (100.0%) |
+| Recorded baseline (statement increment; `coverage_audit.py` re-recorded for the module split, its malformed-JSON validation, and its region increment) | 428 / 428 (100.0%) | 133 / 133 (100.0%) | 159 / 159 (100.0%) | 362 / 362 (100.0%) | 1082 / 1082 (100.0%) |
 
 Branch coverage (this increment; branch arcs covered per file):
 
 | Run | `generate_fixtures.py` | `check_release_artefact.py` | `audit_dependencies.py` | `coverage_audit.py` | Overall |
 | --- | --- | --- | --- | --- | --- |
 | First branch audit (before branch triage tests) | 98 / 98 (100.0%) | 44 / 44 (100.0%) | 56 / 60 (93.33%) | 63 / 64 (98.44%) | 261 / 266 (98.12%) |
-| Recorded baseline (this change; `coverage_audit.py` re-recorded again for its malformed-JSON validation) | 98 / 98 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 86 / 86 (100.0%) | 288 / 288 (100.0%) |
+| Recorded baseline (this change; `coverage_audit.py` re-recorded again for its malformed-JSON validation and region increment) | 98 / 98 (100.0%) | 44 / 44 (100.0%) | 60 / 60 (100.0%) | 148 / 148 (100.0%) | 350 / 350 (100.0%) |
 
 No measured source changed in either triage — only tests (and, for
 this increment, the measuring tool itself, which is not a measured
@@ -139,7 +143,13 @@ validation change likewise changed `coverage_audit.py` itself
 fail with `CoverageFailure` instead of a traceback; +20 statements,
 +14 branch arcs, every new branch covered by the new malformed-shape
 tests in `test_coverage_audit.py`), so the baseline was re-recorded
-at 100% for the grown file again. Two consecutive audit runs
+at 100% for the grown file again. The Rust region increment
+likewise changed `coverage_audit.py` itself (schema 3: the
+`llvm-cov` JSON export, per-region parsing/summarising/comparison;
+362 statements and 148 branch arcs in total, every new branch
+covered by the updated stubbed runs in `test_coverage_audit.py`),
+so this baseline was re-recorded at 100% for the grown file again.
+Two consecutive audit runs
 (generate, then `--compare`) produced identical counts
 (deterministic offline suite, no network/timing input) for the
 statement increment; the branch increment's recorded baseline was
@@ -308,8 +318,8 @@ same stub boundaries):
 ## Remaining uncovered lines and branches
 
 None: every measured file is at 100.0% for both statements and
-branches in the recorded baseline (960 / 960 statements and
-288 / 288 branch arcs overall), so there are no uncovered ranges
+branches in the recorded baseline (1082 / 1082 statements and
+350 / 350 branch arcs overall), so there are no uncovered ranges
 or partial branches to triage per file — every partial branch the
 first branch run found is covered by the triage tests above, and
 none had to be documented away as unreachable. The per-file
@@ -343,8 +353,8 @@ branch-triage tests above.
 
 ### `verification/coverage_audit.py`
 
-No uncovered statement ranges (240 / 240 statements covered) and
-no uncovered branches (86 / 86 branch arcs covered,
+No uncovered statement ranges (362 / 362 statements covered) and
+no uncovered branches (148 / 148 branch arcs covered,
 `uncovered_branches`: none). The statement/branch growth since the
 194 / 64 baseline is `coverage_audit.py`'s multi-source (schema 2)
 audit added for the Rust module split, plus its malformed-JSON
@@ -352,10 +362,15 @@ validation (non-object cargo message lines skipped in
 `_test_binary`; wrong-shape baseline documents, `files` objects,
 per-source entries and uncovered ranges rejected with
 `CoverageFailure` in `expand_ranges`/`new_uncovered_lines` and in
-`main --compare`); the new helpers and their branches are covered
-by the updated `test_coverage_audit.py` stubbed runs (multi-file
-LCOV, per-source summaries, per-source compare, and the
-parametrized malformed-shape cases), keeping the file at 100%.
+`main --compare`), plus its region increment (schema 3: the second,
+JSON `llvm-cov` export, deduplicated per-function region parsing
+with malformed-shape rejection, region summarising/rendering, and
+`new_uncovered_regions` in `--compare`); the new helpers and their
+branches are covered by the updated `test_coverage_audit.py`
+stubbed runs (multi-file LCOV and JSON, per-source line/region
+summaries, per-source line/region compare, JSON-export failure
+paths, and the parametrized malformed-shape cases for both export
+formats), keeping the file at 100%.
 
 ## Manual-only executions (covered at the stub boundary, live by design)
 
@@ -370,7 +385,7 @@ offline suite must never depend on them.
 | `generate_fixtures.py` | Live regeneration: Rdatasets fetch via statsmodels and the NOAA GML download (network; the `EXPECTED_CSV_SHA256` abort is the guard) | Loaders stubbed to the committed series; both network transports stubbed with committed-series payloads (success + malformed variants); full rebuild reproduced offline |
 | `check_release_artefact.py` | Real `wasm-pack` release builds and Node runs (the pre-push `release-artefact-check` hook) | Stub `wasm-pack`/`node` executables end-to-end, including stale-record, missing-tool, missing-OK-marker and subprocess-failure paths |
 | `audit_dependencies.py` | Real `cargo audit` / `pip-audit` against the RustSec/PyPI advisory databases (network; the pre-push hooks) | Stub `cargo`/`pip-audit` end-to-end (clean, vulnerable, version-mismatch, missing-tool paths, `--cargo-only`/`--pip-only` shapes, explicit `--allowlist`) plus direct version/run failure units including an empty-stdout run |
-| `coverage_audit.py` | The real instrumented `cargo test --locked` run under `RUSTFLAGS="-C instrument-coverage"` with the toolchain's `llvm-profdata`/`llvm-cov` (the Rust audit above) | `subprocess`/toolchain steps stubbed per failure path, plus a stubbed full success and an orphan-`llvm-profdata` sysroot; `--help` run as a real subprocess |
+| `coverage_audit.py` | The real instrumented `cargo test --locked` run under `RUSTFLAGS="-C instrument-coverage"` with the toolchain's `llvm-profdata`/`llvm-cov` (both exports of the Rust audit above) | `subprocess`/toolchain steps stubbed per failure path (both exports), plus a stubbed full success and an orphan-`llvm-profdata` sysroot; `--help` run as a real subprocess |
 
 ## Re-recording the baseline
 

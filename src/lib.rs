@@ -174,10 +174,10 @@
 //! statsmodels' L-BFGS-B, so smoother parity is closeness, not
 //! equality; see `docs/data-contract.md` §10.3).
 //!
-//! Line coverage of the non-test code is audited manually (like
-//! `scale_timing_report`, never in the fast hooks) with
+//! Line and region coverage of the non-test code is audited manually
+//! (like `scale_timing_report`, never in the fast hooks) with
 //! `python3 verification/coverage_audit.py`; the recorded baseline
-//! and per-line triage live in `docs/coverage-report.md` /
+//! and per-line/per-region triage live in `docs/coverage-report.md` /
 //! `docs/coverage-baseline.json`.
 //!
 //! # Real-data sources and licences
