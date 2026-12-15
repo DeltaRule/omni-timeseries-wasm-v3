@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseDroppedCsv, splitCsvLine } from "./csv";
+import { detectCsvDelimiter, parseDroppedCsv, splitCsvLine } from "./csv";
 
 describe("parseDroppedCsv", () => {
   it("parses the bundled timestamp_ms,value shape", () => {
@@ -346,6 +346,131 @@ describe("parseDroppedCsv", () => {
     // error by line — not a silently empty analysis.
     expect(() => parseDroppedCsv("timestamp_ms,value\n0,hello\n")).toThrow(
       /CSV line 2/,
+    );
+  });
+
+  it("rejects an unterminated quoted field at EOF, naming the record start line", () => {
+    // Regression: a stray quote swallowed every following row into
+    // the open field and, that column being ignored text, the rest
+    // of the file vanished with no error (a 2-row file analysed
+    // as 1 row). The record starting on line 2 never closes.
+    const text =
+      'timestamp_ms,value,label\n0,10,"unterminated\n1000,20,plain\n';
+    expect(() => parseDroppedCsv(text)).toThrow(
+      /CSV line 2: unterminated quoted field/,
+    );
+    // An unterminated header quote names line 1.
+    expect(() => parseDroppedCsv('timestamp_ms,"value\n0,10\n')).toThrow(
+      /CSV line 1: unterminated quoted field/,
+    );
+    // The line splitter rejects the same shape instead of
+    // returning the swallowed remainder as one field.
+    expect(() => splitCsvLine('a,"b,c')).toThrow(/unterminated quoted field/);
+    // A properly closed multiline quote still parses (above test).
+    expect(splitCsvLine('a,"b,c"')).toEqual(["a", "b,c"]);
+  });
+
+  it("sniffs semicolon/tab delimiters in headerless decimal-comma files (commas are decimal points, not separators)", () => {
+    // Regression: delimiter sniffing counted every comma, so a
+    // headerless `1700000000,5;1,5` line (2 decimal commas, 1
+    // semicolon) was read as comma-delimited, silently yielding
+    // timestamp 1700000000 and a stray field instead of the
+    // fractional-seconds timestamp 1700000000500 and value 1.5.
+    const headerlessSemi =
+      "1700000000,5;1,5\n1700000001,25;2,5\n1700000002;3\n";
+    expect(detectCsvDelimiter(headerlessSemi)).toBe(";");
+    const parsedSemi = parseDroppedCsv(headerlessSemi);
+    expect(parsedSemi.columnNames).toEqual(["value1"]);
+    // Fractional headerless timestamps read as fractional seconds;
+    // the integer third row scales with the inferred file scale.
+    expect(parsedSemi.timestamps).toEqual([
+      1700000000500n,
+      1700000001250n,
+      1700000002000n,
+    ]);
+    expect([...(parsedSemi.columns[0] as Float64Array)]).toEqual([1.5, 2.5, 3]);
+
+    // Headered semicolon shape (the advertised `timestamp_seconds`
+    // export) parses the same way.
+    const headeredSemi =
+      "timestamp_seconds;value\n1700000000,5;1,5\n1700000001,25;2\n";
+    expect(detectCsvDelimiter(headeredSemi)).toBe(";");
+    const parsedHeadered = parseDroppedCsv(headeredSemi);
+    expect(parsedHeadered.timestamps).toEqual([1700000000500n, 1700000001250n]);
+    expect([...(parsedHeadered.columns[0] as Float64Array)]).toEqual([1.5, 2]);
+
+    // Tab-delimited headerless decimal commas likewise.
+    const headerlessTab = "1700000000,5\t1,5\n1700000001,5\t2\n";
+    expect(detectCsvDelimiter(headerlessTab)).toBe("\t");
+    expect(parseDroppedCsv(headerlessTab).timestamps).toEqual([
+      1700000000500n,
+      1700000001500n,
+    ]);
+
+    // Genuine comma files are untouched: headered comma sniff is
+    // comma, and a headerless comma file whose separator commas
+    // are digit-flanked still defaults to comma / epoch-ms.
+    expect(detectCsvDelimiter("timestamp_ms,value\n0,10\n")).toBe(",");
+    const commaHeaderless = "1700000000000,1.5\n1700000001000,2.5\n";
+    expect(detectCsvDelimiter(commaHeaderless)).toBe(",");
+    const parsedComma = parseDroppedCsv(commaHeaderless);
+    expect(parsedComma.timestamps).toEqual([1700000000000n, 1700000001000n]);
+    expect([...(parsedComma.columns[0] as Float64Array)]).toEqual([1.5, 2.5]);
+
+    // Dot-fractional headerless timestamps infer seconds the same
+    // way (a fractional integer-ms value cannot exist on the axis).
+    const dotFractional = parseDroppedCsv("1700000000.5,1\n1700000001,2\n");
+    expect(dotFractional.timestamps).toEqual([1700000000500n, 1700000001000n]);
+
+    // The decimal-comma exclusion must not steal a genuine comma
+    // file whose text field contains a semicolon: under `;` those
+    // first fields are fractional-ms cells that parse as neither
+    // epoch-ms nor (magnitude-guarded) seconds, so the sampled
+    // parseability score keeps the comma reading — and the text
+    // value then errors by line instead of being re-split.
+    const commaLabel = "1700000000000,5;note\n1700000001000,6;note\n";
+    expect(detectCsvDelimiter(commaLabel)).toBe(",");
+    expect(() => parseDroppedCsv(commaLabel)).toThrow(/CSV line 1/);
+    const commaLabelDot = "1700000000000,1.5;note\n1700000001000,2.5;note\n";
+    expect(detectCsvDelimiter(commaLabelDot)).toBe(",");
+
+    // A genuine semicolon file with an extra text column still
+    // sniffs as `;` (its first fields parse as fractional seconds).
+    const semiLabel = parseDroppedCsv(
+      "1700000000,5;1,5;hello\n1700000001,5;2,5;world\n",
+    );
+    expect(semiLabel.timestamps).toEqual([1700000000500n, 1700000001500n]);
+    expect(semiLabel.ignoredColumns).toEqual(["column3"]);
+    expect([...(semiLabel.columns[0] as Float64Array)]).toEqual([1.5, 2.5]);
+  });
+
+  it("treats a headerless first row as data when only its timestamp cell parses (text placeholder value)", () => {
+    // Regression: headerless detection required a numeric/missing
+    // value cell in row 1, so `1700000000000,hello` ahead of
+    // numeric rows was silently treated as the header and dropped
+    // (the column was even named `hello`). The timestamp cell
+    // alone now decides, and the text is dealt with explicitly.
+    expect(() =>
+      parseDroppedCsv("1700000000000,hello\n1700000001000,5\n1700000002000,6\n"),
+    ).toThrow(/CSV line 1/);
+    expect(() =>
+      parseDroppedCsv("1700000000000,hello\n1700000001000,5\n1700000002000,6\n"),
+    ).toThrow(/"hello"/);
+
+    // Beside a numeric column the text column is ignored/reported
+    // and no row is dropped.
+    const parsed = parseDroppedCsv(
+      "1700000000000,hello,10\n1700000001000,world,20\n",
+    );
+    expect(parsed.rowCount).toBe(2);
+    expect(parsed.timestamps).toEqual([1700000000000n, 1700000001000n]);
+    expect(parsed.ignoredColumns).toEqual(["column2"]);
+    expect(parsed.columnNames).toEqual(["value1"]);
+    expect([...(parsed.columns[0] as Float64Array)]).toEqual([10, 20]);
+
+    // ISO first cells count as data on the same rule.
+    expect(() => parseDroppedCsv("2024-01-01,hello\n2024-01-02,5\n")).toThrow(
+      /CSV line 1/,
     );
   });
 });

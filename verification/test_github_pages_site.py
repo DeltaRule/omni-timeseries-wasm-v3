@@ -1213,11 +1213,11 @@ def test_latest_review_fixes_lag_labels_decimal_comma_timestamps_shared_sequenci
     assert "first ${shownRows} row(s) (${lagLabel})" in showcase
 
     # (4) Decimal-comma fractional epoch-seconds timestamps: the
-    # delimiter is threaded through parseTimestampCell and
-    # cellParsesAsData, and normalization happens before the
+    # delimiter is threaded through parseTimestampCell and the
+    # headerless-scale helper, and normalization happens before the
     # decimal parse.
     timestamp_fn = csv_src.split("function parseTimestampCell(", 1)[1].split(
-        "function cellParsesAsData(", 1
+        "function headerlessTimestampScale(", 1
     )[0]
     assert 'delimiter = ","' in timestamp_fn
     assert "normalizeDecimalComma(text, delimiter)" in timestamp_fn
@@ -1266,6 +1266,82 @@ def test_latest_review_fixes_lag_labels_decimal_comma_timestamps_shared_sequenci
     assert "lagRangeLabel" in app_test
     showcase_test = (SITE / "src" / "lib" / "showcase.test.ts").read_text()
     assert "lag-features summary shows only" in showcase_test
+
+
+def test_latest_review_fixes_upsample_endpoint_unterminated_quote_sniffing_headerless_and_all_missing():
+    csv_src = (SITE / "src" / "lib" / "csv.ts").read_text()
+    pipeline = (SITE / "src" / "lib" / "pipeline.ts").read_text()
+    showcase = (SITE / "src" / "lib" / "showcase.ts").read_text()
+
+    # (1)+(2) Upsample grids are half-open in the WASM API
+    # (`grid_start + k*step < grid_end`): the bundle and both
+    # showcase runners pass the i64-guarded exclusive end
+    # (last + 1) instead of `last`, which dropped the endpoint.
+    assert (
+        "export function upsampleGridEndExclusive(lastMs: bigint): bigint" in pipeline
+    )
+    assert "lastMs >= I64_MAX_MS ? I64_MAX_MS : lastMs + 1n" in pipeline
+    assert "upsampleGridEndExclusive(last)" in pipeline
+    assert "upsampleGridEnd," in pipeline
+    assert "        first,\n        last,\n        upsampleStep" not in pipeline
+    assert "upsampleGridEndExclusive," in showcase
+    assert showcase.count("upsampleGridEndExclusive(last)") == 2
+    pipeline_test = (SITE / "src" / "lib" / "pipeline.test.ts").read_text()
+    assert "last+1 as the exclusive upsample grid end" in pipeline_test
+    assert "upsampleGridEndExclusive(i64Max)" in pipeline_test
+    showcase_test = (SITE / "src" / "lib" / "showcase.test.ts").read_text()
+    assert "pass last+1 as the exclusive grid end" in showcase_test
+    real_wasm = (SITE / "src" / "lib" / "real-wasm.test.ts").read_text()
+    assert "upsample grids include the final observed point" in real_wasm
+    assert "directExcluded" in real_wasm and "directIncluded" in real_wasm
+
+    # (3) An unterminated quoted field at EOF is an error naming
+    # the record's start line (tokenizer and line splitter alike),
+    # never a silently swallowed remainder.
+    assert "unterminated quoted field" in csv_src
+    assert "CSV line ${recordLine}: unterminated quoted field" in csv_src
+    csv_test = (SITE / "src" / "lib" / "csv.test.ts").read_text()
+    assert "unterminated quoted field at EOF" in csv_test
+
+    # (4) Delimiter sniffing does not count digit,digit decimal
+    # commas as separators, so headerless semicolon+decimal-comma
+    # files sniff as `;` (and a fractional headerless timestamp
+    # reads as fractional seconds, magnitude-guarded).
+    assert "countDelimiterOutsideQuotes" in csv_src
+    assert "skipDecimalCommas" in csv_src
+    assert "prevIsDigit && nextIsDigit" in csv_src
+    assert "export function detectCsvDelimiter" in csv_src
+    assert "sniffs semicolon/tab delimiters in headerless decimal-comma" in csv_test
+    assert "1700000000,5;1,5" in csv_test
+    assert "headerlessTimestampScale" in csv_src
+    assert "Math.abs(numeric) >= 1e11" in csv_src
+    # The adjusted-count winner is parseability-checked across
+    # sampled lines in the contested (decimal-comma) case, so a
+    # comma file with a semicolon in a text field is not stolen.
+    assert "parseableFirstFields" in csv_src
+    assert "modalWidth" in csv_src
+    assert "must not steal a genuine comma" in csv_test
+
+    # (5) Headerless detection keys off the timestamp cell alone:
+    # a text placeholder value in row 1 is data (then strict /
+    # ignored-column handling deals with it), not a dropped header.
+    assert "firstCells.slice(1)" not in csv_src
+    assert (
+        "treats a headerless first row as data when only its timestamp cell parses"
+        in csv_test
+    )
+
+    # (6) An all-missing column is a cleaning error, never a
+    # fabricated zero-filled series; zero-fill remains only for
+    # holes around finite observed samples.
+    assert "no finite observed sample" in pipeline
+    assert "Number.isFinite(value)" in pipeline
+    assert (
+        "refuses an all-missing column instead of fabricating a zero series"
+        in pipeline_test
+    )
+    assert "an all-missing column is a cleaning error against real WASM" in real_wasm
+    assert "parser probes (unterminated quote" in real_wasm
 
 
 def test_readme_documents_the_site_without_claiming_pages_is_enabled():

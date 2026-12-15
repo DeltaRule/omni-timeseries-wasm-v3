@@ -26,6 +26,7 @@ import {
   medianGapMs,
   runAdfTest,
   tryZones,
+  upsampleGridEndExclusive,
   type CleanSeries,
   type WasmForecastFlat,
 } from "./pipeline";
@@ -373,11 +374,14 @@ export const SHOWCASE: ShowcaseEntry[] = [
       const last = ctx.timestamps[ctx.timestamps.length - 1] as bigint;
       const first = ctx.timestamps[0] as bigint;
       const step = ctx.medianGap > 0n ? ctx.medianGap : 1n;
+      // Half-open grid (`first + k*step < grid_end`): pass
+      // last + 1 (i64-guarded) or the final observed point is
+      // dropped (n=2 yielded a 1-point "upsampled" series).
       const out = ctx.wasm.upsample_series_linear(
         ctx.timestamps,
         ctx.values,
         first,
-        last,
+        upsampleGridEndExclusive(last),
         step,
         ctx.wasm.largest_gap_ms(ctx.timestamps),
       );
@@ -438,11 +442,14 @@ export const SHOWCASE: ShowcaseEntry[] = [
       const last = ctx.timestamps[ctx.timestamps.length - 1] as bigint;
       const first = ctx.timestamps[0] as bigint;
       const step = ctx.medianGap > 0n ? ctx.medianGap : 1n;
+      // Half-open grid, as in upsample_series_linear above: the
+      // exclusive end must be last + 1 (i64-guarded) to include
+      // the final observed point.
       const out = ctx.wasm.upsample_series(
         ctx.timestamps,
         ctx.values,
         first,
-        last,
+        upsampleGridEndExclusive(last),
         step,
         ctx.wasm.largest_gap_ms(ctx.timestamps),
         "nearest",

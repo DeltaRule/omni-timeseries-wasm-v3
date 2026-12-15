@@ -176,6 +176,20 @@ function fillMissing(
   if (missing === 0) {
     return { values, filledBy: null };
   }
+  // An all-missing column has no observed sample to fill *from*:
+  // interpolation rightly refuses it ([ALL_MISSING]), and falling
+  // through to zero-fill would fabricate a constant-zero series
+  // that is then analysed/forecast/scored as if real. That is
+  // silent data invention, so refuse it loudly (the page shows it
+  // as a cleaning error). The zero-fill fallback below is only for
+  // columns with at least one finite observed sample (leading /
+  // trailing holes around real data).
+  if (![...values].some((value) => Number.isFinite(value))) {
+    throw new Error(
+      `${label}: no finite observed sample (all ${values.length} sample(s) are missing), ` +
+        `so there is nothing to fill from; refusing to fabricate a zero-filled series`,
+    );
+  }
   // Prefer time-weighted interpolation; it refuses leading/trailing
   // runs, in which case explicit zero-fill is the documented fallback.
   // The gap gate must cover the bracket around each hole — wider than
@@ -1283,6 +1297,26 @@ export function gridStartTimestamps(
   return starts;
 }
 
+const I64_MAX_MS = 2n ** 63n - 1n;
+
+/**
+ * Exclusive `grid_end_ms` for an upsample grid that must include
+ * the final observed point. Both upsample exports place points at
+ * `grid_start + k*step < grid_end` (half-open), so passing the
+ * last timestamp itself drops that endpoint: a 3-point daily
+ * series upsampled onto its own median-gap grid returned only
+ * 2 points, and the counts shown in the UI were off by one.
+ * `last + 1` includes the endpoint (grid points are integer ms,
+ * so `< last + 1` means `<= last`). At the i64 maximum there is
+ * no representable `last + 1`; clamp to i64 max instead of
+ * overflowing the bigint→i64 conversion (the endpoint is then
+ * necessarily omitted — no caller can name an exclusive end
+ * beyond it).
+ */
+export function upsampleGridEndExclusive(lastMs: bigint): bigint {
+  return lastMs >= I64_MAX_MS ? I64_MAX_MS : lastMs + 1n;
+}
+
 export const DESCRIPTIVE_LABELS = [
   "count",
   "sum",
@@ -1328,13 +1362,17 @@ export function runAnalysisBundle(
       ? { status: "ok", value: adfOutcome.value.values }
       : adfOutcome;
   const upsampleStep = medianGap > 0n ? medianGap : 1n;
+  // The upsample grids are half-open (`grid_start + k*step <
+  // grid_end`): passing `last` would drop the final grid point.
+  // `last + 1` (i64-guarded) includes the observed endpoint.
+  const upsampleGridEnd = upsampleGridEndExclusive(last);
   const upsampledLinearSection = attempt(() =>
     [
       ...wasm.upsample_series_linear(
         timestamps,
         values,
         first,
-        last,
+        upsampleGridEnd,
         upsampleStep,
         gapGate,
       ),
@@ -1346,7 +1384,7 @@ export function runAnalysisBundle(
         timestamps,
         values,
         first,
-        last,
+        upsampleGridEnd,
         upsampleStep,
         gapGate,
         "nearest",

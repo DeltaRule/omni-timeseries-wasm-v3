@@ -385,4 +385,150 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     );
     expect(clean.missingCount).toBe(2);
   }, 120_000);
+
+  it("upsample grids include the final observed point (real WASM half-open grid)", () => {
+    // Regression: both upsample exports use a half-open grid
+    // (`grid_start + k*step < grid_end`). The site passed `last`
+    // as the end, dropping the endpoint (3-point daily -> 2
+    // points; showcase n=2 -> 1 point). Pin the real semantics
+    // directly, then through the bundle and the showcase.
+    const cleanOf = (values: number[]): CleanSeries => ({
+      timestamps: BigInt64Array.from(
+        values.map((_, i) => BigInt(i) * 86_400_000n),
+      ),
+      values: Float64Array.from(values),
+      extraColumns: [],
+      columnNames: ["value"],
+      selectedColumnIndex: 0,
+      notes: [],
+      rawRows: values.length,
+      duplicatesCollapsed: 0,
+      missingFilledBy: null,
+      missingCount: 0,
+    });
+
+    const three = cleanOf([10, 20, 30]);
+    const step = 86_400_000n;
+    const last = three.timestamps[2] as bigint;
+    const directExcluded = wasm.upsample_series_linear(
+      three.timestamps,
+      three.values,
+      0n,
+      last,
+      step,
+      86_400_000n,
+    );
+    expect([...directExcluded]).toEqual([10, 20]); // real half-open rule
+    const directIncluded = wasm.upsample_series_linear(
+      three.timestamps,
+      three.values,
+      0n,
+      last + 1n,
+      step,
+      86_400_000n,
+    );
+    expect([...directIncluded]).toEqual([10, 20, 30]);
+
+    for (const values of [[10, 20], [10, 20, 30]] as const) {
+      const clean = cleanOf([...values]);
+      const bundle = runAnalysisBundle(wasm, clean, {
+        method: "pearson",
+        model: "holt",
+      });
+      expect(bundle.upsampledLinear.status).toBe("ok");
+      if (bundle.upsampledLinear.status === "ok") {
+        expect(bundle.upsampledLinear.value).toEqual([...values]);
+      }
+      expect(bundle.upsampledNearest.status).toBe("ok");
+      if (bundle.upsampledNearest.status === "ok") {
+        expect(bundle.upsampledNearest.value).toEqual([...values]);
+      }
+      const results = runShowcase(makeShowcaseContext(wasm, clean));
+      for (const name of ["upsample_series_linear", "upsample_series"]) {
+        const result = results.find((r) => r.name === name);
+        expect(result?.status, `${name} n=${values.length}`).toBe("ok");
+        expect(result?.summary, `${name} n=${values.length}`).toContain(
+          `n=${values.length}`,
+        );
+        const data = result?.series?.[0]?.data ?? [];
+        expect(data, `${name} n=${values.length}`).toHaveLength(values.length);
+        expect(data[data.length - 1]?.value).toBe(
+          values[values.length - 1] as number,
+        );
+      }
+    }
+  }, 120_000);
+
+  it("an all-missing column is a cleaning error against real WASM, never a fabricated zero series", () => {
+    // Regression: fillMissing zero-filled ANY interpolation
+    // failure, including [ALL_MISSING], so an all-NA column was
+    // analysed/forecast/scored as constant zeros. cleanSeries
+    // must throw a clear error naming the column instead.
+    const sole = parseDroppedCsv(
+      "timestamp_ms,value\n0,NA\n86400000,\n172800000,NaN\n259200000,NA\n",
+      { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+    );
+    expect(() => cleanSeries(wasm, sole)).toThrow(/no finite observed sample/);
+    expect(() => cleanSeries(wasm, sole)).toThrow(/primary column/);
+
+    const multi = parseDroppedCsv(
+      "timestamp_ms,a,b\n0,10,NA\n86400000,20,\n172800000,30,NA\n259200000,40,NaN\n",
+      { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+    );
+    expect(() => cleanSeries(wasm, multi)).toThrow(/column "b"/);
+
+    // With observed data present the leading-hole zero-fill
+    // fallback still works end-to-end against the real exports.
+    const sparse = cleanSeries(
+      wasm,
+      parseDroppedCsv("timestamp_ms,value\n0,\n86400000,9\n172800000,\n", {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      }),
+    );
+    expect([...sparse.values]).toEqual([0, 9, 0]);
+    expect(sparse.missingFilledBy).toContain("zero_fill");
+  }, 120_000);
+
+  it("parser probes (unterminated quote, headerless decimal-comma, text-placeholder row) hold end-to-end against real WASM", () => {
+    // Regression: an unterminated quoted field silently swallowed
+    // the rest of the file; headerless semicolon+decimal-comma
+    // sniffing re-split fractional-seconds timestamps; and a
+    // headerless first row with a text value was dropped as a
+    // header. Each now errors explicitly or parses correctly,
+    // through the real pipeline.
+    expect(() =>
+      parseDroppedCsv(
+        'timestamp_ms,value,label\n0,10,"open\n86400000,20,plain\n',
+        { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+      ),
+    ).toThrow(/CSV line 2: unterminated quoted field/);
+
+    const headerless = parseDroppedCsv(
+      "1700000000,5;1,5\n1700000001,5;2,5\n1700000002,5;3,5\n1700000003,5;4,5\n",
+      { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+    );
+    expect(headerless.timestamps).toEqual([
+      1700000000500n,
+      1700000001500n,
+      1700000002500n,
+      1700000003500n,
+    ]);
+    expect([...(headerless.columns[0] as Float64Array)]).toEqual([1.5, 2.5, 3.5, 4.5]);
+    const cleanHeaderless = cleanSeries(wasm, headerless);
+    expect([...cleanHeaderless.values].every((v) => Number.isFinite(v))).toBe(true);
+
+    expect(() =>
+      parseDroppedCsv("1700000000000,hello\n1700000001000,5\n", {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      }),
+    ).toThrow(/CSV line 1/);
+    const withText = parseDroppedCsv(
+      "1700000000000,hello,10\n1700000001000,world,20\n1700000002000,again,30\n1700000003000,more,40\n",
+      { isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s) },
+    );
+    expect(withText.rowCount).toBe(4);
+    expect(withText.ignoredColumns).toEqual(["column2"]);
+    const cleanText = cleanSeries(wasm, withText);
+    expect([...cleanText.values]).toEqual([10, 20, 30, 40]);
+  }, 120_000);
 });

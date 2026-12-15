@@ -33,10 +33,19 @@
 // The delimiter is sniffed from the first non-blank line (`,` by
 // default/tie-break, else `;` or tab — European/semicolon exports
 // often use decimal commas too, accepted for value and timestamp
-// cells under a non-comma delimiter only). Fields may be
-// double-quoted, including quoted fields that contain newlines
-// (multiline records are tokenized as a whole, and
-// error line numbers name the physical line a record starts on).
+// cells under a non-comma delimiter only). A comma between two
+// digits is a decimal comma, not a separator, for this sniff: in a
+// headerless `1700000000,5;1,5` line the commas are decimal points
+// and the semicolon is the delimiter (counting them tied it with /
+// lost it to the comma candidate). A headerless fractional decimal
+// timestamp cannot be integer epoch-ms, so — magnitude-guarded (see
+// `headerlessTimestampScale`) — it is read as fractional epoch
+// seconds. Fields may be double-quoted, including quoted fields
+// that contain newlines (multiline records are tokenized as a
+// whole, and error line numbers name the physical line a record
+// starts on); a quoted field left unterminated at EOF is an error
+// naming the record's start line, never silently accepted (which
+// would swallow every following row into that field).
 // Non-timestamp columns fall into two classes by their data: columns
 // whose every cell is numeric (or a missing marker) become value
 // series, while columns carrying other text (labels, notes, sources)
@@ -163,7 +172,11 @@ function classifyTimestampHeader(
   return null;
 }
 
-/** Split one CSV line, honouring double-quoted fields and `""` escapes. */
+/**
+ * Split one CSV line, honouring double-quoted fields and `""` escapes.
+ * Throws on an unterminated quoted field instead of silently
+ * returning the swallowed remainder as one field.
+ */
 export function splitCsvLine(line: string, delimiter = ","): string[] {
   const fields: string[] = [];
   let current = "";
@@ -189,6 +202,9 @@ export function splitCsvLine(line: string, delimiter = ","): string[] {
     } else {
       current += ch;
     }
+  }
+  if (inQuotes) {
+    throw new Error(`unterminated quoted field in CSV line: "${line}"`);
   }
   fields.push(current);
   return fields;
@@ -240,6 +256,50 @@ function parseValueCell(
 }
 
 /**
+ * Count `candidate` outside double quotes in one line. When
+ * `skipDecimalCommas` is set, a comma flanked by digits on both
+ * sides (`1700000000,5`) is a decimal comma, not a separator, and
+ * is not counted: in a semicolon/tab file with decimal commas the
+ * commas are at least as numerous as the real separators in a
+ * headerless first line, so counting them misdetects the delimiter
+ * as a comma and silently re-splits every cell (timestamp
+ * `1700000000,5` became the integer `1700000000` plus a stray
+ * field). Genuine comma-first lines still win through the comma
+ * tie-break when every adjusted count is zero.
+ */
+function countDelimiterOutsideQuotes(
+  line: string,
+  candidate: string,
+  skipDecimalCommas: boolean,
+): number {
+  let count = 0;
+  let quoted = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i] as string;
+    if (quoted) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') i += 1;
+        else quoted = false;
+      }
+    } else if (ch === '"') {
+      quoted = true;
+    } else if (ch === candidate) {
+      if (skipDecimalCommas && candidate === ",") {
+        const prev = line[i - 1] ?? "";
+        const next = line[i + 1] ?? "";
+        const prevIsDigit = prev >= "0" && prev <= "9";
+        const nextIsDigit = next >= "0" && next <= "9";
+        if (prevIsDigit && nextIsDigit) {
+          continue;
+        }
+      }
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
  * Count occurrences of each candidate delimiter outside double quotes
  * in the first non-blank physical line. Exported for tests.
  */
@@ -287,24 +347,112 @@ export function detectCsvDelimiter(text: string): string {
   let best: string = ",";
   let bestCount = -1;
   for (const candidate of candidates) {
-    let count = 0;
-    let quoted = false;
-    for (let i = 0; i < found.length; i += 1) {
-      const ch = found[i] as string;
-      if (quoted) {
-        if (ch === '"') {
-          if (found[i + 1] === '"') i += 1;
-          else quoted = false;
-        }
-      } else if (ch === '"') {
-        quoted = true;
-      } else if (ch === candidate) {
-        count += 1;
-      }
-    }
+    const count = countDelimiterOutsideQuotes(found, candidate, true);
     if (count > bestCount) {
       best = candidate;
       bestCount = count;
+    }
+  }
+  if (best !== "," && bestCount > 0) {
+    // Contested case: a non-comma candidate won only because
+    // digit-flanked commas were excluded as decimal commas. That
+    // is right for a genuine `;`/tab file (`1700000000,5;1,5`),
+    // but the same shape arises in a comma file whose first line
+    // carries a semicolon/tab inside a text field
+    // (`1700000000000,5;note`). Score the winner across sampled
+    // lines by parseability: under a genuine non-comma delimiter
+    // the first field of (modal-width) lines parses as a
+    // timestamp in that delimiter's reading; under the comma
+    // misreading it does not (a 13-digit fractional-ms cell or a
+    // comma+dot field). Only positive evidence overturns the
+    // adjusted-count winner — if no modal-width line can be
+    // assessed (e.g. a multiline quoted first record), keep it.
+    const adjustedCommas = countDelimiterOutsideQuotes(found, ",", true);
+    const rawCommas = countDelimiterOutsideQuotes(found, ",", false);
+    if (adjustedCommas === 0 && rawCommas > 0) {
+      const sampleLines = src
+        .slice(0, 16_384)
+        .split(/\r\n|\r|\n/)
+        .filter((physicalLine) => physicalLine.trim().length > 0)
+        .slice(0, 10);
+      const sampledFields: string[][] = [];
+      for (const sampleLine of sampleLines) {
+        try {
+          sampledFields.push(splitCsvLine(sampleLine, best));
+        } catch {
+          // Unterminated quote on a physical fragment (multiline
+          // record): not assessable line-by-line, skip it.
+        }
+      }
+      const widthCounts = new Map<number, number>();
+      for (const fields of sampledFields) {
+        widthCounts.set(fields.length, (widthCounts.get(fields.length) ?? 0) + 1);
+      }
+      let modalWidth = 0;
+      let modalWidthCount = 0;
+      for (const [width, widthCount] of widthCounts) {
+        if (
+          widthCount > modalWidthCount ||
+          (widthCount === modalWidthCount && width > modalWidth)
+        ) {
+          modalWidth = width;
+          modalWidthCount = widthCount;
+        }
+      }
+      if (modalWidth >= 2) {
+        const modalRows = sampledFields.filter(
+          (fields) => fields.length === modalWidth,
+        );
+        if (modalRows.length > 0) {
+          const parseableFirstFields = modalRows.filter(
+            (fields) =>
+              headerlessTimestampScale(
+                (fields[0] ?? "").trim(),
+                undefined,
+                best,
+              ) !== null,
+          ).length;
+          if (parseableFirstFields / modalRows.length < 0.5) {
+            return ",";
+          }
+        }
+      }
+    }
+  }
+  if (bestCount === 0) {
+    // No adjusted delimiter on the first line. Only when that line
+    // has no candidate separator at all (even unadjusted — a
+    // single-field title/comment line, say) do later lines get a
+    // say, summed with the same decimal-comma rule. When the first
+    // line's commas were all decimal commas or digit-flanked
+    // separators, the comma tie-break above already gives the
+    // documented default and later text must not overturn it.
+    const hasAnyRawSeparator = candidates.some(
+      (candidate) => countDelimiterOutsideQuotes(found, candidate, false) > 0,
+    );
+    if (!hasAnyRawSeparator) {
+      let fallbackBest: string = ",";
+      let fallbackBestCount = 0;
+      // Sampled (first lines of a bounded prefix) so a huge dropped
+      // file is not re-scanned three times over its whole text.
+      const fallbackLines = src
+        .slice(0, 16_384)
+        .split(/\r\n|\r|\n/)
+        .filter((physicalLine) => physicalLine.trim().length > 0)
+        .slice(0, 20);
+      for (const candidate of candidates) {
+        let count = 0;
+        for (const physicalLine of fallbackLines) {
+          count += countDelimiterOutsideQuotes(physicalLine, candidate, true);
+        }
+        if (count > fallbackBestCount) {
+          fallbackBest = candidate;
+          fallbackBestCount = count;
+        }
+      }
+      if (fallbackBestCount > 0) {
+        return fallbackBest;
+      }
     }
   }
   return best;
@@ -383,7 +531,18 @@ export function tokenizeCsvRecords(
     }
     current += ch;
   }
-  if (inQuotes || current.length > 0 || fields.length > 0) {
+  if (inQuotes) {
+    // A stray quote swallows every following row into the open
+    // field; ending the record here silently discarded those rows
+    // (a 2-row file with an unterminated label quote analysed as
+    // 1 row). An unterminated quoted field is a malformed file:
+    // name the physical line the record started on.
+    throw new Error(
+      `CSV line ${recordLine}: unterminated quoted field ` +
+        `(record starting on line ${recordLine} reaches the end of the file without a closing quote)`,
+    );
+  }
+  if (current.length > 0 || fields.length > 0) {
     endRecord();
   }
   return records;
@@ -622,20 +781,54 @@ function parseTimestampCell(
   );
 }
 
-function cellParsesAsData(
+/**
+ * Headerless scale inference for the first timestamp cell: `false`
+ * when it parses as epoch-ms (the default), `true` when it only
+ * parses as fractional epoch-seconds, `null` when it parses as
+ * neither. A fractional headerless timestamp (`1700000000,5` under
+ * a semicolon delimiter, `1700000000.5` under a comma one) cannot
+ * be an integer epoch-ms value — the axis is integer ms — so its
+ * only plausible reading is fractional seconds, scaled to the
+ * nearest millisecond. The magnitude guard (absolute value below
+ * 1e11, i.e. a plausible seconds count rather than a 13-digit
+ * epoch-ms count with a stray fraction) keeps a genuinely
+ * fractional epoch-ms cell rejected instead of being silently
+ * multiplied by 1000.
+ *
+ * This helper also decides headerless-ness, and it keys off the
+ * first cell alone: a first cell that parses as a timestamp
+ * counts as data regardless of the value cells, so a headerless
+ * first row whose value is a text placeholder
+ * (`1700000000000,hello` ahead of numeric rows) is not silently
+ * dropped as a "header" with the column named `hello`. The
+ * strict/ignored-column handling in `parseDroppedCsv` then deals
+ * with the text — a sole text value column errors by line; beside
+ * a numeric column it is reported in `ignoredColumns`.
+ */
+function headerlessTimestampScale(
   timestampText: string,
-  valueTexts: string[],
   isoToEpochMs?: IsoParser,
   delimiter = ",",
-): boolean {
+): boolean | null {
   try {
     parseTimestampCell(timestampText, 0, false, isoToEpochMs, delimiter);
-  } catch {
     return false;
+  } catch {
+    const normalized = normalizeDecimalComma(timestampText, delimiter);
+    if (!DECIMAL_NUMBER_RE.test(normalized)) {
+      return null;
+    }
+    const numeric = Number(normalized);
+    if (!Number.isFinite(numeric) || Math.abs(numeric) >= 1e11) {
+      return null;
+    }
+    try {
+      parseTimestampCell(timestampText, 0, true, isoToEpochMs, delimiter);
+      return true;
+    } catch {
+      return null;
+    }
   }
-  return valueTexts.some((valueText) =>
-    cellIsNumericOrMissing(valueText, delimiter),
-  );
 }
 
 /**
@@ -662,15 +855,15 @@ export function parseDroppedCsv(
   const first = records[0] as CsvRecord;
   const firstCells = first.fields.map((c) => c.trim());
   const firstLineNumber = first.lineNumber;
-  const headerless = cellParsesAsData(
+  const headerlessScale = headerlessTimestampScale(
     firstCells[0] ?? "",
-    firstCells.slice(1),
     isoToEpochMs,
     delimiter,
   );
+  const headerless = headerlessScale !== null;
 
   let timestampIndex = 0;
-  let secondsScale = false;
+  let secondsScale = headerlessScale === true;
 
   if (!headerless) {
     const normalized = firstCells.map((name) => normalizeHeaderName(name));

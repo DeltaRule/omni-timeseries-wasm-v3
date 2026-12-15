@@ -351,6 +351,54 @@ describe("showcase registry", () => {
     }
   });
 
+  it("upsample runners pass last+1 as the exclusive grid end and include the endpoint at small n", () => {
+    // Regression (real WASM): passing `last` as grid_end dropped
+    // the final point of the half-open grid — n=2 yielded a
+    // 1-point "upsampled" series and n=3 yielded 2 points ending
+    // before the last observation. The stub mirrors the real
+    // half-open rule (points are first + k*step < end) so the
+    // recorded end and the returned point count both pin it.
+    for (const n of [2, 3]) {
+      const clean = sampleClean(n);
+      const stub = permissiveStub(n) as unknown as Record<string, unknown>;
+      const seenEnds: Record<string, bigint> = {};
+      const grid = (name: string) => (
+        _ts: readonly bigint[],
+        vals: readonly number[],
+        first: bigint,
+        end: bigint,
+        step: bigint,
+      ) => {
+        seenEnds[name] = end;
+        const out: number[] = [];
+        for (let t = first, k = 0; t < end; t += step, k += 1) {
+          out.push(vals[k] as number);
+        }
+        return Float64Array.from(out);
+      };
+      stub.upsample_series_linear = grid("upsample_series_linear");
+      stub.upsample_series = grid("upsample_series");
+      const results = runShowcase(
+        makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+      );
+      const last = clean.timestamps[n - 1] as bigint;
+      for (const name of ["upsample_series_linear", "upsample_series"]) {
+        expect(seenEnds[name], `${name} n=${n}`).toBe(last + 1n);
+        const result = results.find((r) => r.name === name);
+        expect(result?.status, `${name} n=${n}`).toBe("ok");
+        expect(result?.summary, `${name} n=${n}`).toContain(`n=${n}`);
+        const data = result?.series?.[0]?.data ?? [];
+        expect(data, `${name} n=${n}`).toHaveLength(n);
+        expect(data[data.length - 1]?.value, `${name} n=${n}`).toBe(
+          clean.values[n - 1] as number,
+        );
+        expect(data[data.length - 1]?.label, `${name} n=${n}`).toBe(
+          formatDateMs(last),
+        );
+      }
+    }
+  });
+
   it("ADF and feature-selection runners use valid parameters at n=8", () => {
     // Real-WASM domains: ADF lag <= floor(n/2)-2 (=2 at n=8) and
     // feature selection needs >= 3 target rows (maxLag 5 at n=8).

@@ -809,9 +809,13 @@ export default function App() {
             Timestamps may be epoch milliseconds, an ISO
             date/date-time, or epoch seconds (with a <code>_s</code>/
             <code>_seconds</code> header such as <code>timestamp_seconds</code>
-            or <code>unix_seconds</code>);
+            or <code>unix_seconds</code>; a headerless fractional timestamp
+            such as <code>1700000000,5</code> in a semicolon file is read as
+            fractional seconds);
             empty cells and <code>NA</code>/<code>NaN</code> become missing
-            samples that the pipeline fills explicitly. Rows may be unsorted
+            samples that the pipeline fills explicitly — except a column
+            with no observed sample at all, which is a cleaning error
+            rather than a fabricated zero series. Rows may be unsorted
             or duplicated — cleaning is explicit, never silent. ISO text is
             always parsed by the WASM export: a file dropped while the
             module is still loading waits for it, and a file chosen or

@@ -20,6 +20,7 @@ import {
   runFeatureRanking,
   runForecastModel,
   selectCleanColumn,
+  upsampleGridEndExclusive,
 } from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -335,6 +336,85 @@ describe("cleanSeries", () => {
     );
     expect(both.missingFilledBy).toBe("interpolate_series(linear)");
     expect(both.missingCount).toBe(2);
+  });
+
+  it("refuses an all-missing column instead of fabricating a zero series", () => {
+    // Regression (real WASM): fillMissing fell back to zero_fill
+    // for ANY interpolation failure, including [ALL_MISSING], so
+    // an all-NA sole column became [0,0,0,0] and was analysed /
+    // forecast / scored as a real constant-zero series. A column
+    // with no finite observed sample must throw instead; zero-fill
+    // stays only for holes around observed data.
+    const { wasm, calls } = stubWasm();
+    const parsed = parseDroppedCsv("timestamp_ms,value\n0,NA\n1000,\n2000,NaN\n3000,NA\n");
+    expect(() => cleanSeries(wasm, parsed)).toThrow(/no finite observed sample/);
+    expect(() => cleanSeries(wasm, parsed)).toThrow(/primary column/);
+    expect(calls).not.toContain("impute_series");
+    expect(calls).not.toContain("interpolate_series");
+
+    // The same holds per-column in a multi-column file, naming it.
+    const multi = parseDroppedCsv(
+      "timestamp_ms,a,b\n0,10,NA\n1000,20,\n2000,30,NA\n3000,40,NaN\n",
+    );
+    expect(() => cleanSeries(wasm, multi)).toThrow(/column "b".*no finite observed sample/);
+
+    // A single observed sample is enough for the documented
+    // leading/trailing zero-fill fallback to remain available.
+    const sparse = cleanSeries(
+      wasm,
+      parseDroppedCsv("timestamp_ms,value\n0,\n1000,9\n2000,\n"),
+    );
+    expect([...sparse.values]).toEqual([0, 9, 0]);
+    expect(sparse.missingCount).toBe(2);
+  });
+
+  it("passes last+1 as the exclusive upsample grid end so the endpoint is included", () => {
+    // Regression (real WASM): the upsample grids are half-open
+    // (`grid_start + k*step < grid_end`), so passing `last` dropped
+    // the final point — a 3-point daily series upsampled to only
+    // 2 points and the UI counts were off by one.
+    expect(upsampleGridEndExclusive(172800000n)).toBe(172800001n);
+    expect(upsampleGridEndExclusive(0n)).toBe(1n);
+    expect(upsampleGridEndExclusive(-1000n)).toBe(-999n);
+    // i64-max guard: no representable last+1, clamp instead of
+    // overflowing the bigint->i64 conversion.
+    const i64Max = 2n ** 63n - 1n;
+    expect(upsampleGridEndExclusive(i64Max)).toBe(i64Max);
+    expect(upsampleGridEndExclusive(i64Max - 1n)).toBe(i64Max);
+
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const seenEnds: bigint[] = [];
+    const halfOpenGrid = (
+      _ts: readonly bigint[],
+      vals: readonly number[],
+      first: bigint,
+      end: bigint,
+      step: bigint,
+    ) => {
+      seenEnds.push(end);
+      const out: number[] = [];
+      for (let t = first, k = 0; t < end; t += step, k += 1) {
+        out.push(vals[k] as number);
+        if (k > 100) break;
+      }
+      return Float64Array.from(out);
+    };
+    stub.upsample_series_linear = halfOpenGrid;
+    stub.upsample_series = halfOpenGrid;
+    const clean = cleanSeries(
+      wasm,
+      parseDroppedCsv(
+        "timestamp_ms,value\n0,10\n86400000,20\n172800000,30\n",
+      ),
+    );
+    const bundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "holt",
+    });
+    expect(seenEnds).toEqual([172800001n, 172800001n]);
+    expect(bundle.upsampledLinear).toEqual({ status: "ok", value: [10, 20, 30] });
+    expect(bundle.upsampledNearest).toEqual({ status: "ok", value: [10, 20, 30] });
   });
 
   it("keeps extra columns aligned through cleaning", () => {
