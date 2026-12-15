@@ -463,7 +463,13 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   (expected object `period/power/bin/frequency`), and
   `feature_selection` (with `method`/`max_lag`; the candidate matrix
   is the past-only lag matrix and the target is the current value;
-  expected object `scores`/`ranking`), and the prediction operations
+  expected object `scores`/`ranking`), the missing-data operations
+  `impute_series` (with `method`), `interpolate_series` (with
+  `kind`/`max_gap_ms`), and `upsample_series` (with the grid fields,
+  `kind`, `max_gap_ms`, and `expected_grid_ms`) — each recording
+  `missing_seed: 1234` and explicit `missing_indices` into the
+  fixture series (seeded interior draws plus deterministic
+  edge/all-missing sets; NaN itself is never stored in JSON), and the prediction operations
   `forecast_seasonal_naive` / `forecast_ses` / `forecast_holt` /
   `forecast_holt_winters` / `forecast_ar` (AirPassengers and CO2
   fixtures only; with `train_n`/`horizon` and `period`/`order`/
@@ -577,6 +583,17 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   (legacy polar Gaussian, row-major then target order) — without
   the jitter the neighbour counts on quantised real series differ
   and MI moves by ~1e-2, far above the 1e-8 golden tolerance.
+- Generator (missing data, §10.6): pandas `fillna` fills
+  (`ffill`/`bfill`/`fillna(0)`) for imputation; explicit
+  observed-sample interpolation for the dense/grid kinds
+  (time-weighted linear, time-nearest with ties to the earlier
+  sample, previous/next steps, and a dense-solve not-a-knot
+  cubic spline in a normalised coordinate). Pytest recomputes
+  fills through pandas and the kinds through SciPy `interp1d` /
+  `CubicSpline` (default boundary) over the observed samples —
+  pandas `interpolate(method="linear")` is positional on
+  datetime indexes, a documented deviation from the crate's
+  time-weighted form.
 - Generator (prediction): explicit last-cycle repeat for
   seasonal-naive; NumPy `lstsq` conditional OLS for AR(p) (recursive
   forecasts); statsmodels

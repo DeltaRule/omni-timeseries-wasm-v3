@@ -155,14 +155,13 @@ pull; "uncompressed" is what `docker images` reports as `SIZE`.
 
 For comparison, the release artefact measured from a native
 `wasm-pack build --release --locked --target web` with the same pinned
-versions (wasm-pack 0.15.1, re-measured 2026-12-15 for the
-explicit-import expansion that removed the non-test lib's wildcard
-imports — generated JS/`.d.ts` unchanged, only panic-location line
-numbers moved; the previous re-measure was for the mechanical module
-split of the former single-file layout — see `README.md` "Exported
-API"):
-`time_series_wasm_v3_bg.wasm` is **286,793 bytes** (SHA-256
-`44c26ac66246104cd6b13f3ba0e0217492a0e2b63a35442ed3a255a723f67f2d`).
+versions (wasm-pack 0.15.1, re-measured 2026-12-15 for the §10.6
+validation-precedence alignment; the previous re-measures were for
+the missing-data increment and for the explicit-import expansion
+that removed the non-test lib's wildcard imports — see `README.md`
+"Exported API"):
+`time_series_wasm_v3_bg.wasm` is **298,812 bytes** (SHA-256
+`0666228572d3ae755e2e2727eaa2fea2a96e05b4219cfe95b109846497763174`).
 The local pre-push `release-artefact-check` hook
 (`python3 verification/check_release_artefact.py`) re-measures this
 record on every push: it builds the release `--target nodejs` and
@@ -181,9 +180,11 @@ placeholder-only surface 53,703 bytes, and the data-contract surface
 QR solve with MacKinnon tables, seasonal decomposition), the
 feature code (lag/rolling features, direct DFT + Bluestein FFT,
 selection scores including the Kraskov MI estimator, work-budget
-checks), and the prediction code
+checks), the prediction code
 (seasonal-naive, exponential-smoothing recursions with the
-Nelder-Mead optimiser, OLS AR(p)) account for the latest increases.
+Nelder-Mead optimiser, OLS AR(p)), and the missing-data code
+(NaN-as-missing fills and interpolation kinds including the
+not-a-knot cubic spline) account for the latest increases.
 (The image-size table above predates the prediction exports and the
 browser-demo copy into `pkg/`; the shipped `.wasm` itself grows by
 ~70 KB for the prediction code and the demo adds only its four small

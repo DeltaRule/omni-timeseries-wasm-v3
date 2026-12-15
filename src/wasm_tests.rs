@@ -142,6 +142,144 @@ fn data_contract_errors_are_returned_not_panics() {
 }
 
 #[wasm_bindgen_test]
+fn missing_data_exports_end_to_end_in_wasm() {
+    let timestamps = [0_i64, 1_000, 2_000, 3_000];
+    let values = [1.0, f64::NAN, f64::NAN, 4.0];
+    // The strict exports still error on NaN (unchanged default).
+    assert!(rolling_mean_series(&timestamps, &values, 2_000).is_err());
+    assert_eq!(
+        impute_series(&timestamps, &values, "forward_fill"),
+        Ok(vec![1.0, 1.0, 1.0, 4.0])
+    );
+    assert_eq!(
+        impute_series(&timestamps, &values, "back_fill"),
+        Ok(vec![1.0, 4.0, 4.0, 4.0])
+    );
+    assert_eq!(
+        impute_series(&timestamps, &values, "zero_fill"),
+        Ok(vec![1.0, 0.0, 0.0, 4.0])
+    );
+    assert_eq!(
+        interpolate_series(&timestamps, &values, "linear", 3_000),
+        Ok(vec![1.0, 2.0, 3.0, 4.0])
+    );
+    assert_eq!(
+        interpolate_series(&timestamps, &values, "previous", 3_000),
+        Ok(vec![1.0, 1.0, 1.0, 4.0])
+    );
+    assert_eq!(
+        upsample_series(&[0, 2_000], &[0.0, 4.0], 0, 2_001, 1_000, 2_000, "next"),
+        Ok(vec![0.0, 4.0, 4.0])
+    );
+    let cubic = upsample_series(
+        &[0, 1_000, 2_000, 3_000],
+        &[0.0, 1.0, 4.0, 9.0],
+        0,
+        3_001,
+        500,
+        3_000,
+        "cubic_spline",
+    )
+    .unwrap_or_else(|err| panic!("cubic upsample failed: {err:?}"));
+    assert!(
+        (cubic[1] - 0.25).abs() < 1e-9,
+        "cubic midpoint: {}",
+        cubic[1]
+    );
+    assert!(
+        (cubic[3] - 2.25).abs() < 1e-9,
+        "cubic midpoint: {}",
+        cubic[3]
+    );
+}
+
+#[wasm_bindgen_test]
+fn missing_data_errors_carry_stable_codes_in_wasm() {
+    let unresolved = impute_series(&[0, 1_000], &[f64::NAN, 2.0], "forward_fill")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        unresolved.starts_with("[UNRESOLVED_MISSING] "),
+        "{unresolved}"
+    );
+    let all_missing = interpolate_series(&[0, 1_000], &[f64::NAN, f64::NAN], "linear", 1_000)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(all_missing.starts_with("[ALL_MISSING] "), "{all_missing}");
+    // Shared §3 precedence (§10.6): scalar/kind errors precede
+    // `ALL_MISSING` in every §10.6 export, and `ALL_MISSING`
+    // precedes the `TOO_MANY_POINTS` grid budget in `upsample_series`.
+    let kind_first = interpolate_series(&[0, 1_000], &[f64::NAN, f64::NAN], "polynomial", 1_000)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        kind_first.starts_with("[UNKNOWN_INTERPOLATION_KIND] "),
+        "{kind_first}"
+    );
+    let gap_first = interpolate_series(&[0, 1_000], &[f64::NAN, f64::NAN], "linear", -1)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(gap_first.starts_with("[INVALID_MAX_GAP] "), "{gap_first}");
+    let method_first = impute_series(&[0, 1_000], &[f64::NAN, f64::NAN], "ffill")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        method_first.starts_with("[UNKNOWN_IMPUTE_METHOD] "),
+        "{method_first}"
+    );
+    let window_first =
+        upsample_series(&[0, 1_000], &[f64::NAN, f64::NAN], 0, 0, 1_000, 0, "linear")
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        window_first.starts_with("[INVALID_WINDOW] "),
+        "{window_first}"
+    );
+    let budget_after = upsample_series(
+        &[0, 1_000],
+        &[f64::NAN, f64::NAN],
+        0,
+        2_000_000,
+        1,
+        0,
+        "linear",
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(budget_after.starts_with("[ALL_MISSING] "), "{budget_after}");
+    let method = impute_series(&[0], &[1.0], "ffill")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(method.starts_with("[UNKNOWN_IMPUTE_METHOD] "), "{method}");
+    let kind = upsample_series(
+        &[0, 1_000],
+        &[1.0, 2.0],
+        0,
+        1_001,
+        1_000,
+        1_000,
+        "quadratic",
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(kind.starts_with("[UNKNOWN_INTERPOLATION_KIND] "), "{kind}");
+    let gap = interpolate_series(&[0, 1_000, 2_000], &[0.0, f64::NAN, 2.0], "linear", 1_000)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(gap.starts_with("[GAP_TOO_LARGE] "), "{gap}");
+}
+
+#[wasm_bindgen_test]
 fn analytics_exports_end_to_end() {
     let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (1..=10).map(f64::from).collect();

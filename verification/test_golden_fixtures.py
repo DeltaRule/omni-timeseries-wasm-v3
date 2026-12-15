@@ -39,7 +39,7 @@ import pandas as pd
 import pytest
 from scipy import stats as scipy_stats
 from scipy.fft import rfft as scipy_rfft
-from scipy.interpolate import interp1d
+from scipy.interpolate import CubicSpline, interp1d
 from sklearn.feature_selection import (
     SelectKBest,
     f_regression,
@@ -83,6 +83,9 @@ REQUIRED_OPERATIONS = {
     "differenced",
     "dominant_fft",
     "feature_selection",
+    "impute_series",
+    "interpolate_series",
+    "upsample_series",
 }
 CALENDAR_OPERATIONS = {
     "infer_frequency",
@@ -167,6 +170,35 @@ def assert_close_list_tol(actual, expected, context: str, tolerance: float) -> N
     )
     for index, (got, want) in enumerate(zip(actual, expected, strict=True)):
         assert_close_tol(float(got), float(want), f"{context}[{index}]", tolerance)
+
+
+def masked_values(fixture: dict, case: dict) -> np.ndarray:
+    """Fixture values with the case's recorded missing indices as NaN."""
+    masked = np.asarray(fixture["_values"], dtype=float).copy()
+    masked[np.asarray(case["missing_indices"], dtype=int)] = np.nan
+    return masked
+
+
+def observed_arrays(fixture: dict, case: dict):
+    """(timestamps, values) of the unmasked fixture samples."""
+    keep = np.ones(len(fixture["_values"]), dtype=bool)
+    keep[np.asarray(case["missing_indices"], dtype=int)] = False
+    return fixture["_timestamps_ms"][keep], fixture["_values"][keep]
+
+
+def reference_kind_values(kind: str, observed_ts, observed_values, eval_ts):
+    """SciPy reference for one §10.6 interpolation kind over observed."""
+    if kind == "cubic_spline":
+        return CubicSpline(np.asarray(observed_ts, dtype=float), observed_values)(
+            np.asarray(eval_ts, dtype=float)
+        )
+    return interp1d(
+        np.asarray(observed_ts, dtype=float),
+        observed_values,
+        kind=kind,
+        assume_sorted=True,
+        bounds_error=True,
+    )(np.asarray(eval_ts, dtype=float))
 
 
 def metric_dict(actual, fitted) -> dict:
@@ -346,6 +378,51 @@ def test_multiseries_cases_cover_policies_across_fixtures():
     assert directions == {"ascending", "descending"}
     assert join_modes == {"inner", "outer", "left"}
     assert missing_policies == {"error", "drop_row"}
+
+
+def test_missing_data_cases_cover_methods_kinds_and_recorded_seed():
+    # §10.6 cases: every fill method and interpolation kind appears
+    # as a success case on the real fixtures plus the irregular
+    # synthetic series; every case records the injected-missingness
+    # seed (MISSING_SEED in generate_fixtures.py) and explicit,
+    # sorted, in-range missing indices.
+    methods: set[str] = set()
+    interpolate_kinds: set[str] = set()
+    upsample_kinds: set[str] = set()
+    fixtures_seen: set[str] = set()
+    for fixture_id in EXPECTED_IDS - {"calendar_dst_business_day"}:
+        fixture = load_fixture(fixture_id)
+        n = len(fixture["_values"])
+        for case in fixture["cases"]:
+            if case["operation"] not in {
+                "impute_series",
+                "interpolate_series",
+                "upsample_series",
+            }:
+                continue
+            fixtures_seen.add(fixture_id)
+            assert case["missing_seed"] == 1234, case["id"]
+            indices = case["missing_indices"]
+            assert indices == sorted(set(indices)), case["id"]
+            assert all(0 <= index < n for index in indices), case["id"]
+            if "expect_error" in case:
+                continue
+            if case["operation"] == "impute_series":
+                methods.add(case["method"])
+            elif case["operation"] == "interpolate_series":
+                interpolate_kinds.add(case["kind"])
+            else:
+                upsample_kinds.add(case["kind"])
+    assert fixtures_seen == EXPECTED_IDS - {"calendar_dst_business_day"}
+    assert methods == {"forward_fill", "back_fill", "zero_fill"}
+    assert interpolate_kinds == {
+        "linear",
+        "nearest",
+        "previous",
+        "next",
+        "cubic_spline",
+    }
+    assert upsample_kinds == interpolate_kinds
 
 
 def test_air_and_co2_fixtures_cover_every_forecast_model():
@@ -749,6 +826,33 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         grid = pd.date_range(pooled[0], pooled[-1], freq=str(inferred))
         frame = aligned_frame(series_list, grid, case["missing_policy"])
         assert_frame_matches(frame, case, context)
+    elif operation == "impute_series":
+        # pandas fillna references on the seeded masked series.
+        series = pd.Series(masked_values(fixture, case))
+        if case["method"] == "forward_fill":
+            result = series.ffill()
+        elif case["method"] == "back_fill":
+            result = series.bfill()
+        else:
+            result = series.fillna(0.0)
+        assert_close_list(result.to_numpy(), case["expected"], context)
+    elif operation == "interpolate_series":
+        # SciPy interp1d kinds / CubicSpline over the observed
+        # samples (time-weighted; pandas `interpolate` is the
+        # positional deviation documented in the contract).
+        observed_ts, observed_values = observed_arrays(fixture, case)
+        result = reference_kind_values(
+            case["kind"], observed_ts, observed_values, timestamps
+        )
+        assert_close_list(result, case["expected"], context)
+    elif operation == "upsample_series":
+        observed_ts, observed_values = observed_arrays(fixture, case)
+        grid = np.arange(
+            case["grid_start_ms"], case["grid_end_ms"], case["grid_step_ms"]
+        )
+        assert grid.tolist() == case["expected_grid_ms"], context
+        result = reference_kind_values(case["kind"], observed_ts, observed_values, grid)
+        assert_close_list(result, case["expected"], context)
     elif operation.startswith("forecast_"):
         # Strict temporal split: every fit below sees the training
         # slice only; the held-out slice is used solely to recompute
@@ -1004,7 +1108,7 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
             pd.Timestamp(case["text"])
     elif case["operation"] == "zoned_to_epoch_ms":
         # pandas tz_localize raises on the DST gap Rust rejects.
-        with pytest.raises(Exception):
+        with pytest.raises(ValueError):
             pd.Timestamp(case["text"]).tz_localize(case["zone"])
     elif case["operation"] == "deduplicate_series":
         series = series_from_ms(case["input_timestamps_ms"], case["input_values"])
@@ -1036,6 +1140,60 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
             grid = pd.date_range(pooled[0], pooled[-1], freq=str(inferred))
             frame = aligned_frame(series_list, grid, case["missing_policy"])
             assert bool(frame.isna().any().any()), f"{context}: no missing sample"
+    elif case["operation"] == "impute_series":
+        indices = case["missing_indices"]
+        n = len(fixture["_values"])
+        if "all values are missing" in case["expect_error"]:
+            assert sorted(indices) == list(range(n)), f"{context}: not all missing"
+        else:
+            # Unresolved: forward fill with a leading run, or back
+            # fill with a trailing run (pandas would leave NaN).
+            leading = case["method"] == "forward_fill" and 0 in indices
+            trailing = case["method"] == "back_fill" and (n - 1) in indices
+            assert leading or trailing, f"{context}: no unresolved edge run"
+    elif case["operation"] == "interpolate_series":
+        indices = case["missing_indices"]
+        n = len(fixture["_values"])
+        if "all values are missing" in case["expect_error"]:
+            assert sorted(indices) == list(range(n)), f"{context}: not all missing"
+        elif "unresolved missing" in case["expect_error"]:
+            assert 0 in indices or (n - 1) in indices, (
+                f"{context}: no leading/trailing missing run"
+            )
+        else:
+            # Gap gate: some masked index's bracketing observed
+            # gap exceeds the case max_gap_ms.
+            observed_ts, _ = observed_arrays(fixture, case)
+            exceeding = False
+            for index in indices:
+                pos = int(np.searchsorted(observed_ts, timestamps[index], side="left"))
+                if (
+                    0 < pos < len(observed_ts)
+                    and int(observed_ts[pos] - observed_ts[pos - 1])
+                    > case["max_gap_ms"]
+                ):
+                    exceeding = True
+            assert exceeding, f"{context}: no bracketing gap exceeds max_gap_ms"
+    elif case["operation"] == "upsample_series":
+        observed_ts, _ = observed_arrays(fixture, case)
+        grid = np.arange(
+            case["grid_start_ms"], case["grid_end_ms"], case["grid_step_ms"]
+        )
+        if "outside the observed range" in case["expect_error"]:
+            assert grid[0] < observed_ts[0] or grid[-1] > observed_ts[-1], (
+                f"{context}: grid is inside the observed range"
+            )
+        else:
+            exceeding = False
+            for point in grid[(grid > observed_ts[0]) & (grid < observed_ts[-1])]:
+                pos = int(np.searchsorted(observed_ts, point, side="left"))
+                if (
+                    observed_ts[pos] != point
+                    and int(observed_ts[pos] - observed_ts[pos - 1])
+                    > case["max_gap_ms"]
+                ):
+                    exceeding = True
+            assert exceeding, f"{context}: no bracketing gap exceeds max_gap_ms"
     else:  # pragma: no cover
         raise AssertionError(f"{context}: error case for unknown operation")
 

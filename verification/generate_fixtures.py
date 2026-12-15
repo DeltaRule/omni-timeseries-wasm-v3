@@ -84,6 +84,12 @@ from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.stattools import adfuller
 
 SEED = 42
+# Seed for the deterministic missingness injected into the §10.6
+# golden cases (seeded choice of interior indices; recorded in
+# every missing-data case alongside its explicit indices). Kept
+# distinct from SEED so the synthetic series definition above and
+# the missingness draws cannot interact.
+MISSING_SEED = 1234
 DAY_MS = 86_400_000
 TOLERANCES = {
     "native": {"absolute": 1e-8, "relative": 1e-8},
@@ -893,6 +899,350 @@ def reference_upsample(
     )
     interpolated = np.interp(grid, timestamps_ms, values)
     return [int(point) for point in grid], [float(v) for v in interpolated]
+
+
+def _masked_array(values: np.ndarray, indices) -> np.ndarray:
+    """Copy of `values` with `indices` replaced by NaN (missing)."""
+    masked = np.asarray(values, dtype=float).copy()
+    masked[list(indices)] = np.nan
+    return masked
+
+
+def _observed_arrays(timestamps_ms: np.ndarray, values: np.ndarray, indices):
+    """(timestamps, values) with `indices` dropped (the observed set)."""
+    keep = np.ones(len(values), dtype=bool)
+    keep[list(indices)] = False
+    return timestamps_ms[keep], values[keep]
+
+
+def _missing_interior_indices(n: int) -> list[int]:
+    """Seeded interior missing indices (never the endpoints).
+
+    Deterministic from ``MISSING_SEED`` and ``n``: between 2 and 8
+    indices chosen without replacement from ``1..n-2``. The chosen
+    indices are recorded verbatim in every case, so the seed is a
+    reproducibility anchor, not a runtime dependency.
+    """
+    rng = np.random.default_rng(MISSING_SEED)
+    count = max(2, min(8, n // 20))
+    pool = np.arange(1, n - 1)
+    chosen = rng.choice(pool, size=count, replace=False)
+    return sorted(int(index) for index in chosen)
+
+
+def _bracketing_gap_ms(
+    timestamps_ms: np.ndarray, values: np.ndarray, indices, at_index: int
+) -> int:
+    """Observed-neighbour timestamp gap bracketing one missing index."""
+    observed_ts, _ = _observed_arrays(timestamps_ms, values, indices)
+    pos = int(np.searchsorted(observed_ts, timestamps_ms[at_index], side="left"))
+    return int(observed_ts[pos] - observed_ts[pos - 1])
+
+
+def _kind_values_on_observed(
+    kind: str,
+    observed_ts: np.ndarray,
+    observed_values: np.ndarray,
+    eval_ts: np.ndarray,
+) -> list[float]:
+    """Interpolation of any kind over the observed samples.
+
+    Explicit reference for the contract semantics (§10.6):
+    time-weighted linear, nearest by time distance with ties to
+    the earlier sample, previous/next steps, and the not-a-knot
+    cubic spline (dense solve of the reduced second-derivative
+    system, normalised coordinate — a different code path from
+    Rust's Thomas algorithm and from pytest's `CubicSpline` call).
+    """
+    observed_ts = np.asarray(observed_ts, dtype=np.int64)
+    observed_values = np.asarray(observed_values, dtype=float)
+    eval_ts = np.asarray(eval_ts, dtype=np.int64)
+    if kind == "linear":
+        return [float(v) for v in np.interp(eval_ts, observed_ts, observed_values)]
+    if kind == "cubic_spline":
+        return _reference_cubic_spline_values(observed_ts, observed_values, eval_ts)
+    output: list[float] = []
+    for point in eval_ts:
+        if kind == "previous":
+            pos = int(np.searchsorted(observed_ts, point, side="right")) - 1
+            pos = min(max(pos, 0), len(observed_values) - 1)
+            output.append(float(observed_values[pos]))
+        elif kind == "next":
+            pos = int(np.searchsorted(observed_ts, point, side="left"))
+            pos = min(max(pos, 0), len(observed_values) - 1)
+            output.append(float(observed_values[pos]))
+        elif kind == "nearest":
+            pos = int(np.searchsorted(observed_ts, point, side="left"))
+            if pos <= 0:
+                output.append(float(observed_values[0]))
+            elif pos >= len(observed_values):
+                output.append(float(observed_values[-1]))
+            else:
+                distance_previous = int(point - observed_ts[pos - 1])
+                distance_next = int(observed_ts[pos] - point)
+                # Ties take the earlier sample (SciPy semantics).
+                chosen = pos - 1 if distance_previous <= distance_next else pos
+                output.append(float(observed_values[chosen]))
+        else:
+            raise ValueError(f"unknown interpolation kind {kind!r}")
+    return output
+
+
+def _reference_cubic_spline_values(
+    observed_ts: np.ndarray, observed_values: np.ndarray, eval_ts: np.ndarray
+) -> list[float]:
+    """Not-a-knot cubic spline values (SciPy `CubicSpline` default)."""
+    require(len(observed_ts) == len(observed_values) >= 2, "spline needs >= 2 points")
+    span = float(int(observed_ts[-1]) - int(observed_ts[0]))
+    u = (observed_ts.astype(float) - float(observed_ts[0])) / span
+    h = np.diff(u)
+    n = len(u)
+    values = np.asarray(observed_values, dtype=float)
+    if n == 2:
+        second = np.array([0.0, 0.0])
+    elif n == 3:
+        constant = 2.0 * (
+            (values[2] - values[1]) / h[1] - (values[1] - values[0]) / h[0]
+        )
+        second = np.array([constant, constant, constant])
+    else:
+        m = n - 2
+        matrix = np.zeros((m, m))
+        rhs = np.zeros(m)
+        for row in range(m):
+            i = row + 1
+            rhs[row] = 6.0 * (
+                (values[i + 1] - values[i]) / h[i]
+                - (values[i] - values[i - 1]) / h[i - 1]
+            )
+            if i == 1:
+                matrix[row, row] = (h[0] + h[1]) * (h[0] + 2.0 * h[1]) / h[1]
+                matrix[row, row + 1] = (h[1] ** 2 - h[0] ** 2) / h[1]
+            elif i == n - 2:
+                matrix[row, row - 1] = h[i - 1] - h[i] ** 2 / h[i - 1]
+                matrix[row, row] = (
+                    2.0 * (h[i - 1] + h[i]) + h[i] * (h[i - 1] + h[i]) / h[i - 1]
+                )
+            else:
+                matrix[row, row - 1] = h[i - 1]
+                matrix[row, row] = 2.0 * (h[i - 1] + h[i])
+                matrix[row, row + 1] = h[i]
+        interior = np.linalg.solve(matrix, rhs)
+        second = np.empty(n)
+        second[1:-1] = interior
+        second[0] = ((h[0] + h[1]) * second[1] - h[0] * second[2]) / h[1]
+        second[-1] = ((h[-2] + h[-1]) * second[-2] - h[-1] * second[-3]) / h[-2]
+    output = []
+    for point in eval_ts:
+        point_u = (float(int(point)) - float(observed_ts[0])) / span
+        interval = int(np.searchsorted(u, point_u, side="right")) - 1
+        interval = min(max(interval, 0), n - 2)
+        width = h[interval]
+        a = (u[interval + 1] - point_u) / width
+        b = (point_u - u[interval]) / width
+        value = (
+            a * values[interval]
+            + b * values[interval + 1]
+            + ((a**3 - a) * second[interval] + (b**3 - b) * second[interval + 1])
+            * width**2
+            / 6.0
+        )
+        output.append(float(value))
+    return output
+
+
+def missing_cases(
+    timestamps_ms: np.ndarray, values: np.ndarray, *, grid_step_ms: int
+) -> list[dict]:
+    """§10.6 missing-data golden cases (seeded NaN injection).
+
+    Interior missingness is drawn from ``MISSING_SEED`` (recorded
+    per case with the explicit indices); edge and all-missing sets
+    are deterministic index lists. References: pandas `fillna`
+    fills for imputation, and explicit observed-sample
+    interpolation for the dense/grid kinds (pytest recomputes the
+    latter through SciPy `interp1d`/`CubicSpline`).
+    """
+    n = len(values)
+    interior = _missing_interior_indices(n)
+    edge = sorted(
+        {index for index in (0, 1, n - 2, n - 1, interior[0]) if 0 <= index < n}
+    )
+    all_missing = list(range(n))
+    span_ms = int(timestamps_ms[-1]) - int(timestamps_ms[0])
+    interior_gap = max(
+        _bracketing_gap_ms(timestamps_ms, values, interior, index) for index in interior
+    )
+    first_gap = _bracketing_gap_ms(timestamps_ms, values, interior, interior[0])
+    cases: list[dict] = []
+
+    def masked_series(indices) -> pd.Series:
+        return pd.Series(_masked_array(values, indices))
+
+    def add(case: dict) -> None:
+        case["missing_seed"] = MISSING_SEED
+        cases.append(case)
+
+    for method, filled in [
+        ("forward_fill", masked_series(interior).ffill()),
+        ("back_fill", masked_series(interior).bfill()),
+        ("zero_fill", masked_series(interior).fillna(0.0)),
+    ]:
+        add(
+            {
+                "id": f"impute_{method}_interior",
+                "operation": "impute_series",
+                "method": method,
+                "missing_indices": interior,
+                "expected": [float(v) for v in filled.to_numpy()],
+            }
+        )
+    add(
+        {
+            "id": "impute_zero_fill_edges",
+            "operation": "impute_series",
+            "method": "zero_fill",
+            "missing_indices": edge,
+            "expected": [float(v) for v in masked_series(edge).fillna(0.0).to_numpy()],
+        }
+    )
+    add(
+        {
+            "id": "impute_zero_fill_all_missing",
+            "operation": "impute_series",
+            "method": "zero_fill",
+            "missing_indices": all_missing,
+            "expected": [0.0] * n,
+        }
+    )
+    add(
+        {
+            "id": "impute_forward_fill_leading_error",
+            "operation": "impute_series",
+            "method": "forward_fill",
+            "missing_indices": edge,
+            "expect_error": "unresolved missing",
+        }
+    )
+    add(
+        {
+            "id": "impute_back_fill_trailing_error",
+            "operation": "impute_series",
+            "method": "back_fill",
+            "missing_indices": edge,
+            "expect_error": "unresolved missing",
+        }
+    )
+    add(
+        {
+            "id": "impute_forward_fill_all_missing_error",
+            "operation": "impute_series",
+            "method": "forward_fill",
+            "missing_indices": all_missing,
+            "expect_error": "all values are missing",
+        }
+    )
+
+    observed_ts, observed_values = _observed_arrays(timestamps_ms, values, interior)
+    for kind in ["linear", "nearest", "previous", "next", "cubic_spline"]:
+        add(
+            {
+                "id": f"interpolate_{kind}_interior",
+                "operation": "interpolate_series",
+                "kind": kind,
+                "max_gap_ms": int(interior_gap),
+                "missing_indices": interior,
+                "expected": _kind_values_on_observed(
+                    kind, observed_ts, observed_values, timestamps_ms
+                ),
+            }
+        )
+    add(
+        {
+            "id": "interpolate_linear_gap_error",
+            "operation": "interpolate_series",
+            "kind": "linear",
+            "max_gap_ms": int(first_gap - 1),
+            "missing_indices": interior,
+            "expect_error": "exceeds max_gap_ms",
+        }
+    )
+    add(
+        {
+            "id": "interpolate_linear_leading_error",
+            "operation": "interpolate_series",
+            "kind": "linear",
+            "max_gap_ms": int(span_ms),
+            "missing_indices": edge,
+            "expect_error": "unresolved missing",
+        }
+    )
+    add(
+        {
+            "id": "interpolate_linear_all_missing_error",
+            "operation": "interpolate_series",
+            "kind": "linear",
+            "max_gap_ms": int(span_ms),
+            "missing_indices": all_missing,
+            "expect_error": "all values are missing",
+        }
+    )
+
+    segment_end = min(n - 1, 31)
+    grid_start = int(timestamps_ms[0])
+    grid_end = int(timestamps_ms[segment_end]) + 1
+    grid = np.arange(grid_start, grid_end, int(grid_step_ms), dtype=np.int64)
+    up_mask = sorted({index for index in interior if index <= segment_end} | {5})
+    up_ts, up_values = _observed_arrays(timestamps_ms, values, up_mask)
+    up_gaps = [
+        int(up_ts[i + 1] - up_ts[i])
+        for i in range(len(up_ts) - 1)
+        if int(up_ts[i]) < int(grid[-1]) and int(up_ts[i + 1]) > grid_start
+    ]
+    grid_max_gap = max(up_gaps)
+    for kind in ["linear", "nearest", "previous", "next", "cubic_spline"]:
+        add(
+            {
+                "id": f"upsample_{kind}_masked",
+                "operation": "upsample_series",
+                "kind": kind,
+                "grid_start_ms": grid_start,
+                "grid_end_ms": grid_end,
+                "grid_step_ms": int(grid_step_ms),
+                "max_gap_ms": int(grid_max_gap),
+                "missing_indices": up_mask,
+                "expected_grid_ms": [int(point) for point in grid],
+                "expected": _kind_values_on_observed(kind, up_ts, up_values, grid),
+            }
+        )
+    masked_gap_at_5 = _bracketing_gap_ms(timestamps_ms, values, up_mask, 5)
+    add(
+        {
+            "id": "upsample_linear_gap_error",
+            "operation": "upsample_series",
+            "kind": "linear",
+            "grid_start_ms": grid_start,
+            "grid_end_ms": grid_end,
+            "grid_step_ms": int(grid_step_ms),
+            "max_gap_ms": int(masked_gap_at_5 - 1),
+            "missing_indices": up_mask,
+            "expect_error": "exceeds max_gap_ms",
+        }
+    )
+    add(
+        {
+            "id": "upsample_linear_extrapolation_error",
+            "operation": "upsample_series",
+            "kind": "linear",
+            "grid_start_ms": int(up_ts[0]) - int(grid_step_ms),
+            "grid_end_ms": int(up_ts[0]) + int(grid_step_ms),
+            "grid_step_ms": int(grid_step_ms),
+            "max_gap_ms": int(grid_max_gap),
+            "missing_indices": up_mask,
+            "expect_error": "outside the observed range",
+        }
+    )
+    return cases
 
 
 def reference_sorted_values(
@@ -1724,6 +2074,7 @@ def success_cases(
     cases.extend(
         multiseries_cases(timestamps_ms, values, expected_frequency=expected_frequency)
     )
+    cases.extend(missing_cases(timestamps_ms, values, grid_step_ms=int(upsample[2])))
     cases.extend(error_cases(timestamps_ms, upsample))
     return cases
 

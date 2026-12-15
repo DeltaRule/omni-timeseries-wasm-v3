@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 38 exports.
+//! never-panic / finite-or-error contract across all 41 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -52,6 +52,7 @@ use crate::error::*;
 use crate::features::*;
 use crate::forecast::*;
 use crate::limits::*;
+use crate::missing::*;
 use crate::multiseries::*;
 use crate::resampling::*;
 use crate::stats::*;
@@ -67,7 +68,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 37] = [
+const FALLIBLE_EXPORTS: [&str; 40] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -76,6 +77,9 @@ const FALLIBLE_EXPORTS: [&str; 37] = [
     "rolling_mean_series",
     "downsample_series",
     "upsample_series_linear",
+    "impute_series",
+    "interpolate_series",
+    "upsample_series",
     "descriptive_stats_series",
     "rolling_std_series",
     "autocorrelation_series",
@@ -197,6 +201,25 @@ const SUMMARY_OPTIONS: [&str; 10] = [
 ];
 
 const AGGREGATIONS_ALL: [&str; 8] = ["mean", "sum", "min", "max", "count", "", "MEAN", "median"];
+
+const IMPUTE_METHODS_ALL: [&str; 6] = [
+    "forward_fill",
+    "back_fill",
+    "zero_fill",
+    "",
+    "FORWARD_FILL",
+    "ffill",
+];
+
+const INTERPOLATION_KINDS_ALL: [&str; 7] = [
+    "linear",
+    "nearest",
+    "previous",
+    "next",
+    "cubic_spline",
+    "",
+    "quadratic",
+];
 
 const REGRESSIONS_ALL: [&str; 8] = ["c", "ct", "ctt", "n", "", "C", "cttt", "constant"];
 
@@ -534,6 +557,26 @@ trait SweepApi {
         grid_step_ms: i64,
         max_gap_ms: i64,
     ) -> Result<Vec<f64>, String>;
+    fn impute_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        method: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn interpolate_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        max_gap_ms: i64,
+    ) -> Result<Vec<f64>, String>;
+    fn upsample_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        grid_start_ms: i64,
+        grid_end_ms: i64,
+        grid_step_ms: i64,
+        max_gap_ms: i64,
+        kind: &str,
+    ) -> Result<Vec<f64>, String>;
     fn descriptive_stats_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String>;
     fn rolling_std_series(
         timestamps_ms: &[i64],
@@ -764,6 +807,47 @@ impl SweepApi for NativeSweep {
             grid_end_ms,
             grid_step_ms,
             max_gap_ms,
+        )
+        .map(|resampled| resampled.values)
+        .map_err(|error| error.boundary_message())
+    }
+
+    fn impute_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        method: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_impute_series(timestamps_ms, values, method)
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn interpolate_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        max_gap_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        compute_interpolate_series(timestamps_ms, values, kind, max_gap_ms)
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn upsample_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        grid_start_ms: i64,
+        grid_end_ms: i64,
+        grid_step_ms: i64,
+        max_gap_ms: i64,
+        kind: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_upsample_series(
+            timestamps_ms,
+            values,
+            grid_start_ms,
+            grid_end_ms,
+            grid_step_ms,
+            max_gap_ms,
+            kind,
         )
         .map(|resampled| resampled.values)
         .map_err(|error| error.boundary_message())
@@ -1167,6 +1251,45 @@ impl SweepApi for ExportedSweep {
             grid_end_ms,
             grid_step_ms,
             max_gap_ms,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn impute_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        method: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::impute_series(timestamps_ms, values, method).map_err(js_error_to_string)
+    }
+
+    fn interpolate_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        max_gap_ms: i64,
+    ) -> Result<Vec<f64>, String> {
+        super::interpolate_series(timestamps_ms, values, kind, max_gap_ms)
+            .map_err(js_error_to_string)
+    }
+
+    fn upsample_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        grid_start_ms: i64,
+        grid_end_ms: i64,
+        grid_step_ms: i64,
+        max_gap_ms: i64,
+        kind: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::upsample_series(
+            timestamps_ms,
+            values,
+            grid_start_ms,
+            grid_end_ms,
+            grid_step_ms,
+            max_gap_ms,
+            kind,
         )
         .map_err(js_error_to_string)
     }
@@ -2281,6 +2404,159 @@ fn sweep_upsample<A: SweepApi>(
             grid_step_ms,
             max_gap_ms,
             coverage,
+        );
+    }
+}
+
+fn sweep_impute_series<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "impute_series";
+    for case in pool {
+        for &method in &IMPUTE_METHODS_ALL {
+            let context = format!("{export} case={} method={method:?}", case.label);
+            check_vec(
+                coverage,
+                export,
+                &context,
+                A::impute_series(&case.timestamps, &case.values, method),
+                Some(len128(case.timestamps.len())),
+            );
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let method = pick_str(rng, &IMPUTE_METHODS_ALL);
+        let context = format!("{export} seeded case={} method={method:?}", case.label);
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::impute_series(&case.timestamps, &case.values, method),
+            Some(len128(case.timestamps.len())),
+        );
+    }
+}
+
+fn sweep_interpolate_series<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "interpolate_series";
+    let max_gaps = [0_i64, 1_000, 2_000, -1, i64::MAX];
+    for case in pool {
+        for &kind in &INTERPOLATION_KINDS_ALL {
+            for &max_gap_ms in &max_gaps {
+                let context = format!(
+                    "{export} case={} kind={kind:?} max_gap_ms={max_gap_ms}",
+                    case.label
+                );
+                check_vec(
+                    coverage,
+                    export,
+                    &context,
+                    A::interpolate_series(&case.timestamps, &case.values, kind, max_gap_ms),
+                    Some(len128(case.timestamps.len())),
+                );
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let kind = pick_str(rng, &INTERPOLATION_KINDS_ALL);
+        let max_gap_ms = pick_i64(rng, &WINDOW_POOL);
+        let context = format!(
+            "{export} seeded case={} kind={kind:?} max_gap_ms={max_gap_ms}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::interpolate_series(&case.timestamps, &case.values, kind, max_gap_ms),
+            Some(len128(case.timestamps.len())),
+        );
+    }
+}
+
+fn sweep_upsample_series<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "upsample_series";
+    // A representative subset of UPSAMPLE_TUPLES (valid, gated,
+    // extrapolated, and malformed grids) crossed with every kind:
+    // the full tuple pool is already swept for the linear export.
+    let tuples: [(i64, i64, i64, i64); 8] = [
+        (0, 2_001, 1_000, 2_000),
+        (0, 3_000, 1_000, 0),
+        (0, 3_000, 0, 0),
+        (0, 3_000, 1_000, -1),
+        (3_000, 0, 1_000, 0),
+        (i64::MIN, i64::MAX, i64::MAX, 0),
+        (i64::MIN, i64::MIN + 1, 1, 0),
+        (-1_000, 1_000, 500, 2_000),
+    ];
+    for case in pool {
+        for &kind in &INTERPOLATION_KINDS_ALL {
+            for &(grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms) in &tuples {
+                let context = format!(
+                    "{export} case={} kind={kind:?} grid=[{grid_start_ms},{grid_end_ms}) \
+                     step_ms={grid_step_ms} max_gap_ms={max_gap_ms}",
+                    case.label
+                );
+                let expected = point_count128(grid_start_ms, grid_end_ms, grid_step_ms);
+                let output = check_vec(
+                    coverage,
+                    export,
+                    &context,
+                    A::upsample_series(
+                        &case.timestamps,
+                        &case.values,
+                        grid_start_ms,
+                        grid_end_ms,
+                        grid_step_ms,
+                        max_gap_ms,
+                        kind,
+                    ),
+                    expected,
+                );
+                assert!(
+                    output.is_none() || expected.is_some(),
+                    "{context}: Ok with a grid that has no documented point count"
+                );
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let kind = pick_str(rng, &INTERPOLATION_KINDS_ALL);
+        let grid_start_ms = pick_i64(rng, &WINDOW_POOL);
+        let grid_end_ms = pick_i64(rng, &WINDOW_POOL);
+        let grid_step_ms = pick_i64(rng, &WINDOW_POOL);
+        let max_gap_ms = pick_i64(rng, &WINDOW_POOL);
+        let context = format!(
+            "{export} seeded case={} kind={kind:?} grid=[{grid_start_ms},{grid_end_ms})",
+            case.label
+        );
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::upsample_series(
+                &case.timestamps,
+                &case.values,
+                grid_start_ms,
+                grid_end_ms,
+                grid_step_ms,
+                max_gap_ms,
+                kind,
+            ),
+            point_count128(grid_start_ms, grid_end_ms, grid_step_ms),
         );
     }
 }
@@ -3894,6 +4170,9 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_rolling_mean::<A>(&mut rng, &pool, &mut coverage);
     sweep_downsample::<A>(&mut rng, &pool, &mut coverage);
     sweep_upsample::<A>(&mut rng, &pool, &mut coverage);
+    sweep_impute_series::<A>(&mut rng, &pool, &mut coverage);
+    sweep_interpolate_series::<A>(&mut rng, &pool, &mut coverage);
+    sweep_upsample_series::<A>(&mut rng, &pool, &mut coverage);
     sweep_descriptive_stats::<A>(&mut rng, &pool, &mut coverage);
     sweep_rolling_std::<A>(&mut rng, &pool, &mut coverage);
     sweep_autocorrelation::<A>(&mut rng, &pool, &mut coverage);

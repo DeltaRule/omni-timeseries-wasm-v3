@@ -25,15 +25,15 @@
   "files": {
     "verification/generate_fixtures.py": {
       "statements": {
-        "total": 447,
-        "covered": 447,
+        "total": 724,
+        "covered": 724,
         "uncovered": 0,
         "percent": 100.0
       },
       "uncovered_ranges": [],
       "branches": {
-        "total": 98,
-        "covered": 98,
+        "total": 168,
+        "covered": 168,
         "uncovered": 0,
         "percent": 100.0
       },
@@ -138,14 +138,14 @@
   },
   "overall": {
     "statements": {
-      "total": 1723,
-      "covered": 1723,
+      "total": 2000,
+      "covered": 2000,
       "uncovered": 0,
       "percent": 100.0
     },
     "branches": {
-      "total": 586,
-      "covered": 586,
+      "total": 656,
+      "covered": 656,
       "uncovered": 0,
       "percent": 100.0
     }

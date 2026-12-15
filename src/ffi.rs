@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 38 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 41 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -18,6 +18,7 @@ use crate::forecast::{
     compute_ar_forecast, compute_holt_forecast, compute_holt_winters_forecast,
     compute_seasonal_naive_forecast, compute_simple_exponential_smoothing_forecast,
 };
+use crate::missing::{compute_impute_series, compute_interpolate_series, compute_upsample_series};
 use crate::multiseries::{
     compute_aligned_onto_inferred_grid, compute_aligned_series, compute_concatenated_series,
     compute_deduplicated_series, compute_merged_series, compute_sorted_series,
@@ -268,6 +269,122 @@ pub fn upsample_series_linear(
         grid_end_ms,
         grid_step_ms,
         max_gap_ms,
+    )
+    .map_err(to_js_value)?;
+    Ok(resampled.values)
+}
+
+/// Impute NaN (missing) samples in place under an explicit fill
+/// method — the only exports treating NaN as a missing marker;
+/// every pre-existing export still errors on NaN.
+///
+/// JS inputs: `timestamps_ms: BigInt64Array | bigint[]` (strictly
+/// increasing, as everywhere), `values: Float64Array | number[]`
+/// with NaN marking missing samples (`+inf`/`-inf` still error),
+/// and `method: string` (trimmed, case-sensitive, no empty
+/// default: `"forward_fill"`, `"back_fill"` or `"zero_fill"`).
+/// Returns one finite value per input sample, aligned with the
+/// input timestamps. `forward_fill` errors on a leading missing
+/// run, `back_fill` on a trailing run (`UnresolvedMissing`), both
+/// error `AllMissing` when nothing is observed, and `zero_fill`
+/// fills every missing sample with `0.0` (including all-missing).
+/// No gap gate applies to fills (see `docs/data-contract.md`
+/// §10.6). Python reference: pandas `fillna(method=...)` /
+/// `fillna(0)` on the masked series, with the leading/trailing
+/// NaN pandas leaves behind reported as errors here.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series (length, order/duplicates, ±inf), an unknown
+/// method, an all-missing series under forward/back fill, or an
+/// unresolved leading/trailing run. It never panics.
+#[wasm_bindgen]
+pub fn impute_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    method: &str,
+) -> Result<Vec<f64>, JsValue> {
+    compute_impute_series(timestamps_ms, values, method).map_err(to_js_value)
+}
+
+/// Interpolate NaN (missing) samples in place on the dense axis.
+///
+/// JS inputs: series as `impute_series` (NaN = missing), `kind:
+/// string` (trimmed, case-sensitive, no empty default:
+/// `"linear"`, `"nearest"`, `"previous"`, `"next"` or
+/// `"cubic_spline"`), and `max_gap_ms: bigint` (>= 0). Returns one
+/// finite value per input sample. Only missing runs *between*
+/// observed samples fill (time-weighted linear; nearest by time
+/// distance with ties to the earlier sample; previous/next steps;
+/// `SciPy` `CubicSpline` default not-a-knot spline over the
+/// observed samples): leading/trailing runs error
+/// (`UnresolvedMissing`, never extrapolated), an all-missing
+/// series errors (`AllMissing`), and a run whose bracketing
+/// observed gap exceeds `max_gap_ms` errors (`GapTooLarge`, the
+/// `upsample_series_linear` gate). Python reference: `SciPy`
+/// `interp1d` kinds / `CubicSpline` over the observed samples
+/// (pandas `interpolate` is positional, not time-weighted — the
+/// documented deviation in §10.6).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, an unknown kind, a negative `max_gap_ms`,
+/// an all-missing series, an unresolved leading/trailing run, a
+/// bracketing gap over `max_gap_ms`, or a non-finite interpolated
+/// value. It never panics.
+#[wasm_bindgen]
+pub fn interpolate_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    kind: &str,
+    max_gap_ms: i64,
+) -> Result<Vec<f64>, JsValue> {
+    compute_interpolate_series(timestamps_ms, values, kind, max_gap_ms).map_err(to_js_value)
+}
+
+/// Upsample onto a half-open grid in any interpolation kind,
+/// treating NaN input values as missing.
+///
+/// JS inputs: as `interpolate_series` (kind, `max_gap_ms >= 0`),
+/// plus the `upsample_series_linear` grid arguments
+/// (`grid_start_ms`, `grid_end_ms`, `grid_step_ms > 0`). NaN rows
+/// are dropped before interpolation, so they widen bracketing
+/// gaps (and shrink the no-extrapolation range at the edges);
+/// finite-only input is accepted too and, for kind `"linear"`,
+/// matches `upsample_series_linear` exactly. Grid points outside
+/// `[first observed, last observed]` error; exact observed points
+/// return their values and are exempt from the gap gate; other
+/// points refuse bracketing gaps over `max_gap_ms`. Python
+/// reference: `SciPy` `interp1d` kinds / `CubicSpline` over the
+/// observed samples.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, grid, `max_gap_ms` or kind, an all-missing
+/// series, a grid point outside the observed range, a bracketing
+/// gap over `max_gap_ms`, a non-finite value, or too many grid
+/// points (`TooManyPoints`). It never panics.
+#[wasm_bindgen]
+pub fn upsample_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    grid_start_ms: i64,
+    grid_end_ms: i64,
+    grid_step_ms: i64,
+    max_gap_ms: i64,
+    kind: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let resampled = compute_upsample_series(
+        timestamps_ms,
+        values,
+        grid_start_ms,
+        grid_end_ms,
+        grid_step_ms,
+        max_gap_ms,
+        kind,
     )
     .map_err(to_js_value)?;
     Ok(resampled.values)

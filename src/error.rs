@@ -201,6 +201,19 @@ pub(crate) enum SeriesError {
     EmptyResult,
     /// A multi-series output (`rows x series`) exceeded the entry cap.
     TooManyEntries { count: u128, limit: usize },
+    /// Every value was NaN (missing) in an opt-in NaN-as-missing
+    /// export that needs at least one observed sample to fill or
+    /// interpolate from (zero-fill is the documented exception).
+    AllMissing,
+    /// A leading/trailing missing run has no observed sample on the
+    /// required side, so filling/interpolating it would be
+    /// extrapolation. `index` is the first index of that run.
+    UnresolvedMissing { index: usize },
+    /// Imputation method `&str` was not recognised (`impute_series`).
+    UnknownImputeMethod(String),
+    /// Interpolation kind `&str` was not recognised
+    /// (`interpolate_series` / `upsample_series`).
+    UnknownInterpolationKind(String),
 }
 
 impl fmt::Display for SeriesError {
@@ -512,6 +525,27 @@ impl fmt::Display for SeriesError {
             Self::TooManyEntries { count, limit } => {
                 write!(f, "too many entries: {count} requested, limit is {limit}")
             }
+            Self::AllMissing => write!(
+                f,
+                "all values are missing: every value is NaN, so there is no \
+                 observed sample to fill or interpolate from"
+            ),
+            Self::UnresolvedMissing { index } => write!(
+                f,
+                "unresolved missing value at index {index}: a leading or \
+                 trailing missing run has no observed sample on the required \
+                 side, and extrapolation is not supported"
+            ),
+            Self::UnknownImputeMethod(method) => write!(
+                f,
+                "unknown imputation method {method:?}: expected \
+                 \"forward_fill\", \"back_fill\" or \"zero_fill\""
+            ),
+            Self::UnknownInterpolationKind(kind) => write!(
+                f,
+                "unknown interpolation kind {kind:?}: expected \"linear\", \
+                 \"nearest\", \"previous\", \"next\" or \"cubic_spline\""
+            ),
         }
     }
 }
@@ -588,6 +622,10 @@ impl SeriesError {
             Self::MissingSample { .. } => "MISSING_SAMPLE",
             Self::EmptyResult => "EMPTY_RESULT",
             Self::TooManyEntries { .. } => "TOO_MANY_ENTRIES",
+            Self::AllMissing => "ALL_MISSING",
+            Self::UnresolvedMissing { .. } => "UNRESOLVED_MISSING",
+            Self::UnknownImputeMethod(_) => "UNKNOWN_IMPUTE_METHOD",
+            Self::UnknownInterpolationKind(_) => "UNKNOWN_INTERPOLATION_KIND",
         }
     }
 

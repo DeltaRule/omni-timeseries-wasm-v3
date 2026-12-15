@@ -7,7 +7,13 @@
 //! input or several series; every other export keeps the strict
 //! single-series validation below unchanged, and gaps are never
 //! filled by merge/alignment (explicit `"error"`/`"drop_row"`
-//! missing policies only).
+//! missing policies only). The opt-in missing-data exports
+//! (`impute_series`, `interpolate_series`, `upsample_series`;
+//! contract §10.6) are the only ones treating NaN as a missing
+//! marker — forward/back/zero fill, dense interpolation, and
+//! grid upsampling in linear/nearest/previous/next/cubic-spline
+//! kinds over the observed samples, always gap-gated and never
+//! extrapolating; every pre-existing export still errors on NaN.
 //!
 //! A small, typed `#[wasm_bindgen]` surface over flat, JS-friendly inputs,
 //! with private internal types and `Result` (never a panic/abort) at the
@@ -137,12 +143,17 @@
 //! persistence; no general IANA tz database, historical DST rules
 //! outside the stated eras, holiday calendars, or leap-second
 //! representation (the §10.4 supported zone set only); no
-//! NaN-as-missing and no filling (sorting, deduplication, and
-//! multi-series merge/alignment exist only as the explicit §10.5
-//! opt-in exports, never inside the strict exports); no count-based
+//! NaN-as-missing or filling inside any strict export (both exist
+//! only as the explicit §10.6 opt-in exports, and sorting,
+//! deduplication, and multi-series merge/alignment only as the
+//! explicit §10.5 opt-in exports, never inside the strict
+//! exports); no count-based
 //! rolling windows; no interpolation
-//! besides the explicit [`upsample_series_linear`] and no
-//! extrapolation; no automatic lag/period/order/model selection
+//! besides the explicit [`upsample_series_linear`],
+//! [`interpolate_series`], [`upsample_series`], and the §10.4
+//! inferred-grid `"interpolate"` mode, and no
+//! extrapolation anywhere; no polynomial interpolation (no
+//! defensible stability bound — §10.6); no automatic lag/period/order/model selection
 //! (no ADF `autolag`); no damped trend, transforms, internal
 //! scaling, exogenous regressors, prediction intervals, or
 //! SARIMA/state-space/VAR/ETS fitting. Library options are fixed to
@@ -272,6 +283,7 @@ mod features;
 mod ffi;
 mod forecast;
 mod limits;
+mod missing;
 mod multiseries;
 mod resampling;
 mod special_functions;
@@ -284,13 +296,13 @@ pub use ffi::{
     concat_series, count_gaps_over_ms, crate_version, deduplicate_series, descriptive_stats_series,
     differenced_series, dominant_fft_series, downsample_series, epoch_ms_to_iso_timestamp,
     feature_selection_series, has_regular_grid_series, holt_forecast_series,
-    holt_winters_forecast_series, infer_frequency_series, iso_timestamp_to_epoch_ms,
-    lag_features_series, largest_gap_ms, merge_series, partial_autocorrelation_series,
-    placeholder_count_in_window, placeholder_mean, placeholder_summary,
-    resample_onto_inferred_grid_series, rolling_features_series, rolling_mean_series,
-    rolling_std_series, seasonal_decompose_series, seasonal_naive_forecast_series,
-    simple_exponential_smoothing_forecast_series, sort_series, upsample_series_linear,
-    zoned_timestamp_to_epoch_ms,
+    holt_winters_forecast_series, impute_series, infer_frequency_series, interpolate_series,
+    iso_timestamp_to_epoch_ms, lag_features_series, largest_gap_ms, merge_series,
+    partial_autocorrelation_series, placeholder_count_in_window, placeholder_mean,
+    placeholder_summary, resample_onto_inferred_grid_series, rolling_features_series,
+    rolling_mean_series, rolling_std_series, seasonal_decompose_series,
+    seasonal_naive_forecast_series, simple_exponential_smoothing_forecast_series, sort_series,
+    upsample_series, upsample_series_linear, zoned_timestamp_to_epoch_ms,
 };
 
 #[cfg(test)]
