@@ -4,9 +4,14 @@
 //! Nelder-Mead optimiser over the already-validated series.
 
 use crate::error::SeriesError;
-use crate::limits::*;
+use crate::limits::{
+    MAX_DESIGN_ENTRIES, MAX_FORECAST_FIT_SAMPLE_VISITS, MAX_FORECAST_POINTS, MAX_QR_WORK,
+};
 use crate::stats::least_squares_qr;
-use crate::validation::*;
+use crate::validation::{
+    checked_work, compute_mean, finite_checked, parse_seasonal_model, validate_series,
+    SeasonalModel,
+};
 
 /// Point-forecast result computed internally; never exposed as a struct.
 ///

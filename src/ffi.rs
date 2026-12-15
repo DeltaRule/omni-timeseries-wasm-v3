@@ -5,11 +5,23 @@
 use wasm_bindgen::prelude::*;
 
 use crate::error::{to_js_value, SeriesError};
-use crate::features::*;
-use crate::forecast::*;
-use crate::resampling::*;
-use crate::stats::*;
-use crate::validation::*;
+use crate::features::{
+    compute_differenced, compute_dominant_fft, compute_feature_selection, compute_lag_features,
+    compute_rolling_features,
+};
+use crate::forecast::{
+    compute_ar_forecast, compute_holt_forecast, compute_holt_winters_forecast,
+    compute_seasonal_naive_forecast, compute_simple_exponential_smoothing_forecast,
+};
+use crate::resampling::{
+    compute_downsample, compute_gap_count_over, compute_largest_gap_ms, compute_rolling_mean,
+    compute_summary, compute_upsample_linear, count_in_window,
+};
+use crate::stats::{
+    compute_augmented_dickey_fuller, compute_autocorrelation, compute_descriptive_stats,
+    compute_partial_autocorrelation, compute_rolling_std, compute_seasonal_decomposition,
+};
+use crate::validation::{compute_mean, parse_summary_mode, SummaryMode};
 /// Return the crate version (`CARGO_PKG_VERSION`).
 ///
 /// Exported alongside the time-series functions to prove the

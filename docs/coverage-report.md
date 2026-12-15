@@ -87,6 +87,7 @@ per-function regions the LCOV record does not.
 | Pre-split recorded baseline (single-file layout) | 2913 / 2964 | 98.28% | 51 |
 | Recorded baseline (this change, module split) | 2950 / 3001 | 98.30% | 51 |
 | Recorded baseline (region increment; lines unchanged) | 2950 / 3001 | 98.30% | 51 |
+| Recorded baseline (wildcard-import fix; counts unchanged) | 2950 / 3001 | 98.30% | 51 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -115,6 +116,19 @@ imports): the baseline was regenerated with the multi-source audit
 uncovered line reappears exactly once under its new
 `source:line` home. No line changed coverage status.
 
+### Wildcard-import re-record
+
+Expanding the non-test library's glob imports to explicit lists
+(and the explicit `pub use ffi::{...}` re-export in `src/lib.rs`)
+shifted subsequent lines in the touched modules (`src/features.rs`
++6, `src/ffi.rs` +12, `src/forecast.rs` +5, `src/resampling.rs` +3,
+`src/stats.rs` +6; the `src/lib.rs` test-module cutoff moved by
++23). The baseline was regenerated in the same change: the counts
+are unchanged (2950 / 3001 lines, 3281 / 3550 regions) and the same
+51 uncovered lines and 269 uncovered regions reappear exactly once
+under their shifted `source:line` homes. No line or region changed
+coverage status.
+
 ## Remaining uncovered non-test lines (51 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
@@ -130,35 +144,35 @@ or panic).
 | Lines | Code | Why it stays uncovered |
 | --- | --- | --- |
 | src/error.rs:484-486 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
-| src/validation.rs:159, src/resampling.rs:186, src/resampling.rs:213 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
-| src/stats.rs:197 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
-| src/stats.rs:964 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
-| src/features.rs:833, src/features.rs:847 | `collect()?` in mutual-information scaling | `?` error edges: the divisor is the column's/target's *own* population std (from shifted/scaled moments), so each quotient is bounded by the sample count's scale, not the data magnitude. |
-| src/features.rs:855 | `finite_checked(…)?` MI target mean-abs | `?` error edge: sum of the bounded scaled-target magnitudes above over `rows` samples; overflow would need an infeasible sample count. |
+| src/validation.rs:159, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
+| src/stats.rs:203 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
+| src/stats.rs:970 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
+| src/features.rs:839, src/features.rs:853 | `collect()?` in mutual-information scaling | `?` error edges: the divisor is the column's/target's *own* population std (from shifted/scaled moments), so each quotient is bounded by the sample count's scale, not the data magnitude. |
+| src/features.rs:861 | `finite_checked(…)?` MI target mean-abs | `?` error edge: sum of the bounded scaled-target magnitudes above over `rows` samples; overflow would need an infeasible sample count. |
 | src/validation.rs:232 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
-| src/resampling.rs:64 | `aggregate_slice` count-as-`f64` check | A real slice's length is always far below `f64::MAX`, so the cast count is always finite. |
-| src/stats.rs:149-154, src/stats.rs:157 | `compute_population_moments` zero/non-finite `m2` | Positive scale means some `|u| = 1`, so the centred slice cannot be identically zero (already commented in code); `m2` arrives via `finite_checked` as a sum of squares over a positive count. |
-| src/resampling.rs:426 | upsample `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0`. |
-| src/resampling.rs:445, src/resampling.rs:452 | upsample interpolation non-finite checks | Interpolation is a convex combination (weights in `[0, 1]`) of two finite validated values, hence finite; the equal-values arm returns a validated finite value directly. |
-| src/stats.rs:446, src/stats.rs:449 | ACF denominator zero/non-finite | `centred_scaled_values` already errors `ZeroVariance` for constant series before these lines; centred entries lie in `[−2, 2]`, so the sums are `≤ 4n`, finite and (non-constant ⇒ not all zero) positive. |
-| src/stats.rs:524, src/stats.rs:527 | PACF `gamma0` zero/non-finite | Same upstream `ZeroVariance` rejection and bounded centred entries as the ACF row above. |
+| src/resampling.rs:67 | `aggregate_slice` count-as-`f64` check | A real slice's length is always far below `f64::MAX`, so the cast count is always finite. |
+| src/stats.rs:155-160, src/stats.rs:163 | `compute_population_moments` zero/non-finite `m2` | Positive scale means some `|u| = 1`, so the centred slice cannot be identically zero (already commented in code); `m2` arrives via `finite_checked` as a sum of squares over a positive count. |
+| src/resampling.rs:429 | upsample `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0`. |
+| src/resampling.rs:448, src/resampling.rs:455 | upsample interpolation non-finite checks | Interpolation is a convex combination (weights in `[0, 1]`) of two finite validated values, hence finite; the equal-values arm returns a validated finite value directly. |
+| src/stats.rs:452, src/stats.rs:455 | ACF denominator zero/non-finite | `centred_scaled_values` already errors `ZeroVariance` for constant series before these lines; centred entries lie in `[−2, 2]`, so the sums are `≤ 4n`, finite and (non-constant ⇒ not all zero) positive. |
+| src/stats.rs:530, src/stats.rs:533 | PACF `gamma0` zero/non-finite | Same upstream `ZeroVariance` rejection and bounded centred entries as the ACF row above. |
 | src/special_functions.rs:52, src/special_functions.rs:56 | Lentz continued-fraction `tiny` guards (`gamma_q_half`) | Standard Numerical Recipes safeguard, retained for the general algorithm. Scan evidence: replaying the identical recurrence over 100,000 sampled `x ≥ 1.5` never produced `|d| < 1e-300` or `|c| < 1e-300` (minima ≈ 3.75 and 4.0, both at the first iteration); for `a = ½`, `b` only grows. Unreachable in practice. |
-| src/stats.rs:620 | QR subcolumn `norm_sq` non-finite | Original columns are finite-checked in the pre-pass; Householder rotations are orthogonal (norm-preserving), so subcolumn energy stays finite. |
-| src/stats.rs:638 | QR `reflector_sq == 0` | `reflector[0] = x₀ ± ‖x‖` has magnitude `|x₀| + ‖x‖ > 0` because the norm was just checked `> 0`. |
-| src/stats.rs:657, src/stats.rs:660 | QR pivot non-finite / zero | `|pivot|` equals the subcolumn norm, already checked finite and `> 1e-12 ×` the original column norm in this sweep iteration. |
-| src/stats.rs:684 | QR `xtx_inv_00 ≤ 0` | `inv_row[0] = 1/R₀₀` is `finite_checked` and non-zero; its square underflowing to 0 needs `|R₀₀| ≳ 1e154`, which the pre-pass column-norm check would already have rejected as non-finite. |
-| src/stats.rs:691 | QR SSR non-finite | Tail (residual) energy is bounded by the response energy (orthogonal transforms preserve total energy), which is finite-checked in the pre-pass. |
-| src/stats.rs:827 | ADF `sigma_sq == 0` | With `reject_perfect_fit`, QR returns `ZeroResidualVariance` for an exactly-zero SSR with positive response energy; zero response energy means constant differences (rejected earlier as `ZeroVariance`), and an underflowed-to-zero response gives zero column norms (`SingularDesign` in QR). |
-| src/stats.rs:831, src/stats.rs:834 | ADF standard-error zero / non-finite | Both factors (`sigma_sq`, `xtx_inv_00`) are positive and finite-checked upstream; these are the finite-output guards on the t-statistic for mixed-extreme scales no validated series in the sweep reaches. |
-| src/stats.rs:948 | seasonal phase count `== 0` | `n ≥ 2·period` (checked) gives `trend_count ≥ period` consecutive trend indices (even: `n − period ≥ period`; odd: `n − period + 1 > period`), covering every phase at least once. |
-| src/stats.rs:957 | seasonal `phase_mean == 0` (multiplicative) | Phases are means of positive ratios `value/trend`; in each trend window the largest value detrends to `≥ ~1` (weights are non-negative and sum to 1, trend finite-checked), so some phase is positive and all phases are `≥ 0`, hence the mean is `> 0`. |
-| src/features.rs:192, src/features.rs:195, src/features.rs:204 | rolling-window std/autocorrelation denominator & `m2` | Positive scale ⇒ some centred value is non-zero (already commented in code); centred entries lie in `[−2, 2]`, so the denominator is finite, and `m2` is its `finite_checked` quotient by a positive count. |
-| src/features.rs:250 | rolling slope denominator `== 0` | Already commented in code: `≥ 2` distinct (validated) timestamps give non-zero centred offsets. |
-| src/features.rs:662, src/features.rs:665 | Pearson correlation zero/non-finite sums | `centred_scaled_values` errors `ZeroVariance` on a constant slice before the sums; centred entries in `[−2, 2]` keep `sxx/syy/sxy` finite. |
-| src/forecast.rs:485 | Holt initial slope denominator `== 0` | `k ≥ 2` distinct indices `0..k−1` give centred `u` values that are not all zero, so the denominator is positive. |
-| src/forecast.rs:772, src/forecast.rs:784 | Holt–Winters core multiplicative zero divisors | Guarded earlier in the same iteration by the `base ≤ 0 \|\| seasonal ≤ 0` check (which returns `NonFiniteResult`), with `base`/`seasonal_value` unchanged between the guard and these divisions. |
-| src/forecast.rs:798 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
-| src/forecast.rs:1067 | AR `predict` history shorter than `p` | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
+| src/stats.rs:626 | QR subcolumn `norm_sq` non-finite | Original columns are finite-checked in the pre-pass; Householder rotations are orthogonal (norm-preserving), so subcolumn energy stays finite. |
+| src/stats.rs:644 | QR `reflector_sq == 0` | `reflector[0] = x₀ ± ‖x‖` has magnitude `|x₀| + ‖x‖ > 0` because the norm was just checked `> 0`. |
+| src/stats.rs:663, src/stats.rs:666 | QR pivot non-finite / zero | `|pivot|` equals the subcolumn norm, already checked finite and `> 1e-12 ×` the original column norm in this sweep iteration. |
+| src/stats.rs:690 | QR `xtx_inv_00 ≤ 0` | `inv_row[0] = 1/R₀₀` is `finite_checked` and non-zero; its square underflowing to 0 needs `|R₀₀| ≳ 1e154`, which the pre-pass column-norm check would already have rejected as non-finite. |
+| src/stats.rs:697 | QR SSR non-finite | Tail (residual) energy is bounded by the response energy (orthogonal transforms preserve total energy), which is finite-checked in the pre-pass. |
+| src/stats.rs:833 | ADF `sigma_sq == 0` | With `reject_perfect_fit`, QR returns `ZeroResidualVariance` for an exactly-zero SSR with positive response energy; zero response energy means constant differences (rejected earlier as `ZeroVariance`), and an underflowed-to-zero response gives zero column norms (`SingularDesign` in QR). |
+| src/stats.rs:837, src/stats.rs:840 | ADF standard-error zero / non-finite | Both factors (`sigma_sq`, `xtx_inv_00`) are positive and finite-checked upstream; these are the finite-output guards on the t-statistic for mixed-extreme scales no validated series in the sweep reaches. |
+| src/stats.rs:954 | seasonal phase count `== 0` | `n ≥ 2·period` (checked) gives `trend_count ≥ period` consecutive trend indices (even: `n − period ≥ period`; odd: `n − period + 1 > period`), covering every phase at least once. |
+| src/stats.rs:963 | seasonal `phase_mean == 0` (multiplicative) | Phases are means of positive ratios `value/trend`; in each trend window the largest value detrends to `≥ ~1` (weights are non-negative and sum to 1, trend finite-checked), so some phase is positive and all phases are `≥ 0`, hence the mean is `> 0`. |
+| src/features.rs:198, src/features.rs:201, src/features.rs:210 | rolling-window std/autocorrelation denominator & `m2` | Positive scale ⇒ some centred value is non-zero (already commented in code); centred entries lie in `[−2, 2]`, so the denominator is finite, and `m2` is its `finite_checked` quotient by a positive count. |
+| src/features.rs:256 | rolling slope denominator `== 0` | Already commented in code: `≥ 2` distinct (validated) timestamps give non-zero centred offsets. |
+| src/features.rs:668, src/features.rs:671 | Pearson correlation zero/non-finite sums | `centred_scaled_values` errors `ZeroVariance` on a constant slice before the sums; centred entries in `[−2, 2]` keep `sxx/syy/sxy` finite. |
+| src/forecast.rs:490 | Holt initial slope denominator `== 0` | `k ≥ 2` distinct indices `0..k−1` give centred `u` values that are not all zero, so the denominator is positive. |
+| src/forecast.rs:777, src/forecast.rs:789 | Holt–Winters core multiplicative zero divisors | Guarded earlier in the same iteration by the `base ≤ 0 \|\| seasonal ≤ 0` check (which returns `NonFiniteResult`), with `base`/`seasonal_value` unchanged between the guard and these divisions. |
+| src/forecast.rs:803 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
+| src/forecast.rs:1072 | AR `predict` history shorter than `p` | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
 
 ## Remaining uncovered non-test regions (269 regions, baseline spans)
 
@@ -170,10 +184,10 @@ appears below exactly once. The first region run (before the triage
 tests in this change) found 273 uncovered regions, 225 of them on
 lines the line audit counts as covered; four of those `?` edges
 proved reachable through the internal layer and are now covered by
-native tests (`src/stats.rs:264`, raw-sum overflow in
-`compute_descriptive_stats`; `src/forecast.rs:358` and
-`src/forecast.rs:376`, `ses_run` on an empty slice; and
-`src/forecast.rs:674`, second-period mean overflow in
+native tests (`src/stats.rs:270`, raw-sum overflow in
+`compute_descriptive_stats`; `src/forecast.rs:363` and
+`src/forecast.rs:381`, `ses_run` on an empty slice; and
+`src/forecast.rs:679`, second-period mean overflow in
 `holt_winters_initial_state`). No other non-`?` arm on a covered
 line was left uncovered: outside the WASM-only group below, every
 uncovered region on a covered line is a `?` error edge. The 269
@@ -185,7 +199,7 @@ The `to_js_value` body (3 regions, already triaged at line level
 above) and every `src/ffi.rs` region (20): the 16
 `.map_err(to_js_value)?` error edges can only be taken by
 constructing the thrown `JsValue` through a WASM extern, and the
-two `CountOutOfRange` closures (`src/ffi.rs:105`, `src/ffi.rs:142`)
+two `CountOutOfRange` closures (`src/ffi.rs:117`, `src/ffi.rs:154`)
 both call `to_js_value` and can only run when a slice-length count
 exceeds `u32::MAX`. All are exercised under
 `wasm-pack test --node` by the wrapper error tests, not natively.
@@ -193,50 +207,50 @@ exceeds `u32::MAX`. All are exercised under
   src/error.rs:484:1-484:57, src/error.rs:485:5-485:49,
   src/error.rs:486:1-486:2
 
-  src/ffi.rs:51:78-51:79, src/ffi.rs:52:64-52:65, src/ffi.rs:104:86-104:87,
-  src/ffi.rs:105:38-105:49, src/ffi.rs:105:50-105:88, src/ffi.rs:141:89-141:90,
-  src/ffi.rs:142:38-142:49, src/ffi.rs:142:50-142:88, src/ffi.rs:212:26-212:27,
-  src/ffi.rs:251:26-251:27, src/ffi.rs:279:86-279:87, src/ffi.rs:407:30-407:31,
-  src/ffi.rs:452:30-452:31, src/ffi.rs:566:84-566:85, src/ffi.rs:614:93-614:94,
-  src/ffi.rs:656:30-656:31, src/ffi.rs:688:30-688:31, src/ffi.rs:717:92-717:93,
-  src/ffi.rs:753:30-753:31, src/ffi.rs:786:97-786:98
+  src/ffi.rs:63:78-63:79, src/ffi.rs:64:64-64:65, src/ffi.rs:116:86-116:87,
+  src/ffi.rs:117:38-117:49, src/ffi.rs:117:50-117:88, src/ffi.rs:153:89-153:90,
+  src/ffi.rs:154:38-154:49, src/ffi.rs:154:50-154:88, src/ffi.rs:224:26-224:27,
+  src/ffi.rs:263:26-263:27, src/ffi.rs:291:86-291:87, src/ffi.rs:419:30-419:31,
+  src/ffi.rs:464:30-464:31, src/ffi.rs:578:84-578:85, src/ffi.rs:626:93-626:94,
+  src/ffi.rs:668:30-668:31, src/ffi.rs:700:30-700:31, src/ffi.rs:729:92-729:93,
+  src/ffi.rs:765:30-765:31, src/ffi.rs:798:97-798:98
 
 ### Regions on already-uncovered guard lines
 
 45 regions start on a line already in the 51-line table above and
 stay uncovered for the same reason as that line (a defensive
 `return Err(...)` guard, a region artifact at a closing brace, the
-zero-variance `PopulationMoments` return at `src/stats.rs:149`,
+zero-variance `PopulationMoments` return at `src/stats.rs:155`,
 the Lentz `tiny` assignments, or the `collect()?`/`})?` edges whose
 lines are already triaged there):
 
-  src/features.rs:192:9-192:30, src/features.rs:195:9-195:49,
-  src/features.rs:204:9-204:49, src/features.rs:250:9-250:23,
-  src/features.rs:662:9-662:46, src/features.rs:665:9-665:49,
-  src/features.rs:833:56-833:57, src/features.rs:847:52-847:53,
-  src/features.rs:855:6-855:7
+  src/features.rs:198:9-198:30, src/features.rs:201:9-201:49,
+  src/features.rs:210:9-210:49, src/features.rs:256:9-256:23,
+  src/features.rs:668:9-668:46, src/features.rs:671:9-671:49,
+  src/features.rs:839:56-839:57, src/features.rs:853:52-853:53,
+  src/features.rs:861:6-861:7
 
-  src/forecast.rs:485:9-485:45, src/forecast.rs:772:21-772:57,
-  src/forecast.rs:784:21-784:57, src/forecast.rs:798:13-798:56,
-  src/forecast.rs:1067:13-1067:56
+  src/forecast.rs:490:9-490:45, src/forecast.rs:777:21-777:57,
+  src/forecast.rs:789:21-789:57, src/forecast.rs:803:13-803:56,
+  src/forecast.rs:1072:13-1072:56
 
-  src/resampling.rs:64:17-64:57, src/resampling.rs:186:9-186:10,
-  src/resampling.rs:213:9-213:10, src/resampling.rs:426:21-426:58,
-  src/resampling.rs:445:25-445:65, src/resampling.rs:452:13-452:53
+  src/resampling.rs:67:17-67:57, src/resampling.rs:189:9-189:10,
+  src/resampling.rs:216:9-216:10, src/resampling.rs:429:21-429:58,
+  src/resampling.rs:448:25-448:65, src/resampling.rs:455:13-455:53
 
   src/special_functions.rs:52:17-52:25, src/special_functions.rs:56:17-56:25
 
-  src/stats.rs:149:9-154:11, src/stats.rs:150:18-150:21,
-  src/stats.rs:151:19-151:22, src/stats.rs:157:9-157:49,
-  src/stats.rs:197:52-197:53, src/stats.rs:446:9-446:46,
-  src/stats.rs:449:9-449:49, src/stats.rs:524:9-524:46,
-  src/stats.rs:527:9-527:49, src/stats.rs:620:17-620:57,
-  src/stats.rs:638:13-638:52, src/stats.rs:657:13-657:53,
-  src/stats.rs:660:13-660:52, src/stats.rs:684:9-684:48,
-  src/stats.rs:691:13-691:53, src/stats.rs:827:9-827:54,
-  src/stats.rs:831:9-831:54, src/stats.rs:834:9-834:49,
-  src/stats.rs:948:13-948:49, src/stats.rs:957:9-957:45,
-  src/stats.rs:964:11-964:12
+  src/stats.rs:155:9-160:11, src/stats.rs:156:18-156:21,
+  src/stats.rs:157:19-157:22, src/stats.rs:163:9-163:49,
+  src/stats.rs:203:52-203:53, src/stats.rs:452:9-452:46,
+  src/stats.rs:455:9-455:49, src/stats.rs:530:9-530:46,
+  src/stats.rs:533:9-533:49, src/stats.rs:626:17-626:57,
+  src/stats.rs:644:13-644:52, src/stats.rs:663:13-663:53,
+  src/stats.rs:666:13-666:52, src/stats.rs:690:9-690:48,
+  src/stats.rs:697:13-697:53, src/stats.rs:833:9-833:54,
+  src/stats.rs:837:9-837:54, src/stats.rs:840:9-840:49,
+  src/stats.rs:954:13-954:49, src/stats.rs:963:9-963:45,
+  src/stats.rs:970:11-970:12
 
   src/validation.rs:159:9-159:10, src/validation.rs:232:9-232:49
 
@@ -254,55 +268,55 @@ premises of the corresponding line-level guard rows above. These
 per-site propagation edges are recorded as uncovered rather than
 claimed proven for every site; `--compare` flags any new one.
 
-  src/features.rs:141:71-141:72, src/features.rs:202:49-202:50,
-  src/features.rs:206:55-206:56, src/features.rs:207:66-207:67,
-  src/features.rs:235:57-235:58, src/features.rs:252:63-252:64,
-  src/features.rs:563:69-563:70, src/features.rs:615:89-615:90,
-  src/features.rs:633:64-633:65, src/features.rs:634:54-634:55,
-  src/features.rs:641:52-641:53, src/features.rs:644:47-644:48,
-  src/features.rs:667:70-667:71, src/features.rs:839:99-839:100,
-  src/features.rs:865:72-865:73, src/features.rs:865:97-865:98,
-  src/features.rs:870:67-870:68, src/features.rs:882:60-882:61,
-  src/features.rs:903:63-903:64, src/features.rs:904:81-904:82
+  src/features.rs:147:71-147:72, src/features.rs:208:49-208:50,
+  src/features.rs:212:55-212:56, src/features.rs:213:66-213:67,
+  src/features.rs:241:57-241:58, src/features.rs:258:63-258:64,
+  src/features.rs:569:69-569:70, src/features.rs:621:89-621:90,
+  src/features.rs:639:64-639:65, src/features.rs:640:54-640:55,
+  src/features.rs:647:52-647:53, src/features.rs:650:47-650:48,
+  src/features.rs:673:70-673:71, src/features.rs:845:99-845:100,
+  src/features.rs:871:72-871:73, src/features.rs:871:97-871:98,
+  src/features.rs:876:67-876:68, src/features.rs:888:60-888:61,
+  src/features.rs:909:63-909:64, src/features.rs:910:81-910:82
 
-  src/forecast.rs:90:54-90:55, src/forecast.rs:91:56-91:57,
-  src/forecast.rs:92:92-92:93, src/forecast.rs:92:94-92:95,
-  src/forecast.rs:99:46-99:47, src/forecast.rs:100:55-100:56,
-  src/forecast.rs:101:72-101:73, src/forecast.rs:362:54-362:55,
-  src/forecast.rs:480:55-480:56, src/forecast.rs:482:74-482:75,
-  src/forecast.rs:487:56-487:57, src/forecast.rs:488:60-488:61,
-  src/forecast.rs:507:83-507:84, src/forecast.rs:508:90-508:91,
-  src/forecast.rs:631:62-631:63, src/forecast.rs:680:70-680:71,
-  src/forecast.rs:681:86-681:87, src/forecast.rs:689:56-689:57,
-  src/forecast.rs:690:54-690:55, src/forecast.rs:692:74-692:75,
-  src/forecast.rs:697:51-697:52, src/forecast.rs:706:64-706:65,
-  src/forecast.rs:708:58-708:59, src/forecast.rs:715:64-715:65,
-  src/forecast.rs:717:58-717:59, src/forecast.rs:763:83-763:84,
-  src/forecast.rs:768:88-768:89, src/forecast.rs:774:88-774:89,
-  src/forecast.rs:777:90-777:91, src/forecast.rs:786:88-786:89,
-  src/forecast.rs:790:65-790:66, src/forecast.rs:975:58-975:59,
-  src/forecast.rs:977:77-977:78, src/forecast.rs:978:83-978:84,
-  src/forecast.rs:1060:68-1060:69, src/forecast.rs:1062:65-1062:66,
-  src/forecast.rs:1075:80-1075:81, src/forecast.rs:1075:82-1075:83
+  src/forecast.rs:95:54-95:55, src/forecast.rs:96:56-96:57,
+  src/forecast.rs:97:92-97:93, src/forecast.rs:97:94-97:95,
+  src/forecast.rs:104:46-104:47, src/forecast.rs:105:55-105:56,
+  src/forecast.rs:106:72-106:73, src/forecast.rs:367:54-367:55,
+  src/forecast.rs:485:55-485:56, src/forecast.rs:487:74-487:75,
+  src/forecast.rs:492:56-492:57, src/forecast.rs:493:60-493:61,
+  src/forecast.rs:512:83-512:84, src/forecast.rs:513:90-513:91,
+  src/forecast.rs:636:62-636:63, src/forecast.rs:685:70-685:71,
+  src/forecast.rs:686:86-686:87, src/forecast.rs:694:56-694:57,
+  src/forecast.rs:695:54-695:55, src/forecast.rs:697:74-697:75,
+  src/forecast.rs:702:51-702:52, src/forecast.rs:711:64-711:65,
+  src/forecast.rs:713:58-713:59, src/forecast.rs:720:64-720:65,
+  src/forecast.rs:722:58-722:59, src/forecast.rs:768:83-768:84,
+  src/forecast.rs:773:88-773:89, src/forecast.rs:779:88-779:89,
+  src/forecast.rs:782:90-782:91, src/forecast.rs:791:88-791:89,
+  src/forecast.rs:795:65-795:66, src/forecast.rs:980:58-980:59,
+  src/forecast.rs:982:77-982:78, src/forecast.rs:983:83-983:84,
+  src/forecast.rs:1065:68-1065:69, src/forecast.rs:1067:65-1067:66,
+  src/forecast.rs:1080:80-1080:81, src/forecast.rs:1080:82-1080:83
 
   src/special_functions.rs:185:84-185:85
 
-  src/stats.rs:134:73-134:74, src/stats.rs:143:44-143:45,
-  src/stats.rs:144:44-144:45, src/stats.rs:145:44-145:45,
-  src/stats.rs:159:48-159:49, src/stats.rs:161:53-161:54,
-  src/stats.rs:162:63-162:64, src/stats.rs:193:73-193:74,
-  src/stats.rs:294:38-294:39, src/stats.rs:331:78-331:79,
-  src/stats.rs:339:33-339:34, src/stats.rs:340:43-340:44,
-  src/stats.rs:454:60-454:61, src/stats.rs:520:49-520:50,
-  src/stats.rs:533:64-533:65, src/stats.rs:549:55-549:56,
-  src/stats.rs:558:66-558:67, src/stats.rs:562:64-562:65,
-  src/stats.rs:670:66-670:67, src/stats.rs:680:77-680:78,
-  src/stats.rs:682:74-682:75, src/stats.rs:815:62-815:63,
-  src/stats.rs:815:64-815:65, src/stats.rs:837:59-837:60,
-  src/stats.rs:839:72-839:73, src/stats.rs:926:39-926:40,
-  src/stats.rs:937:56-937:57, src/stats.rs:939:56-939:57,
-  src/stats.rs:955:86-955:87, src/stats.rs:975:73-975:74,
-  src/stats.rs:977:73-977:74
+  src/stats.rs:140:73-140:74, src/stats.rs:149:44-149:45,
+  src/stats.rs:150:44-150:45, src/stats.rs:151:44-151:45,
+  src/stats.rs:165:48-165:49, src/stats.rs:167:53-167:54,
+  src/stats.rs:168:63-168:64, src/stats.rs:199:73-199:74,
+  src/stats.rs:300:38-300:39, src/stats.rs:337:78-337:79,
+  src/stats.rs:345:33-345:34, src/stats.rs:346:43-346:44,
+  src/stats.rs:460:60-460:61, src/stats.rs:526:49-526:50,
+  src/stats.rs:539:64-539:65, src/stats.rs:555:55-555:56,
+  src/stats.rs:564:66-564:67, src/stats.rs:568:64-568:65,
+  src/stats.rs:676:66-676:67, src/stats.rs:686:77-686:78,
+  src/stats.rs:688:74-688:75, src/stats.rs:821:62-821:63,
+  src/stats.rs:821:64-821:65, src/stats.rs:843:59-843:60,
+  src/stats.rs:845:72-845:73, src/stats.rs:932:39-932:40,
+  src/stats.rs:943:56-943:57, src/stats.rs:945:56-945:57,
+  src/stats.rs:961:86-961:87, src/stats.rs:981:73-981:74,
+  src/stats.rs:983:73-983:74
 
 ### Conversion/index `?` edges on covered lines (68)
 
@@ -317,43 +331,43 @@ slice, lag/period/order values already range-checked, `n - 1`/
 the vector just constructed). Recorded as uncovered; taking any
 would require violating those preceding validated bounds.
 
-  src/features.rs:77:52-77:53, src/features.rs:104:63-104:64,
-  src/features.rs:229:48-229:49, src/features.rs:270:84-270:85,
-  src/features.rs:275:91-275:92, src/features.rs:301:86-301:87,
-  src/features.rs:306:91-306:92, src/features.rs:340:59-340:60,
-  src/features.rs:357:52-357:53, src/features.rs:358:86-358:87,
-  src/features.rs:454:72-454:73, src/features.rs:504:48-504:49,
-  src/features.rs:507:74-507:75, src/features.rs:570:80-570:81,
-  src/features.rs:630:84-630:85, src/features.rs:863:80-863:81,
-  src/features.rs:932:52-932:53, src/features.rs:970:89-970:90
+  src/features.rs:83:52-83:53, src/features.rs:110:63-110:64,
+  src/features.rs:235:48-235:49, src/features.rs:276:84-276:85,
+  src/features.rs:281:91-281:92, src/features.rs:307:86-307:87,
+  src/features.rs:312:91-312:92, src/features.rs:346:59-346:60,
+  src/features.rs:363:52-363:53, src/features.rs:364:86-364:87,
+  src/features.rs:460:72-460:73, src/features.rs:510:48-510:49,
+  src/features.rs:513:74-513:75, src/features.rs:576:80-576:81,
+  src/features.rs:636:84-636:85, src/features.rs:869:80-869:81,
+  src/features.rs:938:52-938:53, src/features.rs:976:89-976:90
 
-  src/forecast.rs:319:92-319:93, src/forecast.rs:464:72-464:73,
-  src/forecast.rs:669:48-669:49, src/forecast.rs:672:48-672:49,
-  src/forecast.rs:756:89-756:90, src/forecast.rs:909:92-909:93,
-  src/forecast.rs:969:89-969:90, src/forecast.rs:1025:79-1025:80,
-  src/forecast.rs:1035:80-1035:81, src/forecast.rs:1036:77-1036:78,
-  src/forecast.rs:1069:77-1069:78, src/forecast.rs:1071:84-1071:85,
-  src/forecast.rs:1074:56-1074:57
+  src/forecast.rs:324:92-324:93, src/forecast.rs:469:72-469:73,
+  src/forecast.rs:674:48-674:49, src/forecast.rs:677:48-677:49,
+  src/forecast.rs:761:89-761:90, src/forecast.rs:914:92-914:93,
+  src/forecast.rs:974:89-974:90, src/forecast.rs:1030:79-1030:80,
+  src/forecast.rs:1040:80-1040:81, src/forecast.rs:1041:77-1041:78,
+  src/forecast.rs:1074:77-1074:78, src/forecast.rs:1076:84-1076:85,
+  src/forecast.rs:1079:56-1079:57
 
-  src/resampling.rs:102:90-102:91, src/resampling.rs:139:73-139:74,
-  src/resampling.rs:140:70-140:71, src/resampling.rs:279:52-279:53,
-  src/resampling.rs:326:88-326:89, src/resampling.rs:339:92-339:93,
-  src/resampling.rs:391:73-391:74, src/resampling.rs:392:71-392:72,
-  src/resampling.rs:396:88-396:89, src/resampling.rs:410:72-410:73,
-  src/resampling.rs:413:91-413:92, src/resampling.rs:416:60-416:61,
-  src/resampling.rs:419:60-419:61, src/resampling.rs:422:60-422:61,
-  src/resampling.rs:423:81-423:82
+  src/resampling.rs:105:90-105:91, src/resampling.rs:142:73-142:74,
+  src/resampling.rs:143:70-143:71, src/resampling.rs:282:52-282:53,
+  src/resampling.rs:329:88-329:89, src/resampling.rs:342:92-342:93,
+  src/resampling.rs:394:73-394:74, src/resampling.rs:395:71-395:72,
+  src/resampling.rs:399:88-399:89, src/resampling.rs:413:72-413:73,
+  src/resampling.rs:416:91-416:92, src/resampling.rs:419:60-419:61,
+  src/resampling.rs:422:60-422:61, src/resampling.rs:425:60-425:61,
+  src/resampling.rs:426:81-426:82
 
-  src/stats.rs:87:63-87:64, src/stats.rs:234:52-234:53,
-  src/stats.rs:320:48-320:49, src/stats.rs:323:74-323:75,
-  src/stats.rs:426:84-426:85, src/stats.rs:434:91-434:92,
-  src/stats.rs:444:75-444:76, src/stats.rs:484:84-484:85,
-  src/stats.rs:492:91-492:92, src/stats.rs:522:71-522:72,
-  src/stats.rs:532:70-532:71, src/stats.rs:540:75-540:76,
-  src/stats.rs:545:56-545:57, src/stats.rs:546:86-546:87,
-  src/stats.rs:554:56-554:57, src/stats.rs:557:56-557:57,
-  src/stats.rs:735:84-735:85, src/stats.rs:742:91-742:92,
-  src/stats.rs:836:69-836:70, src/stats.rs:882:92-882:93
+  src/stats.rs:93:63-93:64, src/stats.rs:240:52-240:53,
+  src/stats.rs:326:48-326:49, src/stats.rs:329:74-329:75,
+  src/stats.rs:432:84-432:85, src/stats.rs:440:91-440:92,
+  src/stats.rs:450:75-450:76, src/stats.rs:490:84-490:85,
+  src/stats.rs:498:91-498:92, src/stats.rs:528:71-528:72,
+  src/stats.rs:538:70-538:71, src/stats.rs:546:75-546:76,
+  src/stats.rs:551:56-551:57, src/stats.rs:552:86-552:87,
+  src/stats.rs:560:56-560:57, src/stats.rs:563:56-563:57,
+  src/stats.rs:741:84-741:85, src/stats.rs:748:91-748:92,
+  src/stats.rs:842:69-842:70, src/stats.rs:888:92-888:93
 
   src/validation.rs:247:62-247:63, src/validation.rs:262:62-262:63
 
@@ -369,39 +383,39 @@ caller establishes: `fft_pow2` on caller-padded power-of-two
 buffers, `min_value`/`max_value`/`mean_from_sum` on validated
 non-empty finite slices (with `finite_sum` checked just above),
 `autocovariance_sums` with `lag < n` already checked, and the
-Nelder-Mead optimiser sites (`src/forecast.rs:614`,
-`src/forecast.rs:621`), whose error requires every start's SSE to
+Nelder-Mead optimiser sites (`src/forecast.rs:619`,
+`src/forecast.rs:626`), whose error requires every start's SSE to
 be non-finite -- the documented `+inf` mapping for invalid states
 in the streaming objectives, exercised natively at the objective
 level. No reachable propagation edge was identified beyond the
 four covered by the triage tests above.
 
-  src/features.rs:365:75-365:76, src/features.rs:370:48-370:49,
-  src/features.rs:375:10-375:11, src/features.rs:521:29-521:30,
-  src/features.rs:522:29-522:30, src/features.rs:526:28-526:29,
-  src/features.rs:609:38-609:39, src/features.rs:611:52-611:53,
-  src/features.rs:814:25-814:26, src/features.rs:814:47-814:48,
-  src/features.rs:826:29-826:30, src/features.rs:826:51-826:52,
-  src/features.rs:843:56-843:57, src/features.rs:935:10-935:11,
-  src/features.rs:1039:18-1039:19
+  src/features.rs:371:75-371:76, src/features.rs:376:48-376:49,
+  src/features.rs:381:10-381:11, src/features.rs:527:29-527:30,
+  src/features.rs:528:29-528:30, src/features.rs:532:28-532:29,
+  src/features.rs:615:38-615:39, src/features.rs:617:52-617:53,
+  src/features.rs:820:25-820:26, src/features.rs:820:47-820:48,
+  src/features.rs:832:29-832:30, src/features.rs:832:51-832:52,
+  src/features.rs:849:56-849:57, src/features.rs:941:10-941:11,
+  src/features.rs:1045:18-1045:19
 
-  src/forecast.rs:436:53-436:54, src/forecast.rs:614:96-614:97,
-  src/forecast.rs:621:6-621:7, src/forecast.rs:702:48-702:49,
-  src/forecast.rs:964:6-964:7, src/forecast.rs:1084:56-1084:57,
-  src/forecast.rs:1091:43-1091:44
+  src/forecast.rs:441:53-441:54, src/forecast.rs:619:96-619:97,
+  src/forecast.rs:626:6-626:7, src/forecast.rs:707:48-707:49,
+  src/forecast.rs:969:6-969:7, src/forecast.rs:1089:56-1089:57,
+  src/forecast.rs:1096:43-1096:44
 
-  src/resampling.rs:135:32-135:33, src/resampling.rs:136:32-136:33,
-  src/resampling.rs:329:59-329:60, src/resampling.rs:330:55-330:56,
-  src/resampling.rs:398:48-398:49
+  src/resampling.rs:138:32-138:33, src/resampling.rs:139:32-139:33,
+  src/resampling.rs:332:59-332:60, src/resampling.rs:333:55-333:56,
+  src/resampling.rs:401:48-401:49
 
-  src/stats.rs:240:86-240:87, src/stats.rs:268:31-268:32,
-  src/stats.rs:269:31-269:32, src/stats.rs:270:47-270:48,
-  src/stats.rs:329:35-329:36, src/stats.rs:334:34-334:35,
-  src/stats.rs:443:56-443:57, src/stats.rs:508:6-508:7,
-  src/stats.rs:510:56-510:57, src/stats.rs:752:25-752:26,
-  src/stats.rs:752:47-752:48, src/stats.rs:760:11-760:12,
-  src/stats.rs:791:38-791:39, src/stats.rs:804:37-804:38,
-  src/stats.rs:811:39-811:40, src/stats.rs:841:57-841:58
+  src/stats.rs:246:86-246:87, src/stats.rs:274:31-274:32,
+  src/stats.rs:275:31-275:32, src/stats.rs:276:47-276:48,
+  src/stats.rs:335:35-335:36, src/stats.rs:340:34-340:35,
+  src/stats.rs:449:56-449:57, src/stats.rs:514:6-514:7,
+  src/stats.rs:516:56-516:57, src/stats.rs:758:25-758:26,
+  src/stats.rs:758:47-758:48, src/stats.rs:766:11-766:12,
+  src/stats.rs:797:38-797:39, src/stats.rs:810:37-810:38,
+  src/stats.rs:817:39-817:40, src/stats.rs:847:57-847:58
 
 ### What the first run found (pre-split audit, kept for history)
 

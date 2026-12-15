@@ -7,10 +7,16 @@ use crate::error::SeriesError;
 use crate::features::{
     fft_pow2, rolling_window_std_and_autocorrelation, window_centred_params, Complex,
 };
-use crate::limits::*;
+use crate::limits::{
+    MAX_AUTOCORRELATION_PAIR_VISITS, MAX_DESIGN_ENTRIES, MAX_FFT_POINTS, MAX_PACF_LEVINSON_VISITS,
+    MAX_QR_WORK, MAX_ROLLING_WINDOW_SAMPLES, MAX_SEASONAL_FILTER_VISITS,
+};
 use crate::resampling::trailing_window_total_samples;
-use crate::special_functions::*;
-use crate::validation::*;
+use crate::special_functions::{mackinnon_critical_values, mackinnon_p_value, mackinnon_tables};
+use crate::validation::{
+    checked_work, finite_checked, finite_sum, max_value, mean_from_sum, min_value,
+    parse_adf_regression, parse_seasonal_model, validate_series, AdfRegression, SeasonalModel,
+};
 
 /// Descriptive statistics computed internally; never exposed as a struct.
 ///
