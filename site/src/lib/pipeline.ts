@@ -943,6 +943,26 @@ export function runAdfTest(
   throw new Error("ADF lag search exhausted");
 }
 
+/** Widest lag matrix the page ever asks for (lags 1..12 by default). */
+export const MAX_FEATURE_LAG = 12;
+
+/**
+ * WASM mutual-info work budget, mirrored from
+ * `MAX_MUTUAL_INFO_PAIR_VISITS` in `src/limits.rs`: one
+ * `feature_selection_series(..., "mutual_info")` call may visit at
+ * most this many pairs, i.e. `rows * rows * n_features` where
+ * `rows = n - maxLag` and `n_features = maxLag`. Keep the two in
+ * sync — the boundary tests in pipeline.test.ts pin the arithmetic
+ * at both edges of the range.
+ */
+export const MAX_MUTUAL_INFO_PAIR_VISITS = 40_000_000;
+
+/** Pair visits one mutual-info call on `n` samples at width `maxLag` costs. */
+export function mutualInfoPairVisits(n: number, maxLag: number): number {
+  const rows = n - maxLag;
+  return rows > 0 && maxLag > 0 ? rows * rows * maxLag : Number.POSITIVE_INFINITY;
+}
+
 /**
  * Largest lag-matrix width for feature selection on `n` samples.
  *
@@ -954,14 +974,37 @@ export function runAdfTest(
  * Choosing `maxLag <= n - requiredRows` keeps the widest matrix that
  * still leaves a valid number of rows. Below `requiredRows + 1`
  * samples no valid width exists, so this throws a clear message.
+ *
+ * For `"mutual_info"` the width is additionally capped by the WASM
+ * work budget: the widest width whose `rows^2 * maxLag` pair visits
+ * fit `MAX_MUTUAL_INFO_PAIR_VISITS` wins. Without this cap a call at
+ * the old auto threshold (n=2000, width 12, 1988 rows) needed
+ * 47,425,728 visits and was *guaranteed* `[TOO_MUCH_WORK]` — the top
+ * of the auto range could never succeed at full width. Shrinking
+ * the width (labelled via the returned `maxLag`) keeps the call
+ * runnable; only when even width 1 busts the budget (n >= 6326 at
+ * the current budget) is there no valid width, and this throws a
+ * message naming the budget instead of a doomed WASM call.
  */
 export function featureMaxLagForLength(n: number, method: string): number {
-  const requiredRows = method.trim() === "mutual_info" ? 4 : 3;
-  const maxLag = Math.min(12, n - requiredRows);
+  const isMutualInfo = method.trim() === "mutual_info";
+  const requiredRows = isMutualInfo ? 4 : 3;
+  let maxLag = Math.min(MAX_FEATURE_LAG, n - requiredRows);
   if (maxLag < 1) {
     throw new Error(
       `feature selection (${method}) needs at least ${requiredRows + 1} samples so the lag matrix keeps ${requiredRows} target rows (got ${n})`,
     );
+  }
+  if (isMutualInfo) {
+    while (maxLag >= 1 && mutualInfoPairVisits(n, maxLag) > MAX_MUTUAL_INFO_PAIR_VISITS) {
+      maxLag -= 1;
+    }
+    if (maxLag < 1) {
+      throw new Error(
+        `feature selection (mutual_info) needs a series small enough for its work budget ` +
+          `(${MAX_MUTUAL_INFO_PAIR_VISITS} pair visits = rows^2 x lags; even 1 lag exceeds it for ${n} samples) — split or downsample the series first`,
+      );
+    }
   }
   return maxLag;
 }
@@ -1109,7 +1152,12 @@ export function runFeatureRanking(
   // `period/2`) reproduce the target up to a constant. Shrinking the
   // lag matrix below the perfectly-correlated lag is the same kind
   // of labelled fallback as the ADF lag search: the returned
-  // `maxLag` is the width actually used. Other errors propagate.
+  // `maxLag` is the width actually used. `[TOO_MUCH_WORK]` (the
+  // mutual-info pair budget, should the mirrored budget in
+  // `featureMaxLagForLength` ever drift from the WASM one) shrinks
+  // the same way — fewer lags means fewer pair visits — instead of
+  // failing a ranking a narrower matrix could still produce. Other
+  // errors propagate.
   for (let maxLag = widest; maxLag >= 1; maxLag -= 1) {
     try {
       const matrix = wasm.lag_features_series(timestamps, values, maxLag);
@@ -1134,7 +1182,8 @@ export function runFeatureRanking(
       };
     } catch (error) {
       const code = extractErrorCode(errorMessage(error));
-      if (code !== "NON_FINITE_RESULT" || maxLag === 1) {
+      const shrinkable = code === "NON_FINITE_RESULT" || code === "TOO_MUCH_WORK";
+      if (!shrinkable || maxLag === 1) {
         throw error;
       }
     }

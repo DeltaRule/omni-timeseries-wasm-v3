@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  AUTO_MUTUAL_INFO_MAX_SAMPLES,
   analysisBundleReuseFromAuto,
   autoFeatureMethodsForLength,
   buildPipelineSteps,
@@ -16,6 +17,9 @@ import {
 } from "./auto-pipeline";
 import { parseDroppedCsv } from "./csv";
 import {
+  MAX_FEATURE_LAG,
+  MAX_MUTUAL_INFO_PAIR_VISITS,
+  mutualInfoPairVisits,
   runAnalysisBundle,
   type AnalysisBundle,
   type CleanSeries,
@@ -248,7 +252,13 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
     expect(result.clean).toBeNull();
     expect(result.bestForecast).toBeNull();
     expect(result.consensus).toEqual([]);
-    expect(result.stages.map((s) => s.status)).toEqual(["error", "error", "error", "error"]);
+    expect(result.stages.map((s) => s.status)).toEqual([
+      "error",
+      "skipped",
+      "skipped",
+      "skipped",
+    ]);
+    expect(result.featureMethodsAttempted).toEqual([]);
     expect(result.stages[0]?.detail).toMatch(/no finite observed sample/);
     expect(result.stages[1]?.detail).toMatch(/skipped — cleaning failed/);
     expect(calls.some((c) => c.startsWith("feature_selection_series"))).toBe(false);
@@ -258,9 +268,34 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
 
 describe("auto helpers", () => {
   it("autoFeatureMethodsForLength adds mutual_info only for small series", () => {
-    expect(autoFeatureMethodsForLength(2000)).toContain("mutual_info");
-    expect(autoFeatureMethodsForLength(2001)).not.toContain("mutual_info");
+    // Boundary is derived from the WASM pair budget, not a round
+    // number: full width (12 lags) fits at n=1837
+    // (1825^2 x 12 = 39,967,500 <= 40,000,000) and busts it at
+    // n=1838 (1826^2 x 12 = 40,011,312). The old 2000 threshold
+    // attempted mutual_info across (1837, 2000] where failure was
+    // guaranteed.
+    expect(AUTO_MUTUAL_INFO_MAX_SAMPLES).toBe(1837);
+    expect(
+      mutualInfoPairVisits(AUTO_MUTUAL_INFO_MAX_SAMPLES, MAX_FEATURE_LAG),
+    ).toBeLessThanOrEqual(MAX_MUTUAL_INFO_PAIR_VISITS);
+    expect(
+      mutualInfoPairVisits(AUTO_MUTUAL_INFO_MAX_SAMPLES + 1, MAX_FEATURE_LAG),
+    ).toBeGreaterThan(MAX_MUTUAL_INFO_PAIR_VISITS);
+    expect(autoFeatureMethodsForLength(1837)).toContain("mutual_info");
+    expect(autoFeatureMethodsForLength(1838)).not.toContain("mutual_info");
+    expect(autoFeatureMethodsForLength(2000)).not.toContain("mutual_info");
     expect(autoFeatureMethodsForLength(5000)).toEqual(["pearson", "spearman", "f_regression"]);
+  });
+
+  it("records attempted feature methods aligned with the ranking sections", () => {
+    const { wasm } = stubWasm();
+    const result = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    expect(result.clean).not.toBeNull();
+    expect(result.featureMethodsAttempted).toEqual(
+      autoFeatureMethodsForLength(result.clean?.values.length ?? 0),
+    );
+    expect(result.featureMethodsAttempted).toHaveLength(result.featureRankings.length);
+    expect(result.featureMethodsAttempted).toContain("mutual_info");
   });
 
   it("consensusRanking penalises lags a method did not rank", () => {
@@ -487,6 +522,32 @@ describe("auto analyse stage faithfulness", () => {
     // ...but the failure is named, not hidden behind the ok status.
     expect(features?.detail).toContain("1 method(s) failed");
     expect(features?.detail).toContain("[NON_FINITE_RESULT] spearman diverged");
+    // The attempted method is named explicitly (error sections
+    // carry no method), and stays in the attempted list the UI
+    // renders from — a failed method is never silently dropped.
+    expect(features?.detail).toContain("spearman: [NON_FINITE_RESULT]");
+    expect(result.featureMethodsAttempted).toContain("spearman");
+    expect(result.featureRankings).toHaveLength(result.featureMethodsAttempted.length);
+  });
+
+  it("names every attempted method when all feature rankings fail", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.feature_selection_series = (
+      _f: unknown,
+      _t: unknown,
+      _nFeatures: number,
+      method: string,
+    ) => {
+      throw new Error(`[ZERO_VARIANCE] ${method} cannot run`);
+    };
+    const result = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    const features = result.stages.find((s) => s.id === "features");
+    expect(result.bestLag).toBeNull();
+    expect(features?.status).toBe("error");
+    for (const method of result.featureMethodsAttempted) {
+      expect(features?.detail, method).toContain(`${method}: [ZERO_VARIANCE]`);
+    }
   });
 });
 
@@ -728,7 +789,10 @@ describe("buildPipelineSteps faithfulness", () => {
     expect(steps[4]).toMatchObject({ status: "done" });
   });
 
-  it("waiting steps before any upload/cleaning", () => {
+  it("not-started steps before any upload/cleaning (no waiting/progress claim)", () => {
+    // The pipeline is synchronous: before a dataset exists nothing
+    // is running in the background, so steps are "not-started",
+    // never "waiting".
     const steps = buildPipelineSteps({
       parsed: null,
       datasetLabel: "custom CSV",
@@ -739,7 +803,95 @@ describe("buildPipelineSteps faithfulness", () => {
       bundle: null,
       manualMethod: "pearson",
     });
-    expect(steps.every((s) => s.status === "waiting")).toBe(true);
+    expect(steps.every((s) => s.status === "not-started")).toBe(true);
+    expect(steps.every((s) => !/waiting/i.test(s.detail))).toBe(true);
+  });
+
+  it("cleaning failure marks later steps skipped in both modes (never waiting forever)", () => {
+    // Regression: stageStep returned "waiting" whenever
+    // activeClean was null — which a cleaning failure guarantees —
+    // so steps 3-5 claimed to be pending for a dataset that could
+    // never produce a cleaned series. App shape: cleanError set,
+    // activeClean/autoResult/bundle all null.
+    for (const mode of ["auto", "manual"] as const) {
+      const steps = buildPipelineSteps({
+        parsed: parsedStub,
+        datasetLabel: "all-missing CSV",
+        cleanError: "[ALL_MISSING] no finite observed sample",
+        activeClean: null,
+        mode,
+        autoResult: null,
+        bundle: null,
+        manualMethod: "pearson",
+      });
+      expect(steps.map((s) => s.status), mode).toEqual([
+        "done",
+        "error",
+        "skipped",
+        "skipped",
+        "skipped",
+      ]);
+      for (const step of steps.slice(2)) {
+        expect(step.detail, `${mode} ${step.label}`).toContain("Skipped — cleaning failed");
+        expect(step.detail, `${mode} ${step.label}`).toContain(
+          "[ALL_MISSING] no finite observed sample",
+        );
+      }
+    }
+  });
+
+  it("cleaning failure via runAutoPipelineFromParsed flows into the stepper as skipped", () => {
+    // Direct-pipeline shape: autoResult carries skipped stages and
+    // no cleanError string at the stepper boundary.
+    const { wasm } = stubWasm();
+    const parsed = parseDroppedCsv("timestamp_ms,value\n0,NA\n86400000,\n172800000,NaN\n");
+    const auto = runAutoPipelineFromParsed(wasm, parsed);
+    const steps = buildPipelineSteps({
+      parsed,
+      datasetLabel: "all-missing CSV",
+      cleanError: null,
+      activeClean: null,
+      mode: "auto",
+      autoResult: auto,
+      bundle: null,
+      manualMethod: "pearson",
+    });
+    expect(steps.slice(2).every((s) => s.status === "skipped")).toBe(true);
+    expect(steps[2]?.detail).toContain("skipped — cleaning failed");
+    // With the cleaning error also supplied, the skipped detail names it.
+    const enriched = buildPipelineSteps({
+      parsed,
+      datasetLabel: "all-missing CSV",
+      cleanError: auto.stages[0]?.detail ?? "boom",
+      activeClean: null,
+      mode: "auto",
+      autoResult: auto,
+      bundle: null,
+      manualMethod: "pearson",
+    });
+    expect(enriched[2]?.status).toBe("skipped");
+    expect(enriched[2]?.detail).toContain("Skipped — cleaning failed:");
+    expect(enriched[2]?.detail).toContain("no finite observed sample");
+  });
+
+  it("a cleaned series with no stage/bundle yet is not-started, synchronously worded", () => {
+    for (const mode of ["auto", "manual"] as const) {
+      const steps = buildPipelineSteps({
+        parsed: parsedStub,
+        datasetLabel: "custom CSV",
+        cleanError: null,
+        activeClean: cleanStub,
+        mode,
+        autoResult: null,
+        bundle: null,
+        manualMethod: "pearson",
+      });
+      for (const step of steps.slice(2)) {
+        expect(step.status, `${mode} ${step.label}`).toBe("not-started");
+        expect(step.detail, `${mode} ${step.label}`).toContain("Not started");
+        expect(step.detail, `${mode} ${step.label}`).not.toMatch(/waiting/i);
+      }
+    }
   });
 });
 

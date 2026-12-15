@@ -17,6 +17,7 @@ import {
   cleanColumnOptions,
   cleanSeries,
   runAnalysisBundle,
+  runFeatureRanking,
   runForecastModel,
   selectCleanColumn,
 } from "./pipeline";
@@ -582,6 +583,45 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
       if (candidate.outcome.status === "ok") {
         expect(candidate.outcome.value.forecasts.every((v) => Number.isFinite(v))).toBe(true);
       }
+    }
+  }, 120_000);
+
+  it("manual mutual_info shrinks to the real WASM budget width at n=1838 and n=2000", () => {
+    // Boundary against the *real* pair budget (40,000,000 visits =
+    // rows^2 x lags): at n=1838 the full 12-lag matrix needs
+    // 40,011,312 visits and the real export rejects it with
+    // [TOO_MUCH_WORK], so the page must shrink (11 lags at 1838,
+    // 10 at the old auto threshold 2000) and still produce a
+    // ranking — never a guaranteed failure at a width it chose.
+    const series = (n: number) => ({
+      timestamps: BigInt64Array.from(
+        Array.from({ length: n }, (_, i) => BigInt(i) * 86_400_000n),
+      ),
+      values: Float64Array.from(
+        Array.from(
+          { length: n },
+          (_, i) => 100 + (i % 13) * 3 + Math.sin(i / 7) * 5 + i * 0.01,
+        ),
+      ),
+    });
+    // The real export really does reject full width at n=1838.
+    const at1838 = series(1838);
+    const fullMatrix = wasm.lag_features_series(at1838.timestamps, at1838.values, 12);
+    expect(() =>
+      wasm.feature_selection_series(fullMatrix, at1838.values.slice(12), 12, "mutual_info"),
+    ).toThrow(/\[TOO_MUCH_WORK\]/);
+    for (const [n, expectedWidth] of [
+      [1838, 11],
+      [2000, 10],
+    ] as const) {
+      const { timestamps, values } = series(n);
+      const ranking = runFeatureRanking(wasm, timestamps, values, "mutual_info");
+      expect(ranking.maxLag, `n=${n}`).toBe(expectedWidth);
+      expect(ranking.rows, `n=${n}`).toHaveLength(expectedWidth);
+      expect(
+        ranking.rows.every((row) => Number.isFinite(row.score)),
+        `n=${n}`,
+      ).toBe(true);
     }
   }, 120_000);
 });

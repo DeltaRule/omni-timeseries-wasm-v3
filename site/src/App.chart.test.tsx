@@ -28,14 +28,17 @@ describe("PipelineStepsList (App auto/manual stepper rendering)", () => {
     // Behavioural render (SSR markup, like Charts.test.tsx): the
     // stepper the page shows for upload -> clean -> analyse ->
     // features -> prediction, with faithful per-step statuses.
+    // Terminal failure downstream of a failed step is "skipped",
+    // and a step whose inputs are missing is "not-started" — the
+    // synchronous pipeline has no waiting/in-progress state.
     const markup = renderToStaticMarkup(
       <PipelineStepsList
         steps={[
           { label: "1 · Upload one CSV", status: "done", detail: "data.csv · 20 rows" },
-          { label: "2 · NaN removal & cleaning", status: "done", detail: "1 missing sample(s) removed/filled" },
-          { label: "3 · Analyse", status: "error", detail: "ADF: [SINGULAR_DESIGN] boom" },
-          { label: "4 · Feature selection", status: "waiting", detail: "Waiting for cleaning." },
-          { label: "5 · Prediction", status: "waiting", detail: "Waiting for cleaning." },
+          { label: "2 · NaN removal & cleaning", status: "error", detail: "[ALL_MISSING] no finite observed sample" },
+          { label: "3 · Analyse", status: "skipped", detail: "Skipped — cleaning failed: [ALL_MISSING] no finite observed sample" },
+          { label: "4 · Feature selection", status: "skipped", detail: "Skipped — cleaning failed: [ALL_MISSING] no finite observed sample" },
+          { label: "5 · Prediction", status: "not-started", detail: "Not started — needs a cleaned series from step 2." },
         ]}
       />,
     );
@@ -51,11 +54,18 @@ describe("PipelineStepsList (App auto/manual stepper rendering)", () => {
     }
     expect(markup).toContain("Done");
     expect(markup).toContain("Needs attention — see below");
-    expect(markup).toContain("Waiting");
-    expect(markup).toContain("ADF: [SINGULAR_DESIGN] boom");
-    expect(markup).toContain("1 missing sample(s) removed/filled");
+    expect(markup).toContain("Skipped");
+    expect(markup).toContain("Not started");
+    // No waiting/progress claim anywhere: the pipeline runs
+    // synchronously, so pending steps have not started.
+    expect(markup).not.toContain("Waiting");
+    expect(markup).toContain("Skipped — cleaning failed: [ALL_MISSING] no finite observed sample");
+    expect(markup).toContain("[ALL_MISSING] no finite observed sample");
     // Exactly one error step is announced as needing attention.
     expect(markup.split("Needs attention — see below")).toHaveLength(2);
+    // Exactly two skipped steps (analyse + feature selection):
+    // each contributes its status text plus its detail prefix.
+    expect(markup.split("Skipped")).toHaveLength(5);
   });
 });
 

@@ -6,6 +6,7 @@ import {
   Database,
   Globe,
   Info,
+  Minus,
   Sparkles,
   Upload,
   X,
@@ -44,6 +45,7 @@ import {
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
+  AUTO_MUTUAL_INFO_MAX_SAMPLES,
   analysisBundleReuseFromAuto,
   buildPipelineSteps,
   rankForecastCandidates,
@@ -61,6 +63,7 @@ import {
   FALLBACK_SEASONAL_PERIOD,
   FORECAST_MODEL_KEYS,
   FORECAST_MODEL_LABELS,
+  MAX_FEATURE_LAG,
   cleanSeries,
   runAnalysisBundle,
   selectCleanColumn,
@@ -305,8 +308,12 @@ function KeyValueTable({
  * Five-step pipeline stepper (upload -> NaN removal -> analyse ->
  * feature selection -> prediction). Pure presentation of the steps
  * `buildPipelineSteps` derives: status is always text (Done / Needs
- * attention / Waiting), never colour alone. Exported for the SSR
- * render test in App.chart.test.tsx.
+ * attention / Skipped / Not started), never colour alone. There is
+ * deliberately no "Waiting"/in-progress state: the pipeline runs
+ * synchronously in one pass, so a step with no result yet has not
+ * started (an input is missing) — it is not running in the
+ * background. Exported for the SSR render test in
+ * App.chart.test.tsx.
  */
 export function PipelineStepsList({ steps }: { steps: PipelineStep[] }) {
   return (
@@ -318,6 +325,8 @@ export function PipelineStepsList({ steps }: { steps: PipelineStep[] }) {
               <Check className="h-4 w-4 shrink-0" aria-hidden />
             ) : step.status === "error" ? (
               <X className="h-4 w-4 shrink-0" aria-hidden />
+            ) : step.status === "skipped" ? (
+              <Minus className="h-4 w-4 shrink-0" aria-hidden />
             ) : (
               <Clock className="h-4 w-4 shrink-0" aria-hidden />
             )}
@@ -328,7 +337,9 @@ export function PipelineStepsList({ steps }: { steps: PipelineStep[] }) {
               ? "Done"
               : step.status === "error"
                 ? "Needs attention — see below"
-                : "Waiting"}
+                : step.status === "skipped"
+                  ? "Skipped"
+                  : "Not started"}
           </p>
           <p className="mt-1 break-words text-xs text-muted-foreground">
             {step.detail}
@@ -1151,8 +1162,8 @@ export default function App() {
           </CardTitle>
           <CardDescription>
             {mode === "auto"
-              ? "Auto mode runs every step in this order with no further choices: NaN removal & cleaning first, then analysis, feature selection, and finally prediction with the best model picked for you. Upload above and watch each step complete."
-              : "Manual mode: the same steps, but you pick the feature-selection method and forecast model. Switch to Auto to let the page pick the consensus lag and best model itself."}
+              ? "Auto mode runs every step in this order with no further choices: NaN removal & cleaning first, then analysis, feature selection, and finally prediction with the best model picked for you. Upload above: once the CSV is parsed and WASM is ready, all steps run synchronously in one pass and each card immediately shows Done, Needs attention, Skipped, or Not started — there is no background progress to watch."
+              : "Manual mode: the same steps, but you pick the feature-selection method and forecast model. They also run synchronously in one pass once a cleaned series exists. Switch to Auto to let the page pick the consensus lag and best model itself."}
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -1441,14 +1452,15 @@ export default function App() {
                   <CardHeader className="pb-3">
                     <CardTitle>Feature selection — auto consensus</CardTitle>
                     <CardDescription>
-                      Every auto method (pearson, spearman, f_regression
-                      {autoResult.featureRankings.some(
-                        (s) => s.status === "ok" && s.value.method === "mutual_info",
-                      )
-                        ? ", mutual_info"
-                        : ""}) ranked the past-only lag features; the winner is
+                      Every auto method attempted on this series (
+                      {autoResult.featureMethodsAttempted.join(", ") || "none"}
+                      ) ranked the past-only lag features; the winner is
                       the lag with the best mean rank across methods (scores on
                       different scales are never compared directly).
+                      {!autoResult.featureMethodsAttempted.includes("mutual_info") &&
+                      autoResult.clean !== null
+                        ? ` mutual_info was not attempted: ${autoResult.clean.values.length} samples exceeds the auto full-width limit of ${AUTO_MUTUAL_INFO_MAX_SAMPLES} samples (${MAX_FEATURE_LAG} lags would exceed the WASM mutual-info work budget); it remains available in Manual mode with a budget-shrunk lag matrix.`
+                        : ""}
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-4">
@@ -1493,13 +1505,14 @@ export default function App() {
                                 {section.value.rows[1]
                                   ? `, then lag ${section.value.rows[1].lag}`
                                   : ""}
-                                {section.value.maxLag !== 12
+                                {section.value.maxLag !== MAX_FEATURE_LAG
                                   ? ` (matrix shrunk to ${section.value.maxLag} lags — see manual mode for details)`
                                   : ""}
                               </p>
                             ) : (
-                              <p key={i}>
-                                method failed:{" "}
+                              <p key={autoResult.featureMethodsAttempted[i] ?? i}>
+                                {autoResult.featureMethodsAttempted[i] ?? "unknown method"}
+                                : failed —{" "}
                                 <span className="break-words">{section.message}</span>
                               </p>
                             ),
@@ -1511,8 +1524,13 @@ export default function App() {
                         <AlertTriangle className="h-4 w-4" aria-hidden />
                         <AlertTitle>Feature selection could not run</AlertTitle>
                         <AlertDescription className="break-words">
-                          {autoResult.featureRankings.find((s) => s.status === "error")?.message ??
-                            "no ranking produced"}
+                          {autoResult.featureRankings.flatMap((section, i) =>
+                            section.status === "error"
+                              ? [
+                                  `${autoResult.featureMethodsAttempted[i] ?? "unknown method"}: ${section.message}`,
+                                ]
+                              : [],
+                          ).join("; ") || "no ranking produced"}
                         </AlertDescription>
                       </Alert>
                     )}
@@ -1623,6 +1641,13 @@ export default function App() {
               >
                 {(value) => (
                   <div className="space-y-4">
+                    <p className="text-sm text-muted-foreground">
+                      Lag matrix width actually used: {value.maxLag} lag(s)
+                      {value.maxLag < MAX_FEATURE_LAG
+                        ? ` (below the ${MAX_FEATURE_LAG}-lag cap for this series — sample count, the mutual-info work budget, or a non-finite wider matrix)`
+                        : ""}
+                      .
+                    </p>
                     <LabelledBarChart
                       name="score"
                       labels={value.rows.map((row) => `lag ${row.lag}`)}

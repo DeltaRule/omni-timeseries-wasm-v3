@@ -24,6 +24,8 @@ import { errorMessage, formatInt } from "./format";
 import {
   FALLBACK_SEASONAL_PERIOD,
   FORECAST_MODEL_KEYS,
+  MAX_FEATURE_LAG,
+  MAX_MUTUAL_INFO_PAIR_VISITS,
   attempt,
   cleanSeries,
   estimatePeriod,
@@ -47,7 +49,13 @@ export type AutoStageId = "clean" | "analyse" | "features" | "forecast";
 export interface AutoStage {
   id: AutoStageId;
   label: string;
-  status: "ok" | "error";
+  /**
+   * `"skipped"` when an earlier stage failed so this stage never
+   * ran (currently only after a cleaning failure) — distinct from
+   * `"error"` (ran and failed) so the stepper never presents a
+   * never-attempted stage as merely pending.
+   */
+  status: "ok" | "error" | "skipped";
   /** One-line, human-readable outcome for the stepper. */
   detail: string;
 }
@@ -80,6 +88,15 @@ export interface AutoPipelineResult {
   period: number | null;
   /** Stages in execution order: clean -> analyse -> features -> forecast. */
   stages: AutoStage[];
+  /**
+   * Auto feature-selection methods attempted on this series, aligned
+   * by index with `featureRankings`. Recorded explicitly (rather
+   * than re-derived from the ok sections) so a failed attempt is
+   * still named — error sections carry no method, and a UI that
+   * only lists the methods with an ok ranking silently hides an
+   * attempted-and-failed method (the old mutual_info budget failure).
+   */
+  featureMethodsAttempted: string[];
   /** Per-method feature rankings (auto methods only), best-first rows inside. */
   featureRankings: Section<FeatureRanking>[];
   /** Cross-method consensus ranking (mean rank, see consensusRanking). */
@@ -125,9 +142,12 @@ export interface ConsensusFeature {
 /**
  * Methods auto mode always tries. `mutual_info` is O(rows^2) per
  * feature in the WASM export, so it joins only for series small
- * enough that it stays interactive (and its own work budget still
- * guards the call); on larger series it remains available in manual
- * mode. Pearson/Spearman/F are cheap and complementary (linear /
+ * enough that the *full-width* (12-lag) matrix fits its work
+ * budget — keeping every auto method ranking the same lags, so the
+ * consensus compares like with like; on larger series it remains
+ * available in manual mode, where `featureMaxLagForLength` shrinks
+ * the width to fit the budget (labelled via the returned `maxLag`).
+ * Pearson/Spearman/F are cheap and complementary (linear /
  * rank-monotone / regression effect size).
  */
 export const AUTO_FEATURE_METHODS_ALWAYS = [
@@ -136,7 +156,22 @@ export const AUTO_FEATURE_METHODS_ALWAYS = [
   "f_regression",
 ] as const;
 
-export const AUTO_MUTUAL_INFO_MAX_SAMPLES = 2000;
+/**
+ * Largest series length whose full-width (`MAX_FEATURE_LAG` lags)
+ * mutual-info matrix fits the WASM pair-visit budget, derived from
+ * that budget rather than a round number: the widest affordable
+ * row count is `floor(sqrt(floor(budget / lags)))` (1825 at the
+ * current 40,000,000 / 12), and `n = rows + lags` gives 1837. The
+ * old hand-picked 2000 guaranteed `[TOO_MUCH_WORK]` at the top of
+ * its range (1988^2 x 12 = 47,425,728 > 40,000,000) — every series
+ * in (1837, 2000] attempted mutual_info and was certain to fail it.
+ * Boundary tests pin both sides (1837 fits at full width, 1838 is
+ * not attempted in auto and would need width 11 in manual).
+ */
+export const AUTO_MUTUAL_INFO_MAX_SAMPLES =
+  Math.floor(
+    Math.sqrt(Math.floor(MAX_MUTUAL_INFO_PAIR_VISITS / MAX_FEATURE_LAG)),
+  ) + MAX_FEATURE_LAG;
 
 export function autoFeatureMethodsForLength(n: number): string[] {
   return n <= AUTO_MUTUAL_INFO_MAX_SAMPLES
@@ -467,7 +502,17 @@ export function resolveHeadlineAdf(
 
 export interface PipelineStep {
   label: string;
-  status: "done" | "error" | "waiting";
+  /**
+   * `"not-started"` replaces the old `"waiting"`: every later step
+   * runs *synchronously* in the same render once its inputs exist,
+   * so there is no background progress to wait for — a step is
+   * either already done/error/skipped, or it has not started
+   * because an input (dataset, WASM, cleaned series) is missing.
+   * `"skipped"` is a cleaning failure's downstream steps: they
+   * never ran and never will for this dataset, so reporting them
+   * as pending forever was wrong.
+   */
+  status: "done" | "error" | "skipped" | "not-started";
   detail: string;
 }
 
@@ -491,6 +536,16 @@ export interface PipelineStepsInput {
  * `runAutoPipeline`), manual steps only from the bundle sections,
  * and neither mode borrows the other's results. Manual "analyse"
  * needs both descriptive stats *and* ADF ok, naming whichever failed.
+ *
+ * Terminal states stay terminal: when cleaning failed, steps 3–5
+ * are `"skipped"` (naming the cleaning error) in *both* modes —
+ * the old derivation returned `"waiting"` whenever there was no
+ * cleaned series, so after a cleaning failure (where `activeClean`
+ * is null by construction) later steps claimed to be pending
+ * forever. And because the pipeline is synchronous, a step whose
+ * inputs exist but whose stage/bundle is absent has simply not
+ * started; the details say so instead of promising background
+ * progress ("Waiting for …") that cannot happen.
  */
 export function buildPipelineSteps(input: PipelineStepsInput): PipelineStep[] {
   const { parsed, datasetLabel, cleanError, activeClean, mode, autoResult, bundle } =
@@ -502,19 +557,53 @@ export function buildPipelineSteps(input: PipelineStepsInput): PipelineStep[] {
     id: AutoStageId,
     manualOk: boolean | null,
     manualDetail: string,
-    waitingDetail = "Waiting for cleaning.",
   ): PipelineStep => {
-    if (!activeClean) {
-      return { label, status: "waiting", detail: waitingDetail };
-    }
     const auto = autoStage(id);
+    if (auto !== undefined) {
+      // The auto pipeline's own verdict — including its skipped
+      // stages after a cleaning failure. Enrich a skipped detail
+      // with the concrete cleaning error when the caller has it
+      // (App's autoResult is null on a cleaning failure, so this
+      // mainly serves direct runAutoPipelineFromParsed callers).
+      const detail =
+        auto.status === "skipped" && cleanError !== null
+          ? `Skipped — cleaning failed: ${cleanError}`
+          : auto.detail;
+      return {
+        label,
+        status: auto.status === "ok" ? "done" : auto.status,
+        detail,
+      };
+    }
+    if (cleanError !== null) {
+      return {
+        label,
+        status: "skipped",
+        detail: `Skipped — cleaning failed: ${cleanError}`,
+      };
+    }
+    if (!activeClean) {
+      return {
+        label,
+        status: "not-started",
+        detail: "Not started — needs a cleaned series from step 2.",
+      };
+    }
     if (mode === "auto") {
-      return auto !== undefined
-        ? { label, status: auto.status === "ok" ? "done" : "error", detail: auto.detail }
-        : { label, status: "waiting", detail: "Waiting for automatic analysis." };
+      return {
+        label,
+        status: "not-started",
+        detail:
+          "Not started — automatic analysis has not run for this cleaned series (it runs synchronously, so there is no background progress to wait for).",
+      };
     }
     return manualOk === null
-      ? { label, status: "waiting", detail: "Waiting for analysis." }
+      ? {
+          label,
+          status: "not-started",
+          detail:
+            "Not started — analysis has not run for this cleaned series (it runs synchronously, so there is no background progress to wait for).",
+        }
       : {
           label,
           status: manualOk ? "done" : "error",
@@ -523,7 +612,7 @@ export function buildPipelineSteps(input: PipelineStepsInput): PipelineStep[] {
   };
   const manualAnalyseDetail = (): { ok: boolean | null; detail: string } => {
     if (bundle === null) {
-      return { ok: null, detail: "Waiting for analysis." };
+      return { ok: null, detail: "Not started — analysis has not run." };
     }
     const failures: string[] = [];
     if (bundle.descriptive.status === "error") {
@@ -543,19 +632,19 @@ export function buildPipelineSteps(input: PipelineStepsInput): PipelineStep[] {
   return [
     {
       label: "1 · Upload one CSV",
-      status: parsed ? "done" : "waiting",
+      status: parsed ? "done" : "not-started",
       detail: parsed
         ? `${datasetLabel} · ${formatInt(parsed.rowCount)} rows · value column(s): ${parsed.columnNames.join(", ")}`
-        : "Drop or choose a CSV above (timestamp column + value column(s)) — everything else runs automatically.",
+        : "Not started — drop or choose a CSV above (timestamp column + value column(s)); every later step then runs synchronously in one pass.",
     },
     {
       label: "2 · NaN removal & cleaning",
-      status: cleanError !== null ? "error" : activeClean ? "done" : "waiting",
+      status: cleanError !== null ? "error" : activeClean ? "done" : "not-started",
       detail:
         cleanError ??
         (activeClean
           ? cleanStageDetail(activeClean)
-          : "Runs first, before any analysis: sort, de-duplicate, fill missing samples explicitly."),
+          : "Not started — runs first, synchronously, before any analysis once a CSV is parsed and WASM is ready: sort, de-duplicate, fill missing samples explicitly."),
     },
     stageStep("3 · Analyse", "analyse", analyse.ok, analyse.detail),
     stageStep(
@@ -607,7 +696,7 @@ function skippedStages(after: AutoStageId, reason: string): AutoStage[] {
     .map((id) => ({
       id,
       label: labels[id],
-      status: "error" as const,
+      status: "skipped" as const,
       detail: `skipped — ${reason}`,
     }));
 }
@@ -661,14 +750,23 @@ export function runAutoPipeline(
   };
 
   // --- Feature selection (before prediction, per the ticket order) ---
-  const featureRankings = autoFeatureMethodsForLength(values.length).map((method) =>
+  const featureMethodsAttempted = autoFeatureMethodsForLength(values.length);
+  const featureRankings = featureMethodsAttempted.map((method) =>
     attempt(() => runFeatureRanking(wasm, timestamps, values, method)),
   );
   const okRankings = featureRankings.flatMap((s) => (s.status === "ok" ? [s.value] : []));
   const consensus = consensusRanking(okRankings);
   const bestLag = consensus[0] ?? null;
-  const failedRankings = featureRankings.filter((s) => s.status === "error");
-  const firstFeatureError = failedRankings[0];
+  // Name every failed method (error sections carry no method of
+  // their own): a failure message alone — e.g. a budget error —
+  // must never be the only place an attempted method is mentioned.
+  const failedRankings = featureMethodsAttempted.flatMap((method, i) => {
+    const section = featureRankings[i];
+    return section?.status === "error" ? [{ method, message: section.message }] : [];
+  });
+  const failedDetail = failedRankings
+    .map((f) => `${f.method}: ${f.message}`)
+    .join("; ");
   const featuresStage: AutoStage = {
     id: "features",
     label: "Feature selection",
@@ -676,12 +774,10 @@ export function runAutoPipeline(
     detail:
       bestLag !== null
         ? `best lag ${bestLag.lag} (mean rank ${formatStageNumber(bestLag.meanRank)} across ${okRankings.length} method(s): ${okRankings.map((r) => r.method).join(", ")})${
-            failedRankings.length > 0 && firstFeatureError?.status === "error"
-              ? `; ${failedRankings.length} method(s) failed (${firstFeatureError.message})`
-              : ""
+            failedRankings.length > 0 ? `; ${failedRankings.length} method(s) failed (${failedDetail})` : ""
           }`
-        : firstFeatureError !== undefined
-          ? errorDetail(firstFeatureError)
+        : failedDetail !== ""
+          ? failedDetail
           : "no feature ranking produced",
   };
 
@@ -723,6 +819,7 @@ export function runAutoPipeline(
       featuresStage,
       forecastStage,
     ],
+    featureMethodsAttempted: [...featureMethodsAttempted],
     featureRankings,
     consensus,
     bestLag,
@@ -768,6 +865,7 @@ export function runAutoPipelineFromParsed(
         },
         ...skippedStages("clean", "cleaning failed"),
       ],
+      featureMethodsAttempted: [],
       featureRankings: [],
       consensus: [],
       bestLag: null,
