@@ -10,6 +10,7 @@
     "verification/audit_dependencies.py",
     "verification/coverage_audit.py",
     "verification/smoke_check.py",
+    "verification/javascript_coverage_audit.py",
     "verification/python_coverage_audit.py"
   ],
   "suite": [
@@ -18,6 +19,7 @@
     "verification/test_dependency_audit.py",
     "verification/test_coverage_audit.py",
     "verification/test_smoke_check.py",
+    "verification/test_javascript_coverage_audit.py",
     "verification/test_python_coverage_audit.py"
   ],
   "files": {
@@ -101,6 +103,22 @@
       },
       "uncovered_branches": []
     },
+    "verification/javascript_coverage_audit.py": {
+      "statements": {
+        "total": 322,
+        "covered": 322,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_ranges": [],
+      "branches": {
+        "total": 132,
+        "covered": 132,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_branches": []
+    },
     "verification/python_coverage_audit.py": {
       "statements": {
         "total": 260,
@@ -120,14 +138,14 @@
   },
   "overall": {
     "statements": {
-      "total": 1380,
-      "covered": 1380,
+      "total": 1702,
+      "covered": 1702,
       "uncovered": 0,
       "percent": 100.0
     },
     "branches": {
-      "total": 454,
-      "covered": 454,
+      "total": 586,
+      "covered": 586,
       "uncovered": 0,
       "percent": 100.0
     }

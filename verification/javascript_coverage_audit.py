@@ -12,9 +12,10 @@ and the fast pre-commit JavaScript gate itself
 Until this audit the JavaScript side had no coverage measurement at
 all, while the Rust production code
 (``verification/coverage_audit.py``, ``docs/coverage-baseline.json``)
-and the six Python gate scripts
-(``verification/python_coverage_audit.py``,
-``docs/python-coverage-baseline.json``) both record baselines. This
+and the seven Python gate scripts
+(``verification/python_coverage_audit.py``, which also measures
+this script itself, ``docs/python-coverage-baseline.json``) both
+record baselines. This
 script mirrors the Python audit: it records a machine-readable
 baseline plus a human triage report in
 ``docs/javascript-coverage-baseline.json`` /

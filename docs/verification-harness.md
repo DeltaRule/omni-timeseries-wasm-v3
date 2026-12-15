@@ -30,10 +30,10 @@ outputs); see `docs/project-skills.md`.
 | `verification/audit_dependencies.py` | Local, manual/pre-push dependency-vulnerability audit (the `cargo-audit`/`pip-audit` hooks): checks the host tools are the exact pinned versions, then runs cargo-audit over `Cargo.lock` and pip-audit over `requirements-verification.txt`, applying the reviewed allowlist. The only harness component besides fixture regeneration that needs the network (advisory databases). |
 | `verification/dependency_audit_allowlist.json` | Reviewed audit allowlist: one `{"id": ..., "reason": ...}` entry per advisory that cannot yet be remediated by a pin bump, per stack (`cargo`/`pip`); empty when both pinned stacks audit clean. |
 | `verification/test_dependency_audit.py` | Offline checks of the audit wrapper: pinned tool versions vs README/config/worker image, pre-push hook wiring, allowlist schema, and end-to-end runs against stub `cargo`/`pip-audit` (clean, vulnerability-exit, version-mismatch, and missing-tool paths). |
-| `verification/python_coverage_audit.py` | Manual, local-only Python line- and branch-coverage audit of the six non-test gate scripts (`generate_fixtures.py`, `check_release_artefact.py`, `audit_dependencies.py`, `coverage_audit.py`, `smoke_check.py`, and itself) under the pinned dev-only coverage.py (`--branch`); writes the baseline below. Not a hook, no percentage gate. coverage.py is deliberately not in `requirements-verification.txt` or the Docker `verify` image (ruff precedent). |
+| `verification/python_coverage_audit.py` | Manual, local-only Python line- and branch-coverage audit of the seven non-test gate scripts (`generate_fixtures.py`, `check_release_artefact.py`, `audit_dependencies.py`, `coverage_audit.py`, `smoke_check.py`, `javascript_coverage_audit.py`, and itself) under the pinned dev-only coverage.py (`--branch`); writes the baseline below. Not a hook, no percentage gate. coverage.py is deliberately not in `requirements-verification.txt` or the Docker `verify` image (ruff precedent). |
 | `docs/python-coverage-baseline.json` / `docs/python-coverage-report.md` | Recorded Python-coverage baseline (schema 2, machine-readable: statement + branch counts and uncovered branch arcs) and human triage report for the gate scripts (mirror of `docs/coverage-baseline.json` / `docs/coverage-report.md` for Rust). |
 | `verification/test_python_coverage_audit.py` | Fast static pins for the Python audit: baseline/report/command consistency, per-file floors on the recorded baseline, manual-only/dev-only wiring (no hook, no `requirements-verification.txt`, no Docker `verify` image), and the audit wrapper's helpers with `subprocess` stubbed. |
-| `verification/javascript_coverage_audit.py` | Manual, local-only JavaScript line- and branch-coverage audit of the two production JS sources (`demo/demo.js` — pure suite, real web package and stub-package harness scenarios unioned — and `verification/check_javascript.mjs`) via Node >= 20 `NODE_V8_COVERAGE` merging (stdlib only, no npm/`package.json`, no network); writes the baseline below. Not a hook, no percentage gate. |
+| `verification/javascript_coverage_audit.py` | Manual, local-only JavaScript line- and branch-coverage audit of the two production JS sources (`demo/demo.js` — pure suite, real web package and stub-package harness scenarios unioned — and `verification/check_javascript.mjs`) via Node >= 20 `NODE_V8_COVERAGE` merging (stdlib only, no npm/`package.json`, no network); writes the baseline below. Not a hook, no percentage gate. This measuring script is itself one of the seven Python-audit sources above. |
 | `docs/javascript-coverage-baseline.json` / `docs/javascript-coverage-report.md` | Recorded JavaScript-coverage baseline (schema 1, machine-readable: line counts + uncovered ranges, branch counts + uncovered byte-offset arcs) and human triage report (mirror of the Python/Rust baselines above). |
 | `verification/test_javascript_coverage_audit.py` | Fast static pins for the JavaScript audit: baseline/report/command consistency, per-source floors on the recorded baseline, manual-only wiring (no hook), and the audit wrapper's V8 summarising/helpers with subprocesses stubbed. |
 | `verification/smoke_check.py` | Docker `verify` image's default CMD: imports the pinned verification stack (reporting each package version) and checks the built WASM package in the image is complete (`.wasm`/`.js`/`.d.ts` present, hashed). |
@@ -179,9 +179,10 @@ a future finding is a conscious change to both files.
 
 ## Python gate-script coverage (manual, local only)
 
-The six non-test scripts above are the trust anchor — fixture
+The seven non-test scripts above are the trust anchor — fixture
 hash pins, the release-artefact gate, the dependency audit, the
-Rust coverage audit itself, the Docker `verify` smoke check and
+Rust coverage audit itself, the Docker `verify` smoke check, the
+JavaScript coverage audit itself and
 this Python audit itself — so their failure branches (hash
 mismatch writes nothing, missing/wrong-version audit tool, artefact
 size mismatch, missing/incomplete WASM package or stack import
@@ -219,8 +220,9 @@ the generated rcfile read via `COVERAGE_PROCESS_START`, plus a
 generated `sitecustomize.py`), so the stubbed end-to-end
 `wasm-pack`/`node` and `cargo`/`pip-audit` runs count — branches
 included — not just the in-process imports; the same mechanism
-records the `--help` subprocess entries of `smoke_check.py` and
-of the audit script itself, both measured sources.
+records the `--help` subprocess entries of `smoke_check.py`, of
+the JavaScript audit script and of this audit script itself,
+all measured sources.
 
 ## JavaScript coverage (manual, local only)
 

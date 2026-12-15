@@ -69,7 +69,9 @@ with `./demo/build.sh` rather than auditing a stale copy.
   measuring script itself is Python and is not a JavaScript
   source; it is exercised offline (subprocess/node boundaries
   stubbed) by `verification/test_javascript_coverage_audit.py`,
-  mirroring `test_python_coverage_audit.py`.
+  mirroring `test_python_coverage_audit.py`, and is itself one
+  of the seven sources measured at 100% statements/branches by
+  the Python audit (see `docs/python-coverage-report.md`).
 - Suite: the union of three offline suites, all run with
   `NODE_V8_COVERAGE` pointing at the audit workdir so every Node
   process (test-runner children, web-harness grandchildren, and

@@ -236,6 +236,64 @@ def test_summarize_source_lines_and_branches():
     assert summary["branches"]["percent"] == 100.0
 
 
+def test_offset_covered_keeps_the_first_best_range_on_a_tie():
+    # Two ranges covering the same offset with equal span/start:
+    # the second candidate is not smaller, so the first range's
+    # count decides (and the reverse order flips the verdict).
+    covered_first = [("f", [(0, 8, 1)]), ("g", [(0, 8, 0)])]
+    assert audit._offset_covered(covered_first, 0) is True
+    zero_first = [("g", [(0, 8, 0)]), ("f", [(0, 8, 1)])]
+    assert audit._offset_covered(zero_first, 0) is False
+    # A wider later range never shadows a narrower executed one.
+    wider_later = [("f", [(0, 8, 1)]), ("h", [(0, 12, 0)])]
+    assert audit._offset_covered(wider_later, 0) is True
+    assert audit._offset_covered([], 0) is False
+
+
+def test_validate_functions_rejects_malformed_entries():
+    path = Path("coverage-1.json")
+    source = "demo/demo.js"
+    for entry, phrase in [
+        ({}, "'functions' must be a list"),
+        ({"functions": "nope"}, "'functions' must be a list"),
+        ({"functions": [42]}, "function entries must be objects"),
+        (
+            {"functions": [{"functionName": "f", "ranges": "nope"}]},
+            "non-empty 'ranges' list",
+        ),
+        (
+            {"functions": [{"functionName": "f", "ranges": []}]},
+            "non-empty 'ranges' list",
+        ),
+        (
+            {"functions": [{"functionName": "f", "ranges": [42]}]},
+            "range entries must be objects",
+        ),
+    ]:
+        with pytest.raises(audit.JavascriptCoverageFailure, match="malformed") as exc:
+            audit._validate_functions(entry, path, source)
+        assert phrase in str(exc.value), entry
+
+
+def test_read_v8_processes_rejects_non_object_result_entries(tmp_path):
+    v8_dir = tmp_path / "v8"
+    v8_dir.mkdir()
+    (v8_dir / "coverage-1.json").write_text(json.dumps({"result": [42]}))
+    with pytest.raises(audit.JavascriptCoverageFailure, match="malformed"):
+        audit._read_v8_processes(v8_dir)
+
+
+def test_web_package_dir_honours_the_environment_override(monkeypatch, tmp_path):
+    root = tmp_path / "repo"
+    monkeypatch.delenv("DEMO_WEB_PKG_DIR", raising=False)
+    assert audit._web_package_dir(root) == root / "pkg"
+    absolute = tmp_path / "elsewhere" / "pkg"
+    monkeypatch.setenv("DEMO_WEB_PKG_DIR", str(absolute))
+    assert audit._web_package_dir(root) == absolute
+    monkeypatch.setenv("DEMO_WEB_PKG_DIR", "elsewhere/pkg")
+    assert audit._web_package_dir(root) == root / "elsewhere" / "pkg"
+
+
 def test_summarize_coverage_requires_every_source():
     text = "a\n"
     processes = {source: [_functions(("", [(0, 2, 1)]))] for source in EXPECTED_SOURCES}
@@ -523,6 +581,18 @@ def test_run_coverage_unions_the_three_suites(tmp_path, monkeypatch):
     for source in EXPECTED_SOURCES:
         assert current["files"][source]["lines"]["percent"] == 100.0
         assert current["files"][source]["branches"]["percent"] == 100.0
+
+
+def test_run_coverage_clears_a_stale_workdir(tmp_path, monkeypatch):
+    root = _stub_root(tmp_path)
+    _install_run_coverage_stubs(monkeypatch)
+    workdir = tmp_path / "work"
+    (workdir / "v8").mkdir(parents=True)
+    (workdir / "v8" / "stale.json").write_text("{}\n")
+    audit.run_coverage(root, workdir)
+    assert (workdir / "v8").is_dir()
+    assert not (workdir / "v8" / "stale.json").exists()
+    assert (workdir / "v8" / "coverage-1.json").is_file()
 
 
 def test_run_coverage_fails_loudly_when_a_measured_suite_fails(

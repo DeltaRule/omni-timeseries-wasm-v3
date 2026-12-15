@@ -106,7 +106,7 @@ what the page exercises.
 | [`docs/data-contract.md`](docs/data-contract.md) | Normative data contract: axis, windows, gap/duplicate policy, resampling/rolling rules, per-export semantics (§10), deviations research note (§11) |
 | [`docs/parity-report.md`](docs/parity-report.md) (+ `.json`) | **Generated** parity report: max abs/rel error per function over the golden fixtures, with regeneration command |
 | [`docs/coverage-report.md`](docs/coverage-report.md) (+ `coverage-baseline.json`) | Rust line- and region-coverage audit of the production `src/*.rs` modules: recorded baseline (schema 3), manual command, and triage of every uncovered non-test line and region |
-| [`docs/python-coverage-report.md`](docs/python-coverage-report.md) (+ `python-coverage-baseline.json`) | Python line- and branch-coverage audit of the six verification gate scripts (including the Docker `verify` smoke check and the audit script itself): recorded baseline (schema 2), manual command, and triage of every uncovered line and partial branch |
+| [`docs/python-coverage-report.md`](docs/python-coverage-report.md) (+ `python-coverage-baseline.json`) | Python line- and branch-coverage audit of the seven verification gate scripts (including the Docker `verify` smoke check, the JavaScript coverage audit script and the audit script itself): recorded baseline (schema 2), manual command, and triage of every uncovered line and partial branch |
 | [`docs/javascript-coverage-report.md`](docs/javascript-coverage-report.md) (+ `javascript-coverage-baseline.json`) | JavaScript line- and branch-coverage audit of `demo/demo.js` and `verification/check_javascript.mjs` (Node V8 coverage union across the pure, web-glue and checker suites): recorded baseline (schema 1), manual command, and triage of every uncovered line and branch |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
@@ -421,7 +421,9 @@ The Python verification gate scripts that act as the trust anchor
 (`verification/generate_fixtures.py` with its `EXPECTED_CSV_SHA256`
 abort path, `verification/check_release_artefact.py`,
 `verification/audit_dependencies.py`, `verification/coverage_audit.py`,
-`verification/smoke_check.py` (the Docker `verify` CMD), and
+`verification/smoke_check.py` (the Docker `verify` CMD),
+`verification/javascript_coverage_audit.py` (the JavaScript
+audit's measuring tool), and
 `verification/python_coverage_audit.py` itself) have the
 mirror-image manual audit — likewise no percentage
 gate in the hooks, no CI/CD (see
