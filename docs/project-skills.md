@@ -153,6 +153,13 @@ pre-commit setup — there is intentionally no CI workflow, see
   loudly on advisories, wrong tool versions, or a malformed
   allowlist, with the fast suite covering the wrapper offline
   against stub tools (`verification/test_dependency_audit.py`).
+- The coverage audits follow the same local-only pattern (manual
+  commands with recorded baselines and `--compare`, never hooks):
+  Rust lines/regions (pinned `llvm-cov`), Python statements/
+  branches (pinned dev-only coverage.py), and JavaScript lines/
+  branches for `demo/demo.js` + `verification/check_javascript.mjs`
+  (Node >= 20 stdlib `NODE_V8_COVERAGE` union; see
+  `docs/javascript-coverage-report.md`).
 
 ## `website-design`
 

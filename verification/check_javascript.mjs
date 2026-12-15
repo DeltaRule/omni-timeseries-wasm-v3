@@ -24,11 +24,19 @@
 // `--input-type=module --check`, and pass when either parse succeeds
 // -- mirroring the runtime's detect-module fallback. `.mjs`/`.cjs`
 // files are unambiguous and checked with `node --check <file>`.
+//
+// `main` is exported (and only auto-run when this file is the entry
+// point) so verification/test_check_javascript.py can exercise the
+// Node-version, no-files-found, and spawn-failure branches by
+// passing overrides ({nodeVersion, spawnSync, searchRoots}) from an
+// importing Node process: a second, old Node binary is not assumed
+// present, and a spawn failure cannot be provoked through the real
+// process.execPath. Production invocation passes no overrides.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEMO_TEST = path.join(ROOT, "demo", "demo.test.mjs");
@@ -42,10 +50,10 @@ function childOutput(result) {
 }
 
 // Syntax errors for one file (empty list when the file parses).
-function checkFile(file) {
+function checkFile(file, spawn = spawnSync) {
   const absolute = path.isAbsolute(file) ? file : path.resolve(ROOT, file);
   if (file.endsWith(".mjs") || file.endsWith(".cjs")) {
-    const result = spawnSync(process.execPath, ["--check", absolute], {
+    const result = spawn(process.execPath, ["--check", absolute], {
       cwd: ROOT,
       encoding: "utf8",
     });
@@ -54,7 +62,7 @@ function checkFile(file) {
   const source = readFileSync(absolute, "utf8");
   const errors = [];
   for (const inputType of ["commonjs", "module"]) {
-    const result = spawnSync(
+    const result = spawn(
       process.execPath,
       [`--input-type=${inputType}`, "--check"],
       { cwd: ROOT, encoding: "utf8", input: source },
@@ -67,7 +75,7 @@ function checkFile(file) {
   return errors;
 }
 
-function discoverFiles() {
+function discoverFiles(searchRoots = SEARCH_ROOTS) {
   const found = [];
   const walk = (dir) => {
     let entries;
@@ -86,17 +94,19 @@ function discoverFiles() {
       }
     }
   };
-  for (const root of SEARCH_ROOTS) {
+  for (const root of searchRoots) {
     walk(path.join(ROOT, root));
   }
   return found.sort();
 }
 
-function main(argv) {
-  const nodeMajor = Number.parseInt(process.versions.node.split(".")[0], 10);
+export function main(argv, overrides = {}) {
+  const nodeVersion = overrides.nodeVersion ?? process.versions.node;
+  const spawn = overrides.spawnSync ?? spawnSync;
+  const nodeMajor = Number.parseInt(nodeVersion.split(".")[0], 10);
   if (nodeMajor < 20) {
     console.error(
-      `Node >= 20 is required (found ${process.versions.node}); ` +
+      `Node >= 20 is required (found ${nodeVersion}); ` +
         "upgrade Node to run the JavaScript checks",
     );
     return 1;
@@ -108,7 +118,8 @@ function main(argv) {
       return 1;
     }
   }
-  const files = args.length > 0 ? args : discoverFiles();
+  const files =
+    args.length > 0 ? args : discoverFiles(overrides.searchRoots ?? SEARCH_ROOTS);
   if (files.length === 0) {
     console.error("no JavaScript files found to check");
     return 1;
@@ -118,7 +129,7 @@ function main(argv) {
   for (const file of files) {
     let errors;
     try {
-      errors = checkFile(file);
+      errors = checkFile(file, spawn);
     } catch (error) {
       errors = [String(error)];
     }
@@ -142,7 +153,7 @@ function main(argv) {
     console.error(`demo test file missing: ${path.relative(ROOT, DEMO_TEST)}`);
     return 1;
   }
-  const result = spawnSync(process.execPath, ["--test", DEMO_TEST], {
+  const result = spawn(process.execPath, ["--test", DEMO_TEST], {
     cwd: ROOT,
     stdio: "inherit",
   });
@@ -153,4 +164,9 @@ function main(argv) {
   return result.status === 0 ? 0 : 1;
 }
 
-process.exitCode = main(process.argv.slice(2));
+const isEntryPoint =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isEntryPoint) {
+  process.exitCode = main(process.argv.slice(2));
+}
