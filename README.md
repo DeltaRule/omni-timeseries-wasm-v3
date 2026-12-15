@@ -105,7 +105,7 @@ what the page exercises.
 | [`docs/data-contract.md`](docs/data-contract.md) | Normative data contract: axis, windows, gap/duplicate policy, resampling/rolling rules, per-export semantics (§10), deviations research note (§11) |
 | [`docs/parity-report.md`](docs/parity-report.md) (+ `.json`) | **Generated** parity report: max abs/rel error per function over the golden fixtures, with regeneration command |
 | [`docs/coverage-report.md`](docs/coverage-report.md) (+ `coverage-baseline.json`) | Rust line-coverage audit of `src/lib.rs`: recorded baseline, manual command, and triage of every uncovered non-test line |
-| [`docs/python-coverage-report.md`](docs/python-coverage-report.md) (+ `python-coverage-baseline.json`) | Python line-coverage audit of the four verification gate scripts: recorded baseline, manual command, and triage of every uncovered line |
+| [`docs/python-coverage-report.md`](docs/python-coverage-report.md) (+ `python-coverage-baseline.json`) | Python line- and branch-coverage audit of the four verification gate scripts: recorded baseline (schema 2), manual command, and triage of every uncovered line and partial branch |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
@@ -415,7 +415,9 @@ itself) have the mirror-image manual audit — likewise no percentage
 gate in the hooks, no CI/CD (see
 [`docs/python-coverage-report.md`](docs/python-coverage-report.md)
 for the recorded baseline in `docs/python-coverage-baseline.json`
-and the triage of every uncovered line). The measurement tool is
+(schema 2: statement and branch counts plus uncovered branch arcs)
+and the triage of every uncovered line and partial branch). The
+measurement tool is
 the pinned, dev-only host tool coverage.py (the ruff precedent: it
 is **not** in `requirements-verification.txt` and **not** in the
 Docker `verify` image):

@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "tool": "coverage.py",
   "coverage_version": "7.18.0",
   "python_version": "3.13.5",
@@ -25,7 +25,14 @@
         "uncovered": 0,
         "percent": 100.0
       },
-      "uncovered_ranges": []
+      "uncovered_ranges": [],
+      "branches": {
+        "total": 98,
+        "covered": 98,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_branches": []
     },
     "verification/check_release_artefact.py": {
       "statements": {
@@ -34,7 +41,14 @@
         "uncovered": 0,
         "percent": 100.0
       },
-      "uncovered_ranges": []
+      "uncovered_ranges": [],
+      "branches": {
+        "total": 44,
+        "covered": 44,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_branches": []
     },
     "verification/audit_dependencies.py": {
       "statements": {
@@ -43,7 +57,14 @@
         "uncovered": 0,
         "percent": 100.0
       },
-      "uncovered_ranges": []
+      "uncovered_ranges": [],
+      "branches": {
+        "total": 60,
+        "covered": 60,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_branches": []
     },
     "verification/coverage_audit.py": {
       "statements": {
@@ -52,13 +73,26 @@
         "uncovered": 0,
         "percent": 100.0
       },
-      "uncovered_ranges": []
+      "uncovered_ranges": [],
+      "branches": {
+        "total": 64,
+        "covered": 64,
+        "uncovered": 0,
+        "percent": 100.0
+      },
+      "uncovered_branches": []
     }
   },
   "overall": {
     "statements": {
       "total": 914,
       "covered": 914,
+      "uncovered": 0,
+      "percent": 100.0
+    },
+    "branches": {
+      "total": 266,
+      "covered": 266,
       "uncovered": 0,
       "percent": 100.0
     }

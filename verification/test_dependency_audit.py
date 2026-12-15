@@ -322,6 +322,29 @@ def test_end_to_end_with_stubbed_tools(tmp_path):
     assert "stub cargo ran" in cargo_only.stdout
     assert "stub pip-audit ran" not in cargo_only.stdout
 
+    # Branch triage (257->259 is in _run_checked below; these cover
+    # the pip-only arcs 330->333 / 337->339 in audit_dependencies():
+    # with --pip-only the cargo half and its allowlist count are
+    # skipped entirely, so only the pip advisory is reported.
+    pip_only = _run_audit(root, env, "--pip-only")
+    assert pip_only.returncode == 0, pip_only.stdout + pip_only.stderr
+    assert "stub pip-audit ran" in pip_only.stdout
+    assert "stub cargo ran" not in pip_only.stdout
+    assert "stub cargo reason" not in pip_only.stdout
+    assert "(1 allowlisted)" in pip_only.stdout
+
+    # An explicit --allowlist path is honoured as given (the
+    # 382->384 arc: the default-path assignment is skipped).
+    explicit = _run_audit(
+        root,
+        env,
+        "--pip-only",
+        "--allowlist",
+        str(root / "verification" / "dependency_audit_allowlist.json"),
+    )
+    assert explicit.returncode == 0, explicit.stdout + explicit.stderr
+    assert "stub pip-audit ran" in explicit.stdout
+
 
 def test_end_to_end_fails_when_a_tool_reports_vulnerabilities(tmp_path):
     env = _stub_tools(tmp_path)
@@ -395,6 +418,16 @@ def test_run_checked_echoes_stderr_and_wraps_oserror(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "out" in captured.out
     assert "err" in captured.err
+    # Empty stdout is not echoed (the 257->259 branch arc): only the
+    # command echo line is on stdout, stderr still reaches stderr.
+    audit._run_checked(
+        [sys.executable, "-c", "import sys; sys.stderr.write('err-only\\n')"],
+        tmp_path,
+        "stub tool",
+    )
+    captured = capsys.readouterr()
+    assert "err-only" in captured.err
+    assert captured.out.splitlines()[1:] == []
     with pytest.raises(audit.AuditFailure, match="could not run"):
         audit._run_checked([str(tmp_path / "absent-tool")], tmp_path, "stub")
 

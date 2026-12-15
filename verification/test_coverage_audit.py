@@ -233,6 +233,28 @@ def test_find_llvm_tools_paths(monkeypatch, tmp_path):
         audit.find_llvm_tools()
 
 
+def test_find_llvm_tools_skips_profdata_without_cov_sibling(monkeypatch, tmp_path):
+    # Branch triage 111->109: the first llvm-profdata candidate (in
+    # sorted order) has no llvm-cov sibling, so the search must loop
+    # to the next candidate instead of returning the orphan pair.
+    sysroot = tmp_path / "sysroot"
+    orphan_dir = sysroot / "a-bin"
+    good_dir = sysroot / "b-bin"
+    orphan_dir.mkdir(parents=True)
+    good_dir.mkdir(parents=True)
+    (orphan_dir / "llvm-profdata").write_text("")
+    profdata = good_dir / "llvm-profdata"
+    cov = good_dir / "llvm-cov"
+    profdata.write_text("")
+    cov.write_text("")
+    monkeypatch.setattr(
+        audit.subprocess,
+        "run",
+        lambda *a, **k: _fake_result(stdout=str(sysroot) + "\n"),
+    )
+    assert audit.find_llvm_tools() == (profdata, cov)
+
+
 def test_run_checked_wrapper(tmp_path):
     result = audit._run_checked([sys.executable, "-c", "pass"], tmp_path, "stub")
     assert result.returncode == 0
