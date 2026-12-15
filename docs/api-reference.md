@@ -171,6 +171,9 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `InvalidRollingCount` | `INVALID_ROLLING_COUNT` | Count window/min_periods outside their domain. | Fixable input: pass `window >= 1` and `1 <= min_periods <= window` (message states both). |
 | `UnknownEwmaMode` | `UNKNOWN_EWMA_MODE` | EWMA parameter-mode string not recognised. | Fixable input: pass `"alpha"`, `"span"`, or `"halflife"`. |
 | `InvalidEwmaParameter` | `INVALID_EWMA_PARAMETER` | EWMA parameter non-finite/out of domain, or resolved alpha 1 for the EWMA std. | Fixable input: alpha in `(0, 1]`, span `>= 1`, halflife `> 0` (std also needs resolved alpha `< 1`). |
+| `InvalidDdof` | `INVALID_DDOF` | Descriptive `ddof` is neither 0 nor 1. | Fixable input: pass `ddof=0` (population) or `ddof=1` (sample). |
+| `InvalidConfintAlpha` | `INVALID_CONFINT_ALPHA` | ACF/PACF band `alpha` is negative, `>= 1`, NaN, or infinite. | Fixable input: pass `alpha=0` for no bands or a finite `0 < alpha < 1`. |
+| `UnknownPacfMethod` | `UNKNOWN_PACF_METHOD` | PACF method string not recognised. | Fixable input: pass `"ywadjusted"` (or `""`), `"ols"`, or `"ld"`. |
 
 ## 2. Exported functions
 
@@ -197,10 +200,10 @@ the prefix exists only at the JS boundary (`to_js_value`).
 
 | Export | Inputs | Output | Notes |
 | --- | --- | --- | --- |
-| `descriptive_stats_series(ts, values)` | series | `[count, sum, min, max, mean, std, skew, kurtosis_excess]` (population moments) | `ddof=0`, SciPy `bias=True`, Fisher excess kurtosis; constant/single-point → `zero variance` error (SciPy returns NaN) |
+| `descriptive_stats_series(ts, values, ddof, bias_corrected)` | series + `ddof` (`0`\|`1`) + `bias_corrected` (boolean) | `[count, sum, min, max, mean, std, skew, kurtosis_excess]` | Defaults `(0, false)` = population moments (`ddof=0`, SciPy `bias=True`, Fisher excess); `ddof=1` sample std; `bias_corrected=true` = SciPy `bias=False` (gated `n>2` skew / `n>3` kurtosis). Constant/single-point → `zero variance` error; `n=1` under `ddof=1` → `insufficient samples` (contract §10.8) |
 | `rolling_std_series(ts, values, window_ms)` | series + duration (ms) | Population std per sample | Same `(t-window_ms, t]` window as the rolling mean; anchor-only window → `0.0` |
-| `autocorrelation_series(ts, values, max_lag)` | series + `max_lag` (observations) | ACF lags `0..=max_lag`, lag 0 = 1 | statsmodels `acf(adjusted=False)`; `max_lag=0 → [1.0]`; otherwise `max_lag < n`, non-constant |
-| `partial_autocorrelation_series(ts, values, max_lag)` | series + `max_lag` (observations) | PACF lags `0..=max_lag`, lag 0 = 1 | statsmodels default `ywadjusted`; `max_lag=0 → [1.0]`; otherwise `max_lag <= n/2`, non-constant |
+| `autocorrelation_series(ts, values, max_lag, adjusted, fft, alpha, bartlett_confint)` | series + `max_lag` (observations) + `adjusted`/`fft`/`bartlett_confint` (booleans) + `alpha` (`0` = no bands, else `0 < alpha < 1`) | ACF lags `0..=max_lag`, lag 0 = 1; with `alpha > 0`, flat `[acf, lower, upper]` (each `max_lag+1`, aligned lag-for-lag) | statsmodels `acf(adjusted=, fft=, alpha=, bartlett_confint=)`; defaults reproduce `adjusted=False` budget-selected sums; `max_lag=0 → [1.0]` (+ length-1 bands); otherwise `max_lag < n`, non-constant (contract §10.8) |
+| `partial_autocorrelation_series(ts, values, max_lag, method, alpha)` | series + `max_lag` (observations) + `method` (`"ywadjusted"`\|`"ld"`\|`"ols"`, `""` = default) + `alpha` (`0` = no bands) | PACF lags `0..=max_lag`, lag 0 = 1; with `alpha > 0`, flat `[pacf, lower, upper]` | statsmodels `pacf(method=, alpha=)`; `max_lag=0 → [1.0]` (+ length-1 bands); otherwise `max_lag <= n/2`, non-constant; `"ols"` also needs `n - max_lag >= max_lag + 1` and a non-singular design (contract §10.8) |
 | `augmented_dickey_fuller_series(ts, values, max_lag, regression)` | series + explicit lag + `"c"\|"ct"\|"ctt"\|"n"` | `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct]` | statsmodels `adfuller(autolag=None)`; MacKinnon surfaces; **no autolag search**; singular/perfect fits error |
 | `seasonal_decompose_series(ts, values, period, model)` | series + `period` (observations/cycle) + `"additive"\|"multiplicative"` | Flat `[seasonal (n), trend (m), resid (m)]` | Centred two-sided filter; `period >= 2`, ≥ 2 complete cycles; trend/resid omit the `filter_len/2` NaN edges (start index documented in contract §10.1); multiplicative needs strictly positive values |
 
@@ -263,7 +266,8 @@ window sizes, `R` = feature-matrix rows, `C` = features.
 | `rolling_mean_window_series`, `rolling_std_window_series`, `rolling_features_window_series` (§2.10) | `O(sum emitted w_i)` per-window recomputation | `sum emitted w_i <= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`, shared) | An allocation-free `O(n)` plan scan computes the exact emitted count/total first (feature-entry cap and work budget checked before ranges are iterated, the output allocated, or any window evaluated); same per-window arithmetic as the time-based exports |
 | `ewma_series` | `O(n)` recurrence / `O(n)` convex recurrence | no budget beyond the input itself | One output per observation; `ewma_std_series` carries the retained admission ceiling above |
 | `autocorrelation_series` | `O(n * max_lag)` direct; `O(n log n)` FFT autocovariances above the visit budget | direct pair visits `sum_{k=0..max_lag} (n-k) <= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, lag-0 denominator pass included); FFT path requires `n <= 1,000,000` (`MAX_FFT_POINTS`), else `TooMuchWork` | FFT: zero-padded power spectrum inverted via the radix-2 FFT (same sums, FFT rounding; cross-checked against the direct sums in unit tests); lag 0 always exactly `1.0` |
-| `partial_autocorrelation_series` | FFT/direct autocovariances as ACF, plus Levinson-Durbin `O(max_lag^2)` | gamma pair visits as ACF (`MAX_AUTOCORRELATION_PAIR_VISITS`) **and** Levinson visits `max_lag * (max_lag - 1) <= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`) | Levinson check first (lag-only, before any autocovariance); implied `max_lag <= 6,325` |
+| `partial_autocorrelation_series` (`"ywadjusted"`/`"ld"`) | FFT/direct autocovariances as ACF, plus Levinson-Durbin `O(max_lag^2)` | gamma pair visits as ACF (`MAX_AUTOCORRELATION_PAIR_VISITS`) **and** Levinson visits `max_lag * (max_lag - 1) <= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`) | Levinson check first (lag-only, before any autocovariance); implied `max_lag <= 6,325` |
+| `partial_autocorrelation_series` (`"ols"`) | Per-lag QR regressions `O(sum_k (n-k)(k+1)^2)` | total QR work `<= 40,000,000` (`MAX_QR_WORK`), per-design entries `<= 1,000,000` (`MAX_DESIGN_ENTRIES`) | Both checked from shape counts before any design is allocated (contract §10.8) |
 | `seasonal_decompose_series` | `O(trend_count * filter_len)` centred-filter visits (`filter_len = period + 1` even, `period` odd) | visits `<= 40,000,000` (`MAX_SEASONAL_FILTER_VISITS`) | Filter recomputed per window (no prefix/sliding sum, so extreme-value overflow behaviour is unchanged); a period near `n/2` is quadratic without the budget |
 | `augmented_dickey_fuller_series` | QR `O(observations * parameters^2)` | QR work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` | Entries alone admit a ~1,000×1,000 design at ~1e9 QR operations; the quadratic product is checked before allocating |
 | `ar_forecast_series` | QR `O(observations * parameters^2)` + fitted/forecast prediction `O((observations + horizon) * order)` | total work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` / `MAX_FORECAST_POINTS` | `horizon * order` is unbounded without the budget (horizon alone may be 1,000,000) |
@@ -467,10 +471,10 @@ results (counts, gaps, timestamps, rankings, indices) are compared
 | `merge_series` | Generator: pandas `merge(how=...)` on indexes. Pytest: `reindex` on intersection/union/left index + `dropna` | Global; exact row timestamps |
 | `align_series` | Generator: explicit exact-match rows. Pytest: pandas `reindex(grid)` (+ `dropna`) | Global; exact row timestamps |
 | `align_series_onto_inferred_grid` | pandas pooled-index inferred-freq `date_range` lattice + exact-match rows / `reindex` (+ `dropna`); irregular pooled axes error (generator and pytest) | Global; exact grid timestamps |
-| `descriptive_stats_series` | SciPy `scipy.stats.skew`/`kurtosis` (defaults: `bias=True`, Fisher) + NumPy population std/sum/min/max/mean | Global |
+| `descriptive_stats_series` | SciPy `scipy.stats.skew`/`kurtosis` (`bias=` per `bias_corrected`, Fisher) + NumPy `std(ddof=)` /sum/min/max/mean | Global |
 | `rolling_std_series` | pandas `rolling(...).std(ddof=0)` over the time window; NumPy direct moments in the generator | Global |
-| `autocorrelation_series` | statsmodels `acf(adjusted=False)` (pytest FFT path vs generator direct formula) | Global |
-| `partial_autocorrelation_series` | statsmodels `pacf` default (`ywadjusted`) | Global |
+| `autocorrelation_series` | statsmodels `acf(adjusted=, fft=, alpha=, bartlett_confint=)` (generator and pytest; flat `[acf, lower, upper]` when banded) | Global |
+| `partial_autocorrelation_series` | statsmodels `pacf(method=ywadjusted\|ld\|ols, alpha=)` (generator and pytest; flat `[pacf, lower, upper]` when banded) | Global |
 | `augmented_dickey_fuller_series` | statsmodels `adfuller(autolag=None)` incl. MacKinnon p-values/critical values | Global |
 | `seasonal_decompose_series` | statsmodels `seasonal_decompose` (two-sided default); NaN trend/resid edges sliced to the contract's valid indices | Global |
 | `lag_features_series` | Explicit NumPy walks (generator); column-sliced shifted frames (pytest) | Global (values copied exactly in practice) |
@@ -602,10 +606,14 @@ needs a contract change first.
 
 **Statistics / features**
 
-- No sample (`ddof=1`) variants and no `bias=False` skew/kurtosis:
-  population moments are fixed. ACF is `adjusted=False` only; PACF is
-  `ywadjusted` only (no direct-regression/`ld` variants, no FFT
-  option). No ACF/PACF confidence bands.
+- Descriptive moments offer only `ddof` 0/1 and the `bias=False`
+  correction (§10.8; no arbitrary `ddof`, no Pearson kurtosis). ACF
+  offers `adjusted`/`fft`/Bartlett-or-white bands (§10.8); PACF
+  offers `ywadjusted`/`ld`/`ols` and bands, but not statsmodels'
+  remaining methods (`ywm`, `ldb`, `burg`, `ols-adjusted`,
+  `ols-inefficient`, …), and `ols` errors instead of returning
+  statsmodels' minimum-norm/pseudo-inverse coefficients on
+  short/singular designs.
 - ADF: no `autolag` (AIC/BIC/t-stat selection), no inferred `maxlag`,
   no custom exogenous regressors; lag and regression are explicit.
   No other unit-root/stationarity tests (KPSS, Phillips-Perron, …).

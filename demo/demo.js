@@ -295,7 +295,7 @@ function finiteArray(raw, expectedLength, label) {
  */
 export function runAnalysis(wasm, timestamps, values) {
   const stats = finiteArray(
-    wasm.descriptive_stats_series(timestamps, values),
+    wasm.descriptive_stats_series(timestamps, values, 0, false),
     DESCRIPTIVE_LABELS.length,
     "descriptive_stats_series",
   );
@@ -425,6 +425,8 @@ export function runErrorChecks(wasm, timestamps, values) {
         wasm.descriptive_stats_series(
           new BigInt64Array(0),
           new Float64Array(0),
+          0,
+          false,
         ),
     },
     {
@@ -442,6 +444,8 @@ export function runErrorChecks(wasm, timestamps, values) {
         wasm.descriptive_stats_series(
           timestamps.slice(0, 3),
           new Float64Array([1.0, Number.NaN, 3.0]),
+          0,
+          false,
         ),
     },
     {

@@ -52,7 +52,7 @@ masking any material drift; case/comparison counts are exact.
 
 | Golden operation | Exported function | Success cases | Error cases | Float comparisons | Max abs error | Max rel error |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `acf` | `autocorrelation_series` | 4 | 4 | 43 | 1.665335e-15 | 1.749529e-15 |
+| `acf` | `autocorrelation_series` | 20 | 4 | 303 | 1.776357e-15 | 4.383210e-15 |
 | `adf` | `augmented_dickey_fuller_series` | 4 | 0 | 20 | 1.350031e-13 | 7.134602e-13 |
 | `align_inferred_series` | `align_series_onto_inferred_grid` | 3 | 4 | 368 | 2.273737e-13 | 1.711687e-16 |
 | `align_series` | `align_series` | 8 | 4 | 1730 | 2.273737e-13 | 1.718765e-16 |
@@ -61,7 +61,7 @@ masking any material drift; case/comparison counts are exact.
 | `count_gaps_over_ms` | `count_gaps_over_ms` | 4 | 0 | 0 | 0 | n/a |
 | `count_in_window` | `placeholder_count_in_window` | 4 | 0 | 0 | 0 | n/a |
 | `deduplicate_series` | `deduplicate_series` | 28 | 4 | 1169 | 0 | 0 |
-| `descriptive_stats` | `descriptive_stats_series` | 4 | 0 | 28 | 5.820766e-11 | 2.077154e-14 |
+| `descriptive_stats` | `descriptive_stats_series` | 12 | 0 | 84 | 5.820766e-11 | 2.077154e-14 |
 | `differenced` | `differenced_series` | 8 | 4 | 1845 | 1.421085e-14 | 2.176908e-16 |
 | `dominant_fft` | `dominant_fft_series` | 4 | 0 | 12 | 8.940697e-8 | 1.116779e-15 |
 | `downsample` | `downsample_series` | 11 | 4 | 41 | 1.136868e-13 | 3.510121e-16 |
@@ -83,7 +83,7 @@ masking any material drift; case/comparison counts are exact.
 | `largest_gap_ms` | `largest_gap_ms` | 4 | 0 | 0 | 0 | n/a |
 | `mean` | `placeholder_mean` | 4 | 0 | 4 | 1.136868e-13 | 7.140831e-16 |
 | `merge_series` | `merge_series` | 12 | 4 | 1500 | 2.273737e-13 | 1.711687e-16 |
-| `pacf` | `partial_autocorrelation_series` | 4 | 0 | 43 | 2.776807e-13 | 1.235625e-11 |
+| `pacf` | `partial_autocorrelation_series` | 16 | 0 | 201 | 2.776807e-13 | 1.699088e-11 |
 | `resample_inferred` | `resample_onto_inferred_grid_series` | 2 | 0 | 16 | 0 | 0 |
 | `rolling_features` | `rolling_features_series` | 4 | 0 | 6608 | 1.705303e-13 | 3.283865e-13 |
 | `rolling_features_window` | `rolling_features_window_series` | 8 | 0 | 13076 | 6.226963e-14 | 2.955021e-9 |

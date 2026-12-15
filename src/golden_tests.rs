@@ -304,6 +304,50 @@ fn required_str<'a>(case: &'a Value, key: &str, context: &str) -> &'a str {
         .unwrap_or_else(|| panic!("{context}: missing string field {key}"))
 }
 
+/// Optional integer field with the pre-option default (absent fields
+/// in the historical cases mean the default option value).
+fn optional_u32(case: &Value, key: &str, default: u32, context: &str) -> u32 {
+    match case.get(key) {
+        None => default,
+        Some(value) => u32::try_from(
+            value
+                .as_i64()
+                .unwrap_or_else(|| panic!("{context}: field {key} is not an integer")),
+        )
+        .unwrap_or_else(|_| panic!("{context}: field {key} does not fit in u32")),
+    }
+}
+
+/// Optional boolean field with the pre-option default.
+fn optional_bool(case: &Value, key: &str, default: bool, context: &str) -> bool {
+    match case.get(key) {
+        None => default,
+        Some(value) => value
+            .as_bool()
+            .unwrap_or_else(|| panic!("{context}: field {key} is not a boolean")),
+    }
+}
+
+/// Optional float field with the pre-option default.
+fn optional_f64(case: &Value, key: &str, default: f64, context: &str) -> f64 {
+    match case.get(key) {
+        None => default,
+        Some(value) => value
+            .as_f64()
+            .unwrap_or_else(|| panic!("{context}: field {key} is not numeric")),
+    }
+}
+
+/// Optional string field with the pre-option default.
+fn optional_str<'a>(case: &'a Value, key: &str, default: &'a str, context: &str) -> &'a str {
+    match case.get(key) {
+        None => default,
+        Some(value) => value
+            .as_str()
+            .unwrap_or_else(|| panic!("{context}: field {key} is not a string")),
+    }
+}
+
 /// Flat `(timestamps, values, series_lengths)` partition built from a
 /// multi-series case's `slices` (index ranges into the fixture series)
 /// plus optional per-series `series_value_offsets`.
@@ -418,11 +462,17 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
         )
         .unwrap_err()
         .to_string(),
-        Some("acf") => {
-            compute_autocorrelation(timestamps, values, required_u32(case, "nlags", context))
-                .unwrap_err()
-                .to_string()
-        }
+        Some("acf") => compute_autocorrelation(
+            timestamps,
+            values,
+            required_u32(case, "nlags", context),
+            optional_bool(case, "adjusted", false, context),
+            optional_bool(case, "fft", false, context),
+            optional_f64(case, "alpha", 0.0, context),
+            optional_bool(case, "bartlett_confint", true, context),
+        )
+        .unwrap_err()
+        .to_string(),
         Some("seasonal_decompose") => compute_seasonal_decomposition(
             timestamps,
             values,
@@ -832,8 +882,13 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
             let expected = case
                 .get("expected")
                 .unwrap_or_else(|| panic!("{context}: missing expected descriptive stats"));
-            let actual = compute_descriptive_stats(timestamps, values)
-                .unwrap_or_else(|error| panic!("{context}: descriptive stats failed: {error}"));
+            let actual = compute_descriptive_stats(
+                timestamps,
+                values,
+                optional_u32(case, "ddof", 0, &context),
+                optional_bool(case, "bias_corrected", false, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: descriptive stats failed: {error}"));
             assert_eq!(
                 actual.count as i64,
                 required_i64(expected, "count", &context),
@@ -875,9 +930,16 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
             );
         }
         Some("acf") => {
-            let actual =
-                compute_autocorrelation(timestamps, values, required_u32(case, "nlags", &context))
-                    .unwrap_or_else(|error| panic!("{context}: acf failed: {error}"));
+            let actual = compute_autocorrelation(
+                timestamps,
+                values,
+                required_u32(case, "nlags", &context),
+                optional_bool(case, "adjusted", false, &context),
+                optional_bool(case, "fft", false, &context),
+                optional_f64(case, "alpha", 0.0, &context),
+                optional_bool(case, "bartlett_confint", true, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: acf failed: {error}"));
             assert_close_slice(
                 &actual,
                 &required_f64_array(case, "expected", &context),
@@ -890,6 +952,8 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 timestamps,
                 values,
                 required_u32(case, "nlags", &context),
+                optional_str(case, "method", "ywadjusted", &context),
+                optional_f64(case, "alpha", 0.0, &context),
             )
             .unwrap_or_else(|error| panic!("{context}: pacf failed: {error}"));
             assert_close_slice(

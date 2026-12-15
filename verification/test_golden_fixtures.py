@@ -614,11 +614,19 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close(float(np.min(values)), expected["min"], context)
         assert_close(float(np.max(values)), expected["max"], context)
         assert_close(float(np.mean(values)), expected["mean"], context)
-        # Population moments: NumPy std (ddof=0), SciPy skew/kurtosis defaults.
-        assert_close(float(np.std(values)), expected["std"], context)
-        assert_close(float(scipy_stats.skew(values)), expected["skew"], context)
+        # Explicit moment options: NumPy std(ddof=case ddof), SciPy
+        # skew/kurtosis(bias=False iff bias_corrected). Absent fields
+        # are the defaults (ddof=0, biased).
+        ddof = case.get("ddof", 0)
+        bias = not case.get("bias_corrected", False)
+        assert_close(float(np.std(values, ddof=ddof)), expected["std"], context)
         assert_close(
-            float(scipy_stats.kurtosis(values)), expected["kurtosis_excess"], context
+            float(scipy_stats.skew(values, bias=bias)), expected["skew"], context
+        )
+        assert_close(
+            float(scipy_stats.kurtosis(values, bias=bias)),
+            expected["kurtosis_excess"],
+            context,
         )
     elif operation == "rolling_std":
         # pandas time-based rolling with ddof=0 (the contract's choice;
@@ -633,17 +641,42 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         )
         assert_close_list(result, case["expected"], context)
     elif operation == "acf":
-        # statsmodels acf (fft path by default) vs the generator's
-        # direct adjusted=False formula.
-        assert_close_list(
-            sm_acf(values, nlags=case["nlags"]), case["expected"], context
+        # statsmodels acf under the case's explicit options (absent
+        # fields are the defaults: adjusted/fft False, no bands).
+        # With alpha > 0 the expected flat layout is
+        # [acf, lower, upper]; result_object=True is the 0.15
+        # spelling of that return.
+        alpha = case.get("alpha", 0.0)
+        result = sm_acf(
+            values,
+            nlags=case["nlags"],
+            adjusted=case.get("adjusted", False),
+            fft=case.get("fft", False),
+            alpha=alpha if alpha > 0 else None,
+            bartlett_confint=case.get("bartlett_confint", True),
+            result_object=True,
         )
+        flat = [float(v) for v in result.acf]
+        if alpha > 0:
+            flat.extend(float(v) for v in result.confint[:, 0])
+            flat.extend(float(v) for v in result.confint[:, 1])
+        assert_close_list(flat, case["expected"], context)
     elif operation == "pacf":
-        # statsmodels pacf default method="ywadjusted" vs the
-        # generator's Levinson-Durbin recursion on adjusted acovf.
-        assert_close_list(
-            sm_pacf(values, nlags=case["nlags"]), case["expected"], context
+        # statsmodels pacf under the case's explicit method/alpha
+        # (absent fields are the ywadjusted/no-bands defaults).
+        alpha = case.get("alpha", 0.0)
+        result = sm_pacf(
+            values,
+            nlags=case["nlags"],
+            method=case.get("method", "ywadjusted"),
+            alpha=alpha if alpha > 0 else None,
+            result_object=True,
         )
+        flat = [float(v) for v in result.pacf]
+        if alpha > 0:
+            flat.extend(float(v) for v in result.confint[:, 0])
+            flat.extend(float(v) for v in result.confint[:, 1])
+        assert_close_list(flat, case["expected"], context)
     elif operation == "adf":
         expected = case["expected"]
         # result_object=True opts into the ADFullerResult return now:

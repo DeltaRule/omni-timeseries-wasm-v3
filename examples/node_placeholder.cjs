@@ -177,13 +177,32 @@ assert.deepEqual([...upsampled], [0, 1, 2]);
 // Descriptive statistics in the documented flat order
 // [count, sum, min, max, mean, std, skew, kurtosis_excess] with
 // population (bias=True) moments matching scipy.stats defaults.
-const desc4 = descriptive_stats_series([0n, 1000n, 2000n, 3000n], [1.0, 2.0, 3.0, 10.0]);
+const desc4 = descriptive_stats_series([0n, 1000n, 2000n, 3000n], [1.0, 2.0, 3.0, 10.0], 0, false);
 console.log(`descriptive_stats_series([1,2,3,10]) = ${desc4}`);
 assert.deepEqual([...desc4.slice(0, 5)], [4, 16, 1, 10, 4]);
 assert.ok(Math.abs(desc4[5] - 3.5355339059327378) < 1e-12, "population std");
 assert.ok(Math.abs(desc4[6] - 1.0182337649086284) < 1e-12, "skew vs scipy");
 assert.ok(Math.abs(desc4[7] - -0.7696) < 1e-12, "excess kurtosis vs scipy");
 assert.equal(desc4.length, 8);
+// Explicit variants (§10.8): sample std (ddof=1) and bias=False
+// skew/kurtosis match scipy.stats with those options.
+const descSample = descriptive_stats_series(
+  [0n, 1000n, 2000n, 3000n],
+  [1.0, 2.0, 3.0, 10.0],
+  1,
+  true,
+);
+assert.ok(Math.abs(descSample[5] - 4.08248290463863) < 1e-12, "sample std ddof=1");
+assert.ok(Math.abs(descSample[6] - 1.763632614803888) < 1e-12, "bias=False skew");
+assert.ok(Math.abs(descSample[7] - 3.228) < 1e-12, "bias=False kurtosis");
+assert.throws(
+  () => descriptive_stats_series([0n], [42.0], 1, false),
+  /\[INSUFFICIENT_SAMPLES\] insufficient samples/,
+);
+assert.throws(
+  () => descriptive_stats_series([0n, 1000n], [1.0, 2.0], 2, false),
+  /\[INVALID_DDOF\] invalid ddof/,
+);
 
 // Rolling population std over the same trailing (t-window, t] windows
 // as rolling_mean_series; a window holding only its anchor gives 0.
@@ -228,13 +247,45 @@ console.log(`ewma_series/ewma_std_series OK`);
 // against statsmodels.tsa.stattools on the series 1..10.
 const tenTs = Array.from({ length: 10 }, (_, i) => BigInt(i * 1000));
 const tenVs = Array.from({ length: 10 }, (_, i) => i + 1);
-const acf = autocorrelation_series(tenTs, tenVs, 2);
+const acf = autocorrelation_series(tenTs, tenVs, 2, false, false, 0, true);
 console.log(`autocorrelation_series(1..10, 2) = ${acf}`);
 assert.equal(acf[0], 1);
 assert.ok(Math.abs(acf[1] - 0.7) < 1e-12, "acf lag 1 vs statsmodels");
-const pacf = partial_autocorrelation_series(tenTs, tenVs, 1);
+const pacf = partial_autocorrelation_series(tenTs, tenVs, 1, "ywadjusted", 0);
 console.log(`partial_autocorrelation_series(1..10, 1) = ${pacf}`);
 assert.ok(Math.abs(pacf[1] - 0.7777777777777778) < 1e-12, "pacf lag 1 vs statsmodels");
+// Explicit variants (§10.8): adjusted ACF, FFT ACF, Bartlett and
+// white-noise confint bands (flat [values, lower, upper]), PACF
+// "ld"/"ols" with bands — all vs statsmodels on 1..10 above.
+const acfAdjusted = autocorrelation_series(tenTs, tenVs, 2, true, false, 0, true);
+assert.ok(Math.abs(acfAdjusted[1] - 0.7777777777777778) < 1e-12, "adjusted acf lag 1");
+const acfFft = autocorrelation_series(tenTs, tenVs, 2, false, true, 0, true);
+assert.ok(Math.abs(acfFft[1] - 0.7) < 1e-12, "fft acf lag 1");
+const acfBanded = autocorrelation_series(tenTs, tenVs, 2, false, false, 0.05, true);
+assert.equal(acfBanded.length, 9);
+assert.equal(acfBanded[3], 1, "Bartlett lag-0 lower degenerates to 1");
+assert.ok(Math.abs(acfBanded[4] - 0.0802049676954384) < 1e-12, "Bartlett lower lag 1");
+const acfWhite = autocorrelation_series(tenTs, tenVs, 2, false, false, 0.05, false);
+assert.ok(Math.abs(acfWhite[3] - 0.3802049676954384) < 1e-12, "white-noise lag-0 lower");
+const pacfLd = partial_autocorrelation_series(tenTs, tenVs, 1, "ld", 0);
+assert.ok(Math.abs(pacfLd[1] - 0.7777777777777778) < 1e-12, "ld pacf lag 1");
+const pacfOlsBanded = partial_autocorrelation_series(
+  tenTs.slice(0, 8),
+  [2.0, 8.0, 0.0, 4.0, 1.0, 9.0, 9.0, 0.0],
+  2,
+  "ols",
+  0.05,
+);
+assert.equal(pacfOlsBanded.length, 9);
+assert.ok(Math.abs(pacfOlsBanded[1] + 0.3953125) < 1e-12, "ols pacf lag 1");
+assert.throws(
+  () => partial_autocorrelation_series(tenTs, tenVs, 1, "burg", 0),
+  /\[UNKNOWN_PACF_METHOD\] unknown PACF method/,
+);
+assert.throws(
+  () => autocorrelation_series(tenTs, tenVs, 1, false, false, 1.5, true),
+  /\[INVALID_CONFINT_ALPHA\] invalid confidence alpha/,
+);
 
 // ADF with explicit lag/regression: [statistic, p_value, crit1, crit5, crit10].
 const adf = augmented_dickey_fuller_series(
@@ -397,11 +448,11 @@ console.log("upsample_series_linear(gap/extrapolation) threw catchably");
 // zero-variance skewness, an out-of-domain lag, an unknown ADF
 // regression, and a seasonal period without two complete cycles.
 assert.throws(
-  () => descriptive_stats_series([0n, 1000n, 2000n], [5.0, 5.0, 5.0]),
+  () => descriptive_stats_series([0n, 1000n, 2000n], [5.0, 5.0, 5.0], 0, false),
   /zero variance/,
 );
 assert.throws(
-  () => autocorrelation_series(tenTs, tenVs, 10),
+  () => autocorrelation_series(tenTs, tenVs, 10, false, false, 0, true),
   /exceeds the maximum allowed lag/,
 );
 assert.throws(
@@ -461,10 +512,13 @@ assertThrowsCode(
   "GRID_POINT_OUT_OF_RANGE",
 );
 assertThrowsCode(
-  () => descriptive_stats_series([0n, 1000n, 2000n], [5.0, 5.0, 5.0]),
+  () => descriptive_stats_series([0n, 1000n, 2000n], [5.0, 5.0, 5.0], 0, false),
   "ZERO_VARIANCE",
 );
-assertThrowsCode(() => autocorrelation_series(tenTs, tenVs, 10), "LAG_TOO_LARGE");
+assertThrowsCode(
+  () => autocorrelation_series(tenTs, tenVs, 10, false, false, 0, true),
+  "LAG_TOO_LARGE",
+);
 assertThrowsCode(
   () => augmented_dickey_fuller_series(tenTs, tenVs, 0, "C"),
   "UNKNOWN_REGRESSION",

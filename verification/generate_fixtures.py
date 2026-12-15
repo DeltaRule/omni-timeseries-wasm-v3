@@ -81,7 +81,9 @@ from sklearn.feature_selection import f_regression, mutual_info_regression
 from statsmodels.datasets.sunspots import data as sunspots_data
 from statsmodels.tools.sm_exceptions import ConvergenceWarning
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
+from statsmodels.tsa.stattools import acf as sm_acf
 from statsmodels.tsa.stattools import adfuller
+from statsmodels.tsa.stattools import pacf as sm_pacf
 
 SEED = 42
 # Seed for the deterministic missingness injected into the §10.6
@@ -356,12 +358,16 @@ def reference_downsample(
     return starts, aggregated
 
 
-def reference_descriptive(values: np.ndarray) -> dict:
-    """Population moments matching ``scipy.stats`` defaults.
+def reference_descriptive(
+    values: np.ndarray, ddof: int = 0, bias_corrected: bool = False
+) -> dict:
+    """Moments matching ``scipy.stats`` under the explicit options.
 
-    ``std`` is the population (``ddof=0``) standard deviation and
-    ``skew``/``kurtosis`` use SciPy's biased estimators (``bias=True``,
-    Fisher excess kurtosis) — the Rust contract's fixed choices.
+    The defaults are the population (``ddof=0``) standard deviation
+    and SciPy's biased estimators (``bias=True``, Fisher excess
+    kurtosis) — the Rust contract's default-preserving choices.
+    ``ddof=1`` is the sample standard deviation and
+    ``bias_corrected=True`` is SciPy's ``bias=False``.
     """
     return {
         "count": int(len(values)),
@@ -369,10 +375,70 @@ def reference_descriptive(values: np.ndarray) -> dict:
         "min": float(np.min(values)),
         "max": float(np.max(values)),
         "mean": float(np.mean(values)),
-        "std": float(np.std(values)),
-        "skew": float(scipy_stats.skew(values)),
-        "kurtosis_excess": float(scipy_stats.kurtosis(values)),
+        "std": float(np.std(values, ddof=ddof)),
+        "skew": float(scipy_stats.skew(values, bias=not bias_corrected)),
+        "kurtosis_excess": float(
+            scipy_stats.kurtosis(values, bias=not bias_corrected)
+        ),
     }
+
+
+def reference_acf_flat(
+    values: np.ndarray,
+    nlags: int,
+    *,
+    adjusted: bool = False,
+    fft: bool = False,
+    alpha: float = 0.0,
+    bartlett_confint: bool = True,
+) -> list[float]:
+    """Flat statsmodels ``acf`` output under its explicit options.
+
+    With ``alpha > 0`` the flat layout is ``[acf, confint_lower,
+    confint_upper]`` (the Rust contract's documented alignment);
+    with ``alpha == 0.0`` it is the bare ACF. ``result_object=True``
+    is the statsmodels 0.15 spelling of the legacy confint return.
+    """
+    result = sm_acf(
+        values,
+        nlags=nlags,
+        adjusted=adjusted,
+        fft=fft,
+        alpha=alpha if alpha > 0 else None,
+        bartlett_confint=bartlett_confint,
+        result_object=True,
+    )
+    flat = [float(v) for v in result.acf]
+    if alpha > 0:
+        flat.extend(float(v) for v in result.confint[:, 0])
+        flat.extend(float(v) for v in result.confint[:, 1])
+    return flat
+
+
+def reference_pacf_flat(
+    values: np.ndarray,
+    nlags: int,
+    *,
+    method: str = "ywadjusted",
+    alpha: float = 0.0,
+) -> list[float]:
+    """Flat statsmodels ``pacf`` output under its explicit options.
+
+    With ``alpha > 0`` the flat layout is ``[pacf, confint_lower,
+    confint_upper]``; with ``alpha == 0.0`` it is the bare PACF.
+    """
+    result = sm_pacf(
+        values,
+        nlags=nlags,
+        method=method,
+        alpha=alpha if alpha > 0 else None,
+        result_object=True,
+    )
+    flat = [float(v) for v in result.pacf]
+    if alpha > 0:
+        flat.extend(float(v) for v in result.confint[:, 0])
+        flat.extend(float(v) for v in result.confint[:, 1])
+    return flat
 
 
 def reference_rolling_std(
@@ -1963,6 +2029,20 @@ def analytic_cases(
             "expected": reference_descriptive(values),
         },
         {
+            "id": "descriptive_stats_sample",
+            "operation": "descriptive_stats",
+            "ddof": 1,
+            "bias_corrected": False,
+            "expected": reference_descriptive(values, ddof=1, bias_corrected=False),
+        },
+        {
+            "id": "descriptive_stats_bias_corrected",
+            "operation": "descriptive_stats",
+            "ddof": 1,
+            "bias_corrected": True,
+            "expected": reference_descriptive(values, ddof=1, bias_corrected=True),
+        },
+        {
             "id": "rolling_std",
             "operation": "rolling_std",
             "window_ms": int(rolling_window_ms),
@@ -1975,10 +2055,76 @@ def analytic_cases(
             "expected": reference_acf(values, acf_nlags),
         },
         {
+            "id": "acf_adjusted",
+            "operation": "acf",
+            "nlags": int(acf_nlags),
+            "adjusted": True,
+            "expected": reference_acf_flat(values, acf_nlags, adjusted=True),
+        },
+        {
+            "id": "acf_fft",
+            "operation": "acf",
+            "nlags": int(min(3, acf_nlags)),
+            "fft": True,
+            "expected": reference_acf_flat(
+                values, int(min(3, acf_nlags)), fft=True
+            ),
+        },
+        {
+            "id": "acf_confint_bartlett",
+            "operation": "acf",
+            "nlags": int(acf_nlags),
+            "alpha": 0.05,
+            "bartlett_confint": True,
+            "expected": reference_acf_flat(
+                values, acf_nlags, alpha=0.05, bartlett_confint=True
+            ),
+        },
+        {
+            "id": "acf_confint_white",
+            "operation": "acf",
+            "nlags": int(min(5, acf_nlags)),
+            "alpha": 0.05,
+            "bartlett_confint": False,
+            "expected": reference_acf_flat(
+                values,
+                int(min(5, acf_nlags)),
+                alpha=0.05,
+                bartlett_confint=False,
+            ),
+        },
+        {
             "id": "pacf",
             "operation": "pacf",
             "nlags": int(pacf_nlags),
             "expected": reference_pacf(values, pacf_nlags),
+        },
+        {
+            "id": "pacf_ld",
+            "operation": "pacf",
+            "nlags": int(pacf_nlags),
+            "method": "ld",
+            "expected": reference_pacf_flat(values, pacf_nlags, method="ld"),
+        },
+        {
+            "id": "pacf_ols",
+            "operation": "pacf",
+            "nlags": int(pacf_nlags),
+            "method": "ols",
+            "expected": reference_pacf_flat(values, pacf_nlags, method="ols"),
+        },
+        {
+            "id": "pacf_ols_confint",
+            "operation": "pacf",
+            "nlags": int(min(5, pacf_nlags)),
+            "method": "ols",
+            "alpha": 0.05,
+            "expected": reference_pacf_flat(
+                values,
+                int(min(5, pacf_nlags)),
+                method="ols",
+                alpha=0.05,
+            ),
         },
         {
             "id": "adf",

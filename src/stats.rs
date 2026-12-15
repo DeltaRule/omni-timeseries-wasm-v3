@@ -12,17 +12,23 @@ use crate::limits::{
     MAX_QR_WORK, MAX_ROLLING_WINDOW_SAMPLES, MAX_SEASONAL_FILTER_VISITS,
 };
 use crate::resampling::trailing_window_total_samples;
-use crate::special_functions::{mackinnon_critical_values, mackinnon_p_value, mackinnon_tables};
+use crate::special_functions::{
+    mackinnon_critical_values, mackinnon_p_value, mackinnon_tables, normal_ppf,
+};
 use crate::validation::{
     checked_work, finite_checked, finite_sum, max_value, mean_from_sum, min_value,
-    parse_adf_regression, parse_seasonal_model, validate_series, AdfRegression, SeasonalModel,
+    parse_adf_regression, parse_confint_alpha, parse_pacf_method, parse_seasonal_model,
+    validate_series, AdfRegression, PacfMethod, SeasonalModel,
 };
 
 /// Descriptive statistics computed internally; never exposed as a struct.
 ///
-/// `std`, `skew`, and `kurtosis_excess` are the *population* (biased,
-/// `ddof=0`) moments matching `SciPy`'s defaults (`scipy.stats.skew` /
-/// `kurtosis` with `bias=True`, Fisher excess kurtosis).
+/// `std`, `skew`, and `kurtosis_excess` carry the caller's explicit
+/// `SciPy` options: the defaults (`ddof=0`, `bias_corrected=false`) are
+/// the *population* (biased) moments matching `SciPy`'s defaults
+/// (`scipy.stats.skew` / `kurtosis` with `bias=True`, Fisher excess
+/// kurtosis); `ddof=1` / `bias_corrected=true` select the sample /
+/// `bias=False` variants.
 #[derive(Debug, PartialEq)]
 pub(crate) struct DescriptiveStats {
     pub(crate) count: usize,
@@ -114,14 +120,43 @@ pub(crate) fn shifted_scaled_values(values: &[f64]) -> Result<(Vec<f64>, f64), S
 /// Population (biased, `ddof=0`) standard deviation, skewness, and
 /// Fisher excess kurtosis of a non-empty finite slice — `SciPy`'s
 /// `scipy.stats.skew` / `kurtosis` defaults (`bias=True`).
+pub(crate) fn compute_population_moments(values: &[f64]) -> Result<PopulationMoments, SeriesError> {
+    compute_moments(values, 0, false)
+}
+
+/// Standard deviation, skewness, and Fisher excess kurtosis of a
+/// non-empty finite slice under the explicit `SciPy` options:
+/// `ddof = 0` (population, the default) or `ddof = 1` (sample
+/// standard deviation, `std(ddof=1)`), and `bias_corrected = false`
+/// (the `SciPy` `bias=True` defaults) or `true` (`bias=False`).
+///
+/// The bias correction applies `SciPy`'s adjusted Fisher-Pearson
+/// formulas exactly — skewness factor `sqrt(n(n-1)) / (n-2)` gated
+/// on `n > 2`, kurtosis factor gated on `n > 3`, with the biased
+/// values returned below those thresholds, mirroring `SciPy`'s
+/// `can_correct` gates. `ddof = 1` with fewer than two samples is an
+/// `InsufficientSamples` error (never a NaN standard deviation).
 ///
 /// Moments are taken of the shifted/scaled slice, which leaves
 /// skewness/kurtosis unchanged and rescales the standard deviation by
 /// `M`. A constant slice reports `zero_variance` (see
 /// [`PopulationMoments`]); its standard deviation is `0.0`.
-pub(crate) fn compute_population_moments(values: &[f64]) -> Result<PopulationMoments, SeriesError> {
+pub(crate) fn compute_moments(
+    values: &[f64],
+    ddof: u32,
+    bias_corrected: bool,
+) -> Result<PopulationMoments, SeriesError> {
     if values.is_empty() {
         return Err(SeriesError::EmptyInput);
+    }
+    if ddof > 1 {
+        return Err(SeriesError::InvalidDdof { ddof });
+    }
+    if ddof == 1 && values.len() < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: values.len(),
+        });
     }
     let (scaled, scale) = shifted_scaled_values(values)?;
     if scale == 0.0 {
@@ -162,10 +197,32 @@ pub(crate) fn compute_population_moments(values: &[f64]) -> Result<PopulationMom
     if !m2.is_finite() || m2 < 0.0 {
         return Err(SeriesError::NonFiniteResult);
     }
-    let std = finite_checked(scale * m2.sqrt())?;
+    // The variance divisor is `n - ddof` exactly (`ddof=1` with a
+    // single sample was rejected above, so it cannot be zero here).
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "ddof is 0 or 1 after the check above, so its f64 image is exact"
+    )]
+    let variance = finite_checked(m2_raw / (count - f64::from(ddof)))?;
+    let std = finite_checked(scale * variance.sqrt())?;
     // m2 * sqrt(m2) == m2^(3/2); m2 > 0 here, so the divisors are safe.
-    let skew = finite_checked(m3 / (m2 * m2.sqrt()))?;
-    let kurtosis_excess = finite_checked(m4 / (m2 * m2) - 3.0)?;
+    let mut skew = finite_checked(m3 / (m2 * m2.sqrt()))?;
+    let mut kurtosis_excess = finite_checked(m4 / (m2 * m2) - 3.0)?;
+    if bias_corrected {
+        // SciPy `bias=False` gates: skewness corrects only for
+        // n > 2 and kurtosis only for n > 3; below them SciPy keeps
+        // the biased value, and so does this contract (the biased
+        // values are always defined for a non-constant slice).
+        if values.len() > 2 {
+            let factor = finite_checked((count * (count - 1.0)).sqrt() / (count - 2.0))?;
+            skew = finite_checked(skew * factor)?;
+        }
+        if values.len() > 3 {
+            let factor = (count - 1.0) / ((count - 2.0) * (count - 3.0));
+            let corrected = finite_checked(factor * ((count + 1.0) * kurtosis_excess + 6.0))?;
+            kurtosis_excess = corrected;
+        }
+    }
     Ok(PopulationMoments {
         std,
         skew,
@@ -250,20 +307,27 @@ pub(crate) fn compute_rolling_std(
 }
 
 /// Descriptive statistics over a validated series: count, sum, min,
-/// max, mean, population standard deviation, skewness, and Fisher
-/// excess kurtosis (`SciPy` `bias=True` defaults for the last three).
+/// max, mean, standard deviation, skewness, and Fisher excess
+/// kurtosis under the explicit `SciPy` options `ddof` (`0` population —
+/// the default — or `1` sample) and `bias_corrected` (`false` keeps
+/// `SciPy`'s `bias=True` defaults, `true` applies `bias=False`). The
+/// default pair `(0, false)` reproduces the historical population
+/// moments exactly.
 ///
-/// A constant series (including a single point) has no defined
-/// skewness/kurtosis — `SciPy` returns NaN — so the whole call errors
-/// with `ZeroVariance` instead of emitting non-finite values. The sum
-/// follows the crate rule: an overflowing sum is an error, never an
-/// infinite result.
+/// A constant series (including a single point under `ddof=0`) has no
+/// defined skewness/kurtosis — `SciPy` returns NaN — so the whole call
+/// errors with `ZeroVariance` instead of emitting non-finite values;
+/// `ddof=1` with a single sample errors earlier with
+/// `InsufficientSamples`. The sum follows the crate rule: an
+/// overflowing sum is an error, never an infinite result.
 pub(crate) fn compute_descriptive_stats(
     timestamps_ms: &[i64],
     values: &[f64],
+    ddof: u32,
+    bias_corrected: bool,
 ) -> Result<DescriptiveStats, SeriesError> {
     validate_series(timestamps_ms, values)?;
-    let moments = compute_population_moments(values)?;
+    let moments = compute_moments(values, ddof, bias_corrected)?;
     if moments.zero_variance {
         return Err(SeriesError::ZeroVariance);
     }
@@ -406,14 +470,121 @@ pub(crate) fn autocovariance_sums(
     }
 }
 
+/// Autocovariance algorithm under the caller's explicit `fft` option
+/// (statsmodels `acf(fft=...)`): `fft = true` forces the FFT sums
+/// whenever the series fits the FFT cap (`n <= MAX_FFT_POINTS`),
+/// falling back to the direct sums only when the FFT cap excludes
+/// the series but the direct pair visits fit the budget (the sums
+/// are mathematically identical; only rounding differs); `fft =
+/// false` keeps the historical budget-driven selection (direct up
+/// to `MAX_AUTOCORRELATION_PAIR_VISITS`, FFT above it), so the
+/// default reproduces the pre-option behaviour exactly, including
+/// for over-budget series the FFT path serves.
+pub(crate) const fn autocovariance_path_for_fft(
+    operation: &'static str,
+    n: usize,
+    direct_work: u128,
+    fft: bool,
+) -> Result<AutocovariancePath, SeriesError> {
+    if fft && n <= MAX_FFT_POINTS {
+        return Ok(AutocovariancePath::Fft);
+    }
+    autocovariance_path(operation, n, direct_work)
+}
+
+/// statsmodels `acf(alpha=..., bartlett_confint=...)` confidence
+/// bands, centred on the ACF values: `(lower, upper)`, each aligned
+/// with `acf_values` (lag 0 first, same length).
+///
+/// With Bartlett's formula the lag-0 variance is `0` (band `[1, 1]`),
+/// lag 1 has variance `1/n`, and lag `k >= 2` has variance
+/// `(1 + 2 * sum_{j<k} rho_j^2) / n`. Without it every lag —
+/// including lag 0, replicating statsmodels' scalar-variance
+/// behaviour — has variance `1/n`. The half-width is
+/// `z_{1-alpha/2} / sqrt(var)`'s `Phi^{-1}(1 - alpha/2) * sqrt(var)`.
+pub(crate) fn acf_confint_bands(
+    acf_values: &[f64],
+    n: usize,
+    alpha: f64,
+    bartlett_confint: bool,
+) -> Result<(Vec<f64>, Vec<f64>), SeriesError> {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let n_f = n as f64;
+    let z = finite_checked(normal_ppf(1.0 - alpha / 2.0))?;
+    let mut lower = Vec::with_capacity(acf_values.len());
+    let mut upper = Vec::with_capacity(acf_values.len());
+    let mut cumulative_sq = 0.0_f64;
+    for (lag, &rho) in acf_values.iter().enumerate() {
+        let variance = if bartlett_confint && lag == 0 {
+            0.0
+        } else if bartlett_confint {
+            finite_checked((1.0 + 2.0 * cumulative_sq) / n_f)?
+        } else {
+            finite_checked(1.0 / n_f)?
+        };
+        let half_width = finite_checked(z * variance.sqrt())?;
+        lower.push(finite_checked(rho - half_width)?);
+        upper.push(finite_checked(rho + half_width)?);
+        if bartlett_confint && lag >= 1 {
+            cumulative_sq = finite_checked(cumulative_sq + rho * rho)?;
+        }
+    }
+    Ok((lower, upper))
+}
+
+/// statsmodels `pacf(alpha=...)` confidence bands, centred on the
+/// PACF values: `(lower, upper)`, each aligned with `pacf_values`.
+///
+/// Every lag `>= 1` has variance `1/n` (no Bartlett variant exists
+/// for PACF in statsmodels); the lag-0 band is `[1.0, 1.0]`
+/// (statsmodels pins `confint[0]` to the lag-0 value).
+pub(crate) fn pacf_confint_bands(
+    pacf_values: &[f64],
+    n: usize,
+    alpha: f64,
+) -> Result<(Vec<f64>, Vec<f64>), SeriesError> {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let n_f = n as f64;
+    let z = finite_checked(normal_ppf(1.0 - alpha / 2.0))?;
+    let half_width = finite_checked(z / n_f.sqrt())?;
+    let mut lower = Vec::with_capacity(pacf_values.len());
+    let mut upper = Vec::with_capacity(pacf_values.len());
+    for (lag, &value) in pacf_values.iter().enumerate() {
+        if lag == 0 {
+            lower.push(value);
+            upper.push(value);
+        } else {
+            lower.push(finite_checked(value - half_width)?);
+            upper.push(finite_checked(value + half_width)?);
+        }
+    }
+    Ok((lower, upper))
+}
+
 /// Sample autocorrelation function (ACF) at observation lags
-/// `0..=max_lag`, statsmodels `acf(x, nlags=max_lag, adjusted=False)`
-/// semantics: `rho_k = sum_t c_t c_{t+k} / sum_t c_t^2` over centred
-/// observations (the `fft=True` default computes the same quantity).
+/// `0..=max_lag` under the explicit statsmodels `acf` options:
+/// `adjusted = false` (the default) keeps every autocovariance
+/// denominator at `n`; `adjusted = true` divides lag `k` by `n - k`
+/// (lag 0 by `n`, so `rho_0` stays exactly `1.0`). `fft = true`
+/// forces the FFT autocovariance sums (see
+/// [`autocovariance_path_for_fft`]); `fft = false` keeps the
+/// historical budget-driven direct/FFT selection. `alpha = 0.0`
+/// (the default) returns just the ACF; a finite `0 < alpha < 1`
+/// appends the confidence bands as flat `[acf (lag+1), lower
+/// (lag+1), upper (lag+1)]` (centred on the ACF values, Bartlett or
+/// white-noise variance per `bartlett_confint` — see
+/// [`acf_confint_bands`]).
 ///
 /// Lags count observations, not milliseconds (see the crate docs).
-/// `max_lag = 0` returns `[1.0]` for any valid series, even a constant
-/// one; `max_lag >= 1` requires `max_lag < n` and a non-constant series
+/// `max_lag = 0` returns `[1.0]` (plus its length-1 bands when
+/// `alpha > 0`) for any valid series, even a constant one;
+/// `max_lag >= 1` requires `max_lag < n` and a non-constant series
 /// (statsmodels silently truncates oversized `nlags` and returns NaN
 /// for constant input — both are errors here).
 ///
@@ -427,23 +598,35 @@ pub(crate) fn compute_autocorrelation(
     timestamps_ms: &[i64],
     values: &[f64],
     max_lag: u32,
+    adjusted: bool,
+    fft: bool,
+    alpha: f64,
+    bartlett_confint: bool,
 ) -> Result<Vec<f64>, SeriesError> {
     validate_series(timestamps_ms, values)?;
+    let alpha = parse_confint_alpha(alpha)?;
     let lag = usize::try_from(max_lag).map_err(|_| SeriesError::ArithmeticOverflow)?;
-    if lag == 0 {
-        return Ok(vec![1.0]);
-    }
     let n = values.len();
+    if lag == 0 {
+        let mut output = vec![1.0];
+        if let Some(alpha) = alpha {
+            let (lower, upper) = acf_confint_bands(&output, n, alpha, bartlett_confint)?;
+            output.extend(lower);
+            output.extend(upper);
+        }
+        return Ok(output);
+    }
     if lag >= n {
         return Err(SeriesError::LagTooLarge {
             max_lag,
             max_allowed: i64::try_from(n - 1).map_err(|_| SeriesError::ArithmeticOverflow)?,
         });
     }
-    let path = autocovariance_path(
+    let path = autocovariance_path_for_fft(
         "autocorrelation_series",
         n,
         autocovariance_direct_work(n, lag, true),
+        fft,
     )?;
     let centred = centred_scaled_values(values)?;
     let sums = autocovariance_sums(&centred, lag, path)?;
@@ -456,48 +639,114 @@ pub(crate) fn compute_autocorrelation(
     }
     let mut output = Vec::with_capacity(lag + 1);
     output.push(1.0);
-    for &numerator in sums.iter().skip(1) {
-        output.push(finite_checked(numerator / denominator)?);
+    for (k, &numerator) in sums.iter().enumerate().skip(1) {
+        let rho = if adjusted {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "lag counts of an in-memory slice are far below 2^53, so f64 is exact here"
+            )]
+            let (n_f, k_f) = (n as f64, k as f64);
+            // (sum_k / (n-k)) / (sum_0 / n): each autocovariance at
+            // its own denominator, exactly as statsmodels forms it.
+            finite_checked((numerator / (n_f - k_f)) / (denominator / n_f))?
+        } else {
+            finite_checked(numerator / denominator)?
+        };
+        output.push(rho);
+    }
+    if let Some(alpha) = alpha {
+        let (lower, upper) = acf_confint_bands(&output, n, alpha, bartlett_confint)?;
+        output.extend(lower);
+        output.extend(upper);
     }
     Ok(output)
 }
 
 /// Partial autocorrelation function (PACF) at observation lags
-/// `0..=max_lag`, statsmodels' default `pacf(x, nlags=max_lag)`
-/// (`method="ywadjusted"`) semantics: the diagonal of the
-/// Levinson-Durbin recursion run on the *adjusted* (per-lag `n - k`
-/// denominator) autocovariances. Values match statsmodels'
-/// Yule-Walker solver, which solves the same Toeplitz systems.
+/// `0..=max_lag` under the explicit statsmodels `pacf(method=...)`
+/// options: `"ywadjusted"` (the default, also `""`) runs the
+/// Levinson-Durbin recursion on the *adjusted* (per-lag `n - k`
+/// denominator) autocovariances and matches statsmodels'
+/// Yule-Walker solver, which solves the same Toeplitz systems;
+/// `"ld"` routes through statsmodels' adjusted Levinson-Durbin —
+/// the same autocovariances and recursion, hence the same values
+/// to rounding; `"ols"` takes, per lag `k`, the coefficient on the
+/// `k`-th lag from the OLS regression of `x_t` on a constant and
+/// lags `1..=k` over its maximal sample `t = k..n-1`.
+/// `alpha = 0.0` (the default) returns just the PACF; a finite
+/// `0 < alpha < 1` appends the statsmodels `pacf(alpha=...)` bands
+/// as flat `[pacf (lag+1), lower (lag+1), upper (lag+1)]` (variance
+/// `1/n` at lags `>= 1`, degenerate `[1.0, 1.0]` at lag 0 — see
+/// [`pacf_confint_bands`]).
 ///
-/// `max_lag = 0` returns `[1.0]`; otherwise statsmodels' domain
-/// `max_lag <= n / 2` applies and is an error here when exceeded
-/// (statsmodels also coerces `nlags=0` to 1 lag — this contract does
-/// not). A constant series is a `ZeroVariance` error for `max_lag >= 1`.
+/// `max_lag = 0` returns `[1.0]` (plus its length-1 bands when
+/// `alpha > 0`); otherwise statsmodels' domain `max_lag <= n / 2`
+/// applies and is an error here when exceeded (statsmodels also
+/// coerces `nlags=0` to 1 lag — this contract does not). A constant
+/// series is a `ZeroVariance` error for `max_lag >= 1` under every
+/// method. The `"ols"` method additionally requires at least as
+/// many regression rows as parameters at the largest lag
+/// (`n - max_lag >= max_lag + 1`); statsmodels' SVD solve returns a
+/// minimum-norm coefficient below that, which this contract reports
+/// as `InsufficientObservations` instead.
 ///
-/// Work: the adjusted autocovariances follow the ACF path selection
-/// (direct up to `MAX_AUTOCORRELATION_PAIR_VISITS` pair visits, FFT
-/// `O(n log n)` above it for `n <= MAX_FFT_POINTS`, `TooMuchWork`
-/// otherwise), and the Levinson-Durbin recursion itself is budgeted
-/// at `MAX_PACF_LEVINSON_VISITS` (`max_lag * (max_lag - 1)` visits)
+/// Work: for `"ywadjusted"`/`"ld"` the adjusted autocovariances
+/// follow the ACF path selection (direct up to
+/// `MAX_AUTOCORRELATION_PAIR_VISITS` pair visits, FFT `O(n log n)`
+/// above it for `n <= MAX_FFT_POINTS`, `TooMuchWork` otherwise),
+/// and the Levinson-Durbin recursion itself is budgeted at
+/// `MAX_PACF_LEVINSON_VISITS` (`max_lag * (max_lag - 1)` visits)
 /// before any autocovariance is computed — the recursion is
 /// inherently quadratic in `max_lag` even with FFT autocovariances.
+/// For `"ols"` each lag's QR fit is budgeted by total work
+/// `sum_k (n-k)(k+1)^2 <= MAX_QR_WORK` and per-lag design entries
+/// `<= MAX_DESIGN_ENTRIES`, both checked before any design is
+/// allocated.
 pub(crate) fn compute_partial_autocorrelation(
     timestamps_ms: &[i64],
     values: &[f64],
     max_lag: u32,
+    method: &str,
+    alpha: f64,
 ) -> Result<Vec<f64>, SeriesError> {
     validate_series(timestamps_ms, values)?;
+    let method = parse_pacf_method(method)?;
+    let alpha = parse_confint_alpha(alpha)?;
     let lag = usize::try_from(max_lag).map_err(|_| SeriesError::ArithmeticOverflow)?;
-    if lag == 0 {
-        return Ok(vec![1.0]);
-    }
     let n = values.len();
+    if lag == 0 {
+        let mut output = vec![1.0];
+        if let Some(alpha) = alpha {
+            let (lower, upper) = pacf_confint_bands(&output, n, alpha)?;
+            output.extend(lower);
+            output.extend(upper);
+        }
+        return Ok(output);
+    }
     if lag > n / 2 {
         return Err(SeriesError::LagTooLarge {
             max_lag,
             max_allowed: i64::try_from(n / 2).map_err(|_| SeriesError::ArithmeticOverflow)?,
         });
     }
+    let mut output = match method {
+        PacfMethod::YwAdjusted | PacfMethod::Ld => pacf_levinson_values(values, lag)?,
+        PacfMethod::Ols => pacf_ols_values(values, lag)?,
+    };
+    if let Some(alpha) = alpha {
+        let (lower, upper) = pacf_confint_bands(&output, n, alpha)?;
+        output.extend(lower);
+        output.extend(upper);
+    }
+    Ok(output)
+}
+
+/// Levinson-Durbin PACF values on the adjusted autocovariances
+/// (statsmodels `"ywadjusted"` and `"ld"`; see
+/// [`compute_partial_autocorrelation`]). Callers have already
+/// checked `1 <= lag <= n / 2`.
+fn pacf_levinson_values(values: &[f64], lag: usize) -> Result<Vec<f64>, SeriesError> {
+    let n = values.len();
     // Levinson-Durbin coefficient visits: the numerator and update
     // loops together visit `2 * sum_{k=2..lag} (k-1) = lag * (lag - 1)`
     // coefficients (computed in `u128` so the product cannot wrap).
@@ -567,6 +816,71 @@ pub(crate) fn compute_partial_autocorrelation(
         coefficients = next;
         sigma = finite_checked(sigma * (1.0 - phi_kk * phi_kk))?;
         pacf.push(phi_kk);
+    }
+    Ok(pacf)
+}
+
+/// OLS PACF values (statsmodels `pacf(method="ols")`, efficient
+/// variant): for each lag `k = 1..=lag`, regress `x_t` on
+/// `[1, x_{t-1}, ..., x_{t-k}]` over `t = k..n-1` (the maximal
+/// sample per lag, constant re-estimated each time) and take the
+/// coefficient on the last lag. Callers have already checked
+/// `1 <= lag <= n / 2`; a constant series is `ZeroVariance`, and a
+/// largest-lag regression with fewer rows than parameters is
+/// `InsufficientObservations` (see the entry-point docs).
+fn pacf_ols_values(values: &[f64], lag: usize) -> Result<Vec<f64>, SeriesError> {
+    let n = values.len();
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality: a series is constant iff min and max are the identical value; an epsilon margin would misclassify near-constant series"
+    )]
+    if min_value(values)? == max_value(values)? {
+        return Err(SeriesError::ZeroVariance);
+    }
+    // Rows/params of the largest-lag regression bound the domain:
+    // every smaller lag has more rows and fewer parameters.
+    let largest_rows = n - lag;
+    let largest_params = lag + 1;
+    if largest_rows < largest_params {
+        return Err(SeriesError::InsufficientObservations {
+            observations: largest_rows,
+            parameters: largest_params,
+        });
+    }
+    // Total QR work and per-lag design size, in u128 from shape
+    // counts alone, checked before any design is allocated.
+    let mut total_work: u128 = 0;
+    for k in 1..=lag {
+        let rows = (n - k) as u128;
+        let params = (k + 1) as u128;
+        total_work += rows * params * params;
+        let entries = rows * params;
+        if entries > MAX_DESIGN_ENTRIES as u128 {
+            return Err(SeriesError::DesignTooLarge {
+                entries,
+                limit: MAX_DESIGN_ENTRIES,
+            });
+        }
+    }
+    checked_work("partial_autocorrelation_series", total_work, MAX_QR_WORK)?;
+    let mut pacf = Vec::with_capacity(lag + 1);
+    pacf.push(1.0);
+    for k in 1..=lag {
+        let rows = n - k;
+        let params = k + 1;
+        let stride = params + 1;
+        let mut augmented = vec![0.0_f64; rows * stride];
+        for (row_index, t) in (k..n).enumerate() {
+            let base = row_index * stride;
+            augmented[base] = 1.0;
+            for j in 1..=k {
+                augmented[base + j] = finite_checked(values[t - j])?;
+            }
+            augmented[base + params] = finite_checked(values[t])?;
+        }
+        let (beta, _, _) = least_squares_qr(&mut augmented, rows, params, false)?;
+        let last = *beta.last().ok_or(SeriesError::ArithmeticOverflow)?;
+        pacf.push(finite_checked(last)?);
     }
     Ok(pacf)
 }

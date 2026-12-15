@@ -623,7 +623,12 @@ trait SweepApi {
         max_gap_ms: i64,
         kind: &str,
     ) -> Result<Vec<f64>, String>;
-    fn descriptive_stats_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String>;
+    fn descriptive_stats_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        ddof: u32,
+        bias_corrected: bool,
+    ) -> Result<Vec<f64>, String>;
     fn rolling_std_series(
         timestamps_ms: &[i64],
         values: &[f64],
@@ -633,11 +638,17 @@ trait SweepApi {
         timestamps_ms: &[i64],
         values: &[f64],
         max_lag: u32,
+        adjusted: bool,
+        fft: bool,
+        alpha: f64,
+        bartlett_confint: bool,
     ) -> Result<Vec<f64>, String>;
     fn partial_autocorrelation_series(
         timestamps_ms: &[i64],
         values: &[f64],
         max_lag: u32,
+        method: &str,
+        alpha: f64,
     ) -> Result<Vec<f64>, String>;
     fn augmented_dickey_fuller_series(
         timestamps_ms: &[i64],
@@ -934,9 +945,14 @@ impl SweepApi for NativeSweep {
         .map_err(|error| error.boundary_message())
     }
 
-    fn descriptive_stats_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String> {
-        let stats =
-            compute_descriptive_stats(timestamps_ms, values).map_err(|e| e.boundary_message())?;
+    fn descriptive_stats_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        ddof: u32,
+        bias_corrected: bool,
+    ) -> Result<Vec<f64>, String> {
+        let stats = compute_descriptive_stats(timestamps_ms, values, ddof, bias_corrected)
+            .map_err(|e| e.boundary_message())?;
         Ok(vec![
             f64_of_usize(stats.count),
             stats.sum,
@@ -962,17 +978,31 @@ impl SweepApi for NativeSweep {
         timestamps_ms: &[i64],
         values: &[f64],
         max_lag: u32,
+        adjusted: bool,
+        fft: bool,
+        alpha: f64,
+        bartlett_confint: bool,
     ) -> Result<Vec<f64>, String> {
-        compute_autocorrelation(timestamps_ms, values, max_lag)
-            .map_err(|error| error.boundary_message())
+        compute_autocorrelation(
+            timestamps_ms,
+            values,
+            max_lag,
+            adjusted,
+            fft,
+            alpha,
+            bartlett_confint,
+        )
+        .map_err(|error| error.boundary_message())
     }
 
     fn partial_autocorrelation_series(
         timestamps_ms: &[i64],
         values: &[f64],
         max_lag: u32,
+        method: &str,
+        alpha: f64,
     ) -> Result<Vec<f64>, String> {
-        compute_partial_autocorrelation(timestamps_ms, values, max_lag)
+        compute_partial_autocorrelation(timestamps_ms, values, max_lag, method, alpha)
             .map_err(|error| error.boundary_message())
     }
 
@@ -1430,8 +1460,14 @@ impl SweepApi for ExportedSweep {
         .map_err(js_error_to_string)
     }
 
-    fn descriptive_stats_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<f64>, String> {
-        super::descriptive_stats_series(timestamps_ms, values).map_err(js_error_to_string)
+    fn descriptive_stats_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        ddof: u32,
+        bias_corrected: bool,
+    ) -> Result<Vec<f64>, String> {
+        super::descriptive_stats_series(timestamps_ms, values, ddof, bias_corrected)
+            .map_err(js_error_to_string)
     }
 
     fn rolling_std_series(
@@ -1446,16 +1482,31 @@ impl SweepApi for ExportedSweep {
         timestamps_ms: &[i64],
         values: &[f64],
         max_lag: u32,
+        adjusted: bool,
+        fft: bool,
+        alpha: f64,
+        bartlett_confint: bool,
     ) -> Result<Vec<f64>, String> {
-        super::autocorrelation_series(timestamps_ms, values, max_lag).map_err(js_error_to_string)
+        super::autocorrelation_series(
+            timestamps_ms,
+            values,
+            max_lag,
+            adjusted,
+            fft,
+            alpha,
+            bartlett_confint,
+        )
+        .map_err(js_error_to_string)
     }
 
     fn partial_autocorrelation_series(
         timestamps_ms: &[i64],
         values: &[f64],
         max_lag: u32,
+        method: &str,
+        alpha: f64,
     ) -> Result<Vec<f64>, String> {
-        super::partial_autocorrelation_series(timestamps_ms, values, max_lag)
+        super::partial_autocorrelation_series(timestamps_ms, values, max_lag, method, alpha)
             .map_err(js_error_to_string)
     }
 
@@ -2764,7 +2815,7 @@ fn sweep_descriptive_stats<A: SweepApi>(
             coverage,
             export,
             &context,
-            A::descriptive_stats_series(&case.timestamps, &case.values),
+            A::descriptive_stats_series(&case.timestamps, &case.values, 0, false),
             Some(8),
         );
         if let Some(stats) = output {
@@ -2800,7 +2851,15 @@ fn sweep_autocorrelation<A: SweepApi>(
             coverage,
             export,
             &context,
-            A::autocorrelation_series(&case.timestamps, &case.values, max_lag),
+            A::autocorrelation_series(
+                &case.timestamps,
+                &case.values,
+                max_lag,
+                false,
+                false,
+                0.0,
+                true,
+            ),
             Some(lag_len128(max_lag)),
         );
         if let Some(values) = output {
@@ -2839,7 +2898,13 @@ fn sweep_partial_autocorrelation<A: SweepApi>(
             coverage,
             export,
             &context,
-            A::partial_autocorrelation_series(&case.timestamps, &case.values, max_lag),
+            A::partial_autocorrelation_series(
+                &case.timestamps,
+                &case.values,
+                max_lag,
+                "ywadjusted",
+                0.0,
+            ),
             Some(lag_len128(max_lag)),
         );
         if let Some(values) = output {

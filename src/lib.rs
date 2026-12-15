@@ -20,7 +20,14 @@
 //! `ewma_std_series`; contract §10.7) add observation-count
 //! trailing/centred/forward windows and exponentially-weighted
 //! mean/std over the validated series; the trailing time windows
-//! stay the default, unchanged.
+//! stay the default, unchanged. The sample/bias-corrected
+//! statistics, ACF/PACF variant, and confidence-band options
+//! (`descriptive_stats_series` `ddof`/`bias_corrected`,
+//! `autocorrelation_series`
+//! `adjusted`/`fft`/`alpha`/`bartlett_confint`,
+//! `partial_autocorrelation_series` `method`/`alpha`; contract
+//! §10.8) are explicit options whose defaults reproduce the
+//! pre-option outputs.
 //!
 //! A small, typed `#[wasm_bindgen]` surface over flat, JS-friendly inputs,
 //! with private internal types and `Result` (never a panic/abort) at the
@@ -171,8 +178,9 @@
 //! (no ADF `autolag`); no damped trend, transforms, internal
 //! scaling, exogenous regressors, prediction intervals, or
 //! SARIMA/state-space/VAR/ETS fitting. Library options are fixed to
-//! the documented values in `docs/data-contract.md` (§§10–11), not
-//! exposed as menus; known deviations from SciPy/statsmodels/
+//! the documented values in `docs/data-contract.md` (§§10–11), or
+//! exposed as the explicit documented options there (the §10.5–
+//! §10.8 opt-ins), not as open menus; known deviations from SciPy/statsmodels/
 //! scikit-learn/pandas are tabulated there (summary in
 //! `docs/api-reference.md` §6).
 //!

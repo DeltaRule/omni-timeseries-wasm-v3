@@ -68,7 +68,7 @@ fn boundary_errors_carry_stable_codes() {
         duplicate.starts_with("[DUPLICATE_TIMESTAMP] duplicate timestamp 1000"),
         "unexpected duplicate-timestamp error: {duplicate}"
     );
-    let constant = descriptive_stats_series(&[0, 1_000, 2_000], &[5.0, 5.0, 5.0])
+    let constant = descriptive_stats_series(&[0, 1_000, 2_000], &[5.0, 5.0, 5.0], 0, false)
         .unwrap_err()
         .as_string()
         .unwrap_or_else(|| panic!("error should be a message"));
@@ -285,7 +285,7 @@ fn analytics_exports_end_to_end() {
     let values: Vec<f64> = (1..=10).map(f64::from).collect();
     // [count, sum, min, max, mean, std, skew, kurtosis_excess];
     // for 1..=10 skew is 0 by symmetry.
-    let stats = descriptive_stats_series(&timestamps, &values)
+    let stats = descriptive_stats_series(&timestamps, &values, 0, false)
         .unwrap_or_else(|err| panic!("descriptive stats failed: {err:?}"));
     assert_eq!(&stats[..5], &[10.0, 55.0, 1.0, 10.0, 5.5]);
     assert!(stats[5].is_finite() && stats[6].abs() < 1e-12 && stats[7].is_finite());
@@ -293,13 +293,40 @@ fn analytics_exports_end_to_end() {
         rolling_std_series(&timestamps[..4], &values[..4], 2_000),
         Ok(vec![0.0, 0.5, 0.5, 0.5])
     );
-    let acf = autocorrelation_series(&timestamps, &values, 2)
+    let acf = autocorrelation_series(&timestamps, &values, 2, false, false, 0.0, true)
         .unwrap_or_else(|err| panic!("acf failed: {err:?}"));
     assert_eq!(acf[0], 1.0);
     assert!((acf[1] - 0.7).abs() < 1e-12);
-    let pacf = partial_autocorrelation_series(&timestamps, &values, 1)
+    let pacf = partial_autocorrelation_series(&timestamps, &values, 1, "ywadjusted", 0.0)
         .unwrap_or_else(|err| panic!("pacf failed: {err:?}"));
     assert!((pacf[1] - 0.777_777_777_777_777_8).abs() < 1e-12);
+    // Explicit option variants at the boundary: sample/bias-free
+    // moments, adjusted/FFT ACF with Bartlett bands, and the PACF
+    // "ld"/"ols" methods with bands (flat length triples).
+    let sample_stats = descriptive_stats_series(&timestamps, &values, 1, true)
+        .unwrap_or_else(|err| panic!("sample stats failed: {err:?}"));
+    assert!((sample_stats[5] - 3.027_650_354_097_491_7).abs() < 1e-12);
+    assert!(sample_stats[6].abs() < 1e-12 && (sample_stats[7] + 1.2).abs() < 1e-12);
+    let acf_banded = autocorrelation_series(&timestamps, &values, 2, true, true, 0.05, true)
+        .unwrap_or_else(|err| panic!("acf banded failed: {err:?}"));
+    assert_eq!(acf_banded.len(), 9);
+    assert_eq!(acf_banded[0], 1.0);
+    assert_eq!(acf_banded[3], 1.0);
+    assert_eq!(acf_banded[6], 1.0);
+    assert!((acf_banded[1] - 0.777_777_777_777_777_8).abs() < 1e-12);
+    let pacf_ols = partial_autocorrelation_series(
+        &timestamps[..8],
+        &[2.0, 8.0, 0.0, 4.0, 1.0, 9.0, 9.0, 0.0],
+        2,
+        "ols",
+        0.05,
+    )
+    .unwrap_or_else(|err| panic!("pacf ols failed: {err:?}"));
+    assert_eq!(pacf_ols.len(), 9);
+    assert!((pacf_ols[1] + 0.395_312_5).abs() < 1e-12);
+    let pacf_ld = partial_autocorrelation_series(&timestamps, &values, 2, "ld", 0.0)
+        .unwrap_or_else(|err| panic!("pacf ld failed: {err:?}"));
+    assert!((pacf_ld[1] - 0.777_777_777_777_777_8).abs() < 1e-12);
     // (1..=10 is an arithmetic progression: a perfect ADF fit, so
     // use a zig-zag series here instead.)
     let adf_values = [2.0, 3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0];
@@ -328,11 +355,11 @@ fn analytics_errors_are_returned_not_panics() {
     let values: Vec<f64> = (1..=10).map(f64::from).collect();
     let constant = [5.0_f64; 10];
     for error in [
-        descriptive_stats_series(&timestamps, &constant).unwrap_err(),
+        descriptive_stats_series(&timestamps, &constant, 0, false).unwrap_err(),
         rolling_std_series(&timestamps, &values, 0).unwrap_err(),
-        autocorrelation_series(&timestamps, &values, 10).unwrap_err(),
-        autocorrelation_series(&timestamps, &constant, 1).unwrap_err(),
-        partial_autocorrelation_series(&timestamps, &values, 6).unwrap_err(),
+        autocorrelation_series(&timestamps, &values, 10, false, false, 0.0, true).unwrap_err(),
+        autocorrelation_series(&timestamps, &constant, 1, false, false, 0.0, true).unwrap_err(),
+        partial_autocorrelation_series(&timestamps, &values, 6, "ywadjusted", 0.0).unwrap_err(),
         augmented_dickey_fuller_series(&timestamps, &values, 0, "C").unwrap_err(),
         augmented_dickey_fuller_series(&timestamps, &values, 4, "c").unwrap_err(),
         seasonal_decompose_series(&timestamps, &values, 6, "additive").unwrap_err(),
@@ -347,7 +374,7 @@ fn analytics_errors_are_returned_not_panics() {
     with_zero[3] = 0.0;
     assert!(seasonal_decompose_series(&timestamps, &with_zero, 2, "multiplicative").is_err());
     assert_eq!(
-        autocorrelation_series(&timestamps, &values, 0),
+        autocorrelation_series(&timestamps, &values, 0, false, false, 0.0, true),
         Ok(vec![1.0])
     );
 }
@@ -650,11 +677,17 @@ fn scale_timing_report() {
     // autocovariance path runs (PACF also fits Levinson).
     report(
         "autocorrelation_series n=100000 lag=1000 (FFT path)",
-        || compute_autocorrelation(&timestamps, &values, 1_000).map(|r| r.len()),
+        || {
+            compute_autocorrelation(&timestamps, &values, 1_000, false, false, 0.0, true)
+                .map(|r| r.len())
+        },
     );
     report(
         "partial_autocorrelation_series n=100000 lag=1000 (FFT path)",
-        || compute_partial_autocorrelation(&timestamps, &values, 1_000).map(|r| r.len()),
+        || {
+            compute_partial_autocorrelation(&timestamps, &values, 1_000, "ywadjusted", 0.0)
+                .map(|r| r.len())
+        },
     );
     // Seasonal trend filter near its visit budget.
     let (timestamps, values) = series(20_000);

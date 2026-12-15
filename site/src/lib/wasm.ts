@@ -51,6 +51,8 @@ export interface TimeSeriesWasm {
   descriptive_stats_series(
     timestampsMs: Timestamps,
     values: Values,
+    ddof: number,
+    biasCorrected: boolean,
   ): Float64Array;
   rolling_std_series(
     timestampsMs: Timestamps,
@@ -61,11 +63,17 @@ export interface TimeSeriesWasm {
     timestampsMs: Timestamps,
     values: Values,
     maxLag: number,
+    adjusted: boolean,
+    fft: boolean,
+    alpha: number,
+    bartlettConfint: boolean,
   ): Float64Array;
   partial_autocorrelation_series(
     timestampsMs: Timestamps,
     values: Values,
     maxLag: number,
+    method: string,
+    alpha: number,
   ): Float64Array;
   augmented_dickey_fuller_series(
     timestampsMs: Timestamps,
