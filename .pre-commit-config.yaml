@@ -6,9 +6,10 @@
 # `pre-commit install` (see "Pre-commit (local only)" in README.md).
 #
 # Fast hooks (stage `pre-commit`, the default on every commit) are quick
-# format/lint/unit-test checks (Rust, Python, and JavaScript
-# syntax/demo tests). Slow hooks (stage `pre-push`) run the
-# WASM test, the release-artefact check (release nodejs/web builds, the
+# format/lint/unit-test checks (Rust fmt/clippy/test and rustdoc with
+# warnings denied, Python, and JavaScript syntax/demo tests). Slow
+# hooks (stage `pre-push`) run the WASM test, the release-artefact check
+# (release nodejs/web builds, the
 # Node example, measured .wasm size/SHA-256 vs README.md/DOCKER.md),
 # the Python verification suite, and the dependency-vulnerability
 # audits (cargo-audit over Cargo.lock, pip-audit over
@@ -64,9 +65,26 @@ repos:
         stages: [pre-commit]
         files: ^(src/|tests/|benches/|examples/|build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
 
+      # The `-D clippy::<lint>` flags after the base `--all-targets -D warnings`
+      # are the named pedantic/nursery subset this hook denies for the
+      # non-test library only: test code (the #[cfg(test)] modules in
+      # src/lib.rs and the golden/boundary-sweep modules) is allowed these
+      # lints crate-wide under cfg(test) at the top of src/lib.rs, so the
+      # `--all-targets` run stays green without churning test code. Deliberate
+      # exceptions inside the subset carry #[allow(..., reason = "...")] at
+      # the site (exact float comparisons, cohesive >100-line functions, the
+      # Numerical Recipes gamma transcription, boundary/map_err pass-by-value,
+      # and per-site cast precision losses far below 2^53).
+      # clippy::suboptimal_flops (mul_add/FMA) is deliberately NOT in the
+      # subset: a fused multiply-add changes rounding versus the separate
+      # multiply/add the Python golden references compute, and
+      # wasm32-unknown-unknown has no hardware FMA, so f64::mul_add would
+      # fall back to a slower software implementation there. A full
+      # `-W clippy::pedantic -W clippy::nursery` probe on the non-test lib
+      # now reports only that lint.
       - id: cargo-clippy
-        name: cargo clippy --locked --all-targets -- -D warnings
-        entry: cargo clippy --locked --all-targets -- -D warnings
+        name: cargo clippy --locked --all-targets -- -D warnings (+ named pedantic/nursery subset, non-test lib)
+        entry: cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal
         language: system
         pass_filenames: false
         stages: [pre-commit]
@@ -75,6 +93,20 @@ repos:
       - id: cargo-test
         name: cargo test --locked (native)
         entry: cargo test --locked
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^(src/|tests/|benches/|examples/|build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
+
+      # Fast rustdoc hook: the documented command with warnings denied, so a
+      # broken intra-doc link or malformed doc comment fails the commit
+      # instead of passing silently until someone builds docs by hand. The
+      # `bash -c` wrapper only exists to set RUSTDOCFLAGS for the one
+      # command (pre-commit's `language: system` entries run without a
+      # shell); the command inside is exactly the documented one.
+      - id: cargo-doc
+        name: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+        entry: bash -c 'RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps'
         language: system
         pass_filenames: false
         stages: [pre-commit]

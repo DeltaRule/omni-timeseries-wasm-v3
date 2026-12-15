@@ -2,7 +2,7 @@
 
 These tests need no network, Docker daemon, or installed pre-commit:
 they assert that ``.pre-commit-config.yaml`` runs the documented fast
-checks (cargo fmt/clippy/test, trailing-whitespace/end-of-file, Ruff
+checks (cargo fmt/clippy/test/doc, trailing-whitespace/end-of-file, Ruff
 lint/format, and the JavaScript syntax/demo-test hook) by default,
 keeps the slow WASM/Python checks and
 the dependency-vulnerability audits (cargo-audit/pip-audit over the
@@ -42,7 +42,7 @@ def hook_stages(hook_id: str) -> list[str]:
     return [] if match is None else [s.strip() for s in match.group(1).split(",")]
 
 
-FAST_LOCAL_HOOKS = ["cargo-fmt", "cargo-clippy", "cargo-test"]
+FAST_LOCAL_HOOKS = ["cargo-fmt", "cargo-clippy", "cargo-test", "cargo-doc"]
 FAST_JAVASCRIPT_HOOKS = ["node-check-demo-test"]
 SLOW_HOOKS = [
     "wasm-pack-test",
@@ -88,7 +88,32 @@ def test_fast_hooks_cover_rust_python_and_whitespace():
     assert "name: cargo clippy --locked --all-targets -- -D warnings" in hook_block(
         "cargo-clippy"
     )
+    # The clippy hook additionally denies the named pedantic/nursery subset
+    # for the non-test lib (the cfg(test) crate allow in src/lib.rs keeps
+    # the --all-targets run green for test code). The subset's deliberate
+    # non-member (mul_add/FMA via suboptimal_flops) is documented in the
+    # config comment directly above the hook.
+    clippy_block = hook_block("cargo-clippy")
+    for lint in [
+        "clippy::manual_midpoint",
+        "clippy::redundant_clone",
+        "clippy::redundant_closure",
+        "clippy::redundant_closure_for_method_calls",
+        "clippy::cast_lossless",
+        "clippy::cast_precision_loss",
+        "clippy::doc_markdown",
+        "clippy::missing_errors_doc",
+        "clippy::float_cmp",
+    ]:
+        assert f"-D {lint}" in clippy_block, lint
+    assert "suboptimal_flops" in CONFIG
+    assert "-D clippy::suboptimal_flops" not in clippy_block
     assert "entry: cargo test --locked\n" in hook_block("cargo-test")
+    # The fast rustdoc hook runs the documented command with warnings
+    # denied, in the pre-commit stage like the other cargo hooks.
+    assert 'RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps' in hook_block(
+        "cargo-doc"
+    )
     assert "name: cargo test --locked (native)" in hook_block("cargo-test")
     # The JavaScript hook delegates to the Node >= 20 stdlib wrapper,
     # which checks each file and then runs the demo pure-logic suite.
@@ -178,7 +203,12 @@ def test_readme_documents_install_and_the_fast_slow_split():
     # The pre-commit table documents the same --locked cargo commands
     # as the rest of the README/quickstart.
     assert "cargo clippy --locked --all-targets -- -D warnings" in README
+    assert "-D clippy::manual_midpoint" in README
     assert "cargo test --locked" in README
+    # The documented rustdoc command carries -D warnings and matches the
+    # fast cargo-doc hook.
+    assert 'RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps' in README
+    assert "cargo-doc" in README
     # ... and the slow stage's release gate.
     assert "release-artefact-check" in README
     assert "verification/check_release_artefact.py" in README
