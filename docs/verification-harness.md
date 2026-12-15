@@ -91,15 +91,18 @@ noise: `pyproject.toml`'s `[tool.pytest.ini_options]` sets
 Python suite errors the test that produced it. The sole exceptions
 are message-specific `ConvergenceWarning` ignores for statsmodels'
 optimisers (`Optimization failed to converge` from
-`ExponentialSmoothing`/MLE fits, `Feasible GLS failed to converge`
-from ARIMA), scoped at those fit sites in both harness files and
-mirrored in the pytest config: the fits are judged by asserting
-their fitted values/forecast bounds directly, so an optimiser stop
-short of strict convergence that still lands within tolerance is
-tolerable, whereas deprecation, specification and estimation
-warnings must surface. On the pinned stack these fits emit no
-warnings at all (verified for both forecast series); the scoped
-ignores cover an optimiser tolerance stop across BLAS builds. The
+`ExponentialSmoothing` fits, `Maximum Likelihood optimization
+failed to converge. Check mle_retvals` from ARIMA's default
+statespace MLE, and `Feasible GLS failed to converge` from
+ARIMA's GLS estimator), scoped at those fit sites in both harness
+files and mirrored (as a union) in the pytest config: the fits are
+judged by asserting their fitted values/forecast bounds directly,
+so an optimiser stop short of strict convergence that still lands
+within tolerance is tolerable, whereas deprecation, specification
+and estimation warnings must surface. On the pinned stack these
+fits emit no warnings at all (verified for both forecast series); the
+scoped ignores cover an optimiser tolerance stop across BLAS
+builds. The
 generator is a standalone script with no pytest filter, so it
 carries the same scoped filter at its smoother fit and prints
 everything else to stderr.

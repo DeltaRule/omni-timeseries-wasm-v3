@@ -34,5 +34,6 @@ select = ["E4", "E7", "E9", "F"]
 filterwarnings = [
     "error",
     "ignore:Optimization failed to converge:statsmodels.tools.sm_exceptions.ConvergenceWarning",
+    "ignore:Maximum Likelihood optimization failed to converge:statsmodels.tools.sm_exceptions.ConvergenceWarning",
     "ignore:Feasible GLS failed to converge:statsmodels.tools.sm_exceptions.ConvergenceWarning",
 ]
