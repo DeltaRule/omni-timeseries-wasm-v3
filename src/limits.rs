@@ -39,15 +39,27 @@ pub(crate) const MAX_FFT_POINTS: usize = 1_000_000;
 /// Bluestein FFT path takes over.
 pub(crate) const FFT_DIRECT_MAX_POINTS: usize = 1_024;
 
-/// Upper bound on total trailing-rolling window samples visited by
-/// one `rolling_mean_series`, `rolling_std_series`, or
-/// `rolling_features_series` call, i.e. the sum over anchors of the
-/// trailing-window sizes (`sum_i window_size_i`). The per-window
-/// statistics are recomputed from each window's own samples (no
-/// sliding subtraction), so this sum is the call's dominant work
-/// term; it is computed with an `O(n)` two-pointer scan and checked
+/// Upper bound on total rolling-window samples visited by one
+/// trailing-time rolling call (`rolling_mean_series`,
+/// `rolling_std_series`, `rolling_features_series`: sum over anchors
+/// of the trailing `(t-window_ms, t]` window sizes) or one
+/// count-based window call (`rolling_mean_window_series`,
+/// `rolling_std_window_series`, `rolling_features_window_series`:
+/// sum over *emitted* anchors of the clipped count-window sizes).
+/// The per-window statistics are recomputed from each window's own
+/// samples (no sliding subtraction), so this sum is the call's
+/// dominant work term; it is computed with an `O(n)` scan and checked
 /// (`TooMuchWork`) *before* any window statistic is evaluated.
 pub(crate) const MAX_ROLLING_WINDOW_SAMPLES: usize = 16_000_000;
+
+/// Upper bound on weighted pair visits by one `ewma_std_series`
+/// call, i.e. `n * (n + 1)`: the direct weighted mean/variance at
+/// sample `t` visits the `t + 1` samples up to `t`, in two passes
+/// (mean, then centred squares), so the total is
+/// `2 * sum_t (t + 1) = n * (n + 1)`. The EWMA mean is a linear
+/// recurrence and needs no budget. Checked (`TooMuchWork`) before
+/// any weighted statistic is evaluated.
+pub(crate) const MAX_EWMA_STD_VISITS: usize = 16_000_000;
 
 /// Upper bound on pairwise point visits by one `mutual_info`
 /// feature-selection call, i.e. `n_features * rows * rows`. The Kraskov

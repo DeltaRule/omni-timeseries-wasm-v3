@@ -49,7 +49,7 @@ per-function regions the LCOV record does not.
   parity tests and the deterministic boundary sweep.
 - Counted lines: every LCOV `DA` line of every production module
   (`src/lib.rs` plus `src/calendar.rs`, `src/error.rs`, `src/features.rs`, `src/ffi.rs`,
-  `src/forecast.rs`, `src/limits.rs`, `src/missing.rs`, `src/multiseries.rs`, `src/resampling.rs`,
+  `src/forecast.rs`, `src/limits.rs`, `src/missing.rs`, `src/multiseries.rs`, `src/resampling.rs`, `src/rolling.rs`,
   `src/special_functions.rs`, `src/stats.rs`, `src/validation.rs`).
   Within a file, non-test lines are those before its first
   `#[cfg(test)]` module declaration (`src/lib.rs` is the only
@@ -92,6 +92,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (multi-series increment) | 4420 / 4489 | 98.46% | 69 |
 | Recorded baseline (missing-data increment) | 4922 / 4995 | 98.54% | 73 |
 | Recorded baseline (missing-data precedence fix) | 4923 / 4996 | 98.54% | 73 |
+| Recorded baseline (count-window/EWMA rolling increment) | 5288 / 5364 | 98.58% | 76 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -103,10 +104,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (multi-series increment) | 4872 / 5257 | 92.68% | 385 |
 | Recorded baseline (missing-data increment) | 5422 / 5866 | 92.43% | 444 |
 | Recorded baseline (missing-data precedence fix; regions unchanged) | 5422 / 5866 | 92.43% | 444 |
+| Recorded baseline (count-window/EWMA rolling increment) | 5816 / 6286 | 92.52% | 470 |
 
-Whole production files at the current (missing-data
-precedence-fix) baseline: 5751 / 5873 lines (97.92%; whole-file
-regions 7006 / 7499, 93.43%). The earlier totals in the run tables above
+Whole production files at the current (count-window/EWMA
+rolling) baseline: 6116 / 6241 lines (98.0%; whole-file
+regions 7400 / 7919, 93.45%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -153,7 +155,24 @@ line homes, columns unchanged). No line or region changed coverage
 status; the only whole-file growth is the new precedence and
 finite-linear-equivalence tests.
 
-## Remaining uncovered non-test lines (73 lines, baseline ranges)
+### Count-window/EWMA rolling re-record
+
+Adding `src/rolling.rs` (count-window trailing/centred/forward
+mean/std/feature rows and EWMA mean/std, §10.7), its five `src/ffi.rs`
+wrappers, the admission of the new error variants in
+`src/error.rs`, and the kind/mode parsing in `src/validation.rs`
+grew the non-test total by 368 lines (4996 → 5364; covered
+4923 → 5288) and 420 regions (5866 → 6286; covered 5422 → 5816).
+The only newly uncovered lines are the three defensive EWMA-std
+guards in `src/rolling.rs` triaged below (73 → 76 uncovered
+lines; 444 → 470 uncovered regions, the 26 new ones in
+`src/rolling.rs`). Every previously triaged span in
+`src/error.rs` (+45), `src/validation.rs` (+107), and `src/ffi.rs`
+(+4 before the new wrappers, +167 after them) reappears exactly
+once at its shifted home with columns unchanged; no previously
+triaged line or region changed coverage status.
+
+## Remaining uncovered non-test lines (76 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
 once, rendered as `source:start` / `source:start-end`. Categories:
@@ -167,19 +186,19 @@ or panic).
 
 | Lines | Code | Why it stays uncovered |
 | --- | --- | --- |
-| src/error.rs:660-662 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
+| src/error.rs:705-707 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
 | src/multiseries.rs:450 | `assemble_rows` entry-count conversion | Defensive `?` edge: `rows`/`series` counts come from in-memory slices, so the `usize -> u128` conversions cannot fail on any target this crate builds for. |
 | src/multiseries.rs:615-617 | off-lattice pooled timestamp guard in `compute_aligned_onto_inferred_grid` | Defensive guard retained for exhaustiveness: the inferred lattice is built from the pooled axis itself (every pooled step is a multiple of the evidenced lattice step), so every pooled timestamp lies on the generated grid by construction; the check can only fire if the lattice inference ever changes underneath it. |
 | src/missing.rs:225 | `CubicSpline::new` interval-loop closing brace | Region artifact: `windows(2)` yields only full 2-slices (same guard family as the timestamp loops above), so the pattern-failure edge attributed to the brace can never be taken. |
 | src/missing.rs:595 | dense-interpolate bracketing `ZeroDuration` | Defensive guard: observed timestamps are strictly increasing after validation, so every bracketing gap is `> 0` (same guard as `src/resampling.rs:429`). |
 | src/missing.rs:729 | grid-upsample bracketing `ZeroDuration` | Same defensive guard over the observed (NaN-dropped) strictly increasing axis. |
 | src/missing.rs:752 | grid-upsample post-evaluation finite check | Defensive safety net: every evaluation arm is finite-checked inside the evaluator (weighted linear / cubic) or returns a validated finite observed value (steps, nearest, exact points), so the check can only fire if an evaluator ever changes underneath it. |
-| src/validation.rs:159, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
+| src/validation.rs:266, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
 | src/stats.rs:203 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
 | src/stats.rs:970 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
 | src/features.rs:839, src/features.rs:853 | `collect()?` in mutual-information scaling | `?` error edges: the divisor is the column's/target's *own* population std (from shifted/scaled moments), so each quotient is bounded by the sample count's scale, not the data magnitude. |
 | src/features.rs:861 | `finite_checked(…)?` MI target mean-abs | `?` error edge: sum of the bounded scaled-target magnitudes above over `rows` samples; overflow would need an infeasible sample count. |
-| src/validation.rs:232 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
+| src/validation.rs:339 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
 | src/resampling.rs:67 | `aggregate_slice` count-as-`f64` check | A real slice's length is always far below `f64::MAX`, so the cast count is always finite. |
 | src/calendar.rs:467, src/calendar.rs:473 | `parse_iso_time` hours/minutes `get(...).ok_or_else` slice edges | Slice-boundary guards retained after the length/`:` shape checks at the top of `parse_iso_time`: the hours field begins at a validated ASCII-digit boundary, and the minutes field can only fail to slice when a multi-byte character straddles its end boundary. Malformed-digit inputs (covered) fail in `parse_ascii_int` instead. |
 | src/calendar.rs:510 | fraction `get(...).ok_or_else` slice edge | The fraction scan advances only over ASCII digits, so both bounds are char boundaries inside the string; the guard is retained for shape completeness. |
@@ -212,7 +231,11 @@ or panic).
 | src/forecast.rs:803 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
 | src/forecast.rs:1072 | AR `predict` history shorter than `p` | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
 
-## Remaining uncovered non-test regions (444 regions, baseline spans)
+| src/rolling.rs:421 | `compute_ewma_std` weight-sum guard | Defensive guard: the (scaled) weights are non-negative, at least the current sample's positive weight is present (`alpha < 1` is validated first), and every scaled value is in `[-1, 1]`, so the weight sum is finite and positive by construction. |
+| src/rolling.rs:433 | `compute_ewma_std` variance/squared-weight sum guard | Defensive safety net: normalised weights sum to 1 and centred squares are bounded on the scaled series, so both sums are finite by construction. |
+| src/rolling.rs:441 | `compute_ewma_std` negative-variance guard | Defensive guard: `variance_pop` is a sum of non-negative normalised-weight × square terms, so it cannot be negative; retained as the finite-output guard before the square root. |
+
+## Remaining uncovered non-test regions (470 regions, baseline spans)
 
 Region spans are rendered `source:start_line:start_col-end_line:end_col`
 (the trailing `#kind` form never occurs in the recorded baseline:
@@ -248,18 +271,18 @@ its import block; the missing-data increment shifted lines after
 `.map_err(to_js_value)` edges; the tokens below are the current
 line numbers.)
 
-  src/error.rs:660:1-660:57, src/error.rs:661:5-661:49, src/error.rs:662:1-662:2
+  src/error.rs:705:1-705:57, src/error.rs:706:5-706:49, src/error.rs:707:1-707:2
 
-  src/ffi.rs:73:78-73:79, src/ffi.rs:74:64-74:65, src/ffi.rs:126:86-126:87,
-  src/ffi.rs:127:38-127:49, src/ffi.rs:127:50-127:88, src/ffi.rs:163:89-163:90,
-  src/ffi.rs:164:38-164:49, src/ffi.rs:164:50-164:88, src/ffi.rs:234:26-234:27,
-  src/ffi.rs:273:26-273:27, src/ffi.rs:389:26-389:27, src/ffi.rs:417:86-417:87,
-  src/ffi.rs:545:30-545:31, src/ffi.rs:590:30-590:31, src/ffi.rs:704:84-704:85,
-  src/ffi.rs:752:93-752:94, src/ffi.rs:794:30-794:31, src/ffi.rs:826:30-826:31,
-  src/ffi.rs:855:92-855:93, src/ffi.rs:891:30-891:31, src/ffi.rs:924:97-924:98,
-  src/ffi.rs:1093:26-1093:27, src/ffi.rs:1125:94-1125:95, src/ffi.rs:1157:88-1157:89,
-  src/ffi.rs:1186:96-1186:97, src/ffi.rs:1229:26-1229:27, src/ffi.rs:1269:26-1269:27,
-  src/ffi.rs:1310:26-1310:27
+  src/ffi.rs:77:78-77:79, src/ffi.rs:78:64-78:65, src/ffi.rs:130:86-130:87,
+  src/ffi.rs:131:38-131:49, src/ffi.rs:131:50-131:88, src/ffi.rs:167:89-167:90,
+  src/ffi.rs:168:38-168:49, src/ffi.rs:168:50-168:88, src/ffi.rs:238:26-238:27,
+  src/ffi.rs:277:26-277:27, src/ffi.rs:393:26-393:27, src/ffi.rs:421:86-421:87,
+  src/ffi.rs:549:30-549:31, src/ffi.rs:594:30-594:31, src/ffi.rs:871:84-871:85,
+  src/ffi.rs:919:93-919:94, src/ffi.rs:961:30-961:31, src/ffi.rs:993:30-993:31,
+  src/ffi.rs:1022:92-1022:93, src/ffi.rs:1058:30-1058:31, src/ffi.rs:1091:97-1091:98,
+  src/ffi.rs:1260:26-1260:27, src/ffi.rs:1292:94-1292:95, src/ffi.rs:1324:88-1324:89,
+  src/ffi.rs:1353:96-1353:97, src/ffi.rs:1396:26-1396:27, src/ffi.rs:1436:26-1436:27,
+  src/ffi.rs:1477:26-1477:27
 
 ### Regions on already-uncovered guard lines
 
@@ -298,7 +321,7 @@ lines are already triaged there):
   src/stats.rs:954:13-954:49, src/stats.rs:963:9-963:45,
   src/stats.rs:970:11-970:12
 
-  src/validation.rs:159:9-159:10, src/validation.rs:232:9-232:49
+  src/validation.rs:266:9-266:10, src/validation.rs:339:9-339:49
 
   src/missing.rs:225:13-225:14, src/missing.rs:595:13-595:50, src/missing.rs:729:21-729:58,
   src/missing.rs:752:13-752:53
@@ -418,7 +441,7 @@ would require violating those preceding validated bounds.
   src/stats.rs:741:84-741:85, src/stats.rs:748:91-748:92,
   src/stats.rs:842:69-842:70, src/stats.rs:888:92-888:93
 
-  src/validation.rs:247:62-247:63, src/validation.rs:262:62-262:63
+  src/validation.rs:354:62-354:63, src/validation.rs:369:62-369:63
 
 ### Callee-propagation `?` edges on covered lines (43)
 
@@ -643,6 +666,23 @@ remaining spans are:
   src/missing.rs:694:40-694:41, src/missing.rs:699:88-699:89, src/missing.rs:701:48-701:49,
   src/missing.rs:716:56-716:57, src/missing.rs:718:89-718:90, src/missing.rs:722:60-722:61,
   src/missing.rs:726:60-726:61, src/missing.rs:736:68-736:69, src/missing.rs:748:18-748:19
+
+### Count-window/EWMA rolling increment edges (`src/rolling.rs`) (26)
+
+The 26 new uncovered regions, all in `src/rolling.rs`:
+src/rolling.rs:97:92-97:93, src/rolling.rs:98:94-98:95, src/rolling.rs:145:86-145:87, src/rolling.rs:170:6-170:7, src/rolling.rs:173:86-173:87, src/rolling.rs:175:86-175:87, src/rolling.rs:208:59-208:60, src/rolling.rs:213:6-213:7, src/rolling.rs:218:52-218:53, src/rolling.rs:219:86-219:87, src/rolling.rs:223:75-223:76, src/rolling.rs:228:48-228:49, src/rolling.rs:233:10-233:11, src/rolling.rs:292:69-292:70, src/rolling.rs:298:66-298:67, src/rolling.rs:299:81-299:82, src/rolling.rs:300:74-300:75, src/rolling.rs:302:60-302:61, src/rolling.rs:421:13-421:53, src/rolling.rs:423:61-423:62, src/rolling.rs:427:65-427:66, src/rolling.rs:428:63-428:64, src/rolling.rs:433:13-433:53, src/rolling.rs:439:66-439:67, src/rolling.rs:441:13-441:53, src/rolling.rs:443:60-443:61.
+They break down as: conversion/index `?` edges in
+`emitted_count_windows` and the window getters (the
+`usize`/`i128` conversions of already-validated `u32` counts and
+the in-range slice lookups), the `finite_checked(...)?` edges of
+the EWMA recurrences and the direct weighted mean/variance passes
+(each operand is a convex combination or a bounded scaled term),
+and the three defensive guards already triaged at line level
+above (weight-sum, variance-sum, and negative-variance checks in
+`compute_ewma_std`, whose regions are the guard arms themselves).
+The shifted `src/error.rs` (+45), `src/validation.rs` (+107), and
+`src/ffi.rs` (+4/+167) spans keep their existing category homes
+above at their new line numbers, columns unchanged.
 
 ## Re-recording the baseline
 

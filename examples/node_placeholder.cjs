@@ -44,8 +44,13 @@ const {
   holt_forecast_series,
   holt_winters_forecast_series,
   rolling_features_series,
+  rolling_features_window_series,
   rolling_mean_series,
+  rolling_mean_window_series,
   rolling_std_series,
+  rolling_std_window_series,
+  ewma_series,
+  ewma_std_series,
   seasonal_decompose_series,
   seasonal_naive_forecast_series,
   simple_exponential_smoothing_forecast_series,
@@ -185,6 +190,39 @@ assert.equal(desc4.length, 8);
 const rollingStd = rolling_std_series(gappyTimestamps, [1.0, 2.0, 3.0, 4.0], 2000n);
 console.log(`rolling_std_series(gappy, 2000n) = ${rollingStd}`);
 assert.deepEqual([...rollingStd], [0, 0.5, 0, 0.5]);
+
+// Count-based rolling windows (§10.7): observation-order ranges, edge
+// anchors below min_periods omitted (never NaN). Centred window 4
+// aligns like pandas center=True; forward window 3 with
+// min_periods=2 emits the clipped tail window [50, 60].
+const countTs = Array.from({ length: 6 }, (_, i) => BigInt(i * 1000));
+const countVs = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+assert.deepEqual(
+  [...rolling_mean_window_series(countTs, countVs, "centred", 4, 4)],
+  [25, 35, 45],
+);
+assert.deepEqual(
+  [...rolling_mean_window_series(countTs, countVs, "trailing_count", 3, 1)],
+  [10, 15, 20, 30, 40, 50],
+);
+assert.deepEqual(
+  [...rolling_mean_window_series(countTs, countVs, "forward", 3, 2)],
+  [20, 30, 40, 50, 55],
+);
+const centredStd = rolling_std_window_series(countTs, countVs, "centred", 4, 4);
+assert.ok(Math.abs(centredStd[0] - 11.180339887498949) < 1e-12, "population std ddof=0");
+const centredRows = rolling_features_window_series(countTs, countVs, "centred", 3, 3);
+assert.equal(centredRows.length, 28);
+console.log(`rolling_*_window_series centred/trailing/forward OK`);
+// EWMA (§10.7): alpha/span/halflife modes, both adjust rules.
+assert.deepEqual(
+  [...ewma_series(countTs, countVs, "alpha", 0.5, false)],
+  [10, 15, 22.5, 31.25, 40.625, 50.3125],
+);
+const ewmaStd = ewma_std_series(countTs, countVs, "span", 3, true);
+assert.equal(ewmaStd[0], 0);
+assert.ok(ewmaStd.every((value) => Number.isFinite(value) && value >= 0));
+console.log(`ewma_series/ewma_std_series OK`);
 
 // ACF/PACF count observation lags (statsmodels semantics), verified
 // against statsmodels.tsa.stattools on the series 1..10.
@@ -453,6 +491,16 @@ assertThrowsCode(
   "INSUFFICIENT_SAMPLES",
 );
 assertThrowsCode(() => ar_forecast_series(tenTs, tenVs, 0, 1), "INVALID_ORDER");
+assertThrowsCode(
+  () => rolling_mean_window_series(countTs, countVs, "sideways", 3, 3),
+  "UNKNOWN_ROLLING_KIND",
+);
+assertThrowsCode(
+  () => rolling_std_window_series(countTs, countVs, "centred", 0, 1),
+  "INVALID_ROLLING_COUNT",
+);
+assertThrowsCode(() => ewma_series(countTs, countVs, "decay", 0.5, true), "UNKNOWN_EWMA_MODE");
+assertThrowsCode(() => ewma_std_series(countTs, countVs, "alpha", 1.0, true), "INVALID_EWMA_PARAMETER");
 assertThrowsCode(
   () =>
     holt_winters_forecast_series(

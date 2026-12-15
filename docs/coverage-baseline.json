@@ -14,6 +14,7 @@
     "src/missing.rs",
     "src/multiseries.rs",
     "src/resampling.rs",
+    "src/rolling.rs",
     "src/special_functions.rs",
     "src/stats.rs",
     "src/validation.rs"
@@ -772,56 +773,56 @@
       ]
     },
     "src/error.rs": {
-      "non_test_cutoff_line": 663,
+      "non_test_cutoff_line": 708,
       "non_test_lines": {
-        "total": 254,
-        "covered": 251,
+        "total": 272,
+        "covered": 269,
         "uncovered": 3,
-        "percent": 98.82
+        "percent": 98.9
       },
       "whole_file_lines": {
-        "total": 254,
-        "covered": 251,
+        "total": 272,
+        "covered": 269,
         "uncovered": 3,
-        "percent": 98.82
+        "percent": 98.9
       },
       "uncovered_ranges_non_test": [
         [
-          660,
-          662
+          705,
+          707
         ]
       ],
       "non_test_regions": {
-        "total": 295,
-        "covered": 292,
+        "total": 313,
+        "covered": 310,
         "uncovered": 3,
-        "percent": 98.98
+        "percent": 99.04
       },
       "whole_file_regions": {
-        "total": 295,
-        "covered": 292,
+        "total": 313,
+        "covered": 310,
         "uncovered": 3,
-        "percent": 98.98
+        "percent": 99.04
       },
       "uncovered_regions_non_test": [
         [
-          660,
+          705,
           1,
-          660,
+          705,
           57,
           0
         ],
         [
-          661,
+          706,
           5,
-          661,
+          706,
           49,
           0
         ],
         [
-          662,
+          707,
           1,
-          662,
+          707,
           2,
           0
         ]
@@ -1329,226 +1330,226 @@
       ]
     },
     "src/ffi.rs": {
-      "non_test_cutoff_line": 1313,
+      "non_test_cutoff_line": 1480,
       "non_test_lines": {
-        "total": 389,
-        "covered": 389,
+        "total": 437,
+        "covered": 437,
         "uncovered": 0,
         "percent": 100.0
       },
       "whole_file_lines": {
-        "total": 389,
-        "covered": 389,
+        "total": 437,
+        "covered": 437,
         "uncovered": 0,
         "percent": 100.0
       },
       "uncovered_ranges_non_test": [],
       "non_test_regions": {
-        "total": 303,
-        "covered": 275,
+        "total": 338,
+        "covered": 310,
         "uncovered": 28,
-        "percent": 90.76
+        "percent": 91.72
       },
       "whole_file_regions": {
-        "total": 303,
-        "covered": 275,
+        "total": 338,
+        "covered": 310,
         "uncovered": 28,
-        "percent": 90.76
+        "percent": 91.72
       },
       "uncovered_regions_non_test": [
         [
-          73,
+          77,
           78,
-          73,
+          77,
           79,
           0
         ],
         [
-          74,
+          78,
           64,
-          74,
+          78,
           65,
           0
         ],
         [
-          126,
+          130,
           86,
-          126,
+          130,
           87,
           0
         ],
         [
-          127,
+          131,
           38,
-          127,
+          131,
           49,
           0
         ],
         [
-          127,
+          131,
           50,
-          127,
+          131,
           88,
           0
         ],
         [
-          163,
+          167,
           89,
-          163,
+          167,
           90,
           0
         ],
         [
-          164,
+          168,
           38,
-          164,
+          168,
           49,
           0
         ],
         [
-          164,
+          168,
           50,
-          164,
+          168,
           88,
           0
         ],
         [
-          234,
+          238,
           26,
-          234,
+          238,
           27,
           0
         ],
         [
-          273,
+          277,
           26,
-          273,
+          277,
           27,
           0
         ],
         [
-          389,
+          393,
           26,
-          389,
+          393,
           27,
           0
         ],
         [
-          417,
+          421,
           86,
-          417,
+          421,
           87,
           0
         ],
         [
-          545,
+          549,
           30,
-          545,
+          549,
           31,
           0
         ],
         [
-          590,
+          594,
           30,
-          590,
+          594,
           31,
           0
         ],
         [
-          704,
+          871,
           84,
-          704,
+          871,
           85,
           0
         ],
         [
-          752,
+          919,
           93,
-          752,
+          919,
           94,
           0
         ],
         [
-          794,
+          961,
           30,
-          794,
+          961,
           31,
           0
         ],
         [
-          826,
+          993,
           30,
-          826,
+          993,
           31,
           0
         ],
         [
-          855,
+          1022,
           92,
-          855,
+          1022,
           93,
           0
         ],
         [
-          891,
+          1058,
           30,
-          891,
+          1058,
           31,
           0
         ],
         [
-          924,
+          1091,
           97,
-          924,
+          1091,
           98,
           0
         ],
         [
-          1093,
+          1260,
           26,
-          1093,
+          1260,
           27,
           0
         ],
         [
-          1125,
+          1292,
           94,
-          1125,
+          1292,
           95,
           0
         ],
         [
-          1157,
+          1324,
           88,
-          1157,
+          1324,
           89,
           0
         ],
         [
-          1186,
+          1353,
           96,
-          1186,
+          1353,
           97,
           0
         ],
         [
-          1229,
+          1396,
           26,
-          1229,
+          1396,
           27,
           0
         ],
         [
-          1269,
+          1436,
           26,
-          1269,
+          1436,
           27,
           0
         ],
         [
-          1310,
+          1477,
           26,
-          1310,
+          1477,
           27,
           0
         ]
@@ -2047,7 +2048,7 @@
       ]
     },
     "src/lib.rs": {
-      "non_test_cutoff_line": 310,
+      "non_test_cutoff_line": 322,
       "non_test_lines": {
         "total": 0,
         "covered": 0,
@@ -2076,7 +2077,7 @@
       "uncovered_regions_non_test": []
     },
     "src/limits.rs": {
-      "non_test_cutoff_line": 128,
+      "non_test_cutoff_line": 140,
       "non_test_lines": {
         "total": 0,
         "covered": 0,
@@ -2931,6 +2932,231 @@
         ]
       ]
     },
+    "src/rolling.rs": {
+      "non_test_cutoff_line": 447,
+      "non_test_lines": {
+        "total": 257,
+        "covered": 254,
+        "uncovered": 3,
+        "percent": 98.83
+      },
+      "whole_file_lines": {
+        "total": 257,
+        "covered": 254,
+        "uncovered": 3,
+        "percent": 98.83
+      },
+      "uncovered_ranges_non_test": [
+        [
+          421,
+          421
+        ],
+        [
+          433,
+          433
+        ],
+        [
+          441,
+          441
+        ]
+      ],
+      "non_test_regions": {
+        "total": 317,
+        "covered": 291,
+        "uncovered": 26,
+        "percent": 91.8
+      },
+      "whole_file_regions": {
+        "total": 317,
+        "covered": 291,
+        "uncovered": 26,
+        "percent": 91.8
+      },
+      "uncovered_regions_non_test": [
+        [
+          97,
+          92,
+          97,
+          93,
+          0
+        ],
+        [
+          98,
+          94,
+          98,
+          95,
+          0
+        ],
+        [
+          145,
+          86,
+          145,
+          87,
+          0
+        ],
+        [
+          170,
+          6,
+          170,
+          7,
+          0
+        ],
+        [
+          173,
+          86,
+          173,
+          87,
+          0
+        ],
+        [
+          175,
+          86,
+          175,
+          87,
+          0
+        ],
+        [
+          208,
+          59,
+          208,
+          60,
+          0
+        ],
+        [
+          213,
+          6,
+          213,
+          7,
+          0
+        ],
+        [
+          218,
+          52,
+          218,
+          53,
+          0
+        ],
+        [
+          219,
+          86,
+          219,
+          87,
+          0
+        ],
+        [
+          223,
+          75,
+          223,
+          76,
+          0
+        ],
+        [
+          228,
+          48,
+          228,
+          49,
+          0
+        ],
+        [
+          233,
+          10,
+          233,
+          11,
+          0
+        ],
+        [
+          292,
+          69,
+          292,
+          70,
+          0
+        ],
+        [
+          298,
+          66,
+          298,
+          67,
+          0
+        ],
+        [
+          299,
+          81,
+          299,
+          82,
+          0
+        ],
+        [
+          300,
+          74,
+          300,
+          75,
+          0
+        ],
+        [
+          302,
+          60,
+          302,
+          61,
+          0
+        ],
+        [
+          421,
+          13,
+          421,
+          53,
+          0
+        ],
+        [
+          423,
+          61,
+          423,
+          62,
+          0
+        ],
+        [
+          427,
+          65,
+          427,
+          66,
+          0
+        ],
+        [
+          428,
+          63,
+          428,
+          64,
+          0
+        ],
+        [
+          433,
+          13,
+          433,
+          53,
+          0
+        ],
+        [
+          439,
+          66,
+          439,
+          67,
+          0
+        ],
+        [
+          441,
+          13,
+          441,
+          53,
+          0
+        ],
+        [
+          443,
+          60,
+          443,
+          61,
+          0
+        ]
+      ]
+    },
     "src/special_functions.rs": {
       "non_test_cutoff_line": 189,
       "non_test_lines": {
@@ -3715,67 +3941,67 @@
       ]
     },
     "src/validation.rs": {
-      "non_test_cutoff_line": 305,
+      "non_test_cutoff_line": 412,
       "non_test_lines": {
-        "total": 162,
-        "covered": 160,
+        "total": 207,
+        "covered": 205,
         "uncovered": 2,
-        "percent": 98.77
+        "percent": 99.03
       },
       "whole_file_lines": {
-        "total": 162,
-        "covered": 160,
+        "total": 207,
+        "covered": 205,
         "uncovered": 2,
-        "percent": 98.77
+        "percent": 99.03
       },
       "uncovered_ranges_non_test": [
         [
-          159,
-          159
+          266,
+          266
         ],
         [
-          232,
-          232
+          339,
+          339
         ]
       ],
       "non_test_regions": {
-        "total": 152,
-        "covered": 148,
+        "total": 202,
+        "covered": 198,
         "uncovered": 4,
-        "percent": 97.37
+        "percent": 98.02
       },
       "whole_file_regions": {
-        "total": 152,
-        "covered": 148,
+        "total": 202,
+        "covered": 198,
         "uncovered": 4,
-        "percent": 97.37
+        "percent": 98.02
       },
       "uncovered_regions_non_test": [
         [
-          159,
+          266,
           9,
-          159,
+          266,
           10,
           0
         ],
         [
-          232,
+          339,
           9,
-          232,
+          339,
           49,
           0
         ],
         [
-          247,
+          354,
           62,
-          247,
+          354,
           63,
           0
         ],
         [
-          262,
+          369,
           62,
-          262,
+          369,
           63,
           0
         ]
@@ -3783,27 +4009,27 @@
     }
   },
   "non_test_lines": {
-    "total": 4996,
-    "covered": 4923,
-    "uncovered": 73,
-    "percent": 98.54
+    "total": 5364,
+    "covered": 5288,
+    "uncovered": 76,
+    "percent": 98.58
   },
   "whole_file_lines": {
-    "total": 5873,
-    "covered": 5751,
-    "uncovered": 122,
-    "percent": 97.92
+    "total": 6241,
+    "covered": 6116,
+    "uncovered": 125,
+    "percent": 98.0
   },
   "non_test_regions": {
-    "total": 5866,
-    "covered": 5422,
-    "uncovered": 444,
-    "percent": 92.43
+    "total": 6286,
+    "covered": 5816,
+    "uncovered": 470,
+    "percent": 92.52
   },
   "whole_file_regions": {
-    "total": 7499,
-    "covered": 7006,
-    "uncovered": 493,
-    "percent": 93.43
+    "total": 7919,
+    "covered": 7400,
+    "uncovered": 519,
+    "percent": 93.45
   }
 }

@@ -25,7 +25,9 @@ deduplication, concat, merge/join, and exact-match alignment onto an
 explicit or inferred grid — contract §10.5), and the missing-data
 exports (opt-in NaN-as-missing forward/back/zero-fill imputation,
 dense interpolation, and grid upsampling in linear/nearest/
-previous/next/not-a-knot-cubic-spline kinds — contract §10.6)
+previous/next/not-a-knot-cubic-spline kinds — contract §10.6), and the count-based/EWMA rolling exports (count-window
+trailing/centred/forward mean/std/features and EWMA mean/std —
+contract §10.7)
 complete
 the verified surface — all checked against
 SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependency is
@@ -135,7 +137,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-41-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-46-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -155,8 +157,9 @@ upsampling interpolates only when called explicitly
 (`upsample_series_linear`, or the §10.6 kinds), never extrapolates, and refuses to bridge a gap larger
 than the caller's `max_gap_ms`; every float output is finite-checked and
 every division is zero-guarded. Deviations from pandas/statsmodels
-conventions (duplicate handling, NaN/empty-bucket semantics, count-based
-rolling, interpolation chaining, frequency inference) are tabulated in
+conventions (duplicate handling, NaN/empty-bucket semantics,
+count-window edge omission, interpolation chaining, frequency
+inference) are tabulated in
 the contract document's research note.
 
 ## Exported API
@@ -185,6 +188,11 @@ the `rlib`.
 | `lag_features_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` — flat `(n-max_lag) × max_lag` past-only matrix |
 | `differenced_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lag: number): Float64Array` — `x_t - x_{t-lag}` |
 | `rolling_features_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` — flat `n × 7` `[mean, std, min, max, median, slope, autocorr_lag1]` |
+| `rolling_mean_window_series` | `fn(&[i64], &[f64], &str, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, kind: string, window: number, min_periods: number): Float64Array` — one mean per emitted count-window anchor (§10.7) |
+| `rolling_std_window_series` | `fn(&[i64], &[f64], &str, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, kind: string, window: number, min_periods: number): Float64Array` — population (`ddof=0`) std per emitted anchor (§10.7) |
+| `rolling_features_window_series` | `fn(&[i64], &[f64], &str, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, kind: string, window: number, min_periods: number): Float64Array` — flat `rows × 7` over emitted anchors (§10.7) |
+| `ewma_series` | `fn(&[i64], &[f64], &str, f64, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, mode: string, parameter: number, adjust: boolean): Float64Array` — EWMA mean per observation (§10.7) |
+| `ewma_std_series` | `fn(&[i64], &[f64], &str, f64, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, mode: string, parameter: number, adjust: boolean): Float64Array` — bias-corrected EWMA std per observation (§10.7) |
 | `dominant_fft_series` | `fn(&[i64], &[f64]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values): Float64Array` — `[period_samples, power, bin_index, frequency]` |
 | `feature_selection_series` | `fn(&[f64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(features, target, n_features: number, method: string): Float64Array` — `[scores, ranking]` over the row-major matrix |
 | `seasonal_naive_forecast_series` | `fn(&[i64], &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
@@ -262,7 +270,14 @@ Contract of the placeholder exports (the data-contract exports implement
   `[mean, std, min, max, median, slope, autocorr_lag1]` row per
   sample over the §7 trailing time window (population std, OLS slope
   on timestamp-ms, window lag-1 autocorrelation, with defined `0.0`
-  slope/autocorr for one-sample or constant windows);
+  slope/autocorr for one-sample or constant windows;
+  `rolling_features_window_series` evaluates the same columns over
+  emitted count windows (`"trailing_count"`/`"centred"`/`"forward"`)
+  — contract §10.7, whose `rolling_mean_window_series`/
+  `rolling_std_window_series` are the population-`ddof=0` count
+  counterparts of the trailing-time rolling mean/std, and whose
+  `ewma_series`/`ewma_std_series` give pandas-`ewm` means/stds in
+  alpha/span/halflife modes under both adjust rules);
   `differenced_series` returns `x_t - x_{t-lag}`;
   `dominant_fft_series` returns `[period, power, bin, frequency]` for
   the largest raw non-DC periodogram bin (ties to the smallest bin);
@@ -403,8 +418,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **298,812 bytes** (SHA-256
-`0666228572d3ae755e2e2727eaa2fea2a96e05b4219cfe95b109846497763174`; the
+`time_series_wasm_v3_bg.wasm` is **312,770 bytes** (SHA-256
+`f36674629997587be1dce045887428e84746194aaed6d74c89aa18cb5e88fe93`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -423,12 +438,14 @@ the multi-series code (`src/multiseries.rs`: stable sort,
 stated-policy deduplication, concat/merge/alignment),
 the missing-data code (`src/missing.rs`: NaN-as-missing fills,
 dense interpolation, and the not-a-knot cubic spline),
+the count-window/EWMA rolling code (`src/rolling.rs`: observation-count
+trailing/centred/forward windows and EWMA mean/std),
 its error messages, the stable `[CODE]` error-code prefixes
 (now in `src/error.rs`), the mechanical split of the former
 single-file layout into focused modules (`src/error.rs`,
 `src/validation.rs`, `src/resampling.rs`, `src/stats.rs`,
 `src/special_functions.rs`, `src/features.rs`, `src/forecast.rs`,
-`src/calendar.rs`, `src/ffi.rs`) — code motion only in that earlier
+`src/calendar.rs`, `src/rolling.rs`, `src/ffi.rs`) — code motion only in that earlier
 step, generated `.d.ts` unchanged then,
 and the pedantic/nursery lint-subset cleanups
 (overflow-safe midpoints, redundant-closure removal, lossless casts)
@@ -464,7 +481,8 @@ the export — split or downsample the series upstream and retry.
 | Export | Complexity | Limit |
 | --- | --- | --- |
 | `dominant_fft_series` | `O(n log n)` Bluestein FFT above 1,024 samples (direct DFT at/below) | `n <= 1,000,000` (`MAX_FFT_POINTS`) |
-| `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` | `O(sum of window sizes)` | total window samples `<= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`) |
+| `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` / `rolling_*_window_series` | `O(sum of window sizes)` | total (emitted, for count windows) window samples `<= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`, shared) |
+| `ewma_std_series` | `O(n^2)` direct weighted pairs (two passes) | `n * (n + 1) <= 16,000,000` (`MAX_EWMA_STD_VISITS`) |
 | `autocorrelation_series` / `partial_autocorrelation_series` | `O(n * lag)` direct autocovariances, `O(n log n)` FFT above the visit budget; PACF adds Levinson-Durbin `O(lag^2)` | direct pair visits `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, FFT path for `n <= 1,000,000`); Levinson visits `<= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`) |
 | `seasonal_decompose_series` | `O(trend_count * filter_len)` centred filter | filter visits `<= 40,000,000` (`MAX_SEASONAL_FILTER_VISITS`) |
 | `augmented_dickey_fuller_series` / `ar_forecast_series` | Householder QR `O(rows * params^2)` (+ AR prediction `O((rows + horizon) * order)`) | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap |
@@ -616,7 +634,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **298,812 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **312,770 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -773,7 +791,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 41 exports — over 20,000 calls asserting `Ok` with
+all 46 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:

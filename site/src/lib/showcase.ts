@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 41), each executed against the currently loaded cleaned series
+// (all 46), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -345,6 +345,80 @@ export const SHOWCASE: ShowcaseEntry[] = [
           series("observed", [...ctx.values], [...ctx.timestamps]),
           series("rolling mean", [...rolled], [...ctx.timestamps]),
         ],
+      };
+    },
+  },
+  {
+    name: "rolling_mean_window_series",
+    family: "Gaps, windows & resampling",
+    blurb: "Centred count-window mean over 5 observations (edges omitted, never NaN).",
+    run: (ctx) => {
+      const rolled = ctx.wasm.rolling_mean_window_series(ctx.timestamps, ctx.values, "centred", 5, 5);
+      // Centred window 5 emits anchors 2..n-3: label by those timestamps.
+      const anchors = ctx.timestamps.slice(2, 2 + rolled.length);
+      return {
+        summary: summarizeArray("centred rolling mean", [...rolled]),
+        series: [
+          series("observed", [...ctx.values], [...ctx.timestamps]),
+          series("centred rolling mean", [...rolled], [...anchors]),
+        ],
+      };
+    },
+  },
+  {
+    name: "rolling_std_window_series",
+    family: "Gaps, windows & resampling",
+    blurb: "Trailing count-window population std over 5 observations.",
+    run: (ctx) => {
+      const rolled = ctx.wasm.rolling_std_window_series(ctx.timestamps, ctx.values, "trailing_count", 5, 5);
+      const anchors = ctx.timestamps.slice(ctx.timestamps.length - rolled.length);
+      return {
+        summary: summarizeArray("rolling std (count)", [...rolled]),
+        series: [series("rolling std (count)", [...rolled], [...anchors])],
+      };
+    },
+  },
+  {
+    name: "rolling_features_window_series",
+    family: "Gaps, windows & resampling",
+    blurb: "Forward count-window feature rows (mean column charted).",
+    run: (ctx) => {
+      const rows = ctx.wasm.rolling_features_window_series(ctx.timestamps, ctx.values, "forward", 4, 4);
+      const means: number[] = [];
+      for (let index = 0; index + 7 <= rows.length; index += 7) {
+        means.push(rows[index] as number);
+      }
+      const anchors = ctx.timestamps.slice(0, means.length);
+      return {
+        summary: `${means.length} forward feature rows (mean charted; full rows are 7-wide)`,
+        series: [series("forward feature mean", means, [...anchors])],
+      };
+    },
+  },
+  {
+    name: "ewma_series",
+    family: "Gaps, windows & resampling",
+    blurb: "EWMA mean (span 10, adjust=true) per observation.",
+    run: (ctx) => {
+      const smoothed = ctx.wasm.ewma_series(ctx.timestamps, ctx.values, "span", 10, true);
+      return {
+        summary: summarizeArray("ewma mean", [...smoothed]),
+        series: [
+          series("observed", [...ctx.values], [...ctx.timestamps]),
+          series("ewma mean", [...smoothed], [...ctx.timestamps]),
+        ],
+      };
+    },
+  },
+  {
+    name: "ewma_std_series",
+    family: "Gaps, windows & resampling",
+    blurb: "EWMA std (alpha 0.3, adjust=false), pandas ewm formula.",
+    run: (ctx) => {
+      const spread = ctx.wasm.ewma_std_series(ctx.timestamps, ctx.values, "alpha", 0.3, false);
+      return {
+        summary: summarizeArray("ewma std", [...spread]),
+        series: [series("ewma std", [...spread], [...ctx.timestamps])],
       };
     },
   },

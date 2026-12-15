@@ -123,6 +123,11 @@ def test_exports_are_the_small_typed_flat_surface():
         "pub fn impute_series(",
         "pub fn interpolate_series(",
         "pub fn upsample_series(",
+        "pub fn rolling_mean_window_series(",
+        "pub fn rolling_std_window_series(",
+        "pub fn rolling_features_window_series(",
+        "pub fn ewma_series(",
+        "pub fn ewma_std_series(",
         "series_lengths: &[u32]",
         "direction: &str",
         "policy: &str",
@@ -186,11 +191,16 @@ def test_exports_are_the_small_typed_flat_surface():
         "impute_series",
         "interpolate_series",
         "upsample_series",
+        "rolling_mean_window_series",
+        "rolling_std_window_series",
+        "rolling_features_window_series",
+        "ewma_series",
+        "ewma_std_series",
     ]
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 41
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 46
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -227,6 +237,8 @@ def test_internal_types_stay_private_and_boundary_never_panics():
         "InterpolationKind",
         "ObservedSeries",
         "CubicSpline",
+        "RollingKind",
+        "EwmaMode",
     ]:
         assert f"enum {internal}" in code or f"struct {internal}" in code
     # Non-panicking boundary: no unwrap/expect/panic macros in production code.
@@ -279,6 +291,11 @@ def test_js_example_calls_exports_end_to_end():
         "impute_series",
         "interpolate_series",
         "upsample_series",
+        "rolling_mean_window_series",
+        "rolling_std_window_series",
+        "rolling_features_window_series",
+        "ewma_series",
+        "ewma_std_series",
     ]:
         assert name in script, name
     # i64 epoch-ms values must cross the JS boundary as bigint.
@@ -293,7 +310,7 @@ def test_boundary_sweep_covers_every_export_deterministically():
     # The seeded boundary sweep (src/boundary_sweep_tests.rs) proves
     # the never-panic/finite-or-error contract at runtime; this
     # static guard keeps it wired into both test pipelines and
-    # covering all 41 exports so it cannot silently shrink away.
+    # covering all 46 exports so it cannot silently shrink away.
     assert SWEEP_RS.is_file(), "src/boundary_sweep_tests.rs is missing"
     sweep = SWEEP_RS.read_text()
     assert "mod boundary_sweep_tests;" in LIB_RS
@@ -347,6 +364,11 @@ def test_boundary_sweep_covers_every_export_deterministically():
         "impute_series",
         "interpolate_series",
         "upsample_series",
+        "rolling_mean_window_series",
+        "rolling_std_window_series",
+        "rolling_features_window_series",
+        "ewma_series",
+        "ewma_std_series",
     ]:
         assert name in sweep, name
     # Adversarial corners the sweep must keep generating.
@@ -384,7 +406,7 @@ def test_every_series_error_variant_has_one_stable_documented_code():
     # The documented code table covers every variant exactly once, the
     # Rust match is exhaustive over the same set, and each code is the
     # variant's SCREAMING_SNAKE spelling (unique, never reused).
-    assert len(variants) == 63, variants
+    assert len(variants) == 67, variants
     assert set(codes) == set(variants), (
         set(variants) - set(codes),
         set(codes) - set(variants),

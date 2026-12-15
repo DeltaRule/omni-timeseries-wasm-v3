@@ -504,6 +504,22 @@ def test_reference_edge_branches_fail_loudly():
     )
     assert len(rows) == 21
     assert rows[5] == 0.0 and rows[6] == 0.0
+    # Count-window/EWMA reference edges (§10.7): unknown kind/mode are
+    # explicit errors, and a one-sample emitted window takes the
+    # defined 0.0 slope/autocorrelation fallback.
+    with pytest.raises(ValueError, match="unknown rolling kind"):
+        generator.reference_rolling_mean_window(values, "bogus", 3, 1)
+    with pytest.raises(ValueError, match="unknown EWMA mode"):
+        generator.reference_ewma(values, "bogus", 0.5, True)
+    count_rows = generator.reference_rolling_features_window(
+        np.array([0, 1000, 2000]),
+        np.array([7.0, 8.0, 9.0]),
+        "trailing_count",
+        5,
+        1,
+    )
+    assert len(count_rows) == 21
+    assert count_rows[5] == 0.0 and count_rows[6] == 0.0
     # The plural verifier reports a missing pin by name too.
     with pytest.raises(
         generator.PinnedHashMismatchError, match="no entry in EXPECTED_CSV_SHA256"

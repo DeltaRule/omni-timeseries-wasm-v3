@@ -14,6 +14,13 @@
 //! grid upsampling in linear/nearest/previous/next/cubic-spline
 //! kinds over the observed samples, always gap-gated and never
 //! extrapolating; every pre-existing export still errors on NaN.
+//! The opt-in count-window/EWMA rolling exports
+//! (`rolling_mean_window_series`, `rolling_std_window_series`,
+//! `rolling_features_window_series`, `ewma_series`,
+//! `ewma_std_series`; contract §10.7) add observation-count
+//! trailing/centred/forward windows and exponentially-weighted
+//! mean/std over the validated series; the trailing time windows
+//! stay the default, unchanged.
 //!
 //! A small, typed `#[wasm_bindgen]` surface over flat, JS-friendly inputs,
 //! with private internal types and `Result` (never a panic/abort) at the
@@ -62,8 +69,10 @@
 //!   and univariate feature selection over a flat feature matrix)
 //!   follow the same validated contract; lag/difference/FFT/selection
 //!   counts are observations, rolling feature rows reuse the §7
-//!   trailing time window, and every leakage/alignment rule is
-//!   documented in `docs/data-contract.md` §10.2.
+//!   trailing time window (the §10.7 count-window feature rows
+//!   reuse the same columns over emitted count windows), and every
+//!   leakage/alignment rule is documented in
+//!   `docs/data-contract.md` §10.2.
 //! * The prediction exports (seasonal-naive, simple exponential
 //!   smoothing, Holt linear trend, Holt-Winters additive/
 //!   multiplicative, and OLS AR(p)) fit on the validated series as
@@ -75,10 +84,11 @@
 //!   before the heavy computation (`TooMuchWork`): dominant FFT input
 //!   capped at `MAX_FFT_POINTS` samples (Bluestein `O(n log n)`
 //!   transform above 1,024 samples, direct DFT at/below), every
-//!   trailing rolling export (`rolling_mean_series`,
-//!   `rolling_std_series`, `rolling_features_series`) capped at
-//!   `MAX_ROLLING_WINDOW_SAMPLES` total window samples computed by
-//!   an `O(n)` two-pointer pre-scan, ACF/PACF autocovariances direct
+//!   rolling export (the §7 trailing-time exports and the §10.7
+//!   count-window exports) capped at `MAX_ROLLING_WINDOW_SAMPLES`
+//!   total window samples from an `O(n)` pre-scan, the EWMA
+//!   standard deviation at `MAX_EWMA_STD_VISITS` weighted pair
+//!   visits, ACF/PACF autocovariances direct
 //!   up to `MAX_AUTOCORRELATION_PAIR_VISITS` pair visits and
 //!   FFT-based (`O(n log n)`, `n <= MAX_FFT_POINTS`) above it, PACF
 //!   Levinson-Durbin at `MAX_PACF_LEVINSON_VISITS` coefficient
@@ -149,9 +159,9 @@
 //! only as the explicit §10.6 opt-in exports, and sorting,
 //! deduplication, and multi-series merge/alignment only as the
 //! explicit §10.5 opt-in exports, never inside the strict
-//! exports); no count-based
-//! rolling windows; no interpolation
-//! besides the explicit [`upsample_series_linear`],
+//! exports); no time-based centred/forward rolling windows
+//! (centred/forward exist only as count windows, §10.7); no
+//! interpolation besides the explicit [`upsample_series_linear`],
 //! [`interpolate_series`], [`upsample_series`], and the §10.4
 //! inferred-grid `"interpolate"` mode, and no
 //! extrapolation anywhere; no polynomial interpolation (no
@@ -288,6 +298,7 @@ mod limits;
 mod missing;
 mod multiseries;
 mod resampling;
+mod rolling;
 mod special_functions;
 mod stats;
 mod validation;
@@ -297,12 +308,13 @@ pub use ffi::{
     augmented_dickey_fuller_series, autocorrelation_series, business_day_grid_series,
     concat_series, count_gaps_over_ms, crate_version, deduplicate_series, descriptive_stats_series,
     differenced_series, dominant_fft_series, downsample_series, epoch_ms_to_iso_timestamp,
-    feature_selection_series, has_regular_grid_series, holt_forecast_series,
-    holt_winters_forecast_series, impute_series, infer_frequency_series, interpolate_series,
-    iso_timestamp_to_epoch_ms, lag_features_series, largest_gap_ms, merge_series,
-    partial_autocorrelation_series, placeholder_count_in_window, placeholder_mean,
+    ewma_series, ewma_std_series, feature_selection_series, has_regular_grid_series,
+    holt_forecast_series, holt_winters_forecast_series, impute_series, infer_frequency_series,
+    interpolate_series, iso_timestamp_to_epoch_ms, lag_features_series, largest_gap_ms,
+    merge_series, partial_autocorrelation_series, placeholder_count_in_window, placeholder_mean,
     placeholder_summary, resample_onto_inferred_grid_series, rolling_features_series,
-    rolling_mean_series, rolling_std_series, seasonal_decompose_series,
+    rolling_features_window_series, rolling_mean_series, rolling_mean_window_series,
+    rolling_std_series, rolling_std_window_series, seasonal_decompose_series,
     seasonal_naive_forecast_series, simple_exponential_smoothing_forecast_series, sort_series,
     upsample_series, upsample_series_linear, zoned_timestamp_to_epoch_ms,
 };

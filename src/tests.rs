@@ -5,6 +5,7 @@ use crate::features::*;
 use crate::forecast::*;
 use crate::limits::*;
 use crate::resampling::*;
+use crate::rolling::*;
 use crate::special_functions::*;
 use crate::stats::*;
 use crate::validation::*;
@@ -2871,6 +2872,29 @@ fn exported_wrappers_delegate_on_valid_native_inputs() {
         rolling_features_series(&timestamps, &values, 2_000).map(|rows| rows.len()),
         Ok(56)
     );
+    assert_eq!(
+        rolling_mean_window_series(&timestamps, &values, "trailing_count", 3, 3),
+        Ok(vec![2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    );
+    assert_eq!(
+        rolling_std_window_series(&timestamps, &values, "centred", 3, 3).map(|stds| stds.len()),
+        Ok(6)
+    );
+    assert_eq!(
+        rolling_features_window_series(&timestamps, &values, "forward", 4, 4)
+            .map(|rows| rows.len()),
+        Ok(35)
+    );
+    let ewma = ewma_series(&timestamps, &values, "span", 3.0, true).unwrap();
+    assert_eq!(ewma.len(), 8);
+    assert_eq!(ewma[0], 1.0);
+    assert!(ewma.iter().all(|value| value.is_finite()));
+    let ewma_std = ewma_std_series(&timestamps, &values, "halflife", 2.0, false).unwrap();
+    assert_eq!(ewma_std.len(), 8);
+    assert_eq!(ewma_std[0], 0.0);
+    assert!(ewma_std
+        .iter()
+        .all(|value| value.is_finite() && *value >= 0.0));
     let fft = dominant_fft_series(&timestamps, &values).unwrap();
     assert_eq!(fft.len(), 4);
     assert_eq!(fft[0], 8.0);
@@ -4024,4 +4048,335 @@ fn multiseries_wrappers_ok_paths_run_natively() {
         .unwrap(),
         vec![2.0, 20.0, 3.0, 30.0]
     );
+}
+
+#[test]
+fn parse_rolling_kind_and_ewma_mode_are_explicit() {
+    assert_eq!(
+        parse_rolling_kind("trailing_count"),
+        Ok(RollingKind::TrailingCount)
+    );
+    assert_eq!(parse_rolling_kind("centred"), Ok(RollingKind::Centred));
+    assert_eq!(parse_rolling_kind("centered"), Ok(RollingKind::Centred));
+    assert_eq!(parse_rolling_kind(" forward "), Ok(RollingKind::Forward));
+    assert_eq!(
+        parse_rolling_kind("trailing"),
+        Err(SeriesError::UnknownRollingKind("trailing".to_owned()))
+    );
+    assert_eq!(
+        parse_rolling_kind("Centred"),
+        Err(SeriesError::UnknownRollingKind("Centred".to_owned()))
+    );
+    assert_eq!(parse_ewma_mode("alpha"), Ok(EwmaMode::Alpha));
+    assert_eq!(parse_ewma_mode("span"), Ok(EwmaMode::Span));
+    assert_eq!(parse_ewma_mode("halflife"), Ok(EwmaMode::Halflife));
+    assert_eq!(
+        parse_ewma_mode("decay"),
+        Err(SeriesError::UnknownEwmaMode("decay".to_owned()))
+    );
+}
+
+#[test]
+fn ewma_alpha_resolution_matches_pandas_conversions() {
+    assert_eq!(ewma_alpha(EwmaMode::Alpha, 0.25), Ok(0.25));
+    assert_eq!(ewma_alpha(EwmaMode::Alpha, 1.0), Ok(1.0));
+    assert_eq!(ewma_alpha(EwmaMode::Span, 1.0), Ok(1.0));
+    assert_eq!(ewma_alpha(EwmaMode::Span, 11.0), Ok(2.0 / 12.0));
+    assert_eq!(ewma_alpha(EwmaMode::Halflife, 1.0), Ok(0.5));
+    // halflife=2: alpha = 1 - 0.5^(1/2).
+    let alpha = ewma_alpha(EwmaMode::Halflife, 2.0).unwrap();
+    assert!((alpha - (1.0 - 0.5_f64.sqrt())).abs() < 1e-15);
+    for (mode, parameter) in [
+        (EwmaMode::Alpha, 0.0),
+        (EwmaMode::Alpha, 1.5),
+        (EwmaMode::Span, 0.5),
+        (EwmaMode::Span, f64::INFINITY),
+        (EwmaMode::Halflife, 0.0),
+        (EwmaMode::Halflife, -1.0),
+        // exp(-ln2 / 1e308) rounds to 1.0, so alpha resolves to 0.
+        (EwmaMode::Halflife, 1e308),
+    ] {
+        assert_eq!(
+            ewma_alpha(mode, parameter),
+            Err(SeriesError::InvalidEwmaParameter {
+                mode: mode.name().to_owned(),
+                parameter,
+            }),
+            "{mode:?} {parameter}"
+        );
+    }
+    // NaN never equals itself, so match its variant/fields by shape.
+    assert!(matches!(
+        ewma_alpha(EwmaMode::Alpha, f64::NAN),
+        Err(SeriesError::InvalidEwmaParameter { mode, parameter })
+            if mode == "alpha" && parameter.is_nan()
+    ));
+}
+
+#[test]
+fn rolling_mean_window_count_kinds_match_pandas() {
+    // Irregular spacing on purpose: count windows are observation
+    // order, so the millisecond gaps must not matter.
+    let timestamps = [0_i64, 1_000, 50_000, 51_000, 200_000, 201_000];
+    let values = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    // Trailing, full windows only (anchors 2..=5).
+    assert_eq!(
+        compute_rolling_mean_window(&timestamps, &values, "trailing_count", 3, 3).unwrap(),
+        vec![20.0, 30.0, 40.0, 50.0]
+    );
+    // Trailing, min_periods=1 (every anchor, clipped at the start).
+    assert_eq!(
+        compute_rolling_mean_window(&timestamps, &values, "trailing_count", 3, 1).unwrap(),
+        vec![10.0, 15.0, 20.0, 30.0, 40.0, 50.0]
+    );
+    // Centred odd window, full (anchors 1..=4).
+    assert_eq!(
+        compute_rolling_mean_window(&timestamps, &values, "centred", 3, 3).unwrap(),
+        vec![20.0, 30.0, 40.0, 50.0]
+    );
+    // Centred even window (pandas alignment): full windows are
+    // [10..40], [20..50], [30..60] anchored at indices 2, 3, 4.
+    assert_eq!(
+        compute_rolling_mean_window(&timestamps, &values, "centred", 4, 4).unwrap(),
+        vec![25.0, 35.0, 45.0]
+    );
+    // Centred even with min_periods=1 emits the clipped edges.
+    assert_eq!(
+        compute_rolling_mean_window(&timestamps, &values, "centered", 4, 1).unwrap(),
+        vec![15.0, 20.0, 25.0, 35.0, 45.0, 50.0]
+    );
+    // Forward, full (anchors 0..=3) and min_periods=2 (tail clipped
+    // to [50, 60]; the last anchor's singleton is omitted).
+    assert_eq!(
+        compute_rolling_mean_window(&timestamps, &values, "forward", 3, 3).unwrap(),
+        vec![20.0, 30.0, 40.0, 50.0]
+    );
+    assert_eq!(
+        compute_rolling_mean_window(&timestamps, &values, "forward", 3, 2).unwrap(),
+        vec![20.0, 30.0, 40.0, 50.0, 55.0]
+    );
+    // Window wider than the series with a reachable min_periods:
+    // trailing clipped cumulative means from anchor 1 on.
+    assert_eq!(
+        compute_rolling_mean_window(&timestamps, &values, "trailing_count", 10, 2).unwrap(),
+        vec![15.0, 20.0, 25.0, 30.0, 35.0]
+    );
+    // Window of 1 is the identity in every kind.
+    for kind in ["trailing_count", "centred", "forward"] {
+        assert_eq!(
+            compute_rolling_mean_window(&timestamps, &values, kind, 1, 1).unwrap(),
+            values.to_vec(),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn rolling_std_window_is_population_and_validates_counts() {
+    let timestamps = [0_i64, 1_000, 2_000, 3_000, 4_000, 5_000];
+    let values = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    let trailing =
+        compute_rolling_std_window(&timestamps, &values, "trailing_count", 3, 3).unwrap();
+    assert_eq!(trailing.len(), 4);
+    for std in &trailing {
+        // Population std of any three consecutive multiples of 10.
+        assert!((std - 8.164_965_809_277_26).abs() < 1e-12, "{std}");
+    }
+    let centred = compute_rolling_std_window(&timestamps, &values, "centred", 4, 4).unwrap();
+    assert_eq!(centred.len(), 3);
+    for std in &centred {
+        assert!((std - 11.180_339_887_498_949).abs() < 1e-12, "{std}");
+    }
+    // One-sample emitted windows give 0.0 (population std).
+    assert_eq!(
+        compute_rolling_std_window(&timestamps, &values, "forward", 1, 1).unwrap(),
+        vec![0.0; 6]
+    );
+    // Domain errors are distinct and checked after the series.
+    assert_eq!(
+        compute_rolling_std_window(&timestamps, &values, "trailing_count", 0, 1),
+        Err(SeriesError::InvalidRollingCount {
+            window: 0,
+            min_periods: 1
+        })
+    );
+    assert_eq!(
+        compute_rolling_std_window(&timestamps, &values, "trailing_count", 3, 0),
+        Err(SeriesError::InvalidRollingCount {
+            window: 3,
+            min_periods: 0
+        })
+    );
+    assert_eq!(
+        compute_rolling_std_window(&timestamps, &values, "trailing_count", 3, 4),
+        Err(SeriesError::InvalidRollingCount {
+            window: 3,
+            min_periods: 4
+        })
+    );
+    // min_periods beyond the series can never emit.
+    assert_eq!(
+        compute_rolling_std_window(&timestamps, &values, "trailing_count", 10, 7),
+        Err(SeriesError::InsufficientSamples {
+            required: 7,
+            actual: 6
+        })
+    );
+    assert_eq!(
+        compute_rolling_std_window(&timestamps, &values, "sideways", 3, 3),
+        Err(SeriesError::UnknownRollingKind("sideways".to_owned()))
+    );
+}
+
+#[test]
+fn rolling_features_window_rows_match_kinds_and_columns() {
+    let timestamps = [0_i64, 1_000, 2_000, 3_000, 4_000, 5_000];
+    let values = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    // Centred window 3, full: anchors 1..=4, four rows.
+    let rows = compute_rolling_features_window(&timestamps, &values, "centred", 3, 3).unwrap();
+    assert_eq!(rows.len(), 28);
+    // First row over [10, 20, 30]: slope is 10 per 1000 ms and the
+    // lag-1 autocorrelation of the centred [-10, 0, 10] is 0.
+    assert_eq!(rows[0], 20.0);
+    assert!((rows[1] - 8.164_965_809_277_26).abs() < 1e-12);
+    assert_eq!(&rows[2..6], &[10.0, 30.0, 20.0, 0.01]);
+    assert_eq!(rows[6], 0.0);
+    // Mean/std columns equal the dedicated window exports.
+    let means = compute_rolling_mean_window(&timestamps, &values, "centred", 3, 3).unwrap();
+    let stds = compute_rolling_std_window(&timestamps, &values, "centred", 3, 3).unwrap();
+    for anchor in 0..4 {
+        assert_eq!(rows[anchor * 7], means[anchor]);
+        assert_eq!(rows[anchor * 7 + 1], stds[anchor]);
+    }
+    // Forward window 1: identity rows (slope/autocorr 0 fallback).
+    let singles = compute_rolling_features_window(&timestamps, &values, "forward", 1, 1).unwrap();
+    assert_eq!(singles.len(), 42);
+    assert_eq!(&singles[..7], &[10.0, 0.0, 10.0, 10.0, 10.0, 0.0, 0.0]);
+}
+
+#[test]
+fn rolling_window_exports_reject_over_budget_work() {
+    let n = 6_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+    // Trailing windows emitted from the first anchor visit
+    // sum_{k=1}^{6000} k = 18,003,000 samples > 16,000,000.
+    let error =
+        compute_rolling_mean_window(&timestamps, &values, "trailing_count", 6_000, 1).unwrap_err();
+    assert_eq!(
+        error,
+        SeriesError::TooMuchWork {
+            operation: "rolling_mean_window_series",
+            work: 18_003_000,
+            limit: 16_000_000,
+        }
+    );
+    // EWMA std visits n * (n + 1) = 36,006,000 weighted pairs.
+    let error = compute_ewma_std(&timestamps, &values, "alpha", 0.3, true).unwrap_err();
+    assert_eq!(
+        error,
+        SeriesError::TooMuchWork {
+            operation: "ewma_std_series",
+            work: 36_006_000,
+            limit: 16_000_000,
+        }
+    );
+}
+
+#[test]
+fn ewma_mean_matches_pandas_for_both_adjust_rules() {
+    let timestamps = [0_i64, 1_000, 2_000, 3_000, 4_000, 5_000];
+    let values = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    let adjusted = compute_ewma(&timestamps, &values, "alpha", 0.5, true).unwrap();
+    let expected_adjusted = [
+        10.0,
+        16.666_666_666_666_668,
+        24.285_714_285_714_285,
+        32.666_666_666_666_664,
+        41.612_903_225_806_45,
+        50.952_380_952_380_95,
+    ];
+    for (actual, expected) in adjusted.iter().zip(expected_adjusted) {
+        assert!((actual - expected).abs() < 1e-9, "{actual} vs {expected}");
+    }
+    let recursive = compute_ewma(&timestamps, &values, "alpha", 0.5, false).unwrap();
+    assert_eq!(recursive, vec![10.0, 15.0, 22.5, 31.25, 40.625, 50.3125]);
+    // span=11 resolves alpha=1/6 exactly as the alpha call does;
+    // halflife=1 resolves alpha=0.5.
+    assert_eq!(
+        compute_ewma(&timestamps, &values, "span", 11.0, true).unwrap(),
+        compute_ewma(&timestamps, &values, "alpha", 2.0 / 12.0, true).unwrap()
+    );
+    assert_eq!(
+        compute_ewma(&timestamps, &values, "halflife", 1.0, false).unwrap(),
+        recursive
+    );
+    // alpha=1 is the identity under both adjust rules.
+    for adjust in [true, false] {
+        assert_eq!(
+            compute_ewma(&timestamps, &values, "alpha", 1.0, adjust).unwrap(),
+            values.to_vec()
+        );
+    }
+    // Opposite extremes stay finite under the convex recurrences.
+    let extremes = compute_ewma(&[0, 1_000], &[1e308, -1e308], "alpha", 0.5, true).unwrap();
+    assert!(extremes.iter().all(|value| value.is_finite()));
+    assert_eq!(extremes[0], 1e308);
+    assert!(compute_ewma(&timestamps, &values, "decay", 0.5, true).is_err());
+    assert!(compute_ewma(&timestamps, &values, "alpha", 0.0, true).is_err());
+}
+
+#[test]
+fn ewma_std_matches_pandas_bias_corrected_values() {
+    let timestamps = [0_i64, 1_000, 2_000, 3_000, 4_000, 5_000];
+    let values = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    // pandas ewm(alpha=0.5, adjust=True).std(): [NaN, 7.0710...,
+    // 9.6362..., ...]; this contract emits 0.0 for the first output.
+    let adjusted = compute_ewma_std(&timestamps, &values, "alpha", 0.5, true).unwrap();
+    let expected_adjusted = [
+        0.0,
+        7.071_067_811_865_475,
+        9.636_241_116_594_315,
+        11.771_636_613_972_952,
+        13.452_425_132_127_066,
+        14.709_162_008_918_4,
+    ];
+    for (actual, expected) in adjusted.iter().zip(expected_adjusted) {
+        assert!((actual - expected).abs() < 1e-9, "{actual} vs {expected}");
+    }
+    let recursive = compute_ewma_std(&timestamps, &values, "alpha", 0.5, false).unwrap();
+    let expected_recursive = [
+        0.0,
+        7.071_067_811_865_475_5,
+        10.488_088_481_701_515,
+        13.001_831_372_834_33,
+        14.692_935_477_336_599,
+        15.764_952_405_261_994,
+    ];
+    for (actual, expected) in recursive.iter().zip(expected_recursive) {
+        assert!((actual - expected).abs() < 1e-9, "{actual} vs {expected}");
+    }
+    // Constant and single-point series are defined zeros.
+    assert_eq!(
+        compute_ewma_std(&timestamps, &[5.0; 6], "alpha", 0.5, true).unwrap(),
+        vec![0.0; 6]
+    );
+    assert_eq!(
+        compute_ewma_std(&[1_000], &[42.0], "alpha", 0.5, false).unwrap(),
+        vec![0.0]
+    );
+    assert_eq!(
+        compute_ewma(&[1_000], &[42.0], "alpha", 0.5, true).unwrap(),
+        vec![42.0]
+    );
+    // alpha=1 (directly or via span=1) is rejected for the deviation.
+    for (mode, parameter) in [("alpha", 1.0), ("span", 1.0)] {
+        assert_eq!(
+            compute_ewma_std(&timestamps, &values, mode, parameter, true),
+            Err(SeriesError::InvalidEwmaParameter {
+                mode: mode.to_owned(),
+                parameter,
+            })
+        );
+    }
 }
