@@ -194,7 +194,7 @@ def run_command(
 ) -> subprocess.CompletedProcess:
     print(f"+ {' '.join(command)}", flush=True)
     try:
-        return subprocess.run(
+        return subprocess.run(  # noqa: S603 - callers build argv lists from require_tool-resolved wasm-pack/node; no shell
             command, cwd=root, check=False, text=True, capture_output=True, env=env
         )
     except OSError as exc:

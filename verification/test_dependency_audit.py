@@ -282,7 +282,7 @@ def _stub_root(tmp_path: Path, allowlist: dict) -> Path:
 def _run_audit(
     root: Path, env: dict[str, str], *extra: str
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(
+    return subprocess.run(  # noqa: S603 - test helper builds an argv list from sys.executable, the audit script and test-supplied args; no shell
         [sys.executable, str(SCRIPT_PATH), "--root", str(root), *extra],
         cwd=ROOT,
         env=env,

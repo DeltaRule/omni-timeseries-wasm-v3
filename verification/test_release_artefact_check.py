@@ -290,7 +290,7 @@ def _stub_root(tmp_path: Path, size: int, sha256: str) -> Path:
 
 
 def _run_checker(root: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
-    return subprocess.run(
+    return subprocess.run(  # noqa: S603 - test runs sys.executable on the checker script with a fixed argv list; no shell
         [sys.executable, str(CHECKER_PATH), "--root", str(root)],
         cwd=ROOT,
         env=env,

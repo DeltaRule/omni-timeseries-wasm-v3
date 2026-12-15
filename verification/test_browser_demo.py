@@ -18,6 +18,7 @@ Run with: python3 -m pytest verification/test_browser_demo.py
 
 import csv
 import io
+import itertools
 import json
 import math
 import os
@@ -193,7 +194,7 @@ def test_bundled_dataset_matches_the_canonical_fixture():
     assert len(rows) == 144
     timestamps = [int(row["timestamp_ms"]) for row in rows]
     values = [float(row["value"]) for row in rows]
-    assert all(b > a for a, b in zip(timestamps, timestamps[1:]))
+    assert all(b > a for a, b in itertools.pairwise(timestamps))
     assert all(math.isfinite(v) and v > 0 for v in values)
 
     fixture = json.loads(
@@ -297,7 +298,7 @@ def test_web_glue_tests_fail_loudly_without_a_built_web_package(tmp_path):
         pytest.skip("node is not installed; demo web-glue tests need Node >= 20")
     env = dict(os.environ)
     env["DEMO_WEB_PKG_DIR"] = str(tmp_path / "no-such-pkg")
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 - test runs shutil.which-resolved node with a fixed argv list; no shell
         [node, "--test", "demo/demo.web.test.mjs"],
         cwd=ROOT,
         env=env,
@@ -330,7 +331,7 @@ def test_web_glue_tests_pass_against_a_built_web_package_when_present():
             "the pre-push release-artefact-check gate builds a scratch "
             "web package and runs the same harness in the pre-push stage"
         )
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 - test runs shutil.which-resolved node with a fixed argv list; no shell
         [node, "--test", "demo/demo.web.test.mjs"],
         cwd=ROOT,
         capture_output=True,
@@ -346,7 +347,7 @@ def test_node_demo_core_tests_pass_when_node_is_available():
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed; demo core tests need Node >= 18")
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 - test runs shutil.which-resolved node with a fixed argv list; no shell
         [node, "--test", "demo/demo.test.mjs"],
         cwd=ROOT,
         capture_output=True,

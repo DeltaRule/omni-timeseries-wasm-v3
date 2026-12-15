@@ -203,7 +203,7 @@ of these never taken:
      `<root>/verification/dependency_audit_allowlist.json`, so an
      explicit `--allowlist` path was never honoured in a test.
 2. **`coverage_audit.py` — 1 partial branch.**
-   - `111->109`: the `find_llvm_tools()` loop-back arc. The tests
+   - `114->112`: the `find_llvm_tools()` loop-back arc. The tests
      only ever presented a single `llvm-profdata` candidate *with*
      its `llvm-cov` sibling, so the skip-an-orphan-candidate path
      (a `llvm-profdata` whose directory has no `llvm-cov`) never ran.
@@ -282,7 +282,7 @@ same stub boundaries):
 - `coverage_audit.py` (`test_coverage_audit.py`):
   `find_llvm_tools` against a sysroot whose first (sorted)
   `llvm-profdata` candidate has no `llvm-cov` sibling, so the
-  search loops to the next candidate (arc `111->109`).
+  search loops to the next candidate (arc `114->112`).
 - The measuring tool itself (`verification/python_coverage_audit.py`,
   not a measured source; `test_python_coverage_audit.py`):
   branch-aware JSON summarising (counts + `uncovered_branches`
@@ -327,7 +327,7 @@ No uncovered statement ranges (159 / 159 statements covered) and
 no uncovered branches (60 / 60 branch arcs covered,
 `uncovered_branches`: none). The five first-run partial arcs in
 this file and `coverage_audit.py` (`257->259`, `330->333`,
-`337->339`, `382->384`, `111->109`) are covered by the
+`337->339`, `382->384`, `114->112`) are covered by the
 branch-triage tests above.
 
 ### `verification/coverage_audit.py`

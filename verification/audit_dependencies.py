@@ -110,7 +110,7 @@ def parse_version_output(text: str, label: str) -> str:
 
 def _run_version_command(command: list[str], label: str, hint: str) -> str:
     try:
-        result = subprocess.run(command, check=False, text=True, capture_output=True)
+        result = subprocess.run(command, check=False, text=True, capture_output=True)  # noqa: S603 - callers pass [shutil.which-resolved pinned tool, "--version"]; argv list, no shell
     except OSError as exc:
         raise AuditFailure(
             f"{label}: could not run {' '.join(command)}: {exc}; {hint}"
@@ -246,7 +246,7 @@ def _print_allowlist(stack: str, entries: list[dict[str, str]]) -> None:
 def _run_checked(command: list[str], root: Path, label: str) -> None:
     print(f"+ {' '.join(command)}", flush=True)
     try:
-        result = subprocess.run(
+        result = subprocess.run(  # noqa: S603 - argv built by cargo_audit_command/pip_audit_command from shutil.which-resolved pinned tools; no shell
             command, cwd=root, check=False, text=True, capture_output=True
         )
     except OSError as exc:
