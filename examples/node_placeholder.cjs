@@ -375,6 +375,10 @@ console.log("prediction exports threw catchably (horizon/samples/order/non-posit
     () => rolling_features_series(bigTs, bigVs, 9223372036854775807n),
     /too much work for rolling_features_series: 18003000 work units requested, limit is 16000000/,
   );
+  assert.throws(
+    () => rolling_mean_series(bigTs, bigVs, 9223372036854775807n),
+    /too much work for rolling_mean_series: 18003000 work units requested, limit is 16000000/,
+  );
   const miFeatures = Array.from({ length: 10000 }, (_, i) => i % 89);
   const miTarget = Array.from({ length: 5000 }, (_, i) => i % 97);
   assert.throws(

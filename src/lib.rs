@@ -52,9 +52,18 @@
 //! * Super-linear exports carry deterministic work budgets checked
 //!   before the heavy computation (`TooMuchWork`): dominant FFT input
 //!   capped at `MAX_FFT_POINTS` samples (Bluestein `O(n log n)`
-//!   transform above 1,024 samples, direct DFT at/below), rolling
-//!   features capped at `MAX_ROLLING_FEATURE_WINDOW_SAMPLES` total
-//!   window samples, mutual information at
+//!   transform above 1,024 samples, direct DFT at/below), every
+//!   trailing rolling export (`rolling_mean_series`,
+//!   `rolling_std_series`, `rolling_features_series`) capped at
+//!   `MAX_ROLLING_WINDOW_SAMPLES` total window samples computed by
+//!   an `O(n)` two-pointer pre-scan, ACF/PACF autocovariances direct
+//!   up to `MAX_AUTOCORRELATION_PAIR_VISITS` pair visits and
+//!   FFT-based (`O(n log n)`, `n <= MAX_FFT_POINTS`) above it, PACF
+//!   Levinson-Durbin at `MAX_PACF_LEVINSON_VISITS` coefficient
+//!   visits, seasonal trend filtering at
+//!   `MAX_SEASONAL_FILTER_VISITS` weighted visits, ADF/AR
+//!   least-squares QR (plus AR fitted/forecast prediction) at
+//!   `MAX_QR_WORK`, mutual information at
 //!   `MAX_MUTUAL_INFO_PAIR_VISITS` pair visits, and optimised
 //!   smoother fits at `MAX_FORECAST_FIT_SAMPLE_VISITS` worst-case
 //!   objective visits (streaming SSE, no per-evaluation fitted
@@ -203,14 +212,15 @@ const MAX_FFT_POINTS: usize = 1_000_000;
 /// Bluestein FFT path takes over.
 const FFT_DIRECT_MAX_POINTS: usize = 1_024;
 
-/// Upper bound on total rolling-feature window samples visited by one
+/// Upper bound on total trailing-rolling window samples visited by
+/// one `rolling_mean_series`, `rolling_std_series`, or
 /// `rolling_features_series` call, i.e. the sum over anchors of the
 /// trailing-window sizes (`sum_i window_size_i`). The per-window
-/// statistics are recomputed from each window's own samples (no sliding
-/// subtraction), so this sum is the call's dominant work term; it is
-/// computed with an `O(n)` two-pointer scan and checked
+/// statistics are recomputed from each window's own samples (no
+/// sliding subtraction), so this sum is the call's dominant work
+/// term; it is computed with an `O(n)` two-pointer scan and checked
 /// (`TooMuchWork`) *before* any window statistic is evaluated.
-const MAX_ROLLING_FEATURE_WINDOW_SAMPLES: usize = 16_000_000;
+const MAX_ROLLING_WINDOW_SAMPLES: usize = 16_000_000;
 
 /// Upper bound on pairwise point visits by one `mutual_info`
 /// feature-selection call, i.e. `n_features * rows * rows`. The Kraskov
@@ -226,6 +236,50 @@ const MAX_MUTUAL_INFO_PAIR_VISITS: usize = 40_000_000;
 /// synchronous WASM call can be asked to run, and is checked
 /// (`TooMuchWork`) before optimisation starts.
 const MAX_FORECAST_FIT_SAMPLE_VISITS: usize = 40_000_000;
+
+/// Upper bound on direct autocovariance pair visits by one
+/// `autocorrelation_series` call (the numerator sums plus the
+/// lag-0 denominator pass: `sum_{k=0..max_lag} (n-k)`) or
+/// adjusted-autocovariance gamma computation by one
+/// `partial_autocorrelation_series` call (the same sum). Above
+/// the bound the same sums are
+/// computed by an `O(n log n)` FFT convolution (zero-padded
+/// power-spectrum inversion, reusing `fft_pow2`) when
+/// `n <= MAX_FFT_POINTS`; a larger series whose direct sum exceeds
+/// the bound is rejected (`TooMuchWork`) before the centred copy is
+/// allocated. At or below the bound the historical direct summation
+/// order is kept bit-for-bit.
+const MAX_AUTOCORRELATION_PAIR_VISITS: usize = 40_000_000;
+
+/// Upper bound on Levinson-Durbin coefficient visits by one
+/// `partial_autocorrelation_series` call, i.e. `max_lag * (max_lag - 1)`
+/// (the numerator and coefficient-update loops together visit
+/// `2 * sum_{k=2..max_lag} (k-1)` coefficients). The recursion is
+/// inherently quadratic in the lag count, so this shapes the call
+/// even when the autocovariances come from the FFT path. Checked
+/// (`TooMuchWork`) before any autocovariance is computed.
+const MAX_PACF_LEVINSON_VISITS: usize = 40_000_000;
+
+/// Upper bound on centred-filter weighted visits by one
+/// `seasonal_decompose_series` call, i.e.
+/// `trend_count * filter_len` with `filter_len = period + 1` for
+/// even periods and `period` for odd ones. The trend filter is
+/// recomputed from each window's own samples (a prefix/sliding sum
+/// would change overflow behaviour for extreme values), so this
+/// product is the call's dominant work term when the period is a
+/// large fraction of `n`. Checked (`TooMuchWork`) before the trend
+/// loop, after the period/positivity validation.
+const MAX_SEASONAL_FILTER_VISITS: usize = 40_000_000;
+
+/// Upper bound on least-squares work units (`rows * params^2`, the
+/// Householder QR dominant term) for one ADF or AR fit. The
+/// `MAX_DESIGN_ENTRIES` cap bounds only the design size
+/// (`rows * params`): a 1,000 x 1,000 design fits under it yet
+/// needs ~1e9 QR operations, so the quadratic product is checked
+/// (`TooMuchWork`) before the design is allocated. For AR the
+/// counted work also includes the fitted-window and recursive
+/// forecast prediction loops, `(observations + horizon) * order`.
+const MAX_QR_WORK: usize = 40_000_000;
 
 /// Fixed neighbour count for the mutual-information estimator
 /// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
@@ -369,12 +423,14 @@ enum SeriesError {
     /// (a mean of |error / actual| terms) is undefined at that index.
     ZeroActualValue { index: usize },
     /// A deterministic work budget for a super-linear export was
-    /// exceeded (FFT input size, rolling-feature window samples,
-    /// mutual-information pair visits, or smoother-fit objective
-    /// visits). Checked before the heavy computation so an oversized
-    /// call fails fast with a catchable error instead of freezing the
-    /// synchronous WASM call; `work` is in the operation's documented
-    /// work units (see `docs/api-reference.md`).
+    /// exceeded (FFT input size, rolling window samples,
+    /// autocorrelation pair visits / PACF Levinson visits, seasonal
+    /// filter visits, ADF/AR QR work, mutual-information pair
+    /// visits, or smoother-fit objective visits). Checked before
+    /// the heavy computation so an oversized call fails fast with
+    /// a catchable error instead of freezing the synchronous WASM
+    /// call; `work` is in the operation's documented work units
+    /// (see `docs/api-reference.md`).
     TooMuchWork {
         operation: &'static str,
         work: u128,
@@ -1340,6 +1396,29 @@ fn compute_gap_count_over(timestamps_ms: &[i64], threshold_ms: i64) -> Result<us
     Ok(count)
 }
 
+/// Total trailing-window samples over all anchors, `sum_i w_i` for
+/// the `(t_i - window_ms, t_i]` windows, computed with an `O(n)`
+/// two-pointer scan in `u128` (the lower bound only moves forward
+/// on the validated strictly-increasing axis; samples exactly
+/// `window_ms` before an anchor are excluded). This is the dominant
+/// work term of every trailing rolling export, whose per-window
+/// statistics are recomputed from each window's own samples (no
+/// sliding subtraction), and the quantity the shared
+/// `MAX_ROLLING_WINDOW_SAMPLES` budget bounds.
+fn trailing_window_total_samples(timestamps_ms: &[i64], window_ms: i64) -> u128 {
+    let window = i128::from(window_ms);
+    let mut lo = 0_usize;
+    let mut total: u128 = 0;
+    for (index, &anchor) in timestamps_ms.iter().enumerate() {
+        let lower_bound = i128::from(anchor) - window;
+        while lo < index && i128::from(timestamps_ms[lo]) <= lower_bound {
+            lo += 1;
+        }
+        total += (index + 1 - lo) as u128;
+    }
+    total
+}
+
 /// Trailing rolling mean per sample: output `i` is the mean of samples
 /// in `(t_i - window_ms, t_i]` — lower bound exclusive, anchor sample
 /// inclusive (the one window shape that is not `[start, end)`; see the
@@ -1349,7 +1428,11 @@ fn compute_gap_count_over(timestamps_ms: &[i64], threshold_ms: i64) -> Result<us
 /// Each window is aggregated purely from its own samples (no sliding
 /// subtraction), so overflow in any window is an error for the whole
 /// call rather than a silently infinite or drifted output. Atomic:
-/// either every output is finite or the call errors.
+/// either every output is finite or the call errors. Work budget:
+/// the total window samples are pre-scanned in `O(n)` and rejected
+/// with `TooMuchWork` above `MAX_ROLLING_WINDOW_SAMPLES` before any
+/// window is summed (the scan replaces the per-anchor binary search
+/// in the computation loop as well, without changing any window).
 fn compute_rolling_mean(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -1359,10 +1442,22 @@ fn compute_rolling_mean(
     if window_ms <= 0 {
         return Err(SeriesError::InvalidRollingWindow { window_ms });
     }
+    checked_work(
+        "rolling_mean_series",
+        trailing_window_total_samples(timestamps_ms, window_ms),
+        MAX_ROLLING_WINDOW_SAMPLES,
+    )?;
+    let window = i128::from(window_ms);
+    let mut lo = 0_usize;
     let mut output = Vec::with_capacity(values.len());
-    for index in 0..timestamps_ms.len() {
-        let (lo, hi) = trailing_window_range(timestamps_ms, index, window_ms)?;
-        let window_values = values.get(lo..hi).ok_or(SeriesError::ArithmeticOverflow)?;
+    for (index, &anchor) in timestamps_ms.iter().enumerate() {
+        let lower_bound = i128::from(anchor) - window;
+        while lo < index && i128::from(timestamps_ms[lo]) <= lower_bound {
+            lo += 1;
+        }
+        let window_values = values
+            .get(lo..index + 1)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
         // Values were finite-validated once for the whole series
         // above, so the per-window sum needs no re-validation pass
         // (`finite_sum` would repeat it per window); the sequential
@@ -1375,33 +1470,15 @@ fn compute_rolling_mean(
     Ok(output)
 }
 
-/// Half-open index range `[lo, hi)` of the trailing time-based window
-/// `(t_index - window_ms, t_index]` anchored at sample `index`.
-///
-/// First sample strictly after `anchor - window_ms`; computed in `i128`
-/// so an anchor near `i64::MIN` cannot overflow. Samples exactly
-/// `window_ms` before the anchor are excluded. The range is never
-/// empty: it always contains the anchor.
-fn trailing_window_range(
-    timestamps_ms: &[i64],
-    index: usize,
-    window_ms: i64,
-) -> Result<(usize, usize), SeriesError> {
-    let anchor = *timestamps_ms
-        .get(index)
-        .ok_or(SeriesError::ArithmeticOverflow)?;
-    let lower_bound = anchor as i128 - window_ms as i128;
-    let lo = timestamps_ms.partition_point(|&timestamp| timestamp as i128 <= lower_bound);
-    Ok((lo, index + 1))
-}
-
 /// Trailing rolling population standard deviation per sample: output
 /// `i` is the population (`ddof=0`) standard deviation of the samples
 /// in `(t_i - window_ms, t_i]`, mirroring `compute_rolling_mean`'s
 /// window. A window holding only its anchor (e.g. after a large gap)
 /// has standard deviation `0.0` — defined, unlike the sample (`ddof=1`)
 /// standard deviation pandas uses by default. Atomic: either every
-/// output is finite or the whole call errors.
+/// output is finite or the whole call errors. Work budget: the same
+/// shared `MAX_ROLLING_WINDOW_SAMPLES` pre-scan as the rolling mean,
+/// checked before any window statistic is evaluated.
 fn compute_rolling_std(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -1411,10 +1488,22 @@ fn compute_rolling_std(
     if window_ms <= 0 {
         return Err(SeriesError::InvalidRollingWindow { window_ms });
     }
+    checked_work(
+        "rolling_std_series",
+        trailing_window_total_samples(timestamps_ms, window_ms),
+        MAX_ROLLING_WINDOW_SAMPLES,
+    )?;
+    let window = i128::from(window_ms);
+    let mut lo = 0_usize;
     let mut output = Vec::with_capacity(values.len());
-    for index in 0..timestamps_ms.len() {
-        let (lo, hi) = trailing_window_range(timestamps_ms, index, window_ms)?;
-        let window_values = values.get(lo..hi).ok_or(SeriesError::ArithmeticOverflow)?;
+    for (index, &anchor) in timestamps_ms.iter().enumerate() {
+        let lower_bound = i128::from(anchor) - window;
+        while lo < index && i128::from(timestamps_ms[lo]) <= lower_bound {
+            lo += 1;
+        }
+        let window_values = values
+            .get(lo..index + 1)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
         // Allocation-free population std via the shared window
         // params (identical shifted/scaled arithmetic to
         // `compute_population_moments`' std, without materialising
@@ -1624,6 +1713,126 @@ fn compute_descriptive_stats(
     })
 }
 
+/// Direct autocovariance sums `r_k = sum_t c_t c_{t+k}` for
+/// `k = 0..=max_lag` of the centred series, in the historical
+/// sequential summation order. Callers guarantee `max_lag < n`.
+/// This is the bit-identical path used whenever the pair-visit
+/// count fits `MAX_AUTOCORRELATION_PAIR_VISITS`.
+fn autocovariance_sums_direct(centred: &[f64], max_lag: usize) -> Result<Vec<f64>, SeriesError> {
+    let n = centred.len();
+    let mut sums = Vec::with_capacity(max_lag + 1);
+    for k in 0..=max_lag {
+        let mut sum = 0.0_f64;
+        for index in 0..(n - k) {
+            // Both indices are in range by the loop bound.
+            sum += centred[index] * centred[index + k];
+        }
+        sums.push(finite_checked(sum)?);
+    }
+    Ok(sums)
+}
+
+/// FFT autocovariance sums `r_k = sum_t c_t c_{t+k}` for
+/// `k = 0..=max_lag`, computed in `O(n log n)`: zero-pad the centred
+/// series to the next power of two `>= 2n`, invert the DFT of its
+/// power spectrum (`|FFT(c)|^2` via `fft_pow2`), and read the real
+/// parts at lags `0..=max_lag` — the circular autocorrelation of the
+/// padded series, which no wrap-around term contaminates because
+/// the padding is at least `n` long and `max_lag < n`. The same
+/// mathematical sums as [`autocovariance_sums_direct`] (which the
+/// unit tests cross-check), at FFT rounding level rather than
+/// bit-identical. Callers guarantee `max_lag < n` and bound `n` by
+/// `MAX_FFT_POINTS` before choosing this path.
+fn autocovariance_sums_fft(centred: &[f64], max_lag: usize) -> Result<Vec<f64>, SeriesError> {
+    let n = centred.len();
+    if n == 0 || max_lag >= n {
+        return Err(SeriesError::ArithmeticOverflow);
+    }
+    let needed = 2_usize
+        .checked_mul(n)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let mut size = 1_usize;
+    while size < needed {
+        size = size.checked_shl(1).ok_or(SeriesError::ArithmeticOverflow)?;
+    }
+    let mut spectrum = vec![Complex::ZERO; size];
+    for (slot, &value) in spectrum.iter_mut().zip(centred.iter()) {
+        *slot = Complex { re: value, im: 0.0 };
+    }
+    fft_pow2(&mut spectrum, false)?;
+    for entry in spectrum.iter_mut() {
+        let power = finite_checked(entry.re * entry.re + entry.im * entry.im)?;
+        *entry = Complex { re: power, im: 0.0 };
+    }
+    fft_pow2(&mut spectrum, true)?;
+    let mut sums = Vec::with_capacity(max_lag + 1);
+    for entry in spectrum.iter().take(max_lag + 1) {
+        // The inverse transform of a real power spectrum is real up
+        // to rounding; both parts are finite-checked regardless.
+        finite_checked(entry.im)?;
+        sums.push(finite_checked(entry.re)?);
+    }
+    Ok(sums)
+}
+
+/// Pair visits of the direct autocovariance sums for lags
+/// `0..=max_lag` (`include_lag_zero`) or `1..=max_lag`:
+/// `sum_k (n - k)` in `u128`, so the budget check itself cannot
+/// overflow on any target. Both ACF and PACF pass
+/// `include_lag_zero = true`: the ACF lag-0 sum is its denominator
+/// pass and is real work the budget must count.
+fn autocovariance_direct_work(n: usize, max_lag: usize, include_lag_zero: bool) -> u128 {
+    let n128 = n as u128;
+    let lag = max_lag as u128;
+    let terms = lag + u128::from(include_lag_zero);
+    terms * n128 - lag * (lag + 1) / 2
+}
+
+/// Which autocovariance algorithm a call may use, decided from
+/// shape counts alone *before* the centred copy is allocated: the
+/// direct sums when their pair visits fit
+/// `MAX_AUTOCORRELATION_PAIR_VISITS` (bit-identical historical
+/// arithmetic), the FFT sums when they do not but
+/// `n <= MAX_FFT_POINTS` (the same input cap as the dominant-FFT
+/// convolution buffers), and otherwise `TooMuchWork` naming the
+/// export with the direct pair-visit count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutocovariancePath {
+    Direct,
+    Fft,
+}
+
+fn autocovariance_path(
+    operation: &'static str,
+    n: usize,
+    direct_work: u128,
+) -> Result<AutocovariancePath, SeriesError> {
+    if direct_work <= MAX_AUTOCORRELATION_PAIR_VISITS as u128 {
+        Ok(AutocovariancePath::Direct)
+    } else if n <= MAX_FFT_POINTS {
+        Ok(AutocovariancePath::Fft)
+    } else {
+        Err(SeriesError::TooMuchWork {
+            operation,
+            work: direct_work,
+            limit: MAX_AUTOCORRELATION_PAIR_VISITS,
+        })
+    }
+}
+
+/// Autocovariance sums `r_0..=r_max_lag` of `centred` by the chosen
+/// path (see [`autocovariance_path`]).
+fn autocovariance_sums(
+    centred: &[f64],
+    max_lag: usize,
+    path: AutocovariancePath,
+) -> Result<Vec<f64>, SeriesError> {
+    match path {
+        AutocovariancePath::Direct => autocovariance_sums_direct(centred, max_lag),
+        AutocovariancePath::Fft => autocovariance_sums_fft(centred, max_lag),
+    }
+}
+
 /// Sample autocorrelation function (ACF) at observation lags
 /// `0..=max_lag`, statsmodels `acf(x, nlags=max_lag, adjusted=False)`
 /// semantics: `rho_k = sum_t c_t c_{t+k} / sum_t c_t^2` over centred
@@ -1634,6 +1843,13 @@ fn compute_descriptive_stats(
 /// one; `max_lag >= 1` requires `max_lag < n` and a non-constant series
 /// (statsmodels silently truncates oversized `nlags` and returns NaN
 /// for constant input — both are errors here).
+///
+/// Work: the direct sums cost `sum_{k=0..max_lag} (n-k)` pair visits
+/// (lag-0 denominator pass included); once that exceeds
+/// `MAX_AUTOCORRELATION_PAIR_VISITS` the sums come
+/// from the `O(n log n)` FFT path (`n <= MAX_FFT_POINTS`), and a
+/// longer series is rejected with `TooMuchWork` before the centred
+/// copy is allocated. Lag 0 is always reported as exactly `1.0`.
 fn compute_autocorrelation(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -1651,8 +1867,14 @@ fn compute_autocorrelation(
             max_allowed: i64::try_from(n - 1).map_err(|_| SeriesError::ArithmeticOverflow)?,
         });
     }
+    let path = autocovariance_path(
+        "autocorrelation_series",
+        n,
+        autocovariance_direct_work(n, lag, true),
+    )?;
     let centred = centred_scaled_values(values)?;
-    let denominator: f64 = centred.iter().map(|&c| c * c).sum();
+    let sums = autocovariance_sums(&centred, lag, path)?;
+    let denominator = *sums.first().ok_or(SeriesError::ArithmeticOverflow)?;
     if denominator == 0.0 {
         return Err(SeriesError::ZeroVariance);
     }
@@ -1661,12 +1883,7 @@ fn compute_autocorrelation(
     }
     let mut output = Vec::with_capacity(lag + 1);
     output.push(1.0);
-    for k in 1..=lag {
-        let mut numerator = 0.0_f64;
-        for index in 0..(n - k) {
-            // Both indices are in range by the loop bound.
-            numerator += centred[index] * centred[index + k];
-        }
+    for &numerator in sums.iter().skip(1) {
         output.push(finite_checked(numerator / denominator)?);
     }
     Ok(output)
@@ -1683,6 +1900,14 @@ fn compute_autocorrelation(
 /// `max_lag <= n / 2` applies and is an error here when exceeded
 /// (statsmodels also coerces `nlags=0` to 1 lag — this contract does
 /// not). A constant series is a `ZeroVariance` error for `max_lag >= 1`.
+///
+/// Work: the adjusted autocovariances follow the ACF path selection
+/// (direct up to `MAX_AUTOCORRELATION_PAIR_VISITS` pair visits, FFT
+/// `O(n log n)` above it for `n <= MAX_FFT_POINTS`, `TooMuchWork`
+/// otherwise), and the Levinson-Durbin recursion itself is budgeted
+/// at `MAX_PACF_LEVINSON_VISITS` (`max_lag * (max_lag - 1)` visits)
+/// before any autocovariance is computed — the recursion is
+/// inherently quadratic in `max_lag` even with FFT autocovariances.
 fn compute_partial_autocorrelation(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -1700,15 +1925,26 @@ fn compute_partial_autocorrelation(
             max_allowed: i64::try_from(n / 2).map_err(|_| SeriesError::ArithmeticOverflow)?,
         });
     }
+    // Levinson-Durbin coefficient visits: the numerator and update
+    // loops together visit `2 * sum_{k=2..lag} (k-1) = lag * (lag - 1)`
+    // coefficients (computed in `u128` so the product cannot wrap).
+    let lag128 = lag as u128;
+    checked_work(
+        "partial_autocorrelation_series",
+        lag128 * (lag128 - 1),
+        MAX_PACF_LEVINSON_VISITS,
+    )?;
+    let path = autocovariance_path(
+        "partial_autocorrelation_series",
+        n,
+        autocovariance_direct_work(n, lag, true),
+    )?;
     let centred = centred_scaled_values(values)?;
+    let sums = autocovariance_sums(&centred, lag, path)?;
     // Adjusted autocovariances gamma_k (any common scale cancels in the
     // recursion, so the centred-scaled series is safe to use directly).
     let mut gamma = Vec::with_capacity(lag + 1);
-    for k in 0..=lag {
-        let mut sum = 0.0_f64;
-        for index in 0..(n - k) {
-            sum += centred[index] * centred[index + k];
-        }
+    for (k, &sum) in sums.iter().enumerate() {
         #[allow(
             clippy::cast_precision_loss,
             reason = "n - k is a slice-derived count far below 2^53"
@@ -1952,6 +2188,9 @@ fn mackinnon_critical_values(
 /// `(0, 0)` entry of `(X^T X)^-1` recovered from the R factor as the
 /// squared norm of the first row of `R^-1`. A zero pivot is a
 /// `SingularDesign` error (statsmodels would pseudo-invert instead).
+/// The Householder sweep costs `O(rows * params^2)`; both callers
+/// (ADF, AR) check that product against `MAX_QR_WORK` before
+/// allocating the design, so this helper never runs unbounded.
 /// A mathematically perfect fit is a `ZeroResidualVariance` error only
 /// when `reject_perfect_fit` is set (the ADF t-statistic needs a
 /// positive residual variance; an AR forecast does not).
@@ -2086,6 +2325,12 @@ fn least_squares_qr(
 /// non-constant series), and singular/perfect-fit regressions error
 /// instead of falling back to a pseudo-inverse. Lags count
 /// observations, not milliseconds.
+///
+/// Work: besides the `MAX_DESIGN_ENTRIES` design-size cap, the QR
+/// cost `observations * parameters^2` is checked against
+/// `MAX_QR_WORK` (`TooMuchWork`) before the design is allocated —
+/// entry count alone would admit a ~1,000 x 1,000 design needing
+/// ~1e9 QR operations.
 fn compute_augmented_dickey_fuller(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -2130,6 +2375,11 @@ fn compute_augmented_dickey_fuller(
             limit: MAX_DESIGN_ENTRIES,
         });
     }
+    checked_work(
+        "augmented_dickey_fuller_series",
+        observations as u128 * parameters as u128 * parameters as u128,
+        MAX_QR_WORK,
+    )?;
     // Augmented design [X | y]: rows are t = lag+1..n (0-based series
     // indices); trend regressors use the 1-based regression row index,
     // matching statsmodels' add_trend.
@@ -2214,6 +2464,12 @@ fn compute_augmented_dickey_fuller(
 /// by it), tiled to full length. `period` counts observations and at
 /// least two full cycles must be present. Multiplicative
 /// decomposition requires strictly positive values.
+///
+/// Work: the centred trend filter costs `trend_count * filter_len`
+/// weighted visits (`filter_len = period + 1` for even periods,
+/// `period` for odd); above `MAX_SEASONAL_FILTER_VISITS` the call is
+/// rejected with `TooMuchWork` before the trend loop (a period near
+/// `n / 2` would otherwise make the filter quadratic in `n`).
 fn compute_seasonal_decomposition(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -2241,6 +2497,11 @@ fn compute_seasonal_decomposition(
     // for even periods, period unit weights for odd periods.
     let even = period_usize % 2 == 0;
     let filter_len = if even { period_usize + 1 } else { period_usize };
+    checked_work(
+        "seasonal_decompose_series",
+        (n - filter_len + 1) as u128 * filter_len as u128,
+        MAX_SEASONAL_FILTER_VISITS,
+    )?;
     #[allow(clippy::cast_precision_loss, reason = "period is far below 2^53")]
     let period_f = period_usize as f64;
     let weights: Vec<f64> = (0..filter_len)
@@ -2630,11 +2891,11 @@ fn compute_differenced(
 ///
 /// Work budget: each window is aggregated from its own samples, so
 /// the dominant cost is the sum of window sizes. That sum is computed
-/// first with an `O(n)` two-pointer scan (the trailing-window lower
-/// bound only moves forward) and rejected with `TooMuchWork` when it
-/// exceeds `MAX_ROLLING_FEATURE_WINDOW_SAMPLES` — before any window
-/// statistic runs. The same scan replaces the per-anchor binary
-/// search in the computation loop below.
+/// first with an `O(n)` two-pointer scan (`trailing_window_total_samples`,
+/// shared with the rolling mean/std) and rejected with `TooMuchWork`
+/// when it exceeds `MAX_ROLLING_WINDOW_SAMPLES` — before any window
+/// statistic runs. The same two-pointer scan drives the computation
+/// loop below.
 fn compute_rolling_features(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -2645,25 +2906,14 @@ fn compute_rolling_features(
         return Err(SeriesError::InvalidRollingWindow { window_ms });
     }
     let entries = checked_feature_entries(values.len(), 7)?;
-    // Work pre-scan: total window samples over all anchors, in `u128`,
-    // with the monotonic lower-bound pointer of the §7 window.
-    let window = i128::from(window_ms);
-    let mut lo = 0_usize;
-    let mut total_window_samples: u128 = 0;
-    for (index, &anchor) in timestamps_ms.iter().enumerate() {
-        let lower_bound = i128::from(anchor) - window;
-        while lo < index && i128::from(timestamps_ms[lo]) <= lower_bound {
-            lo += 1;
-        }
-        total_window_samples += (index + 1 - lo) as u128;
-    }
     checked_work(
         "rolling_features_series",
-        total_window_samples,
-        MAX_ROLLING_FEATURE_WINDOW_SAMPLES,
+        trailing_window_total_samples(timestamps_ms, window_ms),
+        MAX_ROLLING_WINDOW_SAMPLES,
     )?;
+    let window = i128::from(window_ms);
+    let mut lo = 0_usize;
     let mut output = Vec::with_capacity(entries);
-    lo = 0;
     for (index, &anchor) in timestamps_ms.iter().enumerate() {
         let lower_bound = i128::from(anchor) - window;
         while lo < index && i128::from(timestamps_ms[lo]) <= lower_bound {
@@ -4294,6 +4544,13 @@ fn compute_holt_winters_forecast(
 /// recursively, feeding predictions back as lags. Metrics cover the
 /// regression window `t = p..n-1`. Requires `p >= 1` and more
 /// regression observations than parameters (`n - p > p + 1`).
+///
+/// Work: `observations * parameters^2` QR units plus the
+/// prediction loops `(observations + horizon) * p` are checked
+/// together against `MAX_QR_WORK` (`TooMuchWork`) before the design
+/// is allocated — the entry cap alone admits ~1,000 x 1,000 designs
+/// (~1e9 QR operations), and a 1,000,000-step horizon at large `p`
+/// would add another unbounded `horizon * p` term.
 fn compute_ar_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -4339,6 +4596,9 @@ fn compute_ar_forecast(
             limit: MAX_DESIGN_ENTRIES,
         });
     }
+    let qr_work = observations as u128 * parameters as u128 * parameters as u128;
+    let predict_work = (observations as u128 + horizon_usize as u128) * p as u128;
+    checked_work("ar_forecast_series", qr_work + predict_work, MAX_QR_WORK)?;
     let stride = parameters + 1;
     let mut augmented = vec![0.0_f64; observations * stride];
     for (row, t) in (p..n).enumerate() {
@@ -4492,8 +4752,10 @@ pub fn count_gaps_over_ms(timestamps_ms: &[i64], threshold_ms: i64) -> Result<u3
 /// `values: Float64Array | number[]`, `window_ms: bigint` (must be
 /// > 0). Output `i` is the mean over `(t_i - window_ms, t_i]`; the
 /// output array has the same length as the input. Errors for an
-/// invalid series, a non-positive window, or a window sum that
-/// overflows to a non-finite result. Python reference (verification
+/// invalid series, a non-positive window, a window sum that
+/// overflows to a non-finite result, or total window samples over
+/// 16,000,000 (`TooMuchWork`, checked before any window is summed).
+/// Python reference (verification
 /// harness): NumPy searchsorted trailing windows (generator) and
 /// pandas time-based `rolling(window=Timedelta, min_periods=1)`
 /// (independent pytest recomputation).
@@ -4616,7 +4878,9 @@ pub fn descriptive_stats_series(
 /// window holding only its anchor yields `0.0`. (pandas' rolling
 /// `std` defaults to the sample `ddof=1`, undefined for such windows —
 /// a documented deviation, see `docs/data-contract.md`.) Errors for
-/// an invalid series or a non-positive window.
+/// an invalid series, a non-positive window, or total window samples
+/// over 16,000,000 (`TooMuchWork`, checked before any window is
+/// evaluated).
 #[wasm_bindgen]
 pub fn rolling_std_series(
     timestamps_ms: &[i64],
@@ -4633,7 +4897,9 @@ pub fn rolling_std_series(
 /// observations, not milliseconds — timestamps are validated but their
 /// spacing is never converted into a lag. `max_lag = 0` returns
 /// `[1.0]`; otherwise `max_lag` must be `< n` and the series
-/// non-constant.
+/// non-constant. Autocovariances are direct up to 40,000,000 pair
+/// visits and FFT-based above that (`n <= 1,000,000`); longer
+/// series over the visit budget error with `TooMuchWork`.
 #[wasm_bindgen]
 pub fn autocorrelation_series(
     timestamps_ms: &[i64],
@@ -4649,7 +4915,10 @@ pub fn autocorrelation_series(
 ///
 /// JS inputs as `autocorrelation_series`. `max_lag = 0` returns
 /// `[1.0]`; otherwise `max_lag <= n / 2` (statsmodels' domain) and a
-/// non-constant series are required.
+/// non-constant series are required. The Levinson-Durbin recursion
+/// is budgeted (`max_lag * (max_lag - 1)` visits `<= 40,000,000`)
+/// and the autocovariances follow the ACF direct/FFT selection;
+/// over-budget calls error with `TooMuchWork`.
 #[wasm_bindgen]
 pub fn partial_autocorrelation_series(
     timestamps_ms: &[i64],
@@ -4671,7 +4940,9 @@ pub fn partial_autocorrelation_series(
 /// critical_10pct]`; the p-value and critical values are MacKinnon's
 /// response-surface approximations exactly as in statsmodels. The
 /// null hypothesis is a unit root: `p_value` above the chosen level
-/// means the null cannot be rejected.
+/// means the null cannot be rejected. The QR cost
+/// (`observations * parameters^2`) is budgeted at 40,000,000 units
+/// (`TooMuchWork`) on top of the 1,000,000 design-entry cap.
 #[wasm_bindgen]
 pub fn augmented_dickey_fuller_series(
     timestamps_ms: &[i64],
@@ -4703,7 +4974,9 @@ pub fn augmented_dickey_fuller_series(
 /// where `filter_len` is `period + 1` for even periods and `period`
 /// for odd ones. Trend/resid start at index `filter_len / 2` of the
 /// input — statsmodels reports those edges as NaN; this contract
-/// omits them so every returned value is finite. Reconstruction:
+/// omits them so every returned value is finite. The centred trend
+/// filter is budgeted (`trend_count * filter_len` weighted visits
+/// `<= 40,000,000`, `TooMuchWork` above). Reconstruction:
 /// `observed[i] = trend[i] + seasonal[i] + resid[i]` (additive) or
 /// `trend[i] * seasonal[i] * resid[i]` (multiplicative) for
 /// `filter_len / 2 <= i < filter_len / 2 + trend.len()`.
@@ -4964,7 +5237,10 @@ pub fn holt_winters_forecast_series(
 /// `[forecasts (horizon), mae, rmse, mape]` with metrics over the
 /// regression window `t = p..n-1` (§10.3 documents how conditional
 /// OLS differs from statsmodels ARIMA(p, 0, 0) maximum likelihood).
-/// Python reference: NumPy `lstsq` conditional OLS (generator) /
+/// Total work (`observations * parameters^2` QR units plus
+/// `(observations + horizon) * p` prediction visits) is budgeted at
+/// 40,000,000 (`TooMuchWork`) on top of the design-entry and
+/// forecast-point caps. Python reference: NumPy `lstsq` conditional OLS (generator) /
 /// statsmodels `AutoReg(trend="c")` (pytest recomputation), at a
 /// per-case 1e-6 pure relative tolerance.
 #[wasm_bindgen]
@@ -6446,7 +6722,7 @@ mod tests {
             SeriesError::TooMuchWork {
                 operation: "rolling_features_series",
                 work: 18_003_000,
-                limit: MAX_ROLLING_FEATURE_WINDOW_SAMPLES,
+                limit: MAX_ROLLING_WINDOW_SAMPLES,
             }
         );
         assert!(error.to_string().contains("rolling_features_series"));
@@ -6509,6 +6785,221 @@ mod tests {
                 operation: "holt_winters_forecast_series",
                 work: hw_n as u128 * 4 * 2_000,
                 limit: MAX_FORECAST_FIT_SAMPLE_VISITS,
+            })
+        );
+    }
+
+    #[test]
+    fn rolling_mean_and_std_reject_window_samples_over_budget() {
+        // Full-length window over n=6000: sum of window sizes is
+        // 6000*6001/2 = 18,003,000 > the shared rolling budget; the
+        // pre-scan must reject before any window is evaluated.
+        let n = 6_000_usize;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+        assert_eq!(
+            compute_rolling_mean(&timestamps, &values, i64::MAX / 2),
+            Err(SeriesError::TooMuchWork {
+                operation: "rolling_mean_series",
+                work: 18_003_000,
+                limit: MAX_ROLLING_WINDOW_SAMPLES,
+            })
+        );
+        assert_eq!(
+            compute_rolling_std(&timestamps, &values, i64::MAX / 2),
+            Err(SeriesError::TooMuchWork {
+                operation: "rolling_std_series",
+                work: 18_003_000,
+                limit: MAX_ROLLING_WINDOW_SAMPLES,
+            })
+        );
+    }
+
+    #[test]
+    fn autocovariance_fft_matches_direct_sums() {
+        // The pair-visit formula is `sum_k (n-k)` over the lag range.
+        assert_eq!(autocovariance_direct_work(10, 5, false), 35);
+        assert_eq!(autocovariance_direct_work(10, 5, true), 45);
+        assert_eq!(autocovariance_direct_work(10, 0, true), 10);
+        for n in [2_usize, 3, 5, 16, 17, 100, 257, 1_000] {
+            let centred: Vec<f64> = (0..n)
+                .map(|i| (((i * 37) % 11) as f64) * 0.37 - 1.85 + ((i % 5) as f64) * 0.11)
+                .collect();
+            for max_lag in [n - 1, n / 2] {
+                let direct = autocovariance_sums_direct(&centred, max_lag).unwrap();
+                let fft = autocovariance_sums_fft(&centred, max_lag).unwrap();
+                assert_close_slice(
+                    &fft,
+                    &direct,
+                    1e-9,
+                    &format!("autocovariance fft n={n} lag={max_lag}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn autocorrelation_fft_path_matches_direct_spot_lags() {
+        // n=50,000, lag=1,000: direct visits 49,549,500 > the 40M
+        // budget, so the public call must take the FFT path; spot
+        // lags are checked against direct sums computed here.
+        let n = 50_000_usize;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..n)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let t = i as f64;
+                10.0 + (t * 0.017).sin() + ((i % 97) as f64) * 0.01
+            })
+            .collect();
+        let actual = compute_autocorrelation(&timestamps, &values, 1_000).unwrap();
+        assert_eq!(actual.len(), 1_001);
+        assert_eq!(actual[0], 1.0);
+        let centred = centred_scaled_values(&values).unwrap();
+        let denominator: f64 = centred.iter().map(|&c| c * c).sum();
+        for &lag in &[1_usize, 2, 17, 100, 999, 1_000] {
+            let mut numerator = 0.0_f64;
+            for index in 0..(n - lag) {
+                numerator += centred[index] * centred[index + lag];
+            }
+            assert_close(
+                actual[lag],
+                numerator / denominator,
+                1e-8,
+                &format!("acf fft-path lag {lag}"),
+            );
+        }
+    }
+
+    #[test]
+    fn autocorrelation_rejects_direct_work_over_budget_for_long_series() {
+        // n over the FFT cap with a lag whose direct pair visits
+        // (~5e11) exceed the budget: TooMuchWork before allocating
+        // the centred copy.
+        let n = MAX_FFT_POINTS + 1;
+        let lag = (n - 1) as u32;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+        assert_eq!(
+            compute_autocorrelation(&timestamps, &values, lag),
+            Err(SeriesError::TooMuchWork {
+                operation: "autocorrelation_series",
+                work: autocovariance_direct_work(n, n - 1, true),
+                limit: MAX_AUTOCORRELATION_PAIR_VISITS,
+            })
+        );
+    }
+
+    #[test]
+    fn pacf_rejects_levinson_visits_over_budget() {
+        // n=20,000, lag=10,000 (the statsmodels domain edge):
+        // Levinson visits 10,000*9,999 = 99,990,000 > the budget.
+        let n = 20_000_usize;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+        assert_eq!(
+            compute_partial_autocorrelation(&timestamps, &values, 10_000),
+            Err(SeriesError::TooMuchWork {
+                operation: "partial_autocorrelation_series",
+                work: 99_990_000,
+                limit: MAX_PACF_LEVINSON_VISITS,
+            })
+        );
+    }
+
+    #[test]
+    fn partial_autocorrelation_fft_path_matches_direct_spot_lags() {
+        // n=50,000, lag=1,000: Levinson visits fit the budget but
+        // the gamma pair visits (49,549,500) exceed it, so the
+        // autocovariances come from the FFT path. Lags 1-2 are
+        // checked against direct adjusted autocovariances.
+        let n = 50_000_usize;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..n)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let t = i as f64;
+                10.0 + (t * 0.017).sin() + ((i % 97) as f64) * 0.01
+            })
+            .collect();
+        let actual = compute_partial_autocorrelation(&timestamps, &values, 1_000).unwrap();
+        assert_eq!(actual.len(), 1_001);
+        assert_eq!(actual[0], 1.0);
+        let centred = centred_scaled_values(&values).unwrap();
+        let sums = autocovariance_sums_direct(&centred, 2).unwrap();
+        #[allow(clippy::cast_precision_loss)]
+        let gamma = |k: usize| sums[k] / (n - k) as f64;
+        let phi11 = gamma(1) / gamma(0);
+        assert_close(actual[1], phi11, 1e-8, "pacf fft-path lag 1");
+        let sigma = gamma(0) - phi11 * gamma(1);
+        assert_close(
+            actual[2],
+            (gamma(2) - phi11 * gamma(1)) / sigma,
+            1e-8,
+            "pacf fft-path lag 2",
+        );
+    }
+
+    #[test]
+    fn seasonal_rejects_filter_visits_over_budget() {
+        // n=20,000, even period 5,000: filter_len 5,001 and
+        // trend_count 15,000 give 75,015,000 weighted visits.
+        let n = 20_000_usize;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..n).map(|i| (i % 7) as f64).collect();
+        assert_eq!(
+            compute_seasonal_decomposition(&timestamps, &values, 5_000, "additive"),
+            Err(SeriesError::TooMuchWork {
+                operation: "seasonal_decompose_series",
+                work: 75_015_000,
+                limit: MAX_SEASONAL_FILTER_VISITS,
+            })
+        );
+    }
+
+    #[test]
+    fn adf_rejects_qr_work_over_entry_capacity() {
+        // Lag 200 over n=1,201: 1,000 observations x 202 parameters
+        // is only 202,000 design entries (under the entry cap) but
+        // 1,000*202^2 = 40,804,000 QR work units (over budget).
+        let n = 1_201_usize;
+        let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+        assert_eq!(
+            compute_augmented_dickey_fuller(&timestamps, &values, 200, "c"),
+            Err(SeriesError::TooMuchWork {
+                operation: "augmented_dickey_fuller_series",
+                work: 40_804_000,
+                limit: MAX_QR_WORK,
+            })
+        );
+    }
+
+    #[test]
+    fn ar_rejects_qr_and_horizon_prediction_work() {
+        // (a) QR-dominated: p=200 over n=1,200 -> 1,000 x 201 design
+        // (201,000 entries) but 1,000*201^2 = 40,401,000 QR units
+        // plus (1,000+1)*200 prediction visits.
+        let timestamps: Vec<i64> = (0..1_200).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..1_200).map(|i| (i % 97) as f64).collect();
+        assert_eq!(
+            compute_ar_forecast(&timestamps, &values, 200, 1),
+            Err(SeriesError::TooMuchWork {
+                operation: "ar_forecast_series",
+                work: 40_601_200,
+                limit: MAX_QR_WORK,
+            })
+        );
+        // (b) Horizon-dominated: p=100 over n=300 fits QR easily,
+        // but horizon*p prediction visits alone are 100,000,000.
+        let timestamps: Vec<i64> = (0..300).map(|i| i as i64 * 1_000).collect();
+        let values: Vec<f64> = (0..300).map(|i| (i % 97) as f64).collect();
+        assert_eq!(
+            compute_ar_forecast(&timestamps, &values, 100, 1_000_000),
+            Err(SeriesError::TooMuchWork {
+                operation: "ar_forecast_series",
+                work: 102_060_200,
+                limit: MAX_QR_WORK,
             })
         );
     }
@@ -7654,5 +8145,66 @@ mod wasm_tests {
                     .map(|r| r.forecasts.len())
             });
         }
+        // Rolling mean/std share the 16M window-sample budget.
+        let (timestamps, values) = series(4_000);
+        report("rolling_mean_series n=4000 full-length window", || {
+            compute_rolling_mean(&timestamps, &values, i64::MAX / 2)
+        });
+        report("rolling_std_series n=4000 full-length window", || {
+            compute_rolling_std(&timestamps, &values, i64::MAX / 2)
+        });
+        let (timestamps, values) = series(100_000);
+        report(
+            "rolling_mean_series n=100000 window=100 samples (16M budget)",
+            || compute_rolling_mean(&timestamps, &values, 100_000),
+        );
+        report(
+            "rolling_std_series n=100000 window=100 samples (16M budget)",
+            || compute_rolling_std(&timestamps, &values, 100_000),
+        );
+        // ACF/PACF: direct visits exceed 40M, so the FFT
+        // autocovariance path runs (PACF also fits Levinson).
+        report(
+            "autocorrelation_series n=100000 lag=1000 (FFT path)",
+            || compute_autocorrelation(&timestamps, &values, 1_000).map(|r| r.len()),
+        );
+        report(
+            "partial_autocorrelation_series n=100000 lag=1000 (FFT path)",
+            || compute_partial_autocorrelation(&timestamps, &values, 1_000).map(|r| r.len()),
+        );
+        // Seasonal trend filter near its visit budget.
+        let (timestamps, values) = series(20_000);
+        report("seasonal_decompose_series n=20000 period=1000", || {
+            compute_seasonal_decomposition(&timestamps, &values, 1_000, "additive")
+                .map(|r| r.trend.len())
+        });
+        // ADF/AR QR: one within-budget fit each, plus the
+        // over-budget shapes rejecting in pre-check time.
+        let (timestamps, values) = series(2_000);
+        report(
+            "augmented_dickey_fuller_series n=2000 lag=100 (QR in budget)",
+            || {
+                compute_augmented_dickey_fuller(&timestamps, &values, 100, "c")
+                    .map(|r| r.observations)
+            },
+        );
+        let (timestamps, values) = series(1_201);
+        report(
+            "augmented_dickey_fuller_series n=1201 lag=200 (QR over budget)",
+            || {
+                compute_augmented_dickey_fuller(&timestamps, &values, 200, "c")
+                    .map(|r| r.observations)
+            },
+        );
+        let (timestamps, values) = series(1_200);
+        report(
+            "ar_forecast_series n=1200 order=100 horizon=100 (QR in budget)",
+            || compute_ar_forecast(&timestamps, &values, 100, 100).map(|r| r.forecasts.len()),
+        );
+        let (timestamps, values) = series(300);
+        report(
+            "ar_forecast_series n=300 order=100 horizon=1000000 (over budget)",
+            || compute_ar_forecast(&timestamps, &values, 100, 1_000_000).map(|r| r.forecasts.len()),
+        );
     }
 }

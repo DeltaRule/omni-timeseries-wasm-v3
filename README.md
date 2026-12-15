@@ -278,8 +278,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **221,500 bytes** (SHA-256
-`5c35ebb3647cbf5f6a1b62ec5072db50b1a2747c4dc44249924d55c1dc2bf9fe`; the
+`time_series_wasm_v3_bg.wasm` is **224,227 bytes** (SHA-256
+`c5e3a8b1503c69fbb08e0b75a7ae565b4ad95dac9bdbf4fa8d98ed62aec6dd68`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -318,17 +318,23 @@ the export — split or downsample the series upstream and retry.
 | Export | Complexity | Limit |
 | --- | --- | --- |
 | `dominant_fft_series` | `O(n log n)` Bluestein FFT above 1,024 samples (direct DFT at/below) | `n <= 1,000,000` (`MAX_FFT_POINTS`) |
-| `rolling_features_series` | `O(sum of window sizes)` | total window samples `<= 16,000,000` (`MAX_ROLLING_FEATURE_WINDOW_SAMPLES`) |
+| `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` | `O(sum of window sizes)` | total window samples `<= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`) |
+| `autocorrelation_series` / `partial_autocorrelation_series` | `O(n * lag)` direct autocovariances, `O(n log n)` FFT above the visit budget; PACF adds Levinson-Durbin `O(lag^2)` | direct pair visits `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, FFT path for `n <= 1,000,000`); Levinson visits `<= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`) |
+| `seasonal_decompose_series` | `O(trend_count * filter_len)` centred filter | filter visits `<= 40,000,000` (`MAX_SEASONAL_FILTER_VISITS`) |
+| `augmented_dickey_fuller_series` / `ar_forecast_series` | Householder QR `O(rows * params^2)` (+ AR prediction `O((rows + horizon) * order)`) | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 |
 | resampled/design/feature/forecast outputs | linear in output | 1,000,000 entries each (`MAX_RESAMPLED_POINTS`, `MAX_DESIGN_ENTRIES`, `MAX_FEATURE_ENTRIES`, `MAX_FORECAST_POINTS`) |
 
-Measured on the development machine at release (2026-12-14,
+Measured on the development machine at release (2026-12-15,
 indicative): `dominant_fft_series` 2.1 ms native @8,000 (784 ms
 before the FFT) and 80 ms @262,144; `rolling_features_series`
 168 ms native / 334 ms Node WASM @4,000 full-length window (384 ms
 native before), 302 ms Node WASM @100,000 with ~100-sample windows;
-mutual information 27/184 ms native @1,600/4,000 rows × 2 columns.
+mutual information 27/184 ms native @1,600/4,000 rows × 2 columns;
+rolling mean/std 5.8/41.7 ms native @4,000 full window;
+autocorrelation (FFT path) 14.5 ms native @100,000 lag 1,000;
+seasonal decomposition 50.6 ms native @20,000 period 1,000.
 Reproduce locally (ignored by default — no CI bench service, by
 owner decision):
 
@@ -390,7 +396,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **221,500 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **224,227 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
