@@ -2,8 +2,9 @@
 
 These tests need no network, Docker daemon, or installed pre-commit:
 they assert that ``.pre-commit-config.yaml`` runs the documented fast
-checks (cargo fmt/clippy/test, trailing-whitespace/end-of-file, and
-Ruff lint/format) by default, keeps the slow WASM/Python checks and
+checks (cargo fmt/clippy/test, trailing-whitespace/end-of-file, Ruff
+lint/format, and the JavaScript syntax/demo-test hook) by default,
+keeps the slow WASM/Python checks and
 the dependency-vulnerability audits (cargo-audit/pip-audit over the
 exact pins) in the separate ``pre-push`` stage, pins every remote
 hook repository,
@@ -42,6 +43,7 @@ def hook_stages(hook_id: str) -> list[str]:
 
 
 FAST_LOCAL_HOOKS = ["cargo-fmt", "cargo-clippy", "cargo-test"]
+FAST_JAVASCRIPT_HOOKS = ["node-check-demo-test"]
 SLOW_HOOKS = [
     "wasm-pack-test",
     "release-artefact-check",
@@ -75,6 +77,7 @@ def test_fast_hooks_cover_rust_python_and_whitespace():
         "ruff-check",
         "ruff-format",
         *FAST_LOCAL_HOOKS,
+        *FAST_JAVASCRIPT_HOOKS,
     ]:
         hook_block(hook_id)  # raises AssertionError if absent
     assert "entry: cargo fmt --all --check" in hook_block("cargo-fmt")
@@ -87,6 +90,13 @@ def test_fast_hooks_cover_rust_python_and_whitespace():
     )
     assert "entry: cargo test --locked\n" in hook_block("cargo-test")
     assert "name: cargo test --locked (native)" in hook_block("cargo-test")
+    # The JavaScript hook delegates to the Node >= 20 stdlib wrapper,
+    # which checks each file and then runs the demo pure-logic suite.
+    assert "entry: node verification/check_javascript.mjs" in hook_block(
+        "node-check-demo-test"
+    )
+    assert "node --check" in hook_block("node-check-demo-test")
+    assert "node --test demo/demo.test.mjs" in hook_block("node-check-demo-test")
 
 
 def test_fast_rust_hooks_run_on_the_whole_workspace_at_commit_stage():
@@ -94,6 +104,35 @@ def test_fast_rust_hooks_run_on_the_whole_workspace_at_commit_stage():
         block = hook_block(hook_id)
         assert "pass_filenames: false" in block, hook_id
         assert hook_stages(hook_id) == ["pre-commit"], hook_id
+
+
+def test_fast_javascript_hook_runs_at_commit_stage_on_each_js_file():
+    block = hook_block("node-check-demo-test")
+    assert hook_stages("node-check-demo-test") == ["pre-commit"]
+    assert "language: system" in block
+    # Changed filenames are passed through (unlike the whole-workspace
+    # cargo hooks), so the wrapper checks each changed JS file, and
+    # the files filter keeps it off unrelated commits (no always_run).
+    assert "pass_filenames: true" in block
+    assert "always_run: true" not in block
+    files_match = re.search(r"(?m)^\s*files:\s*(\S+)\s*$", block)
+    assert files_match, "node-check-demo-test has no files filter"
+    pattern = files_match.group(1)
+    for shipped in [
+        "demo/demo.js",
+        "demo/demo.test.mjs",
+        "demo/demo.web.test.mjs",
+        "demo/web-glue-harness.mjs",
+        "examples/node_placeholder.cjs",
+        "verification/check_javascript.mjs",
+    ]:
+        assert re.search(pattern, shipped), shipped
+    # Executing the web-glue harness needs a built web package, so it
+    # must not be this hook's entry: it stays in the pre-push release
+    # gate (asserted in test_slow_wasm_and_python_checks_... below).
+    entry = re.search(r"(?m)^\s*entry:\s*(\S+).*$", block)
+    assert entry, "node-check-demo-test has no entry"
+    assert "demo.web.test.mjs" not in entry.group(1)
 
 
 def test_slow_wasm_and_python_checks_stay_out_of_the_commit_stage():
@@ -146,4 +185,9 @@ def test_readme_documents_install_and_the_fast_slow_split():
     assert "cargo-audit" in README and "pip-audit" in README
     assert "verification/audit_dependencies.py" in README
     assert "node examples/node_placeholder.cjs" in README
+    # The fast stage additionally documents the JavaScript hook.
+    assert "node-check-demo-test" in README
+    assert "node verification/check_javascript.mjs" in README
+    assert "node --check" in README
+    assert "node --test demo/demo.test.mjs" in README
     assert "not CI" in README or "no CI" in README

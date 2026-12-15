@@ -6,7 +6,8 @@
 # `pre-commit install` (see "Pre-commit (local only)" in README.md).
 #
 # Fast hooks (stage `pre-commit`, the default on every commit) are quick
-# format/lint/unit-test checks. Slow hooks (stage `pre-push`) run the
+# format/lint/unit-test checks (Rust, Python, and JavaScript
+# syntax/demo tests). Slow hooks (stage `pre-push`) run the
 # WASM test, the release-artefact check (release nodejs/web builds, the
 # Node example, measured .wasm size/SHA-256 vs README.md/DOCKER.md),
 # the Python verification suite, and the dependency-vulnerability
@@ -78,6 +79,25 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
         files: ^(src/|tests/|benches/|examples/|build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
+
+      # Fast JavaScript hook: unlike the cargo hooks above it receives
+      # the changed filenames (`pass_filenames: true`) because the
+      # wrapper script syntax-checks each one (`node --check`, one
+      # invocation per file -- `node --check` alone only checks its
+      # first file argument, and exits 0 even for invalid ESM `.js`
+      # files on Node 20; see verification/check_javascript.mjs) and
+      # then runs `node --test demo/demo.test.mjs`. Node >= 20 standard
+      # library only: no npm, no package.json (matching the demo's
+      # dependency-free constraint). demo/demo.web.test.mjs is
+      # syntax-checked here but only executed in the pre-push release
+      # gate below, which builds the web package it runs against.
+      - id: node-check-demo-test
+        name: node --check (each JS/CJS/MJS file) + node --test demo/demo.test.mjs
+        entry: node verification/check_javascript.mjs
+        language: system
+        pass_filenames: true
+        stages: [pre-commit]
+        files: \.(js|cjs|mjs)$
 
       # --- Slow hooks: pre-push only, never on commit -----------------
       # WASM test under Node (needs node + wasm-pack; see rust-wasm
