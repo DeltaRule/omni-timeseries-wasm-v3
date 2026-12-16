@@ -494,7 +494,9 @@ const fn arima_fit_work(spec: ArimaSpec, m: usize, t0: usize, g: usize, horizon:
     // also memory-capped separately (`MAX_ARIMA_STAGE_ENTRIES`).
     let setup =
         m128 * (total_lag + 1) * (g as u128 + 1) + rows * (total_lag + 1) + total_lag * total_lag;
-    starts * evals * per_eval + predict + setup
+    // The final CSS re-evaluation at the incumbent (one more `per_eval`,
+    // even when `dim == 0`) is charged on top of the optimiser sweep.
+    starts * evals * per_eval + per_eval + predict + setup
 }
 
 /// Domain pre-checks shared by the explicit and search paths, in
@@ -804,11 +806,11 @@ fn with_arima_training_metrics(values: &[f64], mut fit: ArimaFit) -> Result<Arim
     let actual_window = values
         .get(fit.fitted_start_index..)
         .ok_or(SeriesError::ArithmeticOverflow)?;
-    let (mae, rmse, mape) =
+    let (mae, rmse, mean_abs_pct_error) =
         compute_training_metrics(actual_window, &fit.fitted, fit.fitted_start_index)?;
     fit.mae = mae;
     fit.rmse = rmse;
-    fit.mape = mape;
+    fit.mape = mean_abs_pct_error;
     Ok(fit)
 }
 
