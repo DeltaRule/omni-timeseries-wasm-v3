@@ -2490,8 +2490,15 @@ explicit orders (`max_order` ignored); `"AIC"`/`"BIC"` searches
 `s >= 2` (the explicit `p/q/P/Q` are ignored while searching, the
 §10.12 precedent; `d`, `D`, `s`, and exog stay caller-fixed).
 The order cap of 10 bounds the search grid (121·4 candidates
-worst case) inside the work budget; explicit fits are uncapped
-beyond their domain/work checks. Candidates feasible on their
+worst case) so it stays enumerable; it does not put the whole grid
+inside the work budget. Each candidate is a full explicit-order
+CSS fit, so the summed work above is checked against
+`MAX_ARIMA_FIT_VISITS` before the first fit and an over-budget
+search errors `TooMuchWork` (e.g. a seasonal `max_order = 2`
+search on a 444-point split already exceeds it; lower
+`max_order`, drop the seasonal terms, or shorten the series).
+Explicit fits are uncapped beyond their domain/work checks.
+Candidates feasible on their
 own CSS window are each fitted exactly as their explicit-order
 fit, then scored on the *common* window `t >= t0_common` (the
 largest candidate expanded degree) with

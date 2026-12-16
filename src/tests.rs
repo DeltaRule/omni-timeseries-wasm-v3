@@ -9181,6 +9181,51 @@ fn arima_differencing_work_and_stage_memory_are_budgeted() {
 }
 
 #[test]
+fn arima_search_work_budget_sums_over_candidates() {
+    // Regression (§10.13 review): the order cap bounds the enumerated
+    // grid but not the summed work. Each candidate is a full
+    // explicit-order CSS fit, so a seasonal AIC search at
+    // max_order = 2 on a CO2-length split is rejected with
+    // `TooMuchWork` before any candidate is fitted (the check runs
+    // over the whole candidate list up front).
+    let n = 444_usize;
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..n)
+        .map(|i| 300.0 + 0.1 * i as f64 + (i % 12) as f64)
+        .collect();
+    let error = compute_arima_forecast(
+        &timestamps,
+        &values,
+        0,
+        1,
+        0,
+        0,
+        1,
+        0,
+        12,
+        2,
+        "AIC",
+        2,
+        &[],
+        &[],
+        0,
+        0.0,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SeriesError::TooMuchWork {
+                operation: "arima_forecast_series",
+                limit: MAX_ARIMA_FIT_VISITS,
+                ..
+            }
+        ),
+        "expected the summed search work to exceed the ARIMA budget, got {error:?}"
+    );
+}
+
+#[test]
 fn arima_family_error_and_interval_branches() {
     let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
     let values = [

@@ -70,8 +70,9 @@ fn arima_starts(spec: ArimaSpec) -> Vec<Vec<f64>> {
 }
 
 /// Largest non-seasonal order in an ARIMA criterion search (the
-/// explicit-order path has no such cap; searches are capped so the
-/// candidate grid stays enumerable inside the work budget).
+/// explicit-order path has no such cap; the cap only bounds the
+/// enumerated grid, while the summed candidate work is checked
+/// separately against `MAX_ARIMA_FIT_VISITS`).
 const ARIMA_SEARCH_MAX_ORDER_CAP: usize = 10;
 
 /// One ARIMA specification (orders already converted to `usize`
