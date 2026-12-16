@@ -66,9 +66,10 @@ Rules that apply to every export (contract §§1–9):
   total trailing-rolling window samples (mean/std/features),
   autocorrelation pair visits (direct, or FFT-based above the
   budget), PACF Levinson visits, seasonal filter visits,
-  ADF/AR QR + prediction work, mutual-information pair visits, and
-  smoother-fit objective visits. WASM calls are synchronous and
-  uncancellable, so every budget is checked from shape/window
+  ADF/AR QR + prediction work (plus any Box-Cox estimate visits),
+  mutual-information pair visits, smoother-fit objective visits, and
+  seasonal-naive period-search pipeline/fit visits. WASM calls are
+  synchronous and uncancellable, so every budget is checked from shape/window
   counts *before* the computation it bounds.
 
 ### 1.1 Stable machine-readable error codes
@@ -314,7 +315,8 @@ window sizes, `R` = feature-matrix rows, `C` = features.
 | `kpss_test_series` | `O(n * (covlags + lags))` autocovariance pair visits (automatic-lag scan + long-run-variance estimator) | each scan `<= 40,000,000` visits (`MAX_KPSS_PAIR_VISITS`), checked before its loop | Explicit lags near `n` are quadratic without the budget; the trend-residual fit is linear |
 | `ar_forecast_series` | QR `O(observations * parameters^2)` + fitted/forecast prediction `O((observations + horizon) * order)` | total work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` / `MAX_FORECAST_POINTS` | `horizon * order` is unbounded without the budget (horizon alone may be 1,000,000) |
 | forecast-options smoothers (§2.5, §10.12) | `O(candidates * starts * evals * n)` worst-case visits plus 301·n Box-Cox estimate visits when estimating `lambda` | `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`) | Expanded starts: SES 7×500, Holt 8×1,000, Holt-Winters 6×2,000 per candidate; the error names the options export |
-| `ar_forecast_options_series` search (§10.12) | Sum over candidate orders of the `ar_forecast_series` QR + prediction work, plus 301·n estimate visits | `<= 40,000,000` (`MAX_QR_WORK`), plus per-candidate `MAX_DESIGN_ENTRIES` | Each candidate is budgeted as a full fit-plus-forecast before any design is allocated |
+| `seasonal_naive_forecast_options_series` (§2.5, §10.12) | `candidates * n` pipeline/fit visits for the whole period search (charged before the loop; explicit-period path is `candidates = 1`) plus 301·n Box-Cox estimate visits when estimating `lambda` | `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`) | The error names the options export |
+| `ar_forecast_options_series` (§2.5, §10.12) | Explicit-order path: the `ar_forecast_series` QR + prediction work plus 301·n estimate visits; search path: sum over candidate orders of the same per-order work, plus 301·n estimate visits | `<= 40,000,000` (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` (per candidate on the search path) | Each candidate (or the single explicit fit) is budgeted as a full fit-plus-forecast, estimate included, before any design is allocated and before `lambda` is estimated |
 | resampling / lag / differencing / seasonal-naive | linear in input + output | `MAX_RESAMPLED_POINTS` / `MAX_FEATURE_ENTRIES` / `MAX_FORECAST_POINTS` (1,000,000 each) | Checked before allocating |
 | `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input (set ops + exact lookups) | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`); inferred grid points additionally capped by `MAX_RESAMPLED_POINTS` | Checked before allocating/looking up; `sort_series`/`deduplicate_series`/`concat_series` outputs are bounded by the input length (no entry cap) |
 

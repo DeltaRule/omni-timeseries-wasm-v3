@@ -591,6 +591,7 @@ the export — split or downsample the series upstream and retry.
 | `kpss_test_series` | `O(n * (covlags + lags))` autocovariance pair visits (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 (options path: 11,428 / 5,000 / 3,333 per candidate, plus 301·n Box-Cox estimate visits when estimating `lambda`) |
+| Forecast-options period searches / AR options (§10.12) | seasonal-naive `candidates * n` pipeline/fit visits; AR QR + prediction work per candidate (or the single explicit-order fit) | both `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS` / `MAX_QR_WORK`), plus 301·n Box-Cox estimate visits when estimating `lambda` on either AR path |
 | resampled/design/feature/forecast outputs | linear in output | 1,000,000 entries each (`MAX_RESAMPLED_POINTS`, `MAX_DESIGN_ENTRIES`, `MAX_FEATURE_ENTRIES`, `MAX_FORECAST_POINTS`) |
 | `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
 

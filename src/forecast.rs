@@ -1372,6 +1372,7 @@ pub(crate) fn compute_ar_forecast(
         parameters,
         p,
         horizon_usize,
+        0,
     )?;
     with_training_metrics(values, fit_ar_forecast(values, p, horizon_usize)?)
 }
@@ -1403,13 +1404,17 @@ pub(crate) fn check_ar_domain(order: u32, n: usize) -> Result<(usize, usize, usi
 }
 
 /// AR work budget for one explicit-order fit: design entries under
-/// the cap, then QR + prediction work under `MAX_QR_WORK`.
+/// the cap, then QR + prediction work plus any caller-charged extra
+/// work (the §10.12 Box-Cox lambda-estimate visits on the options
+/// path, `0` on the legacy export) under `MAX_QR_WORK` as one sum,
+/// so the estimate cannot ride free past the cap.
 pub(crate) const fn check_ar_work(
     operation: &'static str,
     observations: usize,
     parameters: usize,
     p: usize,
     horizon_usize: usize,
+    extra_work: u128,
 ) -> Result<(), SeriesError> {
     let entries = observations as u128 * parameters as u128;
     if entries > MAX_DESIGN_ENTRIES as u128 {
@@ -1420,7 +1425,7 @@ pub(crate) const fn check_ar_work(
     }
     let qr_work = observations as u128 * parameters as u128 * parameters as u128;
     let predict_work = (observations as u128 + horizon_usize as u128) * p as u128;
-    checked_work(operation, qr_work + predict_work, MAX_QR_WORK)
+    checked_work(operation, qr_work + predict_work + extra_work, MAX_QR_WORK)
 }
 
 /// Conditional-OLS AR fit at order `p` on an already-validated series
@@ -1599,8 +1604,32 @@ fn parse_forecast_options(
     detrend: bool,
     deseasonalise: bool,
 ) -> Result<ForecastOptions, SeriesError> {
+    let criterion = parse_forecast_criterion(criterion)?;
+    parse_forecast_options_after_criterion(
+        criterion,
+        transform,
+        boxcox_lambda,
+        scale,
+        detrend,
+        deseasonalise,
+    )
+}
+
+/// Parse the transform/`lambda` and scale strings after an
+/// already-parsed criterion. The split exists for the §10.12
+/// validation order of the Holt-Winters and AR exports, where a
+/// model-string / explicit-order-domain check sits between the
+/// criterion parse and the transform/scale parses.
+fn parse_forecast_options_after_criterion(
+    criterion: ForecastCriterion,
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+) -> Result<ForecastOptions, SeriesError> {
     Ok(ForecastOptions {
-        criterion: parse_forecast_criterion(criterion)?,
+        criterion,
         transform: parse_forecast_transform(transform, boxcox_lambda)?,
         scale: parse_forecast_scale(scale)?,
         detrend,
@@ -2101,13 +2130,24 @@ fn ar_information_criterion(
 /// then each candidate in caller order against the model's domain
 /// (`seasonal_naive` flag selects the error variant). Returns the
 /// candidates as `usize` in caller order.
-fn validate_period_candidates(
+///
+/// The duplicate scan is linear via a seen-set, not quadratic in the
+/// list length: it runs before any work-budget check in the callers
+/// (candidate domains precede budgets, §10.12), so a quadratic scan
+/// could freeze the synchronous WASM call on a huge candidate list
+/// before the budget ever got a chance to reject the call. Caller
+/// order is preserved in the scan, so the reported repeat is still
+/// the first value encountered twice (the `lag_lead_features_series`
+/// precedent).
+pub(crate) fn validate_period_candidates(
     candidates: &[u32],
     observations: usize,
     seasonal_naive: bool,
 ) -> Result<Vec<usize>, SeriesError> {
-    for (position, &candidate) in candidates.iter().enumerate() {
-        if candidates[..position].contains(&candidate) {
+    let mut seen: std::collections::HashSet<u32> =
+        std::collections::HashSet::with_capacity(candidates.len().min(1024)); // grown by inserts
+    for &candidate in candidates {
+        if !seen.insert(candidate) {
             return Err(SeriesError::DuplicatePeriodCandidate { period: candidate });
         }
     }
@@ -2140,7 +2180,9 @@ fn validate_period_candidates(
 
 /// §10.12 seasonal-naive with auto-selection and preprocessing.
 /// Validation order: series, horizon, criterion, transform, scale,
-/// candidate domain, then the per-candidate pipeline/fit. Without a
+/// candidate domain, work budget (`candidates * n` pipeline/fit
+/// visits plus any Box-Cox estimate visits, checked before the
+/// loop), then the per-candidate pipeline/fit. Without a
 /// criterion the explicit `period` is used and `period_candidates`
 /// is ignored; the returned flat array appends the selected period.
 /// With a criterion, periods are scored by
@@ -2191,9 +2233,12 @@ pub(crate) fn compute_seasonal_naive_forecast_options(
         }
         validate_period_candidates(period_candidates, n, true)?
     };
+    // Budget the whole search before the loop: one pipeline/fit
+    // visit per observation per candidate (the documented
+    // `candidates * n` work unit), plus the estimate visits.
     checked_work(
         "seasonal_naive_forecast_options_series",
-        estimation_work(options.transform, n),
+        candidates.len() as u128 * n as u128 + estimation_work(options.transform, n),
         MAX_FORECAST_FIT_SAMPLE_VISITS,
     )?;
     let resolved = resolve_transform(values, options.transform)?;
@@ -2356,10 +2401,11 @@ pub(crate) fn compute_holt_forecast_options(
 }
 
 /// §10.12 Holt-Winters with damped trend, period auto-selection by
-/// `AIC`/`BIC`, and transform/preprocessing. Validation order:
-/// series, horizon, seasonal-model string, criterion, transform,
-/// scale, candidate domain, aggregate fit budget, then per-candidate
-/// pipeline (multiplicative positivity on the core series) and fit.
+/// `AIC`/`BIC`, and transform/preprocessing. Validation order
+/// (§10.12): series, horizon, criterion string, seasonal-model
+/// string, transform, scale, candidate domain, aggregate fit
+/// budget, then per-candidate pipeline (multiplicative positivity
+/// on the core series) and fit.
 /// Without a criterion the explicit `period` is used and
 /// `period_candidates` is ignored; the returned flat array appends
 /// the selected period. Scoring uses the statsmodels
@@ -2386,8 +2432,9 @@ pub(crate) fn compute_holt_winters_forecast_options(
 ) -> Result<ForecastResult, SeriesError> {
     validate_series(timestamps_ms, values)?;
     let horizon_usize = validate_forecast_horizon(horizon)?;
+    let criterion = parse_forecast_criterion(criterion)?;
     let model = parse_seasonal_model(model)?;
-    let options = parse_forecast_options(
+    let options = parse_forecast_options_after_criterion(
         criterion,
         transform,
         boxcox_lambda,
@@ -2480,10 +2527,12 @@ pub(crate) fn compute_holt_winters_forecast_options(
 }
 
 /// §10.12 AR with order auto-selection by `AIC`/`BIC` and
-/// transform/preprocessing. Validation order: series, horizon,
-/// criterion, explicit-order domain (no-search path only),
-/// transform, scale, deseasonalising period, aggregate QR budget,
-/// pipeline, then the search fits. Without a criterion the explicit
+/// transform/preprocessing. Validation order (§10.12): series,
+/// horizon, criterion, explicit-order domain (no-search path
+/// only), transform, scale, `max_order`/feasible-cap domain
+/// (search path only), deseasonalising period, aggregate QR
+/// budget (including any Box-Cox estimate visits on both paths),
+/// pipeline, then the fits. Without a criterion the explicit
 /// `order` is used (`max_order` ignored); with one, orders
 /// `1..=min(max_order, feasible_max)` are scored by the
 /// `AutoReg`-exact criterion of [`ar_information_criterion`] over
@@ -2515,28 +2564,31 @@ pub(crate) fn compute_ar_forecast_options(
 ) -> Result<ForecastResult, SeriesError> {
     validate_series(timestamps_ms, values)?;
     let horizon_usize = validate_forecast_horizon(horizon)?;
-    let options = parse_forecast_options(
-        criterion,
-        transform,
-        boxcox_lambda,
-        scale,
-        detrend,
-        deseasonalise,
-    )?;
+    let criterion = parse_forecast_criterion(criterion)?;
     let n = values.len();
-    let deseasonal_period = check_deseasonal_period(options.deseasonalise, seasonal_period, n)?;
-    match options.criterion {
+    match criterion {
         ForecastCriterion::None => {
             if order == 0 {
                 return Err(SeriesError::InvalidOrder { order });
             }
             let (p, observations, parameters) = check_ar_domain(order, n)?;
+            let options = parse_forecast_options_after_criterion(
+                criterion,
+                transform,
+                boxcox_lambda,
+                scale,
+                detrend,
+                deseasonalise,
+            )?;
+            let deseasonal_period =
+                check_deseasonal_period(options.deseasonalise, seasonal_period, n)?;
             check_ar_work(
                 "ar_forecast_options_series",
                 observations,
                 parameters,
                 p,
                 horizon_usize,
+                estimation_work(options.transform, n),
             )?;
             let resolved = resolve_transform(values, options.transform)?;
             let (preprocessed, pipeline) = build_pipeline(
@@ -2557,6 +2609,14 @@ pub(crate) fn compute_ar_forecast_options(
             Ok(result)
         }
         ForecastCriterion::Aic | ForecastCriterion::Bic => {
+            let options = parse_forecast_options_after_criterion(
+                criterion,
+                transform,
+                boxcox_lambda,
+                scale,
+                detrend,
+                deseasonalise,
+            )?;
             if max_order == 0 {
                 return Err(SeriesError::InvalidMaxOrder { max_order });
             }
@@ -2571,6 +2631,8 @@ pub(crate) fn compute_ar_forecast_options(
                     parameters: 2,
                 });
             }
+            let deseasonal_period =
+                check_deseasonal_period(options.deseasonalise, seasonal_period, n)?;
             // Aggregate budget: every candidate charged as a full
             // fit-plus-forecast, plus the lambda-estimate visits.
             let mut total_work = estimation_work(options.transform, n);

@@ -99,6 +99,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (calendar sine + multi-entry selection increment, §10.10) | 6248 / 6353 | 98.35% | 105 |
 | Recorded baseline (expanded features increment, §10.11) | 7114 / 7225 | 98.46% | 111 |
 | Recorded baseline (forecast-options increment, §10.12) | 8349 / 8481 | 98.44% | 132 |
+| Recorded baseline (forecast-options budget/validation-order review fix, §10.12) | 8382 / 8514 | 98.45% | 132 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -117,10 +118,12 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (calendar sine + multi-entry selection increment, §10.10) | 6992 / 7587 | 92.16% | 595 |
 | Recorded baseline (expanded features increment, §10.11) | 7914 / 8581 | 92.23% | 667 |
 | Recorded baseline (forecast-options increment, §10.12) | 9115 / 9872 | 92.33% | 757 |
+| Recorded baseline (forecast-options budget/validation-order review fix, §10.12) | 9148 / 9903 | 92.38% | 755 |
 
-Whole production files at the current (§10.12 forecast-options)
-baseline: 9177 / 9358 lines
-(98.07%; whole-file regions 10699 / 11505, 92.99%). The earlier totals in the run tables above
+Whole production files at the current (§10.12 forecast-options
+budget/validation-order review fix)
+baseline: 9210 / 9391 lines
+(98.07%; whole-file regions 10732 / 11536, 93.03%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -352,17 +355,17 @@ or panic).
 | src/forecast.rs:615 | Holt initial slope denominator `== 0` | `k ≥ 2` distinct indices `0..k−1` give centred `u` values that are not all zero, so the denominator is positive. |
 | src/forecast.rs:993, src/forecast.rs:1005 | Holt–Winters core multiplicative zero divisors | Guarded earlier in the same iteration by the `base ≤ 0 \|\| seasonal ≤ 0` check (which returns `NonFiniteResult`), with `base`/`seasonal_value` unchanged between the guard and these divisions. |
 | src/forecast.rs:1019 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
-| src/forecast.rs:1451, src/forecast.rs:1484 | AR `predict` history shorter than `p` (both predict closures) | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
+| src/forecast.rs:1456, src/forecast.rs:1489 | AR `predict` history shorter than `p` (both predict closures) | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
 | src/forecast.rs:388 | smoothing optimiser all-invalid `NonFiniteResult` | Retained guard: fires only when every multi-start evaluation scores `+inf` (no valid state reached at any start), so an invalid search errors instead of returning parameters; the golden/unit fits all reach a finite state. |
-| src/forecast.rs:1631, src/forecast.rs:1636, src/forecast.rs:1643, src/forecast.rs:1648 | Box-Cox profile-likelihood `-inf` edges (§10.12) | Extreme `lambda` values overflow the transform or its variance; those grid points score `-inf` so they lose the maximisation instead of propagating NaN — the golden estimates (AP/CO2 and the unit series) peak at finite interior lambdas. |
-| src/forecast.rs:1674 | Box-Cox estimate all-`-inf` guard | Retained so a degenerate positive non-constant series whose every grid lambda overflows errors `NonFiniteResult` instead of returning a NaN lambda; validated finite inputs reach finite grid values. |
-| src/forecast.rs:1687 | Box-Cox inverse domain guard (§10.12) | `lambda * y + 1 <= 0` has no real inverse power; retained so out-of-domain forecasts error instead of emitting NaN. The golden transform cases stay inside the domain. |
-| src/forecast.rs:1864 | pipeline transform `collect()?` edge (§10.12) | Propagation edge of `transform_value`'s finite checks (exp/power overflow on extreme validated values); retained so preprocessing overflows error atomically instead of fitting infinities. |
-| src/forecast.rs:1916-1919 | detrend fit `n < 2` guard (§10.12) | Defensive: every caller establishes `n >= 2` first (model domains / seasonal-naive `period < n`), so the guard retains the OLS precondition without a reachable firing path today. |
-| src/forecast.rs:1931 | detrend slope denominator `== 0` (§10.12) | Same family as the Holt initial-slope row: `n >= 2` distinct observation indices give a positive centred sum of squares. |
-| src/forecast.rs:2071, src/forecast.rs:2095 | criterion `None` arms (§10.12) | Exhaustiveness arms: the §10.12 searches call the criterion helpers only with `AIC`/`BIC`, so the `None` return keeps the match total without a reachable path. |
-| src/forecast.rs:2566 | AR search `max_order` conversion guard (§10.12) | Defensive conversion edge: a `u32` order fits `usize` on every target this crate builds for. |
-| src/forecast.rs:2582-2585 | AR search per-candidate `DesignTooLarge` cap (§10.12) | Budget guard checked from shape counts before any candidate design is allocated (like the other design caps); the golden/unit search shapes stay far below `MAX_DESIGN_ENTRIES`. |
+| src/forecast.rs:1660, src/forecast.rs:1665, src/forecast.rs:1672, src/forecast.rs:1677 | Box-Cox profile-likelihood `-inf` edges (§10.12) | Extreme `lambda` values overflow the transform or its variance; those grid points score `-inf` so they lose the maximisation instead of propagating NaN — the golden estimates (AP/CO2 and the unit series) peak at finite interior lambdas. |
+| src/forecast.rs:1703 | Box-Cox estimate all-`-inf` guard | Retained so a degenerate positive non-constant series whose every grid lambda overflows errors `NonFiniteResult` instead of returning a NaN lambda; validated finite inputs reach finite grid values. |
+| src/forecast.rs:1716 | Box-Cox inverse domain guard (§10.12) | `lambda * y + 1 <= 0` has no real inverse power; retained so out-of-domain forecasts error instead of emitting NaN. The golden transform cases stay inside the domain. |
+| src/forecast.rs:1893 | pipeline transform `collect()?` edge (§10.12) | Propagation edge of `transform_value`'s finite checks (exp/power overflow on extreme validated values); retained so preprocessing overflows error atomically instead of fitting infinities. |
+| src/forecast.rs:1945-1948 | detrend fit `n < 2` guard (§10.12) | Defensive: every caller establishes `n >= 2` first (model domains / seasonal-naive `period < n`), so the guard retains the OLS precondition without a reachable firing path today. |
+| src/forecast.rs:1960 | detrend slope denominator `== 0` (§10.12) | Same family as the Holt initial-slope row: `n >= 2` distinct observation indices give a positive centred sum of squares. |
+| src/forecast.rs:2100, src/forecast.rs:2124 | criterion `None` arms (§10.12) | Exhaustiveness arms: the §10.12 searches call the criterion helpers only with `AIC`/`BIC`, so the `None` return keeps the match total without a reachable path. |
+| src/forecast.rs:2626 | AR search `max_order` conversion guard (§10.12) | Defensive conversion edge: a `u32` order fits `usize` on every target this crate builds for. |
+| src/forecast.rs:2644-2647 | AR search per-candidate `DesignTooLarge` cap (§10.12) | Budget guard checked from shape counts before any candidate design is allocated (like the other design caps); the golden/unit search shapes stay far below `MAX_DESIGN_ENTRIES`. |
 
 | src/rolling.rs:464 | `compute_ewma_std` adjust=true denominator guard | Defensive guard: `D_t = 2 beta W_{t-1} + beta^2 D_{t-1}` is a sum of non-negative terms whose first step is `2 beta > 0` (`0 < alpha < 1` is validated first, so `beta = 1 - alpha > 0` in `f64`), hence `D_t > 0` for every `t >= 1` by construction; retained so no division by zero can occur. |
 | src/rolling.rs:472 | `compute_ewma_std` adjust=false denominator guard | Same defensive guard: `D_t = beta^2 D_{t-1} + 2 alpha beta` is a sum of non-negative terms whose first step is `2 alpha beta > 0` for the validated `0 < alpha < 1`, hence `D_t > 0` for every `t >= 1` by construction. |
@@ -453,12 +456,12 @@ segment guards):
 
   src/forecast.rs:388:14-388:47, src/forecast.rs:615:9-615:45, src/forecast.rs:993:21-993:57,
   src/forecast.rs:1005:21-1005:57, src/forecast.rs:1019:13-1019:56,
-  src/forecast.rs:1451:13-1451:56, src/forecast.rs:1484:13-1484:56,
-  src/forecast.rs:1631:23-1631:47, src/forecast.rs:1636:19-1636:43,
-  src/forecast.rs:1643:13-1643:37, src/forecast.rs:1648:9-1648:33, src/forecast.rs:1674:13-1674:53,
-  src/forecast.rs:1687:9-1687:49, src/forecast.rs:1864:52-1864:53, src/forecast.rs:1916:9-1919:11,
-  src/forecast.rs:1931:9-1931:45, src/forecast.rs:2071:36-2071:40, src/forecast.rs:2095:36-2095:46,
-  src/forecast.rs:2566:62-2566:63, src/forecast.rs:2582:21-2585:23
+  src/forecast.rs:1456:13-1456:56, src/forecast.rs:1489:13-1489:56,
+  src/forecast.rs:1660:23-1660:47, src/forecast.rs:1665:19-1665:43,
+  src/forecast.rs:1672:13-1672:37, src/forecast.rs:1677:9-1677:33, src/forecast.rs:1703:13-1703:53,
+  src/forecast.rs:1716:9-1716:49, src/forecast.rs:1893:52-1893:53, src/forecast.rs:1945:9-1948:11,
+  src/forecast.rs:1960:9-1960:45, src/forecast.rs:2100:36-2100:40, src/forecast.rs:2124:36-2124:46,
+  src/forecast.rs:2626:62-2626:63, src/forecast.rs:2644:21-2647:23
 
   src/missing.rs:225:13-225:14, src/missing.rs:595:13-595:50, src/missing.rs:729:21-729:58,
   src/missing.rs:752:13-752:53
@@ -529,18 +532,18 @@ claimed proven for every site; `--compare` flags any new one.
   src/forecast.rs:1007:88-1007:89, src/forecast.rs:1011:71-1011:72,
   src/forecast.rs:1256:48-1256:49, src/forecast.rs:1263:51-1263:52,
   src/forecast.rs:1266:77-1266:78, src/forecast.rs:1267:83-1267:84,
-  src/forecast.rs:1444:68-1444:69, src/forecast.rs:1446:65-1446:66,
-  src/forecast.rs:1459:80-1459:81, src/forecast.rs:1459:82-1459:83,
-  src/forecast.rs:1492:80-1492:81, src/forecast.rs:1492:82-1492:83,
-  src/forecast.rs:1747:52-1747:53, src/forecast.rs:1835:65-1835:66,
-  src/forecast.rs:1841:54-1841:55, src/forecast.rs:1844:91-1844:92,
-  src/forecast.rs:1845:60-1845:61, src/forecast.rs:1869:91-1869:92,
-  src/forecast.rs:1870:56-1870:57, src/forecast.rs:1883:54-1883:55,
-  src/forecast.rs:1893:70-1893:71, src/forecast.rs:1926:55-1926:56,
-  src/forecast.rs:1928:70-1928:71, src/forecast.rs:1933:56-1933:57,
-  src/forecast.rs:1951:61-1951:62, src/forecast.rs:1955:53-1955:54,
-  src/forecast.rs:1971:59-1971:60, src/forecast.rs:1972:70-1972:71,
-  src/forecast.rs:1974:77-1974:78, src/forecast.rs:1979:46-1979:47, src/forecast.rs:1984:52-1984:53
+  src/forecast.rs:1449:68-1449:69, src/forecast.rs:1451:65-1451:66,
+  src/forecast.rs:1464:80-1464:81, src/forecast.rs:1464:82-1464:83,
+  src/forecast.rs:1497:80-1497:81, src/forecast.rs:1497:82-1497:83,
+  src/forecast.rs:1776:52-1776:53, src/forecast.rs:1864:65-1864:66,
+  src/forecast.rs:1870:54-1870:55, src/forecast.rs:1873:91-1873:92,
+  src/forecast.rs:1874:60-1874:61, src/forecast.rs:1898:91-1898:92,
+  src/forecast.rs:1899:56-1899:57, src/forecast.rs:1912:54-1912:55,
+  src/forecast.rs:1922:70-1922:71, src/forecast.rs:1955:55-1955:56,
+  src/forecast.rs:1957:70-1957:71, src/forecast.rs:1962:56-1962:57,
+  src/forecast.rs:1980:61-1980:62, src/forecast.rs:1984:53-1984:54,
+  src/forecast.rs:2000:59-2000:60, src/forecast.rs:2001:70-2001:71,
+  src/forecast.rs:2003:77-2003:78, src/forecast.rs:2008:46-2008:47, src/forecast.rs:2013:52-2013:53
 
   src/missing.rs:224:53-224:54, src/missing.rs:231:92-231:93, src/missing.rs:233:74-233:75,
   src/missing.rs:233:92-233:93, src/missing.rs:234:71-234:72, src/missing.rs:256:94-256:95,
@@ -629,16 +632,16 @@ input caps and slice geometry just above it.
   src/forecast.rs:134:48-134:49, src/forecast.rs:449:92-449:93, src/forecast.rs:594:72-594:73,
   src/forecast.rs:887:48-887:49, src/forecast.rs:890:48-890:49, src/forecast.rs:977:89-977:90,
   src/forecast.rs:1254:89-1254:90, src/forecast.rs:1299:92-1299:93,
-  src/forecast.rs:1386:79-1386:80, src/forecast.rs:1393:80-1393:81,
-  src/forecast.rs:1394:77-1394:78, src/forecast.rs:1453:77-1453:78,
-  src/forecast.rs:1455:84-1455:85, src/forecast.rs:1458:56-1458:57,
-  src/forecast.rs:1486:77-1486:78, src/forecast.rs:1488:84-1488:85,
-  src/forecast.rs:1491:56-1491:57, src/forecast.rs:1661:63-1661:64,
-  src/forecast.rs:1840:56-1840:57, src/forecast.rs:1882:60-1882:61,
-  src/forecast.rs:2012:86-2012:87, src/forecast.rs:2032:48-2032:49,
-  src/forecast.rs:2117:84-2117:85, src/forecast.rs:2180:96-2180:97,
-  src/forecast.rs:2232:86-2232:87, src/forecast.rs:2400:96-2400:97,
-  src/forecast.rs:2471:86-2471:87, src/forecast.rs:2590:80-2590:81
+  src/forecast.rs:1387:79-1387:80, src/forecast.rs:1394:80-1394:81,
+  src/forecast.rs:1395:77-1395:78, src/forecast.rs:1458:77-1458:78,
+  src/forecast.rs:1460:84-1460:85, src/forecast.rs:1463:56-1463:57,
+  src/forecast.rs:1491:77-1491:78, src/forecast.rs:1493:84-1493:85,
+  src/forecast.rs:1496:56-1496:57, src/forecast.rs:1690:63-1690:64,
+  src/forecast.rs:1869:56-1869:57, src/forecast.rs:1911:60-1911:61,
+  src/forecast.rs:2041:86-2041:87, src/forecast.rs:2061:48-2061:49,
+  src/forecast.rs:2157:84-2157:85, src/forecast.rs:2222:96-2222:97,
+  src/forecast.rs:2277:86-2277:87, src/forecast.rs:2447:96-2447:97,
+  src/forecast.rs:2518:86-2518:87, src/forecast.rs:2652:80-2652:81
 
   src/missing.rs:332:52-332:53, src/missing.rs:335:52-335:53, src/missing.rs:338:52-338:53,
   src/missing.rs:342:52-342:53, src/missing.rs:346:52-346:53, src/missing.rs:350:52-350:53,
@@ -714,19 +717,19 @@ beyond the four covered by the triage tests above.
   src/forecast.rs:459:64-459:65, src/forecast.rs:534:53-534:54, src/forecast.rs:779:85-779:86,
   src/forecast.rs:781:78-781:79, src/forecast.rs:792:10-792:11, src/forecast.rs:800:10-800:11,
   src/forecast.rs:920:48-920:49, src/forecast.rs:1221:85-1221:86, src/forecast.rs:1236:10-1236:11,
-  src/forecast.rs:1246:10-1246:11, src/forecast.rs:1466:47-1466:48,
-  src/forecast.rs:1500:43-1500:44, src/forecast.rs:1783:47-1783:48,
-  src/forecast.rs:1787:47-1787:48, src/forecast.rs:1878:61-1878:62,
-  src/forecast.rs:1922:40-1922:41, src/forecast.rs:1941:42-1941:43,
-  src/forecast.rs:1950:53-1950:54, src/forecast.rs:1953:44-1953:45,
-  src/forecast.rs:1968:44-1968:45, src/forecast.rs:1982:59-1982:60,
-  src/forecast.rs:1983:59-1983:60, src/forecast.rs:2028:85-2028:86,
-  src/forecast.rs:2037:70-2037:71, src/forecast.rs:2198:6-2198:7, src/forecast.rs:2215:10-2215:11,
-  src/forecast.rs:2216:79-2216:80, src/forecast.rs:2279:6-2279:7, src/forecast.rs:2339:6-2339:7,
-  src/forecast.rs:2426:6-2426:7, src/forecast.rs:2427:64-2427:65, src/forecast.rs:2442:10-2442:11,
-  src/forecast.rs:2540:14-2540:15, src/forecast.rs:2541:72-2541:73,
-  src/forecast.rs:2591:72-2591:73, src/forecast.rs:2598:14-2598:15,
-  src/forecast.rs:2602:77-2602:78, src/forecast.rs:2610:81-2610:82, src/forecast.rs:2611:76-2611:77
+  src/forecast.rs:1246:10-1246:11, src/forecast.rs:1471:47-1471:48,
+  src/forecast.rs:1505:43-1505:44, src/forecast.rs:1812:47-1812:48,
+  src/forecast.rs:1816:47-1816:48, src/forecast.rs:1907:61-1907:62,
+  src/forecast.rs:1951:40-1951:41, src/forecast.rs:1970:42-1970:43,
+  src/forecast.rs:1979:53-1979:54, src/forecast.rs:1982:44-1982:45,
+  src/forecast.rs:1997:44-1997:45, src/forecast.rs:2011:59-2011:60,
+  src/forecast.rs:2012:59-2012:60, src/forecast.rs:2057:85-2057:86,
+  src/forecast.rs:2066:70-2066:71, src/forecast.rs:2243:6-2243:7, src/forecast.rs:2260:10-2260:11,
+  src/forecast.rs:2261:79-2261:80, src/forecast.rs:2324:6-2324:7, src/forecast.rs:2384:6-2384:7,
+  src/forecast.rs:2473:6-2473:7, src/forecast.rs:2474:64-2474:65, src/forecast.rs:2489:10-2489:11,
+  src/forecast.rs:2592:14-2592:15, src/forecast.rs:2593:72-2593:73,
+  src/forecast.rs:2653:72-2653:73, src/forecast.rs:2660:14-2660:15,
+  src/forecast.rs:2664:77-2664:78, src/forecast.rs:2672:81-2672:82, src/forecast.rs:2673:76-2673:77
 
   src/missing.rs:630:14-630:15, src/missing.rs:748:18-748:19
 

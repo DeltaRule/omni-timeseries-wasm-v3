@@ -3918,6 +3918,340 @@ fn forecast_options_reject_invalid_option_combinations() {
 }
 
 #[test]
+fn ar_options_explicit_boxcox_estimation_is_budgeted() {
+    // Regression: the explicit-order AR path must charge the
+    // Box-Cox lambda estimate (301 visits per observation) in the
+    // same `MAX_QR_WORK` sum as the QR-plus-prediction work, not
+    // only on the AIC/BIC search path. The series is sized so the
+    // fit alone is far under the budget while fit + estimate is
+    // over it, and every value is positive/non-constant so an
+    // unbudgeted estimate would otherwise succeed.
+    let n = 131_000_usize;
+    let timestamps: Vec<i64> = (0..131_000).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..131_000_i64).map(|i| 10.0 + (i % 7) as f64).collect();
+    let observations = (n - 1) as u128;
+    // p = 1, parameters = 2, horizon = 1.
+    let qr_and_predict = observations * 2 * 2 + (observations + 1);
+    let work = qr_and_predict + 301 * n as u128;
+    assert!(qr_and_predict <= MAX_QR_WORK as u128);
+    assert!(work > MAX_QR_WORK as u128);
+    assert_eq!(
+        compute_ar_forecast_options(
+            &timestamps,
+            &values,
+            1,
+            1,
+            "",
+            0,
+            "boxcox",
+            f64::NAN,
+            "",
+            false,
+            false,
+            0
+        ),
+        Err(SeriesError::TooMuchWork {
+            operation: "ar_forecast_options_series",
+            work,
+            limit: MAX_QR_WORK,
+        })
+    );
+}
+
+#[test]
+fn seasonal_naive_options_period_search_is_budgeted() {
+    // The period search is charged `candidates * n` pipeline/fit
+    // visits (plus any Box-Cox estimate visits) against
+    // `MAX_FORECAST_FIT_SAMPLE_VISITS` before the per-candidate
+    // loop runs: 1001 candidates over 40,001 observations is over
+    // budget even though each single seasonal-naive fit is linear.
+    let n = 40_001_usize;
+    let timestamps: Vec<i64> = (0..40_001).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..40_001_i64).map(|i| 1.0 + (i % 5) as f64).collect();
+    let candidates: Vec<u32> = (1..=1001).collect();
+    let work = candidates.len() as u128 * n as u128;
+    assert!(work > MAX_FORECAST_FIT_SAMPLE_VISITS as u128);
+    assert_eq!(
+        compute_seasonal_naive_forecast_options(
+            &timestamps,
+            &values,
+            2,
+            2,
+            "AIC",
+            &candidates,
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+        ),
+        Err(SeriesError::TooMuchWork {
+            operation: "seasonal_naive_forecast_options_series",
+            work,
+            limit: MAX_FORECAST_FIT_SAMPLE_VISITS,
+        })
+    );
+}
+
+#[test]
+fn period_candidate_duplicate_check_is_linear_and_reports_first_repeat() {
+    // First repeat in caller order wins (4 repeats at index 2,
+    // before 2 repeats at index 3, and vice versa).
+    assert_eq!(
+        validate_period_candidates(&[4, 2, 4, 2], 24, false),
+        Err(SeriesError::DuplicatePeriodCandidate { period: 4 })
+    );
+    assert_eq!(
+        validate_period_candidates(&[2, 4, 2, 4], 24, false),
+        Err(SeriesError::DuplicatePeriodCandidate { period: 2 })
+    );
+    // The whole-list duplicate scan precedes the per-candidate
+    // domain checks, exactly as the former quadratic scan did:
+    // period 8 holds fewer than two cycles in 12 observations, yet
+    // the repeat is the reported error.
+    assert_eq!(
+        validate_period_candidates(&[8, 2, 8], 12, false),
+        Err(SeriesError::DuplicatePeriodCandidate { period: 8 })
+    );
+    assert_eq!(
+        validate_period_candidates(&[2, 4], 24, false),
+        Ok(vec![2_usize, 4])
+    );
+    // A long list whose only repeat sits at the very end: a
+    // quadratic scan needs ~5e9 comparisons here (it ran before
+    // any budget check, so it could freeze the synchronous WASM
+    // call); the hashed scan reports the repeat linearly.
+    let mut candidates: Vec<u32> = (0..100_000).collect();
+    candidates.push(42_424);
+    assert_eq!(
+        validate_period_candidates(&candidates, 24, true),
+        Err(SeriesError::DuplicatePeriodCandidate { period: 42_424 })
+    );
+}
+
+#[test]
+fn forecast_options_validation_order_hw_ar_precedence() {
+    // Pin the documented §10.12 order with multiply-invalid calls:
+    // series, horizon, criterion, model (HW) / explicit-order
+    // domain (AR no-search), transform+`lambda`, scale,
+    // candidate/`max_order` domains, deseasonalising period,
+    // budgets, positivity. Each call below carries two faults and
+    // asserts the earlier stage's error wins.
+    let timestamps: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=12).map(f64::from).collect();
+    let hw = |period: u32,
+              horizon: u32,
+              model: &str,
+              criterion: &str,
+              candidates: &[u32],
+              transform: &str,
+              lambda: f64,
+              scale: &str| {
+        compute_holt_winters_forecast_options(
+            &timestamps,
+            &values,
+            period,
+            horizon,
+            model,
+            false,
+            criterion,
+            candidates,
+            transform,
+            lambda,
+            scale,
+            false,
+            false,
+        )
+    };
+    let ar = |order: u32,
+              horizon: u32,
+              criterion: &str,
+              max_order: u32,
+              transform: &str,
+              scale: &str,
+              deseasonalise: bool,
+              seasonal_period: u32| {
+        compute_ar_forecast_options(
+            &timestamps,
+            &values,
+            order,
+            horizon,
+            criterion,
+            max_order,
+            transform,
+            f64::NAN,
+            scale,
+            false,
+            deseasonalise,
+            seasonal_period,
+        )
+    };
+    // Horizon beats criterion and model (HW) / criterion (AR).
+    assert_eq!(
+        hw(
+            4,
+            0,
+            "bogus-model",
+            "bogus-criterion",
+            &[],
+            "",
+            f64::NAN,
+            ""
+        ),
+        Err(SeriesError::InvalidHorizon { horizon: 0 })
+    );
+    assert_eq!(
+        ar(0, 0, "bogus-criterion", 0, "", "", false, 0),
+        Err(SeriesError::InvalidHorizon { horizon: 0 })
+    );
+    // Criterion beats the model string (HW) and the explicit
+    // order (AR no-search).
+    assert_eq!(
+        hw(
+            4,
+            2,
+            "bogus-model",
+            "bogus-criterion",
+            &[],
+            "",
+            f64::NAN,
+            ""
+        ),
+        Err(SeriesError::UnknownForecastCriterion(
+            "bogus-criterion".to_owned()
+        ))
+    );
+    assert_eq!(
+        ar(0, 2, "bogus-criterion", 4, "", "", false, 0),
+        Err(SeriesError::UnknownForecastCriterion(
+            "bogus-criterion".to_owned()
+        ))
+    );
+    // Model beats transform (HW).
+    assert_eq!(
+        hw(
+            4,
+            2,
+            "bogus-model",
+            "AIC",
+            &[4],
+            "bogus-transform",
+            f64::NAN,
+            ""
+        ),
+        Err(SeriesError::UnknownSeasonalModel("bogus-model".to_owned()))
+    );
+    // Explicit AR order domain (zero order, then insufficient
+    // observations) beats transform on the no-search path.
+    assert_eq!(
+        ar(0, 2, "", 4, "bogus-transform", "", false, 0),
+        Err(SeriesError::InvalidOrder { order: 0 })
+    );
+    assert_eq!(
+        ar(11, 2, "", 4, "bogus-transform", "", false, 0),
+        Err(SeriesError::InsufficientObservations {
+            observations: 1,
+            parameters: 12,
+        })
+    );
+    // Transform (string, then infinite `lambda`) beats scale.
+    assert_eq!(
+        hw(
+            4,
+            2,
+            "additive",
+            "",
+            &[2],
+            "bogus-transform",
+            f64::NAN,
+            "bogus-scale"
+        ),
+        Err(SeriesError::UnknownForecastTransform(
+            "bogus-transform".to_owned()
+        ))
+    );
+    assert_eq!(
+        hw(
+            4,
+            2,
+            "additive",
+            "",
+            &[2],
+            "boxcox",
+            f64::INFINITY,
+            "bogus-scale"
+        ),
+        Err(SeriesError::InvalidBoxCoxLambda {
+            lambda: f64::INFINITY
+        })
+    );
+    assert_eq!(
+        ar(1, 2, "AIC", 4, "bogus-transform", "bogus-scale", false, 0),
+        Err(SeriesError::UnknownForecastTransform(
+            "bogus-transform".to_owned()
+        ))
+    );
+    // Scale beats the candidate domain (empty HW search list) and
+    // the deseasonalising period (AR).
+    assert_eq!(
+        hw(4, 2, "additive", "AIC", &[], "", f64::NAN, "bogus-scale"),
+        Err(SeriesError::UnknownForecastScale("bogus-scale".to_owned()))
+    );
+    assert_eq!(
+        ar(1, 2, "", 4, "", "bogus-scale", true, 0),
+        Err(SeriesError::UnknownForecastScale("bogus-scale".to_owned()))
+    );
+    // Transform beats the candidate/`max_order` domains: the
+    // explicit HW period on the no-search path, and `max_order`
+    // on the AR search path.
+    assert_eq!(
+        hw(99, 2, "additive", "", &[2], "bogus-transform", f64::NAN, ""),
+        Err(SeriesError::UnknownForecastTransform(
+            "bogus-transform".to_owned()
+        ))
+    );
+    assert_eq!(
+        ar(1, 2, "AIC", 0, "bogus-transform", "", false, 0),
+        Err(SeriesError::UnknownForecastTransform(
+            "bogus-transform".to_owned()
+        ))
+    );
+    // Scale beats `max_order` (AR search).
+    assert_eq!(
+        ar(1, 2, "AIC", 0, "", "bogus-scale", false, 0),
+        Err(SeriesError::UnknownForecastScale("bogus-scale".to_owned()))
+    );
+    // Transform beats the deseasonalising period (AR), and
+    // `max_order` beats it too (AR search).
+    assert_eq!(
+        ar(1, 2, "", 4, "bogus-transform", "", true, 0),
+        Err(SeriesError::UnknownForecastTransform(
+            "bogus-transform".to_owned()
+        ))
+    );
+    assert_eq!(
+        ar(1, 2, "AIC", 0, "", "", true, 0),
+        Err(SeriesError::InvalidMaxOrder { max_order: 0 })
+    );
+    // The deseasonalising domain itself, on both AR paths, once
+    // every earlier stage passes.
+    assert_eq!(
+        ar(1, 2, "", 4, "", "", true, 0),
+        Err(SeriesError::InvalidPeriod {
+            period: 0,
+            observations: 12,
+        })
+    );
+    assert_eq!(
+        ar(1, 2, "AIC", 4, "", "", true, 0),
+        Err(SeriesError::InvalidPeriod {
+            period: 0,
+            observations: 12,
+        })
+    );
+}
+
+#[test]
 fn mt19937_matches_numpy_random_state42_gauss() {
     // numpy.random.RandomState(42).standard_normal(...) literals:
     // the jitter sequence scikit-learn draws for MI at seed 42.

@@ -115,14 +115,18 @@ first stage in this order determines the error:
    segment shape (§10.11; per-export orders in §10.11),
    feature/difference lags, feature-matrix shape, selection method
    string, forecast horizon (`InvalidHorizon`/`TooManyForecasts`),
-   AR order, the §10.12 forecast-options criterion/transform/scale
+   AR order (the §10.3 export; the §10.12 AR export parses the
+   criterion first, then the explicit-order domain on its
+   no-search path — per-export order in §10.12), the §10.12
+   forecast-options criterion/transform/scale
    strings, Box-Cox `lambda`, period-candidate/`max_order` domains
    and deseasonalising period (per-export orders in §10.12), and
    the §9 work budgets (`TooMuchWork`: FFT input size,
    rolling window samples (trailing-time and emitted count windows),
    EWMA std pair visits, autocorrelation pair visits, PACF
    Levinson visits, seasonal filter visits, ADF/AR QR work,
-   mutual-information pair visits, smoother-fit objective visits),
+   mutual-information pair visits, smoother-fit objective visits,
+   seasonal-naive period-search pipeline/fit visits),
    each derived from already-validated shape/window counts before
    the computation it bounds. Domain errors that precede a budget
    in an individual export (lag/period/order domains, insufficient
@@ -179,7 +183,7 @@ the generated `.d.ts`.
 | Unknown zone name | **Error** (`UNKNOWN_TIME_ZONE`) naming the supported set; other IANA names are never resolved by guessing. | No tz database is embedded (§10.4 decision); a guessed offset would silently misplace every converted sample. |
 | Count window wider than the series (`window > n`) | **Valid** when `min_periods <= n`: emitted windows are the clipped ranges (§10.7). `window = 0`, `min_periods = 0`, or `min_periods > window` errors `INVALID_ROLLING_COUNT`; `min_periods > n` errors `INSUFFICIENT_SAMPLES` (no anchor could ever emit, so the result would be an empty array disguising a shape mistake). | Count windows are observation ranges, so a wide nominal window is meaningful clipped — but only down to a reachable `min_periods`. |
 | EWMA `alpha = 1` for the standard deviation | **Error** (`INVALID_EWMA_PARAMETER`). | At alpha 1 every weight sits on the current sample, the bias-correction denominator is 0 at every step, and pandas reports NaN variance throughout (§10.7); the mean at alpha 1 is the identity and stays defined. |
-| Absurd work size for a super-linear export (§9 budgets) | **Error** (`TooMuchWork`, naming the export) before the heavy computation: FFT `n > 1,000,000`, rolling total window samples `> 16,000,000`, autocorrelation direct pair visits `> 40,000,000` on a series over the FFT input cap (otherwise FFT autocovariances), PACF Levinson visits `> 40,000,000`, seasonal filter visits `> 40,000,000`, ADF/AR QR (plus AR prediction) work `> 40,000,000`, mutual-information pair visits `> 40,000,000`, smoother-fit visits `> 40,000,000`. | WASM calls are synchronous/uncancellable: an unbounded quadratic call freezes the page for seconds-to-minutes, while a pre-check turns it into a catchable error the caller can handle by splitting/downsampling upstream. |
+| Absurd work size for a super-linear export (§9 budgets) | **Error** (`TooMuchWork`, naming the export) before the heavy computation: FFT `n > 1,000,000`, rolling total window samples `> 16,000,000`, autocorrelation direct pair visits `> 40,000,000` on a series over the FFT input cap (otherwise FFT autocovariances), PACF Levinson visits `> 40,000,000`, seasonal filter visits `> 40,000,000`, ADF/AR QR (plus AR prediction and any Box-Cox estimate visits) work `> 40,000,000`, mutual-information pair visits `> 40,000,000`, smoother-fit visits `> 40,000,000`, seasonal-naive period-search pipeline/fit visits `> 40,000,000`. | WASM calls are synchronous/uncancellable: an unbounded quadratic call freezes the page for seconds-to-minutes, while a pre-check turns it into a catchable error the caller can handle by splitting/downsampling upstream. |
 
 Two naming clarifications:
 
@@ -391,7 +395,8 @@ the budget still caps the path that replaces it:
 | `multi_series_feature_selection_series` with `"mutual_info"` (§10.10) | `(n_series - 1) * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`, shared; the error names the multi-entry export) |
 | SES/Holt/Holt-Winters fits | `starts * evaluations_per_start * n` worst-case objective visits | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
 | forecast-options smoother fits (§10.12) | expanded `starts * evaluations_per_start * n * candidates` visits plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
-| `ar_forecast_options_series` search (§10.12) | sum over candidate orders of `observations * parameters^2 + (observations + horizon) * order`, plus 301·n estimate visits | 40,000,000 (`MAX_QR_WORK`), plus per-candidate design-entry cap |
+| `seasonal_naive_forecast_options_series` (§10.12) | `candidates * n` pipeline/fit visits (one per observation per candidate, charged for the whole search before the loop; the explicit-period path is the `candidates = 1` case) plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
+| `ar_forecast_options_series` (§10.12) | explicit-order path: `observations * parameters^2 + (observations + horizon) * order` plus 301·n estimate visits; search path: sum over candidate orders of the same per-order units, plus 301·n estimate visits | 40,000,000 (`MAX_QR_WORK`), plus design-entry cap (per candidate on the search path) |
 | merge/alignment outputs (§10.5) | output entries `rows x series` | 1,000,000 (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
 
 The implied per-model sample ceilings for the optimised smoothers
@@ -2164,7 +2169,12 @@ and a perfect fit (`SSE = 0`) scores `-inf`.
   as the sum over candidates of the §10.3 QR-plus-prediction units
   (each candidate budgeted as a full fit-plus-forecast) plus any
   Box-Cox estimate visits, against `MAX_QR_WORK`, with the
-  design-entry cap checked per candidate before fitting.
+  design-entry cap checked per candidate before fitting. The
+  explicit-order (no-criterion) path is charged the same way for
+  its single fit: its §10.3 QR-plus-prediction units plus any
+  Box-Cox estimate visits (301·n when estimating `lambda`) as one
+  `MAX_QR_WORK` sum, checked before the estimate runs — estimating
+  `lambda` is never unbudgeted work on either AR path.
 - **Holt-Winters period (`AIC`/`BIC`)** — candidates must hold at
   least two cycles (`InvalidPeriod` per candidate; empty list
   `EmptyCandidateSelection`, repeats `DuplicatePeriodCandidate`),
@@ -2179,7 +2189,11 @@ and a perfect fit (`SSE = 0`) scores `-inf`.
   the *common* window `t = max(candidates)..n-1` (the per-candidate
   §10.3 windows differ and are not comparable), `k = period`. This
   common-window exception is documented here because the naive
-  model has no statsmodels criterion to mirror.
+  model has no statsmodels criterion to mirror. The whole search
+  is budgeted before its loop at `candidates * n` pipeline/fit
+  visits plus any Box-Cox estimate visits against
+  `MAX_FORECAST_FIT_SAMPLE_VISITS` (§9); the explicit-period path
+  is the `candidates = 1` case of the same charge.
 - **SES/Holt** have no discrete candidate set and no `criterion`
   argument: their auto-selection content is the widened
   smoothing-parameter search below (over a fixed `(n, k)` the
@@ -2207,7 +2221,14 @@ multiplicative positivity. Arguments documented as ignored in a
 mode are not validated in that mode (e.g. `period_candidates`
 without a criterion, `seasonal_period` without deseasonalising,
 `boxcox_lambda` without `"boxcox"`), mirroring the §10.9
-consulted-only precedent.
+consulted-only precedent. The Holt-Winters and AR precedences
+above are pinned by multiply-invalid combination tests
+(`forecast_options_validation_order_hw_ar_precedence`). The
+period-candidate duplicate scan runs inside the candidate-domain
+stage, before the work budgets, so it is a linear hashed
+seen-set scan reporting the first repeat in caller order — never
+a quadratic scan that could freeze the synchronous WASM call
+before any budget check applies.
 
 **Gap handling (observation-order statement).** The options
 exports keep the §10.3 rule exactly: timestamps are validated
@@ -2241,8 +2262,12 @@ max deviations per operation (combined forecasts+metrics; the
 largest is Holt-Winters options at ~0.106 relative, inside the
 15% metric tolerance). Unit tests pin the damped streaming-SSE
 equivalence, Box-Cox round-trips and the SciPy-MLE `lambda`, the
-exact `AutoReg` selection on a constructed AR(2) series, and every
-option validation error above.
+exact `AutoReg` selection on a constructed AR(2) series, every
+option validation error above, the AR explicit-order Box-Cox
+estimate budget and the seasonal-naive `candidates * n` search
+budget (both rejected `TooMuchWork` before the heavy work), the
+linear first-repeat period-candidate scan, and the Holt-Winters/
+AR validation precedence with multiply-invalid combinations.
 
 ## 11. Research note: deviations from pandas / statsmodels
 
