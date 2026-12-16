@@ -64,6 +64,11 @@ EXPECTED_EXPORTS = {
     "holt_forecast_series",
     "holt_winters_forecast_series",
     "ar_forecast_series",
+    "seasonal_naive_forecast_options_series",
+    "simple_exponential_smoothing_forecast_options_series",
+    "holt_forecast_options_series",
+    "holt_winters_forecast_options_series",
+    "ar_forecast_options_series",
     "infer_frequency_series",
     "has_regular_grid_series",
     "iso_timestamp_to_epoch_ms",
@@ -114,6 +119,9 @@ SMOOTHER_OPERATIONS = {
     "forecast_ses",
     "forecast_holt",
     "forecast_holt_winters",
+    "forecast_ses_options",
+    "forecast_holt_options",
+    "forecast_holt_winters_options",
 }
 
 FORECAST_OPERATIONS = {
@@ -379,9 +387,13 @@ def test_parity_report_matches_fixtures_and_markdown():
         elif operation in SMOOTHER_OPERATIONS:
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 0.15, f"{operation}: smoother metric bound"
-        elif operation == "forecast_ar":
-            assert max_rel_error is not None, "forecast_ar: missing max_rel_error"
-            assert max_rel_error <= 1e-6, "forecast_ar: per-case bound"
+        elif operation in (
+            "forecast_ar",
+            "forecast_ar_options",
+            "forecast_seasonal_naive_options",
+        ):
+            assert max_rel_error is not None, f"{operation}: missing max_rel_error"
+            assert max_rel_error <= 1e-6, f"{operation}: per-case bound"
         elif operation not in FORECAST_OPERATIONS:
             # Global-rule operations: max relative error stays within
             # the 1e-8 native relative tolerance (scaled outputs such

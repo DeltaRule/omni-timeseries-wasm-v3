@@ -392,6 +392,26 @@ fn optional_str<'a>(case: &'a Value, key: &str, default: &'a str, context: &str)
     }
 }
 
+/// Optional u32-array field with the empty default (absent period
+/// candidates mean the no-search path).
+fn optional_u32_array(case: &Value, key: &str, context: &str) -> Vec<u32> {
+    match case.get(key) {
+        None => Vec::new(),
+        Some(_) => required_u32_array(case, key, context),
+    }
+}
+
+/// Box-Cox lambda field: absent means the NaN estimate sentinel
+/// (§10.12); a recorded number is the caller-supplied lambda.
+fn case_boxcox_lambda(case: &Value, context: &str) -> f64 {
+    match case.get("boxcox_lambda") {
+        None => f64::NAN,
+        Some(value) => value
+            .as_f64()
+            .unwrap_or_else(|| panic!("{context}: boxcox_lambda is not numeric")),
+    }
+}
+
 /// Flat `(timestamps, values, series_lengths)` partition built from a
 /// multi-series case's `slices` (index ranges into the fixture series)
 /// plus optional per-series `series_value_offsets`.
@@ -560,6 +580,64 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
                 &values[..train_n],
                 required_u32(case, "order", context),
                 required_u32(case, "horizon", context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
+        Some("forecast_ar_options") => {
+            let train_n = train_length(case, context);
+            compute_ar_forecast_options(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "order", context),
+                required_u32(case, "horizon", context),
+                optional_str(case, "criterion", "", context),
+                optional_u32(case, "max_order", 0, context),
+                optional_str(case, "transform", "", context),
+                case_boxcox_lambda(case, context),
+                optional_str(case, "scale", "", context),
+                optional_bool(case, "detrend", false, context),
+                optional_bool(case, "deseasonalise", false, context),
+                optional_u32(case, "seasonal_period", 0, context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
+        Some("forecast_holt_winters_options") => {
+            let train_n = train_length(case, context);
+            compute_holt_winters_forecast_options(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "period", context),
+                required_u32(case, "horizon", context),
+                case.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing model")),
+                optional_bool(case, "damped_trend", false, context),
+                optional_str(case, "criterion", "", context),
+                &optional_u32_array(case, "period_candidates", context),
+                optional_str(case, "transform", "", context),
+                case_boxcox_lambda(case, context),
+                optional_str(case, "scale", "", context),
+                optional_bool(case, "detrend", false, context),
+                optional_bool(case, "deseasonalise", false, context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
+        Some("forecast_holt_options") => {
+            let train_n = train_length(case, context);
+            compute_holt_forecast_options(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "horizon", context),
+                optional_bool(case, "damped_trend", false, context),
+                optional_str(case, "transform", "", context),
+                case_boxcox_lambda(case, context),
+                optional_str(case, "scale", "", context),
+                optional_bool(case, "detrend", false, context),
+                optional_bool(case, "deseasonalise", false, context),
+                optional_u32(case, "seasonal_period", 0, context),
             )
             .unwrap_err()
             .to_string()
@@ -822,6 +900,21 @@ fn assert_forecast_result(result: &ForecastResult, case: &Value, tolerance: f64,
                 tolerance,
                 &format!("{context} {key}"),
             ),
+        }
+    }
+    // §10.12 auto-selection cases record the selected order/period;
+    // selection is exact (recomputed search), not tolerance-based.
+    for key in ["selected_order", "selected_period"] {
+        if let Some(expected_selected) = expected.get(key) {
+            let expected_i64 = expected_selected
+                .as_i64()
+                .unwrap_or_else(|| panic!("{context}: expected {key} not integer"));
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "selected order/period bounded by the fixture length, far below 2^53"
+            )]
+            let expected_f = expected_i64 as f64;
+            assert_eq!(result.selected, Some(expected_f), "{context}: {key}");
         }
     }
 }
@@ -1719,6 +1812,98 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
             .unwrap_or_else(|error| panic!("{context}: ar failed: {error}"));
             assert_forecast_result(&result, case, tolerance, &context);
         }
+        Some("forecast_seasonal_naive_options") => {
+            let train_n = train_length(case, &context);
+            let result = compute_seasonal_naive_forecast_options(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "period", &context),
+                required_u32(case, "horizon", &context),
+                optional_str(case, "criterion", "", &context),
+                &optional_u32_array(case, "period_candidates", &context),
+                optional_str(case, "transform", "", &context),
+                case_boxcox_lambda(case, &context),
+                optional_str(case, "scale", "", &context),
+                optional_bool(case, "detrend", false, &context),
+                optional_bool(case, "deseasonalise", false, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: seasonal naive options failed: {error}"));
+            assert_forecast_result(&result, case, tolerance, &context);
+        }
+        Some("forecast_ses_options") => {
+            let train_n = train_length(case, &context);
+            let result = compute_simple_exponential_smoothing_forecast_options(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "horizon", &context),
+                optional_str(case, "transform", "", &context),
+                case_boxcox_lambda(case, &context),
+                optional_str(case, "scale", "", &context),
+                optional_bool(case, "detrend", false, &context),
+                optional_bool(case, "deseasonalise", false, &context),
+                optional_u32(case, "seasonal_period", 0, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: ses options failed: {error}"));
+            assert_forecast_result(&result, case, tolerance, &context);
+        }
+        Some("forecast_holt_options") => {
+            let train_n = train_length(case, &context);
+            let result = compute_holt_forecast_options(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "horizon", &context),
+                optional_bool(case, "damped_trend", false, &context),
+                optional_str(case, "transform", "", &context),
+                case_boxcox_lambda(case, &context),
+                optional_str(case, "scale", "", &context),
+                optional_bool(case, "detrend", false, &context),
+                optional_bool(case, "deseasonalise", false, &context),
+                optional_u32(case, "seasonal_period", 0, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: holt options failed: {error}"));
+            assert_forecast_result(&result, case, tolerance, &context);
+        }
+        Some("forecast_holt_winters_options") => {
+            let train_n = train_length(case, &context);
+            let result = compute_holt_winters_forecast_options(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "period", &context),
+                required_u32(case, "horizon", &context),
+                case.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{context}: missing model")),
+                optional_bool(case, "damped_trend", false, &context),
+                optional_str(case, "criterion", "", &context),
+                &optional_u32_array(case, "period_candidates", &context),
+                optional_str(case, "transform", "", &context),
+                case_boxcox_lambda(case, &context),
+                optional_str(case, "scale", "", &context),
+                optional_bool(case, "detrend", false, &context),
+                optional_bool(case, "deseasonalise", false, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: holt-winters options failed: {error}"));
+            assert_forecast_result(&result, case, tolerance, &context);
+        }
+        Some("forecast_ar_options") => {
+            let train_n = train_length(case, &context);
+            let result = compute_ar_forecast_options(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "order", &context),
+                required_u32(case, "horizon", &context),
+                optional_str(case, "criterion", "", &context),
+                optional_u32(case, "max_order", 0, &context),
+                optional_str(case, "transform", "", &context),
+                case_boxcox_lambda(case, &context),
+                optional_str(case, "scale", "", &context),
+                optional_bool(case, "detrend", false, &context),
+                optional_bool(case, "deseasonalise", false, &context),
+                optional_u32(case, "seasonal_period", 0, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: ar options failed: {error}"));
+            assert_forecast_result(&result, case, tolerance, &context);
+        }
         Some("infer_frequency") => {
             let actual = compute_infer_frequency(
                 timestamps,
@@ -2164,6 +2349,11 @@ fn export_for_operation(operation: &str) -> &'static str {
         "forecast_holt" => "holt_forecast_series",
         "forecast_holt_winters" => "holt_winters_forecast_series",
         "forecast_ar" => "ar_forecast_series",
+        "forecast_seasonal_naive_options" => "seasonal_naive_forecast_options_series",
+        "forecast_ses_options" => "simple_exponential_smoothing_forecast_options_series",
+        "forecast_holt_options" => "holt_forecast_options_series",
+        "forecast_holt_winters_options" => "holt_winters_forecast_options_series",
+        "forecast_ar_options" => "ar_forecast_options_series",
         "infer_frequency" => "infer_frequency_series",
         "has_regular_grid" => "has_regular_grid_series",
         "iso_to_epoch_ms" => "iso_timestamp_to_epoch_ms",

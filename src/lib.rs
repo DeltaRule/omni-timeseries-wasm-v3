@@ -101,7 +101,13 @@
 //!   given (observation order; no cadence inferred, no scaling) and
 //!   return a flat `[forecasts (horizon), mae, rmse, mape]` array:
 //!   point forecasts plus training metrics over a documented fitted
-//!   window (see `docs/data-contract.md` §10.3).
+//!   window (see `docs/data-contract.md` §10.3). The §10.12
+//!   `*_forecast_options_series` exports add, on the training slice
+//!   only, `AIC`/`BIC` AR-order and seasonal-period selection
+//!   (selected order/period appended), damped trend, log/Box-Cox
+//!   transforms, internal detrend/deseasonalise/scaling, and a
+//!   wider multi-start smoothing search — each off by default,
+//!   with gaps still observation-order (§10.12).
 //! * Super-linear exports carry deterministic work budgets checked
 //!   before the heavy computation (`TooMuchWork`): dominant FFT input
 //!   capped at `MAX_FFT_POINTS` samples (Bluestein `O(n log n)`
@@ -193,10 +199,12 @@
 //! polynomial interpolation (no
 //! defensible stability bound — §10.6); no automatic
 //! period/order/model selection beyond the explicit ADF
-//! `autolag` search (§10.9); no damped trend, value transforms, or
-//! scaling *inside* the forecast/statistic exports (explicit
-//! fit-on-train matrix scaling exists only as the §10.11
-//! `scale_matrix_series` opt-in), Phillips-Perron test (researched follow-on, §10.9),
+//! `autolag` search (§10.9) and the §10.12 forecast-options
+//! searches; no damped trend, value transforms, or
+//! scaling *inside* the legacy forecast/statistic exports
+//! (explicit fit-on-train matrix scaling exists as the §10.11
+//! `scale_matrix_series` opt-in and the §10.12 internal
+//! preprocessing opt-ins), Phillips-Perron test (researched follow-on, §10.9),
 //! prediction intervals, or
 //! SARIMA/state-space/VAR/ETS fitting. Library options are fixed to
 //! the documented values in `docs/data-contract.md` (§§10–11), or
@@ -246,7 +254,11 @@
 //! 15% metrics relative vs statsmodels heuristic-init fits — the
 //! Rust optimiser is deterministic multi-start Nelder-Mead, not
 //! statsmodels' L-BFGS-B, so smoother parity is closeness, not
-//! equality; see `docs/data-contract.md` §10.3).
+//! equality; see `docs/data-contract.md` §10.3). The §10.12
+//! options cases extend the same per-case tolerances (AR order
+//! selection exact against a recomputed `AutoReg` search, forecasts
+//! 1e-6; smoothers 6%/15% against heuristic-init fits with the
+//! damped/Box-Cox equivalents; see §10.12).
 //!
 //! Line and region coverage of the non-test code is audited manually
 //! (like `scale_timing_report`, never in the fast hooks) with
@@ -335,13 +347,14 @@ mod stats;
 mod validation;
 
 pub use ffi::{
-    align_series, align_series_onto_inferred_grid, ar_forecast_series,
+    align_series, align_series_onto_inferred_grid, ar_forecast_options_series, ar_forecast_series,
     augmented_dickey_fuller_series, autocorrelation_series, business_day_grid_series,
     calendar_features_series, calendar_sine_series, concat_series, count_gaps_over_ms,
     crate_version, deduplicate_series, descriptive_stats_series, differenced_series,
     dominant_fft_series, dominant_windowed_fft_series, downsample_series,
     epoch_ms_to_iso_timestamp, ewma_series, ewma_std_series, feature_selection_series,
-    has_regular_grid_series, holt_forecast_series, holt_winters_forecast_series, impute_series,
+    has_regular_grid_series, holt_forecast_options_series, holt_forecast_series,
+    holt_winters_forecast_options_series, holt_winters_forecast_series, impute_series,
     infer_frequency_series, interpolate_series, iso_timestamp_to_epoch_ms, kpss_test_series,
     lag_features_series, lag_lead_features_series, largest_gap_ms, merge_series,
     multi_series_feature_selection_series, one_hot_encode_series, partial_autocorrelation_series,
@@ -349,7 +362,8 @@ pub use ffi::{
     resample_onto_inferred_grid_series, rolling_features_selected_series, rolling_features_series,
     rolling_features_window_selected_series, rolling_features_window_series, rolling_mean_series,
     rolling_mean_window_series, rolling_std_series, rolling_std_window_series, scale_matrix_series,
-    seasonal_decompose_series, seasonal_naive_forecast_series,
+    seasonal_decompose_series, seasonal_naive_forecast_options_series,
+    seasonal_naive_forecast_series, simple_exponential_smoothing_forecast_options_series,
     simple_exponential_smoothing_forecast_series, sort_series, spectrogram_series, upsample_series,
     upsample_series_linear, welch_psd_series, zoned_timestamp_to_epoch_ms,
 };

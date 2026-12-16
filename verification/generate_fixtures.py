@@ -70,7 +70,7 @@ import urllib.request
 import warnings
 from datetime import date
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict, cast
 
 import numpy as np
 import pandas as pd
@@ -86,6 +86,7 @@ from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
 from statsmodels.datasets.sunspots import data as sunspots_data
 from statsmodels.tools.sm_exceptions import ConvergenceWarning, InterpolationWarning
 from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
+from statsmodels.tsa.ar_model import AutoReg
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose as sm_seasonal_decompose
 from statsmodels.tsa.stattools import acf as sm_acf
@@ -1218,6 +1219,316 @@ def reference_statsmodels_smoother_forecast(
     return {"forecasts": forecasts, **metrics}
 
 
+def _options_transform(
+    train: np.ndarray, transform: str, boxcox_lambda: float | None
+) -> tuple[np.ndarray, float | None, float | None]:
+    """§10.12 transform step: (transformed, resolved lambda, estimated
+    lambda or None). ``boxcox_lambda=None`` with ``"boxcox"`` means
+    estimate by SciPy's normal maximum likelihood (the estimator
+    statsmodels ``use_boxcox=True`` uses)."""
+    if transform in ("", "none"):
+        return np.asarray(train, dtype=float), None, None
+    require(bool(np.all(train > 0)), "transform requires positive values")
+    if transform == "log":
+        return np.log(train), 0.0, None
+    require(transform == "boxcox", f"unknown transform {transform!r}")
+    estimated = None
+    lam = boxcox_lambda
+    if lam is None:
+        lam = float(scipy_stats.boxcox_normmax(train, method="mle"))
+        estimated = lam
+    return scipy_stats.boxcox(train, float(lam)), float(lam), estimated
+
+
+def _options_inverse_transform(values: np.ndarray, lam: float | None) -> np.ndarray:
+    values = np.asarray(values, dtype=float)
+    if lam is None:
+        return values
+    if lam == 0.0:
+        return np.exp(values)
+    return np.power(lam * values + 1.0, 1.0 / lam)
+
+
+def options_pipeline(
+    train: np.ndarray,
+    *,
+    transform: str = "",
+    boxcox_lambda: float | None = None,
+    scale: str = "",
+    detrend: bool = False,
+    deseasonalise: bool = False,
+    seasonal_period: int | None = None,
+) -> tuple[np.ndarray, dict, float | None]:
+    """§10.12 pipeline (transform -> detrend -> deseasonalise ->
+    scale), fit on the training slice only. Returns (preprocessed,
+    params, estimated lambda)."""
+    y, lam, estimated = _options_transform(train, transform, boxcox_lambda)
+    y = np.asarray(y, dtype=float).copy()
+    n = len(y)
+    params: dict = {"lambda": lam, "trend": None, "seasonal": None, "scale": None}
+    if detrend:
+        t = np.arange(n, dtype=float)
+        slope, intercept = np.polyfit(t, y, 1)
+        params["trend"] = (float(intercept), float(slope))
+        y = y - (intercept + slope * t)
+    if deseasonalise:
+        require(seasonal_period is not None, "deseasonalise needs a period")
+        m = seasonal_period if seasonal_period is not None else 0
+        grand = float(np.mean(y))
+        indices = np.array([float(np.mean(y[j::m])) - grand for j in range(m)])
+        indices = indices - float(np.mean(indices))
+        params["seasonal"] = (m, indices)
+        y = y - indices[np.arange(n) % m]
+    if scale == "standard":
+        mean, std = float(np.mean(y)), float(np.std(y, ddof=0))
+        params["scale"] = (mean, std)
+        y = (y - mean) / std
+    elif scale == "minmax":
+        lo, hi = float(np.min(y)), float(np.max(y))
+        params["scale"] = (lo, hi - lo)
+        y = (y - lo) / (hi - lo)
+    elif scale not in ("", "none"):
+        raise AssertionError(f"unknown scale {scale!r}")  # pragma: no cover
+    return y, params, estimated
+
+
+def options_pipeline_invert(
+    values: np.ndarray, params: dict, start_index: int
+) -> np.ndarray:
+    """Inverse-map core-scale values at observation indices
+    ``start_index, start_index+1, ...`` back to the raw scale."""
+    out = np.asarray(values, dtype=float).copy()
+    indices = np.arange(start_index, start_index + len(out), dtype=float)
+    if params["scale"] is not None:
+        offset, divisor = params["scale"]
+        out = out * divisor + offset
+    if params["seasonal"] is not None:
+        m, seasonal_indices = params["seasonal"]
+        out = out + seasonal_indices[np.arange(start_index, start_index + len(out)) % m]
+    if params["trend"] is not None:
+        intercept, slope = params["trend"]
+        out = out + intercept + slope * indices
+    return _options_inverse_transform(out, params["lambda"])
+
+
+def _statsmodels_fit_on(
+    prepped: np.ndarray,
+    horizon: int,
+    *,
+    trend: str | None,
+    seasonal: str | None,
+    seasonal_periods: int | None = None,
+    damped_trend: bool = False,
+):
+    kwargs: dict = {
+        "trend": trend,
+        "seasonal": seasonal,
+        "damped_trend": damped_trend,
+        "initialization_method": "heuristic",
+    }
+    if seasonal_periods is not None:
+        kwargs["seasonal_periods"] = seasonal_periods
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=ConvergenceWarning,
+            message="Optimization failed to converge.*",
+        )
+        return ExponentialSmoothing(prepped, **kwargs).fit(optimized=True)
+
+
+def _smoother_options_reference(
+    train: np.ndarray,
+    horizon: int,
+    *,
+    trend: str | None,
+    seasonal: str | None,
+    seasonal_periods: int | None = None,
+    damped_trend: bool = False,
+    fitted_start: int,
+    **pipeline_kwargs,
+) -> dict:
+    """SES/Holt/Holt-Winters §10.12 reference: pipeline, statsmodels
+    heuristic fit on the preprocessed series, inverse-map fitted
+    values and forecasts, raw-scale metrics over the fitted window."""
+    prepped, params, estimated = options_pipeline(train, **pipeline_kwargs)
+    fit = _statsmodels_fit_on(
+        prepped,
+        horizon,
+        trend=trend,
+        seasonal=seasonal,
+        seasonal_periods=seasonal_periods,
+        damped_trend=damped_trend,
+    )
+    fitted_raw = options_pipeline_invert(
+        np.asarray(fit.fittedvalues, dtype=float)[fitted_start:], params, fitted_start
+    )
+    forecasts_raw = options_pipeline_invert(
+        np.asarray(fit.forecast(horizon), dtype=float), params, len(train)
+    )
+    metrics = forecast_metric_dict(train[fitted_start:], fitted_raw)
+    result = {
+        "forecasts": [float(value) for value in forecasts_raw],
+        **metrics,
+    }
+    if estimated is not None:
+        result["estimated_lambda"] = float(estimated)
+    return result
+
+
+def _hw_period_search_reference(
+    train: np.ndarray,
+    horizon: int,
+    *,
+    model: str,
+    criterion: str,
+    candidates: list[int],
+    damped_trend: bool = False,
+    **pipeline_kwargs,
+) -> dict:
+    """Holt-Winters period search reference: statsmodels heuristic
+    fits per candidate on the preprocessed series, scored by
+    ``n * ln(SSE/n) + penalty * k`` with the statsmodels count
+    ``k = period + 4 + (damped ? 1 : 0)`` (first minimum wins)."""
+    prepped, params, _estimated = options_pipeline(train, **pipeline_kwargs)
+    n = len(train)
+    best: tuple[float, int, Any] | None = None
+    for candidate in candidates:
+        fit = _statsmodels_fit_on(
+            prepped,
+            horizon,
+            trend="add",
+            seasonal="add" if model == "additive" else "mul",
+            seasonal_periods=candidate,
+            damped_trend=damped_trend,
+        )
+        fitted = np.asarray(fit.fittedvalues, dtype=float)
+        sse = float(np.sum((prepped - fitted) ** 2))
+        k = candidate + 4 + (1 if damped_trend else 0)
+        score = n * float(np.log(sse / n)) + (
+            2.0 * k if criterion == "AIC" else k * np.log(n)
+        )
+        if best is None or score < best[0]:
+            best = (score, candidate, fit)
+    require(best is not None, "no period candidate fitted")
+    _score, selected, fit = cast("tuple[float, int, Any]", best)
+    fitted_raw = options_pipeline_invert(
+        np.asarray(fit.fittedvalues, dtype=float), params, 0
+    )
+    forecasts_raw = options_pipeline_invert(
+        np.asarray(fit.forecast(horizon), dtype=float), params, n
+    )
+    return {
+        "forecasts": [float(value) for value in forecasts_raw],
+        **forecast_metric_dict(train, fitted_raw),
+        "selected_period": int(selected),
+    }
+
+
+def _ar_options_reference(
+    train: np.ndarray,
+    horizon: int,
+    *,
+    order: int,
+    criterion: str = "",
+    max_order: int = 0,
+    **pipeline_kwargs,
+) -> dict:
+    """AR §10.12 reference: AutoReg AIC/BIC search on the
+    preprocessed series (feasible orders only, first minimum wins)
+    or the explicit order; conditional-OLS recursive forecasts,
+    inverse-mapped, raw-scale metrics over the regression window."""
+    prepped, params, _estimated = options_pipeline(train, **pipeline_kwargs)
+    n = len(train)
+    if criterion in ("", "none"):
+        selected = order
+    else:
+        feasible_max = (n - 2) // 2
+        cap = min(max_order, feasible_max)
+        require(cap >= 1, "no feasible AR order")
+        best: tuple[float, int] | None = None
+        for candidate in range(1, cap + 1):
+            fit = AutoReg(prepped, lags=candidate, trend="c").fit()
+            score = float(fit.aic if criterion == "AIC" else fit.bic)
+            if best is None or score < best[0]:
+                best = (score, candidate)
+        require(best is not None, "no feasible AR order")
+        selected = cast("tuple[float, int]", best)[1]
+    p = selected
+    design = np.column_stack(
+        [np.ones(n - p)] + [prepped[p - lag : n - lag] for lag in range(1, p + 1)]
+    )
+    beta, *_ = np.linalg.lstsq(design, prepped[p:], rcond=None)
+    fitted_prepped = design @ beta
+    history = list(prepped)
+    forecasts_prepped = []
+    for _ in range(horizon):
+        value = float(
+            beta[0] + sum(beta[lag] * history[-lag] for lag in range(1, p + 1))
+        )
+        forecasts_prepped.append(value)
+        history.append(value)
+    fitted_raw = options_pipeline_invert(fitted_prepped, params, p)
+    forecasts_raw = options_pipeline_invert(
+        np.asarray(forecasts_prepped, dtype=float), params, n
+    )
+    return {
+        "forecasts": [float(value) for value in forecasts_raw],
+        **forecast_metric_dict(train[p:], fitted_raw),
+        "selected_order": int(selected),
+    }
+
+
+def _naive_options_reference(
+    train: np.ndarray,
+    horizon: int,
+    *,
+    period: int,
+    criterion: str = "",
+    candidates: list[int] | None = None,
+    **pipeline_kwargs,
+) -> dict:
+    """Seasonal-naive §10.12 reference: common-window BIC/AIC period
+    search on the preprocessed scale (``k = period``), or the
+    explicit period; last-cycle repeat inverse-mapped."""
+    n = len(train)
+    if criterion in ("", "none"):
+        selected = period
+        prepped, params, _estimated = options_pipeline(train, **pipeline_kwargs)
+    else:
+        require(bool(candidates), "period search needs candidates")
+        candidates = cast("list[int]", candidates)
+        prepped, params, _estimated = options_pipeline(train, **pipeline_kwargs)
+        common_start = max(candidates)
+        best: tuple[float, int] | None = None
+        for candidate in candidates:
+            fitted = prepped[: n - candidate]
+            actual = prepped[candidate:]
+            offset = common_start - candidate
+            sse = float(np.sum((actual[offset:] - fitted[offset:]) ** 2))
+            n_common = n - common_start
+            score = n_common * float(np.log(sse / n_common)) + (
+                2.0 * candidate if criterion == "AIC" else candidate * np.log(n_common)
+            )
+            if best is None or score < best[0]:
+                best = (score, candidate)
+        require(best is not None, "no period candidate scored")
+        selected = cast("tuple[float, int]", best)[1]
+    forecasts_prepped = [
+        float(prepped[n - selected + (step % selected)]) for step in range(horizon)
+    ]
+    fitted_prepped = prepped[: n - selected]
+    fitted_raw = options_pipeline_invert(fitted_prepped, params, selected)
+    forecasts_raw = options_pipeline_invert(
+        np.asarray(forecasts_prepped, dtype=float), params, n
+    )
+    return {
+        "forecasts": [float(value) for value in forecasts_raw],
+        **forecast_metric_dict(train[selected:], fitted_raw),
+        "selected_period": int(selected),
+    }
+
+
 def forecast_cases(
     values: np.ndarray,
     *,
@@ -1225,6 +1536,7 @@ def forecast_cases(
     horizon: int,
     period: int,
     ar_order: int,
+    fixture_id: str = "",
 ) -> list[dict]:
     """Prediction cases on a strict temporal train/test split.
 
@@ -1262,7 +1574,7 @@ def forecast_cases(
             case.update(tolerances)
         return case
 
-    return [
+    cases = [
         make(
             "forecast_seasonal_naive",
             "forecast_seasonal_naive",
@@ -1323,6 +1635,247 @@ def forecast_cases(
             order=int(ar_order),
         ),
     ]
+    # §10.12 options cases (same strict splits; the held-out slice
+    # only records test metrics). AirPassengers carries the widest
+    # set; CO2 mirrors the core options on its longer split.
+    tight = {"forecast_relative_tolerance": 1e-6, "metric_relative_tolerance": 1e-6}
+    cases.append(
+        make(
+            "forecast_ar_options_aic",
+            "forecast_ar_options",
+            _ar_options_reference(
+                train, horizon, order=1, criterion="AIC", max_order=8
+            ),
+            tight,
+            order=1,
+            criterion="AIC",
+            max_order=8,
+        )
+    )
+    cases.append(
+        make(
+            "forecast_holt_options_damped",
+            "forecast_holt_options",
+            _smoother_options_reference(
+                train,
+                horizon,
+                trend="add",
+                seasonal=None,
+                fitted_start=1,
+                damped_trend=True,
+            ),
+            smoother_tolerances,
+            damped_trend=True,
+        )
+    )
+    cases.append(
+        make(
+            "forecast_holt_winters_options_damped_additive",
+            "forecast_holt_winters_options",
+            _smoother_options_reference(
+                train,
+                horizon,
+                trend="add",
+                seasonal="add",
+                seasonal_periods=period,
+                fitted_start=0,
+                damped_trend=True,
+            ),
+            smoother_tolerances,
+            period=int(period),
+            model="additive",
+            damped_trend=True,
+        )
+    )
+    cases.append(
+        make(
+            "forecast_holt_winters_options_log_additive",
+            "forecast_holt_winters_options",
+            _smoother_options_reference(
+                train,
+                horizon,
+                trend="add",
+                seasonal="add",
+                seasonal_periods=period,
+                fitted_start=0,
+                transform="log",
+            ),
+            smoother_tolerances,
+            period=int(period),
+            model="additive",
+            transform="log",
+        )
+    )
+    cases.append(
+        make(
+            "forecast_ses_options_boxcox_estimated",
+            "forecast_ses_options",
+            _smoother_options_reference(
+                train,
+                horizon,
+                trend=None,
+                seasonal=None,
+                fitted_start=1,
+                transform="boxcox",
+            ),
+            smoother_tolerances,
+            transform="boxcox",
+        )
+    )
+    cases.append(
+        make(
+            "forecast_seasonal_naive_options_period_search",
+            "forecast_seasonal_naive_options",
+            _naive_options_reference(
+                train,
+                horizon,
+                period=period,
+                criterion="BIC",
+                candidates=[4, 6, 12],
+                detrend=True,
+            ),
+            tight,
+            period=int(period),
+            criterion="BIC",
+            period_candidates=[4, 6, 12],
+            detrend=True,
+        )
+    )
+    cases.append(
+        make(
+            "forecast_ar_options_explicit",
+            "forecast_ar_options",
+            _ar_options_reference(train, horizon, order=ar_order),
+            tight,
+            order=int(ar_order),
+        )
+    )
+    cases.append(
+        make(
+            "forecast_seasonal_naive_options_explicit",
+            "forecast_seasonal_naive_options",
+            _naive_options_reference(train, horizon, period=period),
+            tight,
+            period=int(period),
+        )
+    )
+    if fixture_id != "mauna_loa_co2":
+        cases.extend(
+            [
+                make(
+                    "forecast_ar_options_bic_preprocessed",
+                    "forecast_ar_options",
+                    _ar_options_reference(
+                        train,
+                        horizon,
+                        order=1,
+                        criterion="BIC",
+                        max_order=8,
+                        detrend=True,
+                        deseasonalise=True,
+                        seasonal_period=period,
+                    ),
+                    tight,
+                    order=1,
+                    criterion="BIC",
+                    max_order=8,
+                    detrend=True,
+                    deseasonalise=True,
+                    seasonal_period=int(period),
+                ),
+                make(
+                    "forecast_holt_options_log",
+                    "forecast_holt_options",
+                    _smoother_options_reference(
+                        train,
+                        horizon,
+                        trend="add",
+                        seasonal=None,
+                        fitted_start=1,
+                        transform="log",
+                        scale="standard",
+                    ),
+                    smoother_tolerances,
+                    transform="log",
+                    scale="standard",
+                ),
+                make(
+                    "forecast_holt_winters_options_boxcox_multiplicative",
+                    "forecast_holt_winters_options",
+                    _smoother_options_reference(
+                        train,
+                        horizon,
+                        trend="add",
+                        seasonal="mul",
+                        seasonal_periods=period,
+                        fitted_start=0,
+                        transform="boxcox",
+                        boxcox_lambda=0.5,
+                    ),
+                    smoother_tolerances,
+                    period=int(period),
+                    model="multiplicative",
+                    transform="boxcox",
+                    boxcox_lambda=0.5,
+                ),
+                make(
+                    "forecast_holt_winters_options_period_search_aic",
+                    "forecast_holt_winters_options",
+                    _hw_period_search_reference(
+                        train,
+                        horizon,
+                        model="additive",
+                        criterion="AIC",
+                        candidates=[4, 6, 12],
+                    ),
+                    smoother_tolerances,
+                    period=int(period),
+                    model="additive",
+                    criterion="AIC",
+                    period_candidates=[4, 6, 12],
+                ),
+                make(
+                    "forecast_ses_options_preprocessed",
+                    "forecast_ses_options",
+                    _smoother_options_reference(
+                        train,
+                        horizon,
+                        trend=None,
+                        seasonal=None,
+                        fitted_start=1,
+                        detrend=True,
+                        scale="minmax",
+                        deseasonalise=True,
+                        seasonal_period=period,
+                    ),
+                    smoother_tolerances,
+                    detrend=True,
+                    scale="minmax",
+                    deseasonalise=True,
+                    seasonal_period=int(period),
+                ),
+            ]
+        )
+    else:
+        cases.append(
+            make(
+                "forecast_holt_winters_options_period_search_bic",
+                "forecast_holt_winters_options",
+                _hw_period_search_reference(
+                    train,
+                    horizon,
+                    model="additive",
+                    criterion="BIC",
+                    candidates=[4, 6, 12],
+                ),
+                smoother_tolerances,
+                period=int(period),
+                model="additive",
+                criterion="BIC",
+                period_candidates=[4, 6, 12],
+            )
+        )
+    return cases
 
 
 def forecast_error_cases(train_n: int, period: int) -> list[dict]:
@@ -1343,6 +1896,35 @@ def forecast_error_cases(train_n: int, period: int) -> list[dict]:
             "order": int(train_n),
             "horizon": 1,
             "expect_error": "insufficient observations",
+        },
+        {
+            "id": "forecast_ar_options_max_order_zero_error",
+            "operation": "forecast_ar_options",
+            "train_n": int(train_n),
+            "order": 1,
+            "horizon": 1,
+            "criterion": "BIC",
+            "max_order": 0,
+            "expect_error": "invalid AR max_order",
+        },
+        {
+            "id": "forecast_holt_winters_options_duplicate_candidate_error",
+            "operation": "forecast_holt_winters_options",
+            "train_n": int(train_n),
+            "period": int(period),
+            "horizon": 1,
+            "model": "additive",
+            "criterion": "AIC",
+            "period_candidates": [12, 12],
+            "expect_error": "duplicate period candidate",
+        },
+        {
+            "id": "forecast_holt_options_unknown_transform_error",
+            "operation": "forecast_holt_options",
+            "train_n": int(train_n),
+            "horizon": 1,
+            "transform": "sqrt",
+            "expect_error": "unknown forecast transform",
         },
     ]
 
@@ -3516,7 +4098,14 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             expected_frequency=reference_inferred_frequency(ts),
         )
         + [seasonal_inferred_period_case(values, 12)]
-        + forecast_cases(values, train_n=120, horizon=24, period=12, ar_order=3)
+        + forecast_cases(
+            values,
+            train_n=120,
+            horizon=24,
+            period=12,
+            ar_order=3,
+            fixture_id="air_passengers",
+        )
         + forecast_error_cases(train_n=120, period=12),
     }
     write_fixture(
@@ -3585,7 +4174,14 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             expected_frequency=reference_inferred_frequency(ts),
         )
         + [seasonal_inferred_period_case(values, 12)]
-        + forecast_cases(values, train_n=444, horizon=24, period=12, ar_order=3)
+        + forecast_cases(
+            values,
+            train_n=444,
+            horizon=24,
+            period=12,
+            ar_order=3,
+            fixture_id="mauna_loa_co2",
+        )
         + forecast_error_cases(train_n=444, period=12),
     }
     write_fixture(

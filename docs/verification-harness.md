@@ -691,6 +691,28 @@ AirPassengers multiplicative Holt-Winters 35.4 Rust vs 32.5
 estimated-init statsmodels): they are reported for honesty, not
 asserted beyond the loose pytest bounds.
 
+The §10.12 forecast-options cases (same strict splits) extend the
+table: AR `AIC` selection picks order 8 (the search cap) on both
+series with margins of 9.6 (AirPassengers) / 143.8 (CO2) AIC points
+over the runner-up, asserted exactly against a recomputed
+statsmodels `AutoReg(trend="c")` search in the pytest harness, with
+forecasts at the 1e-6 AR tolerance (parity-report max relative
+error ~2e-14 pooled); the `BIC` search with detrend+deseasonalise
+preprocessing likewise selects 8 on AirPassengers. Holt-Winters
+period searches select the true period 12 on both series (exact
+assertions); seasonal-naive BIC search with detrending likewise
+selects 12 at 1e-6. Damped Holt/Holt-Winters, log and Box-Cox
+(fixed `lambda = 0.5` multiplicative Holt-Winters; estimated
+`lambda` SES: AirPassengers `0.084`, CO2 `-3.225`, recorded in the
+fixtures and recomputed via SciPy `boxcox_normmax` /
+statsmodels `use_boxcox=True`), and the preprocessed SES case all
+pass at the documented per-case 6% forecasts / 15% metrics
+tolerances against statsmodels heuristic-init fits; the generated
+parity report records pooled maxima of ~0.106 relative for
+Holt-Winters options (a training metric inside the 15% allowance),
+~0.005 for SES options, and ~1e-8/1e-14 for Holt/AR options. These
+are the *measured* deviations, not fitted bounds.
+
 ## Parity / tolerance report (generated)
 
 `docs/parity-report.json` (full precision) and `docs/parity-report.md`

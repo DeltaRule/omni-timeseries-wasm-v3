@@ -142,6 +142,11 @@ FORECAST_OPERATIONS = {
     "forecast_holt",
     "forecast_holt_winters",
     "forecast_ar",
+    "forecast_seasonal_naive_options",
+    "forecast_ses_options",
+    "forecast_holt_options",
+    "forecast_holt_winters_options",
+    "forecast_ar_options",
 }
 
 
@@ -322,6 +327,75 @@ def reference_kind_values(kind: str, observed_ts, observed_values, eval_ts):
         assume_sorted=True,
         bounds_error=True,
     )(np.asarray(eval_ts, dtype=float))
+
+
+def options_pipeline_ref(train, case: dict, seasonal_period=None):
+    """Independent §10.12 pipeline for recomputation: explicit
+    ``lstsq`` trend on ``[1, t]``, phase-mean seasonal indices and
+    manual population scaling (the generator uses ``polyfit``; both
+    solve the same documented estimators). ``seasonal_period``
+    overrides the case field (per-candidate deseasonalising)."""
+    transform = case.get("transform", "")
+    y = np.asarray(train, dtype=float).copy()
+    lam = None
+    if transform == "log":
+        lam = 0.0
+        y = np.log(y)
+    elif transform == "boxcox":
+        lam = case.get("boxcox_lambda")
+        if lam is None:
+            lam = float(scipy_stats.boxcox_normmax(y, method="mle"))
+        else:
+            lam = float(lam)
+        y = np.log(train) if lam == 0.0 else (np.power(train, lam) - 1.0) / lam
+    elif transform not in ("", "none"):
+        raise AssertionError(f"unknown transform {transform!r}")  # pragma: no cover
+    trend = None
+    if case.get("detrend", False):
+        design = np.column_stack([np.ones(len(y)), np.arange(len(y), dtype=float)])
+        coef, *_ = np.linalg.lstsq(design, y, rcond=None)
+        trend = (float(coef[0]), float(coef[1]))
+        y = y - design @ coef
+    seasonal = None
+    if case.get("deseasonalise", False):
+        m = int(
+            seasonal_period if seasonal_period is not None else case["seasonal_period"]
+        )
+        grand = float(np.mean(y))
+        indices = np.array([float(np.mean(y[j::m])) - grand for j in range(m)])
+        indices = indices - float(np.mean(indices))
+        seasonal = (m, indices)
+        y = y - indices[np.arange(len(y)) % m]
+    scale = None
+    if case.get("scale", "") == "standard":
+        scale = (float(np.mean(y)), float(np.std(y, ddof=0)))
+        y = (y - scale[0]) / scale[1]
+    elif case.get("scale", "") == "minmax":
+        scale = (float(np.min(y)), float(np.max(y) - np.min(y)))
+        y = (y - scale[0]) / scale[1]
+    return y, {"lambda": lam, "trend": trend, "seasonal": seasonal, "scale": scale}
+
+
+def options_invert_ref(values, params: dict, start_index: int):
+    """Inverse-map core-scale values through ``options_pipeline_ref``."""
+    out = np.asarray(values, dtype=float).copy()
+    if params["scale"] is not None:
+        offset, divisor = params["scale"]
+        out = out * divisor + offset
+    if params["seasonal"] is not None:
+        m, indices = params["seasonal"]
+        out = out + indices[np.arange(start_index, start_index + len(out)) % m]
+    if params["trend"] is not None:
+        intercept, slope = params["trend"]
+        out = (
+            out
+            + intercept
+            + slope * np.arange(start_index, start_index + len(out), dtype=float)
+        )
+    lam = params["lambda"]
+    if lam is not None:
+        out = np.exp(out) if lam == 0.0 else np.power(lam * out + 1.0, 1.0 / lam)
+    return out
 
 
 def metric_dict(actual, fitted) -> dict:
@@ -605,6 +679,66 @@ def test_air_and_co2_fixtures_cover_every_forecast_model():
             assert case["train_n"] > 2 * case.get("period", 1), (
                 f"{fixture_id} case {case['id']}: training slice too short"
             )
+
+
+def test_air_and_co2_fixtures_cover_every_forecast_option():
+    # §10.12 options coverage on both real monthly series: damped
+    # trend, log and Box-Cox transforms (fixed and estimated),
+    # internal preprocessing, and AIC/BIC searches with recorded
+    # selected order/period (exact-selection claims).
+    for fixture_id in ["air_passengers", "mauna_loa_co2"]:
+        fixture = load_fixture(fixture_id)
+        cases = [
+            case
+            for case in fixture["cases"]
+            if case["operation"].endswith("_options") and "expected" in case
+        ]
+        assert any(case.get("damped_trend") for case in cases), fixture_id
+        assert any(case.get("transform") == "log" for case in cases), fixture_id
+        assert any(
+            case.get("transform") == "boxcox" and "boxcox_lambda" not in case
+            for case in cases
+        ), f"{fixture_id}: missing estimated-Box-Cox case"
+        assert any(
+            case["operation"] == "forecast_ar_options"
+            and case.get("criterion") == "AIC"
+            and "selected_order" in case["expected"]
+            for case in cases
+        ), f"{fixture_id}: missing AR AIC search case"
+        assert any(
+            case["operation"] == "forecast_holt_winters_options"
+            and case.get("criterion") in ("AIC", "BIC")
+            and "selected_period" in case["expected"]
+            for case in cases
+        ), f"{fixture_id}: missing Holt-Winters period search case"
+        assert any(
+            case["operation"] == "forecast_seasonal_naive_options"
+            and case.get("criterion") in ("AIC", "BIC")
+            and "selected_period" in case["expected"]
+            for case in cases
+        ), f"{fixture_id}: missing seasonal-naive period search case"
+    # Fixed-lambda Box-Cox and the preprocessed AR/SES paths live on
+    # AirPassengers; both criteria appear across the two fixtures.
+    air = load_fixture("air_passengers")
+    air_cases = [
+        case
+        for case in air["cases"]
+        if case["operation"].endswith("_options") and "expected" in case
+    ]
+    assert any(
+        case.get("transform") == "boxcox" and "boxcox_lambda" in case
+        for case in air_cases
+    ), "missing fixed-lambda Box-Cox case"
+    assert any(
+        case.get("detrend") and case.get("deseasonalise") for case in air_cases
+    ), "missing detrended+deseasonalised case"
+    criteria = {
+        case.get("criterion", "")
+        for fixture_id in ["air_passengers", "mauna_loa_co2"]
+        for case in load_fixture(fixture_id)["cases"]
+        if case["operation"].endswith("_options") and "expected" in case
+    }
+    assert {"AIC", "BIC"} <= criteria
 
 
 def _pandas_count_rolling(values, kind, window, min_periods, reducer):
@@ -1613,6 +1747,282 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 f"{context}: max forecast deviation from ARIMA is "
                 f"{fixture_max_rel:.3f} (AutoReg path {max_rel:.3f}), bound 0.15"
             )
+        elif operation == "forecast_ar_options":
+            # §10.12 AR: AutoReg AIC/BIC search recomputed exactly
+            # (selected order must match), conditional-OLS forecasts
+            # on the independently rebuilt pipeline.
+            prepped, params = options_pipeline_ref(train, case)
+            criterion = case.get("criterion", "")
+            if criterion in ("", "none"):
+                selected = int(case["order"])
+            else:
+                feasible_max = (len(train) - 2) // 2
+                cap = min(int(case["max_order"]), feasible_max)
+                ar_scores = {
+                    candidate: float(
+                        getattr(
+                            AutoReg(prepped, lags=candidate, trend="c").fit(),
+                            "aic" if criterion == "AIC" else "bic",
+                        )
+                    )
+                    for candidate in range(1, cap + 1)
+                }
+                selected = min(ar_scores, key=lambda candidate: ar_scores[candidate])
+            assert selected == expected["selected_order"], (
+                f"{context}: selected order {selected} != fixture "
+                f"{expected['selected_order']}"
+            )
+            autoreg = AutoReg(prepped, lags=selected, trend="c").fit()
+            fitted_raw = options_invert_ref(
+                np.asarray(autoreg.fittedvalues, dtype=float), params, selected
+            )
+            ar_forecasts = options_invert_ref(
+                np.asarray(autoreg.forecast(horizon), dtype=float), params, len(train)
+            )
+            assert_close_list(ar_forecasts, expected["forecasts"], context)
+            assert_metrics_close(
+                metric_dict(train[selected:], fitted_raw),
+                expected,
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+            assert_metrics_close(
+                metric_dict(test, ar_forecasts),
+                case["test_metrics"],
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+        elif operation == "forecast_seasonal_naive_options":
+            # Common-window criterion selection (k = period) over
+            # per-candidate pipelines (deseasonalise would use the
+            # candidate's own period); exact selected-period match.
+            criterion = case.get("criterion", "")
+            candidates = case.get("period_candidates") or [case["period"]]
+            n = len(train)
+            selected = int(case["period"])
+            pipelines = {}
+            if criterion not in ("", "none"):
+                common_start = max(candidates)
+                best_score = None
+                for candidate in candidates:
+                    cand_prepped, cand_params = options_pipeline_ref(
+                        train, case, seasonal_period=candidate
+                    )
+                    pipelines[candidate] = (cand_prepped, cand_params)
+                    actual = cand_prepped[common_start:]
+                    fitted = cand_prepped[common_start - candidate : n - candidate]
+                    sse = float(np.sum((actual - fitted) ** 2))
+                    n_common = n - common_start
+                    score = n_common * float(np.log(sse / n_common)) + (
+                        2.0 * candidate
+                        if criterion == "AIC"
+                        else candidate * np.log(n_common)
+                    )
+                    if best_score is None or score < best_score:
+                        best_score = score
+                        selected = int(candidate)
+            assert selected == expected["selected_period"], (
+                f"{context}: selected period {selected} != fixture "
+                f"{expected['selected_period']}"
+            )
+            prepped, params = pipelines.get(selected, options_pipeline_ref(train, case))
+            forecasts_prepped = [
+                float(prepped[n - selected + (step % selected)])
+                for step in range(horizon)
+            ]
+            naive_forecasts = options_invert_ref(
+                np.asarray(forecasts_prepped, dtype=float), params, n
+            )
+            naive_fitted = options_invert_ref(prepped[: n - selected], params, selected)
+            assert_close_list(naive_forecasts, expected["forecasts"], context)
+            assert_metrics_close(
+                metric_dict(train[selected:], naive_fitted),
+                expected,
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+            assert_metrics_close(
+                metric_dict(test, naive_forecasts),
+                case["test_metrics"],
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+        elif operation in (
+            "forecast_ses_options",
+            "forecast_holt_options",
+            "forecast_holt_winters_options",
+        ):
+            # §10.12 smoother options, recomputed two independent
+            # ways where applicable: transform cases go through
+            # statsmodels' own use_boxcox handling on the raw series
+            # (lambda 0.0 for log, caller lambda, or True for the
+            # estimated-lambda MLE); the other cases rebuild the
+            # pipeline here and fit statsmodels on the result.
+            if operation == "forecast_ses_options":
+                smoother_trend, smoother_seasonal, fitted_start = None, None, 1
+            elif operation == "forecast_holt_options":
+                smoother_trend, smoother_seasonal, fitted_start = "add", None, 1
+            else:
+                smoother_trend = "add"
+                smoother_seasonal = "add" if case["model"] == "additive" else "mul"
+                fitted_start = 0
+            damped = bool(case.get("damped_trend", False))
+            criterion = case.get("criterion", "")
+            transform = case.get("transform", "")
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    category=ConvergenceWarning,
+                    message="Optimization failed to converge.*",
+                )
+                if operation == "forecast_holt_winters_options" and criterion not in (
+                    "",
+                    "none",
+                ):
+                    # Period search: per-candidate statsmodels fits
+                    # scored with the documented k = period + 4 +
+                    # damped count; selected period must match.
+                    prepped, params = options_pipeline_ref(train, case)
+                    n = len(train)
+                    best = None
+                    for candidate in case["period_candidates"]:
+                        cand_fit = ExponentialSmoothing(
+                            prepped,
+                            trend="add",
+                            seasonal=smoother_seasonal,
+                            seasonal_periods=candidate,
+                            damped_trend=damped,
+                            initialization_method="heuristic",
+                        ).fit(optimized=True)
+                        cand_fitted = np.asarray(cand_fit.fittedvalues, dtype=float)
+                        sse = float(np.sum((prepped - cand_fitted) ** 2))
+                        k = candidate + 4 + (1 if damped else 0)
+                        score = n * float(np.log(sse / n)) + (
+                            2.0 * k if criterion == "AIC" else k * np.log(n)
+                        )
+                        if best is None or score < best[0]:
+                            best = (score, candidate, cand_fit)
+                    assert best is not None, context
+                    _score, selected_period, fit = best
+                    assert selected_period == expected["selected_period"], (
+                        f"{context}: selected period {selected_period} != "
+                        f"fixture {expected['selected_period']}"
+                    )
+                    fitted_raw = options_invert_ref(
+                        np.asarray(fit.fittedvalues, dtype=float), params, 0
+                    )
+                    smoother_forecasts = options_invert_ref(
+                        np.asarray(fit.forecast(horizon), dtype=float), params, n
+                    )
+                    assert_close_list_tol(
+                        smoother_forecasts,
+                        expected["forecasts"],
+                        context,
+                        STATSMODELS_TOLERANCE,
+                    )
+                    assert_metrics_close(
+                        metric_dict(train, fitted_raw),
+                        expected,
+                        context,
+                        STATSMODELS_TOLERANCE,
+                    )
+                    assert_metrics_close(
+                        metric_dict(test, smoother_forecasts),
+                        case["test_metrics"],
+                        context,
+                        STATSMODELS_TOLERANCE,
+                    )
+                elif transform in ("log", "boxcox") and not (
+                    case.get("detrend", False)
+                    or case.get("deseasonalise", False)
+                    or case.get("scale", "")
+                ):
+                    # statsmodels' own transform handling on the raw
+                    # training series (independent of the pipeline).
+                    if transform == "log":
+                        use_boxcox: object = 0.0
+                    elif "boxcox_lambda" in case:
+                        use_boxcox = float(case["boxcox_lambda"])
+                    else:
+                        use_boxcox = True
+                    kwargs = {
+                        "trend": smoother_trend,
+                        "seasonal": smoother_seasonal,
+                        "damped_trend": damped,
+                        "use_boxcox": use_boxcox,
+                        "initialization_method": "heuristic",
+                    }
+                    if smoother_seasonal is not None:
+                        kwargs["seasonal_periods"] = case["period"]
+                    fit = ExponentialSmoothing(train, **kwargs).fit(optimized=True)
+                    if "estimated_lambda" in expected:
+                        assert_close(
+                            float(scipy_stats.boxcox_normmax(train, method="mle")),
+                            expected["estimated_lambda"],
+                            context,
+                        )
+                    fitted = np.asarray(fit.fittedvalues, dtype=float)
+                    smoother_forecasts = np.asarray(fit.forecast(horizon), dtype=float)
+                    assert_close_list_tol(
+                        smoother_forecasts,
+                        expected["forecasts"],
+                        context,
+                        STATSMODELS_TOLERANCE,
+                    )
+                    assert_metrics_close(
+                        metric_dict(train[fitted_start:], fitted[fitted_start:]),
+                        expected,
+                        context,
+                        STATSMODELS_TOLERANCE,
+                    )
+                    assert_metrics_close(
+                        metric_dict(test, smoother_forecasts),
+                        case["test_metrics"],
+                        context,
+                        STATSMODELS_TOLERANCE,
+                    )
+                else:
+                    # Damped / preprocessed cases: rebuild the
+                    # pipeline independently and fit statsmodels on
+                    # the preprocessed series.
+                    prepped, params = options_pipeline_ref(train, case)
+                    kwargs = {
+                        "trend": smoother_trend,
+                        "seasonal": smoother_seasonal,
+                        "damped_trend": damped,
+                        "initialization_method": "heuristic",
+                    }
+                    if smoother_seasonal is not None:
+                        kwargs["seasonal_periods"] = case["period"]
+                    fit = ExponentialSmoothing(prepped, **kwargs).fit(optimized=True)
+                    fitted_raw = options_invert_ref(
+                        np.asarray(fit.fittedvalues, dtype=float)[fitted_start:],
+                        params,
+                        fitted_start,
+                    )
+                    smoother_forecasts = options_invert_ref(
+                        np.asarray(fit.forecast(horizon), dtype=float),
+                        params,
+                        len(train),
+                    )
+                    assert_close_list_tol(
+                        smoother_forecasts,
+                        expected["forecasts"],
+                        context,
+                        STATSMODELS_TOLERANCE,
+                    )
+                    assert_metrics_close(
+                        metric_dict(train[fitted_start:], fitted_raw),
+                        expected,
+                        context,
+                        STATSMODELS_TOLERANCE,
+                    )
+                    assert_metrics_close(
+                        metric_dict(test, smoother_forecasts),
+                        case["test_metrics"],
+                        context,
+                        STATSMODELS_TOLERANCE,
+                    )
         else:
             # SES / Holt / Holt-Winters: statsmodels heuristic-init
             # fit (the generator's reference). The Rust optimiser
@@ -1768,6 +2178,21 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
         # Rust requires more regression observations than parameters.
         assert case["train_n"] - case["order"] <= case["order"] + 1, (
             f"{context}: AR order is within domain"
+        )
+    elif case["operation"] == "forecast_ar_options":
+        # A search over orders 1..=max_order needs max_order >= 1.
+        assert case.get("criterion", "") in ("AIC", "BIC"), (
+            f"{context}: not a search case"
+        )
+        assert case.get("max_order", 0) == 0, f"{context}: max_order is within domain"
+    elif case["operation"] == "forecast_holt_winters_options":
+        candidates = case.get("period_candidates", [])
+        assert len(candidates) != len(set(candidates)), (
+            f"{context}: period candidates are distinct"
+        )
+    elif case["operation"] == "forecast_holt_options":
+        assert case.get("transform", "") not in ("", "none", "log", "boxcox"), (
+            f"{context}: transform is documented"
         )
     elif case["operation"] == "infer_frequency":
         # pandas inferred_freq is None exactly where Rust refuses to guess.

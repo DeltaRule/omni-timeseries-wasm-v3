@@ -9,8 +9,9 @@ use crate::limits::{
 };
 use crate::stats::least_squares_qr;
 use crate::validation::{
-    checked_work, compute_mean, finite_checked, parse_seasonal_model, validate_series,
-    SeasonalModel,
+    checked_work, compute_mean, finite_checked, parse_forecast_criterion, parse_forecast_scale,
+    parse_forecast_transform, parse_seasonal_model, validate_series, ForecastCriterion,
+    ForecastTransform, ScalerMethod, SeasonalModel,
 };
 
 /// Point-forecast result computed internally; never exposed as a struct.
@@ -20,10 +21,13 @@ use crate::validation::{
 /// predictions over the model's documented metric window
 /// (`values[fitted_start_index..]`), and `mae`/`rmse`/`mape` summarize
 /// `values - fitted` over that window (`mape` in percent). The flat
-/// export is `[forecasts, mae, rmse, mape]`. `parameters` is internal
-/// only and model-specific: seasonal-naive `[]`, SES `[alpha]`, Holt
-/// `[alpha, beta]`, Holt-Winters `[alpha, beta, gamma]`, AR(p)
-/// `[intercept, phi_1, .., phi_p]`.
+/// export is `[forecasts, mae, rmse, mape]`, plus the trailing
+/// selected order/period (`selected`) for the §10.12 options exports
+/// of the discrete-choice models. `parameters` is internal only and
+/// model-specific: seasonal-naive `[]`, SES `[alpha]`, Holt
+/// `[alpha, beta]` (plus the damping factor when damped),
+/// Holt-Winters `[alpha, beta, gamma]` (plus damping when damped),
+/// AR(p) `[intercept, phi_1, .., phi_p]`.
 #[derive(Debug, PartialEq)]
 pub(crate) struct ForecastResult {
     pub(crate) forecasts: Vec<f64>,
@@ -33,15 +37,23 @@ pub(crate) struct ForecastResult {
     pub(crate) rmse: f64,
     pub(crate) mape: f64,
     pub(crate) parameters: Vec<f64>,
+    /// Selected discrete choice (AR order / seasonal period) for the
+    /// §10.12 options exports; `None` for the legacy exports and for
+    /// models without a discrete choice (SES/Holt).
+    pub(crate) selected: Option<f64>,
 }
 
 impl ForecastResult {
-    /// Flatten to the boundary layout `[forecasts, mae, rmse, mape]`.
+    /// Flatten to the boundary layout `[forecasts, mae, rmse, mape]`,
+    /// plus the trailing selected order/period when present.
     pub(crate) fn into_flat(self) -> Vec<f64> {
         let mut output = self.forecasts;
         output.push(self.mae);
         output.push(self.rmse);
         output.push(self.mape);
+        if let Some(selected) = self.selected {
+            output.push(selected);
+        }
         output
     }
 }
@@ -105,6 +117,27 @@ pub(crate) fn compute_training_metrics(
     let rmse = finite_checked((sq_sum / count).sqrt())?;
     let mean_abs_pct_error = finite_checked(100.0 * (mape_sum / count))?;
     Ok((mae, rmse, mean_abs_pct_error))
+}
+
+/// Fill a core fit's training metrics on `values` (the series the
+/// core fit ran on) over its fitted window. The internal `fit_*`
+/// functions leave the metrics as placeholders because the §10.12
+/// options path must score the *inverse-mapped* fitted values on
+/// the raw scale instead (`finish_options_result`); the legacy
+/// exports score the core series directly through this helper.
+pub(crate) fn with_training_metrics(
+    values: &[f64],
+    mut result: ForecastResult,
+) -> Result<ForecastResult, SeriesError> {
+    let actual_window = values
+        .get(result.fitted_start_index..)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let (mae, rmse, mean_abs_pct_error) =
+        compute_training_metrics(actual_window, &result.fitted, result.fitted_start_index)?;
+    result.mae = mae;
+    result.rmse = rmse;
+    result.mape = mean_abs_pct_error;
+    Ok(result)
 }
 
 /// Logistic map `1 / (1 + exp(-x))`, evaluated stably in both tails.
@@ -309,6 +342,98 @@ where
     }
 }
 
+/// Damping-factor bounds (statsmodels `ExponentialSmoothing` bounds
+/// its `phi` to `[0.8, 0.995]`; §10.12 mirrors them).
+pub(crate) const DAMPING_BOUNDS: (f64, f64) = (0.8, 0.995);
+
+/// Multi-start optimisation over per-parameter bounds: run
+/// Nelder-Mead in logit space over the normalised parameters
+/// `(value - lo) / (hi - lo)` from each fixed start (each start value
+/// must lie strictly inside its bound), keep the lowest SSE (first
+/// start wins exact ties). Returns the fitted parameters inside
+/// their bounds; a non-finite best SSE is an error. This is the
+/// bounded generalisation of [`optimise_smoothing_parameters`] (all
+/// bounds `[0, 1]`) used when the damping factor joins the search.
+pub(crate) fn optimise_bounded_parameters<F>(
+    starts: &[&[f64]],
+    bounds: &[(f64, f64)],
+    max_evals_per_start: usize,
+    objective: F,
+) -> Result<(Vec<f64>, f64), SeriesError>
+where
+    F: Fn(&[f64]) -> f64,
+{
+    let to_parameters = |x: &[f64]| -> Vec<f64> {
+        x.iter()
+            .zip(bounds)
+            .map(|(&value, &(lo, hi))| lo + (hi - lo) * smoothing_sigmoid(value))
+            .collect()
+    };
+    let mut best: Option<(Vec<f64>, f64)> = None;
+    for start in starts {
+        let x0: Vec<f64> = start
+            .iter()
+            .zip(bounds)
+            .map(|(&parameter, &(lo, hi))| smoothing_logit((parameter - lo) / (hi - lo)))
+            .collect();
+        let transformed = |x: &[f64]| objective(&to_parameters(x));
+        let (x, fx) = nelder_mead(&transformed, &x0, 0.5, max_evals_per_start);
+        let parameters = to_parameters(&x);
+        if best.as_ref().is_none_or(|(_, best_fx)| fx < *best_fx) {
+            best = Some((parameters, fx));
+        }
+    }
+    match best {
+        Some((parameters, fx)) if fx.is_finite() => Ok((parameters, fx)),
+        _ => Err(SeriesError::NonFiniteResult),
+    }
+}
+
+/// Cumulative damped-trend multipliers `S_h = phi + ... + phi^h` for
+/// steps `1..=horizon` (forecast step `h` adds `trend * S_h`; at
+/// `phi = 1` this is exactly `h`, the undamped case). Computed by
+/// repeated multiplication, so no `powf` rounding enters.
+pub(crate) fn damped_trend_sums(phi: f64, horizon: usize) -> Vec<f64> {
+    let mut sums = Vec::with_capacity(horizon);
+    let (mut term, mut total) = (1.0_f64, 0.0_f64);
+    for _ in 0..horizon {
+        term *= phi;
+        total += term;
+        sums.push(total);
+    }
+    sums
+}
+
+/// Seasonal-naive fit on an already-validated series whose period
+/// domain the caller has checked (`1 <= period < n`).
+pub(crate) fn fit_seasonal_naive(
+    values: &[f64],
+    period_usize: usize,
+    horizon_usize: usize,
+) -> Result<ForecastResult, SeriesError> {
+    let n = values.len();
+    let mut forecasts = Vec::with_capacity(horizon_usize);
+    for step in 0..horizon_usize {
+        forecasts.push(values[n - period_usize + (step % period_usize)]);
+    }
+    // Both indices are in range: t - period < n - period + 1 <= n.
+    let fitted: Vec<f64> = (period_usize..n)
+        .map(|t| values[t - period_usize])
+        .collect();
+    // Metrics are the caller's step (raw scale for the options path;
+    // see `with_training_metrics`): placeholders here.
+    Ok(ForecastResult {
+        forecasts,
+        fitted,
+        fitted_start_index: period_usize,
+        mae: 0.0,
+        rmse: 0.0,
+        mape: 0.0,
+        parameters: Vec::new(),
+        selected: None,
+    })
+}
+
 /// Seasonal-naive forecast: step `h` repeats the last observed cycle,
 /// `y_{n-m+((h-1) mod m)}`. Fitted values are `y_{t-m}` for
 /// `t = m..n-1`, so the metric window starts at index `period`.
@@ -329,26 +454,10 @@ pub(crate) fn compute_seasonal_naive_forecast(
             observations: n,
         });
     }
-    let mut forecasts = Vec::with_capacity(horizon_usize);
-    for step in 0..horizon_usize {
-        forecasts.push(values[n - period_usize + (step % period_usize)]);
-    }
-    // Both indices are in range: t - period < n - period + 1 <= n.
-    let fitted: Vec<f64> = (period_usize..n)
-        .map(|t| values[t - period_usize])
-        .collect();
-    let actual_window = &values[period_usize..];
-    let (mae, rmse, mean_abs_pct_error) =
-        compute_training_metrics(actual_window, &fitted, period_usize)?;
-    Ok(ForecastResult {
-        forecasts,
-        fitted,
-        fitted_start_index: period_usize,
-        mae,
-        rmse,
-        mape: mean_abs_pct_error,
-        parameters: Vec::new(),
-    })
+    with_training_metrics(
+        values,
+        fit_seasonal_naive(values, period_usize, horizon_usize)?,
+    )
 }
 
 /// SES recursion shared by the collecting runner and the streaming
@@ -410,6 +519,33 @@ pub(crate) fn ses_sse(values: &[f64], alpha: f64) -> f64 {
     }
 }
 
+/// SES fit on an already-validated series with caller-chosen starts
+/// (the work budget is the caller's check; see the compute wrappers).
+/// Metrics start at `t = 1`, as documented for SES.
+pub(crate) fn fit_simple_exponential_smoothing(
+    values: &[f64],
+    horizon_usize: usize,
+    starts: &[&[f64]],
+    max_evals_per_start: usize,
+) -> Result<ForecastResult, SeriesError> {
+    let objective = |parameters: &[f64]| ses_sse(values, parameters[0]);
+    let (parameters, _) = optimise_smoothing_parameters(starts, max_evals_per_start, objective)?;
+    let alpha = parameters[0];
+    let (fitted_all, level) = ses_run(values, alpha)?;
+    let fitted = fitted_all[1..].to_vec();
+    // Metrics are the caller's step (see `with_training_metrics`).
+    Ok(ForecastResult {
+        forecasts: vec![level; horizon_usize],
+        fitted,
+        fitted_start_index: 1,
+        mae: 0.0,
+        rmse: 0.0,
+        mape: 0.0,
+        parameters,
+        selected: None,
+    })
+}
+
 /// SES fit with `alpha` optimised for training SSE (deterministic
 /// multi-start Nelder-Mead; level initialised at `y_0`). Metrics
 /// start at `t = 1`: the fitted value at `t = 0` is the initial level
@@ -435,21 +571,10 @@ pub(crate) fn compute_simple_exponential_smoothing_forecast(
         max_evals_per_start,
         values.len(),
     )?;
-    let objective = |parameters: &[f64]| ses_sse(values, parameters[0]);
-    let (parameters, _) = optimise_smoothing_parameters(starts, max_evals_per_start, objective)?;
-    let alpha = parameters[0];
-    let (fitted_all, level) = ses_run(values, alpha)?;
-    let fitted = fitted_all[1..].to_vec();
-    let (mae, rmse, mean_abs_pct_error) = compute_training_metrics(&values[1..], &fitted, 1)?;
-    Ok(ForecastResult {
-        forecasts: vec![level; horizon_usize],
-        fitted,
-        fitted_start_index: 1,
-        mae,
-        rmse,
-        mape: mean_abs_pct_error,
-        parameters,
-    })
+    with_training_metrics(
+        values,
+        fit_simple_exponential_smoothing(values, horizon_usize, starts, max_evals_per_start)?,
+    )
 }
 
 /// Holt initial level/trend (the state before the first observation):
@@ -496,35 +621,42 @@ pub(crate) fn holt_initial_state(values: &[f64]) -> Result<(f64, f64), SeriesErr
 
 /// Holt recursion shared by the collecting runner and the streaming
 /// SSE objective (see `ses_core`): `on_fitted` observes each
-/// prediction `l + b`; returns the final level/trend state.
+/// prediction `l + phi * b`; returns the final level/trend state.
+/// `phi = 1.0` is the undamped legacy recursion; `phi < 1.0` is the
+/// damped recursion of §10.12 (statsmodels damped Holt: the trend
+/// entering the prediction and the trend update is damped by `phi`
+/// each step).
 pub(crate) fn holt_core<F: FnMut(usize, f64, f64)>(
     values: &[f64],
     alpha: f64,
     beta: f64,
+    phi: f64,
     initial_level: f64,
     initial_trend: f64,
     mut on_fitted: F,
 ) -> Result<(f64, f64), SeriesError> {
     let (mut level, mut trend) = (initial_level, initial_trend);
     for (index, &value) in values.iter().enumerate() {
-        let prediction = finite_checked(level + trend)?;
+        let prediction = finite_checked(level + phi * trend)?;
         on_fitted(index, value, prediction);
         let new_level = finite_checked(alpha * value + (1.0 - alpha) * prediction)?;
-        let new_trend = finite_checked(beta * (new_level - level) + (1.0 - beta) * trend)?;
+        let new_trend = finite_checked(beta * (new_level - level) + (1.0 - beta) * (phi * trend))?;
         level = new_level;
         trend = new_trend;
     }
     Ok((level, trend))
 }
 
-/// Holt linear-trend recursion at fixed `alpha`/`beta` from the given
-/// initial level/trend state: fitted `l + b`, level moves `alpha`
-/// toward the observation, trend moves `beta` of the level change.
-/// Returns fitted values and the final level/trend state.
-pub(crate) fn holt_run(
+/// Holt linear-trend recursion at fixed `alpha`/`beta`/`phi` from the
+/// given initial level/trend state: fitted `l + phi * b`, level moves
+/// `alpha` toward the observation, trend moves `beta` of the level
+/// change (damped by `phi`). Returns fitted values and the final
+/// level/trend state.
+pub(crate) fn holt_run_damped(
     values: &[f64],
     alpha: f64,
     beta: f64,
+    phi: f64,
     initial_level: f64,
     initial_trend: f64,
 ) -> Result<(Vec<f64>, f64, f64), SeriesError> {
@@ -533,6 +665,7 @@ pub(crate) fn holt_run(
         values,
         alpha,
         beta,
+        phi,
         initial_level,
         initial_trend,
         |_, _, prediction| {
@@ -542,13 +675,25 @@ pub(crate) fn holt_run(
     Ok((fitted, level, trend))
 }
 
-/// Streaming Holt training SSE over `t = 1..n`: identical terms and
-/// order to `sse_of_fitted` on `holt_run`'s fitted slice, without a
-/// fitted-vector allocation per objective evaluation.
-pub(crate) fn holt_sse(
+/// Undamped Holt recursion (the legacy `phi = 1.0` case).
+pub(crate) fn holt_run(
     values: &[f64],
     alpha: f64,
     beta: f64,
+    initial_level: f64,
+    initial_trend: f64,
+) -> Result<(Vec<f64>, f64, f64), SeriesError> {
+    holt_run_damped(values, alpha, beta, 1.0, initial_level, initial_trend)
+}
+
+/// Streaming damped Holt training SSE over `t = 1..n`: identical terms
+/// and order to `sse_of_fitted` on `holt_run_damped`'s fitted slice,
+/// without a fitted-vector allocation per objective evaluation.
+pub(crate) fn holt_sse_damped(
+    values: &[f64],
+    alpha: f64,
+    beta: f64,
+    phi: f64,
     initial_level: f64,
     initial_trend: f64,
 ) -> f64 {
@@ -558,6 +703,7 @@ pub(crate) fn holt_sse(
         values,
         alpha,
         beta,
+        phi,
         initial_level,
         initial_trend,
         |index, value, prediction| {
@@ -579,6 +725,107 @@ pub(crate) fn holt_sse(
         Ok(_) if !invalid => total,
         _ => f64::INFINITY,
     }
+}
+
+/// Streaming undamped Holt training SSE (the legacy `phi = 1.0` case
+/// of [`holt_sse_damped`]).
+pub(crate) fn holt_sse(
+    values: &[f64],
+    alpha: f64,
+    beta: f64,
+    initial_level: f64,
+    initial_trend: f64,
+) -> f64 {
+    holt_sse_damped(values, alpha, beta, 1.0, initial_level, initial_trend)
+}
+
+/// Holt fit on an already-validated series with caller-chosen starts
+/// (the work budget is the caller's check). When `damped`, each start
+/// is `[alpha, beta, phi]` with `phi` in [`DAMPING_BOUNDS`] and the
+/// bounded optimiser searches it; otherwise each start is
+/// `[alpha, beta]` and the trend is undamped. Forecast step `h` is
+/// `level + S_h * trend` with `S_h` the damped sum (`S_h = h` when
+/// undamped). Metrics start at `t = 1`, as for SES.
+pub(crate) fn fit_holt(
+    values: &[f64],
+    horizon_usize: usize,
+    starts: &[&[f64]],
+    max_evals_per_start: usize,
+    damped: bool,
+) -> Result<ForecastResult, SeriesError> {
+    let (initial_level, initial_trend) = holt_initial_state(values)?;
+    let objective = |parameters: &[f64]| {
+        if damped {
+            holt_sse_damped(
+                values,
+                parameters[0],
+                parameters[1],
+                parameters[2],
+                initial_level,
+                initial_trend,
+            )
+        } else {
+            holt_sse(
+                values,
+                parameters[0],
+                parameters[1],
+                initial_level,
+                initial_trend,
+            )
+        }
+    };
+    let (parameters, _) = if damped {
+        let bounds = [(0.0, 1.0), (0.0, 1.0), DAMPING_BOUNDS];
+        optimise_bounded_parameters(starts, &bounds, max_evals_per_start, objective)?
+    } else {
+        optimise_smoothing_parameters(starts, max_evals_per_start, objective)?
+    };
+    let phi = if damped { parameters[2] } else { 1.0 };
+    let (fitted_all, level, trend) = if damped {
+        holt_run_damped(
+            values,
+            parameters[0],
+            parameters[1],
+            phi,
+            initial_level,
+            initial_trend,
+        )?
+    } else {
+        holt_run(
+            values,
+            parameters[0],
+            parameters[1],
+            initial_level,
+            initial_trend,
+        )?
+    };
+    let fitted = fitted_all[1..].to_vec();
+    // Metrics are the caller's step (see `with_training_metrics`).
+    let mut forecasts = Vec::with_capacity(horizon_usize);
+    if damped {
+        for sum in damped_trend_sums(phi, horizon_usize) {
+            forecasts.push(finite_checked(level + sum * trend)?);
+        }
+    } else {
+        for step in 1..=horizon_usize {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "horizon is capped at 1,000,000, far below 2^53"
+            )]
+            let step_f = step as f64;
+            forecasts.push(finite_checked(level + step_f * trend)?);
+        }
+    }
+    Ok(ForecastResult {
+        forecasts,
+        fitted,
+        fitted_start_index: 1,
+        mae: 0.0,
+        rmse: 0.0,
+        mape: 0.0,
+        parameters,
+        selected: None,
+    })
 }
 
 /// Holt linear-trend fit with `alpha`/`beta` optimised for training
@@ -606,44 +853,10 @@ pub(crate) fn compute_holt_forecast(
         max_evals_per_start,
         values.len(),
     )?;
-    let (initial_level, initial_trend) = holt_initial_state(values)?;
-    let objective = |parameters: &[f64]| {
-        holt_sse(
-            values,
-            parameters[0],
-            parameters[1],
-            initial_level,
-            initial_trend,
-        )
-    };
-    let (parameters, _) = optimise_smoothing_parameters(starts, max_evals_per_start, objective)?;
-    let (fitted_all, level, trend) = holt_run(
+    with_training_metrics(
         values,
-        parameters[0],
-        parameters[1],
-        initial_level,
-        initial_trend,
-    )?;
-    let fitted = fitted_all[1..].to_vec();
-    let (mae, rmse, mean_abs_pct_error) = compute_training_metrics(&values[1..], &fitted, 1)?;
-    let mut forecasts = Vec::with_capacity(horizon_usize);
-    for step in 1..=horizon_usize {
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "horizon is capped at 1,000,000, far below 2^53"
-        )]
-        let step_f = step as f64;
-        forecasts.push(finite_checked(level + step_f * trend)?);
-    }
-    Ok(ForecastResult {
-        forecasts,
-        fitted,
-        fitted_start_index: 1,
-        mae,
-        rmse,
-        mape: mean_abs_pct_error,
-        parameters,
-    })
+        fit_holt(values, horizon_usize, starts, max_evals_per_start, false)?,
+    )
 }
 
 /// Holt-Winters initial state: level/trend before the first
@@ -731,10 +944,12 @@ pub(crate) fn holt_winters_initial_state(
 
 /// Holt-Winters recursion shared by the collecting runner and the
 /// streaming SSE objective (see `ses_core`): additive trend always;
-/// additive seasonal fitted `l + b + s`, multiplicative fitted
-/// `(l + b) * s`, with the corresponding level/trend/seasonal
-/// updates. `seasonal` is the caller's mutable seasonal-state buffer
-/// (reset to the initial indices by the caller before each run);
+/// additive seasonal fitted `l + phi * b + s`, multiplicative fitted
+/// `(l + phi * b) * s`, with the corresponding level/trend/seasonal
+/// updates (`phi = 1.0` is the undamped legacy recursion; `phi < 1.0`
+/// damps the trend entering the base and the trend update, §10.12).
+/// `seasonal` is the caller's mutable seasonal-state buffer (reset
+/// to the initial indices by the caller before each run);
 /// `on_fitted(index, value, prediction)` observes each fitted value.
 /// Multiplicative runs error (`NonFiniteResult`) when a base or
 /// seasonal index leaves the positive domain. Returns the final
@@ -750,6 +965,7 @@ pub(crate) fn holt_winters_core<F: FnMut(usize, f64, f64)>(
     alpha: f64,
     beta: f64,
     gamma: f64,
+    phi: f64,
     initial_level: f64,
     initial_trend: f64,
     seasonal: &mut [f64],
@@ -759,7 +975,7 @@ pub(crate) fn holt_winters_core<F: FnMut(usize, f64, f64)>(
     for (index, &value) in values.iter().enumerate() {
         let phase = index % period;
         let seasonal_value = *seasonal.get(phase).ok_or(SeriesError::ArithmeticOverflow)?;
-        let base = finite_checked(level + trend)?;
+        let base = finite_checked(level + phi * trend)?;
         if model == SeasonalModel::Multiplicative && (base <= 0.0 || seasonal_value <= 0.0) {
             return Err(SeriesError::NonFiniteResult);
         }
@@ -779,7 +995,7 @@ pub(crate) fn holt_winters_core<F: FnMut(usize, f64, f64)>(
                 finite_checked(alpha * (value / seasonal_value) + (1.0 - alpha) * base)?
             }
         };
-        let new_trend = finite_checked(beta * (new_level - level) + (1.0 - beta) * trend)?;
+        let new_trend = finite_checked(beta * (new_level - level) + (1.0 - beta) * (phi * trend))?;
         let new_seasonal = match model {
             SeasonalModel::Additive => {
                 finite_checked(gamma * (value - base) + (1.0 - gamma) * seasonal_value)?
@@ -792,7 +1008,7 @@ pub(crate) fn holt_winters_core<F: FnMut(usize, f64, f64)>(
             }
         };
         if model == SeasonalModel::Multiplicative {
-            let new_base = finite_checked(new_level + new_trend)?;
+            let new_base = finite_checked(new_level + phi * new_trend)?;
             if new_seasonal <= 0.0 || new_base <= 0.0 {
                 return Err(SeriesError::NonFiniteResult);
             }
@@ -808,15 +1024,21 @@ pub(crate) fn holt_winters_core<F: FnMut(usize, f64, f64)>(
     Ok((level, trend))
 }
 
-/// Holt-Winters recursion at fixed smoothing parameters from the
-/// given initial state. Returns fitted values and the final state.
-pub(crate) fn holt_winters_run(
+/// Holt-Winters recursion at fixed smoothing/damping parameters
+/// from the given initial state. Returns fitted values and the
+/// final state.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the collecting runner's parameters plus the initial state"
+)]
+pub(crate) fn holt_winters_run_damped(
     values: &[f64],
     period: usize,
     model: SeasonalModel,
     alpha: f64,
     beta: f64,
     gamma: f64,
+    phi: f64,
     initial: &HoltWintersInitialState,
 ) -> Result<(Vec<f64>, f64, f64, Vec<f64>), SeriesError> {
     let mut seasonal = initial.seasonal.clone();
@@ -828,6 +1050,7 @@ pub(crate) fn holt_winters_run(
         alpha,
         beta,
         gamma,
+        phi,
         initial.level,
         initial.trend,
         &mut seasonal,
@@ -838,23 +1061,38 @@ pub(crate) fn holt_winters_run(
     Ok((fitted, level, trend, seasonal))
 }
 
-/// Streaming Holt-Winters training SSE over all observations:
-/// identical terms and order to `sse_of_fitted` on `holt_winters_run`
-/// output, without a fitted-vector allocation per objective
-/// evaluation. `seasonal_scratch` is reset from `initial.seasonal`
-/// in place (its allocation is reused across evaluations; callers
-/// keep it behind a `RefCell` because objectives are `Fn`).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors the collecting runner's parameters plus the reused seasonal scratch buffer"
-)]
-pub(crate) fn holt_winters_sse(
+/// Undamped Holt-Winters recursion (the legacy `phi = 1.0` case).
+pub(crate) fn holt_winters_run(
     values: &[f64],
     period: usize,
     model: SeasonalModel,
     alpha: f64,
     beta: f64,
     gamma: f64,
+    initial: &HoltWintersInitialState,
+) -> Result<(Vec<f64>, f64, f64, Vec<f64>), SeriesError> {
+    holt_winters_run_damped(values, period, model, alpha, beta, gamma, 1.0, initial)
+}
+
+/// Streaming damped Holt-Winters training SSE over all
+/// observations: identical terms and order to `sse_of_fitted` on
+/// `holt_winters_run_damped` output, without a fitted-vector
+/// allocation per objective evaluation. `seasonal_scratch` is reset
+/// from `initial.seasonal` in place (its allocation is reused across
+/// evaluations; callers keep it behind a `RefCell` because objectives
+/// are `Fn`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the collecting runner's parameters plus the reused seasonal scratch buffer"
+)]
+pub(crate) fn holt_winters_sse_damped(
+    values: &[f64],
+    period: usize,
+    model: SeasonalModel,
+    alpha: f64,
+    beta: f64,
+    gamma: f64,
+    phi: f64,
     initial: &HoltWintersInitialState,
     seasonal_scratch: &mut Vec<f64>,
 ) -> f64 {
@@ -871,6 +1109,7 @@ pub(crate) fn holt_winters_sse(
         alpha,
         beta,
         gamma,
+        phi,
         initial.level,
         initial.trend,
         seasonal_scratch,
@@ -893,6 +1132,152 @@ pub(crate) fn holt_winters_sse(
         Ok(_) if !invalid => total,
         _ => f64::INFINITY,
     }
+}
+
+/// Undamped streaming Holt-Winters SSE (the legacy `phi = 1.0` case
+/// of [`holt_winters_sse_damped`]).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the damped streaming objective's parameters minus the damping factor"
+)]
+pub(crate) fn holt_winters_sse(
+    values: &[f64],
+    period: usize,
+    model: SeasonalModel,
+    alpha: f64,
+    beta: f64,
+    gamma: f64,
+    initial: &HoltWintersInitialState,
+    seasonal_scratch: &mut Vec<f64>,
+) -> f64 {
+    holt_winters_sse_damped(
+        values,
+        period,
+        model,
+        alpha,
+        beta,
+        gamma,
+        1.0,
+        initial,
+        seasonal_scratch,
+    )
+}
+
+/// Holt-Winters fit on an already-validated series with
+/// caller-chosen starts (the work budget and the multiplicative
+/// positivity check are the caller's; see the compute wrappers).
+/// When `damped`, each start is `[alpha, beta, gamma, phi]` and the
+/// bounded optimiser searches `phi` in [`DAMPING_BOUNDS`]; forecast
+/// step `h` combines `level + S_h * trend` (damped sum) with the
+/// seasonal index. Metrics cover all observations from `t = 0`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the collecting runner's parameters plus the caller-chosen starts/damping flag"
+)]
+pub(crate) fn fit_holt_winters(
+    values: &[f64],
+    period_usize: usize,
+    horizon_usize: usize,
+    model: SeasonalModel,
+    starts: &[&[f64]],
+    max_evals_per_start: usize,
+    damped: bool,
+) -> Result<ForecastResult, SeriesError> {
+    let n = values.len();
+    let initial = holt_winters_initial_state(values, period_usize, model)?;
+    // Reused seasonal scratch for the streaming objective: reset in
+    // place per evaluation, so no fitted/seasonal allocation is made
+    // per objective call.
+    let seasonal_scratch = std::cell::RefCell::new(initial.seasonal.clone());
+    let objective = |parameters: &[f64]| {
+        let mut seasonal = seasonal_scratch.borrow_mut();
+        if damped {
+            holt_winters_sse_damped(
+                values,
+                period_usize,
+                model,
+                parameters[0],
+                parameters[1],
+                parameters[2],
+                parameters[3],
+                &initial,
+                &mut seasonal,
+            )
+        } else {
+            holt_winters_sse(
+                values,
+                period_usize,
+                model,
+                parameters[0],
+                parameters[1],
+                parameters[2],
+                &initial,
+                &mut seasonal,
+            )
+        }
+    };
+    let (parameters, _) = if damped {
+        let bounds = [(0.0, 1.0), (0.0, 1.0), (0.0, 1.0), DAMPING_BOUNDS];
+        optimise_bounded_parameters(starts, &bounds, max_evals_per_start, objective)?
+    } else {
+        optimise_smoothing_parameters(starts, max_evals_per_start, objective)?
+    };
+    let phi = if damped { parameters[3] } else { 1.0 };
+    let (fitted, level, trend, seasonal) = if damped {
+        holt_winters_run_damped(
+            values,
+            period_usize,
+            model,
+            parameters[0],
+            parameters[1],
+            parameters[2],
+            phi,
+            &initial,
+        )?
+    } else {
+        holt_winters_run(
+            values,
+            period_usize,
+            model,
+            parameters[0],
+            parameters[1],
+            parameters[2],
+            &initial,
+        )?
+    };
+    // Metrics are the caller's step (see `with_training_metrics`).
+    let damped_sums = damped_trend_sums(phi, horizon_usize);
+    let mut forecasts = Vec::with_capacity(horizon_usize);
+    for (step_index, &sum) in damped_sums.iter().enumerate() {
+        let step = step_index + 1;
+        let phase = (n - 1 + step) % period_usize;
+        let seasonal_value = *seasonal.get(phase).ok_or(SeriesError::ArithmeticOverflow)?;
+        let base = if damped {
+            finite_checked(level + sum * trend)?
+        } else {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "horizon is capped at 1,000,000, far below 2^53"
+            )]
+            let step_f = step as f64;
+            finite_checked(level + step_f * trend)?
+        };
+        let prediction = match model {
+            SeasonalModel::Additive => finite_checked(base + seasonal_value)?,
+            SeasonalModel::Multiplicative => finite_checked(base * seasonal_value)?,
+        };
+        forecasts.push(prediction);
+    }
+    Ok(ForecastResult {
+        forecasts,
+        fitted,
+        fitted_start_index: 0,
+        mae: 0.0,
+        rmse: 0.0,
+        mape: 0.0,
+        parameters,
+        selected: None,
+    })
 }
 
 /// Holt-Winters fit (additive trend; additive or multiplicative
@@ -939,60 +1324,18 @@ pub(crate) fn compute_holt_winters_forecast(
         max_evals_per_start,
         values.len(),
     )?;
-    let initial = holt_winters_initial_state(values, period_usize, model)?;
-    // Reused seasonal scratch for the streaming objective: reset in
-    // place per evaluation, so no fitted/seasonal allocation is made
-    // per objective call.
-    let seasonal_scratch = std::cell::RefCell::new(initial.seasonal.clone());
-    let objective = |parameters: &[f64]| {
-        let mut seasonal = seasonal_scratch.borrow_mut();
-        holt_winters_sse(
+    with_training_metrics(
+        values,
+        fit_holt_winters(
             values,
             period_usize,
+            horizon_usize,
             model,
-            parameters[0],
-            parameters[1],
-            parameters[2],
-            &initial,
-            &mut seasonal,
-        )
-    };
-    let (parameters, _) = optimise_smoothing_parameters(starts, max_evals_per_start, objective)?;
-    let (fitted, level, trend, seasonal) = holt_winters_run(
-        values,
-        period_usize,
-        model,
-        parameters[0],
-        parameters[1],
-        parameters[2],
-        &initial,
-    )?;
-    let (mae, rmse, mean_abs_pct_error) = compute_training_metrics(values, &fitted, 0)?;
-    let mut forecasts = Vec::with_capacity(horizon_usize);
-    for step in 1..=horizon_usize {
-        let phase = (n - 1 + step) % period_usize;
-        let seasonal_value = *seasonal.get(phase).ok_or(SeriesError::ArithmeticOverflow)?;
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "horizon is capped at 1,000,000, far below 2^53"
-        )]
-        let step_f = step as f64;
-        let base = finite_checked(level + step_f * trend)?;
-        let prediction = match model {
-            SeasonalModel::Additive => finite_checked(base + seasonal_value)?,
-            SeasonalModel::Multiplicative => finite_checked(base * seasonal_value)?,
-        };
-        forecasts.push(prediction);
-    }
-    Ok(ForecastResult {
-        forecasts,
-        fitted,
-        fitted_start_index: 0,
-        mae,
-        rmse,
-        mape: mean_abs_pct_error,
-        parameters,
-    })
+            starts,
+            max_evals_per_start,
+            false,
+        )?,
+    )
 }
 
 /// AR(p) forecast by conditional OLS: regress `y_t` on
@@ -1019,24 +1362,34 @@ pub(crate) fn compute_ar_forecast(
     if order == 0 {
         return Err(SeriesError::InvalidOrder { order });
     }
-    let n = values.len();
-    // Domain-check the order in u64 space before converting to usize:
-    // on wasm32 `usize` is 32-bit, so `order = u32::MAX` overflowed
-    // `p + 1` into a misleading ArithmeticOverflow instead of the
-    // insufficient-observations error every smaller oversized order
-    // (and the native 64-bit build) already returned. An order at or
-    // beyond the observation count leaves no regression rows at all.
+    // Domain-check the order in u64 space (see `check_ar_domain`):
+    // on wasm32 `usize` is 32-bit, so `order = u32::MAX` must report
+    // insufficient observations rather than an overflow.
+    let (p, observations, parameters) = check_ar_domain(order, values.len())?;
+    check_ar_work(
+        "ar_forecast_series",
+        observations,
+        parameters,
+        p,
+        horizon_usize,
+    )?;
+    with_training_metrics(values, fit_ar_forecast(values, p, horizon_usize)?)
+}
+
+/// AR domain check shared by the legacy and §10.12 options exports:
+/// converts `order` and requires more regression observations than
+/// parameters. Returns `(p, observations, parameters)`. The
+/// `order >= n` case is decided in `u64` space so `u32::MAX` reports
+/// insufficient observations (not an overflow) on 32-bit targets.
+pub(crate) fn check_ar_domain(order: u32, n: usize) -> Result<(usize, usize, usize), SeriesError> {
     let order_wide = u64::from(order);
     let n_wide = u64::try_from(n).map_err(|_| SeriesError::ArithmeticOverflow)?;
     if order_wide >= n_wide {
         return Err(SeriesError::InsufficientObservations {
             observations: 0,
-            // Saturates at usize::MAX on 32-bit targets, where
-            // u32::MAX + 1 parameters cannot be represented.
             parameters: usize::try_from(order_wide + 1).unwrap_or(usize::MAX),
         });
     }
-    // Now order < n, so both conversions below are exact on every target.
     let p = usize::try_from(order).map_err(|_| SeriesError::ArithmeticOverflow)?;
     let parameters = p.checked_add(1).ok_or(SeriesError::ArithmeticOverflow)?;
     let observations = n - p;
@@ -1046,6 +1399,18 @@ pub(crate) fn compute_ar_forecast(
             parameters,
         });
     }
+    Ok((p, observations, parameters))
+}
+
+/// AR work budget for one explicit-order fit: design entries under
+/// the cap, then QR + prediction work under `MAX_QR_WORK`.
+pub(crate) const fn check_ar_work(
+    operation: &'static str,
+    observations: usize,
+    parameters: usize,
+    p: usize,
+    horizon_usize: usize,
+) -> Result<(), SeriesError> {
     let entries = observations as u128 * parameters as u128;
     if entries > MAX_DESIGN_ENTRIES as u128 {
         return Err(SeriesError::DesignTooLarge {
@@ -1055,7 +1420,21 @@ pub(crate) fn compute_ar_forecast(
     }
     let qr_work = observations as u128 * parameters as u128 * parameters as u128;
     let predict_work = (observations as u128 + horizon_usize as u128) * p as u128;
-    checked_work("ar_forecast_series", qr_work + predict_work, MAX_QR_WORK)?;
+    checked_work(operation, qr_work + predict_work, MAX_QR_WORK)
+}
+
+/// Conditional-OLS AR fit at order `p` on an already-validated series
+/// whose domain/budget the caller has checked: returns the
+/// coefficients, the one-step fitted values over `t = p..n-1`, and
+/// the residual SSE over that window (possibly infinite for extreme
+/// scales; the §10.12 search maps that to an infinite criterion).
+pub(crate) fn ar_least_squares(
+    values: &[f64],
+    p: usize,
+) -> Result<(Vec<f64>, Vec<f64>, f64), SeriesError> {
+    let n = values.len();
+    let parameters = p + 1;
+    let observations = n - p;
     let stride = parameters + 1;
     let mut augmented = vec![0.0_f64; observations * stride];
     for (row, t) in (p..n).enumerate() {
@@ -1082,14 +1461,39 @@ pub(crate) fn compute_ar_forecast(
         Ok(total)
     };
     let mut fitted = Vec::with_capacity(observations);
+    let mut ssr = 0.0_f64;
     for t in p..n {
-        // The history slice is the series prefix ending at `t - 1`:
-        // lag `k` reads index `t - k`, all inside the prefix.
-        let window_end = t;
-        let prediction = predict(&values[..window_end])?;
+        let prediction = predict(&values[..t])?;
+        let error = values[t] - prediction;
+        ssr += error * error;
         fitted.push(prediction);
     }
-    let (mae, rmse, mean_abs_pct_error) = compute_training_metrics(&values[p..], &fitted, p)?;
+    Ok((beta, fitted, ssr))
+}
+
+/// AR forecast on an already-validated series at a checked order:
+/// conditional OLS, recursive forecasts, regression-window metrics.
+pub(crate) fn fit_ar_forecast(
+    values: &[f64],
+    p: usize,
+    horizon_usize: usize,
+) -> Result<ForecastResult, SeriesError> {
+    let (beta, fitted, _) = ar_least_squares(values, p)?;
+    let predict = |history: &[f64]| -> Result<f64, SeriesError> {
+        if history.len() < p {
+            return Err(SeriesError::ArithmeticOverflow);
+        }
+        let mut total = *beta.first().ok_or(SeriesError::ArithmeticOverflow)?;
+        for lag in 1..=p {
+            let coefficient = *beta.get(lag).ok_or(SeriesError::ArithmeticOverflow)?;
+            let lagged = *history
+                .get(history.len() - lag)
+                .ok_or(SeriesError::ArithmeticOverflow)?;
+            total = finite_checked(total + finite_checked(coefficient * lagged)?)?;
+        }
+        Ok(total)
+    };
+    // Metrics are the caller's step (see `with_training_metrics`).
     let mut history = values.to_vec();
     let mut forecasts = Vec::with_capacity(horizon_usize);
     for _ in 0..horizon_usize {
@@ -1101,9 +1505,1117 @@ pub(crate) fn compute_ar_forecast(
         forecasts,
         fitted,
         fitted_start_index: p,
-        mae,
-        rmse,
-        mape: mean_abs_pct_error,
+        mae: 0.0,
+        rmse: 0.0,
+        mape: 0.0,
         parameters: beta,
+        selected: None,
     })
+}
+
+// ---------------------------------------------------------------------
+// §10.12 forecast-options pipeline: transform, detrending,
+// deseasonalising, scaling, damped trend, and AIC/BIC auto-selection
+// (see `docs/data-contract.md` §10.12). The legacy exports above are
+// unchanged; everything below is additive.
+// ---------------------------------------------------------------------
+
+/// Count of an in-memory slice/shape as `f64` (exact far below 2^53).
+const fn count_f64(count: usize) -> f64 {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let value = count as f64;
+    value
+}
+
+/// Work units charged for a Box-Cox lambda estimate: the fixed
+/// 201-point grid plus 100 golden-section refinements, each one pass
+/// over the training series (301 visits per observation).
+const BOXCOX_ESTIMATION_VISITS_PER_OBSERVATION: u128 = 301;
+
+/// Expanded multi-start sets for the §10.12 options smoother paths
+/// (the legacy exports keep their historical starts). SES: 7 starts;
+/// Holt: 8 starts (undamped pairs, or damped triples cycling the
+/// phi starts); Holt-Winters: 6 starts (triples, or damped
+/// quadruples). Evaluation budgets match the legacy per-start caps.
+const SES_EXPANDED_STARTS: &[&[f64]] = &[&[0.05], &[0.1], &[0.3], &[0.5], &[0.7], &[0.9], &[0.98]];
+const SES_EXPANDED_EVALS: usize = 500;
+const HOLT_EXPANDED_STARTS: &[&[f64]] = &[
+    &[0.5, 0.1],
+    &[0.9, 0.5],
+    &[0.1, 0.05],
+    &[0.8, 0.1],
+    &[0.3, 0.02],
+    &[0.95, 0.2],
+    &[0.05, 0.01],
+    &[0.6, 0.3],
+];
+const HOLT_DAMPED_STARTS: &[&[f64]] = &[
+    &[0.5, 0.1, 0.99],
+    &[0.9, 0.5, 0.9],
+    &[0.1, 0.05, 0.85],
+    &[0.8, 0.1, 0.95],
+    &[0.3, 0.02, 0.99],
+    &[0.95, 0.2, 0.85],
+    &[0.05, 0.01, 0.9],
+    &[0.6, 0.3, 0.95],
+];
+const HOLT_EXPANDED_EVALS: usize = 1_000;
+const HW_EXPANDED_STARTS: &[&[f64]] = &[
+    &[0.5, 0.1, 0.1],
+    &[0.1, 0.1, 0.5],
+    &[0.9, 0.3, 0.1],
+    &[0.3, 0.05, 0.3],
+    &[0.7, 0.05, 0.05],
+    &[0.05, 0.02, 0.9],
+];
+const HW_DAMPED_STARTS: &[&[f64]] = &[
+    &[0.5, 0.1, 0.1, 0.99],
+    &[0.1, 0.1, 0.5, 0.9],
+    &[0.9, 0.3, 0.1, 0.85],
+    &[0.3, 0.05, 0.3, 0.95],
+    &[0.7, 0.05, 0.05, 0.9],
+    &[0.05, 0.02, 0.9, 0.99],
+];
+const HW_EXPANDED_EVALS: usize = 2_000;
+
+/// Parsed §10.12 options shared by the five options exports.
+#[derive(Debug, Clone, Copy)]
+struct ForecastOptions {
+    criterion: ForecastCriterion,
+    transform: ForecastTransform,
+    scale: Option<ScalerMethod>,
+    detrend: bool,
+    deseasonalise: bool,
+}
+
+fn parse_forecast_options(
+    criterion: &str,
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+) -> Result<ForecastOptions, SeriesError> {
+    Ok(ForecastOptions {
+        criterion: parse_forecast_criterion(criterion)?,
+        transform: parse_forecast_transform(transform, boxcox_lambda)?,
+        scale: parse_forecast_scale(scale)?,
+        detrend,
+        deseasonalise,
+    })
+}
+
+/// Transform with its `lambda` resolved (estimated up front when the
+/// caller asked for estimation, so candidate searches share one
+/// `lambda`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ResolvedTransform {
+    None,
+    Log,
+    BoxCox(f64),
+}
+
+/// Box-Cox profile log-likelihood at `lambda` (up to constants):
+/// `-(n/2) * ln(var_population(transformed)) + (lambda - 1) * sum(ln x)`.
+/// Non-finite transformed values/variance score `-inf` (the caller
+/// maximises over a grid, so extreme `lambda` simply loses).
+fn boxcox_profile_llf(values: &[f64], lambda: f64, sum_log: f64) -> f64 {
+    let n = values.len();
+    let mut transformed: Vec<f64> = Vec::with_capacity(n);
+    for &value in values {
+        match boxcox_value(value, lambda) {
+            Ok(transformed_value) => transformed.push(transformed_value),
+            Err(_) => return f64::NEG_INFINITY,
+        }
+    }
+    let mean = match compute_mean(&transformed) {
+        Ok(mean) => mean,
+        Err(_) => return f64::NEG_INFINITY,
+    };
+    let mut var_sum = 0.0_f64;
+    for &transformed_value in &transformed {
+        let centred = transformed_value - mean;
+        var_sum += centred * centred;
+        if !var_sum.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+    }
+    let variance = var_sum / count_f64(n);
+    if !variance.is_finite() || variance <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    -0.5 * count_f64(n) * variance.ln() + (lambda - 1.0) * sum_log
+}
+
+/// Estimate the Box-Cox `lambda` maximising the normal profile
+/// log-likelihood over `[-5, 5]`: a fixed 0.05 grid (201 points,
+/// first maximum wins ties) refined by 100 golden-section iterations
+/// on the neighbouring cell. This is the statsmodels
+/// `boxcox_normmax(method="mle")` estimator (SciPy-backed) that
+/// `ExponentialSmoothing(use_boxcox=True)` uses. A constant series
+/// has no identified `lambda` (`ZeroVariance`).
+pub(crate) fn estimate_boxcox_lambda(values: &[f64]) -> Result<f64, SeriesError> {
+    let first = *values.first().ok_or(SeriesError::EmptyInput)?;
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality against the first sample detects the constant series, whose Box-Cox lambda is unidentified"
+    )]
+    let constant = values.iter().all(|&value| value == first);
+    if constant {
+        return Err(SeriesError::ZeroVariance);
+    }
+    let mut sum_log = 0.0_f64;
+    for &value in values {
+        sum_log += value.ln();
+        if !sum_log.is_finite() {
+            return Err(SeriesError::NonFiniteResult);
+        }
+    }
+    let (mut best_lambda, mut best_llf) = (-5.0_f64, f64::NEG_INFINITY);
+    for step_index in 0..=200_usize {
+        let lambda = -5.0 + 0.05 * count_f64(step_index);
+        let llf = boxcox_profile_llf(values, lambda, sum_log);
+        if llf > best_llf {
+            best_llf = llf;
+            best_lambda = lambda;
+        }
+    }
+    if !best_llf.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    // Golden-section maximisation on the winning grid cell.
+    let (mut lo, mut hi) = (
+        (best_lambda - 0.05).max(-5.0),
+        (best_lambda + 0.05).min(5.0),
+    );
+    let inv_phi = (5.0_f64.sqrt() - 1.0) / 2.0;
+    let mut inner_lo = hi - inv_phi * (hi - lo);
+    let mut inner_hi = lo + inv_phi * (hi - lo);
+    let (mut llf_lo, mut llf_hi) = (
+        boxcox_profile_llf(values, inner_lo, sum_log),
+        boxcox_profile_llf(values, inner_hi, sum_log),
+    );
+    for _ in 0..100 {
+        if llf_lo < llf_hi {
+            lo = inner_lo;
+            inner_lo = inner_hi;
+            llf_lo = llf_hi;
+            inner_hi = lo + inv_phi * (hi - lo);
+            llf_hi = boxcox_profile_llf(values, inner_hi, sum_log);
+        } else {
+            hi = inner_hi;
+            inner_hi = inner_lo;
+            llf_hi = llf_lo;
+            inner_lo = hi - inv_phi * (hi - lo);
+            llf_lo = boxcox_profile_llf(values, inner_lo, sum_log);
+        }
+    }
+    let refined = f64::midpoint(lo, hi);
+    finite_checked(refined)
+}
+
+/// One Box-Cox transform value: `(x^lambda - 1) / lambda` via
+/// `expm1(lambda * ln x) / lambda` (accurate near `lambda = 0`), or
+/// `ln x` at `lambda = 0`. Callers guarantee `x > 0`.
+pub(crate) fn boxcox_value(value: f64, lambda: f64) -> Result<f64, SeriesError> {
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality against the documented lambda = 0 (log) case; other lambdas take the power branch"
+    )]
+    let result = if lambda == 0.0 {
+        value.ln()
+    } else {
+        (lambda * value.ln()).exp_m1() / lambda
+    };
+    finite_checked(result)
+}
+
+/// Inverse Box-Cox value: `(lambda * y + 1)^(1 / lambda)`, or
+/// `exp(y)` at `lambda = 0`. A non-positive `lambda * y + 1` has no
+/// real inverse power and is a `NonFiniteResult` error.
+pub(crate) fn boxcox_inverse_value(value: f64, lambda: f64) -> Result<f64, SeriesError> {
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality against the documented lambda = 0 (log) case; other lambdas take the power branch"
+    )]
+    if lambda == 0.0 {
+        return finite_checked(value.exp());
+    }
+    let base = finite_checked(lambda * value + 1.0)?;
+    if base <= 0.0 {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    finite_checked(base.powf(1.0 / lambda))
+}
+
+fn transform_value(value: f64, transform: ResolvedTransform) -> Result<f64, SeriesError> {
+    match transform {
+        ResolvedTransform::None => finite_checked(value),
+        ResolvedTransform::Log => finite_checked(value.ln()),
+        ResolvedTransform::BoxCox(lambda) => boxcox_value(value, lambda),
+    }
+}
+
+fn inverse_transform_value(value: f64, transform: ResolvedTransform) -> Result<f64, SeriesError> {
+    match transform {
+        ResolvedTransform::None => finite_checked(value),
+        ResolvedTransform::Log => finite_checked(value.exp()),
+        ResolvedTransform::BoxCox(lambda) => boxcox_inverse_value(value, lambda),
+    }
+}
+
+/// Resolve the caller's transform (estimating `lambda` when asked),
+/// validating positivity of the raw training values first.
+fn resolve_transform(
+    values: &[f64],
+    transform: ForecastTransform,
+) -> Result<ResolvedTransform, SeriesError> {
+    match transform {
+        ForecastTransform::None => Ok(ResolvedTransform::None),
+        ForecastTransform::Log => {
+            check_transform_positivity(values)?;
+            Ok(ResolvedTransform::Log)
+        }
+        ForecastTransform::BoxCox(Some(lambda)) => {
+            check_transform_positivity(values)?;
+            Ok(ResolvedTransform::BoxCox(lambda))
+        }
+        ForecastTransform::BoxCox(None) => {
+            check_transform_positivity(values)?;
+            Ok(ResolvedTransform::BoxCox(estimate_boxcox_lambda(values)?))
+        }
+    }
+}
+
+fn check_transform_positivity(values: &[f64]) -> Result<(), SeriesError> {
+    for (index, &value) in values.iter().enumerate() {
+        if value <= 0.0 {
+            return Err(SeriesError::NonPositiveTransformValue { index });
+        }
+    }
+    Ok(())
+}
+
+/// Budget charged for the lambda estimate (0 unless estimating).
+const fn estimation_work(transform: ForecastTransform, observations: usize) -> u128 {
+    if matches!(transform, ForecastTransform::BoxCox(None)) {
+        BOXCOX_ESTIMATION_VISITS_PER_OBSERVATION * observations as u128
+    } else {
+        0
+    }
+}
+
+/// Fitted preprocessing pipeline (§10.12): transform, then detrend,
+/// then deseasonalise, then scale — inverted in the reverse order
+/// (`inverse_at`). All parameters are fit on the training series
+/// only (the series handed to the export *is* the training slice).
+/// Indices count observations, never milliseconds (§10.12 gap rule).
+#[derive(Debug, Clone, PartialEq)]
+struct ForecastPipeline {
+    transform: ResolvedTransform,
+    /// `(centre_t, centre_y, slope)`: trend at observation `t` is
+    /// `centre_y + slope * (t - centre_t)`.
+    trend: Option<(f64, f64, f64)>,
+    /// `(period, indices)`: seasonal index per phase, mean 0.
+    seasonal: Option<(usize, Vec<f64>)>,
+    /// `(offset, divisor)`: scaled value is `(x - offset) / divisor`.
+    scale: Option<(f64, f64)>,
+}
+
+impl ForecastPipeline {
+    /// Map a core-scale value at observation index `t` (training
+    /// indices `0..n`, forecast steps `n, n+1, ..`) back to the raw
+    /// scale: unscale, re-seasonalise, re-trend, inverse-transform.
+    fn inverse_at(&self, value: f64, t: usize) -> Result<f64, SeriesError> {
+        let mut current = value;
+        if let Some((offset, divisor)) = self.scale {
+            current = finite_checked(current * divisor + offset)?;
+        }
+        if let Some((period, indices)) = &self.seasonal {
+            let index = *indices
+                .get(t % period)
+                .ok_or(SeriesError::ArithmeticOverflow)?;
+            current = finite_checked(current + index)?;
+        }
+        if let Some((centre_t, centre_y, slope)) = self.trend {
+            let trend_value = finite_checked(centre_y + slope * (count_f64(t) - centre_t))?;
+            current = finite_checked(current + trend_value)?;
+        }
+        inverse_transform_value(current, self.transform)
+    }
+}
+
+/// Build the pipeline and return the preprocessed series the core
+/// model fits. `deseasonal_period` is `Some(period)` only when
+/// deseasonalising (its domain is the caller's check).
+fn build_pipeline(
+    values: &[f64],
+    transform: ResolvedTransform,
+    detrend: bool,
+    deseasonal_period: Option<usize>,
+    scale: Option<ScalerMethod>,
+) -> Result<(Vec<f64>, ForecastPipeline), SeriesError> {
+    let mut current: Vec<f64> = values
+        .iter()
+        .map(|&value| transform_value(value, transform))
+        .collect::<Result<Vec<f64>, SeriesError>>()?;
+    let trend = if detrend {
+        let fitted = fit_linear_trend(&current)?;
+        for (t, slot) in current.iter_mut().enumerate() {
+            let (centre_t, centre_y, slope) = fitted;
+            let trend_value = finite_checked(centre_y + slope * (count_f64(t) - centre_t))?;
+            *slot = finite_checked(*slot - trend_value)?;
+        }
+        Some(fitted)
+    } else {
+        None
+    };
+    let seasonal = match deseasonal_period {
+        Some(period) => {
+            let indices = seasonal_indices(&current, period)?;
+            for (t, slot) in current.iter_mut().enumerate() {
+                let index = *indices
+                    .get(t % period)
+                    .ok_or(SeriesError::ArithmeticOverflow)?;
+                *slot = finite_checked(*slot - index)?;
+            }
+            Some((period, indices))
+        }
+        None => None,
+    };
+    let scale_params = match scale {
+        Some(scaler) => {
+            let params = fit_forecast_scaler(&current, scaler)?;
+            for slot in &mut current {
+                *slot = finite_checked((*slot - params.0) / params.1)?;
+            }
+            Some(params)
+        }
+        None => None,
+    };
+    Ok((
+        current,
+        ForecastPipeline {
+            transform,
+            trend,
+            seasonal,
+            scale: scale_params,
+        },
+    ))
+}
+
+/// OLS line of value on observation index, parametrised at the
+/// centre index for conditioning: `(centre_t, centre_y, slope)`.
+/// Requires `n >= 2`.
+fn fit_linear_trend(values: &[f64]) -> Result<(f64, f64, f64), SeriesError> {
+    let n = values.len();
+    if n < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: n,
+        });
+    }
+    let centre_t = f64::midpoint(0.0, count_f64(n - 1));
+    let centre_y = compute_mean(values)?;
+    let (mut numerator, mut denominator) = (0.0_f64, 0.0_f64);
+    for (t, &value) in values.iter().enumerate() {
+        let delta_t = count_f64(t) - centre_t;
+        let delta_y = finite_checked(value - centre_y)?;
+        numerator = finite_checked(numerator + delta_t * delta_y)?;
+        denominator = finite_checked(denominator + delta_t * delta_t)?;
+    }
+    if denominator == 0.0 {
+        return Err(SeriesError::ZeroDivisor);
+    }
+    let slope = finite_checked(numerator / denominator)?;
+    Ok((centre_t, centre_y, slope))
+}
+
+/// Additive seasonal indices by phase: each phase's mean minus the
+/// grand mean, centred to (unweighted) mean 0 over phases. At least
+/// one observation per phase is the caller's domain check.
+fn seasonal_indices(values: &[f64], period: usize) -> Result<Vec<f64>, SeriesError> {
+    let grand_mean = compute_mean(values)?;
+    let mut indices = Vec::with_capacity(period);
+    for phase in 0..period {
+        let mut phase_values = Vec::new();
+        let mut t = phase;
+        while t < values.len() {
+            phase_values.push(values[t]);
+            t += period;
+        }
+        let phase_mean = compute_mean(&phase_values)?;
+        indices.push(finite_checked(phase_mean - grand_mean)?);
+    }
+    let index_mean = compute_mean(&indices)?;
+    for index in &mut indices {
+        *index = finite_checked(*index - index_mean)?;
+    }
+    Ok(indices)
+}
+
+/// Fit the internal scaler on the (already transformed/detrended/
+/// deseasonalised) training series: `(offset, divisor)` with
+/// population moments for `"standard"` and the fit range for
+/// `"minmax"` (scikit-learn defaults, as in `scale_matrix_series`).
+/// A constant series has no divisor (`ZeroVariance`).
+fn fit_forecast_scaler(values: &[f64], scaler: ScalerMethod) -> Result<(f64, f64), SeriesError> {
+    match scaler {
+        ScalerMethod::Standard => {
+            let mean = compute_mean(values)?;
+            let mut var_sum = 0.0_f64;
+            for &value in values {
+                let centred = finite_checked(value - mean)?;
+                var_sum = finite_checked(var_sum + centred * centred)?;
+            }
+            let variance = finite_checked(var_sum / count_f64(values.len()))?;
+            let divisor = variance.sqrt();
+            if divisor == 0.0 {
+                return Err(SeriesError::ZeroVariance);
+            }
+            Ok((mean, finite_checked(divisor)?))
+        }
+        ScalerMethod::MinMax => {
+            let min = crate::validation::min_value(values)?;
+            let max = crate::validation::max_value(values)?;
+            let divisor = finite_checked(max - min)?;
+            if divisor == 0.0 {
+                return Err(SeriesError::ZeroVariance);
+            }
+            Ok((min, divisor))
+        }
+    }
+}
+
+/// Deseasonalising-period domain for the models without a model
+/// period (SES/Holt/AR): `None` when deseasonalising is off (the
+/// `seasonal_period` argument is then ignored); otherwise the
+/// period must be at least 2 with at least two full cycles.
+fn check_deseasonal_period(
+    deseasonalise: bool,
+    seasonal_period: u32,
+    observations: usize,
+) -> Result<Option<usize>, SeriesError> {
+    if !deseasonalise {
+        return Ok(None);
+    }
+    if seasonal_period < 2 || (observations as u128) < 2 * u128::from(seasonal_period) {
+        return Err(SeriesError::InvalidPeriod {
+            period: seasonal_period,
+            observations,
+        });
+    }
+    Ok(Some(
+        usize::try_from(seasonal_period).map_err(|_| SeriesError::ArithmeticOverflow)?,
+    ))
+}
+
+/// Map a core result back through the pipeline: forecasts and fitted
+/// values return to the raw scale and the training metrics are
+/// recomputed on the raw scale over the core model's documented
+/// fitted window. Parameters stay the core model's (internal only).
+fn finish_options_result(
+    raw_values: &[f64],
+    mut core: ForecastResult,
+    pipeline: &ForecastPipeline,
+) -> Result<ForecastResult, SeriesError> {
+    let n = raw_values.len();
+    let mut fitted_raw = Vec::with_capacity(core.fitted.len());
+    for (offset, &value) in core.fitted.iter().enumerate() {
+        fitted_raw.push(pipeline.inverse_at(value, core.fitted_start_index + offset)?);
+    }
+    let actual_window = raw_values
+        .get(core.fitted_start_index..)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let (mae, rmse, mean_abs_pct_error) =
+        compute_training_metrics(actual_window, &fitted_raw, core.fitted_start_index)?;
+    let mut forecasts_raw = Vec::with_capacity(core.forecasts.len());
+    for (step_index, &value) in core.forecasts.iter().enumerate() {
+        forecasts_raw.push(pipeline.inverse_at(value, n + step_index)?);
+    }
+    core.forecasts = forecasts_raw;
+    core.fitted = fitted_raw;
+    core.mae = mae;
+    core.rmse = rmse;
+    core.mape = mean_abs_pct_error;
+    Ok(core)
+}
+
+/// Residual SSE of `actual - fitted` (plain sum; may be infinite for
+/// extreme scales, which the criteria below map to `+inf`).
+fn fitted_sse(actual: &[f64], fitted: &[f64]) -> f64 {
+    let mut total = 0.0_f64;
+    for (actual_value, fitted_value) in actual.iter().zip(fitted) {
+        let error = actual_value - fitted_value;
+        total += error * error;
+    }
+    total
+}
+
+/// Information criterion `n * ln(SSE / n) + penalty * k` (`penalty`
+/// 2 for `AIC`, `ln n` for `BIC`; `None` returns the base term).
+/// A perfect fit (`SSE = 0`) scores `-inf` (ties go to the first,
+/// smallest candidate — the callers keep the first strict minimum).
+fn information_criterion(
+    criterion: ForecastCriterion,
+    sse: f64,
+    nobs: usize,
+    params: usize,
+) -> f64 {
+    let nobs_f = count_f64(nobs);
+    let base = nobs_f * (sse / nobs_f).ln();
+    match criterion {
+        ForecastCriterion::None => base,
+        ForecastCriterion::Aic => base + 2.0 * count_f64(params),
+        ForecastCriterion::Bic => base + count_f64(params) * nobs_f.ln(),
+    }
+}
+
+/// `AutoReg`-exact AR criterion: with `K = p + 2` (regression
+/// coefficients plus the error-variance parameter) and
+/// `llf = -(nobs/2) * (ln(2 * pi * SSR / nobs) + 1)`, `AIC = -2*llf +
+/// 2K` and `BIC = -2*llf + K * ln(nobs)` over the order's own
+/// conditional-OLS window `t = p..n-1` (statsmodels `AutoReg`
+/// convention, §10.12). A perfect fit scores `-inf`.
+fn ar_information_criterion(
+    criterion: ForecastCriterion,
+    ssr: f64,
+    nobs: usize,
+    order: usize,
+) -> f64 {
+    let nobs_f = count_f64(nobs);
+    let params = count_f64(order + 2);
+    let llf = -0.5 * nobs_f * ((2.0 * core::f64::consts::PI * ssr / nobs_f).ln() + 1.0);
+    match criterion {
+        ForecastCriterion::Aic => -2.0 * llf + 2.0 * params,
+        ForecastCriterion::Bic => -2.0 * llf + params * nobs_f.ln(),
+        ForecastCriterion::None => -2.0 * llf,
+    }
+}
+
+/// Validate a caller-supplied seasonal-period candidate list for the
+/// period-searching exports: no duplicates (first repeat reported),
+/// then each candidate in caller order against the model's domain
+/// (`seasonal_naive` flag selects the error variant). Returns the
+/// candidates as `usize` in caller order.
+fn validate_period_candidates(
+    candidates: &[u32],
+    observations: usize,
+    seasonal_naive: bool,
+) -> Result<Vec<usize>, SeriesError> {
+    for (position, &candidate) in candidates.iter().enumerate() {
+        if candidates[..position].contains(&candidate) {
+            return Err(SeriesError::DuplicatePeriodCandidate { period: candidate });
+        }
+    }
+    let mut validated = Vec::with_capacity(candidates.len());
+    for &candidate in candidates {
+        let candidate_usize =
+            usize::try_from(candidate).map_err(|_| SeriesError::ArithmeticOverflow)?;
+        let valid = if seasonal_naive {
+            candidate >= 1 && candidate_usize < observations
+        } else {
+            candidate >= 2 && (observations as u128) >= 2 * u128::from(candidate)
+        };
+        if !valid {
+            return Err(if seasonal_naive {
+                SeriesError::InvalidForecastPeriod {
+                    period: candidate,
+                    observations,
+                }
+            } else {
+                SeriesError::InvalidPeriod {
+                    period: candidate,
+                    observations,
+                }
+            });
+        }
+        validated.push(candidate_usize);
+    }
+    Ok(validated)
+}
+
+/// §10.12 seasonal-naive with auto-selection and preprocessing.
+/// Validation order: series, horizon, criterion, transform, scale,
+/// candidate domain, then the per-candidate pipeline/fit. Without a
+/// criterion the explicit `period` is used and `period_candidates`
+/// is ignored; the returned flat array appends the selected period.
+/// With a criterion, periods are scored by
+/// `n_common * ln(SSE / n_common) + penalty * period` over the
+/// common window `t = max(candidates)..n-1` on the preprocessed
+/// scale (the per-candidate fitted windows differ, so the common
+/// window is the comparable one); the first minimum wins.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary options (selection, transform, preprocessing) mirror the exported signature"
+)]
+pub(crate) fn compute_seasonal_naive_forecast_options(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    criterion: &str,
+    period_candidates: &[u32],
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+) -> Result<ForecastResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    let options = parse_forecast_options(
+        criterion,
+        transform,
+        boxcox_lambda,
+        scale,
+        detrend,
+        deseasonalise,
+    )?;
+    let n = values.len();
+    let candidates: Vec<usize> = if options.criterion == ForecastCriterion::None {
+        let period_usize = usize::try_from(period).map_err(|_| SeriesError::ArithmeticOverflow)?;
+        if period == 0 || period_usize >= n {
+            return Err(SeriesError::InvalidForecastPeriod {
+                period,
+                observations: n,
+            });
+        }
+        vec![period_usize]
+    } else {
+        if period_candidates.is_empty() {
+            return Err(SeriesError::EmptyCandidateSelection);
+        }
+        validate_period_candidates(period_candidates, n, true)?
+    };
+    checked_work(
+        "seasonal_naive_forecast_options_series",
+        estimation_work(options.transform, n),
+        MAX_FORECAST_FIT_SAMPLE_VISITS,
+    )?;
+    let resolved = resolve_transform(values, options.transform)?;
+    let common_start = candidates.iter().copied().max().unwrap_or(0);
+    let mut best: Option<(usize, ForecastResult, ForecastPipeline)> = None;
+    let mut best_score = f64::INFINITY;
+    for &candidate in &candidates {
+        let deseasonal_period = if options.deseasonalise {
+            Some(candidate)
+        } else {
+            None
+        };
+        let (preprocessed, pipeline) = build_pipeline(
+            values,
+            resolved,
+            options.detrend,
+            deseasonal_period,
+            options.scale,
+        )?;
+        let core = fit_seasonal_naive(&preprocessed, candidate, horizon_usize)?;
+        let score = if options.criterion == ForecastCriterion::None {
+            0.0
+        } else {
+            let offset = common_start - candidate;
+            let sse = fitted_sse(
+                &preprocessed[common_start..],
+                core.fitted.get(offset..).unwrap_or(&[]),
+            );
+            information_criterion(options.criterion, sse, n - common_start, candidate)
+        };
+        if best.is_none() || score < best_score {
+            best = Some((candidate, core, pipeline));
+            best_score = score;
+        }
+    }
+    let (selected, core, pipeline) = best.ok_or(SeriesError::EmptyCandidateSelection)?;
+    let mut result = finish_options_result(values, core, &pipeline)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "selected period is bounded by the in-memory series length, far below 2^53"
+    )]
+    let selected_f = selected as f64;
+    result.selected = Some(selected_f);
+    Ok(result)
+}
+
+/// §10.12 SES with transform/preprocessing and the expanded
+/// multi-start search. `seasonal_period` is consulted only when
+/// `deseasonalise` is true.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary options mirror the exported signature"
+)]
+pub(crate) fn compute_simple_exponential_smoothing_forecast_options(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+    seasonal_period: u32,
+) -> Result<ForecastResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    let options =
+        parse_forecast_options("", transform, boxcox_lambda, scale, detrend, deseasonalise)?;
+    let n = values.len();
+    if n < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: n,
+        });
+    }
+    let deseasonal_period = check_deseasonal_period(options.deseasonalise, seasonal_period, n)?;
+    let fit_work = SES_EXPANDED_STARTS.len() as u128 * SES_EXPANDED_EVALS as u128 * n as u128
+        + estimation_work(options.transform, n);
+    checked_work(
+        "simple_exponential_smoothing_forecast_options_series",
+        fit_work,
+        MAX_FORECAST_FIT_SAMPLE_VISITS,
+    )?;
+    let resolved = resolve_transform(values, options.transform)?;
+    let (preprocessed, pipeline) = build_pipeline(
+        values,
+        resolved,
+        options.detrend,
+        deseasonal_period,
+        options.scale,
+    )?;
+    let core = fit_simple_exponential_smoothing(
+        &preprocessed,
+        horizon_usize,
+        SES_EXPANDED_STARTS,
+        SES_EXPANDED_EVALS,
+    )?;
+    finish_options_result(values, core, &pipeline)
+}
+
+/// §10.12 Holt with the damped-trend option, transform/
+/// preprocessing, and the expanded multi-start search.
+/// `seasonal_period` is consulted only when `deseasonalise` is true.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary options mirror the exported signature"
+)]
+pub(crate) fn compute_holt_forecast_options(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+    damped_trend: bool,
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+    seasonal_period: u32,
+) -> Result<ForecastResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    let options =
+        parse_forecast_options("", transform, boxcox_lambda, scale, detrend, deseasonalise)?;
+    let n = values.len();
+    if n < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: n,
+        });
+    }
+    let deseasonal_period = check_deseasonal_period(options.deseasonalise, seasonal_period, n)?;
+    let starts = if damped_trend {
+        HOLT_DAMPED_STARTS
+    } else {
+        HOLT_EXPANDED_STARTS
+    };
+    let fit_work = starts.len() as u128 * HOLT_EXPANDED_EVALS as u128 * n as u128
+        + estimation_work(options.transform, n);
+    checked_work(
+        "holt_forecast_options_series",
+        fit_work,
+        MAX_FORECAST_FIT_SAMPLE_VISITS,
+    )?;
+    let resolved = resolve_transform(values, options.transform)?;
+    let (preprocessed, pipeline) = build_pipeline(
+        values,
+        resolved,
+        options.detrend,
+        deseasonal_period,
+        options.scale,
+    )?;
+    let core = fit_holt(
+        &preprocessed,
+        horizon_usize,
+        starts,
+        HOLT_EXPANDED_EVALS,
+        damped_trend,
+    )?;
+    finish_options_result(values, core, &pipeline)
+}
+
+/// §10.12 Holt-Winters with damped trend, period auto-selection by
+/// `AIC`/`BIC`, and transform/preprocessing. Validation order:
+/// series, horizon, seasonal-model string, criterion, transform,
+/// scale, candidate domain, aggregate fit budget, then per-candidate
+/// pipeline (multiplicative positivity on the core series) and fit.
+/// Without a criterion the explicit `period` is used and
+/// `period_candidates` is ignored; the returned flat array appends
+/// the selected period. Scoring uses the statsmodels
+/// `ExponentialSmoothing` count `k = period + 4 + (damped ? 1 : 0)`
+/// over all `n` observations on the preprocessed scale.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary options mirror the exported signature"
+)]
+pub(crate) fn compute_holt_winters_forecast_options(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    model: &str,
+    damped_trend: bool,
+    criterion: &str,
+    period_candidates: &[u32],
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+) -> Result<ForecastResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    let model = parse_seasonal_model(model)?;
+    let options = parse_forecast_options(
+        criterion,
+        transform,
+        boxcox_lambda,
+        scale,
+        detrend,
+        deseasonalise,
+    )?;
+    let n = values.len();
+    let candidates: Vec<usize> = if options.criterion == ForecastCriterion::None {
+        let period_usize = usize::try_from(period).map_err(|_| SeriesError::ArithmeticOverflow)?;
+        if period < 2 || (n as u128) < 2 * u128::from(period) {
+            return Err(SeriesError::InvalidPeriod {
+                period,
+                observations: n,
+            });
+        }
+        vec![period_usize]
+    } else {
+        if period_candidates.is_empty() {
+            return Err(SeriesError::EmptyCandidateSelection);
+        }
+        validate_period_candidates(period_candidates, n, false)?
+    };
+    let starts = if damped_trend {
+        HW_DAMPED_STARTS
+    } else {
+        HW_EXPANDED_STARTS
+    };
+    let fit_work =
+        candidates.len() as u128 * starts.len() as u128 * HW_EXPANDED_EVALS as u128 * n as u128
+            + estimation_work(options.transform, n);
+    checked_work(
+        "holt_winters_forecast_options_series",
+        fit_work,
+        MAX_FORECAST_FIT_SAMPLE_VISITS,
+    )?;
+    let resolved = resolve_transform(values, options.transform)?;
+    let mut best: Option<(usize, ForecastResult, ForecastPipeline)> = None;
+    let mut best_score = f64::INFINITY;
+    for &candidate in &candidates {
+        let deseasonal_period = if options.deseasonalise {
+            Some(candidate)
+        } else {
+            None
+        };
+        let (preprocessed, pipeline) = build_pipeline(
+            values,
+            resolved,
+            options.detrend,
+            deseasonal_period,
+            options.scale,
+        )?;
+        if model == SeasonalModel::Multiplicative {
+            for (index, &value) in preprocessed.iter().enumerate() {
+                if value <= 0.0 {
+                    return Err(SeriesError::NonPositiveValue { index });
+                }
+            }
+        }
+        let core = fit_holt_winters(
+            &preprocessed,
+            candidate,
+            horizon_usize,
+            model,
+            starts,
+            HW_EXPANDED_EVALS,
+            damped_trend,
+        )?;
+        let score = if options.criterion == ForecastCriterion::None {
+            0.0
+        } else {
+            let params = candidate + 4 + usize::from(damped_trend);
+            let sse = fitted_sse(&preprocessed, &core.fitted);
+            information_criterion(options.criterion, sse, n, params)
+        };
+        if best.is_none() || score < best_score {
+            best = Some((candidate, core, pipeline));
+            best_score = score;
+        }
+    }
+    let (selected, core, pipeline) = best.ok_or(SeriesError::EmptyCandidateSelection)?;
+    let mut result = finish_options_result(values, core, &pipeline)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "selected period is bounded by the in-memory series length, far below 2^53"
+    )]
+    let selected_f = selected as f64;
+    result.selected = Some(selected_f);
+    Ok(result)
+}
+
+/// §10.12 AR with order auto-selection by `AIC`/`BIC` and
+/// transform/preprocessing. Validation order: series, horizon,
+/// criterion, explicit-order domain (no-search path only),
+/// transform, scale, deseasonalising period, aggregate QR budget,
+/// pipeline, then the search fits. Without a criterion the explicit
+/// `order` is used (`max_order` ignored); with one, orders
+/// `1..=min(max_order, feasible_max)` are scored by the
+/// `AutoReg`-exact criterion of [`ar_information_criterion`] over
+/// each order's conditional-OLS window (statsmodels convention),
+/// the first minimum wins, and `order` is ignored. The returned
+/// flat array appends the selected order. `seasonal_period` is
+/// consulted only when `deseasonalise` is true.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary options mirror the exported signature"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "single dispatch over the explicit-order and AIC/BIC-search paths; splitting would thread the shared pipeline state through helpers for no reuse"
+)]
+pub(crate) fn compute_ar_forecast_options(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    order: u32,
+    horizon: u32,
+    criterion: &str,
+    max_order: u32,
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+    seasonal_period: u32,
+) -> Result<ForecastResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    let options = parse_forecast_options(
+        criterion,
+        transform,
+        boxcox_lambda,
+        scale,
+        detrend,
+        deseasonalise,
+    )?;
+    let n = values.len();
+    let deseasonal_period = check_deseasonal_period(options.deseasonalise, seasonal_period, n)?;
+    match options.criterion {
+        ForecastCriterion::None => {
+            if order == 0 {
+                return Err(SeriesError::InvalidOrder { order });
+            }
+            let (p, observations, parameters) = check_ar_domain(order, n)?;
+            check_ar_work(
+                "ar_forecast_options_series",
+                observations,
+                parameters,
+                p,
+                horizon_usize,
+            )?;
+            let resolved = resolve_transform(values, options.transform)?;
+            let (preprocessed, pipeline) = build_pipeline(
+                values,
+                resolved,
+                options.detrend,
+                deseasonal_period,
+                options.scale,
+            )?;
+            let mut result = fit_ar_forecast(&preprocessed, p, horizon_usize)?;
+            result = finish_options_result(values, result, &pipeline)?;
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "selected order is bounded by the in-memory series length, far below 2^53"
+            )]
+            let selected_f = p as f64;
+            result.selected = Some(selected_f);
+            Ok(result)
+        }
+        ForecastCriterion::Aic | ForecastCriterion::Bic => {
+            if max_order == 0 {
+                return Err(SeriesError::InvalidMaxOrder { max_order });
+            }
+            // Feasible orders need n - p > p + 1, i.e. p <= (n - 2) / 2.
+            let feasible_max = n.saturating_sub(2) / 2;
+            let cap = usize::try_from(max_order)
+                .map_err(|_| SeriesError::ArithmeticOverflow)?
+                .min(feasible_max);
+            if cap == 0 {
+                return Err(SeriesError::InsufficientObservations {
+                    observations: n.saturating_sub(1),
+                    parameters: 2,
+                });
+            }
+            // Aggregate budget: every candidate charged as a full
+            // fit-plus-forecast, plus the lambda-estimate visits.
+            let mut total_work = estimation_work(options.transform, n);
+            for candidate in 1..=cap {
+                let observations = n - candidate;
+                let parameters = candidate + 1;
+                let entries = observations as u128 * parameters as u128;
+                if entries > MAX_DESIGN_ENTRIES as u128 {
+                    return Err(SeriesError::DesignTooLarge {
+                        entries,
+                        limit: MAX_DESIGN_ENTRIES,
+                    });
+                }
+                total_work += observations as u128 * parameters as u128 * parameters as u128
+                    + (observations as u128 + horizon_usize as u128) * candidate as u128;
+            }
+            checked_work("ar_forecast_options_series", total_work, MAX_QR_WORK)?;
+            let resolved = resolve_transform(values, options.transform)?;
+            let (preprocessed, pipeline) = build_pipeline(
+                values,
+                resolved,
+                options.detrend,
+                deseasonal_period,
+                options.scale,
+            )?;
+            let mut best_order = 1_usize;
+            let mut best_score = f64::INFINITY;
+            for candidate in 1..=cap {
+                let (_, _, ssr) = ar_least_squares(&preprocessed, candidate)?;
+                let score =
+                    ar_information_criterion(options.criterion, ssr, n - candidate, candidate);
+                if score < best_score {
+                    best_score = score;
+                    best_order = candidate;
+                }
+            }
+            let core = fit_ar_forecast(&preprocessed, best_order, horizon_usize)?;
+            let mut result = finish_options_result(values, core, &pipeline)?;
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "selected order is bounded by the in-memory series length, far below 2^53"
+            )]
+            let selected_f = best_order as f64;
+            result.selected = Some(selected_f);
+            Ok(result)
+        }
+    }
 }

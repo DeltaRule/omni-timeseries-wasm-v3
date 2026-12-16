@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 58), each executed against the currently loaded cleaned series
+// (all 63), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -1070,6 +1070,77 @@ export const SHOWCASE: ShowcaseEntry[] = [
       return {
         summary: `AR(${fittedOrder}) ${forecastSummary(flat)}`,
       };
+    },
+  },
+
+  {
+    name: "seasonal_naive_forecast_options_series",
+    family: "Forecasts",
+    blurb: "Seasonal-naive with BIC period search over the effective period, fitted on the 80% train slice (selected period appended).",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.seasonal_naive_forecast_options_series(slice.trainTimestamps, vals, effectivePeriod(ctx), slice.horizon, "BIC", [effectivePeriod(ctx)], "", Number.NaN, "", false, false),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: `${forecastSummary(flat)}; seasonal-naive period${periodNote(ctx)}` };
+    },
+  },
+  {
+    name: "simple_exponential_smoothing_forecast_options_series",
+    family: "Forecasts",
+    blurb: "SES with internal standard scaling fitted on the train slice (expanded multi-start search).",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.simple_exponential_smoothing_forecast_options_series(slice.trainTimestamps, vals, slice.horizon, "", Number.NaN, "standard", false, false, effectivePeriod(ctx)),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: forecastSummary(flat) };
+    },
+  },
+  {
+    name: "holt_forecast_options_series",
+    family: "Forecasts",
+    blurb: "Holt with damped trend (phi optimised in [0.8, 0.995]) on the train slice.",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.holt_forecast_options_series(slice.trainTimestamps, vals, slice.horizon, true, "", Number.NaN, "", false, false, effectivePeriod(ctx)),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: forecastSummary(flat) };
+    },
+  },
+  {
+    name: "holt_winters_forecast_options_series",
+    family: "Forecasts",
+    blurb: "Holt-Winters additive with damped trend on the train slice (selected period appended).",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.holt_winters_forecast_options_series(slice.trainTimestamps, vals, effectivePeriod(ctx), slice.horizon, "additive", true, "", [], "", Number.NaN, "", false, false),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: `${forecastSummary(flat)}; Holt-Winters period${periodNote(ctx)}` };
+    },
+  },
+  {
+    name: "ar_forecast_options_series",
+    family: "Forecasts",
+    blurb: "AR with AIC order search up to order 3 on the train slice (selected order appended).",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.ar_forecast_options_series(slice.trainTimestamps, vals, 1, slice.horizon, "AIC", 3, "", Number.NaN, "", false, false, effectivePeriod(ctx)),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: forecastSummary(flat) };
     },
   },
 

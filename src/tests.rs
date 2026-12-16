@@ -864,8 +864,42 @@ fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
             },
             "INVALID_TARGET_INDEX",
         ),
+        (
+            SeriesError::UnknownForecastCriterion("aic".to_owned()),
+            "UNKNOWN_FORECAST_CRITERION",
+        ),
+        (
+            SeriesError::UnknownForecastTransform("sqrt".to_owned()),
+            "UNKNOWN_FORECAST_TRANSFORM",
+        ),
+        (
+            SeriesError::UnknownForecastScale("robust".to_owned()),
+            "UNKNOWN_FORECAST_SCALE",
+        ),
+        (
+            SeriesError::InvalidBoxCoxLambda {
+                lambda: f64::INFINITY,
+            },
+            "INVALID_BOX_COX_LAMBDA",
+        ),
+        (
+            SeriesError::NonPositiveTransformValue { index: 3 },
+            "NON_POSITIVE_TRANSFORM_VALUE",
+        ),
+        (
+            SeriesError::EmptyCandidateSelection,
+            "EMPTY_CANDIDATE_SELECTION",
+        ),
+        (
+            SeriesError::DuplicatePeriodCandidate { period: 12 },
+            "DUPLICATE_PERIOD_CANDIDATE",
+        ),
+        (
+            SeriesError::InvalidMaxOrder { max_order: 0 },
+            "INVALID_MAX_ORDER",
+        ),
     ];
-    assert_eq!(cases.len(), 53, "one row per SeriesError variant");
+    assert_eq!(cases.len(), 61, "one row per SeriesError variant");
     let mut codes: Vec<&str> = cases.iter().map(|(_, code)| *code).collect();
     codes.sort_unstable();
     codes.dedup();
@@ -3182,6 +3216,708 @@ fn streaming_sse_matches_collecting_runners() {
 }
 
 #[test]
+fn forecast_options_parsers_are_explicit() {
+    assert_eq!(parse_forecast_criterion(""), Ok(ForecastCriterion::None));
+    assert_eq!(
+        parse_forecast_criterion(" none "),
+        Ok(ForecastCriterion::None)
+    );
+    assert_eq!(parse_forecast_criterion("AIC"), Ok(ForecastCriterion::Aic));
+    assert_eq!(parse_forecast_criterion("BIC"), Ok(ForecastCriterion::Bic));
+    assert_eq!(
+        parse_forecast_criterion("aic"),
+        Err(SeriesError::UnknownForecastCriterion("aic".to_owned()))
+    );
+    // Transform + lambda sentinel rules: NaN estimates, finite is
+    // caller-supplied, infinite is an error; lambda is ignored for
+    // the none/log spellings.
+    assert_eq!(
+        parse_forecast_transform("", 0.5),
+        Ok(ForecastTransform::None)
+    );
+    assert_eq!(
+        parse_forecast_transform("log", f64::NAN),
+        Ok(ForecastTransform::Log)
+    );
+    assert_eq!(
+        parse_forecast_transform("boxcox", f64::NAN),
+        Ok(ForecastTransform::BoxCox(None))
+    );
+    assert_eq!(
+        parse_forecast_transform("boxcox", 0.5),
+        Ok(ForecastTransform::BoxCox(Some(0.5)))
+    );
+    assert_eq!(
+        parse_forecast_transform("boxcox", f64::INFINITY),
+        Err(SeriesError::InvalidBoxCoxLambda {
+            lambda: f64::INFINITY
+        })
+    );
+    assert_eq!(
+        parse_forecast_transform("sqrt", 0.5),
+        Err(SeriesError::UnknownForecastTransform("sqrt".to_owned()))
+    );
+    assert_eq!(parse_forecast_scale(""), Ok(None));
+    assert_eq!(parse_forecast_scale("none"), Ok(None));
+    assert_eq!(
+        parse_forecast_scale("standard"),
+        Ok(Some(ScalerMethod::Standard))
+    );
+    assert_eq!(
+        parse_forecast_scale("minmax"),
+        Ok(Some(ScalerMethod::MinMax))
+    );
+    assert_eq!(
+        parse_forecast_scale("robust"),
+        Err(SeriesError::UnknownForecastScale("robust".to_owned()))
+    );
+}
+
+#[test]
+fn boxcox_roundtrip_and_lambda_estimate_match_scipy_mle() {
+    // Forward/inverse are exact inverses on the positive domain,
+    // including the lambda = 0 (log) case.
+    for lambda in [-1.5_f64, -0.2, 0.0, 0.5, 1.0, 2.0] {
+        for value in [0.5_f64, 1.0, 7.25, 300.0] {
+            let transformed = boxcox_value(value, lambda).unwrap();
+            let restored = boxcox_inverse_value(transformed, lambda).unwrap();
+            assert_close(restored, value, 1e-12, "boxcox roundtrip");
+        }
+    }
+    // No real inverse when lambda * y + 1 <= 0.
+    assert_eq!(
+        boxcox_inverse_value(-10.0, 1.0),
+        Err(SeriesError::NonFiniteResult)
+    );
+    // Deterministic lognormal-shaped series (10 * exp(z)): SciPy
+    // boxcox_normmax(method="mle") gives lambda = -0.1349632925273081.
+    let series = [
+        3.011942, 6.7032, 13.498588, 4.065697, 22.255409, 11.051709, 8.187308, 30.04166, 5.488116,
+        16.487213, 3.678794, 24.596031, 10.0, 7.408182, 20.137527, 4.49329, 36.692967, 6.065307,
+        12.214028, 3.328711,
+    ];
+    let estimated = estimate_boxcox_lambda(&series).unwrap();
+    assert_close(
+        estimated,
+        -0.134_963_292_527_308_1,
+        1e-6,
+        "estimated lambda",
+    );
+    assert_eq!(
+        estimate_boxcox_lambda(&[4.0, 4.0, 4.0]),
+        Err(SeriesError::ZeroVariance)
+    );
+}
+
+#[test]
+fn damped_recursions_match_streaming_objectives_and_damp_the_trend() {
+    // Fixed-phi damped Holt/HW streaming SSE equals the collecting
+    // runner's SSE (the §10.12 equivalence the optimiser relies on).
+    let values: Vec<f64> = (0..40)
+        .map(|i| 20.0 + (i as f64 * 0.37).sin() * 3.0 + (i % 5) as f64)
+        .collect();
+    let (initial_level, initial_trend) = holt_initial_state(&values).unwrap();
+    let (fitted, _, _) =
+        holt_run_damped(&values, 0.4, 0.2, 0.9, initial_level, initial_trend).unwrap();
+    assert_close(
+        holt_sse_damped(&values, 0.4, 0.2, 0.9, initial_level, initial_trend),
+        sse_of_fitted(&values[1..], &fitted[1..]),
+        1e-12,
+        "damped holt streaming sse",
+    );
+    // At phi = 1 the damped runners reproduce the legacy ones exactly.
+    assert_eq!(
+        holt_run_damped(&values, 0.4, 0.2, 1.0, initial_level, initial_trend).unwrap(),
+        holt_run(&values, 0.4, 0.2, initial_level, initial_trend).unwrap()
+    );
+    let initial = holt_winters_initial_state(&values, 5, SeasonalModel::Additive).unwrap();
+    let (fitted, _, _, _) = holt_winters_run_damped(
+        &values,
+        5,
+        SeasonalModel::Additive,
+        0.3,
+        0.1,
+        0.2,
+        0.85,
+        &initial,
+    )
+    .unwrap();
+    let mut scratch: Vec<f64> = Vec::new();
+    assert_close(
+        holt_winters_sse_damped(
+            &values,
+            5,
+            SeasonalModel::Additive,
+            0.3,
+            0.1,
+            0.2,
+            0.85,
+            &initial,
+            &mut scratch,
+        ),
+        sse_of_fitted(&values, &fitted),
+        1e-12,
+        "damped hw streaming sse",
+    );
+    // Damped sums: phi = 1 gives h; phi < 1 is increasing and concave.
+    assert_eq!(damped_trend_sums(1.0, 4), vec![1.0, 2.0, 3.0, 4.0]);
+    let sums = damped_trend_sums(0.9, 4);
+    assert_close(
+        sums[3],
+        0.9 + 0.81 + 0.729 + 0.6561,
+        1e-12,
+        "damped sum h=4",
+    );
+    // On a perfect linear series the damped Holt option forecasts
+    // strictly below the undamped extrapolation at long horizons
+    // and carries the phi parameter (in bounds).
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let linear: Vec<f64> = (0..24).map(|i| 10.0 + 2.0 * i as f64).collect();
+    let undamped = compute_holt_forecast_options(
+        &timestamps,
+        &linear,
+        12,
+        false,
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    let damped = compute_holt_forecast_options(
+        &timestamps,
+        &linear,
+        12,
+        true,
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(undamped.parameters.len(), 2);
+    assert_eq!(damped.parameters.len(), 3);
+    assert!((0.8..=0.995).contains(&damped.parameters[2]));
+    assert!(damped.forecasts[11] < undamped.forecasts[11]);
+    assert!(damped.forecasts[11] > linear[23]);
+}
+
+#[test]
+fn ar_options_selects_order_matching_autoreg_search() {
+    // AR(2) plus seeded noise (numpy default_rng(7) construction):
+    // statsmodels AutoReg AIC and BIC both select order 2 over
+    // 1..=8 (interior minimum: AIC 51.58 at p=2 vs 52.47 at p=5;
+    // BIC 59.82 at p=2 vs 63.28 at p=3) — the exact-selection claim
+    // the harness recomputes.
+    let values = [
+        1.0,
+        2.0,
+        6.04034485785511,
+        8.37200466499567,
+        9.1684487369645,
+        8.92825432762765,
+        8.9817232861372,
+        9.59122881661094,
+        9.27154674267283,
+        8.84408555579027,
+        9.06891002345906,
+        9.2799704307378,
+        9.27091749525085,
+        8.79746242110787,
+        8.82879359197748,
+        9.25891118689059,
+        8.73635361391501,
+        8.61767342860177,
+        8.08779390062215,
+        7.99122227737107,
+        7.83521310388752,
+        8.39280715094862,
+        8.40918313711467,
+        8.8967321517718,
+        9.18811715661128,
+        9.13272659383296,
+        8.08917544220205,
+        8.16376400274454,
+        8.67294056321023,
+        9.07544098796235,
+        8.57251924456893,
+        8.54080191379409,
+        8.44402389729098,
+        8.45208135388492,
+        9.22981042275113,
+        9.0248330873218,
+        8.99692187345927,
+        9.39539298654431,
+        9.09410444911888,
+        8.97234408791347,
+        9.0513004065595,
+        9.11833697231531,
+        8.62998844841376,
+        8.79186376296161,
+        9.5403368906663,
+        8.86141201147462,
+        9.16165726057429,
+        9.24554868981198,
+        8.92488161008193,
+        9.73619657314132,
+        9.88902108351233,
+        9.00855005433121,
+        8.86353625866235,
+        9.18301370094892,
+        9.13671267585835,
+        9.3731095547417,
+        9.25039159129483,
+        9.39889574955469,
+        9.84203816352703,
+        9.26943787667799,
+    ];
+    let timestamps: Vec<i64> = (0..60).map(|i| i * 1_000).collect();
+    let aic = compute_ar_forecast_options(
+        &timestamps,
+        &values,
+        1,
+        3,
+        "AIC",
+        8,
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(aic.selected, Some(2.0));
+    assert_eq!(aic.into_flat().len(), 3 + 4);
+    let bic = compute_ar_forecast_options(
+        &timestamps,
+        &values,
+        1,
+        3,
+        "BIC",
+        8,
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(bic.selected, Some(2.0));
+    // Explicit-order path (no criterion) returns the caller's order
+    // and ignores max_order (even 0).
+    let explicit = compute_ar_forecast_options(
+        &timestamps,
+        &values,
+        3,
+        3,
+        "",
+        0,
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(explicit.selected, Some(3.0));
+    let explicit_legacy = compute_ar_forecast(&timestamps, &values, 3, 3).unwrap();
+    assert_eq!(explicit.forecasts, explicit_legacy.forecasts);
+}
+
+#[test]
+fn period_options_select_the_true_period() {
+    // Period-4 pattern with a linear trend (24 observations):
+    // Holt-Winters AIC over [2, 4, 8] and seasonal-naive BIC over
+    // [2, 4, 8] both select 4.
+    let pattern = [10.0, 14.0, 12.0, 9.0];
+    let values: Vec<f64> = (0..24).map(|i| pattern[i % 4] + 0.5 * i as f64).collect();
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let hw = compute_holt_winters_forecast_options(
+        &timestamps,
+        &values,
+        4,
+        4,
+        "additive",
+        false,
+        "AIC",
+        &[2, 4, 8],
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(hw.selected, Some(4.0));
+    assert_eq!(hw.into_flat().len(), 4 + 4);
+    let naive = compute_seasonal_naive_forecast_options(
+        &timestamps,
+        &values,
+        4,
+        4,
+        "BIC",
+        &[2, 4, 8],
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(naive.selected, Some(4.0));
+    // A single candidate is its own selection.
+    let single = compute_seasonal_naive_forecast_options(
+        &timestamps,
+        &values,
+        4,
+        2,
+        "AIC",
+        &[4],
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(single.selected, Some(4.0));
+}
+
+#[test]
+fn transform_and_preprocessing_options_roundtrip_to_raw_scale() {
+    let timestamps: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+    // Pure exponential: log SES forecasts stay positive and grow.
+    let exponential: Vec<f64> = (0..12).map(|i| (0.2 * i as f64).exp()).collect();
+    let logged = compute_simple_exponential_smoothing_forecast_options(
+        &timestamps,
+        &exponential,
+        3,
+        "log",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert!(logged.forecasts.iter().all(|&value| value > 1.0));
+    assert!(logged.forecasts[0] > exponential[11] * 0.9);
+    // Box-Cox with caller lambda = 0.5 (sqrt-family) also inverts.
+    let sqrted = compute_simple_exponential_smoothing_forecast_options(
+        &timestamps,
+        &exponential,
+        3,
+        "boxcox",
+        0.5,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert!(sqrted
+        .forecasts
+        .iter()
+        .all(|&value| value.is_finite() && value > 0.0));
+    // Detrending a perfect line: SES on the residuals (~0) plus the
+    // extrapolated trend reproduces the line exactly.
+    let linear: Vec<f64> = (0..12).map(|i| 3.0 + 2.0 * i as f64).collect();
+    let detrended = compute_simple_exponential_smoothing_forecast_options(
+        &timestamps,
+        &linear,
+        3,
+        "",
+        f64::NAN,
+        "",
+        true,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_close_slice(
+        &detrended.forecasts,
+        &[27.0, 29.0, 31.0],
+        1e-9,
+        "detrended SES",
+    );
+    // Scaling (standardised) Holt on the same line: inverse scaling
+    // restores the raw-scale extrapolation.
+    let scaled = compute_holt_forecast_options(
+        &timestamps,
+        &linear,
+        3,
+        false,
+        "",
+        f64::NAN,
+        "standard",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_close_slice(&scaled.forecasts, &[27.0, 29.0, 31.0], 1e-6, "scaled Holt");
+    // Deseasonalising a pure period-4 pattern leaves a constant:
+    // SES + re-seasonalisation repeats the pattern.
+    let repeating: Vec<f64> = (0..12).map(|i| [5.0, 9.0, 7.0, 3.0][i % 4]).collect();
+    let deseasonalised = compute_simple_exponential_smoothing_forecast_options(
+        &timestamps,
+        &repeating,
+        4,
+        "",
+        f64::NAN,
+        "",
+        false,
+        true,
+        4,
+    )
+    .unwrap();
+    assert_close_slice(
+        &deseasonalised.forecasts,
+        &[5.0, 9.0, 7.0, 3.0],
+        1e-9,
+        "deseasonalised SES",
+    );
+}
+
+#[test]
+fn forecast_options_reject_invalid_option_combinations() {
+    let timestamps: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=12).map(f64::from).collect();
+    // Unknown criterion / transform / scale spellings.
+    assert_eq!(
+        compute_ar_forecast_options(
+            &timestamps,
+            &values,
+            1,
+            2,
+            "aic",
+            4,
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+            0
+        ),
+        Err(SeriesError::UnknownForecastCriterion("aic".to_owned()))
+    );
+    assert_eq!(
+        compute_holt_forecast_options(
+            &timestamps,
+            &values,
+            2,
+            false,
+            "sqrt",
+            f64::NAN,
+            "",
+            false,
+            false,
+            0
+        ),
+        Err(SeriesError::UnknownForecastTransform("sqrt".to_owned()))
+    );
+    assert_eq!(
+        compute_holt_forecast_options(
+            &timestamps,
+            &values,
+            2,
+            false,
+            "",
+            f64::NAN,
+            "robust",
+            false,
+            false,
+            0
+        ),
+        Err(SeriesError::UnknownForecastScale("robust".to_owned()))
+    );
+    // Infinite Box-Cox lambda.
+    assert_eq!(
+        compute_simple_exponential_smoothing_forecast_options(
+            &timestamps,
+            &values,
+            2,
+            "boxcox",
+            f64::INFINITY,
+            "",
+            false,
+            false,
+            0
+        ),
+        Err(SeriesError::InvalidBoxCoxLambda {
+            lambda: f64::INFINITY
+        })
+    );
+    // Non-positive value under a transform (index reported).
+    let mut with_zero = values.clone();
+    with_zero[2] = 0.0;
+    assert_eq!(
+        compute_simple_exponential_smoothing_forecast_options(
+            &timestamps,
+            &with_zero,
+            2,
+            "log",
+            f64::NAN,
+            "",
+            false,
+            false,
+            0
+        ),
+        Err(SeriesError::NonPositiveTransformValue { index: 2 })
+    );
+    // Empty and duplicate period candidates under a criterion.
+    assert_eq!(
+        compute_holt_winters_forecast_options(
+            &timestamps,
+            &values,
+            4,
+            2,
+            "additive",
+            false,
+            "AIC",
+            &[],
+            "",
+            f64::NAN,
+            "",
+            false,
+            false
+        ),
+        Err(SeriesError::EmptyCandidateSelection)
+    );
+    assert_eq!(
+        compute_holt_winters_forecast_options(
+            &timestamps,
+            &values,
+            4,
+            2,
+            "additive",
+            false,
+            "AIC",
+            &[4, 4],
+            "",
+            f64::NAN,
+            "",
+            false,
+            false
+        ),
+        Err(SeriesError::DuplicatePeriodCandidate { period: 4 })
+    );
+    // Out-of-domain HW candidate (fewer than two cycles).
+    assert_eq!(
+        compute_holt_winters_forecast_options(
+            &timestamps,
+            &values,
+            4,
+            2,
+            "additive",
+            false,
+            "BIC",
+            &[8],
+            "",
+            f64::NAN,
+            "",
+            false,
+            false
+        ),
+        Err(SeriesError::InvalidPeriod {
+            period: 8,
+            observations: 12
+        })
+    );
+    // AR search with max_order 0; explicit order 0 without a search.
+    assert_eq!(
+        compute_ar_forecast_options(
+            &timestamps,
+            &values,
+            1,
+            2,
+            "BIC",
+            0,
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+            0
+        ),
+        Err(SeriesError::InvalidMaxOrder { max_order: 0 })
+    );
+    assert_eq!(
+        compute_ar_forecast_options(
+            &timestamps,
+            &values,
+            0,
+            2,
+            "",
+            4,
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+            0
+        ),
+        Err(SeriesError::InvalidOrder { order: 0 })
+    );
+    // Deseasonalising without a usable period (SES path).
+    assert_eq!(
+        compute_simple_exponential_smoothing_forecast_options(
+            &timestamps,
+            &values,
+            2,
+            "",
+            f64::NAN,
+            "",
+            false,
+            true,
+            0
+        ),
+        Err(SeriesError::InvalidPeriod {
+            period: 0,
+            observations: 12
+        })
+    );
+    // Standard scaling of a constant (post-detrend) series.
+    assert_eq!(
+        compute_holt_forecast_options(
+            &timestamps,
+            &[7.0; 12],
+            2,
+            false,
+            "",
+            f64::NAN,
+            "standard",
+            false,
+            false,
+            0
+        ),
+        Err(SeriesError::ZeroVariance)
+    );
+    // Estimated Box-Cox on a constant series is unidentified.
+    assert_eq!(
+        compute_simple_exponential_smoothing_forecast_options(
+            &timestamps,
+            &[7.0; 12],
+            2,
+            "boxcox",
+            f64::NAN,
+            "",
+            false,
+            false,
+            0
+        ),
+        Err(SeriesError::ZeroVariance)
+    );
+}
+
+#[test]
 fn mt19937_matches_numpy_random_state42_gauss() {
     // numpy.random.RandomState(42).standard_normal(...) literals:
     // the jitter sequence scikit-learn draws for MI at seed 42.
@@ -4193,6 +4929,93 @@ fn exported_wrappers_delegate_on_valid_native_inputs() {
     assert_eq!(&holt_winters[..2], &[9.0, 10.0]);
     let ar = ar_forecast_series(&timestamps, &values, 1, 2).unwrap();
     assert_eq!(&ar[..2], &[9.0, 10.0]);
+    // §10.12 options wrappers delegate the same way (selected
+    // order/period appended for the discrete-choice models).
+    let naive_options = seasonal_naive_forecast_options_series(
+        &timestamps,
+        &values,
+        2,
+        2,
+        "BIC",
+        &[2],
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(&naive_options[..2], &[7.0, 8.0]);
+    assert_eq!(naive_options.len(), 2 + 4);
+    assert_eq!(naive_options[5], 2.0);
+    let ses_options = simple_exponential_smoothing_forecast_options_series(
+        &timestamps,
+        &values,
+        2,
+        "log",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(ses_options.len(), 2 + 3);
+    assert!(ses_options.iter().all(|value| value.is_finite()));
+    let holt_options = holt_forecast_options_series(
+        &timestamps,
+        &values,
+        2,
+        true,
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(holt_options.len(), 2 + 3);
+    assert!(holt_options[0] > 8.0 && holt_options[0] < 9.0);
+    let hw_options = holt_winters_forecast_options_series(
+        &timestamps,
+        &values,
+        2,
+        2,
+        "additive",
+        true,
+        "",
+        &[],
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(hw_options.len(), 2 + 4);
+    assert_eq!(hw_options[5], 2.0);
+    // Explicit-order path here: an AIC search on this perfect line
+    // hits singular higher-order designs (collinear lags), whose
+    // error path constructs a `JsValue` and cannot run natively;
+    // the search itself is covered at the compute layer above.
+    let ar_options = ar_forecast_options_series(
+        &timestamps,
+        &values,
+        1,
+        2,
+        "",
+        0,
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(ar_options.len(), 2 + 4);
+    assert_eq!(ar_options[5], 1.0);
     // §10.11 expanded-feature wrappers delegate the same way.
     let lag_lead = lag_lead_features_series(&timestamps, &values, &[2, 1], &[1]).unwrap();
     assert_eq!(lag_lead.len(), 15);
