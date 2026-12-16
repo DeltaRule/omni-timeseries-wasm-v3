@@ -115,6 +115,13 @@ impl ArimaSpec {
 }
 
 /// Core CSS fit result before the flat boundary layout is assembled.
+///
+/// `mae`/`rmse`/`mape` are placeholders (`0.0`) until
+/// [`with_arima_training_metrics`] fills them over the retained
+/// `fitted` window: the AIC/BIC search must score every candidate
+/// before any candidate's raw-scale metrics are computed (§10.12
+/// precedent), so a zero actual inside a losing candidate's own
+/// metric window cannot abort the search before scoring.
 #[derive(Debug)]
 struct ArimaFit {
     forecasts: Vec<f64>,
@@ -124,6 +131,8 @@ struct ArimaFit {
     sse: f64,
     nobs: usize,
     params: usize,
+    fitted: Vec<f64>,
+    fitted_start_index: usize,
     mae: f64,
     rmse: f64,
     mape: f64,
@@ -520,8 +529,12 @@ fn arima_domain(spec: ArimaSpec, n: usize) -> Result<(usize, usize, usize), Seri
 
 /// Fit one ARIMA spec by CSS (see the module docs / §10.13) and
 /// produce forecasts, one-step fitted values on the raw scale, and
-/// optional prediction intervals. Callers have validated the series,
-/// horizon, exog shapes, seasonal-period domain, and work budget.
+/// optional prediction intervals. The training metrics stay
+/// placeholders here (see [`ArimaFit`]); callers fill them via
+/// [`with_arima_training_metrics`] once the fit is the one being
+/// returned (explicit path, or the search winner). Callers have
+/// validated the series, horizon, exog shapes, seasonal-period
+/// domain, and work budget.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors the flat boundary inputs (series, exog pair, spec, horizon, window/interval options) by design"
@@ -740,11 +753,10 @@ fn fit_arima(
     } else {
         (None, None)
     };
-    let actual_window = values
-        .get(fitted_start_index..)
-        .ok_or(SeriesError::ArithmeticOverflow)?;
-    let (mae, rmse, mean_abs_pct_error) =
-        compute_training_metrics(actual_window, &fitted, fitted_start_index)?;
+    // Metrics are deferred (placeholders above): only the fit a
+    // caller actually returns is scored, by
+    // `with_arima_training_metrics`, so a search's losing candidates
+    // never error on their own metric windows.
     Ok(ArimaFit {
         forecasts,
         residuals,
@@ -753,10 +765,31 @@ fn fit_arima(
         sse,
         nobs,
         params: dim + g + 1,
-        mae,
-        rmse,
-        mape: mean_abs_pct_error,
+        fitted,
+        fitted_start_index,
+        mae: 0.0,
+        rmse: 0.0,
+        mape: 0.0,
     })
+}
+
+/// Fill a core CSS fit's training metrics on `values` over its
+/// retained fitted window (the §10.12 `with_training_metrics`
+/// precedent). Explicit fits score immediately; search candidates
+/// score only after selection, so only the winner's metrics can
+/// error (a zero actual in the winner's window errors
+/// `ZeroActualValue` exactly as the winner's explicit fit would,
+/// preserving the winner-equals-explicit-fit invariant).
+fn with_arima_training_metrics(values: &[f64], mut fit: ArimaFit) -> Result<ArimaFit, SeriesError> {
+    let actual_window = values
+        .get(fit.fitted_start_index..)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let (mae, rmse, mape) =
+        compute_training_metrics(actual_window, &fit.fitted, fit.fitted_start_index)?;
+    fit.mae = mae;
+    fit.rmse = rmse;
+    fit.mape = mape;
+    Ok(fit)
 }
 
 /// Gaussian AIC/BIC from a CSS SSE over its scored window
@@ -886,14 +919,17 @@ pub(crate) fn compute_arima_forecast(
             arima_fit_work(spec, m, t0, g, horizon_usize),
             MAX_ARIMA_FIT_VISITS,
         )?;
-        let fit = fit_arima(
+        let fit = with_arima_training_metrics(
             values,
-            exog,
-            future_exog,
-            k_exog,
-            spec,
-            horizon_usize,
-            alpha,
+            fit_arima(
+                values,
+                exog,
+                future_exog,
+                k_exog,
+                spec,
+                horizon_usize,
+                alpha,
+            )?,
         )?;
         return arima_flat(fit, spec);
     }
@@ -927,7 +963,12 @@ pub(crate) fn compute_arima_forecast(
     // then recomputed over the common window t >= t0_common (the
     // largest candidate degree) so SSEs are comparable. The winner
     // is the retained own-window fit, exactly the explicit-order
-    // fit at the selected orders (the §10.12 precedent).
+    // fit at the selected orders (the §10.12 precedent). Candidate
+    // fits carry placeholder metrics: training metrics are computed
+    // only for the winner below, so a zero actual inside a losing
+    // candidate's own (shorter) metric window — e.g. the (0,0) fit
+    // when the zero sits before t0_common — cannot abort the search
+    // before every candidate has been scored.
     let mut candidates: Vec<(ArimaSpec, usize)> = Vec::new();
     for pp in 0..=p_cap {
         for qq in 0..=p_cap {
@@ -1004,6 +1045,9 @@ pub(crate) fn compute_arima_forecast(
         }
     }
     let (spec, fit, _) = best.ok_or(SeriesError::NonFiniteResult)?;
+    // Only the winner's metrics can error now: a zero actual in the
+    // winner's own window errors exactly as its explicit fit would.
+    let fit = with_arima_training_metrics(values, fit)?;
     arima_flat(fit, spec)
 }
 
@@ -1188,21 +1232,22 @@ pub(crate) fn compute_ar_direct_forecast(
     let k_exog = validate_exog_matrix(exog, n, n_exog)?;
     validate_future_exog(future_exog, horizon_usize, n_exog)?;
     let p = usize::try_from(order).map_err(|_| SeriesError::ArithmeticOverflow)?;
-    // Parameter count in u128 first (wasm32 `u32::MAX` orders must
-    // report the domain error below, not overflow).
+    // Parameter count and worst-case row count in u128 first: on
+    // wasm32 `horizon + p` overflows `usize` for `u32::MAX` orders,
+    // and that must report the domain error below (as native and as
+    // `compute_ar_exog_forecast` do), never `ArithmeticOverflow`.
     let params_wide = 1_u128 + p as u128 + k_exog as u128;
     // Worst (largest-h) rows: t = horizon + p - 1 .. n.
-    let first_target = horizon_usize
-        .checked_add(p)
-        .and_then(|value| value.checked_sub(1))
-        .ok_or(SeriesError::ArithmeticOverflow)?;
-    let rows_min = n.saturating_sub(first_target);
-    if (rows_min as u128) <= params_wide {
+    let first_target_wide = horizon_usize as u128 + p as u128 - 1;
+    let rows_min_wide = (n as u128).saturating_sub(first_target_wide);
+    if rows_min_wide <= params_wide {
         return Err(SeriesError::InsufficientObservations {
-            observations: rows_min,
+            observations: usize::try_from(rows_min_wide).unwrap_or(usize::MAX),
             parameters: usize::try_from(params_wide).unwrap_or(usize::MAX),
         });
     }
+    // Passing the check implies `horizon + p - 1 < n`, so the
+    // per-step `h + p - 1` indices below cannot overflow.
     let params = usize::try_from(params_wide).map_err(|_| SeriesError::ArithmeticOverflow)?;
     // Work budgets before any design is allocated.
     let mut total_work = 0_u128;

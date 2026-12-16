@@ -2416,7 +2416,9 @@ forecast step needs its future exog row (`future_exog`, flat
 row-major `horizon x n_exog`, a shape error when missing/wrong:
 `InvalidFutureExogShape`; the training matrix reuses the §10.9
 `InvalidExogShape`/`NonFiniteValue` rules via the shared
-validation plumbing). A seasonal term (`P`, `D`, or `Q` nonzero)
+`validate_exog_matrix` helper, which the §10.9 ADF export also
+calls — its only callers are ADF and the three §10.13 forecast
+exports). A seasonal term (`P`, `D`, or `Q` nonzero)
 requires `s >= 2` (`InvalidSeasonalArimaPeriod`); `s` is ignored
 when no seasonal term is present (explicit path) or, in a search,
 when `s < 2` (seasonal search is then off). Differencing that
@@ -2486,7 +2488,15 @@ largest candidate expanded degree) with
 a candidate with no finite optimum (or a perfect fit) is skipped,
 and if none survive the call errors `NonFiniteResult`. The
 winner is the retained own-window fit (its forecasts are exactly
-the explicit fit's at the selected orders), and the reported
+the explicit fit's at the selected orders). Training metrics are
+computed only for that winner, after selection (the §10.12
+deferred-metrics precedent): a zero raw actual inside a losing
+candidate's own metric window — between `total_lag` and
+`total_lag + t0_common`, where the shorter-window candidates
+include it but the common window excludes it — does not abort
+the search, while a zero actual in the winner's own window still
+errors `ZeroActualValue`, exactly as the winner's explicit fit
+would. The reported
 `aic`/`bic` are that winner's own-window CSS criteria — not
 numerically comparable to statsmodels' Kalman-likelihood
 AIC/BIC (different observation count and estimator), which is
@@ -2559,8 +2569,11 @@ training/future exog shape + finiteness, differencing/order
 domain (`u64`-checked before any lag allocation, so `u32::MAX`
 orders report domain errors even on wasm32), work budget, fit.
 AR-exog/direct: series, horizon, `alpha`, order `>= 1`, exog
-shapes, rows-vs-parameters domain (parameter counts formed in
-`u128` first, for the same wasm32 reason), entry/work budgets,
+shapes, rows-vs-parameters domain (parameter counts — and, for
+direct, the worst-case row count `n - (horizon + order - 1)` —
+formed in `u128` first, for the same wasm32 reason, so a
+`u32::MAX` direct order reports `InsufficientObservations` rather
+than overflowing `horizon + order`), entry/work budgets,
 fit. Diagnostics: series, `max_lag >= 1`, `model_df < max_lag`,
 lag domain, work budget, computation (constant residuals last).
 
@@ -2612,7 +2625,10 @@ exact formulas: global tolerance against `acf`/`acorr_ljungbox`
 `SARIMAX` on a constructed ARMA(1,1), the seasonal integration,
 exact `AutoReg`/direct-OLS values on literal series, interval
 ordering/widening, the search winner equalling its explicit fit,
-the Ljung-Box values against statsmodels on literal residuals,
+a search whose losing candidates' metric windows contain a zero
+actual before the common window (deferred winner metrics; a zero
+in the common window still errors), the direct `u32::MAX`-order
+domain error on both targets, the Ljung-Box values against statsmodels on literal residuals,
 the chi-square survival values behind the p-value, every
 validation error above, and the new error codes.
 

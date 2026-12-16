@@ -667,7 +667,10 @@ pub(crate) fn parse_forecast_scale(scale: &str) -> Result<Option<ScalerMethod>, 
 /// [`validate_future_exog`] with the horizon as the row count): wrong
 /// entry counts are `InvalidExogShape`/`InvalidFutureExogShape`, and
 /// non-finite entries are `NonFiniteValue` at the flat index, exactly
-/// as the ADF export has always reported them.
+/// as the ADF export has always reported them. Its only callers are
+/// the ADF export and the three §10.13 forecast exports
+/// (`arima_forecast_series`, `ar_exog_forecast_series`,
+/// `ar_direct_forecast_series`).
 pub(crate) fn validate_exog_matrix(
     entries: &[f64],
     rows: usize,

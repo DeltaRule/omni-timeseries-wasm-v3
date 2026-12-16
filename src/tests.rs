@@ -8592,6 +8592,175 @@ fn arima_search_winner_equals_explicit_fit_at_selected_orders() {
 }
 
 #[test]
+fn arima_search_defers_candidate_metrics_until_winner_selected() {
+    // Regression (§10.13 review): the search used to score every
+    // candidate's raw-scale metrics inside its fit, so the first
+    // (0,0) candidate aborted the whole AIC search with
+    // `ZeroActualValue` when a zero actual sat in its window but
+    // before the common scoring window. Metrics are now deferred
+    // until the winner is selected; only the winner's metrics can
+    // error, preserving winner-equals-explicit-fit.
+    let n = 60;
+    let innovations = arima_test_innovations(n);
+    let mut values = vec![0.0_f64; n];
+    values[0] = 2.0;
+    values[1] = 3.0;
+    for t in 2..n {
+        values[t] = 1.0 + 0.5 * values[t - 1] - 0.25 * values[t - 2] + 0.1 * innovations[t];
+    }
+    // Zero at index 1: between total_lag (0, at d = D = 0) and
+    // total_lag + t0_common (2, at max_order = 2). The (0,0) and
+    // degree-1 explicit fits include it in their metric windows and
+    // error; every degree-2 fit (and the common window) excludes it.
+    values[1] = 0.0;
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    for (p, q) in [(0_u32, 0_u32), (1, 0), (1, 1)] {
+        assert_eq!(
+            compute_arima_forecast(
+                &timestamps,
+                &values,
+                p,
+                0,
+                q,
+                0,
+                0,
+                0,
+                0,
+                3,
+                "",
+                0,
+                &[],
+                &[],
+                0,
+                0.0,
+            ),
+            Err(SeriesError::ZeroActualValue { index: 1 }),
+            "explicit ({p},{q}) window includes the zero"
+        );
+    }
+    for (p, q) in [(2_u32, 0_u32), (2, 1), (0, 2)] {
+        assert!(
+            compute_arima_forecast(
+                &timestamps,
+                &values,
+                p,
+                0,
+                q,
+                0,
+                0,
+                0,
+                0,
+                3,
+                "",
+                0,
+                &[],
+                &[],
+                0,
+                0.0,
+            )
+            .is_ok(),
+            "explicit ({p},{q}) window excludes the zero"
+        );
+    }
+    let searched = compute_arima_forecast(
+        &timestamps,
+        &values,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        3,
+        "AIC",
+        2,
+        &[],
+        &[],
+        0,
+        0.0,
+    )
+    .unwrap();
+    let selected = &searched[searched.len() - 4..];
+    // The winner's own degree reaches the common window, so its
+    // deferred metrics exclude the zero and it equals its explicit
+    // fit exactly.
+    assert!(
+        selected[0] >= 2.0 || selected[1] >= 2.0,
+        "winner should reach t0_common: {selected:?}"
+    );
+    let explicit = compute_arima_forecast(
+        &timestamps,
+        &values,
+        selected[0] as u32,
+        0,
+        selected[1] as u32,
+        0,
+        0,
+        0,
+        0,
+        3,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(searched, explicit);
+    // A zero inside the common window (hence every candidate's and
+    // the winner's metric window) still errors the search with the
+    // winner's `ZeroActualValue` — deferred, not skipped.
+    values[1] = 3.0;
+    values[30] = 0.0;
+    assert_eq!(
+        compute_arima_forecast(
+            &timestamps,
+            &values,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            3,
+            "AIC",
+            2,
+            &[],
+            &[],
+            0,
+            0.0,
+        ),
+        Err(SeriesError::ZeroActualValue { index: 30 })
+    );
+}
+
+#[test]
+fn ar_direct_max_order_reports_insufficient_observations() {
+    // Regression (§10.13 review): `horizon + order` overflowed
+    // `usize` on wasm32 for `u32::MAX` orders, reporting
+    // `ArithmeticOverflow` instead of the documented domain error.
+    // The worst-case row count is formed in `u128`, so both targets
+    // report `InsufficientObservations` (the `parameters` count is
+    // clamped to `usize::MAX` where `1 + u32::MAX` does not fit).
+    let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=14).map(f64::from).collect();
+    let parameters = usize::try_from(1_u128 + u128::from(u32::MAX)).unwrap_or(usize::MAX);
+    for horizon in [1_u32, 3] {
+        assert_eq!(
+            compute_ar_direct_forecast(&timestamps, &values, u32::MAX, horizon, &[], 0, &[], 0.0,),
+            Err(SeriesError::InsufficientObservations {
+                observations: 0,
+                parameters,
+            }),
+            "horizon {horizon}"
+        );
+    }
+}
+
+#[test]
 fn residual_diagnostics_matches_statsmodels_ljungbox() {
     // statsmodels acf(adjusted=False) + acorr_ljungbox(lags=5,
     // model_df=2): rho = [-0.5388428, 0.17689656, -0.13344761,

@@ -1500,4 +1500,16 @@ fn arima_family_errors_carry_stable_codes_in_wasm() {
         differencing.starts_with("[INVALID_DIFFERENCING_ORDER] "),
         "{differencing}"
     );
+    // Regression (§10.13 review): on wasm32 `horizon + order`
+    // overflowed `usize` for order = u32::MAX and surfaced as
+    // ArithmeticOverflow; the exact domain code must be
+    // INSUFFICIENT_OBSERVATIONS on this target too.
+    let direct = ar_direct_forecast_series(&timestamps, &values, u32::MAX, 1, &[], 0, &[], 0.0)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        direct.starts_with("[INSUFFICIENT_OBSERVATIONS] "),
+        "unexpected direct oversized-order error: {direct}"
+    );
 }

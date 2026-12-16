@@ -19,8 +19,8 @@ use crate::validation::{
     checked_work, finite_checked, finite_sum, max_value, mean_from_sum, min_value,
     parse_adf_autolag, parse_adf_regression, parse_confint_alpha, parse_extrapolate_trend,
     parse_kpss_lags_mode, parse_kpss_regression, parse_pacf_method, parse_seasonal_model,
-    validate_series, AdfAutolag, AdfRegression, ExtrapolateTrend, KpssLagsMode, KpssRegression,
-    PacfMethod, SeasonalModel,
+    validate_exog_matrix, validate_series, AdfAutolag, AdfRegression, ExtrapolateTrend,
+    KpssLagsMode, KpssRegression, PacfMethod, SeasonalModel,
 };
 
 /// Descriptive statistics computed internally; never exposed as a struct.
@@ -1255,25 +1255,11 @@ pub(crate) fn compute_augmented_dickey_fuller_options(
     let regression = parse_adf_regression(regression)?;
     let autolag = parse_adf_autolag(autolag)?;
     let n = values.len();
-    let n_exog = usize::try_from(n_exog).map_err(|_| SeriesError::ArithmeticOverflow)?;
-    let n_exog_u32 = u32::try_from(n_exog).unwrap_or(u32::MAX);
-    let expected_entries = n.checked_mul(n_exog).ok_or(SeriesError::InvalidExogShape {
-        entries: exog.len(),
-        observations: n,
-        n_exog: n_exog_u32,
-    })?;
-    if exog.len() != expected_entries {
-        return Err(SeriesError::InvalidExogShape {
-            entries: exog.len(),
-            observations: n,
-            n_exog: n_exog_u32,
-        });
-    }
-    for (index, entry) in exog.iter().enumerate() {
-        if !entry.is_finite() {
-            return Err(SeriesError::NonFiniteValue { index });
-        }
-    }
+    // Shared shape/finiteness validation (§10.13 plumbing): wrong
+    // entry counts are `InvalidExogShape`, non-finite entries
+    // `NonFiniteValue` at the flat index — identical to the checks
+    // this export previously spelled out inline.
+    let n_exog = validate_exog_matrix(exog, n, n_exog)?;
     let ntrend = regression.deterministic_count();
     // statsmodels domain, generalised by the exog column count:
     // search/explicit lag <= nobs // 2 - (ntrend + nexog) - 1 (signed).
