@@ -28,6 +28,7 @@ import {
   runErrorChecks,
   runFeatureSelection,
   runForecast,
+  sesOneStepFitted,
   splitSeries,
 } from "./demo.js";
 
@@ -545,6 +546,63 @@ test("runForecast returns a one-step SES fitted path for SES and null for other 
   assert.equal(holt.fitted, null);
 });
 
+test("sesOneStepFitted matches the hand-computed recursion at alpha = 0.5 for [2, 4, 3]", () => {
+  const fit = sesOneStepFitted([2, 4, 3]);
+  assert.ok(Math.abs(fit.alpha - 0.5) < 0.1, `alpha ${fit.alpha}`);
+  assert.equal(fit.values[0], 2);
+  assert.ok(Math.abs(fit.values[1] - 2) < 1e-10);
+  assert.ok(Math.abs(fit.values[2] - 3) < 1e-1);
+  assert.ok(Math.abs(fit.level - 3) < 1e-1);
+});
+
+test("sesOneStepFitted drives alpha to ~1 on a perfect ramp, so fitted lags one step", () => {
+  const fit = sesOneStepFitted([1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.ok(fit.alpha > 0.95, `alpha ${fit.alpha}`);
+  assert.ok(Math.abs(fit.values[7] - 7) < 1e-1);
+  assert.ok(Math.abs(fit.level - 8) < 1e-1);
+});
+
+test("sesOneStepFitted fits a constant series as that constant at any alpha", () => {
+  const fit = sesOneStepFitted([7, 7, 7, 7]);
+  assert.deepEqual(fit.values, [7, 7, 7, 7]);
+  assert.equal(fit.level, 7);
+});
+
+test("sesOneStepFitted minimises the same SSE the WASM optimiser minimises", () => {
+  const values = [10, 12, 11, 14, 13, 15, 14, 16, 15, 18];
+  const sseAt = (alpha) => {
+    let level = values[0];
+    let total = 0;
+    values.forEach((value, t) => {
+      if (t > 0) total += (value - level) ** 2;
+      level += alpha * (value - level);
+    });
+    return total;
+  };
+  const fit = sesOneStepFitted(values);
+  for (const candidate of [0.1, 0.5, 0.9]) {
+    assert.ok(
+      sseAt(fit.alpha) <= sseAt(candidate) + 1e-9,
+      `alpha ${fit.alpha} must beat ${candidate}`,
+    );
+  }
+  // The returned level is the recursion's final state.
+  const last = values[values.length - 1];
+  const fittedLast = fit.values[fit.values.length - 1];
+  assert.ok(
+    Math.abs(fit.level - (fittedLast + fit.alpha * (last - fittedLast))) < 1e-10,
+  );
+});
+
+test("sesOneStepFitted rejects short and non-finite inputs explicitly", () => {
+  assert.throws(() => sesOneStepFitted([]), /at least 2 samples/);
+  assert.throws(() => sesOneStepFitted([5]), /at least 2 samples/);
+  assert.throws(
+    () => sesOneStepFitted([5, Number.NaN, 7]),
+    /non-finite value at index 1/,
+  );
+});
+
 test("extractErrorCode parses the [<CODE>] prefix and tolerates its absence", () => {
   assert.equal(
     extractErrorCode("[EMPTY_INPUT] empty input: at least one sample is required"),
@@ -674,6 +732,17 @@ test("buildLineChartSvg rejects non-finite values and forecasts by input name", 
   );
 });
 
+/** SVG points attribute of the first polyline with the given class. */
+function polylinePoints(svg, className) {
+  const match = svg.match(
+    new RegExp(`<polyline class="${className}" points="([^"]*)"/>`),
+  );
+  assert.ok(match, `chart is missing polyline ${className}`);
+  return match[1]
+    .split(" ")
+    .map((pair) => pair.split(",").map(Number));
+}
+
 test("buildLineChartSvg draws the SES fitted smoothed path when provided", () => {
   const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
   const svg = buildLineChartSvg({
@@ -681,10 +750,12 @@ test("buildLineChartSvg draws the SES fitted smoothed path when provided", () =>
     values,
     forecasts: [35, 40],
     trainCount: 1,
-    fitted: [10],
+    fitted: { values: [10], level: 30 },
   });
   assert.match(svg, /class="chart-fitted"/);
   assert.match(svg, /SES fitted/);
+  // "dashed" still describes the forecast line for every model.
+  assert.match(svg, /dashed 2-month constant-level forecast/);
   // Without a fitted path (non-SES models) the smoothed line is absent.
   const plain = buildLineChartSvg({
     timestamps,
@@ -693,6 +764,25 @@ test("buildLineChartSvg draws the SES fitted smoothed path when provided", () =>
     trainCount: 1,
   });
   assert.doesNotMatch(plain, /class="chart-fitted"/);
+  assert.match(plain, /dashed 2-month forecast/);
+  assert.doesNotMatch(plain, /constant-level/);
+});
+
+test("buildLineChartSvg anchors the SES forecast at the final level so it is flat", () => {
+  const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
+  const svg = buildLineChartSvg({
+    timestamps,
+    values,
+    forecasts: [30, 30],
+    trainCount: 1,
+    // The pre-update fitted value (10) differs from the final level (30):
+    // anchoring at the former would slope the first dashed segment.
+    fitted: { values: [10], level: 30 },
+  });
+  const forecast = polylinePoints(svg, "chart-forecast");
+  assert.equal(forecast.length, 3);
+  const ys = new Set(forecast.map(([, y]) => y));
+  assert.equal(ys.size, 1, `forecast y values must be constant: ${[...ys]}`);
 });
 
 test("buildLineChartSvg rejects mismatched or non-finite fitted values", () => {
@@ -704,7 +794,7 @@ test("buildLineChartSvg rejects mismatched or non-finite fitted values", () => {
         values,
         forecasts: [35, 40],
         trainCount: 1,
-        fitted: [10, 20],
+        fitted: { values: [10, 20], level: 30 },
       }),
     /chart inputs disagree: 2 fitted values but train count 1/,
   );
@@ -715,9 +805,20 @@ test("buildLineChartSvg rejects mismatched or non-finite fitted values", () => {
         values,
         forecasts: [35, 40],
         trainCount: 1,
-        fitted: [Number.NaN],
+        fitted: { values: [Number.NaN], level: 30 },
       }),
     /non-finite value in fitted at index 0/,
+  );
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps,
+        values,
+        forecasts: [35, 40],
+        trainCount: 1,
+        fitted: { values: [10], level: Number.POSITIVE_INFINITY },
+      }),
+    /non-finite final level/,
   );
 });
 

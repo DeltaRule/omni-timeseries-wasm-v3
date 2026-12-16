@@ -605,11 +605,15 @@ function escapeXml(text) {
  * (dashed) differ by pattern as well as colour, and the train/test split is
  * a labelled dotted line, so the chart never relies on colour alone.
  *
- * When `fitted` is provided (one value per training sample), the chart also
- * draws the model's one-step fitted (smoothed) path over the training slice.
- * This is used for SES: its multi-step forecast is the constant final level
- * by definition, so the varying smoothed path is what makes the exponential
- * smoothing visible (otherwise the chart would show only a flat line).
+ * When `fitted` is provided (`{ values, level }`: one fitted value per
+ * training sample plus the final level), the chart also draws the model's
+ * one-step fitted (smoothed) path over the training slice. This is used for
+ * SES: its multi-step forecast is the constant final level by definition,
+ * so the varying smoothed path is what makes the exponential smoothing
+ * visible (otherwise the chart would show only a flat line). The dashed
+ * forecast is anchored at `level` (the state after the last training
+ * observation), not at the pre-update fitted value, so the whole dashed
+ * segment is flat.
  *
  * Non-finite timestamps, values, forecasts, or fitted values are rejected
  * with an error naming the offending input and index, instead of being
@@ -624,9 +628,9 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount, f
       `chart inputs disagree: ${timestamps.length} timestamps, ${n} values, ${forecasts.length} forecasts, train count ${trainCount}`,
     );
   }
-  if (hasFitted && fitted.length !== trainCount) {
+  if (hasFitted && fitted.values.length !== trainCount) {
     throw new Error(
-      `chart inputs disagree: ${fitted.length} fitted values but train count ${trainCount}`,
+      `chart inputs disagree: ${fitted.values.length} fitted values but train count ${trainCount}`,
     );
   }
   for (let i = 0; i < timestamps.length; i += 1) {
@@ -654,13 +658,19 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount, f
     }
   }
   if (hasFitted) {
-    for (let i = 0; i < fitted.length; i += 1) {
-      if (!Number.isFinite(fitted[i])) {
+    for (let i = 0; i < fitted.values.length; i += 1) {
+      if (!Number.isFinite(fitted.values[i])) {
         throw new Error(
           `chart fitted values must be finite: non-finite value in fitted at index ${i}: ` +
-            `fitted[${i}] is not finite (${fitted[i]})`,
+            `fitted.values[${i}] is not finite (${fitted.values[i]})`,
         );
       }
+    }
+    if (!Number.isFinite(fitted.level)) {
+      throw new Error(
+        `chart fitted values must be finite: non-finite final level: ` +
+          `fitted.level is not finite (${fitted.level})`,
+      );
     }
   }
   const width = 720;
@@ -670,7 +680,11 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount, f
   const plotH = height - pad.top - pad.bottom;
   let min = Infinity;
   let max = -Infinity;
-  for (const value of [...values, ...forecasts, ...(hasFitted ? fitted : [])]) {
+  for (const value of [
+    ...values,
+    ...forecasts,
+    ...(hasFitted ? [...fitted.values, fitted.level] : []),
+  ]) {
     min = Math.min(min, value);
     max = Math.max(max, value);
   }
@@ -683,14 +697,16 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount, f
     pairs.map(([index, value]) => `${x(index).toFixed(1)},${y(value).toFixed(1)}`).join(" ");
 
   const actualPoints = points(Array.from(values, (value, i) => [i, value]));
-  // For SES the fitted path already ends at the final training level; connect
-  // the constant forecast from that level. Otherwise anchor at the last actual.
-  const forecastAnchor = hasFitted ? fitted[trainCount - 1] : values[trainCount - 1];
+  // The fitted path holds the level *before* each training observation, so its
+  // last point predates the final update. Anchor the constant forecast at the
+  // post-update level instead: the dashed segment is then flat end to end.
+  // Without a fitted path, anchor at the last actual value as before.
+  const forecastAnchor = hasFitted ? fitted.level : values[trainCount - 1];
   const forecastPairs = [[trainCount - 1, forecastAnchor]];
   forecasts.forEach((value, i) => forecastPairs.push([trainCount + i, value]));
   const forecastPoints = points(forecastPairs);
   const fittedPoints = hasFitted
-    ? points(Array.from(fitted, (value, i) => [i, value]))
+    ? points(Array.from(fitted.values, (value, i) => [i, value]))
     : "";
   const splitX = (x(trainCount - 1) + x(trainCount)) / 2;
 
@@ -710,13 +726,16 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount, f
     );
   }
   const firstTestYear = formatMonth(timestamps[trainCount]).slice(0, 4);
+  // Keep the dash description for every model (the forecast line is always
+  // dashed); SES additionally gets the dotted fitted path described.
+  const forecastAdjective = hasFitted ? "constant-level " : "";
   const fittedLabel = hasFitted
-    ? " The dotted line over the training slice is the one-step SES fitted (smoothed-level) path; the dashed segment is its constant final-level forecast."
+    ? ", plus a dotted one-step SES fitted (smoothed-level) path over the training slice"
     : "";
 
   return (
     `<svg viewBox="0 0 ${width} ${height}" role="img" ` +
-    `aria-label="Line chart of monthly AirPassengers values from ${formatMonth(timestamps[0])} to ${formatMonth(timestamps[n - 1])}, with a ${horizon}-month forecast fitted on the first ${trainCount} months and drawn over the held-out months from ${firstTestYear}.${fittedLabel}">` +
+    `aria-label="Line chart of monthly AirPassengers values from ${formatMonth(timestamps[0])} to ${formatMonth(timestamps[n - 1])}, with a dashed ${horizon}-month ${forecastAdjective}forecast fitted on the first ${trainCount} months and drawn over the held-out months from ${firstTestYear}${fittedLabel}">` +
     `<title>AirPassengers: actual values and held-out forecast</title>` +
     yTicks.join("") +
     xTicks.join("") +
@@ -874,9 +893,9 @@ async function initBrowser() {
         values,
         forecasts: forecast.forecasts,
         trainCount: TRAIN_COUNT,
-        fitted: sesFitted ? sesFitted.values : null,
+        fitted: sesFitted,
       });
-      const caption = document.querySelector(".chart-figure figcaption");
+      const caption = document.getElementById("chart-caption");
       if (caption) {
         caption.textContent = sesFitted
           ? "Solid line: observed values. Dotted line (training slice): the one-step SES fitted (smoothed-level) path at the SSE-optimal alpha. Dashed line: the constant multi-step SES forecast (final level), fitted on the first 120 months (1949–1958) only and drawn over the held-out final 24 months (1959–1960). The vertical dotted line marks the train/test split. The chart is inline SVG drawn by this page, not a chart library."

@@ -507,6 +507,28 @@ function assertInteractionPaths(getById) {
   controls.dispatch("submit");
   assert.equal(status.textContent, READY_STATUS);
   assert.equal(getById("run-error").hidden, true);
+
+  // SES: the multi-step forecast is the constant final level, so the
+  // chart must also draw the varying one-step fitted path, and the model
+  // name + caption + aria-label must describe both lines.
+  getById("prediction-model").value = "ses";
+  controls.dispatch("submit");
+  assert.equal(status.textContent, READY_STATUS);
+  const sesName = getById("forecast-model-name").textContent;
+  assert.match(sesName, /^Simple exponential smoothing:/);
+  assert.match(sesName, /one-step SES fitted/);
+  assert.match(sesName, /α ≈ /);
+  const sesChart = getById("chart").innerHTML;
+  assert.match(sesChart, /class="chart-fitted"/);
+  assert.match(sesChart, /dotted one-step SES fitted/);
+  assert.match(
+    getById("chart-caption").textContent,
+    /^Solid line: observed values\. Dotted line \(training slice\): the one-step SES fitted/,
+  );
+  getById("prediction-model").value = "holt-winters-additive";
+  controls.dispatch("submit");
+  assert.equal(status.textContent, READY_STATUS);
+  assert.equal(getById("run-error").hidden, true);
 }
 
 const STUB_SCENARIOS = [
