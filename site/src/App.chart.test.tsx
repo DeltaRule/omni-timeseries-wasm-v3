@@ -5,11 +5,14 @@ import {
   CalendarSineToggle,
   PipelineStepsList,
   SectionCard,
+  buildForecastChartSeries,
   lagRangeLabel,
   lagSectionLabel,
   resultsPlaceholderMessage,
   toChartSeries,
 } from "./App";
+import { formatDateMs, timestampsNeedTimeLabels } from "./lib/format";
+import type { ForecastOutcome } from "./lib/pipeline";
 
 describe("lag range labels (App ACF/PACF descriptions)", () => {
   it("derives the range from the returned array length, not a fixed 0…20", () => {
@@ -186,5 +189,127 @@ describe("toChartSeries (App main/seasonal/downsample charts)", () => {
     expect(chartSeries.data[0]?.index).toBe(100);
     expect(chartSeries.data[chartSeries.data.length - 1]?.index).toBe(2099);
     expect(chartSeries.data.length).toBeLessThanOrEqual(900);
+  });
+});
+
+describe("buildForecastChartSeries (main chart forecast segments)", () => {
+  const outcomeOf = (
+    overrides: Partial<ForecastOutcome> & Pick<ForecastOutcome, "forecasts" | "trainCount">,
+  ): ForecastOutcome => ({
+    model: "holt",
+    label: "Holt linear trend",
+    futureForecasts: [],
+    futureRefitOnAllSamples: true,
+    sesFitted: null,
+    trainMetrics: { mae: 1, rmse: 1, mape: 1 },
+    testMetrics: null,
+    horizon: overrides.forecasts.length,
+    order: null,
+    zeroActualShift: null,
+    ...overrides,
+  });
+
+  it("draws the held-out forecast to the last observed sample and a future segment beyond it", () => {
+    // Regression: the chart forecast used to stop at
+    // trainCount + min(testLength, 48) — mid-series on a 1000-sample
+    // upload — and never extended past the final observed sample.
+    const n = 1000;
+    const step = 86_400_000n;
+    const start = 1_705_276_800_000n;
+    const values = Array.from({ length: n }, (_, i) => 100 + i);
+    const timestamps = Array.from({ length: n }, (_, i) => start + BigInt(i) * step);
+    const outcome = outcomeOf({
+      forecasts: Array.from({ length: 200 }, (_, i) => 900 + i),
+      futureForecasts: Array.from({ length: 200 }, (_, i) => 1200 + i),
+      trainCount: 800,
+    });
+    const series = buildForecastChartSeries(outcome, values, timestamps, " (auto-selected best)");
+    expect(series).toHaveLength(2);
+    const heldOut = series[0];
+    const future = series[1];
+    expect(heldOut?.name).toContain("held-out forecast");
+    expect(heldOut?.name).toContain("(auto-selected best)");
+    // Anchored at the last training sample, reaching index n-1.
+    expect(heldOut?.data[0]?.index).toBe(799);
+    expect(heldOut?.data[heldOut.data.length - 1]?.index).toBe(999);
+    expect(heldOut?.data.length).toBeLessThanOrEqual(900);
+    // Future segment anchors at the last observed sample and runs
+    // 200 steps past the end, labelled by extrapolated dates.
+    expect(future?.name).toContain("future forecast beyond series");
+    expect(future?.name).toContain("refit on all samples");
+    expect(future?.data[0]?.index).toBe(999);
+    expect(future?.data[0]?.value).toBe(values[999]);
+    const lastFuture = future?.data[future.data.length - 1];
+    expect(lastFuture?.index).toBe(1199);
+    const extended = [
+      ...timestamps,
+      ...Array.from({ length: 200 }, (_, i) => start + BigInt(1000 + i) * step),
+    ];
+    expect(lastFuture?.label).toBe(
+      formatDateMs(
+        start + 1199n * step,
+        timestampsNeedTimeLabels(extended),
+      ),
+    );
+    expect(lastFuture?.label).not.toBe("1199");
+  });
+
+  it("labels a training-origin future fallback as such", () => {
+    const values = [10, 11, 12, 13, 14];
+    const timestamps = values.map((_, i) => BigInt(i) * 1000n);
+    const outcome = outcomeOf({
+      forecasts: [14],
+      futureForecasts: [15],
+      futureRefitOnAllSamples: false,
+      trainCount: 4,
+    });
+    const series = buildForecastChartSeries(outcome, values, timestamps);
+    expect(series[1]?.name).toContain("training-origin extension");
+    expect(series[1]?.name).toContain("full-series refit unavailable");
+    expect(series[1]?.data[series[1].data.length - 1]?.index).toBe(5);
+  });
+
+  it("SES draws its varying one-step fitted path, then the constant level tail", () => {
+    // Regression: SES appeared as a bare straight line because only
+    // its (by-definition constant) multi-step forecasts were drawn.
+    // The fitted segment must follow the training data; only the
+    // held-out/future tail is flat, at the final level.
+    const n = 20;
+    const trainCount = 16;
+    const values = Array.from({ length: n }, (_, i) => 100 + i * 2 + (i % 3) * 5);
+    const timestamps = Array.from({ length: n }, (_, i) => BigInt(i) * 1000n);
+    const fitted = Array.from({ length: trainCount }, (_, i) => 90 + i * 1.7);
+    const outcome = outcomeOf({
+      model: "ses",
+      label: "Simple exponential smoothing",
+      forecasts: [55, 55, 55, 55],
+      futureForecasts: [55, 55],
+      sesFitted: { alpha: 0.42, values: fitted, level: 55 },
+      trainCount,
+    });
+    const series = buildForecastChartSeries(outcome, values, timestamps);
+    expect(series).toHaveLength(2);
+    const combined = series[0];
+    expect(combined?.name).toContain("one-step fitted & held-out forecast");
+    expect(combined?.data).toHaveLength(n);
+    expect(combined?.data[0]?.index).toBe(0);
+    expect(combined?.data[5]?.value).toBeCloseTo(fitted[5] as number, 10);
+    expect(combined?.data[combined.data.length - 1]?.index).toBe(n - 1);
+    // Fitted part varies; held-out tail is the constant level.
+    expect(new Set(combined?.data.slice(0, trainCount).map((p) => p.value)).size).toBeGreaterThan(1);
+    expect(combined?.data.slice(trainCount).every((p) => p.value === 55)).toBe(true);
+    const future = series[1];
+    expect(future?.data[0]?.index).toBe(n - 1);
+    expect(future?.data[future.data.length - 1]?.index).toBe(n + 1);
+    expect(future?.data.slice(1).every((p) => p.value === 55)).toBe(true);
+  });
+
+  it("omits the future segment for a legacy outcome without future forecasts", () => {
+    const values = [10, 11, 12, 13, 14];
+    const timestamps = values.map((_, i) => BigInt(i) * 1000n);
+    const outcome = outcomeOf({ forecasts: [14], trainCount: 4 });
+    const series = buildForecastChartSeries(outcome, values, timestamps);
+    expect(series).toHaveLength(1);
+    expect(series[0]?.data[series[0].data.length - 1]?.index).toBe(4);
   });
 });

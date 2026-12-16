@@ -1588,7 +1588,7 @@ def test_auto_mode_runs_nan_removal_then_features_then_prediction():
         "reports analyse as error naming ADF when descriptive ok but ADF fails",
         "headline resolvers are mode-exclusive",
         "buildPipelineSteps faithfulness",
-        "runs descriptive/ADF/period-estimate/pearson/HW-additive once across auto+bundle",
+        "runs descriptive/ADF/period-estimate/pearson once and HW-additive as auto's train+refit pair across auto+bundle",
     ]:
         assert marker in auto_test, marker
     app_test = (SITE / "src" / "App.chart.test.tsx").read_text()

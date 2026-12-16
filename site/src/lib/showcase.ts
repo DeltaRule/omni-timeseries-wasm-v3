@@ -853,7 +853,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
   {
     name: "simple_exponential_smoothing_forecast_series",
     family: "Forecasts",
-    blurb: "SES 12-step forecast fitted on the 80% train slice.",
+    blurb: "SES 12-step forecast fitted on the 80% train slice (constant final level by definition; the varying one-step fitted path is drawn on the main chart when SES is the selected model).",
     run: (ctx) => {
       const slice = forecastSlice(ctx);
       const flat = callForecastWithZeroActualShift(

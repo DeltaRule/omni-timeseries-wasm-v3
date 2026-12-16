@@ -452,7 +452,45 @@ export function computeMetrics(
 export interface ForecastOutcome {
   model: ForecastModelKey;
   label: string;
+  /**
+   * Held-out forecasts from the training-slice fit: step `i` predicts
+   * sample `trainCount + i`, so `forecasts.length === horizon` and the
+   * last entry predicts the final observed sample (the forecast is
+   * drawn all the way to the end of the given series — see
+   * `runForecastModel`). Steps beyond the end of the series are in
+   * `futureForecasts`, never appended here, so scoring `forecasts`
+   * against the held-out tail stays an exact length match.
+   */
   forecasts: number[];
+  /**
+   * Forecasts for steps *beyond* the last observed sample, predicted
+   * at indices `n .. n + futureForecasts.length - 1`. Produced by
+   * refitting the same model specification on all `n` samples (see
+   * `futureRefitOnAllSamples`); at least one step whenever the
+   * held-out fit ran.
+   */
+  futureForecasts: number[];
+  /**
+   * True when `futureForecasts` came from a refit on all samples;
+   * false when that refit could not run on the full series (e.g. a
+   * work budget the longer series busts, or a non-positive tail
+   * value for Holt-Winters multiplicative) and the future segment
+   * fell back to the tail of the training-origin forecast, so a
+   * beyond-the-end segment is still shown and labelled as such.
+   */
+  futureRefitOnAllSamples: boolean;
+  /**
+   * SES only: the one-step-ahead fitted (smoothed-level) path over
+   * the training slice at the SSE-optimal `alpha` (see
+   * `sesOneStepFitted`), plus that final `level`. This is the part
+   * of SES that varies; SES *multi-step* forecasts are constant by
+   * definition (every step equals the final level — statsmodels
+   * parity, `docs/api-reference.md`), so a straight multi-step SES
+   * line is correct behaviour, not a broken forecast. Null for
+   * every other model (their fitted paths are not exposed by the
+   * flat WASM layout and are never fabricated here).
+   */
+  sesFitted: { alpha: number; values: number[]; level: number } | null;
   /**
    * Training MAE/RMSE from the WASM flat result. `mape` is null when a
    * zero actual in the fitted window makes the WASM training MAPE
@@ -461,6 +499,7 @@ export interface ForecastOutcome {
    */
   trainMetrics: { mae: number; rmse: number; mape: number | null };
   testMetrics: { mae: number; rmse: number; mape: number | null } | null;
+  /** Held-out horizon: number of tail samples scored (`n - trainCount`). */
   horizon: number;
   trainCount: number;
   /** AR order actually fitted (after any singular-design fallback), else null. */
@@ -869,6 +908,169 @@ export function forecastTrainCount(n: number): number {
   return Math.max(1, Math.floor(n * 0.8));
 }
 
+/**
+ * Cap on the beyond-the-end future segment (observation steps).
+ * Bounds WASM forecast-loop work and chart/table size on very long
+ * series while leaving a clearly visible extension on ordinary ones.
+ */
+export const MAX_FUTURE_FORECAST_STEPS = 500;
+
+/**
+ * Number of forecast steps drawn *beyond* the last observed sample:
+ * the same 20% proportion as the held-out tail
+ * (`ceil(n / 5)`, at least 1 so a forecast always extends past the
+ * end of the given series, at most `MAX_FUTURE_FORECAST_STEPS`).
+ * Regression: the held-out horizon used to be capped at 48 steps on
+ * top of an 80% training slice, so on any series with more than 240
+ * samples the drawn forecast stopped well before the end of the
+ * series it was supposed to predict, and on every series it stopped
+ * exactly at — never beyond — the last observation.
+ */
+export function futureForecastHorizon(n: number): number {
+  const steps = Math.ceil(n / 5);
+  if (!Number.isFinite(steps) || steps < 1) {
+    return 1;
+  }
+  return Math.min(MAX_FUTURE_FORECAST_STEPS, steps);
+}
+
+/**
+ * Timestamps for the `futureCount` observation steps beyond the last
+ * observed timestamp, at the median observed gap (falling back to
+ * the last observed gap, then 1ms, when the median is 0). These are
+ * axis positions for the beyond-the-end forecast segment only: the
+ * model steps are observation steps, and on an irregular axis the
+ * extrapolated positions are the median-gap grid, labelled as such
+ * wherever they are drawn.
+ */
+export function extrapolatedFutureTimestamps(
+  timestamps: readonly bigint[],
+  futureCount: number,
+): bigint[] {
+  if (futureCount <= 0 || timestamps.length === 0) {
+    return [];
+  }
+  const last = timestamps[timestamps.length - 1] as bigint;
+  const median = medianGapMs(timestamps);
+  const lastGap =
+    timestamps.length >= 2
+      ? last - (timestamps[timestamps.length - 2] as bigint)
+      : 0n;
+  const step = median > 0n ? median : lastGap > 0n ? lastGap : 1n;
+  return Array.from({ length: futureCount }, (_, i) => last + BigInt(i + 1) * step);
+}
+
+/**
+ * One-step-ahead SES fitted path at the SSE-optimal smoothing
+ * parameter, under exactly the Rust export's recursion
+ * (`src/forecast.rs` `ses_core`/`ses_sse`): the level before the
+ * first observation is `y_0`, the fitted value at `t` is the level
+ * before `t`, and the level then moves `alpha` of the way to `y_t`;
+ * SSE is over `t = 1..n-1`. The flat WASM layout returns only
+ * `[forecasts, mae, rmse, mape]` — there is no fitted-values slot —
+ * so the page computes this path itself, with a deterministic
+ * coarse-grid + golden-section search over the same 1-D SSE
+ * objective the WASM optimiser minimises. Returns the fitted values
+ * (`fitted[t]` for every `t`, including `t = 0`), the `alpha` used,
+ * and the final `level` (the constant multi-step forecast).
+ *
+ * This exists because a multi-step SES forecast is constant by
+ * definition: drawn alone it reads as a broken straight line, when
+ * in fact the model's varying output is this smoothed one-step
+ * path. Plotting the two together (and labelling the flat segment
+ * as the level) is the fix, not altering SES mathematics.
+ */
+export function sesOneStepFitted(values: readonly number[]): {
+  alpha: number;
+  values: number[];
+  level: number;
+} {
+  const n = values.length;
+  if (n < 2) {
+    throw new Error(
+      `SES fitted path needs at least 2 samples (got ${n})`,
+    );
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (!Number.isFinite(values[i] as number)) {
+      throw new Error(`non-finite value at index ${i} cannot be SES-fitted`);
+    }
+  }
+  const sseAt = (alpha: number): number => {
+    let level = values[0] as number;
+    let total = 0;
+    for (let t = 0; t < n; t += 1) {
+      const value = values[t] as number;
+      if (t > 0) {
+        const error = value - level;
+        total += error * error;
+        if (!Number.isFinite(total)) {
+          return Number.POSITIVE_INFINITY;
+        }
+      }
+      level += alpha * (value - level);
+    }
+    return total;
+  };
+  // Coarse grid over [0, 1] (first minimum wins ties: a constant
+  // series has SSE 0 at every alpha and any alpha fits it), then a
+  // golden-section refinement inside the winning grid cell.
+  let bestAlpha = 0;
+  let bestSse = Number.POSITIVE_INFINITY;
+  for (let k = 0; k <= 100; k += 1) {
+    const alpha = k / 100;
+    const sse = sseAt(alpha);
+    if (sse < bestSse) {
+      bestSse = sse;
+      bestAlpha = alpha;
+    }
+  }
+  let lo = Math.max(0, bestAlpha - 0.01);
+  let hi = Math.min(1, bestAlpha + 0.01);
+  const invPhi = (Math.sqrt(5) - 1) / 2;
+  let c = hi - invPhi * (hi - lo);
+  let d = lo + invPhi * (hi - lo);
+  let fc = sseAt(c);
+  let fd = sseAt(d);
+  for (let iter = 0; iter < 60 && hi > lo; iter += 1) {
+    if (fc < fd) {
+      hi = d;
+      d = c;
+      fd = fc;
+      c = hi - invPhi * (hi - lo);
+      fc = sseAt(c);
+    } else {
+      lo = c;
+      c = d;
+      fc = fd;
+      d = lo + invPhi * (hi - lo);
+      fd = sseAt(d);
+    }
+  }
+  const alpha = (lo + hi) / 2;
+  // Keep the refined alpha only when it actually beats the grid
+  // winner (a boundary optimum, e.g. alpha -> 1 on a ramp, refines
+  // to the bracket edge either way; this guard keeps a flat or
+  // degenerate bracket from drifting to a worse value).
+  if (!(sseAt(alpha) <= bestSse)) {
+    // Fall through with the grid winner.
+    const fittedFallback: number[] = [];
+    let level = values[0] as number;
+    for (let t = 0; t < n; t += 1) {
+      fittedFallback.push(level);
+      level += bestAlpha * ((values[t] as number) - level);
+    }
+    return { alpha: bestAlpha, values: fittedFallback, level };
+  }
+  const fitted: number[] = [];
+  let level = values[0] as number;
+  for (let t = 0; t < n; t += 1) {
+    fitted.push(level);
+    level += alpha * ((values[t] as number) - level);
+  }
+  return { alpha, values: fitted, level };
+}
+
 /** Preferred ADF lag length (regression "c") when the sample allows it. */
 export const ADF_PREFERRED_LAG = 4;
 
@@ -1061,7 +1263,36 @@ export function arForecastWithFallback(
   throw new Error("AR order search exhausted");
 }
 
-/** Fit one forecast model on the training slice only and score it. */
+/**
+ * Fit one forecast model on the training slice, score it on the
+ * *whole* held-out tail, and extend the prediction past the end of
+ * the series.
+ *
+ * Held-out segment: one training-slice fit forecasting
+ * `testLength` steps — every held-out sample, with no cap. (The old
+ * `min(testLength, 48)` cap stopped the drawn forecast mid-series
+ * on any upload with more than 240 samples.)
+ *
+ * Future segment: the same model specification refitted on *all*
+ * samples (the seasonal `period`, and for AR the order the training
+ * fit settled on, are kept; smoothing parameters/coefficients are
+ * re-estimated by the export on the full series), forecasting
+ * `futureForecastHorizon(n)` steps beyond the last observed sample.
+ * If that refit cannot run on the full series — a work budget the
+ * longer slice busts, a non-positive tail value for Holt-Winters
+ * multiplicative, … — the future segment falls back to the tail of
+ * the training-origin forecast (the training fit is therefore asked
+ * for `testLength + futureSteps` steps in one call) and
+ * `futureRefitOnAllSamples` says so. The held-out segment and its
+ * score are identical either way: held-out values never enter the
+ * scoring fit, and the refit starts only after scoring is defined.
+ *
+ * SES additionally carries its one-step fitted path over the
+ * training slice (`sesFitted`, see `sesOneStepFitted`): the
+ * multi-step SES segment is the constant final level by definition,
+ * and the fitted path is the varying part a straight-line-only
+ * chart was missing.
+ */
 export function runForecastModel(
   wasm: TimeSeriesWasm,
   model: ForecastModelKey,
@@ -1076,33 +1307,41 @@ export function runForecastModel(
       `dataset has ${values.length} samples; the 80/20 time split needs at least 5 (got train ${trainCount}, test ${testLength})`,
     );
   }
-  const horizon = Math.min(testLength, 48);
+  const horizon = testLength;
+  const futureSteps = futureForecastHorizon(values.length);
   const trainTimestamps = timestamps.slice(0, trainCount);
   const trainValues = values.slice(0, trainCount);
   let fittedOrder: number | null = null;
-  const fit = (vals: Float64Array): Float64Array => {
+  const makeFit = (
+    fitTimestamps: BigInt64Array,
+    fitHorizon: number,
+    arMaxOrder: number,
+    recordOrder: boolean,
+  ) => (vals: Float64Array): Float64Array => {
     switch (model) {
       case "holt-winters-additive":
-        return wasm.holt_winters_forecast_series(trainTimestamps, vals, period, horizon, "additive");
+        return wasm.holt_winters_forecast_series(fitTimestamps, vals, period, fitHorizon, "additive");
       case "holt-winters-multiplicative":
-        return wasm.holt_winters_forecast_series(trainTimestamps, vals, period, horizon, "multiplicative");
+        return wasm.holt_winters_forecast_series(fitTimestamps, vals, period, fitHorizon, "multiplicative");
       case "seasonal-naive":
-        return wasm.seasonal_naive_forecast_series(trainTimestamps, vals, period, horizon);
+        return wasm.seasonal_naive_forecast_series(fitTimestamps, vals, period, fitHorizon);
       case "ar": {
         const fitted = arForecastWithFallback(
           wasm,
-          trainTimestamps,
+          fitTimestamps,
           vals,
-          arOrderForTrainCount(trainCount),
-          horizon,
+          arMaxOrder,
+          fitHorizon,
         );
-        fittedOrder = fitted.order;
+        if (recordOrder) {
+          fittedOrder = fitted.order;
+        }
         return fitted.raw;
       }
       case "ses":
-        return wasm.simple_exponential_smoothing_forecast_series(trainTimestamps, vals, horizon);
+        return wasm.simple_exponential_smoothing_forecast_series(fitTimestamps, vals, fitHorizon);
       case "holt":
-        return wasm.holt_forecast_series(trainTimestamps, vals, horizon);
+        return wasm.holt_forecast_series(fitTimestamps, vals, fitHorizon);
       default:
         throw new Error(`unknown forecast model "${String(model)}"`);
     }
@@ -1111,18 +1350,49 @@ export function runForecastModel(
   // ([ZERO_ACTUAL_VALUE], MAPE undefined) — recover additive-capable
   // models via the exact constant-shift retry; multiplicative keeps
   // its [NON_POSITIVE_VALUE] error (see the helper's documentation).
-  const flat = callForecastWithZeroActualShift(fit, trainValues, horizon);
-  const testValues = [...values.slice(trainCount, trainCount + horizon)];
+  const trainFit = makeFit(
+    trainTimestamps,
+    horizon + futureSteps,
+    arOrderForTrainCount(trainCount),
+    true,
+  );
+  const flat = callForecastWithZeroActualShift(trainFit, trainValues, horizon + futureSteps);
+  const forecasts = flat.forecasts.slice(0, horizon);
+  const trainOriginFuture = flat.forecasts.slice(horizon);
+  const testValues = [...values.slice(trainCount)];
+
+  // Future segment: refit the same specification on all samples.
+  // Any failure falls back to the training-origin tail above (the
+  // fit was already asked for those steps), never to no forecast.
+  const fullArOrder =
+    model === "ar"
+      ? (fittedOrder ?? arOrderForTrainCount(values.length))
+      : 0;
+  const fullRefit = attempt(() =>
+    callForecastWithZeroActualShift(
+      makeFit(timestamps, futureSteps, fullArOrder, false),
+      values,
+      futureSteps,
+    ),
+  );
+  const futureForecasts =
+    fullRefit.status === "ok" ? fullRefit.value.forecasts : trainOriginFuture;
+  const futureRefitOnAllSamples = fullRefit.status === "ok";
+
   return {
     model,
     label:
       model === "ar" && fittedOrder !== null
         ? `AR(${fittedOrder}) by OLS`
         : FORECAST_MODEL_LABELS[model],
-    forecasts: flat.forecasts,
+    forecasts,
+    futureForecasts,
+    futureRefitOnAllSamples,
+    sesFitted:
+      model === "ses" ? sesOneStepFitted([...trainValues]) : null,
     trainMetrics: { mae: flat.mae, rmse: flat.rmse, mape: flat.mape },
-    testMetrics: attempt(() => computeMetrics(testValues, flat.forecasts)).status === "ok"
-      ? computeMetrics(testValues, flat.forecasts)
+    testMetrics: attempt(() => computeMetrics(testValues, forecasts)).status === "ok"
+      ? computeMetrics(testValues, forecasts)
       : null,
     horizon,
     trainCount,
