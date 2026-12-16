@@ -1,18 +1,18 @@
-//! The `#[wasm_bindgen]` boundary: 47 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 49 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
 use wasm_bindgen::prelude::*;
 
 use crate::calendar::{
-    compute_business_day_grid, compute_epoch_ms_to_iso_timestamp, compute_has_regular_grid,
-    compute_infer_frequency, compute_iso_timestamp_to_epoch_ms,
+    compute_business_day_grid, compute_calendar_sine, compute_epoch_ms_to_iso_timestamp,
+    compute_has_regular_grid, compute_infer_frequency, compute_iso_timestamp_to_epoch_ms,
     compute_resample_onto_inferred_grid, compute_zoned_timestamp_to_epoch_ms,
 };
 use crate::error::{to_js_value, SeriesError};
 use crate::features::{
     compute_differenced, compute_dominant_fft, compute_feature_selection, compute_lag_features,
-    compute_rolling_features,
+    compute_multi_feature_selection, compute_rolling_features,
 };
 use crate::forecast::{
     compute_ar_forecast, compute_holt_forecast, compute_holt_winters_forecast,
@@ -1116,6 +1116,56 @@ pub fn feature_selection_series(
     Ok(output)
 }
 
+/// Multi-entry feature-selection scores and ranking over a flat
+/// row-major multi-series matrix, against one chosen entry.
+///
+/// JS inputs: `values: Float64Array | number[]` with
+/// `rows * n_series` entries (one row per aligned sample, as a
+/// multi-column CSV cleans to), `n_series: number` (>= 2),
+/// `target_index: number` (the main entry to correlate against,
+/// `0 <= target_index < n_series`), and `method: string` (the
+/// `feature_selection_series` set). Every other entry is a
+/// candidate feature — extra columns of the same CSV and/or
+/// `calendar_sine_series` columns appended to the matrix, so date
+/// relevance ranks in the same table. Returns
+/// `[scores (n_series - 1), ranking (n_series - 1, as numbers)]`:
+/// scores in candidate order (ascending column index, target
+/// skipped; signed for correlations), ranking best-first by the
+/// same criterion as `feature_selection_series`, encoded as
+/// *original series column indices* (never the target). The
+/// `"mutual_info"` method is budgeted at 40,000,000 pair visits
+/// (`(n_series - 1) * rows^2`), checked before scoring.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// fewer than two series, an empty or shape-mismatched matrix,
+/// non-finite entries, an out-of-range target index, an unknown
+/// method, too few rows, a constant candidate or target
+/// (`ZeroVariance`), a perfect-correlation F statistic, or
+/// mutual-information work over budget (`TooMuchWork`). It never
+/// panics.
+#[wasm_bindgen]
+pub fn multi_series_feature_selection_series(
+    values: &[f64],
+    n_series: u32,
+    target_index: u32,
+    method: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let selection = compute_multi_feature_selection(values, n_series, target_index, method)
+        .map_err(to_js_value)?;
+    let mut output = selection.scores;
+    for index in selection.ranking {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "series index of an in-memory matrix is far below 2^53, so f64 is exact here"
+        )]
+        let value = index as f64;
+        output.push(value);
+    }
+    Ok(output)
+}
+
 /// Seasonal-naive point forecasts plus training metrics.
 ///
 /// JS inputs: series as above, `period: number` (observations per
@@ -1403,6 +1453,43 @@ pub fn business_day_grid_series(
     zone: &str,
 ) -> Result<Vec<i64>, JsValue> {
     compute_business_day_grid(start_ms, end_ms, zone).map_err(to_js_value)
+}
+
+/// Calendar sine: each timestamp mapped into its local calendar
+/// period and scored `sin(pi * fraction)`, fraction = elapsed
+/// epoch-ms since the zone-local period start over the period's
+/// total epoch-ms length.
+///
+/// JS inputs: `timestamps_ms: BigInt64Array | bigint[]`,
+/// `period: string` (trimmed, case-sensitive, no empty default:
+/// `"day"`, `"week"` — Monday-start — `"month"`, or `"year"`), and
+/// `zone: string` (a supported zone as above; always consulted,
+/// because the period boundaries are zone-local). Returns one
+/// finite value per timestamp, aligned with the input axis: `0`
+/// at each local period start, peaking at `1` mid-period, back
+/// toward `0` at the period end (00:00–23:59 map to
+/// `sin(0)`–`sin(pi)` for `"day"`); a DST day/week is its true
+/// 23h/25h (167h/169h) epoch length, and leap years are included
+/// for `"year"`. The series is a candidate feature for
+/// `feature_selection_series` /
+/// `multi_series_feature_selection_series`: append it as a column
+/// to test whether the time of day/week/month/year is relevant to
+/// a target (sampling exactly on period starts yields a
+/// constant-zero series, which selection then rejects as constant
+/// like any other).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an empty/duplicate/unsorted axis, an unknown period or zone, or
+/// a year outside a DST zone's supported era. It never panics.
+#[wasm_bindgen]
+pub fn calendar_sine_series(
+    timestamps_ms: &[i64],
+    period: &str,
+    zone: &str,
+) -> Result<Vec<f64>, JsValue> {
+    compute_calendar_sine(timestamps_ms, period, zone).map_err(to_js_value)
 }
 
 /// Resample onto the lattice inferred from the axis itself.

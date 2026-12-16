@@ -96,6 +96,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (EWMA-std West recurrence + count-window plan fix) | 5282 / 5357 | 98.6% | 75 |
 | Recorded baseline (sample/bias-corrected stats, ACF/PACF variants + bands increment, §10.8) | 5519 / 5599 | 98.57% | 80 |
 | Recorded baseline (ADF autolag/exog, KPSS, seasonal options increment, §10.9) | 6074 / 6178 | 98.32% | 104 |
+| Recorded baseline (calendar sine + multi-entry selection increment, §10.10) | 6248 / 6353 | 98.35% | 105 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -111,10 +112,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (EWMA-std West recurrence + count-window plan fix) | 5817 / 6292 | 92.45% | 475 |
 | Recorded baseline (sample/bias-corrected stats, ACF/PACF variants + bands increment, §10.8) | 6127 / 6631 | 92.40% | 504 |
 | Recorded baseline (ADF autolag/exog, KPSS, seasonal options increment, §10.9) | 6789 / 7378 | 92.02% | 589 |
+| Recorded baseline (calendar sine + multi-entry selection increment, §10.10) | 6992 / 7587 | 92.16% | 595 |
 
-Whole production files at the current (§10.9 ADF autolag/exog,
-KPSS, seasonal options) baseline: 6902 / 7055 lines
-(97.83%; whole-file regions 8373 / 9011, 92.92%). The earlier totals in the run tables above
+Whole production files at the current (§10.10 calendar sine +
+multi-entry selection) baseline: 7076 / 7230 lines
+(97.87%; whole-file regions 8576 / 9220, 93.02%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -244,7 +246,31 @@ the inferred-cap and autolag design-cap errors are covered by
 new native tests. Uncovered regions went 504 -> 589 (the new
 `?` edges of the §10.9 pipelines, grouped below).
 
-## Remaining uncovered non-test lines (104 lines, baseline ranges)
+### Calendar sine + multi-entry selection re-record
+
+Adding the §10.10 exports (`calendar_sine_series` with its local
+period-boundary helpers in `src/calendar.rs`, the multi-entry
+selection delegating through a renamed-operation internal in
+`src/features.rs`, their two `src/ffi.rs` wrappers (covered
+natively by new ok-path wrapper calls), and the three new error
+variants in `src/error.rs`) grew the non-test total by 175 lines
+(6178 -> 6353; covered 6074 -> 6248) and 209 regions (7378 -> 7587;
+covered 6789 -> 6992). Uncovered lines went 104 -> 105: every
+previously triaged span reappears exactly once at its shifted home
+(`src/calendar.rs` +1 for the widened import and +152 after the
+sine block, `src/error.rs` +31 after the new variants,
+`src/ffi.rs` +44 after the multi-entry wrapper and a further +42
+after the sine wrapper, `src/lib.rs` cutoff +3 for documentation),
+and the only genuinely new uncovered line is the calendar-sine
+period-span guard triaged below. Uncovered regions went 589 ->
+595: the sine guard line's region, its `finite_checked` edge, one
+shifted-column `all_local_parts` edge in `src/calendar.rs`, the
+two `u32 -> usize` conversion edges in the multi-entry selection,
+and the multi-entry wrapper's `map_err` edge in `src/ffi.rs`
+grouped below. No previously triaged line or region changed
+coverage status.
+
+## Remaining uncovered non-test lines (105 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
 once, rendered as `source:start` / `source:start-end`. Categories:
@@ -258,7 +284,7 @@ or panic).
 
 | Lines | Code | Why it stays uncovered |
 | --- | --- | --- |
-| src/error.rs:799-801 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
+| src/error.rs:830-832 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
 | src/multiseries.rs:450 | `assemble_rows` entry-count conversion | Defensive `?` edge: `rows`/`series` counts come from in-memory slices, so the `usize -> u128` conversions cannot fail on any target this crate builds for. |
 | src/multiseries.rs:615-617 | off-lattice pooled timestamp guard in `compute_aligned_onto_inferred_grid` | Defensive guard retained for exhaustiveness: the inferred lattice is built from the pooled axis itself (every pooled step is a multiple of the evidenced lattice step), so every pooled timestamp lies on the generated grid by construction; the check can only fire if the lattice inference ever changes underneath it. |
 | src/missing.rs:225 | `CubicSpline::new` interval-loop closing brace | Region artifact: `windows(2)` yields only full 2-slices (same guard family as the timestamp loops above), so the pattern-failure edge attributed to the brace can never be taken. |
@@ -272,14 +298,15 @@ or panic).
 | src/features.rs:861 | `finite_checked(…)?` MI target mean-abs | `?` error edge: sum of the bounded scaled-target magnitudes above over `rows` samples; overflow would need an infeasible sample count. |
 | src/validation.rs:513 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
 | src/resampling.rs:67 | `aggregate_slice` count-as-`f64` check | A real slice's length is always far below `f64::MAX`, so the cast count is always finite. |
-| src/calendar.rs:467, src/calendar.rs:473 | `parse_iso_time` hours/minutes `get(...).ok_or_else` slice edges | Slice-boundary guards retained after the length/`:` shape checks at the top of `parse_iso_time`: the hours field begins at a validated ASCII-digit boundary, and the minutes field can only fail to slice when a multi-byte character straddles its end boundary. Malformed-digit inputs (covered) fail in `parse_ascii_int` instead. |
-| src/calendar.rs:510 | fraction `get(...).ok_or_else` slice edge | The fraction scan advances only over ASCII digits, so both bounds are char boundaries inside the string; the guard is retained for shape completeness. |
-| src/calendar.rs:759, src/calendar.rs:811, src/calendar.rs:821, src/calendar.rs:835, src/calendar.rs:875 | closing braces in `consecutive_steps` / `infer_grid_pattern` candidate blocks | Region artifacts: `windows(2)` yields only full 2-slices, and the candidate blocks are entered only with the >= 2-part guard established by callers, so the pattern-failure edges attributed to the braces cannot be taken. |
-| src/calendar.rs:866 | `(Some(business), None)` selection arm in `infer_grid_pattern` | A business candidate requires all-midnight Monday-Friday dates, which also yield a calendar-daily lattice candidate (same local time of day) in every constructed case; the arm is retained so the selection match stays exhaustive. |
-| src/calendar.rs:964 | `first_irregular_index` fallback `1` | Callers ask only on known-irregular axes with >= 3 points: an incomplete pattern has a > 1-step interval, and a no-pattern axis has a differing gap (else the fixed-ms candidate would have matched), so the loop always returns first. |
-| src/calendar.rs:1076 | `fixed_label` post-loop fallback | The unit list ends with 1 ms, which divides every step, so the loop always returns; the fallback is retained for exhaustiveness. |
-| src/calendar.rs:1516 | inferred-grid interpolate `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0` (same guard as `src/resampling.rs:429`). |
-| src/calendar.rs:1535, src/calendar.rs:1542 | inferred-grid interpolate non-finite checks | Interpolation is the §8.2 weighted convex combination of two finite validated values (finite-checked here), and exact-sample/flat-segment returns are validated finite values directly (same guards as `src/resampling.rs:448`/`:455`). |
+| src/calendar.rs:468, src/calendar.rs:474 | `parse_iso_time` hours/minutes `get(...).ok_or_else` slice edges | Slice-boundary guards retained after the length/`:` shape checks at the top of `parse_iso_time`: the hours field begins at a validated ASCII-digit boundary, and the minutes field can only fail to slice when a multi-byte character straddles its end boundary. Malformed-digit inputs (covered) fail in `parse_ascii_int` instead. |
+| src/calendar.rs:511 | fraction `get(...).ok_or_else` slice edge | The fraction scan advances only over ASCII digits, so both bounds are char boundaries inside the string; the guard is retained for shape completeness. |
+| src/calendar.rs:760, src/calendar.rs:812, src/calendar.rs:822, src/calendar.rs:836, src/calendar.rs:876 | closing braces in `consecutive_steps` / `infer_grid_pattern` candidate blocks | Region artifacts: `windows(2)` yields only full 2-slices, and the candidate blocks are entered only with the >= 2-part guard established by callers, so the pattern-failure edges attributed to the braces cannot be taken. |
+| src/calendar.rs:867 | `(Some(business), None)` selection arm in `infer_grid_pattern` | A business candidate requires all-midnight Monday-Friday dates, which also yield a calendar-daily lattice candidate (same local time of day) in every constructed case; the arm is retained so the selection match stays exhaustive. |
+| src/calendar.rs:965 | `first_irregular_index` fallback `1` | Callers ask only on known-irregular axes with >= 3 points: an incomplete pattern has a > 1-step interval, and a no-pattern axis has a differing gap (else the fixed-ms candidate would have matched), so the loop always returns first. |
+| src/calendar.rs:1077 | `fixed_label` post-loop fallback | The unit list ends with 1 ms, which divides every step, so the loop always returns; the fallback is retained for exhaustiveness. |
+| src/calendar.rs:1334 | calendar-sine period-span guard (`span <= 0`) | Defensive guard retained for exhaustiveness: the period boundaries are successive zone-local midnights (a DST day is 23h/25h of epoch-ms; longer periods are longer), so `end > start` holds by construction; the check can only fire if boundary construction ever changes underneath it. |
+| src/calendar.rs:1668 | inferred-grid interpolate `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0` (same guard as `src/resampling.rs:429`). |
+| src/calendar.rs:1687, src/calendar.rs:1694 | inferred-grid interpolate non-finite checks | Interpolation is the §8.2 weighted convex combination of two finite validated values (finite-checked here), and exact-sample/flat-segment returns are validated finite values directly (same guards as `src/resampling.rs:448`/`:455`). |
 | src/stats.rs:196-201, src/stats.rs:204 | `compute_moments` zero/non-finite `m2` | Positive scale means some `|u| = 1`, so the centred slice cannot be identically zero (already commented in code); `m2` arrives via `finite_checked` as a sum of squares over a positive count. |
 | src/resampling.rs:429 | upsample `ZeroDuration` | Timestamps are validated strictly increasing before the grid loop, so every bracketing gap is `> 0`. |
 | src/resampling.rs:448, src/resampling.rs:455 | upsample interpolation non-finite checks | Interpolation is a convex combination (weights in `[0, 1]`) of two finite validated values, hence finite; the equal-values arm returns a validated finite value directly. |
@@ -324,7 +351,7 @@ or panic).
 | src/stats.rs:2138 | Extrapolation segment-line `sxx == 0` | Segments reaching this branch hold at least 2 points at distinct absolute indices, so the centred sum of squares is positive. |
 | src/validation.rs:369 | `parse_extrapolate_trend` inner-count closing brace | Region artifact: the positive-count return is covered by the `"1"`/`"period"` option tests; the brace line is attributed the untaken fall-through edge of the nested `if let`. |
 
-## Remaining uncovered non-test regions (589 regions, baseline spans)
+## Remaining uncovered non-test regions (595 regions, baseline spans)
 
 Region spans are rendered `source:start_line:start_col-end_line:end_col`
 (the trailing `#kind` form never occurs in the recorded baseline:
@@ -332,7 +359,7 @@ every region kind is 0). Every span in
 `docs/coverage-baseline.json` (`files.<source>.uncovered_regions_non_test`)
 appears below exactly once in the regrouped lists (the earlier
 increment-by-increment token lists in the historical subsections
-below are superseded by these groups at the §10.9 baseline). The
+below are superseded by these groups at the §10.10 baseline). The
 first region run (before the triage tests in this change) found
 273 uncovered regions, 225 of them on lines the line audit counts
 as covered; four of those `?` edges proved reachable through the
@@ -340,7 +367,7 @@ internal layer and are now covered by native tests. Outside the
 WASM-only group below, every uncovered region on a covered line
 is a `?` error edge or an untaken defensive arm, as grouped here.
 
-### WASM-only regions (`src/error.rs`, `src/ffi.rs`) (32)
+### WASM-only regions (`src/error.rs`, `src/ffi.rs`) (33)
 
 The `to_js_value` body (3 regions, already triaged at line level
 above) and every `src/ffi.rs` region: the `.map_err(to_js_value)?`
@@ -354,8 +381,8 @@ the wrapper error tests, not natively. The KPSS wrapper's body
 is covered natively (the delegation test calls it); only its
 `.map_err` edge (`src/ffi.rs:693:30-693:31`) stays here.
 
-  src/error.rs:799:1-799:57, src/error.rs:800:5-800:49,
-  src/error.rs:801:1-801:2
+  src/error.rs:830:1-830:57, src/error.rs:831:5-831:49,
+  src/error.rs:832:1-832:2
 
   src/ffi.rs:78:78-78:79, src/ffi.rs:79:64-79:65, src/ffi.rs:131:86-131:87,
   src/ffi.rs:132:38-132:49, src/ffi.rs:132:50-132:88,
@@ -365,14 +392,14 @@ is covered natively (the delegation test calls it); only its
   src/ffi.rs:434:30-434:31, src/ffi.rs:640:26-640:27,
   src/ffi.rs:693:30-693:31, src/ffi.rs:774:26-774:27,
   src/ffi.rs:1058:84-1058:85, src/ffi.rs:1106:93-1106:94,
-  src/ffi.rs:1148:30-1148:31, src/ffi.rs:1180:30-1180:31,
-  src/ffi.rs:1209:92-1209:93, src/ffi.rs:1245:30-1245:31,
-  src/ffi.rs:1278:97-1278:98, src/ffi.rs:1447:26-1447:27,
-  src/ffi.rs:1479:94-1479:95, src/ffi.rs:1511:88-1511:89,
-  src/ffi.rs:1540:96-1540:97, src/ffi.rs:1583:26-1583:27,
-  src/ffi.rs:1623:26-1623:27, src/ffi.rs:1664:26-1664:27
+  src/ffi.rs:1156:30-1156:31, src/ffi.rs:1198:30-1198:31, src/ffi.rs:1230:30-1230:31,
+  src/ffi.rs:1259:92-1259:93, src/ffi.rs:1295:30-1295:31,
+  src/ffi.rs:1328:97-1328:98, src/ffi.rs:1534:26-1534:27,
+  src/ffi.rs:1566:94-1566:95, src/ffi.rs:1598:88-1598:89,
+  src/ffi.rs:1627:96-1627:97, src/ffi.rs:1670:26-1670:27,
+  src/ffi.rs:1710:26-1710:27, src/ffi.rs:1751:26-1751:27
 
-### Regions on already-uncovered guard lines (99)
+### Regions on already-uncovered guard lines (100)
 
 Regions starting on a line already in the line table above stay
 uncovered for the same reason as that line (a defensive
@@ -382,17 +409,17 @@ already triaged there), including the §10.9 guard lines
 (autolag search guards, KPSS lag/sigma guards, extrapolation
 segment guards):
 
-  src/calendar.rs:467:28-467:35, src/calendar.rs:467:36-467:48,
-  src/calendar.rs:467:50-467:51, src/calendar.rs:473:28-473:35,
-  src/calendar.rs:473:36-473:48, src/calendar.rs:473:50-473:51,
-  src/calendar.rs:510:32-510:39, src/calendar.rs:510:40-510:52,
-  src/calendar.rs:510:54-510:55, src/calendar.rs:759:9-759:10,
-  src/calendar.rs:811:9-811:10, src/calendar.rs:821:9-821:10,
-  src/calendar.rs:835:13-835:14, src/calendar.rs:866:35-866:56,
-  src/calendar.rs:875:13-875:14, src/calendar.rs:964:5-964:6,
-  src/calendar.rs:1076:5-1076:12, src/calendar.rs:1076:15-1076:22,
-  src/calendar.rs:1516:21-1516:58, src/calendar.rs:1535:25-1535:65,
-  src/calendar.rs:1542:13-1542:53
+  src/calendar.rs:468:28-468:35, src/calendar.rs:468:36-468:48,
+  src/calendar.rs:468:50-468:51, src/calendar.rs:474:28-474:35,
+  src/calendar.rs:474:36-474:48, src/calendar.rs:474:50-474:51,
+  src/calendar.rs:511:32-511:39, src/calendar.rs:511:40-511:52,
+  src/calendar.rs:511:54-511:55, src/calendar.rs:760:9-760:10,
+  src/calendar.rs:812:9-812:10, src/calendar.rs:822:9-822:10,
+  src/calendar.rs:836:13-836:14, src/calendar.rs:867:35-867:56,
+  src/calendar.rs:876:13-876:14, src/calendar.rs:965:5-965:6,
+  src/calendar.rs:1077:5-1077:12, src/calendar.rs:1077:15-1077:22,
+  src/calendar.rs:1334:13-1334:56, src/calendar.rs:1668:21-1668:58, src/calendar.rs:1687:25-1687:65,
+  src/calendar.rs:1694:13-1694:53
 
   src/features.rs:198:9-198:30, src/features.rs:201:9-201:49,
   src/features.rs:210:9-210:49, src/features.rs:256:9-256:23,
@@ -445,7 +472,7 @@ segment guards):
   src/validation.rs:369:21-369:22, src/validation.rs:440:9-440:10,
   src/validation.rs:513:9-513:49
 
-### `finite_checked(...)?` error edges on covered lines (181)
+### `finite_checked(...)?` error edges on covered lines (182)
 
 The single-character `?` region of each `finite_checked(...)` call:
 taking it requires that call's argument to be non-finite. The
@@ -458,6 +485,8 @@ centred (in `[-2, 2]`) entries over capped counts -- the boundedness
 premises of the corresponding line-level guard rows above. These
 per-site propagation edges are recorded as uncovered rather than
 claimed proven for every site; `--compare` flags any new one.
+
+  src/calendar.rs:1346:77-1346:78
 
   src/features.rs:147:71-147:72, src/features.rs:208:49-208:50,
   src/features.rs:212:55-212:56, src/features.rs:213:66-213:67,
@@ -557,7 +586,7 @@ claimed proven for every site; `--compare` flags any new one.
   src/stats.rs:2134:54-2134:55, src/stats.rs:2135:44-2135:45,
   src/stats.rs:2140:42-2140:43
 
-### Conversion/index `?` edges on covered lines (182)
+### Conversion/index `?` edges on covered lines (185)
 
 `ok_or(...)`, `try_from`, `checked_shl`/`checked_add`/
 `checked_sub` and `checked_feature_entries` `?` regions: taking one
@@ -565,29 +594,29 @@ requires a `None`/overflow/out-of-range conversion. Each source is
 a length, index, offset or count already bounded by the validated
 input caps and slice geometry just above it.
 
-  src/calendar.rs:96:60-96:61, src/calendar.rs:96:77-96:78,
-  src/calendar.rs:97:29-97:30, src/calendar.rs:97:46-97:47,
-  src/calendar.rs:315:94-315:95, src/calendar.rs:415:86-415:87,
-  src/calendar.rs:417:91-417:92, src/calendar.rs:419:90-419:91,
-  src/calendar.rs:421:84-421:85, src/calendar.rs:422:78-422:79,
-  src/calendar.rs:431:70-431:71, src/calendar.rs:437:81-437:82,
-  src/calendar.rs:511:95-511:96, src/calendar.rs:523:84-523:85,
-  src/calendar.rs:693:92-693:93, src/calendar.rs:695:94-695:95,
-  src/calendar.rs:1102:69-1102:70, src/calendar.rs:1173:77-1173:78,
-  src/calendar.rs:1390:53-1390:54, src/calendar.rs:1396:70-1396:71,
-  src/calendar.rs:1397:68-1397:69, src/calendar.rs:1398:73-1398:74,
-  src/calendar.rs:1399:71-1399:72, src/calendar.rs:1400:89-1400:90,
-  src/calendar.rs:1402:92-1402:93, src/calendar.rs:1410:86-1410:87,
-  src/calendar.rs:1420:84-1420:85, src/calendar.rs:1462:92-1462:93,
-  src/calendar.rs:1463:59-1463:60, src/calendar.rs:1464:55-1464:56,
-  src/calendar.rs:1497:56-1497:57, src/calendar.rs:1501:60-1501:61,
-  src/calendar.rs:1504:60-1504:61, src/calendar.rs:1507:60-1507:61,
-  src/calendar.rs:1510:60-1510:61, src/calendar.rs:1513:60-1513:61,
-  src/calendar.rs:1582:70-1582:71, src/calendar.rs:1583:68-1583:69,
-  src/calendar.rs:1584:73-1584:74, src/calendar.rs:1585:71-1585:72,
-  src/calendar.rs:1586:89-1586:90, src/calendar.rs:1588:92-1588:93,
-  src/calendar.rs:1596:86-1596:87, src/calendar.rs:1600:84-1600:85,
-  src/calendar.rs:1601:91-1601:92, src/calendar.rs:1602:43-1602:44
+  src/calendar.rs:97:60-97:61, src/calendar.rs:97:77-97:78,
+  src/calendar.rs:98:29-98:30, src/calendar.rs:98:46-98:47,
+  src/calendar.rs:316:94-316:95, src/calendar.rs:416:86-416:87,
+  src/calendar.rs:418:91-418:92, src/calendar.rs:420:90-420:91,
+  src/calendar.rs:422:84-422:85, src/calendar.rs:423:78-423:79,
+  src/calendar.rs:432:70-432:71, src/calendar.rs:438:81-438:82,
+  src/calendar.rs:512:95-512:96, src/calendar.rs:524:84-524:85,
+  src/calendar.rs:694:92-694:93, src/calendar.rs:696:94-696:95,
+  src/calendar.rs:1103:69-1103:70, src/calendar.rs:1174:77-1174:78,
+  src/calendar.rs:1542:53-1542:54, src/calendar.rs:1548:70-1548:71,
+  src/calendar.rs:1549:68-1549:69, src/calendar.rs:1550:73-1550:74,
+  src/calendar.rs:1551:71-1551:72, src/calendar.rs:1552:89-1552:90,
+  src/calendar.rs:1554:92-1554:93, src/calendar.rs:1562:86-1562:87,
+  src/calendar.rs:1572:84-1572:85, src/calendar.rs:1614:92-1614:93,
+  src/calendar.rs:1615:59-1615:60, src/calendar.rs:1616:55-1616:56,
+  src/calendar.rs:1649:56-1649:57, src/calendar.rs:1653:60-1653:61,
+  src/calendar.rs:1656:60-1656:61, src/calendar.rs:1659:60-1659:61,
+  src/calendar.rs:1662:60-1662:61, src/calendar.rs:1665:60-1665:61,
+  src/calendar.rs:1728:53-1728:54, src/calendar.rs:1734:70-1734:71, src/calendar.rs:1735:68-1735:69,
+  src/calendar.rs:1736:73-1736:74, src/calendar.rs:1737:71-1737:72,
+  src/calendar.rs:1738:89-1738:90, src/calendar.rs:1740:92-1740:93,
+  src/calendar.rs:1748:86-1748:87, src/calendar.rs:1752:84-1752:85,
+  src/calendar.rs:1753:91-1753:92, src/calendar.rs:1754:43-1754:44
 
   src/features.rs:83:52-83:53, src/features.rs:110:63-110:64,
   src/features.rs:235:48-235:49, src/features.rs:276:84-276:85,
@@ -597,7 +626,8 @@ input caps and slice geometry just above it.
   src/features.rs:460:72-460:73, src/features.rs:510:48-510:49,
   src/features.rs:513:74-513:75, src/features.rs:576:80-576:81,
   src/features.rs:636:84-636:85, src/features.rs:869:80-869:81,
-  src/features.rs:938:52-938:53, src/features.rs:976:89-976:90
+  src/features.rs:938:52-938:53, src/features.rs:996:89-996:90,
+  src/features.rs:1131:87-1131:88, src/features.rs:1147:83-1147:84
 
   src/forecast.rs:324:92-324:93, src/forecast.rs:469:72-469:73,
   src/forecast.rs:674:48-674:49, src/forecast.rs:677:48-677:49,
@@ -677,13 +707,13 @@ candidates whose singular/perfect-fit arms are the line-level
 guards above). No reachable propagation edge was identified
 beyond the four covered by the triage tests above.
 
-  src/calendar.rs:100:44-100:45, src/calendar.rs:558:36-558:37,
-  src/calendar.rs:600:65-600:66, src/calendar.rs:702:58-702:59,
-  src/calendar.rs:712:50-712:51, src/calendar.rs:846:71-846:72,
-  src/calendar.rs:1158:39-1158:40, src/calendar.rs:1159:37-1159:38,
-  src/calendar.rs:1166:53-1166:54, src/calendar.rs:1458:58-1458:59,
-  src/calendar.rs:1459:54-1459:55, src/calendar.rs:1470:10-1470:11,
-  src/calendar.rs:1492:48-1492:49, src/calendar.rs:1569:39-1569:40
+  src/calendar.rs:101:44-101:45, src/calendar.rs:559:36-559:37,
+  src/calendar.rs:601:65-601:66, src/calendar.rs:703:58-703:59,
+  src/calendar.rs:713:50-713:51, src/calendar.rs:847:71-847:72,
+  src/calendar.rs:1159:39-1159:40, src/calendar.rs:1160:37-1160:38,
+  src/calendar.rs:1167:53-1167:54, src/calendar.rs:1610:58-1610:59,
+  src/calendar.rs:1611:54-1611:55, src/calendar.rs:1622:10-1622:11,
+  src/calendar.rs:1644:48-1644:49, src/calendar.rs:1721:39-1721:40
 
   src/features.rs:371:75-371:76, src/features.rs:376:48-376:49,
   src/features.rs:381:10-381:11, src/features.rs:527:29-527:30,
@@ -692,7 +722,7 @@ beyond the four covered by the triage tests above.
   src/features.rs:820:25-820:26, src/features.rs:820:47-820:48,
   src/features.rs:832:29-832:30, src/features.rs:832:51-832:52,
   src/features.rs:849:56-849:57, src/features.rs:941:10-941:11,
-  src/features.rs:1045:18-1045:19
+  src/features.rs:1065:18-1065:19
 
   src/forecast.rs:441:53-441:54, src/forecast.rs:619:96-619:97,
   src/forecast.rs:626:6-626:7, src/forecast.rs:707:48-707:49,
@@ -735,15 +765,15 @@ Levinson/OLS internal arms, forecast optimiser arms, and the
 loop stays exhaustive; taking one would require violating the
 domain checks named at line level above.
 
-  src/calendar.rs:415:64-415:71, src/calendar.rs:415:72-415:84,
-  src/calendar.rs:417:69-417:76, src/calendar.rs:417:77-417:89,
-  src/calendar.rs:419:68-419:75, src/calendar.rs:419:76-419:88,
-  src/calendar.rs:421:54-421:61, src/calendar.rs:421:62-421:82,
-  src/calendar.rs:422:50-422:57, src/calendar.rs:422:58-422:76,
-  src/calendar.rs:431:48-431:55, src/calendar.rs:431:56-431:68,
-  src/calendar.rs:437:59-437:66, src/calendar.rs:437:67-437:79,
-  src/calendar.rs:511:73-511:80, src/calendar.rs:511:81-511:93,
-  src/calendar.rs:523:62-523:69, src/calendar.rs:523:70-523:82
+  src/calendar.rs:416:64-416:71, src/calendar.rs:416:72-416:84,
+  src/calendar.rs:418:69-418:76, src/calendar.rs:418:77-418:89,
+  src/calendar.rs:420:68-420:75, src/calendar.rs:420:76-420:88,
+  src/calendar.rs:422:54-422:61, src/calendar.rs:422:62-422:82,
+  src/calendar.rs:423:50-423:57, src/calendar.rs:423:58-423:76,
+  src/calendar.rs:432:48-432:55, src/calendar.rs:432:56-432:68,
+  src/calendar.rs:438:59-438:66, src/calendar.rs:438:67-438:79,
+  src/calendar.rs:512:73-512:80, src/calendar.rs:512:81-512:93,
+  src/calendar.rs:524:62-524:69, src/calendar.rs:524:70-524:82
 
 ### What the first run found (pre-split audit, kept for history)
 

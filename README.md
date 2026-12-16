@@ -13,7 +13,9 @@ analytics exports (descriptive statistics, rolling std, ACF/PACF, ADF
 (with autolag/exog options), KPSS, seasonal decomposition (with
 one-sided/extrapolation/period-inference options)) build on that contract, the feature exports
 (past-only lag features, rolling feature rows, differencing, dominant
-FFT period/power, and univariate feature selection) extend it, and the
+FFT period/power, univariate feature selection, multi-entry feature
+selection ranking every other column against a chosen main column,
+and the calendar-sine candidate series) extend it, and the
 prediction exports (seasonal-naive, simple exponential smoothing,
 Holt linear trend, Holt-Winters additive/multiplicative, and OLS
 AR(p)), and the calendar/frequency exports (deterministic frequency
@@ -138,7 +140,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-47-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-49-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -197,6 +199,8 @@ the `rlib`.
 | `ewma_std_series` | `fn(&[i64], &[f64], &str, f64, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, mode: string, parameter: number, adjust: boolean): Float64Array` — bias-corrected EWMA std per observation (§10.7) |
 | `dominant_fft_series` | `fn(&[i64], &[f64]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values): Float64Array` — `[period_samples, power, bin_index, frequency]` |
 | `feature_selection_series` | `fn(&[f64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(features, target, n_features: number, method: string): Float64Array` — `[scores, ranking]` over the row-major matrix |
+| `multi_series_feature_selection_series` | `fn(&[f64], u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(values, n_series: number, target_index: number, method: string): Float64Array` — `[scores, ranking]` of every other entry vs the chosen main entry (ranking as original column indices) |
+| `calendar_sine_series` | `fn(&[i64], &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, period: string, zone: string): Float64Array` — one `sin(pi·f)` per timestamp over its zone-local day/week/month/year |
 | `seasonal_naive_forecast_series` | `fn(&[i64], &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `simple_exponential_smoothing_forecast_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `holt_forecast_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
@@ -304,6 +308,18 @@ Contract of the placeholder exports (the data-contract exports implement
   returning `[scores, ranking]` with criterion-descending order and
   ties broken by the lower feature index. Constant columns/targets
   and perfect-correlation F-statistics are errors, never NaN/∞.
+  `multi_series_feature_selection_series` applies the same scoring
+  to a flat multi-entry matrix (`rows × n_series` aligned samples,
+  as a multi-column CSV cleans to) against a chosen main entry
+  (`target_index`): every other entry — the remaining CSV columns
+  and/or `calendar_sine_series` columns appended to the matrix —
+  is ranked best-first as original column indices, so e.g.
+  temperature-as-target shows whether wind, humidity, or the date
+  itself correlates best. `calendar_sine_series` (§10.10 of the
+  contract) builds those date candidates: one `sin(π·f)` per
+  timestamp over its zone-local day/week (Monday-start)/month/year
+  (`0` at each period start, `1` mid-period, back toward `0` at the
+  end; DST periods at true epoch length).
   The super-linear feature exports are bounded (see "Input-size
   limits and complexity" below): the FFT is a Bluestein `O(n log n)`
   transform above 1,024 samples (`n <= 1,000,000`), rolling
@@ -348,6 +364,10 @@ Contract of the placeholder exports (the data-contract exports implement
   midnights (23h/25h epoch spacing across DST, no holidays), and
   `resample_onto_inferred_grid_series` reuses the §8 aggregate /
   `max_gap_ms`-gated interpolate gap rules on the inferred lattice.
+  `calendar_sine_series` adds the date-as-sine candidate series
+  described under the feature exports above. The §10.10
+  calendar-sine/multi-entry-selection semantics live in
+  `docs/data-contract.md` §10.10.
   Leap seconds (`:60`) are rejected in ISO parsing, never smeared;
   DST gap/overlap wall times are errors, never guessed folds.
 - Missing-data exports (§10.6 of the contract; the only NaN-as-missing
@@ -366,7 +386,8 @@ Contract of the placeholder exports (the data-contract exports implement
 - Internal types (`SeriesError`, `SeriesSummary`, `Aggregation`,
   `ResampledSeries`, `DescriptiveStats`, `AdfRegression`, `AdfResult`,
   `KpssResult`, `SeasonalModel`, `SeasonalDecomposition`, `SelectionMethod`,
-  `FeatureSelection`, `DominantFft`, `ForecastResult`,
+  `FeatureSelection`, `MultiFeatureSelection`, `CalendarPeriod`,
+  `DominantFft`, `ForecastResult`,
   `HoltWintersInitialState`, `Mt19937`, `Zone`, `GridPattern`, option parsing) are private
   and never appear in the generated `.d.ts`; callers only see flat
   inputs and `Result`.
@@ -426,7 +447,7 @@ fallible operations return `Result` at the boundary instead of aborting.
 
 ### Release artefact size
 
-Measured 2026-12-15 with the pinned toolchain (Rust 1.100.1,
+Measured 2026-12-16 with the pinned toolchain (Rust 1.100.1,
 wasm-pack 0.15.1, `wasm-bindgen 0.2.130`):
 
 ```sh
@@ -434,8 +455,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **336,399 bytes** (SHA-256
-`282cc537316321cebd969b0a34299380d6e87638b1b848747d473e4f4a7548d5`; the
+`time_series_wasm_v3_bg.wasm` is **344,122 bytes** (SHA-256
+`0867b30b0b879bff4b30da8f93dc71765805f17259392e8ca8f6b184c33ebf27`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -657,7 +678,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **336,399 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **344,122 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -814,7 +835,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 47 exports — over 20,000 calls asserting `Ok` with
+all 49 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:

@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 47 exports.
+//! never-panic / finite-or-error contract across all 49 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -69,7 +69,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 45] = [
+const FALLIBLE_EXPORTS: [&str; 47] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -115,6 +115,8 @@ const FALLIBLE_EXPORTS: [&str; 45] = [
     "rolling_features_window_series",
     "ewma_series",
     "ewma_std_series",
+    "calendar_sine_series",
+    "multi_series_feature_selection_series",
 ];
 
 /// `i64` scalar parameters (windows, bounds, thresholds, steps) at
@@ -732,6 +734,17 @@ trait SweepApi {
         n_features: u32,
         method: &str,
     ) -> Result<Vec<f64>, String>;
+    fn multi_series_feature_selection_series(
+        values: &[f64],
+        n_series: u32,
+        target_index: u32,
+        method: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn calendar_sine_series(
+        timestamps_ms: &[i64],
+        period: &str,
+        zone: &str,
+    ) -> Result<Vec<f64>, String>;
     fn seasonal_naive_forecast_series(
         timestamps_ms: &[i64],
         values: &[f64],
@@ -1202,6 +1215,21 @@ impl SweepApi for NativeSweep {
         Ok(output)
     }
 
+    fn multi_series_feature_selection_series(
+        values: &[f64],
+        n_series: u32,
+        target_index: u32,
+        method: &str,
+    ) -> Result<Vec<f64>, String> {
+        let selection = compute_multi_feature_selection(values, n_series, target_index, method)
+            .map_err(|error| error.boundary_message())?;
+        let mut output = selection.scores;
+        for index in selection.ranking {
+            output.push(f64_of_usize(index));
+        }
+        Ok(output)
+    }
+
     fn seasonal_naive_forecast_series(
         timestamps_ms: &[i64],
         values: &[f64],
@@ -1258,6 +1286,14 @@ impl SweepApi for NativeSweep {
 
     fn infer_frequency_series(timestamps_ms: &[i64], zone: &str) -> Result<String, String> {
         compute_infer_frequency(timestamps_ms, zone).map_err(|e| e.boundary_message())
+    }
+
+    fn calendar_sine_series(
+        timestamps_ms: &[i64],
+        period: &str,
+        zone: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_calendar_sine(timestamps_ms, period, zone).map_err(|e| e.boundary_message())
     }
 
     fn has_regular_grid_series(timestamps_ms: &[i64], zone: &str) -> Result<bool, String> {
@@ -1710,6 +1746,24 @@ impl SweepApi for ExportedSweep {
     ) -> Result<Vec<f64>, String> {
         super::feature_selection_series(features, target, n_features, method)
             .map_err(js_error_to_string)
+    }
+
+    fn multi_series_feature_selection_series(
+        values: &[f64],
+        n_series: u32,
+        target_index: u32,
+        method: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::multi_series_feature_selection_series(values, n_series, target_index, method)
+            .map_err(js_error_to_string)
+    }
+
+    fn calendar_sine_series(
+        timestamps_ms: &[i64],
+        period: &str,
+        zone: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::calendar_sine_series(timestamps_ms, period, zone).map_err(js_error_to_string)
     }
 
     fn seasonal_naive_forecast_series(
@@ -3891,6 +3945,120 @@ fn sweep_feature_selection<A: SweepApi>(rng: &mut XorShift64Star, coverage: &mut
     }
 }
 
+fn sweep_multi_feature_selection<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "multi_series_feature_selection_series";
+    let valid_methods = ["pearson", "spearman", "f_regression", "mutual_info"];
+    // Three candidate columns derived from each pool series:
+    // itself, reversed, and lag-1-shifted (first sample repeated).
+    let check = |case: &SeriesCase, target_index: u32, method: &str, coverage: &mut Coverage| {
+        let mut values: Vec<f64> = Vec::with_capacity(case.values.len() * 3);
+        for (index, &value) in case.values.iter().enumerate() {
+            let reversed = case.values[case.values.len() - 1 - index];
+            let lagged = if index == 0 {
+                value
+            } else {
+                case.values[index - 1]
+            };
+            values.extend([value, reversed, lagged]);
+        }
+        let context = format!(
+            "{export} case={} target_index={target_index} method={method:?}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::multi_series_feature_selection_series(&values, 3, target_index, method),
+            Some(4),
+        );
+        if let (Some(output), true) = (output.as_ref(), target_index < 3) {
+            // Ranking entries are original column indices: a
+            // permutation of every column except the target.
+            let mut ranking: Vec<f64> = output[2..].to_vec();
+            ranking.sort_by(f64::total_cmp);
+            let expected: Vec<f64> = (0..3)
+                .filter(|column| *column != target_index)
+                .map(|column| {
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "test column index is far below 2^53"
+                    )]
+                    let value = column as f64;
+                    value
+                })
+                .collect();
+            assert_eq!(ranking, expected, "{context}: ranking {output:?}");
+        }
+    };
+    for case in pool {
+        for &target_index in &[0_u32, 1, 2, 3, u32::MAX] {
+            for &method in &valid_methods {
+                check(case, target_index, method, coverage);
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let target_index = pick_u32(rng, &[0, 1, 2, 3, u32::MAX]);
+        let method = pick_str(rng, &SELECTION_METHODS_ALL);
+        check(&case, target_index, method, coverage);
+    }
+}
+
+fn sweep_calendar_sine<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "calendar_sine_series";
+    let periods = ["day", "week", "month", "year", "hour", "", "Day", " day "];
+    let zones = [
+        "UTC",
+        "America/New_York",
+        "Europe/London",
+        "+05:30",
+        "Asia/Tokyo",
+        "",
+    ];
+    let check = |case: &SeriesCase, period: &str, zone: &str, coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} period={period:?} zone={zone:?}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::calendar_sine_series(&case.timestamps, period, zone),
+            Some(len128(case.timestamps.len())),
+        );
+        if let Some(values) = output {
+            assert!(
+                values.iter().all(|value| (0.0..=1.0).contains(value)),
+                "{context}: sine values must lie in [0, 1], got {values:?}"
+            );
+        }
+    };
+    for case in pool {
+        for &period in &periods {
+            for &zone in &zones {
+                check(case, period, zone, coverage);
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let period = pick_str(rng, &periods);
+        let zone = pick_str(rng, &zones);
+        check(&case, period, zone, coverage);
+    }
+}
+
 fn sweep_seasonal_naive<A: SweepApi>(
     rng: &mut XorShift64Star,
     pool: &[SeriesCase],
@@ -4843,6 +5011,8 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_rolling_features::<A>(&mut rng, &pool, &mut coverage);
     sweep_dominant_fft::<A>(&mut rng, &pool, &mut coverage);
     sweep_feature_selection::<A>(&mut rng, &mut coverage);
+    sweep_multi_feature_selection::<A>(&mut rng, &pool, &mut coverage);
+    sweep_calendar_sine::<A>(&mut rng, &pool, &mut coverage);
     sweep_seasonal_naive::<A>(&mut rng, &pool, &mut coverage);
     sweep_simple_exponential_smoothing::<A>(&mut rng, &pool, &mut coverage);
     sweep_holt::<A>(&mut rng, &pool, &mut coverage);

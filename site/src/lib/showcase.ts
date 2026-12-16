@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 47), each executed against the currently loaded cleaned series
+// (all 49), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -18,6 +18,7 @@ import {
   arOrderForTrainCount,
   bucketStartTimestamps,
   callForecastWithZeroActualShift,
+  cleanColumnOptions,
   estimatePeriod,
   featureMaxLagForLength,
   forecastTrainCount,
@@ -780,6 +781,60 @@ export const SHOWCASE: ShowcaseEntry[] = [
     },
   },
 
+  {
+    name: "multi_series_feature_selection_series",
+    family: "Features",
+    blurb: "Pearson ranking of every other cleaned column (a lag-1 copy when the CSV has one column) against the selected column.",
+    run: (ctx) => {
+      const columns = cleanColumnOptions(ctx.clean);
+      const selectedName = "value";
+      const target = columns[ctx.clean.selectedColumnIndex] ?? {
+        name: selectedName,
+        values: ctx.values,
+      };
+      const others = columns.filter((_, i) => i !== ctx.clean.selectedColumnIndex);
+      const lagged = Float64Array.from(ctx.values, (value, i) =>
+        i === 0 ? value : (ctx.values[i - 1] as number),
+      );
+      const entries = [
+        { name: target.name, values: target.values },
+        ...(others.length > 0
+          ? others
+          : [{ name: "lag-1 copy of the selected column", values: lagged }]),
+      ];
+      const flat: number[] = [];
+      for (let row = 0; row < entries[0]?.values.length; row += 1) {
+        for (const entry of entries) {
+          flat.push(entry.values[row] as number);
+        }
+      }
+      const raw = [
+        ...ctx.wasm.multi_series_feature_selection_series(
+          Float64Array.from(flat),
+          entries.length,
+          0,
+          "pearson",
+        ),
+      ];
+      const candidateCount = entries.length - 1;
+      const scores = raw.slice(0, candidateCount);
+      const ranking = raw.slice(candidateCount);
+      const bestIndex = ranking[0] as number;
+      const best = entries[bestIndex];
+      return {
+        summary: `best correlate of "${target.name}": ${best?.name ?? "?"} (score ${formatNumber(scores[bestIndex - 1] as number)})`,
+        table: {
+          head: ["Rank", "Entry", "Score"],
+          rows: ranking.slice(0, 5).map((matrixIndex, i) => [
+            String(i + 1),
+            entries[matrixIndex]?.name ?? `column ${matrixIndex}`,
+            formatNumber(scores[matrixIndex - 1] as number),
+          ]),
+        },
+      };
+    },
+  },
+
   // --- Forecasts -------------------------------------------------------------
   {
     name: "seasonal_naive_forecast_series",
@@ -943,6 +998,21 @@ export const SHOWCASE: ShowcaseEntry[] = [
         // runners above, whose grid we chose and can date exactly.
         summary: `${summarizeArray("inferred-grid aggregates", [...value])} (zone ${zone}; x-axis is lattice index)`,
         series: [series("inferred-grid resample", [...value])],
+      };
+    },
+  },
+
+  {
+    name: "calendar_sine_series",
+    family: "Calendar & frequency",
+    blurb: "sin(pi*f) over the zone-local year of each timestamp — the date candidate for multi-entry feature selection.",
+    run: (ctx) => {
+      const { value, zone } = tryZones((z) =>
+        ctx.wasm.calendar_sine_series(ctx.timestamps, "year", z),
+      );
+      return {
+        summary: `year sine (zone ${zone}): ${summarizeArray("sine values", [...value])}`,
+        series: [series("year sine", [...value], [...ctx.timestamps])],
       };
     },
   },

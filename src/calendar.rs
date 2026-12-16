@@ -18,7 +18,8 @@ use crate::error::SeriesError;
 use crate::limits::MAX_RESAMPLED_POINTS;
 use crate::resampling::{aggregate_slice, i64_from_i128, ratio_i128, ResampledSeries};
 use crate::validation::{
-    parse_aggregation, validate_series, validate_timestamps, validate_window, Aggregation,
+    finite_checked, parse_aggregation, validate_series, validate_timestamps, validate_window,
+    Aggregation,
 };
 
 /// Milliseconds in one civil day on the UTC/fixed-offset axis. Local
@@ -1205,6 +1206,157 @@ pub(crate) fn compute_has_regular_grid(
         Some(pattern) => is_complete_pattern(pattern, &parts, timestamps_ms),
         None => false,
     })
+}
+
+/// Calendar period selectable through the `&str` argument
+/// (`calendar_sine_series`): the local calendar cycle whose
+/// fractional progress drives the sine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalendarPeriod {
+    /// `"day"`: the local calendar day (local midnight to the next
+    /// local midnight — 23h/25h of epoch-ms across a DST transition
+    /// in a DST zone, 24h in UTC/fixed-offset zones).
+    Day,
+    /// `"week"`: the local Monday-start week (this crate's
+    /// `weekday` convention is Monday = 0).
+    Week,
+    /// `"month"`: the local calendar month.
+    Month,
+    /// `"year"`: the local calendar year (leap years included).
+    Year,
+}
+
+/// Parse the calendar-sine period argument (trimmed, case-sensitive,
+/// no empty-string default).
+pub(crate) fn parse_calendar_period(period: &str) -> Result<CalendarPeriod, SeriesError> {
+    match period.trim() {
+        "day" => Ok(CalendarPeriod::Day),
+        "week" => Ok(CalendarPeriod::Week),
+        "month" => Ok(CalendarPeriod::Month),
+        "year" => Ok(CalendarPeriod::Year),
+        other => Err(SeriesError::UnknownCalendarPeriod(other.to_owned())),
+    }
+}
+
+/// Epoch-ms (`i128`) of the local midnight starting `epoch_day` in
+/// `zone`.
+fn local_midnight_epoch_128(
+    epoch_day: i128,
+    zone: Zone,
+    original_input: &str,
+) -> Result<i128, SeriesError> {
+    let (year, month, day) = civil_from_days(epoch_day);
+    local_to_epoch_128(year, month, day, 0, zone, original_input)
+}
+
+/// `(period_key, start_epoch_ms, end_epoch_ms)` of the local calendar
+/// period containing `parts` under `period`. The key identifies the
+/// period (epoch day / Monday epoch day / absolute month index /
+/// year) so callers can cache one boundary pair across the many
+/// samples of a dense series inside the same period. Boundaries are
+/// zone-local midnights resolved through
+/// [`local_to_epoch_128`], so DST transitions shift them exactly as
+/// the other calendar exports' grids do.
+fn calendar_period_bounds(
+    parts: &LocalParts,
+    period: CalendarPeriod,
+    zone: Zone,
+    original_input: &str,
+) -> Result<(i128, i128, i128), SeriesError> {
+    match period {
+        CalendarPeriod::Day => {
+            let start = local_midnight_epoch_128(parts.epoch_day, zone, original_input)?;
+            let end = local_midnight_epoch_128(parts.epoch_day + 1, zone, original_input)?;
+            Ok((parts.epoch_day, start, end))
+        }
+        CalendarPeriod::Week => {
+            let monday = parts.epoch_day - i128::from(parts.weekday);
+            let start = local_midnight_epoch_128(monday, zone, original_input)?;
+            let end = local_midnight_epoch_128(monday + 7, zone, original_input)?;
+            Ok((monday, start, end))
+        }
+        CalendarPeriod::Month => {
+            let start = local_to_epoch_128(parts.year, parts.month, 1, 0, zone, original_input)?;
+            let (next_year, next_month) = month_from_index(parts.month_index() + 1);
+            let end = local_to_epoch_128(next_year, next_month, 1, 0, zone, original_input)?;
+            Ok((parts.month_index(), start, end))
+        }
+        CalendarPeriod::Year => {
+            let start = local_to_epoch_128(parts.year, 1, 1, 0, zone, original_input)?;
+            let end = local_to_epoch_128(parts.year + 1, 1, 1, 0, zone, original_input)?;
+            Ok((parts.year, start, end))
+        }
+    }
+}
+
+/// Calendar sine of each timestamp: `sin(pi * f)` where `f` is the
+/// fraction of the containing local calendar period (`period` in
+/// `zone`) elapsed at that instant, by epoch-ms between the zone-
+/// local period boundaries (so a DST day/week/month/year is its
+/// true 23h/25h, 167h/169h, … epoch length). The sine therefore
+/// starts at `0` at each local period start, peaks at `1`
+/// mid-period, and returns toward `0` at the period end
+/// (`00:00`–`23:59` map to `sin(0)`–`sin(pi)` for `"day"`); it is a
+/// deterministic function of the timestamps alone, built to be used
+/// as an extra candidate series for feature selection (a target
+/// that varies with the time of day/week/month/year correlates
+/// with the matching sine, one that does not does not). One output
+/// per input timestamp, aligned with the input axis; sampling
+/// exactly on period starts (e.g. monthly midnights under `"day"`)
+/// yields a constant-zero series, which downstream statistics
+/// reject as constant exactly like any other constant series.
+pub(crate) fn compute_calendar_sine(
+    timestamps_ms: &[i64],
+    period: &str,
+    zone_text: &str,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_timestamps(timestamps_ms)?;
+    let zone = parse_zone(zone_text)?;
+    let period = parse_calendar_period(period)?;
+    let mut output = Vec::with_capacity(timestamps_ms.len());
+    // Boundary cache: (period_key, start, end) for the period of the
+    // previous sample; timestamps are strictly increasing, so bounds
+    // only move forward and one entry suffices.
+    let mut cached: Option<(i128, i128, i128)> = None;
+    for &timestamp_ms in timestamps_ms {
+        let label = timestamp_ms.to_string();
+        let parts = local_parts(timestamp_ms, zone, &label)?;
+        let (_key, start, end) = match cached {
+            Some(bounds) if bounds.0 == calendar_period_key(&parts, period) => bounds,
+            _ => {
+                let bounds = calendar_period_bounds(&parts, period, zone, &label)?;
+                cached = Some(bounds);
+                bounds
+            }
+        };
+        let span = end - start;
+        if span <= 0 {
+            return Err(SeriesError::ArithmeticOverflow);
+        }
+        let elapsed = i128::from(timestamp_ms) - start;
+        // `elapsed`/`span` are period-sized (at most one leap year
+        // of milliseconds, far below 2^53), so both conversions are
+        // exact. The clamp only guards rounding at the very end of
+        // a period, keeping sin's argument in [0, pi].
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "period-sized millisecond counts are far below 2^53, so f64 conversion is exact here"
+        )]
+        let fraction = ((elapsed as f64) / (span as f64)).clamp(0.0, 1.0);
+        output.push(finite_checked((core::f64::consts::PI * fraction).sin())?);
+    }
+    Ok(output)
+}
+
+/// Period key of `parts` under `period` (mirrors the first element
+/// of [`calendar_period_bounds`]), for the boundary cache.
+fn calendar_period_key(parts: &LocalParts, period: CalendarPeriod) -> i128 {
+    match period {
+        CalendarPeriod::Day => parts.epoch_day,
+        CalendarPeriod::Week => parts.epoch_day - i128::from(parts.weekday),
+        CalendarPeriod::Month => parts.year * 12 + i128::from(parts.month) - 1,
+        CalendarPeriod::Year => parts.year,
+    }
 }
 
 /// Resample-onto-inferred-grid mode (`&str` at the boundary).

@@ -160,6 +160,17 @@ export interface TimeSeriesWasm {
     nFeatures: number,
     method: string,
   ): Float64Array;
+  multi_series_feature_selection_series(
+    values: Values,
+    nSeries: number,
+    targetIndex: number,
+    method: string,
+  ): Float64Array;
+  calendar_sine_series(
+    timestampsMs: Timestamps,
+    period: string,
+    zone: string,
+  ): Float64Array;
   seasonal_naive_forecast_series(
     timestampsMs: Timestamps,
     values: Values,

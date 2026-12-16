@@ -652,6 +652,13 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
         )
         .unwrap_err()
         .to_string(),
+        Some("calendar_sine") => compute_calendar_sine(
+            timestamps,
+            required_str(case, "period", context),
+            required_str(case, "zone", context),
+        )
+        .unwrap_err()
+        .to_string(),
         other => panic!("{context}: error case for unsupported operation {other:?}"),
     };
     assert!(
@@ -1276,6 +1283,72 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 "{context}: ranking"
             );
         }
+        Some("calendar_sine") => {
+            let actual = compute_calendar_sine(
+                timestamps,
+                required_str(case, "period", &context),
+                required_str(case, "zone", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: calendar sine failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("multi_feature_selection") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected selection"));
+            let series = case
+                .get("series")
+                .and_then(Value::as_array)
+                .unwrap_or_else(|| panic!("{context}: missing series array"));
+            let columns: Vec<Vec<f64>> = series
+                .iter()
+                .map(|column| {
+                    column
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{context}: series entry is not an array"))
+                        .iter()
+                        .map(|item| {
+                            item.as_f64()
+                                .unwrap_or_else(|| panic!("{context}: non-numeric series entry"))
+                        })
+                        .collect()
+                })
+                .collect();
+            let n_series = u32::try_from(columns.len())
+                .unwrap_or_else(|_| panic!("{context}: series count does not fit in u32"));
+            let rows = columns.first().map_or(0, Vec::len);
+            let mut flat = Vec::with_capacity(rows * columns.len());
+            for row in 0..rows {
+                for column in &columns {
+                    flat.push(column[row]);
+                }
+            }
+            let actual = compute_multi_feature_selection(
+                &flat,
+                n_series,
+                required_u32(case, "target_index", &context),
+                required_str(case, "method", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: multi feature selection failed: {error}"));
+            assert_close_slice(
+                &actual.scores,
+                &required_f64_array(expected, "scores", &context),
+                tolerance,
+                &format!("{context} scores"),
+            );
+            let actual_ranking: Vec<i64> =
+                actual.ranking.iter().map(|&index| index as i64).collect();
+            assert_eq!(
+                actual_ranking,
+                required_i64_array(expected, "ranking", &context),
+                "{context}: ranking"
+            );
+        }
         Some("forecast_seasonal_naive") => {
             let train_n = train_length(case, &context);
             let result = compute_seasonal_naive_forecast(
@@ -1770,6 +1843,8 @@ fn export_for_operation(operation: &str) -> &'static str {
         "differenced" => "differenced_series",
         "dominant_fft" => "dominant_fft_series",
         "feature_selection" => "feature_selection_series",
+        "multi_feature_selection" => "multi_series_feature_selection_series",
+        "calendar_sine" => "calendar_sine_series",
         "forecast_seasonal_naive" => "seasonal_naive_forecast_series",
         "forecast_ses" => "simple_exponential_smoothing_forecast_series",
         "forecast_holt" => "holt_forecast_series",

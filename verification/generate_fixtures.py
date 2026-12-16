@@ -1157,8 +1157,10 @@ def lag_matrix(values: np.ndarray, max_lag: int) -> np.ndarray:
     )
 
 
-def reference_selection(values: np.ndarray, max_lag: int, method: str) -> dict:
-    """Univariate selection scores/ranking of lag features vs ``x_t``.
+def reference_selection_matrix(
+    matrix: np.ndarray, target: np.ndarray, method: str
+) -> dict:
+    """Univariate selection scores/ranking of matrix columns vs target.
 
     Scores are SciPy Pearson/Spearman correlations, scikit-learn
     ``f_regression`` F-statistics, or scikit-learn
@@ -1168,9 +1170,7 @@ def reference_selection(values: np.ndarray, max_lag: int, method: str) -> dict:
     Pearson/Spearman, the score itself otherwise) with ties broken by
     the lower feature index.
     """
-    require(1 <= max_lag < len(values), "invalid selection max_lag")
-    matrix = lag_matrix(values, max_lag)
-    target = values[max_lag:]
+    max_lag = matrix.shape[1]
     if method == "pearson":
         scores = [
             float(scipy_stats.pearsonr(matrix[:, j], target).statistic)
@@ -1202,6 +1202,80 @@ def reference_selection(values: np.ndarray, max_lag: int, method: str) -> dict:
         "scores": scores,
         "ranking": [int(j) for j in ranking],
     }
+
+
+def reference_selection(values: np.ndarray, max_lag: int, method: str) -> dict:
+    """Lag-feature selection: the lag matrix vs ``x_t`` (see above)."""
+    require(1 <= max_lag < len(values), "invalid selection max_lag")
+    return reference_selection_matrix(
+        lag_matrix(values, max_lag), values[max_lag:], method
+    )
+
+
+def reference_multi_selection(
+    series: list[np.ndarray], target_index: int, method: str
+) -> dict:
+    """Multi-entry selection: every other column vs the target column.
+
+    ``series`` are the aligned data entries (columns); scores are in
+    candidate order (ascending column index, target skipped) and
+    the ranking carries original column indices — exactly
+    ``multi_series_feature_selection_series``.
+    """
+    n_series = len(series)
+    candidates = [j for j in range(n_series) if j != target_index]
+    matrix = np.column_stack([series[j] for j in candidates])
+    selected = reference_selection_matrix(matrix, series[target_index], method)
+    return {
+        "scores": selected["scores"],
+        "ranking": [int(candidates[j]) for j in selected["ranking"]],
+    }
+
+
+def reference_calendar_sine(
+    timestamps_ms: np.ndarray, period: str, zone: str = "UTC"
+) -> list[float]:
+    """``sin(pi * f)`` with ``f`` the epoch fraction of the local period.
+
+    Period boundaries are zone-local midnights via pandas tz-aware
+    arithmetic (DST days are their true 23h/25h), matching the
+    contract's epoch-based fraction: 0 at each local period start,
+    1 mid-period, back toward 0 at the end.
+    """
+    index = pd.DatetimeIndex(
+        pd.to_datetime(timestamps_ms, unit="ms", utc=True)
+    ).tz_convert(zone)
+    expected: list[float] = []
+    for stamp in index:
+        # Boundaries are local midnights built from local dates, so
+        # a DST period end is the next local midnight (23h/167h-epoch
+        # spans), not start + a Timedelta (absolute arithmetic).
+        local_date = stamp.date()
+        if period == "day":
+            start_date = local_date
+            end_date = local_date + pd.Timedelta(days=1)
+        elif period == "week":
+            monday = local_date - pd.Timedelta(days=int(stamp.weekday()))
+            start_date = monday
+            end_date = monday + pd.Timedelta(days=7)
+        elif period == "month":
+            start_date = local_date.replace(day=1)
+            if start_date.month == 12:
+                end_date = start_date.replace(year=start_date.year + 1, month=1)
+            else:
+                end_date = start_date.replace(month=start_date.month + 1)
+        elif period == "year":
+            start_date = local_date.replace(month=1, day=1)
+            end_date = start_date.replace(year=start_date.year + 1)
+        else:
+            raise ValueError(f"unknown calendar period {period!r}")
+        start = pd.Timestamp(start_date).tz_localize(zone)
+        end = pd.Timestamp(
+            end_date.date() if hasattr(end_date, "date") else end_date
+        ).tz_localize(zone)
+        fraction = (stamp - start) / (end - start)
+        expected.append(float(np.sin(np.pi * float(fraction))))
+    return expected
 
 
 def reference_upsample(
@@ -2124,6 +2198,16 @@ def calendar_cases(timestamps_ms: np.ndarray, values: np.ndarray) -> list[dict]:
             "expect_error": "nonexistent local time",
         },
     ]
+    for sine_period in ["day", "week", "month", "year"]:
+        cases.append(
+            {
+                "id": f"calendar_sine_dst_{sine_period}",
+                "operation": "calendar_sine",
+                "period": sine_period,
+                "zone": zone,
+                "expected": reference_calendar_sine(timestamps_ms, sine_period, zone),
+            }
+        )
     return cases
 
 
@@ -2470,6 +2554,46 @@ def feature_cases(
     return cases
 
 
+def multi_feature_cases(values: np.ndarray) -> list[dict]:
+    """Multi-entry selection cases on three derived aligned entries.
+
+    The entries are the series itself, its lag-1 aligned copy
+    (first sample repeated), and its reversal — stored explicitly
+    in each case (the sort/deduplicate input precedent), so the
+    Rust runner and the independent recomputation score exactly
+    the stored columns with SciPy/scikit-learn.
+    """
+    series = [
+        [float(v) for v in values],
+        [float(values[0])] + [float(v) for v in values[:-1]],
+        [float(v) for v in values[::-1]],
+    ]
+    arrays = [np.asarray(column, dtype=float) for column in series]
+    cases: list[dict] = []
+    for method in ["pearson", "spearman", "f_regression", "mutual_info"]:
+        cases.append(
+            {
+                "id": f"multi_feature_selection_{method}",
+                "operation": "multi_feature_selection",
+                "method": method,
+                "target_index": 0,
+                "series": series,
+                "expected": reference_multi_selection(arrays, 0, method),
+            }
+        )
+    cases.append(
+        {
+            "id": "multi_feature_selection_pearson_target1",
+            "operation": "multi_feature_selection",
+            "method": "pearson",
+            "target_index": 1,
+            "series": series,
+            "expected": reference_multi_selection(arrays, 1, "pearson"),
+        }
+    )
+    return cases
+
+
 def rolling_window_cases(timestamps_ms: np.ndarray, values: np.ndarray) -> list[dict]:
     """Count-window and EWMA cases (§10.7) on every real dataset."""
     cases: list[dict] = []
@@ -2718,6 +2842,16 @@ def success_cases(
     cases.extend(rolling_window_cases(timestamps_ms, values))
     cases.extend(missing_cases(timestamps_ms, values, grid_step_ms=int(upsample[2])))
     cases.extend(error_cases(timestamps_ms, upsample))
+    for sine_period in ["day", "week", "month", "year"]:
+        cases.append(
+            {
+                "id": f"calendar_sine_{sine_period}",
+                "operation": "calendar_sine",
+                "period": sine_period,
+                "zone": "UTC",
+                "expected": reference_calendar_sine(timestamps_ms, sine_period, "UTC"),
+            }
+        )
     return cases
 
 
@@ -2798,6 +2932,13 @@ def error_cases(
             "parameter": 0.0,
             "adjust": True,
             "expect_error": "invalid exponentially-weighted parameter",
+        },
+        {
+            "id": "calendar_sine_invalid_period_error",
+            "operation": "calendar_sine",
+            "period": "hour",
+            "zone": "UTC",
+            "expect_error": "unknown calendar period",
         },
     ]
 
@@ -3170,7 +3311,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             feature_lag=4,
             diff_lags=[1, 4],
             expected_frequency=reference_inferred_frequency(ts),
-        ),
+        )
+        + multi_feature_cases(values),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

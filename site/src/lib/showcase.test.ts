@@ -11,7 +11,7 @@ import {
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
-// The full export surface of src/ffi.rs (47 functions). The pre-commit
+// The full export surface of src/ffi.rs (49 functions). The pre-commit
 // site-wasm-coverage hook re-derives this set from the Rust source; this
 // list pins it from the site side.
 const EXPECTED_EXPORTS = [
@@ -36,6 +36,8 @@ const EXPECTED_EXPORTS = [
   "rolling_features_series",
   "dominant_fft_series",
   "feature_selection_series",
+  "multi_series_feature_selection_series",
+  "calendar_sine_series",
   "seasonal_naive_forecast_series",
   "simple_exponential_smoothing_forecast_series",
   "holt_forecast_series",
@@ -105,6 +107,18 @@ function permissiveStub(n: number): TimeSeriesWasm {
         ...Array.from({ length: nf }, (_, i) => nf - i),
         ...Array.from({ length: nf }, (_, i) => i),
       ]),
+    multi_series_feature_selection_series: (
+      _v: unknown,
+      nSeries: number,
+      targetIndex: number,
+    ) =>
+      Float64Array.from([
+        ...Array.from({ length: Math.max(0, nSeries - 1) }, () => 0.5),
+        ...Array.from({ length: nSeries }, (_, i) => i).filter(
+          (i) => i !== targetIndex,
+        ),
+      ]),
+    calendar_sine_series: () => fill(n, 0.5),
     seasonal_naive_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number) => forecast(h),
     simple_exponential_smoothing_forecast_series: (_t: unknown, _v: unknown, h: number) => forecast(h),
     holt_forecast_series: (_t: unknown, _v: unknown, h: number) => forecast(h),
@@ -158,14 +172,14 @@ describe("showcase registry", () => {
     expect(SHOWCASE.map((entry) => entry.name).sort()).toEqual(
       [...EXPECTED_EXPORTS].sort(),
     );
-    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(47);
+    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(49);
   });
 
   it("runs every entry successfully against a permissive stub", () => {
     const clean = sampleClean();
     const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
     const results = runShowcase(ctx);
-    expect(results).toHaveLength(47);
+    expect(results).toHaveLength(49);
     for (const result of results) {
       expect(result.status, result.name).toBe("ok");
       expect(result.summary.length, result.name).toBeGreaterThan(0);

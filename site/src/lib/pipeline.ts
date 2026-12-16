@@ -1192,6 +1192,332 @@ export function runFeatureRanking(
   throw new Error("feature-selection lag search exhausted");
 }
 
+/** Calendar-sine periods offered as date candidates (see below). */
+export const CALENDAR_SINE_PERIODS = ["day", "week", "month", "year"] as const;
+export type CalendarSinePeriod = (typeof CALENDAR_SINE_PERIODS)[number];
+
+export type MultiCandidateKind = "column" | "calendar";
+
+export interface MultiFeatureRow {
+  rank: number;
+  name: string;
+  kind: MultiCandidateKind;
+  /** Calendar period for sine candidates, else null. */
+  period: CalendarSinePeriod | null;
+  /** Original value-column index for column candidates, else null. */
+  columnIndex: number | null;
+  score: number;
+}
+
+export interface MultiFeatureExclusion {
+  name: string;
+  kind: MultiCandidateKind;
+  period: CalendarSinePeriod | null;
+  reason: string;
+}
+
+export interface BestEntryPerTargetRow {
+  targetName: string;
+  targetColumnIndex: number;
+  bestName: string | null;
+  bestKind: MultiCandidateKind | null;
+  bestPeriod: CalendarSinePeriod | null;
+  score: number | null;
+  /** Why no best entry exists (constant target, caught error), else null. */
+  note: string | null;
+}
+
+export interface MultiFeatureSelection {
+  method: string;
+  targetName: string;
+  targetColumnIndex: number;
+  /** Zone the calendar sines were built in; null when they were excluded. */
+  zone: string | null;
+  rows: MultiFeatureRow[];
+  excluded: MultiFeatureExclusion[];
+  bestPerTarget: BestEntryPerTargetRow[];
+  bestPerTargetNote: string | null;
+}
+
+function isConstantValues(values: ArrayLike<number>): boolean {
+  if (values.length === 0) {
+    return true;
+  }
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < values.length; i += 1) {
+    const value = values[i] as number;
+    if (value < min) {
+      min = value;
+    }
+    if (value > max) {
+      max = value;
+    }
+  }
+  return min === max;
+}
+
+interface MultiMatrixEntry {
+  name: string;
+  kind: MultiCandidateKind;
+  period: CalendarSinePeriod | null;
+  columnIndex: number | null;
+  values: Float64Array;
+}
+
+/**
+ * Parse one flat `multi_series_feature_selection_series` result
+ * (`[scores (candidates), ranking (original matrix indices)]`)
+ * against the matrix entries it was computed on: validates the
+ * length, finite scores, and that the ranking is a permutation of
+ * the candidate matrix indices (target excluded), then renders
+ * best-first rows.
+ */
+function parseMultiSelection(
+  raw: readonly number[],
+  matrix: MultiMatrixEntry[],
+  targetMatrixIndex: number,
+): MultiFeatureRow[] {
+  const candidateIndices = matrix
+    .map((_, index) => index)
+    .filter((index) => index !== targetMatrixIndex);
+  if (raw.length !== 2 * candidateIndices.length) {
+    throw new Error(
+      `multi_series_feature_selection_series returned ${raw.length} values for ${candidateIndices.length} candidates (expected ${2 * candidateIndices.length})`,
+    );
+  }
+  const scores = raw.slice(0, candidateIndices.length);
+  const ranking = raw.slice(candidateIndices.length);
+  if (scores.some((score) => !Number.isFinite(score))) {
+    throw new Error("multi_series_feature_selection_series returned a non-finite score");
+  }
+  const candidateByMatrixIndex = new Map(
+    candidateIndices.map((matrixIndex, position) => [matrixIndex, position]),
+  );
+  const seen = new Set<number>();
+  return ranking.map((matrixIndexValue, rank) => {
+    const matrixIndex = Math.trunc(matrixIndexValue);
+    const position = candidateByMatrixIndex.get(matrixIndex);
+    if (
+      position === undefined ||
+      matrixIndexValue !== matrixIndex ||
+      seen.has(matrixIndex)
+    ) {
+      throw new Error(
+        `multi_series_feature_selection_series ranking entry ${matrixIndexValue} at rank ${rank + 1} is not a remaining candidate`,
+      );
+    }
+    seen.add(matrixIndex);
+    const entry = matrix[matrixIndex] as MultiMatrixEntry;
+    return {
+      rank: rank + 1,
+      name: entry.name,
+      kind: entry.kind,
+      period: entry.period,
+      columnIndex: entry.columnIndex,
+      score: scores[position] as number,
+    };
+  });
+}
+
+/**
+ * Multi-entry feature selection: rank every other data entry
+ * against the selected main column.
+ *
+ * Candidates are the other cleaned value columns plus, unless
+ * `options.includeCalendarSines` is false, the four
+ * `calendar_sine_series` date candidates (day/week/month/year in
+ * `options.sineZone`, default `"UTC"` — the page passes the zone
+ * its axis proved regular in, when it did). Constant candidates
+ * (a stuck sensor column, or a sine sampled always on its period
+ * start such as monthly midnights under `"day"`) would make the
+ * whole WASM call fail with `[ZERO_VARIANCE]`, so they are left
+ * out of the matrix and reported in `excluded` with the reason
+ * instead; a constant *target* cannot correlate with anything and
+ * throws. `bestPerTarget` repeats the ranking with each value
+ * column as target over the same matrix (skipped for
+ * `"mutual_info"`, whose per-call work budget the repetition
+ * would multiply — the selected target's ranking above still
+ * runs, and a `[TOO_MUCH_WORK]` there propagates as the section
+ * error).
+ */
+export function runMultiFeatureSelection(
+  wasm: TimeSeriesWasm,
+  clean: CleanSeries,
+  method: string,
+  options?: { includeCalendarSines?: boolean; sineZone?: string },
+): MultiFeatureSelection {
+  const includeCalendarSines = options?.includeCalendarSines ?? true;
+  const sineZone = options?.sineZone ?? "UTC";
+  const columns = cleanColumnOptions(clean);
+  const targetColumnIndex = clean.selectedColumnIndex;
+  const target = columns[targetColumnIndex];
+  if (!target) {
+    throw new Error(
+      `selected value column index ${targetColumnIndex} out of range (0..${columns.length - 1})`,
+    );
+  }
+  if (isConstantValues(target.values)) {
+    throw new Error(
+      `target column "${target.name}" is constant, so no entry can correlate with it; choose another main column`,
+    );
+  }
+  const matrix: MultiMatrixEntry[] = [];
+  const excluded: MultiFeatureExclusion[] = [];
+  let targetMatrixIndex = -1;
+  columns.forEach((column, columnIndex) => {
+    if (columnIndex === targetColumnIndex) {
+      targetMatrixIndex = matrix.length;
+      matrix.push({
+        name: column.name,
+        kind: "column",
+        period: null,
+        columnIndex,
+        values: column.values,
+      });
+    } else if (isConstantValues(column.values)) {
+      excluded.push({
+        name: column.name,
+        kind: "column",
+        period: null,
+        reason: "constant (no variation to correlate with the target)",
+      });
+    } else {
+      matrix.push({
+        name: column.name,
+        kind: "column",
+        period: null,
+        columnIndex,
+        values: column.values,
+      });
+    }
+  });
+  let zone: string | null = null;
+  if (includeCalendarSines) {
+    zone = sineZone;
+    for (const period of CALENDAR_SINE_PERIODS) {
+      const sine = wasm.calendar_sine_series(clean.timestamps, period, sineZone);
+      if (sine.length !== clean.timestamps.length) {
+        throw new Error(
+          `calendar_sine_series (${period}) returned ${sine.length} values for ${clean.timestamps.length} timestamps`,
+        );
+      }
+      const values = Float64Array.from(sine);
+      const name = `date (${period} sine)`;
+      if (isConstantValues(values)) {
+        excluded.push({
+          name,
+          kind: "calendar",
+          period,
+          reason: `constant ${period} sine on this axis (every sample sits at the same ${period} fraction)`,
+        });
+      } else {
+        matrix.push({ name, kind: "calendar", period, columnIndex: null, values });
+      }
+    }
+  }
+  if (matrix.length < 2) {
+    throw new Error(
+      `no candidate entry with variation remains to correlate with "${target.name}"` +
+        (excluded.length > 0
+          ? ` (excluded: ${excluded.map((entry) => `${entry.name} — ${entry.reason}`).join("; ")})`
+          : " (the CSV has a single value column; enable the calendar sines to test date relevance)"),
+    );
+  }
+  const rowsCount = clean.timestamps.length;
+  const flat = new Float64Array(rowsCount * matrix.length);
+  matrix.forEach((entry, columnIndex) => {
+    for (let row = 0; row < rowsCount; row += 1) {
+      flat[row * matrix.length + columnIndex] = entry.values[row] as number;
+    }
+  });
+  const runForTarget = (forTargetMatrixIndex: number): MultiFeatureRow[] =>
+    parseMultiSelection(
+      [
+        ...wasm.multi_series_feature_selection_series(
+          flat,
+          matrix.length,
+          forTargetMatrixIndex,
+          method,
+        ),
+      ],
+      matrix,
+      forTargetMatrixIndex,
+    );
+  const methodName = method.trim();
+  const rows = runForTarget(targetMatrixIndex);
+  let bestPerTargetNote: string | null = null;
+  const bestPerTarget: BestEntryPerTargetRow[] = [];
+  if (methodName === "mutual_info") {
+    bestPerTargetNote =
+      "Best entry per column is skipped for mutual_info (it would repeat the full pair-visit work per target); the ranking above covers the selected target.";
+  } else {
+    columns.forEach((column, columnIndex) => {
+      const base = {
+        targetName: column.name,
+        targetColumnIndex: columnIndex,
+      };
+      if (columnIndex === targetColumnIndex) {
+        const best = rows[0];
+        bestPerTarget.push({
+          ...base,
+          bestName: best?.name ?? null,
+          bestKind: best?.kind ?? null,
+          bestPeriod: best?.period ?? null,
+          score: best?.score ?? null,
+          note: null,
+        });
+        return;
+      }
+      const forMatrixIndex = matrix.findIndex(
+        (entry) => entry.kind === "column" && entry.columnIndex === columnIndex,
+      );
+      if (forMatrixIndex < 0) {
+        bestPerTarget.push({
+          ...base,
+          bestName: null,
+          bestKind: null,
+          bestPeriod: null,
+          score: null,
+          note: "constant target — nothing to correlate with",
+        });
+        return;
+      }
+      try {
+        const ranked = runForTarget(forMatrixIndex);
+        const best = ranked[0];
+        bestPerTarget.push({
+          ...base,
+          bestName: best?.name ?? null,
+          bestKind: best?.kind ?? null,
+          bestPeriod: best?.period ?? null,
+          score: best?.score ?? null,
+          note: null,
+        });
+      } catch (error) {
+        bestPerTarget.push({
+          ...base,
+          bestName: null,
+          bestKind: null,
+          bestPeriod: null,
+          score: null,
+          note: errorMessage(error),
+        });
+      }
+    });
+  }
+  return {
+    method: methodName,
+    targetName: target.name,
+    targetColumnIndex,
+    zone,
+    rows,
+    excluded,
+    bestPerTarget,
+    bestPerTargetNote,
+  };
+}
+
 /**
  * Trial calendar zones in order (UTC, America/New_York, Europe/London)
  * and return the first success, with the zone that succeeded.

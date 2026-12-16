@@ -925,6 +925,73 @@ fn calendar_errors_carry_stable_codes_in_wasm() {
 }
 
 #[wasm_bindgen_test]
+fn calendar_sine_export_end_to_end_in_wasm() {
+    // 2024-01-15 (UTC) at 00/06/12/18:00: sin(0), sin(pi/4),
+    // sin(pi/2), sin(3pi/4) for the "day" period.
+    let timestamps = [
+        1_705_276_800_000_i64,
+        1_705_298_400_000,
+        1_705_320_000_000,
+        1_705_341_600_000,
+    ];
+    let sine = calendar_sine_series(&timestamps, "day", "UTC")
+        .unwrap_or_else(|err| panic!("calendar sine failed: {err:?}"));
+    assert_eq!(sine.len(), 4);
+    assert_eq!(sine[0], 0.0);
+    assert!(
+        (sine[1] - core::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12,
+        "{sine:?}"
+    );
+    assert_eq!(sine[2], 1.0);
+    assert!(
+        (sine[3] - core::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12,
+        "{sine:?}"
+    );
+    let period = calendar_sine_series(&timestamps, "hour", "UTC")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(period.starts_with("[UNKNOWN_CALENDAR_PERIOD] "), "{period}");
+    let zone = calendar_sine_series(&timestamps, "day", "Asia/Tokyo")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(zone.starts_with("[UNKNOWN_TIME_ZONE] "), "{zone}");
+}
+
+#[wasm_bindgen_test]
+fn multi_feature_selection_export_end_to_end_in_wasm() {
+    // Columns [temperature, wind, humidity]: humidity ranks first
+    // against temperature (|r| = 1), wind second (r = 0.8); the
+    // flat output is [scores (candidate order), ranking (original
+    // column indices)].
+    #[rustfmt::skip]
+    let values = [
+        10.0, 10.0, 50.0,
+        20.0, 30.0, 40.0,
+        30.0, 20.0, 30.0,
+        40.0, 50.0, 20.0,
+        50.0, 40.0, 10.0,
+    ];
+    let flat = multi_series_feature_selection_series(&values, 3, 0, "pearson")
+        .unwrap_or_else(|err| panic!("multi feature selection failed: {err:?}"));
+    assert_eq!(flat.len(), 4);
+    assert!((flat[0] - 0.8).abs() < 1e-12, "{flat:?}");
+    assert!((flat[1] + 1.0).abs() < 1e-12, "{flat:?}");
+    assert_eq!(&flat[2..], &[2.0, 1.0]);
+    let target = multi_series_feature_selection_series(&values, 3, 3, "pearson")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(target.starts_with("[INVALID_TARGET_INDEX] "), "{target}");
+    let few = multi_series_feature_selection_series(&values[..5], 1, 0, "pearson")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(few.starts_with("[TOO_FEW_SERIES] "), "{few}");
+}
+
+#[wasm_bindgen_test]
 fn rolling_window_and_ewma_exports_end_to_end_in_wasm() {
     let timestamps = [0_i64, 1_000, 2_000, 3_000, 4_000, 5_000];
     let values = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];

@@ -17,6 +17,7 @@ import {
   cleanColumnOptions,
   cleanSeries,
   runAnalysisBundle,
+  runMultiFeatureSelection,
   runFeatureRanking,
   runForecastModel,
   selectCleanColumn,
@@ -96,7 +97,7 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
         }
 
         const results = runShowcase(makeShowcaseContext(wasm, clean));
-        expect(results).toHaveLength(47);
+        expect(results).toHaveLength(49);
         for (const result of results) {
           expect(result.summary.length, result.name).toBeGreaterThan(0);
           // An *ok* card must never report a leaked JS `undefined`
@@ -164,7 +165,7 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
         expect(bundle.descriptive.value[1]).toBeGreaterThan(10_000);
       }
       const results = runShowcase(makeShowcaseContext(wasm, selected));
-      expect(results).toHaveLength(47);
+      expect(results).toHaveLength(49);
       for (const result of results) {
         if (result.status === "ok") {
           expect(result.summary, result.name).not.toContain("undefined");
@@ -584,6 +585,48 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
         expect(candidate.outcome.value.forecasts.every((v) => Number.isFinite(v))).toBe(true);
       }
     }
+  }, 120_000);
+
+  it("multi-entry selection ranks wind/humidity against temperature and date sines rank too (real WASM)", () => {
+    const csv = [
+      "timestamp_ms,temperature,wind,humidity",
+      "1705276800000,10,10,50",
+      "1705280400000,20,30,40",
+      "1705284000000,30,20,30",
+      "1705287600000,40,50,20",
+      "1705291200000,50,40,10",
+    ].join("\n");
+    const clean = cleanSeries(
+      wasm,
+      parseDroppedCsv(csv, {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      }),
+    );
+    const columnsOnly = runMultiFeatureSelection(wasm, clean, "pearson", {
+      includeCalendarSines: false,
+    });
+    expect(columnsOnly.rows.map((row) => row.name)).toEqual(["humidity", "wind"]);
+    expect(columnsOnly.rows[0]?.score).toBeCloseTo(-1, 9);
+    expect(columnsOnly.rows[1]?.score).toBeCloseTo(0.8, 9);
+    expect(columnsOnly.bestPerTarget.map((row) => row.bestName)).toEqual([
+      "humidity",
+      "temperature",
+      "temperature",
+    ]);
+    // With the sines on, date candidates join the same ranking and
+    // the direct sine export is sin(0)/sin(pi/2) at midnight/noon.
+    const withSines = runMultiFeatureSelection(wasm, clean, "pearson");
+    expect(withSines.zone).toBe("UTC");
+    expect(
+      withSines.rows.some((row) => row.kind === "calendar" && row.period === "day"),
+    ).toBe(true);
+    const sine = wasm.calendar_sine_series(
+      [1705276800000n, 1705320000000n],
+      "day",
+      "UTC",
+    );
+    expect(sine[0]).toBe(0);
+    expect(sine[1]).toBe(1);
   }, 120_000);
 
   it("manual mutual_info shrinks to the real WASM budget width at n=1838 and n=2000", () => {

@@ -128,6 +128,9 @@ def test_exports_are_the_small_typed_flat_surface():
         "pub fn rolling_features_window_series(",
         "pub fn ewma_series(",
         "pub fn ewma_std_series(",
+        "pub fn calendar_sine_series(",
+        "pub fn multi_series_feature_selection_series(",
+        "target_index: u32",
         "series_lengths: &[u32]",
         "direction: &str",
         "policy: &str",
@@ -170,6 +173,8 @@ def test_exports_are_the_small_typed_flat_surface():
         "rolling_features_series",
         "dominant_fft_series",
         "feature_selection_series",
+        "multi_series_feature_selection_series",
+        "calendar_sine_series",
         "seasonal_naive_forecast_series",
         "simple_exponential_smoothing_forecast_series",
         "holt_forecast_series",
@@ -200,7 +205,7 @@ def test_exports_are_the_small_typed_flat_surface():
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 47
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 49
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -223,6 +228,8 @@ def test_internal_types_stay_private_and_boundary_never_panics():
         "SeasonalDecomposition",
         "SelectionMethod",
         "FeatureSelection",
+        "MultiFeatureSelection",
+        "CalendarPeriod",
         "DominantFft",
         "ForecastResult",
         "HoltWintersInitialState",
@@ -270,6 +277,8 @@ def test_js_example_calls_exports_end_to_end():
         "rolling_features_series",
         "dominant_fft_series",
         "feature_selection_series",
+        "multi_series_feature_selection_series",
+        "calendar_sine_series",
         "seasonal_naive_forecast_series",
         "simple_exponential_smoothing_forecast_series",
         "holt_forecast_series",
@@ -310,7 +319,7 @@ def test_boundary_sweep_covers_every_export_deterministically():
     # The seeded boundary sweep (src/boundary_sweep_tests.rs) proves
     # the never-panic/finite-or-error contract at runtime; this
     # static guard keeps it wired into both test pipelines and
-    # covering all 47 exports so it cannot silently shrink away.
+    # covering all 49 exports so it cannot silently shrink away.
     assert SWEEP_RS.is_file(), "src/boundary_sweep_tests.rs is missing"
     sweep = SWEEP_RS.read_text()
     assert "mod boundary_sweep_tests;" in LIB_RS
@@ -343,6 +352,8 @@ def test_boundary_sweep_covers_every_export_deterministically():
         "rolling_features_series",
         "dominant_fft_series",
         "feature_selection_series",
+        "multi_series_feature_selection_series",
+        "calendar_sine_series",
         "seasonal_naive_forecast_series",
         "simple_exponential_smoothing_forecast_series",
         "holt_forecast_series",
@@ -406,7 +417,7 @@ def test_every_series_error_variant_has_one_stable_documented_code():
     # The documented code table covers every variant exactly once, the
     # Rust match is exhaustive over the same set, and each code is the
     # variant's SCREAMING_SNAKE spelling (unique, never reused).
-    assert len(variants) == 76, variants
+    assert len(variants) == 79, variants
     assert set(codes) == set(variants), (
         set(variants) - set(codes),
         set(codes) - set(variants),

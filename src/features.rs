@@ -962,6 +962,26 @@ pub(crate) fn compute_feature_selection(
     n_features: u32,
     method: &str,
 ) -> Result<FeatureSelection, SeriesError> {
+    compute_feature_selection_for(
+        features,
+        target,
+        n_features,
+        method,
+        "feature_selection_series (mutual_info)",
+    )
+}
+
+/// [`compute_feature_selection`] with the operation name carried
+/// into a mutual-info `TooMuchWork` error, so a caller delegating
+/// to the same scoring under its own export name (the multi-series
+/// selection below) names itself in that error.
+fn compute_feature_selection_for(
+    features: &[f64],
+    target: &[f64],
+    n_features: u32,
+    method: &str,
+    mutual_info_operation: &'static str,
+) -> Result<FeatureSelection, SeriesError> {
     if n_features == 0 {
         return Err(SeriesError::InvalidFeatureShape {
             entries: features.len(),
@@ -999,7 +1019,7 @@ pub(crate) fn compute_feature_selection(
         // Brute-force Kraskov estimation visits every ordered pair
         // per column; bound that product before copying any column.
         checked_work(
-            "feature_selection_series (mutual_info)",
+            mutual_info_operation,
             rows as u128 * rows as u128 * ncols as u128,
             MAX_MUTUAL_INFO_PAIR_VISITS,
         )?;
@@ -1061,4 +1081,97 @@ pub(crate) fn compute_feature_selection(
             .then_with(|| a.cmp(&b))
     });
     Ok(FeatureSelection { scores, ranking })
+}
+
+/// Multi-entry feature-selection result computed internally; never
+/// exposed as a struct. `scores` are the per-candidate method scores
+/// in candidate order (every series column except the target, in
+/// ascending column order; signed correlations for
+/// Pearson/Spearman), and `ranking` lists *original series column
+/// indices* best-first (criterion descending, ties by lower column
+/// index) — never the target index. The flat export concatenates
+/// `[scores, ranking(as f64)]`, each of length `n_series - 1`.
+#[derive(Debug, PartialEq)]
+pub(crate) struct MultiFeatureSelection {
+    pub(crate) scores: Vec<f64>,
+    pub(crate) ranking: Vec<usize>,
+}
+
+/// Univariate feature selection of every other entry against one
+/// chosen entry of a flat row-major multi-series matrix
+/// (`rows x n_series`, one row per aligned sample — the shape a
+/// multi-column CSV cleans to, where every column shares the row
+/// timestamps): the target column (`target_index`) is scored
+/// against each remaining column as a candidate feature, e.g.
+/// temperature (target) against wind and humidity. Scoring,
+/// ranking criterion/tie-breaks, sample minima, and the
+/// mutual-info work budget are exactly [`compute_feature_selection`]'s
+/// (the candidate matrix is that function's feature matrix and the
+/// extracted target column its target; its ranking over candidate
+/// positions is mapped back to original column indices here), so a
+/// constant candidate or target is a `ZeroVariance` error for the
+/// whole call just as there. Validation order: series count
+/// (`>= 2`), non-empty values, matrix shape, finiteness, target
+/// index, then the delegated method/sample/budget checks. Extra
+/// candidate series — the calendar sines of `compute_calendar_sine`
+/// appended as further columns — rank in the same table, which is
+/// how date relevance is decided.
+pub(crate) fn compute_multi_feature_selection(
+    values: &[f64],
+    n_series: u32,
+    target_index: u32,
+    method: &str,
+) -> Result<MultiFeatureSelection, SeriesError> {
+    if n_series < 2 {
+        return Err(SeriesError::TooFewSeries { n_series });
+    }
+    if values.is_empty() {
+        return Err(SeriesError::EmptyInput);
+    }
+    let ncols = usize::try_from(n_series).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    if !values.len().is_multiple_of(ncols) {
+        return Err(SeriesError::InvalidFeatureShape {
+            entries: values.len(),
+            rows: values.len() / ncols,
+            n_features: n_series,
+        });
+    }
+    validate_values(values)?;
+    if target_index >= n_series {
+        return Err(SeriesError::InvalidTargetIndex {
+            target_index,
+            n_series,
+        });
+    }
+    let target_column =
+        usize::try_from(target_index).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let rows = values.len() / ncols;
+    let candidates: Vec<usize> = (0..ncols)
+        .filter(|&column| column != target_column)
+        .collect();
+    let mut matrix = Vec::with_capacity(rows * candidates.len());
+    let mut target = Vec::with_capacity(rows);
+    for row in 0..rows {
+        target.push(values[row * ncols + target_column]);
+        for &column in &candidates {
+            matrix.push(values[row * ncols + column]);
+        }
+    }
+    let n_candidates = n_series - 1;
+    let selection = compute_feature_selection_for(
+        &matrix,
+        &target,
+        n_candidates,
+        method,
+        "multi_series_feature_selection_series (mutual_info)",
+    )?;
+    let ranking = selection
+        .ranking
+        .iter()
+        .map(|&position| candidates[position])
+        .collect();
+    Ok(MultiFeatureSelection {
+        scores: selection.scores,
+        ranking,
+    })
 }

@@ -17,8 +17,9 @@ zones, business-day grids, and resampling onto an inferred grid;
 the NaN-as-missing imputation/interpolation exports (impute,
 interpolate, kind-parameterised upsample; §10.6), and
 the count-based/EWMA rolling exports (count-window mean/std/
-features, EWMA mean/std; §10.7), and the ADF-autolag/exog, KPSS, and
-seasonal-decomposition options (§10.9) —
+features, EWMA mean/std; §10.7), the ADF-autolag/exog, KPSS, and
+seasonal-decomposition options (§10.9), and the calendar-sine and
+multi-entry feature-selection exports (§10.10) —
 implements exactly the rules below, on the same validation instead of inventing its own. The
 rules are implemented in the `src/*.rs` modules behind `src/lib.rs`
 (canonical validation in `src/validation.rs`:
@@ -101,6 +102,8 @@ first stage in this order determines the error:
    exog shape/finiteness, KPSS regression and lags-mode strings,
    seasonal model string, seasonal `extrapolate_trend` string and
    zone string (§10.9),
+   calendar-sine zone string then period string, multi-entry
+   series count/shape/target index (§10.10),
    feature/difference lags, feature-matrix shape, selection method
    string, forecast horizon (`InvalidHorizon`/`TooManyForecasts`),
    AR order, and the §9 work budgets (`TooMuchWork`: FFT input size,
@@ -372,6 +375,7 @@ the budget still caps the path that replaces it:
 | `kpss_test_series` (§10.9) | automatic-lag scan `sum_{i=1..covlags} (n-i)` plus sigma-estimator visits `sum_{i=1..L} (n-i)`, each scan charged separately before its loop | 40,000,000 per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `ar_forecast_series` (QR + prediction) | `observations * parameters^2 + (observations + horizon) * order` | 40,000,000 (`MAX_QR_WORK`), plus design-entry and forecast-point caps |
 | `feature_selection_series` with `"mutual_info"` | `n_features * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
+| `multi_series_feature_selection_series` with `"mutual_info"` (§10.10) | `(n_series - 1) * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`, shared; the error names the multi-entry export) |
 | SES/Holt/Holt-Winters fits | `starts * evaluations_per_start * n` worst-case objective visits | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
 | merge/alignment outputs (§10.5) | output entries `rows x series` | 1,000,000 (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
 
@@ -460,6 +464,8 @@ bench service (owner non-goal) and the audit is never a hook.
 | `impute_series` | `(timestamps_ms, values, method) => Float64Array` | one filled value per input sample; NaN = missing (§10.6) |
 | `interpolate_series` | `(timestamps_ms, values, kind, max_gap_ms) => Float64Array` | one interpolated value per input sample; NaN = missing (§10.6) |
 | `upsample_series` | `(timestamps_ms, values, grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms, kind) => Float64Array` | one value per grid point over the observed samples; NaN rows dropped (§10.6) |
+| `multi_series_feature_selection_series` | `(values, n_series, target_index, method) => Float64Array` | flat `[scores (n_series-1), ranking (n_series-1, original column indices)]` over the row-major multi-entry matrix (§10.10) |
+| `calendar_sine_series` | `(timestamps_ms, period, zone) => Float64Array` | one `sin(π·f)` per timestamp, `f` = epoch fraction of its zone-local day/week/month/year (§10.10) |
 
 ### 10.1 Analytics exports: observation-order semantics
 
@@ -1701,6 +1707,88 @@ statsmodels' own index-frequency inference. Unit/WASM tests pin
 the inferred-cap formula, the exog shape/domain errors, KPSS
 lag-mode/domain/constant errors, the extrapolation edge lines,
 and the irregular/unmappable/unknown-zone inference errors.
+
+### 10.10 Calendar sine and multi-entry feature selection
+
+Two additive exports answering "which other entry correlates with
+this one — and does the date itself matter?": `calendar_sine_series`
+turns the timestamp axis into candidate feature series, and
+`multi_series_feature_selection_series` ranks every other entry of
+a multi-column dataset against a chosen main entry.
+
+- **Calendar sine.** `calendar_sine_series(timestamps_ms, period,
+  zone)` validates the axis (`validate_timestamps`: non-empty,
+  strictly increasing), then the zone, then the period (trimmed,
+  case-sensitive, no empty default: `"day"`, `"week"`, `"month"`,
+  `"year"` — an unknown zone or period is its own error,
+  `UNKNOWN_TIME_ZONE` / `UNKNOWN_CALENDAR_PERIOD`, zone first).
+  Each output is `sin(π·f)` where `f` is the fraction of the
+  containing zone-local calendar period elapsed at that instant,
+  measured in epoch-ms between the period's zone-local-midnight
+  boundaries: a DST day is its true 23h (spring) or 25h (fall),
+  a DST week 167h/169h, months and leap years their true epoch
+  lengths. Weeks start Monday (the crate's `weekday` convention).
+  The sine starts at `0` at each local period start, peaks at `1`
+  mid-period, and returns toward `0` at the period end — for
+  `"day"`, 00:00–23:59 maps to `sin(0)`–`sin(π)`. One output per
+  input timestamp, aligned with the input. Sampling exactly on
+  period starts (monthly midnights under `"day"`, weekly instants
+  under `"week"`) yields a constant-zero series: finite and
+  well-defined as a series, and rejected as constant downstream
+  exactly like any other constant column. This is a contract-
+  defined feature (no pandas/statsmodels equivalent to mirror);
+  the golden reference is pandas tz-aware local-midnight
+  boundaries in the generator and an independent
+  `zoneinfo`/`datetime` recomputation in the pytest harness.
+- **Multi-entry selection.**
+  `multi_series_feature_selection_series(values, n_series,
+  target_index, method)` takes the flat row-major matrix a
+  multi-column CSV cleans to (`rows × n_series`, one row per
+  aligned sample; the caller aligns columns on shared timestamps
+  upstream, e.g. `merge_series`/`align_series` or the site's
+  cleaning pipeline — this export never joins or fills). The
+  entry at `target_index` is the main series; every other entry
+  is a candidate feature. Scores, ranking criterion/tie-breaks,
+  sample minima (≥ 3 rows, 4 for MI), finite-or-error rule, and
+  the mutual-info pair-visit budget (`(n_series - 1) × rows²`,
+  §9) are exactly `feature_selection_series`'s (§10.2): the
+  candidate matrix/target handed to that scoring are the other
+  columns and the target column, and its ranking over candidate
+  positions is mapped back to *original column indices* (never
+  the target). Output is flat `[scores (n_series - 1, candidate
+  order ascending column index, signed for correlations),
+  ranking (n_series - 1, original indices best-first)]`:
+  ranking prefix = the best-correlating entries for the chosen
+  main entry. Appending `calendar_sine_series` columns (day,
+  week, month, year) to the matrix ranks date relevance in the
+  same table. Validation order: series count (`≥ 2`, else
+  `TooFewSeries`), non-empty values, matrix shape
+  (`InvalidFeatureShape`), finiteness, target index
+  (`InvalidTargetIndex`), then the delegated method/sample/
+  budget/constant checks (`ZeroVariance` for a constant candidate
+  or target errors the whole call, as in §10.2 — callers with
+  possibly-constant columns filter them upstream and report the
+  exclusions, as the site does).
+- **Leakage.** Like §10.2's whole-matrix statistics,
+  multi-entry scores are computed over all rows: a ranking fitted
+  on the full matrix must not be fed back as a per-row
+  predictor/validator for those same rows without a time-split
+  refit. Alignment is row-for-row on already-shared timestamps;
+  lagging a candidate entry (if wanted) is the caller's explicit
+  upstream construction, never done here.
+
+**Verification.** Golden cases: calendar sine for all four
+periods on every fixture (UTC) plus the DST business-day fixture
+in `America/New_York` (pandas generator reference vs the pandas/
+zoneinfo pytest recomputation at 1e-8 native / 1e-6 WASM), and
+multi-entry selection on stored aligned entries (the series,
+its lag-1 copy, its reversal) for all four methods plus a
+non-zero target index (SciPy/scikit-learn references). Unit and
+WASM tests pin the sine's boundary/peak/DST values, the
+period/zone/axis error precedence, the temperature-vs-wind/
+humidity ranking mapping, and the shape/target/constant errors;
+the boundary sweep exercises both exports over adversarial axes
+and matrices in both the native and WASM drivers.
 
 ## 11. Research note: deviations from pandas / statsmodels
 

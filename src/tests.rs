@@ -852,8 +852,20 @@ fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
             },
             "FREQUENCY_PERIOD_UNKNOWN",
         ),
+        (
+            SeriesError::UnknownCalendarPeriod("hour".to_owned()),
+            "UNKNOWN_CALENDAR_PERIOD",
+        ),
+        (SeriesError::TooFewSeries { n_series: 1 }, "TOO_FEW_SERIES"),
+        (
+            SeriesError::InvalidTargetIndex {
+                target_index: 3,
+                n_series: 3,
+            },
+            "INVALID_TARGET_INDEX",
+        ),
     ];
-    assert_eq!(cases.len(), 50, "one row per SeriesError variant");
+    assert_eq!(cases.len(), 53, "one row per SeriesError variant");
     let mut codes: Vec<&str> = cases.iter().map(|(_, code)| *code).collect();
     codes.sort_unstable();
     codes.dedup();
@@ -3341,6 +3353,172 @@ fn feature_selection_rejects_shape_method_and_constant_inputs() {
 }
 
 #[test]
+fn multi_feature_selection_ranks_other_entries_against_the_chosen_one() {
+    // Ticket shape: columns [temperature, wind, humidity]. Against
+    // temperature, humidity is a perfect negative correlate (|r| =
+    // 1) and wind correlates at exactly r = 0.8, so the ranking by
+    // original column index is [2, 1] while scores stay in
+    // candidate order [wind, humidity].
+    #[rustfmt::skip]
+    let values = [
+        10.0, 10.0, 50.0,
+        20.0, 30.0, 40.0,
+        30.0, 20.0, 30.0,
+        40.0, 50.0, 20.0,
+        50.0, 40.0, 10.0,
+    ];
+    let selection = compute_multi_feature_selection(&values, 3, 0, "pearson").unwrap();
+    assert_close_slice(
+        &selection.scores,
+        &[0.8, -1.0],
+        1e-12,
+        "scores vs temperature",
+    );
+    assert_eq!(selection.ranking, vec![2, 1]);
+    // Same matrix, humidity as the main entry: candidates are
+    // temperature then wind (ascending column order), still
+    // best-first by |r|.
+    let selection = compute_multi_feature_selection(&values, 3, 2, "pearson").unwrap();
+    assert_close_slice(
+        &selection.scores,
+        &[-1.0, -0.8],
+        1e-12,
+        "scores vs humidity",
+    );
+    assert_eq!(selection.ranking, vec![0, 1]);
+    // Spearman on the same ranks gives the same scores/ranking.
+    let selection = compute_multi_feature_selection(&values, 3, 0, "spearman").unwrap();
+    assert_close_slice(&selection.scores, &[0.8, -1.0], 1e-12, "spearman scores");
+    assert_eq!(selection.ranking, vec![2, 1]);
+    // Trimmed method spellings are accepted (crate-wide option rule).
+    assert!(compute_multi_feature_selection(&values, 3, 0, " pearson ").is_ok());
+    // Mutual information agrees on the winner (exact MI values are
+    // pinned by the golden fixtures): non-negative scores and a
+    // ranking permutation of the candidate columns.
+    let mi = compute_multi_feature_selection(&values, 3, 0, "mutual_info").unwrap();
+    assert!(mi
+        .scores
+        .iter()
+        .all(|score| *score >= 0.0 && score.is_finite()));
+    assert_eq!(mi.ranking, vec![2, 1]);
+}
+
+#[test]
+fn multi_feature_selection_with_calendar_sine_finds_date_relevance() {
+    // Composition from the ticket: temperature is an affine function
+    // of the day sine, so the sine candidate must outrank the
+    // unrelated wind column when temperature is the target.
+    let start = 1_705_276_800_000_i64; // 2024-01-15T00:00:00Z
+    let timestamps: Vec<i64> = (0..24).map(|hour| start + hour * 3_600_000).collect();
+    let sine = compute_calendar_sine(&timestamps, "day", "UTC").unwrap();
+    let mut values = Vec::with_capacity(24 * 3);
+    for (hour, &sine_value) in sine.iter().enumerate() {
+        let temperature = 10.0 + 5.0 * sine_value;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "hour index in a 24-row test matrix is far below 2^53"
+        )]
+        let wind = ((hour * hour) % 7) as f64;
+        values.extend([temperature, wind, sine_value]);
+    }
+    let selection = compute_multi_feature_selection(&values, 3, 0, "pearson").unwrap();
+    assert_eq!(selection.ranking, vec![2, 1]);
+    assert_close(selection.scores[1], 1.0, 1e-12, "temperature vs day sine");
+}
+
+#[test]
+fn multi_feature_selection_rejects_bad_shape_target_method_and_constants() {
+    #[rustfmt::skip]
+    let values = [
+        10.0, 10.0, 50.0,
+        20.0, 30.0, 40.0,
+        30.0, 20.0, 30.0,
+        40.0, 50.0, 20.0,
+        50.0, 40.0, 10.0,
+    ];
+    assert_eq!(
+        compute_multi_feature_selection(&values[..3], 1, 0, "pearson"),
+        Err(SeriesError::TooFewSeries { n_series: 1 })
+    );
+    assert_eq!(
+        compute_multi_feature_selection(&[], 0, 0, "pearson"),
+        Err(SeriesError::TooFewSeries { n_series: 0 })
+    );
+    assert_eq!(
+        compute_multi_feature_selection(&[], 2, 0, "pearson"),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_multi_feature_selection(&values[..5], 2, 0, "pearson"),
+        Err(SeriesError::InvalidFeatureShape {
+            entries: 5,
+            rows: 2,
+            n_features: 2,
+        })
+    );
+    let mut with_nan = values;
+    with_nan[4] = f64::NAN;
+    assert_eq!(
+        compute_multi_feature_selection(&with_nan, 3, 0, "pearson"),
+        Err(SeriesError::NonFiniteValue { index: 4 })
+    );
+    assert_eq!(
+        compute_multi_feature_selection(&values, 3, 3, "pearson"),
+        Err(SeriesError::InvalidTargetIndex {
+            target_index: 3,
+            n_series: 3,
+        })
+    );
+    assert_eq!(
+        compute_multi_feature_selection(&values, 3, 0, "kendall"),
+        Err(SeriesError::UnknownSelectionMethod("kendall".to_owned()))
+    );
+    // Two rows are below the >= 3 sample minimum of every method.
+    assert_eq!(
+        compute_multi_feature_selection(&values[..6], 3, 0, "pearson"),
+        Err(SeriesError::InsufficientSamples {
+            required: 3,
+            actual: 2,
+        })
+    );
+    // A constant candidate column (and a constant target) error the
+    // whole call, exactly as in feature_selection_series.
+    #[rustfmt::skip]
+    let constant_candidate = [
+        10.0, 10.0, 7.0,
+        20.0, 30.0, 7.0,
+        30.0, 20.0, 7.0,
+        40.0, 50.0, 7.0,
+        50.0, 40.0, 7.0,
+    ];
+    assert_eq!(
+        compute_multi_feature_selection(&constant_candidate, 3, 0, "pearson"),
+        Err(SeriesError::ZeroVariance)
+    );
+    #[rustfmt::skip]
+    let constant_target = [
+        7.0, 10.0, 50.0,
+        7.0, 30.0, 40.0,
+        7.0, 20.0, 30.0,
+        7.0, 50.0, 20.0,
+        7.0, 40.0, 10.0,
+    ];
+    assert_eq!(
+        compute_multi_feature_selection(&constant_target, 3, 0, "pearson"),
+        Err(SeriesError::ZeroVariance)
+    );
+    // f_regression: wind's F is r²/(1-r²)·(n-2) = 0.64/0.36·3, and
+    // the (near-)perfect humidity correlate dwarfs it (its exact
+    // F is rounding-sensitive at r² = 1, so only the ranking and
+    // the non-perfect score are pinned here; the r² >= 1 error
+    // path itself is pinned by the feature_selection tests).
+    let f_selection = compute_multi_feature_selection(&values, 3, 0, "f_regression").unwrap();
+    assert_close(f_selection.scores[0], 5.333_333_333_333_333, 1e-9, "wind F");
+    assert_eq!(f_selection.ranking, vec![2, 1]);
+    assert!(f_selection.scores[1] > 1e12, "humidity F must dwarf wind's");
+}
+
+#[test]
 fn seasonal_naive_forecast_repeats_last_cycle_and_scores_window() {
     let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
     let values = [10.0, 20.0, 30.0, 40.0, 11.0, 21.0, 31.0, 41.0, 12.0, 22.0];
@@ -3982,6 +4160,25 @@ fn exported_wrappers_delegate_on_valid_native_inputs() {
         1e-12,
         "feature selection",
     );
+    // Multi-entry wrapper flattens `[scores, ranking(as f64)]` the
+    // same way (temperature/wind/humidity ticket shape).
+    #[rustfmt::skip]
+    let multi = multi_series_feature_selection_series(
+        &[
+            10.0, 10.0, 50.0,
+            20.0, 30.0, 40.0,
+            30.0, 20.0, 30.0,
+            40.0, 50.0, 20.0,
+            50.0, 40.0, 10.0,
+        ],
+        3,
+        0,
+        "pearson",
+    )
+    .unwrap();
+    assert_eq!(multi.len(), 4);
+    assert_close(multi[0], 0.8, 1e-12, "multi wind score");
+    assert_eq!(&multi[2..], &[2.0, 1.0]);
     // Forecast wrappers flatten `[forecasts (2), mae, rmse, mape]`;
     // on the linear series every model continues `[9, 10]` except
     // SES (flat level 8) and seasonal-naive (repeats `[7, 8]`).
@@ -4442,6 +4639,149 @@ fn infer_frequency_labels_calendar_and_fixed_patterns() {
     assert_eq!(
         compute_infer_frequency(&[0, 15 * 86_400_000, 30 * 86_400_000], "UTC").unwrap(),
         "15D"
+    );
+}
+
+#[test]
+fn calendar_sine_matches_sin_pi_over_day_week_month_and_year() {
+    // Day (UTC): 2024-01-15 at 00/06/12/18:00 and the next midnight
+    // are sin(0), sin(pi/4), sin(pi/2), sin(3pi/4), sin(0) again.
+    let day_ts = [
+        1_705_276_800_000_i64,
+        1_705_298_400_000,
+        1_705_320_000_000,
+        1_705_341_600_000,
+        1_705_363_200_000,
+    ];
+    let day = compute_calendar_sine(&day_ts, "day", "UTC").unwrap();
+    assert_close_slice(
+        &day,
+        &[
+            0.0,
+            core::f64::consts::FRAC_1_SQRT_2,
+            1.0,
+            core::f64::consts::FRAC_1_SQRT_2,
+            0.0,
+        ],
+        1e-12,
+        "day sine",
+    );
+    // Week (Monday-start, UTC): Monday 2024-01-15, Wednesday (2/7),
+    // Thursday noon (3.5/7, the peak), next Monday (0 again).
+    let week_ts = [
+        1_705_276_800_000_i64,
+        1_705_449_600_000,
+        1_705_579_200_000,
+        1_705_881_600_000,
+    ];
+    let week = compute_calendar_sine(&week_ts, "week", "UTC").unwrap();
+    assert_close_slice(
+        &week,
+        &[0.0, 0.781_831_482_468_029_8, 1.0, 0.0],
+        1e-12,
+        "week sine",
+    );
+    // Month (UTC): 2024-01-16 is 15/31 through January; 2024-02-15
+    // is 14/29 through leap February; 2024-03-01 restarts at 0.
+    let month_ts = [1_705_363_200_000_i64, 1_707_955_200_000, 1_709_251_200_000];
+    let month = compute_calendar_sine(&month_ts, "month", "UTC").unwrap();
+    assert_close_slice(
+        &month,
+        &[0.998_716_507_171_052_8, 0.998_533_413_851_123_8, 0.0],
+        1e-12,
+        "month sine",
+    );
+    // Year (UTC, leap 2024): 2024-07-02 is 183/366 — exactly
+    // mid-year — through the year; 2025-01-01 restarts at 0.
+    let year_ts = [1_704_067_200_000_i64, 1_719_878_400_000, 1_735_689_600_000];
+    let year = compute_calendar_sine(&year_ts, "year", "UTC").unwrap();
+    assert_close_slice(&year, &[0.0, 1.0, 0.0], 1e-12, "year sine");
+    // Sampling exactly on period starts is the constant-zero series
+    // (monthly midnights under "day") — finite outputs, and
+    // downstream selection rejects it as constant like any other.
+    let monthly = [1_704_067_200_000_i64, 1_706_745_600_000, 1_709_251_200_000];
+    assert_eq!(
+        compute_calendar_sine(&monthly, "day", "UTC").unwrap(),
+        vec![0.0, 0.0, 0.0]
+    );
+}
+
+#[test]
+fn calendar_sine_uses_zone_local_periods_across_dst() {
+    // America/New_York spring-forward day 2024-03-10 is 23 epoch
+    // hours: local 03:00 EDT is 2/23 through the local day (not
+    // 3/24) and local noon is 11/23 — the wall-clock fraction and
+    // the epoch fraction differ, and the contract is epoch-based.
+    let timestamps = [
+        1_710_046_800_000_i64,
+        1_710_054_000_000,
+        1_710_086_400_000,
+        1_710_129_600_000,
+    ];
+    let sine = compute_calendar_sine(&timestamps, "day", "America/New_York").unwrap();
+    assert_close_slice(
+        &sine,
+        &[0.0, 0.269_796_771_157_024_3, 0.997_668_769_190_539_2, 0.0],
+        1e-12,
+        "DST day sine",
+    );
+    // The same instants in UTC are a different (ordinary) day
+    // fraction, proving the zone argument is consulted.
+    let utc = compute_calendar_sine(&timestamps, "day", "UTC").unwrap();
+    assert!(
+        (utc[2] - sine[2]).abs() > 0.01,
+        "UTC and New-York day sines must differ on the DST day: {utc:?} vs {sine:?}"
+    );
+}
+
+#[test]
+fn calendar_sine_rejects_bad_period_zone_and_axis() {
+    let timestamps = [1_705_276_800_000_i64, 1_705_298_400_000];
+    assert_eq!(
+        compute_calendar_sine(&timestamps, "hour", "UTC"),
+        Err(SeriesError::UnknownCalendarPeriod("hour".to_owned()))
+    );
+    assert_eq!(
+        compute_calendar_sine(&timestamps, "", "UTC"),
+        Err(SeriesError::UnknownCalendarPeriod(String::new()))
+    );
+    assert_eq!(
+        compute_calendar_sine(&timestamps, "Day", "UTC"),
+        Err(SeriesError::UnknownCalendarPeriod("Day".to_owned()))
+    );
+    assert_eq!(
+        compute_calendar_sine(&timestamps, "day", "Asia/Tokyo"),
+        Err(SeriesError::UnknownTimeZone("Asia/Tokyo".to_owned()))
+    );
+    // Deterministic precedence: axis, then zone, then period.
+    assert_eq!(
+        compute_calendar_sine(&timestamps, "hour", "Asia/Tokyo"),
+        Err(SeriesError::UnknownTimeZone("Asia/Tokyo".to_owned()))
+    );
+    assert_eq!(
+        compute_calendar_sine(&[], "day", "UTC"),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_calendar_sine(&[timestamps[0], timestamps[0]], "day", "UTC"),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: timestamps[0],
+        })
+    );
+    assert!(matches!(
+        compute_calendar_sine(&[timestamps[1], timestamps[0]], "day", "UTC"),
+        Err(SeriesError::UnsortedTimestamp { .. })
+    ));
+    // Trimmed spellings are accepted (crate-wide option rule), and a
+    // fixed offset zone shifts the day fraction accordingly.
+    assert!(compute_calendar_sine(&timestamps, " day ", " UTC ").is_ok());
+    let shifted = compute_calendar_sine(&timestamps, "day", "+06:00").unwrap();
+    assert_close(
+        shifted[0],
+        core::f64::consts::FRAC_1_SQRT_2,
+        1e-12,
+        "offset-zone sine",
     );
 }
 
@@ -5081,6 +5421,20 @@ fn calendar_wrappers_ok_paths_run_natively() {
             .unwrap(),
         values
     );
+    // Monthly midnights are sin(0) of the UTC day and of the month,
+    // but vary over the year.
+    assert_eq!(
+        calendar_sine_series(&monthly, "day", "UTC").unwrap(),
+        vec![0.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        calendar_sine_series(&monthly, "month", "UTC").unwrap(),
+        vec![0.0, 0.0, 0.0]
+    );
+    assert!(calendar_sine_series(&monthly, "year", "UTC")
+        .unwrap()
+        .iter()
+        .any(|value| *value > 0.0));
 }
 
 #[test]

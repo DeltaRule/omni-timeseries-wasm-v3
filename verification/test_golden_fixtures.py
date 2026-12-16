@@ -31,8 +31,9 @@ import ast
 import hashlib
 import json
 import warnings
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -92,11 +93,13 @@ REQUIRED_OPERATIONS = {
     "differenced",
     "dominant_fft",
     "feature_selection",
+    "calendar_sine",
     "impute_series",
     "interpolate_series",
     "upsample_series",
 }
 CALENDAR_OPERATIONS = {
+    "calendar_sine",
     "infer_frequency",
     "has_regular_grid",
     "iso_to_epoch_ms",
@@ -179,6 +182,41 @@ def assert_close_list_tol(actual, expected, context: str, tolerance: float) -> N
     )
     for index, (got, want) in enumerate(zip(actual, expected, strict=True)):
         assert_close_tol(float(got), float(want), f"{context}[{index}]", tolerance)
+
+
+def calendar_sine_reference(timestamps_ms, period: str, zone: str) -> list[float]:
+    """zoneinfo/datetime reference for ``calendar_sine`` (independent
+    of the generator's pandas path): local-midnight boundaries from
+    local dates, epoch fraction between them."""
+    tz = ZoneInfo(zone)
+    expected: list[float] = []
+    for ts in timestamps_ms:
+        local = datetime.fromtimestamp(int(ts) / 1000, tz=tz)
+        local_date = local.date()
+        if period == "day":
+            start_date, end_date = local_date, local_date + timedelta(days=1)
+        elif period == "week":
+            start_date = local_date - timedelta(days=local.weekday())
+            end_date = start_date + timedelta(days=7)
+        elif period == "month":
+            start_date = local_date.replace(day=1)
+            end_date = (
+                start_date.replace(year=start_date.year + 1, month=1)
+                if start_date.month == 12
+                else start_date.replace(month=start_date.month + 1)
+            )
+        elif period == "year":
+            start_date = local_date.replace(month=1, day=1)
+            end_date = start_date.replace(year=start_date.year + 1)
+        else:  # pragma: no cover
+            raise AssertionError(f"unknown period {period!r}")
+        start = datetime(start_date.year, start_date.month, start_date.day, tzinfo=tz)
+        end = datetime(end_date.year, end_date.month, end_date.day, tzinfo=tz)
+        fraction = (local.timestamp() - start.timestamp()) / (
+            end.timestamp() - start.timestamp()
+        )
+        expected.append(float(np.sin(np.pi * fraction)))
+    return expected
 
 
 def masked_values(fixture: dict, case: dict) -> np.ndarray:
@@ -387,6 +425,33 @@ def test_multiseries_cases_cover_policies_across_fixtures():
     assert directions == {"ascending", "descending"}
     assert join_modes == {"inner", "outer", "left"}
     assert missing_policies == {"error", "drop_row"}
+
+
+def test_multi_feature_selection_cases_cover_methods_and_a_nonzero_target():
+    # Multi-entry cases live on the synthetic fixture (stored
+    # aligned entries): every selection method appears, and at
+    # least one case targets a non-first entry so the
+    # original-index ranking mapping is exercised.
+    fixture = load_fixture("synthetic_seeded")
+    cases = [
+        case
+        for case in fixture["cases"]
+        if case["operation"] == "multi_feature_selection" and "expected" in case
+    ]
+    assert {case["method"] for case in cases} == {
+        "pearson",
+        "spearman",
+        "f_regression",
+        "mutual_info",
+    }
+    assert any(int(case["target_index"]) != 0 for case in cases)
+    for case in cases:
+        series = case["series"]
+        assert len(series) >= 2
+        assert len({len(column) for column in series}) == 1
+        assert sorted(case["expected"]["ranking"]) == sorted(
+            j for j in range(len(series)) if j != int(case["target_index"])
+        )
 
 
 def test_missing_data_cases_cover_methods_kinds_and_recorded_seed():
@@ -1024,6 +1089,53 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close_list(scores, expected["scores"], context)
         ranking = sorted(range(max_lag), key=lambda j: (-criterion[j], j))
         assert ranking == expected["ranking"], context
+    elif operation == "calendar_sine":
+        expected_sine = calendar_sine_reference(
+            timestamps, case["period"], case.get("zone", "UTC")
+        )
+        assert_close_list(expected_sine, case["expected"], context)
+    elif operation == "multi_feature_selection":
+        # Stored aligned entries scored with SciPy/scikit-learn
+        # directly (the generator path shares the formulas, this
+        # recomputation builds the candidate matrix from the stored
+        # columns independently).
+        expected_multi = case["expected"]
+        series_columns = [np.asarray(column, dtype=float) for column in case["series"]]
+        target_index = int(case["target_index"])
+        candidates = [j for j in range(len(series_columns)) if j != target_index]
+        matrix = np.column_stack([series_columns[j] for j in candidates])
+        target_values = series_columns[target_index]
+        method = case["method"]
+        if method == "pearson":
+            scores = [
+                float(scipy_stats.pearsonr(matrix[:, j], target_values).statistic)
+                for j in range(len(candidates))
+            ]
+            criterion = [abs(score) for score in scores]
+        elif method == "spearman":
+            scores = [
+                float(scipy_stats.spearmanr(matrix[:, j], target_values).statistic)
+                for j in range(len(candidates))
+            ]
+            criterion = [abs(score) for score in scores]
+        elif method == "f_regression":
+            scores = [float(v) for v in f_regression(matrix, target_values)[0]]
+            criterion = list(scores)
+        elif method == "mutual_info":
+            scores = [
+                float(v)
+                for v in mutual_info_regression(
+                    matrix, target_values, n_neighbors=3, random_state=42
+                )
+            ]
+            criterion = list(scores)
+        else:  # pragma: no cover
+            raise AssertionError(f"{context}: unknown method {method!r}")
+        assert_close_list(scores, expected_multi["scores"], context)
+        ranking = sorted(
+            range(len(candidates)), key=lambda j: (-criterion[j], candidates[j])
+        )
+        assert [candidates[j] for j in ranking] == expected_multi["ranking"], context
     elif operation == "infer_frequency":
         zone = case.get("zone", "UTC")
         with pd.option_context("future.infer_freq_returns_offset", False):
@@ -1518,6 +1630,10 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
                 ):
                     exceeding = True
             assert exceeding, f"{context}: no bracketing gap exceeds max_gap_ms"
+    elif case["operation"] == "calendar_sine":
+        assert case["period"] not in {"day", "week", "month", "year"}, (
+            f"{context}: period is within the documented set"
+        )
     else:  # pragma: no cover
         raise AssertionError(f"{context}: error case for unknown operation")
 
@@ -1591,6 +1707,7 @@ def test_this_test_file_imports_only_the_pinned_stack_and_stdlib():
         "warnings",
         "datetime",
         "pathlib",
+        "zoneinfo",
         "numpy",
         "pandas",
         "pytest",
