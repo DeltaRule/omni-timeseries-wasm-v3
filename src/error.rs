@@ -311,6 +311,32 @@ pub(crate) enum SeriesError {
     /// Sampling frequency was non-finite or not positive (the Welch /
     /// spectrogram exports take `fs` in cycles per observation unit).
     InvalidSamplingFrequency { fs: f64 },
+    /// Forecast auto-selection criterion `&str` was not recognised
+    /// (the §10.12 forecast-options exports).
+    UnknownForecastCriterion(String),
+    /// Forecast transform `&str` was not recognised (the §10.12
+    /// forecast-options exports).
+    UnknownForecastTransform(String),
+    /// Forecast internal-preprocessing scale `&str` was not recognised
+    /// (the §10.12 forecast-options exports).
+    UnknownForecastScale(String),
+    /// Caller-supplied Box-Cox `lambda` was infinite (NaN is the
+    /// documented estimate sentinel, never an error; §10.12).
+    InvalidBoxCoxLambda { lambda: f64 },
+    /// A log/Box-Cox transform met a non-positive value, for which the
+    /// transform is not real-valued (the §10.12 forecast-options
+    /// exports; statsmodels returns NaN/-inf there).
+    NonPositiveTransformValue { index: usize },
+    /// An auto-selection search was given no candidates (empty period
+    /// candidate list with a criterion; §10.12).
+    EmptyCandidateSelection,
+    /// A period candidate appeared twice in one selection
+    /// (`seasonal_naive_forecast_options_series` /
+    /// `holt_winters_forecast_options_series`).
+    DuplicatePeriodCandidate { period: u32 },
+    /// AR auto-selection `max_order` was zero (a search over orders
+    /// `1..=max_order` needs at least one candidate; §10.12).
+    InvalidMaxOrder { max_order: u32 },
 }
 
 impl fmt::Display for SeriesError {
@@ -822,6 +848,47 @@ impl fmt::Display for SeriesError {
                  number (samples per time unit; pass 1 for cycles per \
                  observation)"
             ),
+            Self::UnknownForecastCriterion(criterion) => write!(
+                f,
+                "unknown forecast criterion {criterion:?}: expected \"AIC\", \
+                 \"BIC\" or \"\"/\"none\" for no auto-selection search"
+            ),
+            Self::UnknownForecastTransform(transform) => write!(
+                f,
+                "unknown forecast transform {transform:?}: expected \"log\", \
+                 \"boxcox\" or \"\"/\"none\" for no transform"
+            ),
+            Self::UnknownForecastScale(scale) => write!(
+                f,
+                "unknown forecast scale {scale:?}: expected \"standard\", \
+                 \"minmax\" or \"\"/\"none\" for no internal scaling"
+            ),
+            Self::InvalidBoxCoxLambda { lambda } => write!(
+                f,
+                "invalid Box-Cox lambda {lambda}: expected a finite lambda \
+                 (or NaN to estimate it from the training series)"
+            ),
+            Self::NonPositiveTransformValue { index } => write!(
+                f,
+                "non-positive value at index {index}: the log/Box-Cox \
+                 transform requires strictly positive values"
+            ),
+            Self::EmptyCandidateSelection => write!(
+                f,
+                "empty candidate selection: an auto-selection search needs \
+                 at least one candidate"
+            ),
+            Self::DuplicatePeriodCandidate { period } => write!(
+                f,
+                "duplicate period candidate {period}: each candidate \
+                 seasonal period may appear only once in a forecast \
+                 period search"
+            ),
+            Self::InvalidMaxOrder { max_order } => write!(
+                f,
+                "invalid AR max_order {max_order}: expected at least 1 \
+                 (the search ranges over orders 1..=max_order)"
+            ),
         }
     }
 }
@@ -837,6 +904,10 @@ impl SeriesError {
     /// substring-matching the human message. The full
     /// variant → code → meaning/remediation table is in
     /// `docs/api-reference.md` §1.1.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive match rendering every SeriesError variant's stable code; splitting it would scatter the variant-to-code mapping without adding reuse"
+    )]
     pub(crate) const fn code(&self) -> &'static str {
         match self {
             Self::EmptyInput => "EMPTY_INPUT",
@@ -930,6 +1001,14 @@ impl SeriesError {
             Self::UnknownSpectralScaling(_) => "UNKNOWN_SPECTRAL_SCALING",
             Self::InvalidSpectralSegment { .. } => "INVALID_SPECTRAL_SEGMENT",
             Self::InvalidSamplingFrequency { .. } => "INVALID_SAMPLING_FREQUENCY",
+            Self::UnknownForecastCriterion(_) => "UNKNOWN_FORECAST_CRITERION",
+            Self::UnknownForecastTransform(_) => "UNKNOWN_FORECAST_TRANSFORM",
+            Self::UnknownForecastScale(_) => "UNKNOWN_FORECAST_SCALE",
+            Self::InvalidBoxCoxLambda { .. } => "INVALID_BOX_COX_LAMBDA",
+            Self::NonPositiveTransformValue { .. } => "NON_POSITIVE_TRANSFORM_VALUE",
+            Self::EmptyCandidateSelection => "EMPTY_CANDIDATE_SELECTION",
+            Self::DuplicatePeriodCandidate { .. } => "DUPLICATE_PERIOD_CANDIDATE",
+            Self::InvalidMaxOrder { .. } => "INVALID_MAX_ORDER",
         }
     }
 

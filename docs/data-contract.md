@@ -23,7 +23,8 @@ multi-entry feature-selection exports (§10.10), and the expanded
 feature exports — lag/lead features, calendar/time features,
 fit-on-train scaling/one-hot encoding, selected rolling columns,
 and the Welch/spectrogram/windowed-dominant spectral exports
-(§10.11) —
+(§10.11), and the forecast-options exports (auto-selection,
+damped trend, transforms, internal preprocessing; §10.12) —
 implements exactly the rules below, on the same validation instead of inventing its own. The
 rules are implemented in the `src/*.rs` modules behind `src/lib.rs`
 (canonical validation in `src/validation.rs`:
@@ -114,11 +115,19 @@ first stage in this order determines the error:
    segment shape (§10.11; per-export orders in §10.11),
    feature/difference lags, feature-matrix shape, selection method
    string, forecast horizon (`InvalidHorizon`/`TooManyForecasts`),
-   AR order, and the §9 work budgets (`TooMuchWork`: FFT input size,
+   AR order (the §10.3 export; the §10.12 AR export parses the
+   criterion first, then the explicit-order domain on its
+   no-search path — per-export order in §10.12), the §10.12
+   forecast-options criterion/transform/scale
+   strings, Box-Cox `lambda`, period-candidate/`max_order` domains
+   and deseasonalising period (per-export orders in §10.12), and
+   the §9 work budgets (`TooMuchWork`: FFT input size,
    rolling window samples (trailing-time and emitted count windows),
    EWMA std pair visits, autocorrelation pair visits, PACF
    Levinson visits, seasonal filter visits, ADF/AR QR work,
-   mutual-information pair visits, smoother-fit objective visits),
+   mutual-information pair visits, smoother-fit objective visits,
+   period-search pipeline/fit visits plus winner-forecast horizon
+   visits),
    each derived from already-validated shape/window counts before
    the computation it bounds. Domain errors that precede a budget
    in an individual export (lag/period/order domains, insufficient
@@ -175,7 +184,7 @@ the generated `.d.ts`.
 | Unknown zone name | **Error** (`UNKNOWN_TIME_ZONE`) naming the supported set; other IANA names are never resolved by guessing. | No tz database is embedded (§10.4 decision); a guessed offset would silently misplace every converted sample. |
 | Count window wider than the series (`window > n`) | **Valid** when `min_periods <= n`: emitted windows are the clipped ranges (§10.7). `window = 0`, `min_periods = 0`, or `min_periods > window` errors `INVALID_ROLLING_COUNT`; `min_periods > n` errors `INSUFFICIENT_SAMPLES` (no anchor could ever emit, so the result would be an empty array disguising a shape mistake). | Count windows are observation ranges, so a wide nominal window is meaningful clipped — but only down to a reachable `min_periods`. |
 | EWMA `alpha = 1` for the standard deviation | **Error** (`INVALID_EWMA_PARAMETER`). | At alpha 1 every weight sits on the current sample, the bias-correction denominator is 0 at every step, and pandas reports NaN variance throughout (§10.7); the mean at alpha 1 is the identity and stays defined. |
-| Absurd work size for a super-linear export (§9 budgets) | **Error** (`TooMuchWork`, naming the export) before the heavy computation: FFT `n > 1,000,000`, rolling total window samples `> 16,000,000`, autocorrelation direct pair visits `> 40,000,000` on a series over the FFT input cap (otherwise FFT autocovariances), PACF Levinson visits `> 40,000,000`, seasonal filter visits `> 40,000,000`, ADF/AR QR (plus AR prediction) work `> 40,000,000`, mutual-information pair visits `> 40,000,000`, smoother-fit visits `> 40,000,000`. | WASM calls are synchronous/uncancellable: an unbounded quadratic call freezes the page for seconds-to-minutes, while a pre-check turns it into a catchable error the caller can handle by splitting/downsampling upstream. |
+| Absurd work size for a super-linear export (§9 budgets) | **Error** (`TooMuchWork`, naming the export) before the heavy computation: FFT `n > 1,000,000`, rolling total window samples `> 16,000,000`, autocorrelation direct pair visits `> 40,000,000` on a series over the FFT input cap (otherwise FFT autocovariances), PACF Levinson visits `> 40,000,000`, seasonal filter visits `> 40,000,000`, ADF/AR QR (plus AR prediction and any Box-Cox estimate visits) work `> 40,000,000`, mutual-information pair visits `> 40,000,000`, smoother-fit visits `> 40,000,000`, seasonal-naive period-search pipeline/fit visits `> 40,000,000`. | WASM calls are synchronous/uncancellable: an unbounded quadratic call freezes the page for seconds-to-minutes, while a pre-check turns it into a catchable error the caller can handle by splitting/downsampling upstream. |
 
 Two naming clarifications:
 
@@ -386,6 +395,9 @@ the budget still caps the path that replaces it:
 | `feature_selection_series` with `"mutual_info"` | `n_features * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | `multi_series_feature_selection_series` with `"mutual_info"` (§10.10) | `(n_series - 1) * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`, shared; the error names the multi-entry export) |
 | SES/Holt/Holt-Winters fits | `starts * evaluations_per_start * n` worst-case objective visits | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
+| forecast-options smoother fits (§10.12) | expanded `starts * evaluations_per_start * n * candidates` visits, plus one `horizon` term for a Holt-Winters search's winner forecasts (per-candidate fits generate fitted values only; the explicit-period path is the `candidates = 1` case), plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
+| `seasonal_naive_forecast_options_series` (§10.12) | `candidates * n + horizon` visits (one pipeline/fit visit per observation per candidate, charged for the whole search before the loop, plus one visit per winner forecast step — horizon forecasts are generated only for the winning candidate, never per candidate; the explicit-period path is the `candidates = 1` case) plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
+| `ar_forecast_options_series` (§10.12) | explicit-order path: `observations * parameters^2 + (observations + horizon) * order` plus 301·n estimate visits; search path: sum over candidate orders of the same per-order units, plus 301·n estimate visits (the search retains the winner's fit — its horizon forecasts are generated once after the loop and covered by the per-candidate `horizon * order` terms; no winner refit repeats QR/fitted work) | 40,000,000 (`MAX_QR_WORK`), plus design-entry cap (per candidate on the search path) |
 | merge/alignment outputs (§10.5) | output entries `rows x series` | 1,000,000 (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
 
 The implied per-model sample ceilings for the optimised smoothers
@@ -860,6 +872,10 @@ string), then the model's sample domain, then fitting.
   24-step forecasts deviate by up to 7.8% (AirPassengers AR(3),
   where mean reversion compounds) and 0.5% (CO2) — metric
   comparability, not exact parity, is the ARIMA claim (see §11).
+  The §10.12 `*_forecast_options_series` exports layer damped
+  trend, transforms, internal preprocessing, wider smoothing
+  search, and `AIC`/`BIC` order/period selection over these same
+  cores without changing this section's exports.
 
 ### 10.4 Calendar/frequency exports: inference, regular grids, zones
 
@@ -2049,6 +2065,295 @@ on opposite extremes skipping the centred parameters, the
 scale-matrix entry cap preceding fitting, and dominant-windowed
 phase inside `(-π, π]` on the branch-cut bin.
 
+### 10.12 Forecast-options exports: auto-selection, damped trend, transforms, internal preprocessing
+
+The five `*_forecast_options_series` exports add the §10.3 models'
+selection, damping, transform, and preprocessing options as
+*separate* exports, so the legacy §10.3 exports keep their exact
+signatures, starts, and outputs. Every option is off by default
+(`criterion`/`transform`/`scale` = `""`/`"none"`, flags `false`),
+and the options path additionally widens the smoothing-parameter
+search (below). Flat layouts match §10.3 (`[forecasts (horizon),
+mae, rmse, mape]` on the **raw** scale), except that the three
+discrete-choice models append the selected order/period —
+`ar_forecast_options_series`, `holt_winters_forecast_options_series`,
+and `seasonal_naive_forecast_options_series` always append it (the
+explicit order/period when no search runs, the ADF `used_lag`
+precedent of §10.9); SES/Holt have no discrete choice to append.
+
+| Export | Extra inputs beyond §10.3 |
+| --- | --- |
+| `seasonal_naive_forecast_options_series(ts, values, period, horizon, criterion, period_candidates, transform, boxcox_lambda, scale, detrend, deseasonalise)` | `criterion` (`""`/`"none"`/`"AIC"`/`"BIC"`), `period_candidates` (`u32[]`, searched only under a criterion), transform/scale/preprocessing (below) |
+| `simple_exponential_smoothing_forecast_options_series(ts, values, horizon, transform, boxcox_lambda, scale, detrend, deseasonalise, seasonal_period)` | transform/scale/preprocessing; `seasonal_period` consulted only when `deseasonalise` |
+| `holt_forecast_options_series(ts, values, horizon, damped_trend, transform, boxcox_lambda, scale, detrend, deseasonalise, seasonal_period)` | `damped_trend` plus the SES options inputs |
+| `holt_winters_forecast_options_series(ts, values, period, horizon, model, damped_trend, criterion, period_candidates, transform, boxcox_lambda, scale, detrend, deseasonalise)` | damped trend, period search, transform/preprocessing (deseasonalising uses each candidate's period) |
+| `ar_forecast_options_series(ts, values, order, horizon, criterion, max_order, transform, boxcox_lambda, scale, detrend, deseasonalise, seasonal_period)` | `criterion` + `max_order` (search over `1..=max_order`; the explicit `order` is ignored while searching, `max_order` is ignored without a criterion), transform/preprocessing |
+
+**Pipeline (composition order, fit on the training slice only).**
+The series handed to an export *is* the training slice (§10.3
+leakage rules apply unchanged: criteria, transforms, and every
+preprocessing fit read that slice only, never held-out data).
+Processing is, in order: (1) **transform** the raw values;
+(2) **detrend** — subtract the OLS line on observation index
+`0..n-1` (centre-parametrised; requires `n >= 2`); (3)
+**deseasonalise** — subtract centred additive phase indices
+(phase means minus the grand mean, re-centred to mean 0; period at
+least 2 with at least two full cycles. This pipeline domain is
+enforced for every model: for seasonal-naive, whose model period
+is otherwise `1 <= period < n`, the explicit period and every
+search candidate must additionally satisfy it when
+`deseasonalise` is on (`InvalidPeriod`, reported after the
+model-domain check); with deseasonalising off, seasonal-naive
+periods 1 and single-cycle periods remain valid); (4) **scale** —
+`(x - offset) / divisor` with population moments (`"standard"`,
+scikit-learn `StandardScaler` defaults) or the fit range
+(`"minmax"`, `MinMaxScaler` defaults), fit on the step-3 training
+series, constant series `ZeroVariance`. The core model fits the
+result; forecasts and fitted values map back in reverse (unscale,
+re-seasonalise at the forecast step's phase, re-trend extrapolated
+to the step's observation index, inverse-transform), and the
+training metrics are recomputed on the **raw** scale over the core
+model's §10.3 fitted window (a zero raw actual there still errors
+`ZeroActualValue`). Internal `parameters` stay the core model's
+(preprocessed scale; never exposed). For period searches the
+pipeline is rebuilt per candidate, and its candidate dependence
+is: the resolved transform `lambda` is shared across candidates
+(estimated once, up front) and the detrend fit is
+candidate-independent, but the deseasonalising indices depend on
+the candidate period — and because the scaler is fit on the
+step-3 (deseasonalised) series, the scale offset/divisor also
+depend on the candidate whenever deseasonalise and scale are
+both on (with deseasonalising off, the scale fit is likewise
+candidate-independent). Selection scoring accounts for this
+below: search SSEs are expressed on the common pre-scale scale,
+never compared on the candidate-scaled scale.
+
+**Transforms.** `"log"` is the natural logarithm (Box-Cox
+`lambda = 0`, statsmodels `use_boxcox=0.0`; statsmodels 0.15 has no
+`"log"` spelling — verified `TypeError` — so this contract maps the
+spelling to the float form). `"boxcox"` is
+`(x^lambda - 1) / lambda` (`ln x` at `lambda = 0`, evaluated via
+`expm1(lambda * ln x) / lambda`): a finite `boxcox_lambda` is
+caller-supplied, **NaN estimates it** by the Box-Cox normal profile
+maximum likelihood
+(`-(n/2)·ln(var_population) + (lambda - 1)·Σ ln x`, the
+`boxcox_normmax(method="mle")` estimator statsmodels
+`use_boxcox=True` uses) maximised over `[-5, 5]` by a fixed
+0.05 grid plus golden-section refinement, and an infinite `lambda`
+errors `InvalidBoxCoxLambda`. The estimate charges
+301 visits/observation (201 grid + 100 refinement passes) against
+the call's work budget. Log/Box-Cox require strictly positive raw
+values (`NonPositiveTransformValue`, first index; statsmodels
+returns NaN/-inf there instead) and a non-constant series when
+estimating (`ZeroVariance`). Inverse mapping outside the real
+domain (`lambda·y + 1 <= 0`, or overflow) is a `NonFiniteResult`
+error, never NaN. Smoothing optimisation minimises SSE on the
+transformed (preprocessed) scale; reported metrics are raw-scale.
+
+**Damped trend (Holt/Holt-Winters only).** `damped_trend=false`
+(the default) is the §10.3 undamped recursion. `true` mirrors
+statsmodels `ExponentialSmoothing(damped_trend=True)`: the trend
+entering each prediction and trend update is multiplied by `phi`
+(internal `parameters` gain a trailing `phi`), forecast step `h`
+adds `trend · (phi + ... + phi^h)`, and `phi` is optimised over
+statsmodels' bounds `[0.8, 0.995]` jointly with the smoothing
+parameters (multi-start Nelder-Mead in bounded logit space;
+starts cycle `phi ∈ {0.99, 0.9, 0.85, 0.95}`). The heuristic initial
+states are the §10.3 OLS/two-period states, used undamped as the
+stored trend (statsmodels' internal initial-trend reporting
+divides by `phi`; its fitted/predicted path uses the same stored
+state the contract uses).
+
+**Auto-selection criteria (training slice only).** All criteria
+score the core model's SSE on the common **pre-scale**
+preprocessed scale (after transform/detrend/deseasonalise, before
+scaling) over the model's §10.3 fitted-window convention, with
+the parameter counts below; the first (smallest/first-listed)
+strict minimum wins ties, and a perfect fit (`SSE = 0`) scores
+`-inf`. The pre-scale rule matters exactly when the scale divisor
+is candidate-dependent (deseasonalise + scale in a period
+search): a scaled SSE is the pre-scale SSE divided by
+`divisor^2`, so comparing raw scaled SSEs across candidates
+would reward whichever candidate's deseasonalised series happens
+to be more spread out. Search scores therefore use
+`SSE_pre-scale = divisor^2 * SSE_scaled` (the offset cancels;
+with no scaling the divisor is 1 and the score is unchanged, and
+with scaling but no deseasonalising the divisor is common to all
+candidates, so the correction cannot change the ranking).
+Period-search fits generate fitted values only during the
+search; horizon forecasts are generated once, for the winner,
+after the loop (the §9 budgets charge one `horizon` term for
+them, never one per candidate).
+
+- **AR order (`AIC`/`BIC`)** — *exact* against a statsmodels
+  `AutoReg(trend="c")` search: orders `1..=min(max_order,
+  feasible_max)` with `feasible_max = floor((n - 2) / 2)` (the
+  §10.3 domain `n - p > p + 1`); each order scored over its *own*
+  conditional-OLS window `t = p..n-1` (the `AutoReg` convention —
+  deliberately not an ADF-style common sample, which would select
+  differently) with `K = p + 2` (coefficients plus error variance),
+  `llf = -(nobs/2)·(ln(2π·SSR/nobs) + 1)`, `AIC = -2·llf + 2K`,
+  `BIC = -2·llf + K·ln(nobs)`. The SSR entering `llf` is expressed
+  on the common **pre-scale** scale first (`SSR_pre-scale =
+  divisor² · SSR_scaled`, the general rule above): because
+  `nobs = n - p` varies with the order, scoring the scaled SSR
+  directly would shift each candidate's criterion by
+  `nobs·ln(divisor²)` — a different amount per order — and
+  internal scaling alone could change the selected order (on
+  AirPassengers train-120 the scaled-SSR AIC picks 5 with
+  `"standard"` scaling and 2 with `"minmax"`, against 8 unscaled).
+  With the pre-scale SSR the selection is scaling-invariant: it
+  is the `AutoReg` search on the pre-scale (transformed/
+  detrended/deseasonalised, unscaled) series, up to rounding.
+  `max_order = 0` under a criterion is
+  `InvalidMaxOrder`; no feasible order is
+  `InsufficientObservations`; a singular candidate errors
+  `SingularDesign` (the §10.9 autolag precedent). Work is charged
+  as the sum over candidates of the §10.3 QR-plus-prediction units
+  (each candidate budgeted as a full fit-plus-forecast) plus any
+  Box-Cox estimate visits, against `MAX_QR_WORK`, with the
+  design-entry cap checked per candidate before fitting. The
+  search retains the winning candidate's coefficients and fitted
+  values and generates its horizon forecasts once after the loop
+  (never a refit), so the actual work — per-candidate QR-plus-
+  fitted work plus one `horizon · winner-order` forecast term —
+  is bounded by that charge, which carries a `horizon · order`
+  term for every candidate. The
+  explicit-order (no-criterion) path is charged the same way for
+  its single fit: its §10.3 QR-plus-prediction units plus any
+  Box-Cox estimate visits (301·n when estimating `lambda`) as one
+  `MAX_QR_WORK` sum, checked before the estimate runs — estimating
+  `lambda` is never unbudgeted work on either AR path.
+- **Holt-Winters period (`AIC`/`BIC`)** — candidates must hold at
+  least two cycles (`InvalidPeriod` per candidate; empty list
+  `EmptyCandidateSelection`, repeats `DuplicatePeriodCandidate`),
+  scored over all `n` observations (the §10.3 HW window, common to
+  every candidate) with the statsmodels `ExponentialSmoothing`
+  count `k = period + 4 + (damped ? 1 : 0)`:
+  `score = n·ln(SSE/n) + penalty·k` (`penalty` 2 or `ln n`). The
+  seasonal model (`"additive"`/`"multiplicative"`) stays
+  caller-fixed. Multiplicative requires the *preprocessed* core
+  series strictly positive (`NonPositiveValue`).
+- **Seasonal-naive period (`AIC`/`BIC`)** — candidates scored over
+  the *common* window `t = max(candidates)..n-1` (the per-candidate
+  §10.3 windows differ and are not comparable), `k = period`. This
+  common-window exception is documented here because the naive
+  model has no statsmodels criterion to mirror. When
+  `deseasonalise` is on, every candidate must also satisfy the
+  pipeline deseasonalising domain (at least 2 with at least two
+  full cycles, `InvalidPeriod` after the model-domain check).
+  The whole search is budgeted before its loop at
+  `candidates * n` pipeline/fit visits plus `horizon`
+  winner-forecast visits plus any Box-Cox estimate visits against
+  `MAX_FORECAST_FIT_SAMPLE_VISITS` (§9); the explicit-period path
+  is the `candidates = 1` case of the same charge.
+- **SES/Holt** have no discrete candidate set and no `criterion`
+  argument: their auto-selection content is the widened
+  smoothing-parameter search below (over a fixed `(n, k)` the
+  `AIC`/`BIC` ranking would coincide with the SSE ranking).
+
+**Wider smoothing search (options path only).** The options
+smoothers use expanded deterministic multi-starts (legacy starts
+and budgets unchanged in the §10.3 exports): SES 7 starts
+`{0.05, 0.1, 0.3, 0.5, 0.7, 0.9, 0.98}` × 500 evaluations; Holt 8
+starts × 1,000 (undamped pairs, damped triples adding the `phi`
+cycle above); Holt-Winters 6 starts × 2,000 (triples, damped
+quadruples), per candidate under a period search. Budgets are the
+§9 visit cap charged over all candidates plus, for Holt-Winters,
+one `horizon` term for the winner's deferred forecasts, plus any
+Box-Cox estimate visits (implied ceilings at horizon-independent
+sizes: SES/Holt `n <= 11,428 / 5,000`, Holt-Winters
+`n <= 3,333` per candidate; the budget error names the options
+export).
+
+**Validation order** extends §3/§10.3: series structure, horizon,
+criterion string (where present), model string (Holt-Winters) /
+explicit-order domain (AR no-search path), transform string and
+`lambda` (infinite only), scale string, candidate/`max_order`
+domains (for seasonal-naive the deseasonalising pipeline domain
+rides on the candidate/model period inside this stage, after the
+model domain), deseasonalising-period domain (SES/Holt/AR), work
+budgets, transform positivity and pipeline fits, then per-candidate
+multiplicative positivity. Arguments documented as ignored in a
+mode are not validated in that mode (e.g. `period_candidates`
+without a criterion, `seasonal_period` without deseasonalising,
+`boxcox_lambda` without `"boxcox"`), mirroring the §10.9
+consulted-only precedent. The Holt-Winters and AR precedences
+above are pinned by multiply-invalid combination tests
+(`forecast_options_validation_order_hw_ar_precedence`). The
+period-candidate duplicate scan runs inside the candidate-domain
+stage, before the work budgets, so it is a linear hashed
+seen-set scan reporting the first repeat in caller order — never
+a quadratic scan that could freeze the synchronous WASM call
+before any budget check applies.
+
+**Gap handling (observation-order statement).** The options
+exports keep the §10.3 rule exactly: timestamps are validated
+(strictly increasing, finite values) but their spacing is never
+read — a gap neither errors nor inserts steps, detrending indexes
+observations (not milliseconds), and seasonal phases count
+observations. There is **no silent regular-grid assumption**: a
+caller who needs calendar cadence resamples/imputes upstream
+(§10.4/§10.6) and may gate with `has_regular_grid_series`; feeding
+a gappy axis treats consecutive rows as consecutive steps, as
+every §10.1–§10.3 export already does.
+
+**Verification.** Golden §10.12 cases live on the same strict
+AirPassengers (train 120) / CO2 (train 444) splits: AR `AIC`
+search on both, AR `AIC` search with `"standard"` scaling on
+AirPassengers (selects the same order 8 as the unscaled search —
+the scaled-SSR criterion would pick 5; the harness recomputes
+both scorings from the one `AutoReg` fit per candidate via the
+pre-scale SSR), AR `BIC` with detrend+deseasonalise, damped
+Holt/Holt-Winters, log Holt/Holt-Winters, fixed-`lambda` Box-Cox
+(multiplicative HW), estimated-`lambda` Box-Cox SES (AP
+`lambda ≈ 0.084`, CO2 `lambda ≈ -3.225`, both recorded),
+Holt-Winters period searches (`AIC` on AP, `BIC` on CO2),
+seasonal-naive period search with detrending, and preprocessed
+(detrend+standard-scale+deseasonalise) SES. AR selection is
+asserted **exactly** against the recomputed `AutoReg` search and
+its forecasts at 1e-6 (the §10.3 AR tolerance); smoother cases use
+the §10.3 per-case 6% forecasts / 15% metrics tolerances against
+statsmodels heuristic-init fits (with `damped_trend=True` /
+`use_boxcox` where the option demands it, or the documented
+pipeline otherwise); the seasonal-naive search case uses 1e-6
+(pipeline-arithmetic rounding). All cases pass; the generated
+parity report (`docs/parity-report.md`) records the measured
+max deviations per operation (combined forecasts+metrics; the
+largest is Holt-Winters options at ~0.106 relative, inside the
+15% metric tolerance). Unit tests pin the damped streaming-SSE
+equivalence, Box-Cox round-trips and the SciPy-MLE `lambda`, the
+exact `AutoReg` selection on a constructed AR(2) series, every
+option validation error above, the AR explicit-order Box-Cox
+estimate budget and the seasonal-naive `candidates * n + horizon`
+search budget (both rejected `TooMuchWork` before the heavy
+work), the linear first-repeat period-candidate scan, and the
+Holt-Winters/AR validation precedence with multiply-invalid
+combinations. Dedicated regression tests pin the deferred winner
+forecasts (a 999-candidate seasonal-naive search at
+`horizon = 1,000,000` completes from its charged budget with
+only the winner's forecasts generated; a Holt-Winters search's
+forecasts are exactly its explicit-period winner fit's, and its
+budget charges the single winner `horizon` term), the
+seasonal-naive deseasonalising domain on both the explicit and
+search paths (model domain reported first), common-scale
+scoring for scale+deseasonalise searches on both discrete-choice
+models (a constructed series whose candidate-dependent minmax
+divisors would flip the winner on raw scaled SSE selects the
+pre-scale winner 12 under both seasonal-naive and Holt-Winters),
+and the AR search under internal scaling
+(`ar_selection_is_invariant_to_internal_scaling`: on a
+constructed series whose minmax-scaled SSR would select order 2,
+both `AIC` and `BIC` keep the pre-scale order 7 under
+`"standard"`/`"minmax"` scaling — the scaled search inverted to
+the raw scale forecasts the unscaled search's path — and the
+search's forecasts/fitted values are exactly the explicit
+winner-order fit's, the retained-winner/no-refit guarantee the
+search budget relies on). The deseasonalising indices are
+accumulated streaming into one per-candidate buffer (bit-identical
+to the former per-phase collections, which allocated a `Vec` per
+phase inside the budgeted period searches).
+
 ## 11. Research note: deviations from pandas / statsmodels
 
 Checked against the pinned verification environment (pandas 3.1.2,
@@ -2106,7 +2411,7 @@ contract cannot drift per call site.
 | Smoother metric windows | SES/Holt metrics start at `t = 1` (the `t = 0` fitted value is the initial state itself); Holt-Winters starts at `t = 0`; AR/seasonal-naive at their first predictable index. | statsmodels returns a length-`n` `fittedvalues` array (including an initial-state fitted value at `t = 0`, and for ARIMA Kalman-smoothed early values) whose naive all-rows metrics include those convention-dependent edges. | A metric window must be a documented set of one-step errors; including a trivially-zero SES first error (or an ARIMA diffuse-init residual) would make MAE/RMSE incomparable across models. Windows are per-model constants of the contract (§10.3). |
 | AR estimation | Conditional OLS on `[1, lags]` (statsmodels `AutoReg`'s estimator), Householder QR, perfect fits accepted, singular designs error. | statsmodels `ARIMA(p, 0, 0, trend="c")` maximises the Kalman-filter likelihood with diffuse initialisation over all observations, and its OLS/pinv fallbacks report statistics for singular designs. | Conditional OLS is a closed-form, exactly reproducible estimator — the same one verified at 1e-6 against `AutoReg` — while ARIMA-MLE parity is only metric-level (train RMSE within 0.2% on the golden splits, forecasts up to 7.8% apart at horizon 24; §10.3). A pseudo-inverse AR fit for collinear lags would be a meaningless forecast handed to JS. |
 | Forecast MAPE at zero actuals | A zero actual anywhere in the metric window errors the whole call (`ZeroActualValue`). | Library MAPE recipes divide by the actual and produce `inf`/`NaN` terms that then poison the mean silently. | Same finite-or-error rule as everywhere (§9): a MAPE that is undefined at one index is an error the caller can catch, not a sentinel in a flat array. |
-| Damped trend / Box-Cox / scaling | Not offered: Holt/Holt-Winters trends are undamped, seasonal forms are additive/multiplicative on raw values, and no scaling is performed inside any forecast export. | statsmodels exposes `damped_trend`, `use_boxcox`, and user-side transforms. | Each option is a modelling choice with leakage and back-transform consequences that belong in the caller (fit any scaler on the training slice only — §10.3); fixing their absence keeps every export's equation (§10.3) the whole story. |
+| Damped trend / Box-Cox / scaling / auto-selection (forecasts) | Offered only through the §10.12 `*_forecast_options_series` exports (damped `phi` in statsmodels' `[0.8, 0.995]` bounds, log/Box-Cox with caller or MLE-estimated `lambda`, fit-on-train detrend/deseasonalise/scale, `AIC`/`BIC` AR-order and seasonal-period searches); the §10.3 exports stay undamped, raw-scale, and fixed-order/period. | statsmodels exposes `damped_trend`, `use_boxcox` (`True`/float; no `"log"` spelling in 0.15), and `AutoReg` information criteria. | Preprocessing/selection inside a forecast is exactly where leakage and back-transform mistakes hide, so the options are separate exports with the composition, budgets, and raw-scale metrics pinned in §10.12 (optimisation stays multi-start Nelder-Mead, so smoother parity remains tolerance-based; AR selection mirrors `AutoReg`'s own-window criteria exactly on the common pre-scale SSR — so internal scaling cannot change the selected order — not an ADF-style common sample). |
 
 Things that deliberately *match* common conventions: half-open
 partitioning (the only scheme where adjacent windows tile the axis),

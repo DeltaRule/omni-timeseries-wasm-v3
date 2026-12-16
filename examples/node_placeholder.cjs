@@ -53,8 +53,13 @@ const {
   placeholder_mean,
   placeholder_summary,
   ar_forecast_series,
+  ar_forecast_options_series,
   holt_forecast_series,
+  holt_forecast_options_series,
   holt_winters_forecast_series,
+  holt_winters_forecast_options_series,
+  seasonal_naive_forecast_options_series,
+  simple_exponential_smoothing_forecast_options_series,
   rolling_features_series,
   rolling_features_window_series,
   rolling_mean_series,
@@ -517,6 +522,40 @@ const arForecast = ar_forecast_series(
 console.log(`ar_forecast_series(..., order 2, 2) = ${arForecast}`);
 assert.ok(Math.abs(arForecast[0] - 12.152380952380953) < 1e-9, "ar(2) OLS forecast vs numpy lstsq");
 assert.equal(arForecast.length, 2 + 3);
+
+// §10.12 options exports: damped trend, log transform, AIC order
+// search (selected order appended), and internal detrending.
+const holtDamped = holt_forecast_options_series(tenTs, tenVs, 2, true, "", Number.NaN, "", false, false, 0);
+console.log(`holt_forecast_options_series(1..10, damped) = ${holtDamped}`);
+assert.ok(holtDamped[0] < holtForecast[0] && holtDamped[0] > 10, "damped holt bends below the linear extrapolation");
+assert.equal(holtDamped.length, 2 + 3);
+const sesLog = simple_exponential_smoothing_forecast_options_series(tenTs, tenVs, 2, "log", Number.NaN, "", false, false, 0);
+console.log(`simple_exponential_smoothing_forecast_options_series(1..10, log) = ${sesLog}`);
+assert.ok(sesLog[0] > 9 && sesLog[0] < 11, "log ses forecast inverse-transformed to the raw scale");
+const naiveOptions = seasonal_naive_forecast_options_series(zigTs, zigzag, 2, 4, "BIC", [2, 4], "", Number.NaN, "", false, false);
+console.log(`seasonal_naive_forecast_options_series(zigzag, BIC [2,4]) = ${naiveOptions}`);
+assert.equal(naiveOptions[naiveOptions.length - 1], 2);
+assert.equal(naiveOptions.length, 4 + 4);
+const hwOptions = holt_winters_forecast_options_series(hwTs, hwSeries, 4, 2, "additive", true, "", [], "", Number.NaN, "", false, false);
+console.log(`holt_winters_forecast_options_series(..., damped) = ${hwOptions}`);
+assert.equal(hwOptions.length, 2 + 4);
+const arOptions = ar_forecast_options_series(
+  tenTs,
+  [3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0],
+  1,
+  2,
+  "AIC",
+  3,
+  "",
+  Number.NaN,
+  "",
+  false,
+  false,
+  0,
+);
+console.log(`ar_forecast_options_series(..., AIC max 3) = ${arOptions}`);
+assert.equal(arOptions.length, 2 + 4);
+assert.ok(arOptions[arOptions.length - 1] >= 1 && arOptions[arOptions.length - 1] <= 3, "selected order in range");
 
 // Fallible boundary: an empty series is a catchable error, not an abort.
 assert.throws(

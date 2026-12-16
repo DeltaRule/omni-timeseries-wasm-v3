@@ -537,6 +537,183 @@ fn prediction_errors_are_returned_not_panics() {
 }
 
 #[wasm_bindgen_test]
+fn prediction_options_end_to_end() {
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=16).map(f64::from).collect();
+    // Damped Holt on the perfect line bends below the undamped path.
+    let damped = holt_forecast_options_series(
+        &timestamps[..12],
+        &values[..12],
+        3,
+        true,
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap_or_else(|err| panic!("damped holt failed: {err:?}"));
+    assert_eq!(damped.len(), 3 + 3);
+    assert!(
+        damped[0] > 12.0 && damped[0] < 13.0,
+        "damped forecast: {}",
+        damped[0]
+    );
+    // Log SES inverse-transforms to the raw scale.
+    let logged = simple_exponential_smoothing_forecast_options_series(
+        &timestamps[..8],
+        &values[..8],
+        2,
+        "log",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap_or_else(|err| panic!("log ses failed: {err:?}"));
+    assert_eq!(logged.len(), 2 + 3);
+    assert!(logged.iter().all(|v| v.is_finite()));
+    // Seasonal-naive BIC search appends the selected period.
+    let seasonal = [-3.0, -1.0, 1.0, 3.0];
+    let hw_values: Vec<f64> = (0..16).map(|t| 20.0 + t as f64 + seasonal[t % 4]).collect();
+    let naive_options = seasonal_naive_forecast_options_series(
+        &timestamps,
+        &hw_values,
+        4,
+        2,
+        "BIC",
+        &[4],
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+    )
+    .unwrap_or_else(|err| panic!("naive options failed: {err:?}"));
+    assert_eq!(naive_options.len(), 2 + 4);
+    assert_eq!(naive_options[5], 4.0);
+    // Damped Holt-Winters appends the explicit period.
+    let hw_options = holt_winters_forecast_options_series(
+        &timestamps,
+        &hw_values,
+        4,
+        2,
+        "additive",
+        true,
+        "",
+        &[],
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+    )
+    .unwrap_or_else(|err| panic!("hw options failed: {err:?}"));
+    assert_eq!(hw_options.len(), 2 + 4);
+    assert_eq!(hw_options[5], 4.0);
+    // AR AIC search appends the selected order (<= max_order).
+    let ar_options = ar_forecast_options_series(
+        &timestamps[..10],
+        &[3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0],
+        1,
+        2,
+        "AIC",
+        3,
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+        0,
+    )
+    .unwrap_or_else(|err| panic!("ar options failed: {err:?}"));
+    assert_eq!(ar_options.len(), 2 + 4);
+    assert!((1.0..=3.0).contains(&ar_options[5]));
+}
+
+#[wasm_bindgen_test]
+fn prediction_options_errors_are_returned_not_panics() {
+    let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=8).map(f64::from).collect();
+    for error in [
+        seasonal_naive_forecast_options_series(
+            &timestamps,
+            &values,
+            2,
+            1,
+            "bogus",
+            &[2],
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+        )
+        .unwrap_err(),
+        simple_exponential_smoothing_forecast_options_series(
+            &timestamps,
+            &values,
+            1,
+            "boxcox",
+            f64::INFINITY,
+            "",
+            false,
+            false,
+            0,
+        )
+        .unwrap_err(),
+        holt_forecast_options_series(
+            &timestamps,
+            &values,
+            1,
+            false,
+            "",
+            f64::NAN,
+            "bogus",
+            false,
+            false,
+            0,
+        )
+        .unwrap_err(),
+        holt_winters_forecast_options_series(
+            &timestamps,
+            &values,
+            2,
+            1,
+            "additive",
+            false,
+            "AIC",
+            &[],
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+        )
+        .unwrap_err(),
+        ar_forecast_options_series(
+            &timestamps,
+            &values,
+            1,
+            1,
+            "BIC",
+            0,
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+            0,
+        )
+        .unwrap_err(),
+    ] {
+        assert!(error.as_string().is_some(), "error should be a message");
+    }
+}
+
+#[wasm_bindgen_test]
 fn feature_errors_are_returned_not_panics() {
     let timestamps = [0_i64, 1_000, 2_000];
     let values = [1.0, 2.0, 3.0];

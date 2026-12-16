@@ -262,6 +262,71 @@ export interface TimeSeriesWasm {
     order: number,
     horizon: number,
   ): Float64Array;
+  seasonal_naive_forecast_options_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    period: number,
+    horizon: number,
+    criterion: string,
+    periodCandidates: readonly number[],
+    transform: string,
+    boxcoxLambda: number,
+    scale: string,
+    detrend: boolean,
+    deseasonalise: boolean,
+  ): Float64Array;
+  simple_exponential_smoothing_forecast_options_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    horizon: number,
+    transform: string,
+    boxcoxLambda: number,
+    scale: string,
+    detrend: boolean,
+    deseasonalise: boolean,
+    seasonalPeriod: number,
+  ): Float64Array;
+  holt_forecast_options_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    horizon: number,
+    dampedTrend: boolean,
+    transform: string,
+    boxcoxLambda: number,
+    scale: string,
+    detrend: boolean,
+    deseasonalise: boolean,
+    seasonalPeriod: number,
+  ): Float64Array;
+  holt_winters_forecast_options_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    period: number,
+    horizon: number,
+    model: string,
+    dampedTrend: boolean,
+    criterion: string,
+    periodCandidates: readonly number[],
+    transform: string,
+    boxcoxLambda: number,
+    scale: string,
+    detrend: boolean,
+    deseasonalise: boolean,
+  ): Float64Array;
+  ar_forecast_options_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    order: number,
+    horizon: number,
+    criterion: string,
+    maxOrder: number,
+    transform: string,
+    boxcoxLambda: number,
+    scale: string,
+    detrend: boolean,
+    deseasonalise: boolean,
+    seasonalPeriod: number,
+  ): Float64Array;
   infer_frequency_series(timestampsMs: Timestamps, zone: string): string;
   has_regular_grid_series(timestampsMs: Timestamps, zone: string): boolean;
   iso_timestamp_to_epoch_ms(text: string): bigint;

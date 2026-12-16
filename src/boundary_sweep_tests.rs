@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 58 exports.
+//! never-panic / finite-or-error contract across all 63 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -69,7 +69,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 56] = [
+const FALLIBLE_EXPORTS: [&str; 61] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -97,6 +97,11 @@ const FALLIBLE_EXPORTS: [&str; 56] = [
     "holt_forecast_series",
     "holt_winters_forecast_series",
     "ar_forecast_series",
+    "seasonal_naive_forecast_options_series",
+    "simple_exponential_smoothing_forecast_options_series",
+    "holt_forecast_options_series",
+    "holt_winters_forecast_options_series",
+    "ar_forecast_options_series",
     "infer_frequency_series",
     "has_regular_grid_series",
     "iso_timestamp_to_epoch_ms",
@@ -853,6 +858,91 @@ trait SweepApi {
         order: u32,
         horizon: u32,
     ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the boundary signature"
+    )]
+    fn seasonal_naive_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        criterion: &str,
+        period_candidates: &[u32],
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the boundary signature"
+    )]
+    fn simple_exponential_smoothing_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+        seasonal_period: u32,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the boundary signature"
+    )]
+    fn holt_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+        damped_trend: bool,
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+        seasonal_period: u32,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the boundary signature"
+    )]
+    fn holt_winters_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        model: &str,
+        damped_trend: bool,
+        criterion: &str,
+        period_candidates: &[u32],
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the boundary signature"
+    )]
+    fn ar_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+        criterion: &str,
+        max_order: u32,
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+        seasonal_period: u32,
+    ) -> Result<Vec<f64>, String>;
     fn infer_frequency_series(timestamps_ms: &[i64], zone: &str) -> Result<String, String>;
     fn has_regular_grid_series(timestamps_ms: &[i64], zone: &str) -> Result<bool, String>;
     fn iso_timestamp_to_epoch_ms(text: &str) -> Result<i64, String>;
@@ -1361,6 +1451,176 @@ impl SweepApi for NativeSweep {
         compute_ar_forecast(timestamps_ms, values, order, horizon)
             .map(|result| result.into_flat())
             .map_err(|error| error.boundary_message())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn seasonal_naive_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        criterion: &str,
+        period_candidates: &[u32],
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+    ) -> Result<Vec<f64>, String> {
+        compute_seasonal_naive_forecast_options(
+            timestamps_ms,
+            values,
+            period,
+            horizon,
+            criterion,
+            period_candidates,
+            transform,
+            boxcox_lambda,
+            scale,
+            detrend,
+            deseasonalise,
+        )
+        .map(|result| result.into_flat())
+        .map_err(|error| error.boundary_message())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn simple_exponential_smoothing_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+        seasonal_period: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_simple_exponential_smoothing_forecast_options(
+            timestamps_ms,
+            values,
+            horizon,
+            transform,
+            boxcox_lambda,
+            scale,
+            detrend,
+            deseasonalise,
+            seasonal_period,
+        )
+        .map(|result| result.into_flat())
+        .map_err(|error| error.boundary_message())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn holt_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+        damped_trend: bool,
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+        seasonal_period: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_holt_forecast_options(
+            timestamps_ms,
+            values,
+            horizon,
+            damped_trend,
+            transform,
+            boxcox_lambda,
+            scale,
+            detrend,
+            deseasonalise,
+            seasonal_period,
+        )
+        .map(|result| result.into_flat())
+        .map_err(|error| error.boundary_message())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn holt_winters_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        model: &str,
+        damped_trend: bool,
+        criterion: &str,
+        period_candidates: &[u32],
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+    ) -> Result<Vec<f64>, String> {
+        compute_holt_winters_forecast_options(
+            timestamps_ms,
+            values,
+            period,
+            horizon,
+            model,
+            damped_trend,
+            criterion,
+            period_candidates,
+            transform,
+            boxcox_lambda,
+            scale,
+            detrend,
+            deseasonalise,
+        )
+        .map(|result| result.into_flat())
+        .map_err(|error| error.boundary_message())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn ar_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+        criterion: &str,
+        max_order: u32,
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+        seasonal_period: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_ar_forecast_options(
+            timestamps_ms,
+            values,
+            order,
+            horizon,
+            criterion,
+            max_order,
+            transform,
+            boxcox_lambda,
+            scale,
+            detrend,
+            deseasonalise,
+            seasonal_period,
+        )
+        .map(|result| result.into_flat())
+        .map_err(|error| error.boundary_message())
     }
 
     fn infer_frequency_series(timestamps_ms: &[i64], zone: &str) -> Result<String, String> {
@@ -2132,6 +2392,171 @@ impl SweepApi for ExportedSweep {
         horizon: u32,
     ) -> Result<Vec<f64>, String> {
         super::ar_forecast_series(timestamps_ms, values, order, horizon).map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn seasonal_naive_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        criterion: &str,
+        period_candidates: &[u32],
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+    ) -> Result<Vec<f64>, String> {
+        super::seasonal_naive_forecast_options_series(
+            timestamps_ms,
+            values,
+            period,
+            horizon,
+            criterion,
+            period_candidates,
+            transform,
+            boxcox_lambda,
+            scale,
+            detrend,
+            deseasonalise,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn simple_exponential_smoothing_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+        seasonal_period: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::simple_exponential_smoothing_forecast_options_series(
+            timestamps_ms,
+            values,
+            horizon,
+            transform,
+            boxcox_lambda,
+            scale,
+            detrend,
+            deseasonalise,
+            seasonal_period,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn holt_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+        damped_trend: bool,
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+        seasonal_period: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::holt_forecast_options_series(
+            timestamps_ms,
+            values,
+            horizon,
+            damped_trend,
+            transform,
+            boxcox_lambda,
+            scale,
+            detrend,
+            deseasonalise,
+            seasonal_period,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn holt_winters_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        model: &str,
+        damped_trend: bool,
+        criterion: &str,
+        period_candidates: &[u32],
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+    ) -> Result<Vec<f64>, String> {
+        super::holt_winters_forecast_options_series(
+            timestamps_ms,
+            values,
+            period,
+            horizon,
+            model,
+            damped_trend,
+            criterion,
+            period_candidates,
+            transform,
+            boxcox_lambda,
+            scale,
+            detrend,
+            deseasonalise,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn ar_forecast_options_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+        criterion: &str,
+        max_order: u32,
+        transform: &str,
+        boxcox_lambda: f64,
+        scale: &str,
+        detrend: bool,
+        deseasonalise: bool,
+        seasonal_period: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::ar_forecast_options_series(
+            timestamps_ms,
+            values,
+            order,
+            horizon,
+            criterion,
+            max_order,
+            transform,
+            boxcox_lambda,
+            scale,
+            detrend,
+            deseasonalise,
+            seasonal_period,
+        )
+        .map_err(js_error_to_string)
     }
 
     fn infer_frequency_series(timestamps_ms: &[i64], zone: &str) -> Result<String, String> {
@@ -5033,6 +5458,465 @@ fn sweep_ar<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage
     }
 }
 
+/// §10.12 forecast-options exports sweep: every option pool
+/// (criteria, transforms with the lambda sentinel values including
+/// NaN/infinity, scales, damping/detrend/deseasonalise flags,
+/// candidate lists including empty/duplicate, `max_order` including
+/// 0 and `u32::MAX`, deseasonalising periods) crossed with the
+/// series pool. Each case runs first with the all-default option
+/// set (the legacy-equivalent path) and then with a seeded random
+/// combination. Expected flat lengths: `horizon + 3` for SES/Holt,
+/// `horizon + 4` (trailing selected order/period) for the other
+/// three; metrics are checked at `horizon..horizon+3`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pooled driver for the five options exports mirroring the per-export sweep sections"
+)]
+fn sweep_forecast_options<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let criteria = ["", "AIC", "BIC", "bogus"];
+    let transforms = ["", "log", "boxcox", "bogus"];
+    let lambdas = [f64::NAN, 0.0, 0.5, f64::INFINITY];
+    let scales = ["", "standard", "minmax", "bogus"];
+    let candidate_sets: [&[u32]; 4] = [&[2], &[2, 4], &[], &[3, 3]];
+    let max_orders = [0_u32, 1, 3, u32::MAX];
+    let seasonal_periods = [0_u32, 2, 4];
+
+    let check_naive = |case: &SeriesCase,
+                       period: u32,
+                       horizon: u32,
+                       criterion: &str,
+                       candidates: &[u32],
+                       transform: &str,
+                       lambda: f64,
+                       scale: &str,
+                       detrend: bool,
+                       deseasonalise: bool,
+                       coverage: &mut Coverage| {
+        let export = "seasonal_naive_forecast_options_series";
+        let context = format!(
+            "{export} case={} criterion={criterion:?} transform={transform:?}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::seasonal_naive_forecast_options_series(
+                &case.timestamps,
+                &case.values,
+                period,
+                horizon,
+                criterion,
+                candidates,
+                transform,
+                lambda,
+                scale,
+                detrend,
+                deseasonalise,
+            ),
+            Some(forecast_len128(horizon) + 1),
+        );
+        if let Some(values) = output {
+            assert_forecast_metrics_at(export, &context, &values, horizon);
+        }
+    };
+    let check_ses = |case: &SeriesCase,
+                     horizon: u32,
+                     transform: &str,
+                     lambda: f64,
+                     scale: &str,
+                     detrend: bool,
+                     deseasonalise: bool,
+                     seasonal_period: u32,
+                     coverage: &mut Coverage| {
+        let export = "simple_exponential_smoothing_forecast_options_series";
+        let context = format!(
+            "{export} case={} transform={transform:?} scale={scale:?}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::simple_exponential_smoothing_forecast_options_series(
+                &case.timestamps,
+                &case.values,
+                horizon,
+                transform,
+                lambda,
+                scale,
+                detrend,
+                deseasonalise,
+                seasonal_period,
+            ),
+            Some(forecast_len128(horizon)),
+        );
+        if let Some(values) = output {
+            assert_forecast_metrics(export, &context, &values);
+        }
+    };
+    let check_holt = |case: &SeriesCase,
+                      horizon: u32,
+                      damped_trend: bool,
+                      transform: &str,
+                      lambda: f64,
+                      scale: &str,
+                      detrend: bool,
+                      deseasonalise: bool,
+                      seasonal_period: u32,
+                      coverage: &mut Coverage| {
+        let export = "holt_forecast_options_series";
+        let context = format!(
+            "{export} case={} damped={damped_trend} transform={transform:?}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::holt_forecast_options_series(
+                &case.timestamps,
+                &case.values,
+                horizon,
+                damped_trend,
+                transform,
+                lambda,
+                scale,
+                detrend,
+                deseasonalise,
+                seasonal_period,
+            ),
+            Some(forecast_len128(horizon)),
+        );
+        if let Some(values) = output {
+            assert_forecast_metrics(export, &context, &values);
+        }
+    };
+    let check_hw = |case: &SeriesCase,
+                    period: u32,
+                    horizon: u32,
+                    model: &str,
+                    damped_trend: bool,
+                    criterion: &str,
+                    candidates: &[u32],
+                    transform: &str,
+                    lambda: f64,
+                    scale: &str,
+                    detrend: bool,
+                    deseasonalise: bool,
+                    coverage: &mut Coverage| {
+        let export = "holt_winters_forecast_options_series";
+        let context = format!(
+            "{export} case={} model={model:?} criterion={criterion:?}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::holt_winters_forecast_options_series(
+                &case.timestamps,
+                &case.values,
+                period,
+                horizon,
+                model,
+                damped_trend,
+                criterion,
+                candidates,
+                transform,
+                lambda,
+                scale,
+                detrend,
+                deseasonalise,
+            ),
+            Some(forecast_len128(horizon) + 1),
+        );
+        if let Some(values) = output {
+            assert_forecast_metrics_at(export, &context, &values, horizon);
+        }
+    };
+    let check_ar = |case: &SeriesCase,
+                    order: u32,
+                    horizon: u32,
+                    criterion: &str,
+                    max_order: u32,
+                    transform: &str,
+                    lambda: f64,
+                    scale: &str,
+                    detrend: bool,
+                    deseasonalise: bool,
+                    seasonal_period: u32,
+                    coverage: &mut Coverage| {
+        let export = "ar_forecast_options_series";
+        let context = format!(
+            "{export} case={} criterion={criterion:?} max_order={max_order}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::ar_forecast_options_series(
+                &case.timestamps,
+                &case.values,
+                order,
+                horizon,
+                criterion,
+                max_order,
+                transform,
+                lambda,
+                scale,
+                detrend,
+                deseasonalise,
+                seasonal_period,
+            ),
+            Some(forecast_len128(horizon) + 1),
+        );
+        if let Some(values) = output {
+            assert_forecast_metrics_at(export, &context, &values, horizon);
+        }
+    };
+
+    for case in pool {
+        let horizon = 2_u32;
+        // All-default options first (the legacy-equivalent path).
+        check_naive(
+            case,
+            2,
+            horizon,
+            "",
+            &[2],
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+            coverage,
+        );
+        check_ses(case, horizon, "", f64::NAN, "", false, false, 4, coverage);
+        check_holt(
+            case,
+            horizon,
+            false,
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+            4,
+            coverage,
+        );
+        check_hw(
+            case,
+            2,
+            horizon,
+            "additive",
+            false,
+            "",
+            &[2],
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+            coverage,
+        );
+        check_ar(
+            case,
+            1,
+            horizon,
+            "",
+            4,
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+            4,
+            coverage,
+        );
+        // Then one seeded random combination per export.
+        let period = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let crit = pick_str(rng, &criteria);
+        let trans = pick_str(rng, &transforms);
+        let lambda = *rng.pick(&lambdas);
+        let scale = pick_str(rng, &scales);
+        let candidates = *rng.pick(&candidate_sets);
+        let detrend_flag = rng.below(2) == 0;
+        let deseasonalise_flag = rng.below(2) == 0;
+        let seasonal_period = *rng.pick(&seasonal_periods);
+        check_naive(
+            case,
+            period,
+            horizon,
+            crit,
+            candidates,
+            trans,
+            lambda,
+            scale,
+            detrend_flag,
+            deseasonalise_flag,
+            coverage,
+        );
+        check_ses(
+            case,
+            horizon,
+            trans,
+            lambda,
+            scale,
+            detrend_flag,
+            deseasonalise_flag,
+            seasonal_period,
+            coverage,
+        );
+        check_holt(
+            case,
+            horizon,
+            rng.below(2) == 0,
+            trans,
+            lambda,
+            scale,
+            detrend_flag,
+            deseasonalise_flag,
+            seasonal_period,
+            coverage,
+        );
+        let model = pick_str(rng, &SEASONAL_MODELS_ALL);
+        check_hw(
+            case,
+            period,
+            horizon,
+            model,
+            rng.below(2) == 0,
+            crit,
+            candidates,
+            trans,
+            lambda,
+            scale,
+            detrend_flag,
+            deseasonalise_flag,
+            coverage,
+        );
+        let max_order = *rng.pick(&max_orders);
+        let order = pick_u32(rng, &u32_param_pool(case.values.len()));
+        check_ar(
+            case,
+            order,
+            horizon,
+            crit,
+            max_order,
+            trans,
+            lambda,
+            scale,
+            detrend_flag,
+            deseasonalise_flag,
+            seasonal_period,
+            coverage,
+        );
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let horizon = pick_u32(rng, &horizon_pool(case.values.len()));
+        let period = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let crit = pick_str(rng, &criteria);
+        let trans = pick_str(rng, &transforms);
+        let lambda = *rng.pick(&lambdas);
+        let scale = pick_str(rng, &scales);
+        let candidates = *rng.pick(&candidate_sets);
+        let detrend_flag = rng.below(2) == 0;
+        let deseasonalise_flag = rng.below(2) == 0;
+        let seasonal_period = *rng.pick(&seasonal_periods);
+        check_naive(
+            &case,
+            period,
+            horizon,
+            crit,
+            candidates,
+            trans,
+            lambda,
+            scale,
+            detrend_flag,
+            deseasonalise_flag,
+            coverage,
+        );
+        check_ses(
+            &case,
+            horizon,
+            trans,
+            lambda,
+            scale,
+            detrend_flag,
+            deseasonalise_flag,
+            seasonal_period,
+            coverage,
+        );
+        check_holt(
+            &case,
+            horizon,
+            rng.below(2) == 0,
+            trans,
+            lambda,
+            scale,
+            detrend_flag,
+            deseasonalise_flag,
+            seasonal_period,
+            coverage,
+        );
+        let model = pick_str(rng, &SEASONAL_MODELS_ALL);
+        check_hw(
+            &case,
+            period,
+            horizon,
+            model,
+            rng.below(2) == 0,
+            crit,
+            candidates,
+            trans,
+            lambda,
+            scale,
+            detrend_flag,
+            deseasonalise_flag,
+            coverage,
+        );
+        let max_order = *rng.pick(&max_orders);
+        let order = pick_u32(rng, &u32_param_pool(case.values.len()));
+        check_ar(
+            &case,
+            order,
+            horizon,
+            crit,
+            max_order,
+            trans,
+            lambda,
+            scale,
+            detrend_flag,
+            deseasonalise_flag,
+            seasonal_period,
+            coverage,
+        );
+    }
+}
+
+/// Metrics-region assertion for outputs with a trailing selected
+/// order/period: the metrics sit at `horizon..horizon+3`.
+fn assert_forecast_metrics_at(export: &str, context: &str, output: &[f64], horizon: u32) {
+    let start = usize::try_from(horizon).unwrap_or(usize::MAX);
+    assert!(
+        output.len() >= start.saturating_add(3),
+        "{context}: {export} output too short"
+    );
+    for metric in &output[start..start + 3] {
+        assert!(
+            *metric >= 0.0,
+            "{context}: {export} training metric {metric} must be >= 0 (mae/rmse/mape)"
+        );
+    }
+}
+
 /// Inclusive forecast-cap boundary: `horizon == MAX_FORECAST_POINTS`
 /// must succeed (the validator is shared by every forecast export;
 /// the two cheapest producers prove the inclusive side here, while
@@ -5815,6 +6699,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_holt::<A>(&mut rng, &pool, &mut coverage);
     sweep_holt_winters::<A>(&mut rng, &pool, &mut coverage);
     sweep_ar::<A>(&mut rng, &pool, &mut coverage);
+    sweep_forecast_options::<A>(&mut rng, &pool, &mut coverage);
     sweep_forecast_cap_boundary::<A>(&mut coverage);
     sweep_calendar::<A>(&mut rng, &pool, &mut coverage);
     sweep_sort_series::<A>(&mut rng, &pool, &mut coverage);

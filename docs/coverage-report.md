@@ -98,6 +98,10 @@ per-function regions the LCOV record does not.
 | Recorded baseline (ADF autolag/exog, KPSS, seasonal options increment, §10.9) | 6074 / 6178 | 98.32% | 104 |
 | Recorded baseline (calendar sine + multi-entry selection increment, §10.10) | 6248 / 6353 | 98.35% | 105 |
 | Recorded baseline (expanded features increment, §10.11) | 7114 / 7225 | 98.46% | 111 |
+| Recorded baseline (forecast-options increment, §10.12) | 8349 / 8481 | 98.44% | 132 |
+| Recorded baseline (forecast-options budget/validation-order review fix, §10.12) | 8382 / 8514 | 98.45% | 132 |
+| Recorded baseline (forecast-options period-search review fix, §10.12) | 8493 / 8625 | 98.47% | 132 |
+| Recorded baseline (forecast-options AR-search review fix, §10.12) | 8512 / 8645 | 98.46% | 133 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -115,10 +119,15 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (ADF autolag/exog, KPSS, seasonal options increment, §10.9) | 6789 / 7378 | 92.02% | 589 |
 | Recorded baseline (calendar sine + multi-entry selection increment, §10.10) | 6992 / 7587 | 92.16% | 595 |
 | Recorded baseline (expanded features increment, §10.11) | 7914 / 8581 | 92.23% | 667 |
+| Recorded baseline (forecast-options increment, §10.12) | 9115 / 9872 | 92.33% | 757 |
+| Recorded baseline (forecast-options budget/validation-order review fix, §10.12) | 9148 / 9903 | 92.38% | 755 |
+| Recorded baseline (forecast-options period-search review fix, §10.12) | 9231 / 9991 | 92.39% | 760 |
+| Recorded baseline (forecast-options AR-search review fix, §10.12) | 9246 / 10004 | 92.42% | 758 |
 
-Whole production files at the current (§10.11 expanded features)
-baseline: 7942 / 8102 lines
-(98.03%; whole-file regions 9498 / 10214, 92.99%). The earlier totals in the run tables above
+Whole production files at the current (§10.12 forecast-options
+AR-search review fix)
+baseline: 9340 / 9522 lines
+(98.09%; whole-file regions 10830 / 11637, 93.07%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -272,7 +281,25 @@ and the multi-entry wrapper's `map_err` edge in `src/ffi.rs`
 grouped below. No previously triaged line or region changed
 coverage status.
 
-## Remaining uncovered non-test lines (105 lines, baseline ranges)
+### Forecast-options (§10.12) re-record
+
+The §10.12 forecast-options exports grew the non-test total by
+1,256 lines (`src/forecast.rs` +1,505 after the pipeline/
+selection code and the `fit_*` refactor, `src/ffi.rs` +340 for the
+five wrappers, `src/error.rs` +45 for the eight new variants,
+`src/validation.rs` +88 for the option parsers, `src/lib.rs`
+cutoff +2). The five wrappers' Ok paths are covered natively by
+`exported_wrappers_delegate_on_valid_native_inputs` (their
+`.map_err` edges stay in the WASM-only region group below, like
+every other wrapper); the new `src/forecast.rs` uncovered lines
+are the §10.12 defensive guards triaged in the table below
+(Box-Cox estimate/inverse edges, detrend guards, criterion
+`None` arms, AR search caps), and the forecast regions above
+were regrouped from the new baseline (unchanged files keep their
+groups). Two consecutive audit runs produced identical counts
+and ranges.
+
+## Remaining uncovered non-test lines (132 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
 once, rendered as `source:start` / `source:start-end`. Categories:
@@ -286,19 +313,19 @@ or panic).
 
 | Lines | Code | Why it stays uncovered |
 | --- | --- | --- |
-| src/error.rs:830-832 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
+| src/error.rs:1043-1045 | `to_js_value` | WASM-only: constructs the `JsValue` thrown to JS via a WASM extern, so the native suite cannot execute it (see `src/boundary_sweep_tests.rs`). Exercised under `wasm-pack test --node` by `wasm_tests` error tests and the boundary sweep's WASM impl. Single choke point for every wrapper error. |
 | src/multiseries.rs:450 | `assemble_rows` entry-count conversion | Defensive `?` edge: `rows`/`series` counts come from in-memory slices, so the `usize -> u128` conversions cannot fail on any target this crate builds for. |
 | src/multiseries.rs:615-617 | off-lattice pooled timestamp guard in `compute_aligned_onto_inferred_grid` | Defensive guard retained for exhaustiveness: the inferred lattice is built from the pooled axis itself (every pooled step is a multiple of the evidenced lattice step), so every pooled timestamp lies on the generated grid by construction; the check can only fire if the lattice inference ever changes underneath it. |
 | src/missing.rs:225 | `CubicSpline::new` interval-loop closing brace | Region artifact: `windows(2)` yields only full 2-slices (same guard family as the timestamp loops above), so the pattern-failure edge attributed to the brace can never be taken. |
 | src/missing.rs:595 | dense-interpolate bracketing `ZeroDuration` | Defensive guard: observed timestamps are strictly increasing after validation, so every bracketing gap is `> 0` (same guard as `src/resampling.rs:429`). |
 | src/missing.rs:729 | grid-upsample bracketing `ZeroDuration` | Same defensive guard over the observed (NaN-dropped) strictly increasing axis. |
 | src/missing.rs:752 | grid-upsample post-evaluation finite check | Defensive safety net: every evaluation arm is finite-checked inside the evaluator (weighted linear / cubic) or returns a validated finite observed value (steps, nearest, exact points), so the check can only fire if an evaluator ever changes underneath it. |
-| src/validation.rs:440, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
+| src/validation.rs:689, src/resampling.rs:189, src/resampling.rs:216 | `if let [previous, current] = pair` closing braces in timestamp/gap loops | Region artifact: `windows(2)` yields only full 2-slices (or nothing for len < 2), so the pattern-failure edge attributed to the closing brace can never be taken. |
 | src/stats.rs:266 | `collect()?` in `centred_scaled_with_scale` | `?` error edge: entries are `finite_checked(u − mean)` with `u, mean ∈ [−1, 1]`, so the difference is always finite. |
 | src/stats.rs:2024 | `finite_checked(…)?` seasonal phase normalisation | `?` error edge: phases are trend-window detrended averages and `phase_mean` is finite-checked (and, multiplicatively, checked non-zero just above); retained as the finite-output guard for the seasonal component. |
 | src/features.rs:839, src/features.rs:853 | `collect()?` in mutual-information scaling | `?` error edges: the divisor is the column's/target's *own* population std (from shifted/scaled moments), so each quotient is bounded by the sample count's scale, not the data magnitude. |
 | src/features.rs:861 | `finite_checked(…)?` MI target mean-abs | `?` error edge: sum of the bounded scaled-target magnitudes above over `rows` samples; overflow would need an infeasible sample count. |
-| src/validation.rs:513 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
+| src/validation.rs:762 | `mean_from_sum` non-finite quotient | Sum is finite-checked before the call, `count ≥ 1` is checked, and the divisor is `≥ 1`, so `|mean| ≤ |sum|` is finite. |
 | src/resampling.rs:67 | `aggregate_slice` count-as-`f64` check | A real slice's length is always far below `f64::MAX`, so the cast count is always finite. |
 | src/calendar.rs:468, src/calendar.rs:474 | `parse_iso_time` hours/minutes `get(...).ok_or_else` slice edges | Slice-boundary guards retained after the length/`:` shape checks at the top of `parse_iso_time`: the hours field begins at a validated ASCII-digit boundary, and the minutes field can only fail to slice when a multi-byte character straddles its end boundary. Malformed-digit inputs (covered) fail in `parse_ascii_int` instead. |
 | src/calendar.rs:511 | fraction `get(...).ok_or_else` slice edge | The fraction scan advances only over ASCII digits, so both bounds are char boundaries inside the string; the guard is retained for shape completeness. |
@@ -329,10 +356,20 @@ or panic).
 | src/features.rs:198, src/features.rs:201, src/features.rs:210 | rolling-window std/autocorrelation denominator & `m2` | Positive scale ⇒ some centred value is non-zero (already commented in code); centred entries lie in `[−2, 2]`, so the denominator is finite, and `m2` is its `finite_checked` quotient by a positive count. |
 | src/features.rs:256 | rolling slope denominator `== 0` | Already commented in code: `≥ 2` distinct (validated) timestamps give non-zero centred offsets. |
 | src/features.rs:668, src/features.rs:671 | Pearson correlation zero/non-finite sums | `centred_scaled_values` errors `ZeroVariance` on a constant slice before the sums; centred entries in `[−2, 2]` keep `sxx/syy/sxy` finite. |
-| src/forecast.rs:490 | Holt initial slope denominator `== 0` | `k ≥ 2` distinct indices `0..k−1` give centred `u` values that are not all zero, so the denominator is positive. |
-| src/forecast.rs:777, src/forecast.rs:789 | Holt–Winters core multiplicative zero divisors | Guarded earlier in the same iteration by the `base ≤ 0 \|\| seasonal ≤ 0` check (which returns `NonFiniteResult`), with `base`/`seasonal_value` unchanged between the guard and these divisions. |
-| src/forecast.rs:803 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
-| src/forecast.rs:1072 | AR `predict` history shorter than `p` | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
+| src/forecast.rs:615 | Holt initial slope denominator `== 0` | `k ≥ 2` distinct indices `0..k−1` give centred `u` values that are not all zero, so the denominator is positive. |
+| src/forecast.rs:993, src/forecast.rs:1005 | Holt–Winters core multiplicative zero divisors | Guarded earlier in the same iteration by the `base ≤ 0 \|\| seasonal ≤ 0` check (which returns `NonFiniteResult`), with `base`/`seasonal_value` unchanged between the guard and these divisions. |
+| src/forecast.rs:1019 | Holt–Winters seasonal slot missing | `phase = index % period < period = seasonal.len()` by construction (callers pass/resize a period-length buffer). |
+| src/forecast.rs:1456, src/forecast.rs:1489 | AR `predict` history shorter than `p` (both predict closures) | Fitted loop passes `values[..t]` with `t ≥ p`; forecast loop passes the full history (length `n > p`) plus appended forecasts. |
+| src/forecast.rs:388 | smoothing optimiser all-invalid `NonFiniteResult` | Retained guard: fires only when every multi-start evaluation scores `+inf` (no valid state reached at any start), so an invalid search errors instead of returning parameters; the golden/unit fits all reach a finite state. |
+| src/forecast.rs:1660, src/forecast.rs:1665, src/forecast.rs:1672, src/forecast.rs:1677 | Box-Cox profile-likelihood `-inf` edges (§10.12) | Extreme `lambda` values overflow the transform or its variance; those grid points score `-inf` so they lose the maximisation instead of propagating NaN — the golden estimates (AP/CO2 and the unit series) peak at finite interior lambdas. |
+| src/forecast.rs:1703 | Box-Cox estimate all-`-inf` guard | Retained so a degenerate positive non-constant series whose every grid lambda overflows errors `NonFiniteResult` instead of returning a NaN lambda; validated finite inputs reach finite grid values. |
+| src/forecast.rs:1716 | Box-Cox inverse domain guard (§10.12) | `lambda * y + 1 <= 0` has no real inverse power; retained so out-of-domain forecasts error instead of emitting NaN. The golden transform cases stay inside the domain. |
+| src/forecast.rs:1893 | pipeline transform `collect()?` edge (§10.12) | Propagation edge of `transform_value`'s finite checks (exp/power overflow on extreme validated values); retained so preprocessing overflows error atomically instead of fitting infinities. |
+| src/forecast.rs:1945-1948 | detrend fit `n < 2` guard (§10.12) | Defensive: every caller establishes `n >= 2` first (model domains / seasonal-naive `period < n`), so the guard retains the OLS precondition without a reachable firing path today. |
+| src/forecast.rs:1960 | detrend slope denominator `== 0` (§10.12) | Same family as the Holt initial-slope row: `n >= 2` distinct observation indices give a positive centred sum of squares. |
+| src/forecast.rs:2100, src/forecast.rs:2124 | criterion `None` arms (§10.12) | Exhaustiveness arms: the §10.12 searches call the criterion helpers only with `AIC`/`BIC`, so the `None` return keeps the match total without a reachable path. |
+| src/forecast.rs:2626 | AR search `max_order` conversion guard (§10.12) | Defensive conversion edge: a `u32` order fits `usize` on every target this crate builds for. |
+| src/forecast.rs:2644-2647 | AR search per-candidate `DesignTooLarge` cap (§10.12) | Budget guard checked from shape counts before any candidate design is allocated (like the other design caps); the golden/unit search shapes stay far below `MAX_DESIGN_ENTRIES`. |
 
 | src/rolling.rs:464 | `compute_ewma_std` adjust=true denominator guard | Defensive guard: `D_t = 2 beta W_{t-1} + beta^2 D_{t-1}` is a sum of non-negative terms whose first step is `2 beta > 0` (`0 < alpha < 1` is validated first, so `beta = 1 - alpha > 0` in `f64`), hence `D_t > 0` for every `t >= 1` by construction; retained so no division by zero can occur. |
 | src/rolling.rs:472 | `compute_ewma_std` adjust=false denominator guard | Same defensive guard: `D_t = beta^2 D_{t-1} + 2 alpha beta` is a sum of non-negative terms whose first step is `2 alpha beta > 0` for the validated `0 < alpha < 1`, hence `D_t > 0` for every `t >= 1` by construction. |
@@ -353,7 +390,7 @@ or panic).
 | src/stats.rs:2138 | Extrapolation segment-line `sxx == 0` | Segments reaching this branch hold at least 2 points at distinct absolute indices, so the centred sum of squares is positive. |
 | src/validation.rs:369 | `parse_extrapolate_trend` inner-count closing brace | Region artifact: the positive-count return is covered by the `"1"`/`"period"` option tests; the brace line is attributed the untaken fall-through edge of the nested `if let`. |
 
-## Remaining uncovered non-test regions (595 regions, baseline spans)
+## Remaining uncovered non-test regions (757 regions, baseline spans)
 
 Region spans are rendered `source:start_line:start_col-end_line:end_col`
 (the trailing `#kind` form never occurs in the recorded baseline:
@@ -369,7 +406,7 @@ internal layer and are now covered by native tests. Outside the
 WASM-only group below, every uncovered region on a covered line
 is a `?` error edge or an untaken defensive arm, as grouped here.
 
-### WASM-only regions (`src/error.rs`, `src/ffi.rs`) (33)
+### WASM-only regions (`src/error.rs`, `src/ffi.rs`) (38)
 
 The `to_js_value` body (3 regions, already triaged at line level
 above) and every `src/ffi.rs` region: the `.map_err(to_js_value)?`
@@ -381,27 +418,24 @@ closures (the two `u32` conversions in
 `u32::MAX`. All are exercised under `wasm-pack test --node` by
 the wrapper error tests, not natively. The KPSS wrapper's body
 is covered natively (the delegation test calls it); only its
-`.map_err` edge (`src/ffi.rs:693:30-693:31`) stays here.
+`.map_err` edge (`src/ffi.rs:701:30-701:31`) stays here.
 
-  src/error.rs:830:1-830:57, src/error.rs:831:5-831:49,
-  src/error.rs:832:1-832:2
+  src/error.rs:1043:1-1043:57, src/error.rs:1044:5-1044:49, src/error.rs:1045:1-1045:2
 
-  src/ffi.rs:78:78-78:79, src/ffi.rs:79:64-79:65, src/ffi.rs:131:86-131:87,
-  src/ffi.rs:132:38-132:49, src/ffi.rs:132:50-132:88,
-  src/ffi.rs:168:89-168:90, src/ffi.rs:169:38-169:49,
-  src/ffi.rs:169:50-169:88, src/ffi.rs:239:26-239:27,
-  src/ffi.rs:278:26-278:27, src/ffi.rs:394:26-394:27,
-  src/ffi.rs:434:30-434:31, src/ffi.rs:640:26-640:27,
-  src/ffi.rs:693:30-693:31, src/ffi.rs:774:26-774:27,
-  src/ffi.rs:1058:84-1058:85, src/ffi.rs:1106:93-1106:94,
-  src/ffi.rs:1156:30-1156:31, src/ffi.rs:1198:30-1198:31, src/ffi.rs:1230:30-1230:31,
-  src/ffi.rs:1259:92-1259:93, src/ffi.rs:1295:30-1295:31,
-  src/ffi.rs:1328:97-1328:98, src/ffi.rs:1534:26-1534:27,
-  src/ffi.rs:1566:94-1566:95, src/ffi.rs:1598:88-1598:89,
-  src/ffi.rs:1627:96-1627:97, src/ffi.rs:1670:26-1670:27,
-  src/ffi.rs:1710:26-1710:27, src/ffi.rs:1751:26-1751:27
+  src/ffi.rs:86:78-86:79, src/ffi.rs:87:64-87:65, src/ffi.rs:139:86-139:87,
+  src/ffi.rs:140:38-140:49, src/ffi.rs:140:50-140:88, src/ffi.rs:176:89-176:90,
+  src/ffi.rs:177:38-177:49, src/ffi.rs:177:50-177:88, src/ffi.rs:247:26-247:27,
+  src/ffi.rs:286:26-286:27, src/ffi.rs:402:26-402:27, src/ffi.rs:442:30-442:31,
+  src/ffi.rs:648:26-648:27, src/ffi.rs:701:30-701:31, src/ffi.rs:782:26-782:27,
+  src/ffi.rs:1165:84-1165:85, src/ffi.rs:1345:93-1345:94, src/ffi.rs:1460:30-1460:31,
+  src/ffi.rs:1502:30-1502:31, src/ffi.rs:1534:30-1534:31, src/ffi.rs:1563:92-1563:93,
+  src/ffi.rs:1599:30-1599:31, src/ffi.rs:1632:97-1632:98, src/ffi.rs:1700:26-1700:27,
+  src/ffi.rs:1757:26-1757:27, src/ffi.rs:1821:26-1821:27, src/ffi.rs:1892:26-1892:27,
+  src/ffi.rs:1963:26-1963:27, src/ffi.rs:2206:26-2206:27, src/ffi.rs:2238:94-2238:95,
+  src/ffi.rs:2270:88-2270:89, src/ffi.rs:2299:96-2299:97, src/ffi.rs:2342:26-2342:27,
+  src/ffi.rs:2382:26-2382:27, src/ffi.rs:2423:26-2423:27
 
-### Regions on already-uncovered guard lines (100)
+### Regions on already-uncovered guard lines (116)
 
 Regions starting on a line already in the line table above stay
 uncovered for the same reason as that line (a defensive
@@ -411,70 +445,61 @@ already triaged there), including the §10.9 guard lines
 (autolag search guards, KPSS lag/sigma guards, extrapolation
 segment guards):
 
-  src/calendar.rs:468:28-468:35, src/calendar.rs:468:36-468:48,
-  src/calendar.rs:468:50-468:51, src/calendar.rs:474:28-474:35,
-  src/calendar.rs:474:36-474:48, src/calendar.rs:474:50-474:51,
-  src/calendar.rs:511:32-511:39, src/calendar.rs:511:40-511:52,
-  src/calendar.rs:511:54-511:55, src/calendar.rs:760:9-760:10,
-  src/calendar.rs:812:9-812:10, src/calendar.rs:822:9-822:10,
-  src/calendar.rs:836:13-836:14, src/calendar.rs:867:35-867:56,
-  src/calendar.rs:876:13-876:14, src/calendar.rs:965:5-965:6,
-  src/calendar.rs:1077:5-1077:12, src/calendar.rs:1077:15-1077:22,
-  src/calendar.rs:1334:13-1334:56, src/calendar.rs:1668:21-1668:58, src/calendar.rs:1687:25-1687:65,
-  src/calendar.rs:1694:13-1694:53
+  src/calendar.rs:468:28-468:35, src/calendar.rs:468:36-468:48, src/calendar.rs:468:50-468:51,
+  src/calendar.rs:474:28-474:35, src/calendar.rs:474:36-474:48, src/calendar.rs:474:50-474:51,
+  src/calendar.rs:511:32-511:39, src/calendar.rs:511:40-511:52, src/calendar.rs:511:54-511:55,
+  src/calendar.rs:760:9-760:10, src/calendar.rs:812:9-812:10, src/calendar.rs:822:9-822:10,
+  src/calendar.rs:836:13-836:14, src/calendar.rs:867:35-867:56, src/calendar.rs:876:13-876:14,
+  src/calendar.rs:965:5-965:6, src/calendar.rs:1077:5-1077:12, src/calendar.rs:1077:15-1077:22,
+  src/calendar.rs:1334:13-1334:56, src/calendar.rs:1668:21-1668:58,
+  src/calendar.rs:1687:25-1687:65, src/calendar.rs:1694:13-1694:53
 
-  src/features.rs:198:9-198:30, src/features.rs:201:9-201:49,
-  src/features.rs:210:9-210:49, src/features.rs:256:9-256:23,
-  src/features.rs:668:9-668:46, src/features.rs:671:9-671:49,
-  src/features.rs:839:56-839:57, src/features.rs:853:52-853:53,
-  src/features.rs:861:6-861:7
+  src/features.rs:198:9-198:30, src/features.rs:201:9-201:49, src/features.rs:210:9-210:49,
+  src/features.rs:256:9-256:23, src/features.rs:668:9-668:46, src/features.rs:671:9-671:49,
+  src/features.rs:839:56-839:57, src/features.rs:853:52-853:53, src/features.rs:861:6-861:7
 
-  src/forecast.rs:490:9-490:45, src/forecast.rs:777:21-777:57,
-  src/forecast.rs:789:21-789:57, src/forecast.rs:803:13-803:56,
-  src/forecast.rs:1072:13-1072:56
+  src/forecast.rs:388:14-388:47, src/forecast.rs:615:9-615:45, src/forecast.rs:993:21-993:57,
+  src/forecast.rs:1005:21-1005:57, src/forecast.rs:1019:13-1019:56,
+  src/forecast.rs:1456:13-1456:56, src/forecast.rs:1489:13-1489:56,
+  src/forecast.rs:1660:23-1660:47, src/forecast.rs:1665:19-1665:43,
+  src/forecast.rs:1672:13-1672:37, src/forecast.rs:1677:9-1677:33, src/forecast.rs:1703:13-1703:53,
+  src/forecast.rs:1716:9-1716:49, src/forecast.rs:1893:52-1893:53, src/forecast.rs:1945:9-1948:11,
+  src/forecast.rs:1960:9-1960:45, src/forecast.rs:2100:36-2100:40, src/forecast.rs:2124:36-2124:46,
+  src/forecast.rs:2626:62-2626:63, src/forecast.rs:2644:21-2647:23
 
-  src/missing.rs:225:13-225:14, src/missing.rs:595:13-595:50,
-  src/missing.rs:729:21-729:58, src/missing.rs:752:13-752:53
+  src/missing.rs:225:13-225:14, src/missing.rs:595:13-595:50, src/missing.rs:729:21-729:58,
+  src/missing.rs:752:13-752:53
 
   src/multiseries.rs:450:54-450:55, src/multiseries.rs:615:13-617:15
 
-  src/resampling.rs:67:17-67:57, src/resampling.rs:189:9-189:10,
-  src/resampling.rs:216:9-216:10, src/resampling.rs:429:21-429:58,
-  src/resampling.rs:448:25-448:65, src/resampling.rs:455:13-455:53
+  src/resampling.rs:67:17-67:57, src/resampling.rs:189:9-189:10, src/resampling.rs:216:9-216:10,
+  src/resampling.rs:429:21-429:58, src/resampling.rs:448:25-448:65, src/resampling.rs:455:13-455:53
 
   src/rolling.rs:464:17-464:57, src/rolling.rs:472:17-472:57
 
-  src/special_functions.rs:52:17-52:25,
-  src/special_functions.rs:56:17-56:25,
+  src/special_functions.rs:52:17-52:25, src/special_functions.rs:56:17-56:25,
   src/special_functions.rs:152:13-152:18
 
-  src/stats.rs:196:9-201:11, src/stats.rs:197:18-197:21,
-  src/stats.rs:198:19-198:22, src/stats.rs:204:9-204:49,
-  src/stats.rs:266:52-266:53, src/stats.rs:641:9-641:46,
-  src/stats.rs:644:9-644:49, src/stats.rs:785:9-785:46,
-  src/stats.rs:788:9-788:49, src/stats.rs:865:13-868:15,
-  src/stats.rs:951:17-951:57, src/stats.rs:969:13-969:52,
-  src/stats.rs:988:13-988:53, src/stats.rs:991:13-991:52,
-  src/stats.rs:1026:17-1026:57, src/stats.rs:1031:13-1031:52,
-  src/stats.rs:1040:13-1040:53, src/stats.rs:1152:9-1152:54,
-  src/stats.rs:1160:9-1160:54, src/stats.rs:1163:9-1163:49,
-  src/stats.rs:1292:13-1292:56, src/stats.rs:1371:9-1374:11,
-  src/stats.rs:1432:29-1432:31, src/stats.rs:1494:22-1494:33,
-  src/stats.rs:1494:36-1494:39, src/stats.rs:1494:49-1494:62,
-  src/stats.rs:1497:9-1497:49, src/stats.rs:1642:17-1642:53,
-  src/stats.rs:1664:17-1664:57, src/stats.rs:1680:17-1680:57,
-  src/stats.rs:1716:17-1716:57, src/stats.rs:1746:9-1746:46,
-  src/stats.rs:1749:9-1749:49, src/stats.rs:1781:13-1781:53,
-  src/stats.rs:1810:5-1810:20, src/stats.rs:1973:62-1973:63,
-  src/stats.rs:2008:13-2008:49, src/stats.rs:2017:9-2017:45,
-  src/stats.rs:2024:11-2024:12, src/stats.rs:2074:9-2074:45,
-  src/stats.rs:2083:5-2083:6, src/stats.rs:2087:9-2087:45,
+  src/stats.rs:196:9-201:11, src/stats.rs:197:18-197:21, src/stats.rs:198:19-198:22,
+  src/stats.rs:204:9-204:49, src/stats.rs:266:52-266:53, src/stats.rs:641:9-641:46,
+  src/stats.rs:644:9-644:49, src/stats.rs:785:9-785:46, src/stats.rs:788:9-788:49,
+  src/stats.rs:865:13-868:15, src/stats.rs:951:17-951:57, src/stats.rs:969:13-969:52,
+  src/stats.rs:988:13-988:53, src/stats.rs:991:13-991:52, src/stats.rs:1026:17-1026:57,
+  src/stats.rs:1031:13-1031:52, src/stats.rs:1040:13-1040:53, src/stats.rs:1152:9-1152:54,
+  src/stats.rs:1160:9-1160:54, src/stats.rs:1163:9-1163:49, src/stats.rs:1292:13-1292:56,
+  src/stats.rs:1371:9-1374:11, src/stats.rs:1432:29-1432:31, src/stats.rs:1494:22-1494:33,
+  src/stats.rs:1494:36-1494:39, src/stats.rs:1494:49-1494:62, src/stats.rs:1497:9-1497:49,
+  src/stats.rs:1642:17-1642:53, src/stats.rs:1664:17-1664:57, src/stats.rs:1680:17-1680:57,
+  src/stats.rs:1716:17-1716:57, src/stats.rs:1746:9-1746:46, src/stats.rs:1749:9-1749:49,
+  src/stats.rs:1781:13-1781:53, src/stats.rs:1810:5-1810:20, src/stats.rs:1973:62-1973:63,
+  src/stats.rs:2008:13-2008:49, src/stats.rs:2017:9-2017:45, src/stats.rs:2024:11-2024:12,
+  src/stats.rs:2074:9-2074:45, src/stats.rs:2083:5-2083:6, src/stats.rs:2087:9-2087:45,
   src/stats.rs:2119:13-2119:49, src/stats.rs:2138:9-2138:45
 
-  src/validation.rs:369:21-369:22, src/validation.rs:440:9-440:10,
-  src/validation.rs:513:9-513:49
+  src/validation.rs:369:21-369:22, src/validation.rs:544:23-544:51, src/validation.rs:689:9-689:10,
+  src/validation.rs:762:9-762:49
 
-### `finite_checked(...)?` error edges on covered lines (182)
+### `finite_checked(...)?` error edges on covered lines (205)
 
 The single-character `?` region of each `finite_checked(...)` call:
 taking it requires that call's argument to be non-finite. The
@@ -490,105 +515,88 @@ claimed proven for every site; `--compare` flags any new one.
 
   src/calendar.rs:1346:77-1346:78
 
-  src/features.rs:147:71-147:72, src/features.rs:208:49-208:50,
-  src/features.rs:212:55-212:56, src/features.rs:213:66-213:67,
-  src/features.rs:241:57-241:58, src/features.rs:258:63-258:64,
-  src/features.rs:569:69-569:70, src/features.rs:621:89-621:90,
-  src/features.rs:639:64-639:65, src/features.rs:640:54-640:55,
-  src/features.rs:647:52-647:53, src/features.rs:650:47-650:48,
-  src/features.rs:673:70-673:71, src/features.rs:845:99-845:100,
-  src/features.rs:871:72-871:73, src/features.rs:871:97-871:98,
-  src/features.rs:876:67-876:68, src/features.rs:888:60-888:61,
+  src/features.rs:147:71-147:72, src/features.rs:208:49-208:50, src/features.rs:212:55-212:56,
+  src/features.rs:213:66-213:67, src/features.rs:241:57-241:58, src/features.rs:258:63-258:64,
+  src/features.rs:569:69-569:70, src/features.rs:621:89-621:90, src/features.rs:639:64-639:65,
+  src/features.rs:640:54-640:55, src/features.rs:647:52-647:53, src/features.rs:650:47-650:48,
+  src/features.rs:673:70-673:71, src/features.rs:845:99-845:100, src/features.rs:871:72-871:73,
+  src/features.rs:871:97-871:98, src/features.rs:876:67-876:68, src/features.rs:888:60-888:61,
   src/features.rs:909:63-909:64, src/features.rs:910:81-910:82
 
-  src/forecast.rs:95:54-95:55, src/forecast.rs:96:56-96:57,
-  src/forecast.rs:97:92-97:93, src/forecast.rs:97:94-97:95,
-  src/forecast.rs:104:46-104:47, src/forecast.rs:105:55-105:56,
-  src/forecast.rs:106:72-106:73, src/forecast.rs:367:54-367:55,
-  src/forecast.rs:485:55-485:56, src/forecast.rs:487:74-487:75,
-  src/forecast.rs:492:56-492:57, src/forecast.rs:493:60-493:61,
-  src/forecast.rs:512:83-512:84, src/forecast.rs:513:90-513:91,
-  src/forecast.rs:636:62-636:63, src/forecast.rs:685:70-685:71,
-  src/forecast.rs:686:86-686:87, src/forecast.rs:694:56-694:57,
-  src/forecast.rs:695:54-695:55, src/forecast.rs:697:74-697:75,
-  src/forecast.rs:702:51-702:52, src/forecast.rs:711:64-711:65,
-  src/forecast.rs:713:58-713:59, src/forecast.rs:720:64-720:65,
-  src/forecast.rs:722:58-722:59, src/forecast.rs:768:83-768:84,
-  src/forecast.rs:773:88-773:89, src/forecast.rs:779:88-779:89,
-  src/forecast.rs:782:90-782:91, src/forecast.rs:791:88-791:89,
-  src/forecast.rs:795:65-795:66, src/forecast.rs:980:58-980:59,
-  src/forecast.rs:982:77-982:78, src/forecast.rs:983:83-983:84,
-  src/forecast.rs:1065:68-1065:69, src/forecast.rs:1067:65-1067:66,
-  src/forecast.rs:1080:80-1080:81, src/forecast.rs:1080:82-1080:83
+  src/forecast.rs:107:54-107:55, src/forecast.rs:108:56-108:57, src/forecast.rs:109:92-109:93,
+  src/forecast.rs:109:94-109:95, src/forecast.rs:116:46-116:47, src/forecast.rs:117:55-117:56,
+  src/forecast.rs:118:72-118:73, src/forecast.rs:476:54-476:55, src/forecast.rs:610:55-610:56,
+  src/forecast.rs:612:74-612:75, src/forecast.rs:617:56-617:57, src/forecast.rs:618:60-618:61,
+  src/forecast.rs:642:83-642:84, src/forecast.rs:643:98-643:99, src/forecast.rs:807:63-807:64,
+  src/forecast.rs:816:66-816:67, src/forecast.rs:898:70-898:71, src/forecast.rs:899:86-899:87,
+  src/forecast.rs:907:56-907:57, src/forecast.rs:908:54-908:55, src/forecast.rs:910:74-910:75,
+  src/forecast.rs:915:51-915:52, src/forecast.rs:924:64-924:65, src/forecast.rs:926:58-926:59,
+  src/forecast.rs:933:64-933:65, src/forecast.rs:935:58-935:59, src/forecast.rs:984:83-984:84,
+  src/forecast.rs:989:88-989:89, src/forecast.rs:995:88-995:89, src/forecast.rs:998:98-998:99,
+  src/forecast.rs:1007:88-1007:89, src/forecast.rs:1011:71-1011:72,
+  src/forecast.rs:1256:48-1256:49, src/forecast.rs:1263:51-1263:52,
+  src/forecast.rs:1266:77-1266:78, src/forecast.rs:1267:83-1267:84,
+  src/forecast.rs:1449:68-1449:69, src/forecast.rs:1451:65-1451:66,
+  src/forecast.rs:1464:80-1464:81, src/forecast.rs:1464:82-1464:83,
+  src/forecast.rs:1497:80-1497:81, src/forecast.rs:1497:82-1497:83,
+  src/forecast.rs:1776:52-1776:53, src/forecast.rs:1864:65-1864:66,
+  src/forecast.rs:1870:54-1870:55, src/forecast.rs:1873:91-1873:92,
+  src/forecast.rs:1874:60-1874:61, src/forecast.rs:1898:91-1898:92,
+  src/forecast.rs:1899:56-1899:57, src/forecast.rs:1912:54-1912:55,
+  src/forecast.rs:1922:70-1922:71, src/forecast.rs:1955:55-1955:56,
+  src/forecast.rs:1957:70-1957:71, src/forecast.rs:1962:56-1962:57,
+  src/forecast.rs:1980:61-1980:62, src/forecast.rs:1984:53-1984:54,
+  src/forecast.rs:2000:59-2000:60, src/forecast.rs:2001:70-2001:71,
+  src/forecast.rs:2003:77-2003:78, src/forecast.rs:2008:46-2008:47, src/forecast.rs:2013:52-2013:53
 
-  src/missing.rs:224:53-224:54, src/missing.rs:231:92-231:93,
-  src/missing.rs:233:74-233:75, src/missing.rs:233:92-233:93,
-  src/missing.rs:234:71-234:72, src/missing.rs:256:94-256:95,
-  src/missing.rs:258:73-258:74, src/missing.rs:258:90-258:91,
-  src/missing.rs:259:75-259:76, src/missing.rs:263:81-263:82,
-  src/missing.rs:264:70-264:71, src/missing.rs:268:79-268:80,
-  src/missing.rs:270:98-270:99, src/missing.rs:273:88-273:89,
-  src/missing.rs:287:55-287:56, src/missing.rs:288:53-288:54,
-  src/missing.rs:290:86-290:87, src/missing.rs:295:66-295:67,
-  src/missing.rs:297:94-297:95, src/missing.rs:302:92-302:93,
-  src/missing.rs:308:82-308:83, src/missing.rs:312:98-312:99,
-  src/missing.rs:359:90-359:91
+  src/missing.rs:224:53-224:54, src/missing.rs:231:92-231:93, src/missing.rs:233:74-233:75,
+  src/missing.rs:233:92-233:93, src/missing.rs:234:71-234:72, src/missing.rs:256:94-256:95,
+  src/missing.rs:258:73-258:74, src/missing.rs:258:90-258:91, src/missing.rs:259:75-259:76,
+  src/missing.rs:263:81-263:82, src/missing.rs:264:70-264:71, src/missing.rs:268:79-268:80,
+  src/missing.rs:270:98-270:99, src/missing.rs:273:88-273:89, src/missing.rs:287:55-287:56,
+  src/missing.rs:288:53-288:54, src/missing.rs:290:86-290:87, src/missing.rs:295:66-295:67,
+  src/missing.rs:297:94-297:95, src/missing.rs:302:92-302:93, src/missing.rs:308:82-308:83,
+  src/missing.rs:312:98-312:99, src/missing.rs:359:90-359:91
 
-  src/rolling.rs:364:66-364:67, src/rolling.rs:365:81-365:82,
-  src/rolling.rs:366:74-366:75, src/rolling.rs:368:60-368:61,
-  src/rolling.rs:454:49-454:50, src/rolling.rs:456:74-456:75,
-  src/rolling.rs:460:97-460:98, src/rolling.rs:461:65-461:66,
-  src/rolling.rs:466:67-466:68, src/rolling.rs:468:94-468:95,
-  src/rolling.rs:469:92-469:93, src/rolling.rs:470:56-470:57,
+  src/rolling.rs:364:66-364:67, src/rolling.rs:365:81-365:82, src/rolling.rs:366:74-366:75,
+  src/rolling.rs:368:60-368:61, src/rolling.rs:454:49-454:50, src/rolling.rs:456:74-456:75,
+  src/rolling.rs:460:97-460:98, src/rolling.rs:461:65-461:66, src/rolling.rs:466:67-466:68,
+  src/rolling.rs:468:94-468:95, src/rolling.rs:469:92-469:93, src/rolling.rs:470:56-470:57,
   src/rolling.rs:474:54-474:55, src/rolling.rs:476:60-476:61
 
   src/special_functions.rs:265:84-265:85
 
-  src/stats.rs:181:73-181:74, src/stats.rs:190:44-190:45,
-  src/stats.rs:191:44-191:45, src/stats.rs:192:44-192:45,
-  src/stats.rs:212:70-212:71, src/stats.rs:213:54-213:55,
-  src/stats.rs:215:57-215:58, src/stats.rs:216:67-216:68,
-  src/stats.rs:223:88-223:89, src/stats.rs:224:49-224:50,
-  src/stats.rs:228:93-228:94, src/stats.rs:262:73-262:74,
-  src/stats.rs:370:38-370:39, src/stats.rs:407:78-407:79,
-  src/stats.rs:415:33-415:34, src/stats.rs:416:43-416:44,
-  src/stats.rs:522:58-522:59, src/stats.rs:530:62-530:63,
-  src/stats.rs:532:38-532:39, src/stats.rs:534:61-534:62,
-  src/stats.rs:535:52-535:53, src/stats.rs:536:52-536:53,
-  src/stats.rs:538:70-538:71, src/stats.rs:560:58-560:59,
-  src/stats.rs:561:52-561:53, src/stats.rs:569:58-569:59,
-  src/stats.rs:570:58-570:59, src/stats.rs:657:76-657:77,
-  src/stats.rs:659:52-659:53, src/stats.rs:781:49-781:50,
-  src/stats.rs:794:64-794:65, src/stats.rs:810:55-810:56,
-  src/stats.rs:819:66-819:67, src/stats.rs:823:64-823:65,
-  src/stats.rs:883:68-883:69, src/stats.rs:885:65-885:66,
-  src/stats.rs:890:39-890:40, src/stats.rs:1001:66-1001:67,
-  src/stats.rs:1010:88-1010:89, src/stats.rs:1016:87-1016:88,
-  src/stats.rs:1029:43-1029:44, src/stats.rs:1122:62-1122:63,
-  src/stats.rs:1122:64-1122:65, src/stats.rs:1464:60-1464:61,
-  src/stats.rs:1466:53-1466:54, src/stats.rs:1512:72-1512:73,
-  src/stats.rs:1634:74-1634:75, src/stats.rs:1644:61-1644:62,
-  src/stats.rs:1649:55-1649:56, src/stats.rs:1700:68-1700:69,
-  src/stats.rs:1700:76-1700:77, src/stats.rs:1705:76-1705:77,
-  src/stats.rs:1705:84-1705:85, src/stats.rs:1706:47-1706:48,
-  src/stats.rs:1707:53-1707:54, src/stats.rs:1712:48-1712:49,
-  src/stats.rs:1713:85-1713:86, src/stats.rs:1714:70-1714:71,
-  src/stats.rs:1737:63-1737:64, src/stats.rs:1737:65-1737:66,
-  src/stats.rs:1741:77-1741:78, src/stats.rs:1741:79-1741:80,
-  src/stats.rs:1742:45-1742:46, src/stats.rs:1744:40-1744:41,
-  src/stats.rs:1755:44-1755:45, src/stats.rs:1756:60-1756:61,
-  src/stats.rs:1758:52-1758:53, src/stats.rs:1759:48-1759:49,
-  src/stats.rs:1805:72-1805:73, src/stats.rs:1806:76-1806:77,
-  src/stats.rs:1964:47-1964:48, src/stats.rs:1997:56-1997:57,
-  src/stats.rs:1999:56-1999:57, src/stats.rs:2015:86-2015:87,
-  src/stats.rs:2035:73-2035:74, src/stats.rs:2037:73-2037:74,
-  src/stats.rs:2081:58-2081:59, src/stats.rs:2099:58-2099:59,
-  src/stats.rs:2117:60-2117:61, src/stats.rs:2121:57-2121:58,
-  src/stats.rs:2122:51-2122:52, src/stats.rs:2125:65-2125:66,
-  src/stats.rs:2134:54-2134:55, src/stats.rs:2135:44-2135:45,
+  src/stats.rs:181:73-181:74, src/stats.rs:190:44-190:45, src/stats.rs:191:44-191:45,
+  src/stats.rs:192:44-192:45, src/stats.rs:212:70-212:71, src/stats.rs:213:54-213:55,
+  src/stats.rs:215:57-215:58, src/stats.rs:216:67-216:68, src/stats.rs:223:88-223:89,
+  src/stats.rs:224:49-224:50, src/stats.rs:228:93-228:94, src/stats.rs:262:73-262:74,
+  src/stats.rs:370:38-370:39, src/stats.rs:407:78-407:79, src/stats.rs:415:33-415:34,
+  src/stats.rs:416:43-416:44, src/stats.rs:522:58-522:59, src/stats.rs:530:62-530:63,
+  src/stats.rs:532:38-532:39, src/stats.rs:534:61-534:62, src/stats.rs:535:52-535:53,
+  src/stats.rs:536:52-536:53, src/stats.rs:538:70-538:71, src/stats.rs:560:58-560:59,
+  src/stats.rs:561:52-561:53, src/stats.rs:569:58-569:59, src/stats.rs:570:58-570:59,
+  src/stats.rs:657:76-657:77, src/stats.rs:659:52-659:53, src/stats.rs:781:49-781:50,
+  src/stats.rs:794:64-794:65, src/stats.rs:810:55-810:56, src/stats.rs:819:66-819:67,
+  src/stats.rs:823:64-823:65, src/stats.rs:883:68-883:69, src/stats.rs:885:65-885:66,
+  src/stats.rs:890:39-890:40, src/stats.rs:1001:66-1001:67, src/stats.rs:1010:88-1010:89,
+  src/stats.rs:1016:87-1016:88, src/stats.rs:1029:43-1029:44, src/stats.rs:1122:62-1122:63,
+  src/stats.rs:1122:64-1122:65, src/stats.rs:1464:60-1464:61, src/stats.rs:1466:53-1466:54,
+  src/stats.rs:1512:72-1512:73, src/stats.rs:1634:74-1634:75, src/stats.rs:1644:61-1644:62,
+  src/stats.rs:1649:55-1649:56, src/stats.rs:1700:68-1700:69, src/stats.rs:1700:76-1700:77,
+  src/stats.rs:1705:76-1705:77, src/stats.rs:1705:84-1705:85, src/stats.rs:1706:47-1706:48,
+  src/stats.rs:1707:53-1707:54, src/stats.rs:1712:48-1712:49, src/stats.rs:1713:85-1713:86,
+  src/stats.rs:1714:70-1714:71, src/stats.rs:1737:63-1737:64, src/stats.rs:1737:65-1737:66,
+  src/stats.rs:1741:77-1741:78, src/stats.rs:1741:79-1741:80, src/stats.rs:1742:45-1742:46,
+  src/stats.rs:1744:40-1744:41, src/stats.rs:1755:44-1755:45, src/stats.rs:1756:60-1756:61,
+  src/stats.rs:1758:52-1758:53, src/stats.rs:1759:48-1759:49, src/stats.rs:1805:72-1805:73,
+  src/stats.rs:1806:76-1806:77, src/stats.rs:1964:47-1964:48, src/stats.rs:1997:56-1997:57,
+  src/stats.rs:1999:56-1999:57, src/stats.rs:2015:86-2015:87, src/stats.rs:2035:73-2035:74,
+  src/stats.rs:2037:73-2037:74, src/stats.rs:2081:58-2081:59, src/stats.rs:2099:58-2099:59,
+  src/stats.rs:2117:60-2117:61, src/stats.rs:2121:57-2121:58, src/stats.rs:2122:51-2122:52,
+  src/stats.rs:2125:65-2125:66, src/stats.rs:2134:54-2134:55, src/stats.rs:2135:44-2135:45,
   src/stats.rs:2140:42-2140:43
 
-### Conversion/index `?` edges on covered lines (185)
+### Conversion/index `?` edges on covered lines (200)
 
 `ok_or(...)`, `try_from`, `checked_shl`/`checked_add`/
 `checked_sub` and `checked_feature_entries` `?` regions: taking one
@@ -596,15 +604,12 @@ requires a `None`/overflow/out-of-range conversion. Each source is
 a length, index, offset or count already bounded by the validated
 input caps and slice geometry just above it.
 
-  src/calendar.rs:97:60-97:61, src/calendar.rs:97:77-97:78,
-  src/calendar.rs:98:29-98:30, src/calendar.rs:98:46-98:47,
-  src/calendar.rs:316:94-316:95, src/calendar.rs:416:86-416:87,
-  src/calendar.rs:418:91-418:92, src/calendar.rs:420:90-420:91,
-  src/calendar.rs:422:84-422:85, src/calendar.rs:423:78-423:79,
-  src/calendar.rs:432:70-432:71, src/calendar.rs:438:81-438:82,
-  src/calendar.rs:512:95-512:96, src/calendar.rs:524:84-524:85,
-  src/calendar.rs:694:92-694:93, src/calendar.rs:696:94-696:95,
-  src/calendar.rs:1103:69-1103:70, src/calendar.rs:1174:77-1174:78,
+  src/calendar.rs:97:60-97:61, src/calendar.rs:97:77-97:78, src/calendar.rs:98:29-98:30,
+  src/calendar.rs:98:46-98:47, src/calendar.rs:316:94-316:95, src/calendar.rs:416:86-416:87,
+  src/calendar.rs:418:91-418:92, src/calendar.rs:420:90-420:91, src/calendar.rs:422:84-422:85,
+  src/calendar.rs:423:78-423:79, src/calendar.rs:432:70-432:71, src/calendar.rs:438:81-438:82,
+  src/calendar.rs:512:95-512:96, src/calendar.rs:524:84-524:85, src/calendar.rs:694:92-694:93,
+  src/calendar.rs:696:94-696:95, src/calendar.rs:1103:69-1103:70, src/calendar.rs:1174:77-1174:78,
   src/calendar.rs:1542:53-1542:54, src/calendar.rs:1548:70-1548:71,
   src/calendar.rs:1549:68-1549:69, src/calendar.rs:1550:73-1550:74,
   src/calendar.rs:1551:71-1551:72, src/calendar.rs:1552:89-1552:90,
@@ -614,46 +619,44 @@ input caps and slice geometry just above it.
   src/calendar.rs:1649:56-1649:57, src/calendar.rs:1653:60-1653:61,
   src/calendar.rs:1656:60-1656:61, src/calendar.rs:1659:60-1659:61,
   src/calendar.rs:1662:60-1662:61, src/calendar.rs:1665:60-1665:61,
-  src/calendar.rs:1728:53-1728:54, src/calendar.rs:1734:70-1734:71, src/calendar.rs:1735:68-1735:69,
-  src/calendar.rs:1736:73-1736:74, src/calendar.rs:1737:71-1737:72,
-  src/calendar.rs:1738:89-1738:90, src/calendar.rs:1740:92-1740:93,
-  src/calendar.rs:1748:86-1748:87, src/calendar.rs:1752:84-1752:85,
-  src/calendar.rs:1753:91-1753:92, src/calendar.rs:1754:43-1754:44
+  src/calendar.rs:1728:53-1728:54, src/calendar.rs:1734:70-1734:71,
+  src/calendar.rs:1735:68-1735:69, src/calendar.rs:1736:73-1736:74,
+  src/calendar.rs:1737:71-1737:72, src/calendar.rs:1738:89-1738:90,
+  src/calendar.rs:1740:92-1740:93, src/calendar.rs:1748:86-1748:87,
+  src/calendar.rs:1752:84-1752:85, src/calendar.rs:1753:91-1753:92, src/calendar.rs:1754:43-1754:44
 
-  src/features.rs:83:52-83:53, src/features.rs:110:63-110:64,
-  src/features.rs:235:48-235:49, src/features.rs:276:84-276:85,
-  src/features.rs:281:91-281:92, src/features.rs:307:86-307:87,
-  src/features.rs:312:91-312:92, src/features.rs:346:59-346:60,
-  src/features.rs:363:52-363:53, src/features.rs:364:86-364:87,
-  src/features.rs:460:72-460:73, src/features.rs:510:48-510:49,
-  src/features.rs:513:74-513:75, src/features.rs:576:80-576:81,
-  src/features.rs:636:84-636:85, src/features.rs:869:80-869:81,
-  src/features.rs:938:52-938:53, src/features.rs:996:89-996:90,
+  src/features.rs:83:52-83:53, src/features.rs:110:63-110:64, src/features.rs:235:48-235:49,
+  src/features.rs:276:84-276:85, src/features.rs:281:91-281:92, src/features.rs:307:86-307:87,
+  src/features.rs:312:91-312:92, src/features.rs:346:59-346:60, src/features.rs:363:52-363:53,
+  src/features.rs:364:86-364:87, src/features.rs:460:72-460:73, src/features.rs:510:48-510:49,
+  src/features.rs:513:74-513:75, src/features.rs:576:80-576:81, src/features.rs:636:84-636:85,
+  src/features.rs:869:80-869:81, src/features.rs:938:52-938:53, src/features.rs:996:89-996:90,
   src/features.rs:1131:87-1131:88, src/features.rs:1147:83-1147:84
 
-  src/forecast.rs:324:92-324:93, src/forecast.rs:469:72-469:73,
-  src/forecast.rs:674:48-674:49, src/forecast.rs:677:48-677:49,
-  src/forecast.rs:761:89-761:90, src/forecast.rs:914:92-914:93,
-  src/forecast.rs:974:89-974:90, src/forecast.rs:1030:79-1030:80,
-  src/forecast.rs:1040:80-1040:81, src/forecast.rs:1041:77-1041:78,
-  src/forecast.rs:1074:77-1074:78, src/forecast.rs:1076:84-1076:85,
-  src/forecast.rs:1079:56-1079:57
+  src/forecast.rs:134:48-134:49, src/forecast.rs:449:92-449:93, src/forecast.rs:594:72-594:73,
+  src/forecast.rs:887:48-887:49, src/forecast.rs:890:48-890:49, src/forecast.rs:977:89-977:90,
+  src/forecast.rs:1254:89-1254:90, src/forecast.rs:1299:92-1299:93,
+  src/forecast.rs:1387:79-1387:80, src/forecast.rs:1394:80-1394:81,
+  src/forecast.rs:1395:77-1395:78, src/forecast.rs:1458:77-1458:78,
+  src/forecast.rs:1460:84-1460:85, src/forecast.rs:1463:56-1463:57,
+  src/forecast.rs:1491:77-1491:78, src/forecast.rs:1493:84-1493:85,
+  src/forecast.rs:1496:56-1496:57, src/forecast.rs:1690:63-1690:64,
+  src/forecast.rs:1869:56-1869:57, src/forecast.rs:1911:60-1911:61,
+  src/forecast.rs:2041:86-2041:87, src/forecast.rs:2061:48-2061:49,
+  src/forecast.rs:2157:84-2157:85, src/forecast.rs:2222:96-2222:97,
+  src/forecast.rs:2277:86-2277:87, src/forecast.rs:2447:96-2447:97,
+  src/forecast.rs:2518:86-2518:87, src/forecast.rs:2652:80-2652:81
 
-  src/missing.rs:332:52-332:53, src/missing.rs:335:52-335:53,
-  src/missing.rs:338:52-338:53, src/missing.rs:342:52-342:53,
-  src/missing.rs:346:52-346:53, src/missing.rs:350:52-350:53,
-  src/missing.rs:379:48-379:49, src/missing.rs:382:48-382:49,
-  src/missing.rs:385:48-385:49, src/missing.rs:388:48-388:49,
-  src/missing.rs:413:79-413:80, src/missing.rs:465:48-465:49,
-  src/missing.rs:475:97-475:98, src/missing.rs:488:48-488:49,
-  src/missing.rs:499:95-499:96, src/missing.rs:562:78-562:79,
-  src/missing.rs:569:84-569:85, src/missing.rs:588:52-588:53,
-  src/missing.rs:592:52-592:53, src/missing.rs:602:60-602:61,
-  src/missing.rs:690:40-690:41, src/missing.rs:694:40-694:41,
-  src/missing.rs:699:88-699:89, src/missing.rs:701:48-701:49,
-  src/missing.rs:716:56-716:57, src/missing.rs:718:89-718:90,
-  src/missing.rs:722:60-722:61, src/missing.rs:726:60-726:61,
-  src/missing.rs:736:68-736:69
+  src/missing.rs:332:52-332:53, src/missing.rs:335:52-335:53, src/missing.rs:338:52-338:53,
+  src/missing.rs:342:52-342:53, src/missing.rs:346:52-346:53, src/missing.rs:350:52-350:53,
+  src/missing.rs:379:48-379:49, src/missing.rs:382:48-382:49, src/missing.rs:385:48-385:49,
+  src/missing.rs:388:48-388:49, src/missing.rs:413:79-413:80, src/missing.rs:465:48-465:49,
+  src/missing.rs:475:97-475:98, src/missing.rs:488:48-488:49, src/missing.rs:499:95-499:96,
+  src/missing.rs:562:78-562:79, src/missing.rs:569:84-569:85, src/missing.rs:588:52-588:53,
+  src/missing.rs:592:52-592:53, src/missing.rs:602:60-602:61, src/missing.rs:690:40-690:41,
+  src/missing.rs:694:40-694:41, src/missing.rs:699:88-699:89, src/missing.rs:701:48-701:49,
+  src/missing.rs:716:56-716:57, src/missing.rs:718:89-718:90, src/missing.rs:722:60-722:61,
+  src/missing.rs:726:60-726:61, src/missing.rs:736:68-736:69
 
   src/multiseries.rs:204:97-204:98, src/multiseries.rs:214:89-214:90,
   src/multiseries.rs:217:52-217:53, src/multiseries.rs:220:52-220:53,
@@ -671,34 +674,27 @@ input caps and slice geometry just above it.
   src/resampling.rs:419:60-419:61, src/resampling.rs:422:60-422:61,
   src/resampling.rs:425:60-425:61, src/resampling.rs:426:81-426:82
 
-  src/rolling.rs:113:92-113:93, src/rolling.rs:114:94-114:95,
-  src/rolling.rs:208:86-208:87, src/rolling.rs:236:86-236:87,
-  src/rolling.rs:238:86-238:87, src/rolling.rs:271:59-271:60,
-  src/rolling.rs:281:52-281:53, src/rolling.rs:282:86-282:87,
-  src/rolling.rs:358:69-358:70, src/rolling.rs:445:66-445:67
+  src/rolling.rs:113:92-113:93, src/rolling.rs:114:94-114:95, src/rolling.rs:208:86-208:87,
+  src/rolling.rs:236:86-236:87, src/rolling.rs:238:86-238:87, src/rolling.rs:271:59-271:60,
+  src/rolling.rs:281:52-281:53, src/rolling.rs:282:86-282:87, src/rolling.rs:358:69-358:70,
+  src/rolling.rs:445:66-445:67
 
-  src/stats.rs:105:63-105:64, src/stats.rs:303:52-303:53,
-  src/stats.rs:396:48-396:49, src/stats.rs:399:74-399:75,
-  src/stats.rs:614:84-614:85, src/stats.rs:628:91-628:92,
-  src/stats.rs:638:56-638:57, src/stats.rs:639:75-639:76,
-  src/stats.rs:721:84-721:85, src/stats.rs:735:91-735:92,
-  src/stats.rs:783:71-783:72, src/stats.rs:793:70-793:71,
-  src/stats.rs:801:75-801:76, src/stats.rs:806:56-806:57,
-  src/stats.rs:807:86-807:87, src/stats.rs:815:56-815:57,
-  src/stats.rs:818:56-818:57, src/stats.rs:871:76-871:77,
-  src/stats.rs:889:71-889:72, src/stats.rs:1089:48-1089:49,
-  src/stats.rs:1157:48-1157:49, src/stats.rs:1165:73-1165:74,
-  src/stats.rs:1258:86-1258:87, src/stats.rs:1281:88-1281:89,
-  src/stats.rs:1302:96-1302:97, src/stats.rs:1303:96-1303:97,
-  src/stats.rs:1306:77-1306:78, src/stats.rs:1312:91-1312:92,
-  src/stats.rs:1314:95-1314:96, src/stats.rs:1481:48-1481:49,
-  src/stats.rs:1485:48-1485:49, src/stats.rs:1600:92-1600:93,
-  src/stats.rs:1604:91-1604:92, src/stats.rs:1919:92-1919:93,
-  src/stats.rs:1975:56-1975:57, src/stats.rs:2116:73-2116:74
+  src/stats.rs:105:63-105:64, src/stats.rs:303:52-303:53, src/stats.rs:396:48-396:49,
+  src/stats.rs:399:74-399:75, src/stats.rs:614:84-614:85, src/stats.rs:628:91-628:92,
+  src/stats.rs:638:56-638:57, src/stats.rs:639:75-639:76, src/stats.rs:721:84-721:85,
+  src/stats.rs:735:91-735:92, src/stats.rs:783:71-783:72, src/stats.rs:793:70-793:71,
+  src/stats.rs:801:75-801:76, src/stats.rs:806:56-806:57, src/stats.rs:807:86-807:87,
+  src/stats.rs:815:56-815:57, src/stats.rs:818:56-818:57, src/stats.rs:871:76-871:77,
+  src/stats.rs:889:71-889:72, src/stats.rs:1089:48-1089:49, src/stats.rs:1157:48-1157:49,
+  src/stats.rs:1165:73-1165:74, src/stats.rs:1258:86-1258:87, src/stats.rs:1281:88-1281:89,
+  src/stats.rs:1302:96-1302:97, src/stats.rs:1303:96-1303:97, src/stats.rs:1306:77-1306:78,
+  src/stats.rs:1312:91-1312:92, src/stats.rs:1314:95-1314:96, src/stats.rs:1481:48-1481:49,
+  src/stats.rs:1485:48-1485:49, src/stats.rs:1600:92-1600:93, src/stats.rs:1604:91-1604:92,
+  src/stats.rs:1919:92-1919:93, src/stats.rs:1975:56-1975:57, src/stats.rs:2116:73-2116:74
 
-  src/validation.rs:528:62-528:63, src/validation.rs:543:62-543:63
+  src/validation.rs:777:62-777:63, src/validation.rs:792:62-792:63
 
-### Callee-propagation `?` edges on covered lines (77)
+### Callee-propagation `?` edges on covered lines (109)
 
 `?` regions whose arm runs only when the callee returns `Err` at
 that site. The callee error arms are the defensive guards triaged
@@ -709,52 +705,54 @@ candidates whose singular/perfect-fit arms are the line-level
 guards above). No reachable propagation edge was identified
 beyond the four covered by the triage tests above.
 
-  src/calendar.rs:101:44-101:45, src/calendar.rs:559:36-559:37,
-  src/calendar.rs:601:65-601:66, src/calendar.rs:703:58-703:59,
-  src/calendar.rs:713:50-713:51, src/calendar.rs:847:71-847:72,
+  src/calendar.rs:101:44-101:45, src/calendar.rs:559:36-559:37, src/calendar.rs:601:65-601:66,
+  src/calendar.rs:703:58-703:59, src/calendar.rs:713:50-713:51, src/calendar.rs:847:71-847:72,
   src/calendar.rs:1159:39-1159:40, src/calendar.rs:1160:37-1160:38,
   src/calendar.rs:1167:53-1167:54, src/calendar.rs:1610:58-1610:59,
   src/calendar.rs:1611:54-1611:55, src/calendar.rs:1622:10-1622:11,
   src/calendar.rs:1644:48-1644:49, src/calendar.rs:1721:39-1721:40
 
-  src/features.rs:371:75-371:76, src/features.rs:376:48-376:49,
-  src/features.rs:381:10-381:11, src/features.rs:527:29-527:30,
-  src/features.rs:528:29-528:30, src/features.rs:532:28-532:29,
-  src/features.rs:615:38-615:39, src/features.rs:617:52-617:53,
-  src/features.rs:820:25-820:26, src/features.rs:820:47-820:48,
-  src/features.rs:832:29-832:30, src/features.rs:832:51-832:52,
-  src/features.rs:849:56-849:57, src/features.rs:941:10-941:11,
-  src/features.rs:1065:18-1065:19
+  src/features.rs:371:75-371:76, src/features.rs:376:48-376:49, src/features.rs:381:10-381:11,
+  src/features.rs:527:29-527:30, src/features.rs:528:29-528:30, src/features.rs:532:28-532:29,
+  src/features.rs:615:38-615:39, src/features.rs:617:52-617:53, src/features.rs:820:25-820:26,
+  src/features.rs:820:47-820:48, src/features.rs:832:29-832:30, src/features.rs:832:51-832:52,
+  src/features.rs:849:56-849:57, src/features.rs:941:10-941:11, src/features.rs:1065:18-1065:19
 
-  src/forecast.rs:441:53-441:54, src/forecast.rs:619:96-619:97,
-  src/forecast.rs:626:6-626:7, src/forecast.rs:707:48-707:49,
-  src/forecast.rs:969:6-969:7, src/forecast.rs:1089:56-1089:57,
-  src/forecast.rs:1096:43-1096:44
+  src/forecast.rs:459:64-459:65, src/forecast.rs:534:53-534:54, src/forecast.rs:779:85-779:86,
+  src/forecast.rs:781:78-781:79, src/forecast.rs:792:10-792:11, src/forecast.rs:800:10-800:11,
+  src/forecast.rs:920:48-920:49, src/forecast.rs:1221:85-1221:86, src/forecast.rs:1236:10-1236:11,
+  src/forecast.rs:1246:10-1246:11, src/forecast.rs:1471:47-1471:48,
+  src/forecast.rs:1505:43-1505:44, src/forecast.rs:1812:47-1812:48,
+  src/forecast.rs:1816:47-1816:48, src/forecast.rs:1907:61-1907:62,
+  src/forecast.rs:1951:40-1951:41, src/forecast.rs:1970:42-1970:43,
+  src/forecast.rs:1979:53-1979:54, src/forecast.rs:1982:44-1982:45,
+  src/forecast.rs:1997:44-1997:45, src/forecast.rs:2011:59-2011:60,
+  src/forecast.rs:2012:59-2012:60, src/forecast.rs:2057:85-2057:86,
+  src/forecast.rs:2066:70-2066:71, src/forecast.rs:2243:6-2243:7, src/forecast.rs:2260:10-2260:11,
+  src/forecast.rs:2261:79-2261:80, src/forecast.rs:2324:6-2324:7, src/forecast.rs:2384:6-2384:7,
+  src/forecast.rs:2473:6-2473:7, src/forecast.rs:2474:64-2474:65, src/forecast.rs:2489:10-2489:11,
+  src/forecast.rs:2592:14-2592:15, src/forecast.rs:2593:72-2593:73,
+  src/forecast.rs:2653:72-2653:73, src/forecast.rs:2660:14-2660:15,
+  src/forecast.rs:2664:77-2664:78, src/forecast.rs:2672:81-2672:82, src/forecast.rs:2673:76-2673:77
 
   src/missing.rs:630:14-630:15, src/missing.rs:748:18-748:19
 
   src/resampling.rs:138:32-138:33, src/resampling.rs:139:32-139:33,
   src/resampling.rs:332:59-332:60, src/resampling.rs:333:55-333:56
 
-  src/rolling.rs:233:6-233:7, src/rolling.rs:286:75-286:76,
-  src/rolling.rs:291:48-291:49, src/rolling.rs:296:10-296:11,
-  src/rolling.rs:459:14-459:15
+  src/rolling.rs:233:6-233:7, src/rolling.rs:286:75-286:76, src/rolling.rs:291:48-291:49,
+  src/rolling.rs:296:10-296:11, src/rolling.rs:459:14-459:15
 
-  src/stats.rs:309:86-309:87, src/stats.rs:344:31-344:32,
-  src/stats.rs:345:31-345:32, src/stats.rs:346:47-346:48,
-  src/stats.rs:405:35-405:36, src/stats.rs:410:34-410:35,
-  src/stats.rs:619:88-619:89, src/stats.rs:664:84-664:85,
-  src/stats.rs:726:71-726:72, src/stats.rs:743:67-743:68,
-  src/stats.rs:769:6-769:7, src/stats.rs:771:56-771:57,
-  src/stats.rs:843:25-843:26, src/stats.rs:843:47-843:48,
-  src/stats.rs:1099:38-1099:39, src/stats.rs:1111:37-1111:38,
-  src/stats.rs:1118:39-1118:40, src/stats.rs:1126:79-1126:80,
-  src/stats.rs:1264:7-1264:8, src/stats.rs:1322:25-1322:26,
-  src/stats.rs:1322:47-1322:48, src/stats.rs:1336:19-1336:20,
-  src/stats.rs:1411:66-1411:67, src/stats.rs:1422:95-1422:96,
-  src/stats.rs:1424:65-1424:66, src/stats.rs:1443:6-1443:7,
-  src/stats.rs:1510:39-1510:40, src/stats.rs:1514:61-1514:62,
-  src/stats.rs:1765:71-1765:72, src/stats.rs:1982:77-1982:78
+  src/stats.rs:309:86-309:87, src/stats.rs:344:31-344:32, src/stats.rs:345:31-345:32,
+  src/stats.rs:346:47-346:48, src/stats.rs:405:35-405:36, src/stats.rs:410:34-410:35,
+  src/stats.rs:619:88-619:89, src/stats.rs:664:84-664:85, src/stats.rs:726:71-726:72,
+  src/stats.rs:743:67-743:68, src/stats.rs:769:6-769:7, src/stats.rs:771:56-771:57,
+  src/stats.rs:843:25-843:26, src/stats.rs:843:47-843:48, src/stats.rs:1099:38-1099:39,
+  src/stats.rs:1111:37-1111:38, src/stats.rs:1118:39-1118:40, src/stats.rs:1126:79-1126:80,
+  src/stats.rs:1264:7-1264:8, src/stats.rs:1322:25-1322:26, src/stats.rs:1322:47-1322:48,
+  src/stats.rs:1336:19-1336:20, src/stats.rs:1411:66-1411:67, src/stats.rs:1422:95-1422:96,
+  src/stats.rs:1424:65-1424:66, src/stats.rs:1443:6-1443:7, src/stats.rs:1510:39-1510:40,
+  src/stats.rs:1514:61-1514:62, src/stats.rs:1765:71-1765:72, src/stats.rs:1982:77-1982:78
 
 ### Other untaken arms on covered lines (18)
 
@@ -767,15 +765,12 @@ Levinson/OLS internal arms, forecast optimiser arms, and the
 loop stays exhaustive; taking one would require violating the
 domain checks named at line level above.
 
-  src/calendar.rs:416:64-416:71, src/calendar.rs:416:72-416:84,
-  src/calendar.rs:418:69-418:76, src/calendar.rs:418:77-418:89,
-  src/calendar.rs:420:68-420:75, src/calendar.rs:420:76-420:88,
-  src/calendar.rs:422:54-422:61, src/calendar.rs:422:62-422:82,
-  src/calendar.rs:423:50-423:57, src/calendar.rs:423:58-423:76,
-  src/calendar.rs:432:48-432:55, src/calendar.rs:432:56-432:68,
-  src/calendar.rs:438:59-438:66, src/calendar.rs:438:67-438:79,
-  src/calendar.rs:512:73-512:80, src/calendar.rs:512:81-512:93,
-  src/calendar.rs:524:62-524:69, src/calendar.rs:524:70-524:82
+  src/calendar.rs:416:64-416:71, src/calendar.rs:416:72-416:84, src/calendar.rs:418:69-418:76,
+  src/calendar.rs:418:77-418:89, src/calendar.rs:420:68-420:75, src/calendar.rs:420:76-420:88,
+  src/calendar.rs:422:54-422:61, src/calendar.rs:422:62-422:82, src/calendar.rs:423:50-423:57,
+  src/calendar.rs:423:58-423:76, src/calendar.rs:432:48-432:55, src/calendar.rs:432:56-432:68,
+  src/calendar.rs:438:59-438:66, src/calendar.rs:438:67-438:79, src/calendar.rs:512:73-512:80,
+  src/calendar.rs:512:81-512:93, src/calendar.rs:524:62-524:69, src/calendar.rs:524:70-524:82
 
 ### What the first run found (pre-split audit, kept for history)
 
@@ -1055,3 +1050,29 @@ Uncovered non-test line ranges (current baseline):
 Uncovered non-test regions (current baseline):
 
 - src/features.rs:88:52-88:53, src/features.rs:115:63-115:64, src/features.rs:152:71-152:72, src/features.rs:203:9-203:30, src/features.rs:206:9-206:49, src/features.rs:213:49-213:50, src/features.rs:215:9-215:49, src/features.rs:217:55-217:56, src/features.rs:218:66-218:67, src/features.rs:240:48-240:49, src/features.rs:246:57-246:58, src/features.rs:261:9-261:23, src/features.rs:263:63-263:64, src/features.rs:281:84-281:85, src/features.rs:286:91-286:92, src/features.rs:363:94-363:95, src/features.rs:364:96-364:97, src/features.rs:387:94-387:95, src/features.rs:391:96-391:97, src/features.rs:411:86-411:87, src/features.rs:416:91-416:92, src/features.rs:521:75-521:76, src/features.rs:525:98-525:99, src/features.rs:539:57-539:58, src/features.rs:547:57-547:58, src/features.rs:552:72-552:73, src/features.rs:555:75-555:76, src/features.rs:556:80-556:81, src/features.rs:578:72-578:73, src/features.rs:595:52-595:53, src/features.rs:596:86-596:87, src/features.rs:664:89-664:90, src/features.rs:708:57-708:58, src/features.rs:709:64-709:65, src/features.rs:711:86-711:87, src/features.rs:755:93-755:94, src/features.rs:757:26-757:27, src/features.rs:759:87-759:88, src/features.rs:762:97-762:98, src/features.rs:765:82-765:83, src/features.rs:767:90-767:91, src/features.rs:769:25-769:65, src/features.rs:771:84-771:85, src/features.rs:774:78-774:79, src/features.rs:775:48-775:51, src/features.rs:796:52-796:53, src/features.rs:832:30-832:31, src/features.rs:834:89-834:90, src/features.rs:896:47-896:48, src/features.rs:898:28-898:29, src/features.rs:899:89-899:90, src/features.rs:925:60-925:61, src/features.rs:1004:9-1004:44, src/features.rs:1021:33-1021:34, src/features.rs:1061:94-1061:95, src/features.rs:1062:96-1062:97, src/features.rs:1092:66-1092:67, src/features.rs:1092:77-1092:78, src/features.rs:1099:59-1099:60, src/features.rs:1102:48-1102:49, src/features.rs:1121:55-1121:56, src/features.rs:1121:57-1121:58, src/features.rs:1125:49-1125:50, src/features.rs:1125:59-1125:60, src/features.rs:1129:9-1129:45, src/features.rs:1139:82-1139:83, src/features.rs:1178:94-1178:95, src/features.rs:1180:74-1180:75, src/features.rs:1186:6-1186:7, src/features.rs:1230:94-1230:95, src/features.rs:1239:48-1239:49, src/features.rs:1244:64-1244:65, src/features.rs:1248:42-1248:43, src/features.rs:1253:52-1253:53, src/features.rs:1256:67-1256:68, src/features.rs:1299:94-1299:95, src/features.rs:1314:79-1314:80, src/features.rs:1319:6-1319:7, src/features.rs:1320:67-1320:68, src/features.rs:1323:94-1323:95, src/features.rs:1334:46-1334:47, src/features.rs:1339:56-1339:57, src/features.rs:1388:76-1388:77, src/features.rs:1393:61-1393:62, src/features.rs:1398:43-1398:44, src/features.rs:1406:51-1406:52, src/features.rs:1408:85-1408:86, src/features.rs:1409:67-1409:68, src/features.rs:1426:85-1426:86, src/features.rs:1428:9-1428:46, src/features.rs:1430:76-1430:77, src/features.rs:1431:69-1431:70, src/features.rs:1432:54-1432:55, src/features.rs:1433:71-1433:72, src/features.rs:1451:38-1451:39, src/features.rs:1454:38-1454:39, src/features.rs:1533:72-1533:73, src/features.rs:1583:48-1583:49, src/features.rs:1586:74-1586:75, src/features.rs:1600:29-1600:30, src/features.rs:1601:29-1601:30, src/features.rs:1605:28-1605:29, src/features.rs:1642:69-1642:70, src/features.rs:1649:80-1649:81, src/features.rs:1688:38-1688:39, src/features.rs:1690:52-1690:53, src/features.rs:1694:89-1694:90, src/features.rs:1709:84-1709:85, src/features.rs:1712:64-1712:65, src/features.rs:1713:54-1713:55, src/features.rs:1720:52-1720:53, src/features.rs:1723:47-1723:48, src/features.rs:1741:9-1741:46, src/features.rs:1744:9-1744:49, src/features.rs:1746:70-1746:71, src/features.rs:1893:25-1893:26, src/features.rs:1893:47-1893:48, src/features.rs:1905:29-1905:30, src/features.rs:1905:51-1905:52, src/features.rs:1912:56-1912:57, src/features.rs:1918:99-1918:100, src/features.rs:1922:56-1922:57, src/features.rs:1926:52-1926:53, src/features.rs:1934:6-1934:7, src/features.rs:1942:80-1942:81, src/features.rs:1944:72-1944:73, src/features.rs:1944:97-1944:98, src/features.rs:1949:67-1949:68, src/features.rs:1961:60-1961:61, src/features.rs:1982:63-1982:64, src/features.rs:1983:81-1983:82, src/features.rs:2011:52-2011:53, src/features.rs:2014:10-2014:11, src/features.rs:2069:89-2069:90, src/features.rs:2138:18-2138:19, src/features.rs:2204:87-2204:88, src/features.rs:2220:83-2220:84
+
+### §10.12 period-search review-fix re-record triage list (current baseline)
+The baseline was regenerated again for the §10.12 period-search review fix (winner-deferred horizon forecasts with the single charged `horizon` term in the seasonal-naive/Holt-Winters search budgets, the enforced seasonal-naive deseasonalising domain, and common pre-scale scoring of scale+deseasonalise searches). Only `src/forecast.rs` (non-test lines 1817 -> 1928, regions 2054 -> 2142) and `src/ffi.rs` (doc-comment shifts only; counts unchanged) moved; every other file's lists above are unchanged, and the earlier lists remain the historical record for this revision's predecessors. Uncovered non-test lines went 132 -> 132 (8,382 / 8,514 -> 8,493 / 8,625 covered, 98.45% -> 98.47%): the same defensive-guard lines reappear at their shifted homes, and the deferred-forecast helper's damped-multiplicative arm is covered by the regression tests (`seasonal_naive_period_search_defers_horizon_forecasts_to_winner`, `holt_winters_period_search_budget_charges_winner_horizon`, `seasonal_naive_options_deseasonalise_domain_is_enforced`, `period_search_with_scale_and_deseasonalise_scores_on_common_scale`, `holt_winters_period_search_defers_horizon_forecasts_to_winner`). Uncovered regions went 755 -> 760, all additions in `src/forecast.rs`: error edges of the same defensive kinds triaged in the §10.12 list above — the forecast helper's `seasonal.get(phase).ok_or(...)?` arms (the seasonal state always has exactly `period` entries by construction) and `finite_checked` overflow edges on the winner-only forecast path, the deseasonalising-domain helper's `u32::try_from(candidate)` conversion edge (candidates originate from `u32` arguments), and the common-scale divisor arm. Categories are unchanged from the §10.12 list above. Complete current lists for the two touched files:
+Uncovered non-test line ranges (current baseline):
+- src/forecast.rs:388, src/forecast.rs:631, src/forecast.rs:1009, src/forecast.rs:1021, src/forecast.rs:1035, src/forecast.rs:1565, src/forecast.rs:1598, src/forecast.rs:1769, src/forecast.rs:1774, src/forecast.rs:1781, src/forecast.rs:1786, src/forecast.rs:1812, src/forecast.rs:1825, src/forecast.rs:2002, src/forecast.rs:2054-2057, src/forecast.rs:2069, src/forecast.rs:2228, src/forecast.rs:2252, src/forecast.rs:2831, src/forecast.rs:2849-2852
+
+Uncovered non-test regions (current baseline):
+- src/forecast.rs:107:54-107:55, src/forecast.rs:108:56-108:57, src/forecast.rs:109:92-109:93, src/forecast.rs:109:94-109:95, src/forecast.rs:116:46-116:47, src/forecast.rs:117:55-117:56, src/forecast.rs:118:72-118:73, src/forecast.rs:134:48-134:49, src/forecast.rs:388:14-388:47, src/forecast.rs:465:92-465:93, src/forecast.rs:475:64-475:65, src/forecast.rs:492:54-492:55, src/forecast.rs:550:53-550:54, src/forecast.rs:610:72-610:73, src/forecast.rs:626:55-626:56, src/forecast.rs:628:74-628:75, src/forecast.rs:631:9-631:45, src/forecast.rs:633:56-633:57, src/forecast.rs:634:60-634:61, src/forecast.rs:658:83-658:84, src/forecast.rs:659:98-659:99, src/forecast.rs:795:85-795:86, src/forecast.rs:797:78-797:79, src/forecast.rs:808:10-808:11, src/forecast.rs:816:10-816:11, src/forecast.rs:823:63-823:64, src/forecast.rs:832:66-832:67, src/forecast.rs:903:48-903:49, src/forecast.rs:906:48-906:49, src/forecast.rs:914:70-914:71, src/forecast.rs:915:86-915:87, src/forecast.rs:923:56-923:57, src/forecast.rs:924:54-924:55, src/forecast.rs:926:74-926:75, src/forecast.rs:931:51-931:52, src/forecast.rs:936:48-936:49, src/forecast.rs:940:64-940:65, src/forecast.rs:942:58-942:59, src/forecast.rs:949:64-949:65, src/forecast.rs:951:58-951:59, src/forecast.rs:993:89-993:90, src/forecast.rs:1000:83-1000:84, src/forecast.rs:1005:88-1005:89, src/forecast.rs:1009:21-1009:57, src/forecast.rs:1011:88-1011:89, src/forecast.rs:1014:98-1014:99, src/forecast.rs:1021:21-1021:57, src/forecast.rs:1023:88-1023:89, src/forecast.rs:1027:71-1027:72, src/forecast.rs:1035:13-1035:56, src/forecast.rs:1222:93-1222:94, src/forecast.rs:1223:59-1223:60, src/forecast.rs:1225:81-1225:82, src/forecast.rs:1226:87-1226:88, src/forecast.rs:1233:93-1233:94, src/forecast.rs:1239:62-1239:63, src/forecast.rs:1241:81-1241:82, src/forecast.rs:1242:87-1242:88, src/forecast.rs:1303:85-1303:86, src/forecast.rs:1318:10-1318:11, src/forecast.rs:1328:10-1328:11, src/forecast.rs:1378:6-1378:7, src/forecast.rs:1408:92-1408:93, src/forecast.rs:1496:79-1496:80, src/forecast.rs:1503:80-1503:81, src/forecast.rs:1504:77-1504:78, src/forecast.rs:1558:68-1558:69, src/forecast.rs:1560:65-1560:66, src/forecast.rs:1565:13-1565:56, src/forecast.rs:1567:77-1567:78, src/forecast.rs:1569:84-1569:85, src/forecast.rs:1572:56-1572:57, src/forecast.rs:1573:80-1573:81, src/forecast.rs:1573:82-1573:83, src/forecast.rs:1580:47-1580:48, src/forecast.rs:1598:13-1598:56, src/forecast.rs:1600:77-1600:78, src/forecast.rs:1602:84-1602:85, src/forecast.rs:1605:56-1605:57, src/forecast.rs:1606:80-1606:81, src/forecast.rs:1606:82-1606:83, src/forecast.rs:1614:43-1614:44, src/forecast.rs:1769:23-1769:47, src/forecast.rs:1774:19-1774:43, src/forecast.rs:1781:13-1781:37, src/forecast.rs:1786:9-1786:33, src/forecast.rs:1799:63-1799:64, src/forecast.rs:1812:13-1812:53, src/forecast.rs:1825:9-1825:49, src/forecast.rs:1885:52-1885:53, src/forecast.rs:1921:47-1921:48, src/forecast.rs:1925:47-1925:48, src/forecast.rs:1973:65-1973:66, src/forecast.rs:1978:56-1978:57, src/forecast.rs:1979:54-1979:55, src/forecast.rs:1982:91-1982:92, src/forecast.rs:1983:60-1983:61, src/forecast.rs:2002:52-2002:53, src/forecast.rs:2007:91-2007:92, src/forecast.rs:2008:56-2008:57, src/forecast.rs:2016:61-2016:62, src/forecast.rs:2020:60-2020:61, src/forecast.rs:2021:54-2021:55, src/forecast.rs:2031:70-2031:71, src/forecast.rs:2054:9-2057:11, src/forecast.rs:2060:40-2060:41, src/forecast.rs:2064:55-2064:56, src/forecast.rs:2066:70-2066:71, src/forecast.rs:2069:9-2069:45, src/forecast.rs:2071:56-2071:57, src/forecast.rs:2079:42-2079:43, src/forecast.rs:2088:53-2088:54, src/forecast.rs:2089:61-2089:62, src/forecast.rs:2091:44-2091:45, src/forecast.rs:2093:53-2093:54, src/forecast.rs:2106:44-2106:45, src/forecast.rs:2109:59-2109:60, src/forecast.rs:2110:70-2110:71, src/forecast.rs:2112:77-2112:78, src/forecast.rs:2117:46-2117:47, src/forecast.rs:2120:59-2120:60, src/forecast.rs:2121:59-2121:60, src/forecast.rs:2122:52-2122:53, src/forecast.rs:2150:86-2150:87, src/forecast.rs:2166:85-2166:86, src/forecast.rs:2170:48-2170:49, src/forecast.rs:2175:70-2175:71, src/forecast.rs:2228:36-2228:40, src/forecast.rs:2252:36-2252:46, src/forecast.rs:2285:84-2285:85, src/forecast.rs:2324:95-2324:96, src/forecast.rs:2381:96-2381:97, src/forecast.rs:2427:10-2427:11, src/forecast.rs:2432:67-2432:68, src/forecast.rs:2452:57-2452:58, src/forecast.rs:2500:6-2500:7, src/forecast.rs:2560:6-2560:7, src/forecast.rs:2627:96-2627:97, src/forecast.rs:2657:64-2657:65, src/forecast.rs:2672:10-2672:11, src/forecast.rs:2702:87-2702:88, src/forecast.rs:2713:6-2713:7, src/forecast.rs:2798:72-2798:73, src/forecast.rs:2831:62-2831:63, src/forecast.rs:2849:21-2852:23, src/forecast.rs:2857:80-2857:81, src/forecast.rs:2858:72-2858:73, src/forecast.rs:2865:14-2865:15, src/forecast.rs:2869:77-2869:78, src/forecast.rs:2877:81-2877:82, src/forecast.rs:2878:76-2878:77
+
+Uncovered non-test line ranges (current baseline):
+
+Uncovered non-test regions (current baseline):
+- src/ffi.rs:86:78-86:79, src/ffi.rs:87:64-87:65, src/ffi.rs:139:86-139:87, src/ffi.rs:140:38-140:49, src/ffi.rs:140:50-140:88, src/ffi.rs:176:89-176:90, src/ffi.rs:177:38-177:49, src/ffi.rs:177:50-177:88, src/ffi.rs:247:26-247:27, src/ffi.rs:286:26-286:27, src/ffi.rs:402:26-402:27, src/ffi.rs:442:30-442:31, src/ffi.rs:648:26-648:27, src/ffi.rs:701:30-701:31, src/ffi.rs:782:26-782:27, src/ffi.rs:1165:84-1165:85, src/ffi.rs:1345:93-1345:94, src/ffi.rs:1460:30-1460:31, src/ffi.rs:1502:30-1502:31, src/ffi.rs:1534:30-1534:31, src/ffi.rs:1563:92-1563:93, src/ffi.rs:1599:30-1599:31, src/ffi.rs:1632:97-1632:98, src/ffi.rs:1709:26-1709:27, src/ffi.rs:1766:26-1766:27, src/ffi.rs:1830:26-1830:27, src/ffi.rs:1904:26-1904:27, src/ffi.rs:1975:26-1975:27, src/ffi.rs:2218:26-2218:27, src/ffi.rs:2250:94-2250:95, src/ffi.rs:2282:88-2282:89, src/ffi.rs:2311:96-2311:97, src/ffi.rs:2354:26-2354:27, src/ffi.rs:2394:26-2394:27, src/ffi.rs:2435:26-2435:27
+
+### §10.12 AR-search review-fix re-record triage list (current baseline)
+The baseline was regenerated again for the §10.12 AR-search review fix (AR order scoring on the common pre-scale SSR so internal scaling cannot change the selected order, the retained-winner AR search fit with no charged-out refit, and streaming seasonal-index accumulation with no per-phase allocation inside the budgeted period searches). Only `src/forecast.rs` (non-test lines 1928 -> 1948, regions 2142 -> 2155) and `src/ffi.rs` (doc-comment shifts only; counts unchanged) moved; every other file's lists above are unchanged, and the earlier lists remain the historical record for this revision's predecessors. Uncovered non-test lines went 132 -> 133 (8,493 / 8,625 -> 8,512 / 8,645 covered, 98.47% -> 98.46%): the shared AR prediction helper's history-length guard (one copy replacing the two duplicated closures' guards), the streaming seasonal-indices period-0 guard and empty-phase count arm, and the retained-winner `ok_or` block are defensive edges on already-validated shapes (fitted histories have at least `p` entries before the first lag read, every pipeline deseasonalising period has at least two full cycles so no phase is empty, and the search always retains its first candidate), of the same kinds triaged in the §10.12 list above; the new regression tests (`ar_selection_is_invariant_to_internal_scaling` and the scaled AR golden case) cover the pre-scale scoring and retained-winner paths themselves. Uncovered regions went 760 -> 758 (the duplicated prediction closures' unreachable edges collapse into the single shared helper, outweighing the new guards just named). Categories are unchanged from the §10.12 list above. Complete current lists for the two touched files:
+Uncovered non-test line ranges (current baseline):
+- src/forecast.rs:388, src/forecast.rs:631, src/forecast.rs:1009, src/forecast.rs:1021, src/forecast.rs:1035, src/forecast.rs:1546, src/forecast.rs:1773, src/forecast.rs:1778, src/forecast.rs:1785, src/forecast.rs:1790, src/forecast.rs:1816, src/forecast.rs:1829, src/forecast.rs:2006, src/forecast.rs:2058-2061, src/forecast.rs:2073, src/forecast.rs:2097, src/forecast.rs:2109, src/forecast.rs:2251, src/forecast.rs:2277, src/forecast.rs:2861, src/forecast.rs:2886-2889
+
+Uncovered non-test regions (current baseline):
+- src/forecast.rs:107:54-107:55, src/forecast.rs:108:56-108:57, src/forecast.rs:109:92-109:93, src/forecast.rs:109:94-109:95, src/forecast.rs:116:46-116:47, src/forecast.rs:117:55-117:56, src/forecast.rs:118:72-118:73, src/forecast.rs:134:48-134:49, src/forecast.rs:388:14-388:47, src/forecast.rs:465:92-465:93, src/forecast.rs:475:64-475:65, src/forecast.rs:492:54-492:55, src/forecast.rs:550:53-550:54, src/forecast.rs:610:72-610:73, src/forecast.rs:626:55-626:56, src/forecast.rs:628:74-628:75, src/forecast.rs:631:9-631:45, src/forecast.rs:633:56-633:57, src/forecast.rs:634:60-634:61, src/forecast.rs:658:83-658:84, src/forecast.rs:659:98-659:99, src/forecast.rs:795:85-795:86, src/forecast.rs:797:78-797:79, src/forecast.rs:808:10-808:11, src/forecast.rs:816:10-816:11, src/forecast.rs:823:63-823:64, src/forecast.rs:832:66-832:67, src/forecast.rs:903:48-903:49, src/forecast.rs:906:48-906:49, src/forecast.rs:914:70-914:71, src/forecast.rs:915:86-915:87, src/forecast.rs:923:56-923:57, src/forecast.rs:924:54-924:55, src/forecast.rs:926:74-926:75, src/forecast.rs:931:51-931:52, src/forecast.rs:936:48-936:49, src/forecast.rs:940:64-940:65, src/forecast.rs:942:58-942:59, src/forecast.rs:949:64-949:65, src/forecast.rs:951:58-951:59, src/forecast.rs:993:89-993:90, src/forecast.rs:1000:83-1000:84, src/forecast.rs:1005:88-1005:89, src/forecast.rs:1009:21-1009:57, src/forecast.rs:1011:88-1011:89, src/forecast.rs:1014:98-1014:99, src/forecast.rs:1021:21-1021:57, src/forecast.rs:1023:88-1023:89, src/forecast.rs:1027:71-1027:72, src/forecast.rs:1035:13-1035:56, src/forecast.rs:1222:93-1222:94, src/forecast.rs:1223:59-1223:60, src/forecast.rs:1225:81-1225:82, src/forecast.rs:1226:87-1226:88, src/forecast.rs:1233:93-1233:94, src/forecast.rs:1239:62-1239:63, src/forecast.rs:1241:81-1241:82, src/forecast.rs:1242:87-1242:88, src/forecast.rs:1303:85-1303:86, src/forecast.rs:1318:10-1318:11, src/forecast.rs:1328:10-1328:11, src/forecast.rs:1378:6-1378:7, src/forecast.rs:1408:92-1408:93, src/forecast.rs:1496:79-1496:80, src/forecast.rs:1503:80-1503:81, src/forecast.rs:1504:77-1504:78, src/forecast.rs:1546:9-1546:52, src/forecast.rs:1548:73-1548:74, src/forecast.rs:1550:80-1550:81, src/forecast.rs:1553:52-1553:53, src/forecast.rs:1554:76-1554:77, src/forecast.rs:1554:78-1554:79, src/forecast.rs:1571:55-1571:56, src/forecast.rs:1596:68-1596:69, src/forecast.rs:1598:65-1598:66, src/forecast.rs:1604:60-1604:61, src/forecast.rs:1621:76-1621:77, src/forecast.rs:1773:23-1773:47, src/forecast.rs:1778:19-1778:43, src/forecast.rs:1785:13-1785:37, src/forecast.rs:1790:9-1790:33, src/forecast.rs:1803:63-1803:64, src/forecast.rs:1816:13-1816:53, src/forecast.rs:1829:9-1829:49, src/forecast.rs:1889:52-1889:53, src/forecast.rs:1925:47-1925:48, src/forecast.rs:1929:47-1929:48, src/forecast.rs:1977:65-1977:66, src/forecast.rs:1982:56-1982:57, src/forecast.rs:1983:54-1983:55, src/forecast.rs:1986:91-1986:92, src/forecast.rs:1987:60-1987:61, src/forecast.rs:2006:52-2006:53, src/forecast.rs:2011:91-2011:92, src/forecast.rs:2012:56-2012:57, src/forecast.rs:2020:61-2020:62, src/forecast.rs:2024:60-2024:61, src/forecast.rs:2025:54-2025:55, src/forecast.rs:2035:70-2035:71, src/forecast.rs:2058:9-2061:11, src/forecast.rs:2064:40-2064:41, src/forecast.rs:2068:55-2068:56, src/forecast.rs:2070:70-2070:71, src/forecast.rs:2073:9-2073:45, src/forecast.rs:2075:56-2075:57, src/forecast.rs:2095:42-2095:43, src/forecast.rs:2097:9-2097:44, src/forecast.rs:2109:13-2109:14, src/forecast.rs:2111:52-2111:53, src/forecast.rs:2112:55-2112:56, src/forecast.rs:2114:44-2114:45, src/forecast.rs:2116:53-2116:54, src/forecast.rs:2129:44-2129:45, src/forecast.rs:2132:59-2132:60, src/forecast.rs:2133:70-2133:71, src/forecast.rs:2135:77-2135:78, src/forecast.rs:2140:46-2140:47, src/forecast.rs:2143:59-2143:60, src/forecast.rs:2144:59-2144:60, src/forecast.rs:2145:52-2145:53, src/forecast.rs:2173:86-2173:87, src/forecast.rs:2189:85-2189:86, src/forecast.rs:2193:48-2193:49, src/forecast.rs:2198:70-2198:71, src/forecast.rs:2251:36-2251:40, src/forecast.rs:2277:36-2277:46, src/forecast.rs:2310:84-2310:85, src/forecast.rs:2349:95-2349:96, src/forecast.rs:2406:96-2406:97, src/forecast.rs:2452:10-2452:11, src/forecast.rs:2457:67-2457:68, src/forecast.rs:2477:57-2477:58, src/forecast.rs:2525:6-2525:7, src/forecast.rs:2585:6-2585:7, src/forecast.rs:2652:96-2652:97, src/forecast.rs:2682:64-2682:65, src/forecast.rs:2697:10-2697:11, src/forecast.rs:2727:87-2727:88, src/forecast.rs:2738:6-2738:7, src/forecast.rs:2828:72-2828:73, src/forecast.rs:2861:62-2861:63, src/forecast.rs:2886:21-2889:23, src/forecast.rs:2894:80-2894:81, src/forecast.rs:2895:72-2895:73, src/forecast.rs:2902:14-2902:15, src/forecast.rs:2910:85-2910:86, src/forecast.rs:2936:15-2936:16, src/forecast.rs:2938:88-2938:89, src/forecast.rs:2949:76-2949:77
+
+Uncovered non-test line ranges (current baseline):
+
+Uncovered non-test regions (current baseline):
+- src/ffi.rs:86:78-86:79, src/ffi.rs:87:64-87:65, src/ffi.rs:139:86-139:87, src/ffi.rs:140:38-140:49, src/ffi.rs:140:50-140:88, src/ffi.rs:176:89-176:90, src/ffi.rs:177:38-177:49, src/ffi.rs:177:50-177:88, src/ffi.rs:247:26-247:27, src/ffi.rs:286:26-286:27, src/ffi.rs:402:26-402:27, src/ffi.rs:442:30-442:31, src/ffi.rs:648:26-648:27, src/ffi.rs:701:30-701:31, src/ffi.rs:782:26-782:27, src/ffi.rs:1165:84-1165:85, src/ffi.rs:1345:93-1345:94, src/ffi.rs:1460:30-1460:31, src/ffi.rs:1502:30-1502:31, src/ffi.rs:1534:30-1534:31, src/ffi.rs:1563:92-1563:93, src/ffi.rs:1599:30-1599:31, src/ffi.rs:1632:97-1632:98, src/ffi.rs:1709:26-1709:27, src/ffi.rs:1766:26-1766:27, src/ffi.rs:1830:26-1830:27, src/ffi.rs:1904:26-1904:27, src/ffi.rs:1979:26-1979:27, src/ffi.rs:2222:26-2222:27, src/ffi.rs:2254:94-2254:95, src/ffi.rs:2286:88-2286:89, src/ffi.rs:2315:96-2315:97, src/ffi.rs:2358:26-2358:27, src/ffi.rs:2398:26-2398:27, src/ffi.rs:2439:26-2439:27

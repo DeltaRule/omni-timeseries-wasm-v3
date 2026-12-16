@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 58 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 63 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -19,8 +19,11 @@ use crate::features::{
     compute_welch_psd,
 };
 use crate::forecast::{
-    compute_ar_forecast, compute_holt_forecast, compute_holt_winters_forecast,
-    compute_seasonal_naive_forecast, compute_simple_exponential_smoothing_forecast,
+    compute_ar_forecast, compute_ar_forecast_options, compute_holt_forecast,
+    compute_holt_forecast_options, compute_holt_winters_forecast,
+    compute_holt_winters_forecast_options, compute_seasonal_naive_forecast,
+    compute_seasonal_naive_forecast_options, compute_simple_exponential_smoothing_forecast,
+    compute_simple_exponential_smoothing_forecast_options,
 };
 use crate::missing::{compute_impute_series, compute_interpolate_series, compute_upsample_series};
 use crate::multiseries::{
@@ -1627,6 +1630,353 @@ pub fn ar_forecast_series(
     horizon: u32,
 ) -> Result<Vec<f64>, JsValue> {
     let result = compute_ar_forecast(timestamps_ms, values, order, horizon).map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Seasonal-naive forecasts with §10.12 auto-selection and internal
+/// preprocessing options (the legacy `seasonal_naive_forecast_series`
+/// keeps its exact behaviour; see `docs/data-contract.md` §10.12).
+///
+/// JS inputs: series as above, `period`/`horizon` as
+/// `seasonal_naive_forecast_series`, plus `criterion: string`
+/// (trimmed, case-sensitive: `""`/`"none"` = no search, the explicit
+/// `period`; `"AIC"`/`"BIC"` = smallest information criterion over
+/// `period_candidates: Uint32Array | number[]` on the common window
+/// `t = max(candidates)..n-1` on the common pre-scale scale
+/// (scaled SSE multiplied by the candidate's scale divisor
+/// squared, so candidates stay comparable when deseasonalising
+/// makes the scale candidate-dependent)),
+/// `transform: string` (`""`/`"none"`, `"log"`, or `"boxcox"`),
+/// `boxcox_lambda: number` (consulted only for `"boxcox"`: finite =
+/// caller-supplied `lambda`, `NaN` = estimated by Box-Cox normal
+/// maximum likelihood on the training series), `scale: string`
+/// (`""`/`"none"`, `"standard"`, or `"minmax"`, fit on the given
+/// training series only), `detrend: boolean` (subtract the OLS
+/// linear trend on observation index, re-added to forecasts), and
+/// `deseasonalise: boolean` (subtract centred phase means at
+/// `period`, re-added to forecasts; the period must then be at
+/// least 2 with at least two full cycles, in addition to the
+/// seasonal-naive `1 <= period < n` model domain). Returns
+/// `[forecasts (horizon), mae, rmse, mape, selected_period]` with
+/// metrics on the raw scale over the fitted window
+/// `t = period..n-1` (selected period). Observation order only:
+/// gaps neither error nor create steps (§10.12 gap rule).
+/// Fit-work note: the search charges `candidates * n` visits plus
+/// one `horizon` term for the winner's forecasts (losing
+/// candidates generate no horizon forecasts), and a Box-Cox
+/// estimate charges 301 visits per observation, against the
+/// 40,000,000 visit budget.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, horizon, period or candidate (empty/duplicate/
+/// out-of-domain), an unknown criterion/transform/scale, an infinite
+/// `boxcox_lambda`, a non-positive value under a transform, a zero
+/// actual in the metric window, or a constant series under scaling.
+/// It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary options (selection, transform, preprocessing) mirror the documented JS signature; grouping them would change the generated .d.ts"
+)]
+#[wasm_bindgen]
+pub fn seasonal_naive_forecast_options_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    criterion: &str,
+    period_candidates: &[u32],
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_seasonal_naive_forecast_options(
+        timestamps_ms,
+        values,
+        period,
+        horizon,
+        criterion,
+        period_candidates,
+        transform,
+        boxcox_lambda,
+        scale,
+        detrend,
+        deseasonalise,
+    )
+    .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Simple exponential smoothing with §10.12 transform/preprocessing
+/// options and the expanded multi-start smoothing search (see
+/// `docs/data-contract.md` §10.12; the legacy export is unchanged).
+///
+/// JS inputs: series as above (at least 2 observations), `horizon:
+/// number`, `transform`/`boxcox_lambda`/`scale`/`detrend` as
+/// `seasonal_naive_forecast_options_series`, `deseasonalise:
+/// boolean`, and `seasonal_period: number` (the deseasonalising
+/// period in observations, at least 2 with at least two cycles;
+/// consulted only when `deseasonalise` is true). Returns
+/// `[forecasts (horizon), mae, rmse, mape]` on the raw scale (the
+/// expanded search: 7 starts x 500 evaluations x n visits plus any
+/// Box-Cox estimate visits `<= 40,000,000`, checked before fitting).
+/// Python reference: statsmodels `ExponentialSmoothing` on the
+/// identically preprocessed training series, inverse-mapped
+/// (per-case 6% forecasts / 15% metrics relative tolerances).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series with fewer than two observations, a zero or
+/// over-cap horizon, an unknown transform/scale, an infinite
+/// `boxcox_lambda`, a non-positive value under a transform, an
+/// invalid deseasonalising period, a zero actual in the metric
+/// window, a constant series under scaling, or fit work over budget
+/// (`TooMuchWork`). It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary options mirror the documented JS signature; grouping them would change the generated .d.ts"
+)]
+#[wasm_bindgen]
+pub fn simple_exponential_smoothing_forecast_options_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+    seasonal_period: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_simple_exponential_smoothing_forecast_options(
+        timestamps_ms,
+        values,
+        horizon,
+        transform,
+        boxcox_lambda,
+        scale,
+        detrend,
+        deseasonalise,
+        seasonal_period,
+    )
+    .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Holt linear trend with the §10.12 damped-trend option,
+/// transform/preprocessing, and the expanded multi-start search
+/// (see `docs/data-contract.md` §10.12; the legacy export is
+/// unchanged and undamped).
+///
+/// JS inputs: series as above (at least 2 observations), `horizon:
+/// number`, `damped_trend: boolean` (`false` = undamped
+/// `level + h * trend`; `true` = statsmodels
+/// `ExponentialSmoothing(damped_trend=True)`: the trend is damped
+/// by `phi` each step with `phi` optimised in `[0.8, 0.995]`, and
+/// step `h` is `level + (phi + ... + phi^h) * trend`),
+/// `transform`/`boxcox_lambda`/`scale`/`detrend` as
+/// `seasonal_naive_forecast_options_series`, `deseasonalise:
+/// boolean`, and `seasonal_period: number` (consulted only when
+/// `deseasonalise` is true). Returns `[forecasts (horizon), mae,
+/// rmse, mape]` on the raw scale (expanded search: 8 starts x 1,000
+/// evaluations x n visits plus any Box-Cox estimate visits
+/// `<= 40,000,000`). Python reference: statsmodels
+/// `ExponentialSmoothing` heuristic-init fits, damped where
+/// requested, on the identically preprocessed series (per-case 6% /
+/// 15% relative tolerances).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series with fewer than two observations, a zero or
+/// over-cap horizon, an unknown transform/scale, an infinite
+/// `boxcox_lambda`, a non-positive value under a transform, an
+/// invalid deseasonalising period, a zero actual in the metric
+/// window, a constant series under scaling, or fit work over budget
+/// (`TooMuchWork`). It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary options mirror the documented JS signature; grouping them would change the generated .d.ts"
+)]
+#[wasm_bindgen]
+pub fn holt_forecast_options_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+    damped_trend: bool,
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+    seasonal_period: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_holt_forecast_options(
+        timestamps_ms,
+        values,
+        horizon,
+        damped_trend,
+        transform,
+        boxcox_lambda,
+        scale,
+        detrend,
+        deseasonalise,
+        seasonal_period,
+    )
+    .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Holt-Winters with the §10.12 damped-trend option, seasonal-period
+/// auto-selection, and transform/preprocessing (see
+/// `docs/data-contract.md` §10.12; the legacy export is unchanged).
+///
+/// JS inputs: series as above, `period`/`horizon`/`model` as
+/// `holt_winters_forecast_series`, `damped_trend: boolean`
+/// (statsmodels damped trend as in `holt_forecast_options_series`),
+/// `criterion: string` (`""`/`"none"` = explicit `period`;
+/// `"AIC"`/`"BIC"` = smallest criterion over `period_candidates`
+/// with the statsmodels count `k = period + 4 + (damped ? 1 : 0)`
+/// over all observations on the common pre-scale scale, as in
+/// `seasonal_naive_forecast_options_series`),
+/// `period_candidates: Uint32Array | number[]`, and
+/// `transform`/`boxcox_lambda`/`scale`/`detrend`/`deseasonalise` as
+/// `seasonal_naive_forecast_options_series` (deseasonalising uses
+/// each candidate's period). Returns `[forecasts (horizon), mae,
+/// rmse, mape, selected_period]` on the raw scale (expanded search:
+/// 6 starts x 2,000 evaluations x candidates x n visits plus one
+/// `horizon` term for the winner's forecasts — losing candidates
+/// generate no horizon forecasts — plus any Box-Cox estimate
+/// visits `<= 40,000,000`). Multiplicative seasonal requires the
+/// preprocessed core series to be strictly positive.
+/// Python reference: statsmodels `ExponentialSmoothing`
+/// heuristic-init fits (per-case 6% / 15% relative tolerances).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, period or candidate (empty/duplicate/
+/// out-of-domain), horizon, unknown model/criterion/transform/
+/// scale, an infinite `boxcox_lambda`, a non-positive value under a
+/// transform or under multiplicative seasonal, an invalid
+/// deseasonalising period, a zero actual in the metric window, a
+/// constant series under scaling, or fit work over budget
+/// (`TooMuchWork`). It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary options mirror the documented JS signature; grouping them would change the generated .d.ts"
+)]
+#[wasm_bindgen]
+pub fn holt_winters_forecast_options_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    model: &str,
+    damped_trend: bool,
+    criterion: &str,
+    period_candidates: &[u32],
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_holt_winters_forecast_options(
+        timestamps_ms,
+        values,
+        period,
+        horizon,
+        model,
+        damped_trend,
+        criterion,
+        period_candidates,
+        transform,
+        boxcox_lambda,
+        scale,
+        detrend,
+        deseasonalise,
+    )
+    .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// AR(p) with §10.12 order auto-selection by `AIC`/`BIC` and
+/// transform/preprocessing (see `docs/data-contract.md` §10.12; the
+/// legacy export is unchanged).
+///
+/// JS inputs: series as above, `order`/`horizon` as
+/// `ar_forecast_series`, `criterion: string` (`""`/`"none"` =
+/// explicit `order`, `max_order` ignored; `"AIC"`/`"BIC"` = search
+/// orders `1..=min(max_order, feasible_max)` where feasible means
+/// `n - p > p + 1`, scored by the statsmodels `AutoReg` information
+/// criteria over each order's conditional-OLS window with the SSR
+/// expressed on the common pre-scale scale first, so internal
+/// scaling cannot change the selected order — `order` is
+/// then ignored), `max_order: number` (at least 1 when searching),
+/// `transform`/`boxcox_lambda`/`scale`/`detrend` as
+/// `seasonal_naive_forecast_options_series`, `deseasonalise:
+/// boolean`, and `seasonal_period: number` (consulted only when
+/// `deseasonalise` is true). Returns `[forecasts (horizon), mae,
+/// rmse, mape, selected_order]` on the raw scale (search work: the
+/// sum over candidates of QR + prediction units plus any Box-Cox
+/// estimate visits `<= 40,000,000`; the winner's search fit is
+/// retained and its horizon forecasts generated once — no refit).
+/// Selection criteria use the
+/// training slice only, never held-out data (§10.3 leakage rules).
+/// Python reference: statsmodels `AutoReg(trend="c")` `AIC`/`BIC`
+/// search recomputed in the harness (selected order exact; forecasts
+/// at a per-case 1e-6 pure relative tolerance).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an explicit order of zero or with too few
+/// regression observations, a `max_order` of zero or a search with
+/// no feasible order, an unknown criterion/transform/scale, an
+/// infinite `boxcox_lambda`, a non-positive value under a transform,
+/// an invalid deseasonalising period, a singular design (including
+/// a singular search candidate), a zero actual in the metric
+/// window, a constant series under scaling, or design/work over
+/// budget. It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary options mirror the documented JS signature; grouping them would change the generated .d.ts"
+)]
+#[wasm_bindgen]
+pub fn ar_forecast_options_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    order: u32,
+    horizon: u32,
+    criterion: &str,
+    max_order: u32,
+    transform: &str,
+    boxcox_lambda: f64,
+    scale: &str,
+    detrend: bool,
+    deseasonalise: bool,
+    seasonal_period: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_ar_forecast_options(
+        timestamps_ms,
+        values,
+        order,
+        horizon,
+        criterion,
+        max_order,
+        transform,
+        boxcox_lambda,
+        scale,
+        detrend,
+        deseasonalise,
+        seasonal_period,
+    )
+    .map_err(to_js_value)?;
     Ok(result.into_flat())
 }
 

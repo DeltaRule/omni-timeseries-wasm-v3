@@ -571,6 +571,94 @@ pub(crate) fn parse_spectral_scaling(scaling: &str) -> Result<SpectralScaling, S
     }
 }
 
+/// Forecast auto-selection criterion (`&str` at the boundary; the
+/// §10.12 forecast-options exports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForecastCriterion {
+    /// `""` / `"none"`: no search; the caller's explicit order/period
+    /// is used (the legacy behaviour).
+    None,
+    /// `"AIC"`: smallest Akaike information criterion over the
+    /// documented fitted-window SSE (§10.12 per-model formulas).
+    Aic,
+    /// `"BIC"`: smallest Bayesian information criterion over the same
+    /// SSE conventions (§10.12).
+    Bic,
+}
+
+/// Parse the forecast criterion argument (trimmed, case-sensitive).
+/// `""` and `"none"` select no search; anything else outside
+/// `"AIC"`/`"BIC"` is an error.
+pub(crate) fn parse_forecast_criterion(criterion: &str) -> Result<ForecastCriterion, SeriesError> {
+    match criterion.trim() {
+        "" | "none" => Ok(ForecastCriterion::None),
+        "AIC" => Ok(ForecastCriterion::Aic),
+        "BIC" => Ok(ForecastCriterion::Bic),
+        other => Err(SeriesError::UnknownForecastCriterion(other.to_owned())),
+    }
+}
+
+/// Value transform applied inside the forecast-options exports before
+/// fitting and inverted on the forecasts afterwards (§10.12;
+/// statsmodels `ExponentialSmoothing(use_boxcox=...)` spellings).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ForecastTransform {
+    /// `""` / `"none"`: fit on the values as given (no transform).
+    None,
+    /// `"log"`: natural logarithm (the Box-Cox `lambda = 0` case,
+    /// statsmodels `use_boxcox=0.0`).
+    Log,
+    /// `"boxcox"`: `(x^lambda - 1) / lambda` (`ln x` at `lambda = 0`).
+    /// `Some(lambda)` is caller-supplied; `None` estimates `lambda`
+    /// by the Box-Cox normal maximum likelihood on the training
+    /// series (statsmodels `use_boxcox=True`).
+    BoxCox(Option<f64>),
+}
+
+/// Parse the forecast transform argument (trimmed, case-sensitive)
+/// together with the caller-supplied Box-Cox `lambda`.
+///
+/// `""`/`"none"` selects no transform and `"log"` the logarithm; the
+/// `lambda` argument is consulted only for `"boxcox"`, where a finite
+/// value is the caller's `lambda`, NaN is the documented
+/// estimate-it-from-the-training-series sentinel (the flat boundary
+/// has no `Option<f64>`), and an infinite value is an error rather
+/// than a non-finite transformed series.
+pub(crate) fn parse_forecast_transform(
+    transform: &str,
+    boxcox_lambda: f64,
+) -> Result<ForecastTransform, SeriesError> {
+    match transform.trim() {
+        "" | "none" => Ok(ForecastTransform::None),
+        "log" => Ok(ForecastTransform::Log),
+        "boxcox" => {
+            if boxcox_lambda.is_nan() {
+                Ok(ForecastTransform::BoxCox(None))
+            } else if boxcox_lambda.is_infinite() {
+                Err(SeriesError::InvalidBoxCoxLambda {
+                    lambda: boxcox_lambda,
+                })
+            } else {
+                Ok(ForecastTransform::BoxCox(Some(boxcox_lambda)))
+            }
+        }
+        other => Err(SeriesError::UnknownForecastTransform(other.to_owned())),
+    }
+}
+
+/// Parse the forecast internal-scaling argument (trimmed,
+/// case-sensitive): `""`/`"none"` for no scaling (the default), or
+/// the `scale_matrix_series` scaler spellings `"standard"`/`"minmax"`
+/// fitted on the training series only (§10.12).
+pub(crate) fn parse_forecast_scale(scale: &str) -> Result<Option<ScalerMethod>, SeriesError> {
+    match scale.trim() {
+        "" | "none" => Ok(None),
+        "standard" => Ok(Some(ScalerMethod::Standard)),
+        "minmax" => Ok(Some(ScalerMethod::MinMax)),
+        other => Err(SeriesError::UnknownForecastScale(other.to_owned())),
+    }
+}
+
 /// Require a non-empty, strictly increasing timestamp axis.
 ///
 /// Duplicates and decreases are distinct errors so callers can tell a

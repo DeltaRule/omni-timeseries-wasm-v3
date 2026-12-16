@@ -81,9 +81,11 @@ SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependen
   (only the explicit §10.6 opt-ins), no silent
   sort/dedupe/fill (full unsupported list below and in
   [`docs/api-reference.md`](docs/api-reference.md) §5).
-- No automatic model/lag/order selection, no transforms/scaling
-  inside the forecast/statistic exports (explicit fit-on-train
-  matrix scaling is a §10.11 preprocessing opt-in only), no prediction intervals, no server/CLI/file-I/O,
+- No automatic model/lag/order selection, damped trend, transforms,
+  or scaling inside the legacy forecast/statistic exports (the
+  §10.12 forecast-options exports are the pinned opt-in; explicit
+  fit-on-train matrix scaling is a §10.11 preprocessing opt-in only),
+  no prediction intervals, no server/CLI/file-I/O,
   streaming, or model persistence — model choices stay explicit at
   the call site.
 
@@ -146,7 +148,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-58-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-63-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -221,6 +223,11 @@ the `rlib`.
 | `holt_forecast_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `holt_winters_forecast_series` | `fn(&[i64], &[f64], u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, model: string): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `ar_forecast_series` | `fn(&[i64], &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, order: number, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
+| `seasonal_naive_forecast_options_series` | `fn(&[i64], &[f64], u32, u32, &str, &[u32], &str, f64, &str, bool, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, criterion: string, periodCandidates: number[], transform: string, boxcoxLambda: number, scale: string, detrend: boolean, deseasonalise: boolean): Float64Array` — `[forecasts, mae, rmse, mape, selected_period]` (§10.12) |
+| `simple_exponential_smoothing_forecast_options_series` | `fn(&[i64], &[f64], u32, &str, f64, &str, bool, bool, u32) -> Result<Vec<f64>, JsValue>` | `(…, horizon: number, transform: string, boxcoxLambda: number, scale: string, detrend: boolean, deseasonalise: boolean, seasonalPeriod: number): Float64Array` — `[forecasts, mae, rmse, mape]` (§10.12) |
+| `holt_forecast_options_series` | `fn(&[i64], &[f64], u32, bool, &str, f64, &str, bool, bool, u32) -> Result<Vec<f64>, JsValue>` | `(…, horizon: number, dampedTrend: boolean, transform, boxcoxLambda, scale, detrend, deseasonalise, seasonalPeriod): Float64Array` — `[forecasts, mae, rmse, mape]` (§10.12) |
+| `holt_winters_forecast_options_series` | `fn(&[i64], &[f64], u32, u32, &str, bool, &str, &[u32], &str, f64, &str, bool, bool) -> Result<Vec<f64>, JsValue>` | `(…, period, horizon, model: string, dampedTrend: boolean, criterion: string, periodCandidates: number[], transform, boxcoxLambda, scale, detrend, deseasonalise): Float64Array` — `[forecasts, mae, rmse, mape, selected_period]` (§10.12) |
+| `ar_forecast_options_series` | `fn(&[i64], &[f64], u32, u32, &str, u32, &str, f64, &str, bool, bool, u32) -> Result<Vec<f64>, JsValue>` | `(…, order: number, horizon: number, criterion: string, maxOrder: number, transform, boxcoxLambda, scale, detrend, deseasonalise, seasonalPeriod): Float64Array` — `[forecasts, mae, rmse, mape, selected_order]` (§10.12) |
 | `infer_frequency_series` | `fn(&[i64], &str) -> Result<String, JsValue>` | `(timestamps_ms, zone: string): string` — pandas-style label or `IRREGULAR_FREQUENCY` |
 | `has_regular_grid_series` | `fn(&[i64], &str) -> Result<bool, JsValue>` | `(timestamps_ms, zone: string): boolean` — the regular-grid gate |
 | `iso_timestamp_to_epoch_ms` | `fn(&str) -> Result<i64, JsValue>` | `(text: string): bigint` — ISO text to epoch-ms (leap second `:60` rejected) |
@@ -381,7 +388,19 @@ Contract of the placeholder exports (the data-contract exports implement
   Optimisation objectives stream their SSE (no fitted-vector
   allocation per evaluation) and each smoother fit is bounded by a
   worst-case visit budget (`TooMuchWork` before optimising; see
-  below).
+  below). The §10.12 `*_forecast_options_series` exports layer, on
+  the training slice only: `AIC`/`BIC` AR-order search (exact vs a
+  recomputed statsmodels `AutoReg` search, selected order
+  appended) and seasonal-period search for Holt-Winters/
+  seasonal-naive (selected period appended), a wider documented
+  multi-start smoothing search, damped trend for Holt/
+  Holt-Winters (`phi` optimised in `[0.8, 0.995]`), log/Box-Cox
+  transforms (caller `lambda`, or NaN-estimated by normal maximum
+  likelihood; forecasts inverse-transformed), and internal
+  scale/detrend/deseasonalise preprocessing (each off by default,
+  inverse-applied to forecasts, metrics on the raw scale).
+  Observation order throughout: gaps never error or insert steps
+  (resample/impute upstream; §10.12 gap rule).
 - Calendar/frequency exports (§10.4 of the contract): the only
   exports that interpret calendar time, always under an explicit
   `zone` (`"UTC"`, fixed offset, `"America/New_York"`, or
@@ -491,8 +510,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **385,732 bytes** (SHA-256
-`7f6f5bd0dd5e895588e31f6b8254a17859a2584a7dab8b227997c46cfd056a27`; the
+`time_series_wasm_v3_bg.wasm` is **452,178 bytes** (SHA-256
+`50bc7bb9c9b14e48616bbf230a174ad63ba7075ed6f8ffc33274f4d12c7db39b`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -522,6 +541,9 @@ extrapolated / period-inferred seasonal decomposition),
 the §10.11 expanded features (lag/lead and calendar features,
 fit-on-train scaling/one-hot encoding, selected rolling columns,
 Welch/spectrogram/windowed spectral code),
+the §10.12 forecast-options code (automatic AR-order/period
+selection, damped trend, log/Box-Cox transforms, and internal
+detrend/deseasonalise/scale preprocessing in `src/forecast.rs`),
 its error messages, the stable `[CODE]` error-code prefixes
 (now in `src/error.rs`), the mechanical split of the former
 single-file layout into focused modules (`src/error.rs`,
@@ -571,7 +593,8 @@ the export — split or downsample the series upstream and retry.
 | `augmented_dickey_fuller_series` / `ar_forecast_series` | Householder QR `O(rows * params^2)` (+ AR prediction `O((rows + horizon) * order)`; ADF autolag sums the QR product over search candidates plus the final fit) | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap |
 | `kpss_test_series` | `O(n * (covlags + lags))` autocovariance pair visits (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
-| SES/Holt/Holt-Winters fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 |
+| SES/Holt/Holt-Winters fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 (options path: 11,428 / 5,000 / 3,333 per candidate, plus 301·n Box-Cox estimate visits when estimating `lambda`) |
+| Forecast-options period searches / AR options (§10.12) | seasonal-naive `candidates * n + horizon` visits and Holt-Winters `candidates * starts * evals * n + horizon` visits (horizon charged once, for the winner's deferred forecasts — losing candidates generate none); AR QR + prediction work per candidate (or the single explicit-order fit; the search retains the winner's fit and generates its forecasts once, never refitting) | both `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS` / `MAX_QR_WORK`), plus 301·n Box-Cox estimate visits when estimating `lambda` on either AR path |
 | resampled/design/feature/forecast outputs | linear in output | 1,000,000 entries each (`MAX_RESAMPLED_POINTS`, `MAX_DESIGN_ENTRIES`, `MAX_FEATURE_ENTRIES`, `MAX_FORECAST_POINTS`) |
 | `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
 
@@ -718,7 +741,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **385,732 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **452,178 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -875,7 +898,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 58 exports — over 20,000 calls asserting `Ok` with
+all 63 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -1049,10 +1072,13 @@ Everything in this list is unsupported by every export (full list:
   pearson/spearman/f_regression/mutual_info, no discrete-data MI.
   (Lead/calendar/scaled features and custom rolling-statistic sets
   exist only as the explicit §10.11 opt-ins, never in the defaults.)
-- No automatic period/order/model selection (the ADF `autolag`
-  search is the one explicit, lag-returning exception, §10.9), no
-  damped trend, Box-Cox or other transforms, no scaling inside
-  forecast exports (the §10.11 matrix scaler is caller preprocessing),
+- No automatic period/order/model selection in the default
+  forecast exports (the ADF `autolag` search, §10.9, and the §10.12
+  `*_forecast_options_series` `AIC`/`BIC` searches are the explicit,
+  selection-returning exceptions), no damped trend, Box-Cox or
+  other transforms, no scaling inside the legacy forecast exports
+  (the §10.11 matrix scaler is caller preprocessing; the §10.12
+  options exports carry the pinned in-export opt-ins),
   no SARIMA/state-space/VAR/ETS selection, no MA/ARMA terms (AR is
   conditional-OLS AR(p) only; exogenous regressors exist only in
   the ADF test).

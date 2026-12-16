@@ -197,6 +197,15 @@
       "success_cases": 2
     },
     {
+      "error_cases": 2,
+      "export": "ar_forecast_options_series",
+      "float_comparisons": 162,
+      "max_abs_error": 1.0800249583553523e-11,
+      "max_rel_error": 3.00305702086778e-14,
+      "operation": "forecast_ar_options",
+      "success_cases": 6
+    },
+    {
       "error_cases": 0,
       "export": "holt_forecast_series",
       "float_comparisons": 54,
@@ -204,6 +213,15 @@
       "max_rel_error": 1.1998564413065581e-8,
       "operation": "forecast_holt",
       "success_cases": 2
+    },
+    {
+      "error_cases": 2,
+      "export": "holt_forecast_options_series",
+      "float_comparisons": 81,
+      "max_abs_error": 4.975375418325712e-7,
+      "max_rel_error": 1.1832865516714759e-8,
+      "operation": "forecast_holt_options",
+      "success_cases": 3
     },
     {
       "error_cases": 0,
@@ -216,6 +234,15 @@
     },
     {
       "error_cases": 2,
+      "export": "holt_winters_forecast_options_series",
+      "float_comparisons": 189,
+      "max_abs_error": 14.188296172178525,
+      "max_rel_error": 0.10630623997844559,
+      "operation": "forecast_holt_winters_options",
+      "success_cases": 7
+    },
+    {
+      "error_cases": 2,
       "export": "seasonal_naive_forecast_series",
       "float_comparisons": 54,
       "max_abs_error": 1.7763568394002505e-15,
@@ -225,12 +252,30 @@
     },
     {
       "error_cases": 0,
+      "export": "seasonal_naive_forecast_options_series",
+      "float_comparisons": 108,
+      "max_abs_error": 5.684341886080802e-14,
+      "max_rel_error": 1.2601740838949039e-15,
+      "operation": "forecast_seasonal_naive_options",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
       "export": "simple_exponential_smoothing_forecast_series",
       "float_comparisons": 54,
       "max_abs_error": 4.023313522338867e-7,
       "max_rel_error": 1.0795294027830503e-8,
       "operation": "forecast_ses",
       "success_cases": 2
+    },
+    {
+      "error_cases": 0,
+      "export": "simple_exponential_smoothing_forecast_options_series",
+      "float_comparisons": 81,
+      "max_abs_error": 0.008996747770993352,
+      "max_rel_error": 0.005315785537924948,
+      "operation": "forecast_ses_options",
+      "success_cases": 3
     },
     {
       "error_cases": 0,

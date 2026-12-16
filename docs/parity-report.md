@@ -73,10 +73,15 @@ masking any material drift; case/comparison counts are exact.
 | `ewma_std` | `ewma_std_series` | 8 | 0 | 1888 | 1.216804e-13 | 5.326952e-14 |
 | `feature_selection` | `feature_selection_series` | 16 | 0 | 156 | 2.379128e-5 | 8.337431e-11 |
 | `forecast_ar` | `ar_forecast_series` | 2 | 2 | 54 | 1.080025e-11 | 3.003057e-14 |
+| `forecast_ar_options` | `ar_forecast_options_series` | 6 | 2 | 162 | 1.080025e-11 | 3.003057e-14 |
 | `forecast_holt` | `holt_forecast_series` | 2 | 0 | 54 | 7.799281e-7 | 1.199856e-8 |
+| `forecast_holt_options` | `holt_forecast_options_series` | 3 | 2 | 81 | 4.975375e-7 | 1.183287e-8 |
 | `forecast_holt_winters` | `holt_winters_forecast_series` | 4 | 0 | 108 | 1.418830e1 | 1.019497e-1 |
+| `forecast_holt_winters_options` | `holt_winters_forecast_options_series` | 7 | 2 | 189 | 1.418830e1 | 1.063062e-1 |
 | `forecast_seasonal_naive` | `seasonal_naive_forecast_series` | 2 | 2 | 54 | 1.776357e-15 | 5.311758e-16 |
+| `forecast_seasonal_naive_options` | `seasonal_naive_forecast_options_series` | 4 | 0 | 108 | 5.684342e-14 | 1.260174e-15 |
 | `forecast_ses` | `simple_exponential_smoothing_forecast_series` | 2 | 0 | 54 | 4.023314e-7 | 1.079529e-8 |
+| `forecast_ses_options` | `simple_exponential_smoothing_forecast_options_series` | 3 | 0 | 81 | 8.996748e-3 | 5.315786e-3 |
 | `has_regular_grid` | `has_regular_grid_series` | 5 | 0 | 0 | 0 | n/a |
 | `impute_series` | `impute_series` | 20 | 12 | 4720 | 0 | 0 |
 | `infer_frequency` | `infer_frequency_series` | 4 | 1 | 0 | 0 | n/a |
