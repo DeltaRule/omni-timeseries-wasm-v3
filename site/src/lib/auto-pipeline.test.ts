@@ -336,6 +336,9 @@ describe("auto helpers", () => {
           trainCount: 4,
           order: null,
           zeroActualShift: null,
+          futureForecasts: [0],
+          futureRefitOnAllSamples: true,
+          sesFitted: null,
         },
       },
     });
@@ -393,6 +396,9 @@ describe("auto helpers", () => {
           trainCount: 4,
           order: null,
           zeroActualShift: null,
+          futureForecasts: [0],
+          futureRefitOnAllSamples: true,
+          sesFitted: null,
         },
       },
     });
@@ -428,6 +434,9 @@ describe("auto helpers", () => {
           trainCount: 4,
           order: null,
           zeroActualShift: null,
+          futureForecasts: [0],
+          futureRefitOnAllSamples: true,
+          sesFitted: null,
         },
       },
     });
@@ -568,6 +577,9 @@ describe("headline resolvers are mode-exclusive (no cross-mode fallback)", () =>
     trainCount: 4,
     order: null,
     zeroActualShift: null,
+    futureForecasts: [0],
+    futureRefitOnAllSamples: true,
+    sesFitted: null,
   });
   const manualSection = (
     value: ForecastOutcome | null,
@@ -731,6 +743,9 @@ describe("buildPipelineSteps faithfulness", () => {
           trainCount: 1,
           order: null,
           zeroActualShift: null,
+          futureForecasts: [0],
+          futureRefitOnAllSamples: true,
+          sesFitted: null,
         },
       },
       ...overrides,
@@ -897,7 +912,7 @@ describe("buildPipelineSteps faithfulness", () => {
 });
 
 describe("auto+bundle de-duplication (analysisBundleReuseFromAuto)", () => {
-  it("runs descriptive/ADF/period-estimate/pearson/HW-additive once across auto+bundle", () => {
+  it("runs descriptive/ADF/period-estimate/pearson once and HW-additive as auto's train+refit pair across auto+bundle", () => {
     const { wasm, calls } = stubWasm();
     const parsed = parseDroppedCsv(csvWithHole());
     const auto = runAutoPipelineFromParsed(wasm, parsed);
@@ -912,10 +927,14 @@ describe("auto+bundle de-duplication (analysisBundleReuseFromAuto)", () => {
     const count = (name: string) =>
       calls.filter((c) => c === name || c.startsWith(`${name}:`)).length;
     // Auto already ran each of these once; the reused bundle adds none.
+    // Holt-Winters additive runs twice *inside* auto by design: the
+    // training-slice fit scored on the held-out tail, plus a refit on
+    // all samples for the beyond-the-end future segment
+    // (runForecastModel). The bundle reuse must add neither call.
     expect(count("descriptive_stats_series")).toBe(1);
     expect(count("augmented_dickey_fuller_series")).toBe(1);
     expect(count("feature_selection_series:pearson")).toBe(1);
-    expect(count("holt_winters_forecast_series:additive")).toBe(1);
+    expect(count("holt_winters_forecast_series:additive")).toBe(2);
     // dominant_fft: auto's period estimate (1) + the bundle's raw FFT
     // section (1) = 2. Without period reuse the bundle's estimate
     // would make it 3.

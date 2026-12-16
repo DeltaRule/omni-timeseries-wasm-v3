@@ -102,12 +102,18 @@ datasets are gitignored build output; regenerate them with
   pair-visit budget at the full 12-lag width, so 1,838+ samples
   are not attempted in auto mode) and reports the
   consensus winner by mean rank; prediction fits **all six** forecast
-  models on the 80% training slice, scores each on the held-out tail,
-  and auto-selects the best by held-out RMSE among models that have
+  models on the 80% training slice, scores each on the *whole*
+  held-out tail (to the last observed sample, no step cap), refits
+  each on all samples for a future segment drawn beyond the end of
+  the series, and auto-selects the best by held-out RMSE among models that have
   one (training RMSEs are never ranked against held-out ones; a
   training-only pick is labelled as such, and a held-out winner's
   score is labelled a *selection* score in the UI, since the winner
-  was chosen on that slice). Manual
+  was chosen on that slice). For simple exponential smoothing the
+  chart also draws the one-step fitted (smoothed-level) path over the
+  training slice: SES multi-step forecasts are a constant final level
+  by definition, so that flat tail is correct SES behaviour rather
+  than a broken forecast. Manual
   mode keeps the method/model selectors for users who want to pick.
 - **Analyse, feature-select, predict, score.** Descriptive stats and
   the ADF test (largest lag valid for the sample size, up to 4, with

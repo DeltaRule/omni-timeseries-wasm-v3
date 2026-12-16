@@ -66,10 +66,12 @@ import {
   MAX_FEATURE_LAG,
   attempt,
   cleanSeries,
+  extrapolatedFutureTimestamps,
   runAnalysisBundle,
   runMultiFeatureSelection,
   selectCleanColumn,
   type ForecastModelKey,
+  type ForecastOutcome,
   type Section,
 } from "@/lib/pipeline";
 import {
@@ -188,6 +190,84 @@ export function toChartSeries(
     });
   }
   return { name, dashed, data };
+}
+
+/**
+ * Forecast chart series for the main chart: a held-out segment drawn
+ * from the training slice all the way to the last observed sample,
+ * plus a future segment extending *beyond* the end of the given
+ * series. Exported for the chart tests in App.chart.test.tsx.
+ *
+ * Segments (each its own dashed series, so dash pattern as well as
+ * colour separates them):
+ *
+ * - Held-out: anchored at the last training observation, then one
+ *   point per held-out sample (indices `trainCount..n-1`). For SES
+ *   the segment instead starts at index 0 with the one-step fitted
+ *   (smoothed-level) path over the training slice and continues
+ *   with the held-out forecasts — the fitted path is the varying
+ *   part of SES, while its multi-step forecast is the constant
+ *   final level by definition, so the SES line is smoothed-then-
+ *   flat rather than a bare straight line.
+ * - Future: anchored at the last observed sample, then
+ *   `futureForecasts` at indices `n..` on timestamps extrapolated
+ *   by the median observed gap (`extrapolatedFutureTimestamps`).
+ *   Labelled by origin: refit on all samples when that refit ran,
+ *   training-origin extension when it fell back (`runForecastModel`).
+ *
+ * Hand-built outcomes predating the future fields (test doubles)
+ * simply yield no future segment; production outcomes always carry
+ * at least one future step.
+ */
+export function buildForecastChartSeries(
+  outcome: ForecastOutcome,
+  values: readonly number[],
+  timestamps: readonly bigint[],
+  selectionSuffix = "",
+): ChartSeries[] {
+  const n = values.length;
+  const futureForecasts = outcome.futureForecasts ?? [];
+  const extendedTimestamps = [
+    ...timestamps,
+    ...extrapolatedFutureTimestamps(timestamps, futureForecasts.length),
+  ];
+  const series: ChartSeries[] = [];
+  if (outcome.sesFitted != null) {
+    series.push(
+      toChartSeries(
+        `${outcome.label} one-step fitted & held-out forecast${selectionSuffix}`,
+        [...outcome.sesFitted.values, ...outcome.forecasts],
+        extendedTimestamps,
+        0,
+        true,
+      ),
+    );
+  } else {
+    series.push(
+      toChartSeries(
+        `${outcome.label} held-out forecast${selectionSuffix}`,
+        [values[outcome.trainCount - 1] as number, ...outcome.forecasts],
+        extendedTimestamps,
+        outcome.trainCount - 1,
+        true,
+      ),
+    );
+  }
+  if (futureForecasts.length > 0 && n > 0) {
+    const origin = outcome.futureRefitOnAllSamples
+      ? "refit on all samples"
+      : "training-origin extension (full-series refit unavailable)";
+    series.push(
+      toChartSeries(
+        `${outcome.label} future forecast beyond series${selectionSuffix} (${origin})`,
+        [values[n - 1] as number, ...futureForecasts],
+        extendedTimestamps,
+        n - 1,
+        true,
+      ),
+    );
+  }
+  return series;
 }
 
 /**
@@ -916,25 +996,23 @@ export default function App() {
     // The chart's forecast is the headline outcome only: in auto mode
     // the auto pick (or no forecast line when auto picked none), in
     // manual mode the selected model — never the other mode's model.
+    // It is drawn over the whole held-out tail to the last observed
+    // sample and then beyond the end of the series (see
+    // buildForecastChartSeries); for SES the held-out segment starts
+    // with the one-step fitted path instead of a bare constant.
     if (headlineOutcome) {
-      const outcome = headlineOutcome;
-      const forecastValues = [
-        activeClean.values[outcome.trainCount - 1] as number,
-        ...outcome.forecasts,
-      ];
-      const chartLabel =
+      const selectionSuffix =
         headlineForecast.source === "auto"
           ? headlineForecast.selectionBasis === "training"
-            ? `${outcome.label} forecast (auto-selected on training RMSE)`
-            : `${outcome.label} forecast (auto-selected best)`
-          : `${outcome.label} forecast`;
+            ? " (auto-selected on training RMSE)"
+            : " (auto-selected best)"
+          : "";
       seriesList.push(
-        toChartSeries(
-          chartLabel,
-          forecastValues,
+        ...buildForecastChartSeries(
+          headlineOutcome,
+          [...activeClean.values],
           [...activeClean.timestamps],
-          outcome.trainCount - 1,
-          true,
+          selectionSuffix,
         ),
       );
     }
@@ -1420,11 +1498,18 @@ export default function App() {
                 <CardTitle>Series, rolling mean and forecast</CardTitle>
                 <CardDescription>
                   Solid: observed. Every additional series (trailing rolling
-                  mean, the selected model&apos;s forecast fitted on the
-                  training slice only and drawn over the held-out tail) uses
-                  its own dash pattern as well as its colour, so series never
-                  differ by colour alone. Recharts graph; the same numbers
-                  are in the tables below.
+                  mean, the selected model&apos;s held-out forecast fitted on the
+                  training slice and drawn over the *whole* held-out tail to the
+                  last observed sample, plus its future forecast drawn beyond the
+                  end of the series — refit on all samples where that refit ran,
+                  on extrapolated median-gap axis positions) uses its own dash
+                  pattern as well as its colour, so series never differ by colour
+                  alone. For simple exponential smoothing the held-out segment
+                  starts with the one-step fitted (smoothed-level) path: SES
+                  multi-step forecasts are a constant final level by definition,
+                  so that flat tail is correct SES behaviour, labelled as such in
+                  the legend. Recharts graph; the same numbers are in the tables
+                  below.
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -1666,8 +1751,15 @@ export default function App() {
                         Best:{" "}
                         <strong>{autoResult.bestForecast.outcome.label}</strong> (
                         {autoResult.bestForecast.outcome.forecasts.length}-step
-                        forecast from the first{" "}
-                        {autoResult.bestForecast.outcome.trainCount} samples
+                        held-out forecast from the first{" "}
+                        {autoResult.bestForecast.outcome.trainCount} samples to the
+                        end of the series, plus the chart&apos;s{" "}
+                        {autoResult.bestForecast.outcome.futureForecasts.length}-step
+                        future forecast beyond the end (
+                        {autoResult.bestForecast.outcome.futureRefitOnAllSamples
+                          ? "refit on all samples"
+                          : "training-origin extension — full-series refit unavailable"}
+                        )
                         {autoResult.period !== null
                           ? `, seasonal period ≈ ${autoResult.period}`
                           : `, no detected period (fallback ${FALLBACK_SEASONAL_PERIOD})`}
@@ -1789,12 +1881,21 @@ export default function App() {
                 {(value) => (
                   <div className="space-y-4">
                     <p className="text-sm text-muted-foreground">
-                      {value.label}: {value.forecasts.length}-step forecast from the
-                      first {value.trainCount} samples (
+                      {value.label}: {value.forecasts.length}-step held-out forecast
+                      from the first {value.trainCount} samples, drawn to the last
+                      of the {bundle.clean.values.length} samples (
                       {bundle.period !== null
                         ? `seasonal period ≈ ${bundle.period}`
                         : `no seasonal period detected, fallback period ${FALLBACK_SEASONAL_PERIOD}`}
+                      ), plus a {value.futureForecasts.length}-step future forecast
+                      beyond the end of the series (
+                      {value.futureRefitOnAllSamples
+                        ? `refit on all ${bundle.clean.values.length} samples`
+                        : "training-origin extension — the full-series refit could not run on all samples"}
                       ).
+                      {value.sesFitted !== null
+                        ? ` SES multi-step forecasts are the constant final level (α ≈ ${formatNumber(value.sesFitted.alpha, 3)}) by definition; the chart therefore also draws the one-step fitted smoothed-level path over the training slice, which is the part of SES that varies.`
+                        : null}
                       {value.zeroActualShift !== null
                         ? ` A zero actual in the training window makes the WASM training MAPE undefined ([ZERO_ACTUAL_VALUE]), so this additive model was fitted on the series shifted by +${formatNumber(value.zeroActualShift)} and the forecasts shifted back (exact for additive models); training MAE/RMSE are shift-invariant and held-out scores below are unaffected.`
                         : null}

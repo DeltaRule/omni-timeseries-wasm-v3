@@ -16,6 +16,8 @@ import { parseDroppedCsv } from "./csv";
 import {
   cleanColumnOptions,
   cleanSeries,
+  forecastTrainCount,
+  futureForecastHorizon,
   runAnalysisBundle,
   runMultiFeatureSelection,
   runFeatureRanking,
@@ -210,6 +212,18 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
       expect(outcome.forecasts.length, model).toBe(outcome.horizon);
       expect(
         outcome.forecasts.every((v) => Number.isFinite(v)),
+        model,
+      ).toBe(true);
+      // Beyond-the-end segment: full-tail horizon (no 48 cap) plus
+      // future steps past the last observed sample, all finite.
+      expect(outcome.horizon, model).toBe(
+        clean.values.length - outcome.trainCount,
+      );
+      expect(outcome.futureForecasts.length, model).toBe(
+        futureForecastHorizon(clean.values.length),
+      );
+      expect(
+        outcome.futureForecasts.every((v) => Number.isFinite(v)),
         model,
       ).toBe(true);
       // Held-out sunspots contain no zero: full MAPE score present.
@@ -665,6 +679,50 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
         ranking.rows.every((row) => Number.isFinite(row.score)),
         `n=${n}`,
       ).toBe(true);
+    }
+  }, 120_000);
+
+  it("uploaded 1000-sample CSV forecasts to the end and beyond; SES fitted level matches WASM (real WASM)", () => {
+    // Ticket regression, end-to-end against the real exports: a
+    // 1000-sample upload used to forecast only 48 of the 200
+    // held-out samples (stopping mid-series) and never past the
+    // last observed sample; SES appeared as a bare straight line.
+    const rows = Array.from({ length: 1000 }, (_, i) => {
+      const value = 100 + i * 0.5 + 15 * Math.sin((2 * Math.PI * i) / 12);
+      return `${1_705_276_800_000 + i * 86_400_000},${value.toFixed(4)}`;
+    });
+    const parsed = parseDroppedCsv(["timestamp_ms,value", ...rows].join("\n"));
+    const clean = cleanSeries(wasm, parsed);
+    expect(clean.values.length).toBe(1000);
+    const trainCount = forecastTrainCount(1000);
+    for (const model of ["ses", "holt", "holt-winters-additive", "seasonal-naive"] as const) {
+      const outcome = runForecastModel(wasm, model, clean.timestamps, clean.values, 12);
+      expect(outcome.trainCount, model).toBe(trainCount);
+      expect(outcome.horizon, model).toBe(1000 - trainCount);
+      expect(outcome.forecasts.length, model).toBe(outcome.horizon);
+      expect(outcome.futureForecasts.length, model).toBe(futureForecastHorizon(1000));
+      expect(outcome.futureRefitOnAllSamples, model).toBe(true);
+      expect(outcome.forecasts.every((v) => Number.isFinite(v)), model).toBe(true);
+      expect(outcome.futureForecasts.every((v) => Number.isFinite(v)), model).toBe(true);
+      if (model === "ses") {
+        // Multi-step SES is the constant level (by definition), but
+        // the one-step fitted path varies and its final level must
+        // agree with the WASM forecast level (both optimise the
+        // same SSE; tolerance is 5% of the training range).
+        expect(new Set(outcome.forecasts).size, model).toBe(1);
+        expect(outcome.sesFitted).not.toBeNull();
+        expect(outcome.sesFitted?.values).toHaveLength(trainCount);
+        expect(outcome.sesFitted?.values[0]).toBe(clean.values[0]);
+        expect(new Set(outcome.sesFitted?.values).size).toBeGreaterThan(1);
+        const train = [...clean.values.slice(0, trainCount)];
+        const range = Math.max(...train) - Math.min(...train);
+        expect(
+          Math.abs((outcome.sesFitted?.level ?? Number.NaN) - (outcome.forecasts[0] as number)),
+          model,
+        ).toBeLessThanOrEqual(0.05 * range);
+      } else {
+        expect(outcome.sesFitted, model).toBeNull();
+      }
     }
   }, 120_000);
 });

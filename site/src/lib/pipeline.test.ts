@@ -13,8 +13,11 @@ import {
   computeMetrics,
   detrendByIndex,
   estimatePeriod,
+  extrapolatedFutureTimestamps,
   featureMaxLagForLength,
   forecastTrainCount,
+  futureForecastHorizon,
+  MAX_FUTURE_FORECAST_STEPS,
   gridStartTimestamps,
   medianGapMs,
   mutualInfoPairVisits,
@@ -24,6 +27,7 @@ import {
   runForecastModel,
   runMultiFeatureSelection,
   selectCleanColumn,
+  sesOneStepFitted,
   upsampleGridEndExclusive,
 } from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
@@ -1436,5 +1440,187 @@ describe("forecast helpers", () => {
     expect(bundle.regularGridZone).toBe("America/New_York");
     expect(bundle.inferredGridResample.status).toBe("ok");
     expect(bundle.inferredGridZone).toBe("America/New_York");
+  });
+
+  it("futureForecastHorizon extends past the end (20% of n, at least 1, capped)", () => {
+    expect(futureForecastHorizon(5)).toBe(1);
+    expect(futureForecastHorizon(20)).toBe(4);
+    expect(futureForecastHorizon(144)).toBe(29);
+    expect(futureForecastHorizon(1000)).toBe(200);
+    expect(futureForecastHorizon(100_000)).toBe(MAX_FUTURE_FORECAST_STEPS);
+  });
+
+  it("extrapolatedFutureTimestamps continues the axis at the median gap", () => {
+    const daily = [0n, 86_400_000n, 172_800_000n];
+    expect(extrapolatedFutureTimestamps(daily, 3)).toEqual([
+      259_200_000n,
+      345_600_000n,
+      432_000_000n,
+    ]);
+    // Irregular axis: gaps 1000/10000/1000 -> median 1000 is the step.
+    expect(extrapolatedFutureTimestamps([0n, 1000n, 11_000n, 12_000n], 2)).toEqual([
+      13_000n,
+      14_000n,
+    ]);
+    // Degenerate axes fall back to a 1ms step; zero future steps -> [].
+    expect(extrapolatedFutureTimestamps([5000n], 2)).toEqual([5001n, 5002n]);
+    expect(extrapolatedFutureTimestamps(daily, 0)).toEqual([]);
+    expect(extrapolatedFutureTimestamps([], 3)).toEqual([]);
+  });
+
+  it("runForecastModel predicts the whole tail to the end of the series and beyond (no 48-step cap)", () => {
+    // Regression: horizon was min(testLength, 48) fitted on the 80%
+    // slice, so a 1000-sample upload forecast only 48 of the 200
+    // held-out samples and stopped mid-series, never past the end.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const seen: { n: number; horizon: number }[] = [];
+    stub.seasonal_naive_forecast_series = (
+      _t: unknown,
+      vals: readonly number[],
+      _p: number,
+      horizon: number,
+    ) => {
+      seen.push({ n: vals.length, horizon });
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 42),
+        1,
+        2,
+        3,
+      ]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 1000 }, (_, i) => BigInt(i * 1000)),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: 1000 }, (_, i) => 100 + i),
+    );
+    const outcome = runForecastModel(wasm, "seasonal-naive", timestamps, values, 12);
+    // Held-out segment covers every one of the 200 tail samples.
+    expect(outcome.trainCount).toBe(800);
+    expect(outcome.horizon).toBe(200);
+    expect(outcome.forecasts).toHaveLength(200);
+    // Training fit asked for held-out + future steps in one call;
+    // the future segment is a refit on all 1000 samples.
+    expect(seen).toEqual([
+      { n: 800, horizon: 400 },
+      { n: 1000, horizon: 200 },
+    ]);
+    expect(outcome.futureForecasts).toHaveLength(futureForecastHorizon(1000));
+    expect(outcome.futureRefitOnAllSamples).toBe(true);
+    expect(outcome.forecasts.every((v) => v === 42)).toBe(true);
+    expect(outcome.futureForecasts.every((v) => v === 42)).toBe(true);
+    // Scoring still matches forecasts against the full tail.
+    expect(outcome.testMetrics?.mae).toBeCloseTo(
+      Array.from({ length: 200 }, (_, i) => Math.abs(900 + i - 42)).reduce(
+        (a, b) => a + b,
+        0,
+      ) / 200,
+      10,
+    );
+  });
+
+  it("runForecastModel falls back to the training-origin tail when the full-series refit cannot run", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.seasonal_naive_forecast_series = (
+      _t: unknown,
+      vals: readonly number[],
+      _p: number,
+      horizon: number,
+    ) => {
+      if (vals.length > 16) {
+        throw new Error("[TOO_MUCH_WORK] too much work for seasonal_naive_forecast_series");
+      }
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 42),
+        1,
+        2,
+        3,
+      ]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 20 }, (_, i) => BigInt(i * 1000)),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: 20 }, (_, i) => 100 + i),
+    );
+    const outcome = runForecastModel(wasm, "seasonal-naive", timestamps, values, 2);
+    expect(outcome.futureRefitOnAllSamples).toBe(false);
+    expect(outcome.futureForecasts).toEqual([42, 42, 42, 42]);
+    expect(outcome.forecasts).toEqual([42, 42, 42, 42]);
+    expect(outcome.testMetrics).not.toBeNull();
+  });
+
+  it("runForecastModel carries the SES one-step fitted path (multi-step stays the constant level)", () => {
+    const { wasm } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 20 }, (_, i) => BigInt(i * 1000)),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: 20 }, (_, i) => 100 + i * 2 + (i % 3) * 5),
+    );
+    const ses = runForecastModel(wasm, "ses", timestamps, values, 2);
+    // Stub horizon forecasts are the constant fill — correct SES
+    // multi-step shape — but the fitted path must vary.
+    expect(ses.forecasts.every((v) => v === ses.forecasts[0])).toBe(true);
+    expect(ses.sesFitted).not.toBeNull();
+    expect(ses.sesFitted?.values).toHaveLength(16); // training slice
+    expect(ses.sesFitted?.values[0]).toBe(values[0]);
+    expect(new Set(ses.sesFitted?.values).size).toBeGreaterThan(1);
+    expect(Number.isFinite(ses.sesFitted?.level ?? Number.NaN)).toBe(true);
+    const holt = runForecastModel(wasm, "holt", timestamps, values, 2);
+    expect(holt.sesFitted).toBeNull();
+  });
+});
+
+describe("sesOneStepFitted", () => {
+  it("matches the hand-computed recursion at alpha = 0.5 for [2, 4, 3]", () => {
+    const fit = sesOneStepFitted([2, 4, 3]);
+    expect(fit.alpha).toBeCloseTo(0.5, 1);
+    expect(fit.values[0]).toBe(2);
+    expect(fit.values[1]).toBeCloseTo(2, 10);
+    expect(fit.values[2]).toBeCloseTo(3, 1);
+    expect(fit.level).toBeCloseTo(3, 1);
+  });
+
+  it("drives alpha to ~1 on a perfect ramp, so fitted lags one step behind", () => {
+    const fit = sesOneStepFitted([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(fit.alpha).toBeGreaterThan(0.95);
+    expect(fit.values[7]).toBeCloseTo(7, 1);
+    expect(fit.level).toBeCloseTo(8, 1);
+  });
+
+  it("fits a constant series as that constant at any alpha", () => {
+    const fit = sesOneStepFitted([7, 7, 7, 7]);
+    expect(fit.values).toEqual([7, 7, 7, 7]);
+    expect(fit.level).toBe(7);
+  });
+
+  it("minimises the same SSE the WASM optimiser minimises", () => {
+    const values = [10, 12, 11, 14, 13, 15, 14, 16, 15, 18];
+    const sseAt = (alpha: number) => {
+      let level = values[0] as number;
+      let total = 0;
+      values.forEach((value, t) => {
+        if (t > 0) total += (value - level) ** 2;
+        level += alpha * (value - level);
+      });
+      return total;
+    };
+    const fit = sesOneStepFitted(values);
+    for (const candidate of [0.1, 0.5, 0.9]) {
+      expect(sseAt(fit.alpha)).toBeLessThanOrEqual(sseAt(candidate) + 1e-9);
+    }
+    // The returned level is the recursion's final state.
+    const last = values[values.length - 1] as number;
+    const fittedLast = fit.values[fit.values.length - 1] as number;
+    expect(fit.level).toBeCloseTo(fittedLast + fit.alpha * (last - fittedLast), 10);
+  });
+
+  it("rejects short and non-finite inputs explicitly", () => {
+    expect(() => sesOneStepFitted([])).toThrow(/at least 2 samples/);
+    expect(() => sesOneStepFitted([5])).toThrow(/at least 2 samples/);
+    expect(() => sesOneStepFitted([5, Number.NaN, 7])).toThrow(/non-finite value at index 1/);
   });
 });
