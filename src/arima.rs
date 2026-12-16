@@ -963,12 +963,7 @@ pub(crate) fn compute_arima_forecast(
     let s_wide = u64::from(seasonal_period);
     let t0_common64 = u64::try_from(p_cap)
         .unwrap_or(u64::MAX)
-        .max(u64::try_from(p_cap).unwrap_or(u64::MAX))
-        .max(
-            u64::try_from(p_cap)
-                .unwrap_or(u64::MAX)
-                .saturating_add(u64::try_from(big_cap).unwrap_or(u64::MAX) * s_wide),
-        );
+        .saturating_add(u64::try_from(big_cap).unwrap_or(u64::MAX) * s_wide);
     let base_spec = make_spec(0, 0, 0, 0)?;
     let (m, _, c_offset) = arima_domain(base_spec, n)?;
     let g = c_offset + k_exog;
