@@ -9,7 +9,8 @@
 use crate::error::SeriesError;
 use crate::forecast::{compute_training_metrics, nelder_mead, validate_forecast_horizon};
 use crate::limits::{
-    MAX_ARIMA_FIT_VISITS, MAX_AUTOCORRELATION_PAIR_VISITS, MAX_DESIGN_ENTRIES, MAX_QR_WORK,
+    MAX_ARIMA_FIT_VISITS, MAX_ARIMA_STAGE_ENTRIES, MAX_AUTOCORRELATION_PAIR_VISITS,
+    MAX_DESIGN_ENTRIES, MAX_QR_WORK,
 };
 use crate::special_functions::{gamma_q, normal_ppf};
 use crate::stats::least_squares_qr;
@@ -462,7 +463,8 @@ fn arima_css_eval(
 
 /// Worst-case CSS objective visits for one fit (see
 /// `MAX_ARIMA_FIT_VISITS`): per evaluation, one differenced-series
-/// pass per lag term per linear parameter plus the inner QR sweep.
+/// pass per lag term per linear parameter plus the inner QR sweep,
+/// plus the once-per-fit differencing/stage/integration work.
 #[allow(
     clippy::too_many_arguments,
     reason = "the work formula mirrors the fit's flat shape counts by design"
@@ -485,7 +487,14 @@ const fn arima_fit_work(spec: ArimaSpec, m: usize, t0: usize, g: usize, horizon:
         + rows * (g as u128 * g as u128 + g as u128 + 1);
     let horizon128 = horizon as u128;
     let predict = horizon128 * ((deg_ar + deg_ma) as u128 + total_lag + 1);
-    starts * evals * per_eval + predict
+    // Once-per-fit setup: differencing the series and each exog column,
+    // aligning one full-length stage per differencing order, integrating
+    // the fitted values back to the raw scale, and (for intervals)
+    // convolving the differencing and AR polynomials. The stages are
+    // also memory-capped separately (`MAX_ARIMA_STAGE_ENTRIES`).
+    let setup =
+        m128 * (total_lag + 1) * (g as u128 + 1) + rows * (total_lag + 1) + total_lag * total_lag;
+    starts * evals * per_eval + predict + setup
 }
 
 /// Domain pre-checks shared by the explicit and search paths, in
@@ -561,6 +570,17 @@ fn fit_arima(
     let dim = spec.dim();
     let lags = differencing_lags(spec);
     let total_lag = spec.total_lag();
+    // Memory guard for the aligned stages (one full-length stage per
+    // differencing order, extended by the horizon during integration):
+    // the work budget bounds its time cost, this bounds the allocation
+    // itself so a caller-controlled differencing order cannot exhaust
+    // WASM memory. Checked before the first stage copy is allocated.
+    let stage_entries = (lags.len() as u128 + 1) * (n as u128 + horizon as u128);
+    checked_work(
+        "arima_forecast_series",
+        stage_entries,
+        MAX_ARIMA_STAGE_ENTRIES,
+    )?;
     let wdiff_y = differenced_values(values, &lags)?;
     let dx = differenced_exog(exog, n, k_exog, &lags)?;
     let objective = |x: &[f64]| -> f64 {

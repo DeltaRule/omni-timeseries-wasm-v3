@@ -9085,6 +9085,102 @@ fn arima_family_rejects_invalid_specs_exog_and_intervals() {
 }
 
 #[test]
+fn arima_differencing_work_and_stage_memory_are_budgeted() {
+    // A caller-controlled differencing order is charged against the
+    // ARIMA work budget (differencing/alignment/integration) and the
+    // aligned-stage allocation cap before any stage is materialised.
+    let n = 30_000_usize;
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 7) as f64).collect();
+    let work = compute_arima_forecast(
+        &timestamps,
+        &values,
+        0,
+        (n - 1) as u32,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.0,
+    );
+    assert!(
+        matches!(
+            work,
+            Err(SeriesError::TooMuchWork {
+                operation: "arima_forecast_series",
+                limit: MAX_ARIMA_FIT_VISITS,
+                ..
+            })
+        ),
+        "expected the differencing work budget to reject d = n - 1, got {work:?}"
+    );
+
+    // Below the work budget the stage-entry memory cap still rejects
+    // an order whose aligned stages would be too large to allocate.
+    let n = 5_000_usize;
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 7) as f64).collect();
+    let stage_entries = 5_000_u128 * 5_001;
+    assert_eq!(
+        compute_arima_forecast(
+            &timestamps,
+            &values,
+            0,
+            (n - 1) as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0,
+        ),
+        Err(SeriesError::TooMuchWork {
+            operation: "arima_forecast_series",
+            work: stage_entries,
+            limit: MAX_ARIMA_STAGE_ENTRIES,
+        })
+    );
+
+    // The same order on a short series still fits and runs.
+    let n = 64_usize;
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 7) as f64 + 1.0).collect();
+    let flat = compute_arima_forecast(
+        &timestamps,
+        &values,
+        0,
+        10,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.0,
+    )
+    .expect("a short high-order differencing fit stays inside both budgets");
+    assert_eq!(flat.len(), 2 + 3 + 2 + 4);
+}
+
+#[test]
 fn arima_family_error_and_interval_branches() {
     let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
     let values = [
