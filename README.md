@@ -510,8 +510,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **449,829 bytes** (SHA-256
-`6442334ef268082de983d6ca11dcb9fb828703f331c1610689961df95ff43d83`; the
+`time_series_wasm_v3_bg.wasm` is **450,310 bytes** (SHA-256
+`06975a4b96a13ed23fc9c73e3d4d216c413b42d098d8ffd165a1612466b8d2e2`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -541,6 +541,9 @@ extrapolated / period-inferred seasonal decomposition),
 the §10.11 expanded features (lag/lead and calendar features,
 fit-on-train scaling/one-hot encoding, selected rolling columns,
 Welch/spectrogram/windowed spectral code),
+the §10.12 forecast-options code (automatic AR-order/period
+selection, damped trend, log/Box-Cox transforms, and internal
+detrend/deseasonalise/scale preprocessing in `src/forecast.rs`),
 its error messages, the stable `[CODE]` error-code prefixes
 (now in `src/error.rs`), the mechanical split of the former
 single-file layout into focused modules (`src/error.rs`,
@@ -738,7 +741,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **449,829 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **450,310 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
