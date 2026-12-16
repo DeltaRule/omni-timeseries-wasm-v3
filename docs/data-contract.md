@@ -405,7 +405,7 @@ the budget still caps the path that replaces it:
 | forecast-options smoother fits (§10.12) | expanded `starts * evaluations_per_start * n * candidates` visits, plus one `horizon` term for a Holt-Winters search's winner forecasts (per-candidate fits generate fitted values only; the explicit-period path is the `candidates = 1` case), plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
 | `seasonal_naive_forecast_options_series` (§10.12) | `candidates * n + horizon` visits (one pipeline/fit visit per observation per candidate, charged for the whole search before the loop, plus one visit per winner forecast step — horizon forecasts are generated only for the winning candidate, never per candidate; the explicit-period path is the `candidates = 1` case) plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
 | `ar_forecast_options_series` (§10.12) | explicit-order path: `observations * parameters^2 + (observations + horizon) * order` plus 301·n estimate visits; search path: sum over candidate orders of the same per-order units, plus 301·n estimate visits (the search retains the winner's fit — its horizon forecasts are generated once after the loop and covered by the per-candidate `horizon * order` terms; no winner refit repeats QR/fitted work) | 40,000,000 (`MAX_QR_WORK`), plus design-entry cap (per candidate on the search path) |
-| `arima_forecast_series` (§10.13) | worst-case CSS objective visits `(starts + polish rounds) * evaluations * (m*(degAR+degMA+1)*(g+1) + rows*(g^2+g+1))` plus horizon prediction visits and once-per-fit setup visits `m*(total_lag+1)*(g+1) + rows*(total_lag+1) + total_lag^2` (differencing, stage alignment, fitted-value integration, interval polynomial), summed over search candidates when searching (`m` differenced observations, `g` profiled linear parameters; §10.13) | 400,000,000 (`MAX_ARIMA_FIT_VISITS`); lag-term visits are cheaper than smoother sample visits, hence the larger cap for the same synchronous-call bound. Aligned-stage entries `(d+D+1)*(n+horizon)` (one full-length stage per differencing stage, not per unit of total lag) are separately capped at 16,000,000 (`MAX_ARIMA_STAGE_ENTRIES`) so the stage allocation itself stays memory-safe |
+| `arima_forecast_series` (§10.13) | worst-case CSS objective visits `((starts + polish rounds) * evaluations + 1) * (m*(degAR+degMA+1)*(g+1) + rows*(g^2+g+1))` (the `+ 1` is the final CSS re-evaluation at the incumbent) plus horizon prediction visits and once-per-fit setup visits `m*(total_lag+1)*(g+1) + rows*(total_lag+1) + total_lag^2` (differencing, stage alignment, fitted-value integration, interval polynomial), summed over search candidates when searching (`m` differenced observations, `g` profiled linear parameters; §10.13) | 400,000,000 (`MAX_ARIMA_FIT_VISITS`); lag-term visits are cheaper than smoother sample visits, hence the larger cap for the same synchronous-call bound. Aligned-stage entries `(d+D+1)*(n+horizon)` (one full-length stage per differencing stage, not per unit of total lag) are separately capped at 16,000,000 (`MAX_ARIMA_STAGE_ENTRIES`) so the stage allocation itself stays memory-safe |
 | `ar_exog_forecast_series` (§10.13) | `observations * parameters^2 + (observations + horizon) * (order + n_exog)` | 40,000,000 (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` |
 | `ar_direct_forecast_series` (§10.13) | sum over steps `h` of `rows_h * parameters^2`, plus `horizon * (order + n_exog)` prediction visits | 40,000,000 (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` per step model |
 | `residual_diagnostics_series` (§10.13) | `n * max_lag` direct ACF pair visits | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`, shared) |
@@ -2465,12 +2465,14 @@ diffuse initialisation, likelihood over all observations) in
 estimator, initialisation, and search — exact parameter parity
 is not claimed; verification is by the per-case tolerances below.
 Work is charged before optimisation as
-`(starts + polish) × evaluations × (m·(degA+degTA+1)·(g+1) +
+`((starts + polish) × evaluations + 1) × (m·(degA+degTA+1)·(g+1) +
 rows·(g²+g+1)) + horizon·(degA+degT+total_lag+1) +
 m·(total_lag+1)·(g+1) + rows·(total_lag+1) + total_lag²`
 visits against `MAX_ARIMA_FIT_VISITS` (400,000,000; §9), summed
-over candidates in a search. The setup terms cover differencing the
-series and each exog column, aligning one full-length stage per
+over candidates in a search; the `+ 1` charges the final CSS
+re-evaluation at the incumbent after the optimiser sweep. The setup
+terms cover differencing the series and each exog column, aligning
+one full-length stage per
 differencing order, integrating fitted values back to the raw
 scale, and (for intervals) convolving the differencing and AR
 polynomials, so a caller-controlled differencing order is inside the
