@@ -38,6 +38,15 @@ const {
   feature_selection_series,
   multi_series_feature_selection_series,
   lag_features_series,
+  lag_lead_features_series,
+  calendar_features_series,
+  scale_matrix_series,
+  one_hot_encode_series,
+  rolling_features_selected_series,
+  rolling_features_window_selected_series,
+  welch_psd_series,
+  spectrogram_series,
+  dominant_windowed_fft_series,
   largest_gap_ms,
   partial_autocorrelation_series,
   placeholder_count_in_window,
@@ -337,6 +346,14 @@ const lagMatrix = lag_features_series(zigTs, zigzag, 2);
 console.log(`lag_features_series(zigzag, 2) = ${lagMatrix}`);
 assert.deepEqual([...lagMatrix], [3, 1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5]);
 
+// §10.11 lag/lead: non-contiguous lag 2 then explicit lead 1
+// (the lead reads x_{t+1} — leakage-prone, never in the default
+// past-only matrix above). Rows t = 2..6, first row [x0, x3].
+const lagLead = lag_lead_features_series(zigTs, zigzag, [2], [1]);
+console.log(`lag_lead_features_series(zigzag, [2], [1]) = ${lagLead}`);
+assert.deepEqual([...lagLead.slice(0, 2)], [1, 4]);
+assert.equal(lagLead.length, 10);
+
 // Lag-2 differences are all +1 on this series.
 const diffs = differenced_series(zigTs, zigzag, 2);
 console.log(`differenced_series(zigzag, 2) = ${diffs}`);
@@ -350,6 +367,26 @@ console.log(`rolling_features_series(zigzag, 2000n) length = ${rollingRows.lengt
 assert.equal(rollingRows.length, 56);
 assert.deepEqual([...rollingRows.slice(0, 7)], [1, 0, 1, 1, 1, 0, 0]);
 
+// §10.11 selected rolling columns: subset/order are caller-chosen;
+// values are the corresponding fixed-export columns.
+const selectedRows = rolling_features_selected_series(zigTs, zigzag, 2000n, "median,mean");
+console.log(`rolling_features_selected_series(zigzag, columns="median,mean") length = ${selectedRows.length}`);
+assert.equal(selectedRows.length, 16);
+assert.deepEqual([...selectedRows.slice(0, 2)], [1, 1]);
+const selectedCountRows = rolling_features_window_selected_series(
+  zigTs, zigzag, "trailing_count", 2, 2, "max,mean",
+);
+console.log(`rolling_features_window_selected_series(zigzag) length = ${selectedCountRows.length}`);
+assert.deepEqual([...selectedCountRows.slice(0, 2)], [3, 2]);
+
+// §10.11 scaling / one-hot, fitted on a separate (training) matrix.
+const scaled = scale_matrix_series([1.0, 10.0, 3.0, 10.0, 5.0, 20.0], [7.0, 30.0], 2, "minmax");
+console.log(`scale_matrix_series(fit, [7, 30], "minmax") = ${scaled}`);
+assert.deepEqual([...scaled], [1.5, 2]);
+const encoded = one_hot_encode_series([0.0, 1.0, 1.0, 1.0, 0.0, 2.0], [1.0, 2.0], 2);
+console.log(`one_hot_encode_series(fit, [1, 2]) = ${encoded}`);
+assert.deepEqual([...encoded], [0, 1, 0, 1]);
+
 // Dominant FFT of the zig-zag: period 2 samples, raw power 64.
 const dominant = dominant_fft_series(zigTs, zigzag);
 console.log(`dominant_fft_series(zigzag) = ${dominant}`);
@@ -357,6 +394,25 @@ assert.equal(dominant[0], 2);
 assert.ok(Math.abs(dominant[1] - 64) < 1e-9, "dominant power");
 assert.equal(dominant[2], 4);
 assert.equal(dominant[3], 0.5);
+
+// §10.11 spectral exports on the ramp 0..7 (boxcar segments of 4,
+// overlap 2): density PSD [0, 4, 1] at frequencies [0, 0.25, 0.5];
+// spectrogram centres 2, 4, 6 in observation units (fs = 1).
+const ramp = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+const welch = welch_psd_series(zigTs, ramp, 1.0, "boxcar", 4, 2, "density", false);
+console.log(`welch_psd_series(ramp, density) = ${welch}`);
+assert.deepEqual([...welch.slice(0, 3)], [0, 0.25, 0.5]);
+assert.ok(Math.abs(welch[4] - 4) < 1e-9, "welch density bin 1");
+const spectrogram = spectrogram_series(zigTs, ramp, 1.0, "boxcar", 4, 2, "density", false);
+console.log(`spectrogram_series(ramp, density) length = ${spectrogram.length}`);
+assert.equal(spectrogram.length, 15);
+assert.deepEqual([...spectrogram.slice(3, 6)], [2, 4, 6]);
+// Windowed dominant bin of the zig-zag (Hann): bin 4, power 9, phase pi.
+const windowedDominant = dominant_windowed_fft_series(zigTs, zigzag, "hann", false);
+console.log(`dominant_windowed_fft_series(zigzag, "hann") = ${windowedDominant}`);
+assert.equal(windowedDominant[2], 4);
+assert.ok(Math.abs(windowedDominant[1] - 9) < 1e-9, "windowed dominant power");
+assert.ok(Math.abs(Math.abs(windowedDominant[4]) - Math.PI) < 1e-9, "windowed dominant phase");
 
 // Selection over the lag matrix against the current values (the
 // leak-free pairing): lag-2 (column 1) wins, ranking encoded as
@@ -412,6 +468,13 @@ const daySine = calendar_sine_series([1705276800000n, 1705320000000n], "day", "U
 console.log(`calendar_sine_series(midnight, noon, "day", "UTC") = ${daySine}`);
 assert.equal(daySine[0], 0);
 assert.equal(daySine[1], 1);
+
+// §10.11 calendar features: 2024-01-15 (Monday) 00:00 / 06:00 UTC.
+const calendarFeatures = calendar_features_series(
+  [1705276800000n, 1705298400000n], "hour,dayofweek", "UTC",
+);
+console.log(`calendar_features_series(midnight, 06:00, "UTC") = ${calendarFeatures}`);
+assert.deepEqual([...calendarFeatures], [0, 0, 6, 0]);
 
 // --- Prediction exports (docs/data-contract.md §10.3) ---
 // Every forecast export returns the flat layout
@@ -608,6 +671,18 @@ assertThrowsCode(
 assertThrowsCode(
   () => rolling_std_window_series(countTs, countVs, "centred", 0, 1),
   "INVALID_ROLLING_COUNT",
+);
+assertThrowsCode(
+  () => lag_lead_features_series(zigTs, zigzag, [1, 1], []),
+  "DUPLICATE_LAG_OFFSET",
+);
+assertThrowsCode(
+  () => calendar_features_series([1705276800000n], "bogus", "UTC"),
+  "UNKNOWN_CALENDAR_FEATURE",
+);
+assertThrowsCode(
+  () => welch_psd_series(zigTs, zigzag, 1.0, "kaiser", 4, 2, "density", false),
+  "UNKNOWN_SPECTRAL_WINDOW",
 );
 assertThrowsCode(() => ewma_series(countTs, countVs, "decay", 0.5, true), "UNKNOWN_EWMA_MODE");
 assertThrowsCode(() => ewma_std_series(countTs, countVs, "alpha", 1.0, true), "INVALID_EWMA_PARAMETER");

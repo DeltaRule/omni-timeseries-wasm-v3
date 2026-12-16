@@ -15,7 +15,12 @@ one-sided/extrapolation/period-inference options)) build on that contract, the f
 (past-only lag features, rolling feature rows, differencing, dominant
 FFT period/power, univariate feature selection, multi-entry feature
 selection ranking every other column against a chosen main column,
-and the calendar-sine candidate series) extend it, and the
+the calendar-sine candidate series, and the §10.11 expanded
+features — non-contiguous lag/lead matrices, zone-local
+calendar/time features, fit-on-train scaling/one-hot encoding,
+caller-selected rolling columns, and Welch/spectrogram/windowed
+spectral exports with pinned PSD scaling, normalised power and
+dominant-bin phase) extend it, and the
 prediction exports (seasonal-naive, simple exponential smoothing,
 Holt linear trend, Holt-Winters additive/multiplicative, and OLS
 AR(p)), and the calendar/frequency exports (deterministic frequency
@@ -77,7 +82,8 @@ SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependen
   sort/dedupe/fill (full unsupported list below and in
   [`docs/api-reference.md`](docs/api-reference.md) §5).
 - No automatic model/lag/order selection, no transforms/scaling
-  inside exports, no prediction intervals, no server/CLI/file-I/O,
+  inside the forecast/statistic exports (explicit fit-on-train
+  matrix scaling is a §10.11 preprocessing opt-in only), no prediction intervals, no server/CLI/file-I/O,
   streaming, or model persistence — model choices stay explicit at
   the call site.
 
@@ -140,7 +146,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-49-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-58-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -190,17 +196,26 @@ the `rlib`.
 | `kpss_test_series` | `fn(&[i64], &[f64], &str, &str, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, regression: string, nlags_mode: string, nlags: number): Float64Array` — `[statistic, p_value, lags, critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]` |
 | `seasonal_decompose_series` | `fn(&[i64], &[f64], u32, &str, bool, &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, model: string, two_sided: boolean, extrapolate_trend: string, zone: string): Float64Array` — `[seasonal (n), trend (m), resid (m)]` (defaults `true`/`"0"`, explicit period) |
 | `lag_features_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` — flat `(n-max_lag) × max_lag` past-only matrix |
+| `lag_lead_features_series` | `fn(&[i64], &[f64], &[u32], &[u32]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lags: number[], leads: number[]): Float64Array` — non-contiguous lags then explicit leakage-prone leads (§10.11) |
 | `differenced_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lag: number): Float64Array` — `x_t - x_{t-lag}` |
 | `rolling_features_series` | `fn(&[i64], &[f64], i64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint): Float64Array` — flat `n × 7` `[mean, std, min, max, median, slope, autocorr_lag1]` |
+| `rolling_features_selected_series` | `fn(&[i64], &[f64], i64, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window_ms: bigint, columns: string): Float64Array` — flat `n × k` caller-ordered column subset (§10.11) |
 | `rolling_mean_window_series` | `fn(&[i64], &[f64], &str, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, kind: string, window: number, min_periods: number): Float64Array` — one mean per emitted count-window anchor (§10.7) |
 | `rolling_std_window_series` | `fn(&[i64], &[f64], &str, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, kind: string, window: number, min_periods: number): Float64Array` — population (`ddof=0`) std per emitted anchor (§10.7) |
 | `rolling_features_window_series` | `fn(&[i64], &[f64], &str, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, kind: string, window: number, min_periods: number): Float64Array` — flat `rows × 7` over emitted anchors (§10.7) |
+| `rolling_features_window_selected_series` | `fn(&[i64], &[f64], &str, u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, kind: string, window: number, min_periods: number, columns: string): Float64Array` — flat `rows × k` selected columns over emitted anchors (§10.11) |
 | `ewma_series` | `fn(&[i64], &[f64], &str, f64, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, mode: string, parameter: number, adjust: boolean): Float64Array` — EWMA mean per observation (§10.7) |
 | `ewma_std_series` | `fn(&[i64], &[f64], &str, f64, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, mode: string, parameter: number, adjust: boolean): Float64Array` — bias-corrected EWMA std per observation (§10.7) |
 | `dominant_fft_series` | `fn(&[i64], &[f64]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values): Float64Array` — `[period_samples, power, bin_index, frequency]` |
+| `dominant_windowed_fft_series` | `fn(&[i64], &[f64], &str, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window: string, normalised: boolean): Float64Array` — `[period, power, bin, frequency, phase, normalised_power]` (§10.11) |
+| `welch_psd_series` | `fn(&[i64], &[f64], f64, &str, u32, u32, &str, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, fs: number, window: string, nperseg: number, noverlap: number, scaling: string, normalised: boolean): Float64Array` — `[frequencies, psd]` (§10.11) |
+| `spectrogram_series` | `fn(&[i64], &[f64], f64, &str, u32, u32, &str, bool) -> Result<Vec<f64>, JsValue>` | `(…, fs, window, nperseg, noverlap, scaling, normalised): Float64Array` — `[frequencies, segment_centres, sxx (freq-major)]` (§10.11) |
+| `scale_matrix_series` | `fn(&[f64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(fit_features, features, n_features: number, method: string): Float64Array` — fit-on-train standard/minmax scaling (§10.11) |
+| `one_hot_encode_series` | `fn(&[f64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(fit_values, values, n_features: number): Float64Array` — dense one-hot vs fit categories (§10.11) |
 | `feature_selection_series` | `fn(&[f64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(features, target, n_features: number, method: string): Float64Array` — `[scores, ranking]` over the row-major matrix |
 | `multi_series_feature_selection_series` | `fn(&[f64], u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(values, n_series: number, target_index: number, method: string): Float64Array` — `[scores, ranking]` of every other entry vs the chosen main entry (ranking as original column indices) |
 | `calendar_sine_series` | `fn(&[i64], &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, period: string, zone: string): Float64Array` — one `sin(pi·f)` per timestamp over its zone-local day/week/month/year |
+| `calendar_features_series` | `fn(&[i64], &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, features: string, zone: string): Float64Array` — flat `n × k` zone-local calendar fields/cyclic encodings (§10.11) |
 | `seasonal_naive_forecast_series` | `fn(&[i64], &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `simple_exponential_smoothing_forecast_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `holt_forecast_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
@@ -320,6 +335,26 @@ Contract of the placeholder exports (the data-contract exports implement
   timestamp over its zone-local day/week (Monday-start)/month/year
   (`0` at each period start, `1` mid-period, back toward `0` at the
   end; DST periods at true epoch length).
+  The §10.11 expanded features (contract §10.11) add, as explicit
+  opt-ins only: `lag_lead_features_series` (caller-chosen
+  non-contiguous lags plus clearly labelled, leakage-prone leads —
+  never in the default past-only matrix);
+  `calendar_features_series` (zone-local
+  hour/minute/second/day/month/year/dayofweek/quarter/weekend
+  fields and integer-field cyclic sin/cos encodings);
+  `scale_matrix_series` / `one_hot_encode_series` (scikit-learn
+  standard/min-max scaling and dense one-hot encoding, both fitted
+  only on the separate fit/training matrix passed per call — see
+  the fit-on-train leakage rule there);
+  `rolling_features_selected_series` /
+  `rolling_features_window_selected_series` (caller-ordered subsets
+  of the seven documented rolling columns over the trailing-time
+  and §10.7 count windows); and the spectral exports
+  `welch_psd_series` / `spectrogram_series` /
+  `dominant_windowed_fft_series` (SciPy-reference Welch PSD and
+  spectrogram with six periodic windows and the pinned
+  density-vs-spectrum PSD scaling of contract §10.11, a normalised
+  power option, and dominant-bin phase).
   The super-linear feature exports are bounded (see "Input-size
   limits and complexity" below): the FFT is a Bluestein `O(n log n)`
   transform above 1,024 samples (`n <= 1,000,000`), rolling
@@ -387,7 +422,8 @@ Contract of the placeholder exports (the data-contract exports implement
   `ResampledSeries`, `DescriptiveStats`, `AdfRegression`, `AdfResult`,
   `KpssResult`, `SeasonalModel`, `SeasonalDecomposition`, `SelectionMethod`,
   `FeatureSelection`, `MultiFeatureSelection`, `CalendarPeriod`,
-  `DominantFft`, `ForecastResult`,
+  `CalendarFeature`, `RollingFeatureColumn`, `ScalerMethod`,
+  `SpectralWindow`, `SpectralScaling`, `DominantFft`, `ForecastResult`,
   `HoltWintersInitialState`, `Mt19937`, `Zone`, `GridPattern`, option parsing) are private
   and never appear in the generated `.d.ts`; callers only see flat
   inputs and `Result`.
@@ -455,8 +491,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **344,122 bytes** (SHA-256
-`0867b30b0b879bff4b30da8f93dc71765805f17259392e8ca8f6b184c33ebf27`; the
+`time_series_wasm_v3_bg.wasm` is **385,732 bytes** (SHA-256
+`7f6f5bd0dd5e895588e31f6b8254a17859a2584a7dab8b227997c46cfd056a27`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -483,6 +519,9 @@ PACF regressions),
 the §10.9 options (ADF autolag search with the full inverse-diagonal
 QR, exogenous regressors, the KPSS test, and the one-sided /
 extrapolated / period-inferred seasonal decomposition),
+the §10.11 expanded features (lag/lead and calendar features,
+fit-on-train scaling/one-hot encoding, selected rolling columns,
+Welch/spectrogram/windowed spectral code),
 its error messages, the stable `[CODE]` error-code prefixes
 (now in `src/error.rs`), the mechanical split of the former
 single-file layout into focused modules (`src/error.rs`,
@@ -523,7 +562,8 @@ the export — split or downsample the series upstream and retry.
 
 | Export | Complexity | Limit |
 | --- | --- | --- |
-| `dominant_fft_series` | `O(n log n)` Bluestein FFT above 1,024 samples (direct DFT at/below) | `n <= 1,000,000` (`MAX_FFT_POINTS`) |
+| `dominant_fft_series` / `dominant_windowed_fft_series` | `O(n log n)` Bluestein FFT above 1,024 samples (direct DFT at/below) | `n <= 1,000,000` (`MAX_FFT_POINTS`) |
+| `welch_psd_series` / `spectrogram_series` | direct segment DFTs `O(segments · nperseg · bins)` | visits `<= 40,000,000` (`MAX_SPECTRAL_VISITS`); spectrogram total entries (frequencies + centres + `sxx`) `<= 1,000,000` (`MAX_FEATURE_ENTRIES`) |
 | `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` / `rolling_*_window_series` | `O(sum of window sizes)` | total (emitted, for count windows) window samples `<= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`, shared) |
 | `ewma_std_series` | `O(n)` West incremental recurrence | `n * (n + 1) <= 16,000,000` (`MAX_EWMA_STD_VISITS`, retained admission ceiling) |
 | `autocorrelation_series` / `partial_autocorrelation_series` | `O(n * lag)` direct autocovariances, `O(n log n)` FFT above the visit budget; PACF adds Levinson-Durbin `O(lag^2)` (`"ywadjusted"`/`"ld"`) or per-lag QR regressions (`"ols"`, §10.8) | direct pair visits `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, FFT path for `n <= 1,000,000`); Levinson visits `<= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`); OLS total QR work `<= 40,000,000` (`MAX_QR_WORK`) |
@@ -678,7 +718,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **344,122 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **385,732 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -835,7 +875,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 49 exports — over 20,000 calls asserting `Ok` with
+all 58 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -996,18 +1036,23 @@ Everything in this list is unsupported by every export (full list:
   opt-in §10.5 exports — every strict export still rejects
   unsorted/duplicated input and takes one series per call, and
   merge/alignment never fill a missing sample.
-- No Welch/windowed FFT variants; no Phillips-Perron test
+- No Phillips-Perron test
   (researched follow-on — `arch` would need pinning + verification
   first; see contract §10.9). The other library options are fixed
   to documented values except where exposed explicitly (§§10.8–
   10.9: moments/ACF/PACF variants, ADF autolag/exog, KPSS,
-  one-sided/extrapolated/inferred-period seasonal decomposition).
-- No lead/calendar/scaled features, no custom rolling-statistic
-  sets, no univariate methods beyond
+  one-sided/extrapolated/inferred-period seasonal decomposition;
+  §10.11: spectral windows/scaling, rolling-column subsets).
+  Spectrally there is no `nfft` padding/detrend menu and no window
+  beyond the six documented periodic windows.
+- No univariate methods beyond
   pearson/spearman/f_regression/mutual_info, no discrete-data MI.
+  (Lead/calendar/scaled features and custom rolling-statistic sets
+  exist only as the explicit §10.11 opt-ins, never in the defaults.)
 - No automatic period/order/model selection (the ADF `autolag`
   search is the one explicit, lag-returning exception, §10.9), no
-  damped trend, Box-Cox or other transforms, no internal scaling,
+  damped trend, Box-Cox or other transforms, no scaling inside
+  forecast exports (the §10.11 matrix scaler is caller preprocessing),
   no SARIMA/state-space/VAR/ETS selection, no MA/ARMA terms (AR is
   conditional-OLS AR(p) only; exogenous regressors exist only in
   the ADF test).

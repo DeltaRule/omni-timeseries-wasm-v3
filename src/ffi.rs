@@ -1,18 +1,22 @@
-//! The `#[wasm_bindgen]` boundary: 49 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 58 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
 use wasm_bindgen::prelude::*;
 
 use crate::calendar::{
-    compute_business_day_grid, compute_calendar_sine, compute_epoch_ms_to_iso_timestamp,
-    compute_has_regular_grid, compute_infer_frequency, compute_iso_timestamp_to_epoch_ms,
-    compute_resample_onto_inferred_grid, compute_zoned_timestamp_to_epoch_ms,
+    compute_business_day_grid, compute_calendar_features, compute_calendar_sine,
+    compute_epoch_ms_to_iso_timestamp, compute_has_regular_grid, compute_infer_frequency,
+    compute_iso_timestamp_to_epoch_ms, compute_resample_onto_inferred_grid,
+    compute_zoned_timestamp_to_epoch_ms,
 };
 use crate::error::{to_js_value, SeriesError};
 use crate::features::{
-    compute_differenced, compute_dominant_fft, compute_feature_selection, compute_lag_features,
-    compute_multi_feature_selection, compute_rolling_features,
+    compute_differenced, compute_dominant_fft, compute_dominant_windowed_fft,
+    compute_feature_selection, compute_lag_features, compute_lag_lead_features,
+    compute_multi_feature_selection, compute_one_hot_encode, compute_rolling_features,
+    compute_rolling_features_selected, compute_scale_matrix, compute_spectrogram,
+    compute_welch_psd,
 };
 use crate::forecast::{
     compute_ar_forecast, compute_holt_forecast, compute_holt_winters_forecast,
@@ -28,7 +32,8 @@ use crate::resampling::{
     compute_summary, compute_upsample_linear, count_in_window,
 };
 use crate::rolling::{
-    compute_ewma, compute_ewma_std, compute_rolling_features_window, compute_rolling_mean_window,
+    compute_ewma, compute_ewma_std, compute_rolling_features_window,
+    compute_rolling_features_window_selected, compute_rolling_mean_window,
     compute_rolling_std_window,
 };
 use crate::stats::{
@@ -807,6 +812,39 @@ pub fn lag_features_series(
     compute_lag_features(timestamps_ms, values, max_lag).map_err(to_js_value)
 }
 
+/// Lag/lead feature matrix with non-contiguous offsets (§10.11).
+///
+/// JS inputs: series as above, `lags: Uint32Array | number[]` (past
+/// offsets, at least 1 each) and `leads: Uint32Array | number[]`
+/// (future offsets, at least 1 each), either of which may be empty
+/// but not both. Columns are the caller's lags in order, then the
+/// caller's leads in order: row for target `t` is
+/// `[x_{t-lag} for lag in lags] ++ [x_{t+lead} for lead in leads]`,
+/// rows `t = max_lag..n-max_lead` (observation offsets). **Lead
+/// columns read samples after the target and are leakage-prone by
+/// construction** — they exist only in this explicit export, never
+/// in the default past-only `lag_features_series` (see
+/// `docs/data-contract.md` §10.11); pair lead rows only with targets
+/// strictly after every referenced lead, or for reconstruction /
+/// multi-horizon labelling where the future is the label side.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, an empty lag+lead selection, a zero or
+/// duplicated lag/lead, a selection leaving no complete row, or a
+/// feature matrix over the entry cap (`TooManyFeatures`). It never
+/// panics.
+#[wasm_bindgen]
+pub fn lag_lead_features_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    lags: &[u32],
+    leads: &[u32],
+) -> Result<Vec<f64>, JsValue> {
+    compute_lag_lead_features(timestamps_ms, values, lags, leads).map_err(to_js_value)
+}
+
 /// Lagged first differences, `x_t - x_{t-lag}` for `t = lag..n-1`.
 ///
 /// JS inputs: series as above plus `lag: number` (>= 1, `< n`).
@@ -861,6 +899,35 @@ pub fn rolling_features_series(
     window_ms: i64,
 ) -> Result<Vec<f64>, JsValue> {
     compute_rolling_features(timestamps_ms, values, window_ms).map_err(to_js_value)
+}
+
+/// Rolling feature rows over the trailing `(t-window_ms, t]` window
+/// with a caller-chosen column subset/order (§10.11).
+///
+/// JS inputs as `rolling_features_series`, plus `columns: string`
+/// (trimmed, case-sensitive: a comma-separated list drawn from
+/// `"mean"`, `"std"`, `"min"`, `"max"`, `"median"`, `"slope"`,
+/// `"autocorr_lag1"` — at least one, no repeats; output columns
+/// follow the caller's order). Each value is the corresponding
+/// `rolling_features_series` column for the same window. Work
+/// budget: total window samples over 16,000,000 is `TooMuchWork`,
+/// checked before any window is evaluated.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, a non-positive window, an unknown/duplicate/
+/// empty column list, a non-finite window statistic, or over-budget
+/// work. It never panics.
+#[wasm_bindgen]
+pub fn rolling_features_selected_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    window_ms: i64,
+    columns: &str,
+) -> Result<Vec<f64>, JsValue> {
+    compute_rolling_features_selected(timestamps_ms, values, window_ms, columns)
+        .map_err(to_js_value)
 }
 
 /// Count-based rolling mean over observation windows (§10.7).
@@ -963,6 +1030,43 @@ pub fn rolling_features_window_series(
 ) -> Result<Vec<f64>, JsValue> {
     compute_rolling_features_window(timestamps_ms, values, kind, window, min_periods)
         .map_err(to_js_value)
+}
+
+/// Rolling feature rows over count windows with a caller-chosen
+/// column subset/order (§10.11, composing with §10.7).
+///
+/// JS inputs as `rolling_features_window_series`, plus `columns:
+/// string` (the `rolling_features_selected_series` list; output
+/// columns follow the caller's order over the emitted anchors).
+/// `rolling_features_window_series` is this export with all seven
+/// columns in canonical order. EWMA defines no finite window slice,
+/// so there is no exponentially-weighted selected variant.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, an unknown kind, a `window`/`min_periods`
+/// outside its domain, an unknown/duplicate/empty column list, too
+/// few samples, a feature matrix over the entry cap, a non-finite
+/// window statistic, or over-budget work. It never panics.
+#[wasm_bindgen]
+pub fn rolling_features_window_selected_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    kind: &str,
+    window: u32,
+    min_periods: u32,
+    columns: &str,
+) -> Result<Vec<f64>, JsValue> {
+    compute_rolling_features_window_selected(
+        timestamps_ms,
+        values,
+        kind,
+        window,
+        min_periods,
+        columns,
+    )
+    .map_err(to_js_value)
 }
 
 /// Exponentially-weighted moving average, one output per
@@ -1069,6 +1173,138 @@ pub fn dominant_fft_series(timestamps_ms: &[i64], values: &[f64]) -> Result<Vec<
     ])
 }
 
+/// Dominant bin of the windowed periodogram, with phase and
+/// normalised power (§10.11).
+///
+/// JS inputs: series as above (at least two samples, non-constant),
+/// `window: string` (trimmed, case-sensitive: `"boxcar"`, `"hann"`,
+/// `"hamming"`, `"blackman"`, `"bartlett"` or `"flattop"` — the
+/// periodic `SciPy` `get_window` definitions) and `normalised:
+/// boolean`. The centred series is tapered by the window and its
+/// raw (unnormalised) periodogram bins `1..=floor(n/2)` searched
+/// exactly as `dominant_fft_series` (ties to the smallest bin).
+/// Returns `[period_samples, power, bin_index, frequency, phase,
+/// normalised_power]`: `phase` is `arg(X_k)` in `(-π, π]` at the
+/// dominant bin, `normalised_power` is its share of the summed
+/// non-DC power, and `power` is the raw power — or the normalised
+/// share when `normalised` is `true`. Periods count observations.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series with fewer than two samples, an unknown
+/// window, a constant series (or zero windowed power), inputs over
+/// the 1,000,000-sample cap, or a non-finite power. It never panics.
+#[wasm_bindgen]
+pub fn dominant_windowed_fft_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    window: &str,
+    normalised: bool,
+) -> Result<Vec<f64>, JsValue> {
+    compute_dominant_windowed_fft(timestamps_ms, values, window, normalised).map_err(to_js_value)
+}
+
+/// Welch power spectral density (§10.11; `SciPy` `signal.welch`).
+///
+/// JS inputs: series as above, `fs: number` (sampling frequency,
+/// finite and positive; pass `1` for cycles per observation —
+/// timestamps are validated, their spacing never converts),
+/// `window: string` (the `dominant_windowed_fft_series` set),
+/// `nperseg: number` (segment length, at least 2 and at most the
+/// observation count), `noverlap: number` (less than `nperseg`),
+/// `scaling: string` (`"density"` — `|DFT|²/(fs·Σw²)`, power per
+/// unit frequency, `SciPy`'s default — or `"spectrum"` —
+/// `|DFT|²/(Σw)²`; the convention is pinned in
+/// `docs/data-contract.md` §10.11 and never inferred), and
+/// `normalised: boolean` (divide by the summed one-sided power so
+/// the bins sum to `1`). Segments are constant-detrended, windowed,
+/// and averaged (`nfft = nperseg`). Returns the flat concatenation
+/// `[frequencies (nperseg/2+1), psd (nperseg/2+1)]`. Direct-DFT
+/// work over 40,000,000 visits is `TooMuchWork`, checked before any
+/// segment runs.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, `fs`, window or scaling, a segment shape
+/// outside its domain, a zero-power series under `normalised`, a
+/// non-finite result, or over-budget work. It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "wasm-bindgen boundary signature: the documented flat spectral options (fs/window/segment/scaling/normalised); grouping them would change the generated JS call shape"
+)]
+#[wasm_bindgen]
+pub fn welch_psd_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    fs: f64,
+    window: &str,
+    nperseg: u32,
+    noverlap: u32,
+    scaling: &str,
+    normalised: bool,
+) -> Result<Vec<f64>, JsValue> {
+    compute_welch_psd(
+        timestamps_ms,
+        values,
+        fs,
+        window,
+        nperseg,
+        noverlap,
+        scaling,
+        normalised,
+    )
+    .map_err(to_js_value)
+}
+
+/// Spectrogram (§10.11; `SciPy` `signal.spectrogram`).
+///
+/// JS inputs as `welch_psd_series` (same pinned `density` /
+/// `spectrum` scaling, windows, segment rules and work budget; no
+/// averaging across segments, and `normalised` normalises each
+/// segment separately). Returns the flat concatenation
+/// `[frequencies (bins), segment_centres (segments), sxx
+/// (bins × segments)]` with `sxx` in `SciPy`'s freq-major order and
+/// segment centre `(start + nperseg/2)/fs` (`SciPy`'s `t` grid).
+/// Total output entries (frequencies + centres + `sxx`) over the
+/// 1,000,000-entry feature cap are `TooManyFeatures`, checked
+/// before allocating.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, `fs`, window or scaling, a segment shape
+/// outside its domain, a zero-power segment under `normalised`, a
+/// non-finite result, or over-budget work/output. It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "wasm-bindgen boundary signature: the documented flat spectral options (fs/window/segment/scaling/normalised); grouping them would change the generated JS call shape"
+)]
+#[wasm_bindgen]
+pub fn spectrogram_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    fs: f64,
+    window: &str,
+    nperseg: u32,
+    noverlap: u32,
+    scaling: &str,
+    normalised: bool,
+) -> Result<Vec<f64>, JsValue> {
+    compute_spectrogram(
+        timestamps_ms,
+        values,
+        fs,
+        window,
+        nperseg,
+        noverlap,
+        scaling,
+        normalised,
+    )
+    .map_err(to_js_value)
+}
+
 /// Univariate feature-selection scores and ranking over a flat
 /// row-major feature matrix.
 ///
@@ -1114,6 +1350,71 @@ pub fn feature_selection_series(
         output.push(value);
     }
     Ok(output)
+}
+
+/// Scale a flat row-major feature matrix with parameters fitted on
+/// a separate fit matrix (§10.11; scikit-learn `StandardScaler` /
+/// `MinMaxScaler` defaults).
+///
+/// JS inputs: `fit_features: Float64Array | number[]` (the flat
+/// row-major `fit_rows × n_features` matrix the scaler is fitted
+/// on), `features: Float64Array | number[]` (the flat row-major
+/// `rows × n_features` matrix to transform), `n_features: number`,
+/// and `method: string` (trimmed, case-sensitive: `"standard"` —
+/// `(x-mean)/scale` with population std, zero-variance columns
+/// scaled by `1` — or `"minmax"` — `(x-min)/(max-min)` into the fit
+/// range's `[0, 1]`, zero-range columns scaled by `1`, values
+/// outside the fit range extrapolating linearly, never clipped).
+/// Returns the transformed matrix, same shape as `features`.
+/// **Fit-on-train rule:** pass the *training slice only* as
+/// `fit_features` — fitting on the full matrix leaks the held-out
+/// tail's mean/range into every row (see
+/// `docs/data-contract.md` §10.11); the parameters are not returned,
+/// so re-pass the same fit matrix to transform further slices.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an empty or shape-mismatched fit/transform matrix, non-finite
+/// entries, an unknown method, a non-finite transformed value, or
+/// an output over the entry cap. It never panics.
+#[wasm_bindgen]
+pub fn scale_matrix_series(
+    fit_features: &[f64],
+    features: &[f64],
+    n_features: u32,
+    method: &str,
+) -> Result<Vec<f64>, JsValue> {
+    compute_scale_matrix(fit_features, features, n_features, method).map_err(to_js_value)
+}
+
+/// One-hot encode a flat row-major matrix against a separate fit
+/// matrix's categories (§10.11; scikit-learn `OneHotEncoder`,
+/// `handle_unknown="error"`, dense).
+///
+/// JS inputs: `fit_values` / `values` as the two row-major
+/// `× n_features` matrices of `scale_matrix_series`. Per column the
+/// categories are the fit column's distinct values ascending
+/// (`-0.0`/`0.0` are the single zero category, as in scikit-learn);
+/// the output is flat row-major `rows × Σcategories` with one `1`
+/// per input column and `0` elsewhere. A value absent from its column's
+/// fit categories is an `UNKNOWN_CATEGORY` error — never an
+/// all-zero row — so fit on the training slice only when the
+/// encoding feeds a train/test split.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an empty or shape-mismatched fit/transform matrix, non-finite
+/// entries, an unseen category, or an output over the entry cap.
+/// It never panics.
+#[wasm_bindgen]
+pub fn one_hot_encode_series(
+    fit_values: &[f64],
+    values: &[f64],
+    n_features: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_one_hot_encode(fit_values, values, n_features).map_err(to_js_value)
 }
 
 /// Multi-entry feature-selection scores and ranking over a flat
@@ -1490,6 +1791,43 @@ pub fn calendar_sine_series(
     zone: &str,
 ) -> Result<Vec<f64>, JsValue> {
     compute_calendar_sine(timestamps_ms, period, zone).map_err(to_js_value)
+}
+
+/// Calendar/time features of each timestamp in an explicit zone
+/// (§10.11).
+///
+/// JS inputs: `timestamps_ms: BigInt64Array | bigint[]`,
+/// `features: string` (trimmed, case-sensitive: a comma-separated
+/// list drawn from `"hour"`, `"minute"`, `"second"`,
+/// `"millisecond"`, `"day"`, `"month"`, `"year"`, `"dayofyear"`,
+/// `"dayofweek"` (Monday = 0), `"quarter"`, `"weekend"`, and the
+/// cyclic `"hour_sin"`/`"hour_cos"`, `"dayofweek_sin"` /
+/// `"dayofweek_cos"`, `"month_sin"`/`"month_cos"`,
+/// `"dayofyear_sin"`/`"dayofyear_cos"` encodings — at least one, no
+/// repeats), and `zone: string` (the §10.4 supported set; always
+/// consulted — every field is zone-local, DST-aware). Returns the
+/// flat row-major `n × features` matrix, one row per timestamp,
+/// in caller order (`n × features` entries capped at the
+/// 1,000,000-entry feature cap, checked before allocating).
+/// Cyclic encodings use the integer field values
+/// (sub-unit remainders are not interpolated; see
+/// `docs/data-contract.md` §10.11). One-hot encoding a categorical
+/// column (e.g. `dayofweek`) composes via `one_hot_encode_series`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an empty/duplicate/unsorted axis, an unknown zone, an
+/// unknown/duplicate/empty feature list, an output over the entry
+/// cap, or a year outside a DST zone's supported era. It never
+/// panics.
+#[wasm_bindgen]
+pub fn calendar_features_series(
+    timestamps_ms: &[i64],
+    features: &str,
+    zone: &str,
+) -> Result<Vec<f64>, JsValue> {
+    compute_calendar_features(timestamps_ms, features, zone).map_err(to_js_value)
 }
 
 /// Resample onto the lattice inferred from the axis itself.

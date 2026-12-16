@@ -410,6 +410,167 @@ pub(crate) fn parse_confint_alpha(alpha: f64) -> Result<Option<f64>, SeriesError
     }
 }
 
+/// Rolling-feature statistic selectable through the §10.11
+/// comma-separated column list (`rolling_features_selected_series` /
+/// `rolling_features_window_selected_series`). The spellings are the
+/// §10.2 column names exactly; the fixed seven-column exports keep
+/// the canonical order `[mean, std, min, max, median, slope,
+/// autocorr_lag1]` and are this enum in that order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RollingFeatureColumn {
+    /// `"mean"`: per-window mean (`mean_from_sum` over the raw sum).
+    Mean,
+    /// `"std"`: population (`ddof=0`) standard deviation.
+    Std,
+    /// `"min"`: per-window minimum.
+    Min,
+    /// `"max"`: per-window maximum.
+    Max,
+    /// `"median"`: middle value (mean of the two middles when even).
+    Median,
+    /// `"slope"`: OLS slope of value on timestamp-ms.
+    Slope,
+    /// `"autocorr_lag1"`: window lag-1 autocorrelation.
+    AutocorrLag1,
+}
+
+/// Parse one rolling-feature column token (exact, case-sensitive; the
+/// caller has already trimmed it).
+fn parse_rolling_feature_column(token: &str) -> Result<RollingFeatureColumn, SeriesError> {
+    match token {
+        "mean" => Ok(RollingFeatureColumn::Mean),
+        "std" => Ok(RollingFeatureColumn::Std),
+        "min" => Ok(RollingFeatureColumn::Min),
+        "max" => Ok(RollingFeatureColumn::Max),
+        "median" => Ok(RollingFeatureColumn::Median),
+        "slope" => Ok(RollingFeatureColumn::Slope),
+        "autocorr_lag1" => Ok(RollingFeatureColumn::AutocorrLag1),
+        other => Err(SeriesError::UnknownRollingFeature(other.to_owned())),
+    }
+}
+
+/// The fixed seven rolling-feature columns in canonical order (the
+/// pre-§10.11 exports); the selected exports delegate to the same
+/// per-window computation with a caller-chosen subset/order.
+pub(crate) const ALL_ROLLING_FEATURE_COLUMNS: [RollingFeatureColumn; 7] = [
+    RollingFeatureColumn::Mean,
+    RollingFeatureColumn::Std,
+    RollingFeatureColumn::Min,
+    RollingFeatureColumn::Max,
+    RollingFeatureColumn::Median,
+    RollingFeatureColumn::Slope,
+    RollingFeatureColumn::AutocorrLag1,
+];
+
+/// Parse a comma-separated rolling-feature column list (§10.11):
+/// tokens are trimmed and case-sensitive, the list must hold at least
+/// one column (`EmptyFeatureSelection` for an all-whitespace/empty
+/// string), every token must be a documented column (`UnknownRollingFeature`,
+/// including an empty token from a leading/trailing/doubled comma),
+/// and no column may repeat (`DuplicateFeatureName`). Output order is
+/// the caller's order.
+pub(crate) fn parse_rolling_feature_columns(
+    columns: &str,
+) -> Result<Vec<RollingFeatureColumn>, SeriesError> {
+    if columns.trim().is_empty() {
+        return Err(SeriesError::EmptyFeatureSelection);
+    }
+    let mut selected: Vec<RollingFeatureColumn> = Vec::new();
+    for token in columns.split(',') {
+        let token = token.trim();
+        let column = parse_rolling_feature_column(token)?;
+        if selected.contains(&column) {
+            return Err(SeriesError::DuplicateFeatureName(token.to_owned()));
+        }
+        selected.push(column);
+    }
+    Ok(selected)
+}
+
+/// Matrix scaler selectable through the `&str` method argument
+/// (`scale_matrix_series`; scikit-learn `StandardScaler` /
+/// `MinMaxScaler` with their defaults: `with_mean`/`with_std` on,
+/// population variance, `feature_range=(0, 1)`, `clip=False`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScalerMethod {
+    /// `"standard"`: `(x - mean_fit) / scale_fit` per column.
+    Standard,
+    /// `"minmax"`: `(x - min_fit) / (max_fit - min_fit)` per column
+    /// (range-scaled to `[0, 1]` on the fit slice; values outside the
+    /// fit range extrapolate outside `[0, 1]` — `clip=False`).
+    MinMax,
+}
+
+/// Parse the matrix-scaler method argument (trimmed, case-sensitive,
+/// no empty-string default).
+pub(crate) fn parse_scaler_method(method: &str) -> Result<ScalerMethod, SeriesError> {
+    match method.trim() {
+        "standard" => Ok(ScalerMethod::Standard),
+        "minmax" => Ok(ScalerMethod::MinMax),
+        other => Err(SeriesError::UnknownScaler(other.to_owned())),
+    }
+}
+
+/// Spectral window function (`&str` at the boundary; the periodic
+/// `SciPy` `get_window(name, M, fftbins=True)` definitions — see
+/// `docs/data-contract.md` §10.11 for the pinned subset/formulas).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpectralWindow {
+    /// `"boxcar"`: all ones (`SciPy` rectangular window).
+    Boxcar,
+    /// `"hann"`: `0.5 - 0.5·cos(2πn/M)`.
+    Hann,
+    /// `"hamming"`: `0.54 - 0.46·cos(2πn/M)`.
+    Hamming,
+    /// `"blackman"`: `0.42 - 0.5·cos(2πn/M) + 0.08·cos(4πn/M)`.
+    Blackman,
+    /// `"bartlett"`: periodic triangular, `1 - |(n - M/2)/(M/2)|`.
+    Bartlett,
+    /// `"flattop"`: the five-term `SciPy` flattop cosine sum.
+    Flattop,
+}
+
+/// Parse the spectral window argument (trimmed, case-sensitive, no
+/// empty-string default). The remaining `SciPy` windows (`triang`,
+/// `parzen`, `bohman`, `blackmanharris`, `nuttall`, `barthann`,
+/// `kaiser`, `gaussian`, `chebwin`, `tukey`, …) are deliberately not
+/// exposed (§10.11): the documented six are the crate's window set.
+pub(crate) fn parse_spectral_window(window: &str) -> Result<SpectralWindow, SeriesError> {
+    match window.trim() {
+        "boxcar" => Ok(SpectralWindow::Boxcar),
+        "hann" => Ok(SpectralWindow::Hann),
+        "hamming" => Ok(SpectralWindow::Hamming),
+        "blackman" => Ok(SpectralWindow::Blackman),
+        "bartlett" => Ok(SpectralWindow::Bartlett),
+        "flattop" => Ok(SpectralWindow::Flattop),
+        other => Err(SeriesError::UnknownSpectralWindow(other.to_owned())),
+    }
+}
+
+/// Spectral scaling (`&str` at the boundary; `SciPy` `signal.welch` /
+/// `signal.spectrogram` `scaling=` spellings, pinned in §10.11):
+/// `"density"` divides by `fs · Σw²` (power per unit frequency) and
+/// `"spectrum"` divides by `(Σw)²` (the windowed DFT magnitude
+/// squared, normalised for a perfectly coherent sinusoid); neither
+/// ever evaluates the other by renaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpectralScaling {
+    /// `"density"`: `P = |DFT|² / (fs · Σw²)`, one-sided doubled.
+    Density,
+    /// `"spectrum"`: `P = |DFT|² / (Σw)²`, one-sided doubled.
+    Spectrum,
+}
+
+/// Parse the spectral scaling argument (trimmed, case-sensitive, no
+/// empty-string default).
+pub(crate) fn parse_spectral_scaling(scaling: &str) -> Result<SpectralScaling, SeriesError> {
+    match scaling.trim() {
+        "density" => Ok(SpectralScaling::Density),
+        "spectrum" => Ok(SpectralScaling::Spectrum),
+        other => Err(SeriesError::UnknownSpectralScaling(other.to_owned())),
+    }
+}
+
 /// Require a non-empty, strictly increasing timestamp axis.
 ///
 /// Duplicates and decreases are distinct errors so callers can tell a

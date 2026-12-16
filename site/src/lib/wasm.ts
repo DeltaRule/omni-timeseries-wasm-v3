@@ -105,6 +105,68 @@ export interface TimeSeriesWasm {
     values: Values,
     maxLag: number,
   ): Float64Array;
+  lag_lead_features_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    lags: readonly number[],
+    leads: readonly number[],
+  ): Float64Array;
+  calendar_features_series(
+    timestampsMs: Timestamps,
+    features: string,
+    zone: string,
+  ): Float64Array;
+  scale_matrix_series(
+    fitFeatures: Values,
+    features: Values,
+    nFeatures: number,
+    method: string,
+  ): Float64Array;
+  one_hot_encode_series(
+    fitValues: Values,
+    values: Values,
+    nFeatures: number,
+  ): Float64Array;
+  rolling_features_selected_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    windowMs: bigint,
+    columns: string,
+  ): Float64Array;
+  rolling_features_window_selected_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    kind: string,
+    window: number,
+    minPeriods: number,
+    columns: string,
+  ): Float64Array;
+  welch_psd_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    fs: number,
+    window: string,
+    nperseg: number,
+    noverlap: number,
+    scaling: string,
+    normalised: boolean,
+  ): Float64Array;
+  spectrogram_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    fs: number,
+    window: string,
+    nperseg: number,
+    noverlap: number,
+    scaling: string,
+    normalised: boolean,
+  ): Float64Array;
+  dominant_windowed_fft_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    window: string,
+    normalised: boolean,
+  ): Float64Array;
   differenced_series(
     timestampsMs: Timestamps,
     values: Values,

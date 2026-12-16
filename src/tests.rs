@@ -4193,6 +4193,49 @@ fn exported_wrappers_delegate_on_valid_native_inputs() {
     assert_eq!(&holt_winters[..2], &[9.0, 10.0]);
     let ar = ar_forecast_series(&timestamps, &values, 1, 2).unwrap();
     assert_eq!(&ar[..2], &[9.0, 10.0]);
+    // §10.11 expanded-feature wrappers delegate the same way.
+    let lag_lead = lag_lead_features_series(&timestamps, &values, &[2, 1], &[1]).unwrap();
+    assert_eq!(lag_lead.len(), 15);
+    assert_eq!(&lag_lead[..3], &[1.0, 2.0, 4.0]);
+    assert_eq!(
+        calendar_features_series(&[0], "hour,dayofweek", "UTC"),
+        Ok(vec![0.0, 3.0])
+    );
+    let scaled = scale_matrix_series(&[1.0, 2.0, 3.0, 4.0], &[5.0, 6.0], 2, "standard").unwrap();
+    assert_eq!(scaled.len(), 2);
+    assert!(scaled.iter().all(|value| value.is_finite()));
+    assert_eq!(
+        one_hot_encode_series(&[0.0, 1.0, 1.0, 1.0, 0.0, 2.0], &[1.0, 2.0], 2),
+        Ok(vec![0.0, 1.0, 0.0, 1.0])
+    );
+    assert_eq!(
+        rolling_features_selected_series(&timestamps, &values, 2_000, "median,mean")
+            .map(|rows| rows.len()),
+        Ok(16)
+    );
+    assert_eq!(
+        rolling_features_window_selected_series(
+            &timestamps,
+            &values,
+            "trailing_count",
+            2,
+            2,
+            "max,mean"
+        )
+        .map(|rows| rows.len()),
+        Ok(14)
+    );
+    let welch =
+        welch_psd_series(&timestamps, &values, 1.0, "hann", 4, 2, "density", false).unwrap();
+    assert_eq!(welch.len(), 6);
+    assert!(welch.iter().all(|value| value.is_finite()));
+    let spectrogram =
+        spectrogram_series(&timestamps, &values, 1.0, "hann", 4, 2, "density", false).unwrap();
+    assert_eq!(spectrogram.len(), 15);
+    assert!(spectrogram.iter().all(|value| value.is_finite()));
+    let windowed = dominant_windowed_fft_series(&timestamps, &values, "hann", false).unwrap();
+    assert_eq!(windowed.len(), 6);
+    assert!(windowed.iter().all(|value| value.is_finite()));
     for flat in [&seasonal_naive, &ses, &holt, &holt_winters, &ar] {
         assert_eq!(flat.len(), 5);
         assert!(flat.iter().all(|value| value.is_finite()));
@@ -5929,4 +5972,814 @@ fn ewma_std_near_alpha_one_stays_accurate_under_both_adjust_rules() {
             );
         }
     }
+}
+
+#[test]
+fn lag_lead_features_select_non_contiguous_offsets_in_caller_order() {
+    let timestamps = [0, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000];
+    let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    // Lags [2, 1] then lead [1]: rows t = 2..7, e.g. t=2 -> [x0, x1, x3].
+    let matrix = compute_lag_lead_features(&timestamps, &values, &[2, 1], &[1]).unwrap();
+    assert_eq!(
+        matrix,
+        vec![
+            1.0, 2.0, 4.0, //
+            2.0, 3.0, 5.0, //
+            3.0, 4.0, 6.0, //
+            4.0, 5.0, 7.0, //
+            5.0, 6.0, 8.0,
+        ]
+    );
+    // Pure contiguous lags reproduce lag_features_series exactly (the
+    // default past-only matrix is unchanged; leads never appear there).
+    assert_eq!(
+        compute_lag_lead_features(&timestamps, &values, &[1, 2, 3], &[]).unwrap(),
+        compute_lag_features(&timestamps, &values, 3).unwrap()
+    );
+    // Pure leads: rows t = 0..n-2.
+    let leads_only = compute_lag_lead_features(&timestamps, &values, &[], &[2]).unwrap();
+    assert_eq!(leads_only, vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+}
+
+#[test]
+fn lag_lead_features_reject_bad_selections() {
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    let values = [1.0, 2.0, 3.0, 4.0];
+    assert_eq!(
+        compute_lag_lead_features(&timestamps, &values, &[], &[]),
+        Err(SeriesError::EmptyFeatureSelection)
+    );
+    assert_eq!(
+        compute_lag_lead_features(&timestamps, &values, &[0], &[]),
+        Err(SeriesError::InvalidLag { lag: 0 })
+    );
+    assert_eq!(
+        compute_lag_lead_features(&timestamps, &values, &[1], &[0]),
+        Err(SeriesError::InvalidLag { lag: 0 })
+    );
+    assert_eq!(
+        compute_lag_lead_features(&timestamps, &values, &[2, 2], &[]),
+        Err(SeriesError::DuplicateLagOffset {
+            lag: 2,
+            lead: false
+        })
+    );
+    assert_eq!(
+        compute_lag_lead_features(&timestamps, &values, &[], &[1, 1]),
+        Err(SeriesError::DuplicateLagOffset { lag: 1, lead: true })
+    );
+    // max_lag 3 + max_lead 1 = 4 >= n: no complete row.
+    assert_eq!(
+        compute_lag_lead_features(&timestamps, &values, &[3], &[1]),
+        Err(SeriesError::InvalidOffsetSelection {
+            max_lag: 3,
+            max_lead: 1,
+            observations: 4,
+        })
+    );
+    // Absurd offsets cannot wrap the domain check.
+    assert!(matches!(
+        compute_lag_lead_features(&timestamps, &values, &[u32::MAX], &[u32::MAX]),
+        Err(SeriesError::InvalidOffsetSelection { .. })
+    ));
+}
+
+#[test]
+fn calendar_features_derive_zone_local_fields_and_cyclic_encodings() {
+    // 2024-01-15 (Monday) 00:00 and 06:00 UTC.
+    let timestamps = [1_705_276_800_000_i64, 1_705_298_400_000];
+    let features = compute_calendar_features(
+        &timestamps,
+        "hour,day,month,dayofweek,quarter,weekend,hour_sin,month_cos",
+        "UTC",
+    )
+    .unwrap();
+    assert_eq!(features.len(), 16);
+    // Row 0 (midnight): hour 0, day 15, month 1, Monday=0, Q1, weekday.
+    assert_eq!(&features[..6], &[0.0, 15.0, 1.0, 0.0, 1.0, 0.0]);
+    assert_eq!(features[6], 0.0);
+    assert_eq!(features[7], 1.0);
+    // Row 1 (06:00): hour_sin = sin(pi/2) = 1.
+    assert_eq!(features[8], 6.0);
+    assert!((features[14] - 1.0).abs() < 1e-12, "{features:?}");
+    // The same instant in America/New_York on 2024-03-10 07:30 UTC is
+    // 03:30 EDT (spring-forward day): hour 3, Sunday = 6, weekend 1.
+    let dst = compute_calendar_features(
+        &[1_710_055_800_000],
+        "hour,minute,dayofweek,weekend",
+        "America/New_York",
+    )
+    .unwrap();
+    assert_eq!(dst, vec![3.0, 30.0, 6.0, 1.0]);
+    // A fixed offset shifts the same instant the other way.
+    let fixed = compute_calendar_features(&[1_705_276_800_000], "hour", "+05:30").unwrap();
+    assert_eq!(fixed, vec![5.0]);
+}
+
+#[test]
+fn calendar_features_reject_bad_lists_and_zones_in_order() {
+    let timestamps = [0_i64, 1_000];
+    // Zone is validated before the feature list (calendar_sine order).
+    assert_eq!(
+        compute_calendar_features(&timestamps, "bogus", "Asia/Tokyo"),
+        Err(SeriesError::UnknownTimeZone("Asia/Tokyo".to_owned()))
+    );
+    assert_eq!(
+        compute_calendar_features(&timestamps, "bogus", "UTC"),
+        Err(SeriesError::UnknownCalendarFeature("bogus".to_owned()))
+    );
+    assert_eq!(
+        compute_calendar_features(&timestamps, "", "UTC"),
+        Err(SeriesError::EmptyFeatureSelection)
+    );
+    assert_eq!(
+        compute_calendar_features(&timestamps, "hour,,day", "UTC"),
+        Err(SeriesError::UnknownCalendarFeature(String::new()))
+    );
+    assert_eq!(
+        compute_calendar_features(&timestamps, "hour,hour", "UTC"),
+        Err(SeriesError::DuplicateFeatureName("hour".to_owned()))
+    );
+    assert_eq!(parse_calendar_features(" hour , day ").unwrap().len(), 2);
+}
+
+#[test]
+fn calendar_features_are_capped_at_max_feature_entries() {
+    // Regression: `calendar_features` was the one new matrix export
+    // with no `MAX_FEATURE_ENTRIES` cap, so a >1,000,000-entry
+    // `n x k` output allocated unchecked. One feature over
+    // 1,000,000 timestamps is 1,000,001 entries.
+    let timestamps: Vec<i64> = (0_i64..=1_000_000).map(|index| index * 1_000).collect();
+    assert_eq!(
+        compute_calendar_features(&timestamps, "hour", "UTC"),
+        Err(SeriesError::TooManyFeatures {
+            count: 1_000_001,
+            limit: MAX_FEATURE_ENTRIES,
+        })
+    );
+    // The cap is checked after the feature list (and zone), so a
+    // bogus token on the same over-cap axis still reports the list
+    // error, not the cap.
+    assert_eq!(
+        compute_calendar_features(&timestamps, "bogus", "UTC"),
+        Err(SeriesError::UnknownCalendarFeature("bogus".to_owned()))
+    );
+}
+
+#[test]
+fn scale_matrix_matches_sklearn_standard_and_minmax() {
+    // Rows [1,10], [3,10], [5,20] fitted; sklearn reference values.
+    let fit = [1.0, 10.0, 3.0, 10.0, 5.0, 20.0];
+    let standard = compute_scale_matrix(&fit, &fit, 2, "standard").unwrap();
+    let expected_standard = [
+        -1.224_744_871_391_589,
+        -0.707_106_781_186_547_5,
+        0.0,
+        -0.707_106_781_186_547_5,
+        1.224_744_871_391_589,
+        core::f64::consts::SQRT_2,
+    ];
+    for (&actual, &expected) in standard.iter().zip(expected_standard.iter()) {
+        assert!((actual - expected).abs() < 1e-12, "{standard:?}");
+    }
+    // Fit-on-train: a held-out row extrapolates linearly (no clip).
+    let held_out = compute_scale_matrix(&fit, &[7.0, 30.0], 2, "standard").unwrap();
+    assert!(
+        (held_out[0] - 2.449_489_742_783_178).abs() < 1e-12,
+        "{held_out:?}"
+    );
+    assert!(
+        (held_out[1] - 3.535_533_905_932_737_8).abs() < 1e-12,
+        "{held_out:?}"
+    );
+    let minmax_fit = compute_scale_matrix(&fit, &fit, 2, "minmax").unwrap();
+    assert_eq!(minmax_fit, vec![0.0, 0.0, 0.5, 0.0, 1.0, 1.0]);
+    let minmax_held = compute_scale_matrix(&fit, &[7.0, 30.0], 2, "minmax").unwrap();
+    assert_eq!(minmax_held, vec![1.5, 2.0]);
+    // Constant fit columns: sklearn zero-scale handling (scale 1), so
+    // the fit value maps to 0 and other values shift by the difference.
+    assert_eq!(
+        compute_scale_matrix(&[2.0, 2.0], &[2.0, 5.0], 1, "standard").unwrap(),
+        vec![0.0, 3.0]
+    );
+    assert_eq!(
+        compute_scale_matrix(&[2.0, 2.0], &[2.0, 5.0], 1, "minmax").unwrap(),
+        vec![0.0, 3.0]
+    );
+}
+
+#[test]
+fn scale_matrix_and_one_hot_reject_bad_shapes_methods_and_categories() {
+    let fit = [1.0, 2.0, 3.0, 4.0];
+    assert_eq!(
+        compute_scale_matrix(&fit, &fit, 0, "standard"),
+        Err(SeriesError::InvalidFeatureShape {
+            entries: 4,
+            rows: 4,
+            n_features: 0,
+        })
+    );
+    assert_eq!(
+        compute_scale_matrix(&fit, &[1.0, 2.0, 3.0], 2, "standard"),
+        Err(SeriesError::InvalidFeatureShape {
+            entries: 3,
+            rows: 1,
+            n_features: 2,
+        })
+    );
+    assert_eq!(
+        compute_scale_matrix(&[], &fit, 1, "standard"),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_scale_matrix(&[1.0, f64::NAN], &fit, 1, "standard"),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+    assert_eq!(
+        compute_scale_matrix(&fit, &fit, 2, "robust"),
+        Err(SeriesError::UnknownScaler("robust".to_owned()))
+    );
+    // One-hot: categories are the fit columns' distinct values ascending.
+    let fit_values = [0.0, 1.0, 1.0, 1.0, 0.0, 2.0];
+    let encoded = compute_one_hot_encode(&fit_values, &[1.0, 2.0, 0.0, 1.0], 2).unwrap();
+    assert_eq!(encoded, vec![0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0]);
+    assert_eq!(
+        compute_one_hot_encode(&fit_values, &[2.0, 1.0], 2),
+        Err(SeriesError::UnknownCategory {
+            column: 0,
+            value: 2.0
+        })
+    );
+}
+
+#[test]
+fn one_hot_encode_merges_negative_and_positive_zero_like_sklearn() {
+    // Regression: scikit-learn's `OneHotEncoder` treats `-0.0` and
+    // `0.0` as one category (they compare/hash equal) and matches
+    // either sign at transform time. The total-order category
+    // search used to keep the signs apart, so e.g. a `+0.0` value
+    // was wrongly `UnknownCategory` against a `-0.0` fit category.
+    let expected = vec![1.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+    // Fit on -0.0, transform both signs.
+    assert_eq!(
+        compute_one_hot_encode(&[-0.0, 1.0], &[0.0, -0.0, 1.0], 1).unwrap(),
+        expected
+    );
+    // Fit on +0.0, transform both signs.
+    assert_eq!(
+        compute_one_hot_encode(&[0.0, 1.0], &[-0.0, 0.0, 1.0], 1).unwrap(),
+        expected
+    );
+    // Both signs in the fit matrix are still a single category:
+    // the output stays two columns wide, not three.
+    assert_eq!(
+        compute_one_hot_encode(&[-0.0, 0.0, 1.0], &[0.0, -0.0, 1.0], 1).unwrap(),
+        expected
+    );
+    assert_eq!(
+        compute_one_hot_encode(&[0.0, -0.0, 1.0], &[0.0, -0.0, 1.0], 1).unwrap(),
+        expected
+    );
+    // A lone zero category of either sign matches both signs.
+    assert_eq!(
+        compute_one_hot_encode(&[-0.0], &[0.0], 1).unwrap(),
+        vec![1.0]
+    );
+    assert_eq!(
+        compute_one_hot_encode(&[0.0], &[-0.0], 1).unwrap(),
+        vec![1.0]
+    );
+    // Per-column: fit rows [-0.0, 0.0] / [1.0, 2.0]; both signs of
+    // zero land in each column's zero category.
+    assert_eq!(
+        compute_one_hot_encode(&[-0.0, 0.0, 1.0, 2.0], &[0.0, 2.0, -0.0, 0.0], 2).unwrap(),
+        vec![1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0]
+    );
+    // Canonicalisation must not widen matching: a zero with no
+    // zero category in the fit column is still unseen.
+    assert_eq!(
+        compute_one_hot_encode(&[1.0], &[-0.0], 1),
+        Err(SeriesError::UnknownCategory {
+            column: 0,
+            value: -0.0
+        })
+    );
+}
+
+#[test]
+fn rolling_features_selected_picks_subset_in_caller_order() {
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    let values = [10.0, 20.0, 30.0, 40.0];
+    // Trailing (t-2000, t] windows hold the last two samples (one at t=0).
+    let selected =
+        compute_rolling_features_selected(&timestamps, &values, 2_000, "median,mean").unwrap();
+    assert_eq!(
+        selected,
+        vec![10.0, 10.0, 15.0, 15.0, 25.0, 25.0, 35.0, 35.0]
+    );
+    let pair =
+        compute_rolling_features_selected(&timestamps, &values, 2_000, "autocorr_lag1,slope")
+            .unwrap();
+    // Two-sample windows: centred products give autocorr -1/2, slope 1/100.
+    assert_eq!(&pair[2..4], &[-0.5, 0.01]);
+    assert_eq!(&pair[..2], &[0.0, 0.0]);
+    // All seven in canonical order reproduce the fixed export exactly.
+    let all = compute_rolling_features_selected(
+        &timestamps,
+        &values,
+        2_000,
+        "mean,std,min,max,median,slope,autocorr_lag1",
+    )
+    .unwrap();
+    assert_eq!(
+        all,
+        compute_rolling_features(&timestamps, &values, 2_000).unwrap()
+    );
+    // Count-window counterpart over emitted trailing windows of 2.
+    let counted = compute_rolling_features_window_selected(
+        &timestamps,
+        &values,
+        "trailing_count",
+        2,
+        2,
+        "max,mean",
+    )
+    .unwrap();
+    assert_eq!(counted, vec![20.0, 15.0, 30.0, 25.0, 40.0, 35.0]);
+    let counted_all = compute_rolling_features_window_selected(
+        &timestamps,
+        &values,
+        "centred",
+        3,
+        3,
+        "mean,std,min,max,median,slope,autocorr_lag1",
+    )
+    .unwrap();
+    assert_eq!(
+        counted_all,
+        compute_rolling_features_window(&timestamps, &values, "centred", 3, 3).unwrap()
+    );
+}
+
+#[test]
+fn rolling_features_selected_rejects_bad_column_lists() {
+    let timestamps = [0, 1_000, 2_000];
+    let values = [1.0, 2.0, 3.0];
+    assert_eq!(
+        compute_rolling_features_selected(&timestamps, &values, 1_000, ""),
+        Err(SeriesError::EmptyFeatureSelection)
+    );
+    assert_eq!(
+        compute_rolling_features_selected(&timestamps, &values, 1_000, "variance"),
+        Err(SeriesError::UnknownRollingFeature("variance".to_owned()))
+    );
+    assert_eq!(
+        compute_rolling_features_selected(&timestamps, &values, 1_000, "mean,mean"),
+        Err(SeriesError::DuplicateFeatureName("mean".to_owned()))
+    );
+    assert_eq!(
+        compute_rolling_features_window_selected(
+            &timestamps,
+            &values,
+            "trailing_count",
+            2,
+            1,
+            "mean,,std"
+        ),
+        Err(SeriesError::UnknownRollingFeature(String::new()))
+    );
+}
+
+#[test]
+fn spectral_window_values_match_scipy_periodic_definitions() {
+    let close = |actual: &[f64], expected: &[f64]| {
+        assert_eq!(actual.len(), expected.len(), "{actual:?}");
+        for (&a, &e) in actual.iter().zip(expected) {
+            assert!((a - e).abs() < 1e-12, "{actual:?} vs {expected:?}");
+        }
+    };
+    close(
+        &spectral_window_values(SpectralWindow::Hann, 4),
+        &[0.0, 0.5, 1.0, 0.5],
+    );
+    close(
+        &spectral_window_values(SpectralWindow::Hamming, 4),
+        &[0.08, 0.54, 1.0, 0.54],
+    );
+    close(
+        &spectral_window_values(SpectralWindow::Blackman, 4),
+        &[0.0, 0.34, 1.0, 0.34],
+    );
+    close(
+        &spectral_window_values(SpectralWindow::Bartlett, 8),
+        &[0.0, 0.25, 0.5, 0.75, 1.0, 0.75, 0.5, 0.25],
+    );
+    close(
+        &spectral_window_values(SpectralWindow::Boxcar, 3),
+        &[1.0, 1.0, 1.0],
+    );
+    let flattop = spectral_window_values(SpectralWindow::Flattop, 8);
+    assert!((flattop[0] + 0.000_421_051).abs() < 1e-12, "{flattop:?}");
+    // SciPy's flattop coefficients sum to 1.000000003 at the peak.
+    assert!((flattop[4] - 1.000_000_003).abs() < 1e-9, "{flattop:?}");
+    assert_eq!(
+        parse_spectral_window("kaiser"),
+        Err(SeriesError::UnknownSpectralWindow("kaiser".to_owned()))
+    );
+    assert_eq!(
+        parse_spectral_scaling("power"),
+        Err(SeriesError::UnknownSpectralScaling("power".to_owned()))
+    );
+}
+
+#[test]
+fn welch_and_spectrogram_match_scipy_segment_values() {
+    let timestamps = [0, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000];
+    let values = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    // SciPy welch(boxcar, nperseg=4, noverlap=2, fs=1): density
+    // [0, 4, 1], spectrum [0, 1, 0.25] at frequencies [0, 0.25, 0.5].
+    let density =
+        compute_welch_psd(&timestamps, &values, 1.0, "boxcar", 4, 2, "density", false).unwrap();
+    assert_eq!(density.len(), 6);
+    for (&actual, expected) in density.iter().zip([0.0, 0.25, 0.5, 0.0, 4.0, 1.0]) {
+        assert!((actual - expected).abs() < 1e-12, "{density:?}");
+    }
+    let spectrum =
+        compute_welch_psd(&timestamps, &values, 1.0, "boxcar", 4, 2, "spectrum", false).unwrap();
+    assert_eq!(spectrum.len(), 6);
+    for (&actual, expected) in spectrum.iter().zip([0.0, 0.25, 0.5, 0.0, 1.0, 0.25]) {
+        assert!((actual - expected).abs() < 1e-12, "{spectrum:?}");
+    }
+    // Hann density (SciPy): [2/3, 5/3, ~0] — the Nyquist bin of a
+    // detrended ramp segment under this window.
+    let hann =
+        compute_welch_psd(&timestamps, &values, 1.0, "hann", 4, 2, "density", false).unwrap();
+    assert!((hann[3] - 2.0 / 3.0).abs() < 1e-12, "{hann:?}");
+    assert!((hann[4] - 5.0 / 3.0).abs() < 1e-12, "{hann:?}");
+    assert!(hann[5].abs() < 1e-12, "{hann:?}");
+    // Normalised bins sum to 1.
+    let normalised =
+        compute_welch_psd(&timestamps, &values, 1.0, "boxcar", 4, 2, "density", true).unwrap();
+    assert!((normalised[3] - 0.0).abs() < 1e-12, "{normalised:?}");
+    assert!((normalised[4] - 0.8).abs() < 1e-12, "{normalised:?}");
+    assert!((normalised[5] - 0.2).abs() < 1e-12, "{normalised:?}");
+    // A constant series has an all-zero (defined) density PSD, and
+    // normalising it is a ZeroVariance error.
+    let constant = [3.0; 8];
+    let zero =
+        compute_welch_psd(&timestamps, &constant, 1.0, "hann", 4, 2, "density", false).unwrap();
+    assert_eq!(&zero[3..], &[0.0, 0.0, 0.0]);
+    assert_eq!(
+        compute_welch_psd(&timestamps, &constant, 1.0, "hann", 4, 2, "density", true),
+        Err(SeriesError::ZeroVariance)
+    );
+    // Spectrogram: [freqs, centres, freq-major sxx]; centres are
+    // (start + nperseg/2)/fs = 2, 4, 6 and every segment of the ramp
+    // has the same boxcar density spectrum [0, 4, 1].
+    let spectrogram =
+        compute_spectrogram(&timestamps, &values, 1.0, "boxcar", 4, 2, "density", false).unwrap();
+    let expected_spectrogram = [
+        0.0, 0.25, 0.5, 2.0, 4.0, 6.0, 0.0, 0.0, 0.0, 4.0, 4.0, 4.0, 1.0, 1.0, 1.0,
+    ];
+    assert_eq!(spectrogram.len(), expected_spectrogram.len());
+    for (&actual, expected) in spectrogram.iter().zip(expected_spectrogram) {
+        assert!((actual - expected).abs() < 1e-12, "{spectrogram:?}");
+    }
+}
+
+#[test]
+fn spectral_exports_reject_bad_fs_windows_scalings_and_segments() {
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    let values = [1.0, 2.0, 3.0, 4.0];
+    assert_eq!(
+        compute_welch_psd(&timestamps, &values, 0.0, "hann", 2, 1, "density", false),
+        Err(SeriesError::InvalidSamplingFrequency { fs: 0.0 })
+    );
+    assert!(matches!(
+        compute_welch_psd(
+            &timestamps,
+            &values,
+            f64::NAN,
+            "hann",
+            2,
+            1,
+            "density",
+            false
+        ),
+        Err(SeriesError::InvalidSamplingFrequency { fs }) if fs.is_nan()
+    ));
+    assert_eq!(
+        compute_welch_psd(&timestamps, &values, 1.0, "hann", 1, 0, "density", false),
+        Err(SeriesError::InvalidSpectralSegment {
+            nperseg: 1,
+            noverlap: 0,
+            observations: 4,
+        })
+    );
+    assert_eq!(
+        compute_welch_psd(&timestamps, &values, 1.0, "hann", 8, 0, "density", false),
+        Err(SeriesError::InvalidSpectralSegment {
+            nperseg: 8,
+            noverlap: 0,
+            observations: 4,
+        })
+    );
+    assert_eq!(
+        compute_spectrogram(&timestamps, &values, 1.0, "hann", 2, 2, "density", false),
+        Err(SeriesError::InvalidSpectralSegment {
+            nperseg: 2,
+            noverlap: 2,
+            observations: 4,
+        })
+    );
+    assert_eq!(
+        compute_welch_psd(&timestamps, &values, 1.0, "hann", 2, 1, "power", false),
+        Err(SeriesError::UnknownSpectralScaling("power".to_owned()))
+    );
+}
+
+#[test]
+fn spectrogram_cap_counts_total_output_entries() {
+    // Regression: the spectrogram cap used to count only `sxx`
+    // (`bins x segments`), so the returned
+    // `[frequencies, centres, sxx]` vector could exceed the stated
+    // 1,000,000-entry cap by `bins + segments`. Heavy overlap
+    // (step 1) reaches the boundary with a short series:
+    // `nperseg = 1998` gives 1,000 bins, and `n = 2996` gives 999
+    // segments, so `sxx` is 999,000 entries (under the old
+    // `sxx`-only cap) but the total output is
+    // 1,000 + 999 + 999,000 = 1,000,999 entries.
+    let timestamps: Vec<i64> = (0_i64..2_996).map(|index| index * 1_000).collect();
+    let values: Vec<f64> = (0..2_996).map(|index| index as f64).collect();
+    assert_eq!(
+        compute_spectrogram(
+            &timestamps,
+            &values,
+            1.0,
+            "hann",
+            1_998,
+            1_997,
+            "density",
+            false,
+        ),
+        Err(SeriesError::TooManyFeatures {
+            count: 1_000_999,
+            limit: MAX_FEATURE_ENTRIES,
+        })
+    );
+}
+
+#[test]
+fn dominant_windowed_fft_reports_phase_and_normalised_power() {
+    let timestamps = [0, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000];
+    // One full sine period over 8 samples: bin 1, phase -pi/2.
+    let values: Vec<f64> = (0..8)
+        .map(|t| (2.0 * core::f64::consts::PI * t as f64 / 8.0).sin())
+        .collect();
+    let boxcar = compute_dominant_windowed_fft(&timestamps, &values, "boxcar", false).unwrap();
+    assert_eq!(boxcar[0], 8.0);
+    assert!((boxcar[1] - 16.0).abs() < 1e-9, "{boxcar:?}");
+    assert_eq!(boxcar[2], 1.0);
+    assert_eq!(boxcar[3], 0.125);
+    assert!(
+        (boxcar[4] + core::f64::consts::FRAC_PI_2).abs() < 1e-9,
+        "{boxcar:?}"
+    );
+    assert!((boxcar[5] - 1.0).abs() < 1e-9, "{boxcar:?}");
+    // Hann tapering spreads power to bin 2: raw 4, normalised 0.8.
+    let hann = compute_dominant_windowed_fft(&timestamps, &values, "hann", false).unwrap();
+    assert!((hann[1] - 4.0).abs() < 1e-9, "{hann:?}");
+    assert!(
+        (hann[4] + core::f64::consts::FRAC_PI_2).abs() < 1e-9,
+        "{hann:?}"
+    );
+    assert!((hann[5] - 0.8).abs() < 1e-9, "{hann:?}");
+    // Normalised mode reports the share in the power slot.
+    let normalised = compute_dominant_windowed_fft(&timestamps, &values, "hann", true).unwrap();
+    assert!((normalised[1] - 0.8).abs() < 1e-9, "{normalised:?}");
+    assert_eq!(normalised[5], hann[5]);
+    // Constant series and unknown windows error.
+    assert_eq!(
+        compute_dominant_windowed_fft(&timestamps, &[1.0; 8], "hann", false),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_dominant_windowed_fft(&timestamps, &values, "kaiser", false),
+        Err(SeriesError::UnknownSpectralWindow("kaiser".to_owned()))
+    );
+    assert_eq!(
+        compute_dominant_windowed_fft(&timestamps[..1], &values[..1], "hann", false),
+        Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: 1,
+        })
+    );
+}
+
+#[test]
+fn calendar_features_cover_every_documented_token() {
+    // 2024-01-15T06:30:45.123Z: every token in one call (the golden
+    // cases exercise a subset; this pins the remaining fields/arms).
+    let timestamps = [1_705_300_245_123_i64];
+    let all = compute_calendar_features(
+        &timestamps,
+        "hour,minute,second,millisecond,day,month,year,dayofyear,dayofweek,quarter,weekend,hour_sin,hour_cos,dayofweek_sin,dayofweek_cos,month_sin,month_cos,dayofyear_sin,dayofyear_cos",
+        "UTC",
+    )
+    .unwrap();
+    assert_eq!(all.len(), 19);
+    assert_eq!(
+        &all[..11],
+        &[6.0, 30.0, 45.0, 123.0, 15.0, 1.0, 2024.0, 15.0, 0.0, 1.0, 0.0]
+    );
+    assert!((all[11] - 1.0).abs() < 1e-12, "{all:?}"); // sin(2*pi*6/24)
+    assert!(all[12].abs() < 1e-12, "{all:?}"); // cos(2*pi*6/24)
+    assert_eq!(all[13], 0.0); // sin(0) for Monday
+    assert_eq!(all[14], 1.0); // cos(0)
+    assert_eq!(all[15], 0.0); // sin(0) for January
+    assert_eq!(all[16], 1.0); // cos(0)
+                              // 2024 is a leap year: dayofyear_sin uses the 366-day period.
+    let expected_sin = (2.0 * core::f64::consts::PI * 14.0 / 366.0).sin();
+    assert!((all[17] - expected_sin).abs() < 1e-12, "{all:?}");
+}
+
+#[test]
+fn dominant_windowed_fft_large_series_uses_fft_path() {
+    // n = 2,000 > FFT_DIRECT_MAX_POINTS: Bluestein path, 10 cycles.
+    let n = 2_000_i64;
+    let timestamps: Vec<i64> = (0..n).map(|t| t * 1_000).collect();
+    let values: Vec<f64> = (0..n)
+        .map(|t| (2.0 * core::f64::consts::PI * 10.0 * t as f64 / n as f64).sin())
+        .collect();
+    let dominant = compute_dominant_windowed_fft(&timestamps, &values, "boxcar", false).unwrap();
+    assert_eq!(dominant[2], 10.0);
+    assert_eq!(dominant[0], 200.0);
+    assert!(
+        (dominant[4] + core::f64::consts::FRAC_PI_2).abs() < 1e-6,
+        "{dominant:?}"
+    );
+    assert!(dominant[5] > 0.999, "{dominant:?}");
+}
+
+#[test]
+fn scale_and_spectral_overflow_branches_error() {
+    // Opposite-extremes fit columns overflow their differences /
+    // ranges: NonFiniteResult where scikit-learn emits inf.
+    assert_eq!(
+        compute_scale_matrix(&[-1e308, 1e308], &[-1e308], 1, "standard"),
+        Err(SeriesError::NonFiniteResult)
+    );
+    assert_eq!(
+        compute_scale_matrix(&[-1e308, 1e308], &[-1e308], 1, "minmax"),
+        Err(SeriesError::NonFiniteResult)
+    );
+    assert_eq!(
+        compute_scale_matrix(&[0.0, 1.0], &[1e308], 1, "standard"),
+        Err(SeriesError::NonFiniteResult)
+    );
+    // A segment whose sequential sum overflows errors the Welch call.
+    let timestamps = [0, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000];
+    assert_eq!(
+        compute_welch_psd(
+            &timestamps,
+            &[1e308; 8],
+            1.0,
+            "hann",
+            4,
+            2,
+            "density",
+            false
+        ),
+        Err(SeriesError::NonFiniteResult)
+    );
+    // Normalising a zero-power spectrogram segment errors.
+    assert_eq!(
+        compute_spectrogram(&timestamps, &[3.0; 8], 1.0, "hann", 4, 2, "density", true),
+        Err(SeriesError::ZeroVariance)
+    );
+}
+
+#[test]
+fn lag_lead_domain_and_entry_caps_precede_duplicate_scan() {
+    // Regression: the duplicate scan used to run (quadratically)
+    // before the row-domain and entry caps, so a huge duplicate list
+    // that the cheap caps would reject anyway still paid the scan.
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    let values = [1.0, 2.0, 3.0, 4.0];
+    // Domain failure wins over the duplicate: max_lag 4 >= n.
+    assert_eq!(
+        compute_lag_lead_features(&timestamps, &values, &[4, 4], &[]),
+        Err(SeriesError::InvalidOffsetSelection {
+            max_lag: 4,
+            max_lead: 0,
+            observations: 4,
+        })
+    );
+    // Entry-cap failure wins over the duplicate: 1 row x 1,000,001
+    // columns of a repeated lag 1 exceeds MAX_FEATURE_ENTRIES.
+    let repeated = vec![1_u32; MAX_FEATURE_ENTRIES + 1];
+    assert_eq!(
+        compute_lag_lead_features(&timestamps[..2], &values[..2], &repeated, &[]),
+        Err(SeriesError::TooManyFeatures {
+            count: (MAX_FEATURE_ENTRIES + 1) as u128,
+            limit: MAX_FEATURE_ENTRIES,
+        })
+    );
+    // Within domain and cap, duplicates are still reported in
+    // caller order (lags before leads): [3, 1, 3, 1] first repeats 3.
+    let timestamps8: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let values8 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    assert_eq!(
+        compute_lag_lead_features(&timestamps8, &values8, &[3, 1, 3, 1], &[1, 1]),
+        Err(SeriesError::DuplicateLagOffset {
+            lag: 3,
+            lead: false
+        })
+    );
+}
+
+#[test]
+fn selected_rolling_columns_skip_unselected_centred_params() {
+    // Regression: `rolling_window_selected_features` evaluated the
+    // centred window parameters (max |x - x0|) for every call, so
+    // opposite extremes overflowed that diff and poisoned columns
+    // that never need centred parameters — contradicting "only
+    // selected statistics are evaluated" for min/max/median/mean.
+    let timestamps = [0, 1_000, 2_000];
+    let values = [1e308, -1e308, 1e308];
+    // Trailing 3,000 ms windows: [1e308], [1e308, -1e308], [all 3].
+    let extremes =
+        compute_rolling_features_selected(&timestamps, &values, 3_000, "min,max").unwrap();
+    assert_eq!(extremes, vec![1e308, 1e308, -1e308, 1e308, -1e308, 1e308]);
+    let median = compute_rolling_features_selected(&timestamps, &values, 3_000, "median").unwrap();
+    assert_eq!(median, vec![1e308, 0.0, 1e308]);
+    let mean = compute_rolling_features_selected(&timestamps, &values, 3_000, "mean").unwrap();
+    assert_eq!(mean[1], 0.0);
+    assert!(
+        (mean[2] - 1e308 / 3.0).abs() <= 1e308 / 3.0 * 1e-12,
+        "{mean:?}"
+    );
+    // The count-window selected export shares the same row evaluator.
+    let counted = compute_rolling_features_window_selected(
+        &timestamps,
+        &values,
+        "trailing_count",
+        2,
+        1,
+        "min,max,median",
+    )
+    .unwrap();
+    assert_eq!(
+        counted,
+        vec![1e308, 1e308, 1e308, -1e308, 1e308, 0.0, -1e308, 1e308, 0.0]
+    );
+    // Statistics that do need the centred parameters still error on
+    // the overflowing diff instead of fabricating a value.
+    assert_eq!(
+        compute_rolling_features_selected(&timestamps, &values, 3_000, "std"),
+        Err(SeriesError::NonFiniteResult)
+    );
+    assert_eq!(
+        compute_rolling_features_selected(&timestamps, &values, 3_000, "slope"),
+        Err(SeriesError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn scale_matrix_entry_cap_precedes_fitting() {
+    // Regression: the scaler was fitted before the output entry cap,
+    // so an over-cap transform matrix reported the fit overflow
+    // (opposite extremes) instead of the documented cap error.
+    let features = vec![0.0_f64; MAX_FEATURE_ENTRIES + 1];
+    assert_eq!(
+        compute_scale_matrix(&[-1e308, 1e308], &features, 1, "standard"),
+        Err(SeriesError::TooManyFeatures {
+            count: (MAX_FEATURE_ENTRIES + 1) as u128,
+            limit: MAX_FEATURE_ENTRIES,
+        })
+    );
+    assert_eq!(
+        compute_scale_matrix(&[-1e308, 1e308], &features, 1, "minmax"),
+        Err(SeriesError::TooManyFeatures {
+            count: (MAX_FEATURE_ENTRIES + 1) as u128,
+            limit: MAX_FEATURE_ENTRIES,
+        })
+    );
+}
+
+#[test]
+fn dominant_windowed_phase_is_in_documented_half_open_range() {
+    // Regression: the Hann-windowed zig-zag's dominant bin (4) is
+    // real-negative, and `atan2` of its tiny negative imaginary
+    // residual returned exactly -pi — outside the documented
+    // (-pi, pi]. The branch-cut value is canonicalised to +pi.
+    let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let zigzag = [1.0, 3.0, 2.0, 4.0, 3.0, 5.0, 4.0, 6.0];
+    let windowed = compute_dominant_windowed_fft(&timestamps, &zigzag, "hann", false).unwrap();
+    assert_eq!(windowed[2], 4.0);
+    assert!(
+        windowed[4] > -core::f64::consts::PI && windowed[4] <= core::f64::consts::PI,
+        "{windowed:?}"
+    );
+    assert_eq!(windowed[4], core::f64::consts::PI);
 }

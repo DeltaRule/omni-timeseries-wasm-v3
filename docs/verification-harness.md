@@ -489,7 +489,20 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   fixtures only; with `train_n`/`horizon` and `period`/`order`/
   `model` as applicable; expected object
   `forecasts`/`mae`/`rmse`/`mape` over the contract's fitted window,
-  plus top-level `test_metrics` scored against the held-out slice).
+  plus top-level `test_metrics` scored against the held-out slice),
+  and the §10.11 expanded-feature operations `lag_lead_features`
+  (with `lags`/`leads`), `calendar_features` (with
+  `features`/`zone`; pandas generator fields, `zoneinfo` pytest
+  recomputation, plus the DST fixture in `America/New_York`),
+  `scale_matrix` (with `method`/`n_features`/`source_max_lag`/
+  `fit_rows` training rows; scikit-learn scalers) and
+  `one_hot_encode` (with `calendar_features`/`fit_rows`;
+  scikit-learn `OneHotEncoder`), `rolling_features_selected` /
+  `rolling_features_window_selected` (with `columns`),
+  `welch_psd` / `spectrogram` (with `fs`/`window`/`nperseg`/
+  `noverlap`/`scaling`/`normalised`; SciPy `signal` at the pinned
+  contract §10.11 options), and `dominant_windowed_fft` (with
+  `window`/`normalised`; explicit rFFT phase/normalised power).
   Error paths carry
   `expect_error` instead of `expected` and must fail with an error
   containing that substring (empty bucket, extrapolation outside the

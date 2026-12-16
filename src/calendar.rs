@@ -15,6 +15,7 @@
 //! supported set are therefore an explicit error, never a guess.
 
 use crate::error::SeriesError;
+use crate::features::checked_feature_entries;
 use crate::limits::MAX_RESAMPLED_POINTS;
 use crate::resampling::{aggregate_slice, i64_from_i128, ratio_i128, ResampledSeries};
 use crate::validation::{
@@ -1357,6 +1358,210 @@ fn calendar_period_key(parts: &LocalParts, period: CalendarPeriod) -> i128 {
         CalendarPeriod::Month => parts.year * 12 + i128::from(parts.month) - 1,
         CalendarPeriod::Year => parts.year,
     }
+}
+
+/// Calendar/time feature selectable through the §10.11
+/// comma-separated list (`calendar_features_series`): one
+/// zone-local field (or its cyclic sin/cos encoding) of each
+/// timestamp, derived from the zone-local parts in the explicit
+/// `zone` (the §10.4 supported set — timezone is never implicit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalendarFeature {
+    /// `"hour"`: local hour 0-23.
+    Hour,
+    /// `"minute"`: local minute 0-59.
+    Minute,
+    /// `"second"`: local second 0-59 (the millisecond remainder is
+    /// the separate `"millisecond"` feature).
+    Second,
+    /// `"millisecond"`: millisecond within the local second 0-999.
+    Millisecond,
+    /// `"day"`: local day of month 1-31.
+    Day,
+    /// `"month"`: local month 1-12.
+    Month,
+    /// `"year"`: full local year (proleptic Gregorian, as `f64`).
+    Year,
+    /// `"dayofyear"`: local day of year 1-366.
+    DayOfYear,
+    /// `"dayofweek"`: local weekday, Monday = 0 .. Sunday = 6
+    /// (the pandas/numpy `dayofweek` convention; the same numbering
+    /// as this crate's internal `weekday`).
+    DayOfWeek,
+    /// `"quarter"`: local calendar quarter 1-4.
+    Quarter,
+    /// `"weekend"`: `1.0` on Saturday/Sunday, else `0.0`.
+    Weekend,
+    /// `"hour_sin"`: `sin(2π·hour/24)` (integer hour; minutes ignored).
+    HourSin,
+    /// `"hour_cos"`: `cos(2π·hour/24)`.
+    HourCos,
+    /// `"dayofweek_sin"`: `sin(2π·dayofweek/7)`.
+    DayOfWeekSin,
+    /// `"dayofweek_cos"`: `cos(2π·dayofweek/7)`.
+    DayOfWeekCos,
+    /// `"month_sin"`: `sin(2π·(month-1)/12)` (January at angle 0).
+    MonthSin,
+    /// `"month_cos"`: `cos(2π·(month-1)/12)`.
+    MonthCos,
+    /// `"dayofyear_sin"`: `sin(2π·(dayofyear-1)/days_in_year)`.
+    DayOfYearSin,
+    /// `"dayofyear_cos"`: `cos(2π·(dayofyear-1)/days_in_year)`.
+    DayOfYearCos,
+}
+
+/// Parse one calendar-feature token (exact, case-sensitive; the
+/// caller has already trimmed it).
+fn parse_calendar_feature(token: &str) -> Result<CalendarFeature, SeriesError> {
+    match token {
+        "hour" => Ok(CalendarFeature::Hour),
+        "minute" => Ok(CalendarFeature::Minute),
+        "second" => Ok(CalendarFeature::Second),
+        "millisecond" => Ok(CalendarFeature::Millisecond),
+        "day" => Ok(CalendarFeature::Day),
+        "month" => Ok(CalendarFeature::Month),
+        "year" => Ok(CalendarFeature::Year),
+        "dayofyear" => Ok(CalendarFeature::DayOfYear),
+        "dayofweek" => Ok(CalendarFeature::DayOfWeek),
+        "quarter" => Ok(CalendarFeature::Quarter),
+        "weekend" => Ok(CalendarFeature::Weekend),
+        "hour_sin" => Ok(CalendarFeature::HourSin),
+        "hour_cos" => Ok(CalendarFeature::HourCos),
+        "dayofweek_sin" => Ok(CalendarFeature::DayOfWeekSin),
+        "dayofweek_cos" => Ok(CalendarFeature::DayOfWeekCos),
+        "month_sin" => Ok(CalendarFeature::MonthSin),
+        "month_cos" => Ok(CalendarFeature::MonthCos),
+        "dayofyear_sin" => Ok(CalendarFeature::DayOfYearSin),
+        "dayofyear_cos" => Ok(CalendarFeature::DayOfYearCos),
+        other => Err(SeriesError::UnknownCalendarFeature(other.to_owned())),
+    }
+}
+
+/// Parse the comma-separated calendar-feature list (§10.11): tokens
+/// are trimmed and case-sensitive, the list must hold at least one
+/// feature (`EmptyFeatureSelection` for an empty/all-whitespace
+/// string), every token must be documented (`UnknownCalendarFeature`,
+/// including an empty token from a leading/trailing/doubled comma),
+/// and no feature may repeat (`DuplicateFeatureName`). Output order
+/// is the caller's order.
+pub(crate) fn parse_calendar_features(features: &str) -> Result<Vec<CalendarFeature>, SeriesError> {
+    if features.trim().is_empty() {
+        return Err(SeriesError::EmptyFeatureSelection);
+    }
+    let mut selected: Vec<CalendarFeature> = Vec::new();
+    for token in features.split(',') {
+        let token = token.trim();
+        let feature = parse_calendar_feature(token)?;
+        if selected.contains(&feature) {
+            return Err(SeriesError::DuplicateFeatureName(token.to_owned()));
+        }
+        selected.push(feature);
+    }
+    Ok(selected)
+}
+
+/// One timestamp's selected calendar features from its zone-local
+/// parts. Integer fields are exact `f64` values (the year is below
+/// 2^53 over the whole `i64` epoch-ms range); the cyclic encodings
+/// use the documented integer-hour/weekday/month/dayofyear inputs
+/// (sub-unit remainders are *not* interpolated — `hour_sin` of
+/// 06:59 is the 06:00 value), pinned in §10.11.
+fn calendar_feature_values(
+    parts: &LocalParts,
+    selected: &[CalendarFeature],
+) -> Result<Vec<f64>, SeriesError> {
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "zone-local fields are small calendar counts (hour < 24, month <= 12, year within the i64 epoch-ms range), far below 2^53, so f64 is exact here"
+    )]
+    let (hour, minute, second, millisecond) = (
+        (parts.ms_of_day / 3_600_000) as f64,
+        ((parts.ms_of_day / 60_000) % 60) as f64,
+        ((parts.ms_of_day / 1_000) % 60) as f64,
+        (parts.ms_of_day % 1_000) as f64,
+    );
+    let day_of_year = parts.epoch_day - days_from_civil(parts.year, 1, 1) + 1;
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "day-of-year is in 1..=366 and the year count is far below 2^53, so f64 is exact here"
+    )]
+    let (dayofyear, year) = (day_of_year as f64, parts.year as f64);
+    let days_in_year = if is_leap_year(parts.year) {
+        366.0
+    } else {
+        365.0
+    };
+    let (month, weekday) = (f64::from(parts.month), f64::from(parts.weekday));
+    let two_pi = 2.0 * core::f64::consts::PI;
+    let mut row = Vec::with_capacity(selected.len());
+    for &feature in selected {
+        let value = match feature {
+            CalendarFeature::Hour => hour,
+            CalendarFeature::Minute => minute,
+            CalendarFeature::Second => second,
+            CalendarFeature::Millisecond => millisecond,
+            CalendarFeature::Day => f64::from(parts.day),
+            CalendarFeature::Month => month,
+            CalendarFeature::Year => year,
+            CalendarFeature::DayOfYear => dayofyear,
+            CalendarFeature::DayOfWeek => weekday,
+            CalendarFeature::Quarter => f64::from((parts.month - 1) / 3) + 1.0,
+            CalendarFeature::Weekend => {
+                if parts.weekday >= 5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            CalendarFeature::HourSin => (two_pi * hour / 24.0).sin(),
+            CalendarFeature::HourCos => (two_pi * hour / 24.0).cos(),
+            CalendarFeature::DayOfWeekSin => (two_pi * weekday / 7.0).sin(),
+            CalendarFeature::DayOfWeekCos => (two_pi * weekday / 7.0).cos(),
+            CalendarFeature::MonthSin => (two_pi * (month - 1.0) / 12.0).sin(),
+            CalendarFeature::MonthCos => (two_pi * (month - 1.0) / 12.0).cos(),
+            CalendarFeature::DayOfYearSin => (two_pi * (dayofyear - 1.0) / days_in_year).sin(),
+            CalendarFeature::DayOfYearCos => (two_pi * (dayofyear - 1.0) / days_in_year).cos(),
+        };
+        row.push(finite_checked(value)?);
+    }
+    Ok(row)
+}
+
+/// Calendar/time features of each timestamp in `zone` (§10.11(b)):
+/// flat row-major `n × k` for the caller's comma-separated feature
+/// list (`features`, documented tokens — see [`CalendarFeature`]
+/// and [`parse_calendar_features`]), one row per input timestamp,
+/// aligned with it. Every field is derived from the zone-local
+/// civil components of the epoch-ms instant in the explicit `zone`
+/// (§10.4 supported set, DST-aware: local hour/day/weekday follow
+/// the offset in effect at that instant), so the same instant
+/// yields different features in different zones by design.
+///
+/// Validation order: timestamp axis (`validate_timestamps`), zone,
+/// then the feature list (mirroring `calendar_sine_series`' zone-
+/// then-period order), then the `MAX_FEATURE_ENTRIES` entry cap on
+/// the flat `n × k` output (checked before allocating, like every
+/// other feature-matrix export).
+pub(crate) fn compute_calendar_features(
+    timestamps_ms: &[i64],
+    features: &str,
+    zone_text: &str,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_timestamps(timestamps_ms)?;
+    let zone = parse_zone(zone_text)?;
+    let selected = parse_calendar_features(features)?;
+    let entries = checked_feature_entries(timestamps_ms.len(), selected.len())?;
+    let mut output = Vec::with_capacity(entries);
+    for &timestamp_ms in timestamps_ms {
+        let label = timestamp_ms.to_string();
+        let parts = local_parts(timestamp_ms, zone, &label)?;
+        output.extend(calendar_feature_values(&parts, &selected)?);
+    }
+    Ok(output)
 }
 
 /// Resample-onto-inferred-grid mode (`&str` at the boundary).

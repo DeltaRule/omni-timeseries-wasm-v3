@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 49), each executed against the currently loaded cleaned series
+// (all 58), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -397,6 +397,24 @@ export const SHOWCASE: ShowcaseEntry[] = [
     },
   },
   {
+    name: "rolling_features_window_selected_series",
+    family: "Gaps, windows & resampling",
+    blurb: "Trailing count-window selected columns (mean,slope charted as rows follow caller order).",
+    run: (ctx) => {
+      const rows = ctx.wasm.rolling_features_window_selected_series(ctx.timestamps, ctx.values, "trailing_count", 4, 4, "mean,slope");
+      const width = 2;
+      const means: number[] = [];
+      for (let index = 0; index + width <= rows.length; index += width) {
+        means.push(rows[index] as number);
+      }
+      const anchors = ctx.timestamps.slice(ctx.timestamps.length - means.length);
+      return {
+        summary: `${means.length} trailing feature rows × 2 selected columns (mean,slope)`,
+        series: [series("trailing selected mean", means, [...anchors])],
+      };
+    },
+  },
+  {
     name: "ewma_series",
     family: "Gaps, windows & resampling",
     blurb: "EWMA mean (span 10, adjust=true) per observation.",
@@ -748,6 +766,141 @@ export const SHOWCASE: ShowcaseEntry[] = [
     }),
   },
   {
+    name: "lag_lead_features_series",
+    family: "Features",
+    blurb: "Non-contiguous lag 3 + explicit lead 1 (lead reads x_{t+1}: leakage-prone, opt-in only).",
+    run: (ctx) => {
+      if (ctx.values.length < 6) {
+        throw new Error(
+          `lag/lead features need n > lag 3 + lead 1 (at least 6 samples; got n=${ctx.values.length})`,
+        );
+      }
+      const matrix = [...ctx.wasm.lag_lead_features_series(ctx.timestamps, ctx.values, [3], [1])];
+      const rows = ctx.values.length - 4;
+      return {
+        summary: `${rows} rows × 2 cols (lag3, lead1); first row = ${formatNumber(matrix[0] as number)}, ${formatNumber(matrix[1] as number)} (lead is a future read — leakage-prone)`,
+      };
+    },
+  },
+  {
+    name: "rolling_features_selected_series",
+    family: "Features",
+    blurb: "Per-sample selected columns (median,mean) over the trailing time window.",
+    run: (ctx) => {
+      const window = ctx.medianGap > 0n ? ctx.medianGap * 3n : 1n;
+      const flat = [...ctx.wasm.rolling_features_selected_series(ctx.timestamps, ctx.values, window, "median,mean")];
+      const rows: string[][] = [];
+      for (let i = 0; i < Math.min(5, ctx.values.length); i += 1) {
+        rows.push(flat.slice(i * 2, i * 2 + 2).map((v) => formatNumber(v)));
+      }
+      return {
+        summary: `${fmtRowsCount(ctx.values.length)} rolling-feature rows × 2 selected columns`,
+        table: { head: ["median", "mean"], rows },
+      };
+    },
+  },
+  {
+    name: "scale_matrix_series",
+    family: "Features",
+    blurb: "Standard scaling of the lag matrix, fitted on the first 70% (training) rows only.",
+    run: (ctx) => {
+      if (ctx.values.length < 5) {
+        throw new Error(`scaling needs at least 5 samples for a lag matrix and a fit slice (got n=${ctx.values.length})`);
+      }
+      const maxLag = Math.min(3, ctx.values.length - 2);
+      const matrix = ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag);
+      const rows = ctx.values.length - maxLag;
+      const fitRows = Math.max(1, Math.floor(rows * 0.7));
+      const scaled = ctx.wasm.scale_matrix_series(
+        matrix.slice(0, fitRows * maxLag),
+        matrix,
+        maxLag,
+        "standard",
+      );
+      return {
+        summary: `${summarizeArray("standard-scaled lag matrix (fit first 70%)", [...scaled])}; fit rows ${fitRows} of ${rows}`,
+      };
+    },
+  },
+  {
+    name: "one_hot_encode_series",
+    family: "Features",
+    blurb: "One-hot dayofweek against categories fitted on the first half of the series.",
+    run: (ctx) => {
+      const { value, zone } = tryZones((z) =>
+        ctx.wasm.calendar_features_series(ctx.timestamps, "dayofweek", z),
+      );
+      const fitRows = Math.max(1, Math.floor(ctx.values.length / 2));
+      const encoded = ctx.wasm.one_hot_encode_series(
+        value.slice(0, fitRows),
+        value,
+        1,
+      );
+      const width = ctx.values.length > 0 ? encoded.length / ctx.values.length : 0;
+      return {
+        summary: `${ctx.values.length} rows × ${width} categories (zone ${zone}; fit first ${fitRows} rows)`,
+      };
+    },
+  },
+  {
+    name: "dominant_windowed_fft_series",
+    family: "Features",
+    blurb: "Windowed periodogram dominant bin with phase and normalised power (Hann).",
+    run: (ctx) => ({
+      summary: "Hann-windowed dominant bin of the centred series.",
+      details: labelledDetails(
+        ["period (samples)", "power", "bin index", "frequency", "phase (rad)", "normalised power"],
+        [...ctx.wasm.dominant_windowed_fft_series(ctx.timestamps, ctx.values, "hann", false)],
+      ),
+    }),
+  },
+  {
+    name: "welch_psd_series",
+    family: "Features",
+    blurb: "Welch PSD (Hann, density scaling, fs=1 per observation).",
+    run: (ctx) => {
+      const nperseg = Math.min(16, ctx.values.length);
+      if (nperseg < 2) {
+        throw new Error(`Welch PSD needs at least 2 samples (got n=${ctx.values.length})`);
+      }
+      const flat = [...ctx.wasm.welch_psd_series(ctx.timestamps, ctx.values, 1, "hann", nperseg, Math.floor(nperseg / 2), "density", false)];
+      const bins = Math.floor(nperseg / 2) + 1;
+      const frequencies = flat.slice(0, bins);
+      const psd = flat.slice(bins);
+      let peak = 0;
+      for (let i = 1; i < psd.length; i += 1) {
+        if ((psd[i] as number) > (psd[peak] as number)) peak = i;
+      }
+      return {
+        summary: `peak PSD ${formatNumber(psd[peak] as number)} at frequency ${formatNumber(frequencies[peak] as number)} cycles/observation (nperseg ${nperseg})`,
+        series: [series("Welch PSD (density)", psd)],
+      };
+    },
+  },
+  {
+    name: "spectrogram_series",
+    family: "Features",
+    blurb: "Spectrogram (Hann, density, fs=1); first segment spectrum charted.",
+    run: (ctx) => {
+      const nperseg = Math.min(16, ctx.values.length);
+      if (nperseg < 2) {
+        throw new Error(`spectrogram needs at least 2 samples (got n=${ctx.values.length})`);
+      }
+      const flat = [...ctx.wasm.spectrogram_series(ctx.timestamps, ctx.values, 1, "hann", nperseg, Math.floor(nperseg / 2), "density", false)];
+      const bins = Math.floor(nperseg / 2) + 1;
+      const step = nperseg - Math.floor(nperseg / 2);
+      const segments = 1 + Math.floor((ctx.values.length - nperseg) / step);
+      const firstSegment: number[] = [];
+      for (let k = 0; k < bins; k += 1) {
+        firstSegment.push(flat[bins + segments + k * segments] as number);
+      }
+      return {
+        summary: `${bins} bins × ${segments} segments (nperseg ${nperseg}); first segment charted`,
+        series: [series("spectrogram segment 0 (density)", firstSegment)],
+      };
+    },
+  },
+  {
     name: "feature_selection_series",
     family: "Features",
     blurb: "Pearson ranking of the lag columns (lag 1 up to lag 12, capped by series length) against their target.",
@@ -1013,6 +1166,25 @@ export const SHOWCASE: ShowcaseEntry[] = [
       return {
         summary: `year sine (zone ${zone}): ${summarizeArray("sine values", [...value])}`,
         series: [series("year sine", [...value], [...ctx.timestamps])],
+      };
+    },
+  },
+
+  {
+    name: "calendar_features_series",
+    family: "Calendar & frequency",
+    blurb: "Zone-local hour/dayofweek/hour_sin per timestamp (explicit zone).",
+    run: (ctx) => {
+      const { value, zone } = tryZones((z) =>
+        ctx.wasm.calendar_features_series(ctx.timestamps, "hour,dayofweek,hour_sin", z),
+      );
+      const hours: number[] = [];
+      for (let i = 0; i + 3 <= value.length; i += 3) {
+        hours.push(value[i] as number);
+      }
+      return {
+        summary: `hour/dayofweek/hour_sin in ${zone}: ${summarizeArray("hour values", hours)}`,
+        series: [series("local hour", hours, [...ctx.timestamps])],
       };
     },
   },

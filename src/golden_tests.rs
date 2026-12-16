@@ -238,6 +238,50 @@ fn required_i64_array(case: &Value, key: &str, context: &str) -> Vec<i64> {
         .collect()
 }
 
+fn required_f64_from(case: &Value, key: &str, context: &str) -> f64 {
+    case.get(key)
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| panic!("{context}: missing/non-numeric field {key}"))
+}
+
+fn required_u32_array(case: &Value, key: &str, context: &str) -> Vec<u32> {
+    case.get(key)
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("{context}: missing array field {key}"))
+        .iter()
+        .map(|item| {
+            u32::try_from(
+                item.as_i64()
+                    .unwrap_or_else(|| panic!("{context}: non-integer entry in {key}")),
+            )
+            .unwrap_or_else(|_| panic!("{context}: entry in {key} does not fit in u32"))
+        })
+        .collect()
+}
+
+/// The lag matrix a `scale_matrix` case scales: the past-only lag
+/// matrix at the case's `source_max_lag`, with the first `fit_rows`
+/// rows as the scaler's fit slice (fit-on-training-slice semantics).
+fn case_scale_matrices(fixture: &Fixture, case: &Value, context: &str) -> (Vec<f64>, Vec<f64>) {
+    let matrix = compute_lag_features(
+        &fixture.timestamps_ms,
+        &fixture.values,
+        required_u32(case, "source_max_lag", context),
+    )
+    .unwrap_or_else(|error| panic!("{context}: lag matrix build failed: {error}"));
+    let n_features = usize::try_from(required_u32(case, "n_features", context))
+        .unwrap_or_else(|_| panic!("{context}: n_features does not fit in usize"));
+    let fit_rows = required_i64(case, "fit_rows", context);
+    let fit_len = usize::try_from(fit_rows)
+        .unwrap_or_else(|_| panic!("{context}: fit_rows {fit_rows} does not fit in usize"))
+        * n_features;
+    let fit = matrix
+        .get(..fit_len)
+        .unwrap_or_else(|| panic!("{context}: fit_rows out of range"))
+        .to_vec();
+    (fit, matrix)
+}
+
 fn assert_close(actual: f64, expected: f64, tolerance: f64, context: &str) {
     parity_record(actual, expected);
     let allowed = tolerance + tolerance * expected.abs();
@@ -659,6 +703,64 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
         )
         .unwrap_err()
         .to_string(),
+        Some("lag_lead_features") => compute_lag_lead_features(
+            timestamps,
+            values,
+            &required_u32_array(case, "lags", context),
+            &required_u32_array(case, "leads", context),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("calendar_features") => compute_calendar_features(
+            timestamps,
+            required_str(case, "features", context),
+            required_str(case, "zone", context),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("rolling_features_selected") => compute_rolling_features_selected(
+            timestamps,
+            values,
+            required_i64(case, "window_ms", context),
+            required_str(case, "columns", context),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("welch_psd") => compute_welch_psd(
+            timestamps,
+            values,
+            optional_f64(case, "fs", 1.0, context),
+            required_str(case, "window", context),
+            required_u32(case, "nperseg", context),
+            required_u32(case, "noverlap", context),
+            required_str(case, "scaling", context),
+            optional_bool(case, "normalised", false, context),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("spectrogram") => compute_spectrogram(
+            timestamps,
+            values,
+            optional_f64(case, "fs", 1.0, context),
+            required_str(case, "window", context),
+            required_u32(case, "nperseg", context),
+            required_u32(case, "noverlap", context),
+            required_str(case, "scaling", context),
+            optional_bool(case, "normalised", false, context),
+        )
+        .unwrap_err()
+        .to_string(),
+        Some("scale_matrix") => {
+            let (fit, matrix) = case_scale_matrices(fixture, case, context);
+            compute_scale_matrix(
+                &fit,
+                &matrix,
+                required_u32(case, "n_features", context),
+                required_str(case, "method", context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
         other => panic!("{context}: error case for unsupported operation {other:?}"),
     };
     assert!(
@@ -1297,6 +1399,218 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 &context,
             );
         }
+        Some("lag_lead_features") => {
+            let actual = compute_lag_lead_features(
+                timestamps,
+                values,
+                &required_u32_array(case, "lags", &context),
+                &required_u32_array(case, "leads", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: lag/lead features failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("calendar_features") => {
+            let actual = compute_calendar_features(
+                timestamps,
+                required_str(case, "features", &context),
+                required_str(case, "zone", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: calendar features failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("scale_matrix") => {
+            let (fit, matrix) = case_scale_matrices(fixture, case, &context);
+            let actual = compute_scale_matrix(
+                &fit,
+                &matrix,
+                required_u32(case, "n_features", &context),
+                required_str(case, "method", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: scale matrix failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("one_hot_encode") => {
+            let matrix = compute_calendar_features(
+                timestamps,
+                required_str(case, "calendar_features", &context),
+                "UTC",
+            )
+            .unwrap_or_else(|error| panic!("{context}: calendar matrix build failed: {error}"));
+            let n_features = usize::try_from(required_u32(case, "n_features", &context))
+                .unwrap_or_else(|_| panic!("{context}: n_features does not fit in usize"));
+            let fit_rows = usize::try_from(required_i64(case, "fit_rows", &context))
+                .unwrap_or_else(|_| panic!("{context}: fit_rows does not fit in usize"));
+            let fit = matrix
+                .get(..fit_rows * n_features)
+                .unwrap_or_else(|| panic!("{context}: fit_rows out of range"))
+                .to_vec();
+            let actual =
+                compute_one_hot_encode(&fit, &matrix, required_u32(case, "n_features", &context))
+                    .unwrap_or_else(|error| panic!("{context}: one-hot encode failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("rolling_features_selected") => {
+            let actual = compute_rolling_features_selected(
+                timestamps,
+                values,
+                required_i64(case, "window_ms", &context),
+                required_str(case, "columns", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: selected rolling features failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("rolling_features_window_selected") => {
+            let actual = compute_rolling_features_window_selected(
+                timestamps,
+                values,
+                required_str(case, "kind", &context),
+                required_u32(case, "window", &context),
+                required_u32(case, "min_periods", &context),
+                required_str(case, "columns", &context),
+            )
+            .unwrap_or_else(|error| {
+                panic!("{context}: selected count-window features failed: {error}")
+            });
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("welch_psd") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected Welch result"));
+            let frequencies = required_f64_array(expected, "frequencies", &context);
+            let actual = compute_welch_psd(
+                timestamps,
+                values,
+                required_f64_from(case, "fs", &context),
+                required_str(case, "window", &context),
+                required_u32(case, "nperseg", &context),
+                required_u32(case, "noverlap", &context),
+                required_str(case, "scaling", &context),
+                optional_bool(case, "normalised", false, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: Welch PSD failed: {error}"));
+            assert_eq!(
+                actual.len(),
+                2 * frequencies.len(),
+                "{context}: Welch output length"
+            );
+            assert_close_slice(
+                &actual[..frequencies.len()],
+                &frequencies,
+                tolerance,
+                &format!("{context} frequencies"),
+            );
+            assert_close_slice(
+                &actual[frequencies.len()..],
+                &required_f64_array(expected, "psd", &context),
+                tolerance,
+                &format!("{context} psd"),
+            );
+        }
+        Some("spectrogram") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected spectrogram result"));
+            let frequencies = required_f64_array(expected, "frequencies", &context);
+            let times = required_f64_array(expected, "times", &context);
+            let sxx = required_f64_array(expected, "sxx", &context);
+            let actual = compute_spectrogram(
+                timestamps,
+                values,
+                required_f64_from(case, "fs", &context),
+                required_str(case, "window", &context),
+                required_u32(case, "nperseg", &context),
+                required_u32(case, "noverlap", &context),
+                required_str(case, "scaling", &context),
+                optional_bool(case, "normalised", false, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: spectrogram failed: {error}"));
+            assert_eq!(
+                actual.len(),
+                frequencies.len() + times.len() + sxx.len(),
+                "{context}: spectrogram output length"
+            );
+            assert_close_slice(
+                &actual[..frequencies.len()],
+                &frequencies,
+                tolerance,
+                &format!("{context} frequencies"),
+            );
+            assert_close_slice(
+                &actual[frequencies.len()..frequencies.len() + times.len()],
+                &times,
+                tolerance,
+                &format!("{context} times"),
+            );
+            assert_close_slice(
+                &actual[frequencies.len() + times.len()..],
+                &sxx,
+                tolerance,
+                &format!("{context} sxx"),
+            );
+        }
+        Some("dominant_windowed_fft") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected windowed FFT result"));
+            let actual = compute_dominant_windowed_fft(
+                timestamps,
+                values,
+                required_str(case, "window", &context),
+                optional_bool(case, "normalised", false, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: windowed dominant FFT failed: {error}"));
+            assert_eq!(actual.len(), 6, "{context}: windowed FFT output length");
+            assert_eq!(
+                actual[2],
+                required_f64_from(expected, "bin", &context),
+                "{context}: windowed FFT bin"
+            );
+            for (index, key) in [
+                (0_usize, "period"),
+                (1, "power"),
+                (3, "frequency"),
+                (4, "phase"),
+                (5, "normalised_power"),
+            ] {
+                assert_close(
+                    actual[index],
+                    required_f64_from(expected, key, &context),
+                    tolerance,
+                    &format!("{context} {key}"),
+                );
+            }
+        }
         Some("multi_feature_selection") => {
             let expected = case
                 .get("expected")
@@ -1871,6 +2185,15 @@ fn export_for_operation(operation: &str) -> &'static str {
         "rolling_features_window" => "rolling_features_window_series",
         "ewma" => "ewma_series",
         "ewma_std" => "ewma_std_series",
+        "lag_lead_features" => "lag_lead_features_series",
+        "calendar_features" => "calendar_features_series",
+        "scale_matrix" => "scale_matrix_series",
+        "one_hot_encode" => "one_hot_encode_series",
+        "rolling_features_selected" => "rolling_features_selected_series",
+        "rolling_features_window_selected" => "rolling_features_window_selected_series",
+        "welch_psd" => "welch_psd_series",
+        "spectrogram" => "spectrogram_series",
+        "dominant_windowed_fft" => "dominant_windowed_fft_series",
         _ => "unknown",
     }
 }

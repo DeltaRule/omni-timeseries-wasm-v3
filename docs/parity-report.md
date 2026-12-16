@@ -57,6 +57,7 @@ masking any material drift; case/comparison counts are exact.
 | `align_inferred_series` | `align_series_onto_inferred_grid` | 3 | 4 | 368 | 2.273737e-13 | 1.711687e-16 |
 | `align_series` | `align_series` | 8 | 4 | 1730 | 2.273737e-13 | 1.718765e-16 |
 | `business_day_grid` | `business_day_grid_series` | 1 | 0 | 0 | 0 | n/a |
+| `calendar_features` | `calendar_features_series` | 5 | 4 | 7600 | 1.110223e-16 | 1.612489e-16 |
 | `calendar_sine` | `calendar_sine_series` | 20 | 4 | 3808 | 1.110223e-16 | 1.408285e-16 |
 | `concat_series` | `concat_series` | 4 | 0 | 1416 | 0 | 0 |
 | `count_gaps_over_ms` | `count_gaps_over_ms` | 4 | 0 | 0 | 0 | n/a |
@@ -65,6 +66,7 @@ masking any material drift; case/comparison counts are exact.
 | `descriptive_stats` | `descriptive_stats_series` | 12 | 0 | 84 | 5.820766e-11 | 2.077154e-14 |
 | `differenced` | `differenced_series` | 8 | 4 | 1845 | 1.421085e-14 | 2.176908e-16 |
 | `dominant_fft` | `dominant_fft_series` | 4 | 0 | 12 | 8.940697e-8 | 1.116779e-15 |
+| `dominant_windowed_fft` | `dominant_windowed_fft_series` | 8 | 0 | 40 | 7.450581e-9 | 1.786358e-15 |
 | `downsample` | `downsample_series` | 11 | 4 | 41 | 1.136868e-13 | 3.510121e-16 |
 | `epoch_to_iso` | `epoch_ms_to_iso_timestamp` | 1 | 0 | 0 | 0 | n/a |
 | `ewma` | `ewma_series` | 16 | 4 | 3776 | 2.273737e-13 | 8.299257e-16 |
@@ -82,23 +84,30 @@ masking any material drift; case/comparison counts are exact.
 | `iso_to_epoch_ms` | `iso_timestamp_to_epoch_ms` | 1 | 1 | 0 | 0 | n/a |
 | `kpss` | `kpss_test_series` | 16 | 0 | 96 | 5.160317e-13 | 4.346775e-13 |
 | `lag_features` | `lag_features_series` | 4 | 4 | 10410 | 0 | 0 |
+| `lag_lead_features` | `lag_lead_features_series` | 4 | 4 | 2772 | 0 | 0 |
 | `largest_gap_ms` | `largest_gap_ms` | 4 | 0 | 0 | 0 | n/a |
 | `mean` | `placeholder_mean` | 4 | 0 | 4 | 1.136868e-13 | 7.140831e-16 |
 | `merge_series` | `merge_series` | 12 | 4 | 1500 | 2.273737e-13 | 1.711687e-16 |
 | `multi_feature_selection` | `multi_series_feature_selection_series` | 5 | 0 | 10 | 1.429967e-13 | 1.018285e-12 |
+| `one_hot_encode` | `one_hot_encode_series` | 4 | 0 | 8335 | 0 | 0 |
 | `pacf` | `partial_autocorrelation_series` | 16 | 0 | 201 | 2.776807e-13 | 1.699088e-11 |
 | `resample_inferred` | `resample_onto_inferred_grid_series` | 2 | 0 | 16 | 0 | 0 |
 | `rolling_features` | `rolling_features_series` | 4 | 0 | 6608 | 1.705303e-13 | 3.283865e-13 |
+| `rolling_features_selected` | `rolling_features_selected_series` | 4 | 4 | 2832 | 1.705303e-13 | 1.516243e-13 |
 | `rolling_features_window` | `rolling_features_window_series` | 8 | 0 | 13076 | 6.226963e-14 | 2.955021e-9 |
+| `rolling_features_window_selected` | `rolling_features_window_selected_series` | 4 | 0 | 2820 | 5.684342e-14 | 2.410196e-13 |
 | `rolling_mean` | `rolling_mean_series` | 4 | 0 | 944 | 1.705303e-13 | 4.802497e-16 |
 | `rolling_mean_window` | `rolling_mean_window_series` | 24 | 4 | 5600 | 5.684342e-14 | 1.945626e-16 |
 | `rolling_std` | `rolling_std_series` | 4 | 0 | 944 | 1.421085e-14 | 4.824684e-16 |
 | `rolling_std_window` | `rolling_std_window_series` | 12 | 0 | 2792 | 1.421085e-14 | 4.634402e-16 |
+| `scale_matrix` | `scale_matrix_series` | 8 | 4 | 3744 | 2.398082e-14 | 1.880685e-11 |
 | `seasonal_decompose` | `seasonal_decompose_series` | 25 | 5 | 17645 | 5.115908e-13 | 1.072109e-11 |
 | `sort_series` | `sort_series` | 8 | 0 | 1888 | 0 | 0 |
+| `spectrogram` | `spectrogram_series` | 4 | 4 | 1156 | 2.182787e-11 | 1.496099e-12 |
 | `summary` | `placeholder_summary` | 4 | 0 | 12 | 1.136868e-13 | 7.140831e-16 |
 | `upsample_linear` | `upsample_series_linear` | 4 | 8 | 396 | 1.136868e-13 | 2.389027e-16 |
 | `upsample_series` | `upsample_series` | 20 | 8 | 1210 | 9.947598e-14 | 2.317277e-14 |
+| `welch_psd` | `welch_psd_series` | 8 | 4 | 128 | 5.456968e-12 | 8.305015e-14 |
 | `zoned_to_epoch_ms` | `zoned_timestamp_to_epoch_ms` | 1 | 1 | 0 | 0 | n/a |
 
 ## Regeneration

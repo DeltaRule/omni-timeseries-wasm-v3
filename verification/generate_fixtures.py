@@ -77,7 +77,12 @@ import pandas as pd
 import statsmodels
 import statsmodels.api as sm
 from scipy import stats as scipy_stats
+from scipy.fft import rfft as scipy_rfft
+from scipy.signal import get_window as scipy_get_window
+from scipy.signal import spectrogram as scipy_spectrogram
+from scipy.signal import welch as scipy_welch
 from sklearn.feature_selection import f_regression, mutual_info_regression
+from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
 from statsmodels.datasets.sunspots import data as sunspots_data
 from statsmodels.tools.sm_exceptions import ConvergenceWarning, InterpolationWarning
 from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
@@ -916,6 +921,199 @@ def reference_dominant_fft(values: np.ndarray) -> dict:
         "power": float(powers[bin_index]),
         "bin": int(bin_index),
         "frequency": float(bin_index / n),
+    }
+
+
+def reference_lag_lead_features(
+    values: np.ndarray, lags: list[int], leads: list[int]
+) -> list[float]:
+    """Lag/lead matrix (§10.11): lags (past) then leads (future).
+
+    Row ``t`` (``max_lag <= t < n - max_lead``) is
+    ``[x_{t-lag} for lag in lags] + [x_{t+lead} for lead in leads]``.
+    """
+    require(bool(lags or leads), "lag/lead selection must be non-empty")
+    require(all(offset >= 1 for offset in list(lags) + list(leads)), "offsets >= 1")
+    max_lag = max(lags, default=0)
+    max_lead = max(leads, default=0)
+    require(max_lag + max_lead < len(values), "lag/lead leaves no complete row")
+    return [
+        float(values[t - lag]) if lag else float(values[t + lead])
+        for t in range(max_lag, len(values) - max_lead)
+        for lag, lead in [(lag, 0) for lag in lags] + [(0, lead) for lead in leads]
+    ]
+
+
+def _is_leap_year(year: int) -> bool:
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+
+def reference_calendar_features(
+    timestamps_ms: np.ndarray, features: str, zone: str
+) -> list[float]:
+    """Zone-local calendar fields (§10.11) via pandas tz-aware fields."""
+    index = pd.to_datetime(timestamps_ms, unit="ms", utc=True)
+    if zone != "UTC":
+        index = index.tz_convert(zone)
+    hour = np.asarray(index.hour, dtype=float)
+    minute = np.asarray(index.minute, dtype=float)
+    second = np.asarray(index.second, dtype=float)
+    millisecond = np.asarray(index.microsecond // 1000, dtype=float)
+    day = np.asarray(index.day, dtype=float)
+    month = np.asarray(index.month, dtype=float)
+    year = np.asarray(index.year, dtype=float)
+    dayofyear = np.asarray(index.day_of_year, dtype=float)
+    dayofweek = np.asarray(index.day_of_week, dtype=float)
+    days_in_year = np.asarray(
+        [366.0 if _is_leap_year(int(y)) else 365.0 for y in index.year], dtype=float
+    )
+    fields: dict[str, np.ndarray] = {
+        "hour": hour,
+        "minute": minute,
+        "second": second,
+        "millisecond": millisecond,
+        "day": day,
+        "month": month,
+        "year": year,
+        "dayofyear": dayofyear,
+        "dayofweek": dayofweek,
+        "quarter": np.asarray(index.quarter, dtype=float),
+        "weekend": (dayofweek >= 5).astype(float),
+        "hour_sin": np.sin(2 * np.pi * hour / 24.0),
+        "hour_cos": np.cos(2 * np.pi * hour / 24.0),
+        "dayofweek_sin": np.sin(2 * np.pi * dayofweek / 7.0),
+        "dayofweek_cos": np.cos(2 * np.pi * dayofweek / 7.0),
+        "month_sin": np.sin(2 * np.pi * (month - 1.0) / 12.0),
+        "month_cos": np.cos(2 * np.pi * (month - 1.0) / 12.0),
+        "dayofyear_sin": np.sin(2 * np.pi * (dayofyear - 1.0) / days_in_year),
+        "dayofyear_cos": np.cos(2 * np.pi * (dayofyear - 1.0) / days_in_year),
+    }
+    tokens = [token.strip() for token in features.split(",")]
+    require(bool(tokens) and all(tokens), "empty calendar feature selection")
+    matrix = np.column_stack([fields[token] for token in tokens])
+    return [float(v) for v in matrix.ravel()]
+
+
+def reference_lag_matrix(values: np.ndarray, max_lag: int) -> np.ndarray:
+    """The 2-D past-only lag matrix `reference_lag_features` flattens."""
+    flat = reference_lag_features(values, max_lag)
+    rows = len(values) - max_lag
+    return np.asarray(flat, dtype=float).reshape(rows, max_lag)
+
+
+def reference_scale_matrix(
+    fit_matrix: np.ndarray, matrix: np.ndarray, method: str
+) -> list[float]:
+    """scikit-learn scaler fitted on `fit_matrix`, applied to `matrix`."""
+    scaler = StandardScaler() if method == "standard" else MinMaxScaler()
+    return [float(v) for v in scaler.fit(fit_matrix).transform(matrix).ravel()]
+
+
+def reference_one_hot(fit_matrix: np.ndarray, matrix: np.ndarray) -> list[float]:
+    """scikit-learn OneHotEncoder (dense, error on unseen) fitted per column."""
+    encoder = OneHotEncoder(sparse_output=False, handle_unknown="error")
+    return [float(v) for v in encoder.fit(fit_matrix).transform(matrix).ravel()]
+
+
+ROLLING_FEATURE_COLUMN_INDEX = {
+    "mean": 0,
+    "std": 1,
+    "min": 2,
+    "max": 3,
+    "median": 4,
+    "slope": 5,
+    "autocorr_lag1": 6,
+}
+
+
+def select_rolling_columns(flat_rows: list[float], columns: str) -> list[float]:
+    """Pick/reorder columns of full §10.2 rows per the §10.11 list."""
+    matrix = np.asarray(flat_rows, dtype=float).reshape(-1, 7)
+    indices = [
+        ROLLING_FEATURE_COLUMN_INDEX[token.strip()] for token in columns.split(",")
+    ]
+    return [float(v) for v in matrix[:, indices].ravel()]
+
+
+def reference_welch_psd(
+    values: np.ndarray,
+    fs: float,
+    window: str,
+    nperseg: int,
+    noverlap: int,
+    scaling: str,
+    normalised: bool,
+) -> dict:
+    """SciPy `signal.welch` reference (§10.11 pinned scaling/detrend)."""
+    frequencies, psd = scipy_welch(
+        values,
+        fs=float(fs),
+        window=window,
+        nperseg=int(nperseg),
+        noverlap=int(noverlap),
+        nfft=int(nperseg),
+        detrend="constant",
+        scaling=scaling,
+        average="mean",
+    )
+    if normalised:
+        psd = psd / float(np.sum(psd))
+    return {
+        "frequencies": [float(v) for v in frequencies],
+        "psd": [float(v) for v in psd],
+    }
+
+
+def reference_spectrogram(
+    values: np.ndarray,
+    fs: float,
+    window: str,
+    nperseg: int,
+    noverlap: int,
+    scaling: str,
+    normalised: bool,
+) -> dict:
+    """SciPy `signal.spectrogram` reference (freq-major flat `sxx`)."""
+    frequencies, times, sxx = scipy_spectrogram(
+        values,
+        fs=float(fs),
+        window=window,
+        nperseg=int(nperseg),
+        noverlap=int(noverlap),
+        nfft=int(nperseg),
+        detrend="constant",
+        scaling=scaling,
+    )
+    if normalised:
+        sxx = sxx / np.sum(sxx, axis=0, keepdims=True)
+    return {
+        "frequencies": [float(v) for v in frequencies],
+        "times": [float(v) for v in times],
+        "sxx": [float(v) for v in sxx.ravel()],
+    }
+
+
+def reference_dominant_windowed_fft(
+    values: np.ndarray, window: str, normalised: bool
+) -> dict:
+    """Windowed periodogram dominant bin (§10.11) via explicit rFFT."""
+    require(len(values) >= 2, "windowed FFT needs at least two observations")
+    require(bool(np.any(values != values[0])), "windowed FFT of a constant series")
+    n = len(values)
+    window_values = scipy_get_window(window, n)
+    spectrum = scipy_rfft((values - float(np.mean(values))) * window_values)
+    powers = np.abs(spectrum) ** 2
+    searched = powers[1 : n // 2 + 1]
+    bin_index = 1 + int(np.argmax(searched))
+    total = float(np.sum(searched))
+    normalised_power = float(powers[bin_index] / total)
+    return {
+        "period": float(n / bin_index),
+        "power": float(normalised_power if normalised else powers[bin_index]),
+        "bin": int(bin_index),
+        "frequency": float(bin_index / n),
+        "phase": float(np.angle(spectrum[bin_index])),
+        "normalised_power": normalised_power,
     }
 
 
@@ -2208,6 +2406,17 @@ def calendar_cases(timestamps_ms: np.ndarray, values: np.ndarray) -> list[dict]:
                 "expected": reference_calendar_sine(timestamps_ms, sine_period, zone),
             }
         )
+    cases.append(
+        {
+            "id": "calendar_features_dst",
+            "operation": "calendar_features",
+            "features": "hour,day,month,dayofweek,weekend,dayofyear",
+            "zone": zone,
+            "expected": reference_calendar_features(
+                timestamps_ms, "hour,day,month,dayofweek,weekend,dayofyear", zone
+            ),
+        }
+    )
     return cases
 
 
@@ -2511,12 +2720,121 @@ def feature_cases(
     diff_lags: list[int],
 ) -> list[dict]:
     """Feature extraction/selection cases (SciPy/scikit-learn refs)."""
+    lag_matrix = reference_lag_matrix(values, 2)
+    scale_fit_rows = int(len(lag_matrix) * 0.7)
+    calendar_matrix = np.asarray(
+        reference_calendar_features(timestamps_ms, "dayofweek,weekend", "UTC"),
+        dtype=float,
+    ).reshape(-1, 2)
+    one_hot_fit_rows = len(calendar_matrix) // 2
     cases: list[dict] = [
         {
             "id": "lag_features",
             "operation": "lag_features",
             "max_lag": int(feature_lag),
             "expected": reference_lag_features(values, feature_lag),
+        },
+        {
+            "id": "lag_lead_features",
+            "operation": "lag_lead_features",
+            "lags": [1, 3],
+            "leads": [2],
+            "expected": reference_lag_lead_features(values, [1, 3], [2]),
+        },
+        {
+            "id": "rolling_features_selected",
+            "operation": "rolling_features_selected",
+            "window_ms": int(rolling_window_ms),
+            "columns": "median,mean,autocorr_lag1",
+            "expected": select_rolling_columns(
+                reference_rolling_features(timestamps_ms, values, rolling_window_ms),
+                "median,mean,autocorr_lag1",
+            ),
+        },
+        {
+            "id": "dominant_windowed_fft",
+            "operation": "dominant_windowed_fft",
+            "window": "hann",
+            "normalised": False,
+            "expected": reference_dominant_windowed_fft(values, "hann", False),
+        },
+        {
+            "id": "dominant_windowed_fft_normalised",
+            "operation": "dominant_windowed_fft",
+            "window": "hamming",
+            "normalised": True,
+            "expected": reference_dominant_windowed_fft(values, "hamming", True),
+        },
+        {
+            "id": "scale_matrix_standard",
+            "operation": "scale_matrix",
+            "method": "standard",
+            "n_features": 2,
+            "source_max_lag": 2,
+            "fit_rows": scale_fit_rows,
+            "expected": reference_scale_matrix(
+                lag_matrix[:scale_fit_rows], lag_matrix, "standard"
+            ),
+        },
+        {
+            "id": "scale_matrix_minmax",
+            "operation": "scale_matrix",
+            "method": "minmax",
+            "n_features": 2,
+            "source_max_lag": 2,
+            "fit_rows": scale_fit_rows,
+            "expected": reference_scale_matrix(
+                lag_matrix[:scale_fit_rows], lag_matrix, "minmax"
+            ),
+        },
+        {
+            "id": "one_hot_encode",
+            "operation": "one_hot_encode",
+            "calendar_features": "dayofweek,weekend",
+            "n_features": 2,
+            "fit_rows": one_hot_fit_rows,
+            "expected": reference_one_hot(
+                calendar_matrix[:one_hot_fit_rows], calendar_matrix
+            ),
+        },
+        {
+            "id": "welch_psd_density",
+            "operation": "welch_psd",
+            "fs": 1.0,
+            "window": "hann",
+            "nperseg": 16,
+            "noverlap": 8,
+            "scaling": "density",
+            "normalised": False,
+            "expected": reference_welch_psd(
+                values, 1.0, "hann", 16, 8, "density", False
+            ),
+        },
+        {
+            "id": "welch_psd_spectrum_normalised",
+            "operation": "welch_psd",
+            "fs": 2.0,
+            "window": "hamming",
+            "nperseg": 12,
+            "noverlap": 0,
+            "scaling": "spectrum",
+            "normalised": True,
+            "expected": reference_welch_psd(
+                values, 2.0, "hamming", 12, 0, "spectrum", True
+            ),
+        },
+        {
+            "id": "spectrogram_density",
+            "operation": "spectrogram",
+            "fs": 1.0,
+            "window": "blackman",
+            "nperseg": 16,
+            "noverlap": 8,
+            "scaling": "density",
+            "normalised": False,
+            "expected": reference_spectrogram(
+                values, 1.0, "blackman", 16, 8, "density", False
+            ),
         },
         {
             "id": "rolling_features",
@@ -2653,6 +2971,22 @@ def rolling_window_cases(timestamps_ms: np.ndarray, values: np.ndarray) -> list[
                 ),
             }
         )
+    cases.append(
+        {
+            "id": "rolling_features_window_selected",
+            "operation": "rolling_features_window_selected",
+            "kind": "trailing_count",
+            "window": 5,
+            "min_periods": 2,
+            "columns": "slope,min,mean",
+            "expected": select_rolling_columns(
+                reference_rolling_features_window(
+                    timestamps_ms, values, "trailing_count", 5, 2
+                ),
+                "slope,min,mean",
+            ),
+        }
+    )
     ewma_specs: list[tuple[str, float, bool, str]] = [
         ("alpha", 0.3, True, "alpha_adjust"),
         ("alpha", 0.3, False, "alpha_no_adjust"),
@@ -2852,6 +3186,19 @@ def success_cases(
                 "expected": reference_calendar_sine(timestamps_ms, sine_period, "UTC"),
             }
         )
+    cases.append(
+        {
+            "id": "calendar_features",
+            "operation": "calendar_features",
+            "features": "hour,day,month,dayofweek,quarter,weekend,hour_sin,dayofyear_cos",
+            "zone": "UTC",
+            "expected": reference_calendar_features(
+                timestamps_ms,
+                "hour,day,month,dayofweek,quarter,weekend,hour_sin,dayofyear_cos",
+                "UTC",
+            ),
+        }
+    )
     return cases
 
 
@@ -2939,6 +3286,58 @@ def error_cases(
             "period": "hour",
             "zone": "UTC",
             "expect_error": "unknown calendar period",
+        },
+        {
+            "id": "lag_lead_duplicate_error",
+            "operation": "lag_lead_features",
+            "lags": [1, 1],
+            "leads": [],
+            "expect_error": "duplicate lag",
+        },
+        {
+            "id": "calendar_features_unknown_error",
+            "operation": "calendar_features",
+            "features": "bogus",
+            "zone": "UTC",
+            "expect_error": "unknown calendar feature",
+        },
+        {
+            "id": "rolling_features_selected_unknown_error",
+            "operation": "rolling_features_selected",
+            "window_ms": 1000,
+            "columns": "variance",
+            "expect_error": "unknown rolling feature",
+        },
+        {
+            "id": "welch_invalid_segment_error",
+            "operation": "welch_psd",
+            "fs": 1.0,
+            "window": "hann",
+            "nperseg": 1,
+            "noverlap": 0,
+            "scaling": "density",
+            "normalised": False,
+            "expect_error": "invalid spectral segment",
+        },
+        {
+            "id": "scale_matrix_unknown_method_error",
+            "operation": "scale_matrix",
+            "method": "robust",
+            "n_features": 2,
+            "source_max_lag": 2,
+            "fit_rows": 2,
+            "expect_error": "unknown scaler",
+        },
+        {
+            "id": "spectrogram_unknown_window_error",
+            "operation": "spectrogram",
+            "fs": 1.0,
+            "window": "kaiser",
+            "nperseg": 4,
+            "noverlap": 2,
+            "scaling": "density",
+            "normalised": False,
+            "expect_error": "unknown spectral window",
         },
     ]
 

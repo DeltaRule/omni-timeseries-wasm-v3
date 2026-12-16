@@ -145,6 +145,14 @@ pub(crate) const MAX_KPSS_PAIR_VISITS: usize = 40_000_000;
 /// separate entry cap.
 pub(crate) const MAX_MULTISERIES_ENTRIES: usize = 1_000_000;
 
+/// Upper bound on direct-DFT visits by one Welch PSD or spectrogram
+/// call, counted as `segments * nperseg * (nperseg/2 + 1)` complex
+/// multiply-add terms (one per bin/sample pair of every segment DFT).
+/// Segment spectra are evaluated by a direct DFT (exact integer phase
+/// steps) so their rounding matches the reference definition bin by
+/// bin; the product is checked (`TooMuchWork`) before any segment runs.
+pub(crate) const MAX_SPECTRAL_VISITS: usize = 40_000_000;
+
 /// Fixed neighbour count for the mutual-information estimator
 /// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
 pub(crate) const MI_N_NEIGHBORS: usize = 3;

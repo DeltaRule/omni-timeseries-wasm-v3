@@ -1063,3 +1063,126 @@ fn rolling_window_and_ewma_errors_carry_stable_codes_in_wasm() {
         "{deviation}"
     );
 }
+
+#[wasm_bindgen_test]
+fn expanded_features_exports_end_to_end_in_wasm() {
+    // §10.11(a) lag/lead: lags [2, 1] then lead [1] over 1..=8.
+    let timestamps = [0_i64, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000];
+    let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let matrix = lag_lead_features_series(&timestamps, &values, &[2, 1], &[1])
+        .unwrap_or_else(|err| panic!("lag/lead features failed: {err:?}"));
+    assert_eq!(&matrix[..3], &[1.0, 2.0, 4.0]);
+    assert_eq!(matrix.len(), 15);
+    let duplicate = lag_lead_features_series(&timestamps, &values, &[1, 1], &[])
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        duplicate.starts_with("[DUPLICATE_LAG_OFFSET] "),
+        "{duplicate}"
+    );
+
+    // §10.11(b) calendar features: 2024-01-15 (Monday) 06:00 UTC.
+    let calendar = calendar_features_series(&[1_705_298_400_000], "hour,dayofweek", "UTC")
+        .unwrap_or_else(|err| panic!("calendar features failed: {err:?}"));
+    assert_eq!(calendar, vec![6.0, 0.0]);
+    let feature = calendar_features_series(&[0], "bogus", "UTC")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        feature.starts_with("[UNKNOWN_CALENDAR_FEATURE] "),
+        "{feature}"
+    );
+
+    // §10.11(b) scaling / one-hot with fit-on-train semantics.
+    let fit = [1.0, 10.0, 3.0, 10.0, 5.0, 20.0];
+    let scaled = scale_matrix_series(&fit, &[7.0, 30.0], 2, "minmax")
+        .unwrap_or_else(|err| panic!("scale matrix failed: {err:?}"));
+    assert_eq!(scaled, vec![1.5, 2.0]);
+    let scaler = scale_matrix_series(&fit, &fit, 2, "robust")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(scaler.starts_with("[UNKNOWN_SCALER] "), "{scaler}");
+    let encoded = one_hot_encode_series(&[0.0, 1.0, 1.0, 1.0, 0.0, 2.0], &[1.0, 2.0], 2)
+        .unwrap_or_else(|err| panic!("one-hot encode failed: {err:?}"));
+    assert_eq!(encoded, vec![0.0, 1.0, 0.0, 1.0]);
+    let unseen = one_hot_encode_series(&[0.0, 1.0], &[2.0], 1)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(unseen.starts_with("[UNKNOWN_CATEGORY] "), "{unseen}");
+
+    // §10.11(c) selected rolling columns (time trailing + count centred).
+    let small_ts = [0_i64, 1_000, 2_000, 3_000];
+    let small_values = [10.0, 20.0, 30.0, 40.0];
+    let selected = rolling_features_selected_series(&small_ts, &small_values, 2_000, "median,mean")
+        .unwrap_or_else(|err| panic!("selected rolling features failed: {err:?}"));
+    assert_eq!(
+        selected,
+        vec![10.0, 10.0, 15.0, 15.0, 25.0, 25.0, 35.0, 35.0]
+    );
+    let counted = rolling_features_window_selected_series(
+        &small_ts,
+        &small_values,
+        "trailing_count",
+        2,
+        2,
+        "max,mean",
+    )
+    .unwrap_or_else(|err| panic!("selected count features failed: {err:?}"));
+    assert_eq!(counted, vec![20.0, 15.0, 30.0, 25.0, 40.0, 35.0]);
+    let column = rolling_features_selected_series(&small_ts, &small_values, 2_000, "variance")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(column.starts_with("[UNKNOWN_ROLLING_FEATURE] "), "{column}");
+}
+
+#[wasm_bindgen_test]
+fn spectral_expanded_exports_end_to_end_in_wasm() {
+    // §10.11(d): ramp 0..7, boxcar segments of 4 with overlap 2.
+    let timestamps = [0_i64, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000];
+    let values = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    let welch = welch_psd_series(&timestamps, &values, 1.0, "boxcar", 4, 2, "density", false)
+        .unwrap_or_else(|err| panic!("welch failed: {err:?}"));
+    assert_eq!(welch.len(), 6);
+    assert!((welch[4] - 4.0).abs() < 1e-9, "{welch:?}");
+    let spectrogram =
+        spectrogram_series(&timestamps, &values, 1.0, "boxcar", 4, 2, "density", false)
+            .unwrap_or_else(|err| panic!("spectrogram failed: {err:?}"));
+    assert_eq!(spectrogram.len(), 15);
+    assert_eq!(&spectrogram[3..6], &[2.0, 4.0, 6.0]);
+    let window = welch_psd_series(&timestamps, &values, 1.0, "kaiser", 4, 2, "density", false)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(window.starts_with("[UNKNOWN_SPECTRAL_WINDOW] "), "{window}");
+    let segment = welch_psd_series(&timestamps, &values, 1.0, "hann", 99, 0, "density", false)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        segment.starts_with("[INVALID_SPECTRAL_SEGMENT] "),
+        "{segment}"
+    );
+
+    // Windowed dominant bin of one sine period: bin 1, phase -pi/2.
+    let sine: Vec<f64> = (0..8)
+        .map(|t| (2.0 * core::f64::consts::PI * t as f64 / 8.0).sin())
+        .collect();
+    let dominant = dominant_windowed_fft_series(&timestamps, &sine, "boxcar", false)
+        .unwrap_or_else(|err| panic!("windowed dominant failed: {err:?}"));
+    assert_eq!(dominant[2], 1.0);
+    assert!(
+        (dominant[4] + core::f64::consts::FRAC_PI_2).abs() < 1e-9,
+        "{dominant:?}"
+    );
+    assert!((dominant[1] - 16.0).abs() < 1e-9, "{dominant:?}");
+    let constant = dominant_windowed_fft_series(&timestamps, &[1.0; 8], "hann", false)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(constant.starts_with("[ZERO_VARIANCE] "), "{constant}");
+}

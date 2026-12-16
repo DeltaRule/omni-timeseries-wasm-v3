@@ -269,6 +269,48 @@ pub(crate) enum SeriesError {
     /// Multi-series feature-selection target index was outside the
     /// series range (`multi_series_feature_selection_series`).
     InvalidTargetIndex { target_index: u32, n_series: u32 },
+    /// Calendar-feature name was not recognised (`calendar_features_series`).
+    UnknownCalendarFeature(String),
+    /// A feature/column name appeared twice in one selection list
+    /// (`calendar_features_series` / the rolling-feature selected exports).
+    DuplicateFeatureName(String),
+    /// A feature selection list was empty (no lags/leads, no calendar
+    /// features, or no rolling-feature columns were requested).
+    EmptyFeatureSelection,
+    /// Rolling-feature column name was not recognised (the selected
+    /// rolling-feature exports).
+    UnknownRollingFeature(String),
+    /// A lag or lead appeared twice in one `lag_lead_features_series`
+    /// selection (`lead = false` for a lag, `true` for a lead).
+    DuplicateLagOffset { lag: u32, lead: bool },
+    /// The requested lag/lead combination leaves no complete row
+    /// (`observations <= max_lag + max_lead`).
+    InvalidOffsetSelection {
+        max_lag: u32,
+        max_lead: u32,
+        observations: usize,
+    },
+    /// Matrix-scaler method `&str` was not recognised (`scale_matrix_series`).
+    UnknownScaler(String),
+    /// A value to one-hot encode has no category in the fit matrix for
+    /// its column (`one_hot_encode_series`, `handle_unknown="error"`).
+    UnknownCategory { column: usize, value: f64 },
+    /// Spectral window-function `&str` was not recognised (the Welch /
+    /// spectrogram / windowed-dominant-FFT exports).
+    UnknownSpectralWindow(String),
+    /// Spectral scaling `&str` was not recognised (`"density"` /
+    /// `"spectrum"`; the Welch / spectrogram exports).
+    UnknownSpectralScaling(String),
+    /// Welch/spectrogram segment shape was outside its domain
+    /// (`nperseg < 2`, `nperseg > observations`, or `noverlap >= nperseg`).
+    InvalidSpectralSegment {
+        nperseg: u32,
+        noverlap: u32,
+        observations: usize,
+    },
+    /// Sampling frequency was non-finite or not positive (the Welch /
+    /// spectrogram exports take `fs` in cycles per observation unit).
+    InvalidSamplingFrequency { fs: f64 },
 }
 
 impl fmt::Display for SeriesError {
@@ -700,6 +742,86 @@ impl fmt::Display for SeriesError {
                 "invalid target series index {target_index}: must be less \
                  than the series count {n_series}"
             ),
+            Self::UnknownCalendarFeature(feature) => write!(
+                f,
+                "unknown calendar feature {feature:?}: expected a comma-separated \
+                 list drawn from \"hour\", \"minute\", \"second\", \"millisecond\", \
+                 \"day\", \"month\", \"year\", \"dayofyear\", \"dayofweek\", \
+                 \"quarter\", \"weekend\", \"hour_sin\", \"hour_cos\", \
+                 \"dayofweek_sin\", \"dayofweek_cos\", \"month_sin\", \"month_cos\", \
+                 \"dayofyear_sin\" or \"dayofyear_cos\""
+            ),
+            Self::DuplicateFeatureName(feature) => write!(
+                f,
+                "duplicate feature name {feature:?}: each requested feature or \
+                 column may appear only once in a selection list"
+            ),
+            Self::EmptyFeatureSelection => write!(
+                f,
+                "empty feature selection: at least one lag/lead, calendar \
+                 feature or rolling-feature column is required"
+            ),
+            Self::UnknownRollingFeature(feature) => write!(
+                f,
+                "unknown rolling feature {feature:?}: expected a comma-separated \
+                 list drawn from \"mean\", \"std\", \"min\", \"max\", \"median\", \
+                 \"slope\" or \"autocorr_lag1\""
+            ),
+            Self::DuplicateLagOffset { lag, lead } => {
+                let kind = if *lead { "lead" } else { "lag" };
+                write!(
+                    f,
+                    "duplicate {kind} {lag}: each lag/lead may appear only once \
+                     in a lag_lead_features_series selection"
+                )
+            }
+            Self::InvalidOffsetSelection {
+                max_lag,
+                max_lead,
+                observations,
+            } => write!(
+                f,
+                "invalid lag/lead selection (max lag {max_lag}, max lead \
+                 {max_lead}) for {observations} observations: at least one \
+                 complete row requires observations > max_lag + max_lead"
+            ),
+            Self::UnknownScaler(method) => write!(
+                f,
+                "unknown scaler {method:?}: expected \"standard\" or \"minmax\""
+            ),
+            Self::UnknownCategory { column, value } => write!(
+                f,
+                "unknown category {value} in column {column}: the value has no \
+                 category in the fit matrix for that column (unseen categories \
+                 are an error, never a dropped or all-zero row)"
+            ),
+            Self::UnknownSpectralWindow(window) => write!(
+                f,
+                "unknown spectral window {window:?}: expected \"boxcar\", \
+                 \"hann\", \"hamming\", \"blackman\", \"bartlett\" or \"flattop\""
+            ),
+            Self::UnknownSpectralScaling(scaling) => write!(
+                f,
+                "unknown spectral scaling {scaling:?}: expected \"density\" \
+                 or \"spectrum\""
+            ),
+            Self::InvalidSpectralSegment {
+                nperseg,
+                noverlap,
+                observations,
+            } => write!(
+                f,
+                "invalid spectral segment (nperseg {nperseg}, noverlap \
+                 {noverlap}) for {observations} observations: nperseg must \
+                 be at least 2 and at most the observation count, and \
+                 noverlap must be less than nperseg"
+            ),
+            Self::InvalidSamplingFrequency { fs } => write!(
+                f,
+                "invalid sampling frequency {fs}: expected a finite positive \
+                 number (samples per time unit; pass 1 for cycles per \
+                 observation)"
+            ),
         }
     }
 }
@@ -796,6 +918,18 @@ impl SeriesError {
             Self::UnknownCalendarPeriod(_) => "UNKNOWN_CALENDAR_PERIOD",
             Self::TooFewSeries { .. } => "TOO_FEW_SERIES",
             Self::InvalidTargetIndex { .. } => "INVALID_TARGET_INDEX",
+            Self::UnknownCalendarFeature(_) => "UNKNOWN_CALENDAR_FEATURE",
+            Self::DuplicateFeatureName(_) => "DUPLICATE_FEATURE_NAME",
+            Self::EmptyFeatureSelection => "EMPTY_FEATURE_SELECTION",
+            Self::UnknownRollingFeature(_) => "UNKNOWN_ROLLING_FEATURE",
+            Self::DuplicateLagOffset { .. } => "DUPLICATE_LAG_OFFSET",
+            Self::InvalidOffsetSelection { .. } => "INVALID_OFFSET_SELECTION",
+            Self::UnknownScaler(_) => "UNKNOWN_SCALER",
+            Self::UnknownCategory { .. } => "UNKNOWN_CATEGORY",
+            Self::UnknownSpectralWindow(_) => "UNKNOWN_SPECTRAL_WINDOW",
+            Self::UnknownSpectralScaling(_) => "UNKNOWN_SPECTRAL_SCALING",
+            Self::InvalidSpectralSegment { .. } => "INVALID_SPECTRAL_SEGMENT",
+            Self::InvalidSamplingFrequency { .. } => "INVALID_SAMPLING_FREQUENCY",
         }
     }
 

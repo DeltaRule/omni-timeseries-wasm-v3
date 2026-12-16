@@ -41,11 +41,15 @@ import pytest
 from scipy import stats as scipy_stats
 from scipy.fft import rfft as scipy_rfft
 from scipy.interpolate import CubicSpline, interp1d
+from scipy.signal import get_window as scipy_get_window
+from scipy.signal import spectrogram as scipy_spectrogram
+from scipy.signal import welch as scipy_welch
 from sklearn.feature_selection import (
     SelectKBest,
     f_regression,
     mutual_info_regression,
 )
+from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
 from statsmodels.tools.sm_exceptions import ConvergenceWarning, InterpolationWarning
 from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
 from statsmodels.tsa.ar_model import AutoReg
@@ -92,6 +96,15 @@ REQUIRED_OPERATIONS = {
     "ewma_std",
     "differenced",
     "dominant_fft",
+    "lag_lead_features",
+    "calendar_features",
+    "scale_matrix",
+    "one_hot_encode",
+    "rolling_features_selected",
+    "rolling_features_window_selected",
+    "welch_psd",
+    "spectrogram",
+    "dominant_windowed_fft",
     "feature_selection",
     "calendar_sine",
     "impute_series",
@@ -217,6 +230,69 @@ def calendar_sine_reference(timestamps_ms, period: str, zone: str) -> list[float
         )
         expected.append(float(np.sin(np.pi * fraction)))
     return expected
+
+
+def calendar_features_reference(timestamps_ms, features: str, zone: str) -> list[float]:
+    """zoneinfo/datetime reference for ``calendar_features``
+    (independent of the generator's pandas path): plain datetime
+    fields plus the documented cyclic formulas."""
+    tz = ZoneInfo(zone)
+    rows: list[list[float]] = []
+    for ts in timestamps_ms:
+        local = datetime.fromtimestamp(int(ts) / 1000, tz=tz)
+        is_leap = local.year % 4 == 0 and (
+            local.year % 100 != 0 or local.year % 400 == 0
+        )
+        days_in_year = 366.0 if is_leap else 365.0
+        dayofyear = float(local.timetuple().tm_yday)
+        fields = {
+            "hour": float(local.hour),
+            "minute": float(local.minute),
+            "second": float(local.second),
+            "millisecond": float(local.microsecond // 1000),
+            "day": float(local.day),
+            "month": float(local.month),
+            "year": float(local.year),
+            "dayofyear": dayofyear,
+            "dayofweek": float(local.weekday()),
+            "quarter": float((local.month - 1) // 3 + 1),
+            "weekend": 1.0 if local.weekday() >= 5 else 0.0,
+            "hour_sin": float(np.sin(2 * np.pi * local.hour / 24.0)),
+            "hour_cos": float(np.cos(2 * np.pi * local.hour / 24.0)),
+            "dayofweek_sin": float(np.sin(2 * np.pi * local.weekday() / 7.0)),
+            "dayofweek_cos": float(np.cos(2 * np.pi * local.weekday() / 7.0)),
+            "month_sin": float(np.sin(2 * np.pi * (local.month - 1) / 12.0)),
+            "month_cos": float(np.cos(2 * np.pi * (local.month - 1) / 12.0)),
+            "dayofyear_sin": float(
+                np.sin(2 * np.pi * (dayofyear - 1.0) / days_in_year)
+            ),
+            "dayofyear_cos": float(
+                np.cos(2 * np.pi * (dayofyear - 1.0) / days_in_year)
+            ),
+        }
+        rows.append([fields[token.strip()] for token in features.split(",")])
+    return [float(v) for row in rows for v in row]
+
+
+ROLLING_COLUMN_ORDER = (
+    "mean",
+    "std",
+    "min",
+    "max",
+    "median",
+    "slope",
+    "autocorr_lag1",
+)
+
+
+def _window_slope_autocorr(times, window):
+    """polyfit slope + statsmodels window ACF (rolling_features arms)."""
+    if len(window) < 2:
+        return 0.0, 0.0
+    slope = float(np.polyfit(times, window, 1)[0])
+    if bool(np.all(window == window[0])):
+        return slope, 0.0
+    return slope, float(sm_acf(window, nlags=1, adjusted=False)[1])
 
 
 def masked_values(fixture: dict, case: dict) -> np.ndarray:
@@ -1047,6 +1123,168 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close(n / bin_index, expected["period"], context)
         assert_close(float(powers[bin_index]), expected["power"], context)
         assert_close(bin_index / n, expected["frequency"], context)
+    elif operation == "lag_lead_features":
+        # Explicit-offset walks (generator uses the same loops; this
+        # recomputation slices columns from the series instead).
+        lags = case["lags"]
+        leads = case["leads"]
+        max_lag = max(lags, default=0)
+        max_lead = max(leads, default=0)
+        offset_columns = [
+            values[max_lag - lag : len(values) - max_lead - lag] for lag in lags
+        ] + [values[max_lag + lead : len(values) - max_lead + lead] for lead in leads]
+        matrix = np.column_stack(offset_columns)
+        assert_close_list(matrix.ravel(), case["expected"], context)
+    elif operation == "calendar_features":
+        expected_calendar = calendar_features_reference(
+            timestamps, case["features"], case.get("zone", "UTC")
+        )
+        assert_close_list(expected_calendar, case["expected"], context)
+    elif operation == "scale_matrix":
+        # Lag matrix built by column slicing (independent of the
+        # generator's reshape), scaler fitted on the first fit_rows.
+        source_max_lag = case["source_max_lag"]
+        matrix = np.column_stack(
+            [
+                values[source_max_lag - lag : len(values) - lag]
+                for lag in range(1, source_max_lag + 1)
+            ]
+        )
+        fit_rows = case["fit_rows"]
+        scaler = StandardScaler() if case["method"] == "standard" else MinMaxScaler()
+        transformed = scaler.fit(matrix[:fit_rows]).transform(matrix)
+        assert_close_list(transformed.ravel(), case["expected"], context)
+    elif operation == "one_hot_encode":
+        flat = calendar_features_reference(timestamps, case["calendar_features"], "UTC")
+        matrix = np.asarray(flat, dtype=float).reshape(-1, case["n_features"])
+        fit_rows = case["fit_rows"]
+        encoder = OneHotEncoder(sparse_output=False, handle_unknown="error")
+        encoded = encoder.fit(matrix[:fit_rows]).transform(matrix)
+        assert_close_list(np.asarray(encoded).ravel(), case["expected"], context)
+    elif operation == "rolling_features_selected":
+        # pandas timed rolling for the aggregates; polyfit/statsmodels
+        # ACF per window for slope/autocorr (as the rolling_features
+        # arm), then the caller's column subset in caller order.
+        series = pandas_series(fixture)
+        timed = series.rolling(
+            window=pd.Timedelta(milliseconds=case["window_ms"]), min_periods=1
+        )
+        wanted = [token.strip() for token in case["columns"].split(",")]
+        selected_columns: dict[str, list[float]] = {}
+        if "mean" in wanted:
+            selected_columns["mean"] = [float(v) for v in timed.mean().to_numpy()]
+        if "std" in wanted:
+            selected_columns["std"] = [float(v) for v in timed.std(ddof=0).to_numpy()]
+        if "min" in wanted:
+            selected_columns["min"] = [float(v) for v in timed.min().to_numpy()]
+        if "max" in wanted:
+            selected_columns["max"] = [float(v) for v in timed.max().to_numpy()]
+        if "median" in wanted:
+            selected_columns["median"] = [float(v) for v in timed.median().to_numpy()]
+        if "slope" in wanted or "autocorr_lag1" in wanted:
+            slopes: list[float] = []
+            autocorrs: list[float] = []
+            for index, anchor in enumerate(timestamps):
+                lo = int(
+                    np.searchsorted(
+                        timestamps, anchor - case["window_ms"], side="right"
+                    )
+                )
+                slope, autocorr = _window_slope_autocorr(
+                    (timestamps[lo : index + 1] - anchor).astype(float),
+                    values[lo : index + 1],
+                )
+                slopes.append(slope)
+                autocorrs.append(autocorr)
+            selected_columns["slope"] = slopes
+            selected_columns["autocorr_lag1"] = autocorrs
+        selected_rows: list[float] = []
+        for index in range(len(values)):
+            for name in wanted:
+                selected_rows.append(selected_columns[name][index])
+        assert_close_list(selected_rows, case["expected"], context)
+    elif operation == "rolling_features_window_selected":
+        wanted = [token.strip() for token in case["columns"].split(",")]
+        aggregates = {
+            name: _pandas_count_rolling(
+                values, case["kind"], case["window"], case["min_periods"], name
+            )
+            for name in ("mean", "std", "min", "max", "median")
+            if name in wanted
+        }
+        selected_rows = []
+        for anchor, lo, hi in _emitted_ranges(
+            len(values), case["kind"], case["window"], case["min_periods"]
+        ):
+            slope, autocorr = _window_slope_autocorr(
+                (timestamps[lo:hi] - timestamps[hi - 1]).astype(float), values[lo:hi]
+            )
+            extra = {"slope": slope, "autocorr_lag1": autocorr}
+            for name in wanted:
+                if name in extra:
+                    selected_rows.append(extra[name])
+                else:
+                    selected_rows.append(float(aggregates[name][anchor]))
+        assert_close_list(selected_rows, case["expected"], context)
+    elif operation == "welch_psd":
+        expected = case["expected"]
+        frequencies, psd = scipy_welch(
+            values,
+            fs=float(case["fs"]),
+            window=case["window"],
+            nperseg=int(case["nperseg"]),
+            noverlap=int(case["noverlap"]),
+            nfft=int(case["nperseg"]),
+            detrend="constant",
+            scaling=case["scaling"],
+            average="mean",
+        )
+        if case.get("normalised", False):
+            psd = psd / float(np.sum(psd))
+        assert_close_list(
+            frequencies, expected["frequencies"], f"{context} frequencies"
+        )
+        assert_close_list(psd, expected["psd"], f"{context} psd")
+    elif operation == "spectrogram":
+        expected = case["expected"]
+        frequencies, times, sxx = scipy_spectrogram(
+            values,
+            fs=float(case["fs"]),
+            window=case["window"],
+            nperseg=int(case["nperseg"]),
+            noverlap=int(case["noverlap"]),
+            nfft=int(case["nperseg"]),
+            detrend="constant",
+            scaling=case["scaling"],
+        )
+        if case.get("normalised", False):
+            sxx = sxx / np.sum(sxx, axis=0, keepdims=True)
+        assert_close_list(
+            frequencies, expected["frequencies"], f"{context} frequencies"
+        )
+        assert_close_list(times, expected["times"], f"{context} times")
+        assert_close_list(sxx.ravel(), expected["sxx"], f"{context} sxx")
+    elif operation == "dominant_windowed_fft":
+        expected = case["expected"]
+        n = len(values)
+        window_values = scipy_get_window(case["window"], n)
+        spectrum = scipy_rfft((values - np.mean(values)) * window_values)
+        powers = np.abs(spectrum) ** 2
+        searched = powers[1 : n // 2 + 1]
+        bin_index = 1 + int(np.argmax(searched))
+        assert bin_index == expected["bin"], context
+        power = (
+            float(searched[bin_index - 1] / np.sum(searched))
+            if case.get("normalised", False)
+            else float(powers[bin_index])
+        )
+        assert_close(power, expected["power"], context)
+        assert_close(float(np.angle(spectrum[bin_index])), expected["phase"], context)
+        assert_close(
+            float(searched[bin_index - 1] / np.sum(searched)),
+            expected["normalised_power"],
+            context,
+        )
     elif operation == "feature_selection":
         expected = case["expected"]
         max_lag = case["max_lag"]
@@ -1634,6 +1872,60 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
         assert case["period"] not in {"day", "week", "month", "year"}, (
             f"{context}: period is within the documented set"
         )
+    elif case["operation"] == "lag_lead_features":
+        offsets = list(case["lags"]) + list(case["leads"])
+        assert len(offsets) != len(set(offsets)) or 0 in offsets, (
+            f"{context}: lag/lead selection is within domain"
+        )
+    elif case["operation"] == "calendar_features":
+        documented = {
+            "hour",
+            "minute",
+            "second",
+            "millisecond",
+            "day",
+            "month",
+            "year",
+            "dayofyear",
+            "dayofweek",
+            "quarter",
+            "weekend",
+            "hour_sin",
+            "hour_cos",
+            "dayofweek_sin",
+            "dayofweek_cos",
+            "month_sin",
+            "month_cos",
+            "dayofyear_sin",
+            "dayofyear_cos",
+        }
+        assert any(
+            token.strip() not in documented for token in case["features"].split(",")
+        ), f"{context}: calendar feature is within the documented set"
+    elif case["operation"] == "rolling_features_selected":
+        assert any(
+            token.strip() not in ROLLING_COLUMN_ORDER
+            for token in case["columns"].split(",")
+        ), f"{context}: rolling column is within the documented set"
+    elif case["operation"] == "welch_psd":
+        assert (
+            case["nperseg"] < 2
+            or case["nperseg"] > len(timestamps)
+            or (case["noverlap"] >= case["nperseg"])
+        ), f"{context}: spectral segment is within domain"
+    elif case["operation"] == "scale_matrix":
+        assert case["method"] not in {"standard", "minmax"}, (
+            f"{context}: scaler method is within the documented set"
+        )
+    elif case["operation"] == "spectrogram":
+        assert case["window"] not in {
+            "boxcar",
+            "hann",
+            "hamming",
+            "blackman",
+            "bartlett",
+            "flattop",
+        }, f"{context}: spectral window is within the documented set"
     else:  # pragma: no cover
         raise AssertionError(f"{context}: error case for unknown operation")
 

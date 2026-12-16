@@ -11,7 +11,7 @@ import {
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
-// The full export surface of src/ffi.rs (49 functions). The pre-commit
+// The full export surface of src/ffi.rs (58 functions). The pre-commit
 // site-wasm-coverage hook re-derives this set from the Rust source; this
 // list pins it from the site side.
 const EXPECTED_EXPORTS = [
@@ -64,6 +64,15 @@ const EXPECTED_EXPORTS = [
   "rolling_features_window_series",
   "ewma_series",
   "ewma_std_series",
+  "lag_lead_features_series",
+  "calendar_features_series",
+  "scale_matrix_series",
+  "one_hot_encode_series",
+  "rolling_features_selected_series",
+  "rolling_features_window_selected_series",
+  "welch_psd_series",
+  "spectrogram_series",
+  "dominant_windowed_fft_series",
 ];
 
 function permissiveStub(n: number): TimeSeriesWasm {
@@ -101,6 +110,60 @@ function permissiveStub(n: number): TimeSeriesWasm {
     rolling_features_window_series: () => fill(Math.max(0, n - 3) * 7),
     ewma_series: () => fill(n),
     ewma_std_series: () => fill(n),
+    lag_lead_features_series: (_t: unknown, _v: unknown, lags: number[], leads: number[]) => {
+      const maxLag = Math.max(0, ...lags);
+      const maxLead = Math.max(0, ...leads);
+      const rows = Math.max(0, n - maxLag - maxLead);
+      return fill(rows * (lags.length + leads.length));
+    },
+    calendar_features_series: (_t: unknown, features: string) =>
+      fill(n * features.split(",").length),
+    scale_matrix_series: (_fit: unknown, features: readonly number[]) =>
+      Float64Array.from(features, (v) => v * 0 + 1),
+    one_hot_encode_series: (_fit: readonly number[], values: readonly number[]) =>
+      fill(values.length * 2),
+    rolling_features_selected_series: (_t: unknown, _v: unknown, _w: unknown, columns: string) =>
+      fill(n * columns.split(",").length),
+    rolling_features_window_selected_series: (
+      _t: unknown,
+      _v: unknown,
+      _kind: unknown,
+      _window: unknown,
+      _min: unknown,
+      columns: string,
+    ) => fill(Math.max(0, n - 3) * columns.split(",").length),
+    welch_psd_series: (
+      _t: unknown,
+      _v: unknown,
+      fs: number,
+      _window: unknown,
+      nperseg: number,
+    ) => {
+      const bins = Math.floor(nperseg / 2) + 1;
+      return Float64Array.from([
+        ...Array.from({ length: bins }, (_, k) => (k * fs) / nperseg),
+        ...fill(bins),
+      ]);
+    },
+    spectrogram_series: (
+      _t: unknown,
+      _v: unknown,
+      fs: number,
+      _window: unknown,
+      nperseg: number,
+      noverlap: number,
+    ) => {
+      const bins = Math.floor(nperseg / 2) + 1;
+      const step = Math.max(1, nperseg - noverlap);
+      const segments = nperseg <= n ? 1 + Math.floor((n - nperseg) / step) : 0;
+      return Float64Array.from([
+        ...Array.from({ length: bins }, (_, k) => (k * fs) / nperseg),
+        ...Array.from({ length: segments }, (_, j) => j * step + nperseg / 2),
+        ...fill(bins * segments),
+      ]);
+    },
+    dominant_windowed_fft_series: () =>
+      Float64Array.from([12, 10, 2, 0.16, 0.5, 0.9]),
     dominant_fft_series: () => Float64Array.from([12, 10, 2, 0.16]),
     feature_selection_series: (_f: unknown, _t: unknown, nf: number) =>
       Float64Array.from([
@@ -172,14 +235,14 @@ describe("showcase registry", () => {
     expect(SHOWCASE.map((entry) => entry.name).sort()).toEqual(
       [...EXPECTED_EXPORTS].sort(),
     );
-    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(49);
+    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(58);
   });
 
   it("runs every entry successfully against a permissive stub", () => {
     const clean = sampleClean();
     const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
     const results = runShowcase(ctx);
-    expect(results).toHaveLength(49);
+    expect(results).toHaveLength(58);
     for (const result of results) {
       expect(result.status, result.name).toBe("ok");
       expect(result.summary.length, result.name).toBeGreaterThan(0);
