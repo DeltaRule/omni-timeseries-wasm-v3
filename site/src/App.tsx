@@ -190,15 +190,28 @@ export function toChartSeries(
   return { name, dashed, data };
 }
 
-function SectionCard<T>({
+/**
+ * Card for one analysis section. `controls` render *above* the
+ * ok/error branch, so they stay usable when the section errors —
+ * the multiple-entries card's calendar-sine toggle is the case that
+ * matters: its error messages tell the user to flip the toggle
+ * (e.g. a single-column CSV with the sines off, or mutual-info over
+ * budget with them on), which the old layout trapped inside the
+ * ok-only children, leaving a user who followed the message no way
+ * to act on it. Exported for the SSR render test in
+ * App.chart.test.tsx, which pins controls rendering in both states.
+ */
+export function SectionCard<T>({
   title,
   description,
   section,
+  controls,
   children,
 }: {
   title: string;
   description?: string;
   section: Section<T>;
+  controls?: ReactNode;
   children: (value: T) => ReactNode;
 }) {
   return (
@@ -208,6 +221,7 @@ function SectionCard<T>({
         {description ? <CardDescription>{description}</CardDescription> : null}
       </CardHeader>
       <CardContent>
+        {controls ? <div className="mb-4">{controls}</div> : null}
         {section.status === "ok" ? (
           children(section.value)
         ) : (
@@ -221,6 +235,43 @@ function SectionCard<T>({
         )}
       </CardContent>
     </Card>
+  );
+}
+
+/**
+ * Toggle for the calendar-sine candidates (day/week/month/year) in
+ * the multiple-entries feature selection. Rendered via
+ * `SectionCard`'s always-visible `controls` slot, never inside its
+ * ok-only children, so it can be flipped to recover from the very
+ * errors it controls (single-column CSV with sines off, mutual-info
+ * over budget with sines on). Exported for the SSR render test in
+ * App.chart.test.tsx.
+ */
+export function CalendarSineToggle({
+  includeCalendarSines,
+  onToggle,
+}: {
+  includeCalendarSines: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <Button
+        type="button"
+        variant={includeCalendarSines ? "default" : "outline"}
+        aria-pressed={includeCalendarSines}
+        onClick={onToggle}
+      >
+        <Clock className="h-4 w-4" aria-hidden />
+        Calendar sine candidates (day/week/month/year):{" "}
+        {includeCalendarSines ? "on" : "off"}
+      </Button>
+      <p className="text-xs text-muted-foreground">
+        Each sine is <code>sin(0)</code> at its local period start, peaks
+        mid-period, and returns toward <code>0</code> at the period end —
+        toggle off to rank only the CSV columns.
+      </p>
+    </div>
   );
 }
 
@@ -1786,6 +1837,12 @@ export default function App() {
                 title="Feature selection — multiple entries"
                 description="multi_series_feature_selection_series ranks every other entry against the main “Value column to analyse” column above (e.g. temperature vs wind and humidity in a date/temperature/wind/humidity CSV). calendar_sine_series date candidates (day/week/month/year sines) rank in the same table, so date relevance reads directly off the ranking; constant candidates are excluded with the reason named instead of failing the ranking."
                 section={multiSelection}
+                controls={
+                  <CalendarSineToggle
+                    includeCalendarSines={includeCalendarSines}
+                    onToggle={() => setIncludeCalendarSines((on) => !on)}
+                  />
+                }
               >
                 {(value) => (
                   <div className="space-y-4">
@@ -1802,23 +1859,6 @@ export default function App() {
                         ? ` · best correlate: ${value.rows[0].name} (score ${formatNumber(value.rows[0].score)})`
                         : ""}
                     </p>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        type="button"
-                        variant={includeCalendarSines ? "default" : "outline"}
-                        aria-pressed={includeCalendarSines}
-                        onClick={() => setIncludeCalendarSines((on) => !on)}
-                      >
-                        <Clock className="h-4 w-4" aria-hidden />
-                        Calendar sine candidates (day/week/month/year):{" "}
-                        {includeCalendarSines ? "on" : "off"}
-                      </Button>
-                      <p className="text-xs text-muted-foreground">
-                        Each sine is <code>sin(0)</code> at its local period start, peaks
-                        mid-period, and returns toward <code>0</code> at the period end —
-                        toggle off to rank only the CSV columns.
-                      </p>
-                    </div>
                     <LabelledBarChart
                       name="score"
                       labels={value.rows.map((row) => row.name)}

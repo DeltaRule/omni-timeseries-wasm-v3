@@ -270,7 +270,7 @@ and the multi-entry wrapper's `map_err` edge in `src/ffi.rs`
 grouped below. No previously triaged line or region changed
 coverage status.
 
-## Remaining uncovered non-test lines (104 lines, baseline ranges)
+## Remaining uncovered non-test lines (105 lines, baseline ranges)
 
 Every range in `docs/coverage-baseline.json` appears below exactly
 once, rendered as `source:start` / `source:start-end`. Categories:
@@ -351,7 +351,7 @@ or panic).
 | src/stats.rs:2138 | Extrapolation segment-line `sxx == 0` | Segments reaching this branch hold at least 2 points at distinct absolute indices, so the centred sum of squares is positive. |
 | src/validation.rs:369 | `parse_extrapolate_trend` inner-count closing brace | Region artifact: the positive-count return is covered by the `"1"`/`"period"` option tests; the brace line is attributed the untaken fall-through edge of the nested `if let`. |
 
-## Remaining uncovered non-test regions (589 regions, baseline spans)
+## Remaining uncovered non-test regions (595 regions, baseline spans)
 
 Region spans are rendered `source:start_line:start_col-end_line:end_col`
 (the trailing `#kind` form never occurs in the recorded baseline:
@@ -359,7 +359,7 @@ every region kind is 0). Every span in
 `docs/coverage-baseline.json` (`files.<source>.uncovered_regions_non_test`)
 appears below exactly once in the regrouped lists (the earlier
 increment-by-increment token lists in the historical subsections
-below are superseded by these groups at the §10.9 baseline). The
+below are superseded by these groups at the §10.10 baseline). The
 first region run (before the triage tests in this change) found
 273 uncovered regions, 225 of them on lines the line audit counts
 as covered; four of those `?` edges proved reachable through the
@@ -586,7 +586,7 @@ claimed proven for every site; `--compare` flags any new one.
   src/stats.rs:2134:54-2134:55, src/stats.rs:2135:44-2135:45,
   src/stats.rs:2140:42-2140:43
 
-### Conversion/index `?` edges on covered lines (182)
+### Conversion/index `?` edges on covered lines (185)
 
 `ok_or(...)`, `try_from`, `checked_shl`/`checked_add`/
 `checked_sub` and `checked_feature_entries` `?` regions: taking one
@@ -628,7 +628,6 @@ input caps and slice geometry just above it.
   src/features.rs:636:84-636:85, src/features.rs:869:80-869:81,
   src/features.rs:938:52-938:53, src/features.rs:996:89-996:90,
   src/features.rs:1131:87-1131:88, src/features.rs:1147:83-1147:84
-src/features.rs:996:89-996:90
 
   src/forecast.rs:324:92-324:93, src/forecast.rs:469:72-469:73,
   src/forecast.rs:674:48-674:49, src/forecast.rs:677:48-677:49,

@@ -2,7 +2,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import {
+  CalendarSineToggle,
   PipelineStepsList,
+  SectionCard,
   lagRangeLabel,
   lagSectionLabel,
   resultsPlaceholderMessage,
@@ -91,6 +93,75 @@ describe("PipelineStepsList (App auto/manual stepper rendering)", () => {
     // Exactly two skipped steps (analyse + feature selection):
     // each contributes its status text plus its detail prefix.
     expect(markup.split("Skipped")).toHaveLength(5);
+  });
+});
+
+describe("SectionCard controls (App multiple-entries sine toggle)", () => {
+  // Regression: the calendar-sine toggle lived inside SectionCard's
+  // ok-only children, so when runMultiFeatureSelection errored — a
+  // single-column CSV with sines off (the error says "enable the
+  // calendar sines"), a perfect f_regression correlate, or
+  // mutual_info over budget with sines on — the card showed only
+  // the alert and the button disappeared, trapping the user with
+  // no way to act on the error message. Controls now render above
+  // the ok/error branch, in both states. SSR markup splits the
+  // label text from the interpolated on/off at a comment node, so
+  // assert the fragments (and aria-pressed) separately.
+  it("renders the controls alongside the error alert, without the ok children", () => {
+    const markup = renderToStaticMarkup(
+      <SectionCard
+        title="Feature selection — multiple entries"
+        section={{
+          status: "error",
+          message:
+            'no candidate entry with variation remains (the CSV has a single value column; enable the calendar sines to test date relevance)',
+          code: "TOO_FEW_SERIES",
+        }}
+        controls={
+          <CalendarSineToggle includeCalendarSines={false} onToggle={() => {}} />
+        }
+      >
+        {(value: string) => <p>ranked ok {value}</p>}
+      </SectionCard>,
+    );
+    expect(markup).toContain("Caught TOO_FEW_SERIES error");
+    expect(markup).toContain("enable the calendar sines");
+    expect(markup).toContain("Calendar sine candidates (day/week/month/year):");
+    expect(markup).toContain('aria-pressed="false"');
+    expect(markup).toContain("off");
+    expect(markup).not.toContain("ranked ok");
+  });
+
+  it("renders the controls alongside the ok children", () => {
+    const markup = renderToStaticMarkup(
+      <SectionCard
+        title="Feature selection — multiple entries"
+        section={{ status: "ok", value: "temperature" }}
+        controls={
+          <CalendarSineToggle includeCalendarSines onToggle={() => {}} />
+        }
+      >
+        {(value: string) => <p>ranked ok {value}</p>}
+      </SectionCard>,
+    );
+    expect(markup).toContain("ranked ok");
+    expect(markup).toContain("temperature");
+    expect(markup).toContain("Calendar sine candidates (day/week/month/year):");
+    expect(markup).toContain('aria-pressed="true"');
+  });
+
+  it("labels the toggle on/off from includeCalendarSines", () => {
+    const on = renderToStaticMarkup(
+      <CalendarSineToggle includeCalendarSines onToggle={() => {}} />,
+    );
+    expect(on).toContain('aria-pressed="true"');
+    expect(on).toContain("Calendar sine candidates (day/week/month/year):");
+    expect(on).toContain("toggle off to rank only the CSV columns");
+    const off = renderToStaticMarkup(
+      <CalendarSineToggle includeCalendarSines={false} onToggle={() => {}} />,
+    );
+    expect(off).toContain('aria-pressed="false"');
+    expect(off).toContain("Calendar sine candidates (day/week/month/year):");
   });
 });
 
