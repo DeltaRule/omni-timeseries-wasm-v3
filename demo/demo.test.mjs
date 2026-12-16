@@ -625,11 +625,22 @@ test("describeSesFitted always says the overlay is a page-side re-fit", () => {
   assert.match(interior, /not the WASM model's parameter/);
   assert.doesNotMatch(interior, /boundary/);
 
+  // The boundary wording follows the 3-dp value actually displayed:
+  // 0.999 still shows "0.999", so it must not claim the α = 1 boundary.
+  const justBelow = describeSesFitted(0.999);
+  assert.match(justBelow, /α ≈ 0\.999/);
+  assert.doesNotMatch(justBelow, /boundary/);
+
   const boundary = describeSesFitted(1);
   assert.match(boundary, /α ≈ 1/);
   assert.match(boundary, /α = 1 boundary/);
   assert.match(boundary, /tracks the observations one step behind/);
   assert.match(boundary, /not the WASM model's parameter/);
+
+  // Rounded to 3 dp this displays as 1.000, so the boundary wording applies.
+  const roundedUp = describeSesFitted(0.9996);
+  assert.match(roundedUp, /α ≈ 1\.000/);
+  assert.match(roundedUp, /α = 1 boundary/);
 });
 
 test("extractErrorCode parses the [<CODE>] prefix and tolerates its absence", () => {

@@ -478,7 +478,9 @@ export function sesOneStepFitted(values) {
  */
 export function describeSesFitted(alpha) {
   const shown = formatNumber(alpha, 3);
-  if (alpha >= 0.999) {
+  // Decide from the displayed 3-dp value, so the "α = 1 boundary" wording
+  // only appears when the caption actually shows α ≈ 1.000.
+  if (Number(shown) >= 1) {
     return `page-side re-fit of the one-step SES fitted path at α ≈ ${shown} (the α = 1 boundary, so the overlay tracks the observations one step behind rather than visibly smoothing them; not the WASM model's parameter)`;
   }
   return `page-side re-fit of the one-step SES fitted path at α ≈ ${shown} (not the WASM model's parameter)`;

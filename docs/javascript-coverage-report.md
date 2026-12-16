@@ -155,6 +155,7 @@ used the V8 offsets directly:
 | Recorded baseline (this change) | 794 / 794 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 | Recorded baseline (statistics-variants increment) | 798 / 798 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 | Recorded baseline (ADF autolag/KPSS/seasonal-options increment, §10.9; demo ADF call widened) | 802 / 802 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
+| Recorded baseline (re-record after the intervening demo increments; SES fitted-path overlay) | 983 / 983 (100.0%) | 218 / 218 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 
 Branch totals grow between the first union run and the baseline
 without any measured-source logic changing in `demo.js`: the
@@ -167,7 +168,11 @@ grow because the refactor added the exported-`main` entry guard
 (all covered, below). Two consecutive audit runs at the recorded
 baseline produced identical counts and uncovered sets
 (deterministic offline suites, no network/timing input); the
-`--compare` run after recording was clean.
+`--compare` run after recording was clean. The last row re-records
+the baseline after `demo.js` grew through the intervening
+API-option and SES fitted-path work: the union suites still execute
+every measured line and branch, so the recorded percentages stay
+at 100%.
 
 ### What the first union run found
 
@@ -352,7 +357,7 @@ browser, and — for the new web scenarios — no wasm-pack build:
 
 ### `demo/demo.js`
 
-No uncovered lines (981 / 981) and no uncovered branches
+No uncovered lines (983 / 983) and no uncovered branches
 (218 / 218, `uncovered_branches`: none). The entry guard's inner
 branches execute across the suites — `readyState: "complete"`
 in every real/stub ready scenario and `"loading"` in

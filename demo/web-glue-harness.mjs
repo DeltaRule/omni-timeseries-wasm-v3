@@ -56,6 +56,7 @@ const REQUIRED_IDS = [
   "demo-status",
   "dataset-summary",
   "chart",
+  "chart-caption",
   "demo-controls",
   "feature-method",
   "prediction-model",
