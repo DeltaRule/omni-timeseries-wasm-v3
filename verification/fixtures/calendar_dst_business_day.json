@@ -17,7 +17,7 @@
     "licence": "Generated for this project; no external data",
     "retrieved_via": "calendar_dst_business_day fixture definition in the generator (pandas CustomBusinessDay/BDay, offline)",
     "n_observations": 8,
-    "generated_on": "2026-12-15",
+    "generated_on": "2026-12-16",
     "generated_by": "verification/generate_fixtures.py",
     "sha256_csv": "afbefa91b2e1664cc86bf9feb92764cb1bb497176e227e3f65f7fb7794a5fdf5"
   },
@@ -145,6 +145,70 @@
       "text": "2024-03-10T02:30:00",
       "zone": "America/New_York",
       "expect_error": "nonexistent local time"
+    },
+    {
+      "id": "calendar_sine_dst_day",
+      "operation": "calendar_sine",
+      "period": "day",
+      "zone": "America/New_York",
+      "expected": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "calendar_sine_dst_week",
+      "operation": "calendar_sine",
+      "period": "week",
+      "zone": "America/New_York",
+      "expected": [
+        0.9766902286377507,
+        0.972479601817102,
+        0.0,
+        0.4338837391175581,
+        0.7818314824680298,
+        0.9749279121818236,
+        0.9749279121818236,
+        0.0
+      ]
+    },
+    {
+      "id": "calendar_sine_dst_month",
+      "operation": "calendar_sine",
+      "period": "month",
+      "zone": "America/New_York",
+      "expected": [
+        0.5719397133139171,
+        0.652096622948332,
+        0.8471256661746366,
+        0.8965998468331164,
+        0.936848939023647,
+        0.9674588210647181,
+        0.988114548813946,
+        0.9887556785100937
+      ]
+    },
+    {
+      "id": "calendar_sine_dst_year",
+      "operation": "calendar_sine",
+      "period": "year",
+      "zone": "America/New_York",
+      "expected": [
+        0.5366961939916004,
+        0.5439189543287247,
+        0.5650496289777924,
+        0.5721106736958074,
+        0.5791295667270409,
+        0.5861057909369691,
+        0.5930388323348011,
+        0.6135737676974092
+      ]
     }
   ]
 }

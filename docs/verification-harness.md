@@ -468,7 +468,12 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   (expected object `period/power/bin/frequency`), and
   `feature_selection` (with `method`/`max_lag`; the candidate matrix
   is the past-only lag matrix and the target is the current value;
-  expected object `scores`/`ranking`), the missing-data operations
+  expected object `scores`/`ranking`), `multi_feature_selection`
+  (with `method`/`target_index` and the stored aligned `series`
+  entries; expected object `scores`/`ranking` over original column
+  indices), and `calendar_sine` (with `period`/`zone`; expected
+  flat `sin(π·f)` values — generator: pandas tz-aware boundaries,
+  pytest recomputation: `zoneinfo`/`datetime` local dates), the missing-data operations
   `impute_series` (with `method`), `interpolate_series` (with
   `kind`/`max_gap_ms`), and `upsample_series` (with the grid fields,
   `kind`, `max_gap_ms`, and `expected_grid_ms`) — each recording

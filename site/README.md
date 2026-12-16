@@ -124,13 +124,18 @@ datasets are gitignored build output; regenerate them with
   inferred-grid
   resample; past-only lag
   features ranked by `feature_selection_series` (Pearson/Spearman/
-  F/MI selector); and a forecast model selector (all six forecast
+  F/MI selector); multiple-entries feature selection
+  (`multi_series_feature_selection_series` plus the
+  `calendar_sine_series` day/week/month/year date candidates,
+  toggleable — every other CSV column ranked against the selected
+  main column, with constant candidates named as excluded and a
+  best-correlate-per-column table); and a forecast model selector (all six forecast
   variants) fitted on an 80% time split only, scored with held-out
   MAE/RMSE/MAPE next to the WASM training metrics. Every number is
   computed in the browser by the WASM module; one section failing
   (e.g. `IRREGULAR_FREQUENCY` on an irregular axis) shows its caught
   `[CODE]` error instead of breaking the page.
-- **Showcase all 46 WASM functions.** The *All WASM functions* tab
+- **Showcase all 49 WASM functions.** The *All WASM functions* tab
   runs one live runner per export (`src/lib/showcase.ts`) against the
   current dataset and renders its result, chart and/or table.
 - **Existing datasets.** The dataset selector offers the five

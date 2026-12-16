@@ -259,6 +259,16 @@ pub(crate) enum SeriesError {
     /// (statsmodels `freq_to_period` domain), so `period = 0`
     /// inference cannot resolve a period from it.
     FrequencyPeriodUnknown { label: String },
+    /// Calendar-sine period `&str` was not recognised
+    /// (`calendar_sine_series`).
+    UnknownCalendarPeriod(String),
+    /// Multi-series feature selection was given fewer than two
+    /// series, so there is no target-plus-candidate pair to score
+    /// (`multi_series_feature_selection_series`).
+    TooFewSeries { n_series: u32 },
+    /// Multi-series feature-selection target index was outside the
+    /// series range (`multi_series_feature_selection_series`).
+    InvalidTargetIndex { target_index: u32, n_series: u32 },
 }
 
 impl fmt::Display for SeriesError {
@@ -672,6 +682,24 @@ impl fmt::Display for SeriesError {
                  monthly (12), weekly (52), daily (7), business-day (5) \
                  and hourly (24) frequencies; pass an explicit period"
             ),
+            Self::UnknownCalendarPeriod(period) => write!(
+                f,
+                "unknown calendar period {period:?}: expected \"day\", \
+                 \"week\", \"month\" or \"year\""
+            ),
+            Self::TooFewSeries { n_series } => write!(
+                f,
+                "too few series: {n_series} provided, at least 2 required \
+                 (a target series plus at least one candidate series)"
+            ),
+            Self::InvalidTargetIndex {
+                target_index,
+                n_series,
+            } => write!(
+                f,
+                "invalid target series index {target_index}: must be less \
+                 than the series count {n_series}"
+            ),
         }
     }
 }
@@ -765,6 +793,9 @@ impl SeriesError {
             Self::UnknownKpssLagsMode(_) => "UNKNOWN_KPSS_LAGS_MODE",
             Self::UnknownExtrapolateTrend(_) => "UNKNOWN_EXTRAPOLATE_TREND",
             Self::FrequencyPeriodUnknown { .. } => "FREQUENCY_PERIOD_UNKNOWN",
+            Self::UnknownCalendarPeriod(_) => "UNKNOWN_CALENDAR_PERIOD",
+            Self::TooFewSeries { .. } => "TOO_FEW_SERIES",
+            Self::InvalidTargetIndex { .. } => "INVALID_TARGET_INDEX",
         }
     }
 

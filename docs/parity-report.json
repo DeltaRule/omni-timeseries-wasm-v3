@@ -53,6 +53,15 @@
       "success_cases": 1
     },
     {
+      "error_cases": 4,
+      "export": "calendar_sine_series",
+      "float_comparisons": 3808,
+      "max_abs_error": 1.1102230246251565e-16,
+      "max_rel_error": 1.408285156299392e-16,
+      "operation": "calendar_sine",
+      "success_cases": 20
+    },
+    {
       "error_cases": 0,
       "export": "concat_series",
       "float_comparisons": 1416,
@@ -294,6 +303,15 @@
       "max_rel_error": 1.7116871589270383e-16,
       "operation": "merge_series",
       "success_cases": 12
+    },
+    {
+      "error_cases": 0,
+      "export": "multi_series_feature_selection_series",
+      "float_comparisons": 10,
+      "max_abs_error": 1.4299672557172016e-13,
+      "max_rel_error": 1.018285165410433e-12,
+      "operation": "multi_feature_selection",
+      "success_cases": 5
     },
     {
       "error_cases": 0,

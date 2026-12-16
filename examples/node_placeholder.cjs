@@ -34,7 +34,9 @@ const {
   differenced_series,
   dominant_fft_series,
   downsample_series,
+  calendar_sine_series,
   feature_selection_series,
+  multi_series_feature_selection_series,
   lag_features_series,
   largest_gap_ms,
   partial_autocorrelation_series,
@@ -383,6 +385,34 @@ assert.ok(Math.abs(miSelection[0] - 0.40833333333333344) < 1e-12, "MI col0 vs sk
 assert.ok(Math.abs(miSelection[1] - 0.45) < 1e-12, "MI col1 vs sklearn");
 assert.deepEqual([...miSelection.slice(3)], [1, 0, 2]);
 
+// Multi-entry selection: columns [temperature, wind, humidity]
+// against temperature (target 0) — humidity ranks first (|r| = 1),
+// wind second (r = 0.8); ranking carries original column indices.
+const multiSelection = multi_series_feature_selection_series(
+  [
+    10.0, 10.0, 50.0,
+    20.0, 30.0, 40.0,
+    30.0, 20.0, 30.0,
+    40.0, 50.0, 20.0,
+    50.0, 40.0, 10.0,
+  ],
+  3,
+  0,
+  "pearson",
+);
+console.log(`multi_series_feature_selection_series(temperature target) = ${multiSelection}`);
+assert.ok(Math.abs(multiSelection[0] - 0.8) < 1e-12, "wind vs temperature");
+assert.ok(Math.abs(multiSelection[1] + 1.0) < 1e-12, "humidity vs temperature");
+assert.deepEqual([...multiSelection.slice(2)], [2, 1]);
+
+// Calendar sine: 2024-01-15T00:00Z and noon UTC are sin(0) and
+// sin(pi/2) = 1 of the UTC day; appended as a candidate column it
+// can rank alongside the data entries above.
+const daySine = calendar_sine_series([1705276800000n, 1705320000000n], "day", "UTC");
+console.log(`calendar_sine_series(midnight, noon, "day", "UTC") = ${daySine}`);
+assert.equal(daySine[0], 0);
+assert.equal(daySine[1], 1);
+
 // --- Prediction exports (docs/data-contract.md §10.3) ---
 // Every forecast export returns the flat layout
 // [forecasts (horizon), mae, rmse, mape] with metrics over the
@@ -549,6 +579,18 @@ assertThrowsCode(
 assertThrowsCode(
   () => feature_selection_series([1.0, 2.0], [1.0, 2.0, 3.0], 2, "pearson"),
   "INVALID_FEATURE_SHAPE",
+);
+assertThrowsCode(
+  () => calendar_sine_series([1705276800000n], "hour", "UTC"),
+  "UNKNOWN_CALENDAR_PERIOD",
+);
+assertThrowsCode(
+  () => multi_series_feature_selection_series([1.0, 2.0, 3.0, 4.0], 2, 2, "pearson"),
+  "INVALID_TARGET_INDEX",
+);
+assertThrowsCode(
+  () => multi_series_feature_selection_series([1.0, 2.0, 3.0], 1, 0, "pearson"),
+  "TOO_FEW_SERIES",
 );
 assertThrowsCode(
   () => seasonal_naive_forecast_series(tenTs, tenVs, 2, 0),

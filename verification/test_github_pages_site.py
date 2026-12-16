@@ -54,6 +54,8 @@ EXPECTED_EXPORTS = {
     "rolling_features_series",
     "dominant_fft_series",
     "feature_selection_series",
+    "multi_series_feature_selection_series",
+    "calendar_sine_series",
     "seasonal_naive_forecast_series",
     "simple_exponential_smoothing_forecast_series",
     "holt_forecast_series",

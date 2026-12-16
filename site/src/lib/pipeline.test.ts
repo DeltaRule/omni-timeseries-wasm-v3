@@ -22,6 +22,7 @@ import {
   runAnalysisBundle,
   runFeatureRanking,
   runForecastModel,
+  runMultiFeatureSelection,
   selectCleanColumn,
   upsampleGridEndExclusive,
 } from "./pipeline";
@@ -179,6 +180,61 @@ function stubWasm() {
         ...Array.from({ length: nFeatures }, (_, i) => 1 - i / (nFeatures + 1)),
         ...Array.from({ length: nFeatures }, (_, i) => i),
       ]);
+    },
+    // Pearson multi-entry selection over the flat row-major matrix
+    // (real correlation arithmetic; other methods get descending
+    // canned scores). Calendar sines: "week" is deliberately
+    // constant so exclusion paths run; the rest share a day-like
+    // pattern by row index.
+    multi_series_feature_selection_series: (
+      flat: readonly number[],
+      nSeries: number,
+      targetIndex: number,
+      method: string,
+    ) => {
+      calls.push(`multi_series_feature_selection_series:${nSeries}:${targetIndex}:${method}`);
+      const rows = Math.floor(flat.length / nSeries);
+      const column = (c: number) =>
+        Array.from({ length: rows }, (_, r) => flat[r * nSeries + c] as number);
+      const pearson = (x: number[], y: number[]) => {
+        const mx = x.reduce((a, b) => a + b, 0) / x.length;
+        const my = y.reduce((a, b) => a + b, 0) / y.length;
+        let sxy = 0;
+        let sxx = 0;
+        let syy = 0;
+        x.forEach((value, i) => {
+          sxy += (value - mx) * ((y[i] as number) - my);
+          sxx += (value - mx) ** 2;
+          syy += ((y[i] as number) - my) ** 2;
+        });
+        return sxy / Math.sqrt(sxx * syy);
+      };
+      const target = column(targetIndex);
+      const candidates = Array.from({ length: nSeries }, (_, c) => c).filter(
+        (c) => c !== targetIndex,
+      );
+      const scores =
+        method === "pearson" || method === "spearman"
+          ? candidates.map((c) => pearson(column(c), target))
+          : candidates.map((_, i) => candidates.length - i);
+      const criterion = scores.map((s) => Math.abs(s));
+      const ranking = [...candidates].sort(
+        (a, b) =>
+          criterion[candidates.indexOf(b)] - criterion[candidates.indexOf(a)] ||
+          a - b,
+      );
+      return Float64Array.from([...scores, ...ranking]);
+    },
+    calendar_sine_series: (ts: readonly bigint[], period: string, zone: string) => {
+      calls.push(`calendar_sine_series:${period}:${zone}`);
+      if (period === "week") {
+        return Float64Array.from({ length: ts.length }, () => 0.5);
+      }
+      return Float64Array.from(
+        Array.from({ length: ts.length }, (_, i) =>
+          Math.sin(Math.PI * ((i % 24) / 24)),
+        ),
+      );
     },
     seasonal_naive_forecast_series: (
       _ts: unknown,
@@ -648,6 +704,114 @@ describe("small-dataset parameter helpers", () => {
     expect(() => runFeatureRanking(wasm, timestamps, values, "mutual_info")).toThrow(
       /TOO_MUCH_WORK/,
     );
+  });
+
+  it("runMultiFeatureSelection ranks the other entries against the chosen main column", () => {
+    // Ticket shape: temperature main, wind r=0.8, humidity r=-1.
+    const { wasm, calls } = stubWasm();
+    const csv = [
+      "timestamp_ms,temperature,wind,humidity",
+      "1705276800000,10,10,50",
+      "1705280400000,20,30,40",
+      "1705284000000,30,20,30",
+      "1705287600000,40,50,20",
+      "1705291200000,50,40,10",
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csv));
+    const selection = runMultiFeatureSelection(wasm, clean, "pearson", {
+      includeCalendarSines: false,
+    });
+    expect(selection.targetName).toBe("temperature");
+    expect(selection.zone).toBeNull();
+    expect(selection.rows.map((row) => row.name)).toEqual(["humidity", "wind"]);
+    expect(selection.rows[0]?.score).toBeCloseTo(-1, 12);
+    expect(selection.rows[1]?.score).toBeCloseTo(0.8, 12);
+    expect(selection.rows[0]?.kind).toBe("column");
+    // Best correlate per column over the same matrix.
+    expect(selection.bestPerTarget.map((row) => row.bestName)).toEqual([
+      "humidity",
+      "temperature",
+      "temperature",
+    ]);
+    expect(calls).toContain("multi_series_feature_selection_series:3:0:pearson");
+  });
+
+  it("runMultiFeatureSelection ranks calendar sines alongside the columns and excludes constant ones", () => {
+    const { wasm, calls } = stubWasm();
+    const csv = [
+      "timestamp_ms,temperature,wind,humidity",
+      "1705276800000,10,10,50",
+      "1705280400000,20,30,40",
+      "1705284000000,30,20,30",
+      "1705287600000,40,50,20",
+      "1705291200000,50,40,10",
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csv));
+    const selection = runMultiFeatureSelection(wasm, clean, "pearson", {
+      sineZone: "America/New_York",
+    });
+    expect(selection.zone).toBe("America/New_York");
+    expect(calls).toContain("calendar_sine_series:day:America/New_York");
+    // The stub's week sine is constant: excluded with the reason,
+    // while day/month/year sines rank as calendar candidates.
+    expect(selection.excluded.map((entry) => entry.name)).toEqual([
+      "date (week sine)",
+    ]);
+    const sineRows = selection.rows.filter((row) => row.kind === "calendar");
+    expect(sineRows.map((row) => row.period)).toEqual(["day", "month", "year"]);
+    expect(selection.rows[0]?.name).toBe("humidity");
+    expect(selection.rows[selection.rows.length - 1]?.name).toBe("wind");
+    // A constant candidate column is excluded the same way.
+    const constantCsv = [
+      "timestamp_ms,temperature,wind,humidity",
+      "1705276800000,10,10,7",
+      "1705280400000,20,30,7",
+      "1705284000000,30,20,7",
+      "1705287600000,40,50,7",
+      "1705291200000,50,40,7",
+    ].join("\n");
+    const constantClean = cleanSeries(wasm, parseDroppedCsv(constantCsv));
+    const constantSelection = runMultiFeatureSelection(
+      wasm,
+      constantClean,
+      "pearson",
+      { includeCalendarSines: false },
+    );
+    expect(constantSelection.excluded.map((entry) => entry.name)).toEqual([
+      "humidity",
+    ]);
+    expect(constantSelection.rows.map((row) => row.name)).toEqual(["wind"]);
+    expect(constantSelection.bestPerTarget[2]?.bestName).toBeNull();
+    expect(constantSelection.bestPerTarget[2]?.note).toMatch(/constant target/);
+  });
+
+  it("runMultiFeatureSelection rejects a constant target and a candidate-free selection", () => {
+    const { wasm } = stubWasm();
+    const clean = cleanSeries(
+      wasm,
+      parseDroppedCsv(
+        "timestamp_ms,a,b\n0,7,1\n3600000,7,2\n7200000,7,3\n10800000,7,4\n",
+      ),
+    );
+    expect(() =>
+      runMultiFeatureSelection(wasm, clean, "pearson", {
+        includeCalendarSines: false,
+      }),
+    ).toThrow(/target column "a" is constant/);
+    // Single value column with sines off: nothing to correlate.
+    const single = cleanSeries(
+      wasm,
+      parseDroppedCsv("timestamp_ms,a\n0,1\n3600000,2\n7200000,3\n10800000,4\n"),
+    );
+    expect(() =>
+      runMultiFeatureSelection(wasm, single, "pearson", {
+        includeCalendarSines: false,
+      }),
+    ).toThrow(/no candidate entry/);
+    // ...but with the sines on, the date candidates remain.
+    const withSines = runMultiFeatureSelection(wasm, single, "pearson");
+    expect(withSines.rows.length).toBeGreaterThan(0);
+    expect(withSines.rows.every((row) => row.kind === "calendar")).toBe(true);
   });
 
   it("runAnalysisBundle uses a valid ADF lag on an 8-sample dataset", () => {

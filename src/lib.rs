@@ -73,7 +73,10 @@
 //!   `docs/data-contract.md`).
 //! * The feature exports (past-only lag features, time-windowed
 //!   rolling feature rows, differencing, dominant FFT period/power,
-//!   and univariate feature selection over a flat feature matrix)
+//!   univariate feature selection over a flat feature matrix, and
+//!   multi-entry selection of every other column against a chosen
+//!   main column — with `calendar_sine_series` day/week/month/year
+//!   sines as date candidates; contract §10.10)
 //!   follow the same validated contract; lag/difference/FFT/selection
 //!   counts are observations, rolling feature rows reuse the §7
 //!   trailing time window (the §10.7 count-window feature rows
@@ -320,18 +323,18 @@ mod validation;
 pub use ffi::{
     align_series, align_series_onto_inferred_grid, ar_forecast_series,
     augmented_dickey_fuller_series, autocorrelation_series, business_day_grid_series,
-    concat_series, count_gaps_over_ms, crate_version, deduplicate_series, descriptive_stats_series,
-    differenced_series, dominant_fft_series, downsample_series, epoch_ms_to_iso_timestamp,
-    ewma_series, ewma_std_series, feature_selection_series, has_regular_grid_series,
-    holt_forecast_series, holt_winters_forecast_series, impute_series, infer_frequency_series,
-    interpolate_series, iso_timestamp_to_epoch_ms, kpss_test_series, lag_features_series,
-    largest_gap_ms, merge_series, partial_autocorrelation_series, placeholder_count_in_window,
-    placeholder_mean, placeholder_summary, resample_onto_inferred_grid_series,
-    rolling_features_series, rolling_features_window_series, rolling_mean_series,
-    rolling_mean_window_series, rolling_std_series, rolling_std_window_series,
-    seasonal_decompose_series, seasonal_naive_forecast_series,
-    simple_exponential_smoothing_forecast_series, sort_series, upsample_series,
-    upsample_series_linear, zoned_timestamp_to_epoch_ms,
+    calendar_sine_series, concat_series, count_gaps_over_ms, crate_version, deduplicate_series,
+    descriptive_stats_series, differenced_series, dominant_fft_series, downsample_series,
+    epoch_ms_to_iso_timestamp, ewma_series, ewma_std_series, feature_selection_series,
+    has_regular_grid_series, holt_forecast_series, holt_winters_forecast_series, impute_series,
+    infer_frequency_series, interpolate_series, iso_timestamp_to_epoch_ms, kpss_test_series,
+    lag_features_series, largest_gap_ms, merge_series, multi_series_feature_selection_series,
+    partial_autocorrelation_series, placeholder_count_in_window, placeholder_mean,
+    placeholder_summary, resample_onto_inferred_grid_series, rolling_features_series,
+    rolling_features_window_series, rolling_mean_series, rolling_mean_window_series,
+    rolling_std_series, rolling_std_window_series, seasonal_decompose_series,
+    seasonal_naive_forecast_series, simple_exponential_smoothing_forecast_series, sort_series,
+    upsample_series, upsample_series_linear, zoned_timestamp_to_epoch_ms,
 };
 
 #[cfg(test)]

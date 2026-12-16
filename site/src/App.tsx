@@ -64,8 +64,10 @@ import {
   FORECAST_MODEL_KEYS,
   FORECAST_MODEL_LABELS,
   MAX_FEATURE_LAG,
+  attempt,
   cleanSeries,
   runAnalysisBundle,
+  runMultiFeatureSelection,
   selectCleanColumn,
   type ForecastModelKey,
   type Section,
@@ -401,6 +403,10 @@ export default function App() {
   // Value column to analyse for multi-column CSVs (null = first column).
   const [selectedColumnIndex, setSelectedColumnIndex] = useState<number | null>(null);
   const [model, setModel] = useState<ForecastModelKey>("holt-winters-additive");
+  // Calendar-sine candidates (day/week/month/year) in the
+  // multiple-entries feature selection below; on by default so a
+  // single-column CSV can still be tested for date relevance.
+  const [includeCalendarSines, setIncludeCalendarSines] = useState(true);
   const [familyFilter, setFamilyFilter] = useState<string>("all");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -767,6 +773,25 @@ export default function App() {
     );
   }, [wasm, activeClean, method, model, mode, autoResult]);
 
+  // Multiple-entries feature selection: every other column (plus
+  // the calendar sines, when toggled on) ranked against the
+  // selected main column. Auto mode uses Pearson (its method
+  // selector is reserved for the lag consensus); manual mode uses
+  // the selected method. The sine zone is the zone the axis
+  // proved regular in when the bundle found one, else UTC.
+  const multiMethod = mode === "auto" ? "pearson" : method;
+  const multiSelection = useMemo(() => {
+    if (!wasm || !activeClean) {
+      return null;
+    }
+    return attempt(() =>
+      runMultiFeatureSelection(wasm, activeClean, multiMethod, {
+        includeCalendarSines,
+        sineZone: bundle?.regularGridZone ?? bundle?.frequencyZone ?? "UTC",
+      }),
+    );
+  }, [wasm, activeClean, multiMethod, includeCalendarSines, bundle]);
+
   const showcaseResults = useMemo(() => {
     if (!wasm || !activeClean) {
       return [];
@@ -972,7 +997,10 @@ export default function App() {
             several numeric value columns,
             the “Value column to analyse” selector below chooses which one
             is feature-selected and predicted (default: the first); the
-            remaining columns feed the multi-series showcase runners.
+            remaining columns are the other entries ranked against it in
+            “Feature selection — multiple entries” below (with
+            `calendar_sine_series` date candidates alongside them) and
+            feed the multi-series showcase runners.
             Timestamps may be epoch milliseconds, an ISO
             date/date-time, or epoch seconds (with a <code>_s</code>/
             <code>_seconds</code> header such as <code>timestamp_seconds</code>
@@ -1752,6 +1780,137 @@ export default function App() {
             </div>
               </>
             )}
+
+            {multiSelection ? (
+              <SectionCard
+                title="Feature selection — multiple entries"
+                description="multi_series_feature_selection_series ranks every other entry against the main “Value column to analyse” column above (e.g. temperature vs wind and humidity in a date/temperature/wind/humidity CSV). calendar_sine_series date candidates (day/week/month/year sines) rank in the same table, so date relevance reads directly off the ranking; constant candidates are excluded with the reason named instead of failing the ranking."
+                section={multiSelection}
+              >
+                {(value) => (
+                  <div className="space-y-4">
+                    <p className="text-sm text-muted-foreground">
+                      Main entry: <strong>{value.targetName}</strong> · method{" "}
+                      <strong>{value.method}</strong>
+                      {mode === "auto"
+                        ? " (Pearson in auto mode — switch to Manual to pick another method)"
+                        : ""}
+                      {value.zone
+                        ? ` · calendar sines built in zone ${value.zone} (the zone this axis proved regular in, when it did)`
+                        : " · calendar sines off"}
+                      {value.rows[0]
+                        ? ` · best correlate: ${value.rows[0].name} (score ${formatNumber(value.rows[0].score)})`
+                        : ""}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant={includeCalendarSines ? "default" : "outline"}
+                        aria-pressed={includeCalendarSines}
+                        onClick={() => setIncludeCalendarSines((on) => !on)}
+                      >
+                        <Clock className="h-4 w-4" aria-hidden />
+                        Calendar sine candidates (day/week/month/year):{" "}
+                        {includeCalendarSines ? "on" : "off"}
+                      </Button>
+                      <p className="text-xs text-muted-foreground">
+                        Each sine is <code>sin(0)</code> at its local period start, peaks
+                        mid-period, and returns toward <code>0</code> at the period end —
+                        toggle off to rank only the CSV columns.
+                      </p>
+                    </div>
+                    <LabelledBarChart
+                      name="score"
+                      labels={value.rows.map((row) => row.name)}
+                      values={value.rows.map((row) => row.score)}
+                    />
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Rank</TableHead>
+                          <TableHead>Entry</TableHead>
+                          <TableHead>Kind</TableHead>
+                          <TableHead className="text-right">Score</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {value.rows.map((row) => (
+                          <TableRow key={`${row.kind}-${row.name}`}>
+                            <TableCell>{row.rank}</TableCell>
+                            <TableCell>{row.name}</TableCell>
+                            <TableCell>
+                              {row.kind === "calendar"
+                                ? `date sine (${row.period})`
+                                : "CSV column"}
+                            </TableCell>
+                            <TableCell className="text-right font-mono">
+                              {formatNumber(row.score)}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                    {value.excluded.length > 0 ? (
+                      <div className="space-y-1 text-xs text-muted-foreground">
+                        <p className="font-medium text-foreground">
+                          Excluded (no variation to correlate with):
+                        </p>
+                        {value.excluded.map((entry) => (
+                          <p key={`${entry.kind}-${entry.name}`}>
+                            {entry.name} — {entry.reason}
+                          </p>
+                        ))}
+                      </div>
+                    ) : null}
+                    {value.bestPerTarget.length > 0 ? (
+                      <div className="space-y-2">
+                        <p className="text-sm font-medium">
+                          Best correlate for each column
+                        </p>
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead>Column (as main entry)</TableHead>
+                              <TableHead>Best-correlating entry</TableHead>
+                              <TableHead className="text-right">Score</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {value.bestPerTarget.map((row) => (
+                              <TableRow key={row.targetColumnIndex}>
+                                <TableCell>{row.targetName}</TableCell>
+                                {row.bestName ? (
+                                  <>
+                                    <TableCell>
+                                      {row.bestName}
+                                      {row.bestKind === "calendar"
+                                        ? ` (date sine (${row.bestPeriod}))`
+                                        : ""}
+                                    </TableCell>
+                                    <TableCell className="text-right font-mono">
+                                      {row.score !== null ? formatNumber(row.score) : "—"}
+                                    </TableCell>
+                                  </>
+                                ) : (
+                                  <TableCell colSpan={2} className="break-words text-xs">
+                                    {row.note ?? "—"}
+                                  </TableCell>
+                                )}
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    ) : null}
+                    {value.bestPerTargetNote ? (
+                      <p className="text-xs text-muted-foreground">
+                        {value.bestPerTargetNote}
+                      </p>
+                    ) : null}
+                  </div>
+                )}
+              </SectionCard>
+            ) : null}
 
             <Card>
               <CardHeader className="pb-3">
