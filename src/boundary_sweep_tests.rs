@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 49 exports.
+//! never-panic / finite-or-error contract across all 58 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -69,7 +69,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 47] = [
+const FALLIBLE_EXPORTS: [&str; 56] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -117,6 +117,15 @@ const FALLIBLE_EXPORTS: [&str; 47] = [
     "ewma_std_series",
     "calendar_sine_series",
     "multi_series_feature_selection_series",
+    "lag_lead_features_series",
+    "calendar_features_series",
+    "scale_matrix_series",
+    "one_hot_encode_series",
+    "rolling_features_selected_series",
+    "rolling_features_window_selected_series",
+    "welch_psd_series",
+    "spectrogram_series",
+    "dominant_windowed_fft_series",
 ];
 
 /// `i64` scalar parameters (windows, bounds, thresholds, steps) at
@@ -745,6 +754,76 @@ trait SweepApi {
         period: &str,
         zone: &str,
     ) -> Result<Vec<f64>, String>;
+    fn lag_lead_features_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        lags: &[u32],
+        leads: &[u32],
+    ) -> Result<Vec<f64>, String>;
+    fn calendar_features_series(
+        timestamps_ms: &[i64],
+        features: &str,
+        zone: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn scale_matrix_series(
+        fit_features: &[f64],
+        features: &[f64],
+        n_features: u32,
+        method: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn one_hot_encode_series(
+        fit_values: &[f64],
+        values: &[f64],
+        n_features: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn rolling_features_selected_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+        columns: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn rolling_features_window_selected_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+        columns: &str,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the 8-parameter spectral boundary signatures"
+    )]
+    fn welch_psd_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        fs: f64,
+        window: &str,
+        nperseg: u32,
+        noverlap: u32,
+        scaling: &str,
+        normalised: bool,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the 8-parameter spectral boundary signatures"
+    )]
+    fn spectrogram_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        fs: f64,
+        window: &str,
+        nperseg: u32,
+        noverlap: u32,
+        scaling: &str,
+        normalised: bool,
+    ) -> Result<Vec<f64>, String>;
+    fn dominant_windowed_fft_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window: &str,
+        normalised: bool,
+    ) -> Result<Vec<f64>, String>;
     fn seasonal_naive_forecast_series(
         timestamps_ms: &[i64],
         values: &[f64],
@@ -1296,6 +1375,127 @@ impl SweepApi for NativeSweep {
         compute_calendar_sine(timestamps_ms, period, zone).map_err(|e| e.boundary_message())
     }
 
+    fn lag_lead_features_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        lags: &[u32],
+        leads: &[u32],
+    ) -> Result<Vec<f64>, String> {
+        compute_lag_lead_features(timestamps_ms, values, lags, leads)
+            .map_err(|e| e.boundary_message())
+    }
+
+    fn calendar_features_series(
+        timestamps_ms: &[i64],
+        features: &str,
+        zone: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_calendar_features(timestamps_ms, features, zone).map_err(|e| e.boundary_message())
+    }
+
+    fn scale_matrix_series(
+        fit_features: &[f64],
+        features: &[f64],
+        n_features: u32,
+        method: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_scale_matrix(fit_features, features, n_features, method)
+            .map_err(|e| e.boundary_message())
+    }
+
+    fn one_hot_encode_series(
+        fit_values: &[f64],
+        values: &[f64],
+        n_features: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_one_hot_encode(fit_values, values, n_features).map_err(|e| e.boundary_message())
+    }
+
+    fn rolling_features_selected_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+        columns: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_rolling_features_selected(timestamps_ms, values, window_ms, columns)
+            .map_err(|e| e.boundary_message())
+    }
+
+    fn rolling_features_window_selected_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+        columns: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_rolling_features_window_selected(
+            timestamps_ms,
+            values,
+            kind,
+            window,
+            min_periods,
+            columns,
+        )
+        .map_err(|e| e.boundary_message())
+    }
+
+    fn welch_psd_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        fs: f64,
+        window: &str,
+        nperseg: u32,
+        noverlap: u32,
+        scaling: &str,
+        normalised: bool,
+    ) -> Result<Vec<f64>, String> {
+        compute_welch_psd(
+            timestamps_ms,
+            values,
+            fs,
+            window,
+            nperseg,
+            noverlap,
+            scaling,
+            normalised,
+        )
+        .map_err(|e| e.boundary_message())
+    }
+
+    fn spectrogram_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        fs: f64,
+        window: &str,
+        nperseg: u32,
+        noverlap: u32,
+        scaling: &str,
+        normalised: bool,
+    ) -> Result<Vec<f64>, String> {
+        compute_spectrogram(
+            timestamps_ms,
+            values,
+            fs,
+            window,
+            nperseg,
+            noverlap,
+            scaling,
+            normalised,
+        )
+        .map_err(|e| e.boundary_message())
+    }
+
+    fn dominant_windowed_fft_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window: &str,
+        normalised: bool,
+    ) -> Result<Vec<f64>, String> {
+        compute_dominant_windowed_fft(timestamps_ms, values, window, normalised)
+            .map_err(|e| e.boundary_message())
+    }
+
     fn has_regular_grid_series(timestamps_ms: &[i64], zone: &str) -> Result<bool, String> {
         compute_has_regular_grid(timestamps_ms, zone).map_err(|e| e.boundary_message())
     }
@@ -1764,6 +1964,127 @@ impl SweepApi for ExportedSweep {
         zone: &str,
     ) -> Result<Vec<f64>, String> {
         super::calendar_sine_series(timestamps_ms, period, zone).map_err(js_error_to_string)
+    }
+
+    fn lag_lead_features_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        lags: &[u32],
+        leads: &[u32],
+    ) -> Result<Vec<f64>, String> {
+        super::lag_lead_features_series(timestamps_ms, values, lags, leads)
+            .map_err(js_error_to_string)
+    }
+
+    fn calendar_features_series(
+        timestamps_ms: &[i64],
+        features: &str,
+        zone: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::calendar_features_series(timestamps_ms, features, zone).map_err(js_error_to_string)
+    }
+
+    fn scale_matrix_series(
+        fit_features: &[f64],
+        features: &[f64],
+        n_features: u32,
+        method: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::scale_matrix_series(fit_features, features, n_features, method)
+            .map_err(js_error_to_string)
+    }
+
+    fn one_hot_encode_series(
+        fit_values: &[f64],
+        values: &[f64],
+        n_features: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::one_hot_encode_series(fit_values, values, n_features).map_err(js_error_to_string)
+    }
+
+    fn rolling_features_selected_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window_ms: i64,
+        columns: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::rolling_features_selected_series(timestamps_ms, values, window_ms, columns)
+            .map_err(js_error_to_string)
+    }
+
+    fn rolling_features_window_selected_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        kind: &str,
+        window: u32,
+        min_periods: u32,
+        columns: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::rolling_features_window_selected_series(
+            timestamps_ms,
+            values,
+            kind,
+            window,
+            min_periods,
+            columns,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn welch_psd_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        fs: f64,
+        window: &str,
+        nperseg: u32,
+        noverlap: u32,
+        scaling: &str,
+        normalised: bool,
+    ) -> Result<Vec<f64>, String> {
+        super::welch_psd_series(
+            timestamps_ms,
+            values,
+            fs,
+            window,
+            nperseg,
+            noverlap,
+            scaling,
+            normalised,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn spectrogram_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        fs: f64,
+        window: &str,
+        nperseg: u32,
+        noverlap: u32,
+        scaling: &str,
+        normalised: bool,
+    ) -> Result<Vec<f64>, String> {
+        super::spectrogram_series(
+            timestamps_ms,
+            values,
+            fs,
+            window,
+            nperseg,
+            noverlap,
+            scaling,
+            normalised,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn dominant_windowed_fft_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        window: &str,
+        normalised: bool,
+    ) -> Result<Vec<f64>, String> {
+        super::dominant_windowed_fft_series(timestamps_ms, values, window, normalised)
+            .map_err(js_error_to_string)
     }
 
     fn seasonal_naive_forecast_series(
@@ -4059,6 +4380,459 @@ fn sweep_calendar_sine<A: SweepApi>(
     }
 }
 
+fn sweep_lag_lead<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "lag_lead_features_series";
+    let lag_options: [&[u32]; 6] = [&[1], &[1, 3], &[0], &[1, 1], &[], &[u32::MAX]];
+    let lead_options: [&[u32]; 5] = [&[], &[1], &[2], &[1, 1], &[0]];
+    let check = |case: &SeriesCase, lags: &[u32], leads: &[u32], coverage: &mut Coverage| {
+        let context = format!("{export} case={} lags={lags:?} leads={leads:?}", case.label);
+        let _ = check_vec(
+            coverage,
+            export,
+            &context,
+            A::lag_lead_features_series(&case.timestamps, &case.values, lags, leads),
+            None,
+        );
+    };
+    for case in pool {
+        for &lags in &lag_options {
+            for &leads in &lead_options[..2] {
+                check(case, lags, leads, coverage);
+            }
+        }
+        check(case, &[u32::MAX], &[u32::MAX], coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let lags = lag_options[rng.below(lag_options.len())];
+        let leads = lead_options[rng.below(lead_options.len())];
+        check(&case, lags, leads, coverage);
+    }
+}
+
+fn sweep_calendar_features<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "calendar_features_series";
+    let feature_lists = [
+        "hour,day",
+        "hour_sin,weekend,month_cos",
+        "bogus",
+        "",
+        "hour,hour",
+        "year,dayofyear_sin",
+    ];
+    let zones = ["UTC", "America/New_York", "+05:30", "Asia/Tokyo", ""];
+    let check = |case: &SeriesCase, features: &str, zone: &str, coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} features={features:?} zone={zone:?}",
+            case.label
+        );
+        let _ = check_vec(
+            coverage,
+            export,
+            &context,
+            A::calendar_features_series(&case.timestamps, features, zone),
+            None,
+        );
+    };
+    for case in pool {
+        for &features in &feature_lists {
+            check(case, features, "UTC", coverage);
+        }
+        for &zone in &zones {
+            check(case, "hour,dayofweek", zone, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let features = pick_str(rng, &feature_lists);
+        let zone = pick_str(rng, &zones);
+        check(&case, features, zone, coverage);
+    }
+}
+
+fn sweep_scale_matrix<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "scale_matrix_series";
+    let methods = ["standard", "minmax", "bogus", ""];
+    let check = |fit: &[f64],
+                 features: &[f64],
+                 n_features: u32,
+                 method: &str,
+                 label: &str,
+                 coverage: &mut Coverage| {
+        let context = format!("{export} case={label} n_features={n_features} method={method:?}");
+        let _ = check_vec(
+            coverage,
+            export,
+            &context,
+            A::scale_matrix_series(fit, features, n_features, method),
+            None,
+        );
+    };
+    // Guaranteed-valid fit/transform pair (fit-on-train semantics).
+    check(
+        &[1.0, 10.0, 3.0, 10.0, 5.0, 20.0],
+        &[7.0, 30.0],
+        2,
+        "standard",
+        "fixed-valid",
+        coverage,
+    );
+    for case in pool {
+        for n_features in [1_u32, 2, 3, 0] {
+            check(
+                &case.values,
+                &case.values,
+                n_features,
+                "standard",
+                &case.label,
+                coverage,
+            );
+        }
+        check(
+            &case.values,
+            &case.values,
+            1,
+            "bogus",
+            &case.label,
+            coverage,
+        );
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let n_features = pick_u32(rng, &[0, 1, 2, 3, u32::MAX]);
+        let method = pick_str(rng, &methods);
+        check(
+            &case.values,
+            &case.values,
+            n_features,
+            method,
+            &case.label,
+            coverage,
+        );
+    }
+}
+
+fn sweep_one_hot<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "one_hot_encode_series";
+    let check =
+        |fit: &[f64], values: &[f64], n_features: u32, label: &str, coverage: &mut Coverage| {
+            let context = format!("{export} case={label} n_features={n_features}");
+            let _ = check_vec(
+                coverage,
+                export,
+                &context,
+                A::one_hot_encode_series(fit, values, n_features),
+                None,
+            );
+        };
+    check(
+        &[0.0, 1.0, 1.0, 1.0, 0.0, 2.0],
+        &[1.0, 2.0],
+        2,
+        "fixed-valid",
+        coverage,
+    );
+    check(&[0.0, 1.0], &[2.0], 1, "fixed-unseen", coverage);
+    for case in pool {
+        for n_features in [1_u32, 2, 0] {
+            check(
+                &case.values,
+                &case.values,
+                n_features,
+                &case.label,
+                coverage,
+            );
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let n_features = pick_u32(rng, &[0, 1, 2, 3, u32::MAX]);
+        check(
+            &case.values,
+            &case.values,
+            n_features,
+            &case.label,
+            coverage,
+        );
+    }
+}
+
+fn sweep_rolling_features_selected<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "rolling_features_selected_series";
+    let columns_list = [
+        "mean,median",
+        "autocorr_lag1,slope",
+        "bogus",
+        "",
+        "mean,mean",
+    ];
+    let check = |case: &SeriesCase, window_ms: i64, columns: &str, coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} window_ms={window_ms} columns={columns:?}",
+            case.label
+        );
+        let _ = check_vec(
+            coverage,
+            export,
+            &context,
+            A::rolling_features_selected_series(&case.timestamps, &case.values, window_ms, columns),
+            None,
+        );
+    };
+    for case in pool {
+        for &columns in &columns_list {
+            check(case, 1_000, columns, coverage);
+        }
+        check(case, -1, "mean", coverage);
+        check(case, 0, "mean", coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let window_ms = pick_i64(rng, &[1_000, 2_000, 0, -1, i64::MAX]);
+        let columns = pick_str(rng, &columns_list);
+        check(&case, window_ms, columns, coverage);
+    }
+}
+
+fn sweep_rolling_features_window_selected<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "rolling_features_window_selected_series";
+    let shapes: [(&str, u32, u32); 5] = [
+        ("trailing_count", 2, 1),
+        ("centred", 3, 3),
+        ("forward", 4, 2),
+        ("bogus", 2, 1),
+        ("trailing_count", 0, 1),
+    ];
+    let columns_list = ["mean", "max,slope", "bogus", ""];
+    let check = |case: &SeriesCase,
+                 kind: &str,
+                 window: u32,
+                 min_periods: u32,
+                 columns: &str,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} kind={kind:?} window={window} min_periods={min_periods} columns={columns:?}",
+            case.label
+        );
+        let _ = check_vec(
+            coverage,
+            export,
+            &context,
+            A::rolling_features_window_selected_series(
+                &case.timestamps,
+                &case.values,
+                kind,
+                window,
+                min_periods,
+                columns,
+            ),
+            None,
+        );
+    };
+    for case in pool {
+        for &(kind, window, min_periods) in &shapes {
+            for &columns in &columns_list[..3] {
+                check(case, kind, window, min_periods, columns, coverage);
+            }
+        }
+        check(case, "centred", 3, 2, "", coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let (kind, window, min_periods) = shapes[rng.below(shapes.len())];
+        let columns = pick_str(rng, &columns_list);
+        check(&case, kind, window, min_periods, columns, coverage);
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test-only sweep driver threading the spectral parameter tuple; splitting it would scatter the same fields"
+)]
+fn check_spectral<A: SweepApi>(
+    export: &'static str,
+    welch: bool,
+    case: &SeriesCase,
+    fs: f64,
+    window: &str,
+    nperseg: u32,
+    noverlap: u32,
+    scaling: &str,
+    normalised: bool,
+    coverage: &mut Coverage,
+) {
+    let context = format!(
+        "{export} case={} fs={fs} window={window:?} nperseg={nperseg} noverlap={noverlap} scaling={scaling:?} normalised={normalised}",
+        case.label
+    );
+    let result = if welch {
+        A::welch_psd_series(
+            &case.timestamps,
+            &case.values,
+            fs,
+            window,
+            nperseg,
+            noverlap,
+            scaling,
+            normalised,
+        )
+    } else {
+        A::spectrogram_series(
+            &case.timestamps,
+            &case.values,
+            fs,
+            window,
+            nperseg,
+            noverlap,
+            scaling,
+            normalised,
+        )
+    };
+    let _ = check_vec(coverage, export, &context, result, None);
+}
+
+fn sweep_spectral<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    // (fs, window, nperseg, noverlap, scaling, normalised)
+    let combos: [(f64, &str, u32, u32, &str, bool); 9] = [
+        (1.0, "hann", 4, 2, "density", false),
+        (1.0, "boxcar", 2, 0, "spectrum", true),
+        (2.5, "flattop", 8, 4, "density", false),
+        (0.0, "hann", 4, 2, "density", false),
+        (1.0, "kaiser", 4, 2, "density", false),
+        (1.0, "hann", 4, 2, "power", false),
+        (1.0, "hann", 1, 0, "density", false),
+        (1.0, "hann", 99, 0, "density", false),
+        (1.0, "hann", 2, 2, "density", false),
+    ];
+    for case in pool {
+        for &(fs, window, nperseg, noverlap, scaling, normalised) in &combos {
+            check_spectral::<A>(
+                "welch_psd_series",
+                true,
+                case,
+                fs,
+                window,
+                nperseg,
+                noverlap,
+                scaling,
+                normalised,
+                coverage,
+            );
+            check_spectral::<A>(
+                "spectrogram_series",
+                false,
+                case,
+                fs,
+                window,
+                nperseg,
+                noverlap,
+                scaling,
+                normalised,
+                coverage,
+            );
+        }
+    }
+    let fs_pool = [1.0, 0.0, -1.0, f64::NAN, f64::INFINITY, 2.5];
+    let window_pool = ["hann", "boxcar", "blackman", "bogus"];
+    let scaling_pool = ["density", "spectrum", "bogus"];
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let fs = fs_pool[rng.below(fs_pool.len())];
+        let window = pick_str(rng, &window_pool);
+        let nperseg = pick_u32(rng, &[0, 1, 2, 4, 8, 16, u32::MAX]);
+        let noverlap = pick_u32(rng, &[0, 1, 2, 99]);
+        let scaling = pick_str(rng, &scaling_pool);
+        let normalised = rng.below(2) == 0;
+        check_spectral::<A>(
+            "welch_psd_series",
+            true,
+            &case,
+            fs,
+            window,
+            nperseg,
+            noverlap,
+            scaling,
+            normalised,
+            coverage,
+        );
+        check_spectral::<A>(
+            "spectrogram_series",
+            false,
+            &case,
+            fs,
+            window,
+            nperseg,
+            noverlap,
+            scaling,
+            normalised,
+            coverage,
+        );
+    }
+}
+
+fn sweep_dominant_windowed<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "dominant_windowed_fft_series";
+    let windows = ["hann", "boxcar", "hamming", "bogus"];
+    let check = |case: &SeriesCase, window: &str, normalised: bool, coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} window={window:?} normalised={normalised}",
+            case.label
+        );
+        let _ = check_vec(
+            coverage,
+            export,
+            &context,
+            A::dominant_windowed_fft_series(&case.timestamps, &case.values, window, normalised),
+            None,
+        );
+    };
+    for case in pool {
+        for &window in &windows {
+            for normalised in [false, true] {
+                check(case, window, normalised, coverage);
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let window = pick_str(rng, &windows);
+        let normalised = rng.below(2) == 0;
+        check(&case, window, normalised, coverage);
+    }
+}
+
 fn sweep_seasonal_naive<A: SweepApi>(
     rng: &mut XorShift64Star,
     pool: &[SeriesCase],
@@ -5031,6 +5805,14 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_rolling_features_window::<A>(&mut rng, &pool, &mut coverage);
     sweep_ewma::<A>(&mut rng, &pool, &mut coverage);
     sweep_ewma_std::<A>(&mut rng, &pool, &mut coverage);
+    sweep_lag_lead::<A>(&mut rng, &pool, &mut coverage);
+    sweep_calendar_features::<A>(&mut rng, &pool, &mut coverage);
+    sweep_scale_matrix::<A>(&mut rng, &pool, &mut coverage);
+    sweep_one_hot::<A>(&mut rng, &pool, &mut coverage);
+    sweep_rolling_features_selected::<A>(&mut rng, &pool, &mut coverage);
+    sweep_rolling_features_window_selected::<A>(&mut rng, &pool, &mut coverage);
+    sweep_spectral::<A>(&mut rng, &pool, &mut coverage);
+    sweep_dominant_windowed::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

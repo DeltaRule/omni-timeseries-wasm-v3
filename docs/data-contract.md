@@ -18,8 +18,12 @@ the NaN-as-missing imputation/interpolation exports (impute,
 interpolate, kind-parameterised upsample; §10.6), and
 the count-based/EWMA rolling exports (count-window mean/std/
 features, EWMA mean/std; §10.7), the ADF-autolag/exog, KPSS, and
-seasonal-decomposition options (§10.9), and the calendar-sine and
-multi-entry feature-selection exports (§10.10) —
+seasonal-decomposition options (§10.9), the calendar-sine and
+multi-entry feature-selection exports (§10.10), and the expanded
+feature exports — lag/lead features, calendar/time features,
+fit-on-train scaling/one-hot encoding, selected rolling columns,
+and the Welch/spectrogram/windowed-dominant spectral exports
+(§10.11) —
 implements exactly the rules below, on the same validation instead of inventing its own. The
 rules are implemented in the `src/*.rs` modules behind `src/lib.rs`
 (canonical validation in `src/validation.rs`:
@@ -104,6 +108,10 @@ first stage in this order determines the error:
    zone string (§10.9),
    calendar-sine zone string then period string, multi-entry
    series count/shape/target index (§10.10),
+   lag/lead selection (empty/zero/duplicate/row domain), calendar
+   zone string then feature list, scaler method string,
+   rolling-column lists, spectral `fs`/window/scaling strings and
+   segment shape (§10.11; per-export orders in §10.11),
    feature/difference lags, feature-matrix shape, selection method
    string, forecast horizon (`InvalidHorizon`/`TooManyForecasts`),
    AR order, and the §9 work budgets (`TooMuchWork`: FFT input size,
@@ -362,7 +370,8 @@ the budget still caps the path that replaces it:
 
 | Export / stage | Work units | Limit (constant) |
 | --- | --- | --- |
-| `dominant_fft_series` | input samples `n` | 1,000,000 (`MAX_FFT_POINTS`) |
+| `dominant_fft_series` / `dominant_windowed_fft_series` (§10.11) | input samples `n` | 1,000,000 (`MAX_FFT_POINTS`) |
+| `welch_psd_series` / `spectrogram_series` (§10.11) | direct-DFT visits `segments × nperseg × (nperseg/2+1)` | 40,000,000 (`MAX_SPECTRAL_VISITS`); spectrogram output also capped at 1,000,000 entries (`MAX_FEATURE_ENTRIES`) |
 | `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` | `sum_i window_size_i` over all anchors | 16,000,000 (`MAX_ROLLING_WINDOW_SAMPLES`) |
 | `rolling_mean_window_series` / `rolling_std_window_series` / `rolling_features_window_series` (§10.7) | `sum` of emitted clipped window sizes | 16,000,000 (`MAX_ROLLING_WINDOW_SAMPLES`, shared) |
 | `ewma_std_series` (§10.7) | `n * (n + 1)` counted work units (retained admission ceiling; evaluation is one West pass) | 16,000,000 (`MAX_EWMA_STD_VISITS`) |
@@ -466,6 +475,15 @@ bench service (owner non-goal) and the audit is never a hook.
 | `upsample_series` | `(timestamps_ms, values, grid_start_ms, grid_end_ms, grid_step_ms, max_gap_ms, kind) => Float64Array` | one value per grid point over the observed samples; NaN rows dropped (§10.6) |
 | `multi_series_feature_selection_series` | `(values, n_series, target_index, method) => Float64Array` | flat `[scores (n_series-1), ranking (n_series-1, original column indices)]` over the row-major multi-entry matrix (§10.10) |
 | `calendar_sine_series` | `(timestamps_ms, period, zone) => Float64Array` | one `sin(π·f)` per timestamp, `f` = epoch fraction of its zone-local day/week/month/year (§10.10) |
+| `lag_lead_features_series` | `(timestamps_ms, values, lags, leads) => Float64Array` | flat `(n - max_lag - max_lead) × (len(lags)+len(leads))` row-major; lags then leads in caller order; leads are explicit future reads (§10.11) |
+| `calendar_features_series` | `(timestamps_ms, features, zone) => Float64Array` | flat `n × k` row-major zone-local calendar fields/cyclic encodings in caller order (§10.11) |
+| `scale_matrix_series` | `(fit_features, features, n_features, method) => Float64Array` | transformed matrix, same shape as `features`; parameters fitted on `fit_features` only (§10.11) |
+| `one_hot_encode_series` | `(fit_values, values, n_features) => Float64Array` | flat `rows × Σcategories` row-major; categories from the fit matrix per column ascending (§10.11) |
+| `rolling_features_selected_series` | `(timestamps_ms, values, window_ms, columns) => Float64Array` | flat `n × k` row-major subset/order of the §10.2 columns over the §7 window (§10.11) |
+| `rolling_features_window_selected_series` | `(timestamps_ms, values, kind, window, min_periods, columns) => Float64Array` | flat `rows × k` over emitted count anchors (§10.11; §10.7 emission) |
+| `welch_psd_series` | `(timestamps_ms, values, fs, window, nperseg, noverlap, scaling, normalised) => Float64Array` | flat `[frequencies (bins), psd (bins)]`, SciPy `signal.welch` segment averaging (§10.11) |
+| `spectrogram_series` | `(timestamps_ms, values, fs, window, nperseg, noverlap, scaling, normalised) => Float64Array` | flat `[frequencies (bins), segment_centres (segments), sxx (bins×segments freq-major)]` (§10.11) |
+| `dominant_windowed_fft_series` | `(timestamps_ms, values, window, normalised) => Float64Array` | `[period, power, bin, frequency, phase, normalised_power]` of the windowed periodogram (§10.11) |
 
 ### 10.1 Analytics exports: observation-order semantics
 
@@ -594,7 +612,10 @@ then independently in Rust and in the pytest recomputation.
   lag rows overlap — row `t`'s features are row `t+1`'s target — so
   train/test splits must be by time, never shuffled/random; a
   shuffled split leaks neighbouring targets through overlapping
-  windows regardless of the per-row past-only rule.
+  windows regardless of the per-row past-only rule. Non-contiguous
+  lag selections and explicit future (lead) columns exist only in
+  the separate §10.11 `lag_lead_features_series` export — never in
+  this default matrix.
 - **Rolling feature rows.** One row per sample over the §7 window
   (in-window samples `x_j`, times `t_j`, count `m`), columns
   `[mean, std, min, max, median, slope, autocorr_lag1]`: population
@@ -1790,6 +1811,212 @@ humidity ranking mapping, and the shape/target/constant errors;
 the boundary sweep exercises both exports over adversarial axes
 and matrices in both the native and WASM drivers.
 
+### 10.11 Expanded features: lag/lead, calendar features, scaling/encoding, selected rolling columns, spectral methods
+
+Four additive slices, each with its own export(s) and per-slice
+semantics below. Every pre-existing export keeps its signature and
+defaults byte-for-byte: the default lag matrix stays strictly
+past-only, the fixed rolling-feature exports keep their seven
+columns, and `dominant_fft_series` keeps its raw-power output. The
+logic lives in the existing modules (`src/features.rs` lag/scale/
+spectral, `src/calendar.rs` calendar features, `src/rolling.rs` +
+`src/features.rs` selected rolling rows; no new dependency).
+
+**(a) Lag/lead features** (`lag_lead_features_series(ts, values,
+lags, leads)`). `lags` and `leads` are observation-offset lists
+(`&[u32]`), each in caller order; at least one list must be
+non-empty (`EMPTY_FEATURE_SELECTION`). Columns are the lags first,
+then the leads, each exactly as listed (non-contiguous selections
+such as `lags = [1, 12]` are the point of the export; a pure
+contiguous `lags = [1..=k]`, `leads = []` reproduces
+`lag_features_series` byte-for-byte). Rows are the target indices
+`t = max_lag .. n-max_lead` (empty-side maxima are 0) whose every
+referenced index `t-lag` / `t+lead` is in range; incomplete rows
+are omitted, never filled. Every offset must be at least 1
+(`InvalidLag` on 0 — the current sample itself is not selectable
+here) and may not repeat within its own list
+(`DuplicateLagOffset` naming lag vs lead; the same number once as a
+lag and once as a lead is two distinct columns and is allowed).
+`max_lag + max_lead < n` is required (at least one complete row),
+else `InvalidOffsetSelection` (computed in `u128`, so `u32::MAX`
+offsets cannot wrap). Output is capped at `MAX_FEATURE_ENTRIES`.
+**Leakage (pinned): a lead column reads samples strictly after its
+row's target `t`. Lead columns are therefore leakage-prone by
+construction** — they are usable only with targets strictly after
+every referenced lead (or as label-side/reconstruction features),
+must never be paired with target `x_t`, and they exist *only* in
+this explicit export: the default `lag_features_series` matrix
+never contains a lead, present or future (§10.2). Splits remain by
+time (§10.2's overlapping-row warning applies unchanged).
+
+**(b) Calendar/time features** (`calendar_features_series
+(timestamps_ms, features, zone)`). Zone-local fields of each
+timestamp under the explicit §10.4 `zone` (always consulted; DST
+offsets are those in effect at each instant), as a flat row-major
+`n × k` matrix in caller order. `features` is a comma-separated
+list (trimmed, case-sensitive; empty list `EMPTY_FEATURE_SELECTION`,
+unknown/empty token `UNKNOWN_CALENDAR_FEATURE`, repeat
+`DUPLICATE_FEATURE_NAME`; validation order: axis, zone, list —
+mirroring `calendar_sine_series`). Documented tokens: `hour`
+(0-23), `minute` (0-59), `second` (0-59), `millisecond` (0-999),
+`day` (day of month), `month` (1-12), `year` (full proleptic
+year), `dayofyear` (1-366), `dayofweek` (Monday = 0 .. Sunday = 6,
+the pandas convention), `quarter` (1-4), `weekend` (1.0
+Sat/Sun else 0.0), and the cyclic encodings `hour_sin`/`hour_cos`
+(`sin/cos(2π·hour/24)`), `dayofweek_sin`/`dayofweek_cos` (period
+7), `month_sin`/`month_cos` (`2π·(month-1)/12`), and
+`dayofyear_sin`/`dayofyear_cos` (`2π·(dayofyear-1)/days_in_year`
+with the leap-aware year length). Cyclic values use the *integer*
+field (06:59 encodes as 06:00) — a pinned simplification, never a
+fractional interpolation. Calendar features are deterministic
+functions of the timestamps alone (no look-ahead, no leakage
+beyond the usual whole-series selection-bias warning of §10.2);
+categorical fields compose with the one-hot export below.
+
+**Scaling** (`scale_matrix_series(fit_features, features,
+n_features, method)`) and **one-hot encoding**
+(`one_hot_encode_series(fit_values, values, n_features)`) take the
+fit matrix and the transform matrix as separate flat row-major
+inputs (the `feature_selection_series` shape rules: `n_features
+>= 1`, both lengths whole multiples of it, all entries finite;
+validation order: fit shape, transform shape, finiteness, then —
+for scaling — the method string). **Fit-on-train leakage rule
+(pinned): the fit matrix must be the training slice only** (the
+earliest rows, in time order). Fitting a scaler or category set on
+the full matrix leaks the held-out tail's location/range/category
+support into every transformed row, exactly like fitting any other
+preprocessing on unsplit data (§10.3); the two-matrix shape exists
+so the fit slice is stated per call. Fitted parameters are not
+returned (flat boundary) — re-pass the same fit matrix to
+transform further slices consistently. `method` is explicit
+(trimmed, case-sensitive, no empty default): `"standard"`
+(scikit-learn `StandardScaler` defaults: per-column
+`(x-mean_fit)/scale_fit` with *population* variance; a
+zero-variance fit column uses scale 1, so its fit value maps to 0
+— scikit-learn's `_handle_zeros_in_scale`, not an error) or
+`"minmax"` (`MinMaxScaler` defaults with `feature_range=(0,1)`,
+`clip=False`: `(x-min_fit)/(max_fit-min_fit)`, zero-range columns
+scaled by 1; values outside the fit range extrapolate linearly
+outside `[0,1]`, never clipped). Computation is shift/scaled per
+column, so ordinary extremes stay finite; an opposite-extremes
+fit/transform pair that overflows a difference is a
+`NonFiniteResult` error where scikit-learn emits `inf`.
+One-hot categories are each fit column's distinct values in
+ascending order (exact `f64` equality), output flat row-major
+`rows × Σcategories` with a single `1.0` per input column; a value
+absent from its fit column is an `UNKNOWN_CATEGORY` error
+(scikit-learn `handle_unknown="error"`; the `"ignore"` all-zero-row
+mode is deliberately not exposed). Both outputs are capped at
+`MAX_FEATURE_ENTRIES` before allocating.
+
+**(c) Selected rolling columns**
+(`rolling_features_selected_series(ts, values, window_ms, columns)`
+over the §7 trailing-time window, and
+`rolling_features_window_selected_series(ts, values, kind, window,
+min_periods, columns)` over the §10.7 emitted count windows).
+`columns` is a comma-separated list over the documented §10.2
+statistic spellings (`"mean"`, `"std"`, `"min"`, `"max"`,
+`"median"`, `"slope"`, `"autocorr_lag1"`; empty list
+`EMPTY_FEATURE_SELECTION`, unknown/empty token
+`UNKNOWN_ROLLING_FEATURE`, repeat `DUPLICATE_FEATURE_NAME`).
+Output is the flat row-major `rows × k` matrix of exactly those
+columns in caller order, one row per emitted anchor (every
+sample for the time window; §10.7 emission for count windows).
+Each value is byte-identical to the corresponding column of the
+fixed seven-column export for the same window/arguments, and only
+selected statistics are evaluated. The fixed exports are the
+`k = 7` canonical-order special case and are unchanged. Count
+kinds compose as in §10.7 (trailing rows target strictly later
+samples; centred/forward read future samples, §10.2 leakage);
+EWMA has no finite window slice and defines no selected variant.
+Validation order: series, window/kind/count shape (as the fixed
+exports), column list, entry cap, shared
+`MAX_ROLLING_WINDOW_SAMPLES` budget.
+
+**(d) Spectral methods** (`welch_psd_series`, `spectrogram_series`,
+`dominant_windowed_fft_series`).
+
+*Pinned PSD convention (decided before implementation; this
+bullet is normative).* Segments are extracted in observation order
+(timestamps are validated, spacing never converts — §10.1), each
+segment is detrended by subtracting its mean (SciPy
+`detrend="constant"`, its Welch/spectrogram default; not exposed
+as an option), multiplied by the window, and DFT'd at
+`nfft = nperseg` (no zero-padding; not exposed). At bin `k` with
+windowed DFT value `X_k`: `"density"` scaling (SciPy's default)
+reports `|X_k|²/(fs·Σw²)` — power per unit frequency — while
+`"spectrum"` reports `|X_k|²/(Σw)²` — the coherent-gain-normalised
+magnitude squared. Both are then made one-sided: every bin except
+DC and (for even `nperseg`) the Nyquist bin is doubled. `fs` is
+SciPy's sampling frequency in samples per time unit; pass `1.0`
+for cycles (and PSD) per observation. Frequencies are
+`k·fs/nperseg` for `k = 0..=floor(nperseg/2)`. The two scalings
+are related by the constant `(Σw)²/(fs·Σw²)` on a given window —
+they are never silently substituted for one another.
+
+Windows are the periodic (`fftbins=True`) SciPy definitions for
+the documented six-name subset — `"boxcar"` (all ones), `"hann"`
+(`0.5-0.5cos(2πn/M)`), `"hamming"` (`0.54-0.46cos(2πn/M)`),
+`"blackman"` (`0.42-0.5cos(2πn/M)+0.08cos(4πn/M)`), `"bartlett"`
+(periodic triangle `1-|(n-M/2)/(M/2)|`), `"flattop"` (SciPy's
+five alternating-sign cosine coefficients). Other SciPy windows
+(`triang`, `kaiser`, `chebwin`, …) are `UNKNOWN_SPECTRAL_WINDOW`,
+deliberately not exposed rather than approximated. Segment shape:
+`2 <= nperseg <= n` and `noverlap < nperseg`, else
+`InvalidSpectralSegment` — in particular `nperseg > n` errors here
+where SciPy truncates `nperseg` to `n` with a warning (§11). Full
+segments only: starts `0, step, …` with `step = nperseg-noverlap`
+while `start+nperseg <= n` (a trailing partial segment is dropped,
+as in SciPy). A non-finite or non-positive `fs` is
+`InvalidSamplingFrequency`. Direct-DFT work
+`segments × nperseg × bins` is budgeted at `MAX_SPECTRAL_VISITS`
+(§9) before any segment runs.
+
+Welch (`welch_psd_series(..., fs, window, nperseg, noverlap,
+scaling, normalised)`) averages the segment PSDs (SciPy
+`average="mean"`) and returns `[frequencies (bins), psd (bins)]`.
+`normalised = true` divides by the summed one-sided power (bins
+sum to 1); a zero-power (e.g. constant) series is defined
+un-normalised (all-zero PSD, SciPy's values) and errors
+`ZeroVariance` when normalised. Spectrogram
+(`spectrogram_series`, same options) does not average: it returns
+`[frequencies (bins), segment_centres (segments), sxx
+(bins × segments)]` with `sxx` in SciPy's freq-major (C) order and
+centre `j = (start_j + nperseg/2)/fs` (SciPy's returned `t` grid);
+`normalised` there normalises *each segment separately*. The
+windowed dominant export (`dominant_windowed_fft_series(ts,
+values, window, normalised)`) tapers the whole centred series by
+the window (no `fs`/`nperseg`: the §10.2 observation-order frame)
+and searches raw power `|X_k|²` over `k = 1..=floor(n/2)` with the
+same smallest-bin tie rules (direct DFT `n <= 1,024`, Bluestein
+above, 1e-9 FFT-path tie tolerance). It returns `[period, power,
+bin, frequency, phase, normalised_power]` with
+`phase = arg(X_k) ∈ (-π, π]`, `normalised_power = P_k / Σ_{j>=1}
+P_j` over the searched bins (returned either way;
+`normalised = true` places the share in the power slot), period
+`n/k` observations and frequency `k/n` cycles/observation. A
+constant series errors `ZeroVariance` as in `dominant_fft_series`.
+
+**Verification.** Golden cases on AirPassengers, Mauna Loa CO2,
+sunspots, and `synthetic_seeded` (plus the DST fixture for
+zone-local calendar features): lag/lead matrices vs explicit
+offsets; calendar features vs pandas tz-aware fields (generator)
+and an independent `zoneinfo`/`datetime` recomputation (pytest);
+standard/min-max scaling vs scikit-learn `StandardScaler`/
+`MinMaxScaler` fitted on the recorded training rows; one-hot vs
+scikit-learn `OneHotEncoder`; selected rolling rows vs the full
+§10.2 rows selected (generator) and vs pandas/polyfit/statsmodels
+columns selected (pytest); Welch/spectrogram vs SciPy
+`signal.welch`/`signal.spectrogram` at the pinned options
+(density and spectrum, normalised variants); windowed dominant
+bins/phase/normalised power vs an explicit `scipy.fft.rfft`
+recomputation. All at the global 1e-8 native / 1e-6 WASM
+tolerances. Unit/WASM tests pin the lead-leakage labelling, zone
+/DST calendar values, fit-on-train scaling (including held-out
+extrapolation and constant columns), unseen-category errors,
+selected-column order/subsets, SciPy window literals, density vs
+spectrum factors, segment-domain errors, and dominant-bin phase.
+
 ## 11. Research note: deviations from pandas / statsmodels
 
 Checked against the pinned verification environment (pandas 3.1.2,
@@ -1836,6 +2063,11 @@ contract cannot drift per call site.
 | Selection constant/perfect cases | Constant column/target = `ZeroVariance` error for every method; perfect correlation under `f_regression` = `NonFiniteResult` error. | SciPy `pearsonr`/`spearmanr` return NaN for constant input (verified); scikit-learn `f_regression(force_finite=True)` (the default) returns `F=0` for constant and `F=f64::MAX` for perfect correlation. | The finite-or-error contract (§9) replaces both NaN sentinels and force-finite caps uniformly, as with descriptive moments and ACF; on every non-degenerate input the scores match the libraries exactly. |
 | MI jitter and duplicate radii | The `1e-10` jitter is reproduced exactly (legacy MT19937 polar Gaussian, seed 42, row-major then target draws) so jittered neighbour counts match scikit-learn; exact-duplicate joint points use the strict-`<` count definition (`n_x = 0` at radius 0). | scikit-learn adds the same jitter from its `RandomState` and counts via KD-tree `nextafter(radius, 0)` queries (whose radius-0 edge is implementation-defined). | Matches scikit-learn to 1e-8 on the golden real series, where the jitter alone moves MI by ~1e-2 on quantised data; the strict-count definition only differs at exact triple-duplicate points, where the KD-tree edge has no stable mathematical meaning. |
 | Selection ranking ties | Criterion-descending, exact ties to the lower feature index (documented, deterministic); top-k is the ranking prefix. | scikit-learn `SelectKBest` picks top-k via `argpartition`, whose tie handling is unspecified (verified behaviour varies with k/ordering). | A flat WASM ranking must be reproducible call-to-call; deterministic index tie-breaking is the only stable contract, and it agrees with SelectKBest whenever the criterion has no exact tie at the cut. |
+| Lag/lead selection (§10.11) | Lags and leads are separate explicit lists in one opt-in export; lead columns read after the row target and are labelled leakage-prone; the default lag matrix never contains them. Zero/current offsets are not selectable. | pandas `shift(-k)` frames happily mix leads into a feature matrix with no marking. | Future reads are legitimate only when labelled as such at the boundary; keeping them out of the default matrix makes the leak-free pairing the path of least resistance. |
+| Calendar features (§10.11) | Zone-local integer fields (Monday = 0 weekday, pandas spelling) plus cyclic sin/cos of the *integer* fields; timezone always explicit (§10.4 set). | pandas `.dt` accessors expose the same fields; typical recipes build fractional cyclic encodings from continuous time. | Integer-field cyclic encodings are the documented, reproducible definition here (no hidden fractional interpolation); fractional variants remain a caller-side composition from the raw fields. |
+| Scaling / one-hot fit semantics (§10.11) | Two-matrix calls: parameters/categories come only from the stated fit (training) matrix; parameters are not returned (re-pass the fit matrix); unseen one-hot categories error. Constant columns follow scikit-learn's scale-1 handling. | scikit-learn `fit`/`transform` objects persist parameters across calls and `OneHotEncoder(handle_unknown="ignore")` emits all-zero rows. | The flat stateless boundary cannot carry a fitted object; stating the fit slice per call is the leak-free contract, and an unseen-category error beats a silently empty encoding. |
+| Selected rolling columns (§10.11) | Caller picks any ordered subset of the seven documented statistics per call (time or count windows); only selected statistics are evaluated. | pandas rolling computes one aggregate per call/attribute access, in whatever order the caller writes. | One call returning the caller's exact column set (subset and order) matches recipe-style feature matrices without computing/discarding the rest; values are the fixed exports' columns verbatim. |
+| Welch/spectrogram segment domain (§10.11) | `nperseg > n`, `nperseg < 2`, and `noverlap >= nperseg` error; six periodic windows; `nfft = nperseg` and constant detrend fixed. | SciPy truncates `nperseg` to the signal length with a warning, accepts `nperseg = 1`, zero-pads via `nfft`, and exposes ~20 windows plus detrend options. | Silent truncation/zero-padding would change the frequency grid the caller asked for; fixing the remaining choices keeps the PSD scaling convention (§10.11) the only moving part, verified against SciPy at the same pinned options. |
 
 | Smoother optimisation | Deterministic multi-start Nelder-Mead over the smoothing parameters only, from fixed heuristic initial states (SES level `y_0`; Holt OLS-on-first-10 state; Holt-Winters two-period-means state), minimising SSE over the documented metric window. | statsmodels `ExponentialSmoothing.fit(optimized=True)` uses L-BFGS-B, by default jointly over smoothers *and* estimated initial states/level/seasonals (`initialization_method="estimated"`), or smoothers only with its heuristic/known initialisation. | Different search + different (fixed) initial states cannot reproduce statsmodels' parameters exactly, and Nelder-Mead has no global guarantee; the contract therefore verifies by metrics/forecast closeness (per-case 6%/15% relative tolerances against the heuristic-init fit, measured ≤3.6% forecast deviation on the golden series — §10.3), not exact parity. |
 | Holt-Winters initial seasonals | One seasonal index per phase from the first period only, detrended by the two-period-means trend line. | statsmodels' heuristic averages detrended values over up to five cycles under a centred moving average; its estimated init fits them jointly. | The two-period rule is the documented Hyndman "simple" initialisation, needs only the contract's two-cycle domain, and is reproducible without a centred-MA edge policy; on long training slices the first-cycle indices wash out within a few periods. |

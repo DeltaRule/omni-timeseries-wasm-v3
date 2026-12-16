@@ -11,14 +11,15 @@
 
 use crate::error::SeriesError;
 use crate::features::{
-    checked_feature_entries, median_value, rolling_window_slope,
+    checked_feature_entries, rolling_window_selected_features,
     rolling_window_std_and_autocorrelation, window_centred_params,
 };
 use crate::limits::{MAX_EWMA_STD_VISITS, MAX_ROLLING_WINDOW_SAMPLES};
 use crate::stats::shifted_scaled_values;
 use crate::validation::{
-    checked_work, ewma_alpha, finite_checked, mean_from_sum, parse_ewma_mode, parse_rolling_kind,
-    validate_series, EwmaMode, RollingKind,
+    checked_work, ewma_alpha, finite_checked, mean_from_sum, parse_ewma_mode,
+    parse_rolling_feature_columns, parse_rolling_kind, validate_series, EwmaMode,
+    RollingFeatureColumn, RollingKind, ALL_ROLLING_FEATURE_COLUMNS,
 };
 
 /// Nominal (unclipped) half-open observation-index range
@@ -268,33 +269,75 @@ pub(crate) fn compute_rolling_features_window(
     validate_series(timestamps_ms, values)?;
     let kind = parse_rolling_kind(kind)?;
     let plan = count_window_plan(values.len(), kind, window, min_periods)?;
-    let entries = checked_feature_entries(plan.emitted, 7)?;
-    checked_work(
+    rolling_features_window_selected(
+        timestamps_ms,
+        values,
+        kind,
+        &plan,
+        &ALL_ROLLING_FEATURE_COLUMNS,
         "rolling_features_window_series",
-        plan.total_samples,
-        MAX_ROLLING_WINDOW_SAMPLES,
-    )?;
+    )
+}
+
+/// Count-window rolling feature rows restricted to a caller-chosen
+/// statistic subset/order (§10.11(c)): the §10.7 counterpart of
+/// `rolling_features_window_series` (which is this export with all
+/// seven columns in canonical order, byte-for-byte). `columns` is
+/// the documented comma-separated list (see
+/// `parse_rolling_feature_columns` in `src/validation.rs`); the
+/// trailing-time counterpart is `compute_rolling_features_selected`
+/// in `src/features.rs`. EWMA defines no finite window slice, so
+/// there is deliberately no exponentially-weighted selected variant
+/// (§10.7/§10.11). Validation order: series structure, kind string,
+/// count-window shape/plan, column list, entry cap, work budget.
+pub(crate) fn compute_rolling_features_window_selected(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    kind: &str,
+    window: u32,
+    min_periods: u32,
+    columns: &str,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let kind = parse_rolling_kind(kind)?;
+    let plan = count_window_plan(values.len(), kind, window, min_periods)?;
+    let selected = parse_rolling_feature_columns(columns)?;
+    rolling_features_window_selected(
+        timestamps_ms,
+        values,
+        kind,
+        &plan,
+        &selected,
+        "rolling_features_window_selected_series",
+    )
+}
+
+/// Shared emitted-count-window feature-row loop behind
+/// `compute_rolling_features_window` (all seven columns) and
+/// `compute_rolling_features_window_selected` (caller subset): the
+/// plan's entry cap and shared work budget are checked (naming
+/// `operation` in the budget error) before any range is iterated.
+fn rolling_features_window_selected(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    kind: RollingKind,
+    plan: &CountWindowPlan,
+    selected: &[RollingFeatureColumn],
+    operation: &'static str,
+) -> Result<Vec<f64>, SeriesError> {
+    let entries = checked_feature_entries(plan.emitted, selected.len())?;
+    checked_work(operation, plan.total_samples, MAX_ROLLING_WINDOW_SAMPLES)?;
     let mut output = Vec::with_capacity(entries);
-    for (lo, hi) in EmittedCountWindows::new(kind, values.len(), &plan) {
+    for (lo, hi) in EmittedCountWindows::new(kind, values.len(), plan) {
         let window_timestamps = timestamps_ms
             .get(lo..hi)
             .ok_or(SeriesError::ArithmeticOverflow)?;
         let window_values = values.get(lo..hi).ok_or(SeriesError::ArithmeticOverflow)?;
-        let params = window_centred_params(window_values)?;
-        let mean = mean_from_sum(params.sum, window_values.len())?;
-        let (std, autocorrelation) =
-            rolling_window_std_and_autocorrelation(window_values, &params)?;
-        output.push(mean);
-        output.push(std);
-        output.push(params.min);
-        output.push(params.max);
-        output.push(median_value(window_values)?);
-        output.push(rolling_window_slope(
+        output.extend(rolling_window_selected_features(
             window_timestamps,
             window_values,
-            &params,
+            selected,
         )?);
-        output.push(autocorrelation);
     }
     Ok(output)
 }

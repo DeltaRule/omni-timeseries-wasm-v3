@@ -372,6 +372,20 @@ def test_rust_tests_cover_the_named_edge_cases():
         "ewma_std_matches_pandas_bias_corrected_values",
         "rolling_window_and_ewma_exports_end_to_end_in_wasm",
         "rolling_window_and_ewma_errors_carry_stable_codes_in_wasm",
+        "lag_lead_features_select_non_contiguous_offsets_in_caller_order",
+        "lag_lead_features_reject_bad_selections",
+        "calendar_features_derive_zone_local_fields_and_cyclic_encodings",
+        "calendar_features_reject_bad_lists_and_zones_in_order",
+        "scale_matrix_matches_sklearn_standard_and_minmax",
+        "scale_matrix_and_one_hot_reject_bad_shapes_methods_and_categories",
+        "rolling_features_selected_picks_subset_in_caller_order",
+        "rolling_features_selected_rejects_bad_column_lists",
+        "spectral_window_values_match_scipy_periodic_definitions",
+        "welch_and_spectrogram_match_scipy_segment_values",
+        "spectral_exports_reject_bad_fs_windows_scalings_and_segments",
+        "dominant_windowed_fft_reports_phase_and_normalised_power",
+        "expanded_features_exports_end_to_end_in_wasm",
+        "spectral_expanded_exports_end_to_end_in_wasm",
         "scale_timing_report",
     ]:
         assert test_name in LIB_RS, f"edge-case test missing: {test_name}"
@@ -424,6 +438,15 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "rolling_features_window_series",
         "ewma_series",
         "ewma_std_series",
+        "lag_lead_features_series",
+        "calendar_features_series",
+        "scale_matrix_series",
+        "one_hot_encode_series",
+        "rolling_features_selected_series",
+        "rolling_features_window_selected_series",
+        "welch_psd_series",
+        "spectrogram_series",
+        "dominant_windowed_fft_series",
         "duplicate timestamp",
         "empty bucket",
         "max_gap_ms",
@@ -476,6 +499,30 @@ def test_contract_defines_feature_extraction_and_selection_rules():
         "InvalidFeatureShape",
     ]:
         assert phrase in text, f"contract missing feature phrase: {phrase!r}"
+
+
+def test_contract_defines_expanded_feature_rules():
+    text = contract()
+    for phrase in [
+        "Expanded features: lag/lead, calendar features, scaling/encoding, selected rolling columns, spectral methods",
+        "lag_lead_features_series",
+        "leakage-prone by construction",
+        "never contains a lead",
+        "calendar_features_series",
+        "dayofweek",
+        "scale_matrix_series",
+        "Fit-on-train leakage rule",
+        "one_hot_encode_series",
+        "UNKNOWN_CATEGORY",
+        "rolling_features_selected_series",
+        "rolling_features_window_selected_series",
+        "Pinned PSD convention",
+        "welch_psd_series",
+        "spectrogram_series",
+        "dominant_windowed_fft_series",
+        "MAX_SPECTRAL_VISITS",
+    ]:
+        assert phrase in text, f"contract missing expanded-feature phrase: {phrase!r}"
 
 
 def test_contract_defines_work_budgets_and_complexity_limits():

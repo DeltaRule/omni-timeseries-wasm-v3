@@ -7,13 +7,16 @@
 use crate::error::SeriesError;
 use crate::limits::{
     FFT_DIRECT_MAX_POINTS, MAX_FEATURE_ENTRIES, MAX_FFT_POINTS, MAX_MUTUAL_INFO_PAIR_VISITS,
-    MAX_ROLLING_WINDOW_SAMPLES, MI_N_NEIGHBORS, MI_RANDOM_STATE_SEED,
+    MAX_ROLLING_WINDOW_SAMPLES, MAX_SPECTRAL_VISITS, MI_N_NEIGHBORS, MI_RANDOM_STATE_SEED,
 };
 use crate::resampling::trailing_window_total_samples;
 use crate::stats::{centred_scaled_values, centred_scaled_with_scale, compute_population_moments};
 use crate::validation::{
-    checked_work, finite_checked, max_value, mean_from_sum, min_value, parse_selection_method,
-    validate_series, validate_values, SelectionMethod,
+    checked_work, finite_checked, max_value, mean_from_sum, min_value,
+    parse_rolling_feature_columns, parse_scaler_method, parse_selection_method,
+    parse_spectral_scaling, parse_spectral_window, validate_series, validate_values,
+    RollingFeatureColumn, ScalerMethod, SelectionMethod, SpectralScaling, SpectralWindow,
+    ALL_ROLLING_FEATURE_COLUMNS,
 };
 
 /// Dominant FFT result computed internally; never exposed as a struct.
@@ -291,6 +294,83 @@ pub(crate) fn compute_lag_features(
     Ok(output)
 }
 
+/// Lag/lead feature matrix with caller-chosen, possibly
+/// non-contiguous offsets (§10.11(a)): `lags` are past offsets and
+/// `leads` are future offsets, each in caller order, lags first. Row
+/// for target index `t` is `[x_{t-lag} for lag in lags] ++ [x_{t+lead}
+/// for lead in leads]`, flattened row-major. Rows are exactly the
+/// `t` with every referenced index in range:
+/// `t = max_lag .. n-max_lead` (`max()` over the empty side is `0`),
+/// so a pure-lag selection with `lags = [1..=k]` reproduces
+/// [`compute_lag_features`]'s matrix byte-for-byte, while any
+/// non-empty `leads` reads samples *after* the target — leakage-prone
+/// by construction, which is why leads exist only in this explicit
+/// export and never in the default past-only `lag_features_series`
+/// (see `docs/data-contract.md` §10.11). Lags/leads count
+/// observations.
+///
+/// Validation order: series structure, then the selection (at least
+/// one of `lags`/`leads` non-empty — `EmptyFeatureSelection`; every
+/// entry at least 1 — `InvalidLag`; no entry repeated within its own
+/// list — `DuplicateLagOffset`, lags checked before leads, each list
+/// in caller order), then the row domain (`max_lag + max_lead < n`,
+/// else `InvalidOffsetSelection` — computed in `u128` so absurd
+/// `u32::MAX` offsets cannot wrap), then the feature-entry cap.
+pub(crate) fn compute_lag_lead_features(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    lags: &[u32],
+    leads: &[u32],
+) -> Result<Vec<f64>, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    if lags.is_empty() && leads.is_empty() {
+        return Err(SeriesError::EmptyFeatureSelection);
+    }
+    for (list, lead) in [(lags, false), (leads, true)] {
+        let mut seen: Vec<u32> = Vec::with_capacity(list.len());
+        for &offset in list {
+            if offset == 0 {
+                return Err(SeriesError::InvalidLag { lag: offset });
+            }
+            if seen.contains(&offset) {
+                return Err(SeriesError::DuplicateLagOffset { lag: offset, lead });
+            }
+            seen.push(offset);
+        }
+    }
+    let max_lag = lags.iter().copied().max().unwrap_or(0);
+    let max_lead = leads.iter().copied().max().unwrap_or(0);
+    let n = values.len();
+    if u128::from(max_lag) + u128::from(max_lead) + 1 > n as u128 {
+        return Err(SeriesError::InvalidOffsetSelection {
+            max_lag,
+            max_lead,
+            observations: n,
+        });
+    }
+    // Both maxima now fit below n, so both casts are exact.
+    let max_lag_usize = usize::try_from(max_lag).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let max_lead_usize = usize::try_from(max_lead).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let rows = n - max_lag_usize - max_lead_usize;
+    let cols = lags.len() + leads.len();
+    let entries = checked_feature_entries(rows, cols)?;
+    // Every offset is <= its list maximum, so every index below is
+    // in range by the row domain (direct indexing, as in
+    // `compute_lag_features`'s loop bounds).
+    let mut output = Vec::with_capacity(entries);
+    for t in max_lag_usize..(n - max_lead_usize) {
+        for &lag in lags {
+            let lag_usize = usize::try_from(lag).map_err(|_| SeriesError::ArithmeticOverflow)?;
+            output.push(values[t - lag_usize]);
+        }
+        for &lead in leads {
+            let lead_usize = usize::try_from(lead).map_err(|_| SeriesError::ArithmeticOverflow)?;
+            output.push(values[t + lead_usize]);
+        }
+    }
+    Ok(output)
+}
+
 /// Lagged first difference `x_t - x_{t-lag}` for `t = lag..n-1`
 /// (observation lag; `lag = 1` is the ordinary first difference).
 /// Each term uses the current sample, so as a feature it targets a
@@ -343,9 +423,85 @@ pub(crate) fn compute_rolling_features(
     if window_ms <= 0 {
         return Err(SeriesError::InvalidRollingWindow { window_ms });
     }
-    let entries = checked_feature_entries(values.len(), 7)?;
-    checked_work(
+    rolling_features_time_window(
+        timestamps_ms,
+        values,
+        window_ms,
+        &ALL_ROLLING_FEATURE_COLUMNS,
         "rolling_features_series",
+    )
+}
+
+/// One rolling window's selected feature values, in `selected`
+/// order (§10.11(c)): each column is the §10.2 statistic of the same
+/// name over exactly this window slice (population std; OLS slope on
+/// timestamp-ms; lag-1 autocorrelation; `0.0` slope/autocorr for
+/// one-sample or constant windows). Only selected statistics are
+/// evaluated (the std/autocorr pair is computed once when either is
+/// selected) on the shared shifted/scaled window parameters, with
+/// the same arithmetic — and therefore the same values — as the
+/// fixed seven-column rows when `selected` is
+/// [`ALL_ROLLING_FEATURE_COLUMNS`]. Callers guarantee a non-empty
+/// window slice from a validated series.
+pub(crate) fn rolling_window_selected_features(
+    window_timestamps: &[i64],
+    window_values: &[f64],
+    selected: &[RollingFeatureColumn],
+) -> Result<Vec<f64>, SeriesError> {
+    // `params` carries this window's raw sum/min/max from its first
+    // pass; `mean_from_sum` finite-checks the sum exactly as the
+    // rolling-mean overflow path always has (only when `mean` is
+    // actually selected).
+    let params = window_centred_params(window_values)?;
+    let mut std_autocorr: Option<(f64, f64)> = None;
+    let mut row = Vec::with_capacity(selected.len());
+    for &column in selected {
+        let value = match column {
+            RollingFeatureColumn::Mean => mean_from_sum(params.sum, window_values.len())?,
+            RollingFeatureColumn::Std | RollingFeatureColumn::AutocorrLag1 => {
+                let pair = match std_autocorr {
+                    Some(pair) => pair,
+                    None => {
+                        let pair = rolling_window_std_and_autocorrelation(window_values, &params)?;
+                        std_autocorr = Some(pair);
+                        pair
+                    }
+                };
+                if column == RollingFeatureColumn::Std {
+                    pair.0
+                } else {
+                    pair.1
+                }
+            }
+            RollingFeatureColumn::Min => params.min,
+            RollingFeatureColumn::Max => params.max,
+            RollingFeatureColumn::Median => median_value(window_values)?,
+            RollingFeatureColumn::Slope => {
+                rolling_window_slope(window_timestamps, window_values, &params)?
+            }
+        };
+        row.push(value);
+    }
+    Ok(row)
+}
+
+/// Trailing-time rolling feature rows restricted to `selected`
+/// columns, after series/window/selection validation by the caller:
+/// the shared loop behind `rolling_features_series` (all seven
+/// columns, historical behaviour) and
+/// `rolling_features_selected_series` (§10.11(c)). Entry cap and
+/// work budget are checked (naming `operation` in the budget error)
+/// before any window is evaluated.
+fn rolling_features_time_window(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    window_ms: i64,
+    selected: &[RollingFeatureColumn],
+    operation: &'static str,
+) -> Result<Vec<f64>, SeriesError> {
+    let entries = checked_feature_entries(values.len(), selected.len())?;
+    checked_work(
+        operation,
         trailing_window_total_samples(timestamps_ms, window_ms),
         MAX_ROLLING_WINDOW_SAMPLES,
     )?;
@@ -362,26 +518,804 @@ pub(crate) fn compute_rolling_features(
             .get(lo..hi)
             .ok_or(SeriesError::ArithmeticOverflow)?;
         let window_values = values.get(lo..hi).ok_or(SeriesError::ArithmeticOverflow)?;
-        // `params` carries this window's raw sum/min/max from its
-        // first pass; `mean_from_sum` finite-checks the sum exactly
-        // as the rolling-mean overflow path always has.
-        let params = window_centred_params(window_values)?;
-        let mean = mean_from_sum(params.sum, window_values.len())?;
-        let (std, autocorrelation) =
-            rolling_window_std_and_autocorrelation(window_values, &params)?;
-        output.push(mean);
-        output.push(std);
-        output.push(params.min);
-        output.push(params.max);
-        output.push(median_value(window_values)?);
-        output.push(rolling_window_slope(
+        output.extend(rolling_window_selected_features(
             window_timestamps,
             window_values,
-            &params,
+            selected,
         )?);
-        output.push(autocorrelation);
     }
     Ok(output)
+}
+
+/// Rolling feature rows over the trailing time window (§7) with a
+/// caller-chosen statistic subset/order (§10.11(c); the
+/// count-window counterpart is `compute_rolling_features_window_selected`
+/// in `src/rolling.rs`). `columns` is the documented comma-separated
+/// list (`"mean,std,min,max,median,slope,autocorr_lag1"` spellings —
+/// see `parse_rolling_feature_columns`); an unknown token, a
+/// duplicate, or an empty list errors before any window runs. Each
+/// emitted value is exactly the corresponding column of
+/// `rolling_features_series` for the same window, in caller order.
+/// Validation order: series structure, rolling window, column list,
+/// entry cap, work budget (shared `MAX_ROLLING_WINDOW_SAMPLES`).
+pub(crate) fn compute_rolling_features_selected(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    window_ms: i64,
+    columns: &str,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    if window_ms <= 0 {
+        return Err(SeriesError::InvalidRollingWindow { window_ms });
+    }
+    let selected = parse_rolling_feature_columns(columns)?;
+    rolling_features_time_window(
+        timestamps_ms,
+        values,
+        window_ms,
+        &selected,
+        "rolling_features_selected_series",
+    )
+}
+
+/// Exact `f64` image of an in-memory slice count / `u32` shape
+/// count (all callers bound these far below 2^53, mostly by the
+/// feature-entry and work caps checked before conversion).
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "slice/shape counts are far below 2^53 for any input that fits the entry/work caps"
+)]
+const fn count_f64(count: usize) -> f64 {
+    count as f64
+}
+
+/// Row count of a flat row-major matrix (`rows × n_features`),
+/// shared by the §10.11 matrix exports: `n_features = 0` is an
+/// `InvalidFeatureShape`, an empty matrix is `EmptyInput`, and a
+/// length that is not a whole number of rows is
+/// `InvalidFeatureShape` (the `feature_selection_series` shape rule).
+fn matrix_rows(values: &[f64], n_features: u32) -> Result<usize, SeriesError> {
+    if n_features == 0 {
+        return Err(SeriesError::InvalidFeatureShape {
+            entries: values.len(),
+            rows: values.len(),
+            n_features,
+        });
+    }
+    if values.is_empty() {
+        return Err(SeriesError::EmptyInput);
+    }
+    let ncols = usize::try_from(n_features).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    if !values.len().is_multiple_of(ncols) {
+        return Err(SeriesError::InvalidFeatureShape {
+            entries: values.len(),
+            rows: values.len() / ncols,
+            n_features,
+        });
+    }
+    Ok(values.len() / ncols)
+}
+
+/// Per-column parameters of one fitted scaler (§10.11(b)): the fit
+/// slice's column location and scale. `Standard` stores the fit
+/// column's first value as `shift` and its mean as a difference from
+/// that shift (`mean_diff`), so centring extreme columns cannot
+/// overflow before the division by `scale` (a zero population
+/// standard deviation is stored as scale `1`, mirroring
+/// scikit-learn's `_handle_zeros_in_scale`, so a constant fit column
+/// transforms its fit value to `0`). `MinMax` stores the fit minimum
+/// and `1 / (max - min)` (`1` for a constant fit column, the same
+/// zero-range handling), so the fit slice maps onto `[0, 1]` per
+/// column and out-of-range values extrapolate linearly
+/// (`clip=False`).
+#[derive(Debug, Clone, Copy)]
+enum ScalerParams {
+    Standard {
+        shift: f64,
+        mean_diff: f64,
+        scale: f64,
+    },
+    MinMax {
+        min: f64,
+        scale: f64,
+    },
+}
+
+impl ScalerParams {
+    fn transform(self, value: f64) -> Result<f64, SeriesError> {
+        match self {
+            Self::Standard {
+                shift,
+                mean_diff,
+                scale,
+            } => {
+                let diff = finite_checked(value - shift)?;
+                finite_checked(finite_checked(diff - mean_diff)? / scale)
+            }
+            Self::MinMax { min, scale } => finite_checked(finite_checked(value - min)? * scale),
+        }
+    }
+}
+
+/// Fit per-column parameters of `method` on the fit matrix's columns
+/// (scikit-learn `StandardScaler` / `MinMaxScaler` defaults: pure
+/// column-wise statistics — population variance for the standard
+/// scaler — computed on a shift/scaled copy so centred squares
+/// cannot overflow for ordinary extremes; an opposite-extremes
+/// column overflows its difference to a `NonFiniteResult` error
+/// where scikit-learn would emit `inf`). Callers guarantee the
+/// matrix shape and finiteness.
+fn fit_scaler_params(
+    fit_features: &[f64],
+    fit_rows: usize,
+    ncols: usize,
+    method: ScalerMethod,
+) -> Result<Vec<ScalerParams>, SeriesError> {
+    let mut params = Vec::with_capacity(ncols);
+    for column in 0..ncols {
+        // Direct indexing: `matrix_rows` proved the fit matrix is
+        // exactly `fit_rows × ncols`, so every index is in range.
+        let fitted = match method {
+            ScalerMethod::Standard => {
+                let shift = fit_features[column];
+                let mut max_abs_diff = 0.0_f64;
+                for row in 0..fit_rows {
+                    let diff = finite_checked(fit_features[row * ncols + column] - shift)?;
+                    if diff.abs() > max_abs_diff {
+                        max_abs_diff = diff.abs();
+                    }
+                }
+                if max_abs_diff == 0.0 {
+                    ScalerParams::Standard {
+                        shift,
+                        mean_diff: 0.0,
+                        scale: 1.0,
+                    }
+                } else {
+                    let mut scaled_sum = 0.0_f64;
+                    for row in 0..fit_rows {
+                        scaled_sum = finite_checked(
+                            scaled_sum
+                                + finite_checked(fit_features[row * ncols + column] - shift)?
+                                    / max_abs_diff,
+                        )?;
+                    }
+                    let mean_scaled = finite_checked(scaled_sum / count_f64(fit_rows))?;
+                    let mut scaled_ss = 0.0_f64;
+                    for row in 0..fit_rows {
+                        let centred = finite_checked(fit_features[row * ncols + column] - shift)?
+                            / max_abs_diff
+                            - mean_scaled;
+                        scaled_ss = finite_checked(scaled_ss + centred * centred)?;
+                    }
+                    let variance_scaled = finite_checked(scaled_ss / count_f64(fit_rows))?;
+                    if !variance_scaled.is_finite() || variance_scaled < 0.0 {
+                        return Err(SeriesError::NonFiniteResult);
+                    }
+                    let std = finite_checked(max_abs_diff * variance_scaled.sqrt())?;
+                    ScalerParams::Standard {
+                        shift,
+                        mean_diff: finite_checked(mean_scaled * max_abs_diff)?,
+                        scale: if std == 0.0 { 1.0 } else { std },
+                    }
+                }
+            }
+            ScalerMethod::MinMax => {
+                let (mut min, mut max) = (fit_features[column], fit_features[column]);
+                for row in 1..fit_rows {
+                    let value = fit_features[row * ncols + column];
+                    if value < min {
+                        min = value;
+                    }
+                    if value > max {
+                        max = value;
+                    }
+                }
+                let range = finite_checked(max - min)?;
+                ScalerParams::MinMax {
+                    min,
+                    scale: if range == 0.0 {
+                        1.0
+                    } else {
+                        finite_checked(1.0 / range)?
+                    },
+                }
+            }
+        };
+        params.push(fitted);
+    }
+    Ok(params)
+}
+
+/// Scale a flat row-major matrix with per-column parameters fitted
+/// on a separate fit matrix (§10.11(b); scikit-learn
+/// `StandardScaler`/`MinMaxScaler` semantics with their defaults —
+/// see [`ScalerParams`]). `fit_features` is the matrix the scaler is
+/// fitted on and `features` the matrix being transformed: passing
+/// the *training slice only* as `fit_features` is the leak-free use
+/// (fit-on-train semantics — fitting on the full matrix leaks the
+/// held-out tail's mean/range into every transformed row; see
+/// `docs/data-contract.md` §10.11). The parameters are not returned
+/// (flat boundary): re-pass the same fit matrix to transform further
+/// slices consistently. Validation order: fit shape, transform
+/// shape, finiteness (fit matrix then transform matrix), method
+/// string, output entry cap. Constant fit columns follow
+/// scikit-learn (scale `1`, fit value maps to `0`) rather than
+/// erroring.
+pub(crate) fn compute_scale_matrix(
+    fit_features: &[f64],
+    features: &[f64],
+    n_features: u32,
+    method: &str,
+) -> Result<Vec<f64>, SeriesError> {
+    let fit_rows = matrix_rows(fit_features, n_features)?;
+    let rows = matrix_rows(features, n_features)?;
+    validate_values(fit_features)?;
+    validate_values(features)?;
+    let method = parse_scaler_method(method)?;
+    let ncols = usize::try_from(n_features).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let params = fit_scaler_params(fit_features, fit_rows, ncols, method)?;
+    let entries = checked_feature_entries(rows, ncols)?;
+    let mut output = Vec::with_capacity(entries);
+    for row in 0..rows {
+        for (column, fitted) in params.iter().enumerate() {
+            let value = features[row * ncols + column];
+            output.push(fitted.transform(value)?);
+        }
+    }
+    Ok(output)
+}
+
+/// One-hot encode a flat row-major matrix against the categories of
+/// a separate fit matrix (§10.11(b); scikit-learn `OneHotEncoder`
+/// with `handle_unknown="error"`, dense output): per column, the
+/// categories are the fit column's distinct values in ascending
+/// order (exact `f64` equality after a total-order sort), and each
+/// transformed row emits one `1.0` at its value's category position
+/// per column and `0.0` elsewhere, flattened row-major with
+/// `rows × total_categories` entries (columns in order). A value
+/// with no fit category is an `UnknownCategory` error — never an
+/// all-zero row (scikit-learn's `handle_unknown="ignore"` is
+/// deliberately not exposed, as it would silently change the row
+/// width's meaning). Like the scaler, the fit matrix should be the
+/// training slice only when the encoding feeds a train/test split.
+/// Validation order: fit shape, transform shape, finiteness, output
+/// entry cap; category lookup happens per row in row-major order.
+pub(crate) fn compute_one_hot_encode(
+    fit_values: &[f64],
+    values: &[f64],
+    n_features: u32,
+) -> Result<Vec<f64>, SeriesError> {
+    let fit_rows = matrix_rows(fit_values, n_features)?;
+    let rows = matrix_rows(values, n_features)?;
+    validate_values(fit_values)?;
+    validate_values(values)?;
+    let ncols = usize::try_from(n_features).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let mut categories: Vec<Vec<f64>> = Vec::with_capacity(ncols);
+    let mut offsets: Vec<usize> = Vec::with_capacity(ncols);
+    let mut total_cols = 0_usize;
+    for column in 0..ncols {
+        let mut column_values: Vec<f64> = Vec::with_capacity(fit_rows);
+        for row in 0..fit_rows {
+            // In range by the `matrix_rows` shape proof above.
+            column_values.push(fit_values[row * ncols + column]);
+        }
+        column_values.sort_by(f64::total_cmp);
+        let mut distinct: Vec<f64> = Vec::new();
+        for value in column_values {
+            #[allow(
+                clippy::float_cmp,
+                reason = "exact equality defines category identity: one-hot lookup is exact-match, as in scikit-learn, and an epsilon margin would merge distinct categories"
+            )]
+            let seen = distinct.last().is_some_and(|&last| last == value);
+            if !seen {
+                distinct.push(value);
+            }
+        }
+        offsets.push(total_cols);
+        total_cols += distinct.len();
+        categories.push(distinct);
+    }
+    let entries = checked_feature_entries(rows, total_cols)?;
+    let mut output = vec![0.0_f64; entries];
+    for row in 0..rows {
+        for (column, column_categories) in categories.iter().enumerate() {
+            let value = values[row * ncols + column];
+            let position = column_categories
+                .binary_search_by(|candidate| candidate.total_cmp(&value))
+                .map_err(|_| SeriesError::UnknownCategory { column, value })?;
+            let offset = offsets[column];
+            let slot = row * total_cols + offset + position;
+            output[slot] = 1.0;
+        }
+    }
+    Ok(output)
+}
+
+/// Periodic `SciPy` window values of length `n` (the §10.11 pinned
+/// subset; `SciPy` `get_window(name, n, fftbins=True)` formulas with
+/// the periodic denominator `n`, not `n - 1`): `boxcar` all ones;
+/// `hann`/`hamming`/`blackman` the cosine sums documented on
+/// [`SpectralWindow`]; `bartlett` the periodic triangle
+/// `1 - |(i - n/2)/(n/2)|`; `flattop` the alternating five-term
+/// cosine sum with `SciPy`'s coefficients. Callers guarantee
+/// `n >= 2` (segment lengths and whole-series windows alike).
+pub(crate) fn spectral_window_values(window: SpectralWindow, n: usize) -> Vec<f64> {
+    let count = count_f64(n);
+    let mut values = Vec::with_capacity(n);
+    for index in 0..n {
+        let angle = 2.0 * core::f64::consts::PI * count_f64(index) / count;
+        let value = match window {
+            SpectralWindow::Boxcar => 1.0,
+            SpectralWindow::Hann => 0.5 - 0.5 * angle.cos(),
+            SpectralWindow::Hamming => 0.54 - 0.46 * angle.cos(),
+            SpectralWindow::Blackman => 0.42 - 0.5 * angle.cos() + 0.08 * (2.0 * angle).cos(),
+            SpectralWindow::Bartlett => {
+                1.0 - ((count_f64(index) - count / 2.0) / (count / 2.0)).abs()
+            }
+            SpectralWindow::Flattop => {
+                const FLATTOP: [f64; 5] = [
+                    0.215_578_95,
+                    0.416_631_58,
+                    0.277_263_158,
+                    0.083_578_947,
+                    0.006_947_368,
+                ];
+                let mut sum = 0.0_f64;
+                for (k, &coefficient) in FLATTOP.iter().enumerate() {
+                    // Alternating signs (+, -, +, -, +) as in `SciPy`'s
+                    // general-cosine window definition.
+                    let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "cosine harmonic index k < 5 is exact in f64"
+                    )]
+                    let harmonic = (k as f64) * angle;
+                    sum += sign * coefficient * harmonic.cos();
+                }
+                sum
+            }
+        };
+        values.push(value);
+    }
+    values
+}
+
+/// One direct-DFT bin `X_k = Σ_t y_t·exp(-2πi·k·t/n)` of a real
+/// slice (exact integer phase steps reduced modulo `n`, the
+/// `dominant_bin_direct` argument discipline). The segment spectra
+/// of §10.11(d) use it bin by bin (their sizes are budget-bounded,
+/// below); the windowed dominant search uses it for `n <= 1,024`
+/// and the Bluestein spectrum above.
+pub(crate) fn direct_dft_bin(values: &[f64], bin: usize) -> Result<Complex, SeriesError> {
+    let n = values.len();
+    if n == 0 {
+        return Err(SeriesError::EmptyInput);
+    }
+    let count = count_f64(n);
+    let (mut real, mut imag) = (0.0_f64, 0.0_f64);
+    for (t, &value) in values.iter().enumerate() {
+        let steps = (bin as u128 * t as u128) % n as u128;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "exact integer phase steps below n are far below 2^53"
+        )]
+        let angle = 2.0 * core::f64::consts::PI * steps as f64 / count;
+        let (sin, cos) = angle.sin_cos();
+        real += value * cos;
+        imag -= value * sin;
+    }
+    Ok(Complex {
+        re: finite_checked(real)?,
+        im: finite_checked(imag)?,
+    })
+}
+
+/// Validate the sampling frequency `fs` for the §10.11(d) spectral
+/// exports: finite and strictly positive (`SciPy`'s `fs`, in samples
+/// per time unit — pass `1.0` for cycles per observation, the
+/// crate's observation-order convention).
+pub(crate) fn parse_sampling_frequency(fs: f64) -> Result<f64, SeriesError> {
+    if fs.is_finite() && fs > 0.0 {
+        Ok(fs)
+    } else {
+        Err(SeriesError::InvalidSamplingFrequency { fs })
+    }
+}
+
+/// Segment plan for Welch/spectrogram (§10.11(d)): validate
+/// `nperseg`/`noverlap` against the observation count and return
+/// `(segment_count, step)` — the full segments starting at
+/// `0, step, 2·step, …` with `step = nperseg - noverlap` while the
+/// whole segment fits (`start + nperseg <= n`), exactly `SciPy`'s
+/// segment extraction without its `nperseg`-truncation warning
+/// path: `nperseg > n` is an `InvalidSpectralSegment` error here,
+/// never a silent truncation to `n` (`SciPy` truncates and warns;
+/// §11 deviance row). `nperseg < 2` (a one-sample segment detrends
+/// to zero under every window) and `noverlap >= nperseg` are the
+/// same error.
+pub(crate) fn spectral_segment_plan(
+    nperseg: u32,
+    noverlap: u32,
+    observations: usize,
+) -> Result<(usize, usize), SeriesError> {
+    let invalid = || SeriesError::InvalidSpectralSegment {
+        nperseg,
+        noverlap,
+        observations,
+    };
+    if nperseg < 2 || noverlap >= nperseg || u128::from(nperseg) > observations as u128 {
+        return Err(invalid());
+    }
+    let nperseg_usize = usize::try_from(nperseg).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let noverlap_usize = usize::try_from(noverlap).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let step = nperseg_usize - noverlap_usize;
+    let segments = 1 + (observations - nperseg_usize) / step;
+    Ok((segments, step))
+}
+
+/// One segment's one-sided PSD (§10.11(d), the pinned `SciPy`
+/// `_spectral_helper` arithmetic): detrend the segment by its mean
+/// (`detrend="constant"`, `SciPy`'s Welch default), apply the window,
+/// take the direct DFT bins `0..=floor(nperseg/2)`, scale by
+/// `1/(fs·Σw²)` (`"density"`) or `1/(Σw)²` (`"spectrum"`), and double
+/// every bin except DC and — for even `nperseg` — the Nyquist bin
+/// (`SciPy`'s one-sided correction). Segment/window slices have equal
+/// length `nperseg >= 2` (callers guarantee).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one cohesive segment-PSD evaluation threading the segment, its window, fs/scaling and the precomputed scale factor; a parameter struct would only hide the same fields"
+)]
+fn segment_psd(
+    segment: &[f64],
+    window: &[f64],
+    scale_factor: f64,
+) -> Result<Vec<f64>, SeriesError> {
+    let nperseg = segment.len();
+    // Constant detrend: the segment mean (sequential sum, the crate's
+    // rolling-mean overflow rule — an overflowing segment sum errors).
+    let segment_sum: f64 = segment.iter().sum();
+    let mean = mean_from_sum(segment_sum, nperseg)?;
+    let mut windowed = Vec::with_capacity(nperseg);
+    for (&value, &weight) in segment.iter().zip(window) {
+        windowed.push(finite_checked(finite_checked(value - mean)? * weight)?);
+    }
+    let bins = nperseg / 2 + 1;
+    let mut psd = Vec::with_capacity(bins);
+    for bin in 0..bins {
+        let entry = direct_dft_bin(&windowed, bin)?;
+        let raw = finite_checked(entry.re * entry.re + entry.im * entry.im)?;
+        let mut power = finite_checked(raw * scale_factor)?;
+        let is_nyquist = nperseg.is_multiple_of(2) && bin == bins - 1;
+        if bin > 0 && !is_nyquist {
+            power = finite_checked(2.0 * power)?;
+        }
+        psd.push(power);
+    }
+    Ok(psd)
+}
+
+/// The segment scale factor of [`segment_psd`] under `scaling`
+/// (pinned in §10.11(d)): density `1/(fs·Σw²)`, spectrum `1/(Σw)²`;
+/// a zero denominator (a window of all zeros over this segment
+/// length) is a guarded `ZeroDivisor`, never a division.
+fn spectral_scale_factor(
+    window: &[f64],
+    fs: f64,
+    scaling: SpectralScaling,
+) -> Result<f64, SeriesError> {
+    let denominator = match scaling {
+        SpectralScaling::Density => {
+            let sum_w2: f64 = window.iter().map(|&weight| weight * weight).sum();
+            finite_checked(fs * finite_checked(sum_w2)?)?
+        }
+        SpectralScaling::Spectrum => {
+            let sum_w: f64 = window.iter().sum();
+            finite_checked(finite_checked(sum_w)? * sum_w)?
+        }
+    };
+    if denominator == 0.0 {
+        return Err(SeriesError::ZeroDivisor);
+    }
+    finite_checked(1.0 / denominator)
+}
+
+/// Frequencies `k·fs/nperseg` for bins `0..=floor(nperseg/2)`
+/// (`SciPy`'s `rfftfreq(nperseg, 1/fs)`), finite-checked per bin.
+fn spectral_frequencies(bins: usize, nperseg: usize, fs: f64) -> Result<Vec<f64>, SeriesError> {
+    let mut frequencies = Vec::with_capacity(bins);
+    for bin in 0..bins {
+        frequencies.push(finite_checked(count_f64(bin) * fs / count_f64(nperseg))?);
+    }
+    Ok(frequencies)
+}
+
+/// Shared validation/budget front-half of the Welch and spectrogram
+/// exports (§10.11(d)): sampling frequency, window, scaling, segment
+/// plan, then the `segments × nperseg × bins` direct-DFT work budget
+/// (checked before any segment runs). Returns the parsed options,
+/// the segment count/step, the bin count and the scale factor.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "one cohesive front-half threading fs/window/scaling/segment options and their validated results into the two spectral exports; a parameter struct would only hide the same fields"
+)]
+fn spectral_front_half(
+    operation: &'static str,
+    values: &[f64],
+    fs: f64,
+    window: &str,
+    nperseg: u32,
+    noverlap: u32,
+    scaling: &str,
+) -> Result<
+    (
+        SpectralWindow,
+        SpectralScaling,
+        usize,
+        usize,
+        usize,
+        f64,
+        f64,
+    ),
+    SeriesError,
+> {
+    let fs = parse_sampling_frequency(fs)?;
+    let window = parse_spectral_window(window)?;
+    let scaling = parse_spectral_scaling(scaling)?;
+    let (segments, step) = spectral_segment_plan(nperseg, noverlap, values.len())?;
+    let nperseg_usize = usize::try_from(nperseg).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let window_values = spectral_window_values(window, nperseg_usize);
+    let scale_factor = spectral_scale_factor(&window_values, fs, scaling)?;
+    let bins = nperseg_usize / 2 + 1;
+    checked_work(
+        operation,
+        segments as u128 * nperseg_usize as u128 * bins as u128,
+        MAX_SPECTRAL_VISITS,
+    )?;
+    Ok((window, scaling, segments, step, bins, scale_factor, fs))
+}
+
+/// Welch power spectral density (§10.11(d); `SciPy` `signal.welch`
+/// with `nfft = nperseg`, `detrend="constant"`, `average="mean"`,
+/// one-sided output): the segment PSDs (see [`segment_psd`]) are
+/// averaged over all full segments. `scaling` is pinned as
+/// `"density"` (`|DFT|²/(fs·Σw²)`, power per unit frequency — `SciPy`'s
+/// default) or `"spectrum"` (`|DFT|²/(Σw)²`); `normalised = true`
+/// additionally divides by the summed one-sided power so the bins
+/// sum to `1` (a zero-power — e.g. constant — series then errors
+/// `ZeroVariance` instead of dividing by zero). Output is the flat
+/// concatenation `[frequencies (bins), psd (bins)]` with
+/// `frequency_k = k·fs/nperseg` cycles per time unit (`fs = 1`:
+/// cycles per observation — timestamps are validated, their spacing
+/// is never converted; §10.1). Validation order: series structure,
+/// `fs`, window, scaling, segment shape, work budget. A constant
+/// series is defined here (all-zero PSD, `SciPy`'s values) unless
+/// normalised.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the flat boundary's explicit spectral options (fs/window/segment/scaling/normalised) over the validated series; one cohesive call threading them into the shared front-half"
+)]
+pub(crate) fn compute_welch_psd(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    fs: f64,
+    window: &str,
+    nperseg: u32,
+    noverlap: u32,
+    scaling: &str,
+    normalised: bool,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let (window_kind, _scaling, segments, step, bins, scale_factor, fs) = spectral_front_half(
+        "welch_psd_series",
+        values,
+        fs,
+        window,
+        nperseg,
+        noverlap,
+        scaling,
+    )?;
+    let nperseg_usize = usize::try_from(nperseg).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let window_values = spectral_window_values(window_kind, nperseg_usize);
+    let mut sums = vec![0.0_f64; bins];
+    for segment_index in 0..segments {
+        let start = segment_index * step;
+        // In range by the segment plan (`start + nperseg <= n`).
+        let segment = &values[start..start + nperseg_usize];
+        let psd = segment_psd(segment, &window_values, scale_factor)?;
+        for (sum, &power) in sums.iter_mut().zip(&psd) {
+            *sum = finite_checked(*sum + power)?;
+        }
+    }
+    let mut averaged = Vec::with_capacity(bins);
+    for &sum in &sums {
+        averaged.push(finite_checked(sum / count_f64(segments))?);
+    }
+    if normalised {
+        let total: f64 = averaged.iter().sum();
+        let total = finite_checked(total)?;
+        if total == 0.0 {
+            return Err(SeriesError::ZeroVariance);
+        }
+        for power in &mut averaged {
+            *power = finite_checked(*power / total)?;
+        }
+    }
+    let mut output = spectral_frequencies(bins, nperseg_usize, fs)?;
+    output.extend(averaged);
+    Ok(output)
+}
+
+/// Spectrogram (§10.11(d); `SciPy` `signal.spectrogram` with
+/// `nfft = nperseg`, `detrend="constant"`, one-sided output, no
+/// averaging across segments): the per-segment PSDs of
+/// [`segment_psd`] under the same pinned `density`/`spectrum`
+/// scaling as `welch_psd_series`. `normalised = true` normalises
+/// *each segment's* spectrum separately (its bins sum to `1`; a
+/// zero-power segment errors `ZeroVariance`). Output is the flat
+/// concatenation `[frequencies (bins), segment_centres (segments),
+/// sxx (bins × segments)]` where `sxx` is `SciPy`'s matrix in
+/// C (freq-major) order — bin `k`'s row lists every segment — and
+/// segment centre `j` is `(start_j + nperseg/2)/fs` in the time
+/// units of `fs` (`SciPy`'s returned `t` grid; the observation index
+/// when `fs = 1`). Output entries are capped at
+/// `MAX_FEATURE_ENTRIES` before allocating. Validation order as
+/// `welch_psd_series`, with the entry cap after the segment shape
+/// and before the work budget.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the flat boundary's explicit spectral options (fs/window/segment/scaling/normalised) over the validated series; one cohesive call mirroring compute_welch_psd"
+)]
+pub(crate) fn compute_spectrogram(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    fs: f64,
+    window: &str,
+    nperseg: u32,
+    noverlap: u32,
+    scaling: &str,
+    normalised: bool,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let fs = parse_sampling_frequency(fs)?;
+    let window_kind = parse_spectral_window(window)?;
+    let scaling_kind = parse_spectral_scaling(scaling)?;
+    let (segments, step) = spectral_segment_plan(nperseg, noverlap, values.len())?;
+    let nperseg_usize = usize::try_from(nperseg).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let bins = nperseg_usize / 2 + 1;
+    checked_feature_entries(bins, segments)?;
+    let window_values = spectral_window_values(window_kind, nperseg_usize);
+    let scale_factor = spectral_scale_factor(&window_values, fs, scaling_kind)?;
+    checked_work(
+        "spectrogram_series",
+        segments as u128 * nperseg_usize as u128 * bins as u128,
+        MAX_SPECTRAL_VISITS,
+    )?;
+    let mut output = spectral_frequencies(bins, nperseg_usize, fs)?;
+    for segment_index in 0..segments {
+        let start = segment_index * step;
+        let centre = finite_checked((count_f64(start) + count_f64(nperseg_usize) / 2.0) / fs)?;
+        output.push(centre);
+    }
+    let mut matrix = vec![0.0_f64; bins * segments];
+    for segment_index in 0..segments {
+        let start = segment_index * step;
+        // In range by the segment plan (`start + nperseg <= n`).
+        let segment = &values[start..start + nperseg_usize];
+        let mut psd = segment_psd(segment, &window_values, scale_factor)?;
+        if normalised {
+            let total: f64 = psd.iter().sum();
+            let total = finite_checked(total)?;
+            if total == 0.0 {
+                return Err(SeriesError::ZeroVariance);
+            }
+            for power in &mut psd {
+                *power = finite_checked(*power / total)?;
+            }
+        }
+        for (bin, &power) in psd.iter().enumerate() {
+            let slot = bin * segments + segment_index;
+            matrix[slot] = power;
+        }
+    }
+    output.extend(matrix);
+    Ok(output)
+}
+
+/// Dominant bin of the windowed periodogram with phase and
+/// normalised power (§10.11(d)): the whole centred series
+/// detrended by its mean and tapered by the periodic `window`
+/// (`SciPy` `get_window` definitions), DFT bins `1..=floor(n/2)`,
+/// raw power `|X_k|²` (no density/spectrum scaling — the
+/// `dominant_fft_series` convention extended by the window; the
+/// Welch/spectrogram exports carry the pinned scalings). Returns
+/// `[period, power, bin, frequency, phase, normalised_power]`:
+/// `period = n/k` observations and `frequency = k/n` cycles per
+/// observation for the maximising bin `k` (ties to the smallest
+/// bin; the Bluestein path above 1,024 samples keeps the 1e-9
+/// relative tie rule of `dominant_fft_series`), `phase = arg(X_k)`
+/// in `(-π, π]` radians, and `normalised_power = P_k / Σ_{j>=1} P_j`
+/// over the searched non-DC bins (clamped to `[0, 1]` against
+/// rounding). `normalised = true` reports `normalised_power` in the
+/// power slot instead of the raw power; the normalised value is
+/// returned either way. Small inputs use the direct DFT bins;
+/// larger ones the Bluestein spectrum — the same DFT. Powers are
+/// computed on the centred/scaled series times the window and
+/// rescaled by the scale factor, exactly as `dominant_fft_series`;
+/// phase is scale-invariant. A constant series errors
+/// `ZeroVariance` (no dominant bin exists), as there.
+pub(crate) fn compute_dominant_windowed_fft(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    window: &str,
+    normalised: bool,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let window_kind = parse_spectral_window(window)?;
+    let n = values.len();
+    if n < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: n,
+        });
+    }
+    checked_work("dominant_windowed_fft_series", n as u128, MAX_FFT_POINTS)?;
+    let window_values = spectral_window_values(window_kind, n);
+    let (centred, scale) = centred_scaled_with_scale(values)?;
+    let mut windowed = Vec::with_capacity(n);
+    for (&centred_value, &weight) in centred.iter().zip(&window_values) {
+        windowed.push(finite_checked(centred_value * weight)?);
+    }
+    let spectrum: Option<Vec<Complex>> = if n <= FFT_DIRECT_MAX_POINTS {
+        None
+    } else {
+        Some(fft_power_spectrum(&windowed)?)
+    };
+    let (mut best_bin, mut best_power_scaled, mut best_entry, mut total_scaled) =
+        (1_usize, None::<f64>, Complex::ZERO, 0.0_f64);
+    for bin in 1..=(n / 2) {
+        let entry = match &spectrum {
+            // `bin <= n/2 < spectrum.len()` by construction.
+            Some(spectrum_values) => spectrum_values[bin],
+            None => direct_dft_bin(&windowed, bin)?,
+        };
+        let power_scaled = finite_checked(entry.re * entry.re + entry.im * entry.im)?;
+        total_scaled = finite_checked(total_scaled + power_scaled)?;
+        let is_better = match best_power_scaled {
+            None => true,
+            Some(best) => {
+                if spectrum.is_some() {
+                    power_scaled > best + best * 1e-9
+                } else {
+                    power_scaled > best
+                }
+            }
+        };
+        if is_better {
+            best_power_scaled = Some(power_scaled);
+            best_bin = bin;
+            best_entry = entry;
+        }
+    }
+    let best_power_scaled = best_power_scaled.ok_or(SeriesError::ArithmeticOverflow)?;
+    if total_scaled == 0.0 {
+        return Err(SeriesError::ZeroVariance);
+    }
+    let normalised_power = finite_checked(best_power_scaled / total_scaled)?.clamp(0.0, 1.0);
+    let magnitude = finite_checked(best_power_scaled.sqrt() * scale)?;
+    let power = finite_checked(magnitude * magnitude)?;
+    let phase = finite_checked(best_entry.im.atan2(best_entry.re))?;
+    let bin_f = count_f64(best_bin);
+    let count = count_f64(n);
+    Ok(vec![
+        finite_checked(count / bin_f)?,
+        if normalised { normalised_power } else { power },
+        bin_f,
+        finite_checked(bin_f / count)?,
+        phase,
+        normalised_power,
+    ])
 }
 
 /// Minimal complex number for the Bluestein FFT below (private; the

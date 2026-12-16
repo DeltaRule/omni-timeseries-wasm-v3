@@ -85,6 +85,15 @@ EXPECTED_EXPORTS = {
     "rolling_features_window_series",
     "ewma_series",
     "ewma_std_series",
+    "lag_lead_features_series",
+    "calendar_features_series",
+    "scale_matrix_series",
+    "one_hot_encode_series",
+    "rolling_features_selected_series",
+    "rolling_features_window_selected_series",
+    "welch_psd_series",
+    "spectrogram_series",
+    "dominant_windowed_fft_series",
 }
 
 # Golden operations whose results are integers compared exactly; they
