@@ -4549,6 +4549,29 @@ fn sweep_one_hot<A: SweepApi>(
         coverage,
     );
     check(&[0.0, 1.0], &[2.0], 1, "fixed-unseen", coverage);
+    // `-0.0`/`0.0` are one category (scikit-learn): both signs of
+    // the fit category and of the transform value must match.
+    check(
+        &[-0.0, 1.0],
+        &[0.0, -0.0, 1.0],
+        1,
+        "fixed-neg-zero-fit",
+        coverage,
+    );
+    check(
+        &[0.0, 1.0],
+        &[-0.0, 0.0, 1.0],
+        1,
+        "fixed-neg-zero-value",
+        coverage,
+    );
+    check(
+        &[-0.0, 0.0, 1.0],
+        &[0.0, -0.0, 1.0],
+        1,
+        "fixed-both-zero-signs",
+        coverage,
+    );
     for case in pool {
         for n_features in [1_u32, 2, 0] {
             check(

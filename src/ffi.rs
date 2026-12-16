@@ -1267,8 +1267,9 @@ pub fn welch_psd_series(
 /// `[frequencies (bins), segment_centres (segments), sxx
 /// (bins × segments)]` with `sxx` in `SciPy`'s freq-major order and
 /// segment centre `(start + nperseg/2)/fs` (`SciPy`'s `t` grid).
-/// Output entries over the 1,000,000-entry feature cap are
-/// `TooManyFeatures`, checked before allocating.
+/// Total output entries (frequencies + centres + `sxx`) over the
+/// 1,000,000-entry feature cap are `TooManyFeatures`, checked
+/// before allocating.
 ///
 /// # Errors
 ///
@@ -1393,9 +1394,10 @@ pub fn scale_matrix_series(
 ///
 /// JS inputs: `fit_values` / `values` as the two row-major
 /// `× n_features` matrices of `scale_matrix_series`. Per column the
-/// categories are the fit column's distinct values ascending; the
-/// output is flat row-major `rows × Σcategories` with one `1` per
-/// input column and `0` elsewhere. A value absent from its column's
+/// categories are the fit column's distinct values ascending
+/// (`-0.0`/`0.0` are the single zero category, as in scikit-learn);
+/// the output is flat row-major `rows × Σcategories` with one `1`
+/// per input column and `0` elsewhere. A value absent from its column's
 /// fit categories is an `UNKNOWN_CATEGORY` error — never an
 /// all-zero row — so fit on the training slice only when the
 /// encoding feeds a train/test split.
@@ -1805,7 +1807,9 @@ pub fn calendar_sine_series(
 /// repeats), and `zone: string` (the §10.4 supported set; always
 /// consulted — every field is zone-local, DST-aware). Returns the
 /// flat row-major `n × features` matrix, one row per timestamp,
-/// in caller order. Cyclic encodings use the integer field values
+/// in caller order (`n × features` entries capped at the
+/// 1,000,000-entry feature cap, checked before allocating).
+/// Cyclic encodings use the integer field values
 /// (sub-unit remainders are not interpolated; see
 /// `docs/data-contract.md` §10.11). One-hot encoding a categorical
 /// column (e.g. `dayofweek`) composes via `one_hot_encode_series`.
@@ -1814,8 +1818,9 @@ pub fn calendar_sine_series(
 ///
 /// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
 /// an empty/duplicate/unsorted axis, an unknown zone, an
-/// unknown/duplicate/empty feature list, or a year outside a DST
-/// zone's supported era. It never panics.
+/// unknown/duplicate/empty feature list, an output over the entry
+/// cap, or a year outside a DST zone's supported era. It never
+/// panics.
 #[wasm_bindgen]
 pub fn calendar_features_series(
     timestamps_ms: &[i64],

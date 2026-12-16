@@ -15,6 +15,7 @@
 //! supported set are therefore an explicit error, never a guess.
 
 use crate::error::SeriesError;
+use crate::features::checked_feature_entries;
 use crate::limits::MAX_RESAMPLED_POINTS;
 use crate::resampling::{aggregate_slice, i64_from_i128, ratio_i128, ResampledSeries};
 use crate::validation::{
@@ -1542,7 +1543,9 @@ fn calendar_feature_values(
 ///
 /// Validation order: timestamp axis (`validate_timestamps`), zone,
 /// then the feature list (mirroring `calendar_sine_series`' zone-
-/// then-period order).
+/// then-period order), then the `MAX_FEATURE_ENTRIES` entry cap on
+/// the flat `n × k` output (checked before allocating, like every
+/// other feature-matrix export).
 pub(crate) fn compute_calendar_features(
     timestamps_ms: &[i64],
     features: &str,
@@ -1551,7 +1554,8 @@ pub(crate) fn compute_calendar_features(
     validate_timestamps(timestamps_ms)?;
     let zone = parse_zone(zone_text)?;
     let selected = parse_calendar_features(features)?;
-    let mut output = Vec::with_capacity(timestamps_ms.len() * selected.len());
+    let entries = checked_feature_entries(timestamps_ms.len(), selected.len())?;
+    let mut output = Vec::with_capacity(entries);
     for &timestamp_ms in timestamps_ms {
         let label = timestamp_ms.to_string();
         let parts = local_parts(timestamp_ms, zone, &label)?;

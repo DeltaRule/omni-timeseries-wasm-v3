@@ -766,21 +766,46 @@ pub(crate) fn compute_scale_matrix(
     Ok(output)
 }
 
+/// Canonical one-hot category value: both zeroes map to `+0.0`.
+///
+/// scikit-learn's `OneHotEncoder` treats `-0.0` and `0.0` as the
+/// same category (they compare and hash equal), so a fit column
+/// containing either (or both) sign(s) yields a single zero
+/// category and a transform value of either sign matches it. The
+/// total-order sort/search below would otherwise keep them apart
+/// (`-0.0 < 0.0` in `f64::total_cmp`), wrongly reporting the
+/// opposite-signed zero as an unseen category — canonicalising
+/// both the fit values and the lookup value makes the exact-match
+/// semantics match scikit-learn's.
+#[allow(
+    clippy::float_cmp,
+    reason = "zero-sign canonicalisation is exact category identity, as in scikit-learn: -0.0 and 0.0 are the same category"
+)]
+fn canonical_category_value(value: f64) -> f64 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
 /// One-hot encode a flat row-major matrix against the categories of
 /// a separate fit matrix (§10.11(b); scikit-learn `OneHotEncoder`
 /// with `handle_unknown="error"`, dense output): per column, the
 /// categories are the fit column's distinct values in ascending
-/// order (exact `f64` equality after a total-order sort), and each
-/// transformed row emits one `1.0` at its value's category position
-/// per column and `0.0` elsewhere, flattened row-major with
-/// `rows × total_categories` entries (columns in order). A value
-/// with no fit category is an `UnknownCategory` error — never an
-/// all-zero row (scikit-learn's `handle_unknown="ignore"` is
-/// deliberately not exposed, as it would silently change the row
-/// width's meaning). Like the scaler, the fit matrix should be the
-/// training slice only when the encoding feeds a train/test split.
-/// Validation order: fit shape, transform shape, finiteness, output
-/// entry cap; category lookup happens per row in row-major order.
+/// order (exact `f64` equality after a total-order sort, with
+/// `-0.0`/`0.0` canonicalised to a single category — see
+/// [`canonical_category_value`]), and each transformed row emits
+/// one `1.0` at its value's category position per column and `0.0`
+/// elsewhere, flattened row-major with `rows × total_categories`
+/// entries (columns in order). A value with no fit category is an
+/// `UnknownCategory` error — never an all-zero row (scikit-learn's
+/// `handle_unknown="ignore"` is deliberately not exposed, as it
+/// would silently change the row width's meaning). Like the
+/// scaler, the fit matrix should be the training slice only when
+/// the encoding feeds a train/test split. Validation order: fit
+/// shape, transform shape, finiteness, output entry cap; category
+/// lookup happens per row in row-major order.
 pub(crate) fn compute_one_hot_encode(
     fit_values: &[f64],
     values: &[f64],
@@ -798,7 +823,7 @@ pub(crate) fn compute_one_hot_encode(
         let mut column_values: Vec<f64> = Vec::with_capacity(fit_rows);
         for row in 0..fit_rows {
             // In range by the `matrix_rows` shape proof above.
-            column_values.push(fit_values[row * ncols + column]);
+            column_values.push(canonical_category_value(fit_values[row * ncols + column]));
         }
         column_values.sort_by(f64::total_cmp);
         let mut distinct: Vec<f64> = Vec::new();
@@ -821,8 +846,13 @@ pub(crate) fn compute_one_hot_encode(
     for row in 0..rows {
         for (column, column_categories) in categories.iter().enumerate() {
             let value = values[row * ncols + column];
+            // Canonicalise only for the lookup (so `-0.0` matches a
+            // `+0.0` fit category and vice versa, as in
+            // scikit-learn); the error below reports the caller's
+            // original value.
+            let lookup = canonical_category_value(value);
             let position = column_categories
-                .binary_search_by(|candidate| candidate.total_cmp(&value))
+                .binary_search_by(|candidate| candidate.total_cmp(&lookup))
                 .map_err(|_| SeriesError::UnknownCategory { column, value })?;
             let offset = offsets[column];
             let slot = row * total_cols + offset + position;
@@ -1159,8 +1189,11 @@ pub(crate) fn compute_welch_psd(
 /// C (freq-major) order — bin `k`'s row lists every segment — and
 /// segment centre `j` is `(start_j + nperseg/2)/fs` in the time
 /// units of `fs` (`SciPy`'s returned `t` grid; the observation index
-/// when `fs = 1`). Output entries are capped at
-/// `MAX_FEATURE_ENTRIES` before allocating. Validation order as
+/// when `fs = 1`). *Total* output entries — `bins + segments +
+/// bins × segments`, counting the leading frequency and
+/// segment-centre blocks as well as `sxx` — are capped at
+/// `MAX_FEATURE_ENTRIES` before allocating, so the returned vector
+/// can never exceed the stated cap. Validation order as
 /// `welch_psd_series`, with the entry cap after the segment shape
 /// and before the work budget.
 #[allow(
@@ -1184,7 +1217,18 @@ pub(crate) fn compute_spectrogram(
     let (segments, step) = spectral_segment_plan(nperseg, noverlap, values.len())?;
     let nperseg_usize = usize::try_from(nperseg).map_err(|_| SeriesError::ArithmeticOverflow)?;
     let bins = nperseg_usize / 2 + 1;
-    checked_feature_entries(bins, segments)?;
+    // The cap counts the whole flat output (frequencies + centres +
+    // `sxx`), not just `sxx`: `bins + segments + bins * segments`,
+    // computed in `u128` so absurd shapes cannot wrap. Checking
+    // here also keeps the `bins * segments` allocation below
+    // bounded by the cap.
+    let total_entries = bins as u128 + segments as u128 + bins as u128 * segments as u128;
+    if total_entries > MAX_FEATURE_ENTRIES as u128 {
+        return Err(SeriesError::TooManyFeatures {
+            count: total_entries,
+            limit: MAX_FEATURE_ENTRIES,
+        });
+    }
     let window_values = spectral_window_values(window_kind, nperseg_usize);
     let scale_factor = spectral_scale_factor(&window_values, fs, scaling_kind)?;
     checked_work(

@@ -371,7 +371,7 @@ the budget still caps the path that replaces it:
 | Export / stage | Work units | Limit (constant) |
 | --- | --- | --- |
 | `dominant_fft_series` / `dominant_windowed_fft_series` (§10.11) | input samples `n` | 1,000,000 (`MAX_FFT_POINTS`) |
-| `welch_psd_series` / `spectrogram_series` (§10.11) | direct-DFT visits `segments × nperseg × (nperseg/2+1)` | 40,000,000 (`MAX_SPECTRAL_VISITS`); spectrogram output also capped at 1,000,000 entries (`MAX_FEATURE_ENTRIES`) |
+| `welch_psd_series` / `spectrogram_series` (§10.11) | direct-DFT visits `segments × nperseg × (nperseg/2+1)` | 40,000,000 (`MAX_SPECTRAL_VISITS`); spectrogram *total* output (frequencies + centres + `sxx`) also capped at 1,000,000 entries (`MAX_FEATURE_ENTRIES`) |
 | `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` | `sum_i window_size_i` over all anchors | 16,000,000 (`MAX_ROLLING_WINDOW_SAMPLES`) |
 | `rolling_mean_window_series` / `rolling_std_window_series` / `rolling_features_window_series` (§10.7) | `sum` of emitted clipped window sizes | 16,000,000 (`MAX_ROLLING_WINDOW_SAMPLES`, shared) |
 | `ewma_std_series` (§10.7) | `n * (n + 1)` counted work units (retained admission ceiling; evaluation is one West pass) | 16,000,000 (`MAX_EWMA_STD_VISITS`) |
@@ -1856,8 +1856,10 @@ offsets are those in effect at each instant), as a flat row-major
 `n × k` matrix in caller order. `features` is a comma-separated
 list (trimmed, case-sensitive; empty list `EMPTY_FEATURE_SELECTION`,
 unknown/empty token `UNKNOWN_CALENDAR_FEATURE`, repeat
-`DUPLICATE_FEATURE_NAME`; validation order: axis, zone, list —
-mirroring `calendar_sine_series`). Documented tokens: `hour`
+`DUPLICATE_FEATURE_NAME`; validation order: axis, zone, list, then
+the `MAX_FEATURE_ENTRIES` entry cap on the `n × k` output —
+mirroring `calendar_sine_series` for the zone/list order).
+Documented tokens: `hour`
 (0-23), `minute` (0-59), `second` (0-59), `millisecond` (0-999),
 `day` (day of month), `month` (1-12), `year` (full proleptic
 year), `dayofyear` (1-366), `dayofweek` (Monday = 0 .. Sunday = 6,
@@ -1902,7 +1904,10 @@ column, so ordinary extremes stay finite; an opposite-extremes
 fit/transform pair that overflows a difference is a
 `NonFiniteResult` error where scikit-learn emits `inf`.
 One-hot categories are each fit column's distinct values in
-ascending order (exact `f64` equality), output flat row-major
+ascending order (exact `f64` equality, with `-0.0`/`0.0`
+canonicalised to the single zero category scikit-learn matches —
+either sign in the fit matrix or the transform values matches
+that category), output flat row-major
 `rows × Σcategories` with a single `1.0` per input column; a value
 absent from its fit column is an `UNKNOWN_CATEGORY` error
 (scikit-learn `handle_unknown="error"`; the `"ignore"` all-zero-row
@@ -1983,7 +1988,10 @@ un-normalised (all-zero PSD, SciPy's values) and errors
 `[frequencies (bins), segment_centres (segments), sxx
 (bins × segments)]` with `sxx` in SciPy's freq-major (C) order and
 centre `j = (start_j + nperseg/2)/fs` (SciPy's returned `t` grid);
-`normalised` there normalises *each segment separately*. The
+`normalised` there normalises *each segment separately*. Total
+output entries (`bins + segments + bins × segments`, i.e. the
+whole flat vector including the frequency/centre blocks) are
+capped at `MAX_FEATURE_ENTRIES` before allocating. The
 windowed dominant export (`dominant_windowed_fft_series(ts,
 values, window, normalised)`) tapers the whole centred series by
 the window (no `fs`/`nperseg`: the §10.2 observation-order frame)
@@ -2013,9 +2021,11 @@ bins/phase/normalised power vs an explicit `scipy.fft.rfft`
 recomputation. All at the global 1e-8 native / 1e-6 WASM
 tolerances. Unit/WASM tests pin the lead-leakage labelling, zone
 /DST calendar values, fit-on-train scaling (including held-out
-extrapolation and constant columns), unseen-category errors,
+extrapolation and constant columns), unseen-category errors
+(including `-0.0`/`0.0` matching as a single category),
 selected-column order/subsets, SciPy window literals, density vs
-spectrum factors, segment-domain errors, and dominant-bin phase.
+spectrum factors, segment-domain errors, dominant-bin phase, and
+the calendar/spectrogram total-entry caps.
 
 ## 11. Research note: deviations from pandas / statsmodels
 

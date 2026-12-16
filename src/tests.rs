@@ -6104,6 +6104,29 @@ fn calendar_features_reject_bad_lists_and_zones_in_order() {
 }
 
 #[test]
+fn calendar_features_are_capped_at_max_feature_entries() {
+    // Regression: `calendar_features` was the one new matrix export
+    // with no `MAX_FEATURE_ENTRIES` cap, so a >1,000,000-entry
+    // `n x k` output allocated unchecked. One feature over
+    // 1,000,000 timestamps is 1,000,001 entries.
+    let timestamps: Vec<i64> = (0_i64..=1_000_000).map(|index| index * 1_000).collect();
+    assert_eq!(
+        compute_calendar_features(&timestamps, "hour", "UTC"),
+        Err(SeriesError::TooManyFeatures {
+            count: 1_000_001,
+            limit: MAX_FEATURE_ENTRIES,
+        })
+    );
+    // The cap is checked after the feature list (and zone), so a
+    // bogus token on the same over-cap axis still reports the list
+    // error, not the cap.
+    assert_eq!(
+        compute_calendar_features(&timestamps, "bogus", "UTC"),
+        Err(SeriesError::UnknownCalendarFeature("bogus".to_owned()))
+    );
+}
+
+#[test]
 fn scale_matrix_matches_sklearn_standard_and_minmax() {
     // Rows [1,10], [3,10], [5,20] fitted; sklearn reference values.
     let fit = [1.0, 10.0, 3.0, 10.0, 5.0, 20.0];
@@ -6185,6 +6208,60 @@ fn scale_matrix_and_one_hot_reject_bad_shapes_methods_and_categories() {
         Err(SeriesError::UnknownCategory {
             column: 0,
             value: 2.0
+        })
+    );
+}
+
+#[test]
+fn one_hot_encode_merges_negative_and_positive_zero_like_sklearn() {
+    // Regression: scikit-learn's `OneHotEncoder` treats `-0.0` and
+    // `0.0` as one category (they compare/hash equal) and matches
+    // either sign at transform time. The total-order category
+    // search used to keep the signs apart, so e.g. a `+0.0` value
+    // was wrongly `UnknownCategory` against a `-0.0` fit category.
+    let expected = vec![1.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+    // Fit on -0.0, transform both signs.
+    assert_eq!(
+        compute_one_hot_encode(&[-0.0, 1.0], &[0.0, -0.0, 1.0], 1).unwrap(),
+        expected
+    );
+    // Fit on +0.0, transform both signs.
+    assert_eq!(
+        compute_one_hot_encode(&[0.0, 1.0], &[-0.0, 0.0, 1.0], 1).unwrap(),
+        expected
+    );
+    // Both signs in the fit matrix are still a single category:
+    // the output stays two columns wide, not three.
+    assert_eq!(
+        compute_one_hot_encode(&[-0.0, 0.0, 1.0], &[0.0, -0.0, 1.0], 1).unwrap(),
+        expected
+    );
+    assert_eq!(
+        compute_one_hot_encode(&[0.0, -0.0, 1.0], &[0.0, -0.0, 1.0], 1).unwrap(),
+        expected
+    );
+    // A lone zero category of either sign matches both signs.
+    assert_eq!(
+        compute_one_hot_encode(&[-0.0], &[0.0], 1).unwrap(),
+        vec![1.0]
+    );
+    assert_eq!(
+        compute_one_hot_encode(&[0.0], &[-0.0], 1).unwrap(),
+        vec![1.0]
+    );
+    // Per-column: fit rows [-0.0, 0.0] / [1.0, 2.0]; both signs of
+    // zero land in each column's zero category.
+    assert_eq!(
+        compute_one_hot_encode(&[-0.0, 0.0, 1.0, 2.0], &[0.0, 2.0, -0.0, 0.0], 2).unwrap(),
+        vec![1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0]
+    );
+    // Canonicalisation must not widen matching: a zero with no
+    // zero category in the fit column is still unseen.
+    assert_eq!(
+        compute_one_hot_encode(&[1.0], &[-0.0], 1),
+        Err(SeriesError::UnknownCategory {
+            column: 0,
+            value: -0.0
         })
     );
 }
@@ -6418,6 +6495,37 @@ fn spectral_exports_reject_bad_fs_windows_scalings_and_segments() {
     assert_eq!(
         compute_welch_psd(&timestamps, &values, 1.0, "hann", 2, 1, "power", false),
         Err(SeriesError::UnknownSpectralScaling("power".to_owned()))
+    );
+}
+
+#[test]
+fn spectrogram_cap_counts_total_output_entries() {
+    // Regression: the spectrogram cap used to count only `sxx`
+    // (`bins x segments`), so the returned
+    // `[frequencies, centres, sxx]` vector could exceed the stated
+    // 1,000,000-entry cap by `bins + segments`. Heavy overlap
+    // (step 1) reaches the boundary with a short series:
+    // `nperseg = 1998` gives 1,000 bins, and `n = 2996` gives 999
+    // segments, so `sxx` is 999,000 entries (under the old
+    // `sxx`-only cap) but the total output is
+    // 1,000 + 999 + 999,000 = 1,000,999 entries.
+    let timestamps: Vec<i64> = (0_i64..2_996).map(|index| index * 1_000).collect();
+    let values: Vec<f64> = (0..2_996).map(|index| index as f64).collect();
+    assert_eq!(
+        compute_spectrogram(
+            &timestamps,
+            &values,
+            1.0,
+            "hann",
+            1_998,
+            1_997,
+            "density",
+            false,
+        ),
+        Err(SeriesError::TooManyFeatures {
+            count: 1_000_999,
+            limit: MAX_FEATURE_ENTRIES,
+        })
     );
 }
 

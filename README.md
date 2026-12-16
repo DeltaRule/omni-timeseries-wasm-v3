@@ -563,7 +563,7 @@ the export — split or downsample the series upstream and retry.
 | Export | Complexity | Limit |
 | --- | --- | --- |
 | `dominant_fft_series` / `dominant_windowed_fft_series` | `O(n log n)` Bluestein FFT above 1,024 samples (direct DFT at/below) | `n <= 1,000,000` (`MAX_FFT_POINTS`) |
-| `welch_psd_series` / `spectrogram_series` | direct segment DFTs `O(segments · nperseg · bins)` | visits `<= 40,000,000` (`MAX_SPECTRAL_VISITS`); spectrogram entries `<= 1,000,000` (`MAX_FEATURE_ENTRIES`) |
+| `welch_psd_series` / `spectrogram_series` | direct segment DFTs `O(segments · nperseg · bins)` | visits `<= 40,000,000` (`MAX_SPECTRAL_VISITS`); spectrogram total entries (frequencies + centres + `sxx`) `<= 1,000,000` (`MAX_FEATURE_ENTRIES`) |
 | `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` / `rolling_*_window_series` | `O(sum of window sizes)` | total (emitted, for count windows) window samples `<= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`, shared) |
 | `ewma_std_series` | `O(n)` West incremental recurrence | `n * (n + 1) <= 16,000,000` (`MAX_EWMA_STD_VISITS`, retained admission ceiling) |
 | `autocorrelation_series` / `partial_autocorrelation_series` | `O(n * lag)` direct autocovariances, `O(n log n)` FFT above the visit budget; PACF adds Levinson-Durbin `O(lag^2)` (`"ywadjusted"`/`"ld"`) or per-lag QR regressions (`"ols"`, §10.8) | direct pair visits `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, FFT path for `n <= 1,000,000`); Levinson visits `<= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`); OLS total QR work `<= 40,000,000` (`MAX_QR_WORK`) |
