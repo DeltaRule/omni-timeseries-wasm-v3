@@ -6,10 +6,13 @@ FROM omni-worker:latest
 # nodejs (20.x on Debian trixie, satisfying the Node >= 20 requirement of
 # demo/demo.web.test.mjs) runs `wasm-pack test --node`,
 # examples/node_placeholder.cjs and `node --test demo/demo.test.mjs`;
+# npm (a separate Debian package -- nodejs does not bundle or depend on
+# it) runs `npm ci`/`npm test`/`npm run build` for site/ in
+# site/build.sh and the site-build pre-commit hook;
 # libgomp1 is the OpenMP runtime used by the NumPy/SciPy/scikit-learn
 # wheels (as in the project Dockerfile).
 USER root
-RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev clang libclang-dev cmake binaryen ca-certificates curl git jq ripgrep unzip libgomp1 nodejs python3 python3-pip python3-venv && rm -rf /var/lib/apt/lists/*
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev clang libclang-dev cmake binaryen ca-certificates curl git jq ripgrep unzip libgomp1 nodejs npm python3 python3-pip python3-venv && rm -rf /var/lib/apt/lists/*
 USER worker
 
 ENV HOME="/home/worker" PATH="/home/worker/.cargo/bin:/home/worker/.local/bin:$PATH" CARGO_HOME="/home/worker/.cargo" RUSTUP_HOME="/home/worker/.rustup" PYTHONPATH="/home/worker/.local/lib/python3.13/site-packages"
