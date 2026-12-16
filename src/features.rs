@@ -4,6 +4,8 @@
 //! (Pearson/Spearman/F scores and Kraskov mutual information with
 //! its MT19937 jitter replication).
 
+use std::collections::HashSet;
+
 use crate::error::SeriesError;
 use crate::limits::{
     FFT_DIRECT_MAX_POINTS, MAX_FEATURE_ENTRIES, MAX_FFT_POINTS, MAX_MUTUAL_INFO_PAIR_VISITS,
@@ -309,13 +311,19 @@ pub(crate) fn compute_lag_features(
 /// (see `docs/data-contract.md` §10.11). Lags/leads count
 /// observations.
 ///
-/// Validation order: series structure, then the selection (at least
-/// one of `lags`/`leads` non-empty — `EmptyFeatureSelection`; every
-/// entry at least 1 — `InvalidLag`; no entry repeated within its own
-/// list — `DuplicateLagOffset`, lags checked before leads, each list
-/// in caller order), then the row domain (`max_lag + max_lead < n`,
-/// else `InvalidOffsetSelection` — computed in `u128` so absurd
-/// `u32::MAX` offsets cannot wrap), then the feature-entry cap.
+/// Validation order: series structure, then the selection's linear
+/// scans (at least one of `lags`/`leads` non-empty —
+/// `EmptyFeatureSelection`; every entry at least 1 — `InvalidLag`,
+/// computing each list's maximum in the same pass), then the row
+/// domain (`max_lag + max_lead < n`, else
+/// `InvalidOffsetSelection` — computed in `u128` so absurd
+/// `u32::MAX` offsets cannot wrap), then the feature-entry cap,
+/// and only then the no-repeat check within each list
+/// (`DuplicateLagOffset`, lags checked before leads, each list in
+/// caller order). The duplicate scan runs after both caps — so a
+/// huge duplicate list the domain/cap would reject anyway never
+/// pays for it — and is linear (a `HashSet` of seen offsets), not
+/// quadratic in the list length.
 pub(crate) fn compute_lag_lead_features(
     timestamps_ms: &[i64],
     values: &[f64],
@@ -326,20 +334,23 @@ pub(crate) fn compute_lag_lead_features(
     if lags.is_empty() && leads.is_empty() {
         return Err(SeriesError::EmptyFeatureSelection);
     }
-    for (list, lead) in [(lags, false), (leads, true)] {
-        let mut seen: Vec<u32> = Vec::with_capacity(list.len());
-        for &offset in list {
-            if offset == 0 {
-                return Err(SeriesError::InvalidLag { lag: offset });
-            }
-            if seen.contains(&offset) {
-                return Err(SeriesError::DuplicateLagOffset { lag: offset, lead });
-            }
-            seen.push(offset);
+    // Linear zero/maxima scan first (one pass per list): the maxima
+    // feed the cheap domain and entry caps below, which run before
+    // any duplicate scan.
+    let mut max_lag = 0_u32;
+    for &offset in lags {
+        if offset == 0 {
+            return Err(SeriesError::InvalidLag { lag: offset });
         }
+        max_lag = max_lag.max(offset);
     }
-    let max_lag = lags.iter().copied().max().unwrap_or(0);
-    let max_lead = leads.iter().copied().max().unwrap_or(0);
+    let mut max_lead = 0_u32;
+    for &offset in leads {
+        if offset == 0 {
+            return Err(SeriesError::InvalidLag { lag: offset });
+        }
+        max_lead = max_lead.max(offset);
+    }
     let n = values.len();
     if u128::from(max_lag) + u128::from(max_lead) + 1 > n as u128 {
         return Err(SeriesError::InvalidOffsetSelection {
@@ -354,6 +365,19 @@ pub(crate) fn compute_lag_lead_features(
     let rows = n - max_lag_usize - max_lead_usize;
     let cols = lags.len() + leads.len();
     let entries = checked_feature_entries(rows, cols)?;
+    // Duplicate scan last, linear via a seen-set (lags before
+    // leads, caller order within each list: the first repeated
+    // offset encountered is the one reported). Both caps above
+    // have passed, so the lists are bounded by the entry cap
+    // (`cols <= entries <= MAX_FEATURE_ENTRIES` since `rows >= 1`).
+    for (list, lead) in [(lags, false), (leads, true)] {
+        let mut seen: HashSet<u32> = HashSet::with_capacity(list.len());
+        for &offset in list {
+            if !seen.insert(offset) {
+                return Err(SeriesError::DuplicateLagOffset { lag: offset, lead });
+            }
+        }
+    }
     // Every offset is <= its list maximum, so every index below is
     // in range by the row domain (direct indexing, as in
     // `compute_lag_features`'s loop bounds).
@@ -441,24 +465,60 @@ pub(crate) fn compute_rolling_features(
 /// selected) on the shared shifted/scaled window parameters, with
 /// the same arithmetic — and therefore the same values — as the
 /// fixed seven-column rows when `selected` is
-/// [`ALL_ROLLING_FEATURE_COLUMNS`]. Callers guarantee a non-empty
+/// [`ALL_ROLLING_FEATURE_COLUMNS`]. The centred parameters
+/// themselves are evaluated only when a selected column needs them
+/// (`std`/`autocorr_lag1`/`slope`): a `mean`/`min`/`max`/`median`-only
+/// selection never forms the `x - x0` differences, so opposite
+/// extremes (whose difference overflows) cannot poison those columns
+/// — `mean` uses the raw sequential sum, `min`/`max` a direct scan,
+/// `median` its own selection. Callers guarantee a non-empty
 /// window slice from a validated series.
 pub(crate) fn rolling_window_selected_features(
     window_timestamps: &[i64],
     window_values: &[f64],
     selected: &[RollingFeatureColumn],
 ) -> Result<Vec<f64>, SeriesError> {
-    // `params` carries this window's raw sum/min/max from its first
-    // pass; `mean_from_sum` finite-checks the sum exactly as the
+    // `params` (when a selected column needs it) carries this
+    // window's raw sum/min/max from its first pass, reused for the
+    // `mean`/`min`/`max` columns exactly as before; without it those
+    // columns compute their own sum/scan lazily below.
+    // `mean_from_sum` finite-checks the sum exactly as the
     // rolling-mean overflow path always has (only when `mean` is
     // actually selected).
-    let params = window_centred_params(window_values)?;
+    let needs_params = selected.iter().any(|&column| {
+        matches!(
+            column,
+            RollingFeatureColumn::Std
+                | RollingFeatureColumn::AutocorrLag1
+                | RollingFeatureColumn::Slope
+        )
+    });
+    let params = if needs_params {
+        Some(window_centred_params(window_values)?)
+    } else {
+        None
+    };
+    let mut sum = params.map(|params| params.sum);
+    let mut min = params.map(|params| params.min);
+    let mut max = params.map(|params| params.max);
     let mut std_autocorr: Option<(f64, f64)> = None;
     let mut row = Vec::with_capacity(selected.len());
     for &column in selected {
         let value = match column {
-            RollingFeatureColumn::Mean => mean_from_sum(params.sum, window_values.len())?,
+            RollingFeatureColumn::Mean => {
+                let window_sum = match sum {
+                    Some(window_sum) => window_sum,
+                    None => {
+                        let window_sum: f64 = window_values.iter().sum();
+                        sum = Some(window_sum);
+                        window_sum
+                    }
+                };
+                mean_from_sum(window_sum, window_values.len())?
+            }
             RollingFeatureColumn::Std | RollingFeatureColumn::AutocorrLag1 => {
+                // `needs_params` guarantees `params` is present.
+                let params = params.ok_or(SeriesError::ArithmeticOverflow)?;
                 let pair = match std_autocorr {
                     Some(pair) => pair,
                     None => {
@@ -473,10 +533,26 @@ pub(crate) fn rolling_window_selected_features(
                     pair.1
                 }
             }
-            RollingFeatureColumn::Min => params.min,
-            RollingFeatureColumn::Max => params.max,
+            RollingFeatureColumn::Min => match min {
+                Some(min) => min,
+                None => {
+                    let value = min_value(window_values)?;
+                    min = Some(value);
+                    value
+                }
+            },
+            RollingFeatureColumn::Max => match max {
+                Some(max) => max,
+                None => {
+                    let value = max_value(window_values)?;
+                    max = Some(value);
+                    value
+                }
+            },
             RollingFeatureColumn::Median => median_value(window_values)?,
             RollingFeatureColumn::Slope => {
+                // `needs_params` guarantees `params` is present.
+                let params = params.ok_or(SeriesError::ArithmeticOverflow)?;
                 rolling_window_slope(window_timestamps, window_values, &params)?
             }
         };
@@ -739,7 +815,9 @@ fn fit_scaler_params(
 /// (flat boundary): re-pass the same fit matrix to transform further
 /// slices consistently. Validation order: fit shape, transform
 /// shape, finiteness (fit matrix then transform matrix), method
-/// string, output entry cap. Constant fit columns follow
+/// string, output entry cap — checked before any column is fitted,
+/// so an over-cap transform matrix reports the cap rather than a
+/// fit overflow. Constant fit columns follow
 /// scikit-learn (scale `1`, fit value maps to `0`) rather than
 /// erroring.
 pub(crate) fn compute_scale_matrix(
@@ -754,8 +832,11 @@ pub(crate) fn compute_scale_matrix(
     validate_values(features)?;
     let method = parse_scaler_method(method)?;
     let ncols = usize::try_from(n_features).map_err(|_| SeriesError::ArithmeticOverflow)?;
-    let params = fit_scaler_params(fit_features, fit_rows, ncols, method)?;
+    // The entry cap precedes fitting (the documented validation
+    // order): an over-cap output must report `TooManyFeatures`,
+    // never a fit overflow from columns that will not be emitted.
     let entries = checked_feature_entries(rows, ncols)?;
+    let params = fit_scaler_params(fit_features, fit_rows, ncols, method)?;
     let mut output = Vec::with_capacity(entries);
     for row in 0..rows {
         for (column, fitted) in params.iter().enumerate() {
@@ -1349,7 +1430,21 @@ pub(crate) fn compute_dominant_windowed_fft(
     let normalised_power = finite_checked(best_power_scaled / total_scaled)?.clamp(0.0, 1.0);
     let magnitude = finite_checked(best_power_scaled.sqrt() * scale)?;
     let power = finite_checked(magnitude * magnitude)?;
-    let phase = finite_checked(best_entry.im.atan2(best_entry.re))?;
+    let raw_phase = finite_checked(best_entry.im.atan2(best_entry.re))?;
+    // `atan2` returns `-pi` for a bin on the negative real axis whose
+    // imaginary part is a tiny negative residual (the true angle
+    // rounds to `-pi`): outside the documented `(-pi, pi]`. The two
+    // branch-cut values denote the same angle, so canonicalise
+    // `-pi` to `pi`.
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact branch-cut canonicalisation: only the single out-of-range value -pi is remapped to pi, as atan2 already yields +pi for the same bin with a positive-zero imaginary part"
+    )]
+    let phase = if raw_phase == -core::f64::consts::PI {
+        core::f64::consts::PI
+    } else {
+        raw_phase
+    };
     let bin_f = count_f64(best_bin);
     let count = count_f64(n);
     Ok(vec![

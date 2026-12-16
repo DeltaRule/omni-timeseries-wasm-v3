@@ -1840,6 +1840,12 @@ lag and once as a lead is two distinct columns and is allowed).
 `max_lag + max_lead < n` is required (at least one complete row),
 else `InvalidOffsetSelection` (computed in `u128`, so `u32::MAX`
 offsets cannot wrap). Output is capped at `MAX_FEATURE_ENTRIES`.
+Validation order: series, empty selection, the linear zero/maxima
+scan, the row domain, the entry cap, and only then the duplicate
+scan — so a duplicate list the domain or cap already rejects
+reports that rejection, never the duplicate — which is itself
+linear (a seen-set, lags before leads, first repeat in caller
+order), not quadratic in the list length.
 **Leakage (pinned): a lead column reads samples strictly after its
 row's target `t`. Lead columns are therefore leakage-prone by
 construction** — they are usable only with targets strictly after
@@ -1912,7 +1918,9 @@ that category), output flat row-major
 absent from its fit column is an `UNKNOWN_CATEGORY` error
 (scikit-learn `handle_unknown="error"`; the `"ignore"` all-zero-row
 mode is deliberately not exposed). Both outputs are capped at
-`MAX_FEATURE_ENTRIES` before allocating.
+`MAX_FEATURE_ENTRIES` before allocating; for scaling the cap is
+checked before any column is fitted, so an over-cap transform
+matrix reports `TooManyFeatures`, never a fit overflow.
 
 **(c) Selected rolling columns**
 (`rolling_features_selected_series(ts, values, window_ms, columns)`
@@ -1929,7 +1937,13 @@ columns in caller order, one row per emitted anchor (every
 sample for the time window; §10.7 emission for count windows).
 Each value is byte-identical to the corresponding column of the
 fixed seven-column export for the same window/arguments, and only
-selected statistics are evaluated. The fixed exports are the
+selected statistics are evaluated — including their shared centred
+window parameters, which are formed only when `std`,
+`autocorr_lag1`, or `slope` is selected, so a `mean`/`min`/`max`/
+`median`-only selection over opposite extremes (whose centred
+differences overflow) succeeds where the fixed export errors,
+while a selected `std`/`slope` on the same window still errors.
+The fixed exports are the
 `k = 7` canonical-order special case and are unchanged. Count
 kinds compose as in §10.7 (trailing rows target strictly later
 samples; centred/forward read future samples, §10.2 leakage);
@@ -1999,7 +2013,10 @@ and searches raw power `|X_k|²` over `k = 1..=floor(n/2)` with the
 same smallest-bin tie rules (direct DFT `n <= 1,024`, Bluestein
 above, 1e-9 FFT-path tie tolerance). It returns `[period, power,
 bin, frequency, phase, normalised_power]` with
-`phase = arg(X_k) ∈ (-π, π]`, `normalised_power = P_k / Σ_{j>=1}
+`phase = arg(X_k) ∈ (-π, π]` (the `atan2` branch-cut value `-π`,
+which a real-negative dominant bin with a tiny negative imaginary
+residual can produce, is canonicalised to `π` — the same angle —
+so the stated range always holds), `normalised_power = P_k / Σ_{j>=1}
 P_j` over the searched bins (returned either way;
 `normalised = true` places the share in the power slot), period
 `n/k` observations and frequency `k/n` cycles/observation. A
@@ -2025,7 +2042,12 @@ extrapolation and constant columns), unseen-category errors
 (including `-0.0`/`0.0` matching as a single category),
 selected-column order/subsets, SciPy window literals, density vs
 spectrum factors, segment-domain errors, dominant-bin phase, and
-the calendar/spectrogram total-entry caps.
+the calendar/spectrogram total-entry caps, lag/lead
+domain/entry-cap precedence over the duplicate scan (and its
+caller-order reporting within the caps), selected rolling columns
+on opposite extremes skipping the centred parameters, the
+scale-matrix entry cap preceding fitting, and dominant-windowed
+phase inside `(-π, π]` on the branch-cut bin.
 
 ## 11. Research note: deviations from pandas / statsmodels
 

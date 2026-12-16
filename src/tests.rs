@@ -6658,3 +6658,128 @@ fn scale_and_spectral_overflow_branches_error() {
         Err(SeriesError::ZeroVariance)
     );
 }
+
+#[test]
+fn lag_lead_domain_and_entry_caps_precede_duplicate_scan() {
+    // Regression: the duplicate scan used to run (quadratically)
+    // before the row-domain and entry caps, so a huge duplicate list
+    // that the cheap caps would reject anyway still paid the scan.
+    let timestamps = [0, 1_000, 2_000, 3_000];
+    let values = [1.0, 2.0, 3.0, 4.0];
+    // Domain failure wins over the duplicate: max_lag 4 >= n.
+    assert_eq!(
+        compute_lag_lead_features(&timestamps, &values, &[4, 4], &[]),
+        Err(SeriesError::InvalidOffsetSelection {
+            max_lag: 4,
+            max_lead: 0,
+            observations: 4,
+        })
+    );
+    // Entry-cap failure wins over the duplicate: 1 row x 1,000,001
+    // columns of a repeated lag 1 exceeds MAX_FEATURE_ENTRIES.
+    let repeated = vec![1_u32; MAX_FEATURE_ENTRIES + 1];
+    assert_eq!(
+        compute_lag_lead_features(&timestamps[..2], &values[..2], &repeated, &[]),
+        Err(SeriesError::TooManyFeatures {
+            count: (MAX_FEATURE_ENTRIES + 1) as u128,
+            limit: MAX_FEATURE_ENTRIES,
+        })
+    );
+    // Within domain and cap, duplicates are still reported in
+    // caller order (lags before leads): [3, 1, 3, 1] first repeats 3.
+    let timestamps8: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let values8 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    assert_eq!(
+        compute_lag_lead_features(&timestamps8, &values8, &[3, 1, 3, 1], &[1, 1]),
+        Err(SeriesError::DuplicateLagOffset {
+            lag: 3,
+            lead: false
+        })
+    );
+}
+
+#[test]
+fn selected_rolling_columns_skip_unselected_centred_params() {
+    // Regression: `rolling_window_selected_features` evaluated the
+    // centred window parameters (max |x - x0|) for every call, so
+    // opposite extremes overflowed that diff and poisoned columns
+    // that never need centred parameters — contradicting "only
+    // selected statistics are evaluated" for min/max/median/mean.
+    let timestamps = [0, 1_000, 2_000];
+    let values = [1e308, -1e308, 1e308];
+    // Trailing 3,000 ms windows: [1e308], [1e308, -1e308], [all 3].
+    let extremes =
+        compute_rolling_features_selected(&timestamps, &values, 3_000, "min,max").unwrap();
+    assert_eq!(extremes, vec![1e308, 1e308, -1e308, 1e308, -1e308, 1e308]);
+    let median = compute_rolling_features_selected(&timestamps, &values, 3_000, "median").unwrap();
+    assert_eq!(median, vec![1e308, 0.0, 1e308]);
+    let mean = compute_rolling_features_selected(&timestamps, &values, 3_000, "mean").unwrap();
+    assert_eq!(mean[1], 0.0);
+    assert!(
+        (mean[2] - 1e308 / 3.0).abs() <= 1e308 / 3.0 * 1e-12,
+        "{mean:?}"
+    );
+    // The count-window selected export shares the same row evaluator.
+    let counted = compute_rolling_features_window_selected(
+        &timestamps,
+        &values,
+        "trailing_count",
+        2,
+        1,
+        "min,max,median",
+    )
+    .unwrap();
+    assert_eq!(
+        counted,
+        vec![1e308, 1e308, 1e308, -1e308, 1e308, 0.0, -1e308, 1e308, 0.0]
+    );
+    // Statistics that do need the centred parameters still error on
+    // the overflowing diff instead of fabricating a value.
+    assert_eq!(
+        compute_rolling_features_selected(&timestamps, &values, 3_000, "std"),
+        Err(SeriesError::NonFiniteResult)
+    );
+    assert_eq!(
+        compute_rolling_features_selected(&timestamps, &values, 3_000, "slope"),
+        Err(SeriesError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn scale_matrix_entry_cap_precedes_fitting() {
+    // Regression: the scaler was fitted before the output entry cap,
+    // so an over-cap transform matrix reported the fit overflow
+    // (opposite extremes) instead of the documented cap error.
+    let features = vec![0.0_f64; MAX_FEATURE_ENTRIES + 1];
+    assert_eq!(
+        compute_scale_matrix(&[-1e308, 1e308], &features, 1, "standard"),
+        Err(SeriesError::TooManyFeatures {
+            count: (MAX_FEATURE_ENTRIES + 1) as u128,
+            limit: MAX_FEATURE_ENTRIES,
+        })
+    );
+    assert_eq!(
+        compute_scale_matrix(&[-1e308, 1e308], &features, 1, "minmax"),
+        Err(SeriesError::TooManyFeatures {
+            count: (MAX_FEATURE_ENTRIES + 1) as u128,
+            limit: MAX_FEATURE_ENTRIES,
+        })
+    );
+}
+
+#[test]
+fn dominant_windowed_phase_is_in_documented_half_open_range() {
+    // Regression: the Hann-windowed zig-zag's dominant bin (4) is
+    // real-negative, and `atan2` of its tiny negative imaginary
+    // residual returned exactly -pi — outside the documented
+    // (-pi, pi]. The branch-cut value is canonicalised to +pi.
+    let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let zigzag = [1.0, 3.0, 2.0, 4.0, 3.0, 5.0, 4.0, 6.0];
+    let windowed = compute_dominant_windowed_fft(&timestamps, &zigzag, "hann", false).unwrap();
+    assert_eq!(windowed[2], 4.0);
+    assert!(
+        windowed[4] > -core::f64::consts::PI && windowed[4] <= core::f64::consts::PI,
+        "{windowed:?}"
+    );
+    assert_eq!(windowed[4], core::f64::consts::PI);
+}
