@@ -352,17 +352,16 @@ browser, and — for the new web scenarios — no wasm-pack build:
 
 ### `demo/demo.js`
 
-No uncovered lines (794 / 794) and no uncovered branches
-(161 / 161, `uncovered_branches`: none). The closing braces at
-793-794 are covered under the corrected code-unit attribution:
-their first code units lie inside the executed module range.
-The 792 / 794 recorded by the first version of this audit was
-an artefact of querying V8 ranges (UTF-16 code units) with
-UTF-8 byte offsets; recomputing the same captured V8 data in
-code units covers both lines (and the entry guard's inner
+No uncovered lines (981 / 981) and no uncovered branches
+(218 / 218, `uncovered_branches`: none). The entry guard's inner
 branches execute across the suites — `readyState: "complete"`
 in every real/stub ready scenario and `"loading"` in
-`loading-short-dataset`).
+`loading-short-dataset`. The earlier offset-correction note still
+explains the first baseline's artefact: V8 ranges are UTF-16 code
+units, and querying them with UTF-8 byte offsets had fabricated
+uncovered lines at the then-end-of-file (the 792 / 794 of the
+first audit version); recomputing the same captured V8 data in
+code units covered them.
 
 ### `verification/check_javascript.mjs`
 

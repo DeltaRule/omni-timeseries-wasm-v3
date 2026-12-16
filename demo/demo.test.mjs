@@ -25,6 +25,7 @@ import {
   formatNumber,
   parseDatasetCsv,
   runAnalysis,
+  describeSesFitted,
   runErrorChecks,
   runFeatureSelection,
   runForecast,
@@ -546,24 +547,32 @@ test("runForecast returns a one-step SES fitted path for SES and null for other 
   assert.equal(holt.fitted, null);
 });
 
-test("sesOneStepFitted matches the hand-computed recursion at alpha = 0.5 for [2, 4, 3]", () => {
+test("sesOneStepFitted matches the hand-computed alpha = 0.5 recursion for [2, 4, 3]", () => {
+  // SSE(a) = (4 - 2)^2 + (3 - (2 + 2a))^2 = 4 + (1 - 2a)^2 is minimised
+  // exactly at a = 0.5, where the fitted path is [2, 2, 3] and the final
+  // level is 3.
   const fit = sesOneStepFitted([2, 4, 3]);
-  assert.ok(Math.abs(fit.alpha - 0.5) < 0.1, `alpha ${fit.alpha}`);
+  assert.ok(Math.abs(fit.alpha - 0.5) < 1e-9, `alpha ${fit.alpha}`);
   assert.equal(fit.values[0], 2);
-  assert.ok(Math.abs(fit.values[1] - 2) < 1e-10);
-  assert.ok(Math.abs(fit.values[2] - 3) < 1e-1);
-  assert.ok(Math.abs(fit.level - 3) < 1e-1);
+  assert.ok(Math.abs(fit.values[1] - 2) < 1e-9);
+  assert.ok(Math.abs(fit.values[2] - 3) < 1e-9);
+  assert.ok(Math.abs(fit.level - 3) < 1e-9);
 });
 
-test("sesOneStepFitted drives alpha to ~1 on a perfect ramp, so fitted lags one step", () => {
+test("sesOneStepFitted keeps the alpha = 1 boundary on a perfect ramp", () => {
   const fit = sesOneStepFitted([1, 2, 3, 4, 5, 6, 7, 8]);
-  assert.ok(fit.alpha > 0.95, `alpha ${fit.alpha}`);
-  assert.ok(Math.abs(fit.values[7] - 7) < 1e-1);
-  assert.ok(Math.abs(fit.level - 8) < 1e-1);
+  // Only alpha = 1 gives SSE 0 on a ramp; the refinement must not drift
+  // just inside the boundary.
+  assert.equal(fit.alpha, 1);
+  assert.equal(fit.values[7], 7);
+  assert.equal(fit.level, 8);
 });
 
-test("sesOneStepFitted fits a constant series as that constant at any alpha", () => {
+test("sesOneStepFitted fits a constant series and keeps the first tied alpha", () => {
   const fit = sesOneStepFitted([7, 7, 7, 7]);
+  // Every alpha has SSE 0 here, so the documented first-minimum tie-break
+  // returns the grid's first value, not a refined interior one.
+  assert.equal(fit.alpha, 0);
   assert.deepEqual(fit.values, [7, 7, 7, 7]);
   assert.equal(fit.level, 7);
 });
@@ -594,13 +603,33 @@ test("sesOneStepFitted minimises the same SSE the WASM optimiser minimises", () 
   );
 });
 
-test("sesOneStepFitted rejects short and non-finite inputs explicitly", () => {
+test("sesOneStepFitted rejects short, non-finite, and overflowing inputs explicitly", () => {
   assert.throws(() => sesOneStepFitted([]), /at least 2 samples/);
   assert.throws(() => sesOneStepFitted([5]), /at least 2 samples/);
   assert.throws(
     () => sesOneStepFitted([5, Number.NaN, 7]),
     /non-finite value at index 1/,
   );
+  // Finite inputs whose squared error overflows must error, not return a
+  // non-finite level/path.
+  assert.throws(
+    () => sesOneStepFitted([1e308, -1e308]),
+    /overflowed: squared error is not finite at index 1/,
+  );
+});
+
+test("describeSesFitted always says the overlay is a page-side re-fit", () => {
+  const interior = describeSesFitted(0.5);
+  assert.match(interior, /page-side re-fit/);
+  assert.match(interior, /α ≈ 0\.5/);
+  assert.match(interior, /not the WASM model's parameter/);
+  assert.doesNotMatch(interior, /boundary/);
+
+  const boundary = describeSesFitted(1);
+  assert.match(boundary, /α ≈ 1/);
+  assert.match(boundary, /α = 1 boundary/);
+  assert.match(boundary, /tracks the observations one step behind/);
+  assert.match(boundary, /not the WASM model's parameter/);
 });
 
 test("extractErrorCode parses the [<CODE>] prefix and tolerates its absence", () => {
@@ -754,6 +783,7 @@ test("buildLineChartSvg draws the SES fitted smoothed path when provided", () =>
   });
   assert.match(svg, /class="chart-fitted"/);
   assert.match(svg, /SES fitted/);
+  assert.match(svg, /dash-dot page-side re-fit/);
   // "dashed" still describes the forecast line for every model.
   assert.match(svg, /dashed 2-month constant-level forecast/);
   // Without a fitted path (non-SES models) the smoothed line is absent.
@@ -768,16 +798,16 @@ test("buildLineChartSvg draws the SES fitted smoothed path when provided", () =>
   assert.doesNotMatch(plain, /constant-level/);
 });
 
-test("buildLineChartSvg anchors the SES forecast at the final level so it is flat", () => {
+test("buildLineChartSvg anchors the SES forecast at the WASM forecast, not the page-side level", () => {
   const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
   const svg = buildLineChartSvg({
     timestamps,
     values,
     forecasts: [30, 30],
     trainCount: 1,
-    // The pre-update fitted value (10) differs from the final level (30):
-    // anchoring at the former would slope the first dashed segment.
-    fitted: { values: [10], level: 30 },
+    // The page-side re-fit's level (99) differs from the WASM forecast
+    // (30): anchoring at the former would slope the first dashed segment.
+    fitted: { values: [10], level: 99 },
   });
   const forecast = polylinePoints(svg, "chart-forecast");
   assert.equal(forecast.length, 3);

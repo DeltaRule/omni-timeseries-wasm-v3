@@ -15,15 +15,15 @@
   "files": {
     "demo/demo.js": {
       "lines": {
-        "total": 802,
-        "covered": 802,
+        "total": 981,
+        "covered": 981,
         "uncovered": 0,
         "percent": 100.0
       },
       "uncovered_ranges": [],
       "branches": {
-        "total": 161,
-        "covered": 161,
+        "total": 218,
+        "covered": 218,
         "uncovered": 0,
         "percent": 100.0
       },
@@ -48,14 +48,14 @@
   },
   "overall": {
     "lines": {
-      "total": 991,
-      "covered": 991,
+      "total": 1170,
+      "covered": 1170,
       "uncovered": 0,
       "percent": 100.0
     },
     "branches": {
-      "total": 222,
-      "covered": 222,
+      "total": 279,
+      "covered": 279,
       "uncovered": 0,
       "percent": 100.0
     }

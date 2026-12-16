@@ -8,6 +8,7 @@
   --accent: #064e7a;
   --accent-ink: #ffffff;
   --forecast: #a83c00;
+  --fitted: #b45309;
   --line: #c9d1d9;
   --panel: #f4f6f8;
   --error: #8b1a1a;
@@ -119,8 +120,8 @@ figcaption {
 
 .chart-fitted {
   fill: none;
-  stroke: #b45309;
-  stroke-dasharray: 2 3;
+  stroke: var(--fitted);
+  stroke-dasharray: 6 3 1 3;
   stroke-linejoin: round;
   stroke-width: 2;
 }

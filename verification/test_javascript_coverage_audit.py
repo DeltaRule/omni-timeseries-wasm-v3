@@ -687,7 +687,7 @@ def test_baseline_is_internally_consistent_and_matches_the_sources():
         text = (ROOT / source).read_text(encoding="utf-8")
         source_lines = len(text.splitlines())
         # Branch arcs are V8 UTF-16 code-unit offsets, not UTF-8
-        # byte offsets: demo.js is 27802 units but 27815 bytes.
+        # byte offsets: demo.js is 36413 units but 36441 bytes.
         source_units = len(text.encode("utf-16-le")) // 2
         lines = item["lines"]
         assert lines["covered"] + lines["uncovered"] == lines["total"]
@@ -770,7 +770,7 @@ def test_report_triages_every_baseline_range_per_file():
         "NODE_V8_COVERAGE",
         "byte-identical",
         "not** a gate",
-        "794 / 794",
+        "981 / 981",
         "UTF-16 code units, not UTF-8",
     ]:
         assert phrase in REPORT, f"javascript coverage report missing: {phrase!r}"

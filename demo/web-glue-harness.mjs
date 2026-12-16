@@ -516,14 +516,15 @@ function assertInteractionPaths(getById) {
   assert.equal(status.textContent, READY_STATUS);
   const sesName = getById("forecast-model-name").textContent;
   assert.match(sesName, /^Simple exponential smoothing:/);
-  assert.match(sesName, /one-step SES fitted/);
+  assert.match(sesName, /page-side re-fit of the one-step SES fitted path/);
   assert.match(sesName, /α ≈ /);
+  assert.match(sesName, /not the WASM model's parameter/);
   const sesChart = getById("chart").innerHTML;
   assert.match(sesChart, /class="chart-fitted"/);
-  assert.match(sesChart, /dotted one-step SES fitted/);
+  assert.match(sesChart, /dash-dot page-side re-fit of the one-step SES fitted/);
   assert.match(
     getById("chart-caption").textContent,
-    /^Solid line: observed values\. Dotted line \(training slice\): the one-step SES fitted/,
+    /^Solid line: observed values\. Dash-dot line \(training slice\): a page-side re-fit of the one-step SES fitted/,
   );
   getById("prediction-model").value = "holt-winters-additive";
   controls.dispatch("submit");
