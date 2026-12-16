@@ -9,9 +9,9 @@ use crate::limits::{
 };
 use crate::stats::least_squares_qr;
 use crate::validation::{
-    checked_work, compute_mean, finite_checked, parse_forecast_criterion, parse_forecast_scale,
-    parse_forecast_transform, parse_seasonal_model, validate_series, ForecastCriterion,
-    ForecastTransform, ScalerMethod, SeasonalModel,
+    checked_work, compute_mean, finite_checked, mean_from_sum, parse_forecast_criterion,
+    parse_forecast_scale, parse_forecast_transform, parse_seasonal_model, validate_series,
+    ForecastCriterion, ForecastTransform, ScalerMethod, SeasonalModel,
 };
 
 /// Point-forecast result computed internally; never exposed as a struct.
@@ -1537,6 +1537,44 @@ pub(crate) const fn check_ar_work(
     checked_work(operation, qr_work + predict_work + extra_work, MAX_QR_WORK)
 }
 
+/// One-step AR prediction from `beta = [intercept, phi_1, .., phi_p]`
+/// over the last `p` entries of `history` (shared by the fitted-value
+/// loop, the recursive forecast loop, and the §10.12 order search's
+/// retained winner, so all three add the lag terms in the same order).
+fn ar_predict(beta: &[f64], history: &[f64], p: usize) -> Result<f64, SeriesError> {
+    if history.len() < p {
+        return Err(SeriesError::ArithmeticOverflow);
+    }
+    let mut total = *beta.first().ok_or(SeriesError::ArithmeticOverflow)?;
+    for lag in 1..=p {
+        let coefficient = *beta.get(lag).ok_or(SeriesError::ArithmeticOverflow)?;
+        let lagged = *history
+            .get(history.len() - lag)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        total = finite_checked(total + finite_checked(coefficient * lagged)?)?;
+    }
+    Ok(total)
+}
+
+/// Recursive horizon forecasts from fitted coefficients `beta`,
+/// feeding predictions back as lags over a copy of `values` (the
+/// training series the fit ran on).
+fn ar_forecasts_from_beta(
+    beta: &[f64],
+    values: &[f64],
+    p: usize,
+    horizon_usize: usize,
+) -> Result<Vec<f64>, SeriesError> {
+    let mut history = values.to_vec();
+    let mut forecasts = Vec::with_capacity(horizon_usize);
+    for _ in 0..horizon_usize {
+        let prediction = ar_predict(beta, &history, p)?;
+        forecasts.push(prediction);
+        history.push(prediction);
+    }
+    Ok(forecasts)
+}
+
 /// Conditional-OLS AR fit at order `p` on an already-validated series
 /// whose domain/budget the caller has checked: returns the
 /// coefficients, the one-step fitted values over `t = p..n-1`, and
@@ -1560,24 +1598,10 @@ pub(crate) fn ar_least_squares(
         augmented[base + parameters] = finite_checked(values[t])?;
     }
     let (beta, _, _) = least_squares_qr(&mut augmented, observations, parameters, false)?;
-    let predict = |history: &[f64]| -> Result<f64, SeriesError> {
-        if history.len() < p {
-            return Err(SeriesError::ArithmeticOverflow);
-        }
-        let mut total = *beta.first().ok_or(SeriesError::ArithmeticOverflow)?;
-        for lag in 1..=p {
-            let coefficient = *beta.get(lag).ok_or(SeriesError::ArithmeticOverflow)?;
-            let lagged = *history
-                .get(history.len() - lag)
-                .ok_or(SeriesError::ArithmeticOverflow)?;
-            total = finite_checked(total + finite_checked(coefficient * lagged)?)?;
-        }
-        Ok(total)
-    };
     let mut fitted = Vec::with_capacity(observations);
     let mut ssr = 0.0_f64;
     for t in p..n {
-        let prediction = predict(&values[..t])?;
+        let prediction = ar_predict(&beta, &values[..t], p)?;
         let error = values[t] - prediction;
         ssr += error * error;
         fitted.push(prediction);
@@ -1593,28 +1617,8 @@ pub(crate) fn fit_ar_forecast(
     horizon_usize: usize,
 ) -> Result<ForecastResult, SeriesError> {
     let (beta, fitted, _) = ar_least_squares(values, p)?;
-    let predict = |history: &[f64]| -> Result<f64, SeriesError> {
-        if history.len() < p {
-            return Err(SeriesError::ArithmeticOverflow);
-        }
-        let mut total = *beta.first().ok_or(SeriesError::ArithmeticOverflow)?;
-        for lag in 1..=p {
-            let coefficient = *beta.get(lag).ok_or(SeriesError::ArithmeticOverflow)?;
-            let lagged = *history
-                .get(history.len() - lag)
-                .ok_or(SeriesError::ArithmeticOverflow)?;
-            total = finite_checked(total + finite_checked(coefficient * lagged)?)?;
-        }
-        Ok(total)
-    };
     // Metrics are the caller's step (see `with_training_metrics`).
-    let mut history = values.to_vec();
-    let mut forecasts = Vec::with_capacity(horizon_usize);
-    for _ in 0..horizon_usize {
-        let prediction = predict(&history)?;
-        forecasts.push(prediction);
-        history.push(prediction);
-    }
+    let forecasts = ar_forecasts_from_beta(&beta, values, p, horizon_usize)?;
     Ok(ForecastResult {
         forecasts,
         fitted,
@@ -2074,19 +2078,38 @@ fn fit_linear_trend(values: &[f64]) -> Result<(f64, f64, f64), SeriesError> {
 
 /// Additive seasonal indices by phase: each phase's mean minus the
 /// grand mean, centred to (unweighted) mean 0 over phases. At least
-/// one observation per phase is the caller's domain check.
+/// one observation per phase is the caller's domain check (every
+/// pipeline caller requires at least two full cycles, so each phase
+/// holds at least two observations).
+///
+/// Phase sums are accumulated streaming in observation order into a
+/// single `period`-length buffer (reused as the index vector below):
+/// each phase's terms are added in the same order a per-phase
+/// collection would sum them, so the indices are bit-identical, but
+/// no per-phase `Vec` is allocated. That matters inside the §10.12
+/// period searches, which rebuild the pipeline per candidate under
+/// the charged `candidates * n` visit budget — one buffer of
+/// `period <= n` entries per candidate is covered by that charge,
+/// whereas `period` separate collections per candidate were not.
 fn seasonal_indices(values: &[f64], period: usize) -> Result<Vec<f64>, SeriesError> {
     let grand_mean = compute_mean(values)?;
-    let mut indices = Vec::with_capacity(period);
-    for phase in 0..period {
-        let mut phase_values = Vec::new();
-        let mut t = phase;
-        while t < values.len() {
-            phase_values.push(values[t]);
-            t += period;
-        }
-        let phase_mean = compute_mean(&phase_values)?;
-        indices.push(finite_checked(phase_mean - grand_mean)?);
+    if period == 0 {
+        return Err(SeriesError::EmptyInput);
+    }
+    let n = values.len();
+    let mut indices = vec![0.0_f64; period];
+    for (t, &value) in values.iter().enumerate() {
+        indices[t % period] += value;
+    }
+    for (phase, sum) in indices.iter_mut().enumerate() {
+        // Observations with index `phase, phase + period, .. < n`.
+        let count = if phase < n {
+            (n - 1 - phase) / period + 1
+        } else {
+            0
+        };
+        let phase_mean = mean_from_sum(*sum, count)?;
+        *sum = finite_checked(phase_mean - grand_mean)?;
     }
     let index_mean = compute_mean(&indices)?;
     for index in &mut indices {
@@ -2236,7 +2259,9 @@ fn information_criterion(
 /// `llf = -(nobs/2) * (ln(2 * pi * SSR / nobs) + 1)`, `AIC = -2*llf +
 /// 2K` and `BIC = -2*llf + K * ln(nobs)` over the order's own
 /// conditional-OLS window `t = p..n-1` (statsmodels `AutoReg`
-/// convention, §10.12). A perfect fit scores `-inf`.
+/// convention, §10.12). Callers pass the SSR on the common
+/// pre-scale scale ([`common_scale_sse`]); `ssr` is that SSR. A
+/// perfect fit scores `-inf`.
 fn ar_information_criterion(
     criterion: ForecastCriterion,
     ssr: f64,
@@ -2742,7 +2767,12 @@ pub(crate) fn compute_holt_winters_forecast_options(
 /// `1..=min(max_order, feasible_max)` are scored by the
 /// `AutoReg`-exact criterion of [`ar_information_criterion`] over
 /// each order's conditional-OLS window (statsmodels convention),
-/// the first minimum wins, and `order` is ignored. The returned
+/// with the SSR expressed on the common pre-scale scale first
+/// ([`common_scale_sse`], so internal scaling cannot change the
+/// selected order through the order-varying `nobs` term), the first
+/// minimum wins, and `order` is ignored. The search retains the
+/// winner's fit and generates its horizon forecasts once after the
+/// loop (no refit). The returned
 /// flat array appends the selected order. `seasonal_period` is
 /// consulted only when `deseasonalise` is true.
 #[allow(
@@ -2840,6 +2870,13 @@ pub(crate) fn compute_ar_forecast_options(
                 check_deseasonal_period(options.deseasonalise, seasonal_period, n)?;
             // Aggregate budget: every candidate charged as a full
             // fit-plus-forecast, plus the lambda-estimate visits.
+            // The search below retains the winner's coefficients and
+            // fitted values and generates only its horizon forecasts
+            // after the loop, so the actual work is the per-candidate
+            // QR-plus-fitted work plus one `horizon * winner` forecast
+            // term — bounded by this charge, which includes a
+            // `horizon * candidate` term for every candidate. No
+            // winner refit repeats QR/fitted work.
             let mut total_work = estimation_work(options.transform, n);
             for candidate in 1..=cap {
                 let observations = n - candidate;
@@ -2863,18 +2900,52 @@ pub(crate) fn compute_ar_forecast_options(
                 deseasonal_period,
                 options.scale,
             )?;
-            let mut best_order = 1_usize;
+            // Retained winner (order, coefficients, fitted values):
+            // the search fits each candidate once, and the winner's
+            // horizon forecasts are generated from these coefficients
+            // after the loop — no refit (§10.12 budget note above).
+            let mut best: Option<(usize, Vec<f64>, Vec<f64>)> = None;
             let mut best_score = f64::INFINITY;
             for candidate in 1..=cap {
-                let (_, _, ssr) = ar_least_squares(&preprocessed, candidate)?;
-                let score =
-                    ar_information_criterion(options.criterion, ssr, n - candidate, candidate);
-                if score < best_score {
+                let (beta, fitted, ssr) = ar_least_squares(&preprocessed, candidate)?;
+                // Score on the common pre-scale scale (§10.12): the
+                // scaled SSR is the pre-scale SSR divided by
+                // `divisor^2`, and because `nobs = n - candidate`
+                // varies with the order, that common divisor would
+                // otherwise shift each candidate's `AutoReg` criterion
+                // by a different amount (`nobs * ln(divisor^2)`) and
+                // internal scaling alone could change the selected
+                // order. Expressing the SSR pre-scale first makes the
+                // selection scaling-invariant (it is the `AutoReg`
+                // search on the pre-scale series, up to rounding).
+                let ssr_pre_scale = common_scale_sse(ssr, &pipeline);
+                let score = ar_information_criterion(
+                    options.criterion,
+                    ssr_pre_scale,
+                    n - candidate,
+                    candidate,
+                );
+                if best.is_none() || score < best_score {
                     best_score = score;
-                    best_order = candidate;
+                    best = Some((candidate, beta, fitted));
                 }
             }
-            let core = fit_ar_forecast(&preprocessed, best_order, horizon_usize)?;
+            let (best_order, beta, fitted) = best.ok_or(SeriesError::InsufficientObservations {
+                observations: n.saturating_sub(1),
+                parameters: 2,
+            })?;
+            let forecasts =
+                ar_forecasts_from_beta(&beta, &preprocessed, best_order, horizon_usize)?;
+            let core = ForecastResult {
+                forecasts,
+                fitted,
+                fitted_start_index: best_order,
+                mae: 0.0,
+                rmse: 0.0,
+                mape: 0.0,
+                parameters: beta,
+                selected: None,
+            };
             let mut result = finish_options_result(values, core, &pipeline)?;
             #[allow(
                 clippy::cast_precision_loss,

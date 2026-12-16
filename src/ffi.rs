@@ -1914,7 +1914,9 @@ pub fn holt_winters_forecast_options_series(
 /// explicit `order`, `max_order` ignored; `"AIC"`/`"BIC"` = search
 /// orders `1..=min(max_order, feasible_max)` where feasible means
 /// `n - p > p + 1`, scored by the statsmodels `AutoReg` information
-/// criteria over each order's conditional-OLS window — `order` is
+/// criteria over each order's conditional-OLS window with the SSR
+/// expressed on the common pre-scale scale first, so internal
+/// scaling cannot change the selected order — `order` is
 /// then ignored), `max_order: number` (at least 1 when searching),
 /// `transform`/`boxcox_lambda`/`scale`/`detrend` as
 /// `seasonal_naive_forecast_options_series`, `deseasonalise:
@@ -1922,7 +1924,9 @@ pub fn holt_winters_forecast_options_series(
 /// `deseasonalise` is true). Returns `[forecasts (horizon), mae,
 /// rmse, mape, selected_order]` on the raw scale (search work: the
 /// sum over candidates of QR + prediction units plus any Box-Cox
-/// estimate visits `<= 40,000,000`). Selection criteria use the
+/// estimate visits `<= 40,000,000`; the winner's search fit is
+/// retained and its horizon forecasts generated once — no refit).
+/// Selection criteria use the
 /// training slice only, never held-out data (§10.3 leakage rules).
 /// Python reference: statsmodels `AutoReg(trend="c")` `AIC`/`BIC`
 /// search recomputed in the harness (selected order exact; forecasts

@@ -73,7 +73,7 @@ masking any material drift; case/comparison counts are exact.
 | `ewma_std` | `ewma_std_series` | 8 | 0 | 1888 | 1.216804e-13 | 5.326952e-14 |
 | `feature_selection` | `feature_selection_series` | 16 | 0 | 156 | 2.379128e-5 | 8.337431e-11 |
 | `forecast_ar` | `ar_forecast_series` | 2 | 2 | 54 | 1.080025e-11 | 3.003057e-14 |
-| `forecast_ar_options` | `ar_forecast_options_series` | 5 | 2 | 135 | 1.080025e-11 | 3.003057e-14 |
+| `forecast_ar_options` | `ar_forecast_options_series` | 6 | 2 | 162 | 1.080025e-11 | 3.003057e-14 |
 | `forecast_holt` | `holt_forecast_series` | 2 | 0 | 54 | 7.799281e-7 | 1.199856e-8 |
 | `forecast_holt_options` | `holt_forecast_options_series` | 3 | 2 | 81 | 4.975375e-7 | 1.183287e-8 |
 | `forecast_holt_winters` | `holt_winters_forecast_series` | 4 | 0 | 108 | 1.418830e1 | 1.019497e-1 |

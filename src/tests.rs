@@ -3532,6 +3532,99 @@ fn ar_options_selects_order_matching_autoreg_search() {
 }
 
 #[test]
+fn ar_selection_is_invariant_to_internal_scaling() {
+    // Regression (§10.12 review): the AR order search must score
+    // the SSR on the common pre-scale scale. Scoring the scaled
+    // SSR directly lets the divisor shift each candidate's
+    // criterion by `nobs * ln(divisor^2)` with `nobs` varying by
+    // order, so scaling alone could change the selected order.
+    // On this deterministic LCG-driven AR(2) series (80 points,
+    // seed 418923, coefficients 0.3/0.4, noise x2) the unscaled
+    // AIC and BIC searches both select order 7 (recomputed with
+    // statsmodels `AutoReg`: AIC margin 1.43, BIC margin 1.74),
+    // while scoring the minmax-scaled SSR directly would select
+    // order 2 under both criteria. The pre-scale scoring must
+    // select 7 at every scale, and the search's forecasts must be
+    // exactly the explicit order-7 fit's (the winner's search fit
+    // is retained, never refit).
+    let mut state = 418_923_u64;
+    let mut values = vec![10.0, 11.0];
+    while values.len() < 80 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "state >> 33 is below 2^31, so its f64 conversion is exact"
+        )]
+        let noise = ((state >> 33) as f64 / 2_147_483_648.0) - 1.0;
+        let previous = values[values.len() - 1];
+        let previous_two = values[values.len() - 2];
+        values.push(10.0 + 0.3 * (previous - 10.0) + 0.4 * (previous_two - 10.0) + 2.0 * noise);
+    }
+    let timestamps: Vec<i64> = (0..80).map(|i| i * 1_000).collect();
+    let search = |criterion: &str, scale: &str| {
+        compute_ar_forecast_options(
+            &timestamps,
+            &values,
+            1,
+            3,
+            criterion,
+            8,
+            "",
+            f64::NAN,
+            scale,
+            false,
+            false,
+            0,
+        )
+        .unwrap()
+    };
+    for criterion in ["AIC", "BIC"] {
+        let unscaled = search(criterion, "");
+        assert_eq!(unscaled.selected, Some(7.0), "{criterion} unscaled");
+        for scale in ["standard", "minmax"] {
+            let scaled = search(criterion, scale);
+            assert_eq!(
+                scaled.selected, unscaled.selected,
+                "{criterion} with {scale} scaling must keep the pre-scale selection"
+            );
+            // Affine invariance: the scaled search inverted to the
+            // raw scale forecasts the unscaled search's path.
+            for (scaled_forecast, raw_forecast) in
+                scaled.forecasts.iter().zip(unscaled.forecasts.iter())
+            {
+                assert!(
+                    (scaled_forecast - raw_forecast).abs() <= 1e-6 * raw_forecast.abs().max(1.0),
+                    "{criterion}/{scale}: scaled forecast {scaled_forecast} != raw {raw_forecast}"
+                );
+            }
+        }
+    }
+    // Retained winner: the minmax search's forecasts and fitted
+    // values are exactly the explicit order-7 minmax fit's.
+    let searched = search("AIC", "minmax");
+    let explicit = compute_ar_forecast_options(
+        &timestamps,
+        &values,
+        7,
+        3,
+        "",
+        0,
+        "",
+        f64::NAN,
+        "minmax",
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(searched.selected, explicit.selected);
+    assert_eq!(searched.forecasts, explicit.forecasts);
+    assert_eq!(searched.fitted, explicit.fitted);
+}
+
+#[test]
 fn period_options_select_the_true_period() {
     // Period-4 pattern with a linear trend (24 observations):
     // Holt-Winters AIC over [2, 4, 8] and seasonal-naive BIC over

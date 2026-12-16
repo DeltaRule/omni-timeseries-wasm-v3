@@ -1444,7 +1444,20 @@ def _ar_options_reference(
     """AR §10.12 reference: AutoReg AIC/BIC search on the
     preprocessed series (feasible orders only, first minimum wins)
     or the explicit order; conditional-OLS recursive forecasts,
-    inverse-mapped, raw-scale metrics over the regression window."""
+    inverse-mapped, raw-scale metrics over the regression window.
+
+    The search scores are the ``AutoReg`` own-window criteria
+    (``K = p + 2``, ``llf = -(nobs/2)(ln(2*pi*SSR/nobs) + 1)``) but
+    with each candidate's SSR expressed on the common **pre-scale**
+    scale (``divisor^2 * SSR_scaled``) before the criterion is
+    formed — the §10.12 common-scale rule. Because ``nobs = n - p``
+    varies with the order, scoring the scaled SSR directly would
+    shift each candidate by ``nobs * ln(divisor^2)`` and internal
+    scaling alone could change the selected order (on
+    AirPassengers train-120 AIC picks 8 unscaled but 5 standard /
+    2 minmax on the scaled SSR); the pre-scale SSR makes the
+    selection scaling-invariant. A perfect fit (SSR 0) scores
+    ``-inf``, as in the Rust criterion."""
     prepped, params, _estimated = options_pipeline(train, **pipeline_kwargs)
     n = len(train)
     if criterion in ("", "none"):
@@ -1453,10 +1466,20 @@ def _ar_options_reference(
         feasible_max = (n - 2) // 2
         cap = min(max_order, feasible_max)
         require(cap >= 1, "no feasible AR order")
+        divisor = params["scale"][1] if params["scale"] is not None else 1.0
         best: tuple[float, int] | None = None
         for candidate in range(1, cap + 1):
             fit = AutoReg(prepped, lags=candidate, trend="c").fit()
-            score = float(fit.aic if criterion == "AIC" else fit.bic)
+            ssr = float(fit.ssr) * divisor**2
+            if ssr == 0.0:
+                score = float("-inf")
+            else:
+                nobs = n - candidate
+                k = candidate + 2
+                llf = -(nobs / 2) * (float(np.log(2 * np.pi * ssr / nobs)) + 1)
+                score = -2 * llf + (
+                    2.0 * k if criterion == "AIC" else k * float(np.log(nobs))
+                )
             if best is None or score < best[0]:
                 best = (score, candidate)
         require(best is not None, "no feasible AR order")
@@ -1799,6 +1822,27 @@ def forecast_cases(
                     detrend=True,
                     deseasonalise=True,
                     seasonal_period=int(period),
+                ),
+                make(
+                    # §10.12 review regression: AIC search under
+                    # standard scaling must select the same order 8
+                    # as the unscaled search (the scaled-SSR
+                    # criterion would pick 5; minmax would pick 2).
+                    "forecast_ar_options_aic_scaled_standard",
+                    "forecast_ar_options",
+                    _ar_options_reference(
+                        train,
+                        horizon,
+                        order=1,
+                        criterion="AIC",
+                        max_order=8,
+                        scale="standard",
+                    ),
+                    tight,
+                    order=1,
+                    criterion="AIC",
+                    max_order=8,
+                    scale="standard",
                 ),
                 make(
                     "forecast_holt_options_log",

@@ -393,6 +393,7 @@ def test_rust_tests_cover_the_named_edge_cases():
         "boxcox_roundtrip_and_lambda_estimate_match_scipy_mle",
         "damped_recursions_match_streaming_objectives_and_damp_the_trend",
         "ar_options_selects_order_matching_autoreg_search",
+        "ar_selection_is_invariant_to_internal_scaling",
         "period_options_select_the_true_period",
         "transform_and_preprocessing_options_roundtrip_to_raw_scale",
         "forecast_options_reject_invalid_option_combinations",

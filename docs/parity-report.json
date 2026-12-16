@@ -199,11 +199,11 @@
     {
       "error_cases": 2,
       "export": "ar_forecast_options_series",
-      "float_comparisons": 135,
+      "float_comparisons": 162,
       "max_abs_error": 1.0800249583553523e-11,
       "max_rel_error": 3.00305702086778e-14,
       "operation": "forecast_ar_options",
-      "success_cases": 5
+      "success_cases": 6
     },
     {
       "error_cases": 0,

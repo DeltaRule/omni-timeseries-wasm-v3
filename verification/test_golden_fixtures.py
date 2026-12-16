@@ -732,6 +732,16 @@ def test_air_and_co2_fixtures_cover_every_forecast_option():
     assert any(
         case.get("detrend") and case.get("deseasonalise") for case in air_cases
     ), "missing detrended+deseasonalised case"
+    # §10.12 review regression: an AR AIC search under internal
+    # scaling selects the same order 8 as the unscaled search on
+    # AirPassengers (the scaled-SSR criterion would pick 5).
+    assert any(
+        case["operation"] == "forecast_ar_options"
+        and case.get("criterion") == "AIC"
+        and case.get("scale") == "standard"
+        and case["expected"].get("selected_order") == 8
+        for case in air_cases
+    ), "missing scaled AR AIC search case"
     criteria = {
         case.get("criterion", "")
         for fixture_id in ["air_passengers", "mauna_loa_co2"]
@@ -1750,7 +1760,15 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         elif operation == "forecast_ar_options":
             # §10.12 AR: AutoReg AIC/BIC search recomputed exactly
             # (selected order must match), conditional-OLS forecasts
-            # on the independently rebuilt pipeline.
+            # on the independently rebuilt pipeline. Scores use each
+            # candidate's SSR on the common pre-scale scale
+            # (``divisor^2 * SSR_scaled``) in the ``AutoReg``
+            # own-window criterion (``K = p + 2``) — never the scaled
+            # ``fit.aic``/``fit.bic`` directly, whose
+            # ``nobs * ln(divisor^2)`` shift varies with the order
+            # and would let internal scaling change the selection
+            # (AirPassengers train-120 AIC: 8 pre-scale, 5 standard /
+            # 2 minmax on the scaled SSR). A zero SSR scores -inf.
             prepped, params = options_pipeline_ref(train, case)
             criterion = case.get("criterion", "")
             if criterion in ("", "none"):
@@ -1758,15 +1776,20 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             else:
                 feasible_max = (len(train) - 2) // 2
                 cap = min(int(case["max_order"]), feasible_max)
-                ar_scores = {
-                    candidate: float(
-                        getattr(
-                            AutoReg(prepped, lags=candidate, trend="c").fit(),
-                            "aic" if criterion == "AIC" else "bic",
+                divisor = params["scale"][1] if params["scale"] is not None else 1.0
+                ar_scores = {}
+                for candidate in range(1, cap + 1):
+                    fit = AutoReg(prepped, lags=candidate, trend="c").fit()
+                    ssr = float(fit.ssr) * divisor**2
+                    if ssr == 0.0:
+                        ar_scores[candidate] = float("-inf")
+                    else:
+                        nobs = len(train) - candidate
+                        k = candidate + 2
+                        llf = -(nobs / 2) * (float(np.log(2 * np.pi * ssr / nobs)) + 1)
+                        ar_scores[candidate] = -2 * llf + (
+                            2.0 * k if criterion == "AIC" else k * float(np.log(nobs))
                         )
-                    )
-                    for candidate in range(1, cap + 1)
-                }
                 selected = min(ar_scores, key=lambda candidate: ar_scores[candidate])
             assert selected == expected["selected_order"], (
                 f"{context}: selected order {selected} != fixture "

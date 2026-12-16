@@ -698,7 +698,12 @@ over the runner-up, asserted exactly against a recomputed
 statsmodels `AutoReg(trend="c")` search in the pytest harness, with
 forecasts at the 1e-6 AR tolerance (parity-report max relative
 error ~2e-14 pooled); the `BIC` search with detrend+deseasonalise
-preprocessing likewise selects 8 on AirPassengers. Holt-Winters
+preprocessing likewise selects 8 on AirPassengers, and the `AIC`
+search with `"standard"` scaling still selects 8 there — both
+harnesses score the `AutoReg` criterion on the common pre-scale
+SSR (`divisor² · SSR_scaled`), since the scaled SSR directly
+would select 5 (`"standard"`) or 2 (`"minmax"`) through the
+order-varying `nobs` term. Holt-Winters
 period searches select the true period 12 on both series (exact
 assertions); seasonal-naive BIC search with detrending likewise
 selects 12 at 1e-6. Damped Holt/Holt-Winters, log and Box-Cox
