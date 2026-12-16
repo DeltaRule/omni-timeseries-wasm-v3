@@ -3961,7 +3961,8 @@ fn ar_options_explicit_boxcox_estimation_is_budgeted() {
 #[test]
 fn seasonal_naive_options_period_search_is_budgeted() {
     // The period search is charged `candidates * n` pipeline/fit
-    // visits (plus any Box-Cox estimate visits) against
+    // visits plus `horizon` winner-forecast visits (plus any
+    // Box-Cox estimate visits) against
     // `MAX_FORECAST_FIT_SAMPLE_VISITS` before the per-candidate
     // loop runs: 1001 candidates over 40,001 observations is over
     // budget even though each single seasonal-naive fit is linear.
@@ -3969,7 +3970,7 @@ fn seasonal_naive_options_period_search_is_budgeted() {
     let timestamps: Vec<i64> = (0..40_001).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (0..40_001_i64).map(|i| 1.0 + (i % 5) as f64).collect();
     let candidates: Vec<u32> = (1..=1001).collect();
-    let work = candidates.len() as u128 * n as u128;
+    let work = candidates.len() as u128 * n as u128 + 2;
     assert!(work > MAX_FORECAST_FIT_SAMPLE_VISITS as u128);
     assert_eq!(
         compute_seasonal_naive_forecast_options(
@@ -3991,6 +3992,314 @@ fn seasonal_naive_options_period_search_is_budgeted() {
             limit: MAX_FORECAST_FIT_SAMPLE_VISITS,
         })
     );
+}
+
+#[test]
+fn seasonal_naive_period_search_defers_horizon_forecasts_to_winner() {
+    // Regression for the unbounded period-search budget: with 999
+    // candidates over 1,000 observations and a 1,000,000-step
+    // horizon, generating forecasts per candidate (the former
+    // behaviour) pushes ~1e9 values and takes seconds, while the
+    // charged work is only ~1e6 visits. Forecasts are now
+    // generated once, for the winner, after the search: this call
+    // completes from the charged `candidates * n + horizon`
+    // budget (999,000 + 1,000,000 <= 40,000,000).
+    let n = 1_000_usize;
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| 1.0 + (i % 5) as f64).collect();
+    let candidates: Vec<u32> = (1..=999).collect();
+    let work = candidates.len() as u128 * n as u128 + 1_000_000;
+    assert!(work <= MAX_FORECAST_FIT_SAMPLE_VISITS as u128);
+    let result = compute_seasonal_naive_forecast_options(
+        &timestamps,
+        &values,
+        5,
+        1_000_000,
+        "AIC",
+        &candidates,
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+    )
+    .unwrap();
+    // The common scoring window is the single observation t=999;
+    // the first candidate with a perfect lag fit there is period
+    // 5 (999 - 5 == 4 mod 5), so the first `-inf` score wins.
+    assert_eq!(result.selected, Some(5.0));
+    assert_eq!(result.forecasts.len(), 1_000_000);
+    assert_eq!(result.forecasts[0], 1.0);
+    assert_eq!(result.forecasts[4], 5.0);
+    assert_eq!(result.forecasts[5], 1.0);
+    assert_eq!(result.forecasts[999_999], 5.0);
+    assert_eq!((result.mae, result.rmse, result.mape), (0.0, 0.0, 0.0));
+}
+
+#[test]
+fn holt_winters_period_search_budget_charges_winner_horizon() {
+    // The Holt-Winters search budget is
+    // `candidates * starts * evaluations * n` plus one `horizon`
+    // term for the winner's deferred forecasts: 4 candidates over
+    // 820 observations fit alone is 39,360,000 visits (inside the
+    // cap), but with a 1,000,000-step horizon the charged total
+    // 40,360,000 is over budget and must be rejected before any
+    // candidate fit runs.
+    let n = 820_usize;
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| 10.0 + (i % 4) as f64).collect();
+    let work = 4_u128 * 6 * 2_000 * n as u128 + 1_000_000;
+    assert!(4_u128 * 6 * 2_000 * n as u128 <= MAX_FORECAST_FIT_SAMPLE_VISITS as u128);
+    assert!(work > MAX_FORECAST_FIT_SAMPLE_VISITS as u128);
+    assert_eq!(
+        compute_holt_winters_forecast_options(
+            &timestamps,
+            &values,
+            4,
+            1_000_000,
+            "additive",
+            false,
+            "AIC",
+            &[2, 4, 6, 8],
+            "",
+            f64::NAN,
+            "",
+            false,
+            false,
+        ),
+        Err(SeriesError::TooMuchWork {
+            operation: "holt_winters_forecast_options_series",
+            work,
+            limit: MAX_FORECAST_FIT_SAMPLE_VISITS,
+        })
+    );
+}
+
+#[test]
+fn seasonal_naive_options_deseasonalise_domain_is_enforced() {
+    // The §10.12 pipeline deseasonalising domain (period at
+    // least 2 with at least two full cycles) applies to the
+    // seasonal-naive model period when `deseasonalise` is on, on
+    // top of the model domain (`1 <= period < n`, reported
+    // first). With deseasonalising off, period 1 and
+    // single-cycle periods remain valid seasonal-naive periods.
+    let timestamps: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=12).map(f64::from).collect();
+    let naive = |period: u32, criterion: &str, candidates: &[u32], deseasonalise: bool| {
+        compute_seasonal_naive_forecast_options(
+            &timestamps,
+            &values,
+            period,
+            2,
+            criterion,
+            candidates,
+            "",
+            f64::NAN,
+            "",
+            false,
+            deseasonalise,
+        )
+    };
+    // Explicit period 1: valid model period, invalid
+    // deseasonalising period.
+    assert_eq!(naive(1, "", &[], false).unwrap().selected, Some(1.0));
+    assert_eq!(
+        naive(1, "", &[], true),
+        Err(SeriesError::InvalidPeriod {
+            period: 1,
+            observations: 12
+        })
+    );
+    // Explicit period 8 in 12 observations holds fewer than two
+    // cycles: same deseasonalising-domain error.
+    assert_eq!(
+        naive(8, "", &[], true),
+        Err(SeriesError::InvalidPeriod {
+            period: 8,
+            observations: 12
+        })
+    );
+    assert_eq!(naive(8, "", &[], false).unwrap().selected, Some(8.0));
+    // Model-domain errors precede the deseasonalising domain.
+    assert_eq!(
+        naive(0, "", &[], true),
+        Err(SeriesError::InvalidForecastPeriod {
+            period: 0,
+            observations: 12
+        })
+    );
+    assert_eq!(
+        naive(12, "", &[], true),
+        Err(SeriesError::InvalidForecastPeriod {
+            period: 12,
+            observations: 12
+        })
+    );
+    // Search candidates are checked in caller order against the
+    // deseasonalising domain after the model domain.
+    assert_eq!(
+        naive(4, "BIC", &[2, 8], true),
+        Err(SeriesError::InvalidPeriod {
+            period: 8,
+            observations: 12
+        })
+    );
+    assert_eq!(
+        naive(4, "BIC", &[1, 2], true),
+        Err(SeriesError::InvalidPeriod {
+            period: 1,
+            observations: 12
+        })
+    );
+    // A model-invalid candidate anywhere in the list reports the
+    // model domain before any deseasonalising-domain error.
+    assert_eq!(
+        naive(4, "BIC", &[8, 12], true),
+        Err(SeriesError::InvalidForecastPeriod {
+            period: 12,
+            observations: 12
+        })
+    );
+    // Valid deseasonalising periods still run on both paths.
+    assert_eq!(naive(4, "", &[], true).unwrap().selected, Some(4.0));
+    let searched = naive(4, "BIC", &[2, 4], true).unwrap();
+    assert!(matches!(searched.selected, Some(2.0) | Some(4.0)));
+    assert!(naive(4, "BIC", &[2, 8], false).is_ok());
+}
+
+#[test]
+fn period_search_with_scale_and_deseasonalise_scores_on_common_scale() {
+    // With deseasonalise + scale both on, the scaler is fit on
+    // each candidate's deseasonalised series, so the minmax
+    // divisor differs per candidate (here ~28.4 for period 4 vs
+    // ~6.2 for period 12; recomputed independently from the
+    // documented pipeline). Raw scaled SSEs are therefore
+    // incomparable: on the scaled scale period 4 would win
+    // (naive BIC ~-112 vs ~-45; statsmodels HW fitted SSEs scaled
+    // likewise), while on the common pre-scale scale period 12
+    // wins by a wide margin (naive BIC ~173 vs ~290; HW BIC
+    // ~176 vs ~308). Both searches must select 12.
+    let pattern12 = [
+        4.0, 9.0, 10.0, 0.0, 18.0, 7.0, -2.0, -3.0, -4.0, 10.0, 1.0, -1.0,
+    ];
+    let values: Vec<f64> = (0..72)
+        .map(|i| {
+            40.0 + pattern12[i % 12] + (((i * 7) % 5) as f64 - 2.0) * 1.3946 + 0.0253 * i as f64
+        })
+        .collect();
+    let timestamps: Vec<i64> = (0..72).map(|i| i * 1_000).collect();
+    let naive = compute_seasonal_naive_forecast_options(
+        &timestamps,
+        &values,
+        4,
+        3,
+        "BIC",
+        &[4, 12],
+        "",
+        f64::NAN,
+        "minmax",
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(naive.selected, Some(12.0));
+    assert_eq!(naive.forecasts.len(), 3);
+    assert!(naive.forecasts.iter().all(|value| value.is_finite()));
+    let hw = compute_holt_winters_forecast_options(
+        &timestamps,
+        &values,
+        4,
+        3,
+        "additive",
+        false,
+        "BIC",
+        &[4, 12],
+        "",
+        f64::NAN,
+        "minmax",
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(hw.selected, Some(12.0));
+    assert_eq!(hw.forecasts.len(), 3);
+    assert!(hw.forecasts.iter().all(|value| value.is_finite()));
+}
+
+#[test]
+fn holt_winters_period_search_defers_horizon_forecasts_to_winner() {
+    // A period search's forecasts are exactly the explicit-period
+    // fit's forecasts for the winning candidate (generated once
+    // from the winner's retained final state, never per
+    // candidate): searching [2, 4, 8] at horizon 1,000 selects
+    // the true period 4 with forecasts identical to the
+    // explicit period-4 call.
+    let pattern = [10.0, 14.0, 12.0, 9.0];
+    let values: Vec<f64> = (0..24).map(|i| pattern[i % 4] + 0.5 * i as f64).collect();
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let searched = compute_holt_winters_forecast_options(
+        &timestamps,
+        &values,
+        4,
+        1_000,
+        "additive",
+        false,
+        "AIC",
+        &[2, 4, 8],
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(searched.selected, Some(4.0));
+    assert_eq!(searched.forecasts.len(), 1_000);
+    let explicit = compute_holt_winters_forecast_options(
+        &timestamps,
+        &values,
+        4,
+        1_000,
+        "additive",
+        false,
+        "",
+        &[],
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(searched.selected, explicit.selected);
+    assert_eq!(searched.forecasts, explicit.forecasts);
+    assert_eq!(searched.fitted, explicit.fitted);
+    assert_eq!(
+        (searched.mae, searched.rmse, searched.mape),
+        (explicit.mae, explicit.rmse, explicit.mape)
+    );
+    // The damped multiplicative forecast arm (split out with the
+    // deferred-forecast helper) runs and stays positive here.
+    let damped_mul = compute_holt_winters_forecast_options(
+        &timestamps,
+        &values,
+        4,
+        3,
+        "multiplicative",
+        true,
+        "",
+        &[],
+        "",
+        f64::NAN,
+        "",
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(damped_mul
+        .forecasts
+        .iter()
+        .all(|value| value.is_finite() && *value > 0.0));
 }
 
 #[test]

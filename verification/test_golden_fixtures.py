@@ -1795,7 +1795,11 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         elif operation == "forecast_seasonal_naive_options":
             # Common-window criterion selection (k = period) over
             # per-candidate pipelines (deseasonalise would use the
-            # candidate's own period); exact selected-period match.
+            # candidate's own period; the scale, fit on each
+            # candidate's deseasonalised series, is likewise
+            # candidate-dependent, so SSEs are compared on the
+            # common pre-scale scale, ``divisor^2 * SSE_scaled``);
+            # exact selected-period match.
             criterion = case.get("criterion", "")
             candidates = case.get("period_candidates") or [case["period"]]
             n = len(train)
@@ -1811,7 +1815,12 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                     pipelines[candidate] = (cand_prepped, cand_params)
                     actual = cand_prepped[common_start:]
                     fitted = cand_prepped[common_start - candidate : n - candidate]
-                    sse = float(np.sum((actual - fitted) ** 2))
+                    divisor = (
+                        cand_params["scale"][1]
+                        if cand_params["scale"] is not None
+                        else 1.0
+                    )
+                    sse = float(np.sum((actual - fitted) ** 2)) * divisor**2
                     n_common = n - common_start
                     score = n_common * float(np.log(sse / n_common)) + (
                         2.0 * candidate
@@ -1879,15 +1888,23 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                     "",
                     "none",
                 ):
-                    # Period search: per-candidate statsmodels fits
-                    # scored with the documented k = period + 4 +
-                    # damped count; selected period must match.
-                    prepped, params = options_pipeline_ref(train, case)
+                    # Period search: per-candidate pipelines (the
+                    # deseasonalising period, and with scale on the
+                    # scale divisor fit on the deseasonalised
+                    # series, are candidate-dependent) and
+                    # per-candidate statsmodels fits scored on the
+                    # common pre-scale scale
+                    # (``divisor^2 * SSE_scaled``) with the
+                    # documented k = period + 4 + damped count;
+                    # selected period must match.
                     n = len(train)
                     best = None
                     for candidate in case["period_candidates"]:
+                        cand_prepped, cand_params = options_pipeline_ref(
+                            train, case, seasonal_period=candidate
+                        )
                         cand_fit = ExponentialSmoothing(
-                            prepped,
+                            cand_prepped,
                             trend="add",
                             seasonal=smoother_seasonal,
                             seasonal_periods=candidate,
@@ -1895,15 +1912,23 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                             initialization_method="heuristic",
                         ).fit(optimized=True)
                         cand_fitted = np.asarray(cand_fit.fittedvalues, dtype=float)
-                        sse = float(np.sum((prepped - cand_fitted) ** 2))
+                        divisor = (
+                            cand_params["scale"][1]
+                            if cand_params["scale"] is not None
+                            else 1.0
+                        )
+                        sse = (
+                            float(np.sum((cand_prepped - cand_fitted) ** 2))
+                            * divisor**2
+                        )
                         k = candidate + 4 + (1 if damped else 0)
                         score = n * float(np.log(sse / n)) + (
                             2.0 * k if criterion == "AIC" else k * np.log(n)
                         )
                         if best is None or score < best[0]:
-                            best = (score, candidate, cand_fit)
+                            best = (score, candidate, cand_fit, cand_params)
                     assert best is not None, context
-                    _score, selected_period, fit = best
+                    _score, selected_period, fit, params = best
                     assert selected_period == expected["selected_period"], (
                         f"{context}: selected period {selected_period} != "
                         f"fixture {expected['selected_period']}"

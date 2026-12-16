@@ -76,7 +76,11 @@ pub(crate) const MAX_MUTUAL_INFO_PAIR_VISITS: usize = 40_000_000;
 /// Nelder-Mead budgets of each model. Actual fits usually converge far
 /// below the evaluation caps; the budget bounds the *worst* case a
 /// synchronous WASM call can be asked to run, and is checked
-/// (`TooMuchWork`) before optimisation starts.
+/// (`TooMuchWork`) before optimisation starts. The §10.12
+/// period searches (seasonal-naive, Holt-Winters) charge the
+/// same cap: per-candidate pipeline/fit visits plus one
+/// `horizon` term for the winner's deferred forecasts (losing
+/// candidates generate no horizon forecasts).
 pub(crate) const MAX_FORECAST_FIT_SAMPLE_VISITS: usize = 40_000_000;
 
 /// Upper bound on direct autocovariance pair visits by one

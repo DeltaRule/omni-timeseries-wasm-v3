@@ -1386,14 +1386,20 @@ def _hw_period_search_reference(
     damped_trend: bool = False,
     **pipeline_kwargs,
 ) -> dict:
-    """Holt-Winters period search reference: statsmodels heuristic
-    fits per candidate on the preprocessed series, scored by
+    """Holt-Winters period search reference: per-candidate
+    pipelines (deseasonalising uses the candidate period, and the
+    scale fit on the deseasonalised series is candidate-dependent
+    with it) and statsmodels heuristic fits per candidate, scored
+    on the common pre-scale scale (``divisor^2 * SSE_scaled``) by
     ``n * ln(SSE/n) + penalty * k`` with the statsmodels count
     ``k = period + 4 + (damped ? 1 : 0)`` (first minimum wins)."""
-    prepped, params, _estimated = options_pipeline(train, **pipeline_kwargs)
     n = len(train)
-    best: tuple[float, int, Any] | None = None
+    best: tuple[float, int, Any, dict] | None = None
     for candidate in candidates:
+        cand_kwargs = dict(pipeline_kwargs)
+        if cand_kwargs.get("deseasonalise", False):
+            cand_kwargs["seasonal_period"] = candidate
+        prepped, params, _estimated = options_pipeline(train, **cand_kwargs)
         fit = _statsmodels_fit_on(
             prepped,
             horizon,
@@ -1403,15 +1409,16 @@ def _hw_period_search_reference(
             damped_trend=damped_trend,
         )
         fitted = np.asarray(fit.fittedvalues, dtype=float)
-        sse = float(np.sum((prepped - fitted) ** 2))
+        divisor = params["scale"][1] if params["scale"] is not None else 1.0
+        sse = float(np.sum((prepped - fitted) ** 2)) * divisor**2
         k = candidate + 4 + (1 if damped_trend else 0)
         score = n * float(np.log(sse / n)) + (
             2.0 * k if criterion == "AIC" else k * np.log(n)
         )
         if best is None or score < best[0]:
-            best = (score, candidate, fit)
+            best = (score, candidate, fit, params)
     require(best is not None, "no period candidate fitted")
-    _score, selected, fit = cast("tuple[float, int, Any]", best)
+    _score, selected, fit, params = cast("tuple[float, int, Any, dict]", best)
     fitted_raw = options_pipeline_invert(
         np.asarray(fit.fittedvalues, dtype=float), params, 0
     )
@@ -1489,8 +1496,10 @@ def _naive_options_reference(
     **pipeline_kwargs,
 ) -> dict:
     """Seasonal-naive §10.12 reference: common-window BIC/AIC period
-    search on the preprocessed scale (``k = period``), or the
-    explicit period; last-cycle repeat inverse-mapped."""
+    search over per-candidate pipelines on the common pre-scale
+    scale (``k = period``; the scale divisor squared corrects the
+    scaled SSE when deseasonalising makes it candidate-dependent),
+    or the explicit period; last-cycle repeat inverse-mapped."""
     n = len(train)
     if criterion in ("", "none"):
         selected = period
@@ -1498,22 +1507,30 @@ def _naive_options_reference(
     else:
         require(bool(candidates), "period search needs candidates")
         candidates = cast("list[int]", candidates)
-        prepped, params, _estimated = options_pipeline(train, **pipeline_kwargs)
         common_start = max(candidates)
-        best: tuple[float, int] | None = None
+        best: tuple[float, int, Any, dict] | None = None
         for candidate in candidates:
-            fitted = prepped[: n - candidate]
-            actual = prepped[candidate:]
+            cand_kwargs = dict(pipeline_kwargs)
+            if cand_kwargs.get("deseasonalise", False):
+                cand_kwargs["seasonal_period"] = candidate
+            cand_prepped, cand_params, _estimated = options_pipeline(
+                train, **cand_kwargs
+            )
+            fitted = cand_prepped[: n - candidate]
+            actual = cand_prepped[candidate:]
             offset = common_start - candidate
-            sse = float(np.sum((actual[offset:] - fitted[offset:]) ** 2))
+            divisor = (
+                cand_params["scale"][1] if cand_params["scale"] is not None else 1.0
+            )
+            sse = float(np.sum((actual[offset:] - fitted[offset:]) ** 2)) * divisor**2
             n_common = n - common_start
             score = n_common * float(np.log(sse / n_common)) + (
                 2.0 * candidate if criterion == "AIC" else candidate * np.log(n_common)
             )
             if best is None or score < best[0]:
-                best = (score, candidate)
+                best = (score, candidate, cand_prepped, cand_params)
         require(best is not None, "no period candidate scored")
-        selected = cast("tuple[float, int]", best)[1]
+        _score, selected, prepped, params = cast("tuple[float, int, Any, dict]", best)
     forecasts_prepped = [
         float(prepped[n - selected + (step % selected)]) for step in range(horizon)
     ]

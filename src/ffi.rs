@@ -1642,7 +1642,10 @@ pub fn ar_forecast_series(
 /// (trimmed, case-sensitive: `""`/`"none"` = no search, the explicit
 /// `period`; `"AIC"`/`"BIC"` = smallest information criterion over
 /// `period_candidates: Uint32Array | number[]` on the common window
-/// `t = max(candidates)..n-1` over the preprocessed scale),
+/// `t = max(candidates)..n-1` on the common pre-scale scale
+/// (scaled SSE multiplied by the candidate's scale divisor
+/// squared, so candidates stay comparable when deseasonalising
+/// makes the scale candidate-dependent)),
 /// `transform: string` (`""`/`"none"`, `"log"`, or `"boxcox"`),
 /// `boxcox_lambda: number` (consulted only for `"boxcox"`: finite =
 /// caller-supplied `lambda`, `NaN` = estimated by Box-Cox normal
@@ -1651,12 +1654,18 @@ pub fn ar_forecast_series(
 /// training series only), `detrend: boolean` (subtract the OLS
 /// linear trend on observation index, re-added to forecasts), and
 /// `deseasonalise: boolean` (subtract centred phase means at
-/// `period`, re-added to forecasts). Returns `[forecasts (horizon),
-/// mae, rmse, mape, selected_period]` with metrics on the raw scale
-/// over the fitted window `t = period..n-1` (selected period).
-/// Observation order only: gaps neither error nor create steps
-/// (§10.12 gap rule). Fit-work note: a Box-Cox estimate charges
-/// 301 visits per observation against the 40,000,000 visit budget.
+/// `period`, re-added to forecasts; the period must then be at
+/// least 2 with at least two full cycles, in addition to the
+/// seasonal-naive `1 <= period < n` model domain). Returns
+/// `[forecasts (horizon), mae, rmse, mape, selected_period]` with
+/// metrics on the raw scale over the fitted window
+/// `t = period..n-1` (selected period). Observation order only:
+/// gaps neither error nor create steps (§10.12 gap rule).
+/// Fit-work note: the search charges `candidates * n` visits plus
+/// one `horizon` term for the winner's forecasts (losing
+/// candidates generate no horizon forecasts), and a Box-Cox
+/// estimate charges 301 visits per observation, against the
+/// 40,000,000 visit budget.
 ///
 /// # Errors
 ///
@@ -1832,15 +1841,18 @@ pub fn holt_forecast_options_series(
 /// `criterion: string` (`""`/`"none"` = explicit `period`;
 /// `"AIC"`/`"BIC"` = smallest criterion over `period_candidates`
 /// with the statsmodels count `k = period + 4 + (damped ? 1 : 0)`
-/// over all observations on the preprocessed scale),
+/// over all observations on the common pre-scale scale, as in
+/// `seasonal_naive_forecast_options_series`),
 /// `period_candidates: Uint32Array | number[]`, and
 /// `transform`/`boxcox_lambda`/`scale`/`detrend`/`deseasonalise` as
 /// `seasonal_naive_forecast_options_series` (deseasonalising uses
 /// each candidate's period). Returns `[forecasts (horizon), mae,
 /// rmse, mape, selected_period]` on the raw scale (expanded search:
-/// 6 starts x 2,000 evaluations x candidates x n visits plus any
-/// Box-Cox estimate visits `<= 40,000,000`). Multiplicative seasonal
-/// requires the preprocessed core series to be strictly positive.
+/// 6 starts x 2,000 evaluations x candidates x n visits plus one
+/// `horizon` term for the winner's forecasts — losing candidates
+/// generate no horizon forecasts — plus any Box-Cox estimate
+/// visits `<= 40,000,000`). Multiplicative seasonal requires the
+/// preprocessed core series to be strictly positive.
 /// Python reference: statsmodels `ExponentialSmoothing`
 /// heuristic-init fits (per-case 6% / 15% relative tolerances).
 ///

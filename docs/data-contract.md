@@ -126,7 +126,8 @@ first stage in this order determines the error:
    EWMA std pair visits, autocorrelation pair visits, PACF
    Levinson visits, seasonal filter visits, ADF/AR QR work,
    mutual-information pair visits, smoother-fit objective visits,
-   seasonal-naive period-search pipeline/fit visits),
+   period-search pipeline/fit visits plus winner-forecast horizon
+   visits),
    each derived from already-validated shape/window counts before
    the computation it bounds. Domain errors that precede a budget
    in an individual export (lag/period/order domains, insufficient
@@ -394,8 +395,8 @@ the budget still caps the path that replaces it:
 | `feature_selection_series` with `"mutual_info"` | `n_features * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | `multi_series_feature_selection_series` with `"mutual_info"` (§10.10) | `(n_series - 1) * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`, shared; the error names the multi-entry export) |
 | SES/Holt/Holt-Winters fits | `starts * evaluations_per_start * n` worst-case objective visits | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
-| forecast-options smoother fits (§10.12) | expanded `starts * evaluations_per_start * n * candidates` visits plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
-| `seasonal_naive_forecast_options_series` (§10.12) | `candidates * n` pipeline/fit visits (one per observation per candidate, charged for the whole search before the loop; the explicit-period path is the `candidates = 1` case) plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
+| forecast-options smoother fits (§10.12) | expanded `starts * evaluations_per_start * n * candidates` visits, plus one `horizon` term for a Holt-Winters search's winner forecasts (per-candidate fits generate fitted values only; the explicit-period path is the `candidates = 1` case), plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
+| `seasonal_naive_forecast_options_series` (§10.12) | `candidates * n + horizon` visits (one pipeline/fit visit per observation per candidate, charged for the whole search before the loop, plus one visit per winner forecast step — horizon forecasts are generated only for the winning candidate, never per candidate; the explicit-period path is the `candidates = 1` case) plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
 | `ar_forecast_options_series` (§10.12) | explicit-order path: `observations * parameters^2 + (observations + horizon) * order` plus 301·n estimate visits; search path: sum over candidate orders of the same per-order units, plus 301·n estimate visits | 40,000,000 (`MAX_QR_WORK`), plus design-entry cap (per candidate on the search path) |
 | merge/alignment outputs (§10.5) | output entries `rows x series` | 1,000,000 (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
 
@@ -2097,7 +2098,13 @@ Processing is, in order: (1) **transform** the raw values;
 `0..n-1` (centre-parametrised; requires `n >= 2`); (3)
 **deseasonalise** — subtract centred additive phase indices
 (phase means minus the grand mean, re-centred to mean 0; period at
-least 2 with at least two full cycles); (4) **scale** —
+least 2 with at least two full cycles. This pipeline domain is
+enforced for every model: for seasonal-naive, whose model period
+is otherwise `1 <= period < n`, the explicit period and every
+search candidate must additionally satisfy it when
+`deseasonalise` is on (`InvalidPeriod`, reported after the
+model-domain check); with deseasonalising off, seasonal-naive
+periods 1 and single-cycle periods remain valid); (4) **scale** —
 `(x - offset) / divisor` with population moments (`"standard"`,
 scikit-learn `StandardScaler` defaults) or the fit range
 (`"minmax"`, `MinMaxScaler` defaults), fit on the step-3 training
@@ -2109,8 +2116,17 @@ training metrics are recomputed on the **raw** scale over the core
 model's §10.3 fitted window (a zero raw actual there still errors
 `ZeroActualValue`). Internal `parameters` stay the core model's
 (preprocessed scale; never exposed). For period searches the
-pipeline is rebuilt per candidate (only deseasonalising depends on
-the candidate; the resolved transform `lambda` is shared).
+pipeline is rebuilt per candidate, and its candidate dependence
+is: the resolved transform `lambda` is shared across candidates
+(estimated once, up front) and the detrend fit is
+candidate-independent, but the deseasonalising indices depend on
+the candidate period — and because the scaler is fit on the
+step-3 (deseasonalised) series, the scale offset/divisor also
+depend on the candidate whenever deseasonalise and scale are
+both on (with deseasonalising off, the scale fit is likewise
+candidate-independent). Selection scoring accounts for this
+below: search SSEs are expressed on the common pre-scale scale,
+never compared on the candidate-scaled scale.
 
 **Transforms.** `"log"` is the natural logarithm (Box-Cox
 `lambda = 0`, statsmodels `use_boxcox=0.0`; statsmodels 0.15 has no
@@ -2149,10 +2165,25 @@ divides by `phi`; its fitted/predicted path uses the same stored
 state the contract uses).
 
 **Auto-selection criteria (training slice only).** All criteria
-score the core model's SSE on the preprocessed scale over the
-model's §10.3 fitted-window convention, with the parameter counts
-below; the first (smallest/first-listed) strict minimum wins ties,
-and a perfect fit (`SSE = 0`) scores `-inf`.
+score the core model's SSE on the common **pre-scale**
+preprocessed scale (after transform/detrend/deseasonalise, before
+scaling) over the model's §10.3 fitted-window convention, with
+the parameter counts below; the first (smallest/first-listed)
+strict minimum wins ties, and a perfect fit (`SSE = 0`) scores
+`-inf`. The pre-scale rule matters exactly when the scale divisor
+is candidate-dependent (deseasonalise + scale in a period
+search): a scaled SSE is the pre-scale SSE divided by
+`divisor^2`, so comparing raw scaled SSEs across candidates
+would reward whichever candidate's deseasonalised series happens
+to be more spread out. Search scores therefore use
+`SSE_pre-scale = divisor^2 * SSE_scaled` (the offset cancels;
+with no scaling the divisor is 1 and the score is unchanged, and
+with scaling but no deseasonalising the divisor is common to all
+candidates, so the correction cannot change the ranking).
+Period-search fits generate fitted values only during the
+search; horizon forecasts are generated once, for the winner,
+after the loop (the §9 budgets charge one `horizon` term for
+them, never one per candidate).
 
 - **AR order (`AIC`/`BIC`)** — *exact* against a statsmodels
   `AutoReg(trend="c")` search: orders `1..=min(max_order,
@@ -2189,9 +2220,13 @@ and a perfect fit (`SSE = 0`) scores `-inf`.
   the *common* window `t = max(candidates)..n-1` (the per-candidate
   §10.3 windows differ and are not comparable), `k = period`. This
   common-window exception is documented here because the naive
-  model has no statsmodels criterion to mirror. The whole search
-  is budgeted before its loop at `candidates * n` pipeline/fit
-  visits plus any Box-Cox estimate visits against
+  model has no statsmodels criterion to mirror. When
+  `deseasonalise` is on, every candidate must also satisfy the
+  pipeline deseasonalising domain (at least 2 with at least two
+  full cycles, `InvalidPeriod` after the model-domain check).
+  The whole search is budgeted before its loop at
+  `candidates * n` pipeline/fit visits plus `horizon`
+  winner-forecast visits plus any Box-Cox estimate visits against
   `MAX_FORECAST_FIT_SAMPLE_VISITS` (§9); the explicit-period path
   is the `candidates = 1` case of the same charge.
 - **SES/Holt** have no discrete candidate set and no `criterion`
@@ -2206,16 +2241,20 @@ and budgets unchanged in the §10.3 exports): SES 7 starts
 starts × 1,000 (undamped pairs, damped triples adding the `phi`
 cycle above); Holt-Winters 6 starts × 2,000 (triples, damped
 quadruples), per candidate under a period search. Budgets are the
-§9 visit cap charged over all candidates plus any Box-Cox estimate
-visits (implied ceilings at horizon-independent sizes: SES/Holt
-`n <= 11,428 / 5,000`, Holt-Winters `n <= 3,333` per candidate;
-the budget error names the options export).
+§9 visit cap charged over all candidates plus, for Holt-Winters,
+one `horizon` term for the winner's deferred forecasts, plus any
+Box-Cox estimate visits (implied ceilings at horizon-independent
+sizes: SES/Holt `n <= 11,428 / 5,000`, Holt-Winters
+`n <= 3,333` per candidate; the budget error names the options
+export).
 
 **Validation order** extends §3/§10.3: series structure, horizon,
 criterion string (where present), model string (Holt-Winters) /
 explicit-order domain (AR no-search path), transform string and
 `lambda` (infinite only), scale string, candidate/`max_order`
-domains, deseasonalising-period domain (SES/Holt/AR), work
+domains (for seasonal-naive the deseasonalising pipeline domain
+rides on the candidate/model period inside this stage, after the
+model domain), deseasonalising-period domain (SES/Holt/AR), work
 budgets, transform positivity and pipeline fits, then per-candidate
 multiplicative positivity. Arguments documented as ignored in a
 mode are not validated in that mode (e.g. `period_candidates`
@@ -2264,10 +2303,22 @@ largest is Holt-Winters options at ~0.106 relative, inside the
 equivalence, Box-Cox round-trips and the SciPy-MLE `lambda`, the
 exact `AutoReg` selection on a constructed AR(2) series, every
 option validation error above, the AR explicit-order Box-Cox
-estimate budget and the seasonal-naive `candidates * n` search
-budget (both rejected `TooMuchWork` before the heavy work), the
-linear first-repeat period-candidate scan, and the Holt-Winters/
-AR validation precedence with multiply-invalid combinations.
+estimate budget and the seasonal-naive `candidates * n + horizon`
+search budget (both rejected `TooMuchWork` before the heavy
+work), the linear first-repeat period-candidate scan, and the
+Holt-Winters/AR validation precedence with multiply-invalid
+combinations. Dedicated regression tests pin the deferred winner
+forecasts (a 999-candidate seasonal-naive search at
+`horizon = 1,000,000` completes from its charged budget with
+only the winner's forecasts generated; a Holt-Winters search's
+forecasts are exactly its explicit-period winner fit's, and its
+budget charges the single winner `horizon` term), the
+seasonal-naive deseasonalising domain on both the explicit and
+search paths (model domain reported first), and common-scale
+scoring for scale+deseasonalise searches on both discrete-choice
+models (a constructed series whose candidate-dependent minmax
+divisors would flip the winner on raw scaled SSE selects the
+pre-scale winner 12 under both seasonal-naive and Holt-Winters).
 
 ## 11. Research note: deviations from pandas / statsmodels
 
