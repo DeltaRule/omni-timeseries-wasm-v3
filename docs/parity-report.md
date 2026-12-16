@@ -73,7 +73,10 @@ masking any material drift; case/comparison counts are exact.
 | `ewma_std` | `ewma_std_series` | 8 | 0 | 1888 | 1.216804e-13 | 5.326952e-14 |
 | `feature_selection` | `feature_selection_series` | 16 | 0 | 156 | 2.379128e-5 | 8.337431e-11 |
 | `forecast_ar` | `ar_forecast_series` | 2 | 2 | 54 | 1.080025e-11 | 3.003057e-14 |
+| `forecast_ar_direct` | `ar_direct_forecast_series` | 2 | 0 | 54 | 2.216893e-12 | 1.489696e-14 |
+| `forecast_ar_exog` | `ar_exog_forecast_series` | 2 | 0 | 54 | 3.365130e-11 | 1.064898e-13 |
 | `forecast_ar_options` | `ar_forecast_options_series` | 6 | 2 | 162 | 1.080025e-11 | 3.003057e-14 |
+| `forecast_arima` | `arima_forecast_series` | 7 | 2 | 285 | 2.003036e1 | 7.656916e-2 |
 | `forecast_holt` | `holt_forecast_series` | 2 | 0 | 54 | 7.799281e-7 | 1.199856e-8 |
 | `forecast_holt_options` | `holt_forecast_options_series` | 3 | 2 | 81 | 4.975375e-7 | 1.183287e-8 |
 | `forecast_holt_winters` | `holt_winters_forecast_series` | 4 | 0 | 108 | 1.418830e1 | 1.019497e-1 |
@@ -97,6 +100,7 @@ masking any material drift; case/comparison counts are exact.
 | `one_hot_encode` | `one_hot_encode_series` | 4 | 0 | 8335 | 0 | 0 |
 | `pacf` | `partial_autocorrelation_series` | 16 | 0 | 201 | 2.776807e-13 | 1.699088e-11 |
 | `resample_inferred` | `resample_onto_inferred_grid_series` | 2 | 0 | 16 | 0 | 0 |
+| `residual_diagnostics` | `residual_diagnostics_series` | 2 | 2 | 24 | 2.664535e-15 | 3.305556e-15 |
 | `rolling_features` | `rolling_features_series` | 4 | 0 | 6608 | 1.705303e-13 | 3.283865e-13 |
 | `rolling_features_selected` | `rolling_features_selected_series` | 4 | 4 | 2832 | 1.705303e-13 | 1.516243e-13 |
 | `rolling_features_window` | `rolling_features_window_series` | 8 | 0 | 13076 | 6.226963e-14 | 2.955021e-9 |

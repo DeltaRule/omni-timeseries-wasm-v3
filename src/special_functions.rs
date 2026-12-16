@@ -160,6 +160,108 @@ pub(crate) fn normal_ppf(p: f64) -> f64 {
     z
 }
 
+/// Natural logarithm of the gamma function for `x > 0`, by the
+/// recurrence shift to `z >= 10` plus the Stirling series
+/// `(z - 1/2) ln z - z + (1/2) ln(2pi) + sum_k B_{2k}/(2k(2k-1)
+/// z^{2k-1})` through `z^-13` (error far below 1e-12 at `z >= 10`).
+/// Callers guarantee `x > 0`; the result is used only inside
+/// [`gamma_q`] exponents.
+pub(crate) fn log_gamma(x: f64) -> f64 {
+    let stirling = |z: f64| -> f64 {
+        let inv = 1.0 / z;
+        let inv2 = inv * inv;
+        // Bernoulli-number terms B2..B14 of the Stirling series.
+        let series = inv
+            * (1.0 / 12.0
+                + inv2
+                    * (-1.0 / 360.0
+                        + inv2
+                            * (1.0 / 1_260.0
+                                + inv2
+                                    * (-1.0 / 1_680.0
+                                        + inv2
+                                            * (1.0 / 1_188.0
+                                                + inv2
+                                                    * (-691.0 / 360_360.0
+                                                        + inv2 * (1.0 / 156.0)))))));
+        (z - 0.5) * z.ln() - z + 0.5 * (2.0 * core::f64::consts::PI).ln() + series
+    };
+    if x >= 10.0 {
+        return stirling(x);
+    }
+    // ln Gamma(x) = ln Gamma(x + n) - sum_{k=0}^{n-1} ln(x + k),
+    // with n the smallest count lifting x to >= 10 (x > 0 here).
+    let mut shifted = x;
+    let mut adjustment = 0.0_f64;
+    while shifted < 10.0 {
+        adjustment += shifted.ln();
+        shifted += 1.0;
+    }
+    stirling(shifted) - adjustment
+}
+
+/// Regularised upper incomplete gamma `Q(a, x)` for `a > 0`, `x >= 0`
+/// (series / continued-fraction expansions in the style of Numerical
+/// Recipes `gser`/`gcf`): the chi-square survival function is
+/// `Q(df/2, x/2)`. Callers guarantee the domain and finite-check the
+/// result; `Q(a, 0) = 1`.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "single-letter names follow the Numerical Recipes continued-fraction transcription (ap, b, c, d, h, del); renaming would obscure parity with the published algorithm"
+)]
+pub(crate) fn gamma_q(a: f64, x: f64) -> f64 {
+    if x == 0.0 {
+        return 1.0;
+    }
+    if !x.is_finite() || !a.is_finite() || a <= 0.0 || x < 0.0 {
+        return f64::NAN;
+    }
+    let exponent = -x + a * x.ln() - log_gamma(a);
+    if x < a + 1.0 {
+        // Series for the lower regularised gamma P(a, x); Q = 1 - P.
+        let mut ap = a;
+        let mut sum = 1.0 / a;
+        let mut del = sum;
+        for _ in 0..10_000 {
+            ap += 1.0;
+            del *= x / ap;
+            sum += del;
+            if del.abs() <= sum.abs() * 1e-16 {
+                break;
+            }
+        }
+        let p_value = sum * exponent.exp();
+        (1.0 - p_value).clamp(0.0, 1.0)
+    } else {
+        // Continued fraction (modified Lentz) for Q(a, x) directly.
+        let tiny = 1e-300_f64;
+        let mut b = x + 1.0 - a;
+        let mut c = 1.0 / tiny;
+        let mut d = 1.0 / b;
+        let mut h = d;
+        for i in 1..=10_000 {
+            let index = f64::from(i);
+            let an = -index * (index - a);
+            b += 2.0;
+            d = an * d + b;
+            if d.abs() < tiny {
+                d = tiny;
+            }
+            c = b + an / c;
+            if c.abs() < tiny {
+                c = tiny;
+            }
+            d = 1.0 / d;
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() <= 1e-16 {
+                break;
+            }
+        }
+        (exponent.exp() * h).clamp(0.0, 1.0)
+    }
+}
+
 /// `MacKinnon` response-surface tables for one ADF regression type
 /// (`MacKinnon` 1994 p-value surfaces; `MacKinnon` 2010 critical-value
 /// surfaces), as published in statsmodels `tsa/adfvalues.py` for the

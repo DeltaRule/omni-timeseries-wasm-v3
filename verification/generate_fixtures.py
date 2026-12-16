@@ -84,11 +84,17 @@ from scipy.signal import welch as scipy_welch
 from sklearn.feature_selection import f_regression, mutual_info_regression
 from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
 from statsmodels.datasets.sunspots import data as sunspots_data
-from statsmodels.tools.sm_exceptions import ConvergenceWarning, InterpolationWarning
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.tools.sm_exceptions import (
+    ConvergenceWarning,
+    EstimationWarning,
+    InterpolationWarning,
+)
 from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
 from statsmodels.tsa.ar_model import AutoReg
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose as sm_seasonal_decompose
+from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.stattools import acf as sm_acf
 from statsmodels.tsa.stattools import adfuller
 from statsmodels.tsa.stattools import kpss as sm_kpss
@@ -1167,6 +1173,238 @@ def reference_ar_ols_forecast(train: np.ndarray, order: int, horizon: int) -> di
     return {"forecasts": forecasts, **metrics}
 
 
+def _arima_exog_series(total_len: int, period: int, n_cols: int) -> np.ndarray:
+    """Deterministic §10.13 golden exog: column 1 is ``sin(t/5)``,
+    column 2 is the within-period phase ``(t % period) / period``,
+    for observation indices ``t = 0..total_len-1`` (training +
+    future rows alike; the split is recorded in each case)."""
+    t = np.arange(total_len, dtype=float)
+    columns = [np.sin(t / 5.0), (t % period) / float(period)]
+    return np.column_stack(columns[:n_cols])
+
+
+def _arima_result_from_fit(
+    fit: Any,
+    train: np.ndarray,
+    horizon: int,
+    *,
+    order: tuple[int, int, int],
+    seasonal_order: tuple[int, int, int, int],
+    future_exog: np.ndarray | None,
+    alpha: float,
+) -> dict:
+    """Expected §10.13 ARIMA dict from a statsmodels MLE fit:
+    forecasts (+ intervals), raw-scale metrics over the Rust
+    fitted window (differencing lag + max expanded degree), the
+    MLE aic/bic, and the spec orders."""
+    p, d, q = order
+    big_p, big_d, big_q, s = seasonal_order
+    deg_ar = p + big_p * s
+    deg_ma = q + big_q * s
+    fitted_start = d + big_d * s + max(deg_ar, deg_ma)
+    fitted = np.asarray(fit.fittedvalues, dtype=float)[fitted_start:]
+    forecasts = [
+        float(v)
+        for v in np.asarray(fit.forecast(steps=horizon, exog=future_exog), dtype=float)
+    ]
+    require(len(forecasts) == horizon, "SARIMAX forecast length mismatch")
+    result: dict = {
+        "forecasts": forecasts,
+        **forecast_metric_dict(train[fitted_start:], fitted),
+        "aic": float(fit.aic),
+        "bic": float(fit.bic),
+        "selected_p": int(p),
+        "selected_q": int(q),
+        "selected_P": int(big_p),
+        "selected_Q": int(big_q),
+    }
+    if alpha > 0:
+        ci = np.asarray(
+            fit.get_forecast(steps=horizon, exog=future_exog).conf_int(alpha=alpha),
+            dtype=float,
+        )
+        result["lower"] = [float(v) for v in ci[:, 0]]
+        result["upper"] = [float(v) for v in ci[:, 1]]
+    return result
+
+
+def _sarimax_fit(train, order, seasonal_order, exog=None):
+    """SARIMAX MLE fit with the ARIMA-default trend rule (a
+    constant exactly when nothing is differenced). Only the
+    optimiser convergence warning is filtered, as elsewhere."""
+    trend = "c" if order[1] == 0 and seasonal_order[1] == 0 else "n"
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=ConvergenceWarning,
+            message="Maximum Likelihood optimization failed to converge.*",
+        )
+        warnings.filterwarnings(
+            "ignore",
+            category=EstimationWarning,
+            message="Non-.* starting .* parameters found.*",
+        )
+        return SARIMAX(
+            train, order=order, seasonal_order=seasonal_order, exog=exog, trend=trend
+        ).fit(disp=False)
+
+
+def _arima_reference(
+    train: np.ndarray,
+    horizon: int,
+    *,
+    order: tuple[int, int, int],
+    seasonal_order: tuple[int, int, int, int] = (0, 0, 0, 0),
+    exog: np.ndarray | None = None,
+    future_exog: np.ndarray | None = None,
+    alpha: float = 0.0,
+) -> dict:
+    """§10.13 ARIMA/SARIMA reference: statsmodels statespace MLE
+    (the Rust CSS estimator is a documented deviation, verified by
+    the per-case tolerances in §10.13)."""
+    fit = _sarimax_fit(train, order, seasonal_order, exog=exog)
+    return _arima_result_from_fit(
+        fit,
+        train,
+        horizon,
+        order=order,
+        seasonal_order=seasonal_order,
+        future_exog=future_exog,
+        alpha=alpha,
+    )
+
+
+def _arima_search_reference(
+    train: np.ndarray,
+    horizon: int,
+    *,
+    d: int,
+    big_d: int,
+    seasonal_period: int,
+    criterion: str,
+    max_order: int,
+) -> dict:
+    """§10.13 ARIMA search reference: statsmodels MLE AIC/BIC grid
+    over ``p, q in 0..=min(max_order, 10)`` and seasonal
+    ``P, Q in 0..=1`` when ``s >= 2`` (first minimum wins), the
+    same candidate grid the Rust CSS search scores on its common
+    window."""
+    cap = min(int(max_order), 10)
+    big_cap = 1 if seasonal_period >= 2 else 0
+    best: tuple[float, tuple, tuple, Any] | None = None
+    for pp in range(cap + 1):
+        for qq in range(cap + 1):
+            for bp in range(big_cap + 1):
+                for bq in range(big_cap + 1):
+                    order_t = (pp, d, qq)
+                    seasonal_t = (bp, big_d, bq, seasonal_period)
+                    fit = _sarimax_fit(train, order_t, seasonal_t)
+                    score = float(fit.aic if criterion == "AIC" else fit.bic)
+                    if best is None or score < best[0]:
+                        best = (score, order_t, seasonal_t, fit)
+    require(best is not None, "no ARIMA search candidate fitted")
+    _score, order_t, seasonal_t, fit = cast("tuple[float, tuple, tuple, Any]", best)
+    return _arima_result_from_fit(
+        fit,
+        train,
+        horizon,
+        order=order_t,
+        seasonal_order=seasonal_t,
+        future_exog=None,
+        alpha=0.0,
+    )
+
+
+def _ar_exog_reference(
+    train: np.ndarray,
+    horizon: int,
+    *,
+    order: int,
+    exog: np.ndarray,
+    future_exog: np.ndarray,
+) -> dict:
+    """§10.13 AR-with-exog reference: statsmodels ``AutoReg``
+    conditional OLS (the same estimator as the Rust QR fit)."""
+    fit = AutoReg(train, lags=order, exog=exog, trend="c").fit()
+    forecasts = [
+        float(v)
+        for v in np.asarray(fit.forecast(horizon, exog=future_exog), dtype=float)
+    ]
+    fitted = np.asarray(fit.fittedvalues, dtype=float)
+    return {
+        "forecasts": forecasts,
+        **forecast_metric_dict(train[order:], fitted),
+    }
+
+
+def _ar_direct_reference(
+    train: np.ndarray,
+    horizon: int,
+    *,
+    order: int,
+    exog: np.ndarray | None = None,
+    future_exog: np.ndarray | None = None,
+) -> dict:
+    """§10.13 direct multi-step AR reference: one NumPy OLS model
+    per step ``h`` (``y_t`` on ``[1, y_{t-h}, .., y_{t-h-p+1},
+    X_t]`` over its maximal sample), applied at the last
+    observation. Metrics are the ``h = 1`` model's."""
+    p = order
+    n = len(train)
+    forecasts: list[float] = []
+    fitted_one: np.ndarray | None = None
+    for h in range(1, horizon + 1):
+        start_t = h + p - 1
+        rows = []
+        targets = []
+        for t in range(start_t, n):
+            row = [1.0] + [float(train[t - h - j]) for j in range(p)]
+            if exog is not None:
+                row += [float(v) for v in exog[t]]
+            rows.append(row)
+            targets.append(float(train[t]))
+        design = np.asarray(rows, dtype=float)
+        beta, *_ = np.linalg.lstsq(design, np.asarray(targets, dtype=float), rcond=None)
+        if h == 1:
+            fitted_one = design @ beta
+        row = [1.0] + [float(train[n - 1 - j]) for j in range(p)]
+        if future_exog is not None:
+            row += [float(v) for v in future_exog[h - 1]]
+        forecasts.append(float(np.dot(beta, np.asarray(row, dtype=float))))
+    require(fitted_one is not None, "direct h=1 model missing")
+    return {
+        "forecasts": forecasts,
+        **forecast_metric_dict(train[p:], cast("np.ndarray", fitted_one)),
+    }
+
+
+def _residual_diagnostics_case(train: np.ndarray, *, train_n: int) -> dict:
+    """§10.13 residual-diagnostics case: residuals of the airline
+    SARIMA fit on the training slice (recorded explicitly), with
+    the ACF / Ljung-Box expectations from statsmodels
+    (``acf(adjusted=False)`` + ``acorr_ljungbox``)."""
+    fit = _sarimax_fit(train, (0, 1, 1), (0, 1, 1, 12))
+    residuals = np.asarray(fit.resid, dtype=float)
+    max_lag = 10
+    model_df = 2
+    lb = acorr_ljungbox(residuals, lags=[max_lag], model_df=model_df, return_df=True)
+    acf_values = sm_acf(residuals, nlags=max_lag, fft=False)
+    return {
+        "id": "residual_diagnostics_airline",
+        "operation": "residual_diagnostics",
+        "train_n": int(train_n),
+        "max_lag": int(max_lag),
+        "model_df": int(model_df),
+        "residuals": [float(v) for v in residuals],
+        "expected": {
+            "acf": [float(v) for v in acf_values[1:]],
+            "lb_stat": float(lb.iloc[0, 0]),
+            "lb_pvalue": float(lb.iloc[0, 1]),
+            "df": int(max_lag - model_df),
+        },
+    }
+
+
 def reference_statsmodels_smoother_forecast(
     train: np.ndarray,
     horizon: int,
@@ -1936,6 +2174,147 @@ def forecast_cases(
                 period_candidates=[4, 6, 12],
             )
         )
+    # §10.13 ARIMA-family cases (same strict splits). CSS-vs-MLE
+    # deviations carry the §10.13 per-case tolerances (forecasts
+    # 6%, metrics/intervals/criteria 15%/6%/15%); AR-exog and
+    # direct-AR are exact conditional OLS (1e-6). Exog columns are
+    # the deterministic `_arima_exog_series` recorded flat in each
+    # case (training rows then future rows).
+    arima_tolerances = {
+        "forecast_relative_tolerance": 0.06,
+        "metric_relative_tolerance": 0.15,
+        "interval_relative_tolerance": 0.15,
+    }
+    arma11_tolerances = {**arima_tolerances, "forecast_relative_tolerance": 0.10}
+    exog_all = _arima_exog_series(train_n + horizon, period, 2)
+    exog_train = exog_all[:train_n]
+    exog_future = exog_all[train_n:]
+    cases.append(
+        make(
+            "forecast_arima_airline",
+            "forecast_arima",
+            _arima_reference(
+                train,
+                horizon,
+                order=(0, 1, 1),
+                seasonal_order=(0, 1, 1, period),
+                alpha=0.05,
+            ),
+            arima_tolerances,
+            p=0,
+            d=1,
+            q=1,
+            big_p=0,
+            big_d=1,
+            big_q=1,
+            seasonal_period=int(period),
+            alpha=0.05,
+        )
+    )
+    cases.append(
+        make(
+            "forecast_arima_arma11",
+            "forecast_arima",
+            _arima_reference(train, horizon, order=(1, 0, 1)),
+            arma11_tolerances,
+            p=1,
+            d=0,
+            q=1,
+            big_p=0,
+            big_d=0,
+            big_q=0,
+            seasonal_period=0,
+        )
+    )
+    cases.append(
+        make(
+            "forecast_arima_exog",
+            "forecast_arima",
+            _arima_reference(
+                train,
+                horizon,
+                order=(1, 1, 1),
+                exog=exog_train,
+                future_exog=exog_future,
+                alpha=0.05,
+            ),
+            arima_tolerances,
+            p=1,
+            d=1,
+            q=1,
+            big_p=0,
+            big_d=0,
+            big_q=0,
+            seasonal_period=0,
+            alpha=0.05,
+            exog=[float(v) for v in exog_train.ravel()],
+            future_exog=[float(v) for v in exog_future.ravel()],
+            n_exog=2,
+        )
+    )
+    if fixture_id == "mauna_loa_co2":
+        cases.append(
+            make(
+                "forecast_arima_search_aic",
+                "forecast_arima",
+                _arima_search_reference(
+                    train,
+                    horizon,
+                    d=1,
+                    big_d=1,
+                    seasonal_period=period,
+                    criterion="AIC",
+                    max_order=1,
+                ),
+                arima_tolerances,
+                p=0,
+                d=1,
+                q=0,
+                big_p=0,
+                big_d=1,
+                big_q=0,
+                seasonal_period=int(period),
+                criterion="AIC",
+                max_order=1,
+            )
+        )
+    cases.append(
+        make(
+            "forecast_ar_exog",
+            "forecast_ar_exog",
+            _ar_exog_reference(
+                train,
+                horizon,
+                order=int(ar_order),
+                exog=exog_train[:, :1],
+                future_exog=exog_future[:, :1],
+            ),
+            tight,
+            order=int(ar_order),
+            exog=[float(v) for v in exog_train[:, :1].ravel()],
+            future_exog=[float(v) for v in exog_future[:, :1].ravel()],
+            n_exog=1,
+        )
+    )
+    cases.append(
+        make(
+            "forecast_ar_direct",
+            "forecast_ar_direct",
+            _ar_direct_reference(
+                train,
+                horizon,
+                order=int(ar_order),
+                exog=exog_train[:, :1],
+                future_exog=exog_future[:, :1],
+            ),
+            tight,
+            order=int(ar_order),
+            exog=[float(v) for v in exog_train[:, :1].ravel()],
+            future_exog=[float(v) for v in exog_future[:, :1].ravel()],
+            n_exog=1,
+        )
+    )
+    cases.append(_residual_diagnostics_case(train, train_n=train_n))
     return cases
 
 
@@ -1986,6 +2365,31 @@ def forecast_error_cases(train_n: int, period: int) -> list[dict]:
             "horizon": 1,
             "transform": "sqrt",
             "expect_error": "unknown forecast transform",
+        },
+        {
+            "id": "forecast_arima_future_exog_missing_error",
+            "operation": "forecast_arima",
+            "train_n": int(train_n),
+            "p": 0,
+            "d": 1,
+            "q": 1,
+            "big_p": 0,
+            "big_d": 0,
+            "big_q": 0,
+            "seasonal_period": 0,
+            "horizon": 2,
+            "exog": [0.0] * int(train_n),
+            "future_exog": [0.0],
+            "n_exog": 1,
+            "expect_error": "invalid future exog shape",
+        },
+        {
+            "id": "residual_diagnostics_model_df_error",
+            "operation": "residual_diagnostics",
+            "train_n": int(train_n),
+            "max_lag": 4,
+            "model_df": 4,
+            "expect_error": "invalid model_df",
         },
     ]
 

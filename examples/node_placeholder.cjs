@@ -54,6 +54,10 @@ const {
   placeholder_summary,
   ar_forecast_series,
   ar_forecast_options_series,
+  arima_forecast_series,
+  ar_exog_forecast_series,
+  ar_direct_forecast_series,
+  residual_diagnostics_series,
   holt_forecast_series,
   holt_forecast_options_series,
   holt_winters_forecast_series,
@@ -556,6 +560,27 @@ const arOptions = ar_forecast_options_series(
 console.log(`ar_forecast_options_series(..., AIC max 3) = ${arOptions}`);
 assert.equal(arOptions.length, 2 + 4);
 assert.ok(arOptions[arOptions.length - 1] >= 1 && arOptions[arOptions.length - 1] <= 3, "selected order in range");
+
+// §10.13 ARIMA-family exports: CSS ARMA with prediction intervals,
+// AR with exog, direct multi-step AR, and residual diagnostics.
+const arimaTs14 = Array.from({ length: 14 }, (_, i) => BigInt(i * 1000));
+const arimaVs14 = [3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0, 12.0, 15.0, 14.0, 17.0];
+const arimaExog14 = [0.5, -1.0, 2.0, 0.0, 1.0, -0.5, 1.5, 0.25, -2.0, 1.0, 0.75, -1.25, 2.5, 0.1];
+const arimaFc = arima_forecast_series(arimaTs14, arimaVs14, 1, 0, 1, 0, 0, 0, 0, 2, "", 0, [], [], 0, 0.05);
+console.log(`arima_forecast_series(ARMA(1,1), 95% intervals) = ${arimaFc}`);
+assert.equal(arimaFc.length, 2 + 4 + 3 + 2 + 4);
+assert.ok(arimaFc[2] < arimaFc[0] && arimaFc[0] < arimaFc[4], "prediction interval brackets the forecast");
+const arExogFc = ar_exog_forecast_series(arimaTs14, arimaVs14, 2, 2, arimaExog14, 1, [0.3, -0.7], 0);
+console.log(`ar_exog_forecast_series(AR(2) + exog) = ${arExogFc}`);
+assert.equal(arExogFc.length, 2 + 3);
+const arDirectFc = ar_direct_forecast_series(arimaTs14, arimaVs14, 2, 2, arimaExog14, 1, [0.3, -0.7], 0);
+console.log(`ar_direct_forecast_series(AR(2) direct) = ${arDirectFc}`);
+assert.equal(arDirectFc.length, 2 + 3);
+const diagResid = [1.0, -2.0, 0.5, 3.0, -1.0, 2.0, -0.5, 0.0, 1.5, -2.5, 0.75, -0.25, 2.25, -1.75];
+const diagOut = residual_diagnostics_series(arimaTs14, diagResid, 5, 2);
+console.log(`residual_diagnostics_series(lags=5, model_df=2) = ${diagOut}`);
+assert.equal(diagOut.length, 5 + 3);
+assert.equal(diagOut[7], 3.0);
 
 // Fallible boundary: an empty series is a catchable error, not an abort.
 assert.throws(

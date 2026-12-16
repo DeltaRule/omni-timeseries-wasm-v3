@@ -103,24 +103,27 @@ was also verified from scratch.
 **Warning policy.** Unexpected warnings are failures, not summary
 noise: `pyproject.toml`'s `[tool.pytest.ini_options]` sets
 `filterwarnings = ["error", ...]`, so any warning emitted by the
-Python suite errors the test that produced it. The sole exceptions
-are message-specific `ConvergenceWarning` ignores for statsmodels'
-optimisers (`Optimization failed to converge` from
-`ExponentialSmoothing` fits, `Maximum Likelihood optimization
-failed to converge. Check mle_retvals` from ARIMA's default
-statespace MLE, and `Feasible GLS failed to converge` from
-ARIMA's GLS estimator), scoped at those fit sites in both harness
-files and mirrored (as a union) in the pytest config: the fits are
-judged by asserting their fitted values/forecast bounds directly,
-so an optimiser stop short of strict convergence that still lands
-within tolerance is tolerable, whereas deprecation, specification
-and estimation warnings must surface. On the pinned stack these
-fits emit no warnings at all (verified for both forecast series); the
-scoped ignores cover an optimiser tolerance stop across BLAS
-builds. The
-generator is a standalone script with no pytest filter, so it
-carries the same scoped filter at its smoother fit and prints
-everything else to stderr.
+Python suite errors the test that produced it. The only exceptions
+are message-specific ignores scoped at the fitting/statistics sites
+in both harness files and mirrored (as a union) in the pytest
+config: statsmodels' optimiser `ConvergenceWarning`s (`Optimization
+failed to converge` from `ExponentialSmoothing` fits, `Maximum
+Likelihood optimization failed to converge. Check mle_retvals` from
+ARIMA's default statespace MLE, and `Feasible GLS failed to
+converge` from ARIMA's GLS estimator), the `EstimationWarning`
+SARIMAX emits when it starts from non-stationary/non-invertible
+parameters (`Non-... starting ... parameters found`), the KPSS
+`InterpolationWarning` for a statistic outside the p-value table,
+and the adfuller `FutureWarning` for the plain-tuple return. The
+fits are judged by asserting their fitted values/forecast bounds
+directly, so an optimiser stop short of strict convergence that
+still lands within tolerance is tolerable; any other deprecation,
+specification or estimation warning must surface. On the pinned
+stack these fits emit no warnings at all (verified for both forecast
+series); the scoped ignores cover an optimiser tolerance stop across
+BLAS builds. The generator is a standalone script with no pytest
+filter, so it carries the same scoped filters at its fit sites and
+prints everything else to stderr.
 
 ## Dependency vulnerability audit (local only)
 

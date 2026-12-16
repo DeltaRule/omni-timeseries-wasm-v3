@@ -157,6 +157,28 @@ pub(crate) const MAX_MULTISERIES_ENTRIES: usize = 1_000_000;
 /// bin; the product is checked (`TooMuchWork`) before any segment runs.
 pub(crate) const MAX_SPECTRAL_VISITS: usize = 40_000_000;
 
+/// Upper bound on worst-case objective visits by one ARIMA-family
+/// conditional-sum-of-squares fit (§10.13): `starts * evaluations * per-evaluation
+/// visits`, where one evaluation visits the differenced series once per
+/// (lag, linear-parameter) sensitivity pass plus the inner QR sweep
+/// (`rows * linear_params^2`), plus the once-per-fit differencing,
+/// stage-alignment, fitted-value integration and interval-polynomial
+/// work. Actual fits usually converge far below the per-start
+/// evaluation cap; the budget bounds the worst case a synchronous
+/// WASM call can run and is checked (`TooMuchWork`) before
+/// optimisation starts. A selection search charges the sum over its
+/// candidates.
+pub(crate) const MAX_ARIMA_FIT_VISITS: usize = 400_000_000;
+
+/// Upper bound on entries in the ARIMA-family aligned differencing
+/// stages (§10.13), i.e. `(d + D + 1) * (n + horizon)`: the inversion
+/// keeps one full-length stage per differencing order for fitted
+/// values and extends each by the forecast horizon. Checked
+/// (`TooMuchWork`) before the stages are allocated, so a
+/// caller-controlled differencing order cannot exhaust WASM memory
+/// even when its time cost fits the [`MAX_ARIMA_FIT_VISITS`] budget.
+pub(crate) const MAX_ARIMA_STAGE_ENTRIES: usize = 16_000_000;
+
 /// Fixed neighbour count for the mutual-information estimator
 /// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
 pub(crate) const MI_N_NEIGHBORS: usize = 3;
