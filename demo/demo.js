@@ -370,10 +370,105 @@ export function runFeatureSelection(wasm, timestamps, values, method) {
 }
 
 /**
+ * One-step-ahead SES fitted (smoothed-level) path at the SSE-optimal
+ * smoothing parameter, under exactly the WASM export's recursion
+ * (`src/forecast.rs` `ses_core`/`ses_sse`): the level before the first
+ * observation is `y_0`, the fitted value at `t` is the level before
+ * `t`, and the level then moves `alpha` of the way to `y_t`; SSE is over
+ * `t = 1..n-1`. The flat WASM layout returns only
+ * `[forecasts, mae, rmse, mape]` — there is no fitted-values slot — so
+ * the page computes this path itself with a deterministic coarse grid +
+ * golden-section search over the same 1-D objective the WASM optimiser
+ * minimises. Returns the fitted values (`fitted[t]` for every `t`,
+ * including `t = 0`), the `alpha` used, and the final `level` (the
+ * constant multi-step forecast).
+ *
+ * This exists because a multi-step SES forecast is constant by
+ * definition: drawn alone it reads as a broken straight line, when in
+ * fact the model's varying output is this smoothed one-step path.
+ * Plotting the two together (and labelling the flat segment as the
+ * level) is the fix, not altering SES mathematics.
+ */
+export function sesOneStepFitted(values) {
+  const data = Array.from(values);
+  const n = data.length;
+  if (n < 2) {
+    throw new Error(`SES fitted path needs at least 2 samples (got ${n})`);
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (!Number.isFinite(data[i])) {
+      throw new Error(`non-finite value at index ${i} cannot be SES-fitted`);
+    }
+  }
+  const sseAt = (alpha) => {
+    let level = data[0];
+    let total = 0;
+    for (let t = 0; t < n; t += 1) {
+      if (t > 0) {
+        const error = data[t] - level;
+        total += error * error;
+        if (!Number.isFinite(total)) {
+          return Number.POSITIVE_INFINITY;
+        }
+      }
+      level += alpha * (data[t] - level);
+    }
+    return total;
+  };
+  // Coarse grid over [0, 1] (first minimum wins ties: a constant
+  // series has SSE 0 at every alpha and any alpha fits it), then a
+  // golden-section refinement inside the winning grid cell.
+  let bestAlpha = 0;
+  let bestSse = Number.POSITIVE_INFINITY;
+  for (let k = 0; k <= 100; k += 1) {
+    const alpha = k / 100;
+    const sse = sseAt(alpha);
+    if (sse < bestSse) {
+      bestSse = sse;
+      bestAlpha = alpha;
+    }
+  }
+  let lo = Math.max(0, bestAlpha - 0.01);
+  let hi = Math.min(1, bestAlpha + 0.01);
+  const invPhi = (Math.sqrt(5) - 1) / 2;
+  let c = hi - invPhi * (hi - lo);
+  let d = lo + invPhi * (hi - lo);
+  let fc = sseAt(c);
+  let fd = sseAt(d);
+  for (let iter = 0; iter < 60 && hi > lo; iter += 1) {
+    if (fc < fd) {
+      hi = d;
+      d = c;
+      fd = fc;
+      c = hi - invPhi * (hi - lo);
+      fc = sseAt(c);
+    } else {
+      lo = c;
+      c = d;
+      fc = fd;
+      d = lo + invPhi * (hi - lo);
+      fd = sseAt(d);
+    }
+  }
+  const alpha = (lo + hi) / 2;
+  const fitted = [];
+  let level = data[0];
+  const effectiveAlpha = sseAt(alpha) <= bestSse ? alpha : bestAlpha;
+  for (let t = 0; t < n; t += 1) {
+    fitted.push(level);
+    level += effectiveAlpha * (data[t] - level);
+  }
+  return { alpha: effectiveAlpha, values: fitted, level };
+}
+
+/**
  * Fit one forecast model on the training slice only. The WASM export
  * returns `[forecasts (horizon), mae, rmse, mape]` with metrics over the
  * training window; the held-out metrics are scored here against
- * `testValues`, which must not have entered the fit.
+ * `testValues`, which must not have entered the fit. For SES the result
+ * also carries the varying one-step fitted path (`fitted`, see
+ * `sesOneStepFitted`) because the multi-step forecasts are the constant
+ * final level by definition; every other model has `fitted: null`.
  */
 export function runForecast(wasm, model, trainTimestamps, trainValues, testValues) {
   const handler = FORECAST_MODELS[model];
@@ -398,6 +493,7 @@ export function runForecast(wasm, model, trainTimestamps, trainValues, testValue
     model,
     label: handler.label,
     forecasts,
+    fitted: model === "ses" ? sesOneStepFitted(trainValues) : null,
     trainMetrics: { mae, rmse, mape },
     testMetrics: computeMetrics(testValues, forecasts),
   };
@@ -508,16 +604,29 @@ function escapeXml(text) {
  * `values.length - trainCount` observations. Actual (solid) and forecast
  * (dashed) differ by pattern as well as colour, and the train/test split is
  * a labelled dotted line, so the chart never relies on colour alone.
- * Non-finite timestamps, values, or forecasts are rejected with an error
- * naming the offending input and index, instead of being plotted (a NaN
- * would otherwise be emitted as an invalid `NaN` SVG point).
+ *
+ * When `fitted` is provided (one value per training sample), the chart also
+ * draws the model's one-step fitted (smoothed) path over the training slice.
+ * This is used for SES: its multi-step forecast is the constant final level
+ * by definition, so the varying smoothed path is what makes the exponential
+ * smoothing visible (otherwise the chart would show only a flat line).
+ *
+ * Non-finite timestamps, values, forecasts, or fitted values are rejected
+ * with an error naming the offending input and index, instead of being
+ * plotted (a NaN would otherwise be emitted as an invalid `NaN` SVG point).
  */
-export function buildLineChartSvg({ timestamps, values, forecasts, trainCount }) {
+export function buildLineChartSvg({ timestamps, values, forecasts, trainCount, fitted = null }) {
   const n = values.length;
   const horizon = n - trainCount;
+  const hasFitted = fitted != null;
   if (timestamps.length !== n || forecasts.length !== horizon || horizon <= 0) {
     throw new Error(
       `chart inputs disagree: ${timestamps.length} timestamps, ${n} values, ${forecasts.length} forecasts, train count ${trainCount}`,
+    );
+  }
+  if (hasFitted && fitted.length !== trainCount) {
+    throw new Error(
+      `chart inputs disagree: ${fitted.length} fitted values but train count ${trainCount}`,
     );
   }
   for (let i = 0; i < timestamps.length; i += 1) {
@@ -544,6 +653,16 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount })
       );
     }
   }
+  if (hasFitted) {
+    for (let i = 0; i < fitted.length; i += 1) {
+      if (!Number.isFinite(fitted[i])) {
+        throw new Error(
+          `chart fitted values must be finite: non-finite value in fitted at index ${i}: ` +
+            `fitted[${i}] is not finite (${fitted[i]})`,
+        );
+      }
+    }
+  }
   const width = 720;
   const height = 340;
   const pad = { top: 28, right: 16, bottom: 38, left: 54 };
@@ -551,7 +670,7 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount })
   const plotH = height - pad.top - pad.bottom;
   let min = Infinity;
   let max = -Infinity;
-  for (const value of [...values, ...forecasts]) {
+  for (const value of [...values, ...forecasts, ...(hasFitted ? fitted : [])]) {
     min = Math.min(min, value);
     max = Math.max(max, value);
   }
@@ -564,9 +683,15 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount })
     pairs.map(([index, value]) => `${x(index).toFixed(1)},${y(value).toFixed(1)}`).join(" ");
 
   const actualPoints = points(Array.from(values, (value, i) => [i, value]));
-  const forecastPairs = [[trainCount - 1, values[trainCount - 1]]];
+  // For SES the fitted path already ends at the final training level; connect
+  // the constant forecast from that level. Otherwise anchor at the last actual.
+  const forecastAnchor = hasFitted ? fitted[trainCount - 1] : values[trainCount - 1];
+  const forecastPairs = [[trainCount - 1, forecastAnchor]];
   forecasts.forEach((value, i) => forecastPairs.push([trainCount + i, value]));
   const forecastPoints = points(forecastPairs);
+  const fittedPoints = hasFitted
+    ? points(Array.from(fitted, (value, i) => [i, value]))
+    : "";
   const splitX = (x(trainCount - 1) + x(trainCount)) / 2;
 
   const yTicks = [];
@@ -585,15 +710,19 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount })
     );
   }
   const firstTestYear = formatMonth(timestamps[trainCount]).slice(0, 4);
+  const fittedLabel = hasFitted
+    ? " The dotted line over the training slice is the one-step SES fitted (smoothed-level) path; the dashed segment is its constant final-level forecast."
+    : "";
 
   return (
     `<svg viewBox="0 0 ${width} ${height}" role="img" ` +
-    `aria-label="Line chart of monthly AirPassengers values from ${formatMonth(timestamps[0])} to ${formatMonth(timestamps[n - 1])}, with a dashed ${horizon}-month forecast fitted on the first ${trainCount} months and drawn over the held-out months from ${firstTestYear}">` +
+    `aria-label="Line chart of monthly AirPassengers values from ${formatMonth(timestamps[0])} to ${formatMonth(timestamps[n - 1])}, with a ${horizon}-month forecast fitted on the first ${trainCount} months and drawn over the held-out months from ${firstTestYear}.${fittedLabel}">` +
     `<title>AirPassengers: actual values and held-out forecast</title>` +
     yTicks.join("") +
     xTicks.join("") +
     `<line class="chart-split" x1="${splitX.toFixed(1)}" y1="${pad.top}" x2="${splitX.toFixed(1)}" y2="${pad.top + plotH}"/>` +
     `<text class="chart-text" x="${(splitX + 6).toFixed(1)}" y="${pad.top + 14}">train / test split</text>` +
+    (hasFitted ? `<polyline class="chart-fitted" points="${fittedPoints}"/>` : "") +
     `<polyline class="chart-actual" points="${actualPoints}"/>` +
     `<polyline class="chart-forecast" points="${forecastPoints}"/>` +
     `</svg>`
@@ -736,15 +865,23 @@ async function initBrowser() {
         trainValues,
         testValues,
       );
-      document.getElementById("forecast-model-name").textContent =
-        `${forecast.label}: flat [forecasts, mae, rmse, mape] from WASM ` +
-        `(training metrics), with held-out months scored in this page.`;
+      const sesFitted = forecast.fitted;
+      document.getElementById("forecast-model-name").textContent = sesFitted
+        ? `${forecast.label}: flat [forecasts, mae, rmse, mape] from WASM (training metrics), with held-out months scored in this page. The chart also shows the one-step SES fitted (smoothed-level) path over the training slice (α ≈ ${formatNumber(sesFitted.alpha, 3)}); the multi-step forecast is the constant final level by definition.`
+        : `${forecast.label}: flat [forecasts, mae, rmse, mape] from WASM (training metrics), with held-out months scored in this page.`;
       document.getElementById("chart").innerHTML = buildLineChartSvg({
         timestamps,
         values,
         forecasts: forecast.forecasts,
         trainCount: TRAIN_COUNT,
+        fitted: sesFitted ? sesFitted.values : null,
       });
+      const caption = document.querySelector(".chart-figure figcaption");
+      if (caption) {
+        caption.textContent = sesFitted
+          ? "Solid line: observed values. Dotted line (training slice): the one-step SES fitted (smoothed-level) path at the SSE-optimal alpha. Dashed line: the constant multi-step SES forecast (final level), fitted on the first 120 months (1949–1958) only and drawn over the held-out final 24 months (1959–1960). The vertical dotted line marks the train/test split. The chart is inline SVG drawn by this page, not a chart library."
+          : "Solid line: observed values. Dashed line: the selected model's 24-month forecast, fitted on the first 120 months (1949–1958) only and drawn over the held-out final 24 months (1959–1960) so it can be compared with the observations. The vertical dotted line marks the train/test split. The same values are in the prediction table below; the chart is inline SVG drawn by this page, not a chart library.";
+      }
       renderRows("forecast-body", [
         ["MAE", formatNumber(forecast.trainMetrics.mae), formatNumber(forecast.testMetrics.mae)],
         ["RMSE", formatNumber(forecast.trainMetrics.rmse), formatNumber(forecast.testMetrics.rmse)],

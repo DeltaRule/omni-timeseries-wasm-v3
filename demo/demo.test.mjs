@@ -526,6 +526,25 @@ test("runForecast dispatches every documented model to its WASM export", () => {
   );
 });
 
+test("runForecast returns a one-step SES fitted path for SES and null for other models", () => {
+  const timestamps = BigInt64Array.from(Array.from({ length: 30 }, (_, i) => BigInt(i * 1000)));
+  const values = Float64Array.from(Array.from({ length: 30 }, (_, i) => 100 + i));
+  const { trainTimestamps, trainValues, testValues } = splitSeries(timestamps, values, 28);
+
+  const ses = runForecast(stubWasm(), "ses", trainTimestamps, trainValues, testValues);
+  assert.ok(ses.fitted, "SES should carry a fitted path");
+  assert.equal(ses.fitted.values.length, trainValues.length);
+  assert.equal(ses.fitted.values[0], trainValues[0]);
+  // A perfect ramp drives alpha to ~1, so the one-step fitted path is a
+  // lagged (varying) curve, not the constant multi-step forecast.
+  assert.ok(new Set(ses.fitted.values).size > 1, "SES fitted path should vary");
+  assert.ok(Number.isFinite(ses.fitted.level));
+  assert.ok(ses.fitted.alpha > 0 && ses.fitted.alpha <= 1);
+
+  const holt = runForecast(stubWasm(), "holt", trainTimestamps, trainValues, testValues);
+  assert.equal(holt.fitted, null);
+});
+
 test("extractErrorCode parses the [<CODE>] prefix and tolerates its absence", () => {
   assert.equal(
     extractErrorCode("[EMPTY_INPUT] empty input: at least one sample is required"),
@@ -652,6 +671,53 @@ test("buildLineChartSvg rejects non-finite values and forecasts by input name", 
         trainCount: 1,
       }),
     /non-finite value in forecasts at index 0: forecasts\[0\] is not finite \(-Infinity\)/,
+  );
+});
+
+test("buildLineChartSvg draws the SES fitted smoothed path when provided", () => {
+  const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
+  const svg = buildLineChartSvg({
+    timestamps,
+    values,
+    forecasts: [35, 40],
+    trainCount: 1,
+    fitted: [10],
+  });
+  assert.match(svg, /class="chart-fitted"/);
+  assert.match(svg, /SES fitted/);
+  // Without a fitted path (non-SES models) the smoothed line is absent.
+  const plain = buildLineChartSvg({
+    timestamps,
+    values,
+    forecasts: [35, 40],
+    trainCount: 1,
+  });
+  assert.doesNotMatch(plain, /class="chart-fitted"/);
+});
+
+test("buildLineChartSvg rejects mismatched or non-finite fitted values", () => {
+  const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps,
+        values,
+        forecasts: [35, 40],
+        trainCount: 1,
+        fitted: [10, 20],
+      }),
+    /chart inputs disagree: 2 fitted values but train count 1/,
+  );
+  assert.throws(
+    () =>
+      buildLineChartSvg({
+        timestamps,
+        values,
+        forecasts: [35, 40],
+        trainCount: 1,
+        fitted: [Number.NaN],
+      }),
+    /non-finite value in fitted at index 0/,
   );
 });
 
