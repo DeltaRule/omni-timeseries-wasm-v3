@@ -197,6 +197,24 @@
       "success_cases": 2
     },
     {
+      "error_cases": 0,
+      "export": "ar_direct_forecast_series",
+      "float_comparisons": 54,
+      "max_abs_error": 2.2168933355715126e-12,
+      "max_rel_error": 1.4896959057217296e-14,
+      "operation": "forecast_ar_direct",
+      "success_cases": 2
+    },
+    {
+      "error_cases": 0,
+      "export": "ar_exog_forecast_series",
+      "float_comparisons": 54,
+      "max_abs_error": 3.3651303965598345e-11,
+      "max_rel_error": 1.0648984900264134e-13,
+      "operation": "forecast_ar_exog",
+      "success_cases": 2
+    },
+    {
       "error_cases": 2,
       "export": "ar_forecast_options_series",
       "float_comparisons": 162,
@@ -204,6 +222,15 @@
       "max_rel_error": 3.00305702086778e-14,
       "operation": "forecast_ar_options",
       "success_cases": 6
+    },
+    {
+      "error_cases": 2,
+      "export": "arima_forecast_series",
+      "float_comparisons": 285,
+      "max_abs_error": 20.03036070939538,
+      "max_rel_error": 0.07656916462314486,
+      "operation": "forecast_arima",
+      "success_cases": 7
     },
     {
       "error_cases": 0,
@@ -410,6 +437,15 @@
       "max_abs_error": 0.0,
       "max_rel_error": 0.0,
       "operation": "resample_inferred",
+      "success_cases": 2
+    },
+    {
+      "error_cases": 2,
+      "export": "residual_diagnostics_series",
+      "float_comparisons": 24,
+      "max_abs_error": 2.6645352591003757e-15,
+      "max_rel_error": 3.3055564753424787e-15,
+      "operation": "residual_diagnostics",
       "success_cases": 2
     },
     {

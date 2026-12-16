@@ -50,12 +50,18 @@ from sklearn.feature_selection import (
     mutual_info_regression,
 )
 from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
-from statsmodels.tools.sm_exceptions import ConvergenceWarning, InterpolationWarning
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.tools.sm_exceptions import (
+    ConvergenceWarning,
+    EstimationWarning,
+    InterpolationWarning,
+)
 from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
 from statsmodels.tsa.ar_model import AutoReg
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose
+from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.stattools import acf as sm_acf
 from statsmodels.tsa.stattools import adfuller
 from statsmodels.tsa.stattools import kpss as sm_kpss
@@ -147,6 +153,9 @@ FORECAST_OPERATIONS = {
     "forecast_holt_options",
     "forecast_holt_winters_options",
     "forecast_ar_options",
+    "forecast_arima",
+    "forecast_ar_exog",
+    "forecast_ar_direct",
 }
 
 
@@ -749,6 +758,43 @@ def test_air_and_co2_fixtures_cover_every_forecast_option():
         if case["operation"].endswith("_options") and "expected" in case
     }
     assert {"AIC", "BIC"} <= criteria
+
+
+def test_air_and_co2_fixtures_cover_arima_family():
+    # §10.13 coverage: airline-form SARIMA with prediction
+    # intervals, ARIMA with exog, AR-with-exog, direct multi-step
+    # AR, residual diagnostics, and (CO2) an AIC search case.
+    for fixture_id in ["air_passengers", "mauna_loa_co2"]:
+        fixture = load_fixture(fixture_id)
+        cases = fixture["cases"]
+        assert any(
+            case["operation"] == "forecast_arima"
+            and case.get("alpha", 0) > 0
+            and case["d"] == 1
+            and case.get("big_q", 0) == 1
+            and "lower" in case["expected"]
+            for case in cases
+        ), f"{fixture_id}: missing intervalled airline ARIMA case"
+        assert any(
+            case["operation"] == "forecast_arima" and case.get("n_exog", 0) > 0
+            for case in cases
+        ), f"{fixture_id}: missing ARIMA exog case"
+        assert any(
+            case["operation"] == "forecast_ar_exog" and case.get("n_exog", 0) > 0
+            for case in cases
+        ), f"{fixture_id}: missing AR exog case"
+        assert any(case["operation"] == "forecast_ar_direct" for case in cases), (
+            f"{fixture_id}: missing direct AR case"
+        )
+        assert any(
+            case["operation"] == "residual_diagnostics" and case["expected"]["df"] > 0
+            for case in cases
+        ), f"{fixture_id}: missing residual diagnostics case"
+    co2 = load_fixture("mauna_loa_co2")
+    assert any(
+        case["operation"] == "forecast_arima" and case.get("criterion") == "AIC"
+        for case in co2["cases"]
+    ), "mauna_loa_co2: missing ARIMA search case"
 
 
 def _pandas_count_rolling(values, kind, window, min_periods, reducer):
@@ -1653,6 +1699,25 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert grid.tolist() == case["expected_grid_ms"], context
         result = reference_kind_values(case["kind"], observed_ts, observed_values, grid)
         assert_close_list(result, case["expected"], context)
+    elif operation == "residual_diagnostics":
+        # §10.13: ACF (adjusted=False) + Ljung-Box via statsmodels
+        # on the recorded residuals; df = max_lag - model_df.
+        residuals = np.asarray(case["residuals"], dtype=float)
+        expected = case["expected"]
+        assert_close_list(
+            sm_acf(residuals, nlags=case["max_lag"], fft=False)[1:],
+            expected["acf"],
+            context,
+        )
+        lb = acorr_ljungbox(
+            residuals,
+            lags=[case["max_lag"]],
+            model_df=case["model_df"],
+            return_df=True,
+        )
+        assert_close(float(lb.iloc[0, 0]), expected["lb_stat"], context)
+        assert_close(float(lb.iloc[0, 1]), expected["lb_pvalue"], context)
+        assert case["max_lag"] - case["model_df"] == expected["df"], context
     elif operation.startswith("forecast_"):
         # Strict temporal split: every fit below sees the training
         # slice only; the held-out slice is used solely to recompute
@@ -1875,6 +1940,240 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             )
             assert_metrics_close(
                 metric_dict(test, naive_forecasts),
+                case["test_metrics"],
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+        elif operation == "forecast_arima":
+            # §10.13 ARIMA/SARIMA: statsmodels SARIMAX MLE
+            # recomputation (trend constant exactly when nothing is
+            # differenced; arima_exog reshaped from the flat case fields;
+            # fitted window = differencing lag + max expanded
+            # degree). Search cases recompute the MLE grid winner
+            # over the same candidate grid. The Rust CSS estimator
+            # is checked against these values with the per-case
+            # tolerances recorded in the fixture.
+            p0, d0, q0 = case["p"], case["d"], case["q"]
+            big_p0 = case.get("big_p", 0)
+            big_d0 = case.get("big_d", 0)
+            big_q0 = case.get("big_q", 0)
+            period0 = case.get("seasonal_period", 0)
+            n_exog = case.get("n_exog", 0)
+            arima_exog = (
+                np.asarray(case["exog"], dtype=float).reshape(len(train), n_exog)
+                if n_exog
+                else None
+            )
+            arima_future_exog = (
+                np.asarray(case["future_exog"], dtype=float).reshape(horizon, n_exog)
+                if n_exog
+                else None
+            )
+            trend0 = "c" if d0 == 0 and big_d0 == 0 else "n"
+            criterion = case.get("criterion", "")
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    category=ConvergenceWarning,
+                    message="Maximum Likelihood optimization failed to converge.*",
+                )
+                warnings.filterwarnings(
+                    "ignore",
+                    category=EstimationWarning,
+                    message="Non-.* starting .* parameters found.*",
+                )
+                if criterion in ("AIC", "BIC"):
+                    cap = min(case.get("max_order", 0), 10)
+                    big_cap = 1 if period0 >= 2 else 0
+                    arima_best = None
+                    for cand_p in range(cap + 1):
+                        for cand_q in range(cap + 1):
+                            for cand_bp in range(big_cap + 1):
+                                for cand_bq in range(big_cap + 1):
+                                    cand_fit = SARIMAX(
+                                        train,
+                                        order=(cand_p, d0, cand_q),
+                                        seasonal_order=(
+                                            cand_bp,
+                                            big_d0,
+                                            cand_bq,
+                                            period0,
+                                        ),
+                                        exog=arima_exog,
+                                        trend=trend0,
+                                    ).fit(disp=False)
+                                    cand_score = float(
+                                        cand_fit.aic
+                                        if criterion == "AIC"
+                                        else cand_fit.bic
+                                    )
+                                    if arima_best is None or cand_score < arima_best[0]:
+                                        arima_best = (
+                                            cand_score,
+                                            cand_p,
+                                            cand_q,
+                                            cand_bp,
+                                            cand_bq,
+                                            cand_fit,
+                                        )
+                    assert arima_best is not None, context
+                    _score, sel_p, sel_q, sel_bp, sel_bq, fit = arima_best
+                else:
+                    sel_p, sel_q, sel_bp, sel_bq = p0, q0, big_p0, big_q0
+                    fit = SARIMAX(
+                        train,
+                        order=(p0, d0, q0),
+                        seasonal_order=(big_p0, big_d0, big_q0, period0),
+                        exog=arima_exog,
+                        trend=trend0,
+                    ).fit(disp=False)
+                arima_forecasts = np.asarray(
+                    fit.forecast(steps=horizon, exog=arima_future_exog),
+                    dtype=float,
+                )
+                fitted = np.asarray(fit.fittedvalues, dtype=float)
+            fitted_start = (
+                d0
+                + big_d0 * period0
+                + max(sel_p + sel_bp * period0, sel_q + sel_bq * period0)
+            )
+            assert (sel_p, sel_q, sel_bp, sel_bq) == (
+                expected["selected_p"],
+                expected["selected_q"],
+                expected["selected_P"],
+                expected["selected_Q"],
+            ), f"{context}: selected orders differ from fixture"
+            assert_close_list_tol(
+                arima_forecasts,
+                expected["forecasts"],
+                context,
+                STATSMODELS_TOLERANCE,
+            )
+            assert_metrics_close(
+                metric_dict(train[fitted_start:], fitted[fitted_start:]),
+                expected,
+                context,
+                STATSMODELS_TOLERANCE,
+            )
+            assert_metrics_close(
+                metric_dict(test, arima_forecasts),
+                case["test_metrics"],
+                context,
+                STATSMODELS_TOLERANCE,
+            )
+            assert_close_tol(
+                float(fit.aic), expected["aic"], context, STATSMODELS_TOLERANCE
+            )
+            assert_close_tol(
+                float(fit.bic), expected["bic"], context, STATSMODELS_TOLERANCE
+            )
+            alpha = case.get("alpha", 0.0)
+            if alpha and alpha > 0:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        category=ConvergenceWarning,
+                        message="Maximum Likelihood optimization failed to converge.*",
+                    )
+                    warnings.filterwarnings(
+                        "ignore",
+                        category=EstimationWarning,
+                        message="Non-.* starting .* parameters found.*",
+                    )
+                    ci = np.asarray(
+                        fit.get_forecast(
+                            steps=horizon, exog=arima_future_exog
+                        ).conf_int(alpha=alpha),
+                        dtype=float,
+                    )
+                assert_close_list_tol(
+                    ci[:, 0], expected["lower"], context, STATSMODELS_TOLERANCE
+                )
+                assert_close_list_tol(
+                    ci[:, 1], expected["upper"], context, STATSMODELS_TOLERANCE
+                )
+        elif operation == "forecast_ar_exog":
+            # §10.13 AR with ar_exog_mat: AutoReg conditional OLS (exact).
+            order = case["order"]
+            n_exog = case.get("n_exog", 0)
+            ar_exog_mat = (
+                np.asarray(case["exog"], dtype=float).reshape(len(train), n_exog)
+                if n_exog
+                else None
+            )
+            ar_future_exog = (
+                np.asarray(case["future_exog"], dtype=float).reshape(horizon, n_exog)
+                if n_exog
+                else None
+            )
+            autoreg = AutoReg(train, lags=order, exog=ar_exog_mat, trend="c").fit()
+            fitted = np.asarray(autoreg.fittedvalues, dtype=float)
+            exog_forecasts = np.asarray(
+                autoreg.forecast(horizon, exog=ar_future_exog), dtype=float
+            )
+            assert_close_list(exog_forecasts, expected["forecasts"], context)
+            assert_metrics_close(
+                metric_dict(train[order:], fitted),
+                expected,
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+            assert_metrics_close(
+                metric_dict(test, exog_forecasts),
+                case["test_metrics"],
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+        elif operation == "forecast_ar_direct":
+            # §10.13 direct multi-step AR: independent NumPy OLS
+            # recomputation of the documented per-step design.
+            order = case["order"]
+            n_exog = case.get("n_exog", 0)
+            direct_exog = (
+                np.asarray(case["exog"], dtype=float).reshape(len(train), n_exog)
+                if n_exog
+                else None
+            )
+            direct_future_exog = (
+                np.asarray(case["future_exog"], dtype=float).reshape(horizon, n_exog)
+                if n_exog
+                else None
+            )
+            n_train = len(train)
+            direct_forecasts = []
+            fitted_one = None
+            for h in range(1, horizon + 1):
+                start_t = h + order - 1
+                rows = []
+                targets = []
+                for t in range(start_t, n_train):
+                    row = [1.0] + [float(train[t - h - j]) for j in range(order)]
+                    if direct_exog is not None:
+                        row += [float(v) for v in direct_exog[t]]
+                    rows.append(row)
+                    targets.append(float(train[t]))
+                design = np.asarray(rows, dtype=float)
+                beta, *_ = np.linalg.lstsq(
+                    design, np.asarray(targets, dtype=float), rcond=None
+                )
+                if h == 1:
+                    fitted_one = design @ beta
+                row = [1.0] + [float(train[n_train - 1 - j]) for j in range(order)]
+                if direct_future_exog is not None:
+                    row += [float(v) for v in direct_future_exog[h - 1]]
+                direct_forecasts.append(
+                    float(np.dot(beta, np.asarray(row, dtype=float)))
+                )
+            assert fitted_one is not None, context
+            assert_close_list(direct_forecasts, expected["forecasts"], context)
+            assert_metrics_close(
+                metric_dict(train[order:], fitted_one),
+                expected,
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+            assert_metrics_close(
+                metric_dict(test, np.asarray(direct_forecasts, dtype=float)),
                 case["test_metrics"],
                 context,
                 RECOMPUTE_TOLERANCE,
@@ -2233,6 +2532,19 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
             f"{context}: not a search case"
         )
         assert case.get("max_order", 0) == 0, f"{context}: max_order is within domain"
+    elif case["operation"] == "forecast_arima":
+        # Future exog must carry exactly horizon x n_exog entries
+        # (training exog is well-formed, so the future shape alone
+        # is the documented error).
+        assert len(case.get("exog", [])) == case["train_n"] * case["n_exog"], context
+        assert len(case.get("future_exog", [])) != case["horizon"] * case["n_exog"], (
+            f"{context}: future exog shape is within domain"
+        )
+    elif case["operation"] == "residual_diagnostics":
+        # Ljung-Box df = max_lag - model_df must be positive.
+        assert case["model_df"] >= case["max_lag"], (
+            f"{context}: model_df leaves positive df"
+        )
     elif case["operation"] == "forecast_holt_winters_options":
         candidates = case.get("period_candidates", [])
         assert len(candidates) != len(set(candidates)), (
@@ -2520,6 +2832,7 @@ def test_harness_warning_policy_is_scoped_and_pytest_surfaces_warnings():
                 category = keywords["category"]
                 assert isinstance(category, ast.Name) and category.id in (
                     "ConvergenceWarning",
+                    "EstimationWarning",
                     "InterpolationWarning",
                     "FutureWarning",
                 ), f"{path.name}: warning suppression for an unscoped category"
@@ -2567,6 +2880,7 @@ def test_harness_warning_policy_is_scoped_and_pytest_surfaces_warnings():
         assert filter_action == "ignore" and filter_message, entry
         assert filter_category in (
             "statsmodels.tools.sm_exceptions.ConvergenceWarning",
+            "statsmodels.tools.sm_exceptions.EstimationWarning",
             "statsmodels.tools.sm_exceptions.InterpolationWarning",
             "FutureWarning",
         ), entry

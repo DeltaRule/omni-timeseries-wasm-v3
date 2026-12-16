@@ -1,4 +1,5 @@
 use super::*;
+use crate::arima::*;
 use crate::calendar::*;
 use crate::error::*;
 use crate::features::*;
@@ -8341,4 +8342,896 @@ fn dominant_windowed_phase_is_in_documented_half_open_range() {
         "{windowed:?}"
     );
     assert_eq!(windowed[4], core::f64::consts::PI);
+}
+
+/// Deterministic innovations shared by the §10.13 constructed-series
+/// tests (exact small integers scaled by 0.3 in f64).
+fn arima_test_innovations(n: usize) -> Vec<f64> {
+    (0..n)
+        .map(|i| (((i * 37) % 11) as f64 - 5.0) * 0.3)
+        .collect()
+}
+
+#[test]
+fn arima_css_forecast_matches_statsmodels_on_constructed_arma() {
+    // y_t = 1 + 0.6 y_{t-1} + e_t + 0.4 e_{t-1} (n=60); statsmodels
+    // SARIMAX(1,0,1, trend="c") forecasts [1.9526, 2.2180, 2.4069]
+    // (see harness). CSS is a documented deviation from the MLE, so
+    // the unit tolerance is loose (this short constructed series'
+    // CSS optimum sits apart from the MLE optimum) while the
+    // golden airline cases carry the per-case tolerance table
+    // (§10.13).
+    let n = 60;
+    let innovations = arima_test_innovations(n);
+    let mut values = vec![0.0_f64; n];
+    values[0] = 10.0 + innovations[0];
+    for t in 1..n {
+        values[t] = 1.0 + 0.6 * values[t - 1] + innovations[t] + 0.4 * innovations[t - 1];
+    }
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    let flat = compute_arima_forecast(
+        &timestamps,
+        &values,
+        1,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        3,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.0,
+    )
+    .unwrap();
+    // [forecasts(3), mae, rmse, mape, aic, bic, p, q, P, Q]
+    assert_eq!(flat.len(), 12);
+    assert_close_slice(
+        &flat[..3],
+        &[1.952_622_55, 2.218_017_85, 2.406_863_66],
+        0.25,
+        "arma11 css forecasts vs sarimax",
+    );
+    assert_eq!(&flat[8..], &[1.0, 1.0, 0.0, 0.0]);
+}
+
+#[test]
+fn arima_seasonal_css_forecasts_are_finite_and_integrated() {
+    // Trend + annual sine + deterministic noise (n=72): the
+    // airline-form (0,1,1)(0,1,1,12) integration must stay on the
+    // seasonal pattern's scale for a full year ahead.
+    let n = 72;
+    let values: Vec<f64> = (0..n)
+        .map(|t| {
+            50.0 + 0.3 * t as f64
+                + 10.0 * (2.0 * core::f64::consts::PI * t as f64 / 12.0).sin()
+                + (((t * 29) % 7) as f64 - 3.0) * 0.4
+        })
+        .collect();
+    let timestamps: Vec<i64> = (0..72).map(|i| i * 1_000).collect();
+    let flat = compute_arima_forecast(
+        &timestamps,
+        &values,
+        0,
+        1,
+        1,
+        0,
+        1,
+        1,
+        12,
+        12,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.05,
+    )
+    .unwrap();
+    // [fc(12), lower(12), upper(12), metrics(3), aic, bic, orders(4)]
+    assert_eq!(flat.len(), 45);
+    for step in 0..12 {
+        let forecast = flat[step];
+        assert!(forecast.is_finite());
+        assert!(
+            (40.0..110.0).contains(&forecast),
+            "seasonal forecast {forecast} off pattern"
+        );
+        assert!(flat[12 + step] < forecast && forecast < flat[24 + step]);
+    }
+    assert_eq!(&flat[41..], &[0.0, 1.0, 0.0, 1.0]);
+}
+
+#[test]
+fn ar_exog_forecast_matches_autoreg_ols() {
+    // AutoReg(lags=2, exog=x, trend="c") reference forecasts
+    // [16.14147537, 19.25908166, 18.29115042] (harness).
+    let values = [
+        3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0, 12.0, 15.0, 14.0, 17.0,
+    ];
+    let exog = [
+        0.5, -1.0, 2.0, 0.0, 1.0, -0.5, 1.5, 0.25, -2.0, 1.0, 0.75, -1.25, 2.5, 0.1,
+    ];
+    let future_exog = [0.3, -0.7, 1.2];
+    let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
+    let flat =
+        compute_ar_exog_forecast(&timestamps, &values, 2, 3, &exog, 1, &future_exog, 0.0).unwrap();
+    assert_eq!(flat.len(), 6);
+    assert_close_slice(
+        &flat[..3],
+        &[16.141_475_37, 19.259_081_66, 18.291_150_42],
+        1e-9,
+        "ar exog forecasts",
+    );
+    // Without exog the export reproduces the legacy AR fit exactly.
+    let legacy = compute_ar_forecast(&timestamps, &values, 2, 3).unwrap();
+    let plain_flat =
+        compute_ar_exog_forecast(&timestamps, &values, 2, 3, &[], 0, &[], 0.0).unwrap();
+    assert_eq!(&plain_flat[..3], &legacy.forecasts[..]);
+}
+
+#[test]
+fn ar_direct_forecast_matches_direct_ols_and_differs_from_recursive() {
+    // NumPy direct-OLS recomputation (harness): per-step models
+    // y_t ~ [1, y_{t-h}, y_{t-h-1}] (and the exog variant with x_t).
+    let values = [
+        3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0, 12.0, 15.0, 14.0, 17.0,
+    ];
+    let exog = [
+        0.5, -1.0, 2.0, 0.0, 1.0, -0.5, 1.5, 0.25, -2.0, 1.0, 0.75, -1.25, 2.5, 0.1,
+    ];
+    let future_exog = [0.3, -0.7, 1.2];
+    let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
+    let plain = compute_ar_direct_forecast(&timestamps, &values, 2, 3, &[], 0, &[], 0.0).unwrap();
+    assert_close_slice(
+        &plain[..3],
+        &[16.107_302_533_532_042, 19.0, 18.226_415_094_339_615],
+        1e-9,
+        "direct forecasts",
+    );
+    let with_exog =
+        compute_ar_direct_forecast(&timestamps, &values, 2, 3, &exog, 1, &future_exog, 0.0)
+            .unwrap();
+    assert_close_slice(
+        &with_exog[..3],
+        &[16.141_475_366_975_158, 19.0, 18.221_618_378_441_644],
+        1e-9,
+        "direct exog forecasts",
+    );
+    // The direct h=1 model is the recursive AR OLS exactly.
+    let legacy = compute_ar_forecast(&timestamps, &values, 2, 1).unwrap();
+    assert_close(
+        plain[0],
+        legacy.forecasts[0],
+        1e-12,
+        "direct h=1 equals recursive",
+    );
+}
+
+#[test]
+fn arima_prediction_intervals_are_ordered_and_widen() {
+    let values = [
+        3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0, 12.0, 15.0, 14.0, 17.0,
+    ];
+    let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
+    let flat = compute_ar_exog_forecast(&timestamps, &values, 2, 3, &[], 0, &[], 0.05).unwrap();
+    // [fc(3), lower(3), upper(3), metrics(3)]
+    assert_eq!(flat.len(), 12);
+    let mut previous_half = 0.0_f64;
+    for step in 0..3 {
+        assert!(flat[3 + step] < flat[step] && flat[step] < flat[6 + step]);
+        let half = (flat[6 + step] - flat[3 + step]) / 2.0;
+        assert!(half >= previous_half - 1e-12, "psi widths must not shrink");
+        previous_half = half;
+    }
+    // alpha = 0 is the no-intervals sentinel (legacy layout).
+    let plain = compute_ar_exog_forecast(&timestamps, &values, 2, 3, &[], 0, &[], 0.0).unwrap();
+    assert_eq!(plain.len(), 6);
+}
+
+#[test]
+fn arima_search_winner_equals_explicit_fit_at_selected_orders() {
+    // Constructed AR(2) + small noise; the AIC search over
+    // p, q <= 2 must return exactly the explicit fit at the
+    // selected orders (retained winner, §10.12 precedent).
+    let n = 60;
+    let innovations = arima_test_innovations(n);
+    let mut values = vec![0.0_f64; n];
+    values[0] = 2.0;
+    values[1] = 3.0;
+    for t in 2..n {
+        values[t] = 1.0 + 0.5 * values[t - 1] - 0.25 * values[t - 2] + 0.1 * innovations[t];
+    }
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    let searched = compute_arima_forecast(
+        &timestamps,
+        &values,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        3,
+        "AIC",
+        2,
+        &[],
+        &[],
+        0,
+        0.0,
+    )
+    .unwrap();
+    let selected = &searched[searched.len() - 4..];
+    assert!(selected[0] <= 2.0 && selected[1] <= 2.0);
+    assert_eq!(&selected[2..], &[0.0, 0.0]);
+    let explicit = compute_arima_forecast(
+        &timestamps,
+        &values,
+        selected[0] as u32,
+        0,
+        selected[1] as u32,
+        0,
+        0,
+        0,
+        0,
+        3,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(searched, explicit);
+}
+
+#[test]
+fn residual_diagnostics_matches_statsmodels_ljungbox() {
+    // statsmodels acf(adjusted=False) + acorr_ljungbox(lags=5,
+    // model_df=2): rho = [-0.5388428, 0.17689656, -0.13344761,
+    // 0.01240537, 0.10206613], Q = 8.259588, p = 0.040941 (df=3).
+    let residuals = [
+        1.0, -2.0, 0.5, 3.0, -1.0, 2.0, -0.5, 0.0, 1.5, -2.5, 0.75, -0.25, 2.25, -1.75, 0.3, -0.8,
+        1.2, -0.4, 0.9, -1.1,
+    ];
+    let timestamps: Vec<i64> = (0..20).map(|i| i * 1_000).collect();
+    let out = compute_residual_diagnostics(&timestamps, &residuals, 5, 2).unwrap();
+    assert_eq!(out.len(), 8);
+    assert_close_slice(
+        &out[..5],
+        &[
+            -0.538_842_8,
+            0.176_896_56,
+            -0.133_447_61,
+            0.012_405_37,
+            0.102_066_13,
+        ],
+        1e-6,
+        "residual acf",
+    );
+    assert_close(out[5], 8.259_588, 1e-5, "ljung-box Q");
+    assert_close(out[6], 0.040_941, 1e-5, "ljung-box p");
+    assert_eq!(out[7], 3.0);
+}
+
+#[test]
+fn gamma_q_matches_chi_square_survival_values() {
+    // Q(1, x) = exp(-x); chi-square df=10 upper 5% point is
+    // 18.307038053677146, so Q(5, 9.153519026838573) = 0.05.
+    assert_close(gamma_q(1.0, 2.0), (-2.0_f64).exp(), 1e-12, "gamma_q(1,2)");
+    assert_close(
+        gamma_q(5.0, 9.153_519_026_838_573),
+        0.05,
+        1e-9,
+        "chi2 df10 sf",
+    );
+    // Large-a Stirling path (SciPy gammaincc(10, 15) / chi2 df=20 sf at 30).
+    assert_close(
+        gamma_q(10.0, 15.0),
+        0.069_853_660_699_409_86,
+        1e-12,
+        "gamma_q(10,15)",
+    );
+    assert_close(
+        gamma_q(0.5, 0.7),
+        gamma_q_half(0.7),
+        1e-12,
+        "gamma_q half series",
+    );
+    assert_close(
+        gamma_q(0.5, 1.7),
+        gamma_q_half(1.7),
+        1e-12,
+        "gamma_q half cf",
+    );
+    assert_eq!(gamma_q(3.0, 0.0), 1.0);
+}
+
+#[test]
+fn arima_family_rejects_invalid_specs_exog_and_intervals() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    // Seasonal term with s = 1.
+    assert_eq!(
+        compute_arima_forecast(
+            &timestamps,
+            &values,
+            0,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            2,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0
+        ),
+        Err(SeriesError::InvalidSeasonalArimaPeriod { period: 1 })
+    );
+    // Differencing that consumes the whole series.
+    assert_eq!(
+        compute_arima_forecast(
+            &timestamps,
+            &values,
+            0,
+            10,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0
+        ),
+        Err(SeriesError::InvalidDifferencingOrder {
+            d: 10,
+            seasonal_d: 0
+        })
+    );
+    // Training exog shape, then future-exog shape.
+    assert_eq!(
+        compute_arima_forecast(
+            &timestamps,
+            &values,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &[0.0; 5],
+            &[],
+            1,
+            0.0
+        ),
+        Err(SeriesError::InvalidExogShape {
+            entries: 5,
+            observations: 10,
+            n_exog: 1
+        })
+    );
+    assert_eq!(
+        compute_arima_forecast(
+            &timestamps,
+            &values,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &[0.0; 10],
+            &[0.0],
+            1,
+            0.0
+        ),
+        Err(SeriesError::InvalidFutureExogShape {
+            entries: 1,
+            horizon: 2,
+            n_exog: 1
+        })
+    );
+    // Non-finite exog entries (training and future), flat index reported.
+    let mut bad_exog = vec![0.0_f64; 10];
+    bad_exog[3] = f64::NAN;
+    assert_eq!(
+        compute_arima_forecast(
+            &timestamps,
+            &values,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &bad_exog,
+            &[0.0, 0.0],
+            1,
+            0.0
+        ),
+        Err(SeriesError::NonFiniteValue { index: 3 })
+    );
+    assert_eq!(
+        compute_arima_forecast(
+            &timestamps,
+            &values,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &[0.0; 10],
+            &[0.0, f64::INFINITY],
+            1,
+            0.0
+        ),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+    // Alpha and criterion parsing.
+    assert_eq!(
+        compute_arima_forecast(
+            &timestamps,
+            &values,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            1.5
+        ),
+        Err(SeriesError::InvalidConfintAlpha { alpha: 1.5 })
+    );
+    assert_eq!(
+        compute_arima_forecast(
+            &timestamps,
+            &values,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "aic",
+            0,
+            &[],
+            &[],
+            0,
+            0.0
+        ),
+        Err(SeriesError::UnknownForecastCriterion("aic".to_owned()))
+    );
+    // A perfect white-noise fit has zero CSS variance: an error,
+    // never a -inf AIC or a NaN interval.
+    assert_eq!(
+        compute_arima_forecast(
+            &timestamps,
+            &values.iter().map(|_| 5.0).collect::<Vec<_>>(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0
+        ),
+        Err(SeriesError::ZeroResidualVariance)
+    );
+    // Direct AR horizon consuming all rows.
+    assert_eq!(
+        compute_ar_direct_forecast(&timestamps, &values, 2, 8, &[], 0, &[], 0.0),
+        Err(SeriesError::InsufficientObservations {
+            observations: 1,
+            parameters: 3
+        })
+    );
+    assert_eq!(
+        compute_ar_exog_forecast(&timestamps, &values, 0, 2, &[], 0, &[], 0.0),
+        Err(SeriesError::InvalidOrder { order: 0 })
+    );
+    // Diagnostics domains.
+    assert_eq!(
+        compute_residual_diagnostics(&timestamps, &values, 0, 0),
+        Err(SeriesError::InvalidLag { lag: 0 })
+    );
+    assert_eq!(
+        compute_residual_diagnostics(&timestamps, &values, 5, 5),
+        Err(SeriesError::InvalidModelDf {
+            max_lag: 5,
+            model_df: 5
+        })
+    );
+    assert_eq!(
+        compute_residual_diagnostics(&timestamps, &values, 10, 0),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 10,
+            max_allowed: 9
+        })
+    );
+    let constant: Vec<f64> = vec![1.0; 10];
+    assert_eq!(
+        compute_residual_diagnostics(&timestamps, &constant, 2, 0),
+        Err(SeriesError::ZeroVariance)
+    );
+    // Diagnostics pair-visit budget: 7000 * 6000 > 40,000,000.
+    let big_ts: Vec<i64> = (0..7_000).map(|i| i * 1_000).collect();
+    let big_residuals: Vec<f64> = (0..7_000).map(|i| (i % 5) as f64 - 2.0).collect();
+    assert_eq!(
+        compute_residual_diagnostics(&big_ts, &big_residuals, 6_000, 0),
+        Err(SeriesError::TooMuchWork {
+            operation: "residual_diagnostics_series",
+            work: 42_000_000,
+            limit: MAX_AUTOCORRELATION_PAIR_VISITS,
+        })
+    );
+}
+
+#[test]
+fn arima_family_error_and_interval_branches() {
+    let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
+    let values = [
+        3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0, 12.0, 15.0, 14.0, 17.0,
+    ];
+    let exog = [
+        0.5, -1.0, 2.0, 0.0, 1.0, -0.5, 1.5, 0.25, -2.0, 1.0, 0.75, -1.25, 2.5, 0.1,
+    ];
+    // Direct AR with exog and intervals (per-step residual sds).
+    let direct = compute_ar_direct_forecast(
+        &timestamps,
+        &values,
+        2,
+        3,
+        &exog,
+        1,
+        &[0.3, -0.7, 1.2],
+        0.05,
+    )
+    .unwrap();
+    assert_eq!(direct.len(), 3 + 6 + 3);
+    for step in 0..3 {
+        assert!(direct[3 + step] < direct[step] && direct[step] < direct[6 + step]);
+    }
+    // AR-exog domains: order at/over n, and rows <= parameters.
+    assert_eq!(
+        compute_ar_exog_forecast(&timestamps, &values, 14, 1, &[], 0, &[], 0.0),
+        Err(SeriesError::InsufficientObservations {
+            observations: 0,
+            parameters: 15,
+        })
+    );
+    let ts10: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let vs10: Vec<f64> = (1..=10).map(f64::from).collect();
+    assert_eq!(
+        compute_ar_exog_forecast(&ts10, &vs10, 5, 1, &[], 0, &[], 0.0),
+        Err(SeriesError::InsufficientObservations {
+            observations: 5,
+            parameters: 6,
+        })
+    );
+    // Scored-window domain for an explicit ARMA(2,2) on n=6.
+    let ts6: Vec<i64> = (0..6).map(|i| i * 1_000).collect();
+    assert_eq!(
+        compute_arima_forecast(
+            &ts6,
+            &[1.0, 3.0, 2.0, 5.0, 4.0, 6.0],
+            2,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            1,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0
+        ),
+        Err(SeriesError::InsufficientObservations {
+            observations: 4,
+            parameters: 5,
+        })
+    );
+    // Degree past the series length (u64-domain path).
+    assert_eq!(
+        compute_arima_forecast(
+            &ts10,
+            &vs10,
+            100,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0
+        ),
+        Err(SeriesError::InsufficientObservations {
+            observations: 0,
+            parameters: 100,
+        })
+    );
+    // Search with no feasible candidate (exog parameters alone
+    // exhaust the scored window) and with the common window past
+    // the differenced length.
+    let ts8: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let vs8: Vec<f64> = (1..=8).map(f64::from).collect();
+    assert_eq!(
+        compute_arima_forecast(
+            &ts8, &vs8, 0, 0, 0, 0, 0, 0, 0, 1, "AIC", 1, &[0.0; 56], &[0.0; 7], 7, 0.0
+        ),
+        Err(SeriesError::InsufficientObservations {
+            observations: 7,
+            parameters: 8,
+        })
+    );
+    let ts30: Vec<i64> = (0..30).map(|i| i * 1_000).collect();
+    let vs30: Vec<f64> = (1..=30).map(f64::from).collect();
+    assert_eq!(
+        compute_arima_forecast(
+            &ts30,
+            &vs30,
+            0,
+            1,
+            0,
+            0,
+            1,
+            0,
+            12,
+            1,
+            "AIC",
+            10,
+            &[],
+            &[],
+            0,
+            0.0
+        ),
+        Err(SeriesError::InsufficientObservations {
+            observations: 17,
+            parameters: 22,
+        })
+    );
+    // Design-entry caps precede any design allocation.
+    let big_ts: Vec<i64> = (0..2_200).map(|i| i * 1_000).collect();
+    let big_values: Vec<f64> = (1..=2_200).map(f64::from).collect();
+    assert_eq!(
+        compute_ar_exog_forecast(&big_ts, &big_values, 699, 1, &[], 0, &[], 0.0),
+        Err(SeriesError::DesignTooLarge {
+            entries: 1_050_700,
+            limit: MAX_DESIGN_ENTRIES,
+        })
+    );
+    assert_eq!(
+        compute_ar_direct_forecast(&big_ts, &big_values, 699, 1, &[], 0, &[], 0.0),
+        Err(SeriesError::DesignTooLarge {
+            entries: 1_050_700,
+            limit: MAX_DESIGN_ENTRIES,
+        })
+    );
+    // BIC search path (winner still equals its explicit fit).
+    let innovations = arima_test_innovations(60);
+    let mut ar2_values = vec![0.0_f64; 60];
+    ar2_values[0] = 2.0;
+    ar2_values[1] = 3.0;
+    for t in 2..60 {
+        ar2_values[t] =
+            1.0 + 0.5 * ar2_values[t - 1] - 0.25 * ar2_values[t - 2] + 0.1 * innovations[t];
+    }
+    let ts60: Vec<i64> = (0..60).map(|i| i * 1_000).collect();
+    let searched = compute_arima_forecast(
+        &ts60,
+        &ar2_values,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        "BIC",
+        2,
+        &[],
+        &[],
+        0,
+        0.0,
+    )
+    .unwrap();
+    let selected = &searched[searched.len() - 4..];
+    let explicit = compute_arima_forecast(
+        &ts60,
+        &ar2_values,
+        selected[0] as u32,
+        0,
+        selected[1] as u32,
+        0,
+        0,
+        0,
+        0,
+        2,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(searched, explicit);
+    // Explosive recursive forecasts overflow to the documented
+    // non-finite error (ARIMA fitted/forecast paths and AR-exog).
+    let growing: Vec<f64> = (0..20).map(|t| 8.0e306 * (t as f64 + 1.0)).collect();
+    let growing_ts: Vec<i64> = (0..20).map(|i| i * 1_000).collect();
+    assert_eq!(
+        compute_arima_forecast(
+            &growing_ts,
+            &growing,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            24,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0
+        ),
+        Err(SeriesError::NonFiniteResult)
+    );
+    assert_eq!(
+        compute_ar_exog_forecast(&growing_ts, &growing, 2, 24, &[], 0, &[], 0.0),
+        Err(SeriesError::NonFiniteResult)
+    );
+    // Direct intervals without exog (the empty-row branch).
+    let direct_plain =
+        compute_ar_direct_forecast(&timestamps, &values, 2, 2, &[], 0, &[], 0.05).unwrap();
+    assert_eq!(direct_plain.len(), 2 + 4 + 3);
+    // gamma_q out-of-domain guards.
+    assert!(gamma_q(2.0, -1.0).is_nan());
+    assert!(gamma_q(-1.0, 1.0).is_nan());
+    assert!(gamma_q(2.0, f64::INFINITY).is_nan());
+}
+
+#[test]
+fn arima_family_wrappers_ok_paths_run_natively() {
+    // The #[wasm_bindgen] wrappers' Ok paths are plain compute
+    // calls (the JsValue error path is WASM-only), so they run
+    // natively here; the WASM suite covers the error paths.
+    let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
+    let values = [
+        3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0, 12.0, 15.0, 14.0, 17.0,
+    ];
+    let exog = [
+        0.5, -1.0, 2.0, 0.0, 1.0, -0.5, 1.5, 0.25, -2.0, 1.0, 0.75, -1.25, 2.5, 0.1,
+    ];
+    let arima = arima_forecast_series(
+        &timestamps,
+        &values,
+        1,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        2,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.05,
+    )
+    .unwrap();
+    assert_eq!(arima.len(), 15);
+    let ar_exog =
+        ar_exog_forecast_series(&timestamps, &values, 2, 2, &exog, 1, &[0.3, -0.7], 0.0).unwrap();
+    assert_eq!(ar_exog.len(), 5);
+    let direct =
+        ar_direct_forecast_series(&timestamps, &values, 2, 2, &exog, 1, &[0.3, -0.7], 0.0).unwrap();
+    assert_eq!(direct.len(), 5);
+    let diagnostics = residual_diagnostics_series(&timestamps, &values, 5, 2).unwrap();
+    assert_eq!(diagnostics.len(), 8);
+}
+
+#[test]
+fn arima_error_codes_and_messages_are_stable() {
+    let cases = [
+        (
+            SeriesError::InvalidSeasonalArimaPeriod { period: 1 },
+            "INVALID_SEASONAL_ARIMA_PERIOD",
+        ),
+        (
+            SeriesError::InvalidDifferencingOrder {
+                d: 3,
+                seasonal_d: 1,
+            },
+            "INVALID_DIFFERENCING_ORDER",
+        ),
+        (
+            SeriesError::InvalidModelDf {
+                max_lag: 5,
+                model_df: 5,
+            },
+            "INVALID_MODEL_DF",
+        ),
+        (
+            SeriesError::InvalidFutureExogShape {
+                entries: 1,
+                horizon: 2,
+                n_exog: 1,
+            },
+            "INVALID_FUTURE_EXOG_SHAPE",
+        ),
+    ];
+    for (error, code) in cases {
+        assert!(
+            error.boundary_message().starts_with(&format!("[{code}] ")),
+            "{error:?} -> {}",
+            error.boundary_message()
+        );
+        assert!(!error.to_string().is_empty());
+    }
 }

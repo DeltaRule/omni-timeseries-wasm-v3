@@ -2620,6 +2620,10 @@ pub(crate) fn compute_holt_forecast_options(
     clippy::too_many_arguments,
     reason = "flat boundary options mirror the exported signature"
 )]
+#[allow(
+    clippy::too_many_lines,
+    reason = "single dispatch over the explicit-period and AIC/BIC-search paths; splitting would thread the shared pipeline state through helpers for no reuse"
+)]
 pub(crate) fn compute_holt_winters_forecast_options(
     timestamps_ms: &[i64],
     values: &[f64],

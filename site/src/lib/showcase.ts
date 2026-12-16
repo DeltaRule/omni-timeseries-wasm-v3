@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 63), each executed against the currently loaded cleaned series
+// (all 67), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -1141,6 +1141,74 @@ export const SHOWCASE: ShowcaseEntry[] = [
         slice.horizon,
       );
       return { summary: forecastSummary(flat) };
+    },
+  },
+  {
+    name: "arima_forecast_series",
+    family: "Forecasts",
+    blurb: "Airline-form ARIMA(0,1,1)(0,1,1) by conditional sum of squares on the train slice (AIC/BIC and selected orders appended).",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.arima_forecast_series(slice.trainTimestamps, vals, 0, 1, 1, 0, 1, 1, effectivePeriod(ctx), slice.horizon, "", 0, new Float64Array(0), new Float64Array(0), 0, 0),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: `${forecastSummary(flat)}; ARIMA period${periodNote(ctx)}` };
+    },
+  },
+  {
+    name: "ar_exog_forecast_series",
+    family: "Forecasts",
+    blurb: "Recursive AR(2) with a sine exogenous regressor (known future rows supplied) on the train slice.",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const n = slice.trainValues.length;
+      const exog = Float64Array.from({ length: n }, (_, i) => Math.sin(i / 5));
+      const futureExog = Float64Array.from({ length: slice.horizon }, (_, i) => Math.sin((n + i) / 5));
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.ar_exog_forecast_series(slice.trainTimestamps, vals, 2, slice.horizon, exog, 1, futureExog, 0),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: forecastSummary(flat) };
+    },
+  },
+  {
+    name: "ar_direct_forecast_series",
+    family: "Forecasts",
+    blurb: "Direct multi-step AR(2): one OLS model per forecast step (no recursive feeding) on the train slice.",
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.ar_direct_forecast_series(slice.trainTimestamps, vals, 2, slice.horizon, new Float64Array(0), 0, new Float64Array(0), 0),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: forecastSummary(flat) };
+    },
+  },
+  {
+    name: "residual_diagnostics_series",
+    family: "Forecasts",
+    blurb: "Ljung-Box portmanteau test (lags 1..10, model_df=2) on first-difference residuals of the loaded series.",
+    run: (ctx) => {
+      const residuals = Float64Array.from(
+        { length: Math.max(0, ctx.values.length - 1) },
+        (_, i) => ctx.values[i + 1] - ctx.values[i],
+      );
+      const out = ctx.wasm.residual_diagnostics_series(
+        ctx.timestamps.slice(1),
+        residuals,
+        10,
+        2,
+      );
+      const q = out[out.length - 3];
+      const pValue = out[out.length - 2];
+      const df = out[out.length - 1];
+      return {
+        summary: `Ljung-Box Q=${formatNumber(q)}, p=${formatNumber(pValue)} (df=${formatNumber(df)})`,
+      };
     },
   },
 

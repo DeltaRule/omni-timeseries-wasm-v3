@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 63 exports.
+//! never-panic / finite-or-error contract across all 67 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -47,6 +47,7 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use super::*;
+use crate::arima::*;
 use crate::calendar::*;
 use crate::error::*;
 use crate::features::*;
@@ -69,7 +70,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 61] = [
+const FALLIBLE_EXPORTS: [&str; 65] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -102,6 +103,10 @@ const FALLIBLE_EXPORTS: [&str; 61] = [
     "holt_forecast_options_series",
     "holt_winters_forecast_options_series",
     "ar_forecast_options_series",
+    "arima_forecast_series",
+    "ar_exog_forecast_series",
+    "ar_direct_forecast_series",
+    "residual_diagnostics_series",
     "infer_frequency_series",
     "has_regular_grid_series",
     "iso_timestamp_to_epoch_ms",
@@ -943,6 +948,62 @@ trait SweepApi {
         deseasonalise: bool,
         seasonal_period: u32,
     ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the boundary signature"
+    )]
+    fn arima_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        p: u32,
+        d: u32,
+        q: u32,
+        big_p: u32,
+        big_d: u32,
+        big_q: u32,
+        seasonal_period: u32,
+        horizon: u32,
+        criterion: &str,
+        max_order: u32,
+        exog: &[f64],
+        future_exog: &[f64],
+        n_exog: u32,
+        alpha: f64,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the boundary signature"
+    )]
+    fn ar_exog_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+        exog: &[f64],
+        n_exog: u32,
+        future_exog: &[f64],
+        alpha: f64,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the boundary signature"
+    )]
+    fn ar_direct_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+        exog: &[f64],
+        n_exog: u32,
+        future_exog: &[f64],
+        alpha: f64,
+    ) -> Result<Vec<f64>, String>;
+    fn residual_diagnostics_series(
+        timestamps_ms: &[i64],
+        residuals: &[f64],
+        max_lag: u32,
+        model_df: u32,
+    ) -> Result<Vec<f64>, String>;
     fn infer_frequency_series(timestamps_ms: &[i64], zone: &str) -> Result<String, String>;
     fn has_regular_grid_series(timestamps_ms: &[i64], zone: &str) -> Result<bool, String>;
     fn iso_timestamp_to_epoch_ms(text: &str) -> Result<i64, String>;
@@ -1621,6 +1682,113 @@ impl SweepApi for NativeSweep {
         )
         .map(|result| result.into_flat())
         .map_err(|error| error.boundary_message())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn arima_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        p: u32,
+        d: u32,
+        q: u32,
+        big_p: u32,
+        big_d: u32,
+        big_q: u32,
+        seasonal_period: u32,
+        horizon: u32,
+        criterion: &str,
+        max_order: u32,
+        exog: &[f64],
+        future_exog: &[f64],
+        n_exog: u32,
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        compute_arima_forecast(
+            timestamps_ms,
+            values,
+            p,
+            d,
+            q,
+            big_p,
+            big_d,
+            big_q,
+            seasonal_period,
+            horizon,
+            criterion,
+            max_order,
+            exog,
+            future_exog,
+            n_exog,
+            alpha,
+        )
+        .map_err(|error| error.boundary_message())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn ar_exog_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+        exog: &[f64],
+        n_exog: u32,
+        future_exog: &[f64],
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        compute_ar_exog_forecast(
+            timestamps_ms,
+            values,
+            order,
+            horizon,
+            exog,
+            n_exog,
+            future_exog,
+            alpha,
+        )
+        .map_err(|error| error.boundary_message())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn ar_direct_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+        exog: &[f64],
+        n_exog: u32,
+        future_exog: &[f64],
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        compute_ar_direct_forecast(
+            timestamps_ms,
+            values,
+            order,
+            horizon,
+            exog,
+            n_exog,
+            future_exog,
+            alpha,
+        )
+        .map_err(|error| error.boundary_message())
+    }
+
+    fn residual_diagnostics_series(
+        timestamps_ms: &[i64],
+        residuals: &[f64],
+        max_lag: u32,
+        model_df: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_residual_diagnostics(timestamps_ms, residuals, max_lag, model_df)
+            .map_err(|error| error.boundary_message())
     }
 
     fn infer_frequency_series(timestamps_ms: &[i64], zone: &str) -> Result<String, String> {
@@ -2557,6 +2725,113 @@ impl SweepApi for ExportedSweep {
             seasonal_period,
         )
         .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn arima_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        p: u32,
+        d: u32,
+        q: u32,
+        big_p: u32,
+        big_d: u32,
+        big_q: u32,
+        seasonal_period: u32,
+        horizon: u32,
+        criterion: &str,
+        max_order: u32,
+        exog: &[f64],
+        future_exog: &[f64],
+        n_exog: u32,
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        super::arima_forecast_series(
+            timestamps_ms,
+            values,
+            p,
+            d,
+            q,
+            big_p,
+            big_d,
+            big_q,
+            seasonal_period,
+            horizon,
+            criterion,
+            max_order,
+            exog,
+            future_exog,
+            n_exog,
+            alpha,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn ar_exog_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+        exog: &[f64],
+        n_exog: u32,
+        future_exog: &[f64],
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        super::ar_exog_forecast_series(
+            timestamps_ms,
+            values,
+            order,
+            horizon,
+            exog,
+            n_exog,
+            future_exog,
+            alpha,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn ar_direct_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        order: u32,
+        horizon: u32,
+        exog: &[f64],
+        n_exog: u32,
+        future_exog: &[f64],
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        super::ar_direct_forecast_series(
+            timestamps_ms,
+            values,
+            order,
+            horizon,
+            exog,
+            n_exog,
+            future_exog,
+            alpha,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn residual_diagnostics_series(
+        timestamps_ms: &[i64],
+        residuals: &[f64],
+        max_lag: u32,
+        model_df: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::residual_diagnostics_series(timestamps_ms, residuals, max_lag, model_df)
+            .map_err(js_error_to_string)
     }
 
     fn infer_frequency_series(timestamps_ms: &[i64], zone: &str) -> Result<String, String> {
@@ -6662,6 +6937,438 @@ fn sweep_align_inferred<A: SweepApi>(
     }
 }
 
+fn sweep_arima_family<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "arima_forecast_series";
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "sweep check mirroring the flat boundary signature"
+    )]
+    let check = |case: &SeriesCase,
+                 p: u32,
+                 d: u32,
+                 q: u32,
+                 big_p: u32,
+                 big_d: u32,
+                 big_q: u32,
+                 seasonal: u32,
+                 horizon: u32,
+                 criterion: &str,
+                 max_order: u32,
+                 exog: &[f64],
+                 future_exog: &[f64],
+                 n_exog: u32,
+                 alpha: f64,
+                 expected_len: Option<u128>,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} spec=({p},{d},{q})({big_p},{big_d},{big_q},{seasonal}) crit={criterion:?}",
+            case.label
+        );
+        let _ = check_vec(
+            coverage,
+            export,
+            &context,
+            A::arima_forecast_series(
+                &case.timestamps,
+                &case.values,
+                p,
+                d,
+                q,
+                big_p,
+                big_d,
+                big_q,
+                seasonal,
+                horizon,
+                criterion,
+                max_order,
+                exog,
+                future_exog,
+                n_exog,
+                alpha,
+            ),
+            expected_len,
+        );
+    };
+    for case in pool {
+        // Explicit ARMA(1,1), no intervals: horizon + metrics(3) +
+        // criteria(2) + selected orders(4).
+        check(
+            case,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0,
+            Some(11),
+            coverage,
+        );
+        // Airline form with intervals: 3*horizon + 9.
+        check(
+            case,
+            0,
+            1,
+            1,
+            0,
+            1,
+            1,
+            4,
+            2,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.05,
+            Some(15),
+            coverage,
+        );
+        // Criterion search over p, q <= 1 (no seasonal period).
+        check(
+            case,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "AIC",
+            1,
+            &[],
+            &[],
+            0,
+            0.0,
+            Some(11),
+            coverage,
+        );
+        // Seasonal term with s = 1, and a missing future-exog row:
+        // both documented errors on otherwise-valid cases.
+        check(
+            case,
+            0,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            2,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0,
+            None,
+            coverage,
+        );
+        let exog_train = vec![0.5_f64; case.values.len()];
+        check(
+            case,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &exog_train,
+            &[],
+            1,
+            0.0,
+            None,
+            coverage,
+        );
+        // Higher-order and seasonal-only-differencing specs, a
+        // constant exog column (singular profiled design under
+        // differencing), and extreme exog values (differenced-exog
+        // overflow) reach the remaining evaluation branches.
+        check(
+            case,
+            2,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0,
+            Some(11),
+            coverage,
+        );
+        check(
+            case,
+            0,
+            1,
+            0,
+            0,
+            1,
+            0,
+            4,
+            2,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0,
+            Some(11),
+            coverage,
+        );
+        check(
+            case,
+            1,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &exog_train,
+            &[0.5, 0.5],
+            1,
+            0.05,
+            Some(15),
+            coverage,
+        );
+        let extreme_exog: Vec<f64> = (0..case.values.len())
+            .map(|i| if i % 2 == 0 { 1e308 } else { -1e308 })
+            .collect();
+        check(
+            case,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &extreme_exog,
+            &[1e308, -1e308],
+            1,
+            0.0,
+            None,
+            coverage,
+        );
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let spec = pick_u32(rng, &[0, 1, 2, 10, u32::MAX]);
+        check(
+            &case,
+            spec % 2,
+            spec % 3,
+            spec % 2,
+            0,
+            0,
+            0,
+            0,
+            2,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.0,
+            None,
+            coverage,
+        );
+        check(
+            &case,
+            0,
+            1,
+            1,
+            0,
+            1,
+            1,
+            4,
+            2,
+            "",
+            0,
+            &[],
+            &[],
+            0,
+            0.05,
+            Some(15),
+            coverage,
+        );
+    }
+}
+
+fn sweep_ar_exog_direct<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    for case in pool {
+        let horizon = 2_u32;
+        let n = case.values.len();
+        let exog_train: Vec<f64> = (0..n).map(|i| (i % 3) as f64 * 0.5).collect();
+        let future_exog = vec![0.25_f64, -0.5];
+        for (export, use_direct) in [
+            ("ar_exog_forecast_series", false),
+            ("ar_direct_forecast_series", true),
+        ] {
+            let context = format!("{export} case={}", case.label);
+            let result = if use_direct {
+                A::ar_direct_forecast_series(
+                    &case.timestamps,
+                    &case.values,
+                    2,
+                    horizon,
+                    &exog_train,
+                    1,
+                    &future_exog,
+                    0.0,
+                )
+            } else {
+                A::ar_exog_forecast_series(
+                    &case.timestamps,
+                    &case.values,
+                    2,
+                    horizon,
+                    &exog_train,
+                    1,
+                    &future_exog,
+                    0.0,
+                )
+            };
+            let _ = check_vec(
+                coverage,
+                export,
+                &context,
+                result,
+                Some(forecast_len128(horizon)),
+            );
+            // Missing future exog rows are a documented error.
+            let context = format!("{export} case={} future-exog-missing", case.label);
+            let missing = if use_direct {
+                A::ar_direct_forecast_series(
+                    &case.timestamps,
+                    &case.values,
+                    2,
+                    horizon,
+                    &exog_train,
+                    1,
+                    &[],
+                    0.0,
+                )
+            } else {
+                A::ar_exog_forecast_series(
+                    &case.timestamps,
+                    &case.values,
+                    2,
+                    horizon,
+                    &exog_train,
+                    1,
+                    &[],
+                    0.0,
+                )
+            };
+            let _ = check_vec(coverage, export, &context, missing, None);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let order = pick_u32(rng, &[0, 1, 2, 10, u32::MAX]);
+        let _ = check_vec(
+            coverage,
+            "ar_exog_forecast_series",
+            &format!("ar_exog_forecast_series seeded={}", case.label),
+            A::ar_exog_forecast_series(&case.timestamps, &case.values, order, 2, &[], 0, &[], 0.0),
+            None,
+        );
+        let _ = check_vec(
+            coverage,
+            "ar_direct_forecast_series",
+            &format!("ar_direct_forecast_series seeded={}", case.label),
+            A::ar_direct_forecast_series(
+                &case.timestamps,
+                &case.values,
+                order,
+                2,
+                &[],
+                0,
+                &[],
+                0.0,
+            ),
+            None,
+        );
+    }
+}
+
+fn sweep_residual_diagnostics<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "residual_diagnostics_series";
+    let check = |case: &SeriesCase, max_lag: u32, model_df: u32, coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} max_lag={max_lag} model_df={model_df}",
+            case.label
+        );
+        let expected_len = usize::try_from(max_lag).ok().map(|lag| lag as u128 + 3);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::residual_diagnostics_series(&case.timestamps, &case.values, max_lag, model_df),
+            expected_len,
+        );
+        if let Some(values) = output {
+            let p_value = values
+                .get(values.len().saturating_sub(2))
+                .copied()
+                .unwrap_or(f64::NAN);
+            assert!(
+                (0.0..=1.0).contains(&p_value),
+                "{context}: Ljung-Box p-value must lie in [0, 1], got {p_value}"
+            );
+        }
+    };
+    for case in pool {
+        check(case, 2, 0, coverage);
+        check(case, 0, 0, coverage);
+        check(case, 2, 2, coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let max_lag = pick_u32(rng, &[0, 1, 2, 5, 10, u32::MAX]);
+        let model_df = pick_u32(rng, &[0, 1, 2, 10]);
+        check(&case, max_lag, model_df, coverage);
+    }
+}
+
 /// Run the whole sweep against one boundary implementation and
 /// return its coverage ledger.
 fn run_boundary_sweep<A: SweepApi>() -> Coverage {
@@ -6700,6 +7407,9 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_holt_winters::<A>(&mut rng, &pool, &mut coverage);
     sweep_ar::<A>(&mut rng, &pool, &mut coverage);
     sweep_forecast_options::<A>(&mut rng, &pool, &mut coverage);
+    sweep_arima_family::<A>(&mut rng, &pool, &mut coverage);
+    sweep_ar_exog_direct::<A>(&mut rng, &pool, &mut coverage);
+    sweep_residual_diagnostics::<A>(&mut rng, &pool, &mut coverage);
     sweep_forecast_cap_boundary::<A>(&mut coverage);
     sweep_calendar::<A>(&mut rng, &pool, &mut coverage);
     sweep_sort_series::<A>(&mut rng, &pool, &mut coverage);

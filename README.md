@@ -85,7 +85,8 @@ SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependen
   or scaling inside the legacy forecast/statistic exports (the
   §10.12 forecast-options exports are the pinned opt-in; explicit
   fit-on-train matrix scaling is a §10.11 preprocessing opt-in only),
-  no prediction intervals, no server/CLI/file-I/O,
+  no prediction intervals inside the legacy exports (the §10.13
+  AR/ARIMA-family exports carry them), no server/CLI/file-I/O,
   streaming, or model persistence — model choices stay explicit at
   the call site.
 
@@ -148,7 +149,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-63-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-67-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -228,6 +229,10 @@ the `rlib`.
 | `holt_forecast_options_series` | `fn(&[i64], &[f64], u32, bool, &str, f64, &str, bool, bool, u32) -> Result<Vec<f64>, JsValue>` | `(…, horizon: number, dampedTrend: boolean, transform, boxcoxLambda, scale, detrend, deseasonalise, seasonalPeriod): Float64Array` — `[forecasts, mae, rmse, mape]` (§10.12) |
 | `holt_winters_forecast_options_series` | `fn(&[i64], &[f64], u32, u32, &str, bool, &str, &[u32], &str, f64, &str, bool, bool) -> Result<Vec<f64>, JsValue>` | `(…, period, horizon, model: string, dampedTrend: boolean, criterion: string, periodCandidates: number[], transform, boxcoxLambda, scale, detrend, deseasonalise): Float64Array` — `[forecasts, mae, rmse, mape, selected_period]` (§10.12) |
 | `ar_forecast_options_series` | `fn(&[i64], &[f64], u32, u32, &str, u32, &str, f64, &str, bool, bool, u32) -> Result<Vec<f64>, JsValue>` | `(…, order: number, horizon: number, criterion: string, maxOrder: number, transform, boxcoxLambda, scale, detrend, deseasonalise, seasonalPeriod): Float64Array` — `[forecasts, mae, rmse, mape, selected_order]` (§10.12) |
+| `arima_forecast_series` | `fn(&[i64], &[f64], u32, u32, u32, u32, u32, u32, u32, u32, &str, u32, &[f64], &[f64], u32, f64) -> Result<Vec<f64>, JsValue>` | `(…, p, d, q, bigP, bigD, bigQ, seasonalPeriod, horizon: number, criterion: string, maxOrder: number, exog, futureExog: Float64Array \| number[], nExog: number, alpha: number): Float64Array` — ARIMA/SARIMA by CSS with exog, optional prediction intervals, AIC/BIC search; `[forecasts, lower?, upper?, mae, rmse, mape, aic, bic, p, q, P, Q]` (§10.13) |
+| `ar_exog_forecast_series` | `fn(&[i64], &[f64], u32, u32, &[f64], u32, &[f64], f64) -> Result<Vec<f64>, JsValue>` | `(…, order, horizon: number, exog, nExog, futureExog, alpha: number): Float64Array` — recursive OLS AR(p) with exog + optional intervals (§10.13) |
+| `ar_direct_forecast_series` | `fn(&[i64], &[f64], u32, u32, &[f64], u32, &[f64], f64) -> Result<Vec<f64>, JsValue>` | `(…, order, horizon: number, exog, nExog, futureExog, alpha: number): Float64Array` — direct (non-recursive) multi-step AR (§10.13) |
+| `residual_diagnostics_series` | `fn(&[i64], &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, residuals: Float64Array \| number[], maxLag: number, modelDf: number): Float64Array` — `[acf_1..acf_maxLag, lb_stat, lb_p, df]` (§10.13) |
 | `infer_frequency_series` | `fn(&[i64], &str) -> Result<String, JsValue>` | `(timestamps_ms, zone: string): string` — pandas-style label or `IRREGULAR_FREQUENCY` |
 | `has_regular_grid_series` | `fn(&[i64], &str) -> Result<bool, JsValue>` | `(timestamps_ms, zone: string): boolean` — the regular-grid gate |
 | `iso_timestamp_to_epoch_ms` | `fn(&str) -> Result<i64, JsValue>` | `(text: string): bigint` — ISO text to epoch-ms (leap second `:60` rejected) |
@@ -510,8 +515,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **452,178 bytes** (SHA-256
-`50bc7bb9c9b14e48616bbf230a174ad63ba7075ed6f8ffc33274f4d12c7db39b`; the
+`time_series_wasm_v3_bg.wasm` is **507,583 bytes** (SHA-256
+`3ca7586bb6fdd07d9646bcb2a95b18784488c276ffe963dbeaa8062bc9600d22`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -544,6 +549,11 @@ Welch/spectrogram/windowed spectral code),
 the §10.12 forecast-options code (automatic AR-order/period
 selection, damped trend, log/Box-Cox transforms, and internal
 detrend/deseasonalise/scale preprocessing in `src/forecast.rs`),
+the §10.13 ARIMA-family code (`src/arima.rs`: CSS ARIMA/SARIMA
+with exog and AIC/BIC search, AR-with-exog, direct multi-step AR,
+psi-weight prediction intervals, and Ljung-Box residual
+diagnostics, plus the general incomplete-gamma in
+`src/special_functions.rs`),
 its error messages, the stable `[CODE]` error-code prefixes
 (now in `src/error.rs`), the mechanical split of the former
 single-file layout into focused modules (`src/error.rs`,
@@ -741,7 +751,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **452,178 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **507,583 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -898,7 +908,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 63 exports — over 20,000 calls asserting `Ok` with
+all 67 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -1079,9 +1089,11 @@ Everything in this list is unsupported by every export (full list:
   other transforms, no scaling inside the legacy forecast exports
   (the §10.11 matrix scaler is caller preprocessing; the §10.12
   options exports carry the pinned in-export opt-ins),
-  no SARIMA/state-space/VAR/ETS selection, no MA/ARMA terms (AR is
-  conditional-OLS AR(p) only; exogenous regressors exist only in
-  the ADF test).
+  no ETSModel/state-space/VAR selection (researched follow-ons,
+  contract §11); MA/ARMA/ARIMA/SARIMA, exogenous regressors,
+  prediction intervals, direct multi-step AR, and residual
+  diagnostics exist only as the explicit §10.13 exports (the
+  legacy AR export stays conditional-OLS AR(p)).
 
 ## Known deviations from SciPy / statsmodels / scikit-learn
 

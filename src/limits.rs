@@ -157,6 +157,17 @@ pub(crate) const MAX_MULTISERIES_ENTRIES: usize = 1_000_000;
 /// bin; the product is checked (`TooMuchWork`) before any segment runs.
 pub(crate) const MAX_SPECTRAL_VISITS: usize = 40_000_000;
 
+/// Upper bound on worst-case objective visits by one ARIMA-family
+/// conditional-sum-of-squares fit (§10.13): `starts * evaluations * per-evaluation
+/// visits`, where one evaluation visits the differenced series once per
+/// (lag, linear-parameter) sensitivity pass plus the inner QR sweep
+/// (`rows * linear_params^2`). Actual fits usually converge far below
+/// the per-start evaluation cap; the budget bounds the worst case a
+/// synchronous WASM call can run and is checked (`TooMuchWork`) before
+/// optimisation starts. A selection search charges the sum over its
+/// candidates.
+pub(crate) const MAX_ARIMA_FIT_VISITS: usize = 400_000_000;
+
 /// Fixed neighbour count for the mutual-information estimator
 /// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
 pub(crate) const MI_N_NEIGHBORS: usize = 3;

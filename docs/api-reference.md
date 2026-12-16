@@ -204,6 +204,10 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `EmptyCandidateSelection` | `EMPTY_CANDIDATE_SELECTION` | An `AIC`/`BIC` period search was given no candidates. | Fixable input: pass at least one period candidate. |
 | `DuplicatePeriodCandidate` | `DUPLICATE_PERIOD_CANDIDATE` | A period candidate appeared twice in one search. | Fixable input: list each candidate once. |
 | `InvalidMaxOrder` | `INVALID_MAX_ORDER` | AR search `max_order` is 0. | Fixable input: pass `max_order >= 1` (and enough observations for a feasible order). |
+| `InvalidSeasonalArimaPeriod` | `INVALID_SEASONAL_ARIMA_PERIOD` | A seasonal ARIMA term (`P`/`D`/`Q` > 0) was given with `seasonal_period < 2`. | Fixable input: pass a seasonal period of at least 2 observations, or zero seasonal terms. |
+| `InvalidDifferencingOrder` | `INVALID_DIFFERENCING_ORDER` | Differencing orders (`d`, `seasonal_d`, with the seasonal period) consume the whole series. | Fixable input: reduce `d`/`seasonal_d` so differencing leaves observations to fit. |
+| `InvalidModelDf` | `INVALID_MODEL_DF` | Residual diagnostics `model_df >= max_lag` (Ljung-Box df would be ≤ 0). | Fixable input: pass `model_df < max_lag` (statsmodels returns a NaN p-value here). |
+| `InvalidFutureExogShape` | `INVALID_FUTURE_EXOG_SHAPE` | Flat future-exog matrix shape ≠ horizon × `n_exog`. | Fixable input: pass exactly `horizon * n_exog` row-major future entries (one known row per forecast step) whenever `n_exog > 0`. |
 
 ## 2. Exported functions
 
@@ -279,6 +283,10 @@ seasonal-naive) as a trailing element after `mape`.
 | `holt_forecast_options_series(ts, values, horizon, damped_trend, transform, boxcox_lambda, scale, detrend, deseasonalise, seasonal_period)` | `damped_trend` flag; transform/scale/preprocessing (§10.12) | §2.5 Holt over the §10.12 pipeline, expanded 8-start search; damped step `h` adds `trend * (phi + ... + phi^h)` with `phi` in `[0.8, 0.995]` when damped | `t = 1..n-1` (raw-scale metrics) |
 | `holt_winters_forecast_options_series(ts, values, period, horizon, model, damped_trend, criterion, period_candidates, transform, boxcox_lambda, scale, detrend, deseasonalise)` | damped flag; period search (statsmodels count `k = period + 4 + damped`, scored on the common pre-scale scale); transform/preprocessing (§10.12) | §2.5 Holt-Winters over the §10.12 pipeline, expanded 6-start search per candidate; horizon forecasts generated only for the winner | `t = 0..n-1` (raw-scale metrics); trailing selected period appended |
 | `ar_forecast_options_series(ts, values, order, horizon, criterion, max_order, transform, boxcox_lambda, scale, detrend, deseasonalise, seasonal_period)` | `criterion` + `max_order >= 1` (search ignores explicit `order`); transform/scale/preprocessing (§10.12) | §2.5 conditional-OLS AR over the §10.12 pipeline; order search is statsmodels `AutoReg`-exact (own-window `K = p + 2` criteria) on the common pre-scale SSR, so internal scaling cannot change the selected order; the winner's fit is retained and its horizon forecasts generated once | `t = selected_order..n-1` (raw-scale metrics); trailing selected order appended |
+| `arima_forecast_series(ts, values, p, d, q, big_p, big_d, big_q, seasonal_period, horizon, criterion, max_order, exog, future_exog, n_exog, alpha)` (§10.13) | ARIMA/SARIMA orders + differencing (seasonal term needs `seasonal_period >= 2`); `criterion` AIC/BIC search over `p,q <= min(max_order,10)`, `P,Q <= 1` (differencing/exog fixed); flat training + future exog (`n_exog`, future rows required); `alpha` (0 = no intervals) | CSS fit on the differenced series (zero-initial residuals, deterministic multi-start Nelder-Mead over partial autocorrelations, intercept/exog profiled by QR per evaluation; intercept iff `d = D = 0`); exog inside the differencing; search scored on a common window, winner retained | `t = total_lag + max(degA,degT) .. n-1` (raw-scale metrics); layout `[forecasts, lower?, upper?, mae, rmse, mape, aic, bic, p, q, P, Q]` |
+| `ar_exog_forecast_series(ts, values, order, horizon, exog, n_exog, future_exog, alpha)` (§10.13) | flat training + future exog; `alpha` intervals | Conditional-OLS AR(p) on `[1, lags, X_t]` (AutoReg alignment), recursive forecasts; psi-weight prediction intervals when `alpha > 0` | `t = order..n-1`; layout `[forecasts, lower?, upper?, mae, rmse, mape]` |
+| `ar_direct_forecast_series(ts, values, order, horizon, exog, n_exog, future_exog, alpha)` (§10.13) | flat training + future exog; `alpha` intervals | Direct multi-step: one OLS model per step `h` (`y_t ~ [1, y_{t-h}, .., X_t]`), never recursive; per-step residual-sd intervals | `h = 1` model window `t = order..n-1` |
+| `residual_diagnostics_series(ts, residuals, max_lag, model_df)` (§10.13) | `max_lag >= 1`, `model_df < max_lag` | Residual ACF (`adjusted=False`) + Ljung-Box `Q` with chi-square p-value at `df = max_lag - model_df` (statsmodels `acorr_ljungbox`) | `[acf_1..acf_max_lag, lb_statistic, lb_p_value, df]` |
 
 Optimised smoothers (SES/Holt/Holt-Winters) fit smoothing parameters by
 deterministic multi-start Nelder-Mead from fixed heuristic initial
@@ -317,6 +325,9 @@ window sizes, `R` = feature-matrix rows, `C` = features.
 | forecast-options smoothers (§2.5, §10.12) | `O(candidates * starts * evals * n)` worst-case visits, plus one `horizon` term for a Holt-Winters search's winner forecasts (per-candidate fits generate fitted values only), plus 301·n Box-Cox estimate visits when estimating `lambda` | `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`) | Expanded starts: SES 7×500, Holt 8×1,000, Holt-Winters 6×2,000 per candidate; the error names the options export |
 | `seasonal_naive_forecast_options_series` (§2.5, §10.12) | `candidates * n + horizon` visits for the whole period search (pipeline/fit visits per candidate plus winner-only forecast visits, charged before the loop; explicit-period path is `candidates = 1`; losing candidates generate no horizon forecasts) plus 301·n Box-Cox estimate visits when estimating `lambda` | `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`) | The error names the options export |
 | `ar_forecast_options_series` (§2.5, §10.12) | Explicit-order path: the `ar_forecast_series` QR + prediction work plus 301·n estimate visits; search path: sum over candidate orders of the same per-order work, plus 301·n estimate visits | `<= 40,000,000` (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` (per candidate on the search path) | Each candidate (or the single explicit fit) is budgeted as a full fit-plus-forecast, estimate included, before any design is allocated and before `lambda` is estimated; on the search path the winner's fit is retained (horizon forecasts generated once, covered by the per-candidate `horizon · order` terms — no winner refit) |
+| `arima_forecast_series` (§2.5, §10.13) | Worst-case CSS objective visits `(starts + polish) × evaluations × (m·(degA+degT+1)·(g+1) + rows·(g²+g+1))` + horizon prediction visits; summed over search candidates | `<= 400,000,000` (`MAX_ARIMA_FIT_VISITS`) | Lag-term visits (cheaper than smoother sample visits); checked before optimisation over the differenced series length the spec leaves |
+| `ar_exog_forecast_series` / `ar_direct_forecast_series` (§2.5, §10.13) | QR `O(rows · params²)` (direct: summed over steps) + prediction visits | `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` per fit | Checked from shape counts before any design is allocated |
+| `residual_diagnostics_series` (§10.13) | Direct ACF pair visits `n · max_lag` | `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, shared) | Checked before the centred copy is allocated |
 | resampling / lag / differencing / seasonal-naive | linear in input + output | `MAX_RESAMPLED_POINTS` / `MAX_FEATURE_ENTRIES` / `MAX_FORECAST_POINTS` (1,000,000 each) | Checked before allocating |
 | `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input (set ops + exact lookups) | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`); inferred grid points additionally capped by `MAX_RESAMPLED_POINTS` | Checked before allocating/looking up; `sort_series`/`deduplicate_series`/`concat_series` outputs are bounded by the input length (no entry cap) |
 
@@ -580,6 +591,10 @@ results (counts, gaps, timestamps, rankings, indices) are compared
 | `holt_forecast_options_series` | statsmodels `ExponentialSmoothing` heuristic-init, `damped_trend=True` where the case sets it (generator and pytest) | **Per-case: 6% / 15% relative** |
 | `holt_winters_forecast_options_series` | statsmodels `ExponentialSmoothing` heuristic-init with damped/`use_boxcox` equivalents; period search rescored per candidate (generator and pytest); selected period exact | **Per-case: 6% / 15% relative; period selection exact** |
 | `ar_forecast_options_series` | Generator: NumPy `lstsq` at the `AutoReg`-searched order. Pytest: statsmodels `AutoReg(trend="c")` `AIC`/`BIC` search recomputed exactly on the common pre-scale SSR (`divisor² · SSR_scaled`; selected order asserted equal, scaling-invariant) | **Per-case: 1e-6 pure relative; order selection exact** |
+| `arima_forecast_series` | Generator + pytest: statsmodels `SARIMAX` MLE (ARIMA-default trend rule; search case: MLE AIC grid over the same candidate grid, selected orders asserted equal) | **Per-case: forecasts 6% relative (ARMA(1,1) 10%), metrics 15%, interval half-widths 15%; orders exact; reported CSS AIC/BIC asserted finite (not MLE-comparable)** |
+| `ar_exog_forecast_series` | Generator + pytest: statsmodels `AutoReg(exog=..., trend="c")` conditional OLS | **Per-case: 1e-6 pure relative** |
+| `ar_direct_forecast_series` | Generator + pytest: independent NumPy direct-OLS recomputation of the documented per-step design (no single statsmodels class) | **Per-case: 1e-6 pure relative** |
+| `residual_diagnostics_series` | Generator + pytest: statsmodels `acf(adjusted=False)` + `acorr_ljungbox` on the recorded residuals | **Global** |
 
 For the optimised smoothers the measured outcome on the golden splits
 (AirPassengers train 120 / horizon 24; CO2 train 444 / horizon 24) is:
@@ -747,11 +762,17 @@ needs a contract change first.
   additive trend only). The §10.12 options exports are the pinned
   opt-in for damped trend (`phi` in `[0.8, 0.995]`), log/Box-Cox
   transforms, and internal scaling/detrending/deseasonalising.
-- No exogenous regressors/covariates, no confidence or prediction
-  intervals, no residual diagnostics, no multi-step direct (non-
-  recursive) AR strategies. AR is conditional-OLS AR(p) only — no
-  MA/ARMA/ARIMA/SARIMA/state-space/VAR/ETS model selection, no
-  integrated/differenced ARIMA fitting inside the export.
+- Exogenous regressors, prediction intervals, residual
+  diagnostics, and direct multi-step AR are offered only through
+  the explicit §10.13 exports (`arima_forecast_series`,
+  `ar_exog_forecast_series`, `ar_direct_forecast_series`,
+  `residual_diagnostics_series`); the legacy §2.5 exports keep
+  their exact layouts (no exog input, no intervals). ARIMA/SARIMA
+  fitting is CSS-based (§10.13, a documented deviation from
+  statsmodels MLE). Still not offered: ETSModel selection,
+  VAR/VARMAX, and general state-space (UnobservedComponents)
+  fitting — researched follow-ons needing a Kalman-filter MLE
+  core (contract §10.13 decision note and §11).
 - No gap detection or filling inside the forecast exports: they fit
   the rows as given in observation order, so a gaps-as-missing
   training slice silently compresses time unless the caller first
@@ -788,6 +809,7 @@ options so every output is finite and reproducible:
 | Smoother fitting | Fixed heuristic initial states + deterministic multi-start Nelder-Mead over smoothing parameters only → statsmodels `ExponentialSmoothing` default L-BFGS-B jointly over parameters **and** estimated initial states (parity is by 6%/15% closeness, §3) |
 | Holt-Winters initial seasonals | First-period indices only (two-period-means trend) → statsmodels heuristic averages up to five cycles under a centred moving average |
 | AR estimation | Conditional OLS (`AutoReg`'s estimator), exact at 1e-6 → `ARIMA(p,0,0)` Kalman-filter MLE over all observations (train RMSE within 0.2% on golden splits, 24-step forecasts up to 7.8% apart — metric comparability, not parity) |
+| ARIMA/SARIMA fitting (§10.13) | CSS estimation (zero-initial residuals, deterministic multi-start Nelder-Mead over partial autocorrelations, intercept/exog profiled by QR; intercept iff nothing differenced), flat exog with required future rows, psi-weight prediction intervals, direct multi-step AR as a separate export, Ljung-Box diagnostics with `InvalidModelDf`/`ZeroVariance` errors; ETSModel/VAR/state-space not offered (researched follow-on) → statsmodels `SARIMAX` diffuse-Kalman MLE (`conf_int` at MLE sigma²), `AutoReg` exog alignment, `acorr_ljungbox` NaN p-values at df ≤ 0 |
 | Forecast options (§10.12) | Damped trend, Box-Cox/log transforms, internal detrend/deseasonalise/scale, and `AIC`/`BIC` order/period selection exist only in the separate `*_forecast_options_series` exports with raw-scale metrics and appended selected order/period; AR selection mirrors `AutoReg`'s own-window criteria exactly, on the common pre-scale SSR so internal scaling cannot change the selected order → statsmodels folds `damped_trend`/`use_boxcox` into `ExponentialSmoothing` itself (and has no `"log"` spelling in 0.15) |
 | Forecast metric windows / MAPE | Per-model documented fitted windows; zero actual errors the call → statsmodels returns length-`n` `fittedvalues` (incl. trivial initial-state rows); library MAPE recipes produce inf/NaN at zero actuals |
 | Labelled results | Flat arrays with contractual alignment; resampled/forecast timestamps reconstructed by the caller (exception: `business_day_grid_series` returns its grid timestamps, §2.7) → pandas/statsmodels return labelled `Series`/`DataFrame` carrying the index |

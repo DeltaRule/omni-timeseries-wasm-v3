@@ -327,6 +327,50 @@ export interface TimeSeriesWasm {
     deseasonalise: boolean,
     seasonalPeriod: number,
   ): Float64Array;
+  arima_forecast_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    p: number,
+    d: number,
+    q: number,
+    bigP: number,
+    bigD: number,
+    bigQ: number,
+    seasonalPeriod: number,
+    horizon: number,
+    criterion: string,
+    maxOrder: number,
+    exog: Values,
+    futureExog: Values,
+    nExog: number,
+    alpha: number,
+  ): Float64Array;
+  ar_exog_forecast_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    order: number,
+    horizon: number,
+    exog: Values,
+    nExog: number,
+    futureExog: Values,
+    alpha: number,
+  ): Float64Array;
+  ar_direct_forecast_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    order: number,
+    horizon: number,
+    exog: Values,
+    nExog: number,
+    futureExog: Values,
+    alpha: number,
+  ): Float64Array;
+  residual_diagnostics_series(
+    timestampsMs: Timestamps,
+    residuals: Values,
+    maxLag: number,
+    modelDf: number,
+  ): Float64Array;
   infer_frequency_series(timestampsMs: Timestamps, zone: string): string;
   has_regular_grid_series(timestampsMs: Timestamps, zone: string): boolean;
   iso_timestamp_to_epoch_ms(text: string): bigint;

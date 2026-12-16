@@ -107,7 +107,14 @@
 //!   (selected order/period appended), damped trend, log/Box-Cox
 //!   transforms, internal detrend/deseasonalise/scaling, and a
 //!   wider multi-start smoothing search — each off by default,
-//!   with gaps still observation-order (§10.12).
+//!   with gaps still observation-order (§10.12). The §10.13
+//!   ARIMA-family exports (`arima_forecast_series` CSS
+//!   ARIMA/SARIMA with flat exog/future-exog and AIC/BIC order
+//!   search, `ar_exog_forecast_series`, the direct multi-step
+//!   `ar_direct_forecast_series`, psi-weight prediction intervals
+//!   on those three, and `residual_diagnostics_series`
+//!   Ljung-Box/ACF) are separate exports again — the legacy
+//!   recursive OLS AR(p) stays the default (§10.13).
 //! * Super-linear exports carry deterministic work budgets checked
 //!   before the heavy computation (`TooMuchWork`): dominant FFT input
 //!   capped at `MAX_FFT_POINTS` samples (Bluestein `O(n log n)`
@@ -205,8 +212,11 @@
 //! (explicit fit-on-train matrix scaling exists as the §10.11
 //! `scale_matrix_series` opt-in and the §10.12 internal
 //! preprocessing opt-ins), Phillips-Perron test (researched follow-on, §10.9),
-//! prediction intervals, or
-//! SARIMA/state-space/VAR/ETS fitting. Library options are fixed to
+//! `ETSModel` selection or general state-space/`VAR`/`VARMAX` fitting
+//! (researched follow-ons needing a Kalman-filter MLE core,
+//! §10.13 decision note and §11; SARIMA, exog forecasting,
+//! prediction intervals, direct multi-step AR, and residual
+//! diagnostics ship as the explicit §10.13 exports). Library options are fixed to
 //! the documented values in `docs/data-contract.md` (§§10–11), or
 //! exposed as the explicit documented options there (the §10.5–
 //! §10.9 opt-ins), not as open menus; known deviations from SciPy/statsmodels/
@@ -258,7 +268,12 @@
 //! options cases extend the same per-case tolerances (AR order
 //! selection exact against a recomputed `AutoReg` search, forecasts
 //! 1e-6; smoothers 6%/15% against heuristic-init fits with the
-//! damped/Box-Cox equivalents; see §10.12).
+//! damped/Box-Cox equivalents; see §10.12). The §10.13 ARIMA
+//! cases compare the CSS fits against statsmodels `SARIMAX` MLE
+//! at per-case tolerances (forecasts 6%, ARMA(1,1) cases 10%,
+//! metrics 15%, interval half-widths 15%, selected search orders
+//! exact; measured maximum deviation 7.7%), AR-exog/direct at
+//! 1e-6, and diagnostics at the global tolerance (see §10.13).
 //!
 //! Line and region coverage of the non-test code is audited manually
 //! (like `scale_timing_report`, never in the fast hooks) with
@@ -332,6 +347,7 @@
     )
 )]
 
+mod arima;
 mod calendar;
 mod error;
 mod features;
@@ -347,7 +363,8 @@ mod stats;
 mod validation;
 
 pub use ffi::{
-    align_series, align_series_onto_inferred_grid, ar_forecast_options_series, ar_forecast_series,
+    align_series, align_series_onto_inferred_grid, ar_direct_forecast_series,
+    ar_exog_forecast_series, ar_forecast_options_series, ar_forecast_series, arima_forecast_series,
     augmented_dickey_fuller_series, autocorrelation_series, business_day_grid_series,
     calendar_features_series, calendar_sine_series, concat_series, count_gaps_over_ms,
     crate_version, deduplicate_series, descriptive_stats_series, differenced_series,
@@ -359,7 +376,8 @@ pub use ffi::{
     lag_features_series, lag_lead_features_series, largest_gap_ms, merge_series,
     multi_series_feature_selection_series, one_hot_encode_series, partial_autocorrelation_series,
     placeholder_count_in_window, placeholder_mean, placeholder_summary,
-    resample_onto_inferred_grid_series, rolling_features_selected_series, rolling_features_series,
+    resample_onto_inferred_grid_series, residual_diagnostics_series,
+    rolling_features_selected_series, rolling_features_series,
     rolling_features_window_selected_series, rolling_features_window_series, rolling_mean_series,
     rolling_mean_window_series, rolling_std_series, rolling_std_window_series, scale_matrix_series,
     seasonal_decompose_series, seasonal_naive_forecast_options_series,

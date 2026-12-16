@@ -69,6 +69,10 @@ EXPECTED_EXPORTS = {
     "holt_forecast_options_series",
     "holt_winters_forecast_options_series",
     "ar_forecast_options_series",
+    "arima_forecast_series",
+    "ar_exog_forecast_series",
+    "ar_direct_forecast_series",
+    "residual_diagnostics_series",
     "infer_frequency_series",
     "has_regular_grid_series",
     "iso_timestamp_to_epoch_ms",
@@ -391,9 +395,18 @@ def test_parity_report_matches_fixtures_and_markdown():
             "forecast_ar",
             "forecast_ar_options",
             "forecast_seasonal_naive_options",
+            "forecast_ar_exog",
+            "forecast_ar_direct",
         ):
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 1e-6, f"{operation}: per-case bound"
+        elif operation == "forecast_arima":
+            # CSS-vs-MLE deviation is bounded by the per-case
+            # tolerances (forecasts 6-10%, metrics 15%, interval
+            # half-widths 15%); the parity maximum records all of
+            # those comparisons, so 0.35 is a loose recorded bound.
+            assert max_rel_error is not None, f"{operation}: missing max_rel_error"
+            assert max_rel_error <= 0.35, f"{operation}: per-case bound"
         elif operation not in FORECAST_OPERATIONS:
             # Global-rule operations: max relative error stays within
             # the 1e-8 native relative tolerance (scaled outputs such

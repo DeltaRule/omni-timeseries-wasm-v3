@@ -1,9 +1,13 @@
-//! The `#[wasm_bindgen]` boundary: 63 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 67 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
 use wasm_bindgen::prelude::*;
 
+use crate::arima::{
+    compute_ar_direct_forecast, compute_ar_exog_forecast, compute_arima_forecast,
+    compute_residual_diagnostics,
+};
 use crate::calendar::{
     compute_business_day_grid, compute_calendar_features, compute_calendar_sine,
     compute_epoch_ms_to_iso_timestamp, compute_has_regular_grid, compute_infer_frequency,
@@ -1978,6 +1982,219 @@ pub fn ar_forecast_options_series(
     )
     .map_err(to_js_value)?;
     Ok(result.into_flat())
+}
+
+/// ARIMA-family forecast (§10.13): `ARIMA(p,d,q)(P,D,Q,s)` fitted
+/// by conditional sum of squares on the differenced series with a
+/// deterministic bounded optimiser (multi-start Nelder-Mead over
+/// partial-autocorrelation coordinates; the intercept/exog
+/// coefficients are profiled out by least squares at every
+/// evaluation), verified against statsmodels `SARIMAX`/`ARIMA`
+/// maximum likelihood within the per-case tolerances of §10.13 —
+/// CSS is a documented deviation from the statespace MLE, not
+/// exact parity. MA/ARMA are the `d = D = 0` cases.
+///
+/// JS inputs: series as above, orders `p`/`d`/`q` and seasonal
+/// `P`/`D`/`Q`/`s` (`number`, observation counts; a seasonal term
+/// requires `s >= 2`), `horizon: number`,
+/// `criterion: string` (`""`/`"none"` = the explicit orders;
+/// `"AIC"`/`"BIC"` = search `p, q in 0..=min(max_order, 10)` and
+/// seasonal `P, Q in 0..=1` when `s >= 2`, differencing/exog
+/// caller-fixed, scored on a common CSS window), `max_order:
+/// number` (search only), `exog: Float64Array | number[]` (flat
+/// row-major `n x n_exog` training regressors, `[]` when
+/// `n_exog = 0`), `future_exog` (flat row-major
+/// `horizon x n_exog`; required whenever `n_exog > 0` — one known
+/// future row per forecast step), `n_exog: number`, and
+/// `alpha: number` (`0` = no intervals; a finite `0 < alpha < 1`
+/// appends psi-weight prediction intervals at level `1 - alpha`).
+/// Returns `[forecasts (horizon), lower?, upper?, mae, rmse, mape,
+/// aic, bic, p, q, P, Q]` (selected orders appended last, the
+/// explicit ones without a search), metrics on the raw scale over
+/// the documented one-step fitted window. Differencing/integration
+/// happen inside the export. The legacy recursive OLS
+/// `ar_forecast_series` is unchanged.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series/horizon/criterion/alpha, a seasonal term with
+/// `s < 2`, malformed or non-finite exog/future exog, differencing
+/// or orders leaving too few observations, a perfect fit
+/// (`ZeroResidualVariance`), a singular profiled design at every
+/// start (`NonFiniteResult`), over-budget fit work
+/// (`TooMuchWork`), a zero training actual in the metric window,
+/// or a non-finite forecast/interval. It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary signature mirrors the documented JS inputs (orders, differencing, horizon, criterion, exog pair, alpha); grouping them would change the generated .d.ts"
+)]
+#[wasm_bindgen]
+pub fn arima_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    p: u32,
+    d: u32,
+    q: u32,
+    big_p: u32,
+    big_d: u32,
+    big_q: u32,
+    seasonal_period: u32,
+    horizon: u32,
+    criterion: &str,
+    max_order: u32,
+    exog: &[f64],
+    future_exog: &[f64],
+    n_exog: u32,
+    alpha: f64,
+) -> Result<Vec<f64>, JsValue> {
+    compute_arima_forecast(
+        timestamps_ms,
+        values,
+        p,
+        d,
+        q,
+        big_p,
+        big_d,
+        big_q,
+        seasonal_period,
+        horizon,
+        criterion,
+        max_order,
+        exog,
+        future_exog,
+        n_exog,
+        alpha,
+    )
+    .map_err(to_js_value)
+}
+
+/// OLS AR(p) with exogenous regressors (§10.13): `y_t` on
+/// `[1, y_{t-1}, .., y_{t-p}, X_t]` by Householder QR (the
+/// statsmodels `AutoReg(exog=...)` alignment), forecast
+/// recursively; future exog rows are required when `n_exog > 0`.
+///
+/// JS inputs as `arima_forecast_series` (`order`, `horizon`,
+/// `exog`, `future_exog`, `n_exog`, `alpha`). Returns
+/// `[forecasts (horizon), lower?, upper?, mae, rmse, mape]` with
+/// psi-weight prediction intervals when `alpha > 0` (unbiased
+/// residual variance; parameter uncertainty excluded, §10.13);
+/// metrics over `t = order..n-1`. Without exog (`n_exog = 0`) this
+/// is the legacy `ar_forecast_series` fit plus optional intervals.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series/horizon/alpha/order, malformed or non-finite
+/// exog/future exog, too few regression observations, a singular
+/// design, over-budget QR work, a zero training actual, or a
+/// non-finite forecast/interval. It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary signature mirrors the documented JS inputs (order, horizon, exog pair, alpha)"
+)]
+#[wasm_bindgen]
+pub fn ar_exog_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    order: u32,
+    horizon: u32,
+    exog: &[f64],
+    n_exog: u32,
+    future_exog: &[f64],
+    alpha: f64,
+) -> Result<Vec<f64>, JsValue> {
+    compute_ar_exog_forecast(
+        timestamps_ms,
+        values,
+        order,
+        horizon,
+        exog,
+        n_exog,
+        future_exog,
+        alpha,
+    )
+    .map_err(to_js_value)
+}
+
+/// Direct multi-step AR forecast (§10.13): the explicit
+/// non-recursive strategy. For each step `h` a separate OLS model
+/// `y_t ~ [1, y_{t-h}, .., y_{t-h-p+1}, X_t]` is fitted on its
+/// maximal sample and applied at the last observation — forecasts
+/// never feed predictions back as lags (contrast the recursive
+/// `ar_forecast_series` / `ar_exog_forecast_series`).
+///
+/// JS inputs as `ar_exog_forecast_series`. Returns
+/// `[forecasts (horizon), lower?, upper?, mae, rmse, mape]`; when
+/// `alpha > 0` each step's interval is
+/// `forecast ± z_{1-alpha/2} * sigma_h` with `sigma_h` that step
+/// model's residual sd (no leverage term, §10.13). Metrics are the
+/// `h = 1` model's over `t = order..n-1`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series/horizon/alpha/order, malformed or non-finite
+/// exog/future exog, too few rows for some step, a singular
+/// per-step design, over-budget QR work, a zero training actual,
+/// or a non-finite forecast/interval. It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat boundary signature mirrors the documented JS inputs (order, horizon, exog pair, alpha)"
+)]
+#[wasm_bindgen]
+pub fn ar_direct_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    order: u32,
+    horizon: u32,
+    exog: &[f64],
+    n_exog: u32,
+    future_exog: &[f64],
+    alpha: f64,
+) -> Result<Vec<f64>, JsValue> {
+    compute_ar_direct_forecast(
+        timestamps_ms,
+        values,
+        order,
+        horizon,
+        exog,
+        n_exog,
+        future_exog,
+        alpha,
+    )
+    .map_err(to_js_value)
+}
+
+/// Residual diagnostics (§10.13): residual ACF at lags
+/// `1..=max_lag` plus the Ljung-Box portmanteau statistic and its
+/// chi-square p-value (statsmodels `acorr_ljungbox` conventions).
+///
+/// JS inputs: timestamps as above, `residuals: Float64Array |
+/// number[]` (a residual series, e.g. one-step residuals from a
+/// fitted model — this export validates it as a series),
+/// `max_lag: number` (`1 <= max_lag < n`) and `model_df: number`
+/// (degrees of freedom consumed by the fitted model; the test uses
+/// `df = max_lag - model_df`, which must be positive). Returns
+/// `[acf_1, .., acf_max_lag, lb_statistic, lb_p_value, df]` where
+/// the ACF is the `adjusted=False` (full-sample denominator)
+/// autocorrelation of the demeaned residuals and
+/// `Q = n(n+2) * sum_k rho_k^2/(n-k)`.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series, `max_lag = 0` or `>= n`, `model_df >=
+/// max_lag`, constant residuals (`ZeroVariance`), or pair-visit
+/// work over budget (`TooMuchWork`). It never panics.
+#[wasm_bindgen]
+pub fn residual_diagnostics_series(
+    timestamps_ms: &[i64],
+    residuals: &[f64],
+    max_lag: u32,
+    model_df: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_residual_diagnostics(timestamps_ms, residuals, max_lag, model_df).map_err(to_js_value)
 }
 
 /// Infer the frequency (cadence) of a timestamp axis in a zone.

@@ -337,6 +337,26 @@ pub(crate) enum SeriesError {
     /// AR auto-selection `max_order` was zero (a search over orders
     /// `1..=max_order` needs at least one candidate; §10.12).
     InvalidMaxOrder { max_order: u32 },
+    /// A seasonal ARIMA order/differencing term was supplied with a
+    /// seasonal period below 2 (or zero), so no seasonal lag exists
+    /// (§10.13).
+    InvalidSeasonalArimaPeriod { period: u32 },
+    /// A differencing order was so large (in combination with the
+    /// seasonal period/count) that no differenced observation remains
+    /// (§10.13).
+    InvalidDifferencingOrder { d: u32, seasonal_d: u32 },
+    /// Residual-diagnostics `model_df` consumed at least as many lags
+    /// as were tested, leaving no positive chi-square degrees of
+    /// freedom for the Ljung-Box p-value (§10.13).
+    InvalidModelDf { max_lag: u32, model_df: u32 },
+    /// A future-exog matrix shape did not match
+    /// `horizon x n_exog` (AR/ARIMA-family forecasting requires one
+    /// future exog row per forecast step; §10.13).
+    InvalidFutureExogShape {
+        entries: usize,
+        horizon: usize,
+        n_exog: u32,
+    },
 }
 
 impl fmt::Display for SeriesError {
@@ -889,6 +909,32 @@ impl fmt::Display for SeriesError {
                 "invalid AR max_order {max_order}: expected at least 1 \
                  (the search ranges over orders 1..=max_order)"
             ),
+            Self::InvalidSeasonalArimaPeriod { period } => write!(
+                f,
+                "invalid seasonal ARIMA period {period}: a seasonal \
+                 ARIMA term requires a period of at least 2 observations"
+            ),
+            Self::InvalidDifferencingOrder { d, seasonal_d } => write!(
+                f,
+                "invalid differencing orders d={d}, seasonal_d={seasonal_d}: \
+                 differencing leaves no observations for this series"
+            ),
+            Self::InvalidModelDf { max_lag, model_df } => write!(
+                f,
+                "invalid model_df {model_df} for max_lag {max_lag}: \
+                 Ljung-Box degrees of freedom (max_lag - model_df) \
+                 must be positive"
+            ),
+            Self::InvalidFutureExogShape {
+                entries,
+                horizon,
+                n_exog,
+            } => write!(
+                f,
+                "invalid future exog shape: {entries} entries for \
+                 {horizon} forecast steps x {n_exog} exogenous \
+                 regressors (row-major, one future row per step)"
+            ),
         }
     }
 }
@@ -1009,6 +1055,10 @@ impl SeriesError {
             Self::EmptyCandidateSelection => "EMPTY_CANDIDATE_SELECTION",
             Self::DuplicatePeriodCandidate { .. } => "DUPLICATE_PERIOD_CANDIDATE",
             Self::InvalidMaxOrder { .. } => "INVALID_MAX_ORDER",
+            Self::InvalidSeasonalArimaPeriod { .. } => "INVALID_SEASONAL_ARIMA_PERIOD",
+            Self::InvalidDifferencingOrder { .. } => "INVALID_DIFFERENCING_ORDER",
+            Self::InvalidModelDf { .. } => "INVALID_MODEL_DF",
+            Self::InvalidFutureExogShape { .. } => "INVALID_FUTURE_EXOG_SHAPE",
         }
     }
 

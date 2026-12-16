@@ -1363,3 +1363,141 @@ fn spectral_expanded_exports_end_to_end_in_wasm() {
         .unwrap_or_else(|| panic!("error should be a message"));
     assert!(constant.starts_with("[ZERO_VARIANCE] "), "{constant}");
 }
+
+#[wasm_bindgen_test]
+fn arima_family_exports_end_to_end_in_wasm() {
+    let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
+    let values = [
+        3.0, 5.0, 4.0, 7.0, 6.0, 9.0, 8.0, 11.0, 10.0, 13.0, 12.0, 15.0, 14.0, 17.0,
+    ];
+    let exog = [
+        0.5, -1.0, 2.0, 0.0, 1.0, -0.5, 1.5, 0.25, -2.0, 1.0, 0.75, -1.25, 2.5, 0.1,
+    ];
+    let future_exog = [0.3, -0.7];
+    // ARIMA(1,0,1) with 95% prediction intervals:
+    // [fc(2), lower(2), upper(2), mae, rmse, mape, aic, bic, p,q,P,Q]
+    let arima = arima_forecast_series(
+        &timestamps,
+        &values,
+        1,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        2,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.05,
+    )
+    .unwrap_or_else(|err| panic!("arima failed: {err:?}"));
+    assert_eq!(arima.len(), 2 + 4 + 3 + 2 + 4);
+    assert!(arima.iter().all(|v| v.is_finite()));
+    assert!(arima[2] < arima[0] && arima[0] < arima[4]);
+    assert_eq!(&arima[11..], &[1.0, 1.0, 0.0, 0.0]);
+    // AR with exog (recursive) and direct multi-step AR both run.
+    let ar_exog = ar_exog_forecast_series(&timestamps, &values, 2, 2, &exog, 1, &future_exog, 0.0)
+        .unwrap_or_else(|err| panic!("ar exog failed: {err:?}"));
+    assert_eq!(ar_exog.len(), 2 + 3);
+    let direct = ar_direct_forecast_series(&timestamps, &values, 2, 2, &exog, 1, &future_exog, 0.0)
+        .unwrap_or_else(|err| panic!("ar direct failed: {err:?}"));
+    assert_eq!(direct.len(), 2 + 3);
+    // Residual diagnostics on a literal residual series.
+    let residuals = [
+        1.0, -2.0, 0.5, 3.0, -1.0, 2.0, -0.5, 0.0, 1.5, -2.5, 0.75, -0.25, 2.25, -1.75,
+    ];
+    let diagnostics = residual_diagnostics_series(&timestamps, &residuals, 5, 2)
+        .unwrap_or_else(|err| panic!("diagnostics failed: {err:?}"));
+    assert_eq!(diagnostics.len(), 5 + 3);
+    assert_eq!(diagnostics[7], 3.0);
+}
+
+#[wasm_bindgen_test]
+fn arima_family_errors_carry_stable_codes_in_wasm() {
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (1..=10).map(f64::from).collect();
+    let seasonal = arima_forecast_series(
+        &timestamps,
+        &values,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.0,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        seasonal.starts_with("[INVALID_SEASONAL_ARIMA_PERIOD] "),
+        "{seasonal}"
+    );
+    let future = arima_forecast_series(
+        &timestamps,
+        &values,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        "",
+        0,
+        &[0.0; 10],
+        &[0.0],
+        1,
+        0.0,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        future.starts_with("[INVALID_FUTURE_EXOG_SHAPE] "),
+        "{future}"
+    );
+    let model_df = residual_diagnostics_series(&timestamps, &values, 5, 5)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(model_df.starts_with("[INVALID_MODEL_DF] "), "{model_df}");
+    let differencing = arima_forecast_series(
+        &timestamps,
+        &values,
+        0,
+        10,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.0,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        differencing.starts_with("[INVALID_DIFFERENCING_ORDER] "),
+        "{differencing}"
+    );
+}

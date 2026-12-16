@@ -659,6 +659,82 @@ pub(crate) fn parse_forecast_scale(scale: &str) -> Result<Option<ScalerMethod>, 
     }
 }
 
+/// Validate a flat row-major exog matrix against its row count and
+/// column count, returning the column count as `usize`.
+///
+/// Shared by the ADF export (§10.9, one row per series sample) and
+/// the AR/ARIMA-family exports (§10.13, whose future-exog matrix uses
+/// [`validate_future_exog`] with the horizon as the row count): wrong
+/// entry counts are `InvalidExogShape`/`InvalidFutureExogShape`, and
+/// non-finite entries are `NonFiniteValue` at the flat index, exactly
+/// as the ADF export has always reported them.
+pub(crate) fn validate_exog_matrix(
+    entries: &[f64],
+    rows: usize,
+    n_exog: u32,
+) -> Result<usize, SeriesError> {
+    let cols = usize::try_from(n_exog).map_err(|_| SeriesError::InvalidExogShape {
+        entries: entries.len(),
+        observations: rows,
+        n_exog,
+    })?;
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or(SeriesError::InvalidExogShape {
+            entries: entries.len(),
+            observations: rows,
+            n_exog,
+        })?;
+    if entries.len() != expected {
+        return Err(SeriesError::InvalidExogShape {
+            entries: entries.len(),
+            observations: rows,
+            n_exog,
+        });
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        if !entry.is_finite() {
+            return Err(SeriesError::NonFiniteValue { index });
+        }
+    }
+    Ok(cols)
+}
+
+/// Validate the future-exog matrix (`horizon x n_exog`, one row per
+/// forecast step) for the §10.13 forecasting exports; see
+/// [`validate_exog_matrix`] for the shared shape/finiteness rules.
+pub(crate) fn validate_future_exog(
+    entries: &[f64],
+    horizon: usize,
+    n_exog: u32,
+) -> Result<usize, SeriesError> {
+    let cols = usize::try_from(n_exog).map_err(|_| SeriesError::InvalidFutureExogShape {
+        entries: entries.len(),
+        horizon,
+        n_exog,
+    })?;
+    let expected = horizon
+        .checked_mul(cols)
+        .ok_or(SeriesError::InvalidFutureExogShape {
+            entries: entries.len(),
+            horizon,
+            n_exog,
+        })?;
+    if entries.len() != expected {
+        return Err(SeriesError::InvalidFutureExogShape {
+            entries: entries.len(),
+            horizon,
+            n_exog,
+        });
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        if !entry.is_finite() {
+            return Err(SeriesError::NonFiniteValue { index });
+        }
+    }
+    Ok(cols)
+}
+
 /// Require a non-empty, strictly increasing timestamp axis.
 ///
 /// Duplicates and decreases are distinct errors so callers can tell a

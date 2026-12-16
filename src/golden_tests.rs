@@ -27,6 +27,7 @@ use std::path::Path;
 use serde_json::Value;
 use wasm_bindgen_test::wasm_bindgen_test;
 
+use crate::arima::*;
 use crate::calendar::*;
 use crate::features::*;
 use crate::forecast::*;
@@ -392,6 +393,144 @@ fn optional_str<'a>(case: &'a Value, key: &str, default: &'a str, context: &str)
     }
 }
 
+/// Optional f64-array field with the empty default (absent exog
+/// means `n_exog = 0`).
+fn optional_f64_array(case: &Value, key: &str, context: &str) -> Vec<f64> {
+    match case.get(key) {
+        None => Vec::new(),
+        Some(_) => required_f64_array(case, key, context),
+    }
+}
+
+/// Assert a flat §10.13 forecast layout against a golden case:
+/// `[forecasts, lower?, upper?, mae, rmse, mape, aic?, bic?,
+/// selected?]` with the case's per-case relative tolerances
+/// (forecasts / intervals / metrics / criteria, each falling back
+/// to the next documented tolerance then the global one) and exact
+/// selected orders when the layout carries them.
+fn assert_flat_forecast(
+    actual: &[f64],
+    case: &Value,
+    tolerance: f64,
+    context: &str,
+    has_criteria: bool,
+    has_selected: bool,
+) {
+    let expected = case
+        .get("expected")
+        .unwrap_or_else(|| panic!("{context}: missing expected forecast"));
+    let expected_forecasts = required_f64_array(expected, "forecasts", context);
+    let horizon = expected_forecasts.len();
+    let alpha = optional_f64(case, "alpha", 0.0, context);
+    let has_intervals = alpha > 0.0;
+    let forecast_tol = case
+        .get("forecast_relative_tolerance")
+        .and_then(Value::as_f64);
+    let metric_tol = case
+        .get("metric_relative_tolerance")
+        .and_then(Value::as_f64);
+    let assert_rel =
+        |values: &[f64], expected_values: &[f64], rel: Option<f64>, label: &str| match rel {
+            Some(relative) => assert_close_rel_slice(values, expected_values, relative, label),
+            None => assert_close_slice(values, expected_values, tolerance, label),
+        };
+    assert_rel(
+        &actual[..horizon],
+        &expected_forecasts,
+        forecast_tol,
+        &format!("{context} forecasts"),
+    );
+    let mut index = horizon;
+    if has_intervals {
+        let interval_tol = case
+            .get("interval_relative_tolerance")
+            .and_then(Value::as_f64)
+            .or(forecast_tol);
+        let expected_lower = required_f64_array(expected, "lower", context);
+        let expected_upper = required_f64_array(expected, "upper", context);
+        // Interval bounds are compared through their half-widths:
+        // a bound near zero makes bound-relative error meaningless
+        // (the AP exog lower bound reaches ~50 under a ~355
+        // forecast), while half-widths are the comparable quantity
+        // across the CSS/MLE estimators. Ordering (lower <= point
+        // forecast <= upper) is asserted structurally.
+        let actual_lower = &actual[index..index + horizon];
+        let actual_upper = &actual[index + horizon..index + 2 * horizon];
+        for step in 0..horizon {
+            assert!(
+                actual_lower[step] <= actual[step] && actual[step] <= actual_upper[step],
+                "{context}: interval ordering at step {step}"
+            );
+        }
+        let actual_half: Vec<f64> = (0..horizon)
+            .map(|step| (actual_upper[step] - actual_lower[step]) / 2.0)
+            .collect();
+        let expected_half: Vec<f64> = (0..horizon)
+            .map(|step| (expected_upper[step] - expected_lower[step]) / 2.0)
+            .collect();
+        assert_rel(
+            &actual_half,
+            &expected_half,
+            interval_tol,
+            &format!("{context} interval half-widths"),
+        );
+        index += 2 * horizon;
+    }
+    for key in ["mae", "rmse", "mape"] {
+        let expected_value = expected
+            .get(key)
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| panic!("{context}: expected {key} not numeric"));
+        match metric_tol {
+            Some(relative) => assert_close_rel(
+                actual[index],
+                expected_value,
+                relative,
+                &format!("{context} {key}"),
+            ),
+            None => assert_close(
+                actual[index],
+                expected_value,
+                tolerance,
+                &format!("{context} {key}"),
+            ),
+        }
+        index += 1;
+    }
+    if has_criteria {
+        // The recorded aic/bic are the statsmodels MLE reference
+        // values; the Rust CSS criteria are computed on the CSS
+        // fitted window (a different observation count and
+        // estimator), so they are not numerically comparable —
+        // assert finiteness here and rely on the forecasts/metrics
+        // tolerances plus exact selected orders (§10.13).
+        for key in ["aic", "bic"] {
+            assert!(
+                actual[index].is_finite(),
+                "{context}: {key} {} not finite",
+                actual[index]
+            );
+            index += 1;
+        }
+    }
+    if has_selected {
+        for key in ["selected_p", "selected_q", "selected_P", "selected_Q"] {
+            let expected_selected = expected
+                .get(key)
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| panic!("{context}: expected {key} not integer"));
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "selected orders are bounded by the search cap, far below 2^53"
+            )]
+            let expected_f = expected_selected as f64;
+            assert_eq!(actual[index], expected_f, "{context}: {key}");
+            index += 1;
+        }
+    }
+    assert_eq!(actual.len(), index, "{context}: flat layout length");
+}
+
 /// Optional u32-array field with the empty default (absent period
 /// candidates mean the no-search path).
 fn optional_u32_array(case: &Value, key: &str, context: &str) -> Vec<u32> {
@@ -599,6 +738,40 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
                 optional_bool(case, "detrend", false, context),
                 optional_bool(case, "deseasonalise", false, context),
                 optional_u32(case, "seasonal_period", 0, context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
+        Some("forecast_arima") => {
+            let train_n = train_length(case, context);
+            compute_arima_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "p", context),
+                required_u32(case, "d", context),
+                required_u32(case, "q", context),
+                required_u32(case, "big_p", context),
+                required_u32(case, "big_d", context),
+                required_u32(case, "big_q", context),
+                optional_u32(case, "seasonal_period", 0, context),
+                required_u32(case, "horizon", context),
+                optional_str(case, "criterion", "", context),
+                optional_u32(case, "max_order", 0, context),
+                &optional_f64_array(case, "exog", context),
+                &optional_f64_array(case, "future_exog", context),
+                optional_u32(case, "n_exog", 0, context),
+                optional_f64(case, "alpha", 0.0, context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
+        Some("residual_diagnostics") => {
+            let train_n = train_length(case, context);
+            compute_residual_diagnostics(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "max_lag", context),
+                required_u32(case, "model_df", context),
             )
             .unwrap_err()
             .to_string()
@@ -1904,6 +2077,101 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
             .unwrap_or_else(|error| panic!("{context}: ar options failed: {error}"));
             assert_forecast_result(&result, case, tolerance, &context);
         }
+        Some("forecast_arima") => {
+            let train_n = train_length(case, &context);
+            let result = compute_arima_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "p", &context),
+                required_u32(case, "d", &context),
+                required_u32(case, "q", &context),
+                required_u32(case, "big_p", &context),
+                required_u32(case, "big_d", &context),
+                required_u32(case, "big_q", &context),
+                optional_u32(case, "seasonal_period", 0, &context),
+                required_u32(case, "horizon", &context),
+                optional_str(case, "criterion", "", &context),
+                optional_u32(case, "max_order", 0, &context),
+                &optional_f64_array(case, "exog", &context),
+                &optional_f64_array(case, "future_exog", &context),
+                optional_u32(case, "n_exog", 0, &context),
+                optional_f64(case, "alpha", 0.0, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: arima failed: {error}"));
+            assert_flat_forecast(&result, case, tolerance, &context, true, true);
+        }
+        Some("forecast_ar_exog") => {
+            let train_n = train_length(case, &context);
+            let result = compute_ar_exog_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "order", &context),
+                required_u32(case, "horizon", &context),
+                &optional_f64_array(case, "exog", &context),
+                optional_u32(case, "n_exog", 0, &context),
+                &optional_f64_array(case, "future_exog", &context),
+                optional_f64(case, "alpha", 0.0, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: ar exog failed: {error}"));
+            assert_flat_forecast(&result, case, tolerance, &context, false, false);
+        }
+        Some("forecast_ar_direct") => {
+            let train_n = train_length(case, &context);
+            let result = compute_ar_direct_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "order", &context),
+                required_u32(case, "horizon", &context),
+                &optional_f64_array(case, "exog", &context),
+                optional_u32(case, "n_exog", 0, &context),
+                &optional_f64_array(case, "future_exog", &context),
+                optional_f64(case, "alpha", 0.0, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: ar direct failed: {error}"));
+            assert_flat_forecast(&result, case, tolerance, &context, false, false);
+        }
+        Some("residual_diagnostics") => {
+            let residuals = required_f64_array(case, "residuals", &context);
+            let actual = compute_residual_diagnostics(
+                &timestamps[..residuals.len()],
+                &residuals,
+                required_u32(case, "max_lag", &context),
+                required_u32(case, "model_df", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: residual diagnostics failed: {error}"));
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected diagnostics"));
+            let max_lag = required_u32(case, "max_lag", &context) as usize;
+            assert_close_slice(
+                &actual[..max_lag],
+                &required_f64_array(expected, "acf", &context),
+                tolerance,
+                &format!("{context} acf"),
+            );
+            for (slot, key) in [(max_lag, "lb_stat"), (max_lag + 1, "lb_pvalue")] {
+                let expected_value = expected
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{context}: expected {key} not numeric"));
+                assert_close(
+                    actual[slot],
+                    expected_value,
+                    tolerance,
+                    &format!("{context} {key}"),
+                );
+            }
+            let expected_df = expected
+                .get("df")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| panic!("{context}: expected df not integer"));
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "df is a lag count bounded by the fixture length, far below 2^53"
+            )]
+            let expected_df_f = expected_df as f64;
+            assert_eq!(actual[max_lag + 2], expected_df_f, "{context}: df");
+        }
         Some("infer_frequency") => {
             let actual = compute_infer_frequency(
                 timestamps,
@@ -2354,6 +2622,10 @@ fn export_for_operation(operation: &str) -> &'static str {
         "forecast_holt_options" => "holt_forecast_options_series",
         "forecast_holt_winters_options" => "holt_winters_forecast_options_series",
         "forecast_ar_options" => "ar_forecast_options_series",
+        "forecast_arima" => "arima_forecast_series",
+        "forecast_ar_exog" => "ar_exog_forecast_series",
+        "forecast_ar_direct" => "ar_direct_forecast_series",
+        "residual_diagnostics" => "residual_diagnostics_series",
         "infer_frequency" => "infer_frequency_series",
         "has_regular_grid" => "has_regular_grid_series",
         "iso_to_epoch_ms" => "iso_timestamp_to_epoch_ms",
