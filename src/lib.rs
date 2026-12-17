@@ -118,9 +118,9 @@
 //!   on those three, and `residual_diagnostics_series`
 //!   Ljung-Box/ACF) are separate exports again — the legacy
 //!   recursive OLS AR(p) stays the default (§10.13). `ets_forecast_series`
-//!   is the ETS-selection export on the state-space MLE core: it fits
-//!   the documented error/trend/seasonal grid, selects by
-//!   AIC/AICc/BIC and returns
+//!   is the ETS-selection export using the state-space core's bounded
+//!   multi-start optimiser: it fits the documented error/trend/seasonal
+//!   grid, selects by AIC/AICc/BIC and returns
 //!   `[forecasts, lower, upper, selected_code, aic, bic]`.
 //! * Super-linear exports carry deterministic work budgets checked
 //!   before the heavy computation (`TooMuchWork`): dominant FFT input

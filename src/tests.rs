@@ -6254,6 +6254,30 @@ fn nelder_mead_minimises_quadratic_and_sigmoid_logit_roundtrip() {
     assert!(value < 1e-12, "nm objective {value}");
 }
 
+/// The evaluation cap is a hard bound, including the initial simplex,
+/// the final expansion/contraction and the shrink loop (the ETS work
+/// budget multiplies it by starts and observations, so any overshoot
+/// would make that budget a lie).
+#[test]
+fn nelder_mead_never_exceeds_its_evaluation_cap() {
+    let calls = std::cell::Cell::new(0_usize);
+    let objective = |x: &[f64]| {
+        calls.set(calls.get() + 1);
+        // Rosenbrock: reflections, expansions, contractions and shrinks.
+        (1.0 - x[0]).powi(2) + 100.0 * (x[1] - x[0] * x[0]).powi(2)
+    };
+    for cap in [1, 2, 3, 4, 5, 7, 10, 25, 100] {
+        calls.set(0);
+        let (_, value) = nelder_mead(&objective, &[0.0, 0.0], 0.5, cap);
+        assert!(
+            calls.get() <= cap,
+            "cap {cap}: {} objective evaluations",
+            calls.get()
+        );
+        assert!(value.is_finite() || value == f64::INFINITY);
+    }
+}
+
 #[test]
 fn simple_exponential_smoothing_forecasts_constant_and_linear_series() {
     let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
@@ -10940,6 +10964,32 @@ fn kalman_filter_diffuse_local_level_matches_closed_form() {
     assert_eq!(outcome.predicted_states.len(), observations.len());
 }
 
+/// An observation orthogonal to the unresolved diffuse direction
+/// (`F_inf = 0`) must not discard `P_inf`: a later observation can still
+/// resolve it. The transition swaps the two states, so the first step
+/// sees no diffuse information while the second one does.
+#[test]
+fn kalman_filter_keeps_diffuse_covariance_until_it_resolves() {
+    let model = StateSpaceModel {
+        state_dim: 2,
+        transition: vec![0.0, 1.0, 1.0, 0.0],
+        state_intercept: vec![0.0, 0.0],
+        observation: vec![1.0, 0.0],
+        observation_intercept: 0.0,
+        state_disturbance: vec![1.0, 0.0, 0.0, 1.0],
+        state_variance: vec![0.0, 0.0, 0.0, 0.0],
+        observation_variance: 1.0,
+        initial_state: vec![0.0, 0.0],
+        initial_covariance: vec![0.0; 4],
+        diffuse_states: 1,
+    };
+    let outcome = kalman_filter(&model, &[0.5, 0.3]).unwrap();
+    // Step 1: F_inf = 0, proper density -1/2 (log(2 pi) + 0.5^2).
+    // Step 2: F_inf = 1, diffuse contribution -1/2 log(1) = 0.
+    let expected = -0.5 * ((2.0 * std::f64::consts::PI).ln() + 0.25);
+    assert!((outcome.log_likelihood - expected).abs() < 1e-12);
+}
+
 /// A proper-prior one-state model must agree with the direct
 /// multivariate-normal log-density of the observations.
 #[test]
@@ -11270,6 +11320,12 @@ fn ets_rejects_degenerate_inputs_instead_of_returning_nan() {
         compute_ets_forecast(&timestamps, &values, 13, 1, "AIC", 0.05).unwrap_err(),
         SeriesError::InsufficientSamples { .. }
     ));
+    // The largest representable period must be a catchable domain error,
+    // not a 32-bit `usize` overflow panic in the seasonal minimum.
+    assert!(matches!(
+        compute_ets_forecast(&timestamps, &values, u32::MAX, 1, "AIC", 0.05).unwrap_err(),
+        SeriesError::InsufficientSamples { .. }
+    ));
     let mut non_finite = values.clone();
     non_finite[3] = f64::INFINITY;
     assert_eq!(
@@ -11290,6 +11346,18 @@ fn ets_rejects_degenerate_inputs_instead_of_returning_nan() {
         .collect();
     assert!(matches!(
         compute_ets_forecast(&long_timestamps, &long_values, 12, 1, "AIC", 0.05).unwrap_err(),
+        SeriesError::TooMuchWork { .. }
+    ));
+    // The interval propagation is charged at its real O(horizon * d^3):
+    // this period-600 fit stays under the smoothing budget and would have
+    // passed the old O(d^2) interval charge, but the two dense d x d
+    // products per step put it over the cap.
+    let wide_timestamps: Vec<i64> = (0..1_300).collect();
+    let wide_values: Vec<f64> = (0..1_300)
+        .map(|index| 10.0 + ets_f64(index % 600) * 0.01)
+        .collect();
+    assert!(matches!(
+        compute_ets_forecast(&wide_timestamps, &wide_values, 600, 1, "AIC", 0.05).unwrap_err(),
         SeriesError::TooMuchWork { .. }
     ));
 }
@@ -11363,6 +11431,16 @@ fn kalman_filter_validates_model_fields() {
     assert_eq!(
         kalman_filter(&zero_variance, &[1.0]).unwrap_err(),
         SeriesError::ZeroVariance
+    );
+    // A dimension whose square cannot be represented must be a shape
+    // error, not an overflow panic (on 32-bit wasm especially).
+    let unrepresentable = StateSpaceModel {
+        state_dim: usize::MAX / 2 + 1,
+        ..scalar_model()
+    };
+    assert_eq!(
+        kalman_filter(&unrepresentable, &[1.0]).unwrap_err(),
+        SeriesError::ArithmeticOverflow
     );
 }
 

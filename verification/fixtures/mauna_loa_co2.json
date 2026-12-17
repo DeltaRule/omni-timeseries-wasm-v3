@@ -78078,6 +78078,138 @@
       "interval_relative_tolerance": 0.15
     },
     {
+      "id": "forecast_ets_aic_criterion_dispatch",
+      "operation": "forecast_ets",
+      "train_n": 36,
+      "horizon": 6,
+      "period": 12,
+      "criterion": "AIC",
+      "alpha": 0.05,
+      "expected": {
+        "forecasts": [
+          317.8652955947759,
+          318.54907004883773,
+          319.2912578999648,
+          320.5109887091495,
+          321.5820541902493,
+          320.97830716028994
+        ],
+        "lower": [
+          317.3291205133421,
+          317.904636730699,
+          318.5701274616039,
+          319.6692159304028,
+          320.6941176307096,
+          320.04491256237924
+        ],
+        "upper": [
+          318.3990757195555,
+          319.1658928381645,
+          320.0175894870607,
+          321.30079960974825,
+          322.43197842971966,
+          321.92096998110253
+        ],
+        "selected": 5,
+        "selected_label": "AAM",
+        "aic": 15.394373319454612,
+        "aicc": 16.684695900099776,
+        "bic": 21.72844907327905,
+        "interval_method": "simulated"
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.01,
+      "interval_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_ets_aicc_criterion_dispatch",
+      "operation": "forecast_ets",
+      "train_n": 36,
+      "horizon": 6,
+      "period": 12,
+      "criterion": "AICc",
+      "alpha": 0.05,
+      "expected": {
+        "forecasts": [
+          317.72816112801826,
+          318.3264086954154,
+          318.982700185367,
+          320.1155886585154,
+          321.0994311912365,
+          320.41088726984975
+        ],
+        "lower": [
+          317.17685614523606,
+          317.64362602752726,
+          318.20138618132296,
+          319.20220851701373,
+          320.13239294573646,
+          319.39633528074626
+        ],
+        "upper": [
+          318.2770035727552,
+          318.9845192344179,
+          319.758380221337,
+          320.9723001275376,
+          322.0073223721905,
+          321.4309526759674
+        ],
+        "selected": 2,
+        "selected_label": "ANM",
+        "aic": 15.397946954337879,
+        "aicc": 16.14794695433788,
+        "bic": 20.14850376970621,
+        "interval_method": "simulated"
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.01,
+      "interval_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_ets_bic_criterion_dispatch",
+      "operation": "forecast_ets",
+      "train_n": 36,
+      "horizon": 6,
+      "period": 12,
+      "criterion": "BIC",
+      "alpha": 0.05,
+      "expected": {
+        "forecasts": [
+          317.72816112801826,
+          318.3264086954154,
+          318.982700185367,
+          320.1155886585154,
+          321.0994311912365,
+          320.41088726984975
+        ],
+        "lower": [
+          317.17685614523606,
+          317.64362602752726,
+          318.20138618132296,
+          319.20220851701373,
+          320.13239294573646,
+          319.39633528074626
+        ],
+        "upper": [
+          318.2770035727552,
+          318.9845192344179,
+          319.758380221337,
+          320.9723001275376,
+          322.0073223721905,
+          321.4309526759674
+        ],
+        "selected": 2,
+        "selected_label": "ANM",
+        "aic": 15.397946954337879,
+        "aicc": 16.14794695433788,
+        "bic": 20.14850376970621,
+        "interval_method": "simulated"
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.01,
+      "interval_relative_tolerance": 0.15
+    },
+    {
       "id": "forecast_seasonal_naive_horizon_zero_error",
       "operation": "forecast_seasonal_naive",
       "train_n": 444,

@@ -345,7 +345,7 @@ window sizes, `R` = feature-matrix rows, `C` = features.
 | `arima_forecast_series` (§2.5, §10.13) | Worst-case CSS objective visits `((starts + polish) × evaluations + 1) × (m·(degA+degT+1)·(g+1) + rows·(g²+g+1))` (the `+ 1` is the final CSS re-evaluation at the incumbent) + horizon prediction visits + setup visits `m·(total_lag+1)·(g+1) + rows·(total_lag+1) + total_lag²`; summed over search candidates | `<= 400,000,000` (`MAX_ARIMA_FIT_VISITS`); aligned-stage entries `<= 16,000,000` (`MAX_ARIMA_STAGE_ENTRIES`) | Lag-term visits (cheaper than smoother sample visits); checked before optimisation over the differenced series length the spec leaves. The setup charge puts differencing/alignment/integration inside the work budget, and the stage cap keeps that allocation memory-safe |
 | `ar_exog_forecast_series` / `ar_direct_forecast_series` (§2.5, §10.13) | QR `O(rows · params²)` (direct: summed over steps) + prediction visits | `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` per fit | Checked from shape counts before any design is allocated |
 | `residual_diagnostics_series` (§10.13) | Direct ACF pair visits `n · max_lag` | `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, shared) | Checked before the centred copy is allocated |
-| `ets_forecast_series` (§2.5, §10.13) | `O(candidates * starts * evals * n)` smoothing visits plus `horizon * filter_dimension^2` interval propagation | `<= 400,000,000` (`MAX_ETS_FIT_VISITS`) | Worst case 12 candidates x 6 starts x 800 evaluations; the general Kalman core is separately capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) |
+| `ets_forecast_series` (§2.5, §10.13) | `O(candidates * starts * evals * n)` smoothing visits plus `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | `<= 400,000,000` (`MAX_ETS_FIT_VISITS`) | Worst case 12 candidates x 6 starts x 800 evaluations; the general Kalman core is separately capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) |
 | resampling / lag / differencing / seasonal-naive | linear in input + output | `MAX_RESAMPLED_POINTS` / `MAX_FEATURE_ENTRIES` / `MAX_FORECAST_POINTS` (1,000,000 each) | Checked before allocating |
 | `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input (set ops + exact lookups) | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`); inferred grid points additionally capped by `MAX_RESAMPLED_POINTS` | Checked before allocating/looking up; `sort_series`/`deduplicate_series`/`concat_series` outputs are bounded by the input length (no entry cap) |
 
@@ -804,12 +804,11 @@ kept under "Future work" at the end of this section.
   their exact layouts (no exog input, no intervals). ARIMA/SARIMA
   fitting is CSS-based (§10.13, a documented deviation from
   statsmodels MLE). ETSModel selection now ships as the explicit
-  `ets_forecast_series` (§2.5) on the state-space MLE core
-  (diffuse Kalman filter plus a bounded optimiser, contract §10.13).
-  Still not offered: VAR/VARMAX and general state-space
-  (UnobservedComponents) fitting — researched follow-ons needing the
-  multivariate Kalman-filter surface (contract §10.13 decision note
-  and §11).
+  `ets_forecast_series` (§2.5) using the bounded multi-start optimiser
+  of the state-space core (contract §10.13). Still not offered:
+  VAR/VARMAX and general state-space (UnobservedComponents) fitting —
+  researched follow-ons needing the multivariate Kalman-filter surface
+  (`src/statespace.rs`; contract §10.13 decision note and §11).
 - No gap detection or filling inside the forecast exports: they fit
   the rows as given in observation order, so a gaps-as-missing
   training slice silently compresses time unless the caller first
@@ -831,10 +830,11 @@ it can ship.
 - **`VAR`/`VARMAX` and general state-space (`UnobservedComponents`)
   fitting** (contract §10.13 decision note and §11): the
   Kalman-filter MLE core with an explicit convergence/error policy now
-  exists (`src/statespace.rs`, exercised by `ets_forecast_series`);
-  the remaining piece is the multivariate state, stationarity
-  transforms and covariance parameterisations. The pinned Python stack
-  already provides the reference implementations.
+  exists (`src/statespace.rs`, exercised by the unit tests; the ETS
+  export uses its bounded optimiser); the remaining piece is the
+  multivariate state, stationarity transforms and covariance
+  parameterisations. The pinned Python stack already provides the
+  reference implementations.
 
 ## 6. Known deviations from SciPy / statsmodels / scikit-learn / pandas
 

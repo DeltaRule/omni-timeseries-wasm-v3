@@ -1548,6 +1548,16 @@ fn ets_forecast_export_end_to_end_in_wasm() {
         seasonal.starts_with("[INSUFFICIENT_SAMPLES] "),
         "{seasonal}"
     );
+    // On wasm32 `usize` is 32-bit: the seasonal minimum arithmetic for the
+    // largest u32 period used to overflow and panic.
+    let huge_period = ets_forecast_series(&timestamps, &values, u32::MAX, 1, "AIC", 0.05)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        huge_period.starts_with("[INSUFFICIENT_SAMPLES] "),
+        "{huge_period}"
+    );
     let alpha = ets_forecast_series(&timestamps, &values, 4, 1, "AIC", 2.0)
         .unwrap_err()
         .as_string()

@@ -586,9 +586,10 @@ the §10.13 ARIMA-family code (`src/arima.rs`: CSS ARIMA/SARIMA
 with exog and AIC/BIC search, AR-with-exog, direct multi-step AR,
 psi-weight prediction intervals, and Ljung-Box residual
 diagnostics, plus the general incomplete-gamma in
-`src/special_functions.rs`), the state-space MLE core
+`src/special_functions.rs`), the state-space core
 (`src/statespace.rs`: diffuse Kalman filter with steady-state
-handling and the bounded multi-start optimiser) and ETS selection
+handling for the multivariate follow-ons, plus the bounded
+multi-start optimiser ETS selection fits with) and ETS selection
 (`src/ets.rs`: the error/trend/seasonal grid, innovations
 likelihood, AIC/AICc/BIC and prediction intervals),
 its error messages, the stable `[CODE]` error-code prefixes
@@ -643,7 +644,7 @@ the export — split or downsample the series upstream and retry.
 | `granger_causality_series` (§10.9) | Householder QR `O(sum_L (n-L) * ((2L+1)^2 + (L+1)^2))` over the joint + restricted design of every lag | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap; checked before allocating |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters/Theta fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 (Theta 26,666; options path: 11,428 / 5,000 / 3,333 per candidate, plus 301·n Box-Cox estimate visits when estimating `lambda`) |
-| ETS selection | `O(candidates * starts * evaluations * n)` smoothing visits plus interval propagation | visits `<= 400,000,000` (`MAX_ETS_FIT_VISITS`); the general Kalman core is capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) |
+| ETS selection | `O(candidates * starts * evaluations * n)` smoothing visits plus `2 * horizon * d^3` interval propagation (two dense `d x d` matrix products per step) | visits `<= 400,000,000` (`MAX_ETS_FIT_VISITS`); the general Kalman core is capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) |
 | Forecast-options period searches / AR options (§10.12) | seasonal-naive `candidates * n + horizon` visits and Holt-Winters `candidates * starts * evals * n + horizon` visits (horizon charged once, for the winner's deferred forecasts — losing candidates generate none); AR QR + prediction work per candidate (or the single explicit-order fit; the search retains the winner's fit and generates its forecasts once, never refitting) | both `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS` / `MAX_QR_WORK`), plus 301·n Box-Cox estimate visits when estimating `lambda` on either AR path |
 | resampled/design/feature/forecast outputs | linear in output | 1,000,000 entries each (`MAX_RESAMPLED_POINTS`, `MAX_DESIGN_ENTRIES`, `MAX_FEATURE_ENTRIES`, `MAX_FORECAST_POINTS`) |
 | `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`), checked before allocating |

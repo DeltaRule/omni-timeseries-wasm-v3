@@ -295,6 +295,16 @@ pub(crate) fn first_ten_level_trend(values: &[f64]) -> Result<(f64, f64), Series
     Ok((intercept, slope))
 }
 
+/// Minimum observations the statsmodels heuristic needs for a seasonal
+/// model: `max(2*period, 10 + 2*(period/2))`. Saturating arithmetic keeps
+/// a huge `period` from overflowing `usize` (32-bit on wasm) before the
+/// documented `InsufficientSamples` error is returned.
+fn seasonal_minimum(period: usize) -> usize {
+    period
+        .saturating_mul(2)
+        .max(10_usize.saturating_add(period.saturating_div(2).saturating_mul(2)))
+}
+
 /// Centred moving average exactly as pandas
 /// `rolling(window, center=True).mean()` followed, for even windows, by
 /// `.shift(-1).rolling(2).mean()` (NaN at the incomplete edges).
@@ -357,10 +367,10 @@ pub(crate) fn initial_state(
             values.to_vec()
         }
         EtsSeasonal::Add | EtsSeasonal::Mul => {
-            let minimum = 10 + 2 * (period / 2);
-            if n < 2 * period || n < minimum {
+            let minimum = seasonal_minimum(period);
+            if n < minimum {
                 return Err(SeriesError::InsufficientSamples {
-                    required: minimum.max(2 * period),
+                    required: minimum,
                     actual: n,
                 });
             }
@@ -372,7 +382,7 @@ pub(crate) fn initial_state(
             // statsmodels slices `endog[:period * k_cycles]`; NumPy clamps
             // to the series length, and its later nanmean ignores the
             // missing trailing entries of the reshape.
-            let used = (period * cycles).min(n);
+            let used = period.saturating_mul(cycles).min(n);
             let series = &values[..used];
             let trend = centred_moving_average(series, period);
             let mut detrended = vec![f64::NAN; used];
@@ -396,7 +406,13 @@ pub(crate) fn initial_state(
             for (phase, slot) in seasonal.iter_mut().enumerate() {
                 let (mut sum, mut count) = (0.0_f64, 0_usize);
                 for cycle in 0..cycles {
-                    let Some(&value) = detrended.get(cycle * period + phase) else {
+                    let Some(index) = cycle
+                        .checked_mul(period)
+                        .and_then(|offset| offset.checked_add(phase))
+                    else {
+                        continue;
+                    };
+                    let Some(&value) = detrended.get(index) else {
                         continue;
                     };
                     if value.is_finite() {
@@ -921,7 +937,7 @@ pub(crate) fn compute_ets_forecast(
     }
     let period_usize = usize::try_from(period).map_err(|_| SeriesError::ArithmeticOverflow)?;
     if period_usize >= 2 {
-        let minimum = (10 + 2 * (period_usize / 2)).max(2 * period_usize);
+        let minimum = seasonal_minimum(period_usize);
         if n < minimum {
             return Err(SeriesError::InsufficientSamples {
                 required: minimum,
@@ -949,11 +965,20 @@ pub(crate) fn compute_ets_forecast(
                 .saturating_mul(active_states),
         );
     }
-    let filter_dimension = 2 + if period_usize >= 2 { period_usize } else { 0 };
+    let filter_dimension = 2_usize
+        .checked_add(if period_usize >= 2 { period_usize } else { 0 })
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    // The interval propagation performs two dense d x d matrix products
+    // per step (`T P` and `(T P) T'`), so it is charged at its real
+    // O(horizon * d^3) cost rather than the O(d^2) of the observation
+    // variance alone.
+    let dimension = filter_dimension as u128;
     work = work.saturating_add(
         (horizon_usize as u128)
-            .saturating_mul(filter_dimension as u128)
-            .saturating_mul(filter_dimension as u128),
+            .saturating_mul(dimension)
+            .saturating_mul(dimension)
+            .saturating_mul(dimension)
+            .saturating_mul(2),
     );
     checked_work("ets_forecast_series", work, MAX_ETS_FIT_VISITS)?;
 

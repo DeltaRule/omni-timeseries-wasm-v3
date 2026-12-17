@@ -688,8 +688,10 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   different simulated-interval seed for ETS. Rust is the implementation
   under test: fixed heuristic initial states with a deterministic
   multi-start Nelder-Mead search over smoothing parameters only
-  (contract §10.3), the state-space MLE core plus ETS selection
-  (contract §10.13), and Householder-QR OLS for AR.
+  (contract §10.3), the state-space core's bounded optimiser plus ETS
+  selection (contract §10.13; the diffuse Kalman filter is the general
+  state-space core for the VAR follow-ons), and Householder-QR OLS
+  for AR.
 - statsmodels is used at generation time for the two dataset loaders
   (`get_rdataset`, bundled `sunspots`).
 

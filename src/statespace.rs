@@ -47,6 +47,12 @@
 //! (whose covariance keeps growing, e.g. a random walk) never trigger
 //! the freeze and keep the full recursion.
 //!
+//! `P_inf` is discarded only once every entry is numerically zero
+//! (below [`STEADY_STATE_TOLERANCE`]). An observation orthogonal to the
+//! unresolved diffuse directions (`F_inf = 0`) carries no diffuse
+//! information: that step is processed as an ordinary proper step and
+//! `P_inf` is kept for later observations.
+//!
 //! # Work budget
 //!
 //! One call visits `observations * state_dim^3` dense covariance work
@@ -72,7 +78,7 @@
 
 #![allow(
     dead_code,
-    reason = "general state-space core: the ETS export uses optimise_bounded and the Kalman filter is exercised by the unit tests, kept for the VAR/state-space follow-ons the contract records"
+    reason = "general state-space core: the ETS export uses optimise_bounded, and the Kalman filter is exercised by the unit tests and kept for the VAR/state-space follow-ons the contract records"
 )]
 
 use crate::error::SeriesError;
@@ -172,14 +178,19 @@ impl StateSpaceModel {
                 actual: 0,
             });
         }
+        // Formed with checked products: on the 32-bit wasm target a huge
+        // declared dimension must report a catchable shape error, not
+        // panic in the length checks below.
+        let m_squared = m.checked_mul(m).ok_or(SeriesError::ArithmeticOverflow)?;
         let r = self.state_disturbance.len().checked_div(m).unwrap_or(0);
-        if self.transition.len() != m * m
+        let r_squared = r.checked_mul(r).ok_or(SeriesError::ArithmeticOverflow)?;
+        if self.transition.len() != m_squared
             || self.state_intercept.len() != m
             || self.observation.len() != m
             || self.initial_state.len() != m
-            || self.initial_covariance.len() != m * m
+            || self.initial_covariance.len() != m_squared
             || !self.state_disturbance.len().is_multiple_of(m)
-            || self.state_variance.len() != r * r
+            || self.state_variance.len() != r_squared
             || self.diffuse_states > m
         {
             return Err(SeriesError::ArithmeticOverflow);
@@ -277,7 +288,7 @@ pub(crate) fn kalman_filter(
     let mut steady_state = false;
 
     for &observation in observations {
-        // Prediction: a = T a + c; P_inf = T P_inf T'; P_* = T P_* T' + RQR'.
+        // Prediction: a = T a + c.
         let previous_state = state.clone();
         let mut predicted = model.state_intercept.clone();
         for row in 0..m {
@@ -288,13 +299,18 @@ pub(crate) fn kalman_filter(
             predicted[row] = total;
         }
         state = predicted;
-        sandwich(m, transition, &p_inf, &mut next_p_inf, &mut scratch);
-        std::mem::swap(&mut p_inf, &mut next_p_inf);
-        sandwich(m, transition, &p_star, &mut next_p_star, &mut scratch);
-        for (slot, &addition) in next_p_star.iter_mut().zip(&state_variance) {
-            *slot += addition;
+        if !frozen {
+            // Covariance prediction: P_inf = T P_inf T';
+            // P_* = T P_* T' + RQR'. Skipped once frozen: F and the gain
+            // are constant, so the fixed point is already in place.
+            sandwich(m, transition, &p_inf, &mut next_p_inf, &mut scratch);
+            std::mem::swap(&mut p_inf, &mut next_p_inf);
+            sandwich(m, transition, &p_star, &mut next_p_star, &mut scratch);
+            for (slot, &addition) in next_p_star.iter_mut().zip(&state_variance) {
+                *slot += addition;
+            }
+            std::mem::swap(&mut p_star, &mut next_p_star);
         }
-        std::mem::swap(&mut p_star, &mut next_p_star);
         predicted_states.extend_from_slice(&state);
 
         if frozen {
@@ -323,7 +339,14 @@ pub(crate) fn kalman_filter(
         }
         let f_inf = dot(&model.observation, &m_inf);
         let f_star = dot(&model.observation, &m_star) + model.observation_variance;
-        let diffuse = f_inf > STEADY_STATE_TOLERANCE;
+        // The diffuse block is active only while it is numerically
+        // non-zero in a direction the observation sees. An orthogonal
+        // observation (`F_inf = 0`) is an ordinary proper step and must
+        // leave `P_inf` untouched (it may resolve on a later step).
+        let diffuse_scale = p_inf
+            .iter()
+            .fold(0.0_f64, |scale, &value| scale.max(value.abs()));
+        let diffuse = f_inf > STEADY_STATE_TOLERANCE && diffuse_scale > STEADY_STATE_TOLERANCE;
         if diffuse {
             // Exact diffuse step: drop the 2 pi constant and v^2/F.
             log_likelihood += -0.5 * f_inf.ln();
@@ -340,9 +363,6 @@ pub(crate) fn kalman_filter(
                 }
             }
         } else {
-            // The diffuse block is numerically resolved: drop its
-            // rounding residue so it cannot leak into the proper part.
-            p_inf.fill(0.0);
             log_likelihood += -0.5 * ((2.0 * std::f64::consts::PI * f_star).ln() + v * v / f_star);
             for row in 0..m {
                 gain[row] = m_star[row] / f_star;
@@ -352,8 +372,11 @@ pub(crate) fn kalman_filter(
                     p_star[row * m + column] -= m_star[row] * m_star[column] / f_star;
                 }
             }
-            // Freeze once the proper covariance has settled.
-            if previous_f.is_finite()
+            // Freeze once the proper covariance has settled: an
+            // unresolved diffuse block must keep the full recursion so
+            // it can resolve on a later observation.
+            if diffuse_scale <= STEADY_STATE_TOLERANCE
+                && previous_f.is_finite()
                 && (f_star - previous_f).abs() <= STEADY_STATE_TOLERANCE * (1.0 + previous_f.abs())
                 && gain.iter().zip(&previous_gain).all(|(&now, &before)| {
                     (now - before).abs() <= STEADY_STATE_TOLERANCE * (1.0 + before.abs())
@@ -371,6 +394,13 @@ pub(crate) fn kalman_filter(
             }
             previous_f = f_star;
             previous_gain.clone_from(&gain);
+        }
+        // Drop the diffuse block only once it is numerically resolved.
+        if p_inf
+            .iter()
+            .all(|&value| value.abs() <= STEADY_STATE_TOLERANCE)
+        {
+            p_inf.fill(0.0);
         }
         for (slot, &k) in state.iter_mut().zip(&gain) {
             *slot += k * v;

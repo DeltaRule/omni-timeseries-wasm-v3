@@ -1490,6 +1490,7 @@ def ets_cases(
     horizon: int,
     fixture_id: str,
     criteria: tuple[str, ...] = ("AIC", "AICc", "BIC"),
+    id_suffix: str = "",
 ) -> list[dict]:
     """Golden ETS selection cases (one per criterion) for one fixture."""
     cases = []
@@ -1499,7 +1500,7 @@ def ets_cases(
         )
         cases.append(
             {
-                "id": f"forecast_ets_{criterion.lower()}",
+                "id": f"forecast_ets_{criterion.lower()}{id_suffix}",
                 "operation": "forecast_ets",
                 "train_n": len(train),
                 "horizon": int(horizon),
@@ -2678,6 +2679,18 @@ def forecast_cases(
     )
     cases.append(_residual_diagnostics_case(train, train_n=train_n))
     cases += ets_cases(train, period=period, horizon=horizon, fixture_id=fixture_id)
+    if fixture_id == "mauna_loa_co2":
+        # On the strict split every criterion selects the same ETS model,
+        # so a wrong criterion dispatch would stay invisible. This shorter
+        # real-data slice has AIC selecting AAM while AICc and BIC select
+        # ANM: each criterion case now pins its own winner.
+        cases += ets_cases(
+            train[:36],
+            period=period,
+            horizon=6,
+            fixture_id=fixture_id,
+            id_suffix="_criterion_dispatch",
+        )
     return cases
 
 

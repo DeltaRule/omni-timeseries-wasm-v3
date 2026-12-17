@@ -182,7 +182,14 @@ where
 {
     let n = start.len();
     if n == 0 {
-        return (Vec::new(), objective(start));
+        return (
+            Vec::new(),
+            if max_evals == 0 {
+                f64::INFINITY
+            } else {
+                objective(start)
+            },
+        );
     }
     let mut simplex: Vec<Vec<f64>> = Vec::with_capacity(n + 1);
     simplex.push(start.to_vec());
@@ -191,8 +198,19 @@ where
         point[dim] += step;
         simplex.push(point);
     }
-    let mut values: Vec<f64> = simplex.iter().map(|point| objective(point)).collect();
-    let mut evals = n + 1;
+    // The cap is exact: if it cannot even cover the initial simplex the
+    // remaining vertices are marked worst without being evaluated.
+    let mut evals = 0_usize;
+    let mut values: Vec<f64> = simplex
+        .iter()
+        .map(|point| {
+            if evals >= max_evals {
+                return f64::INFINITY;
+            }
+            evals += 1;
+            objective(point)
+        })
+        .collect();
     while evals < max_evals {
         let mut order: Vec<usize> = (0..=n).collect();
         order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
@@ -224,16 +242,24 @@ where
             .zip(&worst)
             .map(|(&centre, &endpoint)| centre + (centre - endpoint))
             .collect();
-        let reflected_value = objective(&reflected);
-        evals += 1;
+        let reflected_value = if evals < max_evals {
+            evals += 1;
+            objective(&reflected)
+        } else {
+            f64::INFINITY
+        };
         if reflected_value < values[0] {
             let expanded: Vec<f64> = centroid
                 .iter()
                 .zip(&worst)
                 .map(|(&centre, &endpoint)| centre + 2.0 * (centre - endpoint))
                 .collect();
-            let expanded_value = objective(&expanded);
-            evals += 1;
+            let expanded_value = if evals < max_evals {
+                evals += 1;
+                objective(&expanded)
+            } else {
+                f64::INFINITY
+            };
             if expanded_value < reflected_value {
                 simplex[n] = expanded;
                 values[n] = expanded_value;
@@ -259,8 +285,12 @@ where
                     .map(|(&centre, &endpoint)| centre + 0.5 * (endpoint - centre))
                     .collect()
             };
-            let contracted_value = objective(&contracted);
-            evals += 1;
+            let contracted_value = if evals < max_evals {
+                evals += 1;
+                objective(&contracted)
+            } else {
+                f64::INFINITY
+            };
             let accept = if outside {
                 contracted_value <= reflected_value
             } else {
@@ -272,6 +302,9 @@ where
             } else {
                 let best_point = simplex[0].clone();
                 for index in 1..=n {
+                    if evals >= max_evals {
+                        break;
+                    }
                     let shrunk: Vec<f64> = best_point
                         .iter()
                         .zip(&simplex[index])
