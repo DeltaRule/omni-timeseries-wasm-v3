@@ -137,6 +137,10 @@ pub(crate) enum SeriesError {
     },
     /// Too few samples for the requested statistic.
     InsufficientSamples { required: usize, actual: usize },
+    /// A discrete column of a continuous-discrete mutual-information pair
+    /// has no repeated label, so the Ross estimator has no neighbour
+    /// evidence (scikit-learn raises or returns NaN there).
+    NoRepeatedLabel { rows: usize, distinct_labels: usize },
     /// A feature matrix exceeded the safety cap on entries.
     TooManyFeatures { count: u128, limit: usize },
     /// Forecast horizon was zero.
@@ -575,6 +579,15 @@ impl fmt::Display for SeriesError {
             Self::InsufficientSamples { required, actual } => write!(
                 f,
                 "insufficient samples: {actual} provided, at least {required} required"
+            ),
+            Self::NoRepeatedLabel {
+                rows,
+                distinct_labels,
+            } => write!(
+                f,
+                "no repeated label: {rows} samples have {distinct_labels} \
+                 distinct labels; continuous-discrete mutual information \
+                 needs at least one label occurring twice"
             ),
             Self::TooManyFeatures { count, limit } => write!(
                 f,
@@ -1020,6 +1033,7 @@ impl SeriesError {
             Self::UnknownMutualInfoMode(_) => "UNKNOWN_MUTUAL_INFO_MODE",
             Self::InvalidFeatureShape { .. } => "INVALID_FEATURE_SHAPE",
             Self::InsufficientSamples { .. } => "INSUFFICIENT_SAMPLES",
+            Self::NoRepeatedLabel { .. } => "NO_REPEATED_LABEL",
             Self::TooManyFeatures { .. } => "TOO_MANY_FEATURES",
             Self::InvalidHorizon { .. } => "INVALID_HORIZON",
             Self::TooManyForecasts { .. } => "TOO_MANY_FORECASTS",

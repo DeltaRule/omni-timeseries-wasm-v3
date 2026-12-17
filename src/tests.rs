@@ -800,6 +800,13 @@ fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
             "INSUFFICIENT_SAMPLES",
         ),
         (
+            SeriesError::NoRepeatedLabel {
+                rows: 4,
+                distinct_labels: 4,
+            },
+            "NO_REPEATED_LABEL",
+        ),
+        (
             SeriesError::TooManyFeatures {
                 count: 11,
                 limit: 10,
@@ -914,7 +921,7 @@ fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
             "INVALID_MAX_ORDER",
         ),
     ];
-    assert_eq!(cases.len(), 64, "one row per SeriesError variant");
+    assert_eq!(cases.len(), 65, "one row per SeriesError variant");
     let mut codes: Vec<&str> = cases.iter().map(|(_, code)| *code).collect();
     codes.sort_unstable();
     codes.dedup();
@@ -4956,9 +4963,9 @@ fn feature_selection_discrete_mutual_info_tiny_inputs_and_unique_labels() {
             None,
             Some("discrete_features"),
         ),
-        Err(SeriesError::InsufficientSamples {
-            required: 2,
-            actual: 1,
+        Err(SeriesError::NoRepeatedLabel {
+            rows: 4,
+            distinct_labels: 4,
         })
     );
 }

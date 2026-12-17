@@ -145,6 +145,7 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `UnknownMutualInfoMode` | `UNKNOWN_MUTUAL_INFO_MODE` | Mutual-information discreteness mode not recognised. | Fixable input: pass `"continuous"` (default), `"discrete_features"`, `"discrete_target"`, or `"discrete"`. |
 | `InvalidFeatureShape` | `INVALID_FEATURE_SHAPE` | Flat feature matrix shape ≠ rows × features. | Fixable input: pass `rows * n_features` entries matching the target length. |
 | `InsufficientSamples` | `INSUFFICIENT_SAMPLES` | Too few samples for the requested statistic (counts in message). | Fixable input: supply the required number of samples (or fewer lags/features). |
+| `NoRepeatedLabel` | `NO_REPEATED_LABEL` | A discrete column of a continuous-discrete MI pair has no label occurring twice (row and distinct-label counts in message), so the Ross estimator has no neighbour evidence. | Data-domain: recode/coarsen the discrete labels so at least one repeats, or use a mode without the Ross estimator (e.g. `"discrete"`); scikit-learn raises or returns NaN here. |
 | `TooManyFeatures` | `TOO_MANY_FEATURES` | Feature-matrix entries exceed the safety cap. | Budget/limit: reduce rows/features/lag, then retry. |
 | `InvalidHorizon` | `INVALID_HORIZON` | Forecast horizon is zero. | Fixable input: pass `horizon >= 1`. |
 | `TooManyForecasts` | `TOO_MANY_FORECASTS` | Forecast horizon exceeds the point safety cap. | Budget/limit: reduce the horizon, then retry. |

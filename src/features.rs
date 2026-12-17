@@ -2266,9 +2266,9 @@ fn discrete_continuous_mi(
     // estimate and is an explicit error here instead of its NaN.
     let masked: Vec<usize> = (0..rows).filter(|&row| label_count[row] > 1).collect();
     if masked.is_empty() {
-        return Err(SeriesError::InsufficientSamples {
-            required: 2,
-            actual: 1,
+        return Err(SeriesError::NoRepeatedLabel {
+            rows,
+            distinct_labels: labels.len(),
         });
     }
     let mut k_sum = 0.0_f64;
