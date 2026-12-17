@@ -1922,10 +1922,11 @@ pub(crate) fn mutual_info_scores(
             jittered_columns.push(column.clone());
             continue;
         }
-        // A single continuous column reduces at unit stride (pairwise);
-        // a multi-column continuous mask reduces axis 0 with a stride
-        // (sequential), matching NumPy.
-        let (scaled, amplitude) = scale_for_mutual_info(column, numpy_exact, columns.len() == 1)?;
+        // scikit-learn scales `X[:, continuous_mask]`, and boolean
+        // column indexing of a C-contiguous matrix yields an
+        // F-contiguous view: every column is unit-stride in memory, so
+        // NumPy reduces each one with its pairwise kernel.
+        let (scaled, amplitude) = scale_for_mutual_info(column, numpy_exact)?;
         amplitudes.push(amplitude);
         jittered_columns.push(scaled);
     }
@@ -1933,7 +1934,7 @@ pub(crate) fn mutual_info_scores(
         (target.to_vec(), 0.0)
     } else {
         // The target is always a 1-D array (unit stride).
-        scale_for_mutual_info(target, numpy_exact, true)?
+        scale_for_mutual_info(target, numpy_exact)?
     };
     // Jitter draws: continuous feature columns row-major (discrete
     // columns consume no draws), then the continuous target
@@ -2058,24 +2059,11 @@ fn kraskov_mi_cc(
     Ok(if raw > 0.0 { raw } else { 0.0 })
 }
 
-/// NumPy's `f64` reduction order for one axis-0 reduction: pairwise
-/// summation (8 accumulators, 128-element blocks, recursive halving)
-/// when the reduced axis is contiguous, and plain sequential
-/// accumulation otherwise. NumPy's pairwise kernel is only selected at
-/// unit stride, so a 1-D array or a single-column matrix reduces
-/// pairwise, while the axis-0 reduction of a multi-column matrix walks
-/// each column with a stride and accumulates in order.
-pub(crate) fn numpy_reduction_sum(values: &[f64], contiguous: bool) -> f64 {
-    if contiguous {
-        numpy_pairwise_sum(values)
-    } else {
-        values.iter().sum()
-    }
-}
-
-/// NumPy's pairwise summation for `f64` reductions (8 accumulators,
-/// 128-element blocks, recursive halving), used by
-/// [`numpy_reduction_sum`] for contiguous reductions.
+/// `NumPy`'s pairwise summation for `f64` reductions (8 accumulators,
+/// 128-element blocks, recursive halving). Every reduction this module
+/// replicates is unit-stride: `scale`/`mean` over `X[:, continuous_mask]`
+/// see an F-contiguous view (each column contiguous), and the target is
+/// 1-D, so `NumPy` always selects this kernel.
 fn numpy_pairwise_sum(values: &[f64]) -> f64 {
     const BLOCK: usize = 128;
     let n = values.len();
@@ -2117,13 +2105,10 @@ fn numpy_pairwise_sum(values: &[f64]) -> f64 {
 }
 
 /// Population standard deviation exactly as `numpy.std` computes it
-/// (mean and squared deviations reduced in NumPy's order, see
-/// [`numpy_reduction_sum`]), used only by the discrete MI modes so
-/// their neighbour-radius boundaries agree with scikit-learn.
-pub(crate) fn numpy_standard_deviation(
-    values: &[f64],
-    contiguous: bool,
-) -> Result<f64, SeriesError> {
+/// (pairwise-summed mean and squared deviations), used only by the
+/// discrete MI modes so their neighbour-radius boundaries agree with
+/// scikit-learn.
+pub(crate) fn numpy_standard_deviation(values: &[f64]) -> Result<f64, SeriesError> {
     if values.is_empty() {
         return Err(SeriesError::EmptyInput);
     }
@@ -2132,7 +2117,7 @@ pub(crate) fn numpy_standard_deviation(
         reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
     )]
     let count = values.len() as f64;
-    let mean = finite_checked(numpy_reduction_sum(values, contiguous) / count)?;
+    let mean = finite_checked(numpy_pairwise_sum(values) / count)?;
     let squared: Vec<f64> = values
         .iter()
         .map(|&value| {
@@ -2140,27 +2125,22 @@ pub(crate) fn numpy_standard_deviation(
             difference * difference
         })
         .collect();
-    let variance = finite_checked(numpy_reduction_sum(&squared, contiguous) / count)?;
+    let variance = finite_checked(numpy_pairwise_sum(&squared) / count)?;
     finite_checked(variance.sqrt())
 }
 
 /// Scale one continuous MI side by its population std and return the
 /// `1e-10 * max(1, mean |scaled|)` jitter amplitude, exactly as
 /// scikit-learn's `scale(with_mean=False)` plus jitter setup. With
-/// `numpy_exact` the std and mean use NumPy's reduction order (the
-/// discrete modes): `contiguous` says whether the reduced axis is
-/// unit-stride (a 1-D target, or a single continuous feature column) or
-/// strided (the axis-0 reduction of a multi-column continuous mask),
-/// which selects pairwise versus sequential accumulation. Otherwise the
-/// crate's shifted/scaled moments and sequential sum keep the
-/// historical continuous path bit-identical.
+/// `numpy_exact` the std and mean use `NumPy`'s pairwise summation (the
+/// discrete modes); otherwise the crate's shifted/scaled moments and
+/// sequential sum keep the historical continuous path bit-identical.
 fn scale_for_mutual_info(
     values: &[f64],
     numpy_exact: bool,
-    contiguous: bool,
 ) -> Result<(Vec<f64>, f64), SeriesError> {
     let std = if numpy_exact {
-        numpy_standard_deviation(values, contiguous)?
+        numpy_standard_deviation(values)?
     } else {
         compute_population_moments(values)?.std
     };
@@ -2175,7 +2155,7 @@ fn scale_for_mutual_info(
     let count = values.len() as f64;
     let absolute_sum = if numpy_exact {
         let absolute: Vec<f64> = scaled.iter().map(|value| value.abs()).collect();
-        numpy_reduction_sum(&absolute, contiguous)
+        numpy_pairwise_sum(&absolute)
     } else {
         scaled.iter().map(|value| value.abs()).sum::<f64>()
     };
@@ -2489,6 +2469,10 @@ pub(crate) fn compute_feature_selection_options(
 /// into a mutual-info `TooMuchWork` error, so a caller delegating
 /// to the same scoring under its own export name (the multi-series
 /// selection below) names itself in that error.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive selection pipeline: shape checks, scoring dispatch, ranking and optional support mask; splitting it would scatter the shared validation"
+)]
 fn compute_feature_selection_for(
     features: &[f64],
     target: &[f64],

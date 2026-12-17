@@ -1331,7 +1331,7 @@ pub fn spectrogram_series(
 ///
 /// Optional trailing arguments (pass `undefined`/omit for the
 /// historical output):
-/// - `k?: number` — SelectKBest top-k support. `k = 0` keeps nothing;
+/// - `k?: number` — `SelectKBest` top-k support. `k = 0` keeps nothing;
 ///   `k > n_features` keeps everything (clamped, exactly the ranking
 ///   prefix `ranking[..min(k, n_features)]`).
 /// - `threshold?: number` (finite) — keep features whose ranking
@@ -1365,7 +1365,8 @@ pub fn spectrogram_series(
 /// panics.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the flat boundary's explicit optional selection options (k/threshold/modes) over the existing matrix/target/method; wasm-bindgen cannot take an options struct by value"
+    clippy::needless_pass_by_value,
+    reason = "the flat boundary's explicit optional selection options (k/threshold/modes) over the existing matrix/target/method; wasm-bindgen cannot take an options struct by value, and the optional JS strings cross the boundary owned"
 )]
 #[wasm_bindgen]
 pub fn feature_selection_series(

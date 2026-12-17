@@ -4844,7 +4844,8 @@ fn feature_selection_discrete_mutual_info_on_discretised_air_passengers() {
     // Real AirPassengers values discretised into 20-unit bins, scored
     // against the next bin (classification) and the next raw value
     // (regression with discrete features). Expected values are
-    // scikit-learn's mutual_info_classif(X, y) and
+    // scikit-learn's mutual_info_classif(X, y,
+    // discrete_features=True) and
     // mutual_info_regression(X, y, discrete_features=True,
     // random_state=42) on this exact lag matrix.
     let csv = include_str!("../verification/fixtures/air_passengers.csv");
@@ -4990,15 +4991,54 @@ fn feature_selection_discrete_mutual_info_clamps_near_equal_brute_distances() {
 }
 
 #[test]
-fn numpy_reduction_order_matches_numpy_contiguous_and_strided() {
-    // 137 deterministic values. NumPy reduces a 1-D array (unit
-    // stride) with pairwise summation, but an axis-0 reduction of a
-    // multi-column matrix walks each column with a stride and
-    // accumulates sequentially; the two orders round differently.
-    // Expected values are numpy 2.5.5:
-    //   np.std(v) == 245.4505459373019
-    //   np.std(np.column_stack([v, v, v]), axis=0)[0]
-    //             == 245.45054593730188
+fn feature_selection_discrete_target_multi_column_matches_sklearn_f_contiguous_reduction() {
+    // scikit-learn scales `X[:, continuous_mask]`, a boolean column
+    // index of a C-contiguous matrix, which yields an F-contiguous
+    // view: every continuous column is unit-stride in memory, so
+    // NumPy reduces each with its pairwise kernel. 24 rows x 2
+    // integer-coded columns against a 3-class target; expected is
+    // mutual_info_classif(X, y, discrete_features=False,
+    // random_state=42). A sequential axis-0 reduction would give
+    // [0.0, 0.03872807487421692] for the second column instead.
+    #[rustfmt::skip]
+    let features = [
+        -2.0, -3.0,  0.0, -1.0, -3.0,  4.0,  3.0,  3.0, -2.0, -3.0,
+        -2.0,  3.0,  3.0, -1.0, -1.0, -3.0,  4.0, -1.0, -3.0, -1.0,
+         0.0,  0.0, -1.0,  4.0,  4.0, -4.0, -2.0,  3.0,  2.0, -1.0,
+        -2.0,  2.0,  3.0,  4.0, -2.0, -4.0, -2.0, -4.0,  4.0,  0.0,
+         2.0, -1.0,  2.0,  4.0, -4.0,  3.0, -1.0, -1.0,
+    ];
+    let target = [
+        1.0, 2.0, 0.0, 0.0, 1.0, 1.0, 2.0, 0.0, 1.0, 1.0, 2.0, 2.0, 0.0, 2.0, 1.0, 2.0, 0.0, 2.0,
+        1.0, 2.0, 2.0, 0.0, 2.0, 0.0,
+    ];
+    let selection = compute_feature_selection_options(
+        &features,
+        &target,
+        2,
+        "mutual_info",
+        None,
+        None,
+        None,
+        Some("discrete_target"),
+    )
+    .unwrap();
+    assert_close_slice(
+        &selection.scores,
+        &[0.0, 0.085_768_418_789_561_32],
+        1e-12,
+        "multi-column discrete-target MI",
+    );
+}
+
+#[test]
+fn numpy_reduction_order_matches_numpy_pairwise() {
+    // 137 deterministic values. scikit-learn scales
+    // `X[:, continuous_mask]`, an F-contiguous view whose columns are
+    // unit-stride in memory, so NumPy reduces each column with its
+    // pairwise kernel (8 accumulators, 128-element blocks). Expected
+    // value is numpy 2.5.5 `np.std(v)` (identical per column of the
+    // F-contiguous masked matrix) == 245.4505459373019.
     #[allow(
         clippy::cast_precision_loss,
         reason = "loop index below 101 is exact in f64"
@@ -5010,12 +5050,8 @@ fn numpy_reduction_order_matches_numpy_contiguous_and_strided() {
         })
         .collect();
     assert_eq!(
-        numpy_standard_deviation(&values, true).unwrap(),
+        numpy_standard_deviation(&values).unwrap(),
         245.4505459373019
-    );
-    assert_eq!(
-        numpy_standard_deviation(&values, false).unwrap(),
-        245.45054593730188
     );
 }
 

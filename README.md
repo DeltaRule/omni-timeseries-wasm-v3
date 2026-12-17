@@ -527,8 +527,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **524,585 bytes** (SHA-256
-`d88d081dae0ebc0e55855187791cd4cef50148904245af0cc120deed063454c6`; the
+`time_series_wasm_v3_bg.wasm` is **524,607 bytes** (SHA-256
+`35e7b10ea23821b7b8de2853138871acc74157ce9122b51f50bd0db2358d02f4`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -536,7 +536,8 @@ bytes; the increase to the current figure is the analytics code
 (descriptive moments, ACF/PACF, the ADF QR solve with MacKinnon
 tables, seasonal decomposition), the feature code (lag/rolling
 matrices, direct DFT + Bluestein FFT, Pearson/Spearman/F scores, the
-Kraskov MI estimator with its MT19937 jitter replication), the
+Kraskov MI estimator with its MT19937 jitter replication and the
+discrete MI modes), the
 work-budget checks, the prediction
 code (seasonal-naive, the exponential-smoothing recursions with the
 Nelder-Mead optimiser, and the OLS AR(p) recursions),
@@ -765,7 +766,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **524,585 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **524,607 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
