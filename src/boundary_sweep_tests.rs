@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 70 exports.
+//! never-panic / finite-or-error contract across all 71 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -50,6 +50,7 @@ use super::*;
 use crate::arima::*;
 use crate::calendar::*;
 use crate::error::*;
+use crate::ets::*;
 use crate::features::*;
 use crate::forecast::*;
 use crate::limits::*;
@@ -70,7 +71,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 68] = [
+const FALLIBLE_EXPORTS: [&str; 69] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -101,6 +102,7 @@ const FALLIBLE_EXPORTS: [&str; 68] = [
     "holt_winters_forecast_series",
     "ar_forecast_series",
     "theta_forecast_series",
+    "ets_forecast_series",
     "seasonal_naive_forecast_options_series",
     "simple_exponential_smoothing_forecast_options_series",
     "holt_forecast_options_series",
@@ -894,6 +896,14 @@ trait SweepApi {
         horizon: u32,
         deseasonalize: bool,
     ) -> Result<Vec<f64>, String>;
+    fn ets_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        criterion: &str,
+        alpha: f64,
+    ) -> Result<Vec<f64>, String>;
     #[allow(
         clippy::too_many_arguments,
         reason = "test-only sweep trait mirroring the boundary signature"
@@ -1596,6 +1606,18 @@ impl SweepApi for NativeSweep {
         deseasonalize: bool,
     ) -> Result<Vec<f64>, String> {
         compute_theta_forecast(timestamps_ms, values, period, horizon, deseasonalize)
+            .map(|result| result.into_flat())
+            .map_err(|error| error.boundary_message())
+    }
+    fn ets_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        criterion: &str,
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        compute_ets_forecast(timestamps_ms, values, period, horizon, criterion, alpha)
             .map(|result| result.into_flat())
             .map_err(|error| error.boundary_message())
     }
@@ -2692,6 +2714,17 @@ impl SweepApi for ExportedSweep {
         deseasonalize: bool,
     ) -> Result<Vec<f64>, String> {
         super::theta_forecast_series(timestamps_ms, values, period, horizon, deseasonalize)
+            .map_err(js_error_to_string)
+    }
+    fn ets_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        criterion: &str,
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        super::ets_forecast_series(timestamps_ms, values, period, horizon, criterion, alpha)
             .map_err(js_error_to_string)
     }
 
@@ -6045,6 +6078,70 @@ fn sweep_theta<A: SweepApi>(
     clippy::too_many_lines,
     reason = "one pooled driver for the five options exports mirroring the per-export sweep sections"
 )]
+fn sweep_ets<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage: &mut Coverage) {
+    let export = "ets_forecast_series";
+    let check = |case: &SeriesCase,
+                 period: u32,
+                 horizon: u32,
+                 criterion: &str,
+                 alpha: f64,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} period={period} horizon={horizon} criterion={criterion:?} alpha={alpha}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::ets_forecast_series(
+                &case.timestamps,
+                &case.values,
+                period,
+                horizon,
+                criterion,
+                alpha,
+            ),
+            Some(3 * u128::from(horizon) + 3),
+        );
+        if let Some(values) = output {
+            let horizon = usize::try_from(horizon).unwrap_or(0);
+            let selected = values.get(3 * horizon).copied().unwrap_or(f64::NAN);
+            assert!(
+                (0.0..=11.0).contains(&selected) && selected.fract() == 0.0,
+                "{context}: selected ETS code must be an integer in 0..=11, got {selected}"
+            );
+            for step in 0..horizon {
+                assert!(
+                    values[horizon + step] <= values[step]
+                        && values[step] <= values[2 * horizon + step],
+                    "{context}: interval ordering at step {step}"
+                );
+            }
+            for criterion_value in &values[3 * horizon + 1..] {
+                assert!(
+                    criterion_value.is_finite(),
+                    "{context}: non-finite criterion"
+                );
+            }
+        }
+    };
+    for case in pool {
+        check(case, 1, 1, "AIC", 0.05, coverage);
+        check(case, 4, 2, "AICc", 0.0, coverage);
+        check(case, 0, 1, "BIC", 0.1, coverage);
+        check(case, 2, 1, "HQIC", 1.5, coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let period = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let horizon = pick_u32(rng, &horizon_pool(case.values.len()));
+        let criterion = ["", "AIC", "AICc", "BIC", "HQIC", "aic"][rng.below(6)];
+        let alpha = [0.0, 0.05, 0.5, 1.0, -0.5][rng.below(5)];
+        check(&case, period, horizon, criterion, alpha, coverage);
+    }
+}
+
 fn sweep_forecast_options<A: SweepApi>(
     rng: &mut XorShift64Star,
     pool: &[SeriesCase],
@@ -7707,6 +7804,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_holt_winters::<A>(&mut rng, &pool, &mut coverage);
     sweep_ar::<A>(&mut rng, &pool, &mut coverage);
     sweep_theta::<A>(&mut rng, &pool, &mut coverage);
+    sweep_ets::<A>(&mut rng, &pool, &mut coverage);
     sweep_forecast_options::<A>(&mut rng, &pool, &mut coverage);
     sweep_arima_family::<A>(&mut rng, &pool, &mut coverage);
     sweep_ar_exog_direct::<A>(&mut rng, &pool, &mut coverage);

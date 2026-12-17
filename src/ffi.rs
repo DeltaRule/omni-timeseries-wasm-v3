@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 70 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 71 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -15,6 +15,7 @@ use crate::calendar::{
     compute_zoned_timestamp_to_epoch_ms,
 };
 use crate::error::{to_js_value, SeriesError};
+use crate::ets::compute_ets_forecast;
 use crate::features::{
     compute_differenced, compute_dominant_fft, compute_dominant_windowed_fft,
     compute_feature_selection_options, compute_lag_features, compute_lag_lead_features,
@@ -1842,6 +1843,55 @@ pub fn theta_forecast_series(
     deseasonalize: bool,
 ) -> Result<Vec<f64>, JsValue> {
     let result = compute_theta_forecast(timestamps_ms, values, period, horizon, deseasonalize)
+        .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// ETS model selection with prediction intervals (§10.13): fits the
+/// documented candidate grid (error additive/multiplicative, trend
+/// none/additive, seasonal none/additive/multiplicative), scores each
+/// by AIC/AICc/BIC and returns the selected model's flat output.
+///
+/// JS inputs: series as above, `period: number` (observations per
+/// cycle; `period >= 2` enables the seasonal candidates and then needs
+/// at least `max(2*period, 10 + 2*(period/2))` observations; below 2
+/// the seasonal candidates are not part of the grid), `horizon: number`,
+/// `criterion: string` (trimmed, case-sensitive: `""`/`"none"`/`"AIC"`
+/// default to AIC, `"AICc"` and `"BIC"` are explicit), and
+/// `alpha: number` (significance level for the `1 - alpha` prediction
+/// intervals; `0` selects the documented default `0.05`, otherwise
+/// `0 < alpha < 1`).
+///
+/// Returns flat `[forecasts (horizon), lower (horizon), upper (horizon),
+/// selected_code, aic, bic]`. `selected_code` is
+/// `error*6 + trend*3 + seasonal` with `error` 0 = additive / 1 =
+/// multiplicative, `trend` 0 = none / 1 = additive and `seasonal`
+/// 0 = none / 1 = additive / 2 = multiplicative (so e.g. `4` = `AAA`
+/// and `11` = `MAM`). `aic`/`bic` are the selected model's criteria.
+/// Python reference:
+/// `statsmodels.tsa.exponential_smoothing.ets.ETSModel` with
+/// `initialization_method="heuristic"`, multi-start `fit` per candidate
+/// (see `docs/data-contract.md` §10.13 for the documented optimiser
+/// deviation and per-case tolerances).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series (including non-finite values), a zero or over-cap
+/// horizon, fewer than ten observations, a constant series
+/// (`ZERO_VARIANCE`), an invalid criterion, an invalid `alpha`, a
+/// seasonal period with too few observations, over-budget work, or a
+/// non-finite / singular fit. It never panics and never returns NaN.
+#[wasm_bindgen]
+pub fn ets_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    criterion: &str,
+    alpha: f64,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_ets_forecast(timestamps_ms, values, period, horizon, criterion, alpha)
         .map_err(to_js_value)?;
     Ok(result.into_flat())
 }

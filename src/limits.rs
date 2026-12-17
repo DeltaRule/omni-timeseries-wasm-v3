@@ -194,6 +194,21 @@ pub(crate) const MAX_ARIMA_FIT_VISITS: usize = 400_000_000;
 /// even when its time cost fits the [`MAX_ARIMA_FIT_VISITS`] budget.
 pub(crate) const MAX_ARIMA_STAGE_ENTRIES: usize = 16_000_000;
 
+/// Upper bound on dense covariance work by one `kalman_filter` call,
+/// counted as `observations * state_dim^3` (the `T P T'` matrix
+/// products dominate one step). Checked (`TooMuchWork`) from shape
+/// counts before any filter workspace is allocated, so a huge
+/// observation/state shape fails catchably instead of exhausting WASM
+/// memory or running synchronously past cancellation.
+pub(crate) const MAX_STATESPACE_VISITS: usize = 400_000_000;
+
+/// Upper bound on smoothing visits by one `ets_forecast_series` call:
+/// `sum over candidates of starts * evaluations * observations * 3`
+/// (level, trend and one ring-buffered seasonal slot per observation),
+/// plus the winner's interval propagation. Checked (`TooMuchWork`)
+/// before any candidate is fitted.
+pub(crate) const MAX_ETS_FIT_VISITS: usize = 400_000_000;
+
 /// Fixed neighbour count for the mutual-information estimator
 /// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
 pub(crate) const MI_N_NEIGHBORS: usize = 3;

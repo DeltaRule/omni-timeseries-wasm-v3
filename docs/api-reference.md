@@ -264,11 +264,13 @@ the prefix exists only at the JS boundary (`to_js_value`).
 
 ### 2.5 Prediction exports (contract §10.3)
 
-Every forecast export returns flat `[forecasts (horizon), mae, rmse, mape]`:
+Every forecast export returns a flat array; the legacy smoothers, AR
+and seasonal-naive return `[forecasts (horizon), mae, rmse, mape]`:
 point forecasts for steps `1..=horizon` **observations** after the last
 training sample, plus training metrics (`MAPE` in percent; a zero actual
 in the fitted window errors the whole call) over the model's fitted
-window. Fit on a **training slice only**; split by time, never shuffled;
+window. The §10.13 ARIMA-family and ETS exports extend that layout as
+their rows document (intervals, criteria, selected orders/model). Fit on a **training slice only**; split by time, never shuffled;
 no internal scaling in the legacy exports (an external scaler must be
 fit on the training slice only; the §10.12 options exports below are
 the pinned internal-scaling/detrend/deseasonalise opt-in, fit on the
@@ -289,6 +291,7 @@ seasonal-naive) as a trailing element after `mape`.
 | `holt_winters_forecast_series(ts, values, period, horizon, model)` | `period >= 2`, ≥ 2 cycles, `model` additive/multiplicative seasonal | Additive trend always; two-period-means initialisation; `alpha`/`beta`/`gamma` optimised; undamped | `t = 0..n-1` |
 | `ar_forecast_series(ts, values, order, horizon)` | `order p >= 1` (observations) | Conditional OLS AR(p) with intercept, forecast recursively; perfect fits accepted, singular designs error | `t = p..n-1` (regression window) |
 | `theta_forecast_series(ts, values, period, horizon, deseasonalize)` (§10.3) | `deseasonalize` flag; `period` consulted only when true (then `>= 2` with ≥ 2 complete cycles) | Theta(2): classical decomposition (multiplicative when all values are positive, additive fallback), OLS trend slope `b0` on `t = 0..n-1` + SES level with `alpha` optimised for SSE; step `h` = `0.5·b0·(h-1 + 1/alpha - (1-alpha)^n/alpha) + SES`, re-seasonalised | `t = 1..n-1` (raw scale) |
+| `ets_forecast_series(ts, values, period, horizon, criterion, alpha)` (§10.13) | `period` (observations/cycle: `>= 2` enables seasonal candidates and then needs `n >= max(2*period, 10 + 2*(period//2))`; `< 2` fits non-seasonal candidates only), `criterion` (`""`/`"none"`/`"AIC"` default, `"AICc"`, `"BIC"`), `alpha` (interval significance; `0` = documented default `0.05`, else `0 < alpha < 1`) | ETS selection over error {additive, multiplicative} x trend {none, additive} x seasonal {none, additive, multiplicative}; multiplicative components require strictly positive values (else rejected), heuristic initial states, multi-start Nelder-Mead over the bounded smoothing coordinates (statsmodels `ETSModel` innovations likelihood). Layout `[forecasts, lower, upper, selected_code, aic, bic]`; `selected_code = error*6 + trend*3 + seasonal` | Not applicable: the layout carries the selected model's AIC/BIC, not training metrics |
 | `seasonal_naive_forecast_options_series(ts, values, period, horizon, criterion, period_candidates, transform, boxcox_lambda, scale, detrend, deseasonalise)` | `criterion` `""`/`"none"`/`"AIC"`/`"BIC"`; candidates (searched only under a criterion); transform/scale/preprocessing (§10.12; deseasonalising at the model period requires period ≥ 2 with ≥ 2 cycles) | §2.5 seasonal-naive over the §10.12 pipeline; period search scored on the common window `t = max(candidates)..n-1` on the common pre-scale scale with `k = period`; horizon forecasts generated only for the winner | `t = selected_period..n-1`; trailing selected period appended |
 | `simple_exponential_smoothing_forecast_options_series(ts, values, horizon, transform, boxcox_lambda, scale, detrend, deseasonalise, seasonal_period)` | transform/scale/preprocessing (§10.12); `seasonal_period` only when deseasonalising | §2.5 SES over the §10.12 pipeline with the expanded 7-start search | `t = 1..n-1` (raw-scale metrics) |
 | `holt_forecast_options_series(ts, values, horizon, damped_trend, transform, boxcox_lambda, scale, detrend, deseasonalise, seasonal_period)` | `damped_trend` flag; transform/scale/preprocessing (§10.12) | §2.5 Holt over the §10.12 pipeline, expanded 8-start search; damped step `h` adds `trend * (phi + ... + phi^h)` with `phi` in `[0.8, 0.995]` when damped | `t = 1..n-1` (raw-scale metrics) |
@@ -342,6 +345,7 @@ window sizes, `R` = feature-matrix rows, `C` = features.
 | `arima_forecast_series` (§2.5, §10.13) | Worst-case CSS objective visits `((starts + polish) × evaluations + 1) × (m·(degA+degT+1)·(g+1) + rows·(g²+g+1))` (the `+ 1` is the final CSS re-evaluation at the incumbent) + horizon prediction visits + setup visits `m·(total_lag+1)·(g+1) + rows·(total_lag+1) + total_lag²`; summed over search candidates | `<= 400,000,000` (`MAX_ARIMA_FIT_VISITS`); aligned-stage entries `<= 16,000,000` (`MAX_ARIMA_STAGE_ENTRIES`) | Lag-term visits (cheaper than smoother sample visits); checked before optimisation over the differenced series length the spec leaves. The setup charge puts differencing/alignment/integration inside the work budget, and the stage cap keeps that allocation memory-safe |
 | `ar_exog_forecast_series` / `ar_direct_forecast_series` (§2.5, §10.13) | QR `O(rows · params²)` (direct: summed over steps) + prediction visits | `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` per fit | Checked from shape counts before any design is allocated |
 | `residual_diagnostics_series` (§10.13) | Direct ACF pair visits `n · max_lag` | `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, shared) | Checked before the centred copy is allocated |
+| `ets_forecast_series` (§2.5, §10.13) | `O(candidates * starts * evals * n)` smoothing visits plus `horizon * filter_dimension^2` interval propagation | `<= 400,000,000` (`MAX_ETS_FIT_VISITS`) | Worst case 12 candidates x 6 starts x 800 evaluations; the general Kalman core is separately capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) |
 | resampling / lag / differencing / seasonal-naive | linear in input + output | `MAX_RESAMPLED_POINTS` / `MAX_FEATURE_ENTRIES` / `MAX_FORECAST_POINTS` (1,000,000 each) | Checked before allocating |
 | `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input (set ops + exact lookups) | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`); inferred grid points additionally capped by `MAX_RESAMPLED_POINTS` | Checked before allocating/looking up; `sort_series`/`deduplicate_series`/`concat_series` outputs are bounded by the input length (no entry cap) |
 
@@ -604,6 +608,7 @@ results (counts, gaps, timestamps, rankings, indices) are compared
 | `holt_winters_forecast_series` | statsmodels `ExponentialSmoothing` heuristic-init (as above), additive + multiplicative cases | **Per-case: 6% / 15% relative** |
 | `ar_forecast_series` | Generator: NumPy `lstsq` conditional OLS. Pytest: statsmodels `AutoReg(trend="c")` (plus loose bounds vs `ARIMA(p,0,0)` MLE) | **Per-case: 1e-6 pure relative** |
 | `theta_forecast_series` | Generator: statsmodels `ThetaModel(period=, deseasonalize=, use_test=False)`. Pytest: an independent `ThetaModel` fit plus `ExponentialSmoothing` fitted-value reconstruction at the fitted `alpha` | **Per-case: 1e-4 relative (deseasonalised), 1e-3 relative (alpha = 1 boundary, no deseasonalisation)** |
+| `ets_forecast_series` (§10.13) | Generator + pytest: statsmodels `ETSModel(initialization_method="heuristic")` over the documented grid, multi-start `fit` per candidate, AIC/AICc/BIC selection; interval bounds from its exact closed form where implemented, otherwise its seeded simulation | **Per-case: forecasts 6% relative, AIC/BIC 1%, interval half-widths 1e-4 relative (exact) / 15% (simulated); selected code and label exact** |
 | `seasonal_naive_forecast_options_series` | Explicit common-window criterion + pipeline repeat (generator); independent `lstsq`-pipeline recomputation (pytest); selected period exact | **Per-case: 1e-6 pure relative; selection exact** |
 | `simple_exponential_smoothing_forecast_options_series` | statsmodels `ExponentialSmoothing` heuristic-init on the identically preprocessed series (generator pipeline; pytest via statsmodels `use_boxcox` where applicable) | **Per-case: forecasts 6% relative, metrics 15% relative** |
 | `holt_forecast_options_series` | statsmodels `ExponentialSmoothing` heuristic-init, `damped_trend=True` where the case sets it (generator and pytest) | **Per-case: 6% / 15% relative** |
@@ -798,10 +803,13 @@ kept under "Future work" at the end of this section.
   `residual_diagnostics_series`); the legacy §2.5 exports keep
   their exact layouts (no exog input, no intervals). ARIMA/SARIMA
   fitting is CSS-based (§10.13, a documented deviation from
-  statsmodels MLE). Still not offered: ETSModel selection,
-  VAR/VARMAX, and general state-space (UnobservedComponents)
-  fitting — researched follow-ons needing a Kalman-filter MLE
-  core (contract §10.13 decision note and §11).
+  statsmodels MLE). ETSModel selection now ships as the explicit
+  `ets_forecast_series` (§2.5) on the state-space MLE core
+  (diffuse Kalman filter plus a bounded optimiser, contract §10.13).
+  Still not offered: VAR/VARMAX and general state-space
+  (UnobservedComponents) fitting — researched follow-ons needing the
+  multivariate Kalman-filter surface (contract §10.13 decision note
+  and §11).
 - No gap detection or filling inside the forecast exports: they fit
   the rows as given in observation order, so a gaps-as-missing
   training slice silently compresses time unless the caller first
@@ -820,11 +828,13 @@ it can ship.
   verified to the Python harness, replicate its `Z_alpha`/`Z_t`
   corrections and Newey-West lag truncation, and verify on the same
   fixtures. KPSS is the stationarity-null test offered today.
-- **`ETSModel` selection, `VAR`/`VARMAX`, and general state-space
-  (`UnobservedComponents`) fitting** (contract §10.13 decision note
-  and §11): a Kalman-filter MLE core with an explicit
-  convergence/error policy is the missing piece; the pinned Python
-  stack already provides the reference implementations.
+- **`VAR`/`VARMAX` and general state-space (`UnobservedComponents`)
+  fitting** (contract §10.13 decision note and §11): the
+  Kalman-filter MLE core with an explicit convergence/error policy now
+  exists (`src/statespace.rs`, exercised by `ets_forecast_series`);
+  the remaining piece is the multivariate state, stationarity
+  transforms and covariance parameterisations. The pinned Python stack
+  already provides the reference implementations.
 
 ## 6. Known deviations from SciPy / statsmodels / scikit-learn / pandas
 
@@ -856,7 +866,8 @@ options so every output is finite and reproducible:
 | Theta method (§10.3) | Explicit `deseasonalize` flag (no ACF seasonality test), fixed Theta(2), SES `alpha` by deterministic multi-start Nelder-Mead, constant series errors (`ZeroVariance`), metrics from re-seasonalised SES one-step fitted values → statsmodels `ThetaModel` tests the period ACF by default, optimises `alpha` with L-BFGS-B, and exposes no fitted values (a constant series fits with an arbitrary `alpha`) |
 | Holt-Winters initial seasonals | First-period indices only (two-period-means trend) → statsmodels heuristic averages up to five cycles under a centred moving average |
 | AR estimation | Conditional OLS (`AutoReg`'s estimator), exact at 1e-6 → `ARIMA(p,0,0)` Kalman-filter MLE over all observations (train RMSE within 0.2% on golden splits, 24-step forecasts up to 7.8% apart — metric comparability, not parity) |
-| ARIMA/SARIMA fitting (§10.13) | CSS estimation (zero-initial residuals, deterministic multi-start Nelder-Mead over partial autocorrelations, intercept/exog profiled by QR; intercept iff nothing differenced), flat exog with required future rows, psi-weight prediction intervals, direct multi-step AR as a separate export, Ljung-Box diagnostics with `InvalidModelDf`/`ZeroVariance` errors; ETSModel/VAR/state-space not offered (researched follow-on) → statsmodels `SARIMAX` diffuse-Kalman MLE (`conf_int` at MLE sigma²), `AutoReg` exog alignment, `acorr_ljungbox` NaN p-values at df ≤ 0 |
+| ARIMA/SARIMA fitting (§10.13) | CSS estimation (zero-initial residuals, deterministic multi-start Nelder-Mead over partial autocorrelations, intercept/exog profiled by QR; intercept iff nothing differenced), flat exog with required future rows, psi-weight prediction intervals, direct multi-step AR as a separate export, Ljung-Box diagnostics with `InvalidModelDf`/`ZeroVariance` errors; VAR/general state-space not offered (researched follow-on; ETSModel selection is the separate ETS row) → statsmodels `SARIMAX` diffuse-Kalman MLE (`conf_int` at MLE sigma²), `AutoReg` exog alignment, `acorr_ljungbox` NaN p-values at df ≤ 0 |
+| ETS selection (§10.13) | Heuristic initial states exactly statsmodels' and its innovations concentrated likelihood; deterministic multi-start Nelder-Mead over `(alpha, beta*, gamma*)` bounded to statsmodels' `[1e-4, 1-1e-4]`; AIC/AICc/BIC selection; delta-method intervals where statsmodels only simulates; singular candidates dropped (all dropped -> `NonFiniteResult`) → statsmodels `ETSModel` defaults to L-BFGS-B from one start with estimated initial states, exact intervals only for additive models and random simulation otherwise |
 | Forecast options (§10.12) | Damped trend, Box-Cox/log transforms, internal detrend/deseasonalise/scale, and `AIC`/`BIC` order/period selection exist only in the separate `*_forecast_options_series` exports with raw-scale metrics and appended selected order/period; AR selection mirrors `AutoReg`'s own-window criteria exactly, on the common pre-scale SSR so internal scaling cannot change the selected order → statsmodels folds `damped_trend`/`use_boxcox` into `ExponentialSmoothing` itself (and has no `"log"` spelling in 0.15) |
 | Forecast metric windows / MAPE | Per-model documented fitted windows; zero actual errors the call → statsmodels returns length-`n` `fittedvalues` (incl. trivial initial-state rows); library MAPE recipes produce inf/NaN at zero actuals |
 | Labelled results | Flat arrays with contractual alignment; resampled/forecast timestamps reconstructed by the caller (exception: `business_day_grid_series` returns its grid timestamps, §2.7) → pandas/statsmodels return labelled `Series`/`DataFrame` carrying the index |
@@ -875,5 +886,8 @@ float64 rounding level, ~1e-13…1e-15 relative, except strongly scaled
 outputs such as FFT power and F-statistics whose *relative* errors are
 likewise ~1e-11 or smaller); integer-valued operations match exactly;
 the optimised smoothers sit inside their per-case 6%/15% allowances
-with Holt-Winters the largest deviation (see §3). The WASM build runs
-the same golden cases at `1e-6` under Node (`wasm-pack test --node`).
+with Holt-Winters the largest deviation (see §3), and the ETS selection
+cases match the selected model exactly with a 9.9% measured maximum
+relative deviation (simulated interval half-widths; see §3). The WASM
+build runs the same golden cases at `1e-6` under Node
+(`wasm-pack test --node`).

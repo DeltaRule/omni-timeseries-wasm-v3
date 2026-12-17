@@ -61,6 +61,7 @@ from statsmodels.tools.sm_exceptions import (
 from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
 from statsmodels.tsa.ar_model import AutoReg
 from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.exponential_smoothing.ets import ETSModel
 from statsmodels.tsa.forecasting.theta import ThetaModel
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose
@@ -2189,6 +2190,128 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 context,
                 RECOMPUTE_TOLERANCE,
             )
+        elif operation == "forecast_ets":
+            # ETS selection: statsmodels ETSModel with heuristic
+            # initialisation and the documented multi-start grid per
+            # candidate, independently re-run here; the selected
+            # code/label must match the fixture exactly and the
+            # forecasts/criteria are compared at a tight relative
+            # tolerance (the optimiser may land a hair apart).
+            train = fixture["_values"][: case["train_n"]]
+            period = case["period"]
+            horizon = case["horizon"]
+            criterion = case["criterion"]
+            alpha = case["alpha"]
+            series = pd.Series(train, index=pd.RangeIndex(len(train)))
+            starts = (
+                (0.1, 0.01, 0.01),
+                (0.5, 0.1, 0.1),
+                (0.9, 0.5, 0.5),
+                (0.999, 0.9, 0.9),
+                (0.2, 0.05, 0.05),
+                (0.7, 0.3, 0.3),
+            )
+            fits = []
+            with warnings.catch_warnings():
+                # Only the ETS optimiser's convergence note is filtered;
+                # every other warning still surfaces (pytest errors on
+                # warnings by default in this harness).
+                warnings.filterwarnings(
+                    "ignore",
+                    category=ConvergenceWarning,
+                    message="Optimization failed to converge.*",
+                )
+                with np.errstate(all="ignore"):
+                    for error in ("add", "mul"):
+                        for trend in (None, "add"):
+                            for seasonal in (
+                                (None, "add", "mul") if period >= 2 else (None,)
+                            ):
+                                if (error == "mul" or seasonal == "mul") and np.any(
+                                    train <= 0
+                                ):
+                                    continue
+                                model = ETSModel(
+                                    series,
+                                    error=error,
+                                    trend=trend,
+                                    seasonal=seasonal,
+                                    seasonal_periods=period if seasonal else None,
+                                    initialization_method="heuristic",
+                                )
+                                best = None
+                                for start in starts:
+                                    by_name = dict(
+                                        zip(
+                                            (
+                                                "smoothing_level",
+                                                "smoothing_trend",
+                                                "smoothing_seasonal",
+                                            ),
+                                            start,
+                                            strict=True,
+                                        )
+                                    )
+                                    start_params = [
+                                        by_name[name] for name in model.param_names
+                                    ]
+                                    try:
+                                        results = model.fit(
+                                            start_params=start_params, disp=False
+                                        )
+                                    except (ValueError, np.linalg.LinAlgError):
+                                        continue
+                                    if best is None or results.llf > best.llf:
+                                        best = results
+                                assert best is not None, f"{context}: no ETS start"
+                                fits.append((error, trend, seasonal, best))
+            key = {"AIC": "aic", "AICc": "aicc", "BIC": "bic"}[criterion]
+            fits.sort(key=lambda item: float(getattr(item[3], key)))
+            error, trend, seasonal, winner = fits[0]
+            code = (
+                (0 if error == "add" else 1) * 6
+                + (0 if trend is None else 1) * 3
+                + {None: 0, "add": 1, "mul": 2}[seasonal]
+            )
+            label = ("A" if error == "add" else "M")
+            label += "N" if trend is None else "A"
+            label += {None: "N", "add": "A", "mul": "M"}[seasonal]
+            assert code == expected["selected"], f"{context}: selected code"
+            assert label == expected["selected_label"], f"{context}: selected label"
+            for name in ("aic", "aicc", "bic"):
+                reference_value = float(getattr(winner, name))
+                recorded = float(expected[name])
+                assert abs(reference_value - recorded) <= 1e-3 * abs(recorded) + 1e-6, (
+                    f"{context}: {name} {reference_value} vs {recorded}"
+                )
+            reference_forecasts = np.asarray(winner.forecast(horizon), dtype=float)
+            assert np.allclose(
+                reference_forecasts, expected["forecasts"], rtol=1e-3, atol=1e-6
+            ), f"{context}: forecasts"
+            reference_prediction = winner.get_prediction(
+                start=len(train),
+                end=len(train) + horizon - 1,
+                simulate_repetitions=2000,
+                rng=np.random.default_rng(999),
+            )
+            reference_interval = np.asarray(
+                reference_prediction.pred_int(alpha=alpha), dtype=float
+            )
+            expected_half = (
+                np.asarray(expected["upper"], dtype=float)
+                - np.asarray(expected["lower"], dtype=float)
+            ) / 2.0
+            reference_half = (
+                reference_interval[:, 1] - reference_interval[:, 0]
+            ) / 2.0
+            interval_rtol = (
+                1e-3 if expected["interval_method"] == "exact" else 0.15
+            )
+            assert np.allclose(
+                reference_half, expected_half, rtol=interval_rtol, atol=1e-6
+            ), f"{context}: interval half-widths"
+            assert np.all(reference_interval[:, 0] <= reference_forecasts)
+            assert np.all(reference_forecasts <= reference_interval[:, 1])
         elif operation == "forecast_ar_options":
             # §10.12 AR: AutoReg AIC/BIC search recomputed exactly
             # (selected order must match), conditional-OLS forecasts
@@ -2901,6 +3024,15 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
             assert case["deseasonalize"] and (
                 case["period"] < 2 or 2 * case["period"] > case["train_n"]
             ), f"{context}: theta period is within domain"
+    elif case["operation"] == "forecast_ets":
+        # Fewer than ten observations (the ETS minimum) or a seasonal
+        # period without two complete cycles.
+        if case.get("period", 0) >= 2:
+            assert case["train_n"] < max(
+                2 * case["period"], 10 + 2 * (case["period"] // 2)
+            ), f"{context}: ETS seasonal domain is satisfied"
+        else:
+            assert case["train_n"] < 10, f"{context}: ETS length is within domain"
     elif case["operation"] == "forecast_ar_options":
         # A search over orders 1..=max_order needs max_order >= 1.
         assert case.get("criterion", "") in ("AIC", "BIC"), (

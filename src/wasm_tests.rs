@@ -1509,6 +1509,80 @@ fn theta_forecast_export_end_to_end_in_wasm() {
 }
 
 #[wasm_bindgen_test]
+fn ets_forecast_export_end_to_end_in_wasm() {
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..24)
+        .map(|t| 10.0 + (t % 4) as f64 + 0.25 * t as f64)
+        .collect();
+    let flat = ets_forecast_series(&timestamps, &values, 4, 3, "AIC", 0.05)
+        .unwrap_or_else(|err| panic!("ets failed: {err:?}"));
+    // [forecasts (3), lower (3), upper (3), selected, aic, bic]
+    assert_eq!(flat.len(), 3 * 3 + 3);
+    assert!(flat.iter().all(|value| value.is_finite()));
+    assert!(flat[9].fract() == 0.0 && (0.0..=11.0).contains(&flat[9]));
+    for step in 0..3 {
+        assert!(flat[3 + step] <= flat[step]);
+        assert!(flat[step] <= flat[6 + step]);
+    }
+    for criterion in ["", "AICc", "BIC"] {
+        let case = ets_forecast_series(&timestamps, &values, 4, 1, criterion, 0.1)
+            .unwrap_or_else(|err| panic!("ets {criterion} failed: {err:?}"));
+        assert_eq!(case.len(), 6);
+        assert!(case.iter().all(|value| value.is_finite()));
+    }
+    let constant = ets_forecast_series(&timestamps, &[3.0; 24], 1, 1, "AIC", 0.05)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(constant.starts_with("[ZERO_VARIANCE] "), "{constant}");
+    let short = ets_forecast_series(&timestamps[..8], &values[..8], 1, 1, "AIC", 0.05)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(short.starts_with("[INSUFFICIENT_SAMPLES] "), "{short}");
+    let seasonal = ets_forecast_series(&timestamps, &values, 13, 1, "AIC", 0.05)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        seasonal.starts_with("[INSUFFICIENT_SAMPLES] "),
+        "{seasonal}"
+    );
+    let alpha = ets_forecast_series(&timestamps, &values, 4, 1, "AIC", 2.0)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(alpha.starts_with("[INVALID_CONFINT_ALPHA] "), "{alpha}");
+    let criterion = ets_forecast_series(&timestamps, &values, 4, 1, "HQIC", 0.05)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        criterion.starts_with("[UNKNOWN_FORECAST_CRITERION] "),
+        "{criterion}"
+    );
+    let non_finite = ets_forecast_series(
+        &timestamps,
+        &{
+            let mut bad = values.clone();
+            bad[2] = f64::NAN;
+            bad
+        },
+        4,
+        1,
+        "AIC",
+        0.05,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        non_finite.starts_with("[NON_FINITE_VALUE] "),
+        "{non_finite}"
+    );
+}
+
+#[wasm_bindgen_test]
 fn arima_family_exports_end_to_end_in_wasm() {
     let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
     let values = [

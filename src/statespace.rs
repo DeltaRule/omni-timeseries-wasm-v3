@@ -1,0 +1,475 @@
+//! General state-space MLE core: a deterministic Kalman filter for
+//! linear Gaussian models with scalar observations, exact diffuse
+//! initialisation, steady-state handling and bounded work, plus the
+//! bounded multi-start optimiser the ETS selection export fits with.
+//!
+//! # Model
+//!
+//! The state-space form is
+//!
+//! ```text
+//! x_t = T x_{t-1} + c + R eta_t,     eta_t ~ N(0, Q)
+//! y_t = Z x_t + d + epsilon_t,       epsilon_t ~ N(0, H)
+//! ```
+//!
+//! with `m = state_dim`, `T` (`m x m`), `c` (`m`), `R` (`m x r`),
+//! `Q` (`r x r`), `Z` (`m`), `d` and `H` supplied row-major by
+//! [`StateSpaceModel`]. Only the univariate-observation case is
+//! implemented (every current and planned crate model has one
+//! observed series at the boundary).
+//!
+//! # Diffuse initialisation
+//!
+//! `x_0 ~ N(a_0, P_* + kappa P_inf)` with `kappa -> infinity` and
+//! `P_inf = diag(1)` on the first [`StateSpaceModel::diffuse_states`]
+//! states (the ones with no proper prior: initial level/trend of a
+//! non-stationary model). The filter carries `(P_inf, P_*)` exactly
+//! (Durbin & Koopman's exact diffuse treatment): while `F_inf =
+//! Z P_inf Z' > 0` the likelihood contribution is
+//! `-log(F_inf)/2` without the `2 pi` constant and the `v^2/F` term
+//! (they vanish in the limit), and the state mean/`P_*` updates use
+//! the `O(kappa)` gain; once `P_inf` is numerically zero the filter
+//! continues with the ordinary proper-prior likelihood
+//! `-(log(2 pi F) + v^2 / F)/2`. The reported log-likelihood therefore
+//! omits the parameter-independent diffuse constant, the usual
+//! convention for comparing models fitted to the same observations.
+//!
+//! # Steady state
+//!
+//! After the diffuse phase, if the predicted variance `F` and the gain
+//! `K` stop changing (relative change below
+//! [`STEADY_STATE_TOLERANCE`] on three consecutive steps), the
+//! covariance recursion is frozen: later steps keep the constant `F`
+//! and gain, update only the state mean and the likelihood, and skip
+//! the `O(m^3)` covariance products. `F` and `K` are exactly the
+//! quantities the likelihood and the state recursion consume, so
+//! freezing them is exact once they are constant. Non-stationary models
+//! (whose covariance keeps growing, e.g. a random walk) never trigger
+//! the freeze and keep the full recursion.
+//!
+//! # Work budget
+//!
+//! One call visits `observations * state_dim^3` dense covariance work
+//! units (the `T P T'` products dominate). This count is formed in
+//! `u128` from shape counts and checked against
+//! [`MAX_STATESPACE_VISITS`] *before* any filter workspace is
+//! allocated, so an over-budget request fails with `TooMuchWork`
+//! instead of exhausting WASM memory or running synchronously past
+//! cancellation.
+//!
+//! # Convergence / error policy of the optimiser
+//!
+//! [`optimise_bounded`] runs deterministic Nelder-Mead from every fixed
+//! start with each coordinate mapped through a logistic transform onto
+//! its documented bound. A start converges when the simplex values
+//! agree to `1e-12` relative or its evaluation cap is spent; a start
+//! whose objective is non-finite anywhere is simply ranked by
+//! `+infinity`. The best finite start wins (the first start wins exact
+//! ties). If no start reaches a finite objective the call errors
+//! `NonFiniteResult` instead of returning NaN parameters; callers
+//! treat every returned value as usable (inside the bounds, finite
+//! objective).
+
+#![allow(
+    dead_code,
+    reason = "general state-space core: the ETS export uses optimise_bounded and the Kalman filter is exercised by the unit tests, kept for the VAR/state-space follow-ons the contract records"
+)]
+
+use crate::error::SeriesError;
+use crate::forecast::nelder_mead;
+use crate::limits::MAX_STATESPACE_VISITS;
+use crate::validation::checked_work;
+
+/// Relative covariance-change threshold for freezing the filter into
+/// its steady state (see the module docs).
+pub(crate) const STEADY_STATE_TOLERANCE: f64 = 1e-12;
+
+/// Consecutive unchanged steps required before the steady state is
+/// accepted.
+const STEADY_STATE_CONFIRMATIONS: u32 = 3;
+
+/// A linear Gaussian state-space model with a scalar observation.
+#[derive(Debug, Clone)]
+pub(crate) struct StateSpaceModel {
+    /// State dimension `m`.
+    pub(crate) state_dim: usize,
+    /// Transition matrix `T` (`m x m`, row-major).
+    pub(crate) transition: Vec<f64>,
+    /// State intercept `c` (`m`).
+    pub(crate) state_intercept: Vec<f64>,
+    /// Observation row `Z` (`m`).
+    pub(crate) observation: Vec<f64>,
+    /// Observation intercept `d`.
+    pub(crate) observation_intercept: f64,
+    /// State disturbance selection `R` (`m x r`, row-major).
+    pub(crate) state_disturbance: Vec<f64>,
+    /// State disturbance covariance `Q` (`r x r`, row-major).
+    pub(crate) state_variance: Vec<f64>,
+    /// Observation variance `H` (`> 0`).
+    pub(crate) observation_variance: f64,
+    /// Prior state mean `a_0` (`m`).
+    pub(crate) initial_state: Vec<f64>,
+    /// Proper part `P_*` of the initial covariance (`m x m`, row-major).
+    pub(crate) initial_covariance: Vec<f64>,
+    /// Number of leading diffuse states (`P_inf = diag(1)` on them).
+    pub(crate) diffuse_states: usize,
+}
+
+/// Filter output over one observation vector.
+#[derive(Debug, Clone)]
+pub(crate) struct KalmanOutcome {
+    /// Diffuse-constant-free log-likelihood (see the module docs).
+    pub(crate) log_likelihood: f64,
+    /// One-step predicted state means `a_t` (`n x m`, row-major).
+    pub(crate) predicted_states: Vec<f64>,
+    /// Filtered state means `a_{t|t}` (`n x m`, row-major).
+    pub(crate) filtered_states: Vec<f64>,
+    /// Whether the steady-state freeze engaged before the last step.
+    pub(crate) steady_state: bool,
+}
+
+fn dot(left: &[f64], right: &[f64]) -> f64 {
+    left.iter().zip(right).map(|(&a, &b)| a * b).sum()
+}
+
+/// `out = A B` for two `dim x dim` row-major matrices.
+fn multiply(dim: usize, left: &[f64], right: &[f64], out: &mut [f64]) {
+    for row in 0..dim {
+        for column in 0..dim {
+            let mut total = 0.0_f64;
+            for inner in 0..dim {
+                total += left[row * dim + inner] * right[inner * dim + column];
+            }
+            out[row * dim + column] = total;
+        }
+    }
+}
+
+/// `out = A B A'` for `dim x dim` row-major `A`, symmetric `B`.
+fn sandwich(dim: usize, left: &[f64], middle: &[f64], out: &mut [f64], scratch: &mut [f64]) {
+    multiply(dim, left, middle, scratch);
+    for row in 0..dim {
+        for column in 0..dim {
+            let mut total = 0.0_f64;
+            for inner in 0..dim {
+                total += scratch[row * dim + inner] * left[column * dim + inner];
+            }
+            out[row * dim + column] = total;
+        }
+    }
+}
+
+impl StateSpaceModel {
+    /// Validate the matrix shapes and values once, before any filter
+    /// workspace is allocated. Non-finite entries, a non-positive
+    /// observation variance, a diffuse count beyond the state dimension
+    /// and wrong lengths are all errors.
+    fn validate(&self) -> Result<(), SeriesError> {
+        let m = self.state_dim;
+        if m == 0 {
+            return Err(SeriesError::InsufficientSamples {
+                required: 1,
+                actual: 0,
+            });
+        }
+        let r = self.state_disturbance.len().checked_div(m).unwrap_or(0);
+        if self.transition.len() != m * m
+            || self.state_intercept.len() != m
+            || self.observation.len() != m
+            || self.initial_state.len() != m
+            || self.initial_covariance.len() != m * m
+            || !self.state_disturbance.len().is_multiple_of(m)
+            || self.state_variance.len() != r * r
+            || self.diffuse_states > m
+        {
+            return Err(SeriesError::ArithmeticOverflow);
+        }
+        let finite = |slice: &[f64]| slice.iter().all(|value| value.is_finite());
+        if !finite(&self.transition)
+            || !finite(&self.state_intercept)
+            || !finite(&self.observation)
+            || !self.observation_intercept.is_finite()
+            || !finite(&self.state_disturbance)
+            || !finite(&self.state_variance)
+            || !finite(&self.initial_state)
+            || !finite(&self.initial_covariance)
+        {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        if !(self.observation_variance.is_finite() && self.observation_variance > 0.0) {
+            return Err(SeriesError::ZeroVariance);
+        }
+        Ok(())
+    }
+}
+
+/// Run the Kalman filter over `observations` (see the module docs for
+/// the exact diffuse treatment, steady-state handling and budget).
+pub(crate) fn kalman_filter(
+    model: &StateSpaceModel,
+    observations: &[f64],
+) -> Result<KalmanOutcome, SeriesError> {
+    model.validate()?;
+    if observations.is_empty() {
+        return Err(SeriesError::EmptyInput);
+    }
+    if observations.iter().any(|value| !value.is_finite()) {
+        return Err(SeriesError::NonFiniteValue {
+            index: observations
+                .iter()
+                .position(|value| !value.is_finite())
+                .unwrap_or(0),
+        });
+    }
+    let m = model.state_dim;
+    let n = observations.len();
+    // Dense covariance products dominate: T P T' is two m^3 matrix
+    // products. Formed in u128 so a huge shape cannot wrap.
+    let state_dim = m as u128;
+    let work = (n as u128)
+        .saturating_mul(state_dim)
+        .saturating_mul(state_dim)
+        .saturating_mul(state_dim);
+    checked_work("kalman_filter", work, MAX_STATESPACE_VISITS)?;
+
+    let transition = &model.transition;
+    let mut state = model.initial_state.clone();
+    let mut p_inf = vec![0.0_f64; m * m];
+    for index in 0..model.diffuse_states {
+        p_inf[index * m + index] = 1.0;
+    }
+    let mut p_star = model.initial_covariance.clone();
+    let mut predicted_states = Vec::with_capacity(n * m);
+    let mut filtered_states = Vec::with_capacity(n * m);
+    let mut log_likelihood = 0.0_f64;
+
+    // Workspace reused by every step.
+    let mut next_p_inf = vec![0.0_f64; m * m];
+    let mut next_p_star = vec![0.0_f64; m * m];
+    let mut scratch = vec![0.0_f64; m * m];
+    let mut m_inf = vec![0.0_f64; m];
+    let mut m_star = vec![0.0_f64; m];
+    let mut gain = vec![0.0_f64; m];
+    let r = model.state_disturbance.len().checked_div(m).unwrap_or(0);
+    let mut state_variance = vec![0.0_f64; m * m];
+    // R Q R' is constant across steps.
+    for row in 0..m {
+        for column in 0..m {
+            let mut total = 0.0_f64;
+            for inner_row in 0..r {
+                for inner_column in 0..r {
+                    total += model.state_disturbance[row * r + inner_row]
+                        * model.state_variance[inner_row * r + inner_column]
+                        * model.state_disturbance[column * r + inner_column];
+                }
+            }
+            state_variance[row * m + column] = total;
+        }
+    }
+
+    // Steady-state bookkeeping.
+    let mut frozen = false;
+    let mut frozen_f = 0.0_f64;
+    let mut frozen_gain = vec![0.0_f64; m];
+    let mut unchanged_steps = 0_u32;
+    let mut previous_gain = vec![0.0_f64; m];
+    let mut previous_f = f64::NAN;
+    let mut steady_state = false;
+
+    for &observation in observations {
+        // Prediction: a = T a + c; P_inf = T P_inf T'; P_* = T P_* T' + RQR'.
+        let previous_state = state.clone();
+        let mut predicted = model.state_intercept.clone();
+        for row in 0..m {
+            let mut total = model.state_intercept[row];
+            for column in 0..m {
+                total += transition[row * m + column] * previous_state[column];
+            }
+            predicted[row] = total;
+        }
+        state = predicted;
+        sandwich(m, transition, &p_inf, &mut next_p_inf, &mut scratch);
+        std::mem::swap(&mut p_inf, &mut next_p_inf);
+        sandwich(m, transition, &p_star, &mut next_p_star, &mut scratch);
+        for (slot, &addition) in next_p_star.iter_mut().zip(&state_variance) {
+            *slot += addition;
+        }
+        std::mem::swap(&mut p_star, &mut next_p_star);
+        predicted_states.extend_from_slice(&state);
+
+        if frozen {
+            let v = observation - dot(&model.observation, &state) - model.observation_intercept;
+            log_likelihood +=
+                -0.5 * ((2.0 * std::f64::consts::PI * frozen_f).ln() + v * v / frozen_f);
+            for (slot, &k) in state.iter_mut().zip(&frozen_gain) {
+                *slot += k * v;
+            }
+            filtered_states.extend_from_slice(&state);
+            continue;
+        }
+
+        let v = observation - dot(&model.observation, &state) - model.observation_intercept;
+        for row in 0..m {
+            let mut total = 0.0_f64;
+            for column in 0..m {
+                total += p_inf[row * m + column] * model.observation[column];
+            }
+            m_inf[row] = total;
+            let mut total = 0.0_f64;
+            for column in 0..m {
+                total += p_star[row * m + column] * model.observation[column];
+            }
+            m_star[row] = total;
+        }
+        let f_inf = dot(&model.observation, &m_inf);
+        let f_star = dot(&model.observation, &m_star) + model.observation_variance;
+        let diffuse = f_inf > STEADY_STATE_TOLERANCE;
+        if diffuse {
+            // Exact diffuse step: drop the 2 pi constant and v^2/F.
+            log_likelihood += -0.5 * f_inf.ln();
+            for row in 0..m {
+                gain[row] = m_inf[row] / f_inf;
+            }
+            for row in 0..m {
+                for column in 0..m {
+                    let outer = m_inf[row] * m_inf[column];
+                    p_star[row * m + column] -=
+                        (m_inf[row] * m_star[column] + m_star[row] * m_inf[column]) / f_inf;
+                    p_star[row * m + column] += outer * f_star / (f_inf * f_inf);
+                    p_inf[row * m + column] -= outer / f_inf;
+                }
+            }
+        } else {
+            // The diffuse block is numerically resolved: drop its
+            // rounding residue so it cannot leak into the proper part.
+            p_inf.fill(0.0);
+            log_likelihood += -0.5 * ((2.0 * std::f64::consts::PI * f_star).ln() + v * v / f_star);
+            for row in 0..m {
+                gain[row] = m_star[row] / f_star;
+            }
+            for row in 0..m {
+                for column in 0..m {
+                    p_star[row * m + column] -= m_star[row] * m_star[column] / f_star;
+                }
+            }
+            // Freeze once the proper covariance has settled.
+            if previous_f.is_finite()
+                && (f_star - previous_f).abs() <= STEADY_STATE_TOLERANCE * (1.0 + previous_f.abs())
+                && gain.iter().zip(&previous_gain).all(|(&now, &before)| {
+                    (now - before).abs() <= STEADY_STATE_TOLERANCE * (1.0 + before.abs())
+                })
+            {
+                unchanged_steps += 1;
+                if unchanged_steps >= STEADY_STATE_CONFIRMATIONS {
+                    frozen = true;
+                    steady_state = true;
+                    frozen_f = f_star;
+                    frozen_gain.clone_from(&gain);
+                }
+            } else {
+                unchanged_steps = 0;
+            }
+            previous_f = f_star;
+            previous_gain.clone_from(&gain);
+        }
+        for (slot, &k) in state.iter_mut().zip(&gain) {
+            *slot += k * v;
+        }
+        filtered_states.extend_from_slice(&state);
+    }
+
+    if !log_likelihood.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    Ok(KalmanOutcome {
+        log_likelihood,
+        predicted_states,
+        filtered_states,
+        steady_state,
+    })
+}
+
+/// One fitted point of a bounded multi-start optimisation.
+#[derive(Debug, Clone)]
+pub(crate) struct OptimisedParameters {
+    /// Best parameters found (inside their bounds).
+    pub(crate) parameters: Vec<f64>,
+    /// Objective at [`Self::parameters`] (finite by construction).
+    pub(crate) objective: f64,
+}
+
+/// Bounded multi-start Nelder-Mead (see the module docs for the
+/// convergence/error policy). `starts` must be non-empty and every start
+/// value strictly inside its bound; `bounds` is one `(lower, upper)`
+/// pair per coordinate.
+pub(crate) fn optimise_bounded<F>(
+    starts: &[&[f64]],
+    bounds: &[(f64, f64)],
+    max_evals_per_start: usize,
+    objective: F,
+) -> Result<OptimisedParameters, SeriesError>
+where
+    F: Fn(&[f64]) -> f64,
+{
+    if starts.is_empty() || max_evals_per_start == 0 {
+        return Err(SeriesError::EmptyCandidateSelection);
+    }
+    let dimensions = bounds.len();
+    for &(lower, upper) in bounds {
+        if !(lower.is_finite() && upper.is_finite() && lower < upper) {
+            return Err(SeriesError::NonFiniteResult);
+        }
+    }
+    for start in starts {
+        if start.len() != dimensions {
+            return Err(SeriesError::ArithmeticOverflow);
+        }
+        for (&value, &(lower, upper)) in start.iter().zip(bounds) {
+            if !(value.is_finite() && value > lower && value < upper) {
+                return Err(SeriesError::NonFiniteResult);
+            }
+        }
+    }
+    let to_parameters = |x: &[f64]| -> Vec<f64> {
+        x.iter()
+            .zip(bounds)
+            .map(|(&value, &(lower, upper))| lower + (upper - lower) * logistic(value))
+            .collect()
+    };
+    let mut best: Option<OptimisedParameters> = None;
+    for start in starts {
+        let x0: Vec<f64> = start
+            .iter()
+            .zip(bounds)
+            .map(|(&value, &(lower, upper))| logit((value - lower) / (upper - lower)))
+            .collect();
+        let transformed = |x: &[f64]| objective(&to_parameters(x));
+        let (x, fx) = nelder_mead(&transformed, &x0, 0.5, max_evals_per_start);
+        if best.as_ref().is_none_or(|current| fx < current.objective) {
+            best = Some(OptimisedParameters {
+                parameters: to_parameters(&x),
+                objective: fx,
+            });
+        }
+    }
+    match best {
+        Some(best) if best.objective.is_finite() => Ok(best),
+        _ => Err(SeriesError::NonFiniteResult),
+    }
+}
+
+/// Logistic map onto `(0, 1)` used by [`optimise_bounded`], evaluated
+/// stably in both tails.
+fn logistic(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let exponential = x.exp();
+        exponential / (1.0 + exponential)
+    }
+}
+
+/// Inverse logistic for an interior normalised value.
+fn logit(parameter: f64) -> f64 {
+    (parameter / (1.0 - parameter)).ln()
+}

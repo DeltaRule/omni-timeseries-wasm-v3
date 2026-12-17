@@ -64,6 +64,7 @@ EXPECTED_EXPORTS = {
     "holt_winters_forecast_series",
     "ar_forecast_series",
     "theta_forecast_series",
+    "ets_forecast_series",
     "seasonal_naive_forecast_options_series",
     "simple_exponential_smoothing_forecast_options_series",
     "holt_forecast_options_series",

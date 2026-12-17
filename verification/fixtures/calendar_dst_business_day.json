@@ -147,6 +147,16 @@
       "expect_error": "nonexistent local time"
     },
     {
+      "id": "forecast_ets_too_short_error",
+      "operation": "forecast_ets",
+      "train_n": 8,
+      "period": 1,
+      "horizon": 1,
+      "criterion": "AIC",
+      "alpha": 0.05,
+      "expect_error": "insufficient samples"
+    },
+    {
       "id": "calendar_sine_dst_day",
       "operation": "calendar_sine",
       "period": "day",

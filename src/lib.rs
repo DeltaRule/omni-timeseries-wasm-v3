@@ -98,8 +98,9 @@
 //!   `docs/data-contract.md` §10.2.
 //! * The prediction exports (seasonal-naive, simple exponential
 //!   smoothing, Holt linear trend, Holt-Winters additive/
-//!   multiplicative, OLS AR(p), and the Theta method with optional
-//!   classical deseasonalisation) fit on the validated series as
+//!   multiplicative, OLS AR(p), the Theta method with optional
+//!   classical deseasonalisation, and ETS selection with prediction
+//!   intervals) fit on the validated series as
 //!   given (observation order; no cadence inferred, no scaling) and
 //!   return a flat `[forecasts (horizon), mae, rmse, mape]` array:
 //!   point forecasts plus training metrics over a documented fitted
@@ -116,7 +117,11 @@
 //!   `ar_direct_forecast_series`, psi-weight prediction intervals
 //!   on those three, and `residual_diagnostics_series`
 //!   Ljung-Box/ACF) are separate exports again — the legacy
-//!   recursive OLS AR(p) stays the default (§10.13).
+//!   recursive OLS AR(p) stays the default (§10.13). `ets_forecast_series`
+//!   is the ETS-selection export on the state-space MLE core: it fits
+//!   the documented error/trend/seasonal grid, selects by
+//!   AIC/AICc/BIC and returns
+//!   `[forecasts, lower, upper, selected_code, aic, bic]`.
 //! * Super-linear exports carry deterministic work budgets checked
 //!   before the heavy computation (`TooMuchWork`): dominant FFT input
 //!   capped at `MAX_FFT_POINTS` samples (Bluestein `O(n log n)`
@@ -139,7 +144,10 @@
 //!   `MAX_MUTUAL_INFO_PAIR_VISITS` pair visits, and optimised
 //!   smoother fits at `MAX_FORECAST_FIT_SAMPLE_VISITS` worst-case
 //!   objective visits (streaming SSE, no per-evaluation fitted
-//!   allocation). Measured scale timings live in
+//!   allocation), the ETS selection at `MAX_ETS_FIT_VISITS`
+//!   smoothing visits, and the general Kalman core at
+//!   `MAX_STATESPACE_VISITS` dense covariance work. Measured scale
+//!   timings live in
 //!   `docs/api-reference.md` §2.6 and the manual timing audit
 //!   (`docs/timing-report.md`), reproducible via `scale_timing_report`.
 //! * Deterministic validation order: series structure (length, emptiness,
@@ -215,9 +223,10 @@
 //! (explicit fit-on-train matrix scaling exists as the §10.11
 //! `scale_matrix_series` opt-in and the §10.12 internal
 //! preprocessing opt-ins), Phillips-Perron test (researched follow-on, §10.9),
-//! `ETSModel` selection or general state-space/`VAR`/`VARMAX` fitting
-//! (researched follow-ons needing a Kalman-filter MLE core,
-//! §10.13 decision note and §11; SARIMA, exog forecasting,
+//! general state-space/`VAR`/`VARMAX` fitting
+//! (researched follow-ons needing the multivariate Kalman surface,
+//! §10.13 decision note and §11; ETS selection ships as the explicit
+//! `ets_forecast_series`, and SARIMA, exog forecasting,
 //! prediction intervals, direct multi-step AR, and residual
 //! diagnostics ship as the explicit §10.13 exports). Library options are fixed to
 //! the documented values in `docs/data-contract.md` (§§10–11), or
@@ -276,7 +285,12 @@
 //! at per-case tolerances (forecasts 6%, ARMA(1,1) cases 10%,
 //! metrics 15%, interval half-widths 15%, selected search orders
 //! exact; measured maximum deviation 7.7%), AR-exog/direct at
-//! 1e-6, and diagnostics at the global tolerance (see §10.13).
+//! 1e-6, and diagnostics at the global tolerance (see §10.13). The
+//! ETS selection cases compare against a multi-start
+//! statsmodels `ETSModel` heuristic-init reference: the selected
+//! components are exact, forecasts carry 6%, AIC/BIC 1%, and interval
+//! half-widths 1e-4 (exact reference) or 15% (statsmodels simulation)
+//! relative tolerances; measured maximum deviation 9.9% (see §10.13).
 //!
 //! Line and region coverage of the non-test code is audited manually
 //! (like `scale_timing_report`, never in the fast hooks) with
@@ -353,6 +367,7 @@
 mod arima;
 mod calendar;
 mod error;
+mod ets;
 mod features;
 mod ffi;
 mod forecast;
@@ -362,6 +377,7 @@ mod multiseries;
 mod resampling;
 mod rolling;
 mod special_functions;
+mod statespace;
 mod stats;
 mod validation;
 
@@ -372,14 +388,14 @@ pub use ffi::{
     calendar_features_series, calendar_sine_series, concat_series, count_gaps_over_ms,
     crate_version, deduplicate_series, descriptive_stats_series, differenced_series,
     dominant_fft_series, dominant_windowed_fft_series, downsample_series,
-    epoch_ms_to_iso_timestamp, ewma_series, ewma_std_series, feature_selection_series,
-    granger_causality_series, has_regular_grid_series, holt_forecast_options_series,
-    holt_forecast_series, holt_winters_forecast_options_series, holt_winters_forecast_series,
-    impute_series, infer_frequency_series, interpolate_series, iso_timestamp_to_epoch_ms,
-    kpss_test_series, lag_features_series, lag_lead_features_series, largest_gap_ms, merge_series,
-    multi_series_feature_selection_series, one_hot_encode_series, partial_autocorrelation_series,
-    placeholder_count_in_window, placeholder_mean, placeholder_summary,
-    resample_onto_inferred_grid_series, residual_diagnostics_series,
+    epoch_ms_to_iso_timestamp, ets_forecast_series, ewma_series, ewma_std_series,
+    feature_selection_series, granger_causality_series, has_regular_grid_series,
+    holt_forecast_options_series, holt_forecast_series, holt_winters_forecast_options_series,
+    holt_winters_forecast_series, impute_series, infer_frequency_series, interpolate_series,
+    iso_timestamp_to_epoch_ms, kpss_test_series, lag_features_series, lag_lead_features_series,
+    largest_gap_ms, merge_series, multi_series_feature_selection_series, one_hot_encode_series,
+    partial_autocorrelation_series, placeholder_count_in_window, placeholder_mean,
+    placeholder_summary, resample_onto_inferred_grid_series, residual_diagnostics_series,
     rolling_features_selected_series, rolling_features_series,
     rolling_features_window_selected_series, rolling_features_window_series, rolling_mean_series,
     rolling_mean_window_series, rolling_std_series, rolling_std_window_series, scale_matrix_series,

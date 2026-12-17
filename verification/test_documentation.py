@@ -67,6 +67,7 @@ EXPECTED_EXPORTS = {
     "holt_winters_forecast_series",
     "ar_forecast_series",
     "theta_forecast_series",
+    "ets_forecast_series",
     "seasonal_naive_forecast_options_series",
     "simple_exponential_smoothing_forecast_options_series",
     "holt_forecast_options_series",
@@ -138,6 +139,7 @@ FORECAST_OPERATIONS = {
     "forecast_holt_winters",
     "forecast_ar",
     "forecast_theta",
+    "forecast_ets",
 }
 
 
@@ -490,6 +492,13 @@ def test_parity_report_matches_fixtures_and_markdown():
             # those comparisons, so 0.35 is a loose recorded bound.
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 0.35, f"{operation}: per-case bound"
+        elif operation == "forecast_ets":
+            # ETS selection: forecasts/intervals are compared against a
+            # statsmodels heuristic-init fit with the documented
+            # multi-start optimiser deviation; simulated intervals carry
+            # the 15% allowance.
+            assert max_rel_error is not None, f"{operation}: missing max_rel_error"
+            assert max_rel_error <= 0.15, f"{operation}: per-case bound"
         elif operation == "forecast_theta":
             # Per-case tolerances (1e-4 deseasonalised, 1e-3 at the
             # SES alpha = 1 boundary); the recorded maximum covers

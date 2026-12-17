@@ -233,6 +233,15 @@
       "success_cases": 7
     },
     {
+      "error_cases": 1,
+      "export": "ets_forecast_series",
+      "float_comparisons": 450,
+      "max_abs_error": 4.5146611778607735,
+      "max_rel_error": 0.09883874769179363,
+      "operation": "forecast_ets",
+      "success_cases": 9
+    },
+    {
       "error_cases": 0,
       "export": "holt_forecast_series",
       "float_comparisons": 54,

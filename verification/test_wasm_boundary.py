@@ -107,6 +107,7 @@ def test_exports_are_the_small_typed_flat_surface():
         "pub fn holt_forecast_series(",
         "pub fn holt_winters_forecast_series(",
         "pub fn ar_forecast_series(",
+        "pub fn ets_forecast_series(",
         "pub fn arima_forecast_series(",
         "pub fn ar_exog_forecast_series(",
         "pub fn ar_direct_forecast_series(",
@@ -206,6 +207,7 @@ def test_exports_are_the_small_typed_flat_surface():
         "holt_winters_forecast_series",
         "ar_forecast_series",
         "theta_forecast_series",
+        "ets_forecast_series",
         "seasonal_naive_forecast_options_series",
         "simple_exponential_smoothing_forecast_options_series",
         "holt_forecast_options_series",
@@ -249,7 +251,7 @@ def test_exports_are_the_small_typed_flat_surface():
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 70
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 71
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():

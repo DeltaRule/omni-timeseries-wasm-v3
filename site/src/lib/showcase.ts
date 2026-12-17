@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 70), each executed against the currently loaded cleaned series
+// (all 71), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -2181,6 +2181,52 @@ export const SHOWCASE: ShowcaseEntry[] = [
         slice.horizon,
       );
       return { summary: `${forecastSummary(flat)}; Theta period${periodNote(ctx)}` };
+    },
+  },
+
+  {
+    name: "ets_forecast_series",
+    family: "Forecasts",
+    blurb: "ETS model selection (error/trend/seasonal) by AIC/AICc/BIC with prediction intervals, on a training fraction.",
+    params: [
+      PERIOD_PARAM,
+      HORIZON_PARAM,
+      TRAIN_FRACTION_PARAM,
+      selectInput("criterion", "Selection criterion", "AIC", ["AIC", "AICc", "BIC"]),
+      numberInput("alpha", "Interval significance (0 = 0.05)", 0.05, {
+        min: 0,
+        max: 1,
+        step: 0.01,
+      }),
+    ],
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const flat = ctx.wasm.ets_forecast_series(
+        slice.trainTimestamps,
+        slice.trainValues,
+        periodArgs(ctx),
+        slice.horizon,
+        textParam(ctx, "criterion"),
+        numberParam(ctx, "alpha"),
+      );
+      const horizon = slice.horizon;
+      const labels = [
+        "ANN", "ANA", "ANM", "AAN", "AAA", "AAM",
+        "MNN", "MNA", "MNM", "MAN", "MAA", "MAM",
+      ];
+      const selected = labels[flat[3 * horizon] as number] ?? "?";
+      return {
+        summary:
+          `ETS selected ${selected}; AIC=${formatNumber(flat[3 * horizon + 1] as number)}, ` +
+          `BIC=${formatNumber(flat[3 * horizon + 2] as number)}; ` +
+          summarizeArray("forecasts", Array.from(flat.slice(0, horizon))) +
+          `; 95%-style interval half-widths ${summarizeArray(
+            "half-widths",
+            Array.from({ length: horizon }, (_, step) =>
+              ((flat[2 * horizon + step] as number) - (flat[horizon + step] as number)) / 2,
+            ),
+          )}`,
+      };
     },
   },
 

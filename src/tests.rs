@@ -2,12 +2,14 @@ use super::*;
 use crate::arima::*;
 use crate::calendar::*;
 use crate::error::*;
+use crate::ets::*;
 use crate::features::*;
 use crate::forecast::*;
 use crate::limits::*;
 use crate::resampling::*;
 use crate::rolling::*;
 use crate::special_functions::*;
+use crate::statespace::*;
 use crate::stats::*;
 use crate::validation::*;
 
@@ -10892,4 +10894,661 @@ fn arima_error_codes_and_messages_are_stable() {
         );
         assert!(!error.to_string().is_empty());
     }
+}
+
+// ---------------------------------------------------------------------
+// State-space core (§10.13): exact diffuse Kalman filter and bounded
+// optimiser.
+// ---------------------------------------------------------------------
+
+/// Local-level model `y_t = x_t + eps`, `x_t = x_{t-1}` (Q = 0) with a
+/// diffuse prior on the level. The exact diffuse likelihood reduces to
+/// `-1/2 sum_{t=2..n} (log(2 pi F_t) + v_t^2 / F_t)` with
+/// `F_t = 1 + 1/(t-1)` (in units of H) and `v_t` the deviation from the
+/// running mean of the previous observations: the first observation is
+/// consumed by the diffuse state and leaves a unit proper variance,
+/// which the observations shrink as `1/(t-1)`. The closed form is
+/// derived here independently of the filter recursion.
+#[test]
+fn kalman_filter_diffuse_local_level_matches_closed_form() {
+    let observations = [1.0, 2.0, 1.5, 3.0, 2.5];
+    let model = StateSpaceModel {
+        state_dim: 1,
+        transition: vec![1.0],
+        state_intercept: vec![0.0],
+        observation: vec![1.0],
+        observation_intercept: 0.0,
+        state_disturbance: vec![1.0],
+        state_variance: vec![0.0],
+        observation_variance: 1.0,
+        initial_state: vec![0.0],
+        initial_covariance: vec![0.0],
+        diffuse_states: 1,
+    };
+    let outcome = kalman_filter(&model, &observations).unwrap();
+    let mut expected = 0.0_f64;
+    for index in 1..observations.len() {
+        #[allow(clippy::cast_precision_loss)]
+        let t = index as f64;
+        let f = 1.0 + 1.0 / t;
+        let mean = observations[..index].iter().sum::<f64>() / t;
+        let v = observations[index] - mean;
+        expected += -0.5 * ((2.0 * std::f64::consts::PI * f).ln() + v * v / f);
+    }
+    assert!((outcome.log_likelihood - expected).abs() < 1e-12);
+    assert!(!outcome.steady_state);
+    assert_eq!(outcome.predicted_states.len(), observations.len());
+}
+
+/// A proper-prior one-state model must agree with the direct
+/// multivariate-normal log-density of the observations.
+#[test]
+fn kalman_filter_proper_prior_matches_multivariate_normal_density() {
+    let observations = [0.5, -0.2, 1.1, 0.3];
+    let (phi, q, h) = (0.6_f64, 0.4_f64, 0.8_f64);
+    // Stationary prior variance solves P = phi^2 P + q.
+    let prior = q / (1.0 - phi * phi);
+    let model = StateSpaceModel {
+        state_dim: 1,
+        transition: vec![phi],
+        state_intercept: vec![0.0],
+        observation: vec![1.0],
+        observation_intercept: 0.0,
+        state_disturbance: vec![1.0],
+        state_variance: vec![q],
+        observation_variance: h,
+        initial_state: vec![0.0],
+        initial_covariance: vec![prior],
+        diffuse_states: 0,
+    };
+    let outcome = kalman_filter(&model, &observations).unwrap();
+    // Cov(y) = Toeplitz: Cov(y_i, y_j) = phi^|i-j| P + (i == j) H.
+    let n = observations.len();
+    let mut covariance = vec![0.0_f64; n * n];
+    for row in 0..n {
+        for column in 0..n {
+            let distance = row.abs_diff(column);
+            let mut power = prior;
+            for _ in 0..distance {
+                power *= phi;
+            }
+            covariance[row * n + column] = if row == column { power + h } else { power };
+        }
+    }
+    // Exact determinant and quadratic form for a 4x4 symmetric matrix
+    // via the test-only Gaussian elimination.
+    let mut matrix = covariance.clone();
+    let mut determinant = 1.0_f64;
+    let mut rhs = observations.to_vec();
+    for pivot in 0..n {
+        let mut best = pivot;
+        for row in pivot + 1..n {
+            if matrix[row * n + pivot].abs() > matrix[best * n + pivot].abs() {
+                best = row;
+            }
+        }
+        if best != pivot {
+            for column in 0..n {
+                matrix.swap(pivot * n + column, best * n + column);
+            }
+            rhs.swap(pivot, best);
+            determinant = -determinant;
+        }
+        let diagonal = matrix[pivot * n + pivot];
+        determinant *= diagonal;
+        for row in pivot + 1..n {
+            let factor = matrix[row * n + pivot] / diagonal;
+            for column in pivot..n {
+                matrix[row * n + column] -= factor * matrix[pivot * n + column];
+            }
+            rhs[row] -= factor * rhs[pivot];
+        }
+    }
+    let mut solution = vec![0.0_f64; n];
+    for row in (0..n).rev() {
+        let mut total = rhs[row];
+        for column in row + 1..n {
+            total -= matrix[row * n + column] * solution[column];
+        }
+        solution[row] = total / matrix[row * n + row];
+    }
+    let mut quadratic = 0.0_f64;
+    for row in 0..n {
+        quadratic += observations[row] * solution[row];
+    }
+    let expected =
+        -0.5 * ((2.0 * std::f64::consts::PI).ln() * n as f64 + determinant.ln() + quadratic);
+    assert!((outcome.log_likelihood - expected).abs() < 1e-12);
+}
+
+#[test]
+fn kalman_filter_rejects_bad_shapes_and_charges_its_budget() {
+    let base = StateSpaceModel {
+        state_dim: 2,
+        transition: vec![1.0, 0.0, 0.0, 1.0],
+        state_intercept: vec![0.0, 0.0],
+        observation: vec![1.0, 0.0],
+        observation_intercept: 0.0,
+        state_disturbance: vec![1.0, 0.0, 0.0, 1.0],
+        state_variance: vec![1.0, 0.0, 0.0, 1.0],
+        observation_variance: 1.0,
+        initial_state: vec![0.0, 0.0],
+        initial_covariance: vec![0.0; 4],
+        diffuse_states: 2,
+    };
+    assert_eq!(
+        kalman_filter(&base, &[]).unwrap_err(),
+        SeriesError::EmptyInput
+    );
+    assert_eq!(
+        kalman_filter(&base, &[1.0, f64::NAN]).unwrap_err(),
+        SeriesError::NonFiniteValue { index: 1 }
+    );
+    let mut broken = base.clone();
+    broken.transition.pop();
+    assert_eq!(
+        kalman_filter(&broken, &[1.0]).unwrap_err(),
+        SeriesError::ArithmeticOverflow
+    );
+    // A 100-state model over 1,000 observations costs 1e9 visits.
+    let m = 100;
+    let big = StateSpaceModel {
+        state_dim: m,
+        transition: {
+            let mut matrix = vec![0.0_f64; m * m];
+            for index in 0..m {
+                matrix[index * m + index] = 1.0;
+            }
+            matrix
+        },
+        state_intercept: vec![0.0; m],
+        observation: {
+            let mut row = vec![0.0_f64; m];
+            row[0] = 1.0;
+            row
+        },
+        observation_intercept: 0.0,
+        state_disturbance: {
+            let mut selection = vec![0.0_f64; m * m];
+            for index in 0..m {
+                selection[index * m + index] = 1.0;
+            }
+            selection
+        },
+        state_variance: {
+            let mut variance = vec![0.0_f64; m * m];
+            for index in 0..m {
+                variance[index * m + index] = 1.0;
+            }
+            variance
+        },
+        observation_variance: 1.0,
+        initial_state: vec![0.0; m],
+        initial_covariance: vec![0.0; m * m],
+        diffuse_states: 1,
+    };
+    let observations = vec![1.0_f64; 1_000];
+    assert!(matches!(
+        kalman_filter(&big, &observations).unwrap_err(),
+        SeriesError::TooMuchWork { .. }
+    ));
+}
+
+#[test]
+fn optimise_bounded_finds_the_constrained_minimum() {
+    let bounds = [(-1.0, 1.0), (0.0, 2.0)];
+    let starts: [&[f64]; 2] = [&[0.0, 1.0], &[-0.5, 0.5]];
+    // Unconstrained minimum at (2, -1), outside the box: the constrained
+    // optimum is the corner (1, 0).
+    let objective = |p: &[f64]| (p[0] - 2.0).powi(2) + (p[1] + 1.0).powi(2);
+    let best = optimise_bounded(&starts, &bounds, 400, objective).unwrap();
+    assert!((best.parameters[0] - 1.0).abs() < 1e-6);
+    assert!((best.parameters[1] - 0.0).abs() < 1e-6);
+    assert!((best.objective - 2.0).abs() < 1e-10);
+
+    // All-invalid objective: explicit error, never NaN parameters.
+    let invalid = |_: &[f64]| f64::INFINITY;
+    assert_eq!(
+        optimise_bounded(&starts, &bounds, 10, invalid).unwrap_err(),
+        SeriesError::NonFiniteResult
+    );
+    // A start on the bound violates the documented strict-interior
+    // start contract.
+    let on_bound: [&[f64]; 1] = [&[1.0, 1.0]];
+    assert_eq!(
+        optimise_bounded(&on_bound, &bounds, 10, objective).unwrap_err(),
+        SeriesError::NonFiniteResult
+    );
+}
+
+// ---------------------------------------------------------------------
+// ETS selection (§10.13).
+// ---------------------------------------------------------------------
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "test indices are small counts, exact in f64"
+)]
+fn ets_f64(value: usize) -> f64 {
+    value as f64
+}
+
+/// Deterministic small seasonal-ish series used by the ETS unit tests.
+fn ets_test_values() -> Vec<f64> {
+    (0..24)
+        .map(|index| 10.0 + ets_f64(index) * 0.5 + ets_f64(index % 4))
+        .collect()
+}
+
+#[test]
+fn ets_heuristic_initial_state_matches_statsmodels() {
+    let values = ets_test_values();
+    let spec = EtsSpec {
+        error: EtsError::Add,
+        trend: EtsTrend::Add,
+        seasonal: EtsSeasonal::Add,
+    };
+    let state = initial_state(&values, spec, 4).unwrap();
+    // statsmodels `_initialization_heuristic` on this series:
+    // level 12, trend 0.5, seasonal [-1.5, -0.5, 0.5, 1.5].
+    assert!((state.level - 12.0).abs() < 1e-12);
+    assert!((state.trend - 0.5).abs() < 1e-12);
+    for (actual, expected) in state.seasonal.iter().zip([-1.5, -0.5, 0.5, 1.5]) {
+        assert!((actual - expected).abs() < 1e-12);
+    }
+    assert_eq!(state.phase, 0);
+}
+
+#[test]
+fn ets_smoothing_pass_matches_statsmodels_loglike() {
+    let values = ets_test_values();
+    let spec = EtsSpec {
+        error: EtsError::Add,
+        trend: EtsTrend::Add,
+        seasonal: EtsSeasonal::Add,
+    };
+    let state = initial_state(&values, spec, 4).unwrap();
+    // statsmodels ETSModel(...).loglike([0.5, 0.1, 0.2]) on this series
+    // (external beta = 0.1 -> beta* = 0.2, gamma = 0.2 -> gamma* = 0.4).
+    let pass = smoothing_pass(&values, spec, 4, 0.5, 0.2, 0.4, &state).unwrap();
+    assert!((pass.log_likelihood - -0.605_372_628_251_167_1).abs() < 1e-12);
+    let mul_spec = EtsSpec {
+        error: EtsError::Mul,
+        trend: EtsTrend::None,
+        seasonal: EtsSeasonal::Mul,
+    };
+    let mul_state = initial_state(&values, mul_spec, 4).unwrap();
+    // statsmodels loglike([0.4, 0.3]) for the multiplicative-error model
+    // (external gamma = 0.3 -> gamma* = 0.5).
+    let mul_pass = smoothing_pass(&values, mul_spec, 4, 0.4, 0.0, 0.5, &mul_state).unwrap();
+    assert!((mul_pass.log_likelihood - -35.497_436_711_040_6).abs() < 1e-12);
+}
+
+#[test]
+fn ets_selection_matches_statsmodels_on_small_series() {
+    let values = ets_test_values();
+    let timestamps: Vec<i64> = (0..values.len() as i64).collect();
+    let result = compute_ets_forecast(&timestamps, &values, 4, 2, "AIC", 0.05).unwrap();
+    // statsmodels multi-start reference selects AAA (code 4).
+    assert_eq!(result.selected, 4);
+    assert!((result.aic - -0.164_237_044_213_123_8).abs() < 0.01);
+    assert!((result.forecasts[0] - 21.999_890_76).abs() < 0.01);
+    assert!((result.forecasts[1] - 23.499_800_45).abs() < 0.01);
+    assert_eq!(result.lower.len(), 2);
+    for step in 0..2 {
+        assert!(result.lower[step] <= result.forecasts[step]);
+        assert!(result.forecasts[step] <= result.upper[step]);
+        assert!(result.upper[step].is_finite());
+    }
+}
+
+#[test]
+fn ets_output_layout_and_codes_are_stable() {
+    let values = ets_test_values();
+    let timestamps: Vec<i64> = (0..values.len() as i64).collect();
+    for criterion in ["", "AIC", "AICc", "BIC"] {
+        let result = compute_ets_forecast(&timestamps, &values, 4, 3, criterion, 0.1).unwrap();
+        let flat = result.into_flat();
+        assert_eq!(flat.len(), 3 * 3 + 3);
+        assert!(flat.iter().all(|value| value.is_finite()));
+        assert!(flat[9] >= 0.0 && flat[9] <= 11.0);
+        assert_eq!(flat[9].fract(), 0.0);
+    }
+    // Every documented code maps to its label and back.
+    for error in [EtsError::Add, EtsError::Mul] {
+        for trend in [EtsTrend::None, EtsTrend::Add] {
+            for seasonal in [EtsSeasonal::None, EtsSeasonal::Add, EtsSeasonal::Mul] {
+                let spec = EtsSpec {
+                    error,
+                    trend,
+                    seasonal,
+                };
+                assert_eq!(spec.code(), {
+                    let e = usize::from(matches!(error, EtsError::Mul));
+                    let t = usize::from(matches!(trend, EtsTrend::Add));
+                    let s = match seasonal {
+                        EtsSeasonal::None => 0,
+                        EtsSeasonal::Add => 1,
+                        EtsSeasonal::Mul => 2,
+                    };
+                    (e * 6 + t * 3 + s) as u32
+                });
+                assert_eq!(spec.label().len(), 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn ets_rejects_degenerate_inputs_instead_of_returning_nan() {
+    let timestamps: Vec<i64> = (0..24).collect();
+    let values = ets_test_values();
+    assert_eq!(
+        compute_ets_forecast(&timestamps[..8], &values[..8], 1, 1, "AIC", 0.05).unwrap_err(),
+        SeriesError::InsufficientSamples {
+            required: 10,
+            actual: 8
+        }
+    );
+    assert_eq!(
+        compute_ets_forecast(&timestamps, &[3.0; 24], 1, 1, "AIC", 0.05).unwrap_err(),
+        SeriesError::ZeroVariance
+    );
+    assert_eq!(
+        compute_ets_forecast(&timestamps, &values, 1, 0, "AIC", 0.05).unwrap_err(),
+        SeriesError::InvalidHorizon { horizon: 0 }
+    );
+    assert_eq!(
+        compute_ets_forecast(&timestamps, &values, 1, 1, "HQIC", 0.05).unwrap_err(),
+        SeriesError::UnknownForecastCriterion("HQIC".to_owned())
+    );
+    assert_eq!(
+        compute_ets_forecast(&timestamps, &values, 1, 1, "AIC", 1.0).unwrap_err(),
+        SeriesError::InvalidConfintAlpha { alpha: 1.0 }
+    );
+    assert!(matches!(
+        compute_ets_forecast(&timestamps, &values, 13, 1, "AIC", 0.05).unwrap_err(),
+        SeriesError::InsufficientSamples { .. }
+    ));
+    let mut non_finite = values.clone();
+    non_finite[3] = f64::INFINITY;
+    assert_eq!(
+        compute_ets_forecast(&timestamps, &non_finite, 1, 1, "AIC", 0.05).unwrap_err(),
+        SeriesError::NonFiniteValue { index: 3 }
+    );
+    // Extreme alternating magnitudes overflow the smoothing arithmetic:
+    // every candidate is dropped and the call errors, never NaN.
+    let extreme: Vec<f64> = (0..24)
+        .map(|index| if index % 2 == 0 { 1e308 } else { -1e308 })
+        .collect();
+    let extreme_result = compute_ets_forecast(&timestamps, &extreme, 1, 1, "AIC", 0.05);
+    assert!(extreme_result.is_err(), "extreme values must error");
+    // A long series exceeds the per-call smoothing budget before any fit.
+    let long_timestamps: Vec<i64> = (0..10_000).collect();
+    let long_values: Vec<f64> = (0..10_000)
+        .map(|index| 10.0 + ets_f64(index) * 0.1 + ets_f64(index % 12))
+        .collect();
+    assert!(matches!(
+        compute_ets_forecast(&long_timestamps, &long_values, 12, 1, "AIC", 0.05).unwrap_err(),
+        SeriesError::TooMuchWork { .. }
+    ));
+}
+
+#[test]
+fn ets_skips_multiplicative_candidates_on_non_positive_data() {
+    // A series dipping below zero: only additive-error/additive-seasonal
+    // candidates are structurally valid, so the winner can carry no
+    // multiplicative component.
+    let values: Vec<f64> = (0..40)
+        .map(|index| ets_f64(index) - 20.0 + ets_f64(index % 4))
+        .collect();
+    let timestamps: Vec<i64> = (0..values.len() as i64).collect();
+    let result = compute_ets_forecast(&timestamps, &values, 4, 2, "AIC", 0.05).unwrap();
+    let code = result.selected;
+    assert_eq!(
+        code / 6,
+        0,
+        "multiplicative error selected on non-positive data"
+    );
+    assert_ne!(
+        code % 3,
+        2,
+        "multiplicative seasonal selected on non-positive data"
+    );
+}
+
+#[test]
+fn kalman_filter_validates_model_fields() {
+    let empty = StateSpaceModel {
+        state_dim: 0,
+        transition: vec![],
+        state_intercept: vec![],
+        observation: vec![],
+        observation_intercept: 0.0,
+        state_disturbance: vec![],
+        state_variance: vec![],
+        observation_variance: 1.0,
+        initial_state: vec![],
+        initial_covariance: vec![],
+        diffuse_states: 0,
+    };
+    assert_eq!(
+        kalman_filter(&empty, &[1.0]).unwrap_err(),
+        SeriesError::InsufficientSamples {
+            required: 1,
+            actual: 0
+        }
+    );
+    let scalar_model = || StateSpaceModel {
+        state_dim: 1,
+        transition: vec![1.0],
+        state_intercept: vec![0.0],
+        observation: vec![1.0],
+        observation_intercept: 0.0,
+        state_disturbance: vec![1.0],
+        state_variance: vec![0.1],
+        observation_variance: 1.0,
+        initial_state: vec![0.0],
+        initial_covariance: vec![0.0],
+        diffuse_states: 0,
+    };
+    let mut non_finite = scalar_model();
+    non_finite.observation[0] = f64::NAN;
+    assert_eq!(
+        kalman_filter(&non_finite, &[1.0]).unwrap_err(),
+        SeriesError::NonFiniteResult
+    );
+    let mut zero_variance = scalar_model();
+    zero_variance.observation_variance = 0.0;
+    assert_eq!(
+        kalman_filter(&zero_variance, &[1.0]).unwrap_err(),
+        SeriesError::ZeroVariance
+    );
+}
+
+#[test]
+fn kalman_filter_freezes_into_steady_state_on_a_stationary_model() {
+    // Stationary AR(1) state: the predicted covariance converges, so the
+    // filter freezes after three confirmed unchanged steps while still
+    // producing the same one-step predictions.
+    let (phi, q, h) = (0.5_f64, 0.5_f64, 1.0_f64);
+    let prior = q / (1.0 - phi * phi);
+    let model = StateSpaceModel {
+        state_dim: 1,
+        transition: vec![phi],
+        state_intercept: vec![0.0],
+        observation: vec![1.0],
+        observation_intercept: 0.0,
+        state_disturbance: vec![1.0],
+        state_variance: vec![q],
+        observation_variance: h,
+        initial_state: vec![0.0],
+        initial_covariance: vec![prior],
+        diffuse_states: 0,
+    };
+    let observations: Vec<f64> = (0..200)
+        .map(|index| ((index as f64) * 0.37).sin())
+        .collect();
+    let outcome = kalman_filter(&model, &observations).unwrap();
+    assert!(outcome.steady_state);
+    assert!(outcome.log_likelihood.is_finite());
+    assert_eq!(outcome.filtered_states.len(), observations.len());
+}
+
+#[test]
+fn kalman_filter_errors_on_an_overflowing_likelihood() {
+    let model = StateSpaceModel {
+        state_dim: 1,
+        transition: vec![1.0],
+        state_intercept: vec![0.0],
+        observation: vec![1.0],
+        observation_intercept: 0.0,
+        state_disturbance: vec![1.0],
+        state_variance: vec![0.0],
+        observation_variance: 1e308,
+        initial_state: vec![0.0],
+        initial_covariance: vec![0.0],
+        diffuse_states: 0,
+    };
+    assert_eq!(
+        kalman_filter(&model, &[1e308]).unwrap_err(),
+        SeriesError::NonFiniteResult
+    );
+}
+
+#[test]
+fn optimise_bounded_rejects_invalid_configuration() {
+    assert_eq!(
+        optimise_bounded(&[], &[(0.0, 1.0)], 10, |_| 0.0).unwrap_err(),
+        SeriesError::EmptyCandidateSelection
+    );
+    let starts: [&[f64]; 1] = [&[0.5]];
+    assert_eq!(
+        optimise_bounded(&starts, &[(1.0, 1.0)], 10, |_| 0.0).unwrap_err(),
+        SeriesError::NonFiniteResult
+    );
+    assert_eq!(
+        optimise_bounded(&starts, &[(0.0, 1.0), (0.0, 1.0)], 10, |_| 0.0).unwrap_err(),
+        SeriesError::ArithmeticOverflow
+    );
+}
+
+#[test]
+fn ets_internal_guards_are_explicit_errors() {
+    // First-ten OLS needs ten points.
+    assert_eq!(
+        first_ten_level_trend(&[1.0; 9]).unwrap_err(),
+        SeriesError::InsufficientSamples {
+            required: 10,
+            actual: 9
+        }
+    );
+    // Odd centred moving average (early return) keeps NaN edges.
+    let average = centred_moving_average(&[1.0, 2.0, 3.0, 4.0, 5.0], 3);
+    assert!(average[0].is_nan() && average[4].is_nan());
+    assert!((average[1] - 2.0).abs() < 1e-12);
+    // Initial-state domains.
+    let non_seasonal = EtsSpec {
+        error: EtsError::Add,
+        trend: EtsTrend::None,
+        seasonal: EtsSeasonal::None,
+    };
+    assert!(matches!(
+        initial_state(&[1.0; 9], non_seasonal, 1).unwrap_err(),
+        SeriesError::InsufficientSamples { .. }
+    ));
+    let seasonal = EtsSpec {
+        error: EtsError::Add,
+        trend: EtsTrend::None,
+        seasonal: EtsSeasonal::Add,
+    };
+    assert!(matches!(
+        initial_state(&[1.0; 20], seasonal, 12).unwrap_err(),
+        SeriesError::InsufficientSamples { .. }
+    ));
+    // A short period-6 series forces the cycle count above n/period.
+    let short_cycle: Vec<f64> = (0..16).map(|index| 10.0 + (index % 6) as f64).collect();
+    assert!(initial_state(&short_cycle, seasonal, 6).is_ok());
+    // Multiplicative seasonal with a zero moving average: guarded exactly.
+    let multiplicative = EtsSpec {
+        error: EtsError::Add,
+        trend: EtsTrend::None,
+        seasonal: EtsSeasonal::Mul,
+    };
+    let alternating: Vec<f64> = (0..12)
+        .map(|index| if index % 2 == 0 { 1.0 } else { -1.0 })
+        .collect();
+    assert_eq!(
+        initial_state(&alternating, multiplicative, 2).unwrap_err(),
+        SeriesError::ZeroDivisor
+    );
+    // Smoothing-pass singularities and non-finite edges.
+    let zero_seasonal = EtsState {
+        level: 1.0,
+        trend: 0.0,
+        seasonal: vec![0.0],
+        phase: 0,
+    };
+    assert_eq!(
+        smoothing_pass(
+            &[1.0, 2.0],
+            multiplicative,
+            1,
+            0.5,
+            0.0,
+            0.5,
+            &zero_seasonal
+        )
+        .unwrap_err(),
+        SeriesError::ZeroDivisor
+    );
+    let zero_level = EtsState {
+        level: 0.0,
+        trend: 0.0,
+        seasonal: vec![1.0],
+        phase: 0,
+    };
+    assert_eq!(
+        smoothing_pass(&[0.0, 0.0], multiplicative, 1, 0.5, 0.0, 0.5, &zero_level).unwrap_err(),
+        SeriesError::ZeroDivisor
+    );
+    let huge = EtsState {
+        level: 1e308,
+        trend: 1e308,
+        seasonal: vec![],
+        phase: 0,
+    };
+    let additive_trend = EtsSpec {
+        error: EtsError::Add,
+        trend: EtsTrend::Add,
+        seasonal: EtsSeasonal::None,
+    };
+    assert_eq!(
+        smoothing_pass(&[1e308, 1e308], additive_trend, 1, 0.5, 0.5, 0.0, &huge).unwrap_err(),
+        SeriesError::NonFiniteResult
+    );
+    let multiplicative_error = EtsSpec {
+        error: EtsError::Mul,
+        trend: EtsTrend::None,
+        seasonal: EtsSeasonal::None,
+    };
+    let tiny_level = EtsState {
+        level: 1e-308,
+        trend: 0.0,
+        seasonal: vec![],
+        phase: 0,
+    };
+    assert_eq!(
+        smoothing_pass(
+            &[1e308, 1e308],
+            multiplicative_error,
+            1,
+            0.1,
+            0.0,
+            0.0,
+            &tiny_level
+        )
+        .unwrap_err(),
+        SeriesError::NonFiniteResult
+    );
 }
