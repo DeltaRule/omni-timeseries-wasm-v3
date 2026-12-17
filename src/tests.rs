@@ -6254,6 +6254,17 @@ fn theta_forecast_rejects_invalid_domains() {
             observations: 24
         })
     );
+    // Period 0 is not inferred even on a regular axis the decomposition
+    // could infer from (daily): the Theta domain needs an explicit period
+    // and used to divide by the caller's 0 in the seasonal phase.
+    let daily: Vec<i64> = (0..16).map(|i| i * 86_400_000).collect();
+    assert_eq!(
+        compute_theta_forecast(&daily, &values[..16], 0, 1, true),
+        Err(SeriesError::InvalidPeriod {
+            period: 0,
+            observations: 16
+        })
+    );
     // Fewer than two complete cycles.
     assert_eq!(
         compute_theta_forecast(&timestamps, &values, 13, 1, true),

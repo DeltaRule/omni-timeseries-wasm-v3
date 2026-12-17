@@ -1461,6 +1461,14 @@ fn theta_forecast_export_end_to_end_in_wasm() {
         .as_string()
         .unwrap_or_else(|| panic!("error should be a message"));
     assert!(period.starts_with("[INVALID_PERIOD] "), "{period}");
+    // Period 0 is rejected, never inferred, even on a regular daily axis
+    // (regression: the decomposition inferred 7 and the phase divided by 0).
+    let daily: Vec<i64> = (0..16).map(|i| i * 86_400_000).collect();
+    let inferred = theta_forecast_series(&daily, &values, 0, 1, true)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(inferred.starts_with("[INVALID_PERIOD] "), "{inferred}");
     let constant = theta_forecast_series(&timestamps, &[3.0; 16], 0, 1, false)
         .unwrap_err()
         .as_string()

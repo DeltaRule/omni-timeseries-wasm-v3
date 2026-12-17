@@ -104,6 +104,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (forecast-options AR-search review fix, §10.12) | 8512 / 8645 | 98.46% | 133 |
 | Recorded baseline (§10.9 STL decomposition increment) | 10420 / 10569 | 98.59% | 149 |
 | Recorded baseline (§10.3 Theta-method forecast increment) | 10569 / 10743 | 98.38% | 174 |
+| Recorded baseline (Theta period-zero guard re-record) | 10575 / 10749 | 98.38% | 174 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -127,6 +128,7 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (forecast-options AR-search review fix, §10.12) | 9246 / 10004 | 92.42% | 758 |
 | Recorded baseline (§10.9 STL decomposition increment) | 11481 / 12365 | 92.85% | 884 |
 | Recorded baseline (§10.3 Theta-method forecast increment) | 11648 / 12566 | 92.69% | 918 |
+| Recorded baseline (Theta period-zero guard re-record) | 11651 / 12569 | 92.7% | 918 |
 
 Whole production files at the current (§10.12 forecast-options
 AR-search review fix)
@@ -1185,8 +1187,8 @@ The baseline was re-recorded for the Theta-method forecast export
 (`theta_forecast_series`: classical deseasonalisation at an explicit
 period, OLS trend slope, SES level with a deterministic multi-start
 Nelder-Mead `alpha`, combined with the Theta(2) 1/2 weights). Non-test
-coverage stands at 10,569 / 10,743 lines (98.38%) and 11,648 / 12,566
-regions (92.69%). The new code is exercised natively by the Theta unit
+coverage stands at 10,575 / 10,749 lines (98.38%) and 11,651 / 12,569
+regions (92.7%). The new code is exercised natively by the Theta unit
 tests (flat layout, determinism, exact seasonal pattern, domain errors,
 work budgets), the boundary sweep, and the AirPassengers/CO2 golden cases
 (deseasonalised and raw) against statsmodels `ThetaModel`; in WASM by the
@@ -1205,6 +1207,19 @@ filter budget), shifting later `src/stats.rs` ranges by the wrapper's
 length; the `MAX_SEASONAL_FILTER_VISITS` doc note shifts later
 `src/limits.rs` ranges by two lines. Their triage is unchanged.
 
+Re-recorded again for the Theta period-zero guard: `period = 0` with
+`deseasonalize = true` is now rejected with `InvalidPeriod` before the
+classical decomposition can infer a period from the axis (previously
+the seasonal phase arithmetic divided by the caller's zero period and
+panicked on any regular grid whose frequency was inferable). The guard
+is covered by the Theta domain unit tests, the boundary sweep's daily
+regression case and the WASM end-to-end test, so non-test coverage is
+10,575 / 10,749 lines (98.38%, still 174 uncovered) and
+11,651 / 12,569 regions (92.7%, still 918 uncovered). Every span after
+the insertion reappears at +15 (the two doc-comment lines shift the
+narrow band before it by +2); no line or region changed coverage
+status.
+
 New uncovered items are defensive or unidentifiable-fit edges:
 `src/forecast.rs:1704` is the `finite_checked` `?` on the Theta
 step offset (extreme alpha/series overflow, already guarded by the
@@ -1221,20 +1236,20 @@ Complete list of the current uncovered non-test lines that are new or
 moved (all other ranges are unchanged from the lists above):
 - src/ffi.rs:1783-1793
 - src/forecast.rs:1704
-- src/forecast.rs:1812-1822
-- src/forecast.rs:1835
-- src/forecast.rs:2010
-- src/forecast.rs:2015
-- src/forecast.rs:2022
-- src/forecast.rs:2027
-- src/forecast.rs:2053
-- src/forecast.rs:2295-2298
-- src/forecast.rs:2334
-- src/forecast.rs:2346
-- src/forecast.rs:2488
-- src/forecast.rs:2514
-- src/forecast.rs:3102
-- src/forecast.rs:3127-3130
+- src/forecast.rs:1827-1837
+- src/forecast.rs:1850
+- src/forecast.rs:2025
+- src/forecast.rs:2030
+- src/forecast.rs:2037
+- src/forecast.rs:2042
+- src/forecast.rs:2068
+- src/forecast.rs:2310-2313
+- src/forecast.rs:2349
+- src/forecast.rs:2361
+- src/forecast.rs:2503
+- src/forecast.rs:2529
+- src/forecast.rs:3117
+- src/forecast.rs:3142-3145
 - src/stats.rs:1994
 - src/stats.rs:2029
 - src/stats.rs:2045
@@ -1249,6 +1264,6 @@ Current region spans that are new or moved, at their current homes
 pre-shift reason; new Theta spans are `?`/error edges already guarded
 by the domain checks and finite-input validation):
 - src/ffi.rs: src/ffi.rs:1783:1-1789:31, src/ffi.rs:1790:18-1790:40, src/ffi.rs:1790:18-1791:30, src/ffi.rs:1790:41-1790:54, src/ffi.rs:1790:56-1790:62, src/ffi.rs:1790:64-1790:70, src/ffi.rs:1791:30-1791:31, src/ffi.rs:1792:5-1792:27, src/ffi.rs:1793:1-1793:2, src/ffi.rs:1868:26-1868:27, src/ffi.rs:1925:26-1925:27, src/ffi.rs:1989:26-1989:27, src/ffi.rs:2063:26-2063:27, src/ffi.rs:2138:26-2138:27, src/ffi.rs:2594:26-2594:27, src/ffi.rs:2626:94-2626:95, src/ffi.rs:2658:88-2658:89, src/ffi.rs:2687:96-2687:97, src/ffi.rs:2730:26-2730:27, src/ffi.rs:2770:26-2770:27, src/ffi.rs:2811:26-2811:27
-- src/forecast.rs: src/forecast.rs:1671:46-1671:47, src/forecast.rs:1679:90-1679:91, src/forecast.rs:1680:74-1680:75, src/forecast.rs:1685:53-1685:54, src/forecast.rs:1689:94-1689:95, src/forecast.rs:1691:61-1691:62, src/forecast.rs:1702:72-1702:73, src/forecast.rs:1704:9-1704:12, src/forecast.rs:1714:50-1714:51, src/forecast.rs:1715:43-1715:44, src/forecast.rs:1716:72-1716:73, src/forecast.rs:1719:93-1719:94, src/forecast.rs:1721:58-1721:59, src/forecast.rs:1723:58-1723:59, src/forecast.rs:1735:52-1735:53, src/forecast.rs:1737:93-1737:94, src/forecast.rs:1739:54-1739:55, src/forecast.rs:1741:54-1741:55, src/forecast.rs:1812:13-1812:44, src/forecast.rs:1813:13-1813:26, src/forecast.rs:1813:29-1813:67, src/forecast.rs:1813:29-1822:14, src/forecast.rs:1814:17-1814:40, src/forecast.rs:1815:17-1815:30, src/forecast.rs:1816:17-1816:23, src/forecast.rs:1817:17-1817:23, src/forecast.rs:1818:17-1818:27, src/forecast.rs:1819:17-1819:21, src/forecast.rs:1822:14-1822:15, src/forecast.rs:1824:96-1824:97, src/forecast.rs:1835:39-1835:40, src/forecast.rs:2010:23-2010:47, src/forecast.rs:2015:19-2015:43, src/forecast.rs:2022:13-2022:37, src/forecast.rs:2027:9-2027:33, src/forecast.rs:2040:63-2040:64, src/forecast.rs:2053:13-2053:53, src/forecast.rs:2066:9-2066:49, src/forecast.rs:2126:52-2126:53, src/forecast.rs:2214:65-2214:66, src/forecast.rs:2219:56-2219:57, src/forecast.rs:2220:54-2220:55, src/forecast.rs:2223:91-2223:92, src/forecast.rs:2224:60-2224:61, src/forecast.rs:2243:52-2243:53, src/forecast.rs:2248:91-2248:92, src/forecast.rs:2249:56-2249:57, src/forecast.rs:2257:61-2257:62, src/forecast.rs:2261:60-2261:61, src/forecast.rs:2262:54-2262:55, src/forecast.rs:2272:70-2272:71, src/forecast.rs:2295:9-2298:11, src/forecast.rs:2301:40-2301:41, src/forecast.rs:2305:55-2305:56, src/forecast.rs:2307:70-2307:71, src/forecast.rs:2310:9-2310:45, src/forecast.rs:2312:56-2312:57, src/forecast.rs:2332:42-2332:43, src/forecast.rs:2334:9-2334:44, src/forecast.rs:2346:13-2346:14, src/forecast.rs:2348:52-2348:53, src/forecast.rs:2349:55-2349:56, src/forecast.rs:2351:44-2351:45, src/forecast.rs:2353:53-2353:54, src/forecast.rs:2366:44-2366:45, src/forecast.rs:2369:59-2369:60, src/forecast.rs:2370:70-2370:71, src/forecast.rs:2372:77-2372:78, src/forecast.rs:2377:46-2377:47, src/forecast.rs:2380:59-2380:60, src/forecast.rs:2381:59-2381:60, src/forecast.rs:2382:52-2382:53, src/forecast.rs:2384:17-2384:54, src/forecast.rs:2410:86-2410:87, src/forecast.rs:2426:85-2426:86, src/forecast.rs:2430:48-2430:49, src/forecast.rs:2435:70-2435:71, src/forecast.rs:2488:36-2488:40, src/forecast.rs:2514:36-2514:46, src/forecast.rs:2547:84-2547:85, src/forecast.rs:2586:95-2586:96, src/forecast.rs:2643:96-2643:97, src/forecast.rs:2689:10-2689:11, src/forecast.rs:2694:67-2694:68, src/forecast.rs:2714:57-2714:58, src/forecast.rs:2762:6-2762:7, src/forecast.rs:2822:6-2822:7, src/forecast.rs:2893:96-2893:97, src/forecast.rs:2938:10-2938:11, src/forecast.rs:2942:21-2942:72, src/forecast.rs:2968:87-2968:88, src/forecast.rs:2979:6-2979:7, src/forecast.rs:3069:72-3069:73, src/forecast.rs:3076:14-3076:15, src/forecast.rs:3102:62-3102:63, src/forecast.rs:3127:21-3130:23, src/forecast.rs:3135:80-3135:81, src/forecast.rs:3143:14-3143:15, src/forecast.rs:3177:15-3177:16, src/forecast.rs:3179:88-3179:89, src/forecast.rs:3190:76-3190:77
+- src/forecast.rs: src/forecast.rs:1671:46-1671:47, src/forecast.rs:1679:90-1679:91, src/forecast.rs:1680:74-1680:75, src/forecast.rs:1685:53-1685:54, src/forecast.rs:1689:94-1689:95, src/forecast.rs:1691:61-1691:62, src/forecast.rs:1702:72-1702:73, src/forecast.rs:1704:9-1704:12, src/forecast.rs:1714:50-1714:51, src/forecast.rs:1715:43-1715:44, src/forecast.rs:1716:72-1716:73, src/forecast.rs:1719:93-1719:94, src/forecast.rs:1721:58-1721:59, src/forecast.rs:1723:58-1723:59, src/forecast.rs:1735:52-1735:53, src/forecast.rs:1737:93-1737:94, src/forecast.rs:1739:54-1739:55, src/forecast.rs:1741:54-1741:55, src/forecast.rs:1827:13-1827:44, src/forecast.rs:1828:13-1828:26, src/forecast.rs:1828:29-1828:67, src/forecast.rs:1828:29-1837:14, src/forecast.rs:1829:17-1829:40, src/forecast.rs:1830:17-1830:30, src/forecast.rs:1831:17-1831:23, src/forecast.rs:1832:17-1832:23, src/forecast.rs:1833:17-1833:27, src/forecast.rs:1834:17-1834:21, src/forecast.rs:1837:14-1837:15, src/forecast.rs:1839:96-1839:97, src/forecast.rs:1850:39-1850:40, src/forecast.rs:2025:23-2025:47, src/forecast.rs:2030:19-2030:43, src/forecast.rs:2037:13-2037:37, src/forecast.rs:2042:9-2042:33, src/forecast.rs:2055:63-2055:64, src/forecast.rs:2068:13-2068:53, src/forecast.rs:2081:9-2081:49, src/forecast.rs:2141:52-2141:53, src/forecast.rs:2229:65-2229:66, src/forecast.rs:2234:56-2234:57, src/forecast.rs:2235:54-2235:55, src/forecast.rs:2238:91-2238:92, src/forecast.rs:2239:60-2239:61, src/forecast.rs:2258:52-2258:53, src/forecast.rs:2263:91-2263:92, src/forecast.rs:2264:56-2264:57, src/forecast.rs:2272:61-2272:62, src/forecast.rs:2276:60-2276:61, src/forecast.rs:2277:54-2277:55, src/forecast.rs:2287:70-2287:71, src/forecast.rs:2310:9-2313:11, src/forecast.rs:2316:40-2316:41, src/forecast.rs:2320:55-2320:56, src/forecast.rs:2322:70-2322:71, src/forecast.rs:2325:9-2325:45, src/forecast.rs:2327:56-2327:57, src/forecast.rs:2347:42-2347:43, src/forecast.rs:2349:9-2349:44, src/forecast.rs:2361:13-2361:14, src/forecast.rs:2363:52-2363:53, src/forecast.rs:2364:55-2364:56, src/forecast.rs:2366:44-2366:45, src/forecast.rs:2368:53-2368:54, src/forecast.rs:2381:44-2381:45, src/forecast.rs:2384:59-2384:60, src/forecast.rs:2385:70-2385:71, src/forecast.rs:2387:77-2387:78, src/forecast.rs:2392:46-2392:47, src/forecast.rs:2395:59-2395:60, src/forecast.rs:2396:59-2396:60, src/forecast.rs:2397:52-2397:53, src/forecast.rs:2399:17-2399:54, src/forecast.rs:2425:86-2425:87, src/forecast.rs:2441:85-2441:86, src/forecast.rs:2445:48-2445:49, src/forecast.rs:2450:70-2450:71, src/forecast.rs:2503:36-2503:40, src/forecast.rs:2529:36-2529:46, src/forecast.rs:2562:84-2562:85, src/forecast.rs:2601:95-2601:96, src/forecast.rs:2658:96-2658:97, src/forecast.rs:2704:10-2704:11, src/forecast.rs:2709:67-2709:68, src/forecast.rs:2729:57-2729:58, src/forecast.rs:2777:6-2777:7, src/forecast.rs:2837:6-2837:7, src/forecast.rs:2908:96-2908:97, src/forecast.rs:2953:10-2953:11, src/forecast.rs:2957:21-2957:72, src/forecast.rs:2983:87-2983:88, src/forecast.rs:2994:6-2994:7, src/forecast.rs:3084:72-3084:73, src/forecast.rs:3091:14-3091:15, src/forecast.rs:3117:62-3117:63, src/forecast.rs:3142:21-3145:23, src/forecast.rs:3150:80-3150:81, src/forecast.rs:3158:14-3158:15, src/forecast.rs:3192:15-3192:16, src/forecast.rs:3194:88-3194:89, src/forecast.rs:3205:76-3205:77
 - src/stats.rs: src/stats.rs:1940:92-1940:93, src/stats.rs:1985:47-1985:48, src/stats.rs:1994:62-1994:63, src/stats.rs:1996:56-1996:57, src/stats.rs:2003:77-2003:78, src/stats.rs:2018:56-2018:57, src/stats.rs:2020:56-2020:57, src/stats.rs:2029:13-2029:49, src/stats.rs:2036:86-2036:87, src/stats.rs:2038:9-2038:45, src/stats.rs:2045:11-2045:12, src/stats.rs:2056:73-2056:74, src/stats.rs:2058:73-2058:74, src/stats.rs:2095:9-2095:45, src/stats.rs:2102:58-2102:59, src/stats.rs:2104:5-2104:6, src/stats.rs:2108:9-2108:45, src/stats.rs:2120:58-2120:59, src/stats.rs:2137:73-2137:74, src/stats.rs:2138:60-2138:61, src/stats.rs:2140:13-2140:49, src/stats.rs:2142:57-2142:58, src/stats.rs:2143:51-2143:52, src/stats.rs:2146:65-2146:66, src/stats.rs:2155:54-2155:55, src/stats.rs:2156:44-2156:45, src/stats.rs:2159:9-2159:45, src/stats.rs:2161:42-2161:43, src/stats.rs:2301:5-2301:6, src/stats.rs:2331:9-2331:18, src/stats.rs:2331:9-2331:30, src/stats.rs:2332:9-2332:15, src/stats.rs:2632:94-2632:95, src/stats.rs:2729:30-2729:31
 

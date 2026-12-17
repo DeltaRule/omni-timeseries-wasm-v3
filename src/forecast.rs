@@ -1767,7 +1767,9 @@ fn fit_theta_forecast(
 ///
 /// `deseasonalize = false` ignores `period` entirely (as statsmodels
 /// does); `true` requires the classical-decomposition domain
-/// (`period >= 2`, at least two complete cycles). A constant series is
+/// (`period >= 2`, at least two complete cycles) and never infers the
+/// period from the axis (`period = 0` is an `InvalidPeriod` error even
+/// on a regular grid). A constant series is
 /// rejected (`ZeroVariance`): the SES smoothing parameter is
 /// unidentifiable when every alpha fits exactly.
 pub(crate) fn compute_theta_forecast(
@@ -1781,6 +1783,19 @@ pub(crate) fn compute_theta_forecast(
     let horizon_usize = validate_forecast_horizon(horizon)?;
     let n = values.len();
     let (deseasonalized, seasonal, seasonal_model, period_usize) = if deseasonalize {
+        // The classical decomposition treats `period = 0` as "infer the
+        // period from the axis", but the Theta fit indexes the seasonal
+        // phase by the period: the documented domain is an explicit
+        // `period >= 2` with at least two complete cycles. Reject 0 here,
+        // before the decomposition can infer a period the later phase
+        // arithmetic would not use (which used to divide by zero), so
+        // the call always returns a catchable error.
+        if period < 2 {
+            return Err(SeriesError::InvalidPeriod {
+                period,
+                observations: n,
+            });
+        }
         // statsmodels' "auto" decomposition model: multiplicative when
         // every value is positive, additive otherwise; a multiplicative
         // decomposition with a non-positive seasonal index falls back

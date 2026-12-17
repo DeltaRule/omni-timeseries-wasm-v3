@@ -5931,7 +5931,18 @@ fn sweep_theta<A: SweepApi>(
         check(case, 0, 1, false, coverage);
         check(case, 4, 2, true, coverage);
         check(case, 1, 1, true, coverage);
+        check(case, 0, 1, true, coverage);
     }
+    // Regression: period 0 with deseasonalisation on a regular daily
+    // axis (which the decomposition can infer a period from) must return
+    // a catchable period error, never divide by the caller's zero in the
+    // seasonal phase arithmetic.
+    let daily = series_case(
+        "daily-period-zero",
+        timestamps_every(16, 86_400_000),
+        (1..=16).map(f64_of_usize).collect(),
+    );
+    check(&daily, 0, 1, true, coverage);
     for _ in 0..SEEDED_ITERATIONS {
         let case = seeded_case(rng, pool);
         let period = pick_u32(rng, &u32_param_pool(case.values.len()));
