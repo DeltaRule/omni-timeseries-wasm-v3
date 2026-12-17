@@ -689,8 +689,11 @@ kept under "Future work" at the end of this section.
   `interpolate_series`, `upsample_series` kinds), alongside the
   explicit linear `upsample_series_linear` and
   `resample_onto_inferred_grid_series` `"interpolate"` mode
-  (§2.7). No extrapolation in any export, including every §2.9
-  kind (leading/trailing missing runs error).
+  (§2.7). No interpolation or imputation extrapolates, including
+  every §2.9 kind (leading/trailing missing runs error); the §10.9
+  seasonal-decompose `extrapolate_trend` option is the only edge
+  fill (least-squares trend/resid lines at existing sample indices,
+  a decomposition option rather than new samples).
 - No sorting, deduplication, or merging/joining/concatenation/
   alignment *inside* the strict single-series exports: they still
   reject unsorted/duplicated input and take one series per call

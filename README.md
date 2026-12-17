@@ -1076,10 +1076,13 @@ for future work: `docs/api-reference.md` §5.
   windows (count-based trailing/centred/forward and EWMA rolling
   exist only as the explicit §10.7 opt-ins); no interpolation kinds
   beyond the explicit §10.6 set (linear/nearest/previous/next/
-  not-a-knot cubic spline; no polynomial kind), and no extrapolation
-  or missing-sample filling outside the explicit §10.6 calls (the
-  §10.9 `extrapolate_trend` edge-line fill is a decomposition option,
-  not new samples). Sorting, deduplication, and
+  not-a-knot cubic spline; no polynomial kind), no interpolating call
+  extrapolates, and no missing-sample filling exists outside the
+  explicit interpolating calls (the §10.6 exports and the §10.4
+  `upsample_series_linear` / `resample_onto_inferred_grid_series`
+  `"interpolate"` mode; the §10.9 `extrapolate_trend` edge-line fill
+  is a decomposition option inside the observed range, not new
+  samples). Sorting, deduplication, and
   multi-series merge/concat/alignment exist only as the explicit
   opt-in §10.5 exports — every strict export still rejects
   unsorted/duplicated input and takes one series per call, and
@@ -1100,10 +1103,11 @@ for future work: `docs/api-reference.md` §5.
 - No automatic period/order/model selection in the default
   forecast exports (the ADF `autolag` search, §10.9, and the §10.12
   `*_forecast_options_series` `AIC`/`BIC` searches are the explicit,
-  selection-returning exceptions), no damped trend, Box-Cox or
-  other transforms, and no scaling inside the legacy forecast
-  exports (the §10.11 matrix scaler is caller preprocessing; the
-  §10.12 options exports carry the pinned in-export opt-ins),
+  selection-returning exceptions), and no damped trend, Box-Cox or
+  other transforms, or scaling, inside the legacy forecast exports
+  (damped trend and log/Box-Cox transforms exist only as the §10.12
+  options-export opt-ins; the §10.11 matrix scaler is caller
+  preprocessing),
   no ETSModel/state-space/VAR selection (researched follow-ons,
   contract §11, kept under "Future work" in
   `docs/api-reference.md` §5); MA/ARMA/ARIMA/SARIMA, exogenous regressors,
