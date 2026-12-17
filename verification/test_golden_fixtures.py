@@ -2223,7 +2223,7 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 )
                 with np.errstate(all="ignore"):
                     for error in ("add", "mul"):
-                        for trend in (None, "add"):
+                        for trend_kind in (None, "add"):
                             for seasonal in (
                                 (None, "add", "mul") if period >= 2 else (None,)
                             ):
@@ -2234,7 +2234,7 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                                 model = ETSModel(
                                     series,
                                     error=error,
-                                    trend=trend,
+                                    trend=trend_kind,
                                     seasonal=seasonal,
                                     seasonal_periods=period if seasonal else None,
                                     initialization_method="heuristic",
@@ -2264,18 +2264,18 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                                     if best is None or results.llf > best.llf:
                                         best = results
                                 assert best is not None, f"{context}: no ETS start"
-                                fits.append((error, trend, seasonal, best))
+                                fits.append((error, trend_kind, seasonal, best))
             key = {"AIC": "aic", "AICc": "aicc", "BIC": "bic"}[criterion]
             fits.sort(key=lambda item: float(getattr(item[3], key)))
-            error, trend, seasonal, winner = fits[0]
+            winner_error, winner_trend, winner_seasonal, winner = fits[0]
             code = (
-                (0 if error == "add" else 1) * 6
-                + (0 if trend is None else 1) * 3
-                + {None: 0, "add": 1, "mul": 2}[seasonal]
+                (0 if winner_error == "add" else 1) * 6
+                + (0 if winner_trend is None else 1) * 3
+                + {None: 0, "add": 1, "mul": 2}[winner_seasonal]
             )
-            label = ("A" if error == "add" else "M")
-            label += "N" if trend is None else "A"
-            label += {None: "N", "add": "A", "mul": "M"}[seasonal]
+            label = "A" if winner_error == "add" else "M"
+            label += "N" if winner_trend is None else "A"
+            label += {None: "N", "add": "A", "mul": "M"}[winner_seasonal]
             assert code == expected["selected"], f"{context}: selected code"
             assert label == expected["selected_label"], f"{context}: selected label"
             for name in ("aic", "aicc", "bic"):
@@ -2301,12 +2301,8 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 np.asarray(expected["upper"], dtype=float)
                 - np.asarray(expected["lower"], dtype=float)
             ) / 2.0
-            reference_half = (
-                reference_interval[:, 1] - reference_interval[:, 0]
-            ) / 2.0
-            interval_rtol = (
-                1e-3 if expected["interval_method"] == "exact" else 0.15
-            )
+            reference_half = (reference_interval[:, 1] - reference_interval[:, 0]) / 2.0
+            interval_rtol = 1e-3 if expected["interval_method"] == "exact" else 0.15
             assert np.allclose(
                 reference_half, expected_half, rtol=interval_rtol, atol=1e-6
             ), f"{context}: interval half-widths"

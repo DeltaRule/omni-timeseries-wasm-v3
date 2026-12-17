@@ -216,6 +216,10 @@ impl StateSpaceModel {
 
 /// Run the Kalman filter over `observations` (see the module docs for
 /// the exact diffuse treatment, steady-state handling and budget).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive Kalman recursion: prediction, diffuse/proper update, likelihood and steady-state freeze share the same per-step workspace"
+)]
 pub(crate) fn kalman_filter(
     model: &StateSpaceModel,
     observations: &[f64],

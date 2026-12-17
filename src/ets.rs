@@ -339,7 +339,7 @@ pub(crate) fn centred_moving_average(values: &[f64], window: usize) -> Vec<f64> 
         let first = raw[index];
         let second = raw.get(index + 1).copied().unwrap_or(f64::NAN);
         if first.is_finite() && second.is_finite() {
-            *slot = (first + second) / 2.0;
+            *slot = first.midpoint(second);
         }
     }
     smoothed
@@ -349,6 +349,10 @@ pub(crate) fn centred_moving_average(values: &[f64], window: usize) -> Vec<f64> 
 /// seasonal indices (normalised) and a level/trend from the first ten
 /// trend values. Requires `n >= 10` (non-seasonal) or
 /// `n >= max(2 period, 10 + 2 (period/2))` (seasonal).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive heuristic-initialisation routine mirroring statsmodels _initialization_heuristic"
+)]
 pub(crate) fn initial_state(
     values: &[f64],
     spec: EtsSpec,
@@ -477,6 +481,10 @@ pub(crate) fn initial_state(
 /// One smoothing pass with the statsmodels `_ets_smooth_*` recursions
 /// (ring-buffer form, so a pass is `O(n)`), returning the innovations
 /// likelihood and the final state.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive ETS smoothing pass mirroring the statsmodels _ets_smooth_* recursions"
+)]
 pub(crate) fn smoothing_pass(
     values: &[f64],
     spec: EtsSpec,
@@ -736,7 +744,8 @@ fn multiply(dim: usize, left: &[f64], right: &[f64], out: &mut [f64]) {
 /// is the documented delta-method approximation.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the selected model's spec, state, smoothing parameters and horizon are all needed"
+    clippy::too_many_lines,
+    reason = "the selected model's spec, state, smoothing parameters and horizon are all needed; the matrix recursion is one cohesive derivation"
 )]
 fn forecast_variances(
     state: &EtsState,
@@ -901,6 +910,10 @@ fn candidate_specs(values: &[f64], period: usize) -> Vec<EtsSpec> {
 /// structurally valid candidate over the documented grid, selects the
 /// smallest criterion and returns flat
 /// `[forecasts, lower, upper, selected_code, aic, bic]`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive grid-fit/select/forecast routine whose stages share the fitted candidate state"
+)]
 pub(crate) fn compute_ets_forecast(
     timestamps_ms: &[i64],
     values: &[f64],

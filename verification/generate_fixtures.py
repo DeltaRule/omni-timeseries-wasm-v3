@@ -1345,7 +1345,9 @@ ETS_INTERVAL_REPETITIONS = 2000
 ETS_INTERVAL_SEED = 20261217
 
 
-def _ets_specs(train: np.ndarray, period: int) -> list[tuple[str, str | None, str | None]]:
+def _ets_specs(
+    train: np.ndarray, period: int
+) -> list[tuple[str, str | None, str | None]]:
     """Structurally valid ETS grid in the documented candidate order."""
     seasonal_options: tuple[str | None, ...] = (
         (None, "add", "mul") if period >= 2 else (None,)
@@ -1365,7 +1367,7 @@ def _ets_code(error: str, trend: str | None, seasonal: str | None) -> tuple[int,
     error_index = 0 if error == "add" else 1
     trend_index = 0 if trend is None else 1
     seasonal_index = {None: 0, "add": 1, "mul": 2}[seasonal]
-    label = ("A" if error == "add" else "M")
+    label = "A" if error == "add" else "M"
     label += "N" if trend is None else "A"
     label += {None: "N", "add": "A", "mul": "M"}[seasonal]
     return error_index * 6 + trend_index * 3 + seasonal_index, label
@@ -1392,7 +1394,7 @@ def reference_ets_forecast(
     """
     train = np.asarray(train, dtype=float)
     series = pd.Series(train, index=pd.RangeIndex(len(train)))
-    fits: list[dict[str, object]] = []
+    fits: list[dict[str, Any]] = []
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
@@ -1432,6 +1434,7 @@ def reference_ets_forecast(
                     if best is None or results.llf > best.llf:
                         best = results
                 require(best is not None, "no ETS start converged")
+                best = cast(Any, best)
                 code, label = _ets_code(error, trend, seasonal)
                 fits.append(
                     {
@@ -1476,9 +1479,7 @@ def reference_ets_forecast(
         # optimiser's parameter rounding (measured < 1e-6 relative at
         # the longest horizon, pinned at 1e-4 for headroom); simulated
         # references carry the documented 15% band.
-        "interval_relative_tolerance": (
-            1e-4 if prediction.method == "exact" else 0.15
-        ),
+        "interval_relative_tolerance": (1e-4 if prediction.method == "exact" else 0.15),
     }
     return expected, tolerances
 
