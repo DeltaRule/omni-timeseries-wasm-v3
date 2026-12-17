@@ -349,6 +349,17 @@ fn analytics_exports_end_to_end() {
         kpss[1] >= 0.01 && kpss[1] <= 0.1,
         "kpss p-value in table range"
     );
+    // Phillips-Perron unit-root test over the same series: seven flat
+    // outputs, a resolved lag, and a p-value in [0, 1].
+    let pp = phillips_perron_series(&timestamps, &adf_values, "c", "", 0)
+        .unwrap_or_else(|err| panic!("pp failed: {err:?}"));
+    assert_eq!(pp.len(), 7);
+    assert!(pp.iter().all(|v| v.is_finite()));
+    assert!(pp[1] >= 0.0 && pp[1] <= 1.0, "pp p-value in [0, 1]");
+    assert_eq!(pp[2], pp[2].trunc(), "pp lags is an integer");
+    let pp_explicit = phillips_perron_series(&timestamps, &adf_values, "ct", "explicit", 2)
+        .unwrap_or_else(|err| panic!("pp explicit failed: {err:?}"));
+    assert_eq!(pp_explicit[2], 2.0);
     // Flat layout: [seasonal (16), trend (12), resid (12)].
     let seasonal_values = [
         12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0, 17.0,
@@ -450,6 +461,12 @@ fn analytics_errors_are_returned_not_panics() {
         partial_autocorrelation_series(&timestamps, &values, 6, "ywadjusted", 0.0).unwrap_err(),
         augmented_dickey_fuller_series(&timestamps, &values, 0, "C", "", &[], 0).unwrap_err(),
         augmented_dickey_fuller_series(&timestamps, &values, 4, "c", "", &[], 0).unwrap_err(),
+        // Phillips-Perron: unknown regression/lags mode, oversized
+        // explicit lag, and a constant series.
+        phillips_perron_series(&timestamps, &values, "n", "", 0).unwrap_err(),
+        phillips_perron_series(&timestamps, &values, "c", "fixed", 0).unwrap_err(),
+        phillips_perron_series(&timestamps, &values, "c", "explicit", 10).unwrap_err(),
+        phillips_perron_series(&timestamps, &constant, "c", "", 0).unwrap_err(),
         seasonal_decompose_series(&timestamps, &values, 6, "additive", true, "0", "UTC")
             .unwrap_err(),
         seasonal_decompose_series(&timestamps, &values, 2, "geometric", true, "0", "UTC")

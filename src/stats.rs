@@ -1,6 +1,6 @@
 //! Descriptive statistics and classical analytics: population
 //! moments, rolling standard deviation, autocorrelation/PACF, the
-//! Augmented Dickey-Fuller test (Householder-QR least squares), and
+//! Augmented Dickey-Fuller and Phillips-Perron tests, KPSS, and
 //! seasonal decomposition.
 
 use crate::error::SeriesError;
@@ -9,19 +9,21 @@ use crate::features::{
 };
 use crate::limits::{
     MAX_AUTOCORRELATION_PAIR_VISITS, MAX_DESIGN_ENTRIES, MAX_FFT_POINTS, MAX_KPSS_PAIR_VISITS,
-    MAX_PACF_LEVINSON_VISITS, MAX_QR_WORK, MAX_ROLLING_WINDOW_SAMPLES, MAX_SEASONAL_FILTER_VISITS,
-    MAX_STL_VISITS,
+    MAX_PACF_LEVINSON_VISITS, MAX_PP_PAIR_VISITS, MAX_QR_WORK, MAX_ROLLING_WINDOW_SAMPLES,
+    MAX_SEASONAL_FILTER_VISITS, MAX_STL_VISITS,
 };
 use crate::resampling::trailing_window_total_samples;
 use crate::special_functions::{
     chi2_sf, f_sf, mackinnon_critical_values, mackinnon_p_value, mackinnon_tables, normal_ppf,
+    pp_mackinnon_critical_2p5, pp_mackinnon_critical_values, pp_mackinnon_p_value,
 };
 use crate::validation::{
     checked_work, finite_checked, finite_sum, max_value, mean_from_sum, min_value,
     parse_adf_autolag, parse_adf_regression, parse_confint_alpha, parse_extrapolate_trend,
-    parse_kpss_lags_mode, parse_kpss_regression, parse_pacf_method, parse_seasonal_model,
-    validate_exog_matrix, validate_series, validate_values, AdfAutolag, AdfRegression,
-    ExtrapolateTrend, KpssLagsMode, KpssRegression, PacfMethod, SeasonalModel,
+    parse_kpss_lags_mode, parse_kpss_regression, parse_pacf_method, parse_pp_lags_mode,
+    parse_pp_regression, parse_seasonal_model, validate_exog_matrix, validate_series,
+    validate_values, AdfAutolag, AdfRegression, ExtrapolateTrend, KpssLagsMode, KpssRegression,
+    PacfMethod, PpLagsMode, PpRegression, SeasonalModel,
 };
 
 /// Descriptive statistics computed internally; never exposed as a struct.
@@ -1795,6 +1797,331 @@ fn kpss_p_value(
         }
     }
     Ok(p_values[3])
+}
+
+/// Phillips-Perron result computed internally; never exposed as a
+/// struct.
+///
+/// `critical_values` is in the documented output order
+/// `[10%, 5%, 2.5%, 1%]`; `lags` is the resolved Newey-West
+/// truncation lag.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PpResult {
+    pub(crate) statistic: f64,
+    /// arch's Z-alpha (`test_type="rho"`) correction. The contract
+    /// exposes only Z-tau (arch's default), but both corrections are
+    /// implemented from the same components and the native test
+    /// verifies this one against arch's rho statistic too.
+    #[allow(
+        dead_code,
+        reason = "Z-alpha is computed and tested against arch's test_type=\"rho\" but the documented flat output has no slot for it"
+    )]
+    pub(crate) alpha_statistic: f64,
+    pub(crate) p_value: f64,
+    pub(crate) lags: usize,
+    pub(crate) critical_values: [f64; 4],
+}
+
+/// Phillips-Perron unit-root test (arch `PhillipsPerron`, default
+/// `test_type="tau"`): the null is a unit root. The test regression is
+/// `y_t` on `[y_{t-1}, 1]` (`"c"`) or `[y_{t-1}, 1, t]` (`"ct"`),
+/// `t = 1..=n-1`, fit on the mean-centred series (arch centres because
+/// the statistic is level-invariant under a constant; the span is
+/// unchanged, so the residuals are the same as the uncentred fit).
+///
+/// With `rho` the level coefficient, `sigma` its OLS standard error,
+/// `u` the residuals (`m = n - 1` of them, `k = 2`/`3` regressors),
+/// `s2 = sum u^2 / (m - k)`, `gamma0 = sum u^2 / m`, and the
+/// Newey-West/Bartlett long-run variance at truncation lag `L`
+/// `lam2 = (sum u^2 + 2 * sum_{i=1..L} (1 - i/(L+1)) * sum_t u_t u_{t-i}) / m`,
+/// the reported Z-tau statistic is arch's correction
+/// `sqrt(gamma0/lam2) * ((rho - 1)/sigma) - 0.5 * ((lam2 - gamma0)/sqrt(lam2)) * (m * sigma / sqrt(s2))`
+/// (the Z-alpha form `m * (rho - 1) - 0.5 * (m^2 * sigma^2 / s2) * (lam2 - gamma0)`
+/// shares the same components; arch's default tau surface is the one
+/// exposed here). The p-value and critical values are arch's `MacKinnon`
+/// ADF-t response surfaces at `m` observations.
+///
+/// Truncation lag: `"legacy"` is arch's default
+/// `ceil(12 * (n/100)^(1/4))` (Schwert 1989), capped at `n - 1`;
+/// `"explicit"` takes the caller's `lags` (`< n`, else `LagTooLarge`);
+/// `"auto"`/`""` is the data-dependent Andrews (1991)/Newey-West (1994)
+/// Bartlett bandwidth on the regression residuals (arch
+/// `auto_bandwidth`), truncated to an integer and capped at `n - 1`.
+///
+/// Errors (never NaN): a constant series is `ZeroVariance`, as is an
+/// exactly affine series under `"ct"` (constant first differences:
+/// the trend regression fits exactly); a zero residual variance or
+/// zero standard error is `ZeroResidualVariance`, a zero long-run
+/// variance `ZeroVariance`, and a negative one (rounding-degenerate:
+/// the estimator is mathematically non-negative) `NonFiniteResult`
+/// (arch raises `InfeasibleTestException` for the first group and
+/// reports NaN statistics for the degenerate ones).
+///
+/// Work: Newey-West pair visits are charged as
+/// `sum_{i=0..n_init} (m-i)` for the automatic-bandwidth scan plus
+/// `sum_{i=1..L} (m-i)` for the estimator, each checked
+/// (`TooMuchWork`, operation `phillips_perron_series`) before its
+/// loop ([`MAX_PP_PAIR_VISITS`]).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive Phillips-Perron pipeline (centred regression, lag resolution, Newey-West correction, MacKinnon surface) over shared locals; the steps are not reused separately"
+)]
+#[allow(
+    clippy::float_cmp,
+    reason = "exact equality: an exactly affine series is one whose first differences are bit-identical, and the degenerate variance guards are exact zero/negative tests; an epsilon margin would misclassify near-degenerate inputs"
+)]
+pub(crate) fn compute_phillips_perron(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    regression: &str,
+    lags_mode: &str,
+    lags: u32,
+) -> Result<PpResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let regression = parse_pp_regression(regression)?;
+    let mode = parse_pp_lags_mode(lags_mode)?;
+    let n = values.len();
+    let lags_explicit = usize::try_from(lags).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    if mode == PpLagsMode::Explicit && lags_explicit >= n {
+        return Err(SeriesError::LagTooLarge {
+            max_lag: lags,
+            max_allowed: i64::try_from(n - 1).map_err(|_| SeriesError::ArithmeticOverflow)?,
+        });
+    }
+    // Constant series: no variation (arch raises InfeasibleTestException).
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality: a series is constant iff min and max are the identical value; an epsilon margin would misclassify near-constant series"
+    )]
+    if min_value(values)? == max_value(values)? {
+        return Err(SeriesError::ZeroVariance);
+    }
+    // Exactly affine series under "ct": the trend regression fits
+    // exactly (arch raises for the exact fit; here the documented
+    // ZeroVariance, as for KPSS). Bit-identical first differences, the
+    // same exactness rule KPSS uses.
+    if regression == PpRegression::Trend {
+        let first_diff = values[1] - values[0];
+        let exactly_affine = first_diff.is_finite()
+            && values.windows(2).all(
+                |pair| matches!(pair, [previous, current] if current - previous == first_diff),
+            );
+        if exactly_affine {
+            return Err(SeriesError::ZeroVariance);
+        }
+    }
+    let nobs = n - 1;
+    let parameters = 1 + regression.deterministic_count();
+    if nobs <= parameters {
+        return Err(SeriesError::InsufficientObservations {
+            observations: nobs,
+            parameters,
+        });
+    }
+    // Mean-centred series (arch centres for a constant/trend regression;
+    // the residual span is unchanged, the arithmetic is better behaved).
+    let mean = mean_from_sum(finite_sum(values)?, n)?;
+    let centred: Vec<f64> = values
+        .iter()
+        .map(|&value| finite_checked(value - mean))
+        .collect::<Result<Vec<f64>, SeriesError>>()?;
+    // Regression design [y_{t-1}, 1, (t)] | y_t over rows t = 1..n,
+    // trend variable 1-based within the regression sample
+    // (statsmodels/arch `add_trend`).
+    let stride = parameters + 1;
+    let mut augmented = vec![0.0_f64; nobs * stride];
+    for row in 0..nobs {
+        let base = row * stride;
+        augmented[base] = centred[row];
+        augmented[base + 1] = 1.0;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "regression row index is far below 2^53"
+        )]
+        let trend = (row + 1) as f64;
+        if regression == PpRegression::Trend {
+            augmented[base + 2] = trend;
+        }
+        augmented[base + parameters] = centred[row + 1];
+        for entry in &augmented[base..=base + parameters] {
+            if !entry.is_finite() {
+                return Err(SeriesError::NonFiniteResult);
+            }
+        }
+    }
+    let (beta, ssr, xtx_inv_diag) = least_squares_qr(&mut augmented, nobs, parameters, true)?;
+    let rho = *beta.first().ok_or(SeriesError::ArithmeticOverflow)?;
+    let inv00 = *xtx_inv_diag
+        .first()
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "regression sample size is far below 2^53"
+    )]
+    let nobs_f = nobs as f64;
+    let dof = nobs - parameters;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "degrees of freedom is far below 2^53"
+    )]
+    let s2 = finite_checked(ssr / dof as f64)?;
+    if s2 == 0.0 {
+        return Err(SeriesError::ZeroResidualVariance);
+    }
+    let sigma2 = finite_checked(s2 * inv00)?;
+    let sigma = finite_checked(sigma2.sqrt())?;
+    if sigma == 0.0 {
+        return Err(SeriesError::ZeroResidualVariance);
+    }
+    let gamma0 = finite_checked(ssr / nobs_f)?;
+    // Residuals of the test regression (for the bandwidth scan and the
+    // Newey-West dot products).
+    let mut residuals = Vec::with_capacity(nobs);
+    for row in 0..nobs {
+        let mut fitted = beta[0] * centred[row] + beta[1];
+        if regression == PpRegression::Trend {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "regression row index is far below 2^53"
+            )]
+            let trend = (row + 1) as f64;
+            fitted += beta[2] * trend;
+        }
+        residuals.push(finite_checked(centred[row + 1] - fitted)?);
+    }
+    // Resolve the truncation lag.
+    let lags: usize = match mode {
+        PpLagsMode::Explicit => lags_explicit,
+        PpLagsMode::Legacy => {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "n is a slice-derived count far below 2^53"
+            )]
+            let raw = (12.0 * (n as f64 / 100.0).powf(0.25)).ceil();
+            if !raw.is_finite() || raw < 0.0 {
+                return Err(SeriesError::NonFiniteResult);
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "raw is a finite non-negative f64; the min with n - 1 below bounds the cast"
+            )]
+            let legacy = (raw as usize).min(n - 1);
+            legacy
+        }
+        PpLagsMode::Auto => pp_automatic_lag(&residuals)?,
+    };
+    // Newey-West/Bartlett long-run variance at the resolved lag.
+    let mut sigma_visits: u128 = 0;
+    for i in 1..=lags {
+        sigma_visits += (nobs - i) as u128;
+    }
+    checked_work("phillips_perron_series", sigma_visits, MAX_PP_PAIR_VISITS)?;
+    let mut lam2 = ssr;
+    for i in 1..=lags {
+        #[allow(clippy::cast_precision_loss, reason = "lag count is far below 2^53")]
+        let weight = 1.0 - (i as f64) / (lags as f64 + 1.0);
+        let term = finite_checked(2.0 * weight * residual_dot(&residuals, i)?)?;
+        lam2 = finite_checked(lam2 + term)?;
+    }
+    lam2 = finite_checked(lam2 / nobs_f)?;
+    if lam2 == 0.0 {
+        return Err(SeriesError::ZeroVariance);
+    }
+    if lam2 < 0.0 {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    let lam = lam2.sqrt();
+    let s = s2.sqrt();
+    // arch's Z-tau: sqrt(gamma0/lam2) * ((rho-1)/sigma)
+    //   - 0.5 * ((lam2-gamma0)/lam) * (nobs * sigma / s).
+    let first = finite_checked((gamma0 / lam2).sqrt() * ((rho - 1.0) / sigma))?;
+    let second =
+        finite_checked(0.5 * ((lam2 - gamma0) / lam) * (finite_checked(nobs_f * sigma)? / s))?;
+    let statistic = finite_checked(first - second)?;
+    // arch's Z-alpha (test_type="rho"): n*(rho-1)
+    //   - 0.5 * (n^2 * sigma^2 / s2) * (lam2 - gamma0).
+    let alpha_statistic = finite_checked(
+        nobs_f * (rho - 1.0) - 0.5 * (nobs_f * nobs_f * sigma2 / s2) * (lam2 - gamma0),
+    )?;
+    let p_value = finite_checked(pp_mackinnon_p_value(statistic, regression))?;
+    let critical = pp_mackinnon_critical_values(nobs, regression)?;
+    let critical_2p5pct = pp_mackinnon_critical_2p5(nobs, regression)?;
+    Ok(PpResult {
+        statistic,
+        alpha_statistic,
+        p_value,
+        lags,
+        critical_values: [critical[2], critical[1], critical_2p5pct, critical[0]],
+    })
+}
+
+/// Data-dependent Newey-West truncation lag for one PP call: arch's
+/// `auto_bandwidth(residuals, kernel="ba")` Bartlett plug-in
+/// (Andrews 1991; Newey-West 1994), truncated to an integer and capped
+/// at `n - 1` (`residuals.len()` here). With `m` residuals and
+/// `n_init = int(4 * (m/100)^(2/9))`, the autocovariances
+/// `sig_i = sum_t u_t u_{t-i}` (`i = 0..=n_init`) give
+/// `s0 = sig_0 + 2 * sum sig_i`, `s1 = 2 * sum i * sig_i`,
+/// `gamma = 1.1447 * ((s1/s0)^2)^(1/3)` and
+/// `bandwidth = gamma * m^(1/3)`. Work: the scan's
+/// `sum_{i=0..n_init} (m-i)` pair visits are checked
+/// ([`MAX_PP_PAIR_VISITS`]) before any product is formed.
+#[allow(
+    clippy::float_cmp,
+    reason = "exact equality: s0 == 0 is the degenerate zero-spectrum guard, mirrored from the reference"
+)]
+fn pp_automatic_lag(residuals: &[f64]) -> Result<usize, SeriesError> {
+    let m = residuals.len();
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "residual count is far below 2^53"
+    )]
+    let m_f = m as f64;
+    let n_init_f = 4.0 * (m_f / 100.0).powf(2.0 / 9.0);
+    if !n_init_f.is_finite() || n_init_f < 0.0 {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "n_init_f is finite and non-negative; it is far below usize::MAX for any in-memory slice"
+    )]
+    let n_init = n_init_f as usize;
+    let mut visits: u128 = 0;
+    for i in 0..=n_init {
+        visits += (m - i) as u128;
+    }
+    checked_work("phillips_perron_series", visits, MAX_PP_PAIR_VISITS)?;
+    let mut sig = Vec::with_capacity(n_init + 1);
+    for i in 0..=n_init {
+        sig.push(residual_dot(residuals, i)?);
+    }
+    let mut tail_sum = 0.0_f64;
+    for &value in &sig[1..] {
+        tail_sum = finite_checked(tail_sum + value)?;
+    }
+    let s0 = finite_checked(sig[0] + 2.0 * tail_sum)?;
+    if s0 == 0.0 {
+        return Err(SeriesError::ZeroVariance);
+    }
+    let mut s1 = 0.0_f64;
+    for (index, &value) in sig[1..].iter().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "lag count is far below 2^53")]
+        let weight = (index + 1) as f64;
+        s1 = finite_checked(s1 + weight * value)?;
+    }
+    let s1 = finite_checked(2.0 * s1)?;
+    let ratio = finite_checked(s1 / s0)?;
+    let gamma = finite_checked(1.1447 * ((ratio * ratio).powf(1.0 / 3.0)))?;
+    let bandwidth = finite_checked(gamma * m_f.powf(1.0 / 3.0))?;
+    if !bandwidth.is_finite() || bandwidth < 0.0 {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "bandwidth is finite and non-negative; the min with m below bounds the cast"
+    )]
+    let lag = (bandwidth as usize).min(m);
+    Ok(lag)
 }
 
 /// Classical seasonal decomposition (statsmodels `seasonal_decompose`

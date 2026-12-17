@@ -106,6 +106,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.3 Theta-method forecast increment) | 10569 / 10743 | 98.38% | 174 |
 | Recorded baseline (Theta period-zero guard re-record) | 10575 / 10749 | 98.38% | 174 |
 | Recorded baseline (§10.9 Granger causality increment) | 10761 / 10952 | 98.26% | 191 |
+| Recorded baseline (§10.9 Phillips-Perron increment) | 11960 / 12199 | 98.04% | 239 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -131,6 +132,7 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.3 Theta-method forecast increment) | 11648 / 12566 | 92.69% | 918 |
 | Recorded baseline (Theta period-zero guard re-record) | 11651 / 12569 | 92.7% | 918 |
 | Recorded baseline (§10.9 Granger causality increment) | 11930 / 12880 | 92.62% | 950 |
+| Recorded baseline (§10.9 Phillips-Perron increment) | 13442 / 14497 | 92.72% | 1055 |
 
 Whole production files at the current (§10.12 forecast-options
 AR-search review fix)
@@ -977,6 +979,77 @@ The shifted spans from the original increment
 `src/ffi.rs` (+4/+167, then +7 at the EWMA wrappers) keep their
 existing category homes above at their new line numbers,
 columns unchanged.
+
+### §10.9 Phillips-Perron re-record (current baseline)
+
+The baseline was re-recorded for the Phillips-Perron unit-root export
+(`phillips_perron_series`: the centred PP regression, arch's Z-tau/Z-alpha
+Newey-West corrections, the auto/legacy/explicit lag modes and the adf-t
+MacKinnon surfaces with the 2.5% crossing). Non-test coverage stands at
+11,960 / 12,199 lines (98.04%) and 13,442 / 14,497 regions (92.72%). The new
+code is exercised natively by the PP unit test (six arch-verified
+regression/trend/mode combinations including the Z-alpha cross-check, plus
+the domain/degenerate/budget errors), the boundary sweep, and 24 golden cases
+(AirPassengers/CO2/sunspots/synthetic x c/ct x auto/legacy/explicit lags)
+against arch `PhillipsPerron`; in WASM by the analytics export test, the
+boundary sweep and the golden WASM run. Mechanical shifts:
+- `src/error.rs` +10 after the two new variants, +14 after their `Display`
+  arms and +2 after their `code()` arms.
+- `src/limits.rs` +10 after the new `MAX_PP_PAIR_VISITS` constant (no
+  uncovered entries of its own).
+- `src/validation.rs` +52 after the PP regression/lags-mode enums and
+  parsers.
+- `src/special_functions.rs` +150 after the PP MacKinnon tables and
+  helpers (appended after the ADF surfaces).
+- `src/stats.rs` +321 for the PP implementation (inserted after the KPSS
+  p-value helper), shifting every later seasonal/STL line and region.
+- `src/ffi.rs` +63 after the new wrapper (next to `kpss_test_series`).
+- `src/lib.rs` +1 in the re-export list.
+
+New uncovered items are the two PP-design conversion `?` edges
+(`src/stats.rs:1884`, `:1888`), the `min_value`/`max_value` `?` edges on the
+constant-series guard (`src/stats.rs:1896`), the centred-copy `collect()?`
+(`:1927`), the design-entry finite guard (`:1948`), the `first()` lookups
+(`:1953`, `:1956`), the zero residual-variance guards (`:1973`, `:1978`, both
+pre-empted by the QR perfect-fit rejection), the residual/NW accumulation
+edges (`:1994`, `:2027`, `:2028`, `:2030`, `:2041`, `:2043`, `:2044`,
+`:2049`-`:2052`), the zero/negative long-run-variance guards (`:2032`,
+`:2035`; arch reports NaN/negative statistics there, this contract errors),
+the automatic-bandwidth guards and accumulation edges (`:2086`, `:2100`,
+`:2104`, `:2106`, `:2108`, `:2114`-`:2121`), the adf-t p-value infinite/NaN
+short-circuits (`src/special_functions.rs:544`, `:547`, `:550`), the
+critical-value polynomial edge (`:579`), and the 2.5% bisection guard and
+propagation edges (`:600`, `:603`, `:612`). All are defensive or rounding
+edges of the same families triaged above: validated finite inputs keep the
+regression, the residual sums and the bandwidth finite, and the QR solve
+rejects the perfect fits that would zero the residual variance. The PP
+wrapper's `.map_err` edge (`src/ffi.rs:766:30-766:31`) is WASM-only, like
+every wrapper edge. The `UnknownPpLagsMode` Display arm
+(`src/error.rs:824-826`) is an error-message arm covered only when that
+error is rendered to JS under `wasm-pack test --node`.
+
+Complete list of the touched files' uncovered non-test lines at their
+current homes (these supersede the earlier entries for the same files):
+- src/error.rs:824-826, src/error.rs:1131, src/error.rs:1195-1197
+- src/ffi.rs:965-974, src/ffi.rs:976-977, src/ffi.rs:1897-1907, src/ffi.rs:1945-1956
+- src/special_functions.rs:53, src/special_functions.rs:57, src/special_functions.rs:153, src/special_functions.rs:249, src/special_functions.rs:253, src/special_functions.rs:283, src/special_functions.rs:294, src/special_functions.rs:298, src/special_functions.rs:306, src/special_functions.rs:310, src/special_functions.rs:544, src/special_functions.rs:547, src/special_functions.rs:550, src/special_functions.rs:603, src/special_functions.rs:612
+- src/stats.rs:199-204, src/stats.rs:207, src/stats.rs:269, src/stats.rs:644, src/stats.rs:647, src/stats.rs:788, src/stats.rs:791, src/stats.rs:868-871, src/stats.rs:954, src/stats.rs:972, src/stats.rs:991, src/stats.rs:994, src/stats.rs:1029, src/stats.rs:1034, src/stats.rs:1043, src/stats.rs:1155, src/stats.rs:1163, src/stats.rs:1166, src/stats.rs:1281, src/stats.rs:1360-1363, src/stats.rs:1421, src/stats.rs:1483, src/stats.rs:1486, src/stats.rs:1631, src/stats.rs:1653, src/stats.rs:1669, src/stats.rs:1705, src/stats.rs:1735, src/stats.rs:1738, src/stats.rs:1770, src/stats.rs:1799, src/stats.rs:1927, src/stats.rs:1948, src/stats.rs:1969, src/stats.rs:1974, src/stats.rs:2002, src/stats.rs:2028, src/stats.rs:2031, src/stats.rs:2082, src/stats.rs:2104, src/stats.rs:2117, src/stats.rs:2321, src/stats.rs:2356, src/stats.rs:2365, src/stats.rs:2372, src/stats.rs:2422, src/stats.rs:2431, src/stats.rs:2435, src/stats.rs:2467, src/stats.rs:2486, src/stats.rs:2628, src/stats.rs:2658-2659, src/stats.rs:3224
+- src/validation.rs:493, src/validation.rs:668, src/validation.rs:804-807, src/validation.rs:839-842, src/validation.rs:892, src/validation.rs:965
+
+Uncovered non-test regions for the touched production modules, at their
+current homes (same categories as the line triage above: `?` edges,
+defensive guards, and untaken region artifacts). Every other module is
+unchanged from its list above.
+- src/error.rs:824:46-824:52, src/error.rs:825:17-825:18, src/error.rs:826:53-826:57, src/error.rs:886:39-886:45, src/error.rs:1131:43-1131:65, src/error.rs:1195:1-1195:57, src/error.rs:1196:5-1196:49, src/error.rs:1197:1-1197:2
+- src/ffi.rs:92:78-92:79, src/ffi.rs:93:64-93:65, src/ffi.rs:145:86-145:87, src/ffi.rs:146:38-146:49, src/ffi.rs:146:50-146:88, src/ffi.rs:182:89-182:90, src/ffi.rs:183:38-183:49, src/ffi.rs:183:50-183:88, src/ffi.rs:253:26-253:27, src/ffi.rs:292:26-292:27, src/ffi.rs:408:26-408:27, src/ffi.rs:448:30-448:31, src/ffi.rs:654:26-654:27, src/ffi.rs:707:30-707:31, src/ffi.rs:766:30-766:31, src/ffi.rs:847:26-847:27, src/ffi.rs:918:26-918:27, src/ffi.rs:965:1-970:31, src/ffi.rs:971:19-971:44, src/ffi.rs:971:19-971:95, src/ffi.rs:971:45-971:58, src/ffi.rs:971:60-971:61, src/ffi.rs:971:95-971:96, src/ffi.rs:972:22-972:40, src/ffi.rs:972:22-972:59, src/ffi.rs:973:19-973:27, src/ffi.rs:974:9-974:37, src/ffi.rs:976:5-976:15, src/ffi.rs:977:1-977:2, src/ffi.rs:1353:84-1353:85, src/ffi.rs:1576:26-1576:27, src/ffi.rs:1696:30-1696:31, src/ffi.rs:1738:30-1738:31, src/ffi.rs:1770:30-1770:31, src/ffi.rs:1799:92-1799:93, src/ffi.rs:1835:30-1835:31, src/ffi.rs:1868:97-1868:98, src/ffi.rs:1897:1-1903:31, src/ffi.rs:1904:18-1904:40, src/ffi.rs:1904:18-1905:30, src/ffi.rs:1904:41-1904:54, src/ffi.rs:1904:56-1904:62, src/ffi.rs:1904:64-1904:70, src/ffi.rs:1905:30-1905:31, src/ffi.rs:1906:5-1906:27, src/ffi.rs:1907:1-1907:2, src/ffi.rs:1945:1-1952:31, src/ffi.rs:1953:18-1953:38, src/ffi.rs:1953:18-1954:30, src/ffi.rs:1953:39-1953:52, src/ffi.rs:1953:54-1953:60, src/ffi.rs:1953:62-1953:68, src/ffi.rs:1953:70-1953:77, src/ffi.rs:1954:30-1954:31, src/ffi.rs:1955:5-1955:27, src/ffi.rs:1956:1-1956:2, src/ffi.rs:2031:26-2031:27, src/ffi.rs:2088:26-2088:27, src/ffi.rs:2152:26-2152:27, src/ffi.rs:2226:26-2226:27, src/ffi.rs:2301:26-2301:27, src/ffi.rs:2757:26-2757:27, src/ffi.rs:2789:94-2789:95, src/ffi.rs:2821:88-2821:89, src/ffi.rs:2850:96-2850:97, src/ffi.rs:2893:26-2893:27, src/ffi.rs:2933:26-2933:27, src/ffi.rs:2974:26-2974:27
+- src/special_functions.rs:53:17-53:25, src/special_functions.rs:57:17-57:25, src/special_functions.rs:153:13-153:18, src/special_functions.rs:249:17-249:25, src/special_functions.rs:253:17-253:25, src/special_functions.rs:283:9-283:17, src/special_functions.rs:294:13-294:21, src/special_functions.rs:298:13-298:21, src/special_functions.rs:306:13-306:21, src/special_functions.rs:310:13-310:21, src/special_functions.rs:465:84-465:85, src/special_functions.rs:544:9-544:19, src/special_functions.rs:547:9-547:19, src/special_functions.rs:550:9-550:24, src/special_functions.rs:579:84-579:85, src/special_functions.rs:600:93-600:94, src/special_functions.rs:603:9-603:49, src/special_functions.rs:612:13-612:53
+- src/stats.rs:108:63-108:64, src/stats.rs:184:73-184:74, src/stats.rs:193:44-193:45, src/stats.rs:194:44-194:45, src/stats.rs:195:44-195:45, src/stats.rs:199:9-204:11, src/stats.rs:200:18-200:21, src/stats.rs:201:19-201:22, src/stats.rs:207:9-207:49, src/stats.rs:215:70-215:71, src/stats.rs:216:54-216:55, src/stats.rs:218:57-218:58, src/stats.rs:219:67-219:68, src/stats.rs:226:88-226:89, src/stats.rs:227:49-227:50, src/stats.rs:231:93-231:94, src/stats.rs:265:73-265:74, src/stats.rs:269:52-269:53, src/stats.rs:306:52-306:53, src/stats.rs:312:86-312:87, src/stats.rs:347:31-347:32, src/stats.rs:348:31-348:32, src/stats.rs:349:47-349:48, src/stats.rs:373:38-373:39, src/stats.rs:399:48-399:49, src/stats.rs:402:74-402:75, src/stats.rs:408:35-408:36, src/stats.rs:410:78-410:79, src/stats.rs:413:34-413:35, src/stats.rs:418:33-418:34, src/stats.rs:419:43-419:44, src/stats.rs:525:58-525:59, src/stats.rs:533:62-533:63, src/stats.rs:535:38-535:39, src/stats.rs:537:61-537:62, src/stats.rs:538:52-538:53, src/stats.rs:539:52-539:53, src/stats.rs:541:70-541:71, src/stats.rs:563:58-563:59, src/stats.rs:564:52-564:53, src/stats.rs:572:58-572:59, src/stats.rs:573:58-573:59, src/stats.rs:617:84-617:85, src/stats.rs:622:88-622:89, src/stats.rs:631:91-631:92, src/stats.rs:641:56-641:57, src/stats.rs:642:75-642:76, src/stats.rs:644:9-644:46, src/stats.rs:647:9-647:49, src/stats.rs:660:76-660:77, src/stats.rs:662:52-662:53, src/stats.rs:667:84-667:85, src/stats.rs:724:84-724:85, src/stats.rs:729:71-729:72, src/stats.rs:738:91-738:92, src/stats.rs:746:67-746:68, src/stats.rs:772:6-772:7, src/stats.rs:774:56-774:57, src/stats.rs:784:49-784:50, src/stats.rs:786:71-786:72, src/stats.rs:788:9-788:46, src/stats.rs:791:9-791:49, src/stats.rs:796:70-796:71, src/stats.rs:797:64-797:65, src/stats.rs:804:75-804:76, src/stats.rs:809:56-809:57, src/stats.rs:810:86-810:87, src/stats.rs:813:55-813:56, src/stats.rs:818:56-818:57, src/stats.rs:821:56-821:57, src/stats.rs:822:66-822:67, src/stats.rs:826:64-826:65, src/stats.rs:846:25-846:26, src/stats.rs:846:47-846:48, src/stats.rs:868:13-871:15, src/stats.rs:874:76-874:77, src/stats.rs:886:68-886:69, src/stats.rs:888:65-888:66, src/stats.rs:892:71-892:72, src/stats.rs:893:39-893:40, src/stats.rs:954:17-954:57, src/stats.rs:972:13-972:52, src/stats.rs:991:13-991:53, src/stats.rs:994:13-994:52, src/stats.rs:1004:66-1004:67, src/stats.rs:1013:88-1013:89, src/stats.rs:1019:87-1019:88, src/stats.rs:1029:17-1029:57, src/stats.rs:1032:43-1032:44, src/stats.rs:1034:13-1034:52, src/stats.rs:1043:13-1043:53, src/stats.rs:1092:48-1092:49, src/stats.rs:1102:38-1102:39, src/stats.rs:1114:37-1114:38, src/stats.rs:1121:39-1121:40, src/stats.rs:1125:62-1125:63, src/stats.rs:1125:64-1125:65, src/stats.rs:1129:79-1129:80, src/stats.rs:1155:9-1155:54, src/stats.rs:1160:48-1160:49, src/stats.rs:1163:9-1163:54, src/stats.rs:1166:9-1166:49, src/stats.rs:1168:73-1168:74, src/stats.rs:1270:88-1270:89, src/stats.rs:1281:13-1281:56, src/stats.rs:1291:96-1291:97, src/stats.rs:1292:96-1292:97, src/stats.rs:1295:77-1295:78, src/stats.rs:1301:91-1301:92, src/stats.rs:1303:95-1303:96, src/stats.rs:1311:25-1311:26, src/stats.rs:1311:47-1311:48, src/stats.rs:1325:19-1325:20, src/stats.rs:1360:9-1363:11, src/stats.rs:1400:66-1400:67, src/stats.rs:1411:95-1411:96, src/stats.rs:1413:65-1413:66, src/stats.rs:1421:29-1421:31, src/stats.rs:1432:6-1432:7, src/stats.rs:1453:60-1453:61, src/stats.rs:1455:53-1455:54, src/stats.rs:1470:48-1470:49, src/stats.rs:1474:48-1474:49, src/stats.rs:1483:22-1483:33, src/stats.rs:1483:36-1483:39, src/stats.rs:1483:49-1483:62, src/stats.rs:1486:9-1486:49, src/stats.rs:1499:39-1499:40, src/stats.rs:1501:72-1501:73, src/stats.rs:1503:61-1503:62, src/stats.rs:1589:92-1589:93, src/stats.rs:1593:91-1593:92, src/stats.rs:1623:74-1623:75, src/stats.rs:1631:17-1631:53, src/stats.rs:1633:61-1633:62, src/stats.rs:1638:55-1638:56, src/stats.rs:1653:17-1653:57, src/stats.rs:1669:17-1669:57, src/stats.rs:1689:68-1689:69, src/stats.rs:1689:76-1689:77, src/stats.rs:1694:76-1694:77, src/stats.rs:1694:84-1694:85, src/stats.rs:1695:47-1695:48, src/stats.rs:1696:53-1696:54, src/stats.rs:1701:48-1701:49, src/stats.rs:1702:85-1702:86, src/stats.rs:1703:70-1703:71, src/stats.rs:1705:17-1705:57, src/stats.rs:1726:63-1726:64, src/stats.rs:1726:65-1726:66, src/stats.rs:1730:77-1730:78, src/stats.rs:1730:79-1730:80, src/stats.rs:1731:45-1731:46, src/stats.rs:1733:40-1733:41, src/stats.rs:1735:9-1735:46, src/stats.rs:1738:9-1738:49, src/stats.rs:1744:44-1744:45, src/stats.rs:1745:60-1745:61, src/stats.rs:1747:52-1747:53, src/stats.rs:1748:48-1748:49, src/stats.rs:1754:71-1754:72, src/stats.rs:1770:13-1770:53, src/stats.rs:1794:72-1794:73, src/stats.rs:1795:76-1795:77, src/stats.rs:1799:5-1799:20, src/stats.rs:1884:91-1884:92, src/stats.rs:1888:91-1888:92, src/stats.rs:1896:25-1896:26, src/stats.rs:1896:47-1896:48, src/stats.rs:1923:48-1923:49, src/stats.rs:1923:53-1923:54, src/stats.rs:1927:52-1927:53, src/stats.rs:1948:17-1948:57, src/stats.rs:1953:67-1953:68, src/stats.rs:1956:48-1956:49, src/stats.rs:1967:46-1967:47, src/stats.rs:1969:9-1969:54, src/stats.rs:1971:44-1971:45, src/stats.rs:1972:46-1972:47, src/stats.rs:1974:9-1974:54, src/stats.rs:1976:46-1976:47, src/stats.rs:1990:65-1990:66, src/stats.rs:2002:17-2002:57, src/stats.rs:2023:77-2023:78, src/stats.rs:2023:79-2023:80, src/stats.rs:2024:43-2024:44, src/stats.rs:2026:41-2026:42, src/stats.rs:2028:9-2028:46, src/stats.rs:2031:9-2031:49, src/stats.rs:2037:79-2037:80, src/stats.rs:2039:87-2039:88, src/stats.rs:2039:94-2039:95, src/stats.rs:2040:51-2040:52, src/stats.rs:2045:6-2045:7, src/stats.rs:2046:78-2046:79, src/stats.rs:2047:66-2047:67, src/stats.rs:2048:70-2048:71, src/stats.rs:2082:9-2082:49, src/stats.rs:2096:44-2096:45, src/stats.rs:2100:52-2100:53, src/stats.rs:2102:53-2102:54, src/stats.rs:2104:9-2104:46, src/stats.rs:2110:49-2110:50, src/stats.rs:2112:38-2112:39, src/stats.rs:2113:40-2113:41, src/stats.rs:2114:75-2114:76, src/stats.rs:2115:64-2115:65, src/stats.rs:2117:9-2117:49, src/stats.rs:2267:92-2267:93, src/stats.rs:2312:47-2312:48, src/stats.rs:2321:62-2321:63, src/stats.rs:2323:56-2323:57, src/stats.rs:2330:77-2330:78, src/stats.rs:2345:56-2345:57, src/stats.rs:2347:56-2347:57, src/stats.rs:2356:13-2356:49, src/stats.rs:2363:86-2363:87, src/stats.rs:2365:9-2365:45, src/stats.rs:2372:11-2372:12, src/stats.rs:2383:73-2383:74, src/stats.rs:2385:73-2385:74, src/stats.rs:2422:9-2422:45, src/stats.rs:2429:58-2429:59, src/stats.rs:2431:5-2431:6, src/stats.rs:2435:9-2435:45, src/stats.rs:2447:58-2447:59, src/stats.rs:2464:73-2464:74, src/stats.rs:2465:60-2465:61, src/stats.rs:2467:13-2467:49, src/stats.rs:2469:57-2469:58, src/stats.rs:2470:51-2470:52, src/stats.rs:2473:65-2473:66, src/stats.rs:2482:54-2482:55, src/stats.rs:2483:44-2483:45, src/stats.rs:2486:9-2486:45, src/stats.rs:2488:42-2488:43, src/stats.rs:2628:5-2628:6, src/stats.rs:2658:9-2658:18, src/stats.rs:2658:9-2658:30, src/stats.rs:2659:9-2659:15, src/stats.rs:2959:94-2959:95, src/stats.rs:3056:30-3056:31, src/stats.rs:3147:88-3147:89, src/stats.rs:3155:89-3155:90, src/stats.rs:3167:20-3167:21, src/stats.rs:3167:37-3167:38, src/stats.rs:3167:54-3167:55, src/stats.rs:3167:71-3167:72, src/stats.rs:3214:54-3214:55, src/stats.rs:3224:9-3224:46, src/stats.rs:3247:99-3247:100, src/stats.rs:3256:78-3256:79, src/stats.rs:3257:71-3257:72, src/stats.rs:3258:72-3258:73, src/stats.rs:3262:62-3262:63, src/stats.rs:3264:61-3264:62, src/stats.rs:3266:49-3266:50, src/stats.rs:3270:65-3270:66
+- src/validation.rs:493:21-493:22, src/validation.rs:668:23-668:51, src/validation.rs:804:18-804:31, src/validation.rs:805:23-805:27, src/validation.rs:806:9-806:15, src/validation.rs:807:5-807:6, src/validation.rs:807:7-807:8, src/validation.rs:814:11-814:12, src/validation.rs:839:18-839:31, src/validation.rs:840:9-840:16, src/validation.rs:841:9-841:15, src/validation.rs:842:5-842:6, src/validation.rs:842:7-842:8, src/validation.rs:849:11-849:12, src/validation.rs:892:9-892:10, src/validation.rs:965:9-965:49, src/validation.rs:980:62-980:63, src/validation.rs:995:62-995:63
+
+
+Region/line attribution also drifted on unchanged code between runs;
+the current homes of those pre-existing edges are:
+src/forecast.rs:2971:64-2971:65
 
 ## Re-recording the baseline
 

@@ -692,6 +692,13 @@ trait SweepApi {
         nlags_mode: &str,
         nlags: u32,
     ) -> Result<Vec<f64>, String>;
+    fn phillips_perron_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        regression: &str,
+        lags_mode: &str,
+        lags: u32,
+    ) -> Result<Vec<f64>, String>;
     fn granger_causality_series(
         timestamps_ms: &[i64],
         y: &[f64],
@@ -1340,6 +1347,26 @@ impl SweepApi for NativeSweep {
         nlags: u32,
     ) -> Result<Vec<f64>, String> {
         let result = compute_kpss_test(timestamps_ms, values, regression, nlags_mode, nlags)
+            .map_err(|error| error.boundary_message())?;
+        Ok(vec![
+            result.statistic,
+            result.p_value,
+            result.lags as f64,
+            result.critical_values[0],
+            result.critical_values[1],
+            result.critical_values[2],
+            result.critical_values[3],
+        ])
+    }
+
+    fn phillips_perron_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        regression: &str,
+        lags_mode: &str,
+        lags: u32,
+    ) -> Result<Vec<f64>, String> {
+        let result = compute_phillips_perron(timestamps_ms, values, regression, lags_mode, lags)
             .map_err(|error| error.boundary_message())?;
         Ok(vec![
             result.statistic,
@@ -2367,6 +2394,17 @@ impl SweepApi for ExportedSweep {
         nlags: u32,
     ) -> Result<Vec<f64>, String> {
         super::kpss_test_series(timestamps_ms, values, regression, nlags_mode, nlags)
+            .map_err(js_error_to_string)
+    }
+
+    fn phillips_perron_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        regression: &str,
+        lags_mode: &str,
+        lags: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::phillips_perron_series(timestamps_ms, values, regression, lags_mode, lags)
             .map_err(js_error_to_string)
     }
 
@@ -4339,6 +4377,49 @@ fn sweep_kpss_test<A: SweepApi>(
         let case = seeded_case(rng, pool);
         let regression = pick_str(rng, &["c", "ct", "n", "bogus"]);
         check(&case, regression, coverage);
+    }
+}
+
+fn sweep_phillips_perron<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "phillips_perron_series";
+    let check =
+        |case: &SeriesCase, regression: &str, mode: &str, lags: u32, coverage: &mut Coverage| {
+            let context = format!(
+                "{export} case={} regression={regression:?} mode={mode:?} lags={lags}",
+                case.label
+            );
+            let output = check_vec(
+                coverage,
+                export,
+                &context,
+                A::phillips_perron_series(&case.timestamps, &case.values, regression, mode, lags),
+                Some(7),
+            );
+            if let Some(values) = output {
+                let p_value = values.get(1).copied().unwrap_or(f64::NAN);
+                assert!(
+                    (0.0..=1.0).contains(&p_value),
+                    "{context}: PP p-value must lie in [0, 1], got {p_value}"
+                );
+            }
+        };
+    for case in pool {
+        for &regression in &["c", "ct"] {
+            for &(mode, lags) in &[("", 0_u32), ("auto", 0), ("legacy", 0), ("explicit", 3)] {
+                check(case, regression, mode, lags, coverage);
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let regression = pick_str(rng, &["c", "ct", "n", "bogus"]);
+        let mode = pick_str(rng, &["", "auto", "legacy", "explicit", "fixed"]);
+        let lags = pick_u32(rng, &[0, 1, 3, u32::MAX]);
+        check(&case, regression, mode, lags, coverage);
     }
 }
 
@@ -7788,6 +7869,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_partial_autocorrelation::<A>(&mut rng, &pool, &mut coverage);
     sweep_augmented_dickey_fuller::<A>(&mut rng, &pool, &mut coverage);
     sweep_kpss_test::<A>(&mut rng, &pool, &mut coverage);
+    sweep_phillips_perron::<A>(&mut rng, &pool, &mut coverage);
     sweep_granger::<A>(&mut rng, &pool, &mut coverage);
     sweep_seasonal_decompose::<A>(&mut rng, &pool, &mut coverage);
     sweep_stl::<A>(&mut rng, &pool, &mut coverage);

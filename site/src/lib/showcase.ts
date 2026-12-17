@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 71), each executed against the currently loaded cleaned series
+// (all 72), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -1469,6 +1469,34 @@ export const SHOWCASE: ShowcaseEntry[] = [
       ];
       return {
         summary: `Stationarity test, lags ${raw[2]} (null: level-stationary).`,
+        details: labelledDetails(
+          ["statistic", "p-value", "lags", "critical 10%", "critical 5%", "critical 2.5%", "critical 1%"],
+          raw,
+        ),
+      };
+    },
+  },
+  {
+    name: "phillips_perron_series",
+    family: "Statistics & decomposition",
+    blurb: "Phillips-Perron unit-root test (null: unit root), regression and Newey-West truncation-lag mode selectable (arch PhillipsPerron, Z-tau).",
+    params: [
+      selectInput("regression", "Regression", "c", ["c", "ct"]),
+      selectInput("lagsMode", "Truncation-lag mode", "", ["", "auto", "legacy", "explicit"]),
+      numberInput("lags", "Explicit lags (mode \"explicit\")", 0, { min: 0 }),
+    ],
+    run: (ctx) => {
+      const raw = [
+        ...ctx.wasm.phillips_perron_series(
+          ctx.timestamps,
+          ctx.values,
+          textParam(ctx, "regression"),
+          textParam(ctx, "lagsMode"),
+          integerParam(ctx, "lags", 0),
+        ),
+      ];
+      return {
+        summary: `Unit-root test, lags ${raw[2]} (null: unit root).`,
         details: labelledDetails(
           ["statistic", "p-value", "lags", "critical 10%", "critical 5%", "critical 2.5%", "critical 1%"],
           raw,

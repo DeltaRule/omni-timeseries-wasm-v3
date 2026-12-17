@@ -27,6 +27,7 @@ const assert = require("node:assert/strict");
 const {
   augmented_dickey_fuller_series,
   kpss_test_series,
+  phillips_perron_series,
   granger_causality_series,
   autocorrelation_series,
   count_gaps_over_ms,
@@ -329,6 +330,14 @@ console.log(`kpss_test_series(..., "c", "", 0) = ${kpss}`);
 assert.equal(kpss.length, 7);
 assert.ok(kpss.every(Number.isFinite), "kpss outputs finite");
 assert.ok(kpss[1] >= 0.01 && kpss[1] <= 0.1, "kpss p-value in table range");
+// Phillips-Perron unit-root test: [statistic, p_value, lags, crit10, crit5, crit2.5, crit1].
+const pp = phillips_perron_series(tenTs, adfValues, "c", "", 0);
+console.log(`phillips_perron_series(..., "c", "", 0) = ${pp}`);
+assert.equal(pp.length, 7);
+assert.ok(pp.every(Number.isFinite), "pp outputs finite");
+assert.ok(pp[1] >= 0 && pp[1] <= 1, "pp p-value in [0, 1]");
+const ppExplicit = phillips_perron_series(tenTs, adfValues, "ct", "explicit", 2);
+assert.equal(ppExplicit[2], 2, "explicit mode reports the requested lag");
 // Granger causality: flat per-lag blocks of
 // [lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f, params_f_p].
 const grangerX = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0, 5.0, 3.0];

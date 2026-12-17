@@ -106,6 +106,7 @@ masking any material drift; case/comparison counts are exact.
 | `multi_feature_selection` | `multi_series_feature_selection_series` | 5 | 0 | 10 | 1.429967e-13 | 1.018285e-12 |
 | `one_hot_encode` | `one_hot_encode_series` | 4 | 0 | 8335 | 0 | 0 |
 | `pacf` | `partial_autocorrelation_series` | 16 | 0 | 201 | 2.776807e-13 | 1.699088e-11 |
+| `pp` | `phillips_perron_series` | 24 | 0 | 168 | 3.646505e-11 | 7.184854e-12 |
 | `resample_inferred` | `resample_onto_inferred_grid_series` | 2 | 0 | 16 | 0 | 0 |
 | `residual_diagnostics` | `residual_diagnostics_series` | 2 | 2 | 24 | 2.664535e-15 | 3.305556e-15 |
 | `rolling_features` | `rolling_features_series` | 4 | 0 | 6608 | 1.705303e-13 | 3.283865e-13 |

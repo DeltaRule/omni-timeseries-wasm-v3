@@ -1,9 +1,10 @@
-//! Special functions behind the ADF test: the regularised upper
-//! incomplete gamma at `a = 1/2`, the standard normal CDF, and the
-//! `MacKinnon` response-surface tables/p-values/critical values.
+//! Special functions behind the ADF/Phillips-Perron tests: the
+//! regularised upper incomplete gamma at `a = 1/2`, the standard
+//! normal CDF, and the `MacKinnon` response-surface
+//! tables/p-values/critical values.
 
 use crate::error::SeriesError;
-use crate::validation::{finite_checked, AdfRegression};
+use crate::validation::{finite_checked, AdfRegression, PpRegression};
 
 /// Regularised upper incomplete gamma `Q(1/2, x) = erfc(sqrt(x))`, for
 /// `x >= 0` (series / continued-fraction expansions in the style of
@@ -464,4 +465,157 @@ pub(crate) fn mackinnon_critical_values(
         *slot = finite_checked(((c3 * inverse + c2) * inverse + c1) * inverse + c0)?;
     }
     Ok(values)
+}
+
+/// `MacKinnon` ADF-t response-surface table for one Phillips-Perron
+/// regression type: the p-value polynomials and finite-sample
+/// critical-value coefficients arch fits to its 250,000-replication
+/// unit-root simulations (`arch.unitroot.critical_values.dickey_fuller`
+/// `adf_t_*`, the surfaces `arch.unitroot.PhillipsPerron` uses for its
+/// default `test_type="tau"`). Coefficients are ordered by ascending
+/// power, as in arch.
+pub(crate) struct PpMackinnonTables {
+    /// Critical-value coefficients for 1%, 5% and 10%, polynomials in
+    /// `1 / nobs`.
+    pub(crate) critical_coefficients: [[f64; 4]; 3],
+    /// Statistic below which the small-p polynomial applies.
+    pub(crate) star: f64,
+    /// Small-p polynomial (ascending powers), evaluated at the
+    /// statistic itself.
+    pub(crate) small_p: [f64; 4],
+    /// Large-p polynomial (ascending powers).
+    pub(crate) large_p: [f64; 4],
+}
+
+pub(crate) const fn pp_mackinnon_tables(regression: PpRegression) -> PpMackinnonTables {
+    match regression {
+        // arch "c": adf_t_{small_p,large_p,star,cv_approx}["c"].
+        PpRegression::Constant => PpMackinnonTables {
+            critical_coefficients: [
+                [-3.430_3, -6.543_25, -16.790_14, -78.748_77],
+                [-2.861_53, -2.883_97, -4.857_08, -26.984_94],
+                [-2.566_77, -1.543_55, -1.973_03, -14.183_17],
+            ],
+            star: -1.702_76,
+            small_p: [
+                2.308_678_903,
+                1.588_493_406,
+                0.088_008_983_88,
+                0.005_489_394_431,
+            ],
+            large_p: [
+                1.723_152_83,
+                0.985_784_982_6,
+                -0.014_066_694_98,
+                0.034_815_967_22,
+            ],
+        },
+        // arch "ct".
+        PpRegression::Trend => PpMackinnonTables {
+            critical_coefficients: [
+                [-3.958_51, -9.149_92, -23.306_56, -194.987_45],
+                [-3.410_43, -4.413_28, -7.991_16, -56.543],
+                [-3.127_04, -2.596_59, -3.400_84, -28.096_64],
+            ],
+            star: -1.927_56,
+            small_p: [
+                3.505_829_042,
+                1.832_153_392,
+                0.117_654_050_5,
+                0.006_822_842_442,
+            ],
+            large_p: [
+                2.659_007_943,
+                1.008_840_017,
+                -0.052_850_775_57,
+                0.021_715_173_28,
+            ],
+        },
+    }
+}
+
+/// `MacKinnon` approximate p-value for a Phillips-Perron Z-tau
+/// statistic, mirroring arch `_mackinnonp(..., dist_type="adf-t")`:
+/// the piecewise polynomial split at `star`, then the standard normal
+/// CDF. Infinite statistics short-circuit to the 0/1 bounds (arch
+/// special-cases them because the bounds are infinite).
+pub(crate) fn pp_mackinnon_p_value(statistic: f64, regression: PpRegression) -> f64 {
+    if statistic == f64::INFINITY {
+        return 1.0;
+    }
+    if statistic == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    if statistic.is_nan() {
+        return f64::NAN;
+    }
+    let tables = pp_mackinnon_tables(regression);
+    let argument = if statistic <= tables.star {
+        let [c0, c1, c2, c3] = tables.small_p;
+        ((c3 * statistic + c2) * statistic + c1) * statistic + c0
+    } else {
+        let [c0, c1, c2, c3] = tables.large_p;
+        ((c3 * statistic + c2) * statistic + c1) * statistic + c0
+    };
+    normal_cdf(argument)
+}
+
+/// `MacKinnon` finite-sample PP critical values at 1%, 5%, 10%
+/// (`mackinnoncrit(..., dist_type="adf-t")` at the PP regression
+/// sample size `nobs = n - 1`), returned in arch's order.
+pub(crate) fn pp_mackinnon_critical_values(
+    observations: usize,
+    regression: PpRegression,
+) -> Result<[f64; 3], SeriesError> {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "regression sample size is far below 2^53"
+    )]
+    let inverse = 1.0 / observations as f64;
+    let tables = pp_mackinnon_tables(regression);
+    let mut values = [0.0_f64; 3];
+    for (slot, coefficients) in values.iter_mut().zip(&tables.critical_coefficients) {
+        let [c0, c1, c2, c3] = *coefficients;
+        *slot = finite_checked(((c3 * inverse + c2) * inverse + c1) * inverse + c0)?;
+    }
+    Ok(values)
+}
+
+/// The 2.5% PP critical value: arch publishes only 1/5/10% critical-value
+/// surfaces, so this is the exact crossing of arch's adf-t p-value
+/// surface at probability 0.025, found by bisection between the 1% and
+/// 5% critical values (where the surface is monotone and the target is
+/// bracketed). It satisfies `p_value(critical_2p5pct) = 0.025` to
+/// machine precision, which is the defining property of a critical
+/// value; the golden fixture generator computes it with the same
+/// bisection over arch's own surface.
+#[allow(
+    clippy::float_cmp,
+    reason = "exact equality here is the bisection's fixed-point termination test on the interval endpoints, not a value comparison"
+)]
+pub(crate) fn pp_mackinnon_critical_2p5(
+    observations: usize,
+    regression: PpRegression,
+) -> Result<f64, SeriesError> {
+    let [critical_1, critical_5, _] = pp_mackinnon_critical_values(observations, regression)?;
+    let (mut low, mut high) = (critical_1, critical_5);
+    if !low.is_finite() || !high.is_finite() || low >= high {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    for _ in 0..200 {
+        let middle = f64::midpoint(low, high);
+        if middle == low || middle == high {
+            break;
+        }
+        let p_value = pp_mackinnon_p_value(middle, regression);
+        if !p_value.is_finite() {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        if p_value > 0.025 {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    finite_checked(f64::midpoint(low, high))
 }

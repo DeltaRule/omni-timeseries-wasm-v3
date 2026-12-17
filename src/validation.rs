@@ -399,6 +399,65 @@ pub(crate) fn parse_kpss_lags_mode(mode: &str) -> Result<KpssLagsMode, SeriesErr
     }
 }
 
+/// Phillips-Perron deterministic-regressor specification (`&str` at
+/// the boundary, arch `PhillipsPerron(trend=...)` spellings restricted
+/// to the two this contract ships).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PpRegression {
+    /// `"c"`: constant only (arch's default).
+    Constant,
+    /// `"ct"`: constant and linear trend.
+    Trend,
+}
+
+impl PpRegression {
+    /// Number of deterministic columns appended after the lagged level
+    /// in the PP test regression (`k = 1 + this`).
+    pub(crate) const fn deterministic_count(self) -> usize {
+        match self {
+            Self::Constant => 1,
+            Self::Trend => 2,
+        }
+    }
+}
+
+/// Parse the Phillips-Perron regression argument (trimmed,
+/// case-sensitive). arch also accepts `"n"`; this contract ships only
+/// the two `MacKinnon` surfaces documented below.
+pub(crate) fn parse_pp_regression(regression: &str) -> Result<PpRegression, SeriesError> {
+    match regression.trim() {
+        "c" => Ok(PpRegression::Constant),
+        "ct" => Ok(PpRegression::Trend),
+        other => Err(SeriesError::UnknownPpRegression(other.to_owned())),
+    }
+}
+
+/// Phillips-Perron Newey-West truncation-lag selection (`&str` at the
+/// boundary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PpLagsMode {
+    /// `""` / `"auto"`: Andrews (1991)/Newey-West (1994) data-dependent
+    /// bandwidth on the PP regression residuals (the arch
+    /// `auto_bandwidth` Bartlett plug-in), truncated to an integer lag.
+    Auto,
+    /// `"legacy"`: the sample-size-only Schwert (1989) rule
+    /// `ceil(12 * (n / 100)^(1/4))` (arch's PP default).
+    Legacy,
+    /// `"explicit"`: the caller's `lags` value verbatim.
+    Explicit,
+}
+
+/// Parse the Phillips-Perron lags-mode argument (trimmed,
+/// case-sensitive).
+pub(crate) fn parse_pp_lags_mode(mode: &str) -> Result<PpLagsMode, SeriesError> {
+    match mode.trim() {
+        "" | "auto" => Ok(PpLagsMode::Auto),
+        "legacy" => Ok(PpLagsMode::Legacy),
+        "explicit" => Ok(PpLagsMode::Explicit),
+        other => Err(SeriesError::UnknownPpLagsMode(other.to_owned())),
+    }
+}
+
 /// Seasonal trend extrapolation (`&str` at the boundary, statsmodels
 /// `seasonal_decompose(extrapolate_trend=...)` values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -603,6 +603,104 @@
       }
     },
     {
+      "id": "pp_constant_auto",
+      "operation": "pp",
+      "regression": "c",
+      "lags_mode": "auto",
+      "expected": {
+        "statistic": -4.764410819746757,
+        "alpha_statistic": -21.968838433188,
+        "p_value": 5.7754667536485625e-05,
+        "lags": 2,
+        "critical_10pct": -2.6423398750939144,
+        "critical_5pct": -3.005189107813674,
+        "critical_2p5pct": -3.1221157262782366,
+        "critical_1pct": -3.769806466003005
+      }
+    },
+    {
+      "id": "pp_constant_legacy",
+      "operation": "pp",
+      "regression": "c",
+      "lags_mode": "legacy",
+      "expected": {
+        "statistic": -4.990939747813428,
+        "alpha_statistic": -18.332069362043,
+        "p_value": 1.9818205066485906e-05,
+        "lags": 9,
+        "critical_10pct": -2.6423398750939144,
+        "critical_5pct": -3.005189107813674,
+        "critical_2p5pct": -3.1221157262782366,
+        "critical_1pct": -3.769806466003005
+      }
+    },
+    {
+      "id": "pp_constant_explicit",
+      "operation": "pp",
+      "regression": "c",
+      "lags_mode": "explicit",
+      "lags": 3,
+      "expected": {
+        "statistic": -4.8749558471679535,
+        "alpha_statistic": -19.48317900336377,
+        "p_value": 3.451921632081598e-05,
+        "lags": 3,
+        "critical_10pct": -2.6423398750939144,
+        "critical_5pct": -3.005189107813674,
+        "critical_2p5pct": -3.1221157262782366,
+        "critical_1pct": -3.769806466003005
+      }
+    },
+    {
+      "id": "pp_trend_auto",
+      "operation": "pp",
+      "regression": "ct",
+      "lags_mode": "auto",
+      "expected": {
+        "statistic": -4.6458601465982445,
+        "alpha_statistic": -22.138438550684835,
+        "p_value": 0.0008140585068870384,
+        "lags": 2,
+        "critical_10pct": -3.2547320247933884,
+        "critical_5pct": -3.632854496619083,
+        "critical_2p5pct": -3.6613241165190473,
+        "critical_1pct": -4.440881623779114
+      }
+    },
+    {
+      "id": "pp_trend_legacy",
+      "operation": "pp",
+      "regression": "ct",
+      "lags_mode": "legacy",
+      "expected": {
+        "statistic": -4.815177227585755,
+        "alpha_statistic": -18.63286409150938,
+        "p_value": 0.00040387197745406786,
+        "lags": 9,
+        "critical_10pct": -3.2547320247933884,
+        "critical_5pct": -3.632854496619083,
+        "critical_2p5pct": -3.6613241165190473,
+        "critical_1pct": -4.440881623779114
+      }
+    },
+    {
+      "id": "pp_trend_explicit",
+      "operation": "pp",
+      "regression": "ct",
+      "lags_mode": "explicit",
+      "lags": 3,
+      "expected": {
+        "statistic": -4.7278297836796765,
+        "alpha_statistic": -19.707370699027415,
+        "p_value": 0.0005822026141677423,
+        "lags": 3,
+        "critical_10pct": -3.2547320247933884,
+        "critical_5pct": -3.632854496619083,
+        "critical_2p5pct": -3.6613241165190473,
+        "critical_1pct": -4.440881623779114
+      }
+    },
+    {
       "id": "seasonal_decompose_additive",
       "operation": "seasonal_decompose",
       "period": 4,

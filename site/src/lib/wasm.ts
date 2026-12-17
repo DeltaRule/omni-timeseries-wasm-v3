@@ -91,6 +91,13 @@ export interface TimeSeriesWasm {
     nlagsMode: string,
     nlags: number,
   ): Float64Array;
+  phillips_perron_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    regression: string,
+    lagsMode: string,
+    lags: number,
+  ): Float64Array;
   granger_causality_series(
     timestampsMs: Timestamps,
     y: Values,

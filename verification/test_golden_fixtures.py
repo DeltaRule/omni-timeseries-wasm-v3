@@ -40,6 +40,9 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import pytest
+from arch.unitroot import PhillipsPerron
+from arch.unitroot.unitroot import auto_bandwidth
+from arch.unitroot.unitroot import mackinnonp as arch_mackinnonp
 from scipy import stats as scipy_stats
 from scipy.fft import rfft as scipy_rfft
 from scipy.interpolate import CubicSpline, interp1d
@@ -96,6 +99,7 @@ REQUIRED_OPERATIONS = {
     "pacf",
     "adf",
     "kpss",
+    "pp",
     "seasonal_decompose",
     "lag_features",
     "rolling_features",
@@ -1417,6 +1421,59 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             float(kpss_result.critical_values["1%"]),
             expected["critical_1pct"],
             context,
+        )
+    elif operation == "pp":
+        expected = case["expected"]
+        regression = case["regression"]
+        mode = case.get("lags_mode", "")
+        n = len(values)
+        centred = values - values.mean()
+        nobs = n - 1
+        pp_columns = [centred[:-1], np.ones(nobs)]
+        if regression == "ct":
+            pp_columns.append(np.arange(1, nobs + 1, dtype=float))
+        design = np.column_stack(pp_columns)
+        beta, *_ = np.linalg.lstsq(design, centred[1:], rcond=None)
+        residuals = centred[1:] - design @ beta
+        if mode in ("", "auto"):
+            resolved = int(min(float(auto_bandwidth(residuals, kernel="ba")), n - 1))
+        elif mode == "legacy":
+            resolved = min(int(np.ceil(12 * (n / 100) ** 0.25)), n - 1)
+        else:
+            resolved = int(case["lags"])
+        tau = PhillipsPerron(values, lags=resolved, trend=regression)
+        rho = PhillipsPerron(values, lags=resolved, trend=regression, test_type="rho")
+        assert tau.lags == expected["lags"], context
+        assert_close(float(tau.stat), expected["statistic"], context)
+        assert_close(float(rho.stat), expected["alpha_statistic"], context)
+        assert_close(float(tau.pvalue), expected["p_value"], context)
+        for key, label in (
+            ("10%", "critical_10pct"),
+            ("5%", "critical_5pct"),
+            ("1%", "critical_1pct"),
+        ):
+            assert_close(
+                float(tau.critical_values[key]), expected[label], f"{context} {label}"
+            )
+        low, high = float(tau.critical_values["1%"]), float(tau.critical_values["5%"])
+        for _ in range(200):
+            middle = (low + high) / 2
+            if middle == low or middle == high:
+                break
+            if (
+                arch_mackinnonp(
+                    middle,
+                    regression=regression,
+                    num_unit_roots=1,
+                    dist_type="adf-t",
+                )
+                > 0.025
+            ):
+                high = middle
+            else:
+                low = middle
+        assert_close(
+            (low + high) / 2, expected["critical_2p5pct"], f"{context} critical_2p5pct"
         )
     elif operation == "granger":
         # Both columns are recorded in the case (the candidate cause and
@@ -3294,6 +3351,7 @@ def test_this_test_file_imports_only_the_pinned_stack_and_stdlib():
         "scipy",
         "sklearn",
         "statsmodels",
+        "arch",
     }
     assert imported <= allowed, imported - allowed
 

@@ -459,6 +459,15 @@
     },
     {
       "error_cases": 0,
+      "export": "phillips_perron_series",
+      "float_comparisons": 168,
+      "max_abs_error": 3.646505319920834e-11,
+      "max_rel_error": 7.184853595397698e-12,
+      "operation": "pp",
+      "success_cases": 24
+    },
+    {
+      "error_cases": 0,
       "export": "resample_onto_inferred_grid_series",
       "float_comparisons": 16,
       "max_abs_error": 0.0,
