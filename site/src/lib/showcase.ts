@@ -229,17 +229,27 @@ export function optionalNumberParam(
   return numberParam(ctx, key);
 }
 
+/** Largest value a WASM `u32` argument can carry. */
+export const MAX_U32 = 0xffff_ffff;
+
 /**
- * Read a numeric input that must be an integer >= `min`: observation
- * counts index result arrays and cross the WASM boundary as `u32`, so a
- * fraction would be silently truncated there while the JS-side matrix
- * slicing kept splitting rows.
+ * Read a numeric input that must be an integer in `[min, max]`:
+ * observation counts index result arrays and cross the WASM boundary as
+ * `u32`, so a fraction would be silently truncated there while the
+ * JS-side matrix slicing kept splitting rows, and a value beyond the
+ * `u32` range wraps modulo 2^32 (4294967296 becomes 0, -1 becomes
+ * 4294967295) instead of being rejected by the boundary.
  */
-function integerParam(ctx: ShowcaseContext, key: string, min = 0): number {
+function integerParam(
+  ctx: ShowcaseContext,
+  key: string,
+  min = 0,
+  max = MAX_U32,
+): number {
   const value = numberParam(ctx, key);
-  if (!Number.isInteger(value) || value < min) {
+  if (!Number.isInteger(value) || value < min || value > max) {
     throw new Error(
-      `parameter "${key}" must be an integer >= ${min} (got ${value})`,
+      `parameter "${key}" must be an integer in [${min}, ${max}] (got ${value})`,
     );
   }
   return value;
@@ -493,9 +503,13 @@ function twoSeries(ctx: ShowcaseContext): {
 function effectivePeriod(ctx: ShowcaseContext): number {
   const override = optionalNumberParam(ctx, "period");
   if (override !== null) {
-    if (!Number.isInteger(override) || override < 0) {
+    if (
+      !Number.isInteger(override) ||
+      override < 0 ||
+      override > MAX_U32
+    ) {
       throw new Error(
-        `parameter "period" must be a non-negative integer (got ${override})`,
+        `parameter "period" must be an integer in [0, ${MAX_U32}] (got ${override})`,
       );
     }
     if (override > 0) {
@@ -541,9 +555,9 @@ function parseOffsets(text: string): number[] {
       continue;
     }
     const value = Number(trimmed);
-    if (!Number.isInteger(value) || value < 1) {
+    if (!Number.isInteger(value) || value < 1 || value > MAX_U32) {
       throw new Error(
-        `offsets must be positive integers (got ${JSON.stringify(trimmed)})`,
+        `offsets must be integers in [1, ${MAX_U32}] (got ${JSON.stringify(trimmed)})`,
       );
     }
     if (!offsets.includes(value)) {
@@ -623,9 +637,9 @@ function countWindowArgs(ctx: ShowcaseContext): {
   const kind = textParam(ctx, "kind");
   const window = numberParam(ctx, "window");
   const minPeriods = numberParam(ctx, "minPeriods");
-  if (!Number.isInteger(window) || window < 1 || window > 0xffff_ffff) {
+  if (!Number.isInteger(window) || window < 1 || window > MAX_U32) {
     throw new Error(
-      `parameter "window" must be an integer in [1, 4294967295] (got ${window})`,
+      `parameter "window" must be an integer in [1, ${MAX_U32}] (got ${window})`,
     );
   }
   if (
@@ -684,9 +698,9 @@ function parsePeriodCandidates(text: string): number[] {
       continue;
     }
     const value = Number(trimmed);
-    if (!Number.isInteger(value) || value < 2) {
+    if (!Number.isInteger(value) || value < 2 || value > MAX_U32) {
       throw new Error(
-        `period candidates must be integers >= 2 (got ${JSON.stringify(trimmed)})`,
+        `period candidates must be integers in [2, ${MAX_U32}] (got ${JSON.stringify(trimmed)})`,
       );
     }
     if (!candidates.includes(value)) {
@@ -725,9 +739,13 @@ function forecastSlice(ctx: ShowcaseContext, horizon = 12): {
   const n = ctx.values.length;
   const trainCount = Math.max(1, Math.floor(n * fraction));
   const resolvedHorizon = optionalNumberParam(ctx, "horizon") ?? horizon;
-  if (!Number.isInteger(resolvedHorizon) || resolvedHorizon < 1) {
+  if (
+    !Number.isInteger(resolvedHorizon) ||
+    resolvedHorizon < 1 ||
+    resolvedHorizon > MAX_U32
+  ) {
     throw new Error(
-      `parameter "horizon" must be a positive integer (got ${resolvedHorizon})`,
+      `parameter "horizon" must be an integer in [1, ${MAX_U32}] (got ${resolvedHorizon})`,
     );
   }
   return {

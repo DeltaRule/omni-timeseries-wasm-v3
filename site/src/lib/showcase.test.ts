@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { bucketStartTimestamps, type CleanSeries } from "./pipeline";
 import { formatDateMs } from "./format";
 import {
+  MAX_U32,
   SHOWCASE,
   makeShowcaseContext,
   runShowcase,
@@ -1107,6 +1108,47 @@ describe("showcase inputs and timing", () => {
       expect(result?.status, name).toBe("error");
       expect(result?.summary, name).toContain("must be an integer");
     }
+  });
+
+  it("rejects observation counts above the u32 boundary instead of wrapping them", () => {
+    // wasm-bindgen converts a JS number to u32 modulo 2^32: 4294967296
+    // becomes 0 (a typed ddof silently computed with 0) and -1 becomes
+    // 4294967295. Every u32 input must reject both, and the exact upper
+    // boundary must still be accepted.
+    const clean = sampleClean(30);
+    expect(MAX_U32).toBe(0xffff_ffff);
+    const cases: [string, Record<string, ShowcaseParamValue>, RegExp][] = [
+      ["descriptive_stats_series", { ddof: MAX_U32 + 1 }, /"ddof".*\[0, 4294967295\]/],
+      ["descriptive_stats_series", { ddof: -1 }, /"ddof".*\[0, 4294967295\]/],
+      ["arima_forecast_series", { p: MAX_U32 + 1 }, /"p".*\[0, 4294967295\]/],
+      ["arima_forecast_series", { maxOrder: MAX_U32 + 1 }, /"maxOrder".*\[0, 4294967295\]/],
+      ["kpss_test_series", { nlags: MAX_U32 + 1 }, /"nlags".*\[0, 4294967295\]/],
+      ["residual_diagnostics_series", { maxLag: MAX_U32 + 1 }, /"maxLag".*\[1, 4294967295\]/],
+      ["residual_diagnostics_series", { modelDf: MAX_U32 + 1 }, /"modelDf".*\[0, 4294967295\]/],
+      ["autocorrelation_series", { maxLag: MAX_U32 + 1 }, /"maxLag".*\[0, 4294967295\]/],
+      ["augmented_dickey_fuller_series", { maxLag: MAX_U32 + 1 }, /"maxLag".*\[0, 4294967295\]/],
+      // period/horizon/period candidates/offsets are u32 too, but are
+      // read through their own helpers rather than integerParam.
+      ["seasonal_decompose_series", { period: MAX_U32 + 1 }, /"period".*\[0, 4294967295\]/],
+      ["simple_exponential_smoothing_forecast_series", { horizon: MAX_U32 + 1 }, /"horizon".*\[1, 4294967295\]/],
+      ["seasonal_naive_forecast_options_series", { periodCandidates: String(MAX_U32 + 1) }, /period candidates.*4294967295/],
+      ["lag_lead_features_series", { lags: String(MAX_U32 + 1) }, /offsets.*4294967295/],
+    ];
+    for (const [name, overrides, pattern] of cases) {
+      const results = runShowcase(
+        makeShowcaseContext(permissiveStub(30), clean),
+        { [name]: overrides },
+      );
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, `${name} ${JSON.stringify(overrides)}`).toBe("error");
+      expect(result?.summary, `${name} ${JSON.stringify(overrides)}`).toMatch(pattern);
+    }
+    // The largest u32 itself is a valid input (the stub accepts it).
+    const boundary = runShowcase(
+      makeShowcaseContext(permissiveStub(30), clean),
+      { descriptive_stats_series: { ddof: MAX_U32 } },
+    ).find((r) => r.name === "descriptive_stats_series");
+    expect(boundary?.status, boundary?.summary).toBe("ok");
   });
 
   it("names the charted count-window selected column from the column list", () => {

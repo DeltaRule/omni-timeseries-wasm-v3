@@ -1118,20 +1118,30 @@ function adfDeterministicCount(regression: string): number {
  * Largest valid ADF lag for `n` samples under `regression` (the full
  * WASM/statsmodels domain, no preferred-lag cap).
  *
- * The WASM/statsmodels domain is
- * `lag <= floor(n/2) - ntrend - 1` (`ntrend` deterministic columns,
- * see `adfDeterministicCount`), and the regression itself additionally
- * needs observations (`n - lag - 1`) to exceed parameters
- * (`lag + 1 + ntrend`) — the same bound. When even lag 0 is outside
- * the domain this throws a clear message the caller's error section
- * can show instead of passing a doomed parameter.
+ * Two constraints bound the lag:
+ * - the statsmodels/WASM domain `lag <= floor(n/2) - ntrend - 1`
+ *   (`ntrend` deterministic columns, see `adfDeterministicCount`);
+ * - the regression itself needs observations (`n - lag - 1`) to
+ *   *exceed* parameters (`lag + 1 + ntrend`), i.e.
+ *   `lag <= floor((n - ntrend - 3) / 2)`.
+ *
+ * They are not the same bound: with `ntrend == 0` and even `n` the
+ * observation requirement is one lag tighter (at n=4, regression "n",
+ * the domain allows lag 1 but it leaves observations == parameters,
+ * which the export rejects with [INSUFFICIENT_OBSERVATIONS]; lag 0
+ * succeeds). When even lag 0 is outside the domain this throws a clear
+ * message the caller's error section can show instead of passing a
+ * doomed parameter.
  */
 export function adfMaxLagForLength(n: number, regression = "c"): number {
   const ntrend = adfDeterministicCount(regression);
-  const maxAllowed = Math.floor(n / 2) - ntrend - 1;
+  const domainBound = Math.floor(n / 2) - ntrend - 1;
+  const observationBound = Math.floor((n - ntrend - 3) / 2);
+  const maxAllowed = Math.min(domainBound, observationBound);
   if (maxAllowed < 0) {
+    const minSamples = Math.max(2 * (ntrend + 1), ntrend + 3);
     throw new Error(
-      `ADF (regression "${regression}") needs at least ${2 * (ntrend + 1)} samples ` +
+      `ADF (regression "${regression}") needs at least ${minSamples} samples ` +
         `(even lag 0 is outside the valid lag domain for n=${n})`,
     );
   }

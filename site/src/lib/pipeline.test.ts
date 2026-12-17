@@ -557,14 +557,16 @@ describe("small-dataset parameter helpers", () => {
     }
     // The deterministic columns of the regression shrink the domain:
     // ct at n=8 allows lag 1 (not the "c" cap 2), ctt allows 0, and
-    // "n" (no deterministic terms) allows one more than "c".
+    // "n" (no deterministic terms) allows one more than "c": 2, not 3,
+    // because lag 3 would leave observations == parameters (see the
+    // observation-requirement test below).
     expect(adfLagForLength(8, "ct")).toBe(1);
     expect(adfLagForLength(8, "ctt")).toBe(0);
-    expect(adfLagForLength(8, "n")).toBe(3);
+    expect(adfLagForLength(8, "n")).toBe(2);
     expect(adfLagForLength(468, "ct")).toBe(4);
     expect(() => adfLagForLength(5, "ct")).toThrow(/at least 6 samples/);
     expect(() => adfLagForLength(7, "ctt")).toThrow(/at least 8 samples/);
-    expect(() => adfLagForLength(1, "n")).toThrow(/at least 2 samples/);
+    expect(() => adfLagForLength(1, "n")).toThrow(/at least 3 samples/);
     // The preferred-lag cap applies only to the default helper; the full
     // domain stays available so explicit user lags are not capped at 4.
     expect(adfMaxLagForLength(8)).toBe(2);
@@ -572,6 +574,22 @@ describe("small-dataset parameter helpers", () => {
     expect(adfMaxLagForLength(468)).toBe(232);
     expect(adfMaxLagForLength(468, "ct")).toBe(231);
     expect(() => adfMaxLagForLength(3)).toThrow(/at least 4 samples/);
+  });
+
+  it("adfMaxLagForLength also respects the regression's observation requirement", () => {
+    // Regression: the statsmodels n/2 domain and the observation
+    // requirement (n - lag - 1 > lag + 1 + ntrend) coincide for ntrend > 0
+    // but not for regression "n" on even n. At n=4 the domain allowed lag 1,
+    // which leaves observations == parameters (2 == 2) and the real export
+    // throws [INSUFFICIENT_OBSERVATIONS]; lag 0 is valid.
+    expect(adfMaxLagForLength(4, "n")).toBe(0);
+    expect(adfLagForLength(4, "n")).toBe(0);
+    // Odd n keeps the domain bound: n=5, lag 1 leaves 3 observations
+    // against 2 parameters.
+    expect(adfMaxLagForLength(5, "n")).toBe(1);
+    // The other regressions are unchanged at these sizes.
+    expect(adfMaxLagForLength(4)).toBe(0);
+    expect(adfMaxLagForLength(8, "ct")).toBe(1);
   });
 
   it("featureMaxLagForLength leaves a valid number of target rows", () => {
@@ -1038,6 +1056,45 @@ describe("small-dataset parameter helpers", () => {
     // 0 keeps the preferred default rather than the domain maximum.
     expect(runAdfTest(wasm, timestamps, values, { maxLag: 0 }).lag).toBe(4);
     expect(seen[2]).toBe(4);
+  });
+
+  it("runAdfTest never requests a lag whose regression has too few observations", () => {
+    // Regression (real domain): at n=4 with regression "n" the statsmodels
+    // n/2 domain allows lag 1, but lag 1 leaves observations == parameters
+    // (2 == 2) and the export throws [INSUFFICIENT_OBSERVATIONS] while lag 0
+    // succeeds. The stub enforces the export's own observation rule, so this
+    // fails if the requested lag exceeds the real domain again.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const seen: number[] = [];
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      values: readonly number[],
+      lag: number,
+      regression: string,
+    ) => {
+      seen.push(lag);
+      const ntrend =
+        regression === "ct" ? 2 : regression === "ctt" ? 3 : regression === "n" ? 0 : 1;
+      if (values.length - lag - 1 <= lag + 1 + ntrend) {
+        throw new Error("[INSUFFICIENT_OBSERVATIONS] not enough rows");
+      }
+      return Float64Array.from([0, 0.5, -3, -2, -1, lag]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 4 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7]);
+    const outcome = runAdfTest(wasm, timestamps, values, { regression: "n" });
+    expect(outcome.lag).toBe(0);
+    expect(seen).toEqual([0]);
+    // An explicit request above the real domain is capped to it.
+    const explicit = runAdfTest(wasm, timestamps, values, {
+      regression: "n",
+      maxLag: 1,
+    });
+    expect(explicit.lag).toBe(0);
+    expect(seen).toEqual([0, 0]);
   });
 
   it("runAnalysisBundle labels the ADF lag actually used after fallback", () => {

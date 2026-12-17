@@ -876,6 +876,22 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     }
   }, 120_000);
 
+  it("ADF regression 'n' on even n never requests a lag with too few observations (real WASM)", () => {
+    // At n=4 the statsmodels n/2 domain allows lag 1, but lag 1 leaves
+    // observations == parameters (2 == 2), so the real export throws
+    // [INSUFFICIENT_OBSERVATIONS] while lag 0 succeeds. The lag cap must
+    // include the regression's observation requirement, not just n/2.
+    const timestamps = BigInt64Array.from([
+      0n, 86_400_000n, 172_800_000n, 259_200_000n,
+    ]);
+    const values = Float64Array.from([3, 5, 4, 7]);
+    const outcome = runAdfTest(wasm, timestamps, values, {
+      regression: "n",
+      maxLag: 99,
+    });
+    expect(outcome.lag).toBe(0);
+  }, 120_000);
+
   it("ARIMA with alpha > 0 reports the metrics after the interval blocks (real WASM)", () => {
     const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
     const clean = cleanSeries(
