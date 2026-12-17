@@ -86,6 +86,7 @@ masking any material drift; case/comparison counts are exact.
 | `forecast_ses` | `simple_exponential_smoothing_forecast_series` | 2 | 0 | 54 | 4.023314e-7 | 1.079529e-8 |
 | `forecast_ses_options` | `simple_exponential_smoothing_forecast_options_series` | 3 | 0 | 81 | 8.996748e-3 | 5.315786e-3 |
 | `forecast_theta` | `theta_forecast_series` | 4 | 4 | 108 | 3.284456e-3 | 7.924567e-5 |
+| `granger` | `granger_causality_series` | 4 | 0 | 126 | 9.322321e-12 | 6.259861e-12 |
 | `has_regular_grid` | `has_regular_grid_series` | 5 | 0 | 0 | 0 | n/a |
 | `impute_series` | `impute_series` | 20 | 12 | 4720 | 0 | 0 |
 | `infer_frequency` | `infer_frequency_series` | 4 | 1 | 0 | 0 | n/a |

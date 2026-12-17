@@ -379,6 +379,14 @@ pub(crate) enum SeriesError {
         window: u32,
         period: u32,
     },
+    /// The Granger target and candidate cause series had different
+    /// lengths (`granger_causality_series`).
+    GrangerLengthMismatch { y: usize, x: usize },
+    /// The Granger `max_lag` was zero or left no residual degrees of
+    /// freedom: the joint regression at the largest lag has
+    /// `n - 3 * max_lag - 1 <= 0` (statsmodels' rule is
+    /// `n > 3 * maxlag + 1`).
+    InvalidGrangerLag { max_lag: u32, observations: usize },
 }
 
 impl fmt::Display for SeriesError {
@@ -990,6 +998,20 @@ impl fmt::Display for SeriesError {
                  windows must be odd integers >= 3, and trend/low_pass must \
                  be greater than the period"
             ),
+            Self::GrangerLengthMismatch { y, x } => write!(
+                f,
+                "length mismatch: {y} target (y) values for {x} candidate (x) \
+                 values; both series must share the timestamp axis length"
+            ),
+            Self::InvalidGrangerLag {
+                max_lag,
+                observations,
+            } => write!(
+                f,
+                "invalid Granger max_lag {max_lag} for {observations} \
+                 observations: max_lag must be at least 1 and leave positive \
+                 residual degrees of freedom (n > 3 * max_lag + 1)"
+            ),
         }
     }
 }
@@ -1119,6 +1141,8 @@ impl SeriesError {
             Self::InvalidModelDf { .. } => "INVALID_MODEL_DF",
             Self::InvalidFutureExogShape { .. } => "INVALID_FUTURE_EXOG_SHAPE",
             Self::InvalidStlWindow { .. } => "INVALID_STL_WINDOW",
+            Self::GrangerLengthMismatch { .. } => "GRANGER_LENGTH_MISMATCH",
+            Self::InvalidGrangerLag { .. } => "INVALID_GRANGER_LAG",
         }
     }
 

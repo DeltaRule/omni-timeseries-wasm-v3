@@ -468,7 +468,11 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `trend_start_index`), `stl` (with `period` and the optional
   `seasonal`/`trend`/`low_pass`/`robust`/`inner_iter`/`outer_iter`
   overrides, absent = the documented zero sentinels; expected object
-  `seasonal`/`trend`/`resid`, each full length), `lag_features`
+  `seasonal`/`trend`/`resid`, each full length), `granger` (with
+  `max_lag` and the explicitly recorded bivariate columns
+  `y_values`/`x_values`; expected flat lag-major
+  `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f,
+  params_f_p]` per lag), `lag_features`
   (with `max_lag`; expected flat
   past-only matrix), `rolling_features` (with `window_ms`; expected
   flat `n × 7` rows), `differenced` (with `lag`), `dominant_fft`
@@ -594,7 +598,10 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   autolag cases (the MacKinnon surfaces are library-defined
   reference data), an independent NumPy least-squares design for
   the ADF `exog` cases (statsmodels 0.15 has no exog mode), and
-  statsmodels `kpss` for the KPSS cases.
+  statsmodels `kpss` for the KPSS cases, and statsmodels
+  `grangercausalitytests` (column pair `[y, x]`, `addconst=True`)
+  for the bivariate Granger cases pairing the AirPassengers and CO2
+  fixtures.
 - Generator (features): explicit NumPy loops for the past-only lag
   matrix, rolling feature rows (direct centred slope/autocorrelation
   formulas) and lagged differences; `numpy.fft.rfft` raw power for
@@ -611,7 +618,7 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   `adfuller` (explicit and §10.9 autolag cases, with the flat
   boundary's `maxlag=0` mapped back to statsmodels' inferred-cap
   `maxlag=None`; `exog` cases via an independent NumPy design),
-  `kpss`, and `seasonal_decompose` under the §10.9
+  `kpss`, `grangercausalitytests`, and `seasonal_decompose` under the §10.9
   `two_sided`/`extrapolate_trend` options and its own
   DatetimeIndex period inference for the `period=0` cases (whose
   NaN trend/resid edges are sliced to the contract's valid indices

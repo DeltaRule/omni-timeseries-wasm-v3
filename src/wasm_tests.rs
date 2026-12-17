@@ -414,6 +414,27 @@ fn analytics_exports_end_to_end() {
     .unwrap_or_else(|err| panic!("stl robust failed: {err:?}"));
     assert_eq!(stl_robust.len(), 3 * 16);
     assert!(stl_robust.iter().all(|v| v.is_finite()));
+    // Granger causality: flat per-lag blocks of
+    // [lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p,
+    // params_f, params_f_p] (statsmodels grangercausalitytests).
+    let granger_y: Vec<f64> = (0..24)
+        .map(|t| ((t * 7) % 11) as f64 + 0.1 * t as f64)
+        .collect();
+    let granger_x: Vec<f64> = (0..24)
+        .map(|t| ((t * 5) % 9) as f64 - 0.05 * t as f64)
+        .collect();
+    let granger_timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let granger = granger_causality_series(&granger_timestamps, &granger_y, &granger_x, 2)
+        .unwrap_or_else(|err| panic!("granger failed: {err:?}"));
+    assert_eq!(granger.len(), 2 * 9);
+    assert_eq!(granger[0], 1.0);
+    assert_eq!(granger[9], 2.0);
+    assert!(granger.iter().all(|v| v.is_finite()));
+    for block in granger.as_chunks::<9>().0 {
+        for p_value in [block[2], block[4], block[6], block[8]] {
+            assert!((0.0..=1.0).contains(&p_value), "p-value {p_value}");
+        }
+    }
 }
 
 #[wasm_bindgen_test]
@@ -433,6 +454,12 @@ fn analytics_errors_are_returned_not_panics() {
             .unwrap_err(),
         seasonal_decompose_series(&timestamps, &values, 2, "geometric", true, "0", "UTC")
             .unwrap_err(),
+        // Granger: length mismatch, zero/oversized lag, constant inputs.
+        granger_causality_series(&timestamps, &values, &values[..9], 1).unwrap_err(),
+        granger_causality_series(&timestamps, &values, &values, 0).unwrap_err(),
+        granger_causality_series(&timestamps, &values, &values, 4).unwrap_err(),
+        granger_causality_series(&timestamps, &constant, &values, 1).unwrap_err(),
+        granger_causality_series(&timestamps, &values, &constant, 1).unwrap_err(),
         // STL: too-short series, invalid period and window domains.
         stl_decompose_series(&timestamps, &values, 6, 0, 0, 0, false, 0, 0).unwrap_err(),
         stl_decompose_series(&timestamps, &values, 1, 0, 0, 0, false, 0, 0).unwrap_err(),

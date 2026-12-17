@@ -399,6 +399,7 @@ the budget still caps the path that replaces it:
 | `stl_decompose_series` (§10.9) | `(outer_iter + 1) * inner_iter * ((n + 2 * period) * (seasonal + 3) + n * (trend + low_pass))` LOESS/moving-average visits | 400,000,000 (`MAX_STL_VISITS`) |
 | `augmented_dickey_fuller_series` (QR, explicit mode) | `observations * parameters^2` | 40,000,000 (`MAX_QR_WORK`), plus the 1,000,000-entry design cap; autolag mode (§10.9) instead charges `sum over search candidates of rows_search * parameters_L^2` plus the largest final-fit product, capping the largest candidate/final design at the same entry cap |
 | `kpss_test_series` (§10.9) | automatic-lag scan `sum_{i=1..covlags} (n-i)` plus sigma-estimator visits `sum_{i=1..L} (n-i)`, each scan charged separately before its loop | 40,000,000 per scan (`MAX_KPSS_PAIR_VISITS`) |
+| `granger_causality_series` (§10.9) | Householder-QR work `sum_{L=1..max_lag} (n-L) * ((2L+1)^2 + (L+1)^2)` over the joint and restricted designs of every lag | 40,000,000 (`MAX_QR_WORK`), plus 1,000,000 entries on the largest joint design (`MAX_DESIGN_ENTRIES`); both checked before any design is allocated |
 | `ar_forecast_series` (QR + prediction) | `observations * parameters^2 + (observations + horizon) * order` | 40,000,000 (`MAX_QR_WORK`), plus design-entry and forecast-point caps |
 | `feature_selection_series` with `"mutual_info"` | `n_features * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | `multi_series_feature_selection_series` with `"mutual_info"` (§10.10) | `(n_series - 1) * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`, shared; the error names the multi-entry export) |
@@ -465,6 +466,7 @@ bench service (owner non-goal) and the audit is never a hook.
 | `partial_autocorrelation_series` | `(timestamps_ms, values, max_lag, method, alpha) => Float64Array` | lags `0..=max_lag` in observations; lag 0 = 1; with `alpha > 0`, flat `[pacf, lower, upper]` (§10.8) |
 | `augmented_dickey_fuller_series` | `(timestamps_ms, values, max_lag, regression, autolag, exog, n_exog) => Float64Array` | `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct, used_lag]` (explicit-mode defaults `autolag=""`, `exog=[]`, `n_exog=0`; §10.9) |
 | `kpss_test_series` | `(timestamps_ms, values, regression, nlags_mode, nlags) => Float64Array` | `[statistic, p_value, lags, critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]` (§10.9) |
+| `granger_causality_series` | `(timestamps_ms, y, x, max_lag) => Float64Array` | flat lag-major `9 * max_lag`: per lag `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f, params_f_p]` (§10.9) |
 | `seasonal_decompose_series` | `(timestamps_ms, values, period, model, two_sided, extrapolate_trend, zone) => Float64Array` | flat `[seasonal (n), trend (m), resid (m)]`, `m = n - filter_len + 1` without extrapolation, `m = n` with it (defaults `two_sided=true`, `extrapolate_trend="0"`, explicit `period`; §10.9) |
 | `stl_decompose_series` | `(timestamps_ms, values, period, seasonal, trend, low_pass, robust, inner_iter, outer_iter) => Float64Array` | flat `[seasonal (n), trend (n), resid (n)]`, full-length components (zero window/iteration sentinels select the statsmodels defaults; §10.9) |
 | `lag_features_series` | `(timestamps_ms, values, max_lag) => Float64Array` | flat `(n - max_lag) × max_lag` row-major, row `t` aligns to target `x_t` (§10.2) |
@@ -520,7 +522,9 @@ bench service (owner non-goal) and the audit is never a hook.
 The analytics exports (`descriptive_stats_series`,
 `rolling_std_series`, `autocorrelation_series`,
 `partial_autocorrelation_series`, `augmented_dickey_fuller_series`,
-`seasonal_decompose_series`, `stl_decompose_series`) reuse
+`granger_causality_series` (one validated axis plus a second,
+equal-length finite column), `seasonal_decompose_series`,
+`stl_decompose_series`) reuse
 `validate_series` unchanged, then
 apply the following conventions — the descriptive/ACF/PACF options
 statsmodels or SciPy exposes are passed through explicitly with
@@ -1873,6 +1877,54 @@ budgets, then computation). Lags/periods still count observations
   - Work is charged as documented in §9 (`MAX_STL_VISITS`), after
     the period/window domains resolve and before any workspace is
     allocated.
+- **Granger causality** (`granger_causality_series(ts, y, x,
+  max_lag)`, flat lag-major `9 * max_lag`; statsmodels
+  `grangercausalitytests` with `addconst=True` on the column pair
+  `[y, x]`): tests whether past values of the candidate cause `x`
+  add explanatory power for `y` beyond `y`'s own past, the standard
+  leading-indicator screen before feature selection. The null is
+  that `x` does not Granger-cause `y`; small p-values are evidence
+  against it.
+  - `y` and `x` share one validated timestamp axis: `y` is checked by
+    `validate_series` (length `n`), `x` must have the same length
+    (`GrangerLengthMismatch`) and be finite (`NonFiniteValue` at its
+    index). `max_lag >= 1` with `n > 3 * max_lag + 1`
+    (`InvalidGrangerLag`), statsmodels' residual-degrees-of-freedom
+    rule (`x.shape[0] <= 3 * maxlag + 1` raises there); it is
+    checked before any design is built.
+  - For each lag `L = 1..=max_lag` the regression rows are
+    `t = L..n-1` (statsmodels `lagmat2ds(..., trim="both")`): the
+    target is `y_t`; the restricted design is
+    `[y_{t-1}, ..., y_{t-L}, 1]`; the joint design adds
+    `[x_{t-1}, ..., x_{t-L}]`. Both are solved by Householder QR
+    with `n - L` observations and `n - 3L - 1` joint residual
+    degrees of freedom.
+  - With `SSR_r`/`SSR_j` the restricted/joint residual sums of
+    squares, the four statsmodels statistics are
+    `ssr_f = ((SSR_r - SSR_j) / L) / (SSR_j / df_resid)` with
+    `p = F.sf(ssr_f, L, df_resid)`,
+    `ssr_chi2 = (n - L) * (SSR_r - SSR_j) / SSR_j` with
+    `p = chi2.sf(ssr_chi2, L)`,
+    `lr = (n - L) * ln(SSR_r / SSR_j)` with `p = chi2.sf(lr, L)`
+    (the `-2 (llf_r - llf_j)` likelihood ratio; the common
+    `-n/2 (ln(2pi) + 1)` terms cancel),
+    and `params_f`, the Wald F of the `L` zero restrictions on the
+    candidate-lag coefficients, which is algebraically the same
+    nested-restriction F and is reported separately exactly as
+    statsmodels does.
+  - Flat layout, lag-major, nine values per lag:
+    `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p,
+    params_f, params_f_p]` for `L = 1..=max_lag` in order (the
+    statsmodels key order `ssr_ftest`, `ssr_chi2test`, `lrtest`,
+    `params_ftest`).
+  - Degenerate inputs error instead of returning NaN: a constant `y`
+    or `x` is `ZeroVariance` (statsmodels raises
+    `InfeasibleTestError`), a joint fit whose residual sum of
+    squares vanishes relative to the target total sum of squares
+    (`SSR_j / TSS < eps`) is `ZeroResidualVariance`, and an exactly
+    collinear design is `SingularDesign` (statsmodels
+    pseudo-inverts). QR work and design entries are budgeted per
+    §9 before any design is allocated.
 
 **Verification.** Golden cases on AirPassengers, Mauna Loa CO2,
 sunspots, and `synthetic_seeded` at the global 1e-8 native /
@@ -1889,12 +1941,17 @@ period inference (`period=0`, UTC) on AirPassengers/CO2 vs
 statsmodels' own index-frequency inference; STL default,
 robust, and explicit-window/iteration cases vs statsmodels
 `STL(...).fit(inner_iter=, outer_iter=)` (every component, all
-`n` indices). Unit/WASM tests pin
+`n` indices), and bivariate Granger cases pairing AirPassengers
+and CO2 in both directions vs statsmodels
+`grangercausalitytests` (every lag's four statistics and
+p-values). Unit/WASM tests pin
 the inferred-cap formula, the exog shape/domain errors, KPSS
 lag-mode/domain/constant errors, the extrapolation edge lines,
 the irregular/unmappable/unknown-zone inference errors, the STL
 window/period domains (including too-short series and non-finite
-input), the zero-sentinel defaults, and the STL work budget.
+input), the zero-sentinel defaults, the STL work budget, and the
+Granger lag/y-x-length/constant/perfect-fit domains with its QR
+work budget.
 
 ### 10.10 Calendar sine and multi-entry feature selection
 
@@ -2874,8 +2931,8 @@ execution continues:
 ```js
 const {
   augmented_dickey_fuller_series, autocorrelation_series, downsample_series,
-  partial_autocorrelation_series, seasonal_decompose_series,
-  stl_decompose_series,
+  partial_autocorrelation_series, granger_causality_series,
+  seasonal_decompose_series, stl_decompose_series,
   upsample_series_linear, rolling_mean_series, descriptive_stats_series,
   lag_features_series, rolling_features_series, differenced_series,
   dominant_fft_series, feature_selection_series,
@@ -2910,12 +2967,15 @@ seasonal_naive_forecast_series(ts, vs, 2, 2);          // [2, 3, mae, rmse, mape
 simple_exponential_smoothing_forecast_series(ts, vs, 2); // [level, level, mae, rmse, mape]
 holt_forecast_series(ts, vs, 2);                        // [4, 5, ~0, ~0, ~0] on [1, 2, 3]
 infer_frequency_series(ts3, "UTC");              // "s" on a 1000 ms cadence (§10.4)
-// Holt-Winters, Theta (deseasonalising) and AR(p) need longer series,
-// so those are called on longer series in the runnable example:
+// Holt-Winters, Theta (deseasonalising), AR(p) and Granger need longer
+// series, so those are called on longer series in the runnable example:
 // holt_winters_forecast_series(ts16, vs16, 4, 2, "additive"),
-// theta_forecast_series(ts16, vs16, 4, 2, true) and
+// theta_forecast_series(ts16, vs16, 4, 2, true),
 // ar_forecast_series(ts10, vs10, 2, 2), each returning
-// [forecasts (horizon), mae, rmse, mape].
+// [forecasts (horizon), mae, rmse, mape], and
+// granger_causality_series(ts10, vs10, candidate10, 2), returning
+// [lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p,
+//  params_f, params_f_p] per lag (§10.9).
 ```
 
 The full runnable example (`examples/node_placeholder.cjs`) calls

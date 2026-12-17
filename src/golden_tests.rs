@@ -1516,6 +1516,30 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 );
             }
         }
+        Some("granger") => {
+            let y_values = match case.get("y_values") {
+                Some(_) => required_f64_array(case, "y_values", &context),
+                None => values.clone(),
+            };
+            let x_values = required_f64_array(case, "x_values", &context);
+            let case_timestamps = timestamps
+                .get(..y_values.len())
+                .unwrap_or_else(|| panic!("{context}: y_values longer than the fixture axis"));
+            let actual = compute_granger_causality(
+                case_timestamps,
+                &y_values,
+                &x_values,
+                required_u32(case, "max_lag", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: Granger failed: {error}"));
+            let flat: Vec<f64> = actual.iter().flat_map(GrangerLagResult::flat).collect();
+            assert_close_slice(
+                &flat,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
         Some("lag_features") => {
             let actual =
                 compute_lag_features(timestamps, values, required_u32(case, "max_lag", &context))
@@ -2669,6 +2693,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "seasonal_decompose" => "seasonal_decompose_series",
         "stl" => "stl_decompose_series",
         "kpss" => "kpss_test_series",
+        "granger" => "granger_causality_series",
         "lag_features" => "lag_features_series",
         "rolling_features" => "rolling_features_series",
         "differenced" => "differenced_series",

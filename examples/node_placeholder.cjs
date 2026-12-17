@@ -27,6 +27,7 @@ const assert = require("node:assert/strict");
 const {
   augmented_dickey_fuller_series,
   kpss_test_series,
+  granger_causality_series,
   autocorrelation_series,
   count_gaps_over_ms,
   crate_version,
@@ -327,6 +328,21 @@ console.log(`kpss_test_series(..., "c", "", 0) = ${kpss}`);
 assert.equal(kpss.length, 7);
 assert.ok(kpss.every(Number.isFinite), "kpss outputs finite");
 assert.ok(kpss[1] >= 0.01 && kpss[1] <= 0.1, "kpss p-value in table range");
+// Granger causality: flat per-lag blocks of
+// [lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f, params_f_p].
+const grangerX = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0, 5.0, 3.0];
+const granger = granger_causality_series(tenTs, adfValues, grangerX, 2);
+console.log(`granger_causality_series(..., 2) = ${granger}`);
+assert.equal(granger.length, 2 * 9);
+assert.equal(granger[0], 1);
+assert.equal(granger[9], 2);
+assert.ok(granger.every(Number.isFinite), "granger outputs finite");
+for (let block = 0; block < 2; block += 1) {
+  for (const index of [2, 4, 6, 8]) {
+    const p = granger[block * 9 + index];
+    assert.ok(p >= 0 && p <= 1, "granger p-value in [0, 1]");
+  }
+}
 assert.ok(adf.every(Number.isFinite), "adf outputs finite");
 assert.ok(adf[1] >= 0 && adf[1] <= 1, "adf p-value in [0, 1]");
 assert.ok(adf[2] < adf[3] && adf[3] < adf[4], "adf critical values ordered");
@@ -660,6 +676,14 @@ assert.throws(
 assert.throws(
   () => stl_decompose_series(tenTs, tenVs, 6, 0, 0, 0, false, 0, 0),
   /invalid period/,
+);
+assert.throws(
+  () => granger_causality_series(tenTs, tenVs, adfValues.slice(0, 9), 1),
+  /\[GRANGER_LENGTH_MISMATCH\] length mismatch/,
+);
+assert.throws(
+  () => granger_causality_series(tenTs, adfValues, grangerX, 0),
+  /\[INVALID_GRANGER_LAG\] invalid Granger max_lag/,
 );
 assert.throws(
   () => stl_decompose_series(tenTs, tenVs, 2, 8, 0, 0, false, 0, 0),

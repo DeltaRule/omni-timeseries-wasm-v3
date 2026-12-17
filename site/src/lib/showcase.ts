@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 69), each executed against the currently loaded cleaned series
+// (all 70), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -1473,6 +1473,61 @@ export const SHOWCASE: ShowcaseEntry[] = [
           ["statistic", "p-value", "lags", "critical 10%", "critical 5%", "critical 2.5%", "critical 1%"],
           raw,
         ),
+      };
+    },
+  },
+  {
+    name: "granger_causality_series",
+    family: "Statistics & decomposition",
+    blurb: "Lag-wise Granger causality of a one-step-lagged copy on the series: F, chi-square, LR and Wald p-values (statsmodels grangercausalitytests).",
+    params: [
+      numberInput("maxLag", "Max lag (observations)", 4, { min: 1 }),
+    ],
+    run: (ctx) => {
+      const n = ctx.values.length;
+      // Domain: n > 3 * max_lag + 1 with max_lag >= 1.
+      const domainMax = Math.max(0, Math.floor((n - 2) / 3));
+      if (domainMax < 1) {
+        throw new Error(
+          `Granger needs n > 3 * max_lag + 1 with max_lag >= 1 (got n=${n})`,
+        );
+      }
+      const maxLag = Math.min(integerParam(ctx, "maxLag", 1), domainMax);
+      // Candidate cause: the series one step behind (a leading-indicator
+      // style copy), so the demo has a bivariate input from one column.
+      const x = Float64Array.from(ctx.values, (_, t) =>
+        t === 0 ? ctx.values[0] : ctx.values[t - 1],
+      );
+      const raw = [
+        ...ctx.wasm.granger_causality_series(
+          ctx.timestamps,
+          ctx.values,
+          x,
+          maxLag,
+        ),
+      ];
+      const labels = ["F", "chi2", "LR", "Wald F"];
+      const details = [];
+      let best = Number.POSITIVE_INFINITY;
+      let bestLag = 0;
+      for (let lag = 1; lag <= maxLag; lag += 1) {
+        const block = raw.slice((lag - 1) * 9, lag * 9);
+        const pValues = [block[2], block[4], block[6], block[8]];
+        const minP = Math.min(...pValues);
+        if (minP < best) {
+          best = minP;
+          bestLag = lag;
+        }
+        details.push({
+          label: `lag ${lag}`,
+          value: labels
+            .map((label, index) => `${label} p=${formatNumber(pValues[index])}`)
+            .join(", "),
+        });
+      }
+      return {
+        summary: `Smallest p-value ${formatNumber(best)} at lag ${bestLag} (null: the candidate does not Granger-cause the series).`,
+        details,
       };
     },
   },

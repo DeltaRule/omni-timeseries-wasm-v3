@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 69 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 70 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -45,8 +45,9 @@ use crate::rolling::{
 };
 use crate::stats::{
     compute_augmented_dickey_fuller_options, compute_autocorrelation, compute_descriptive_stats,
-    compute_kpss_test, compute_partial_autocorrelation, compute_rolling_std,
-    compute_seasonal_decomposition_options, compute_stl_decomposition, StlOptions,
+    compute_granger_causality, compute_kpss_test, compute_partial_autocorrelation,
+    compute_rolling_std, compute_seasonal_decomposition_options, compute_stl_decomposition,
+    StlOptions,
 };
 use crate::validation::{compute_mean, parse_summary_mode, SummaryMode};
 /// Return the crate version (`CARGO_PKG_VERSION`).
@@ -859,6 +860,59 @@ pub fn stl_decompose_series(
     output.extend(&decomposition.seasonal);
     output.extend(&decomposition.trend);
     output.extend(&decomposition.resid);
+    Ok(output)
+}
+
+/// Lag-wise bivariate Granger causality test (statsmodels
+/// `grangercausalitytests` with `addconst=True`), for screening a
+/// candidate leading indicator `x` before feature selection.
+///
+/// JS inputs: one timestamp axis `timestamps_ms` (UTC epoch-ms) shared
+/// by both series, the target `y: Float64Array | number[]` (the series
+/// being predicted) and the candidate cause `x: Float64Array |
+/// number[]` (same length, finite), and `max_lag: number` (>= 1, with
+/// `n > 3 * max_lag + 1`). For each lag `L = 1..=max_lag` the test
+/// regresses `y_t` on `y_{t-1}..y_{t-L}` plus a constant (restricted)
+/// and adds `x_{t-1}..x_{t-L}` (joint) over rows `t = L..n-1`, exactly
+/// statsmodels' `lagmat2ds(..., trim="both")` alignment.
+///
+/// Returns a flat lag-major array, 9 values per lag:
+/// `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f,
+/// params_f_p]` for `L = 1..=max_lag` in order. The four tests are
+/// statsmodels' keys: `ssr_ftest` (F with `L` and `n - 3L - 1` degrees
+/// of freedom), `ssr_chi2test` (chi-square with `L`), `lrtest`
+/// (likelihood ratio, chi-square with `L`), and `params_ftest` (Wald F
+/// of the zero restriction on the candidate lags, numerically the same
+/// nested-restriction F). Small p-values favour `x` Granger-causing
+/// `y`.
+///
+/// QR work `sum_L (n-L) * ((2L+1)^2 + (L+1)^2)` is budgeted at
+/// 40,000,000 units (`TooMuchWork`) and the joint design at 1,000,000
+/// entries (`DesignTooLarge`), both checked before any design is
+/// allocated.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a `y`/`x` length mismatch
+/// (`GRANGER_LENGTH_MISMATCH`), a non-finite `x` value, a `max_lag`
+/// outside its domain (`INVALID_GRANGER_LAG`: zero or `n <= 3*max_lag+1`),
+/// a constant `y` or `x` (`ZERO_VARIANCE`), a singular design
+/// (`SINGULAR_DESIGN`), a perfect fit (`ZERO_RESIDUAL_VARIANCE`), an
+/// exceeded design/work budget, or a non-finite result. It never
+/// panics.
+#[wasm_bindgen]
+pub fn granger_causality_series(
+    timestamps_ms: &[i64],
+    y: &[f64],
+    x: &[f64],
+    max_lag: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let results = compute_granger_causality(timestamps_ms, y, x, max_lag).map_err(to_js_value)?;
+    let mut output = Vec::with_capacity(9 * results.len());
+    for result in &results {
+        output.extend(result.flat());
+    }
     Ok(output)
 }
 

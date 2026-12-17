@@ -262,6 +262,103 @@ pub(crate) fn gamma_q(a: f64, x: f64) -> f64 {
     }
 }
 
+/// Continued fraction for the regularised incomplete beta
+/// (Numerical Recipes `betacf`, modified Lentz), evaluated at
+/// `x < (a + 1) / (a + b + 2)` where it converges quickly; the
+/// caller swaps `(a, b, x) -> (b, a, 1 - x)` otherwise.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "single-letter names follow the Numerical Recipes transcription (a, b, x, qab, qap, qam, c, d, h); renaming would obscure parity with the published algorithm"
+)]
+fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
+    const TINY: f64 = 1e-300;
+    const MAX_ITERATIONS: u32 = 10_000;
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0_f64;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < TINY {
+        d = TINY;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+    for m_index in 1..=MAX_ITERATIONS {
+        let m = f64::from(m_index);
+        let m2 = 2.0 * m;
+        // Even step.
+        let aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        h *= d * c;
+        // Odd step.
+        let aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() <= 1e-16 {
+            break;
+        }
+    }
+    h
+}
+
+/// Regularised incomplete beta `I_x(a, b)` for `a, b > 0`, `0 <= x <= 1`
+/// (Numerical Recipes `betai`): the F-distribution survival function is
+/// `I_{d2/(d2 + d1 f)}(d2/2, d1/2)`. Callers guarantee the domain;
+/// out-of-domain inputs return the natural boundary values.
+pub(crate) fn beta_i(a: f64, b: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let log_factor =
+        log_gamma(a + b) - log_gamma(a) - log_gamma(b) + a * x.ln() + b * (1.0 - x).ln();
+    let factor = log_factor.exp();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        (factor * beta_continued_fraction(a, b, x) / a).clamp(0.0, 1.0)
+    } else {
+        (1.0 - factor * beta_continued_fraction(b, a, 1.0 - x) / b).clamp(0.0, 1.0)
+    }
+}
+
+/// Chi-square survival function `P(X > statistic)` with `degrees`
+/// degrees of freedom, through [`gamma_q`] (`Q(k/2, x/2)`).
+pub(crate) fn chi2_sf(statistic: f64, degrees: f64) -> f64 {
+    if statistic <= 0.0 {
+        return 1.0;
+    }
+    gamma_q(0.5 * degrees, 0.5 * statistic)
+}
+
+/// F-distribution survival function `P(F > statistic)` for
+/// `degrees_1`/`degrees_2` degrees of freedom, through [`beta_i`]
+/// (`I_{d2/(d2 + d1 f)}(d2/2, d1/2)`).
+pub(crate) fn f_sf(statistic: f64, degrees_1: f64, degrees_2: f64) -> f64 {
+    if statistic <= 0.0 {
+        return 1.0;
+    }
+    let x = degrees_2 / (degrees_2 + degrees_1 * statistic);
+    beta_i(0.5 * degrees_2, 0.5 * degrees_1, x)
+}
+
 /// `MacKinnon` response-surface tables for one ADF regression type
 /// (`MacKinnon` 1994 p-value surfaces; `MacKinnon` 2010 critical-value
 /// surfaces), as published in statsmodels `tsa/adfvalues.py` for the

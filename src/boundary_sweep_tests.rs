@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 69 exports.
+//! never-panic / finite-or-error contract across all 70 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -70,7 +70,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 67] = [
+const FALLIBLE_EXPORTS: [&str; 68] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -87,6 +87,7 @@ const FALLIBLE_EXPORTS: [&str; 67] = [
     "autocorrelation_series",
     "partial_autocorrelation_series",
     "augmented_dickey_fuller_series",
+    "granger_causality_series",
     "seasonal_decompose_series",
     "stl_decompose_series",
     "lag_features_series",
@@ -688,6 +689,12 @@ trait SweepApi {
         regression: &str,
         nlags_mode: &str,
         nlags: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn granger_causality_series(
+        timestamps_ms: &[i64],
+        y: &[f64],
+        x: &[f64],
+        max_lag: u32,
     ) -> Result<Vec<f64>, String>;
     fn seasonal_decompose_series(
         timestamps_ms: &[i64],
@@ -1333,6 +1340,17 @@ impl SweepApi for NativeSweep {
             result.critical_values[2],
             result.critical_values[3],
         ])
+    }
+
+    fn granger_causality_series(
+        timestamps_ms: &[i64],
+        y: &[f64],
+        x: &[f64],
+        max_lag: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_granger_causality(timestamps_ms, y, x, max_lag)
+            .map(|results| results.iter().flat_map(GrangerLagResult::flat).collect())
+            .map_err(|error| error.boundary_message())
     }
 
     fn seasonal_decompose_series(
@@ -2328,6 +2346,15 @@ impl SweepApi for ExportedSweep {
     ) -> Result<Vec<f64>, String> {
         super::kpss_test_series(timestamps_ms, values, regression, nlags_mode, nlags)
             .map_err(js_error_to_string)
+    }
+
+    fn granger_causality_series(
+        timestamps_ms: &[i64],
+        y: &[f64],
+        x: &[f64],
+        max_lag: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::granger_causality_series(timestamps_ms, y, x, max_lag).map_err(js_error_to_string)
     }
 
     fn seasonal_decompose_series(
@@ -4279,6 +4306,58 @@ fn sweep_kpss_test<A: SweepApi>(
         let case = seeded_case(rng, pool);
         let regression = pick_str(rng, &["c", "ct", "n", "bogus"]);
         check(&case, regression, coverage);
+    }
+}
+
+fn sweep_granger<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "granger_causality_series";
+    let check = |case: &SeriesCase, max_lag: u32, coverage: &mut Coverage| {
+        let context = format!("{export} case={} max_lag={max_lag}", case.label);
+        // Candidate cause: the previous observation plus a small
+        // deterministic modulation, so it is neither identical to the
+        // target nor constant on ordinary cases (the pool still supplies
+        // invalid shapes, non-finite values and out-of-domain lags).
+        let x: Vec<f64> = case
+            .values
+            .iter()
+            .enumerate()
+            .map(|(t, &value)| {
+                let previous = if t == 0 { value } else { case.values[t - 1] };
+                previous + 0.1 * (t % 5) as f64
+            })
+            .collect();
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::granger_causality_series(&case.timestamps, &case.values, &x, max_lag),
+            None,
+        );
+        if let Some(values) = output {
+            assert_eq!(values.len() % 9, 0, "{context}: flat per-lag layout");
+            for block in values.as_chunks::<9>().0 {
+                for &p_value in &[block[2], block[4], block[6], block[8]] {
+                    assert!(
+                        (0.0..=1.0).contains(&p_value),
+                        "{context}: p-value must lie in [0, 1], got {p_value}"
+                    );
+                }
+            }
+        }
+    };
+    for case in pool {
+        for &max_lag in &[0_u32, 1, 2, u32::MAX] {
+            check(case, max_lag, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let max_lag = pick_u32(rng, &[0, 1, 2, 3, 10, u32::MAX]);
+        check(&case, max_lag, coverage);
     }
 }
 
@@ -7612,6 +7691,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_partial_autocorrelation::<A>(&mut rng, &pool, &mut coverage);
     sweep_augmented_dickey_fuller::<A>(&mut rng, &pool, &mut coverage);
     sweep_kpss_test::<A>(&mut rng, &pool, &mut coverage);
+    sweep_granger::<A>(&mut rng, &pool, &mut coverage);
     sweep_seasonal_decompose::<A>(&mut rng, &pool, &mut coverage);
     sweep_stl::<A>(&mut rng, &pool, &mut coverage);
     sweep_lag_features::<A>(&mut rng, &pool, &mut coverage);
