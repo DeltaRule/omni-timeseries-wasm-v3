@@ -1141,11 +1141,14 @@ export function runAdfTest(
 ): AdfOutcome {
   const regression = options.regression ?? "c";
   const autolag = options.autolag ?? "";
-  const requestedLag = options.maxLag ?? 0;
-  const startLag = Math.min(
-    requestedLag > 0 ? requestedLag : adfLagForLength(values.length),
-    adfLagForLength(values.length),
-  );
+  // The export takes max_lag as u32: truncate here so the labelled lag is
+  // the one actually fitted (a fractional input would otherwise be
+  // silently truncated across the WASM boundary), and keep 0/negative
+  // meaning "largest valid lag" as before.
+  const requestedLag = Math.trunc(options.maxLag ?? 0);
+  const maxValidLag = adfLagForLength(values.length);
+  const startLag =
+    requestedLag > 0 ? Math.min(requestedLag, maxValidLag) : maxValidLag;
   if (autolag !== "") {
     // Autolag searches the lag itself up to the same valid cap the
     // explicit path uses (the export validates max_lag against n).

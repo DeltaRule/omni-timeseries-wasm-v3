@@ -64,6 +64,43 @@ describe("ShowcaseCard timing and inputs", () => {
     expect(markup).toContain("Reset inputs");
   });
 
+  it("treats the typed string form of a default as unchanged", () => {
+    // Number fields deliver strings: retyping "1" over the numeric
+    // default 1 must not claim a change (or offer a reset).
+    const markup = renderToStaticMarkup(
+      <ShowcaseCard
+        result={result({
+          params: [
+            {
+              spec: {
+                key: "lag",
+                label: "Lag (observations)",
+                kind: "number",
+                defaultValue: 1,
+                min: 1,
+              },
+              value: "1",
+            },
+            {
+              spec: {
+                key: "lambda",
+                label: "Box-Cox lambda",
+                kind: "number",
+                defaultValue: Number.NaN,
+              },
+              value: "",
+            },
+          ],
+        })}
+        onParamChange={() => {}}
+        onParamReset={() => {}}
+      />,
+    );
+    expect(markup).toContain("defaults");
+    expect(markup).not.toContain("changed");
+    expect(markup).not.toContain("Reset inputs");
+  });
+
   it("renders select, boolean and text controls with their current values", () => {
     const markup = renderToStaticMarkup(
       <ShowcaseCard

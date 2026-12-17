@@ -8,6 +8,8 @@ import {
   runShowcase,
   summarizeArray,
   tryZones,
+  type ShowcaseParamValue,
+  type ShowcaseRunCache,
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -826,5 +828,154 @@ describe("showcase inputs and timing", () => {
     expect(result?.status).toBe("error");
     expect(result?.summary).toContain('parameter "lag"');
     expect(result?.summary).not.toContain("NaN");
+  });
+
+  it("anchors count-window charts at the real emitted timestamps for any minPeriods/window", () => {
+    // Regression: anchors were reconstructed from the full-window offset
+    // (floor(window/2) for centred), so a smaller minPeriods kept the
+    // export's early partial windows but the chart dropped their labels
+    // (and truncated the series); even windows and window > n were off.
+    const clean = sampleClean(10);
+    const all = [...clean.timestamps].map((timestamp) => formatDateMs(timestamp));
+    const labels = (
+      kind: string,
+      window: number,
+      minPeriods: number,
+      emitted: number,
+    ): string[] => {
+      const stub = permissiveStub(10) as unknown as Record<string, unknown>;
+      stub.rolling_mean_window_series = () =>
+        Float64Array.from({ length: emitted }, () => 1);
+      const results = runShowcase(
+        makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+        { rolling_mean_window_series: { kind, window, minPeriods } },
+      );
+      const result = results.find((r) => r.name === "rolling_mean_window_series");
+      expect(result?.status, `${kind} ${window}/${minPeriods}`).toBe("ok");
+      return result?.series?.[1]?.data.map((point) => point.label) ?? [];
+    };
+    // Centred, minPeriods 1: every anchor emits (the full-window offset
+    // used to start at 2).
+    expect(labels("centred", 5, 1, 10)).toEqual(all);
+    // Even window: minPeriods 2 still emits from anchor 0.
+    expect(labels("centred", 4, 2, 10)).toEqual(all);
+    // Window longer than the series: every anchor's window is clipped
+    // to the whole series.
+    expect(labels("centred", 100, 5, 10)).toEqual(all);
+    // Trailing windows emit as a suffix; forward windows as a prefix.
+    expect(labels("trailing_count", 5, 3, 8)).toEqual(all.slice(2));
+    expect(labels("forward", 5, 3, 8)).toEqual(all.slice(0, 8));
+  });
+
+  it("rejects count-window inputs the export cannot use instead of truncating them", () => {
+    const clean = sampleClean(10);
+    for (const [overrides, pattern] of [
+      [{ minPeriods: 0 }, /"minPeriods"/],
+      [{ minPeriods: 6 }, /"minPeriods"/],
+      [{ window: 0 }, /"window"/],
+      [{ window: 2.5 }, /"window"/],
+    ] as const) {
+      const results = runShowcase(
+        makeShowcaseContext(permissiveStub(10), clean),
+        { rolling_mean_window_series: overrides },
+      );
+      const result = results.find((r) => r.name === "rolling_mean_window_series");
+      expect(result?.status).toBe("error");
+      expect(result?.summary).toMatch(pattern);
+    }
+  });
+
+  it("rejects invalid text and fractional segment inputs instead of silently reinterpreting them", () => {
+    const clean = sampleClean(30);
+    const cases: [string, Record<string, ShowcaseParamValue>, RegExp][] = [
+      ["seasonal_naive_forecast_options_series", { periodCandidates: "12,oops" }, /period candidates/],
+      ["calendar_sine_series", { periods: "day,fortnight" }, /unknown period/],
+      ["welch_psd_series", { nperseg: 16.5 }, /"nperseg"/],
+      ["welch_psd_series", { noverlap: 8.5 }, /"noverlap"/],
+      ["spectrogram_series", { nperseg: 16.5 }, /"nperseg"/],
+    ];
+    for (const [name, overrides, pattern] of cases) {
+      const results = runShowcase(
+        makeShowcaseContext(permissiveStub(30), clean),
+        { [name]: overrides },
+      );
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("error");
+      expect(result?.summary, name).toMatch(pattern);
+    }
+  });
+
+  it("reuses unchanged entries when only one function's inputs change", () => {
+    const clean = sampleClean(30);
+    const stub = permissiveStub(30) as unknown as Record<string, unknown>;
+    let differencedCalls = 0;
+    let smoothedCalls = 0;
+    stub.differenced_series = (_t: unknown, _v: unknown, lag: number) => {
+      differencedCalls += 1;
+      return Float64Array.from([lag]);
+    };
+    stub.ewma_series = () => {
+      smoothedCalls += 1;
+      return Float64Array.from({ length: 30 }, () => 1);
+    };
+    const cache: ShowcaseRunCache = new Map();
+    const ctx = makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean);
+    runShowcase(ctx, {}, cache);
+    expect([differencedCalls, smoothedCalls]).toEqual([1, 1]);
+    // Only differenced_series' input changed: it re-runs, the rest reuse
+    // their previous results instead of executing all 67 again.
+    runShowcase(ctx, { differenced_series: { lag: 2 } }, cache);
+    expect([differencedCalls, smoothedCalls]).toEqual([2, 1]);
+  });
+
+  it("rejects fractional observation counts that index result matrices", () => {
+    const clean = sampleClean(30);
+    const cases: [string, Record<string, ShowcaseParamValue>][] = [
+      ["differenced_series", { lag: 1.5 }],
+      ["lag_features_series", { maxLag: 2.5 }],
+      ["scale_matrix_series", { maxLag: 2.5 }],
+      ["feature_selection_series", { maxLag: 2.5 }],
+      ["autocorrelation_series", { maxLag: 2.5 }],
+    ];
+    for (const [name, overrides] of cases) {
+      const results = runShowcase(
+        makeShowcaseContext(permissiveStub(30), clean),
+        { [name]: overrides },
+      );
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("error");
+      expect(result?.summary, name).toContain("must be an integer");
+    }
+  });
+
+  it("keeps every parameterised entry's default at its pre-input value", () => {
+    // The air-passenger SES options demo used standard scaling before the
+    // inputs existed; a shared preprocessing default must not change it.
+    const entry = SHOWCASE.find(
+      (candidate) =>
+        candidate.name === "simple_exponential_smoothing_forecast_options_series",
+    );
+    expect(entry?.params?.find((spec) => spec.key === "scale")?.defaultValue).toBe(
+      "standard",
+    );
+  });
+
+  it("rejects fractional period/horizon instead of letting WASM truncate them", () => {
+    const clean = sampleClean(30);
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(30), clean),
+      {
+        seasonal_decompose_series: { period: 2.5 },
+        simple_exponential_smoothing_forecast_series: { horizon: 2.5 },
+      },
+    );
+    const decomposition = results.find((r) => r.name === "seasonal_decompose_series");
+    expect(decomposition?.status).toBe("error");
+    expect(decomposition?.summary).toContain('parameter "period"');
+    const ses = results.find(
+      (r) => r.name === "simple_exponential_smoothing_forecast_series",
+    );
+    expect(ses?.status).toBe("error");
+    expect(ses?.summary).toContain('parameter "horizon"');
   });
 });

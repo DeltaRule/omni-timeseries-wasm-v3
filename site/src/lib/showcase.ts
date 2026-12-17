@@ -181,6 +181,18 @@ function selectInput(
   return { key, label, kind: "select", defaultValue, options, ...extra };
 }
 
+/** Copy of a parameter list with the given defaults replaced. */
+function withDefaults(
+  params: readonly ShowcaseParam[],
+  defaults: Record<string, ShowcaseParamValue>,
+): ShowcaseParam[] {
+  return params.map((spec) =>
+    spec.key in defaults
+      ? { ...spec, defaultValue: defaults[spec.key] as ShowcaseParamValue }
+      : spec,
+  );
+}
+
 /** Raw parameter value for the running entry, or undefined when not declared. */
 function rawParam(
   ctx: ShowcaseContext,
@@ -215,6 +227,22 @@ export function optionalNumberParam(
     return null;
   }
   return numberParam(ctx, key);
+}
+
+/**
+ * Read a numeric input that must be an integer >= `min`: observation
+ * counts index result arrays and cross the WASM boundary as `u32`, so a
+ * fraction would be silently truncated there while the JS-side matrix
+ * slicing kept splitting rows.
+ */
+function integerParam(ctx: ShowcaseContext, key: string, min = 0): number {
+  const value = numberParam(ctx, key);
+  if (!Number.isInteger(value) || value < min) {
+    throw new Error(
+      `parameter "${key}" must be an integer >= ${min} (got ${value})`,
+    );
+  }
+  return value;
 }
 
 export function textParam(ctx: ShowcaseContext, key: string): string {
@@ -257,6 +285,39 @@ export function resolveShowcaseParams(
     }
   }
   return resolved;
+}
+
+/**
+ * Whether a parameter's current value is its declared default. Number
+ * fields hand back strings ("5", "" while cleared), so a plain
+ * `Object.is` would count retyping the default as a change; compare
+ * numbers numerically instead (an empty field means the NaN default
+ * of an "empty = estimate" input).
+ */
+export function isDefaultShowcaseValue(
+  spec: ShowcaseParam,
+  value: ShowcaseParamValue,
+): boolean {
+  if (spec.kind === "number") {
+    const fallback =
+      typeof spec.defaultValue === "number"
+        ? spec.defaultValue
+        : Number(spec.defaultValue);
+    if (Number.isNaN(fallback)) {
+      return value === "" || (typeof value === "number" && Number.isNaN(value));
+    }
+    const numeric =
+      typeof value === "number"
+        ? value
+        : typeof value === "string" && value.trim() !== ""
+          ? Number(value)
+          : Number.NaN;
+    return numeric === fallback;
+  }
+  if (spec.kind === "boolean") {
+    return String(value) === String(spec.defaultValue);
+  }
+  return String(value) === String(spec.defaultValue);
 }
 
 /** Monotonic clock where available (browsers, Node); Date.now otherwise. */
@@ -409,8 +470,15 @@ function twoSeries(ctx: ShowcaseContext): {
  */
 function effectivePeriod(ctx: ShowcaseContext): number {
   const override = optionalNumberParam(ctx, "period");
-  if (override !== null && override > 0) {
-    return override;
+  if (override !== null) {
+    if (!Number.isInteger(override) || override < 0) {
+      throw new Error(
+        `parameter "period" must be a non-negative integer (got ${override})`,
+      );
+    }
+    if (override > 0) {
+      return override;
+    }
   }
   return ctx.period ?? FALLBACK_SEASONAL_PERIOD;
 }
@@ -464,24 +532,146 @@ function parseOffsets(text: string): number[] {
 }
 
 /**
- * Anchor timestamps for a count-window result of the given kind and
- * window: centred anchors start at floor(window/2) (the pandas
- * center=True alignment), forward ones at 0, trailing ones at the end.
+ * Clipped sample count of the count window anchored at `anchor`, the
+ * same `[lo, hi)` range the export aggregates: centred windows are
+ * `[anchor - window/2, anchor - window/2 + window)` (pandas
+ * `center=True`), forward `[anchor, anchor + window)` and trailing
+ * `[anchor - window + 1, anchor + 1)`, each clipped to `[0, n)`.
+ */
+function countWindowSize(
+  kind: string,
+  anchor: number,
+  n: number,
+  window: number,
+): number {
+  const nominalLo =
+    kind === "centred"
+      ? anchor - Math.floor(window / 2)
+      : kind === "forward"
+        ? anchor
+        : anchor - window + 1;
+  const nominalHi =
+    kind === "centred"
+      ? nominalLo + window
+      : kind === "forward"
+        ? anchor + window
+        : anchor + 1;
+  const lo = Math.max(0, Math.min(n, nominalLo));
+  const hi = Math.max(0, Math.min(n, nominalHi));
+  return hi - lo;
+}
+
+/**
+ * Anchor timestamps for a count-window result of the given kind,
+ * window and minimum periods. The export emits one value per anchor
+ * whose *clipped* window holds at least `minPeriods` samples, so the
+ * first emitted anchor depends on `minPeriods`, not just the
+ * full-window offset (pandas keeps early partial windows when
+ * `min_periods` is smaller than the window). Emitted anchors are
+ * contiguous, so the timestamps are the `emitted` entries starting at
+ * the first anchor that satisfies the same clipping rule.
  */
 function countWindowAnchors(
   ctx: ShowcaseContext,
   kind: string,
   emitted: number,
   window: number,
+  minPeriods: number,
 ): BigInt64Array {
-  if (kind === "centred") {
-    const offset = Math.floor(window / 2);
-    return ctx.timestamps.slice(offset, offset + emitted);
+  const n = ctx.timestamps.length;
+  let first = 0;
+  while (first < n && countWindowSize(kind, first, n, window) < minPeriods) {
+    first += 1;
   }
-  if (kind === "forward") {
-    return ctx.timestamps.slice(0, emitted);
+  return ctx.timestamps.slice(first, first + emitted);
+}
+
+/**
+ * Validated integer window inputs shared by the four count-window
+ * runners. The export takes `u32` window/min_periods, so fractional or
+ * out-of-range values would be silently truncated by the WASM boundary
+ * (and then disagree with the chart math); reject them with a message
+ * naming the parameter instead. `min_periods` must be in `[1, window]`.
+ */
+function countWindowArgs(ctx: ShowcaseContext): {
+  kind: string;
+  window: number;
+  minPeriods: number;
+} {
+  const kind = textParam(ctx, "kind");
+  const window = numberParam(ctx, "window");
+  const minPeriods = numberParam(ctx, "minPeriods");
+  if (!Number.isInteger(window) || window < 1 || window > 0xffff_ffff) {
+    throw new Error(
+      `parameter "window" must be an integer in [1, 4294967295] (got ${window})`,
+    );
   }
-  return ctx.timestamps.slice(ctx.timestamps.length - emitted);
+  if (
+    !Number.isInteger(minPeriods) ||
+    minPeriods < 1 ||
+    minPeriods > window
+  ) {
+    throw new Error(
+      `parameter "minPeriods" must be an integer in [1, window=${window}] (got ${minPeriods})`,
+    );
+  }
+  return { kind, window, minPeriods };
+}
+
+/**
+ * Validated Welch/spectrogram segment shape shared by both runners.
+ * `nperseg` is capped at the series length (the export needs it <= n)
+ * and `noverlap` defaults to half a segment for any negative input
+ * (the UI advertises -1). Both are u32 at the boundary, so fractions
+ * are rejected instead of silently truncated.
+ */
+function segmentArgs(
+  ctx: ShowcaseContext,
+  label: string,
+): { nperseg: number; noverlap: number } {
+  const requested = numberParam(ctx, "nperseg");
+  if (!Number.isInteger(requested) || requested < 2) {
+    throw new Error(
+      `parameter "nperseg" must be an integer >= 2 (got ${requested})`,
+    );
+  }
+  const nperseg = Math.min(requested, ctx.values.length);
+  if (nperseg < 2) {
+    throw new Error(`${label} needs at least 2 samples (got n=${ctx.values.length})`);
+  }
+  const overlapInput = numberParam(ctx, "noverlap");
+  const noverlap = overlapInput < 0 ? Math.floor(nperseg / 2) : overlapInput;
+  if (!Number.isInteger(noverlap) || noverlap < 0 || noverlap >= nperseg) {
+    throw new Error(
+      `parameter "noverlap" must be an integer in [0, ${nperseg - 1}] (or negative for half a segment) (got ${overlapInput})`,
+    );
+  }
+  return { nperseg, noverlap };
+}
+
+/**
+ * Parse comma-separated seasonal period candidates. Empty text means
+ * no candidates; every other token must be an integer >= 2, so a typo
+ * is a clear error instead of silently searching a different set.
+ */
+function parsePeriodCandidates(text: string): number[] {
+  const candidates: number[] = [];
+  for (const part of text.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed === "") {
+      continue;
+    }
+    const value = Number(trimmed);
+    if (!Number.isInteger(value) || value < 2) {
+      throw new Error(
+        `period candidates must be integers >= 2 (got ${JSON.stringify(trimmed)})`,
+      );
+    }
+    if (!candidates.includes(value)) {
+      candidates.push(value);
+    }
+  }
+  return candidates;
 }
 
 function periodNote(ctx: ShowcaseContext): string {
@@ -512,10 +702,16 @@ function forecastSlice(ctx: ShowcaseContext, horizon = 12): {
   }
   const n = ctx.values.length;
   const trainCount = Math.max(1, Math.floor(n * fraction));
+  const resolvedHorizon = optionalNumberParam(ctx, "horizon") ?? horizon;
+  if (!Number.isInteger(resolvedHorizon) || resolvedHorizon < 1) {
+    throw new Error(
+      `parameter "horizon" must be a positive integer (got ${resolvedHorizon})`,
+    );
+  }
   return {
     trainTimestamps: ctx.timestamps.slice(0, trainCount),
     trainValues: ctx.values.slice(0, trainCount),
-    horizon: optionalNumberParam(ctx, "horizon") ?? horizon,
+    horizon: resolvedHorizon,
   };
 }
 
@@ -704,20 +900,19 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Count-window mean over a chosen kind/window (edges omitted, never NaN).",
     params: [
       selectInput("kind", "Window kind", "centred", ["centred", "trailing_count", "forward"]),
-      numberInput("window", "Window (observations)", 5, { min: 1 }),
-      numberInput("minPeriods", "Minimum periods", 5, { min: 0 }),
+      numberInput("window", "Window (observations)", 5, { min: 1, step: 1 }),
+      numberInput("minPeriods", "Minimum periods", 5, { min: 1, step: 1 }),
     ],
     run: (ctx) => {
-      const kind = textParam(ctx, "kind");
-      const window = numberParam(ctx, "window");
+      const { kind, window, minPeriods } = countWindowArgs(ctx);
       const rolled = ctx.wasm.rolling_mean_window_series(
         ctx.timestamps,
         ctx.values,
         kind,
         window,
-        numberParam(ctx, "minPeriods"),
+        minPeriods,
       );
-      const anchors = countWindowAnchors(ctx, kind, rolled.length, window);
+      const anchors = countWindowAnchors(ctx, kind, rolled.length, window, minPeriods);
       return {
         summary: summarizeArray(`${kind} rolling mean`, [...rolled]),
         series: [
@@ -733,20 +928,19 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Count-window population std over a chosen kind/window.",
     params: [
       selectInput("kind", "Window kind", "trailing_count", ["centred", "trailing_count", "forward"]),
-      numberInput("window", "Window (observations)", 5, { min: 1 }),
-      numberInput("minPeriods", "Minimum periods", 5, { min: 0 }),
+      numberInput("window", "Window (observations)", 5, { min: 1, step: 1 }),
+      numberInput("minPeriods", "Minimum periods", 5, { min: 1, step: 1 }),
     ],
     run: (ctx) => {
-      const kind = textParam(ctx, "kind");
-      const window = numberParam(ctx, "window");
+      const { kind, window, minPeriods } = countWindowArgs(ctx);
       const rolled = ctx.wasm.rolling_std_window_series(
         ctx.timestamps,
         ctx.values,
         kind,
         window,
-        numberParam(ctx, "minPeriods"),
+        minPeriods,
       );
-      const anchors = countWindowAnchors(ctx, kind, rolled.length, window);
+      const anchors = countWindowAnchors(ctx, kind, rolled.length, window, minPeriods);
       return {
         summary: summarizeArray(`${kind} rolling std`, [...rolled]),
         series: [series(`${kind} rolling std`, [...rolled], [...anchors])],
@@ -759,24 +953,23 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Count-window feature rows over a chosen kind/window (mean column charted).",
     params: [
       selectInput("kind", "Window kind", "forward", ["centred", "trailing_count", "forward"]),
-      numberInput("window", "Window (observations)", 4, { min: 1 }),
-      numberInput("minPeriods", "Minimum periods", 4, { min: 0 }),
+      numberInput("window", "Window (observations)", 4, { min: 1, step: 1 }),
+      numberInput("minPeriods", "Minimum periods", 4, { min: 1, step: 1 }),
     ],
     run: (ctx) => {
-      const kind = textParam(ctx, "kind");
-      const window = numberParam(ctx, "window");
+      const { kind, window, minPeriods } = countWindowArgs(ctx);
       const rows = ctx.wasm.rolling_features_window_series(
         ctx.timestamps,
         ctx.values,
         kind,
         window,
-        numberParam(ctx, "minPeriods"),
+        minPeriods,
       );
       const means: number[] = [];
       for (let index = 0; index + 7 <= rows.length; index += 7) {
         means.push(rows[index] as number);
       }
-      const anchors = countWindowAnchors(ctx, kind, means.length, window);
+      const anchors = countWindowAnchors(ctx, kind, means.length, window, minPeriods);
       return {
         summary: `${means.length} ${kind} feature rows (mean charted; full rows are 7-wide)`,
         series: [series(`${kind} feature mean`, means, [...anchors])],
@@ -789,22 +982,21 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Count-window selected columns (first selected column charted, rows follow caller order).",
     params: [
       selectInput("kind", "Window kind", "trailing_count", ["centred", "trailing_count", "forward"]),
-      numberInput("window", "Window (observations)", 4, { min: 1 }),
-      numberInput("minPeriods", "Minimum periods", 4, { min: 0 }),
+      numberInput("window", "Window (observations)", 4, { min: 1, step: 1 }),
+      numberInput("minPeriods", "Minimum periods", 4, { min: 1, step: 1 }),
       textInput("columns", "Columns (comma-separated)", "mean,slope", {
         help: "Subset/order of mean,std,min,max,median,slope,autocorr_lag1",
       }),
     ],
     run: (ctx) => {
-      const kind = textParam(ctx, "kind");
       const columns = textParam(ctx, "columns");
-      const window = numberParam(ctx, "window");
+      const { kind, window, minPeriods } = countWindowArgs(ctx);
       const rows = ctx.wasm.rolling_features_window_selected_series(
         ctx.timestamps,
         ctx.values,
         kind,
         window,
-        numberParam(ctx, "minPeriods"),
+        minPeriods,
         columns,
       );
       const columnCount = columns.split(",").filter((column) => column.trim() !== "").length;
@@ -813,7 +1005,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       for (let index = 0; index + width <= rows.length; index += width) {
         means.push(rows[index] as number);
       }
-      const anchors = countWindowAnchors(ctx, kind, means.length, window);
+      const anchors = countWindowAnchors(ctx, kind, means.length, window, minPeriods);
       return {
         summary: `${means.length} ${kind} feature rows × ${width} selected column(s) (${columns})`,
         series: [series(`${kind} selected mean`, means, [...anchors])],
@@ -1076,7 +1268,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     ],
     run: (ctx) => {
       const maxLag = Math.min(
-        numberParam(ctx, "maxLag"),
+        integerParam(ctx, "maxLag", 0),
         Math.max(0, ctx.values.length - 1),
       );
       if (maxLag < 1) {
@@ -1128,7 +1320,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     ],
     run: (ctx) => {
       const maxLag = Math.min(
-        numberParam(ctx, "maxLag"),
+        integerParam(ctx, "maxLag", 0),
         Math.floor(ctx.values.length / 2),
       );
       if (maxLag < 1) {
@@ -1268,7 +1460,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
           `lag features need at least 2 samples (max_lag must be >= 1 and < n; got n=${ctx.values.length})`,
         );
       }
-      const maxLag = Math.min(numberParam(ctx, "maxLag"), ctx.values.length - 1);
+      const maxLag = Math.min(integerParam(ctx, "maxLag", 1), ctx.values.length - 1);
       if (maxLag < 1) {
         throw new Error(`lag features need max_lag >= 1 (got ${maxLag})`);
       }
@@ -1304,7 +1496,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       numberInput("lag", "Lag (observations)", 1, { min: 1 }),
     ],
     run: (ctx) => {
-      const lag = numberParam(ctx, "lag");
+      const lag = integerParam(ctx, "lag", 1);
       const out = [...ctx.wasm.differenced_series(ctx.timestamps, ctx.values, lag)];
       return {
         summary: summarizeArray(`differences (lag ${lag})`, out),
@@ -1422,7 +1614,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       if (ctx.values.length < 5) {
         throw new Error(`scaling needs at least 5 samples for a lag matrix and a fit slice (got n=${ctx.values.length})`);
       }
-      const maxLag = Math.min(numberParam(ctx, "maxLag"), ctx.values.length - 2);
+      const maxLag = Math.min(integerParam(ctx, "maxLag", 1), ctx.values.length - 2);
       const method = textParam(ctx, "method");
       const matrix = ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag);
       const rows = ctx.values.length - maxLag;
@@ -1504,15 +1696,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       booleanInput("normalised", "Normalised", false),
     ],
     run: (ctx) => {
-      const nperseg = Math.min(numberParam(ctx, "nperseg"), ctx.values.length);
-      if (nperseg < 2) {
-        throw new Error(`Welch PSD needs at least 2 samples (got n=${ctx.values.length})`);
-      }
-      const overlapInput = numberParam(ctx, "noverlap");
-      const noverlap = overlapInput < 0 ? Math.floor(nperseg / 2) : overlapInput;
-      if (noverlap >= nperseg) {
-        throw new Error(`overlap (${noverlap}) must be smaller than the segment length (${nperseg})`);
-      }
+      const { nperseg, noverlap } = segmentArgs(ctx, "Welch PSD");
       const scaling = textParam(ctx, "scaling");
       const fs = numberParam(ctx, "fs");
       const flat = [
@@ -1553,15 +1737,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       booleanInput("normalised", "Normalised", false),
     ],
     run: (ctx) => {
-      const nperseg = Math.min(numberParam(ctx, "nperseg"), ctx.values.length);
-      if (nperseg < 2) {
-        throw new Error(`spectrogram needs at least 2 samples (got n=${ctx.values.length})`);
-      }
-      const overlapInput = numberParam(ctx, "noverlap");
-      const noverlap = overlapInput < 0 ? Math.floor(nperseg / 2) : overlapInput;
-      if (noverlap >= nperseg) {
-        throw new Error(`overlap (${noverlap}) must be smaller than the segment length (${nperseg})`);
-      }
+      const { nperseg, noverlap } = segmentArgs(ctx, "spectrogram");
       const scaling = textParam(ctx, "scaling");
       const flat = [
         ...ctx.wasm.spectrogram_series(
@@ -1599,7 +1775,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     run: (ctx) => {
       const method = textParam(ctx, "method");
       const maxLag = Math.min(
-        numberParam(ctx, "maxLag"),
+        integerParam(ctx, "maxLag", 1),
         featureMaxLagForLength(ctx.values.length, method),
       );
       const matrix = ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag);
@@ -1814,10 +1990,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     run: (ctx) => {
       const slice = forecastSlice(ctx);
       const period = periodArgs(ctx);
-      const candidates = textParam(ctx, "periodCandidates")
-        .split(",")
-        .map((candidate) => Number(candidate.trim()))
-        .filter((candidate) => Number.isInteger(candidate) && candidate >= 2);
+      const candidates = parsePeriodCandidates(textParam(ctx, "periodCandidates"));
       const flat = callForecastWithZeroActualShift(
         (vals) => ctx.wasm.seasonal_naive_forecast_options_series(
           slice.trainTimestamps,
@@ -1838,7 +2011,14 @@ export const SHOWCASE: ShowcaseEntry[] = [
     name: "simple_exponential_smoothing_forecast_options_series",
     family: "Forecasts",
     blurb: "SES with preprocessing options fitted on a training fraction (expanded multi-start search).",
-    params: [PERIOD_PARAM, HORIZON_PARAM, TRAIN_FRACTION_PARAM, ...PREPROCESSING_PARAMS],
+    params: [
+      PERIOD_PARAM,
+      HORIZON_PARAM,
+      TRAIN_FRACTION_PARAM,
+      // Keep the original demo's standard scaling as the default; it is
+      // still freely changeable like every other preprocessing input.
+      ...withDefaults(PREPROCESSING_PARAMS, { scale: "standard" }),
+    ],
     run: (ctx) => {
       const slice = forecastSlice(ctx);
       const flat = callForecastWithZeroActualShift(
@@ -1886,10 +2066,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     ],
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const candidates = textParam(ctx, "periodCandidates")
-        .split(",")
-        .map((candidate) => Number(candidate.trim()))
-        .filter((candidate) => Number.isInteger(candidate) && candidate >= 2);
+      const candidates = parsePeriodCandidates(textParam(ctx, "periodCandidates"));
       const flat = callForecastWithZeroActualShift(
         (vals) => ctx.wasm.holt_winters_forecast_options_series(
           slice.trainTimestamps,
@@ -2190,16 +2367,26 @@ export const SHOWCASE: ShowcaseEntry[] = [
     run: (ctx) => {
       // All four periods by default, not just year: each is a separate
       // date candidate, and a period can be constant on a given axis
-      // (monthly midnights under "day") while another varies.
-      const periods = textParam(ctx, "periods")
-        .split(",")
-        .map((period) => period.trim())
-        .filter((period): period is (typeof CALENDAR_SINE_PERIODS)[number] =>
-          (CALENDAR_SINE_PERIODS as readonly string[]).includes(period),
-        );
+      // (monthly midnights under "day") while another varies. A typo is
+      // an error, never silently a shorter candidate list.
+      const periods: (typeof CALENDAR_SINE_PERIODS)[number][] = [];
+      for (const part of textParam(ctx, "periods").split(",")) {
+        const period = part.trim();
+        if (period === "") {
+          continue;
+        }
+        if (!(CALENDAR_SINE_PERIODS as readonly string[]).includes(period)) {
+          throw new Error(
+            `unknown period ${JSON.stringify(period)} (allowed: ${CALENDAR_SINE_PERIODS.join(", ")})`,
+          );
+        }
+        if (!periods.includes(period as (typeof CALENDAR_SINE_PERIODS)[number])) {
+          periods.push(period as (typeof CALENDAR_SINE_PERIODS)[number]);
+        }
+      }
       if (periods.length === 0) {
         throw new Error(
-          `no valid period in "${textParam(ctx, "periods")}" (allowed: ${CALENDAR_SINE_PERIODS.join(", ")})`,
+          `no period chosen (allowed: ${CALENDAR_SINE_PERIODS.join(", ")})`,
         );
       }
       const { value, zone } = inZone(ctx, (z) =>
@@ -2400,14 +2587,29 @@ function fmtRowsCount(n: number): string {
 }
 
 /**
+ * Per-function reuse across showcase re-runs: entry name -> the input
+ * values it last ran with and its result. Scoped by the caller (the
+ * page keeps one per loaded dataset) so an unchanged function is not
+ * re-executed on every keystroke in another card's input.
+ */
+export type ShowcaseRunCache = Map<
+  string,
+  { key: string; result: ShowcaseResult }
+>;
+
+/**
  * Run every showcase entry, converting throws into error results and
  * timing each runner (success or caught error) so the UI can show how
  * long each function took. `overrides` supplies per-function input
- * values; omitted inputs keep their declared defaults.
+ * values; omitted inputs keep their declared defaults. `cache`, when
+ * given, returns the previous result for an entry whose resolved input
+ * values did not change (and records the new ones), so editing one
+ * function's inputs re-runs only that function.
  */
 export function runShowcase(
   ctx: ShowcaseContext,
   overrides: ShowcaseParamOverrides = {},
+  cache?: ShowcaseRunCache,
 ): ShowcaseResult[] {
   return SHOWCASE.map((entry) => {
     const params = resolveShowcaseParams(entry, overrides[entry.name]);
@@ -2415,10 +2617,18 @@ export function runShowcase(
       spec,
       value: params[spec.key] as ShowcaseParamValue,
     }));
+    const cacheKey = JSON.stringify(
+      (entry.params ?? []).map((spec) => params[spec.key]),
+    );
+    const cached = cache?.get(entry.name);
+    if (cached && cached.key === cacheKey) {
+      return cached.result;
+    }
     const started = nowMs();
+    let result: ShowcaseResult;
     try {
       const output = entry.run({ ...ctx, params });
-      return {
+      result = {
         name: entry.name,
         family: entry.family,
         blurb: entry.blurb,
@@ -2433,7 +2643,7 @@ export function runShowcase(
       };
     } catch (error) {
       const message = errorMessage(error);
-      return {
+      result = {
         name: entry.name,
         family: entry.family,
         blurb: entry.blurb,
@@ -2444,6 +2654,8 @@ export function runShowcase(
         params: paramStates,
       };
     }
+    cache?.set(entry.name, { key: cacheKey, result });
+    return result;
   });
 }
 

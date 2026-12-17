@@ -77,11 +77,13 @@ import {
 } from "@/lib/pipeline";
 import {
   SHOWCASE_FAMILIES,
+  isDefaultShowcaseValue,
   makeShowcaseContext,
   runShowcase,
   type ChartSeries,
   type ShowcaseParamOverrides,
   type ShowcaseParamValue,
+  type ShowcaseRunCache,
 } from "@/lib/showcase";
 import {
   formatDateMs,
@@ -602,6 +604,10 @@ export default function App() {
   // merged values (defaults for everything untouched).
   const [showcaseParamOverrides, setShowcaseParamOverrides] =
     useState<ShowcaseParamOverrides>({});
+  // One reuse cache per loaded series (WeakMap: a replaced dataset's
+  // cache is collectable): editing one function's inputs re-runs only
+  // that function, not all 67 on every keystroke.
+  const showcaseRunCacheRef = useRef<WeakMap<object, ShowcaseRunCache> | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Sequencing for overlapping file picks/drops: each handleFile call
@@ -990,9 +996,16 @@ export default function App() {
     if (!wasm || !activeClean) {
       return [];
     }
+    showcaseRunCacheRef.current ??= new WeakMap();
+    let cache = showcaseRunCacheRef.current.get(activeClean);
+    if (!cache) {
+      cache = new Map();
+      showcaseRunCacheRef.current.set(activeClean, cache);
+    }
     return runShowcase(
       makeShowcaseContext(wasm, activeClean),
       showcaseParamOverrides,
+      cache,
     );
   }, [wasm, activeClean, showcaseParamOverrides]);
 
@@ -1000,16 +1013,22 @@ export default function App() {
     (total, result) => total + result.durationMs,
     0,
   );
-  const showcaseOverrideCount = Object.values(showcaseParamOverrides).reduce(
-    (count, params) => count + Object.keys(params).length,
+  const showcaseOverrideCount = showcaseResults.reduce(
+    (count, result) =>
+      count +
+      result.params.filter(
+        ({ spec, value }) => !isDefaultShowcaseValue(spec, value),
+      ).length,
     0,
   );
 
   const setShowcaseParam = (name: string, key: string, value: ShowcaseParamValue) => {
-    setShowcaseParamOverrides((previous) => ({
-      ...previous,
-      [name]: { ...previous[name], [key]: value },
-    }));
+    setShowcaseParamOverrides((previous) => {
+      if (previous[name]?.[key] === value) {
+        return previous;
+      }
+      return { ...previous, [name]: { ...previous[name], [key]: value } };
+    });
   };
   const resetShowcaseParams = (name: string) => {
     setShowcaseParamOverrides((previous) => {

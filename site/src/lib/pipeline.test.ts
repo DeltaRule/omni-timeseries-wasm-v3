@@ -967,12 +967,16 @@ describe("small-dataset parameter helpers", () => {
       runAdfTest(wasm, timestamps, values, { maxLag: 99, regression: "ct" }).lag,
     ).toBe(2);
     expect(seen[0]).toBe("2:ct:");
+    // A fractional lag is truncated to the u32 the export receives, so
+    // the reported lag is exactly the fitted one.
+    expect(runAdfTest(wasm, timestamps, values, { maxLag: 1.9 }).lag).toBe(1);
+    expect(seen[1]).toBe("1:c:");
     // Autolag is one export call; the used lag comes from the flat result.
     expect(runAdfTest(wasm, timestamps, values, { autolag: "AIC" })).toEqual({
       lag: 2,
       values: [0, 0.5, -3, -2, -1, 2],
     });
-    expect(seen[1]).toBe("2:c:AIC");
+    expect(seen[2]).toBe("2:c:AIC");
   });
 
   it("runAnalysisBundle labels the ADF lag actually used after fallback", () => {

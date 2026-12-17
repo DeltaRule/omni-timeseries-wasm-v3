@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { parseDroppedCsv } from "./csv";
+import { formatDateMs } from "./format";
 import {
   cleanColumnOptions,
   cleanSeries,
@@ -768,6 +769,9 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
       descriptive_stats_series: { ddof: 1, biasCorrected: true },
       downsample_series: { aggregation: "count", bucketMultiplier: 6 },
       impute_series: { method: "zero_fill" },
+      // Centred with minPeriods 1 emits one anchor per sample: the chart
+      // must keep all of them, labelled by their own timestamps.
+      rolling_mean_window_series: { kind: "centred", window: 5, minPeriods: 1 },
       simple_exponential_smoothing_forecast_series: {
         horizon: 4,
         trainFraction: 0.6,
@@ -786,5 +790,48 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     }
     const acf = results.find((r) => r.name === "autocorrelation_series");
     expect(acf?.series?.[0]?.data).toHaveLength(6); // lags 0..5
+    const counted = results.find((r) => r.name === "rolling_mean_window_series");
+    const countedChart = counted?.series?.[1]?.data ?? [];
+    expect(counted?.status, counted?.summary).toBe("ok");
+    expect(countedChart).toHaveLength(clean.values.length);
+    expect(countedChart[0]?.label).toBe(formatDateMs(clean.timestamps[0] as bigint));
+    expect(countedChart[countedChart.length - 1]?.label).toBe(
+      formatDateMs(clean.timestamps[clean.timestamps.length - 1] as bigint),
+    );
+  }, 120_000);
+
+  it("count-window chart anchors match the real export for every kind", () => {
+    // The anchors mirror the export's clipped-window emission rule; the
+    // direct export length is the independent oracle for the slice, and
+    // `first` is derived by hand from the documented [lo, hi) ranges.
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    const all = [...clean.timestamps].map((timestamp) => formatDateMs(timestamp));
+    const cases = [
+      // window 6, min_periods 5: anchor 0 and 1 clip to 3 and 4 samples.
+      { kind: "centred", window: 6, minPeriods: 5, first: 2 },
+      // trailing: anchor 0 has one sample, anchor 1 has two.
+      { kind: "trailing_count", window: 5, minPeriods: 2, first: 1 },
+      { kind: "forward", window: 5, minPeriods: 2, first: 0 },
+    ] as const;
+    for (const { kind, window, minPeriods, first } of cases) {
+      const direct = wasm.rolling_mean_window_series(
+        clean.timestamps,
+        clean.values,
+        kind,
+        window,
+        minPeriods,
+      );
+      const result = runShowcase(makeShowcaseContext(wasm, clean), {
+        rolling_mean_window_series: { kind, window, minPeriods },
+      }).find((r) => r.name === "rolling_mean_window_series");
+      expect(result?.status, `${kind}: ${result?.summary}`).toBe("ok");
+      const labels =
+        result?.series?.[1]?.data.map((point) => point.label) ?? [];
+      expect(labels, kind).toEqual(all.slice(first, first + direct.length));
+    }
   }, 120_000);
 });

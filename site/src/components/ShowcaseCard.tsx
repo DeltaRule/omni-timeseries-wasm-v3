@@ -28,10 +28,11 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { formatRunDuration } from "@/lib/format";
-import type {
-  ShowcaseParamState,
-  ShowcaseParamValue,
-  ShowcaseResult,
+import {
+  isDefaultShowcaseValue,
+  type ShowcaseParamState,
+  type ShowcaseParamValue,
+  type ShowcaseResult,
 } from "@/lib/showcase";
 
 /** Radix Select forbids an empty item value; the empty string round-trips as this. */
@@ -136,7 +137,7 @@ export function ShowcaseCard({
 }) {
   const ok = result.status === "ok";
   const changed = result.params.filter(
-    ({ spec, value }) => !Object.is(value, spec.defaultValue),
+    ({ spec, value }) => !isDefaultShowcaseValue(spec, value),
   ).length;
   return (
     <Card className="flex flex-col">
