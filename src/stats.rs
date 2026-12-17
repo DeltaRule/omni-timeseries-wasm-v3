@@ -10,6 +10,7 @@ use crate::features::{
 use crate::limits::{
     MAX_AUTOCORRELATION_PAIR_VISITS, MAX_DESIGN_ENTRIES, MAX_FFT_POINTS, MAX_KPSS_PAIR_VISITS,
     MAX_PACF_LEVINSON_VISITS, MAX_QR_WORK, MAX_ROLLING_WINDOW_SAMPLES, MAX_SEASONAL_FILTER_VISITS,
+    MAX_STL_VISITS,
 };
 use crate::resampling::trailing_window_total_samples;
 use crate::special_functions::{
@@ -2126,4 +2127,576 @@ fn segment_line(segment: &[f64], start_x: usize) -> Result<(f64, f64), SeriesErr
     let slope = finite_checked(sxy / sxx)?;
     let intercept = finite_checked(mean_y - slope * mean_x)?;
     Ok((slope, intercept))
+}
+
+/// STL (seasonal-trend decomposition using LOESS) result: full-length
+/// seasonal, trend, and residual components, one value per input sample.
+///
+/// Unlike the classical [`SeasonalDecomposition`], every component is
+/// defined at every index (STL's LOESS smoothers handle the edges), so
+/// the flat export is exactly `[seasonal (n), trend (n), resid (n)]`.
+#[derive(Debug, PartialEq)]
+pub(crate) struct StlDecomposition {
+    pub(crate) seasonal: Vec<f64>,
+    pub(crate) trend: Vec<f64>,
+    pub(crate) resid: Vec<f64>,
+}
+
+/// Resolved STL options (zero sentinels already replaced by their
+/// statsmodels-compatible defaults).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StlOptions {
+    /// Seasonal period in observations (statsmodels `np`), >= 2.
+    pub(crate) period: u32,
+    /// Seasonal smoother length (statsmodels `ns`), odd and >= 3;
+    /// `0` selects the statsmodels default 7.
+    pub(crate) seasonal: u32,
+    /// Trend smoother length (statsmodels `nt`), odd, >= 3 and
+    /// `> period`; `0` selects the statsmodels default
+    /// `ceil(1.5 * period / (1 - 1.5 / seasonal))` rounded up to odd.
+    pub(crate) trend: u32,
+    /// Low-pass smoother length (statsmodels `nl`), odd, >= 3 and
+    /// `> period`; `0` selects the smallest odd integer `> period`.
+    pub(crate) low_pass: u32,
+    /// Robust (outlier-downweighting) outer iterations.
+    pub(crate) robust: bool,
+    /// Inner iterations per pass; `0` selects 2 when `robust`, else 5.
+    pub(crate) inner_iter: u32,
+    /// Robust outer iterations; `0` selects 15 when `robust`, else 0
+    /// (a single pass).
+    pub(crate) outer_iter: u32,
+}
+
+/// Resolve one STL window: `0` means the statsmodels default, otherwise
+/// the caller's value must be odd, >= 3, and (for trend/low-pass)
+/// greater than the period.
+fn resolve_stl_window(
+    parameter: &'static str,
+    window: u32,
+    period: u32,
+    default: u32,
+    must_exceed_period: bool,
+) -> Result<usize, SeriesError> {
+    let resolved = if window == 0 { default } else { window };
+    if resolved < 3 || resolved % 2 == 0 || (must_exceed_period && resolved <= period) {
+        return Err(SeriesError::InvalidStlWindow {
+            parameter,
+            window: resolved,
+            period,
+        });
+    }
+    usize::try_from(resolved).map_err(|_| SeriesError::ArithmeticOverflow)
+}
+
+/// One STL LOESS fit at target position `xs` (1-based) over the window
+/// `[nleft, nright]` (1-based, inclusive), writing the tricube (times
+/// robustness) weights into `weights` and returning the fitted value.
+///
+/// This is a direct port of statsmodels' `_stl.pyx` `STL._est` (itself
+/// the NETLIB STL `est`): local linear least squares by weighted
+/// moments, with the `h9`/`h1` cutoff band and the degenerate
+/// near-zero-spread guard (`sqrt(c) <= 0.001 * (n - 1)` keeps the plain
+/// weighted mean). Returns NaN when the total weight is non-positive;
+/// callers substitute the original value, exactly as statsmodels does.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments,
+    reason = "indices and window lengths are far below 2^53; the arguments mirror the reference est() call"
+)]
+fn stl_est(
+    series: &[f64],
+    n: usize,
+    window: usize,
+    xs: isize,
+    nleft: isize,
+    nright: isize,
+    weights: &mut [f64],
+    userw: bool,
+    robustness: &[f64],
+) -> f64 {
+    let span = n as f64 - 1.0;
+    let mut bandwidth = (xs - nleft).max(nright - xs) as f64;
+    if window > n {
+        // The reference uses Python floor division on doubles
+        // (`(len_ - n) // 2.0`), i.e. floor of the half-difference.
+        bandwidth += ((window - n) / 2) as f64;
+    }
+    let near = 0.999 * bandwidth;
+    let close = 0.001 * bandwidth;
+    let start = (nleft - 1) as usize;
+    let end = nright as usize;
+    let mut weight_sum = 0.0_f64;
+    for (j, weight) in weights.iter_mut().enumerate().take(end).skip(start) {
+        *weight = 0.0;
+        let distance = ((j as f64 + 1.0) - xs as f64).abs();
+        if distance <= near {
+            if distance <= close {
+                *weight = 1.0;
+            } else {
+                *weight = (1.0 - (distance / bandwidth).powi(3)).powi(3);
+            }
+            if userw {
+                *weight *= robustness[j];
+            }
+            weight_sum += *weight;
+        }
+    }
+    if weight_sum <= 0.0 {
+        return f64::NAN;
+    }
+    for weight in weights.iter_mut().take(end).skip(start) {
+        *weight /= weight_sum;
+    }
+    if bandwidth > 0.0 {
+        let mut mean = 0.0_f64;
+        for (j, &weight) in weights.iter().enumerate().take(end).skip(start) {
+            mean += weight * (j as f64 + 1.0);
+        }
+        let mut offset = xs as f64 - mean;
+        let mut spread = 0.0_f64;
+        for (j, &weight) in weights.iter().enumerate().take(end).skip(start) {
+            let centred = j as f64 + 1.0 - mean;
+            spread += weight * centred * centred;
+        }
+        if spread.sqrt() > 0.001 * span {
+            offset /= spread;
+            for (j, weight) in weights.iter_mut().enumerate().take(end).skip(start) {
+                *weight *= offset * (j as f64 + 1.0 - mean) + 1.0;
+            }
+        }
+    }
+    let mut fitted = 0.0_f64;
+    for (j, &weight) in weights.iter().enumerate().take(end).skip(start) {
+        fitted += weight * series[j];
+    }
+    fitted
+}
+
+/// LOESS smooth with edge handling: statsmodels' `STL._ess` (NETLIB
+/// `ess`) at jump 1 (the only jump this export uses).
+///
+/// `fitted` receives `n` values; `weights` is the scratch buffer for
+/// [`stl_est`]. At the series edges the window is shifted inwards, and
+/// a NaN fit falls back to the original value, exactly as the
+/// reference does.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_wrap,
+    reason = "indices and window lengths are far below 2^53 and 2^63"
+)]
+fn stl_ess(
+    series: &[f64],
+    n: usize,
+    window: usize,
+    userw: bool,
+    robustness: &[f64],
+    fitted: &mut [f64],
+    weights: &mut [f64],
+) {
+    if n < 2 {
+        fitted[0] = series[0];
+        return;
+    }
+    if window >= n {
+        let nleft = 1_isize;
+        let nright = n as isize;
+        for i in 0..n {
+            fitted[i] = stl_est(
+                series,
+                n,
+                window,
+                i as isize + 1,
+                nleft,
+                nright,
+                weights,
+                userw,
+                robustness,
+            );
+            if fitted[i].is_nan() {
+                fitted[i] = series[i];
+            }
+        }
+    } else {
+        // (window + 2) / 2 without the overflow-prone midpoint form.
+        let half = window / 2 + 1;
+        let mut nleft = 1_isize;
+        let mut nright = window as isize;
+        for i in 0..n {
+            if i + 1 > half && nright != n as isize {
+                nleft += 1;
+                nright += 1;
+            }
+            fitted[i] = stl_est(
+                series,
+                n,
+                window,
+                i as isize + 1,
+                nleft,
+                nright,
+                weights,
+                userw,
+                robustness,
+            );
+            if fitted[i].is_nan() {
+                fitted[i] = series[i];
+            }
+        }
+    }
+}
+
+/// Centred moving average: statsmodels' `STL._ma` (NETLIB `ma`).
+///
+/// The sum is carried incrementally (`v += x[k] - x[m]`), not
+/// recomputed, so the accumulation order (and therefore the rounding)
+/// is identical to the reference.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the window length is far below 2^53"
+)]
+fn stl_ma(series: &[f64], window: usize, average: &mut [f64]) {
+    let length = window as f64;
+    let mut sum = 0.0_f64;
+    for &value in &series[..window] {
+        sum += value;
+    }
+    average[0] = sum / length;
+    for (slot, (&next, &first)) in average
+        .iter_mut()
+        .skip(1)
+        .zip(series[window..].iter().zip(series.iter()))
+    {
+        sum += next - first;
+        *slot = sum / length;
+    }
+}
+
+/// Low-pass filter of the raw seasonal component: statsmodels'
+/// `STL._fts` (NETLIB `fts`): period moving average, then period
+/// moving average again, then a 3-term moving average.
+fn stl_fts(seasonal: &[f64], work0: &mut [f64], work2: &mut [f64], n: usize, period: usize) {
+    let big_n = n + 2 * period;
+    stl_ma(&seasonal[..big_n], period, work2);
+    stl_ma(&work2[..big_n - period + 1], period, work0);
+    stl_ma(&work0[..big_n - 2 * period + 2], 3, work2);
+}
+
+/// Seasonal smoothing by phase: statsmodels' `STL._ss` (NETLIB `ss`),
+/// writing the extended raw seasonal series into `seasonal`
+/// (`n + 2 * period` long) and using `work1`..`work3`/`weights` as
+/// scratch.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_wrap,
+    clippy::too_many_arguments,
+    reason = "indices and window lengths are far below 2^53 and 2^63; the arguments mirror the reference ss() call's buffers"
+)]
+fn stl_ss(
+    series: &[f64],
+    n: usize,
+    period: usize,
+    window: usize,
+    userw: bool,
+    robustness: &[f64],
+    seasonal: &mut [f64],
+    work1: &mut [f64],
+    work2: &mut [f64],
+    work3: &mut [f64],
+    weights: &mut [f64],
+) {
+    for phase in 0..period {
+        let points = (n - (phase + 1)) / period + 1;
+        for i in 0..points {
+            work1[i] = series[i * period + phase];
+        }
+        if userw {
+            for i in 0..points {
+                work3[i] = robustness[i * period + phase];
+            }
+        }
+        stl_ess(
+            &work1[..points],
+            points,
+            window,
+            userw,
+            &work3[..points],
+            &mut work2[1..=points],
+            weights,
+        );
+        let nright = window.min(points) as isize;
+        work2[0] = stl_est(
+            &work1[..points],
+            points,
+            window,
+            0,
+            1,
+            nright,
+            weights,
+            userw,
+            &work3[..points],
+        );
+        if work2[0].is_nan() {
+            work2[0] = work2[1];
+        }
+        let nleft = (points as isize - window as isize + 1).max(1);
+        work2[points + 1] = stl_est(
+            &work1[..points],
+            points,
+            window,
+            points as isize + 1,
+            nleft,
+            points as isize,
+            weights,
+            userw,
+            &work3[..points],
+        );
+        if work2[points + 1].is_nan() {
+            work2[points + 1] = work2[points];
+        }
+        for m in 0..points + 2 {
+            seasonal[m * period + phase] = work2[m];
+        }
+    }
+}
+
+/// Robustness weights from the current residual magnitudes:
+/// statsmodels' `STL._rwts` (NETLIB `rwts`).
+///
+/// `cmad` is `3 * (upper median + lower median)` of `|y - fit|` (the
+/// two order statistics at `n/2` and `n - n/2 - 1`, so `6 * median` in
+/// both parity cases), then the bisquare weights use the 0.001/0.999
+/// cutoffs. A zero `cmad` leaves every weight at 1.
+fn stl_rwts(y: &[f64], fit: &[f64], rw: &mut [f64]) {
+    let n = y.len();
+    for i in 0..n {
+        rw[i] = (y[i] - fit[i]).abs();
+    }
+    let mut sorted = rw.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid_upper = n / 2;
+    let mid_lower = n - mid_upper - 1;
+    let cmad = 3.0 * (sorted[mid_upper] + sorted[mid_lower]);
+    if cmad == 0.0 {
+        rw.fill(1.0);
+        return;
+    }
+    let high = 0.999 * cmad;
+    let low = 0.001 * cmad;
+    for weight in rw.iter_mut() {
+        let magnitude = *weight;
+        *weight = if magnitude <= low {
+            1.0
+        } else if magnitude <= high {
+            (1.0 - (magnitude / cmad).powi(2)).powi(2)
+        } else {
+            0.0
+        };
+    }
+}
+
+/// The five `n + 2 * period` scratch rows of statsmodels' STL workspace
+/// (`_work[0..5]`, named `w0`..`w4` in reference order). Kept as named
+/// fields so disjoint borrows can be split by the compiler exactly like
+/// the Cython code's independent row views.
+struct StlWorkspace {
+    w0: Vec<f64>,
+    w1: Vec<f64>,
+    w2: Vec<f64>,
+    w3: Vec<f64>,
+    w4: Vec<f64>,
+}
+
+/// One STL pass: statsmodels' `STL._onestp` (NETLIB `onestp`) at jump 1
+/// and degree 1 for every smoother.
+///
+/// `season`/`trend` are the running components and `rw` the robustness
+/// weights; `work` holds the five scratch rows.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the reference call: series, three windows, iteration/weight flags, components and workspace"
+)]
+fn stl_onestp(
+    y: &[f64],
+    n: usize,
+    period: usize,
+    seasonal_window: usize,
+    trend_window: usize,
+    low_pass_window: usize,
+    inner_iter: usize,
+    use_rw: bool,
+    rw: &mut [f64],
+    season: &mut [f64],
+    trend: &mut [f64],
+    work: &mut StlWorkspace,
+) {
+    for _ in 0..inner_iter {
+        for i in 0..n {
+            work.w0[i] = y[i] - trend[i];
+        }
+        stl_ss(
+            &work.w0,
+            n,
+            period,
+            seasonal_window,
+            use_rw,
+            rw,
+            &mut work.w1,
+            &mut work.w2,
+            &mut work.w3,
+            &mut work.w4,
+            season,
+        );
+        stl_fts(&work.w1, &mut work.w0, &mut work.w2, n, period);
+        stl_ess(
+            &work.w2[..n],
+            n,
+            low_pass_window,
+            false,
+            &work.w3,
+            &mut work.w0,
+            &mut work.w4,
+        );
+        for i in 0..n {
+            season[i] = work.w1[period + i] - work.w0[i];
+            work.w0[i] = y[i] - season[i];
+        }
+        stl_ess(
+            &work.w0[..n],
+            n,
+            trend_window,
+            use_rw,
+            rw,
+            trend,
+            &mut work.w2,
+        );
+    }
+}
+
+/// STL seasonal-trend decomposition (§10.9), statsmodels-compatible.
+///
+/// Validates the series, resolves the zero-sentinel defaults, enforces
+/// the period/window domains, checks the deterministic LOESS work budget
+/// (`MAX_STL_VISITS`), then runs the inner/outer iteration exactly as
+/// statsmodels `STL(...).fit(inner_iter, outer_iter)` does (degrees 1,
+/// jumps 1). Every returned component is full-length and checked finite.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive decomposition: resolution, validation, budget, the iteration driver and the final finite checks"
+)]
+pub(crate) fn compute_stl_decomposition(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    options: StlOptions,
+) -> Result<StlDecomposition, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let n = values.len();
+    if options.period < 2 {
+        return Err(SeriesError::InvalidPeriod {
+            period: options.period,
+            observations: n,
+        });
+    }
+    let period = usize::try_from(options.period).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    // u128 so a hostile u32 period cannot overflow the doubled value.
+    if (n as u128) < 2 * u128::from(options.period) {
+        return Err(SeriesError::InvalidPeriod {
+            period: options.period,
+            observations: n,
+        });
+    }
+    let seasonal = resolve_stl_window("seasonal", options.seasonal, options.period, 7, false)?;
+
+    #[allow(clippy::cast_precision_loss, reason = "period is far below 2^53")]
+    let default_trend = {
+        let period_f = period as f64;
+        let seasonal_f = seasonal as f64;
+        let mut trend = (1.5 * period_f / (1.0 - 1.5 / seasonal_f)).ceil() as u32;
+        trend += u32::from(trend.is_multiple_of(2));
+        trend
+    };
+    let trend = resolve_stl_window("trend", options.trend, options.period, default_trend, true)?;
+    let default_low_pass = {
+        let mut low_pass = options.period + 1;
+        low_pass += u32::from(low_pass.is_multiple_of(2));
+        low_pass
+    };
+    let low_pass = resolve_stl_window(
+        "low_pass",
+        options.low_pass,
+        options.period,
+        default_low_pass,
+        true,
+    )?;
+    let inner_iter = if options.inner_iter == 0 {
+        if options.robust {
+            2
+        } else {
+            5
+        }
+    } else {
+        options.inner_iter as usize
+    };
+    let outer_iter = if options.outer_iter == 0 {
+        if options.robust {
+            15
+        } else {
+            0
+        }
+    } else {
+        options.outer_iter as usize
+    };
+    let passes = (outer_iter as u128 + 1) * inner_iter as u128;
+    let per_pass = (n as u128 + 2 * period as u128) * (seasonal as u128 + 3)
+        + n as u128 * (trend as u128 + low_pass as u128);
+    checked_work("stl_decompose_series", passes * per_pass, MAX_STL_VISITS)?;
+
+    let workspace_len = n + 2 * period;
+    let mut work = StlWorkspace {
+        w0: vec![0.0_f64; workspace_len],
+        w1: vec![0.0_f64; workspace_len],
+        w2: vec![0.0_f64; workspace_len],
+        w3: vec![0.0_f64; workspace_len],
+        w4: vec![0.0_f64; workspace_len],
+    };
+    let mut season = vec![0.0_f64; n];
+    let mut trend_component = vec![0.0_f64; n];
+    let mut rw: Vec<f64> = vec![1.0; n];
+    let mut use_rw = false;
+    let mut completed = 0_usize;
+    loop {
+        stl_onestp(
+            values,
+            n,
+            period,
+            seasonal,
+            trend,
+            low_pass,
+            inner_iter,
+            use_rw,
+            &mut rw,
+            &mut season,
+            &mut trend_component,
+            &mut work,
+        );
+        completed += 1;
+        if completed > outer_iter {
+            break;
+        }
+        for i in 0..n {
+            work.w0[i] = trend_component[i] + season[i];
+        }
+        stl_rwts(values, &work.w0, &mut rw);
+        use_rw = true;
+    }
+    let mut resid = Vec::with_capacity(n);
+    for i in 0..n {
+        resid.push(finite_checked(values[i] - season[i] - trend_component[i])?);
+    }
+    for &value in season.iter().chain(&trend_component) {
+        finite_checked(value)?;
+    }
+    Ok(StlDecomposition {
+        seasonal: season,
+        trend: trend_component,
+        resid,
+    })
 }

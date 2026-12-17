@@ -52,6 +52,7 @@ EXPECTED_EXPORTS = {
     "augmented_dickey_fuller_series",
     "kpss_test_series",
     "seasonal_decompose_series",
+    "stl_decompose_series",
     "lag_features_series",
     "differenced_series",
     "rolling_features_series",
@@ -353,7 +354,9 @@ def test_unsupported_list_scopes_optin_exports_and_keeps_future_work():
         "does not mean the capability is disabled entirely",
         "§10.13 prediction intervals are the documented exceptions",
     ]:
-        assert phrase in readme, f"README missing scoped unsupported wording: {phrase!r}"
+        assert phrase in readme, (
+            f"README missing scoped unsupported wording: {phrase!r}"
+        )
 
     api = collapsed(API_REFERENCE)
     assert "The following are **not** supported by any export" not in api, (
@@ -364,7 +367,7 @@ def test_unsupported_list_scopes_optin_exports_and_keeps_future_work():
     )[0]
     for phrase in [
         "Each entry below states its scope",
-        "does not mean \"disabled\" where an opt-in exists",
+        'does not mean "disabled" where an opt-in exists',
         "Count-based",
         "Future work",
         "Phillips-Perron",
@@ -401,7 +404,9 @@ def test_unsupported_list_scopes_interpolation_and_damped_trend():
         "## 6. Known deviations", 1
     )[0]
     stale = "No extrapolation in any export, including every §2.9 kind"
-    assert stale not in section5, f"api-reference §5 still states stale claim: {stale!r}"
+    assert stale not in section5, (
+        f"api-reference §5 still states stale claim: {stale!r}"
+    )
     for phrase in [
         "No interpolation or imputation extrapolates",
         "§10.9 seasonal-decompose `extrapolate_trend` option is the only edge fill",

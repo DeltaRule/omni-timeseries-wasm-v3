@@ -100,6 +100,17 @@ export interface TimeSeriesWasm {
     extrapolateTrend: string,
     zone: string,
   ): Float64Array;
+  stl_decompose_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    period: number,
+    seasonal: number,
+    trend: number,
+    lowPass: number,
+    robust: boolean,
+    innerIter: number,
+    outerIter: number,
+  ): Float64Array;
   lag_features_series(
     timestampsMs: Timestamps,
     values: Values,

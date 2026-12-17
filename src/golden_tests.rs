@@ -540,6 +540,20 @@ fn optional_u32_array(case: &Value, key: &str, context: &str) -> Vec<u32> {
     }
 }
 
+/// STL options of a case: absent fields are the documented zero
+/// sentinels (statsmodels defaults), `period` is always explicit.
+fn case_stl_options(case: &Value, context: &str) -> StlOptions {
+    StlOptions {
+        period: required_u32(case, "period", context),
+        seasonal: optional_u32(case, "seasonal", 0, context),
+        trend: optional_u32(case, "trend", 0, context),
+        low_pass: optional_u32(case, "low_pass", 0, context),
+        robust: optional_bool(case, "robust", false, context),
+        inner_iter: optional_u32(case, "inner_iter", 0, context),
+        outer_iter: optional_u32(case, "outer_iter", 0, context),
+    }
+}
+
 /// Box-Cox lambda field: absent means the NaN estimate sentinel
 /// (§10.12); a recorded number is the caller-supplied lambda.
 fn case_boxcox_lambda(case: &Value, context: &str) -> f64 {
@@ -689,6 +703,11 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
         )
         .unwrap_err()
         .to_string(),
+        Some("stl") => {
+            compute_stl_decomposition(timestamps, values, case_stl_options(case, context))
+                .unwrap_err()
+                .to_string()
+        }
         Some("lag_features") => {
             compute_lag_features(timestamps, values, required_u32(case, "max_lag", context))
                 .unwrap_err()
@@ -1415,6 +1434,26 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 required_i64(expected, "trend_start_index", &context),
                 "{context}: trend_start_index"
             );
+            for (actual_values, key) in [
+                (&actual.seasonal, "seasonal"),
+                (&actual.trend, "trend"),
+                (&actual.resid, "resid"),
+            ] {
+                assert_close_slice(
+                    actual_values,
+                    &required_f64_array(expected, key, &context),
+                    tolerance,
+                    &format!("{context} {key}"),
+                );
+            }
+        }
+        Some("stl") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected STL components"));
+            let actual =
+                compute_stl_decomposition(timestamps, values, case_stl_options(case, &context))
+                    .unwrap_or_else(|error| panic!("{context}: STL failed: {error}"));
             for (actual_values, key) in [
                 (&actual.seasonal, "seasonal"),
                 (&actual.trend, "trend"),
@@ -2604,6 +2643,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "pacf" => "partial_autocorrelation_series",
         "adf" => "augmented_dickey_fuller_series",
         "seasonal_decompose" => "seasonal_decompose_series",
+        "stl" => "stl_decompose_series",
         "kpss" => "kpss_test_series",
         "lag_features" => "lag_features_series",
         "rolling_features" => "rolling_features_series",

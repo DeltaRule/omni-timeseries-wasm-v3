@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 67), each executed against the currently loaded cleaned series
+// (all 68), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -1530,6 +1530,46 @@ export const SHOWCASE: ShowcaseEntry[] = [
         series: [
           series("trend", trend, [...ctx.timestamps], offset),
           series("seasonal", raw.slice(0, n), [...ctx.timestamps]),
+        ],
+      };
+    },
+  },
+  {
+    name: "stl_decompose_series",
+    family: "Statistics & decomposition",
+    blurb: "STL decomposition (LOESS seasonal/trend/low-pass) with robust fitting; full-length components.",
+    params: [
+      numberInput("period", "Period (0 = detected/fallback)", 0, { min: 0 }),
+      numberInput("seasonal", "Seasonal window (0 = default 7)", 0, { min: 0 }),
+      numberInput("trend", "Trend window (0 = default)", 0, { min: 0 }),
+      numberInput("lowPass", "Low-pass window (0 = default)", 0, { min: 0 }),
+      booleanInput("robust", "Robust fitting", false),
+      numberInput("innerIter", "Inner iterations (0 = default)", 0, { min: 0 }),
+      numberInput("outerIter", "Outer iterations (0 = default)", 0, { min: 0 }),
+    ],
+    run: (ctx) => {
+      const period = effectivePeriod(ctx);
+      const raw = [
+        ...ctx.wasm.stl_decompose_series(
+          ctx.timestamps,
+          ctx.values,
+          period,
+          integerParam(ctx, "seasonal", 0),
+          integerParam(ctx, "trend", 0),
+          integerParam(ctx, "lowPass", 0),
+          booleanParam(ctx, "robust"),
+          integerParam(ctx, "innerIter", 0),
+          integerParam(ctx, "outerIter", 0),
+        ),
+      ];
+      const n = ctx.values.length;
+      // Full-length flat layout: [seasonal (n), trend (n), resid (n)].
+      return {
+        summary: `period=${period}${periodNote(ctx)}; STL seasonal/trend/residual (${n} points each).`,
+        series: [
+          series("trend", raw.slice(n, 2 * n), [...ctx.timestamps]),
+          series("seasonal", raw.slice(0, n), [...ctx.timestamps]),
+          series("resid", raw.slice(2 * n), [...ctx.timestamps]),
         ],
       };
     },

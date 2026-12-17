@@ -93,6 +93,7 @@ from statsmodels.tools.sm_exceptions import (
 from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
 from statsmodels.tsa.ar_model import AutoReg
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
+from statsmodels.tsa.seasonal import STL as sm_stl
 from statsmodels.tsa.seasonal import seasonal_decompose as sm_seasonal_decompose
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.stattools import acf as sm_acf
@@ -706,6 +707,41 @@ def reference_seasonal_decompose_options(
         "trend": [float(v) for v in trend[valid]],
         "resid": [float(v) for v in np.asarray(result.resid, dtype=float)[valid]],
         "trend_start_index": start,
+    }
+
+
+def reference_stl(
+    values: np.ndarray,
+    period: int,
+    *,
+    seasonal: int = 0,
+    trend: int = 0,
+    low_pass: int = 0,
+    robust: bool = False,
+    inner_iter: int = 0,
+    outer_iter: int = 0,
+) -> dict:
+    """STL components via statsmodels ``STL``.
+
+    Zero sentinels mean "statsmodels default": the windows are omitted
+    from the constructor and the iteration counts fall back to
+    ``fit(inner_iter=None, outer_iter=None)`` (2/15 for robust fits,
+    5/0 otherwise), exactly the defaults the Rust export documents.
+    """
+    kwargs: dict[str, Any] = {"period": int(period), "robust": robust}
+    if seasonal:
+        kwargs["seasonal"] = int(seasonal)
+    if trend:
+        kwargs["trend"] = int(trend)
+    if low_pass:
+        kwargs["low_pass"] = int(low_pass)
+    result = sm_stl(values, **kwargs).fit(
+        inner_iter=inner_iter or None, outer_iter=outer_iter or None
+    )
+    return {
+        "seasonal": [float(v) for v in result.seasonal],
+        "trend": [float(v) for v in result.trend],
+        "resid": [float(v) for v in result.resid],
     }
 
 
@@ -3751,6 +3787,48 @@ def analytic_cases(
                     "additive",
                     two_sided=False,
                     extrapolate_trend="freq",
+                ),
+            },
+        ]
+    )
+    # STL (§10.9): default and robust fits plus explicit windows and
+    # iteration counts. Zero sentinels select the statsmodels defaults,
+    # so each case records only the values it overrides.
+    explicit_trend = seasonal_period + 1 + (seasonal_period % 2)
+    cases.extend(
+        [
+            {
+                "id": "stl_default",
+                "operation": "stl",
+                "period": int(seasonal_period),
+                "expected": reference_stl(values, seasonal_period),
+            },
+            {
+                "id": "stl_robust",
+                "operation": "stl",
+                "period": int(seasonal_period),
+                "robust": True,
+                "expected": reference_stl(values, seasonal_period, robust=True),
+            },
+            {
+                "id": "stl_explicit_windows",
+                "operation": "stl",
+                "period": int(seasonal_period),
+                "seasonal": 13,
+                "trend": explicit_trend,
+                "low_pass": explicit_trend,
+                "robust": True,
+                "inner_iter": 3,
+                "outer_iter": 2,
+                "expected": reference_stl(
+                    values,
+                    seasonal_period,
+                    seasonal=13,
+                    trend=explicit_trend,
+                    low_pass=explicit_trend,
+                    robust=True,
+                    inner_iter=3,
+                    outer_iter=2,
                 ),
             },
         ]

@@ -465,7 +465,11 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `statistic/p_value/critical_1pct/critical_5pct/critical_10pct/n_observations`),
   `seasonal_decompose` (with `period`/`model`; expected object
   `seasonal` (full length), `trend`/`resid` (valid slice only), and
-  `trend_start_index`), `lag_features` (with `max_lag`; expected flat
+  `trend_start_index`), `stl` (with `period` and the optional
+  `seasonal`/`trend`/`low_pass`/`robust`/`inner_iter`/`outer_iter`
+  overrides, absent = the documented zero sentinels; expected object
+  `seasonal`/`trend`/`resid`, each full length), `lag_features`
+  (with `max_lag`; expected flat
   past-only matrix), `rolling_features` (with `window_ms`; expected
   flat `n × 7` rows), `differenced` (with `lag`), `dominant_fft`
   (expected object `period/power/bin/frequency`), and
@@ -607,7 +611,11 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   `two_sided`/`extrapolate_trend` options and its own
   DatetimeIndex period inference for the `period=0` cases (whose
   NaN trend/resid edges are sliced to the contract's valid indices
-  before comparison).
+  before comparison), and for `stl` an independent pure-Python port
+  of the NETLIB STL algorithm (written from the published algorithm,
+  using `np.partition` for the robust median where the Rust side
+  sorts) rather than statsmodels itself, which is the generator's
+  reference.
 - Pytest recomputation (independent paths, features): column-sliced
   lag matrices (against the generator's explicit walks), pandas
   `diff` for differencing, pandas rolling aggregates +

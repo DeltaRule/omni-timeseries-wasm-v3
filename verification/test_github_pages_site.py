@@ -49,6 +49,7 @@ EXPECTED_EXPORTS = {
     "augmented_dickey_fuller_series",
     "kpss_test_series",
     "seasonal_decompose_series",
+    "stl_decompose_series",
     "lag_features_series",
     "differenced_series",
     "rolling_features_series",
@@ -1436,9 +1437,7 @@ def test_latest_review_fixes_upsample_endpoint_unterminated_quote_sniffing_heade
     # (`grid_start + k*step < grid_end`): the bundle and both
     # showcase runners pass the i64-guarded exclusive end
     # (last + 1) instead of `last`, which dropped the endpoint.
-    assert (
-        "export function exclusiveEndAfterMs(lastMs: bigint): bigint" in pipeline
-    )
+    assert "export function exclusiveEndAfterMs(lastMs: bigint): bigint" in pipeline
     assert "lastMs >= I64_MAX_MS ? I64_MAX_MS : lastMs + 1n" in pipeline
     assert "exclusiveEndAfterMs(last)" in pipeline
     assert "upsampleGridEnd," in pipeline

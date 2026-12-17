@@ -203,6 +203,7 @@ the `rlib`.
 | `augmented_dickey_fuller_series` | `fn(&[i64], &[f64], u32, &str, &str, &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, regression: string, autolag: string, exog: Float64Array \| number[], n_exog: number): Float64Array` — `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct, used_lag]` (defaults `""`/`[]`/`0` = explicit lag, no exog) |
 | `kpss_test_series` | `fn(&[i64], &[f64], &str, &str, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, regression: string, nlags_mode: string, nlags: number): Float64Array` — `[statistic, p_value, lags, critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]` |
 | `seasonal_decompose_series` | `fn(&[i64], &[f64], u32, &str, bool, &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, model: string, two_sided: boolean, extrapolate_trend: string, zone: string): Float64Array` — `[seasonal (n), trend (m), resid (m)]` (defaults `true`/`"0"`, explicit period) |
+| `stl_decompose_series` | `fn(&[i64], &[f64], u32, u32, u32, u32, bool, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, seasonal: number, trend: number, low_pass: number, robust: boolean, inner_iter: number, outer_iter: number): Float64Array` — `[seasonal (n), trend (n), resid (n)]` (zero window/iteration sentinels = statsmodels defaults; §10.9) |
 | `lag_features_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` — flat `(n-max_lag) × max_lag` past-only matrix |
 | `lag_lead_features_series` | `fn(&[i64], &[f64], &[u32], &[u32]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lags: number[], leads: number[]): Float64Array` — non-contiguous lags then explicit leakage-prone leads (§10.11) |
 | `differenced_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lag: number): Float64Array` — `x_t - x_{t-lag}` |
@@ -314,7 +315,11 @@ Contract of the placeholder exports (the data-contract exports implement
   edge indices omitted where statsmodels reports NaN (or filled
   under `extrapolate_trend`), so every output is finite, with
   one-sided filtering and `period=0` frequency inference as
-  explicit options.
+  explicit options; `stl_decompose_series` is the LOESS-based STL
+  decomposition (§10.9), returning full-length
+  `[seasonal (n), trend (n), resid (n)]` with configurable
+  seasonal/trend/low-pass windows, robust fitting, and inner/outer
+  iteration counts (zero sentinels = statsmodels defaults).
 - Feature exports (§10.2 of the contract): `lag_features_series`
   returns the strictly past-only `(n-max_lag) × max_lag` matrix
   aligned to target `x_t` (leakage rules documented there — splits
@@ -527,8 +532,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **524,902 bytes** (SHA-256
-`175f9d17accdccc353cfdc56cf367067e53f4156a5ce613dd324712bc7b52780`; the
+`time_series_wasm_v3_bg.wasm` is **535,073 bytes** (SHA-256
+`06a96a59039d39b2c07d56a4e5626348017873150239e4ef83c94a2b37da7c8d`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -554,8 +559,9 @@ the §10.8 statistics variants (sample/bias-corrected moments, ACF/PACF
 options with confidence bands incl. the normal quantile and the OLS
 PACF regressions),
 the §10.9 options (ADF autolag search with the full inverse-diagonal
-QR, exogenous regressors, the KPSS test, and the one-sided /
-extrapolated / period-inferred seasonal decomposition),
+QR, exogenous regressors, the KPSS test, the one-sided /
+extrapolated / period-inferred seasonal decomposition, and the STL
+LOESS decomposition with robust fitting),
 the §10.11 expanded features (lag/lead and calendar features,
 fit-on-train scaling/one-hot encoding, selected rolling columns,
 Welch/spectrogram/windowed spectral code),
@@ -613,6 +619,7 @@ the export — split or downsample the series upstream and retry.
 | `ewma_std_series` | `O(n)` West incremental recurrence | `n * (n + 1) <= 16,000,000` (`MAX_EWMA_STD_VISITS`, retained admission ceiling) |
 | `autocorrelation_series` / `partial_autocorrelation_series` | `O(n * lag)` direct autocovariances, `O(n log n)` FFT above the visit budget; PACF adds Levinson-Durbin `O(lag^2)` (`"ywadjusted"`/`"ld"`) or per-lag QR regressions (`"ols"`, §10.8) | direct pair visits `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, FFT path for `n <= 1,000,000`); Levinson visits `<= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`); OLS total QR work `<= 40,000,000` (`MAX_QR_WORK`) |
 | `seasonal_decompose_series` | `O(trend_count * filter_len)` centred filter | filter visits `<= 40,000,000` (`MAX_SEASONAL_FILTER_VISITS`) |
+| `stl_decompose_series` (§10.9) | `O((outer_iter + 1) * inner_iter * n * (seasonal + trend + low_pass + period))` LOESS + moving-average visits | visits `<= 400,000,000` (`MAX_STL_VISITS`) |
 | `augmented_dickey_fuller_series` / `ar_forecast_series` | Householder QR `O(rows * params^2)` (+ AR prediction `O((rows + horizon) * order)`; ADF autolag sums the QR product over search candidates plus the final fit) | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap |
 | `kpss_test_series` | `O(n * (covlags + lags))` autocovariance pair visits (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
@@ -766,7 +773,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **524,902 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **535,073 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -928,7 +935,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 67 exports — over 20,000 calls asserting `Ok` with
+all 68 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:

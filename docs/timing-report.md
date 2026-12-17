@@ -69,47 +69,48 @@ python3 verification/timing_audit.py --json-out docs/timing-baseline.json --md-o
 
 | Shape | Outcome | Median ms | Runs ms |
 | --- | --- | --- | --- |
-| `ar_forecast_series n=1200 order=100 horizon=100 (QR in budget)` | ok | 8.959616 | 9.117968, 9.198658, 8.928736, 8.786345, 8.959616 |
-| `ar_forecast_series n=300 order=100 horizon=1000000 (over budget)` | err | 0.000330 | 0.000390, 0.000340, 0.000330, 0.000320, 0.000320 |
-| `augmented_dickey_fuller_series n=1201 lag=200 (QR over budget)` | err | 0.001800 | 0.001950, 0.001810, 0.001800, 0.001800, 0.001790 |
-| `augmented_dickey_fuller_series n=2000 lag=100 (QR in budget)` | ok | 15.863763 | 15.863763, 15.847902, 16.378868, 15.819302, 15.892213 |
-| `autocorrelation_series n=100000 lag=1000 (FFT path)` | ok | 14.150806 | 14.198677, 13.605671, 13.618581, 16.918593, 14.150806 |
-| `dominant_fft_series n=1000` | ok | 13.665372 | 12.099316, 16.007954, 13.595661, 13.665372, 15.319857 |
-| `dominant_fft_series n=100007` | ok | 40.876603 | 44.718871, 43.464938, 40.876603, 37.303609, 37.107807 |
-| `dominant_fft_series n=262144` | ok | 95.619790 | 99.475247, 95.619790, 98.383457, 94.213437, 93.896934 |
-| `dominant_fft_series n=8000` | ok | 2.355003 | 3.018149, 2.383873, 2.355003, 2.335702, 2.350513 |
-| `feature_selection_series mutual_info rows=1600 cols=2` | ok | 27.603786 | 27.433404, 27.434524, 27.662086, 27.603786, 28.070460 |
-| `feature_selection_series mutual_info rows=4000 cols=2` | ok | 185.535386 | 178.054904, 184.593796, 185.535386, 192.368952, 208.352765 |
-| `holt_forecast n=2000` | ok | 3.890928 | 3.908328, 3.897957, 3.890928, 3.880307, 3.889317 |
-| `holt_forecast n=444` | ok | 0.974469 | 0.987770, 0.974469, 0.976569, 0.967700, 0.876528 |
-| `holt_forecast n=5000` | ok | 9.949906 | 9.829445, 9.949906, 9.746434, 10.166328, 10.506051 |
-| `holt_winters_forecast n=2000 period=12` | ok | 6.000037 | 6.236180, 6.337381, 6.000037, 5.984418, 5.975918 |
-| `holt_winters_forecast n=444 period=12` | ok | 1.718766 | 1.749707, 1.708636, 1.704757, 1.754547, 1.718766 |
-| `holt_winters_forecast n=5000 period=12` | ok | 16.308127 | 16.308127, 16.826752, 14.985494, 15.159826, 16.826062 |
-| `partial_autocorrelation_series n=100000 lag=1000 (FFT path)` | ok | 14.883653 | 14.915544, 14.820143, 14.907353, 14.729232, 14.883653 |
-| `rolling_features_series n=100000 window=100 samples (16M budget)` | ok | 228.122985 | 229.739281, 227.123306, 229.067234, 226.623032, 228.122985 |
-| `rolling_features_series n=4000 full-length window` | ok | 167.253359 | 199.454619, 164.084760, 167.253359, 165.586634, 167.791745 |
-| `rolling_mean_series n=100000 window=100 samples (16M budget)` | ok | 5.761295 | 5.705795, 5.761295, 5.723225, 6.067489, 6.115699 |
-| `rolling_mean_series n=4000 full-length window` | ok | 6.172620 | 6.172620, 6.100439, 6.291010, 6.163280, 6.212200 |
-| `rolling_std_series n=100000 window=100 samples (16M budget)` | ok | 51.345034 | 51.345034, 53.767258, 50.927410, 51.118312, 51.751748 |
-| `rolling_std_series n=4000 full-length window` | ok | 45.572709 | 43.683130, 45.572709, 51.248023, 48.425886, 42.217786 |
-| `seasonal_decompose_series n=20000 period=1000` | ok | 51.291553 | 51.051301, 50.905390, 51.459815, 51.368505, 51.291553 |
-| `ses_forecast n=2000` | ok | 0.232172 | 0.232172, 0.231332, 0.233862, 0.233363, 0.228122 |
-| `ses_forecast n=444` | ok | 0.069611 | 0.096271, 0.074461, 0.069611, 0.069030, 0.068981 |
-| `ses_forecast n=5000` | ok | 0.574005 | 0.594196, 0.576636, 0.571845, 0.567346, 0.574005 |
+| `ar_forecast_series n=1200 order=100 horizon=100 (QR in budget)` | ok | 9.684452 | 9.684452, 9.651241, 9.670752, 9.728512, 9.758993 |
+| `ar_forecast_series n=300 order=100 horizon=1000000 (over budget)` | err | 0.000330 | 0.000380, 0.000330, 0.000330, 0.000330, 0.000330 |
+| `augmented_dickey_fuller_series n=1201 lag=200 (QR over budget)` | err | 0.001810 | 0.002370, 0.001840, 0.001810, 0.001810, 0.001810 |
+| `augmented_dickey_fuller_series n=2000 lag=100 (QR in budget)` | ok | 16.797339 | 16.797339, 16.818429, 16.773349, 16.774579, 16.927880 |
+| `autocorrelation_series n=100000 lag=1000 (FFT path)` | ok | 13.737380 | 14.190714, 13.662669, 13.737380, 13.600459, 13.828461 |
+| `dominant_fft_series n=1000` | ok | 11.106255 | 11.160685, 10.894373, 10.790273, 11.106255, 11.521159 |
+| `dominant_fft_series n=100007` | ok | 33.146744 | 33.146744, 33.677159, 33.292745, 32.165635, 32.299766 |
+| `dominant_fft_series n=262144` | ok | 76.206652 | 82.214879, 73.665067, 76.737267, 76.206652, 75.754838 |
+| `dominant_fft_series n=8000` | ok | 1.892748 | 2.045479, 1.892748, 1.860238, 2.006849, 1.854578 |
+| `feature_selection_series mutual_info rows=1600 cols=2` | ok | 22.755626 | 22.755626, 22.751975, 23.489633, 22.623394, 23.085279 |
+| `feature_selection_series mutual_info rows=4000 cols=2` | ok | 147.844850 | 144.268706, 142.515560, 147.844850, 164.968503, 161.692611 |
+| `holt_forecast n=2000` | ok | 4.137139 | 4.145130, 4.143569, 4.137139, 4.136939, 4.118739 |
+| `holt_forecast n=444` | ok | 0.833818 | 0.839448, 0.836348, 0.832187, 0.828398, 0.833818 |
+| `holt_forecast n=5000` | ok | 10.505449 | 10.505449, 10.477129, 10.443279, 49.376458, 22.809466 |
+| `holt_winters_forecast n=2000 period=12` | ok | 9.755663 | 9.583051, 9.755663, 10.864512, 9.818423, 9.579041 |
+| `holt_winters_forecast n=444 period=12` | ok | 2.738746 | 2.807917, 2.738746, 2.725606, 2.731485, 2.760847 |
+| `holt_winters_forecast n=5000 period=12` | ok | 24.578863 | 25.964726, 24.578863, 31.991503, 24.247450, 23.705054 |
+| `partial_autocorrelation_series n=100000 lag=1000 (FFT path)` | ok | 17.719558 | 18.228622, 17.719558, 17.626307, 19.112241, 17.598347 |
+| `rolling_features_series n=100000 window=100 samples (16M budget)` | ok | 242.459396 | 362.435323, 242.459396, 238.134666, 241.986042, 242.553367 |
+| `rolling_features_series n=4000 full-length window` | ok | 170.182143 | 167.282835, 172.062329, 170.182143, 167.693138, 296.244636 |
+| `rolling_mean_series n=100000 window=100 samples (16M budget)` | ok | 5.707874 | 5.707565, 5.707874, 6.115788, 5.707384, 5.726024 |
+| `rolling_mean_series n=4000 full-length window` | ok | 5.795685 | 5.827185, 5.802575, 5.794135, 5.795685, 5.784555 |
+| `rolling_std_series n=100000 window=100 samples (16M budget)` | ok | 51.298656 | 51.211365, 53.184494, 51.298656, 51.351996, 51.119404 |
+| `rolling_std_series n=4000 full-length window` | ok | 42.982617 | 49.472399, 41.089089, 42.982617, 41.569954, 43.120618 |
+| `seasonal_decompose_series n=20000 period=1000` | ok | 51.504588 | 50.465138, 54.109113, 51.240215, 52.883481, 51.504588 |
+| `ses_forecast n=2000` | ok | 0.229083 | 0.243992, 0.229083, 0.228912, 0.228822, 0.232812 |
+| `ses_forecast n=444` | ok | 0.055241 | 0.078850, 0.056711, 0.055241, 0.055070, 0.055111 |
+| `ses_forecast n=5000` | ok | 0.634266 | 0.575575, 0.565506, 2.029779, 0.656866, 0.634266 |
+| `stl_decompose_series n=20000 period=1000` | ok | 2822.127150 | 2923.311979, 2915.893358, 2822.127150, 2756.272206, 2817.066152 |
 
 ## Node WASM timings (`--target nodejs`)
 
 | Shape | Outcome | Median ms | Runs ms |
 | --- | --- | --- | --- |
-| `dominant_fft_series n=100007` | ok | 33.917626 | 33.917626, 33.387902, 34.782704, 34.707074, 32.966937 |
-| `dominant_fft_series n=8000` | ok | 2.039480 | 2.972248, 2.327923, 2.035949, 2.039480, 1.976409 |
-| `feature_selection_series mutual_info rows=1600 cols=2` | ok | 44.962493 | 43.205486, 45.338116, 44.962493, 46.726340, 40.442419 |
-| `feature_selection_series mutual_info rows=4000 cols=2` | ok | 255.774712 | 255.774712, 253.742972, 290.832299, 273.581783, 238.977140 |
-| `holt_winters_forecast n=2000 period=12` | ok | 6.133579 | 6.238380, 6.148029, 6.133579, 6.073879, 6.070898 |
-| `holt_winters_forecast n=444 period=12` | ok | 1.922069 | 1.937988, 1.922069, 1.907998, 2.132331, 1.920408 |
-| `rolling_features_series n=100000 window=100 samples (16M budget)` | ok | 314.479277 | 353.652773, 289.920730, 298.164330, 332.247808, 314.479277 |
-| `rolling_features_series n=4000 full-length window` | ok | 204.511988 | 204.415007, 202.650510, 209.709558, 206.720579, 204.511988 |
+| `dominant_fft_series n=100007` | ok | 35.047112 | 32.834531, 37.175682, 35.961361, 31.962423, 35.047112 |
+| `dominant_fft_series n=8000` | ok | 2.452923 | 2.780866, 2.452923, 2.424953, 2.422483, 2.457943 |
+| `feature_selection_series mutual_info rows=1600 cols=2` | ok | 37.550405 | 38.244882, 37.646447, 37.481105, 37.550405, 37.506956 |
+| `feature_selection_series mutual_info rows=4000 cols=2` | ok | 236.342988 | 235.755823, 239.869702, 237.202617, 236.342988, 236.220727 |
+| `holt_winters_forecast n=2000 period=12` | ok | 9.562101 | 12.317616, 9.467620, 9.459570, 9.589280, 9.562101 |
+| `holt_winters_forecast n=444 period=12` | ok | 3.566693 | 3.864157, 3.566693, 4.201560, 3.546984, 3.553973 |
+| `rolling_features_series n=100000 window=100 samples (16M budget)` | ok | 281.926070 | 281.926070, 282.915070, 295.230057, 280.477806, 281.673538 |
+| `rolling_features_series n=4000 full-length window` | ok | 198.068156 | 200.740242, 203.823620, 198.068156, 189.254213, 196.475811 |
 
 ## Reading the baseline
 

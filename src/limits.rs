@@ -117,6 +117,19 @@ pub(crate) const MAX_PACF_LEVINSON_VISITS: usize = 40_000_000;
 /// loop, after the period/positivity validation.
 pub(crate) const MAX_SEASONAL_FILTER_VISITS: usize = 40_000_000;
 
+/// Upper bound on LOESS/moving-average visits by one
+/// `stl_decompose_series` call, counted as
+/// `(outer_iter + 1) * inner_iter * ((n + 2 * period) * (seasonal + 3) + n * (trend + low_pass))`:
+/// the first inner term bounds the seasonal smoothing (phase passes and
+/// the two endpoint fits per phase, plus the three low-pass moving
+/// averages), and the second bounds the trend and low-pass LOESS fits
+/// (one fit per sample, each visiting at most its window). The inner
+/// loop runs `inner_iter` times per outer pass and the outer loop runs
+/// `outer_iter + 1` times (statsmodels' loop increments before the
+/// break). Checked (`TooMuchWork`) before any workspace is allocated
+/// or smoothed.
+pub(crate) const MAX_STL_VISITS: usize = 400_000_000;
+
 /// Upper bound on least-squares work units (`rows * params^2`, the
 /// Householder QR dominant term) for one ADF or AR fit. The
 /// `MAX_DESIGN_ENTRIES` cap bounds only the design size

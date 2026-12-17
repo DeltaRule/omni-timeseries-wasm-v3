@@ -64,7 +64,8 @@
 //!   and every division is guarded against a zero divisor.
 //! * The analytics exports (descriptive statistics, rolling standard
 //!   deviation, autocorrelation/partial autocorrelation, the
-//!   Augmented Dickey-Fuller test, and seasonal decomposition) treat
+//!   Augmented Dickey-Fuller test, seasonal decomposition, and STL)
+//!   treat
 //!   lags and seasonal periods as *observation counts* (the
 //!   statsmodels convention), never as millisecond durations: the
 //!   validated timestamp axis still establishes order/uniqueness/
@@ -130,7 +131,8 @@
 //!   FFT-based (`O(n log n)`, `n <= MAX_FFT_POINTS`) above it, PACF
 //!   Levinson-Durbin at `MAX_PACF_LEVINSON_VISITS` coefficient
 //!   visits, seasonal trend filtering at
-//!   `MAX_SEASONAL_FILTER_VISITS` weighted visits, ADF/AR
+//!   `MAX_SEASONAL_FILTER_VISITS` weighted visits, STL LOESS at
+//!   `MAX_STL_VISITS`, ADF/AR
 //!   least-squares QR (plus AR fitted/forecast prediction) at
 //!   `MAX_QR_WORK`, mutual information at
 //!   `MAX_MUTUAL_INFO_PAIR_VISITS` pair visits, and optimised
@@ -382,8 +384,9 @@ pub use ffi::{
     rolling_mean_window_series, rolling_std_series, rolling_std_window_series, scale_matrix_series,
     seasonal_decompose_series, seasonal_naive_forecast_options_series,
     seasonal_naive_forecast_series, simple_exponential_smoothing_forecast_options_series,
-    simple_exponential_smoothing_forecast_series, sort_series, spectrogram_series, upsample_series,
-    upsample_series_linear, welch_psd_series, zoned_timestamp_to_epoch_ms,
+    simple_exponential_smoothing_forecast_series, sort_series, spectrogram_series,
+    stl_decompose_series, upsample_series, upsample_series_linear, welch_psd_series,
+    zoned_timestamp_to_epoch_ms,
 };
 
 #[cfg(test)]

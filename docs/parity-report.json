@@ -558,6 +558,15 @@
     },
     {
       "error_cases": 0,
+      "export": "stl_decompose_series",
+      "float_comparisons": 8496,
+      "max_abs_error": 2.2566837287740782e-11,
+      "max_rel_error": 4.940953889334851e-9,
+      "operation": "stl",
+      "success_cases": 12
+    },
+    {
+      "error_cases": 0,
       "export": "placeholder_summary",
       "float_comparisons": 12,
       "max_abs_error": 1.1368683772161603e-13,

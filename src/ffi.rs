@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 67 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 68 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -46,7 +46,7 @@ use crate::rolling::{
 use crate::stats::{
     compute_augmented_dickey_fuller_options, compute_autocorrelation, compute_descriptive_stats,
     compute_kpss_test, compute_partial_autocorrelation, compute_rolling_std,
-    compute_seasonal_decomposition_options,
+    compute_seasonal_decomposition_options, compute_stl_decomposition, StlOptions,
 };
 use crate::validation::{compute_mean, parse_summary_mode, SummaryMode};
 /// Return the crate version (`CARGO_PKG_VERSION`).
@@ -786,6 +786,76 @@ pub fn seasonal_decompose_series(
     .map_err(to_js_value)?;
     let mut output =
         Vec::with_capacity(decomposition.seasonal.len() + 2 * decomposition.trend.len());
+    output.extend(&decomposition.seasonal);
+    output.extend(&decomposition.trend);
+    output.extend(&decomposition.resid);
+    Ok(output)
+}
+
+/// STL seasonal-trend decomposition using LOESS (statsmodels `STL`),
+/// with configurable seasonal/trend/low-pass windows, robust fitting,
+/// and inner/outer iteration counts.
+///
+/// JS inputs: series as above, `period: number` (observations per
+/// cycle, >= 2, at least two complete cycles required),
+/// `seasonal: number` (seasonal smoother length; `0` selects the
+/// statsmodels default 7, otherwise odd and >= 3),
+/// `trend: number` (trend smoother length; `0` selects statsmodels'
+/// default `ceil(1.5 * period / (1 - 1.5 / seasonal))` rounded up to
+/// odd, otherwise odd, >= 3 and `> period`),
+/// `low_pass: number` (low-pass smoother length; `0` selects the
+/// smallest odd integer `> period`, otherwise odd, >= 3 and
+/// `> period`), `robust: boolean` (outlier-downweighting outer loop),
+/// `inner_iter: number` (`0` selects 2 when `robust`, else 5) and
+/// `outer_iter: number` (`0` selects 15 when `robust`, else 0).
+/// Returns the flat concatenation
+/// `[seasonal (n), trend (n), resid (n)]`; unlike the classical
+/// decomposition every index is defined, and
+/// `observed[i] = seasonal[i] + trend[i] + resid[i]`.
+///
+/// LOESS degrees are fixed at statsmodels' default 1 and the jump
+/// parameters at 1. The deterministic work budget
+/// `(outer_iter + 1) * inner_iter * ((n + 2 * period) * (seasonal + 3) + n * (trend + low_pass))`
+/// is checked before any smoothing (`TooMuchWork` above 400,000,000).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a period under 2 or fewer than two cycles, an
+/// out-of-domain smoother window (`INVALID_STL_WINDOW`), over-budget
+/// LOESS work (`TooMuchWork`), or a non-finite component. It never
+/// panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the export takes the series plus the seven STL options, mirroring statsmodels' constructor and fit arguments"
+)]
+#[wasm_bindgen]
+pub fn stl_decompose_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    seasonal: u32,
+    trend: u32,
+    low_pass: u32,
+    robust: bool,
+    inner_iter: u32,
+    outer_iter: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let decomposition = compute_stl_decomposition(
+        timestamps_ms,
+        values,
+        StlOptions {
+            period,
+            seasonal,
+            trend,
+            low_pass,
+            robust,
+            inner_iter,
+            outer_iter,
+        },
+    )
+    .map_err(to_js_value)?;
+    let mut output = Vec::with_capacity(3 * decomposition.seasonal.len());
     output.extend(&decomposition.seasonal);
     output.extend(&decomposition.trend);
     output.extend(&decomposition.resid);

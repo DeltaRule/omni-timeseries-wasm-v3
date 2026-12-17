@@ -371,6 +371,14 @@ pub(crate) enum SeriesError {
         horizon: usize,
         n_exog: u32,
     },
+    /// An STL smoother window was outside its domain: `seasonal` must be
+    /// an odd integer >= 3, and `trend`/`low_pass` must be odd integers
+    /// >= 3 and greater than the seasonal period (§10.9).
+    InvalidStlWindow {
+        parameter: &'static str,
+        window: u32,
+        period: u32,
+    },
 }
 
 impl fmt::Display for SeriesError {
@@ -972,6 +980,16 @@ impl fmt::Display for SeriesError {
                  {horizon} forecast steps x {n_exog} exogenous \
                  regressors (row-major, one future row per step)"
             ),
+            Self::InvalidStlWindow {
+                parameter,
+                window,
+                period,
+            } => write!(
+                f,
+                "invalid STL {parameter} window {window} for period {period}: \
+                 windows must be odd integers >= 3, and trend/low_pass must \
+                 be greater than the period"
+            ),
         }
     }
 }
@@ -1100,6 +1118,7 @@ impl SeriesError {
             Self::InvalidDifferencingOrder { .. } => "INVALID_DIFFERENCING_ORDER",
             Self::InvalidModelDf { .. } => "INVALID_MODEL_DF",
             Self::InvalidFutureExogShape { .. } => "INVALID_FUTURE_EXOG_SHAPE",
+            Self::InvalidStlWindow { .. } => "INVALID_STL_WINDOW",
         }
     }
 
