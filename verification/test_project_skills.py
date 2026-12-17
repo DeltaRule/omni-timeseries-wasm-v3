@@ -103,6 +103,19 @@ def test_ci_wording_allows_only_the_pages_workflow():
         assert stale not in text, f"stale CI claim still present: {stale!r}"
 
 
+def test_export_surface_is_pointed_at_not_duplicated():
+    # The recorded export enumeration went stale after the §10.7–§10.13
+    # increments, so the skills doc now points at the canonical list
+    # instead of repeating a snapshot.
+    text = doc()
+    assert "readme.md" in text and "docs/api-reference.md" in text
+    for stale in [
+        "the current exports in `src/lib.rs`",
+        "placeholder `crate_version` plus",
+    ]:
+        assert stale not in text, f"stale export enumeration still present: {stale!r}"
+
+
 def test_readme_links_to_the_skills_doc():
     readme = (ROOT / "README.md").read_text()
     assert "docs/project-skills.md" in readme
