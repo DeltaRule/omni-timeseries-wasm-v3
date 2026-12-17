@@ -70,6 +70,7 @@ EXPECTED_NATIVE_LABELS = [
     "ses_forecast n=2000",
     "ses_forecast n=444",
     "ses_forecast n=5000",
+    "stl_decompose_series n=20000 period=1000",
 ]
 
 # The Node WASM subset tabulated in docs/api-reference.md section

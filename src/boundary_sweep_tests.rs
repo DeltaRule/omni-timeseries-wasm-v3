@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 67 exports.
+//! never-panic / finite-or-error contract across all 68 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -70,7 +70,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 65] = [
+const FALLIBLE_EXPORTS: [&str; 66] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -88,6 +88,7 @@ const FALLIBLE_EXPORTS: [&str; 65] = [
     "partial_autocorrelation_series",
     "augmented_dickey_fuller_series",
     "seasonal_decompose_series",
+    "stl_decompose_series",
     "lag_features_series",
     "differenced_series",
     "rolling_features_series",
@@ -695,6 +696,21 @@ trait SweepApi {
         two_sided: bool,
         extrapolate_trend: &str,
         zone: &str,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the exported STL signature (series plus seven scalar options)"
+    )]
+    fn stl_decompose_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        seasonal: u32,
+        trend: u32,
+        low_pass: u32,
+        robust: bool,
+        inner_iter: u32,
+        outer_iter: u32,
     ) -> Result<Vec<f64>, String>;
     fn lag_features_series(
         timestamps_ms: &[i64],
@@ -1332,6 +1348,38 @@ impl SweepApi for NativeSweep {
         .map_err(|error| error.boundary_message())?;
         let mut output =
             Vec::with_capacity(decomposition.seasonal.len() + 2 * decomposition.trend.len());
+        output.extend(&decomposition.seasonal);
+        output.extend(&decomposition.trend);
+        output.extend(&decomposition.resid);
+        Ok(output)
+    }
+
+    fn stl_decompose_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        seasonal: u32,
+        trend: u32,
+        low_pass: u32,
+        robust: bool,
+        inner_iter: u32,
+        outer_iter: u32,
+    ) -> Result<Vec<f64>, String> {
+        let decomposition = compute_stl_decomposition(
+            timestamps_ms,
+            values,
+            StlOptions {
+                period,
+                seasonal,
+                trend,
+                low_pass,
+                robust,
+                inner_iter,
+                outer_iter,
+            },
+        )
+        .map_err(|error| error.boundary_message())?;
+        let mut output = Vec::with_capacity(3 * decomposition.seasonal.len());
         output.extend(&decomposition.seasonal);
         output.extend(&decomposition.trend);
         output.extend(&decomposition.resid);
@@ -2279,6 +2327,31 @@ impl SweepApi for ExportedSweep {
             two_sided,
             extrapolate_trend,
             zone,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn stl_decompose_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        seasonal: u32,
+        trend: u32,
+        low_pass: u32,
+        robust: bool,
+        inner_iter: u32,
+        outer_iter: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::stl_decompose_series(
+            timestamps_ms,
+            values,
+            period,
+            seasonal,
+            trend,
+            low_pass,
+            robust,
+            inner_iter,
+            outer_iter,
         )
         .map_err(js_error_to_string)
     }
@@ -4218,6 +4291,62 @@ fn sweep_seasonal_decompose<A: SweepApi>(
         let period = pick_u32(rng, &u32_param_pool(case.values.len()));
         let model = pick_str(rng, &SEASONAL_MODELS_ALL);
         check(&case, period, model, coverage);
+    }
+}
+
+fn sweep_stl<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage: &mut Coverage) {
+    let export = "stl_decompose_series";
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "sweep closure mirrors the exported STL option set"
+    )]
+    let check = |case: &SeriesCase,
+                 period: u32,
+                 seasonal: u32,
+                 trend: u32,
+                 low_pass: u32,
+                 robust: bool,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} period={period} seasonal={seasonal} trend={trend} \
+             low_pass={low_pass} robust={robust}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::stl_decompose_series(
+                &case.timestamps,
+                &case.values,
+                period,
+                seasonal,
+                trend,
+                low_pass,
+                robust,
+                0,
+                0,
+            ),
+            // Every component is full-length: seasonal, trend and resid.
+            Some(3 * len128(case.values.len())),
+        );
+    };
+    for case in pool {
+        for &period in &[0_u32, 1, 2, 3, 4] {
+            check(case, period, 0, 0, 0, false, coverage);
+        }
+        check(case, 2, 0, 0, 0, true, coverage);
+        check(case, 2, 3, 3, 3, false, coverage);
+        check(case, 2, 0, 5, 5, true, coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let period = pick_u32(rng, &[0, 1, 2, 3, 4, 8, u32::MAX]);
+        let seasonal = pick_u32(rng, &[0, 1, 2, 3, 7, 8, u32::MAX]);
+        let trend = pick_u32(rng, &[0, 1, 2, 3, 5, 9, u32::MAX]);
+        let low_pass = pick_u32(rng, &[0, 1, 2, 3, 5, 9, u32::MAX]);
+        let robust = rng.coin();
+        check(&case, period, seasonal, trend, low_pass, robust, coverage);
     }
 }
 
@@ -7396,6 +7525,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_augmented_dickey_fuller::<A>(&mut rng, &pool, &mut coverage);
     sweep_kpss_test::<A>(&mut rng, &pool, &mut coverage);
     sweep_seasonal_decompose::<A>(&mut rng, &pool, &mut coverage);
+    sweep_stl::<A>(&mut rng, &pool, &mut coverage);
     sweep_lag_features::<A>(&mut rng, &pool, &mut coverage);
     sweep_differenced::<A>(&mut rng, &pool, &mut coverage);
     sweep_rolling_features::<A>(&mut rng, &pool, &mut coverage);

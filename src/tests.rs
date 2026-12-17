@@ -2508,6 +2508,358 @@ fn seasonal_decomposition_rejects_invalid_period_model_and_values() {
 }
 
 #[test]
+fn stl_decompose_matches_statsmodels_components() {
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    // Deterministic noisy seasonal-plus-trend series with one outlier
+    // at index 10 (a real-data-like case: the robust median deviation
+    // is O(1), so the robust weights are numerically stable).
+    let values = [
+        12.0, 15.2, 14.4, 18.1, 13.3, 16.0, 15.2, 19.4, 14.1, 17.3, 30.0, 20.2, 15.4, 18.1, 17.3,
+        21.0, 16.2, 19.4, 18.1, 22.3, 17.0, 20.2, 19.4, 23.1,
+    ];
+    // statsmodels STL(values, period=4).fit() (all defaults).
+    let plain = compute_stl_decomposition(
+        &timestamps,
+        &values,
+        StlOptions {
+            period: 4,
+            seasonal: 0,
+            trend: 0,
+            low_pass: 0,
+            robust: false,
+            inner_iter: 0,
+            outer_iter: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(plain.seasonal.len(), 24);
+    assert_eq!(plain.trend.len(), 24);
+    assert_eq!(plain.resid.len(), 24);
+    assert_close_slice(
+        &plain.seasonal[..4],
+        &[
+            -2.362_764_747_483_067_8,
+            0.196_107_034_121_036_14,
+            0.063_040_896_088_134_82,
+            2.440_199_479_446_397,
+        ],
+        1e-8,
+        "stl default seasonal",
+    );
+    assert_close(
+        plain.trend[0],
+        14.461_463_379_384_414,
+        1e-8,
+        "stl default trend",
+    );
+    assert_close(
+        plain.trend[10],
+        20.208_245_682_368_513,
+        1e-8,
+        "stl default trend",
+    );
+    assert_close(
+        plain.resid[10],
+        7.633_105_440_758_278,
+        1e-8,
+        "stl default resid",
+    );
+    // Every component is full-length and reconstructs the observed
+    // series exactly (additive identity).
+    for (index, &value) in values.iter().enumerate() {
+        assert_close(
+            value,
+            plain.seasonal[index] + plain.trend[index] + plain.resid[index],
+            1e-8,
+            "stl reconstruction",
+        );
+    }
+    // statsmodels STL(values, period=4, robust=True).fit().
+    let robust = compute_stl_decomposition(
+        &timestamps,
+        &values,
+        StlOptions {
+            period: 4,
+            seasonal: 0,
+            trend: 0,
+            low_pass: 0,
+            robust: true,
+            inner_iter: 0,
+            outer_iter: 0,
+        },
+    )
+    .unwrap();
+    assert_close_slice(
+        &robust.seasonal[..4],
+        &[
+            -2.500_660_317_870_108_3,
+            0.315_368_129_638_676_9,
+            -0.726_444_379_208_726_1,
+            2.876_250_735_917_423,
+        ],
+        1e-8,
+        "stl robust seasonal",
+    );
+    assert_close(
+        robust.trend[10],
+        17.143_889_226_812_778,
+        1e-8,
+        "stl robust trend",
+    );
+    assert_close(
+        robust.resid[10],
+        13.677_091_092_855_3,
+        1e-8,
+        "stl robust resid",
+    );
+    // Robust weighting downweights the outlier, so the trend there
+    // differs from the unweighted fit.
+    assert!((robust.trend[10] - plain.trend[10]).abs() > 1e-6);
+}
+
+#[test]
+fn stl_zero_sentinels_select_statsmodels_defaults() {
+    let timestamps: Vec<i64> = (0..48).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..48)
+        .map(|i| 10.0 + (i % 7) as f64 + (i / 7) as f64 * 0.5)
+        .collect();
+    let sentinel = compute_stl_decomposition(
+        &timestamps,
+        &values,
+        StlOptions {
+            period: 12,
+            seasonal: 0,
+            trend: 0,
+            low_pass: 0,
+            robust: false,
+            inner_iter: 0,
+            outer_iter: 0,
+        },
+    )
+    .unwrap();
+    // statsmodels defaults for period 12: seasonal 7, trend 23
+    // (ceil(1.5*12/(1-1.5/7)) = 23, already odd), low_pass 13,
+    // inner 5, outer 0.
+    let explicit = compute_stl_decomposition(
+        &timestamps,
+        &values,
+        StlOptions {
+            period: 12,
+            seasonal: 7,
+            trend: 23,
+            low_pass: 13,
+            robust: false,
+            inner_iter: 5,
+            outer_iter: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(sentinel, explicit);
+    // Robust zero sentinels select inner 2 and outer 15.
+    let robust_sentinel = compute_stl_decomposition(
+        &timestamps,
+        &values,
+        StlOptions {
+            period: 12,
+            seasonal: 0,
+            trend: 0,
+            low_pass: 0,
+            robust: true,
+            inner_iter: 0,
+            outer_iter: 0,
+        },
+    )
+    .unwrap();
+    let robust_explicit = compute_stl_decomposition(
+        &timestamps,
+        &values,
+        StlOptions {
+            period: 12,
+            seasonal: 7,
+            trend: 23,
+            low_pass: 13,
+            robust: true,
+            inner_iter: 2,
+            outer_iter: 15,
+        },
+    )
+    .unwrap();
+    assert_eq!(robust_sentinel, robust_explicit);
+    // The trend default follows the seasonal window, not only the
+    // period: with seasonal 13 the default trend becomes
+    // ceil(1.5*12/(1-1.5/13)) = 21.
+    let wider_seasonal = compute_stl_decomposition(
+        &timestamps,
+        &values,
+        StlOptions {
+            period: 12,
+            seasonal: 13,
+            trend: 0,
+            low_pass: 0,
+            robust: false,
+            inner_iter: 5,
+            outer_iter: 0,
+        },
+    )
+    .unwrap();
+    let wider_explicit = compute_stl_decomposition(
+        &timestamps,
+        &values,
+        StlOptions {
+            period: 12,
+            seasonal: 13,
+            trend: 21,
+            low_pass: 13,
+            robust: false,
+            inner_iter: 5,
+            outer_iter: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(wider_seasonal, wider_explicit);
+}
+
+#[test]
+fn stl_rejects_invalid_period_windows_and_short_series() {
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..24).map(|i| ((i * 7) % 11) as f64 + 1.0).collect();
+    let base = StlOptions {
+        period: 4,
+        seasonal: 0,
+        trend: 0,
+        low_pass: 0,
+        robust: false,
+        inner_iter: 0,
+        outer_iter: 0,
+    };
+    // Period under 2.
+    assert_eq!(
+        compute_stl_decomposition(&timestamps, &values, StlOptions { period: 1, ..base }),
+        Err(SeriesError::InvalidPeriod {
+            period: 1,
+            observations: 24,
+        })
+    );
+    // Fewer than two complete cycles (13 > 24 / 2).
+    assert_eq!(
+        compute_stl_decomposition(&timestamps, &values, StlOptions { period: 13, ..base }),
+        Err(SeriesError::InvalidPeriod {
+            period: 13,
+            observations: 24,
+        })
+    );
+    for (seasonal, trend, low_pass, window) in [
+        (2_u32, 0_u32, 0_u32, 2_u32),
+        (1, 0, 0, 1),
+        (8, 0, 0, 8),
+        (0, 3, 0, 3),
+        (0, 4, 0, 4),
+        (0, 0, 3, 3),
+        (0, 0, 6, 6),
+    ] {
+        let error = compute_stl_decomposition(
+            &timestamps,
+            &values,
+            StlOptions {
+                seasonal,
+                trend,
+                low_pass,
+                ..base
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            SeriesError::InvalidStlWindow {
+                parameter: if seasonal != 0 {
+                    "seasonal"
+                } else if trend != 0 {
+                    "trend"
+                } else {
+                    "low_pass"
+                },
+                window,
+                period: 4,
+            }
+        );
+        // The Display text (and therefore the JS boundary message) names
+        // the offending window and the domain.
+        assert!(error.to_string().starts_with("invalid STL "));
+        assert!(error.to_string().contains(&window.to_string()));
+    }
+}
+
+#[test]
+fn stl_rejects_non_finite_and_structurally_invalid_series() {
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..24).map(|i| (i % 5) as f64).collect();
+    let base = StlOptions {
+        period: 4,
+        seasonal: 0,
+        trend: 0,
+        low_pass: 0,
+        robust: false,
+        inner_iter: 0,
+        outer_iter: 0,
+    };
+    let mut with_nan = values.clone();
+    with_nan[7] = f64::NAN;
+    assert_eq!(
+        compute_stl_decomposition(&timestamps, &with_nan, base),
+        Err(SeriesError::NonFiniteValue { index: 7 })
+    );
+    let mut with_inf = values.clone();
+    with_inf[3] = f64::INFINITY;
+    assert_eq!(
+        compute_stl_decomposition(&timestamps, &with_inf, base),
+        Err(SeriesError::NonFiniteValue { index: 3 })
+    );
+    assert_eq!(
+        compute_stl_decomposition(&[], &[], base),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_stl_decomposition(&timestamps, &values[..10], base),
+        Err(SeriesError::LengthMismatch {
+            timestamps: 24,
+            values: 10,
+        })
+    );
+}
+
+#[test]
+fn stl_rejects_loess_visits_over_budget() {
+    // n=10,000, period=5,000 (exactly two cycles), all windows 5,001,
+    // robust defaults: passes = (15 + 1) * 2 = 32 and
+    // per pass = (10,000 + 10,000) * (5,001 + 3)
+    //          + 10,000 * (5,001 + 5,001) = 200,100,000,
+    // so 6,403,200,000 visits exceed the 400,000,000 budget.
+    let n = 10_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 13) as f64).collect();
+    assert_eq!(
+        compute_stl_decomposition(
+            &timestamps,
+            &values,
+            StlOptions {
+                period: 5_000,
+                seasonal: 5_001,
+                trend: 5_001,
+                low_pass: 5_001,
+                robust: true,
+                inner_iter: 0,
+                outer_iter: 0,
+            }
+        ),
+        Err(SeriesError::TooMuchWork {
+            operation: "stl_decompose_series",
+            work: 6_403_200_000,
+            limit: MAX_STL_VISITS,
+        })
+    );
+}
+
+#[test]
 fn lag_features_are_strictly_past_only() {
     let timestamps = [0, 1_000, 2_000, 3_000, 4_000];
     let values = [10.0, 20.0, 30.0, 40.0, 50.0];
@@ -6125,6 +6477,11 @@ fn exported_wrappers_delegate_on_valid_native_inputs() {
         seasonal_decompose_series(&timestamps, &values, 2, "additive", true, "0", "UTC")
             .map(|flat| flat.len()),
         Ok(20)
+    );
+    // STL returns full-length components: seasonal + trend + resid.
+    assert_eq!(
+        stl_decompose_series(&timestamps, &values, 2, 0, 0, 0, false, 0, 0).map(|flat| flat.len()),
+        Ok(24)
     );
     assert_eq!(
         lag_features_series(&timestamps, &values, 2),

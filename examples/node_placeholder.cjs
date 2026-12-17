@@ -73,6 +73,7 @@ const {
   ewma_series,
   ewma_std_series,
   seasonal_decompose_series,
+  stl_decompose_series,
   seasonal_naive_forecast_series,
   simple_exponential_smoothing_forecast_series,
   upsample_series_linear,
@@ -343,6 +344,22 @@ assert.ok(decomposedOpts.every(Number.isFinite), "seasonal option outputs finite
 assert.equal(decomposed.length, 16 + 12 + 12);
 assert.ok(Math.abs(decomposed[0] - -2.375) < 1e-12, "seasonal phase 0 vs statsmodels");
 assert.equal(decomposed[16], 14.875);
+
+// STL decomposition: full-length [seasonal(n), trend(n), resid(n)];
+// zero sentinels select the statsmodels defaults for every window and
+// iteration count.
+const stl = stl_decompose_series(seasTs, seasValues, 4, 0, 0, 0, false, 0, 0);
+console.log(`stl_decompose_series(..., 4, 0, 0, 0, false, 0, 0) length = ${stl.length}`);
+assert.equal(stl.length, 3 * 16);
+assert.ok(stl.every(Number.isFinite), "stl outputs finite");
+// Additive identity at every index.
+for (let i = 0; i < 16; i += 1) {
+  assert.ok(Math.abs(seasValues[i] - (stl[i] + stl[16 + i] + stl[32 + i])) < 1e-8);
+}
+const stlRobust = stl_decompose_series(seasTs, seasValues, 4, 0, 0, 0, true, 0, 0);
+console.log(`stl_decompose_series(..., true, 0, 0) length = ${stlRobust.length}`);
+assert.equal(stlRobust.length, 3 * 16);
+assert.ok(stlRobust.every(Number.isFinite), "robust stl outputs finite");
 
 // --- Feature extraction/selection exports (docs/data-contract.md §10.2) ---
 
@@ -634,6 +651,14 @@ assert.throws(
   () => seasonal_decompose_series(tenTs, tenVs, 6, "additive", true, "0", "UTC"),
   /invalid period/,
 );
+assert.throws(
+  () => stl_decompose_series(tenTs, tenVs, 6, 0, 0, 0, false, 0, 0),
+  /invalid period/,
+);
+assert.throws(
+  () => stl_decompose_series(tenTs, tenVs, 2, 8, 0, 0, false, 0, 0),
+  /invalid STL seasonal window/,
+);
 console.log("analytics exports threw catchably (zero variance/lag/regression/period)");
 
 // Feature failures are catchable too: invalid lag, constant FFT,
@@ -697,6 +722,14 @@ assertThrowsCode(
 assertThrowsCode(
   () => seasonal_decompose_series(tenTs, tenVs, 6, "additive", true, "0", "UTC"),
   "INVALID_PERIOD",
+);
+assertThrowsCode(
+  () => stl_decompose_series(tenTs, tenVs, 6, 0, 0, 0, false, 0, 0),
+  "INVALID_PERIOD",
+);
+assertThrowsCode(
+  () => stl_decompose_series(tenTs, tenVs, 2, 8, 0, 0, false, 0, 0),
+  "INVALID_STL_WINDOW",
 );
 assertThrowsCode(() => lag_features_series(tenTs, tenVs, 0), "INVALID_LAG");
 assertThrowsCode(

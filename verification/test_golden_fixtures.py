@@ -13,7 +13,9 @@ For every dataset they assert:
   time-based rolling and ``resample`` for rolling/downsampling, SciPy
   ``interp1d`` for upsampling and ``scipy.stats`` moments for
   descriptive statistics, statsmodels ``acf``/``pacf``/``adfuller``/
-  ``seasonal_decompose`` for the analytics cases, SciPy ``rfft`` and
+  ``seasonal_decompose`` for the analytics cases, an independent
+  pure-Python port of the NETLIB STL algorithm for the STL cases,
+  SciPy ``rfft`` and
   ``pearsonr``/``spearmanr`` plus scikit-learn
   ``f_regression``/``mutual_info_regression``, pandas rolling
   aggregates, ``polyfit`` slopes and statsmodels window ACF for the
@@ -864,6 +866,259 @@ def _ewma_weights(anchor, alpha, adjust):
     return weights
 
 
+def _stl_est(y, n, window, xs, nleft, nright, w, userw, rw):
+    """One local-linear LOESS fit (NETLIB ``est``, degree 1)."""
+    span = n - 1.0
+    h = float(max(xs - nleft, nright - xs))
+    if window > n:
+        h += (window - n) // 2
+    near = 0.999 * h
+    close = 0.001 * h
+    total = 0.0
+    for j in range(nleft - 1, nright):
+        w[j] = 0.0
+        distance = abs(j + 1 - xs)
+        if distance <= near:
+            if distance <= close:
+                w[j] = 1.0
+            else:
+                w[j] = (1.0 - (distance / h) ** 3) ** 3
+            if userw:
+                w[j] *= rw[j]
+            total += w[j]
+    if total <= 0:
+        return float("nan")
+    for j in range(nleft - 1, nright):
+        w[j] /= total
+    if h > 0:
+        mean = 0.0
+        for j in range(nleft - 1, nright):
+            mean += w[j] * (j + 1)
+        offset = xs - mean
+        spread = 0.0
+        for j in range(nleft - 1, nright):
+            spread += w[j] * (j + 1 - mean) ** 2
+        if np.sqrt(spread) > 0.001 * span:
+            offset /= spread
+            for j in range(nleft - 1, nright):
+                w[j] *= offset * (j + 1 - mean) + 1.0
+    fitted = 0.0
+    for j in range(nleft - 1, nright):
+        fitted += w[j] * y[j]
+    return fitted
+
+
+def _stl_ess(y, n, window, njump, userw, rw, ys, offset, res):
+    """LOESS smooth with edges/interpolation (NETLIB ``ess``)."""
+    if n < 2:
+        ys[offset] = y[0]
+        return
+    newnj = min(njump, n - 1)
+    if window >= n:
+        nleft, nright = 1, n
+        i = 0
+        while i < n:
+            ys[offset + i] = _stl_est(
+                y, n, window, i + 1, nleft, nright, res, userw, rw
+            )
+            if np.isnan(ys[offset + i]):
+                ys[offset + i] = y[i]
+            i += newnj
+    elif newnj == 1:
+        nsh = (window + 2) // 2
+        nleft, nright = 1, window
+        for i in range(n):
+            if i + 1 > nsh and nright != n:
+                nleft += 1
+                nright += 1
+            ys[offset + i] = _stl_est(
+                y, n, window, i + 1, nleft, nright, res, userw, rw
+            )
+            if np.isnan(ys[offset + i]):
+                ys[offset + i] = y[i]
+    else:
+        nsh = (window + 1) // 2
+        i = 0
+        while i < n:
+            if i + 1 < nsh:
+                nleft, nright = 1, window
+            elif i + 1 >= n - nsh + 1:
+                nleft, nright = n - window + 1, n
+            else:
+                nleft, nright = i + 1 - nsh + 1, window + i + 1 - nsh
+            ys[offset + i] = _stl_est(
+                y, n, window, i + 1, nleft, nright, res, userw, rw
+            )
+            if np.isnan(ys[offset + i]):
+                ys[offset + i] = y[i]
+            i += newnj
+    if newnj == 1:
+        return
+    i = 0
+    while i < n - newnj:
+        delta = (ys[offset + i + newnj] - ys[offset + i]) / newnj
+        for j in range(i, i + newnj):
+            ys[offset + j] = ys[offset + i] + delta * ((j + 1) - (i + 1))
+        i += newnj
+    k = ((n - 1) // newnj) * newnj + 1
+    if k != n:
+        ys[offset + n - 1] = _stl_est(y, n, window, n, nleft, nright, res, userw, rw)
+        if np.isnan(ys[offset + n - 1]):
+            ys[offset + n - 1] = y[n - 1]
+        if k != n - 1:
+            delta = (ys[offset + n - 1] - ys[offset + k - 1]) / (n - k)
+            for j in range(k, n):
+                ys[offset + j] = ys[offset + k - 1] + delta * ((j + 1) - k)
+
+
+def _stl_ma(x, n, window, average):
+    """Centred moving average with an incremental sum (NETLIB ``ma``)."""
+    length = float(window)
+    total = 0.0
+    for i in range(window):
+        total += x[i]
+    average[0] = total / length
+    k, m = window, 0
+    for j in range(1, n - window + 1):
+        total += x[k] - x[m]
+        average[j] = total / length
+        k += 1
+        m += 1
+
+
+def _stl_ss(y, n, period, window, userw, rw, season, work1, work2, work3, res):
+    """Per-phase seasonal smoothing (NETLIB ``ss``)."""
+    for phase in range(period):
+        points = (n - (phase + 1)) // period + 1
+        for i in range(points):
+            work1[i] = y[i * period + phase]
+        if userw:
+            for i in range(points):
+                work3[i] = rw[i * period + phase]
+        _stl_ess(work1, points, window, 1, userw, work3, work2, 1, res)
+        nright = min(window, points)
+        work2[0] = _stl_est(work1, points, window, 0, 1, nright, res, userw, work3)
+        if np.isnan(work2[0]):
+            work2[0] = work2[1]
+        nleft = max(1, points - window + 1)
+        work2[points + 1] = _stl_est(
+            work1, points, window, points + 1, nleft, points, res, userw, work3
+        )
+        if np.isnan(work2[points + 1]):
+            work2[points + 1] = work2[points]
+        for m in range(points + 2):
+            season[m * period + phase] = work2[m]
+
+
+def _stl_fts(season, work, trend, n, period):
+    """Low-pass filter of the raw seasonal (NETLIB ``fts``)."""
+    big = n + 2 * period
+    _stl_ma(season, big, period, trend)
+    _stl_ma(trend, big - period + 1, period, work)
+    _stl_ma(work, big - 2 * period + 2, 3, trend)
+
+
+def _stl_rwts(y, fit, rw):
+    """Bisquare robustness weights from |y - fit| (NETLIB ``rwts``)."""
+    n = len(y)
+    for i in range(n):
+        rw[i] = abs(y[i] - fit[i])
+    mid = np.array([n // 2, n - n // 2 - 1])
+    partitioned = np.partition(np.asarray(rw, dtype=float), mid)
+    cmad = 3.0 * (partitioned[mid[0]] + partitioned[mid[1]])
+    if cmad == 0:
+        for i in range(n):
+            rw[i] = 1.0
+        return
+    high = 0.999 * cmad
+    low = 0.001 * cmad
+    for i in range(n):
+        if rw[i] <= low:
+            rw[i] = 1.0
+        elif rw[i] <= high:
+            rw[i] = (1.0 - (rw[i] / cmad) ** 2) ** 2
+        else:
+            rw[i] = 0.0
+
+
+def stl_reference(
+    values,
+    period,
+    *,
+    seasonal=0,
+    trend=0,
+    low_pass=0,
+    robust=False,
+    inner_iter=0,
+    outer_iter=0,
+):
+    """Pure-Python STL (a separate port of the NETLIB algorithm).
+
+    Deliberately not statsmodels: the generator computes the golden
+    expectations with ``statsmodels.STL``, so this independent port
+    (written from the published algorithm, using ``np.partition`` for
+    the robust median where the Rust side sorts) checks both the
+    fixture and the Rust implementation against a third code path.
+    """
+    y = [float(v) for v in values]
+    n = len(y)
+    if period < 2 or n < 2 * period:
+        raise AssertionError(f"invalid STL period {period} for n={n}")
+    if seasonal == 0:
+        seasonal = 7
+    if trend == 0:
+        trend = int(np.ceil(1.5 * period / (1 - 1.5 / seasonal)))
+        trend += trend % 2 == 0
+    if low_pass == 0:
+        low_pass = period + 1
+        low_pass += low_pass % 2 == 0
+    if inner_iter == 0:
+        inner_iter = 2 if robust else 5
+    if outer_iter == 0:
+        outer_iter = 15 if robust else 0
+    work = [[0.0] * (n + 2 * period) for _ in range(5)]
+    season = [0.0] * n
+    trend_component = [0.0] * n
+    rw = [1.0] * n
+    use_rw = False
+    passes = 0
+    while True:
+        for _ in range(inner_iter):
+            for i in range(n):
+                work[0][i] = y[i] - trend_component[i]
+            _stl_ss(
+                work[0],
+                n,
+                period,
+                seasonal,
+                use_rw,
+                rw,
+                work[1],
+                work[2],
+                work[3],
+                work[4],
+                season,
+            )
+            _stl_fts(work[1], work[0], work[2], n, period)
+            _stl_ess(work[2], n, low_pass, 1, False, work[3], work[0], 0, work[4])
+            for i in range(n):
+                season[i] = work[1][period + i] - work[0][i]
+                work[0][i] = y[i] - season[i]
+            _stl_ess(work[0], n, trend, 1, use_rw, rw, trend_component, 0, work[2])
+        passes += 1
+        if passes > outer_iter:
+            break
+        for i in range(n):
+            work[0][i] = trend_component[i] + season[i]
+        _stl_rwts(y, work[0], rw)
+        use_rw = True
+    return {
+        "seasonal": season,
+        "trend": trend_component,
+        "resid": [y[i] - season[i] - trend_component[i] for i in range(n)],
+    }
+
+
 def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
     timestamps = fixture["_timestamps_ms"]
     values = fixture["_values"]
@@ -1182,6 +1437,20 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close_list(
             np.asarray(result.resid, dtype=float)[valid], expected["resid"], context
         )
+    elif operation == "stl":
+        expected = case["expected"]
+        result = stl_reference(
+            values,
+            case["period"],
+            seasonal=case.get("seasonal", 0),
+            trend=case.get("trend", 0),
+            low_pass=case.get("low_pass", 0),
+            robust=case.get("robust", False),
+            inner_iter=case.get("inner_iter", 0),
+            outer_iter=case.get("outer_iter", 0),
+        )
+        for key in ("seasonal", "trend", "resid"):
+            assert_close_list(result[key], expected[key], context)
     elif operation == "lag_features":
         # Column-sliced lag matrix (generator walks t/lag explicitly).
         max_lag = case["max_lag"]

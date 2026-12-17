@@ -381,6 +381,39 @@ fn analytics_exports_end_to_end() {
     .unwrap_or_else(|err| panic!("seasonal options failed: {err:?}"));
     assert_eq!(decomposed_opts.len(), 16 + 16 + 16);
     assert!(decomposed_opts.iter().all(|v| v.is_finite()));
+    // STL: full-length [seasonal (n), trend (n), resid (n)], zero
+    // sentinels for the statsmodels defaults, additive identity.
+    let stl = stl_decompose_series(
+        &seasonal_timestamps,
+        &seasonal_values,
+        4,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+    )
+    .unwrap_or_else(|err| panic!("stl failed: {err:?}"));
+    assert_eq!(stl.len(), 3 * 16);
+    assert!(stl.iter().all(|v| v.is_finite()));
+    for (index, &value) in seasonal_values.iter().enumerate() {
+        assert!((value - (stl[index] + stl[16 + index] + stl[32 + index])).abs() < 1e-8);
+    }
+    let stl_robust = stl_decompose_series(
+        &seasonal_timestamps,
+        &seasonal_values,
+        4,
+        0,
+        0,
+        0,
+        true,
+        0,
+        0,
+    )
+    .unwrap_or_else(|err| panic!("stl robust failed: {err:?}"));
+    assert_eq!(stl_robust.len(), 3 * 16);
+    assert!(stl_robust.iter().all(|v| v.is_finite()));
 }
 
 #[wasm_bindgen_test]
@@ -400,9 +433,35 @@ fn analytics_errors_are_returned_not_panics() {
             .unwrap_err(),
         seasonal_decompose_series(&timestamps, &values, 2, "geometric", true, "0", "UTC")
             .unwrap_err(),
+        // STL: too-short series, invalid period and window domains.
+        stl_decompose_series(&timestamps, &values, 6, 0, 0, 0, false, 0, 0).unwrap_err(),
+        stl_decompose_series(&timestamps, &values, 1, 0, 0, 0, false, 0, 0).unwrap_err(),
+        stl_decompose_series(&timestamps, &values, 2, 8, 0, 0, false, 0, 0).unwrap_err(),
+        // At period 4, trend/low-pass 3 is not greater than the period.
+        stl_decompose_series(&timestamps, &values, 4, 0, 3, 0, false, 0, 0).unwrap_err(),
+        stl_decompose_series(&timestamps, &values, 4, 0, 0, 3, false, 0, 0).unwrap_err(),
     ] {
         assert!(error.as_string().is_some(), "error should be a message");
     }
+    // STL rejects non-finite values before any smoother runs, and
+    // rejects over-budget LOESS work before allocating its workspace.
+    let mut with_nan = values.clone();
+    with_nan[4] = f64::NAN;
+    assert!(stl_decompose_series(&timestamps, &with_nan, 2, 0, 0, 0, false, 0, 0).is_err());
+    let long_timestamps: Vec<i64> = (0..10_000).map(|i| i * 1_000).collect();
+    let long_values: Vec<f64> = (0..10_000).map(|i| (i % 13) as f64).collect();
+    assert!(stl_decompose_series(
+        &long_timestamps,
+        &long_values,
+        5_000,
+        5_001,
+        5_001,
+        5_001,
+        true,
+        0,
+        0
+    )
+    .is_err());
     // Multiplicative decomposition of a zero-containing series
     // must error (the constant series above is positive, so it is
     // not used for this check).
@@ -919,6 +978,24 @@ fn scale_timing_report() {
     report("seasonal_decompose_series n=20000 period=1000", || {
         compute_seasonal_decomposition(&timestamps, &values, 1_000, "additive")
             .map(|r| r.trend.len())
+    });
+    // STL near its LOESS visit budget (defaults: period 1,000,
+    // seasonal 7, trend 1,911, low-pass 1,001, inner 5, outer 0).
+    report("stl_decompose_series n=20000 period=1000", || {
+        compute_stl_decomposition(
+            &timestamps,
+            &values,
+            StlOptions {
+                period: 1_000,
+                seasonal: 0,
+                trend: 0,
+                low_pass: 0,
+                robust: false,
+                inner_iter: 0,
+                outer_iter: 0,
+            },
+        )
+        .map(|r| r.trend.len())
     });
     // ADF/AR QR: one within-budget fit each, plus the
     // over-budget shapes rejecting in pre-check time.

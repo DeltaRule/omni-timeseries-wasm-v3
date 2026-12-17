@@ -17,7 +17,7 @@
     "licence": "Generated for this project; no external data",
     "retrieved_via": "calendar_dst_business_day fixture definition in the generator (pandas CustomBusinessDay/BDay, offline)",
     "n_observations": 8,
-    "generated_on": "2026-12-16",
+    "generated_on": "2026-12-17",
     "generated_by": "verification/generate_fixtures.py",
     "sha256_csv": "afbefa91b2e1664cc86bf9feb92764cb1bb497176e227e3f65f7fb7794a5fdf5"
   },

@@ -113,6 +113,7 @@ masking any material drift; case/comparison counts are exact.
 | `seasonal_decompose` | `seasonal_decompose_series` | 25 | 5 | 17645 | 5.115908e-13 | 1.072109e-11 |
 | `sort_series` | `sort_series` | 8 | 0 | 1888 | 0 | 0 |
 | `spectrogram` | `spectrogram_series` | 4 | 4 | 1156 | 2.182787e-11 | 1.496099e-12 |
+| `stl` | `stl_decompose_series` | 12 | 0 | 8496 | 2.256684e-11 | 4.940954e-9 |
 | `summary` | `placeholder_summary` | 4 | 0 | 12 | 1.136868e-13 | 7.140831e-16 |
 | `upsample_linear` | `upsample_series_linear` | 4 | 8 | 396 | 1.136868e-13 | 2.389027e-16 |
 | `upsample_series` | `upsample_series` | 20 | 8 | 1210 | 9.947598e-14 | 2.317277e-14 |
