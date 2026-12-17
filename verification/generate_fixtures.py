@@ -92,6 +92,7 @@ from statsmodels.tools.sm_exceptions import (
 )
 from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
 from statsmodels.tsa.ar_model import AutoReg
+from statsmodels.tsa.forecasting.theta import ThetaModel
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import STL as sm_stl
 from statsmodels.tsa.seasonal import seasonal_decompose as sm_seasonal_decompose
@@ -1209,6 +1210,62 @@ def reference_ar_ols_forecast(train: np.ndarray, order: int, horizon: int) -> di
     return {"forecasts": forecasts, **metrics}
 
 
+def reference_theta_forecast(
+    train: np.ndarray,
+    horizon: int,
+    *,
+    period: int,
+    deseasonalize: bool,
+) -> dict:
+    """Theta-method reference: statsmodels ``ThetaModel`` on the
+    training slice (OLS trend + SES, classical decomposition).
+
+    ``use_test=False`` matches the Rust contract: an explicit
+    ``deseasonalize`` flag decides, without the period-ACF test.
+    The Theta results expose no training fitted values, so the
+    metrics are reconstructed from the fit's recorded ``alpha``: the
+    SES one-step predictions (initial level = first deseasonalised
+    value) re-seasonalised with the same in-sample classical
+    seasonal component. Forecasts come straight from
+    ``ThetaModel.forecast``.
+    """
+    model = ThetaModel(
+        train, period=period, deseasonalize=deseasonalize, use_test=False
+    )
+    with warnings.catch_warnings():
+        # Only the SES optimiser may legitimately stop short of strict
+        # convergence; the recorded values are still checked by the
+        # golden tests, so that specific warning is not a failure.
+        warnings.filterwarnings(
+            "ignore",
+            category=ConvergenceWarning,
+            message="Optimization failed to converge.*",
+        )
+        results = model.fit()
+    forecasts = [float(v) for v in np.asarray(results.forecast(horizon), dtype=float)]
+    require(len(forecasts) == horizon, "ThetaModel forecast length mismatch")
+    alpha = float(results.params["alpha"])
+    multiplicative = model.method.startswith("mul")
+    if deseasonalize:
+        decomposition = sm_seasonal_decompose(
+            train, model=("mul" if multiplicative else "add"), period=period
+        )
+        seasonal = np.asarray(decomposition.seasonal, dtype=float)
+        adjusted = train / seasonal if multiplicative else train - seasonal
+    else:
+        seasonal = None
+        adjusted = np.asarray(train, dtype=float)
+    level = float(adjusted[0])
+    fitted = np.empty(len(adjusted), dtype=float)
+    for index, value in enumerate(adjusted):
+        fitted[index] = level
+        level += alpha * (float(value) - level)
+    if seasonal is not None:
+        fitted = fitted * seasonal if multiplicative else fitted + seasonal
+    metrics = forecast_metric_dict(train[1:], fitted[1:])
+    return {"forecasts": forecasts, **metrics}
+
+
 def _arima_exog_series(total_len: int, period: int, n_cols: int) -> np.ndarray:
     """Deterministic §10.13 golden exog: column 1 is ``sin(t/5)``,
     column 2 is the within-period phase ``(t % period) / period``,
@@ -1948,6 +2005,28 @@ def forecast_cases(
             {"forecast_relative_tolerance": 1e-6, "metric_relative_tolerance": 1e-6},
             order=int(ar_order),
         ),
+        make(
+            "forecast_theta",
+            "forecast_theta",
+            reference_theta_forecast(train, horizon, period=period, deseasonalize=True),
+            {"forecast_relative_tolerance": 1e-4, "metric_relative_tolerance": 1e-4},
+            period=int(period),
+            deseasonalize=True,
+        ),
+        make(
+            "forecast_theta_no_deseasonalize",
+            "forecast_theta",
+            reference_theta_forecast(
+                train, horizon, period=period, deseasonalize=False
+            ),
+            # The SES optimum sits on the alpha = 1 boundary here;
+            # statsmodels stops at 0.99987 while the Rust simplex
+            # saturates, so the forecasts differ in the fifth
+            # significant digit (measured < 3e-5 relative).
+            {"forecast_relative_tolerance": 1e-3, "metric_relative_tolerance": 1e-3},
+            period=int(period),
+            deseasonalize=False,
+        ),
     ]
     # §10.12 options cases (same strict splits; the held-out slice
     # only records test metrics). AirPassengers carries the widest
@@ -2372,6 +2451,24 @@ def forecast_error_cases(train_n: int, period: int) -> list[dict]:
             "order": int(train_n),
             "horizon": 1,
             "expect_error": "insufficient observations",
+        },
+        {
+            "id": "forecast_theta_period_too_small_error",
+            "operation": "forecast_theta",
+            "train_n": int(train_n),
+            "period": 1,
+            "horizon": 1,
+            "deseasonalize": True,
+            "expect_error": "invalid period",
+        },
+        {
+            "id": "forecast_theta_horizon_zero_error",
+            "operation": "forecast_theta",
+            "train_n": int(train_n),
+            "period": int(period),
+            "horizon": 0,
+            "deseasonalize": True,
+            "expect_error": "invalid horizon",
         },
         {
             "id": "forecast_ar_options_max_order_zero_error",

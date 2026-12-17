@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 68 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 69 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -27,7 +27,7 @@ use crate::forecast::{
     compute_holt_forecast_options, compute_holt_winters_forecast,
     compute_holt_winters_forecast_options, compute_seasonal_naive_forecast,
     compute_seasonal_naive_forecast_options, compute_simple_exponential_smoothing_forecast,
-    compute_simple_exponential_smoothing_forecast_options,
+    compute_simple_exponential_smoothing_forecast_options, compute_theta_forecast,
 };
 use crate::missing::{compute_impute_series, compute_interpolate_series, compute_upsample_series};
 use crate::multiseries::{
@@ -1752,6 +1752,43 @@ pub fn ar_forecast_series(
     horizon: u32,
 ) -> Result<Vec<f64>, JsValue> {
     let result = compute_ar_forecast(timestamps_ms, values, order, horizon).map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Theta-method point forecasts plus training metrics (§10.3): the
+/// classical seasonal decomposition at `period` (when
+/// `deseasonalize`), an OLS linear trend and a simple exponential
+/// smoothing level with `alpha` optimised deterministically, combined
+/// with the Theta(2) weights (1/2 trend, 1/2 SES) and re-seasonalised.
+///
+/// JS inputs: series as above, `period: number` (observations per
+/// cycle; consulted only when `deseasonalize` is `true`, and then
+/// `period >= 2` with at least two complete cycles), `horizon:
+/// number`, and `deseasonalize: boolean` (`period` is ignored when
+/// false). Returns `[forecasts (horizon), mae, rmse, mape]` with
+/// metrics over `t = 1..n-1` on the raw scale. Python reference:
+/// statsmodels `ThetaModel(period=..., deseasonalize=..., use_test=False)`
+/// (generator) at documented per-case relative tolerances.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a zero or over-cap horizon, fewer than two
+/// observations, a constant series (`ZERO_VARIANCE`: the smoothing
+/// parameter is unidentifiable), an invalid period/series domain when
+/// deseasonalising, a non-positive multiplicative value, over-budget
+/// work, a zero actual in the metric window, or a non-finite result.
+/// It never panics.
+#[wasm_bindgen]
+pub fn theta_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    deseasonalize: bool,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_theta_forecast(timestamps_ms, values, period, horizon, deseasonalize)
+        .map_err(to_js_value)?;
     Ok(result.into_flat())
 }
 

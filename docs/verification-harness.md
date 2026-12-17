@@ -492,9 +492,10 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `kind`/`window`/`min_periods`) and `ewma` / `ewma_std` (with
   `mode`/`parameter`/`adjust`), and the prediction operations
   `forecast_seasonal_naive` / `forecast_ses` / `forecast_holt` /
-  `forecast_holt_winters` / `forecast_ar` (AirPassengers and CO2
+  `forecast_holt_winters` / `forecast_ar` / `forecast_theta`
+  (AirPassengers and CO2
   fixtures only; with `train_n`/`horizon` and `period`/`order`/
-  `model` as applicable; expected object
+  `model`/`deseasonalize` as applicable; expected object
   `forecasts`/`mae`/`rmse`/`mape` over the contract's fitted window,
   plus top-level `test_metrics` scored against the held-out slice),
   and the §10.11 expanded-feature operations `lag_lead_features`
@@ -529,7 +530,10 @@ uses the global rule above; AR cases carry per-case
 `forecast_relative_tolerance`/`metric_relative_tolerance` of `1e-6`
 (pure relative, for the QR-vs-SVD rounding gap); optimised-smoother
 cases carry `0.06`/`0.15`, because Rust's fixed-initialisation
-Nelder-Mead optimiser is not statsmodels' L-BFGS-B — those cases
+Nelder-Mead optimiser is not statsmodels' L-BFGS-B, and Theta cases
+carry `1e-4`/`1e-4` deseasonalised (`1e-3`/`1e-3` without, where the
+SES optimum sits on the `alpha = 1` boundary and statsmodels stops at
+0.99987) — those cases
 assert metric/forecast closeness to the statsmodels
 heuristic-initialisation reference, and pytest additionally bounds
 the reference against statsmodels' default estimated-initialisation
@@ -647,7 +651,10 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   forecasts); statsmodels
   `ExponentialSmoothing(initialization_method="heuristic").fit(optimized=True)`
   for SES/Holt/Holt-Winters, with train metrics sliced to the Rust
-  contract's fitted windows from its `fittedvalues`. All fits use
+  contract's fitted windows from its `fittedvalues`; statsmodels
+  `ThetaModel(period=, deseasonalize=, use_test=False)` for Theta,
+  with the metrics reconstructed from the fitted `alpha` and the
+  classical seasonal component. All fits use
   the training slice only (`values[:train_n]`); the held-out slice
   contributes only the recorded `test_metrics`.
 - Pytest recomputation (independent paths, prediction): explicit
@@ -656,7 +663,9 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   comparison against `ARIMA(p, 0, 0)` maximum likelihood;
   statsmodels `ExponentialSmoothing` heuristic-init fits recomputed
   through fresh calls for the smoothers, plus loose bounds against
-  the default estimated-init fit. Rust is the implementation under
+  the default estimated-init fit; an independent `ThetaModel` fit
+  plus `ExponentialSmoothing` fitted-value reconstruction at the
+  fitted `alpha` for Theta. Rust is the implementation under
   test: fixed heuristic initial states with a deterministic
   multi-start Nelder-Mead search over smoothing parameters only
   (contract §10.3), and Householder-QR OLS for AR.
@@ -701,6 +710,14 @@ RMSEs are *not* optimised by either side and differ more (e.g.
 AirPassengers multiplicative Holt-Winters 35.4 Rust vs 32.5
 estimated-init statsmodels): they are reported for honesty, not
 asserted beyond the loose pytest bounds.
+
+The Theta cases (not in the table above) match statsmodels
+`ThetaModel` at the documented per-case tolerances: the pooled
+parity maximum relative error is 7.9e-5 (the `alpha = 1` boundary,
+no-deseasonalisation case; the deseasonalised cases stay within
+1e-6). Train RMSEs are 9.123 (AirPassengers, deseasonalised) /
+28.720 (raw) and 0.310 / 1.198 (CO2); held-out test RMSEs are
+71.361 / 122.824 and 0.941 / 2.712 respectively.
 
 The §10.12 forecast-options cases (same strict splits) extend the
 table: AR `AIC` selection picks order 8 (the search cap) on both

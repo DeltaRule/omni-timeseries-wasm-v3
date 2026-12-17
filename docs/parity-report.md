@@ -85,6 +85,7 @@ masking any material drift; case/comparison counts are exact.
 | `forecast_seasonal_naive_options` | `seasonal_naive_forecast_options_series` | 4 | 0 | 108 | 5.684342e-14 | 1.260174e-15 |
 | `forecast_ses` | `simple_exponential_smoothing_forecast_series` | 2 | 0 | 54 | 4.023314e-7 | 1.079529e-8 |
 | `forecast_ses_options` | `simple_exponential_smoothing_forecast_options_series` | 3 | 0 | 81 | 8.996748e-3 | 5.315786e-3 |
+| `forecast_theta` | `theta_forecast_series` | 4 | 4 | 108 | 3.284456e-3 | 7.924567e-5 |
 | `has_regular_grid` | `has_regular_grid_series` | 5 | 0 | 0 | 0 | n/a |
 | `impute_series` | `impute_series` | 20 | 12 | 4720 | 0 | 0 |
 | `infer_frequency` | `infer_frequency_series` | 4 | 1 | 0 | 0 | n/a |

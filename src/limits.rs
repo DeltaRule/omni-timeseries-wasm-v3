@@ -107,7 +107,9 @@ pub(crate) const MAX_AUTOCORRELATION_PAIR_VISITS: usize = 40_000_000;
 pub(crate) const MAX_PACF_LEVINSON_VISITS: usize = 40_000_000;
 
 /// Upper bound on centred-filter weighted visits by one
-/// `seasonal_decompose_series` call, i.e.
+/// `seasonal_decompose_series` call (or the classical decomposition
+/// inside `theta_forecast_series`, which charges the same budget to
+/// itself), i.e.
 /// `trend_count * filter_len` with `filter_len = period + 1` for
 /// even periods and `period` for odd ones. The trend filter is
 /// recomputed from each window's own samples (a prefix/sliding sum

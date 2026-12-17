@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 68 exports.
+//! never-panic / finite-or-error contract across all 69 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -70,7 +70,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 66] = [
+const FALLIBLE_EXPORTS: [&str; 67] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -99,6 +99,7 @@ const FALLIBLE_EXPORTS: [&str; 66] = [
     "holt_forecast_series",
     "holt_winters_forecast_series",
     "ar_forecast_series",
+    "theta_forecast_series",
     "seasonal_naive_forecast_options_series",
     "simple_exponential_smoothing_forecast_options_series",
     "holt_forecast_options_series",
@@ -879,6 +880,13 @@ trait SweepApi {
         order: u32,
         horizon: u32,
     ) -> Result<Vec<f64>, String>;
+    fn theta_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        deseasonalize: bool,
+    ) -> Result<Vec<f64>, String>;
     #[allow(
         clippy::too_many_arguments,
         reason = "test-only sweep trait mirroring the boundary signature"
@@ -1558,6 +1566,18 @@ impl SweepApi for NativeSweep {
         horizon: u32,
     ) -> Result<Vec<f64>, String> {
         compute_ar_forecast(timestamps_ms, values, order, horizon)
+            .map(|result| result.into_flat())
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn theta_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        deseasonalize: bool,
+    ) -> Result<Vec<f64>, String> {
+        compute_theta_forecast(timestamps_ms, values, period, horizon, deseasonalize)
             .map(|result| result.into_flat())
             .map_err(|error| error.boundary_message())
     }
@@ -2635,6 +2655,17 @@ impl SweepApi for ExportedSweep {
         horizon: u32,
     ) -> Result<Vec<f64>, String> {
         super::ar_forecast_series(timestamps_ms, values, order, horizon).map_err(js_error_to_string)
+    }
+
+    fn theta_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        period: u32,
+        horizon: u32,
+        deseasonalize: bool,
+    ) -> Result<Vec<f64>, String> {
+        super::theta_forecast_series(timestamps_ms, values, period, horizon, deseasonalize)
+            .map_err(js_error_to_string)
     }
 
     #[allow(
@@ -5864,6 +5895,52 @@ fn sweep_ar<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage
     }
 }
 
+fn sweep_theta<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "theta_forecast_series";
+    let check = |case: &SeriesCase,
+                 period: u32,
+                 horizon: u32,
+                 deseasonalize: bool,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} period={period} horizon={horizon} deseasonalize={deseasonalize}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::theta_forecast_series(
+                &case.timestamps,
+                &case.values,
+                period,
+                horizon,
+                deseasonalize,
+            ),
+            Some(forecast_len128(horizon)),
+        );
+        if let Some(values) = output {
+            assert_forecast_metrics(export, &context, &values);
+        }
+    };
+    for case in pool {
+        check(case, 0, 1, false, coverage);
+        check(case, 4, 2, true, coverage);
+        check(case, 1, 1, true, coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let period = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let horizon = pick_u32(rng, &horizon_pool(case.values.len()));
+        let deseasonalize = rng.below(2) == 0;
+        check(&case, period, horizon, deseasonalize, coverage);
+    }
+}
+
 /// §10.12 forecast-options exports sweep: every option pool
 /// (criteria, transforms with the lambda sentinel values including
 /// NaN/infinity, scales, damping/detrend/deseasonalise flags,
@@ -7538,6 +7615,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_holt::<A>(&mut rng, &pool, &mut coverage);
     sweep_holt_winters::<A>(&mut rng, &pool, &mut coverage);
     sweep_ar::<A>(&mut rng, &pool, &mut coverage);
+    sweep_theta::<A>(&mut rng, &pool, &mut coverage);
     sweep_forecast_options::<A>(&mut rng, &pool, &mut coverage);
     sweep_arima_family::<A>(&mut rng, &pool, &mut coverage);
     sweep_ar_exog_direct::<A>(&mut rng, &pool, &mut coverage);

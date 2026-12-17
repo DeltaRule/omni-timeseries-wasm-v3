@@ -53,6 +53,7 @@ const {
   placeholder_mean,
   placeholder_summary,
   ar_forecast_series,
+  theta_forecast_series,
   ar_forecast_options_series,
   arima_forecast_series,
   ar_exog_forecast_series,
@@ -543,6 +544,11 @@ const arForecast = ar_forecast_series(
 console.log(`ar_forecast_series(..., order 2, 2) = ${arForecast}`);
 assert.ok(Math.abs(arForecast[0] - 12.152380952380953) < 1e-9, "ar(2) OLS forecast vs numpy lstsq");
 assert.equal(arForecast.length, 2 + 3);
+
+const thetaForecast = theta_forecast_series(tenTs, tenVs, 0, 2, false);
+console.log(`theta_forecast_series(1..10, period ignored, 2) = ${thetaForecast}`);
+assert.ok(thetaForecast.every(Number.isFinite), "theta forecasts finite");
+assert.equal(thetaForecast.length, 2 + 3);
 
 // §10.12 options exports: damped trend, log transform, AIC order
 // search (selected order appended), and internal detrending.

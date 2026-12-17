@@ -74474,6 +74474,98 @@
       "metric_relative_tolerance": 1e-06
     },
     {
+      "id": "forecast_theta",
+      "operation": "forecast_theta",
+      "train_n": 444,
+      "horizon": 24,
+      "period": 12,
+      "deseasonalize": true,
+      "expected": {
+        "forecasts": [
+          361.8413698405208,
+          362.5805460052163,
+          363.49885016764233,
+          364.75211798026544,
+          365.3227328771396,
+          364.67286779116466,
+          363.08068369358506,
+          360.869731949637,
+          359.0525991253812,
+          358.94542382127304,
+          360.2179246428266,
+          361.4696623035043,
+          362.49101939510984,
+          363.23142529346745,
+          364.15128033167116,
+          365.406699679722,
+          365.97824056744713,
+          365.3271115851786,
+          363.7319736481606,
+          361.5169591753398,
+          359.69647105317597,
+          359.5890073810528,
+          360.8636932890183,
+          362.1175781664292
+        ],
+        "mae": 0.24710878468307226,
+        "rmse": 0.3103811265187303,
+        "mape": 0.07359731060702156
+      },
+      "test_metrics": {
+        "mae": 0.8039054979533636,
+        "rmse": 0.9412159324961716,
+        "mape": 0.22135749561065826
+      },
+      "forecast_relative_tolerance": 0.0001,
+      "metric_relative_tolerance": 0.0001
+    },
+    {
+      "id": "forecast_theta_no_deseasonalize",
+      "operation": "forecast_theta",
+      "train_n": 444,
+      "horizon": 24,
+      "period": 12,
+      "deseasonalize": false,
+      "expected": {
+        "forecasts": [
+          360.87388265360954,
+          360.9278908843528,
+          360.981899115096,
+          361.03590734583923,
+          361.0899155765825,
+          361.14392380732573,
+          361.1979320380689,
+          361.2519402688122,
+          361.3059484995554,
+          361.3599567302987,
+          361.41396496104187,
+          361.4679731917851,
+          361.52198142252837,
+          361.5759896532716,
+          361.6299978840148,
+          361.68400611475806,
+          361.7380143455013,
+          361.7920225762445,
+          361.84603080698776,
+          361.900039037731,
+          361.95404726847426,
+          362.00805549921745,
+          362.0620637299607,
+          362.11607196070395
+        ],
+        "mae": 1.0608063097927563,
+        "rmse": 1.1978369839384275,
+        "mape": 0.31587461360889024
+      },
+      "test_metrics": {
+        "mae": 2.329770439392225,
+        "rmse": 2.711894340517852,
+        "mape": 0.6395319483874706
+      },
+      "forecast_relative_tolerance": 0.001,
+      "metric_relative_tolerance": 0.001
+    },
+    {
       "id": "forecast_ar_options_aic",
       "operation": "forecast_ar_options",
       "train_n": 444,
@@ -77706,6 +77798,24 @@
       "order": 444,
       "horizon": 1,
       "expect_error": "insufficient observations"
+    },
+    {
+      "id": "forecast_theta_period_too_small_error",
+      "operation": "forecast_theta",
+      "train_n": 444,
+      "period": 1,
+      "horizon": 1,
+      "deseasonalize": true,
+      "expect_error": "invalid period"
+    },
+    {
+      "id": "forecast_theta_horizon_zero_error",
+      "operation": "forecast_theta",
+      "train_n": 444,
+      "period": 12,
+      "horizon": 0,
+      "deseasonalize": true,
+      "expect_error": "invalid horizon"
     },
     {
       "id": "forecast_ar_options_max_order_zero_error",

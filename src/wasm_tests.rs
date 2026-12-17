@@ -1445,6 +1445,35 @@ fn spectral_expanded_exports_end_to_end_in_wasm() {
 }
 
 #[wasm_bindgen_test]
+fn theta_forecast_export_end_to_end_in_wasm() {
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..16).map(|t| 10.0 + (t % 4) as f64).collect();
+    let flat = theta_forecast_series(&timestamps, &values, 4, 4, true)
+        .unwrap_or_else(|err| panic!("theta failed: {err:?}"));
+    assert_eq!(flat.len(), 4 + 3);
+    assert!(flat.iter().all(|value| value.is_finite()));
+    // Deseasonalize=false ignores the period (0 accepted).
+    let raw = theta_forecast_series(&timestamps, &values, 0, 2, false)
+        .unwrap_or_else(|err| panic!("theta raw failed: {err:?}"));
+    assert_eq!(raw.len(), 2 + 3);
+    let period = theta_forecast_series(&timestamps, &values, 1, 1, true)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(period.starts_with("[INVALID_PERIOD] "), "{period}");
+    let constant = theta_forecast_series(&timestamps, &[3.0; 16], 0, 1, false)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(constant.starts_with("[ZERO_VARIANCE] "), "{constant}");
+    let horizon = theta_forecast_series(&timestamps, &values, 0, 0, false)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(horizon.starts_with("[INVALID_HORIZON] "), "{horizon}");
+}
+
+#[wasm_bindgen_test]
 fn arima_family_exports_end_to_end_in_wasm() {
     let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
     let values = [
