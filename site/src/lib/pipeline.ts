@@ -524,13 +524,29 @@ export interface WasmForecastFlat {
   mape: number | null;
   /** Shift applied for the `[ZERO_ACTUAL_VALUE]` retry, else null. */
   shiftedBy: number | null;
+  /**
+   * Export-specific values after the metrics, in boundary order: the
+   * selected period/order of the `*_options_series` exports, or the
+   * ARIMA `aic, bic, p, q, P, Q` tail. Empty when the export appends
+   * nothing.
+   */
+  trailing: number[];
 }
 
 /**
  * Call a forecast `fit` (which returns the flat
- * `[forecasts…, mae, rmse, mape]` layout), recovering from
- * `[ZERO_ACTUAL_VALUE]` when a zero actual sits in the training metric
- * window.
+ * `[forecasts…, lower?, upper?, mae, rmse, mape, trailing…]` layout),
+ * recovering from `[ZERO_ACTUAL_VALUE]` when a zero actual sits in the
+ * training metric window.
+ *
+ * `trailingCount` is how many export-specific values follow the
+ * metrics (see `WasmForecastFlat.trailing`): 0 for the legacy exports
+ * and the SES/Holt options, 1 for the seasonal-naive/Holt-Winters/AR
+ * options (selected period/order), 6 for ARIMA
+ * (`aic, bic, p, q, P, Q`). With `alpha > 0` the ARIMA/AR-exog/AR-direct
+ * exports insert the lower/upper interval blocks *between* the
+ * forecasts and the metrics, so metrics and trailing values are always
+ * read from the end of the flat result, never from `horizon` onwards.
  *
  * The WASM exports bundle training metrics with the forecasts, so a
  * zero actual (bundled sunspots contain zeros) discards the forecasts
@@ -550,13 +566,26 @@ export function callForecastWithZeroActualShift(
   fit: (trainValues: Float64Array) => Float64Array,
   trainValues: Float64Array,
   horizon: number,
+  trailingCount = 0,
 ): WasmForecastFlat {
   const unpack = (
     raw: Float64Array,
     shiftedBy: number | null,
   ): WasmForecastFlat => {
     const all = [...raw];
-    const [mae, rmse, mape] = all.slice(horizon, horizon + 3) as [
+    const withoutIntervals = horizon + 3 + trailingCount;
+    const withIntervals = 3 * horizon + 3 + trailingCount;
+    if (all.length !== withoutIntervals && all.length !== withIntervals) {
+      throw new Error(
+        `forecast export returned ${all.length} values for horizon ${horizon} and ` +
+          `${trailingCount} trailing value(s); expected ${withoutIntervals} without ` +
+          `intervals or ${withIntervals} with lower/upper intervals`,
+      );
+    }
+    // Metrics (and the trailing selected values) sit at the end in both
+    // layouts; the interval blocks, when present, only push them back.
+    const metricStart = all.length - trailingCount - 3;
+    const [mae, rmse, mape] = all.slice(metricStart, metricStart + 3) as [
       number,
       number,
       number,
@@ -569,6 +598,7 @@ export function callForecastWithZeroActualShift(
       rmse,
       mape: shiftedBy !== null ? null : mape,
       shiftedBy,
+      trailing: all.slice(metricStart + 3),
     };
   };
   try {
@@ -1075,27 +1105,64 @@ export function sesOneStepFitted(values: readonly number[]): {
 export const ADF_PREFERRED_LAG = 4;
 
 /**
- * Largest valid ADF lag for `n` samples, capped at the preferred lag.
- *
- * The WASM/statsmodels domain for regression "c" (one deterministic
- * regressor) is `lag <= floor(n/2) - 2`, and the regression itself
- * additionally needs observations (`n - lag - 1`) to exceed parameters
- * (`lag + 2`) — the same bound. The old site formula
- * `min(4, n - 3)` ignores the `n/2` domain: at n=8 (the bundled
- * calendar fixture, and any small dropped CSV) it passed lag 4 and
- * the export rejected it with `[LAG_TOO_LARGE]`, even though lag 2 is
- * perfectly valid. Below 4 samples no valid lag exists (even lag 0
- * exceeds the domain), so this throws a clear message the caller's
- * error section can show instead of passing a doomed parameter.
+ * Deterministic columns an ADF regression adds (statsmodels
+ * `regression`: `"c"` = constant, `"ct"` = constant + trend,
+ * `"ctt"` = constant + trend + trend², `"n"` = none). The lag domain
+ * shrinks by one observation per column.
  */
-export function adfLagForLength(n: number): number {
-  const maxAllowed = Math.floor(n / 2) - 2;
+function adfDeterministicCount(regression: string): number {
+  return regression === "ct" ? 2 : regression === "ctt" ? 3 : regression === "n" ? 0 : 1;
+}
+
+/**
+ * Largest valid ADF lag for `n` samples under `regression` (the full
+ * WASM/statsmodels domain, no preferred-lag cap).
+ *
+ * Two constraints bound the lag:
+ * - the statsmodels/WASM domain `lag <= floor(n/2) - ntrend - 1`
+ *   (`ntrend` deterministic columns, see `adfDeterministicCount`);
+ * - the regression itself needs observations (`n - lag - 1`) to
+ *   *exceed* parameters (`lag + 1 + ntrend`), i.e.
+ *   `lag <= floor((n - ntrend - 3) / 2)`.
+ *
+ * They are not the same bound: with `ntrend == 0` and even `n` the
+ * observation requirement is one lag tighter (at n=4, regression "n",
+ * the domain allows lag 1 but it leaves observations == parameters,
+ * which the export rejects with [INSUFFICIENT_OBSERVATIONS]; lag 0
+ * succeeds). When even lag 0 is outside the domain this throws a clear
+ * message the caller's error section can show instead of passing a
+ * doomed parameter.
+ */
+export function adfMaxLagForLength(n: number, regression = "c"): number {
+  const ntrend = adfDeterministicCount(regression);
+  const domainBound = Math.floor(n / 2) - ntrend - 1;
+  const observationBound = Math.floor((n - ntrend - 3) / 2);
+  const maxAllowed = Math.min(domainBound, observationBound);
   if (maxAllowed < 0) {
+    const minSamples = Math.max(2 * (ntrend + 1), ntrend + 3);
     throw new Error(
-      `ADF needs at least 4 samples (even lag 0 is outside the valid lag domain for n=${n})`,
+      `ADF (regression "${regression}") needs at least ${minSamples} samples ` +
+        `(even lag 0 is outside the valid lag domain for n=${n})`,
     );
   }
-  return Math.min(ADF_PREFERRED_LAG, maxAllowed);
+  return maxAllowed;
+}
+
+/**
+ * Preferred ADF lag for `n` samples under `regression`: the largest
+ * valid lag capped at `ADF_PREFERRED_LAG`.
+ *
+ * The old site formula `min(4, n - 3)` ignored the `n/2` domain: at
+ * n=8 (the bundled calendar fixture, and any small dropped CSV) it
+ * passed lag 4 and the export rejected it with `[LAG_TOO_LARGE]`,
+ * even though lag 2 is perfectly valid. It also assumed regression
+ * `"c"`: `"ct"`/`"ctt"` have a smaller domain, so at n=8 they were
+ * passed lag 2 and failed with `[LAG_TOO_LARGE]` even though lag 1
+ * (ct) or lag 0 (ctt) is valid. Explicit user lags are not capped at
+ * the preferred lag (see `adfMaxLagForLength` and `runAdfTest`).
+ */
+export function adfLagForLength(n: number, regression = "c"): number {
+  return Math.min(ADF_PREFERRED_LAG, adfMaxLagForLength(n, regression));
 }
 
 export interface AdfOutcome {
@@ -1104,9 +1171,26 @@ export interface AdfOutcome {
   values: number[];
 }
 
+/** Explicit ADF inputs; every field defaults to the page's original call. */
+export interface AdfOptions {
+  /**
+   * Requested lag, a non-negative integer. A positive value is honoured
+   * up to the series' valid domain (`adfMaxLagForLength`); 0/undefined
+   * keeps the preferred lag (`adfLagForLength`). Fractions are rejected
+   * rather than truncated: the export takes a `u32`, so 1.9 would silently
+   * fit lag 1 and 0.5 would silently fall back to the preferred lag.
+   */
+  maxLag?: number;
+  /** `"c"` (default), `"ct"`, `"ctt"` or `"n"`. */
+  regression?: string;
+  /** `""` (default, explicit lag) or `"AIC"`/`"BIC"`/`"t-stat"`. */
+  autolag?: string;
+}
+
 /**
- * Run the ADF test at the largest valid lag, falling back to smaller
- * lags when the regression design itself is degenerate at that lag.
+ * Run the ADF test at the requested lag (the preferred lag by default),
+ * falling back to smaller lags when the regression design itself is
+ * degenerate at that lag.
  *
  * Being inside the lag *domain* is not enough on small/deterministic
  * series: at the preferred lag the lagged-difference columns can be
@@ -1127,11 +1211,58 @@ export function runAdfTest(
   wasm: TimeSeriesWasm,
   timestamps: BigInt64Array,
   values: Float64Array,
+  options: AdfOptions = {},
 ): AdfOutcome {
-  const startLag = adfLagForLength(values.length);
+  const regression = options.regression ?? "c";
+  const autolag = options.autolag ?? "";
+  const requestedLag = options.maxLag ?? 0;
+  // The export takes max_lag as u32. Validate instead of truncating: a
+  // fractional input would otherwise silently fit a different lag than
+  // requested (1.9 becomes 1, and 0.5 falls back to the preferred lag).
+  if (!Number.isInteger(requestedLag) || requestedLag < 0) {
+    throw new Error(
+      `ADF maxLag must be an integer >= 0 (got ${requestedLag})`,
+    );
+  }
+  // The lag domain depends on the deterministic columns of the chosen
+  // regression (ct/ctt allow fewer lags than c), so cap with it. An
+  // explicit request is honoured across the whole domain: capping it at
+  // the preferred lag silently ignored every larger (but valid) input.
+  // Only an unset/zero request falls back to the preferred lag.
+  const maxValidLag = adfMaxLagForLength(values.length, regression);
+  const startLag =
+    requestedLag > 0
+      ? Math.min(requestedLag, maxValidLag)
+      : adfLagForLength(values.length, regression);
+  if (autolag !== "") {
+    // Autolag searches the lag itself up to the same valid cap the
+    // explicit path uses (the export validates max_lag against n).
+    const raw = wasm.augmented_dickey_fuller_series(
+      timestamps,
+      values,
+      startLag,
+      regression,
+      autolag,
+      [],
+      0,
+    );
+    const usedLag = raw[5];
+    return {
+      lag: Number.isFinite(usedLag) ? (usedLag as number) : startLag,
+      values: [...raw],
+    };
+  }
   for (let lag = startLag; lag >= 0; lag -= 1) {
     try {
-      const raw = wasm.augmented_dickey_fuller_series(timestamps, values, lag, "c", "", [], 0);
+      const raw = wasm.augmented_dickey_fuller_series(
+        timestamps,
+        values,
+        lag,
+        regression,
+        "",
+        [],
+        0,
+      );
       return { lag, values: [...raw] };
     } catch (error) {
       const code = extractErrorCode(errorMessage(error));
@@ -2000,20 +2131,21 @@ export function gridStartTimestamps(
 const I64_MAX_MS = 2n ** 63n - 1n;
 
 /**
- * Exclusive `grid_end_ms` for an upsample grid that must include
- * the final observed point. Both upsample exports place points at
- * `grid_start + k*step < grid_end` (half-open), so passing the
- * last timestamp itself drops that endpoint: a 3-point daily
- * series upsampled onto its own median-gap grid returned only
- * 2 points, and the counts shown in the UI were off by one.
- * `last + 1` includes the endpoint (grid points are integer ms,
- * so `< last + 1` means `<= last`). At the i64 maximum there is
- * no representable `last + 1`; clamp to i64 max instead of
- * overflowing the bigint→i64 conversion (the endpoint is then
- * necessarily omitted — no caller can name an exclusive end
- * beyond it).
+ * Exclusive end just past the final observed point, for half-open
+ * `[start, end)` ranges. Both upsample exports place points at
+ * `grid_start + k*step < grid_end` (half-open), so passing the last
+ * timestamp itself drops that endpoint: a 3-point daily series
+ * upsampled onto its own median-gap grid returned only 2 points, and
+ * the counts shown in the UI were off by one. `downsample_series` has
+ * the same half-open range, and a range ending at `last + gap` leaves
+ * a trailing empty bucket whenever the bucket size does not divide
+ * it. `last + 1` includes the endpoint (points are integer ms, so
+ * `< last + 1` means `<= last`). At the i64 maximum there is no
+ * representable `last + 1`; clamp to i64 max instead of overflowing
+ * the bigint→i64 conversion (the endpoint is then necessarily omitted
+ * — no caller can name an exclusive end beyond it).
  */
-export function upsampleGridEndExclusive(lastMs: bigint): bigint {
+export function exclusiveEndAfterMs(lastMs: bigint): bigint {
   return lastMs >= I64_MAX_MS ? I64_MAX_MS : lastMs + 1n;
 }
 
@@ -2101,7 +2233,7 @@ export function runAnalysisBundle(
   // The upsample grids are half-open (`grid_start + k*step <
   // grid_end`): passing `last` would drop the final grid point.
   // `last + 1` (i64-guarded) includes the observed endpoint.
-  const upsampleGridEnd = upsampleGridEndExclusive(last);
+  const upsampleGridEnd = exclusiveEndAfterMs(last);
   const upsampledLinearSection = attempt(() =>
     [
       ...wasm.upsample_series_linear(

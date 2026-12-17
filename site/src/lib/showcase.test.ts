@@ -3,11 +3,14 @@ import { describe, expect, it } from "vitest";
 import { bucketStartTimestamps, type CleanSeries } from "./pipeline";
 import { formatDateMs } from "./format";
 import {
+  MAX_U32,
   SHOWCASE,
   makeShowcaseContext,
   runShowcase,
   summarizeArray,
   tryZones,
+  type ShowcaseParamValue,
+  type ShowcaseRunCache,
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -88,6 +91,11 @@ function permissiveStub(n: number): TimeSeriesWasm {
   const fill = (len: number, value = 1) => Float64Array.from({ length: len }, () => value);
   const forecast = (horizon: number) =>
     Float64Array.from([...fill(horizon, 5), 1, 2, 3]);
+  // The *_options_series exports append their selected period/order (and
+  // ARIMA its aic/bic/orders) after the metrics; mirror that layout so
+  // the card parses the same shape the real boundary returns.
+  const forecastWithTrailing = (horizon: number, ...trailing: number[]) =>
+    Float64Array.from([...fill(horizon, 5), 1, 2, 3, ...trailing]);
   const stub = {
     crate_version: () => "0.1.0",
     placeholder_summary: () => "count=30",
@@ -196,11 +204,14 @@ function permissiveStub(n: number): TimeSeriesWasm {
     holt_forecast_series: (_t: unknown, _v: unknown, h: number) => forecast(h),
     holt_winters_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number) => forecast(h),
     ar_forecast_series: (_t: unknown, _v: unknown, _o: number, h: number) => forecast(h),
-    seasonal_naive_forecast_options_series: (_t: unknown, _v: unknown, _p: number, h: number) => forecast(h),
+    seasonal_naive_forecast_options_series: (_t: unknown, _v: unknown, _p: number, h: number) =>
+      forecastWithTrailing(h, 12),
     simple_exponential_smoothing_forecast_options_series: (_t: unknown, _v: unknown, h: number) => forecast(h),
     holt_forecast_options_series: (_t: unknown, _v: unknown, h: number) => forecast(h),
-    holt_winters_forecast_options_series: (_t: unknown, _v: unknown, _p: number, h: number) => forecast(h),
-    ar_forecast_options_series: (_t: unknown, _v: unknown, _o: number, h: number) => forecast(h),
+    holt_winters_forecast_options_series: (_t: unknown, _v: unknown, _p: number, h: number) =>
+      forecastWithTrailing(h, 12),
+    ar_forecast_options_series: (_t: unknown, _v: unknown, _o: number, h: number) =>
+      forecastWithTrailing(h, 2),
     arima_forecast_series: (
       _t: unknown,
       _v: unknown,
@@ -212,7 +223,7 @@ function permissiveStub(n: number): TimeSeriesWasm {
       _bq: number,
       _s: number,
       h: number,
-    ) => forecast(h),
+    ) => forecastWithTrailing(h, 10, 11, 1, 1, 1, 1),
     ar_exog_forecast_series: (_t: unknown, _v: unknown, _o: number, h: number) => forecast(h),
     ar_direct_forecast_series: (_t: unknown, _v: unknown, _o: number, h: number) => forecast(h),
     residual_diagnostics_series: () =>
@@ -308,22 +319,38 @@ describe("showcase registry", () => {
     }
   });
 
-  it("ACF/PACF runners error clearly at n=1 instead of reporting ok/NaN", () => {
-    // Regression (real WASM): n=1 gives maxLag=0, acf[1]/pacf[1] are
-    // undefined, and the `?? NaN` summary claimed an ok lag-1 value.
+  it("ACF/PACF runners report the lag-0 value for maxLag=0 instead of a sample-count error", () => {
+    // Regression: maxLag=0 is a UI-offered value and the export returns
+    // [1.0] for it, but the runners rejected it with a misleading
+    // "needs at least 2 samples" error. n=1 resolves to maxLag=0 on both.
+    const pairs = [
+      ["autocorrelation_series", "ACF"],
+      ["partial_autocorrelation_series", "PACF"],
+    ] as const;
     const clean = sampleClean(1);
     const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
     const results = runShowcase(ctx);
-    for (const [name, label] of [
-      ["autocorrelation_series", "ACF"],
-      ["partial_autocorrelation_series", "PACF"],
-    ] as const) {
+    for (const [name, label] of pairs) {
       const result = results.find((r) => r.name === name);
-      expect(result?.status, `${name} n=1`).toBe("error");
-      expect(result?.summary, `${name} n=1`).toMatch(/at least 2 samples/);
+      expect(result?.status, `${name} n=1`).toBe("ok");
+      expect(result?.summary, `${name} n=1`).toContain(`lag-0 ${label}`);
+      expect(result?.summary, `${name} n=1`).not.toMatch(/at least 2 samples/);
       expect(result?.summary, `${name} n=1`).not.toContain("NaN");
       expect(result?.summary, `${name} n=1`).not.toContain("undefined");
-      void label;
+    }
+    // An explicit maxLag=0 on a longer series behaves the same way.
+    const thirty = sampleClean(30);
+    const explicitZero = runShowcase(
+      makeShowcaseContext(permissiveStub(thirty.values.length), thirty),
+      {
+        autocorrelation_series: { maxLag: 0 },
+        partial_autocorrelation_series: { maxLag: 0 },
+      },
+    );
+    for (const [name, label] of pairs) {
+      const result = explicitZero.find((r) => r.name === name);
+      expect(result?.status, `${name} maxLag=0`).toBe("ok");
+      expect(result?.summary, `${name} maxLag=0`).toContain(`lag-0 ${label}`);
     }
     // n=2 has a genuine lag-1 value on both runners.
     const two = sampleClean(2);
@@ -447,6 +474,33 @@ describe("showcase registry", () => {
     const starts = bucketStartTimestamps(0n, bucket, data.length);
     expect(data.map((p) => p.label)).toEqual(starts.map((s) => formatDateMs(s)));
     expect(data[0]?.label).not.toBe("0");
+  });
+
+  it("downsample runner passes an exclusive end just past the last sample", () => {
+    // Regression: the range ended at last + medianGap, so whenever the
+    // bucket did not divide it exactly the final bucket started after
+    // the last sample and the export rejected it as [EMPTY_BUCKET]
+    // (bucketMultiplier=1 failed on every bundled fixture).
+    const clean = sampleClean(30);
+    const stub = permissiveStub(clean.values.length) as unknown as Record<string, unknown>;
+    let seen: { start: bigint; end: bigint; bucket: bigint } | null = null;
+    stub.downsample_series = (
+      _ts: unknown,
+      _values: unknown,
+      start: bigint,
+      end: bigint,
+      bucket: bigint,
+    ) => {
+      seen = { start, end, bucket };
+      return Float64Array.from([1, 2, 3]);
+    };
+    const result = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+    ).find((r) => r.name === "downsample_series");
+    expect(result?.status, result?.summary).toBe("ok");
+    const first = clean.timestamps[0] as bigint;
+    const last = clean.timestamps[clean.timestamps.length - 1] as bigint;
+    expect(seen).toEqual({ start: first, end: last + 1n, bucket: 4n * 2678400000n });
   });
 
   it("labels upsampled charts with grid dates, not bare indices", () => {
@@ -603,6 +657,30 @@ describe("showcase registry", () => {
     expect(adf?.summary).toContain("lag 1");
   });
 
+  it("ADF runner honours a max-lag input above the preferred lag", () => {
+    // Regression: runAdfTest capped every explicit lag at 4, so the
+    // showcase's max-lag input did nothing above 4 even when the series'
+    // domain allowed it (n=100 allows 48 under regression "c").
+    const clean = sampleClean(100);
+    const stub = permissiveStub(100) as unknown as Record<string, unknown>;
+    const seen: number[] = [];
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      _v: unknown,
+      lag: number,
+    ) => {
+      seen.push(lag);
+      return Float64Array.from([0, 0.5, -3, -2, -1, lag]);
+    };
+    const result = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+      { augmented_dickey_fuller_series: { maxLag: 10 } },
+    ).find((r) => r.name === "augmented_dickey_fuller_series");
+    expect(result?.status).toBe("ok");
+    expect(result?.summary).toContain("lag 10");
+    expect(seen).toEqual([10]);
+  });
+
   it("AR runner falls back to a smaller order when the design is singular", () => {
     const clean = sampleClean(30);
     const stub = permissiveStub(30) as unknown as Record<string, unknown>;
@@ -725,5 +803,523 @@ describe("showcase registry", () => {
     expect(failed?.status).toBe("error");
     expect(failed?.code).toBe("ZERO_VARIANCE");
     expect(results.every((r) => r.status === "ok" || r.name === "descriptive_stats_series")).toBe(true);
+  });
+});
+
+describe("showcase inputs and timing", () => {
+  it("times every runner and reports non-negative durations", () => {
+    const clean = sampleClean();
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(clean.values.length), clean),
+    );
+    for (const result of results) {
+      expect(Number.isFinite(result.durationMs), result.name).toBe(true);
+      expect(result.durationMs, result.name).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it("declares unique, well-formed inputs for every parameterised entry", () => {
+    for (const entry of SHOWCASE) {
+      const keys = (entry.params ?? []).map((spec) => spec.key);
+      expect(new Set(keys).size, entry.name).toBe(keys.length);
+      for (const spec of entry.params ?? []) {
+        const where = `${entry.name}.${spec.key}`;
+        expect(["number", "text", "boolean", "select"], where).toContain(spec.kind);
+        if (spec.kind === "select") {
+          expect(spec.options, where).toBeDefined();
+          expect(spec.options, where).toContain(String(spec.defaultValue));
+        }
+      }
+    }
+  });
+
+  it("exposes inputs for every export that takes arguments", () => {
+    // Only the genuinely no-argument exports may have no controls.
+    const noArgs = new Set([
+      "crate_version",
+      "placeholder_mean",
+      "largest_gap_ms",
+      "dominant_fft_series",
+    ]);
+    for (const entry of SHOWCASE) {
+      if (!noArgs.has(entry.name)) {
+        expect((entry.params ?? []).length, entry.name).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("merges overrides into the running context and ignores stale keys", () => {
+    const clean = sampleClean(30);
+    const stub = permissiveStub(30) as unknown as Record<string, unknown>;
+    const seen: number[] = [];
+    stub.differenced_series = (_t: unknown, _v: unknown, lag: number) => {
+      seen.push(lag);
+      return Float64Array.from([1, 2, 3]);
+    };
+    const results = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+      { differenced_series: { lag: 4, notAnInput: 99 } },
+    );
+    expect(seen).toEqual([4]);
+    const params = results.find((r) => r.name === "differenced_series")?.params ?? [];
+    expect(params.map((state) => [state.spec.key, state.value])).toEqual([["lag", 4]]);
+  });
+
+  it("a horizon/training-fraction override reaches the forecast call", () => {
+    const clean = sampleClean(30);
+    const stub = permissiveStub(30) as unknown as Record<string, unknown>;
+    const seen: { horizon: number; train: number }[] = [];
+    stub.simple_exponential_smoothing_forecast_series = (
+      _t: unknown,
+      values: readonly number[],
+      horizon: number,
+    ) => {
+      seen.push({ horizon, train: values.length });
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 5),
+        1,
+        2,
+        3,
+      ]);
+    };
+    runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+      {
+        simple_exponential_smoothing_forecast_series: {
+          horizon: 3,
+          trainFraction: 0.5,
+        },
+      },
+    );
+    expect(seen).toEqual([{ horizon: 3, train: 15 }]);
+  });
+
+  it("turns invalid numeric input into a clear error card", () => {
+    const clean = sampleClean(30);
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(30), clean),
+      { differenced_series: { lag: "" } },
+    );
+    const result = results.find((r) => r.name === "differenced_series");
+    expect(result?.status).toBe("error");
+    expect(result?.summary).toContain('parameter "lag"');
+    expect(result?.summary).not.toContain("NaN");
+  });
+
+  it("anchors count-window charts at the real emitted timestamps for any minPeriods/window", () => {
+    // Regression: anchors were reconstructed from the full-window offset
+    // (floor(window/2) for centred), so a smaller minPeriods kept the
+    // export's early partial windows but the chart dropped their labels
+    // (and truncated the series); even windows and window > n were off.
+    const clean = sampleClean(10);
+    const all = [...clean.timestamps].map((timestamp) => formatDateMs(timestamp));
+    const labels = (
+      kind: string,
+      window: number,
+      minPeriods: number,
+      emitted: number,
+    ): string[] => {
+      const stub = permissiveStub(10) as unknown as Record<string, unknown>;
+      stub.rolling_mean_window_series = () =>
+        Float64Array.from({ length: emitted }, () => 1);
+      const results = runShowcase(
+        makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+        { rolling_mean_window_series: { kind, window, minPeriods } },
+      );
+      const result = results.find((r) => r.name === "rolling_mean_window_series");
+      expect(result?.status, `${kind} ${window}/${minPeriods}`).toBe("ok");
+      return result?.series?.[1]?.data.map((point) => point.label) ?? [];
+    };
+    // Centred, minPeriods 1: every anchor emits (the full-window offset
+    // used to start at 2).
+    expect(labels("centred", 5, 1, 10)).toEqual(all);
+    // Even window: minPeriods 2 still emits from anchor 0.
+    expect(labels("centred", 4, 2, 10)).toEqual(all);
+    // Window longer than the series: every anchor's window is clipped
+    // to the whole series.
+    expect(labels("centred", 100, 5, 10)).toEqual(all);
+    // Trailing windows emit as a suffix; forward windows as a prefix.
+    expect(labels("trailing_count", 5, 3, 8)).toEqual(all.slice(2));
+    expect(labels("forward", 5, 3, 8)).toEqual(all.slice(0, 8));
+  });
+
+  it("rejects count-window inputs the export cannot use instead of truncating them", () => {
+    const clean = sampleClean(10);
+    for (const [overrides, pattern] of [
+      [{ minPeriods: 0 }, /"minPeriods"/],
+      [{ minPeriods: 6 }, /"minPeriods"/],
+      [{ window: 0 }, /"window"/],
+      [{ window: 2.5 }, /"window"/],
+    ] as const) {
+      const results = runShowcase(
+        makeShowcaseContext(permissiveStub(10), clean),
+        { rolling_mean_window_series: overrides },
+      );
+      const result = results.find((r) => r.name === "rolling_mean_window_series");
+      expect(result?.status).toBe("error");
+      expect(result?.summary).toMatch(pattern);
+    }
+  });
+
+  it("rejects out-of-range fit fractions and window ends instead of clamping them", () => {
+    const clean = sampleClean(10);
+    const cases: [string, Record<string, ShowcaseParamValue>, RegExp][] = [
+      // Both fit-fraction runners used Math.max(1, ...) on any typed
+      // value: 0 fitted a single row (one-hot then failed with a
+      // misleading UNKNOWN_CATEGORY) and 2 fitted "200%" of the rows.
+      ["scale_matrix_series", { fitFraction: 0 }, /"fitFraction".*\[0\.1, 1\]/],
+      ["scale_matrix_series", { fitFraction: 1.5 }, /"fitFraction".*\[0\.1, 1\]/],
+      ["one_hot_encode_series", { fitFraction: 0 }, /"fitFraction".*\[0\.1, 1\]/],
+      ["one_hot_encode_series", { fitFraction: 2 }, /"fitFraction".*\[0\.1, 1\]/],
+      // endFraction=0 is an empty window, which the export always
+      // rejects; it must be a named error, not an opaque WASM one.
+      ["placeholder_count_in_window", { endFraction: 0 }, /"endFraction".*\(0, 1\]/],
+      ["placeholder_count_in_window", { endFraction: 1.2 }, /"endFraction".*\(0, 1\]/],
+      // A positive fraction below 1/n still selects zero samples.
+      ["placeholder_count_in_window", { endFraction: 0.05 }, /selects no samples.*1\/10/],
+      // concat_series partitions must both be non-empty: 0/1 always
+      // create a zero-length part and 0.05 floors to zero on 10 samples.
+      ["concat_series", { firstFraction: 0 }, /"firstFraction".*\(0, 1\)/],
+      ["concat_series", { firstFraction: 1 }, /"firstFraction".*\(0, 1\)/],
+      ["concat_series", { firstFraction: 0.05 }, /leaves a part empty.*1\/10/],
+    ];
+    for (const [name, overrides, pattern] of cases) {
+      const results = runShowcase(
+        makeShowcaseContext(permissiveStub(10), clean),
+        { [name]: overrides },
+      );
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, `${name} ${JSON.stringify(overrides)}`).toBe("error");
+      expect(result?.summary, `${name} ${JSON.stringify(overrides)}`).toMatch(pattern);
+    }
+  });
+
+  it("accepts the edge fit fraction and the whole-series window end", () => {
+    const clean = sampleClean(10);
+    const results = runShowcase(makeShowcaseContext(permissiveStub(10), clean), {
+      scale_matrix_series: { fitFraction: 1 },
+      one_hot_encode_series: { fitFraction: 0.1 },
+      placeholder_count_in_window: { endFraction: 1 },
+      concat_series: { firstFraction: 0.1 },
+    });
+    for (const name of [
+      "scale_matrix_series",
+      "one_hot_encode_series",
+      "placeholder_count_in_window",
+      "concat_series",
+    ]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, `${name}: ${result?.summary}`).toBe("ok");
+    }
+  });
+
+  it("describes the count window by the samples it selects instead of rounding to 100%", () => {
+    const clean = sampleClean(10);
+    const run = (endFraction: number) =>
+      runShowcase(makeShowcaseContext(permissiveStub(10), clean), {
+        placeholder_count_in_window: { endFraction },
+      }).find((r) => r.name === "placeholder_count_in_window");
+    // floor(10 × 0.999) = 9 samples: the old summary rounded the
+    // fraction to "100%" while still excluding the last sample.
+    const partial = run(0.999);
+    expect(partial?.status).toBe("ok");
+    expect(partial?.summary).toContain("9 of 10");
+    expect(partial?.summary).not.toContain("100%");
+    // Only the full window is described as covering all samples.
+    const whole = run(1);
+    expect(whole?.status).toBe("ok");
+    expect(whole?.summary).toContain("10 of 10");
+  });
+
+  it("rejects invalid text and fractional segment inputs instead of silently reinterpreting them", () => {
+    const clean = sampleClean(30);
+    const cases: [string, Record<string, ShowcaseParamValue>, RegExp][] = [
+      ["seasonal_naive_forecast_options_series", { periodCandidates: "12,oops" }, /period candidates/],
+      ["calendar_sine_series", { periods: "day,fortnight" }, /unknown period/],
+      ["welch_psd_series", { nperseg: 16.5 }, /"nperseg"/],
+      ["welch_psd_series", { noverlap: 8.5 }, /"noverlap"/],
+      ["spectrogram_series", { nperseg: 16.5 }, /"nperseg"/],
+    ];
+    for (const [name, overrides, pattern] of cases) {
+      const results = runShowcase(
+        makeShowcaseContext(permissiveStub(30), clean),
+        { [name]: overrides },
+      );
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("error");
+      expect(result?.summary, name).toMatch(pattern);
+    }
+  });
+
+  it("reuses unchanged entries when only one function's inputs change", () => {
+    const clean = sampleClean(30);
+    const stub = permissiveStub(30) as unknown as Record<string, unknown>;
+    let differencedCalls = 0;
+    let smoothedCalls = 0;
+    stub.differenced_series = (_t: unknown, _v: unknown, lag: number) => {
+      differencedCalls += 1;
+      return Float64Array.from([lag]);
+    };
+    stub.ewma_series = () => {
+      smoothedCalls += 1;
+      return Float64Array.from({ length: 30 }, () => 1);
+    };
+    const cache: ShowcaseRunCache = new Map();
+    const ctx = makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean);
+    runShowcase(ctx, {}, cache);
+    expect([differencedCalls, smoothedCalls]).toEqual([1, 1]);
+    // Only differenced_series' input changed: it re-runs, the rest reuse
+    // their previous results instead of executing all 67 again.
+    runShowcase(ctx, { differenced_series: { lag: 2 } }, cache);
+    expect([differencedCalls, smoothedCalls]).toEqual([2, 1]);
+  });
+
+  it("rejects fractional observation counts that index result matrices", () => {
+    const clean = sampleClean(30);
+    const cases: [string, Record<string, ShowcaseParamValue>][] = [
+      ["differenced_series", { lag: 1.5 }],
+      ["lag_features_series", { maxLag: 2.5 }],
+      ["scale_matrix_series", { maxLag: 2.5 }],
+      ["feature_selection_series", { maxLag: 2.5 }],
+      ["autocorrelation_series", { maxLag: 2.5 }],
+      ["augmented_dickey_fuller_series", { maxLag: 1.5 }],
+      ["descriptive_stats_series", { ddof: 0.5 }],
+      // u32 order/lag/count inputs at the boundary: a fraction would be
+      // silently truncated (or a negative value wrapped) by WASM.
+      ["arima_forecast_series", { p: 1.5 }],
+      ["arima_forecast_series", { maxOrder: 1.5 }],
+      ["ar_forecast_series", { maxOrder: 1.5 }],
+      ["ar_forecast_options_series", { order: 1.5 }],
+      ["ar_forecast_options_series", { maxOrder: 1.5 }],
+      ["ar_exog_forecast_series", { order: 1.5 }],
+      ["ar_direct_forecast_series", { order: 1.5 }],
+      ["kpss_test_series", { nlags: 1.5 }],
+      ["residual_diagnostics_series", { maxLag: 1.5 }],
+      ["residual_diagnostics_series", { modelDf: 1.5 }],
+      ["sort_series", { sampleCount: 1.5 }],
+      ["deduplicate_series", { sampleCount: 1.5 }],
+    ];
+    for (const [name, overrides] of cases) {
+      const results = runShowcase(
+        makeShowcaseContext(permissiveStub(30), clean),
+        { [name]: overrides },
+      );
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, name).toBe("error");
+      expect(result?.summary, name).toContain("must be an integer");
+    }
+  });
+
+  it("rejects observation counts above the u32 boundary instead of wrapping them", () => {
+    // wasm-bindgen converts a JS number to u32 modulo 2^32: 4294967296
+    // becomes 0 (a typed ddof silently computed with 0) and -1 becomes
+    // 4294967295. Every u32 input must reject both, and the exact upper
+    // boundary must still be accepted.
+    const clean = sampleClean(30);
+    expect(MAX_U32).toBe(0xffff_ffff);
+    const cases: [string, Record<string, ShowcaseParamValue>, RegExp][] = [
+      ["descriptive_stats_series", { ddof: MAX_U32 + 1 }, /"ddof".*\[0, 4294967295\]/],
+      ["descriptive_stats_series", { ddof: -1 }, /"ddof".*\[0, 4294967295\]/],
+      ["arima_forecast_series", { p: MAX_U32 + 1 }, /"p".*\[0, 4294967295\]/],
+      ["arima_forecast_series", { maxOrder: MAX_U32 + 1 }, /"maxOrder".*\[0, 4294967295\]/],
+      ["kpss_test_series", { nlags: MAX_U32 + 1 }, /"nlags".*\[0, 4294967295\]/],
+      ["residual_diagnostics_series", { maxLag: MAX_U32 + 1 }, /"maxLag".*\[1, 4294967295\]/],
+      ["residual_diagnostics_series", { modelDf: MAX_U32 + 1 }, /"modelDf".*\[0, 4294967295\]/],
+      ["autocorrelation_series", { maxLag: MAX_U32 + 1 }, /"maxLag".*\[0, 4294967295\]/],
+      ["augmented_dickey_fuller_series", { maxLag: MAX_U32 + 1 }, /"maxLag".*\[0, 4294967295\]/],
+      // period/horizon/period candidates/offsets are u32 too, but are
+      // read through their own helpers rather than integerParam.
+      ["seasonal_decompose_series", { period: MAX_U32 + 1 }, /"period".*\[0, 4294967295\]/],
+      ["simple_exponential_smoothing_forecast_series", { horizon: MAX_U32 + 1 }, /"horizon".*\[1, 4294967295\]/],
+      ["seasonal_naive_forecast_options_series", { periodCandidates: String(MAX_U32 + 1) }, /period candidates.*4294967295/],
+      ["lag_lead_features_series", { lags: String(MAX_U32 + 1) }, /offsets.*4294967295/],
+    ];
+    for (const [name, overrides, pattern] of cases) {
+      const results = runShowcase(
+        makeShowcaseContext(permissiveStub(30), clean),
+        { [name]: overrides },
+      );
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, `${name} ${JSON.stringify(overrides)}`).toBe("error");
+      expect(result?.summary, `${name} ${JSON.stringify(overrides)}`).toMatch(pattern);
+    }
+    // The largest u32 itself is a valid input (the stub accepts it).
+    const boundary = runShowcase(
+      makeShowcaseContext(permissiveStub(30), clean),
+      { descriptive_stats_series: { ddof: MAX_U32 } },
+    ).find((r) => r.name === "descriptive_stats_series");
+    expect(boundary?.status, boundary?.summary).toBe("ok");
+  });
+
+  it("names the charted count-window selected column from the column list", () => {
+    const clean = sampleClean(30);
+    const run = (columns: string) =>
+      runShowcase(
+        makeShowcaseContext(permissiveStub(30), clean),
+        { rolling_features_window_selected_series: { columns } },
+      ).find((result) => result.name === "rolling_features_window_selected_series");
+    // The default column order starts with median, so a hard-coded
+    // "mean" legend mislabelled the plotted values.
+    const medianFirst = run("median,mean");
+    expect(medianFirst?.status).toBe("ok");
+    expect(medianFirst?.series?.[0]?.name).toContain("selected median");
+    expect(medianFirst?.summary).toContain('charting "median"');
+    const slopeFirst = run("slope,median");
+    expect(slopeFirst?.series?.[0]?.name).toContain("selected slope");
+  });
+
+  it("keeps every parameterised entry's default at its pre-input value", () => {
+    // The air-passenger SES options demo used standard scaling before the
+    // inputs existed; a shared preprocessing default must not change it.
+    const entry = SHOWCASE.find(
+      (candidate) =>
+        candidate.name === "simple_exponential_smoothing_forecast_options_series",
+    );
+    expect(entry?.params?.find((spec) => spec.key === "scale")?.defaultValue).toBe(
+      "standard",
+    );
+  });
+
+  it("offers only select values the WASM parsers accept", () => {
+    const paramsOf = (name: string) =>
+      SHOWCASE.find((entry) => entry.name === name)?.params ?? [];
+    // parse_forecast_transform: ""/"none", "log", "boxcox" only.
+    expect(
+      paramsOf("seasonal_naive_forecast_options_series").find(
+        (spec) => spec.key === "transform",
+      )?.options,
+    ).toEqual(["", "log", "boxcox"]);
+    // parse_forecast_criterion: ""/"none", "AIC", "BIC" only ("t-stat"
+    // belongs to the ADF autolag, not the AR order search).
+    expect(
+      paramsOf("ar_forecast_options_series").find(
+        (spec) => spec.key === "criterion",
+      )?.options,
+    ).toEqual(["", "AIC", "BIC"]);
+  });
+
+  it("offsets one-sided and extrapolated seasonal-decomposition trends by the export's real start", () => {
+    const clean = sampleClean(12);
+    const stub = permissiveStub(12) as unknown as Record<string, unknown>;
+    const period = 4;
+    const filter = period + 1; // even period -> period + 1 weights
+    stub.seasonal_decompose_series = (
+      _t: unknown,
+      _v: unknown,
+      _period: number,
+      _model: string,
+      _twoSided: boolean,
+      extrapolate: string,
+    ) => {
+      const extrapolated = extrapolate.trim() !== "" && extrapolate.trim() !== "0";
+      const trendLength = extrapolated ? 12 : 12 - filter + 1;
+      return Float64Array.from([
+        ...Array.from({ length: 12 }, () => 0),
+        ...Array.from({ length: trendLength }, (_, i) => 100 + i),
+        ...Array.from({ length: trendLength }, () => 0),
+      ]);
+    };
+    const run = (params: Record<string, ShowcaseParamValue>) =>
+      runShowcase(makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean), {
+        seasonal_decompose_series: { period, ...params },
+      }).find((result) => result.name === "seasonal_decompose_series");
+    const cases: [Record<string, ShowcaseParamValue>, number][] = [
+      [{}, 2], // centred: filterLength/2
+      [{ twoSided: false }, filter - 1], // one-sided: filterLength-1
+      [{ extrapolateTrend: "period" }, 0], // full-length extrapolated trend
+      [{ twoSided: false, extrapolateTrend: "2" }, 0],
+    ];
+    for (const [params, offset] of cases) {
+      const result = run(params);
+      const where = JSON.stringify(params);
+      expect(result?.status, where).toBe("ok");
+      const data = result?.series?.[0]?.data ?? [];
+      expect(data, where).toHaveLength(offset === 0 ? 12 : 12 - filter + 1);
+      expect(data[0]?.label, where).toBe(
+        formatDateMs(clean.timestamps[offset] as bigint),
+      );
+      expect(data[0]?.value, where).toBe(100);
+    }
+  });
+
+  it("names only the requested calendar-sine periods in the summary", () => {
+    const clean = sampleClean(30);
+    const result = runShowcase(makeShowcaseContext(permissiveStub(30), clean), {
+      calendar_sine_series: { periods: "day,month" },
+    }).find((entry) => entry.name === "calendar_sine_series");
+    expect(result?.status).toBe("ok");
+    expect(result?.summary).toContain("day/month sines");
+    expect(result?.summary).not.toContain("week");
+    expect(result?.summary).not.toContain("year");
+  });
+
+  it("reports a direction-ignoring sort as a descending mismatch", () => {
+    const clean = sampleClean(10);
+    const stub = permissiveStub(10) as unknown as Record<string, unknown>;
+    // A broken export that always returns the ascending order.
+    stub.sort_series = (
+      timestamps: readonly bigint[],
+      values: readonly number[],
+    ) => {
+      const pairs = Array.from(timestamps, (ts, i) => ({
+        ts,
+        i,
+        value: values[i] as number,
+      }));
+      pairs.sort((a, b) =>
+        a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : a.i - b.i,
+      );
+      return Float64Array.from(pairs.map((pair) => pair.value));
+    };
+    const result = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+      { sort_series: { direction: "descending" } },
+    ).find((entry) => entry.name === "sort_series");
+    expect(result?.summary).toContain("matches the expected descending order: false");
+  });
+
+  it("option-forecast cards report the export's trailing selected period/order", () => {
+    const clean = sampleClean(30);
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(30), clean),
+      {
+        seasonal_naive_forecast_options_series: { period: 7 },
+        holt_winters_forecast_options_series: { period: 7 },
+        ar_forecast_options_series: { order: 1 },
+        arima_forecast_series: { period: 7 },
+      },
+    );
+    const summary = (name: string) =>
+      results.find((result) => result.name === name)?.summary ?? "";
+    // The stubs append 12 (period), 12 (period), 2 (order) and ARIMA's
+    // aic=10, bic=11, p=q=P=Q=1: those are the values the cards must
+    // show, never the input period 7.
+    expect(summary("seasonal_naive_forecast_options_series")).toContain(
+      "selected period 12",
+    );
+    expect(summary("holt_winters_forecast_options_series")).toContain(
+      "selected period 12",
+    );
+    expect(summary("ar_forecast_options_series")).toContain("selected order 2");
+    expect(summary("arima_forecast_series")).toContain("p=1, q=1, P=1, Q=1");
+  });
+
+  it("rejects fractional period/horizon instead of letting WASM truncate them", () => {
+    const clean = sampleClean(30);
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(30), clean),
+      {
+        seasonal_decompose_series: { period: 2.5 },
+        simple_exponential_smoothing_forecast_series: { horizon: 2.5 },
+      },
+    );
+    const decomposition = results.find((r) => r.name === "seasonal_decompose_series");
+    expect(decomposition?.status).toBe("error");
+    expect(decomposition?.summary).toContain('parameter "period"');
+    const ses = results.find(
+      (r) => r.name === "simple_exponential_smoothing_forecast_series",
+    );
+    expect(ses?.status).toBe("error");
+    expect(ses?.summary).toContain('parameter "horizon"');
   });
 });

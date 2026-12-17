@@ -192,6 +192,36 @@ export function formatDurationMs(ms: bigint | number): string {
 }
 
 /**
+ * Short label for a measured function runtime. Unlike `formatDurationMs`
+ * (calendar gaps, whole milliseconds), this keeps sub-millisecond
+ * resolution: WASM calls on the bundled fixtures often finish in
+ * microseconds, and rounding those to "0ms" would hide the timing the
+ * showcase displays.
+ */
+export function formatRunDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) {
+    return String(ms);
+  }
+  if (ms < 0.001) {
+    return "<0.001 ms";
+  }
+  // Pick each unit from the *rounded* value: 0.99996 ms rounds to
+  // "1000.0 µs" and 999.96 ms to "1000.0 ms", so a value that rounds up
+  // to the next unit is promoted instead of printing 1000.0 of the
+  // smaller one.
+  const micros = ms * 1000;
+  const microDigits = ms < 0.01 ? 2 : 1;
+  if (ms < 1 && Number(micros.toFixed(microDigits)) < 1000) {
+    return `${micros.toFixed(microDigits)} µs`;
+  }
+  const milliDigits = ms < 10 ? 2 : 1;
+  if (ms < 1000 && Number(ms.toFixed(milliDigits)) < 1000) {
+    return `${ms.toFixed(milliDigits)} ms`;
+  }
+  return `${(ms / 1000).toFixed(2)} s`;
+}
+
+/**
  * Extract the stable machine-readable code from a WASM boundary error of
  * the form `[CODE] message` (see docs/api-reference.md §1.1). Returns the
  * code or `null` when the message carries no such prefix.

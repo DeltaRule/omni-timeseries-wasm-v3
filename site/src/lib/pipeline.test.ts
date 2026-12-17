@@ -5,14 +5,17 @@ import {
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
   adfLagForLength,
+  adfMaxLagForLength,
   arForecastWithFallback,
   arOrderForTrainCount,
   bucketStartTimestamps,
+  callForecastWithZeroActualShift,
   cleanColumnOptions,
   cleanSeries,
   computeMetrics,
   detrendByIndex,
   estimatePeriod,
+  exclusiveEndAfterMs,
   extrapolatedFutureTimestamps,
   featureMaxLagForLength,
   forecastTrainCount,
@@ -28,7 +31,6 @@ import {
   runMultiFeatureSelection,
   selectCleanColumn,
   sesOneStepFitted,
-  upsampleGridEndExclusive,
 } from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -436,14 +438,14 @@ describe("cleanSeries", () => {
     // (`grid_start + k*step < grid_end`), so passing `last` dropped
     // the final point — a 3-point daily series upsampled to only
     // 2 points and the UI counts were off by one.
-    expect(upsampleGridEndExclusive(172800000n)).toBe(172800001n);
-    expect(upsampleGridEndExclusive(0n)).toBe(1n);
-    expect(upsampleGridEndExclusive(-1000n)).toBe(-999n);
+    expect(exclusiveEndAfterMs(172800000n)).toBe(172800001n);
+    expect(exclusiveEndAfterMs(0n)).toBe(1n);
+    expect(exclusiveEndAfterMs(-1000n)).toBe(-999n);
     // i64-max guard: no representable last+1, clamp instead of
     // overflowing the bigint->i64 conversion.
     const i64Max = 2n ** 63n - 1n;
-    expect(upsampleGridEndExclusive(i64Max)).toBe(i64Max);
-    expect(upsampleGridEndExclusive(i64Max - 1n)).toBe(i64Max);
+    expect(exclusiveEndAfterMs(i64Max)).toBe(i64Max);
+    expect(exclusiveEndAfterMs(i64Max - 1n)).toBe(i64Max);
 
     const { wasm } = stubWasm();
     const stub = wasm as unknown as Record<string, unknown>;
@@ -542,7 +544,7 @@ describe("cleanSeries", () => {
 
 describe("small-dataset parameter helpers", () => {
   it("adfLagForLength stays inside the statsmodels/WASM lag domain", () => {
-    // Domain: lag <= floor(n/2) - 2 for regression "c", capped at 4.
+    // Domain: lag <= floor(n/2) - ntrend - 1, capped at 4.
     expect(adfLagForLength(4)).toBe(0);
     expect(adfLagForLength(5)).toBe(0);
     expect(adfLagForLength(6)).toBe(1);
@@ -553,6 +555,41 @@ describe("small-dataset parameter helpers", () => {
     for (const n of [0, 1, 2, 3]) {
       expect(() => adfLagForLength(n), `n=${n}`).toThrow(/at least 4 samples/);
     }
+    // The deterministic columns of the regression shrink the domain:
+    // ct at n=8 allows lag 1 (not the "c" cap 2), ctt allows 0, and
+    // "n" (no deterministic terms) allows one more than "c": 2, not 3,
+    // because lag 3 would leave observations == parameters (see the
+    // observation-requirement test below).
+    expect(adfLagForLength(8, "ct")).toBe(1);
+    expect(adfLagForLength(8, "ctt")).toBe(0);
+    expect(adfLagForLength(8, "n")).toBe(2);
+    expect(adfLagForLength(468, "ct")).toBe(4);
+    expect(() => adfLagForLength(5, "ct")).toThrow(/at least 6 samples/);
+    expect(() => adfLagForLength(7, "ctt")).toThrow(/at least 8 samples/);
+    expect(() => adfLagForLength(1, "n")).toThrow(/at least 3 samples/);
+    // The preferred-lag cap applies only to the default helper; the full
+    // domain stays available so explicit user lags are not capped at 4.
+    expect(adfMaxLagForLength(8)).toBe(2);
+    expect(adfMaxLagForLength(12)).toBe(4);
+    expect(adfMaxLagForLength(468)).toBe(232);
+    expect(adfMaxLagForLength(468, "ct")).toBe(231);
+    expect(() => adfMaxLagForLength(3)).toThrow(/at least 4 samples/);
+  });
+
+  it("adfMaxLagForLength also respects the regression's observation requirement", () => {
+    // Regression: the statsmodels n/2 domain and the observation
+    // requirement (n - lag - 1 > lag + 1 + ntrend) coincide for ntrend > 0
+    // but not for regression "n" on even n. At n=4 the domain allowed lag 1,
+    // which leaves observations == parameters (2 == 2) and the real export
+    // throws [INSUFFICIENT_OBSERVATIONS]; lag 0 is valid.
+    expect(adfMaxLagForLength(4, "n")).toBe(0);
+    expect(adfLagForLength(4, "n")).toBe(0);
+    // Odd n keeps the domain bound: n=5, lag 1 leaves 3 observations
+    // against 2 parameters.
+    expect(adfMaxLagForLength(5, "n")).toBe(1);
+    // The other regressions are unchanged at these sizes.
+    expect(adfMaxLagForLength(4)).toBe(0);
+    expect(adfMaxLagForLength(8, "ct")).toBe(1);
   });
 
   it("featureMaxLagForLength leaves a valid number of target rows", () => {
@@ -943,6 +980,123 @@ describe("small-dataset parameter helpers", () => {
     expect(calls).toBe(1); // not a design-degeneracy: no retry storm
   });
 
+  it("runAdfTest forwards regression, a capped explicit max lag and autolag", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const seen: string[] = [];
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      _v: unknown,
+      lag: number,
+      regression: string,
+      autolag: string,
+    ) => {
+      seen.push(`${lag}:${regression}:${autolag}`);
+      return Float64Array.from([0, 0.5, -3, -2, -1, lag]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    // n=8 admits lag 2 at most under "c", but only lag 1 under "ct"
+    // (two deterministic columns), so an explicit 99 is capped to the
+    // regression's own domain, and the regression choice is forwarded.
+    expect(
+      runAdfTest(wasm, timestamps, values, { maxLag: 99, regression: "ct" }).lag,
+    ).toBe(1);
+    expect(seen[0]).toBe("1:ct:");
+    // A fractional lag is rejected rather than truncated: the export takes
+    // a u32, so 1.9 would silently fit lag 1 and 0.5 would silently fall
+    // back to the preferred lag 4.
+    expect(() => runAdfTest(wasm, timestamps, values, { maxLag: 1.9 })).toThrow(
+      /maxLag must be an integer/,
+    );
+    expect(() => runAdfTest(wasm, timestamps, values, { maxLag: 0.5 })).toThrow(
+      /maxLag must be an integer/,
+    );
+    expect(() => runAdfTest(wasm, timestamps, values, { maxLag: -1 })).toThrow(
+      /maxLag must be an integer/,
+    );
+    // Autolag is one export call; the used lag comes from the flat result.
+    expect(runAdfTest(wasm, timestamps, values, { autolag: "AIC" })).toEqual({
+      lag: 2,
+      values: [0, 0.5, -3, -2, -1, 2],
+    });
+    expect(seen[1]).toBe("2:c:AIC");
+  });
+
+  it("runAdfTest honours an explicit max lag above the preferred lag", () => {
+    // Regression: every explicit lag was capped at ADF_PREFERRED_LAG (4),
+    // so the showcase's max-lag input silently did nothing above 4 even
+    // when the series' domain allowed it (n=100 allows 48 under "c").
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const seen: number[] = [];
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      _v: unknown,
+      lag: number,
+    ) => {
+      seen.push(lag);
+      return Float64Array.from([0, 0.5, -3, -2, -1, lag]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 100 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from(
+      { length: 100 },
+      (_, i) => Math.sin(i) + i / 10,
+    );
+    expect(runAdfTest(wasm, timestamps, values, { maxLag: 10 }).lag).toBe(10);
+    expect(seen).toEqual([10]);
+    // Beyond the domain the request is still capped to the largest valid
+    // lag (never passed to the export and rejected there).
+    expect(runAdfTest(wasm, timestamps, values, { maxLag: 999 }).lag).toBe(48);
+    expect(seen[1]).toBe(48);
+    // 0 keeps the preferred default rather than the domain maximum.
+    expect(runAdfTest(wasm, timestamps, values, { maxLag: 0 }).lag).toBe(4);
+    expect(seen[2]).toBe(4);
+  });
+
+  it("runAdfTest never requests a lag whose regression has too few observations", () => {
+    // Regression (real domain): at n=4 with regression "n" the statsmodels
+    // n/2 domain allows lag 1, but lag 1 leaves observations == parameters
+    // (2 == 2) and the export throws [INSUFFICIENT_OBSERVATIONS] while lag 0
+    // succeeds. The stub enforces the export's own observation rule, so this
+    // fails if the requested lag exceeds the real domain again.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const seen: number[] = [];
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      values: readonly number[],
+      lag: number,
+      regression: string,
+    ) => {
+      seen.push(lag);
+      const ntrend =
+        regression === "ct" ? 2 : regression === "ctt" ? 3 : regression === "n" ? 0 : 1;
+      if (values.length - lag - 1 <= lag + 1 + ntrend) {
+        throw new Error("[INSUFFICIENT_OBSERVATIONS] not enough rows");
+      }
+      return Float64Array.from([0, 0.5, -3, -2, -1, lag]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 4 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7]);
+    const outcome = runAdfTest(wasm, timestamps, values, { regression: "n" });
+    expect(outcome.lag).toBe(0);
+    expect(seen).toEqual([0]);
+    // An explicit request above the real domain is capped to it.
+    const explicit = runAdfTest(wasm, timestamps, values, {
+      regression: "n",
+      maxLag: 1,
+    });
+    expect(explicit.lag).toBe(0);
+    expect(seen).toEqual([0, 0]);
+  });
+
   it("runAnalysisBundle labels the ADF lag actually used after fallback", () => {
     const { wasm } = stubWasm();
     const stub = wasm as unknown as Record<string, unknown>;
@@ -1316,6 +1470,49 @@ describe("forecast helpers", () => {
     expect(withZero.mae).toBe(30);
     expect(withZero.rmse).toBeCloseTo(Math.sqrt(1300), 10);
     expect(withZero.mape).toBeNull();
+  });
+
+  it("callForecastWithZeroActualShift reads metrics from the end past interval blocks and trailing values", () => {
+    const horizon = 3;
+    const train = Float64Array.from([1, 2, 3]);
+    // ARIMA-like layout with intervals:
+    // [forecasts, lower, upper, mae, rmse, mape, aic, bic, p, q, P, Q].
+    const withIntervals = Float64Array.from([
+      10, 11, 12,
+      -1, -2, -3,
+      20, 21, 22,
+      5, 6, 7,
+      100, 200, 1, 2, 1, 0,
+    ]);
+    const flat = callForecastWithZeroActualShift(
+      () => withIntervals,
+      train,
+      horizon,
+      6,
+    );
+    expect(flat.forecasts).toEqual([10, 11, 12]);
+    // The metrics after the upper interval block, never the bounds.
+    expect([flat.mae, flat.rmse, flat.mape]).toEqual([5, 6, 7]);
+    expect(flat.trailing).toEqual([100, 200, 1, 2, 1, 0]);
+
+    // No intervals: the selected period trails the metrics.
+    const plain = callForecastWithZeroActualShift(
+      () => Float64Array.from([10, 11, 12, 5, 6, 7, 12]),
+      train,
+      horizon,
+      1,
+    );
+    expect([plain.mae, plain.rmse, plain.mape]).toEqual([5, 6, 7]);
+    expect(plain.trailing).toEqual([12]);
+
+    // A layout the card cannot parse is a clear error, not misread metrics.
+    expect(() =>
+      callForecastWithZeroActualShift(
+        () => Float64Array.from([10, 11, 12, 5, 6]),
+        train,
+        horizon,
+      ),
+    ).toThrow(/forecast export returned 5 values/);
   });
 
   it("medianGapMs and forecastTrainCount follow the documented rules", () => {

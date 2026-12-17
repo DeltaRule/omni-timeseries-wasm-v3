@@ -13,11 +13,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { parseDroppedCsv } from "./csv";
+import { formatDateMs, formatNumber } from "./format";
 import {
   cleanColumnOptions,
   cleanSeries,
   forecastTrainCount,
   futureForecastHorizon,
+  runAdfTest,
   runAnalysisBundle,
   runMultiFeatureSelection,
   runFeatureRanking,
@@ -115,10 +117,11 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     );
   }
 
-  it("ACF/PACF showcase runners error (not ok/NaN) at n=1 against real WASM", () => {
+  it("ACF/PACF showcase runners report lag 0 (not ok/NaN) at n=1 against real WASM", () => {
     // Regression: at n=1 maxLag=0, so lag-1 ACF/PACF do not exist; the
-    // runners used to report ok cards claiming `lag-1 ACF = NaN`
-    // (verified against this real build).
+    // runners once reported ok cards claiming `lag-1 ACF = NaN`, then
+    // rejected the UI-offered maxLag=0 with a misleading sample-count
+    // error. maxLag=0 is valid and the export returns [1.0].
     const clean: CleanSeries = {
       timestamps: BigInt64Array.from([0n]),
       values: Float64Array.from([42]),
@@ -134,8 +137,8 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     const results = runShowcase(makeShowcaseContext(wasm, clean));
     for (const name of ["autocorrelation_series", "partial_autocorrelation_series"]) {
       const result = results.find((r) => r.name === name);
-      expect(result?.status, name).toBe("error");
-      expect(result?.summary, name).toMatch(/at least 2 samples/);
+      expect(result?.status, name).toBe("ok");
+      expect(result?.summary, name).toContain("lag-0");
       expect(result?.summary, name).not.toContain("NaN");
     }
   });
@@ -752,5 +755,289 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
         expect(outcome.sesFitted, model).toBeNull();
       }
     }
+  }, 120_000);
+
+  it("custom showcase inputs run against real WASM and are reported per card", () => {
+    // Non-default values across several families: the runners must pass
+    // them through to the real exports (the stub suite pins the wiring,
+    // this pins that the chosen values are actually valid WASM domains).
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    const overrides: Record<string, Record<string, number | string | boolean>> = {
+      autocorrelation_series: { maxLag: 5 },
+      descriptive_stats_series: { ddof: 1, biasCorrected: true },
+      downsample_series: { aggregation: "count", bucketMultiplier: 6 },
+      impute_series: { method: "zero_fill" },
+      // Centred with minPeriods 1 emits one anchor per sample: the chart
+      // must keep all of them, labelled by their own timestamps.
+      rolling_mean_window_series: { kind: "centred", window: 5, minPeriods: 1 },
+      simple_exponential_smoothing_forecast_series: {
+        horizon: 4,
+        trainFraction: 0.6,
+      },
+      sort_series: { direction: "descending" },
+    };
+    const results = runShowcase(makeShowcaseContext(wasm, clean), overrides);
+    for (const name of Object.keys(overrides)) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, `${name}: ${result?.summary}`).toBe("ok");
+      expect(result?.durationMs, name).toBeGreaterThanOrEqual(0);
+      expect(
+        result?.params.some((state) => state.value !== state.spec.defaultValue),
+        name,
+      ).toBe(true);
+    }
+    const acf = results.find((r) => r.name === "autocorrelation_series");
+    expect(acf?.series?.[0]?.data).toHaveLength(6); // lags 0..5
+    const counted = results.find((r) => r.name === "rolling_mean_window_series");
+    const countedChart = counted?.series?.[1]?.data ?? [];
+    expect(counted?.status, counted?.summary).toBe("ok");
+    expect(countedChart).toHaveLength(clean.values.length);
+    expect(countedChart[0]?.label).toBe(formatDateMs(clean.timestamps[0] as bigint));
+    expect(countedChart[countedChart.length - 1]?.label).toBe(
+      formatDateMs(clean.timestamps[clean.timestamps.length - 1] as bigint),
+    );
+  }, 120_000);
+
+  it("downsample showcase accepts the minimum bucket multiplier (real WASM)", () => {
+    // Regression: the range ended at last + medianGap, so with a bucket
+    // that did not divide it the trailing bucket started after the last
+    // sample and the export rejected the whole call as [EMPTY_BUCKET].
+    // bucketMultiplier=1 (the control's minimum) failed on every fixture.
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    for (const bucketMultiplier of [1, 3]) {
+      const result = runShowcase(makeShowcaseContext(wasm, clean), {
+        downsample_series: { bucketMultiplier },
+      }).find((r) => r.name === "downsample_series");
+      expect(result?.status, `${bucketMultiplier}: ${result?.summary}`).toBe("ok");
+    }
+  }, 120_000);
+
+  it("count-window chart anchors match the real export for every kind", () => {
+    // The anchors mirror the export's clipped-window emission rule; the
+    // direct export length is the independent oracle for the slice, and
+    // `first` is derived by hand from the documented [lo, hi) ranges.
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    const all = [...clean.timestamps].map((timestamp) => formatDateMs(timestamp));
+    const cases = [
+      // window 6, min_periods 5: anchor 0 and 1 clip to 3 and 4 samples.
+      { kind: "centred", window: 6, minPeriods: 5, first: 2 },
+      // trailing: anchor 0 has one sample, anchor 1 has two.
+      { kind: "trailing_count", window: 5, minPeriods: 2, first: 1 },
+      { kind: "forward", window: 5, minPeriods: 2, first: 0 },
+    ] as const;
+    for (const { kind, window, minPeriods, first } of cases) {
+      const direct = wasm.rolling_mean_window_series(
+        clean.timestamps,
+        clean.values,
+        kind,
+        window,
+        minPeriods,
+      );
+      const result = runShowcase(makeShowcaseContext(wasm, clean), {
+        rolling_mean_window_series: { kind, window, minPeriods },
+      }).find((r) => r.name === "rolling_mean_window_series");
+      expect(result?.status, `${kind}: ${result?.summary}`).toBe("ok");
+      const labels =
+        result?.series?.[1]?.data.map((point) => point.label) ?? [];
+      expect(labels, kind).toEqual(all.slice(first, first + direct.length));
+    }
+  }, 120_000);
+
+  it("ADF ct/ctt use their own real lag domain instead of the c cap (real WASM)", () => {
+    // statsmodels domain: lag <= n//2 - ntrend - 1. At n=8 that is 2
+    // for "c", 1 for "ct" and 0 for "ctt"; capping every regression at
+    // the "c" value made ct/ctt fail with [LAG_TOO_LARGE].
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i) * 86_400_000n),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    for (const [regression, expected] of [
+      ["c", 2],
+      ["ct", 1],
+      ["ctt", 0],
+    ] as const) {
+      const outcome = runAdfTest(wasm, timestamps, values, {
+        regression,
+        maxLag: 99,
+      });
+      expect(outcome.lag, regression).toBe(expected);
+    }
+  }, 120_000);
+
+  it("ADF regression 'n' on even n never requests a lag with too few observations (real WASM)", () => {
+    // At n=4 the statsmodels n/2 domain allows lag 1, but lag 1 leaves
+    // observations == parameters (2 == 2), so the real export throws
+    // [INSUFFICIENT_OBSERVATIONS] while lag 0 succeeds. The lag cap must
+    // include the regression's observation requirement, not just n/2.
+    const timestamps = BigInt64Array.from([
+      0n, 86_400_000n, 172_800_000n, 259_200_000n,
+    ]);
+    const values = Float64Array.from([3, 5, 4, 7]);
+    const outcome = runAdfTest(wasm, timestamps, values, {
+      regression: "n",
+      maxLag: 99,
+    });
+    expect(outcome.lag).toBe(0);
+  }, 120_000);
+
+  it("ARIMA with alpha > 0 reports the metrics after the interval blocks (real WASM)", () => {
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const clean = cleanSeries(
+      wasm,
+      parseDroppedCsv(text, {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      }),
+    );
+    const trainCount = forecastTrainCount(clean.values.length);
+    const horizon = 12;
+    const period = 12;
+    const alpha = 0.05;
+    const raw = [
+      ...wasm.arima_forecast_series(
+        clean.timestamps.slice(0, trainCount),
+        clean.values.slice(0, trainCount),
+        0,
+        1,
+        1,
+        0,
+        1,
+        1,
+        period,
+        horizon,
+        "",
+        0,
+        new Float64Array(0),
+        new Float64Array(0),
+        0,
+        alpha,
+      ),
+    ];
+    // Intervals really are inserted between forecasts and metrics.
+    expect(raw).toHaveLength(3 * horizon + 9);
+    const result = runShowcase(makeShowcaseContext(wasm, clean), {
+      arima_forecast_series: {
+        p: 0,
+        d: 1,
+        q: 1,
+        bigP: 0,
+        bigD: 1,
+        bigQ: 1,
+        period,
+        horizon,
+        alpha,
+      },
+    }).find((r) => r.name === "arima_forecast_series");
+    expect(result?.status, result?.summary).toBe("ok");
+    expect(result?.summary).toContain(
+      `training MAE=${formatNumber(raw[3 * horizon] as number)}`,
+    );
+    expect(result?.summary).toContain(
+      `RMSE=${formatNumber(raw[3 * horizon + 1] as number)}`,
+    );
+    expect(result?.summary).toContain(
+      `MAPE=${formatNumber(raw[3 * horizon + 2] as number)}%`,
+    );
+    expect(result?.summary).toContain("p=0, q=1, P=0, Q=1");
+  }, 120_000);
+
+  it("AR-exog and AR-direct with alpha > 0 report metrics after the interval blocks (real WASM)", () => {
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const clean = cleanSeries(
+      wasm,
+      parseDroppedCsv(text, {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      }),
+    );
+    const trainCount = forecastTrainCount(clean.values.length);
+    const horizon = 12;
+    const alpha = 0.05;
+    const trainTs = clean.timestamps.slice(0, trainCount);
+    const trainValues = clean.values.slice(0, trainCount);
+    const exog = Float64Array.from({ length: trainCount }, (_, i) => Math.sin(i / 5));
+    const futureExog = Float64Array.from({ length: horizon }, (_, i) =>
+      Math.sin((trainCount + i) / 5),
+    );
+    const cases = [
+      {
+        name: "ar_exog_forecast_series",
+        raw: [
+          ...wasm.ar_exog_forecast_series(
+            trainTs, trainValues, 2, horizon, exog, 1, futureExog, alpha,
+          ),
+        ],
+      },
+      {
+        name: "ar_direct_forecast_series",
+        raw: [
+          ...wasm.ar_direct_forecast_series(
+            trainTs, trainValues, 2, horizon, new Float64Array(0), 0,
+            new Float64Array(0), alpha,
+          ),
+        ],
+      },
+    ];
+    const results = runShowcase(
+      makeShowcaseContext(wasm, clean),
+      Object.fromEntries(cases.map(({ name }) => [name, { alpha }])),
+    );
+    for (const { name, raw } of cases) {
+      // Intervals really are inserted between forecasts and metrics.
+      expect(raw, name).toHaveLength(3 * horizon + 3);
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, `${name}: ${result?.summary}`).toBe("ok");
+      expect(result?.summary, name).toContain(
+        `training MAE=${formatNumber(raw[3 * horizon] as number)}`,
+      );
+      expect(result?.summary, name).toContain(
+        `RMSE=${formatNumber(raw[3 * horizon + 1] as number)}`,
+      );
+    }
+  }, 120_000);
+
+  it("seasonal-decomposition trend starts at the export's real offset (real WASM)", () => {
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const clean = cleanSeries(
+      wasm,
+      parseDroppedCsv(text, {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      }),
+    );
+    const period = 12;
+    const filter = period + 1;
+    const run = (params: Record<string, number | string | boolean>) =>
+      runShowcase(makeShowcaseContext(wasm, clean), {
+        seasonal_decompose_series: { period, ...params },
+      }).find((r) => r.name === "seasonal_decompose_series");
+
+    const twoSided = run({});
+    expect(twoSided?.status, twoSided?.summary).toBe("ok");
+    const centred = twoSided?.series?.[0]?.data ?? [];
+    expect(centred).toHaveLength(clean.values.length - filter + 1);
+    expect(centred[0]?.label).toBe(
+      formatDateMs(clean.timestamps[Math.floor(filter / 2)] as bigint),
+    );
+
+    const oneSided = run({ twoSided: false });
+    const past = oneSided?.series?.[0]?.data ?? [];
+    expect(past[0]?.label).toBe(
+      formatDateMs(clean.timestamps[filter - 1] as bigint),
+    );
+
+    const extrapolated = run({ extrapolateTrend: "period" });
+    const full = extrapolated?.series?.[0]?.data ?? [];
+    expect(full).toHaveLength(clean.values.length);
+    expect(full[0]?.label).toBe(formatDateMs(clean.timestamps[0] as bigint));
   }, 120_000);
 });

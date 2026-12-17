@@ -77,15 +77,20 @@ import {
 } from "@/lib/pipeline";
 import {
   SHOWCASE_FAMILIES,
+  isDefaultShowcaseValue,
   makeShowcaseContext,
   runShowcase,
   type ChartSeries,
+  type ShowcaseParamOverrides,
+  type ShowcaseParamValue,
+  type ShowcaseRunCache,
 } from "@/lib/showcase";
 import {
   formatDateMs,
   formatDurationMs,
   formatInt,
   formatNumber,
+  formatRunDuration,
   stridedIndices,
   timestampsNeedTimeLabels,
 } from "@/lib/format";
@@ -594,6 +599,15 @@ export default function App() {
   // single-column CSV can still be tested for date relevance.
   const [includeCalendarSines, setIncludeCalendarSines] = useState(true);
   const [familyFilter, setFamilyFilter] = useState<string>("all");
+  // Per-function input overrides for the showcase tab, keyed by export
+  // name then parameter key. Changing one re-runs the showcase with the
+  // merged values (defaults for everything untouched).
+  const [showcaseParamOverrides, setShowcaseParamOverrides] =
+    useState<ShowcaseParamOverrides>({});
+  // One reuse cache per loaded series (WeakMap: a replaced dataset's
+  // cache is collectable): editing one function's inputs re-runs only
+  // that function, not all 67 on every keystroke.
+  const showcaseRunCacheRef = useRef<WeakMap<object, ShowcaseRunCache> | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Sequencing for overlapping file picks/drops: each handleFile call
@@ -978,12 +992,59 @@ export default function App() {
     );
   }, [wasm, activeClean, multiMethod, includeCalendarSines, bundle]);
 
+  // The base context is expensive to build (period estimation runs WASM
+  // FFTs and the median gap sorts every timestamp), so memoise it on the
+  // loaded series only: editing an input re-runs just the affected
+  // function through the runner cache below instead of rebuilding it.
+  const showcaseContext = useMemo(
+    () => (wasm && activeClean ? makeShowcaseContext(wasm, activeClean) : null),
+    [wasm, activeClean],
+  );
+
   const showcaseResults = useMemo(() => {
-    if (!wasm || !activeClean) {
+    if (!showcaseContext || !activeClean) {
       return [];
     }
-    return runShowcase(makeShowcaseContext(wasm, activeClean));
-  }, [wasm, activeClean]);
+    showcaseRunCacheRef.current ??= new WeakMap();
+    let cache = showcaseRunCacheRef.current.get(activeClean);
+    if (!cache) {
+      cache = new Map();
+      showcaseRunCacheRef.current.set(activeClean, cache);
+    }
+    return runShowcase(showcaseContext, showcaseParamOverrides, cache);
+  }, [showcaseContext, activeClean, showcaseParamOverrides]);
+
+  const showcaseTotalMs = showcaseResults.reduce(
+    (total, result) => total + result.durationMs,
+    0,
+  );
+  const showcaseOverrideCount = showcaseResults.reduce(
+    (count, result) =>
+      count +
+      result.params.filter(
+        ({ spec, value }) => !isDefaultShowcaseValue(spec, value),
+      ).length,
+    0,
+  );
+
+  const setShowcaseParam = (name: string, key: string, value: ShowcaseParamValue) => {
+    setShowcaseParamOverrides((previous) => {
+      if (previous[name]?.[key] === value) {
+        return previous;
+      }
+      return { ...previous, [name]: { ...previous[name], [key]: value } };
+    });
+  };
+  const resetShowcaseParams = (name: string) => {
+    setShowcaseParamOverrides((previous) => {
+      if (!(name in previous)) {
+        return previous;
+      }
+      const next = { ...previous };
+      delete next[name];
+      return next;
+    });
+  };
 
   const showcaseFiltered = useMemo(
     () =>
@@ -2224,11 +2285,15 @@ export default function App() {
             <div className="flex flex-wrap items-center gap-3">
               <p className="text-sm text-muted-foreground">
                 Every export runs live against the current cleaned dataset (
-                {formatInt(activeClean.values.length)} samples). A card in the error
-                state is a caught <code>[CODE]</code> error for this dataset —
-                the boundary returned a value, not a crash. The pre-commit{" "}
-                <code>site-wasm-coverage</code> hook fails any commit where an
-                export stops being called from this site.
+                {formatInt(activeClean.values.length)} samples). Each card shows
+                how long its function took and lets you fill in your own inputs:
+                open <strong>Inputs</strong> on a card, change a value and the
+                function re-runs immediately with the merged values (defaults for
+                everything untouched). A card in the error
+                state is a caught <code>[CODE]</code> error for this dataset or
+                those inputs — the boundary returned a value, not a crash. The
+                pre-commit <code>site-wasm-coverage</code> hook fails any commit
+                where an export stops being called from this site.
               </p>
               <div className="w-56 space-y-2">
                 <Label htmlFor="family-filter">Filter by family</Label>
@@ -2249,10 +2314,32 @@ export default function App() {
               <Badge variant="outline">
                 {showcaseOk} of {showcaseResults.length} ran on this dataset
               </Badge>
+              <Badge variant="outline" className="gap-1 font-mono">
+                <Clock className="h-3 w-3" aria-hidden />
+                {formatRunDuration(showcaseTotalMs)} total
+              </Badge>
+              {showcaseOverrideCount > 0 ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setShowcaseParamOverrides({})}
+                >
+                  Reset all {showcaseOverrideCount} custom input
+                  {showcaseOverrideCount === 1 ? "" : "s"}
+                </Button>
+              ) : null}
             </div>
             <div className="grid gap-4 xl:grid-cols-2">
               {showcaseFiltered.map((result) => (
-                <ShowcaseCard key={result.name} result={result} />
+                <ShowcaseCard
+                  key={result.name}
+                  result={result}
+                  onParamChange={(key, value) =>
+                    setShowcaseParam(result.name, key, value)
+                  }
+                  onParamReset={() => resetShowcaseParams(result.name)}
+                />
               ))}
             </div>
           </TabsContent>

@@ -1202,13 +1202,18 @@ def test_latest_review_fixes_acf_stride_dash_race_column_reset_vitest_fixtures()
     charts = (SITE / "src" / "components" / "Charts.tsx").read_text()
     dropzone = (SITE / "src" / "lib" / "dropzone.ts").read_text()
 
-    # (1)+(2) ACF/PACF runners refuse maxLag < 1 (no bogus ok/NaN at n=1)
-    # and never fall back to a NaN lag-1 summary.
+    # (1)+(2) ACF/PACF runners handle maxLag 0 (a UI-offered value) by
+    # reporting the export's lag-0 value, never a bogus ok/NaN lag-1
+    # summary. Exactly ACF and PACF guard the lag-1 summary on maxLag > 0.
     assert "acf[1] ?? Number.NaN" not in showcase
     assert "pacf[1] ?? Number.NaN" not in showcase
-    assert showcase.count("if (maxLag < 1)") == 2
-    assert "ACF needs at least 2 samples" in showcase
-    assert "PACF needs at least 2 samples" in showcase
+    assert "if (maxLag < 1)" not in showcase
+    assert "ACF needs at least 2 samples" not in showcase
+    assert "PACF needs at least 2 samples" not in showcase
+    assert showcase.count("maxLag > 0 && acf[1] === undefined") == 1
+    assert showcase.count("maxLag > 0 && pacf[1] === undefined") == 1
+    assert "lag-0 ACF = " in showcase
+    assert "lag-0 PACF = " in showcase
 
     # (3)+(4) One shared ceil-stride helper caps points and always
     # includes the final point; both chart builders use it (no floor
@@ -1432,17 +1437,17 @@ def test_latest_review_fixes_upsample_endpoint_unterminated_quote_sniffing_heade
     # showcase runners pass the i64-guarded exclusive end
     # (last + 1) instead of `last`, which dropped the endpoint.
     assert (
-        "export function upsampleGridEndExclusive(lastMs: bigint): bigint" in pipeline
+        "export function exclusiveEndAfterMs(lastMs: bigint): bigint" in pipeline
     )
     assert "lastMs >= I64_MAX_MS ? I64_MAX_MS : lastMs + 1n" in pipeline
-    assert "upsampleGridEndExclusive(last)" in pipeline
+    assert "exclusiveEndAfterMs(last)" in pipeline
     assert "upsampleGridEnd," in pipeline
     assert "        first,\n        last,\n        upsampleStep" not in pipeline
-    assert "upsampleGridEndExclusive," in showcase
-    assert showcase.count("upsampleGridEndExclusive(last)") == 2
+    assert "exclusiveEndAfterMs," in showcase
+    assert showcase.count("exclusiveEndAfterMs(last)") == 2
     pipeline_test = (SITE / "src" / "lib" / "pipeline.test.ts").read_text()
     assert "last+1 as the exclusive upsample grid end" in pipeline_test
-    assert "upsampleGridEndExclusive(i64Max)" in pipeline_test
+    assert "exclusiveEndAfterMs(i64Max)" in pipeline_test
     showcase_test = (SITE / "src" / "lib" / "showcase.test.ts").read_text()
     assert "pass last+1 as the exclusive grid end" in showcase_test
     real_wasm = (SITE / "src" / "lib" / "real-wasm.test.ts").read_text()

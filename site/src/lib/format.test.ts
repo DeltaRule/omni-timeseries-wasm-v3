@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { formatDateMs, stridedIndices, timestampsNeedTimeLabels, utcDateKeyOf } from "./format";
+import { formatDateMs, formatRunDuration, stridedIndices, timestampsNeedTimeLabels, utcDateKeyOf } from "./format";
 
 /** A Date at an arbitrary (possibly expanded) UTC year. */
 function dateAtYear(year: number, month = 0, day = 15, hour = 0, minute = 0): Date {
@@ -162,5 +162,35 @@ describe("timestampsNeedTimeLabels", () => {
       "2024-01-01 11:00",
     ]);
     expect(new Set(labels).size).toBe(labels.length);
+  });
+});
+
+describe("formatRunDuration", () => {
+  it("keeps sub-millisecond resolution instead of rounding to 0ms", () => {
+    expect(formatRunDuration(0.0004)).toBe("<0.001 ms");
+    expect(formatRunDuration(0.0042)).toBe("4.20 µs");
+    expect(formatRunDuration(0.42)).toBe("420.0 µs");
+  });
+
+  it("switches to milliseconds and seconds at the usual boundaries", () => {
+    expect(formatRunDuration(1)).toBe("1.00 ms");
+    expect(formatRunDuration(12.345)).toBe("12.3 ms");
+    expect(formatRunDuration(999.9)).toBe("999.9 ms");
+    expect(formatRunDuration(1234)).toBe("1.23 s");
+  });
+
+  it("promotes values that round up to the next unit instead of printing 1000.0", () => {
+    // 0.99996 ms formats as 999.96 µs, which toFixed(1) rounds to
+    // "1000.0 µs" unless the unit is chosen after rounding.
+    expect(formatRunDuration(0.99996)).toBe("1.00 ms");
+    expect(formatRunDuration(999.96)).toBe("1.00 s");
+    // Just below the rounding boundary the smaller unit is kept.
+    expect(formatRunDuration(0.9994)).toBe("999.4 µs");
+    expect(formatRunDuration(999.4)).toBe("999.4 ms");
+  });
+
+  it("passes non-finite and negative values through as text", () => {
+    expect(formatRunDuration(Number.NaN)).toBe("NaN");
+    expect(formatRunDuration(-1)).toBe("-1");
   });
 });
