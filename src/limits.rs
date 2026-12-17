@@ -202,6 +202,17 @@ pub(crate) const MAX_ARIMA_STAGE_ENTRIES: usize = 16_000_000;
 /// memory or running synchronously past cancellation.
 pub(crate) const MAX_STATESPACE_VISITS: usize = 400_000_000;
 
+/// Upper bound on state entries stored by one `kalman_filter` call,
+/// counted as `observations * state_dim` for each of the predicted and
+/// filtered mean buffers (two `f64` vectors; 4,000,000 entries is 32 MB
+/// per buffer). Checked (`TooMuchWork`) from shape counts before any
+/// filter workspace is allocated: the dense covariance term alone does
+/// not bound memory for narrow models (a univariate filter over
+/// hundreds of millions of observations has small `state_dim^3` work
+/// but would attempt a multi-gigabyte allocation), so this second cap
+/// completes the never-exhaust-WASM-memory guarantee.
+pub(crate) const MAX_STATESPACE_STATE_ENTRIES: usize = 4_000_000;
+
 /// Upper bound on smoothing visits by one `ets_forecast_series` call:
 /// `sum over candidates of starts * evaluations * observations * 3`
 /// (level, trend and one ring-buffered seasonal slot per observation),

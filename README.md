@@ -546,8 +546,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **596,109 bytes** (SHA-256
-`97a58079ae22e9c5b01415d4303f38dadb97ffde490e9a9464a580dfb3c19263`; the
+`time_series_wasm_v3_bg.wasm` is **595,795 bytes** (SHA-256
+`3f7492c217de6f5bacd058c04109f5e61bc75b00b11ac0be1a1d3a70774c43b7`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -644,7 +644,7 @@ the export — split or downsample the series upstream and retry.
 | `granger_causality_series` (§10.9) | Householder QR `O(sum_L (n-L) * ((2L+1)^2 + (L+1)^2))` over the joint + restricted design of every lag | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap; checked before allocating |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters/Theta fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 (Theta 26,666; options path: 11,428 / 5,000 / 3,333 per candidate, plus 301·n Box-Cox estimate visits when estimating `lambda`) |
-| ETS selection | `O(candidates * starts * evaluations * n)` smoothing visits plus `2 * horizon * d^3` interval propagation (two dense `d x d` matrix products per step) | visits `<= 400,000,000` (`MAX_ETS_FIT_VISITS`); the general Kalman core is capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) |
+| ETS selection | `O(candidates * starts * evaluations * n)` smoothing visits plus `2 * horizon * d^3` interval propagation (two dense `d x d` matrix products per step) | visits `<= 400,000,000` (`MAX_ETS_FIT_VISITS`); the general Kalman core is capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) plus `observations * state_dim <= 4,000,000` stored state entries (`MAX_STATESPACE_STATE_ENTRIES`) |
 | Forecast-options period searches / AR options (§10.12) | seasonal-naive `candidates * n + horizon` visits and Holt-Winters `candidates * starts * evals * n + horizon` visits (horizon charged once, for the winner's deferred forecasts — losing candidates generate none); AR QR + prediction work per candidate (or the single explicit-order fit; the search retains the winner's fit and generates its forecasts once, never refitting) | both `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS` / `MAX_QR_WORK`), plus 301·n Box-Cox estimate visits when estimating `lambda` on either AR path |
 | resampled/design/feature/forecast outputs | linear in output | 1,000,000 entries each (`MAX_RESAMPLED_POINTS`, `MAX_DESIGN_ENTRIES`, `MAX_FEATURE_ENTRIES`, `MAX_FORECAST_POINTS`) |
 | `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
@@ -794,7 +794,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **596,109 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **595,795 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the

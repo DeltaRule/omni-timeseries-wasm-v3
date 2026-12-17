@@ -2960,7 +2960,7 @@ fn parity_report_json(aggregates: &[ParityAggregate]) -> String {
         "tolerances": {
             "native": { "absolute": NATIVE_TOLERANCE, "relative": NATIVE_TOLERANCE },
             "wasm": { "absolute": WASM_TOLERANCE, "relative": WASM_TOLERANCE },
-            "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3)"
+            "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3); ETS selection: 0.06 forecasts / 0.01 AIC-BIC / 0.15 simulated interval half-widths (1e-4 exact-form) relative, selected code exact (see docs/data-contract.md section 10.13)"
         },
         "operations": operations,
         "notes": [
@@ -3019,7 +3019,11 @@ fn parity_report_markdown(aggregates: &[ParityAggregate]) -> String {
          \x20 (metrics) relative tolerances because the Rust Nelder-Mead\n\
          \x20 optimiser is not statsmodels' L-BFGS-B — their rows below are\n\
          \x20 therefore expected to show large max-abs/max-rel errors and are\n\
-         \x20 bounded by those per-case tolerances, not by `1e-8`.\n\
+         \x20 bounded by those per-case tolerances, not by `1e-8`. ETS\n\
+         \x20 selection uses per-case `0.06` (forecasts), `0.01` (AIC/BIC) and\n\
+         \x20 `0.15` (simulated interval half-widths; exact-form intervals use\n\
+         \x20 `1e-4`) relative tolerances, with the selected code exact, for\n\
+         \x20 the same optimiser reason (contract §10.13).\n\
          - **Integer-exact rows.** Counts, gaps, timestamps, bucket/grid\n\
          \x20 starts, rankings, and indices are compared exactly and record\n\
          \x20 no float comparisons; `max_abs_error = 0` there is by\n\

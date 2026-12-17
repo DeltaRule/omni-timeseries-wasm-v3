@@ -55,13 +55,19 @@
 //!
 //! # Work budget
 //!
-//! One call visits `observations * state_dim^3` dense covariance work
-//! units (the `T P T'` products dominate). This count is formed in
-//! `u128` from shape counts and checked against
-//! [`MAX_STATESPACE_VISITS`] *before* any filter workspace is
+//! One call is charged two bounded terms from its shape counts:
+//! `observations * state_dim^3` dense covariance work units (the
+//! `T P T'` products dominate a step) and `observations * state_dim`
+//! stored state entries (the predicted and filtered mean buffers, two
+//! `f64` vectors of that length). Both are formed in `u128` and checked
+//! against [`MAX_STATESPACE_VISITS`] and
+//! [`MAX_STATESPACE_STATE_ENTRIES`] *before* any filter workspace is
 //! allocated, so an over-budget request fails with `TooMuchWork`
 //! instead of exhausting WASM memory or running synchronously past
-//! cancellation.
+//! cancellation. The entry term matters for narrow models: a
+//! univariate filter over hundreds of millions of observations has
+//! small `state_dim^3` work but would otherwise attempt a multi-GB
+//! allocation.
 //!
 //! # Convergence / error policy of the optimiser
 //!
@@ -83,7 +89,7 @@
 
 use crate::error::SeriesError;
 use crate::forecast::nelder_mead;
-use crate::limits::MAX_STATESPACE_VISITS;
+use crate::limits::{MAX_STATESPACE_STATE_ENTRIES, MAX_STATESPACE_VISITS};
 use crate::validation::checked_work;
 
 /// Relative covariance-change threshold for freezing the filter into
@@ -214,6 +220,31 @@ impl StateSpaceModel {
     }
 }
 
+/// Charge one filter call's dense-covariance work and stored-state
+/// entries against the two budgets before any workspace is allocated
+/// (see the module docs).
+pub(crate) fn check_filter_budget(
+    observations: usize,
+    state_dim: usize,
+) -> Result<(), SeriesError> {
+    let observations = observations as u128;
+    let state_dim = state_dim as u128;
+    // Dense covariance products dominate: T P T' is two m^3 matrix
+    // products. Formed in u128 so a huge shape cannot wrap.
+    let visits = observations
+        .saturating_mul(state_dim)
+        .saturating_mul(state_dim)
+        .saturating_mul(state_dim);
+    checked_work("kalman_filter", visits, MAX_STATESPACE_VISITS)?;
+    // The predicted/filtered mean buffers are observations * state_dim
+    // f64 entries each; the dense term alone does not bound them.
+    checked_work(
+        "kalman_filter",
+        observations.saturating_mul(state_dim),
+        MAX_STATESPACE_STATE_ENTRIES,
+    )
+}
+
 /// Run the Kalman filter over `observations` (see the module docs for
 /// the exact diffuse treatment, steady-state handling and budget).
 #[allow(
@@ -238,14 +269,7 @@ pub(crate) fn kalman_filter(
     }
     let m = model.state_dim;
     let n = observations.len();
-    // Dense covariance products dominate: T P T' is two m^3 matrix
-    // products. Formed in u128 so a huge shape cannot wrap.
-    let state_dim = m as u128;
-    let work = (n as u128)
-        .saturating_mul(state_dim)
-        .saturating_mul(state_dim)
-        .saturating_mul(state_dim);
-    checked_work("kalman_filter", work, MAX_STATESPACE_VISITS)?;
+    check_filter_budget(n, m)?;
 
     let transition = &model.transition;
     let mut state = model.initial_state.clone();

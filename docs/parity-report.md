@@ -27,7 +27,11 @@ the Markdown table against the JSON.
   (metrics) relative tolerances because the Rust Nelder-Mead
   optimiser is not statsmodels' L-BFGS-B — their rows below are
   therefore expected to show large max-abs/max-rel errors and are
-  bounded by those per-case tolerances, not by `1e-8`.
+  bounded by those per-case tolerances, not by `1e-8`. ETS
+  selection uses per-case `0.06` (forecasts), `0.01` (AIC/BIC) and
+  `0.15` (simulated interval half-widths; exact-form intervals use
+  `1e-4`) relative tolerances, with the selected code exact, for
+  the same optimiser reason (contract §10.13).
 - **Integer-exact rows.** Counts, gaps, timestamps, bucket/grid
   starts, rankings, and indices are compared exactly and record
   no float comparisons; `max_abs_error = 0` there is by

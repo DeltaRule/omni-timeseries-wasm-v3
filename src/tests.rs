@@ -11145,6 +11145,25 @@ fn kalman_filter_rejects_bad_shapes_and_charges_its_budget() {
 }
 
 #[test]
+fn kalman_filter_budget_also_charges_stored_state_entries() {
+    // A univariate model over 4e8 observations is only 4e8 dense
+    // covariance visits (inside MAX_STATESPACE_VISITS), but it would
+    // store 4e8 predicted + filtered state entries (multi-GB): the
+    // entry cap rejects it before any allocation.
+    assert!(matches!(
+        check_filter_budget(400_000_000, 1).unwrap_err(),
+        SeriesError::TooMuchWork { .. }
+    ));
+    // A shape inside both budgets is accepted.
+    assert!(check_filter_budget(1_000, 4).is_ok());
+    // The dense covariance term still rejects a wide model.
+    assert!(matches!(
+        check_filter_budget(1_000, 100).unwrap_err(),
+        SeriesError::TooMuchWork { .. }
+    ));
+}
+
+#[test]
 fn optimise_bounded_finds_the_constrained_minimum() {
     let bounds = [(-1.0, 1.0), (0.0, 2.0)];
     let starts: [&[f64]; 2] = [&[0.0, 1.0], &[-0.5, 0.5]];

@@ -412,7 +412,7 @@ the budget still caps the path that replaces it:
 | `ar_direct_forecast_series` (§10.13) | sum over steps `h` of `rows_h * parameters^2`, plus `horizon * (order + n_exog)` prediction visits | 40,000,000 (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` per step model |
 | `residual_diagnostics_series` (§10.13) | `n * max_lag` direct ACF pair visits | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`, shared) |
 | `ets_forecast_series` (§10.13) | `sum over candidates of starts * evaluations * n * 3` smoothing visits (level, trend, one ring-buffered seasonal slot) plus the winner's `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | 400,000,000 (`MAX_ETS_FIT_VISITS`) |
-| `kalman_filter` state-space core (§10.13) | `observations * state_dim^3` dense covariance work (`T P T'` products dominate a step) | 400,000,000 (`MAX_STATESPACE_VISITS`) |
+| `kalman_filter` state-space core (§10.13) | `observations * state_dim^3` dense covariance work (`T P T'` products dominate a step), plus `observations * state_dim` stored state entries for each of the predicted/filtered mean buffers | 400,000,000 (`MAX_STATESPACE_VISITS`) and 4,000,000 (`MAX_STATESPACE_STATE_ENTRIES`) |
 | merge/alignment outputs (§10.5) | output entries `rows x series` | 1,000,000 (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
 
 The implied per-model sample ceilings for the optimised smoothers
@@ -2942,7 +2942,10 @@ the gain are unchanged to `1e-12` relative on three consecutive steps
 (non-stationary models never freeze), after which the `O(m^3)`
 covariance products are skipped entirely. The work budget
 `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`)
-is checked from shape counts before any workspace allocation
+plus the stored-state-entry cap
+`observations * state_dim <= 4,000,000`
+(`MAX_STATESPACE_STATE_ENTRIES`, the predicted/filtered mean buffers)
+are checked from shape counts before any workspace allocation
 (`TooMuchWork`). The optimiser is the multi-start Nelder-Mead described
 above with an explicit convergence/error policy (simplex value spread
 `1e-12` relative or the exact evaluation cap; non-finite starts rank

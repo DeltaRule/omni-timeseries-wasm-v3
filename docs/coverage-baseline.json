@@ -4981,7 +4981,7 @@
       ]
     },
     "src/lib.rs": {
-      "non_test_cutoff_line": 409,
+      "non_test_cutoff_line": 410,
       "non_test_lines": {
         "total": 0,
         "covered": 0,
@@ -5010,7 +5010,7 @@
       "uncovered_regions_non_test": []
     },
     "src/limits.rs": {
-      "non_test_cutoff_line": 219,
+      "non_test_cutoff_line": 230,
       "non_test_lines": {
         "total": 0,
         "covered": 0,
@@ -6249,37 +6249,37 @@
       ]
     },
     "src/statespace.rs": {
-      "non_test_cutoff_line": 510,
+      "non_test_cutoff_line": 534,
       "non_test_lines": {
-        "total": 262,
-        "covered": 262,
+        "total": 274,
+        "covered": 274,
         "uncovered": 0,
         "percent": 100.0
       },
       "whole_file_lines": {
-        "total": 262,
-        "covered": 262,
+        "total": 274,
+        "covered": 274,
         "uncovered": 0,
         "percent": 100.0
       },
       "uncovered_ranges_non_test": [],
       "non_test_regions": {
-        "total": 363,
-        "covered": 362,
+        "total": 372,
+        "covered": 371,
         "uncovered": 1,
-        "percent": 99.72
+        "percent": 99.73
       },
       "whole_file_regions": {
-        "total": 363,
-        "covered": 362,
+        "total": 372,
+        "covered": 371,
         "uncovered": 1,
-        "percent": 99.72
+        "percent": 99.73
       },
       "uncovered_regions_non_test": [
         [
-          186,
+          192,
           80,
-          186,
+          192,
           81,
           0
         ]
@@ -8165,26 +8165,26 @@
     }
   },
   "non_test_lines": {
-    "total": 11884,
-    "covered": 11664,
+    "total": 11896,
+    "covered": 11676,
     "uncovered": 220,
     "percent": 98.15
   },
   "whole_file_lines": {
-    "total": 12761,
-    "covered": 12492,
+    "total": 12773,
+    "covered": 12504,
     "uncovered": 269,
     "percent": 97.89
   },
   "non_test_regions": {
-    "total": 14074,
-    "covered": 13072,
+    "total": 14083,
+    "covered": 13081,
     "uncovered": 1002,
-    "percent": 92.88
+    "percent": 92.89
   },
   "whole_file_regions": {
-    "total": 15707,
-    "covered": 14656,
+    "total": 15716,
+    "covered": 14665,
     "uncovered": 1051,
     "percent": 93.31
   }

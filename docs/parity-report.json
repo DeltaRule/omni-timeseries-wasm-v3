@@ -641,7 +641,7 @@
   "schema_version": 1,
   "scope": "Native Rust (rlib) actuals vs Python-computed golden fixture expected values, over verification/fixtures/*.json",
   "tolerances": {
-    "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3)",
+    "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3); ETS selection: 0.06 forecasts / 0.01 AIC-BIC / 0.15 simulated interval half-widths (1e-4 exact-form) relative, selected code exact (see docs/data-contract.md section 10.13)",
     "native": {
       "absolute": 1e-8,
       "relative": 1e-8

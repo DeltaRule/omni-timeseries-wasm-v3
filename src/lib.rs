@@ -146,7 +146,8 @@
 //!   objective visits (streaming SSE, no per-evaluation fitted
 //!   allocation), the ETS selection at `MAX_ETS_FIT_VISITS`
 //!   smoothing visits, and the general Kalman core at
-//!   `MAX_STATESPACE_VISITS` dense covariance work. Measured scale
+//!   `MAX_STATESPACE_VISITS` dense covariance work plus
+//!   `MAX_STATESPACE_STATE_ENTRIES` stored state entries. Measured scale
 //!   timings live in
 //!   `docs/api-reference.md` §2.6 and the manual timing audit
 //!   (`docs/timing-report.md`), reproducible via `scale_timing_report`.
