@@ -618,6 +618,18 @@ test("sesOneStepFitted rejects short, non-finite, and overflowing inputs explici
   );
 });
 
+test("sesOneStepFitted invalidates only the overflowing alphas, not the search", () => {
+  // At alpha near 1 the recursion squares the 1e154 jump twice
+  // (1e308 + ~1e308 > Number.MAX_VALUE), but small alphas keep the
+  // running SSE finite and alpha = 0 is the true minimiser:
+  // SSE(a) = 1e308 + (a * 1e154)^2. An overflow at one grid alpha must
+  // only discard that alpha instead of aborting the whole search.
+  const fit = sesOneStepFitted([0, 1e154, 0]);
+  assert.equal(fit.alpha, 0);
+  assert.deepEqual(fit.values, [0, 0, 0]);
+  assert.equal(fit.level, 0);
+});
+
 test("describeSesFitted always says the overlay is a page-side re-fit", () => {
   const interior = describeSesFitted(0.5);
   assert.match(interior, /page-side re-fit/);

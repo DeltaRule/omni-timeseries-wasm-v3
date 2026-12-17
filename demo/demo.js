@@ -403,6 +403,7 @@ export function sesOneStepFitted(values) {
       throw new Error(`non-finite value at index ${i} cannot be SES-fitted`);
     }
   }
+  let overflowIndex = -1;
   const sseAt = (alpha) => {
     let level = data[0];
     let total = 0;
@@ -411,9 +412,12 @@ export function sesOneStepFitted(values) {
         const error = data[t] - level;
         total += error * error;
         if (!Number.isFinite(total)) {
-          throw new Error(
-            `SES fitted path overflowed: squared error is not finite at index ${t}`,
-          );
+          // Overflow only invalidates this alpha: the search keeps
+          // looking for a finite-SSE one instead of aborting on the
+          // first oversized candidate. The first offending index is
+          // kept for the error raised when every alpha overflows.
+          if (overflowIndex < 0) overflowIndex = t;
+          return Number.POSITIVE_INFINITY;
         }
       }
       level += alpha * (data[t] - level);
@@ -432,6 +436,11 @@ export function sesOneStepFitted(values) {
       bestSse = sse;
       bestAlpha = alpha;
     }
+  }
+  if (!Number.isFinite(bestSse)) {
+    throw new Error(
+      `SES fitted path overflowed: squared error is not finite at index ${overflowIndex}`,
+    );
   }
   let lo = Math.max(0, bestAlpha - 0.01);
   let hi = Math.min(1, bestAlpha + 0.01);
