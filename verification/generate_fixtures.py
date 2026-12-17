@@ -92,6 +92,7 @@ from statsmodels.tools.sm_exceptions import (
 )
 from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
 from statsmodels.tsa.ar_model import AutoReg
+from statsmodels.tsa.exponential_smoothing.ets import ETSModel
 from statsmodels.tsa.forecasting.theta import ThetaModel
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import STL as sm_stl
@@ -1323,6 +1324,197 @@ def reference_theta_forecast(
     return {"forecasts": forecasts, **metrics}
 
 
+# Fixed multi-start grid for the ETS reference, in external
+# ``(alpha, beta, gamma)`` coordinates (absent components ignore their
+# entry). The Rust optimiser searches the same fixed starts, so the
+# comparison is between equally global optima rather than against a
+# single L-BFGS-B trajectory that can stop in a local optimum (the
+# documented optimiser deviation in docs/data-contract.md §10.13).
+ETS_REFERENCE_STARTS = (
+    (0.1, 0.01, 0.01),
+    (0.5, 0.1, 0.1),
+    (0.9, 0.5, 0.5),
+    (0.999, 0.9, 0.9),
+    (0.2, 0.05, 0.05),
+    (0.7, 0.3, 0.3),
+)
+# Simulated statsmodels prediction intervals (only the additive-error
+# models it implements exactly use the closed form) are compared at a
+# loose relative tolerance; a fixed seed makes the reference reproducible.
+ETS_INTERVAL_REPETITIONS = 2000
+ETS_INTERVAL_SEED = 20261217
+
+
+def _ets_specs(
+    train: np.ndarray, period: int
+) -> list[tuple[str, str | None, str | None]]:
+    """Structurally valid ETS grid in the documented candidate order."""
+    seasonal_options: tuple[str | None, ...] = (
+        (None, "add", "mul") if period >= 2 else (None,)
+    )
+    specs = []
+    for error in ("add", "mul"):
+        for trend in (None, "add"):
+            for seasonal in seasonal_options:
+                if (error == "mul" or seasonal == "mul") and np.any(train <= 0):
+                    continue
+                specs.append((error, trend, seasonal))
+    return specs
+
+
+def _ets_code(error: str, trend: str | None, seasonal: str | None) -> tuple[int, str]:
+    """Stable ``error*6 + trend*3 + seasonal`` code and statsmodels label."""
+    error_index = 0 if error == "add" else 1
+    trend_index = 0 if trend is None else 1
+    seasonal_index = {None: 0, "add": 1, "mul": 2}[seasonal]
+    label = "A" if error == "add" else "M"
+    label += "N" if trend is None else "A"
+    label += {None: "N", "add": "A", "mul": "M"}[seasonal]
+    return error_index * 6 + trend_index * 3 + seasonal_index, label
+
+
+def reference_ets_forecast(
+    train: np.ndarray,
+    *,
+    period: int,
+    horizon: int,
+    criterion: str,
+    alpha: float = 0.05,
+) -> tuple[dict, dict]:
+    """ETS selection reference: statsmodels ``ETSModel`` on the training
+    slice with ``initialization_method="heuristic"`` and a fixed
+    multi-start L-BFGS-B fit per candidate (the best likelihood wins),
+    selecting the smallest AIC/AICc/BIC over the documented grid.
+
+    Returns ``(expected, tolerances)``: point forecasts, prediction
+    interval bounds (statsmodels' exact closed form where available,
+    otherwise its seeded simulation at ``ETS_INTERVAL_REPETITIONS``),
+    the selected code/label and the winner's AIC/AICc/BIC, plus the
+    per-case tolerance fields the Rust golden case reads.
+    """
+    train = np.asarray(train, dtype=float)
+    series = pd.Series(train, index=pd.RangeIndex(len(train)))
+    fits: list[dict[str, Any]] = []
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=ConvergenceWarning,
+            message="Optimization failed to converge.*",
+        )
+        with np.errstate(all="ignore"):
+            for error, trend, seasonal in _ets_specs(train, period):
+                model = ETSModel(
+                    series,
+                    error=error,
+                    trend=trend,
+                    seasonal=seasonal,
+                    seasonal_periods=period if seasonal else None,
+                    initialization_method="heuristic",
+                )
+                best = None
+                for start in ETS_REFERENCE_STARTS:
+                    by_name = dict(
+                        zip(
+                            (
+                                "smoothing_level",
+                                "smoothing_trend",
+                                "smoothing_seasonal",
+                            ),
+                            start,
+                            strict=True,
+                        )
+                    )
+                    start_params = [by_name[name] for name in model.param_names]
+                    try:
+                        results = model.fit(start_params=start_params, disp=False)
+                    except (ValueError, np.linalg.LinAlgError, FloatingPointError):
+                        continue
+                    if not np.isfinite(results.llf):
+                        continue
+                    if best is None or results.llf > best.llf:
+                        best = results
+                require(best is not None, "no ETS start converged")
+                best = cast(Any, best)
+                code, label = _ets_code(error, trend, seasonal)
+                fits.append(
+                    {
+                        "results": best,
+                        "code": code,
+                        "label": label,
+                        "aic": float(best.aic),
+                        "aicc": float(best.aicc),
+                        "bic": float(best.bic),
+                        "spec": f"{error}/{trend}/{seasonal}",
+                    }
+                )
+    require(bool(fits), "empty ETS grid")
+    key = {"AIC": "aic", "AICc": "aicc", "BIC": "bic"}[criterion]
+    # ``min`` keeps the first item on exact ties, matching the Rust
+    # strict-``<`` selection in the documented candidate order.
+    winner = min(fits, key=lambda item: float(item[key]))
+    results = winner["results"]
+    prediction = results.get_prediction(
+        start=len(train),
+        end=len(train) + horizon - 1,
+        simulate_repetitions=ETS_INTERVAL_REPETITIONS,
+        rng=np.random.default_rng(ETS_INTERVAL_SEED),
+    )
+    interval = np.asarray(prediction.pred_int(alpha=alpha), dtype=float)
+    forecasts = np.asarray(results.forecast(horizon), dtype=float)
+    expected = {
+        "forecasts": [float(value) for value in forecasts],
+        "lower": [float(value) for value in interval[:, 0]],
+        "upper": [float(value) for value in interval[:, 1]],
+        "selected": int(winner["code"]),
+        "selected_label": str(winner["label"]),
+        "aic": float(winner["aic"]),
+        "aicc": float(winner["aicc"]),
+        "bic": float(winner["bic"]),
+        "interval_method": str(prediction.method),
+    }
+    tolerances = {
+        "forecast_relative_tolerance": 0.06,
+        "metric_relative_tolerance": 0.01,
+        # Exact closed-form intervals differ only through the
+        # optimiser's parameter rounding (measured < 1e-6 relative at
+        # the longest horizon, pinned at 1e-4 for headroom); simulated
+        # references carry the documented 15% band.
+        "interval_relative_tolerance": (1e-4 if prediction.method == "exact" else 0.15),
+    }
+    return expected, tolerances
+
+
+def ets_cases(
+    train: np.ndarray,
+    *,
+    period: int,
+    horizon: int,
+    fixture_id: str,
+    criteria: tuple[str, ...] = ("AIC", "AICc", "BIC"),
+    id_suffix: str = "",
+) -> list[dict]:
+    """Golden ETS selection cases (one per criterion) for one fixture."""
+    cases = []
+    for criterion in criteria:
+        expected, tolerances = reference_ets_forecast(
+            train, period=period, horizon=horizon, criterion=criterion
+        )
+        cases.append(
+            {
+                "id": f"forecast_ets_{criterion.lower()}{id_suffix}",
+                "operation": "forecast_ets",
+                "train_n": len(train),
+                "horizon": int(horizon),
+                "period": int(period),
+                "criterion": criterion,
+                "alpha": 0.05,
+                "expected": expected,
+                **tolerances,
+            }
+        )
+    return cases
+
+
 def _arima_exog_series(total_len: int, period: int, n_cols: int) -> np.ndarray:
     """Deterministic §10.13 golden exog: column 1 is ``sin(t/5)``,
     column 2 is the within-period phase ``(t % period) / period``,
@@ -2487,6 +2679,19 @@ def forecast_cases(
         )
     )
     cases.append(_residual_diagnostics_case(train, train_n=train_n))
+    cases += ets_cases(train, period=period, horizon=horizon, fixture_id=fixture_id)
+    if fixture_id == "mauna_loa_co2":
+        # On the strict split every criterion selects the same ETS model,
+        # so a wrong criterion dispatch would stay invisible. This shorter
+        # real-data slice has AIC selecting AAM while AICc and BIC select
+        # ANM: each criterion case now pins its own winner.
+        cases += ets_cases(
+            train[:36],
+            period=period,
+            horizon=6,
+            fixture_id=fixture_id,
+            id_suffix="_criterion_dispatch",
+        )
     return cases
 
 
@@ -3631,6 +3836,18 @@ def calendar_cases(timestamps_ms: np.ndarray, values: np.ndarray) -> list[dict]:
             "text": "2024-03-10T02:30:00",
             "zone": zone,
             "expect_error": "nonexistent local time",
+        },
+        {
+            # Eight observations are below the ETS minimum of ten: the
+            # export must error, never return NaN.
+            "id": "forecast_ets_too_short_error",
+            "operation": "forecast_ets",
+            "train_n": len(values),
+            "period": 1,
+            "horizon": 1,
+            "criterion": "AIC",
+            "alpha": 0.05,
+            "expect_error": "insufficient samples",
         },
     ]
     for sine_period in ["day", "week", "month", "year"]:
@@ -4954,7 +5171,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
                 "model": "additive",
                 "expect_error": "invalid period",
             }
-        ],
+        ]
+        + ets_cases(values[:200], period=1, horizon=24, fixture_id="sunspots"),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

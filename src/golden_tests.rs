@@ -29,6 +29,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 
 use crate::arima::*;
 use crate::calendar::*;
+use crate::ets::*;
 use crate::features::*;
 use crate::forecast::*;
 use crate::missing::*;
@@ -754,6 +755,19 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
             .unwrap_err()
             .to_string()
         }
+        Some("forecast_ets") => {
+            let train_n = train_length(case, context);
+            compute_ets_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "period", context),
+                required_u32(case, "horizon", context),
+                optional_str(case, "criterion", "", context),
+                optional_f64(case, "alpha", 0.0, context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
         Some("forecast_ar_options") => {
             let train_n = train_length(case, context);
             compute_ar_forecast_options(
@@ -1121,6 +1135,105 @@ fn assert_forecast_result(result: &ForecastResult, case: &Value, tolerance: f64,
             assert_eq!(result.selected, Some(expected_f), "{context}: {key}");
         }
     }
+}
+
+/// Assert one ETS selection result against its golden case: the
+/// selected code exactly, and forecasts / interval half-widths / AIC /
+/// BIC at the case's per-case relative tolerances (falling back to the
+/// next documented tolerance, then the global one).
+fn assert_ets_result(result: &EtsForecastResult, case: &Value, tolerance: f64, context: &str) {
+    let expected = case
+        .get("expected")
+        .unwrap_or_else(|| panic!("{context}: missing expected ETS result"));
+    let expected_forecasts = required_f64_array(expected, "forecasts", context);
+    let horizon = expected_forecasts.len();
+    let forecast_tol = case
+        .get("forecast_relative_tolerance")
+        .and_then(Value::as_f64);
+    let metric_tol = case
+        .get("metric_relative_tolerance")
+        .and_then(Value::as_f64);
+    let interval_tol = case
+        .get("interval_relative_tolerance")
+        .and_then(Value::as_f64)
+        .or(forecast_tol);
+    let assert_rel =
+        |actual: &[f64], expected: &[f64], relative: Option<f64>, label: &str| match relative {
+            Some(relative) => assert_close_rel_slice(actual, expected, relative, label),
+            None => assert_close_slice(actual, expected, tolerance, label),
+        };
+    assert_rel(
+        &result.forecasts,
+        &expected_forecasts,
+        forecast_tol,
+        &format!("{context} forecasts"),
+    );
+    let expected_lower = required_f64_array(expected, "lower", context);
+    let expected_upper = required_f64_array(expected, "upper", context);
+    for step in 0..horizon {
+        assert!(
+            result.lower[step] <= result.forecasts[step]
+                && result.forecasts[step] <= result.upper[step],
+            "{context}: interval ordering at step {step}"
+        );
+    }
+    let actual_half: Vec<f64> = (0..horizon)
+        .map(|step| (result.upper[step] - result.lower[step]) / 2.0)
+        .collect();
+    let expected_half: Vec<f64> = (0..horizon)
+        .map(|step| (expected_upper[step] - expected_lower[step]) / 2.0)
+        .collect();
+    assert_rel(
+        &actual_half,
+        &expected_half,
+        interval_tol,
+        &format!("{context} interval half-widths"),
+    );
+    let selected = expected
+        .get("selected")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| panic!("{context}: expected selected code not integer"));
+    assert_eq!(
+        u64::from(result.selected),
+        selected,
+        "{context}: selected ETS code (label {} vs {})",
+        EtsSpec {
+            error: if result.selected / 6 == 0 {
+                EtsError::Add
+            } else {
+                EtsError::Mul
+            },
+            trend: if result.selected % 6 / 3 == 0 {
+                EtsTrend::None
+            } else {
+                EtsTrend::Add
+            },
+            seasonal: match result.selected % 3 {
+                0 => EtsSeasonal::None,
+                1 => EtsSeasonal::Add,
+                _ => EtsSeasonal::Mul,
+            },
+        }
+        .label(),
+        expected
+            .get("selected_label")
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+    );
+    let expected_aic = expected
+        .get("aic")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| panic!("{context}: expected aic not numeric"));
+    let expected_bic = expected
+        .get("bic")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| panic!("{context}: expected bic not numeric"));
+    assert_rel(
+        &[result.aic, result.bic],
+        &[expected_aic, expected_bic],
+        metric_tol,
+        &format!("{context} aic/bic"),
+    );
 }
 
 fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
@@ -2072,6 +2185,19 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
             .unwrap_or_else(|error| panic!("{context}: theta failed: {error}"));
             assert_forecast_result(&result, case, tolerance, &context);
         }
+        Some("forecast_ets") => {
+            let train_n = train_length(case, &context);
+            let result = compute_ets_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "period", &context),
+                required_u32(case, "horizon", &context),
+                optional_str(case, "criterion", "", &context),
+                optional_f64(case, "alpha", 0.0, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: ETS failed: {error}"));
+            assert_ets_result(&result, case, tolerance, &context);
+        }
         Some("forecast_seasonal_naive_options") => {
             let train_n = train_length(case, &context);
             let result = compute_seasonal_naive_forecast_options(
@@ -2707,6 +2833,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "forecast_holt_winters" => "holt_winters_forecast_series",
         "forecast_ar" => "ar_forecast_series",
         "forecast_theta" => "theta_forecast_series",
+        "forecast_ets" => "ets_forecast_series",
         "forecast_seasonal_naive_options" => "seasonal_naive_forecast_options_series",
         "forecast_ses_options" => "simple_exponential_smoothing_forecast_options_series",
         "forecast_holt_options" => "holt_forecast_options_series",
@@ -2833,7 +2960,7 @@ fn parity_report_json(aggregates: &[ParityAggregate]) -> String {
         "tolerances": {
             "native": { "absolute": NATIVE_TOLERANCE, "relative": NATIVE_TOLERANCE },
             "wasm": { "absolute": WASM_TOLERANCE, "relative": WASM_TOLERANCE },
-            "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3)"
+            "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3); ETS selection: 0.06 forecasts / 0.01 AIC-BIC / 0.15 simulated interval half-widths (1e-4 exact-form) relative, selected code exact (see docs/data-contract.md section 10.13)"
         },
         "operations": operations,
         "notes": [
@@ -2892,7 +3019,11 @@ fn parity_report_markdown(aggregates: &[ParityAggregate]) -> String {
          \x20 (metrics) relative tolerances because the Rust Nelder-Mead\n\
          \x20 optimiser is not statsmodels' L-BFGS-B — their rows below are\n\
          \x20 therefore expected to show large max-abs/max-rel errors and are\n\
-         \x20 bounded by those per-case tolerances, not by `1e-8`.\n\
+         \x20 bounded by those per-case tolerances, not by `1e-8`. ETS\n\
+         \x20 selection uses per-case `0.06` (forecasts), `0.01` (AIC/BIC) and\n\
+         \x20 `0.15` (simulated interval half-widths; exact-form intervals use\n\
+         \x20 `1e-4`) relative tolerances, with the selected code exact, for\n\
+         \x20 the same optimiser reason (contract §10.13).\n\
          - **Integer-exact rows.** Counts, gaps, timestamps, bucket/grid\n\
          \x20 starts, rankings, and indices are compared exactly and record\n\
          \x20 no float comparisons; `max_abs_error = 0` there is by\n\

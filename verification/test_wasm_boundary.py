@@ -107,6 +107,7 @@ def test_exports_are_the_small_typed_flat_surface():
         "pub fn holt_forecast_series(",
         "pub fn holt_winters_forecast_series(",
         "pub fn ar_forecast_series(",
+        "pub fn ets_forecast_series(",
         "pub fn arima_forecast_series(",
         "pub fn ar_exog_forecast_series(",
         "pub fn ar_direct_forecast_series(",
@@ -206,6 +207,7 @@ def test_exports_are_the_small_typed_flat_surface():
         "holt_winters_forecast_series",
         "ar_forecast_series",
         "theta_forecast_series",
+        "ets_forecast_series",
         "seasonal_naive_forecast_options_series",
         "simple_exponential_smoothing_forecast_options_series",
         "holt_forecast_options_series",
@@ -249,7 +251,7 @@ def test_exports_are_the_small_typed_flat_surface():
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 70
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 71
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -392,7 +394,7 @@ def test_boundary_sweep_covers_every_export_deterministically():
     # The seeded boundary sweep (src/boundary_sweep_tests.rs) proves
     # the never-panic/finite-or-error contract at runtime; this
     # static guard keeps it wired into both test pipelines and
-    # covering all 70 exports so it cannot silently shrink away.
+    # covering all 71 exports so it cannot silently shrink away.
     assert SWEEP_RS.is_file(), "src/boundary_sweep_tests.rs is missing"
     sweep = SWEEP_RS.read_text()
     assert "mod boundary_sweep_tests;" in LIB_RS

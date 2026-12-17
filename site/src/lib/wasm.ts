@@ -290,6 +290,14 @@ export interface TimeSeriesWasm {
     horizon: number,
     deseasonalize: boolean,
   ): Float64Array;
+  ets_forecast_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    period: number,
+    horizon: number,
+    criterion: string,
+    alpha: number,
+  ): Float64Array;
   seasonal_naive_forecast_options_series(
     timestampsMs: Timestamps,
     values: Values,

@@ -55,6 +55,7 @@ const {
   placeholder_summary,
   ar_forecast_series,
   theta_forecast_series,
+  ets_forecast_series,
   ar_forecast_options_series,
   arima_forecast_series,
   ar_exog_forecast_series,
@@ -565,6 +566,12 @@ const thetaForecast = theta_forecast_series(tenTs, tenVs, 0, 2, false);
 console.log(`theta_forecast_series(1..10, period ignored, 2) = ${thetaForecast}`);
 assert.ok(thetaForecast.every(Number.isFinite), "theta forecasts finite");
 assert.equal(thetaForecast.length, 2 + 3);
+
+const etsForecast = ets_forecast_series(tenTs, tenVs, 1, 2, "AIC", 0.05);
+console.log(`ets_forecast_series(1..10, non-seasonal, 2) = ${etsForecast}`);
+assert.ok(etsForecast.every(Number.isFinite), "ets outputs finite");
+assert.equal(etsForecast.length, 3 * 2 + 3);
+assert.ok(Number.isInteger(etsForecast[6]) && etsForecast[6] >= 0 && etsForecast[6] <= 11, "ets selected code");
 
 // §10.12 options exports: damped trend, log transform, AIC order
 // search (selected order appended), and internal detrending.

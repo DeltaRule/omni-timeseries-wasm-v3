@@ -27,7 +27,11 @@ the Markdown table against the JSON.
   (metrics) relative tolerances because the Rust Nelder-Mead
   optimiser is not statsmodels' L-BFGS-B — their rows below are
   therefore expected to show large max-abs/max-rel errors and are
-  bounded by those per-case tolerances, not by `1e-8`.
+  bounded by those per-case tolerances, not by `1e-8`. ETS
+  selection uses per-case `0.06` (forecasts), `0.01` (AIC/BIC) and
+  `0.15` (simulated interval half-widths; exact-form intervals use
+  `1e-4`) relative tolerances, with the selected code exact, for
+  the same optimiser reason (contract §10.13).
 - **Integer-exact rows.** Counts, gaps, timestamps, bucket/grid
   starts, rankings, and indices are compared exactly and record
   no float comparisons; `max_abs_error = 0` there is by
@@ -77,6 +81,7 @@ masking any material drift; case/comparison counts are exact.
 | `forecast_ar_exog` | `ar_exog_forecast_series` | 2 | 0 | 54 | 3.365130e-11 | 1.064898e-13 |
 | `forecast_ar_options` | `ar_forecast_options_series` | 6 | 2 | 162 | 1.080025e-11 | 3.003057e-14 |
 | `forecast_arima` | `arima_forecast_series` | 7 | 2 | 285 | 2.003036e1 | 7.656916e-2 |
+| `forecast_ets` | `ets_forecast_series` | 12 | 1 | 492 | 4.514661e0 | 9.883875e-2 |
 | `forecast_holt` | `holt_forecast_series` | 2 | 0 | 54 | 7.799281e-7 | 1.199856e-8 |
 | `forecast_holt_options` | `holt_forecast_options_series` | 3 | 2 | 81 | 4.975375e-7 | 1.183287e-8 |
 | `forecast_holt_winters` | `holt_winters_forecast_series` | 4 | 0 | 108 | 1.418830e1 | 1.019497e-1 |

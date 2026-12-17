@@ -22,8 +22,9 @@ caller-selected rolling columns, and Welch/spectrogram/windowed
 spectral exports with pinned PSD scaling, normalised power and
 dominant-bin phase) extend it, and the
 prediction exports (seasonal-naive, simple exponential smoothing,
-Holt linear trend, Holt-Winters additive/multiplicative, and OLS
-AR(p)), and the calendar/frequency exports (deterministic frequency
+Holt linear trend, Holt-Winters additive/multiplicative, OLS
+AR(p), the Theta method, and ETS model selection with prediction
+intervals), and the calendar/frequency exports (deterministic frequency
 inference with an irregular-axis error, the regular-grid gate, ISO
 date-time parsing/formatting in explicit zones with DST rules for
 `UTC`/fixed offsets/`America/New_York`/`Europe/London`,
@@ -154,7 +155,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-70-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-71-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -232,6 +233,7 @@ the `rlib`.
 | `holt_winters_forecast_series` | `fn(&[i64], &[f64], u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, model: string): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `ar_forecast_series` | `fn(&[i64], &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, order: number, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `theta_forecast_series` | `fn(&[i64], &[f64], u32, u32, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, deseasonalize: boolean): Float64Array` — `[forecasts, mae, rmse, mape]` (§10.3) |
+| `ets_forecast_series` | `fn(&[i64], &[f64], u32, u32, &str, f64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, criterion: string, alpha: number): Float64Array` — `[forecasts, lower, upper, selected_code, aic, bic]` (§10.13) |
 | `seasonal_naive_forecast_options_series` | `fn(&[i64], &[f64], u32, u32, &str, &[u32], &str, f64, &str, bool, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, criterion: string, periodCandidates: number[], transform: string, boxcoxLambda: number, scale: string, detrend: boolean, deseasonalise: boolean): Float64Array` — `[forecasts, mae, rmse, mape, selected_period]` (§10.12) |
 | `simple_exponential_smoothing_forecast_options_series` | `fn(&[i64], &[f64], u32, &str, f64, &str, bool, bool, u32) -> Result<Vec<f64>, JsValue>` | `(…, horizon: number, transform: string, boxcoxLambda: number, scale: string, detrend: boolean, deseasonalise: boolean, seasonalPeriod: number): Float64Array` — `[forecasts, mae, rmse, mape]` (§10.12) |
 | `holt_forecast_options_series` | `fn(&[i64], &[f64], u32, bool, &str, f64, &str, bool, bool, u32) -> Result<Vec<f64>, JsValue>` | `(…, horizon: number, dampedTrend: boolean, transform, boxcoxLambda, scale, detrend, deseasonalise, seasonalPeriod): Float64Array` — `[forecasts, mae, rmse, mape]` (§10.12) |
@@ -544,8 +546,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **561,995 bytes** (SHA-256
-`bece55ca230f2ecb42bd9dd9f60bea09ee575770f6870b44bd05a6d8f50fead5`; the
+`time_series_wasm_v3_bg.wasm` is **595,795 bytes** (SHA-256
+`3f7492c217de6f5bacd058c04109f5e61bc75b00b11ac0be1a1d3a70774c43b7`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -584,7 +586,12 @@ the §10.13 ARIMA-family code (`src/arima.rs`: CSS ARIMA/SARIMA
 with exog and AIC/BIC search, AR-with-exog, direct multi-step AR,
 psi-weight prediction intervals, and Ljung-Box residual
 diagnostics, plus the general incomplete-gamma in
-`src/special_functions.rs`),
+`src/special_functions.rs`), the state-space core
+(`src/statespace.rs`: diffuse Kalman filter with steady-state
+handling for the multivariate follow-ons, plus the bounded
+multi-start optimiser ETS selection fits with) and ETS selection
+(`src/ets.rs`: the error/trend/seasonal grid, innovations
+likelihood, AIC/AICc/BIC and prediction intervals),
 its error messages, the stable `[CODE]` error-code prefixes
 (now in `src/error.rs`), the mechanical split of the former
 single-file layout into focused modules (`src/error.rs`,
@@ -637,6 +644,7 @@ the export — split or downsample the series upstream and retry.
 | `granger_causality_series` (§10.9) | Householder QR `O(sum_L (n-L) * ((2L+1)^2 + (L+1)^2))` over the joint + restricted design of every lag | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap; checked before allocating |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters/Theta fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 (Theta 26,666; options path: 11,428 / 5,000 / 3,333 per candidate, plus 301·n Box-Cox estimate visits when estimating `lambda`) |
+| ETS selection | `O(candidates * starts * evaluations * n)` smoothing visits plus `2 * horizon * d^3` interval propagation (two dense `d x d` matrix products per step) | visits `<= 400,000,000` (`MAX_ETS_FIT_VISITS`); the general Kalman core is capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) plus `observations * state_dim <= 4,000,000` stored state entries (`MAX_STATESPACE_STATE_ENTRIES`) |
 | Forecast-options period searches / AR options (§10.12) | seasonal-naive `candidates * n + horizon` visits and Holt-Winters `candidates * starts * evals * n + horizon` visits (horizon charged once, for the winner's deferred forecasts — losing candidates generate none); AR QR + prediction work per candidate (or the single explicit-order fit; the search retains the winner's fit and generates its forecasts once, never refitting) | both `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS` / `MAX_QR_WORK`), plus 301·n Box-Cox estimate visits when estimating `lambda` on either AR path |
 | resampled/design/feature/forecast outputs | linear in output | 1,000,000 entries each (`MAX_RESAMPLED_POINTS`, `MAX_DESIGN_ENTRIES`, `MAX_FEATURE_ENTRIES`, `MAX_FORECAST_POINTS`) |
 | `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
@@ -786,7 +794,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **561,995 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **595,795 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -948,7 +956,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 70 exports — over 20,000 calls asserting `Ok` with
+all 71 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -1144,8 +1152,11 @@ for future work: `docs/api-reference.md` §5.
   (damped trend and log/Box-Cox transforms exist only as the §10.12
   options-export opt-ins; the §10.11 matrix scaler is caller
   preprocessing),
-  no ETSModel/state-space/VAR selection (researched follow-ons,
-  contract §11, kept under "Future work" in
+  ETSModel selection exists only as the explicit
+  `ets_forecast_series` §10.13 export (auto error/trend/seasonal over
+  the documented grid, AIC/AICc/BIC, prediction intervals), and
+  VAR/VARMAX or general state-space fitting is still not offered
+  (researched follow-ons, contract §11, kept under "Future work" in
   `docs/api-reference.md` §5); MA/ARMA/ARIMA/SARIMA, exogenous regressors,
   prediction intervals, direct multi-step AR, and residual
   diagnostics exist only as the explicit §10.13 exports (the
@@ -1200,7 +1211,14 @@ The load-bearing ones:
   parity is asserted by 6%/15% closeness, not equality; AR is
   conditional OLS matching `AutoReg` exactly, while `ARIMA(p,0,0)`
   MLE agrees only at metric level (train RMSE within 0.2% on the
-  golden splits, forecasts up to 7.8% apart at horizon 24). Metric
+  golden splits, forecasts up to 7.8% apart at horizon 24). ETS
+  selection uses the same heuristic initial states and a deterministic
+  multi-start Nelder-Mead over statsmodels' bounded smoother
+  coordinates (the selected model is asserted exactly; forecasts,
+  AIC/BIC and interval half-widths are tolerance-checked), and its
+  intervals are the exact statsmodels closed form for additive-error
+  models but the documented delta-method approximation where
+  statsmodels simulates. Metric
   windows are per-model documented constants, and a zero actual in
   the window errors MAPE instead of producing inf/NaN.
 

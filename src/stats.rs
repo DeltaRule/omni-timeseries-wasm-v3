@@ -2767,7 +2767,7 @@ impl GrangerLagResult {
         clippy::cast_precision_loss,
         reason = "lag is bounded by the series length, far below 2^53"
     )]
-    pub(crate) fn flat(&self) -> [f64; 9] {
+    pub(crate) const fn flat(&self) -> [f64; 9] {
         [
             self.lag as f64,
             self.ssr_f,
@@ -2833,6 +2833,10 @@ pub(crate) fn compute_granger_causality(
     // InfeasibleTestError for a zero total sum of squares or a constant
     // candidate column); the contract reports the same condition as
     // ZeroVariance instead of a NaN statistic.
+    #[allow(
+        clippy::float_cmp,
+        reason = "constant detection is an exact comparison: min == max iff every value is identical"
+    )]
     if min_value(y)? == max_value(y)? || min_value(x)? == max_value(x)? {
         return Err(SeriesError::ZeroVariance);
     }

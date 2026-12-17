@@ -502,6 +502,10 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `model`/`deseasonalize` as applicable; expected object
   `forecasts`/`mae`/`rmse`/`mape` over the contract's fitted window,
   plus top-level `test_metrics` scored against the held-out slice),
+  `forecast_ets` (AirPassengers, CO2 and sunspots; with
+  `train_n`/`horizon`/`period`/`criterion`/`alpha`; expected object
+  `forecasts`/`lower`/`upper`/`selected`/`selected_label`/`aic`/
+  `aicc`/`bic`/`interval_method`),
   and the §10.11 expanded-feature operations `lag_lead_features`
   (with `lags`/`leads`), `calendar_features` (with
   `features`/`zone`; pandas generator fields, `zoneinfo` pytest
@@ -537,7 +541,9 @@ cases carry `0.06`/`0.15`, because Rust's fixed-initialisation
 Nelder-Mead optimiser is not statsmodels' L-BFGS-B, and Theta cases
 carry `1e-4`/`1e-4` deseasonalised (`1e-3`/`1e-3` without, where the
 SES optimum sits on the `alpha = 1` boundary and statsmodels stops at
-0.99987) — those cases
+0.99987), and ETS cases carry forecasts `0.06`, AIC/BIC `0.01` and
+interval half-widths `1e-4` (statsmodels exact closed form) or `0.15`
+(its seeded simulation), with the selected code/label exact — those cases
 assert metric/forecast closeness to the statsmodels
 heuristic-initialisation reference, and pytest additionally bounds
 the reference against statsmodels' default estimated-initialisation
@@ -661,7 +667,13 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   contract's fitted windows from its `fittedvalues`; statsmodels
   `ThetaModel(period=, deseasonalize=, use_test=False)` for Theta,
   with the metrics reconstructed from the fitted `alpha` and the
-  classical seasonal component. All fits use
+  classical seasonal component; statsmodels `ETSModel` with
+  `initialization_method="heuristic"` over the documented
+  error/trend/seasonal grid, multi-start `fit` per candidate in
+  external `(alpha, beta, gamma)` coordinates (the same fixed starts as
+  the Rust optimiser), selecting by AIC/AICc/BIC and taking the
+  winner's forecasts, exact-or-simulated `pred_int` intervals and
+  criteria. All fits use
   the training slice only (`values[:train_n]`); the held-out slice
   contributes only the recorded `test_metrics`.
 - Pytest recomputation (independent paths, prediction): explicit
@@ -672,10 +684,14 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   through fresh calls for the smoothers, plus loose bounds against
   the default estimated-init fit; an independent `ThetaModel` fit
   plus `ExponentialSmoothing` fitted-value reconstruction at the
-  fitted `alpha` for Theta. Rust is the implementation under
-  test: fixed heuristic initial states with a deterministic
+  fitted `alpha` for Theta; the same ETSModel grid re-fitted with a
+  different simulated-interval seed for ETS. Rust is the implementation
+  under test: fixed heuristic initial states with a deterministic
   multi-start Nelder-Mead search over smoothing parameters only
-  (contract §10.3), and Householder-QR OLS for AR.
+  (contract §10.3), the state-space core's bounded optimiser plus ETS
+  selection (contract §10.13; the diffuse Kalman filter is the general
+  state-space core for the VAR follow-ons), and Householder-QR OLS
+  for AR.
 - statsmodels is used at generation time for the two dataset loaders
   (`get_rdataset`, bundled `sunspots`).
 
