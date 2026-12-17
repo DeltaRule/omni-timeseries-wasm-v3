@@ -129,6 +129,71 @@ pub(crate) fn parse_selection_method(method: &str) -> Result<SelectionMethod, Se
     }
 }
 
+/// Threshold direction of the optional feature-selection score cut
+/// (`feature_selection_series`'s `threshold_mode` argument).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectionThresholdMode {
+    /// `"at_least"` (the default): keep features whose ranking
+    /// criterion is `>= threshold`.
+    AtLeast,
+    /// `"at_most"`: keep features whose ranking criterion is
+    /// `<= threshold`.
+    AtMost,
+}
+
+/// Parse the selection threshold mode (trimmed, case-sensitive).
+pub(crate) fn parse_selection_threshold_mode(
+    mode: &str,
+) -> Result<SelectionThresholdMode, SeriesError> {
+    match mode.trim() {
+        "at_least" => Ok(SelectionThresholdMode::AtLeast),
+        "at_most" => Ok(SelectionThresholdMode::AtMost),
+        other => Err(SeriesError::UnknownSelectionThresholdMode(other.to_owned())),
+    }
+}
+
+/// Discreteness combination of the mutual-information estimator
+/// (`feature_selection_series`'s `mutual_info_mode` argument): the
+/// four cases of scikit-learn's internal `_compute_mi`, with the
+/// continuous sides scaled and jittered exactly as the default path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MutualInfoMode {
+    /// `"continuous"` (the default): continuous features and target
+    /// (Kraskov `_compute_mi_cc`).
+    Continuous,
+    /// `"discrete_features"`: discrete features, continuous target
+    /// (`mutual_info_regression(discrete_features=True)`).
+    DiscreteFeatures,
+    /// `"discrete_target"`: continuous features, discrete target
+    /// (`mutual_info_classif(discrete_features=False)`).
+    DiscreteTarget,
+    /// `"discrete"`: discrete features and target
+    /// (`mutual_info_classif(discrete_features=True)`).
+    Discrete,
+}
+
+impl MutualInfoMode {
+    pub(crate) const fn features_discrete(self) -> bool {
+        matches!(self, Self::DiscreteFeatures | Self::Discrete)
+    }
+
+    pub(crate) const fn target_discrete(self) -> bool {
+        matches!(self, Self::DiscreteTarget | Self::Discrete)
+    }
+}
+
+/// Parse the mutual-information discreteness mode (trimmed,
+/// case-sensitive).
+pub(crate) fn parse_mutual_info_mode(mode: &str) -> Result<MutualInfoMode, SeriesError> {
+    match mode.trim() {
+        "continuous" => Ok(MutualInfoMode::Continuous),
+        "discrete_features" => Ok(MutualInfoMode::DiscreteFeatures),
+        "discrete_target" => Ok(MutualInfoMode::DiscreteTarget),
+        "discrete" => Ok(MutualInfoMode::Discrete),
+        other => Err(SeriesError::UnknownMutualInfoMode(other.to_owned())),
+    }
+}
+
 /// Count-based rolling window kind (`&str` at the boundary).
 ///
 /// These kinds count *observations* in series order (the pandas

@@ -4,7 +4,7 @@
 //! (Pearson/Spearman/F scores and Kraskov mutual information with
 //! its MT19937 jitter replication).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::SeriesError;
 use crate::limits::{
@@ -14,11 +14,11 @@ use crate::limits::{
 use crate::resampling::trailing_window_total_samples;
 use crate::stats::{centred_scaled_values, centred_scaled_with_scale, compute_population_moments};
 use crate::validation::{
-    checked_work, finite_checked, max_value, mean_from_sum, min_value,
+    checked_work, finite_checked, max_value, mean_from_sum, min_value, parse_mutual_info_mode,
     parse_rolling_feature_columns, parse_scaler_method, parse_selection_method,
-    parse_spectral_scaling, parse_spectral_window, validate_series, validate_values,
-    RollingFeatureColumn, ScalerMethod, SelectionMethod, SpectralScaling, SpectralWindow,
-    ALL_ROLLING_FEATURE_COLUMNS,
+    parse_selection_threshold_mode, parse_spectral_scaling, parse_spectral_window, validate_series,
+    validate_values, MutualInfoMode, RollingFeatureColumn, ScalerMethod, SelectionMethod,
+    SelectionThresholdMode, SpectralScaling, SpectralWindow, ALL_ROLLING_FEATURE_COLUMNS,
 };
 
 /// Dominant FFT result computed internally; never exposed as a struct.
@@ -39,11 +39,16 @@ pub(crate) struct DominantFft {
 /// `scores` are the per-feature method scores in feature order
 /// (signed correlations for Pearson/Spearman), and `ranking` lists
 /// feature indices best-first (criterion descending, ties by lower
-/// index). The flat export concatenates `[scores, ranking(as f64)]`.
+/// index). `support` is the optional SelectKBest-style mask (feature
+/// order, `true` = kept) filled only when the caller requested a `k`
+/// or a score threshold; the flat export concatenates
+/// `[scores, ranking(as f64)]` and appends the mask as `0`/`1` when it
+/// is present.
 #[derive(Debug, PartialEq)]
 pub(crate) struct FeatureSelection {
     pub(crate) scores: Vec<f64>,
     pub(crate) ranking: Vec<usize>,
+    pub(crate) support: Option<Vec<bool>>,
 }
 
 /// Checked feature-matrix entry count (`rows * cols`), rejected
@@ -1867,23 +1872,26 @@ impl Mt19937 {
     }
 }
 
-/// Kraskov mutual-information scores exactly as scikit-learn
-/// `mutual_info_regression(n_neighbors=3, random_state=42)` computes
-/// them for dense continuous data: per-column population-std scaling
-/// (`scale(with_mean=False)`), `1e-10` MT19937 jitter in row-major
-/// then target order, Chebyshev joint-space radii to the 3rd nearest
-/// other point, marginal counts strictly inside the radius, and
-/// `MI = psi(n) + psi(3) - mean psi(nx+1) - mean psi(ny+1)` clamped
-/// at 0. For positive-integer arguments `psi(m) = H_{m-1} - gamma`,
-/// and the Euler constant cancels, leaving
-/// `H_{n-1} + 3/2 - mean H_{nx} - mean H_{ny}` (harmonic numbers).
-#[allow(
-    clippy::too_many_lines,
-    reason = "one cohesive Kraskov estimator (scaling and jitter, neighbour counts, digamma identity) reproducing scikit-learn bit-for-bit; splitting it would thread the jittered columns and target through helpers"
-)]
+/// Mutual-information scores in one of the four discreteness
+/// combinations of scikit-learn's `_compute_mi` (see
+/// [`MutualInfoMode`]): the default continuous path is exactly
+/// `mutual_info_regression(n_neighbors=3, random_state=42)` (Kraskov
+/// CC, described on [`kraskov_mi_cc`]), `discrete_features` matches
+/// `mutual_info_regression(discrete_features=True)` (Ross CD), and
+/// the two target-discrete modes match `mutual_info_classif`
+/// (`discrete` is its `mutual_info_score` DD contingency estimator).
+/// Continuous columns/target are population-std scaled
+/// (`scale(with_mean=False)`) and jittered with the `1e-10` MT19937
+/// draws in scikit-learn's order (continuous feature columns in column
+/// order, row-major, then the continuous target); discrete sides are
+/// used as given, exactly as scikit-learn's `discrete_mask` does.
+/// Constant columns and a constant target stay `ZeroVariance`
+/// errors in every mode (the crate-wide contract; scikit-learn
+/// returns 0 or NaN in some discrete cases instead).
 pub(crate) fn mutual_info_scores(
     columns: &[Vec<f64>],
     target: &[f64],
+    mode: MutualInfoMode,
 ) -> Result<Vec<f64>, SeriesError> {
     let rows = target.len();
     #[allow(
@@ -1894,7 +1902,12 @@ pub(crate) fn mutual_info_scores(
         return Err(SeriesError::ZeroVariance);
     }
     // Scale by population std (sklearn `scale(with_mean=False)`),
-    // rejecting constant columns like every other method here.
+    // rejecting constant columns like every other method here. A
+    // discrete side is left exactly as given (scikit-learn's
+    // `discrete_mask` branch), so it is neither scaled nor jittered.
+    let features_discrete = mode.features_discrete();
+    let target_discrete = mode.target_discrete();
+    let numpy_exact = mode != MutualInfoMode::Continuous;
     let mut jittered_columns: Vec<Vec<f64>> = Vec::with_capacity(columns.len());
     let mut amplitudes = Vec::with_capacity(columns.len());
     for column in columns {
@@ -1905,48 +1918,44 @@ pub(crate) fn mutual_info_scores(
         if min_value(column)? == max_value(column)? {
             return Err(SeriesError::ZeroVariance);
         }
-        let std = compute_population_moments(column)?.std;
-        let scaled: Vec<f64> = column
-            .iter()
-            .map(|&value| finite_checked(value / std))
-            .collect::<Result<Vec<f64>, SeriesError>>()?;
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
-        )]
-        let count = rows as f64;
-        let mean_abs = finite_checked(scaled.iter().map(|value| value.abs()).sum::<f64>() / count)?;
-        amplitudes.push(1e-10 * mean_abs.max(1.0));
+        if features_discrete {
+            jittered_columns.push(column.clone());
+            continue;
+        }
+        // scikit-learn scales `X[:, continuous_mask]`, and boolean
+        // column indexing of a C-contiguous matrix yields an
+        // F-contiguous view: every column is unit-stride in memory, so
+        // NumPy reduces each one with its pairwise kernel.
+        let (scaled, amplitude) = scale_for_mutual_info(column, numpy_exact)?;
+        amplitudes.push(amplitude);
         jittered_columns.push(scaled);
     }
-    let target_std = compute_population_moments(target)?.std;
-    let mut jittered_target: Vec<f64> = target
-        .iter()
-        .map(|&value| finite_checked(value / target_std))
-        .collect::<Result<Vec<f64>, SeriesError>>()?;
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
-    )]
-    let target_count = rows as f64;
-    let target_mean_abs = finite_checked(
-        jittered_target.iter().map(|value| value.abs()).sum::<f64>() / target_count,
-    )?;
-    let target_amplitude = 1e-10 * target_mean_abs.max(1.0);
-    // Jitter draws: feature matrix row-major, then the target
+    let (mut jittered_target, target_amplitude) = if target_discrete {
+        (target.to_vec(), 0.0)
+    } else {
+        // The target is always a 1-D array (unit stride).
+        scale_for_mutual_info(target, numpy_exact)?
+    };
+    // Jitter draws: continuous feature columns row-major (discrete
+    // columns consume no draws), then the continuous target
     // (scikit-learn's draw order on its single RandomState).
     let mut rng = Mt19937::new(MI_RANDOM_STATE_SEED);
-    for row in 0..rows {
-        for (column_index, column) in jittered_columns.iter_mut().enumerate() {
-            let noise = rng.next_standard_normal();
-            let entry = *column.get(row).ok_or(SeriesError::ArithmeticOverflow)?
-                + amplitudes[column_index] * noise;
-            *column.get_mut(row).ok_or(SeriesError::ArithmeticOverflow)? = finite_checked(entry)?;
+    if !features_discrete {
+        for row in 0..rows {
+            for (column_index, column) in jittered_columns.iter_mut().enumerate() {
+                let noise = rng.next_standard_normal();
+                let entry = *column.get(row).ok_or(SeriesError::ArithmeticOverflow)?
+                    + amplitudes[column_index] * noise;
+                *column.get_mut(row).ok_or(SeriesError::ArithmeticOverflow)? =
+                    finite_checked(entry)?;
+            }
         }
     }
-    for entry in &mut jittered_target {
-        let noise = rng.next_standard_normal();
-        *entry = finite_checked(*entry + target_amplitude * noise)?;
+    if !target_discrete {
+        for entry in &mut jittered_target {
+            let noise = rng.next_standard_normal();
+            *entry = finite_checked(*entry + target_amplitude * noise)?;
+        }
     }
     // Harmonic numbers H_0..H_{n-1} for the digamma identity above.
     let mut harmonics = Vec::with_capacity(rows);
@@ -1962,59 +1971,389 @@ pub(crate) fn mutual_info_scores(
         harmonics.push(harmonic);
     }
     let mut scores = Vec::with_capacity(columns.len());
-    // Reused per-point scratch: the marginal differences `(dx, dy)`
-    // are computed once, the Chebyshev radius is selected from their
-    // maxima, and the strict-`< radius` counts read the stored pairs
-    // back — identical differences/counts to recomputing them, without
-    // the second subtraction pass over every pair.
+    // Reused per-point scratch for the Kraskov CC path: the marginal
+    // differences `(dx, dy)` are computed once, the Chebyshev radius
+    // is selected from their maxima, and the strict-`< radius` counts
+    // read the stored pairs back — identical differences/counts to
+    // recomputing them, without the second subtraction pass over
+    // every pair.
     let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(rows - 1);
     let mut distances: Vec<f64> = Vec::with_capacity(rows - 1);
     for column in &jittered_columns {
-        let mut feature_harmonic_sum = 0.0_f64;
-        let mut target_harmonic_sum = 0.0_f64;
-        for i in 0..rows {
-            pairs.clear();
-            distances.clear();
-            for j in 0..rows {
-                if j == i {
-                    continue;
-                }
-                let dx = finite_checked(column[j] - column[i])?.abs();
-                let dy = finite_checked(jittered_target[j] - jittered_target[i])?.abs();
-                pairs.push((dx, dy));
-                distances.push(dx.max(dy));
-            }
-            // Radius: distance to the 3rd nearest *other* point
-            // (scikit-learn's `kneighbors` excludes the point itself).
-            let (_, kth, _) = distances.select_nth_unstable_by(MI_N_NEIGHBORS - 1, f64::total_cmp);
-            let radius = *kth;
-            let mut nx = 0_usize;
-            let mut ny = 0_usize;
-            for &(dx, dy) in &pairs {
-                if dx < radius {
-                    nx += 1;
-                }
-                if dy < radius {
-                    ny += 1;
-                }
-            }
-            feature_harmonic_sum += harmonics[nx];
-            target_harmonic_sum += harmonics[ny];
-        }
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
-        )]
-        let count = rows as f64;
-        let last_harmonic = *harmonics
-            .get(rows - 1)
-            .ok_or(SeriesError::ArithmeticOverflow)?;
-        let raw = finite_checked(
-            last_harmonic + 1.5 - feature_harmonic_sum / count - target_harmonic_sum / count,
-        )?;
-        scores.push(if raw > 0.0 { raw } else { 0.0 });
+        let score = match (features_discrete, target_discrete) {
+            (false, false) => kraskov_mi_cc(
+                column,
+                &jittered_target,
+                &harmonics,
+                &mut pairs,
+                &mut distances,
+            )?,
+            (true, false) => discrete_continuous_mi(&jittered_target, column, &harmonics)?,
+            (false, true) => discrete_continuous_mi(column, &jittered_target, &harmonics)?,
+            (true, true) => discrete_mutual_info(column, &jittered_target)?,
+        };
+        scores.push(score);
     }
     Ok(scores)
+}
+
+/// Kraskov CC estimator for one already-scaled/jittered column and
+/// target, exactly as scikit-learn `mutual_info_regression`
+/// (`n_neighbors=3`) computes it: Chebyshev joint-space radii to the
+/// 3rd nearest *other* point, marginal counts strictly inside the
+/// radius, and `MI = psi(n) + psi(3) - mean psi(nx+1) - mean psi(ny+1)`
+/// clamped at 0. For positive-integer arguments
+/// `psi(m) = H_{m-1} - gamma`, and the Euler constant cancels,
+/// leaving `H_{n-1} + 3/2 - mean H_{nx} - mean H_{ny}` (harmonic
+/// numbers `harmonics`).
+fn kraskov_mi_cc(
+    column: &[f64],
+    target: &[f64],
+    harmonics: &[f64],
+    pairs: &mut Vec<(f64, f64)>,
+    distances: &mut Vec<f64>,
+) -> Result<f64, SeriesError> {
+    let rows = column.len();
+    let mut feature_harmonic_sum = 0.0_f64;
+    let mut target_harmonic_sum = 0.0_f64;
+    for i in 0..rows {
+        pairs.clear();
+        distances.clear();
+        for j in 0..rows {
+            if j == i {
+                continue;
+            }
+            let dx = finite_checked(column[j] - column[i])?.abs();
+            let dy = finite_checked(target[j] - target[i])?.abs();
+            pairs.push((dx, dy));
+            distances.push(dx.max(dy));
+        }
+        // Radius: distance to the 3rd nearest *other* point
+        // (scikit-learn's `kneighbors` excludes the point itself).
+        let (_, kth, _) = distances.select_nth_unstable_by(MI_N_NEIGHBORS - 1, f64::total_cmp);
+        let radius = *kth;
+        let mut nx = 0_usize;
+        let mut ny = 0_usize;
+        for &(dx, dy) in pairs.iter() {
+            if dx < radius {
+                nx += 1;
+            }
+            if dy < radius {
+                ny += 1;
+            }
+        }
+        feature_harmonic_sum += harmonics[nx];
+        target_harmonic_sum += harmonics[ny];
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let count = rows as f64;
+    let last_harmonic = *harmonics
+        .get(rows - 1)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let raw = finite_checked(
+        last_harmonic + 1.5 - feature_harmonic_sum / count - target_harmonic_sum / count,
+    )?;
+    Ok(if raw > 0.0 { raw } else { 0.0 })
+}
+
+/// `NumPy`'s pairwise summation for `f64` reductions (8 accumulators,
+/// 128-element blocks, recursive halving). Every reduction this module
+/// replicates is unit-stride: `scale`/`mean` over `X[:, continuous_mask]`
+/// see an F-contiguous view (each column contiguous), and the target is
+/// 1-D, so `NumPy` always selects this kernel.
+fn numpy_pairwise_sum(values: &[f64]) -> f64 {
+    const BLOCK: usize = 128;
+    let n = values.len();
+    if n < 8 {
+        let mut result = 0.0_f64;
+        for &value in values {
+            result += value;
+        }
+        return result;
+    }
+    if n <= BLOCK {
+        let mut accumulators = [0.0_f64; 8];
+        accumulators.copy_from_slice(&values[..8]);
+        let mut index = 8_usize;
+        while index < n - (n % 8) {
+            for (accumulator, &value) in accumulators.iter_mut().zip(&values[index..index + 8]) {
+                *accumulator += value;
+            }
+            index += 8;
+        }
+        let mut halves = [
+            accumulators[0] + accumulators[1],
+            accumulators[2] + accumulators[3],
+            accumulators[4] + accumulators[5],
+            accumulators[6] + accumulators[7],
+        ];
+        halves[0] += halves[1];
+        halves[2] += halves[3];
+        let mut result = halves[0] + halves[2];
+        while index < n {
+            result += values[index];
+            index += 1;
+        }
+        return result;
+    }
+    let mut half = n / 2;
+    half -= half % 8;
+    numpy_pairwise_sum(&values[..half]) + numpy_pairwise_sum(&values[half..])
+}
+
+/// Population standard deviation exactly as `numpy.std` computes it
+/// (pairwise-summed mean and squared deviations), used only by the
+/// discrete MI modes so their neighbour-radius boundaries agree with
+/// scikit-learn.
+pub(crate) fn numpy_standard_deviation(values: &[f64]) -> Result<f64, SeriesError> {
+    if values.is_empty() {
+        return Err(SeriesError::EmptyInput);
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let count = values.len() as f64;
+    let mean = finite_checked(numpy_pairwise_sum(values) / count)?;
+    let squared: Vec<f64> = values
+        .iter()
+        .map(|&value| {
+            let difference = value - mean;
+            difference * difference
+        })
+        .collect();
+    let variance = finite_checked(numpy_pairwise_sum(&squared) / count)?;
+    finite_checked(variance.sqrt())
+}
+
+/// Scale one continuous MI side by its population std and return the
+/// `1e-10 * max(1, mean |scaled|)` jitter amplitude, exactly as
+/// scikit-learn's `scale(with_mean=False)` plus jitter setup. With
+/// `numpy_exact` the std and mean use `NumPy`'s pairwise summation (the
+/// discrete modes); otherwise the crate's shifted/scaled moments and
+/// sequential sum keep the historical continuous path bit-identical.
+fn scale_for_mutual_info(
+    values: &[f64],
+    numpy_exact: bool,
+) -> Result<(Vec<f64>, f64), SeriesError> {
+    let std = if numpy_exact {
+        numpy_standard_deviation(values)?
+    } else {
+        compute_population_moments(values)?.std
+    };
+    let scaled: Vec<f64> = values
+        .iter()
+        .map(|&value| finite_checked(value / std))
+        .collect::<Result<Vec<f64>, SeriesError>>()?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let count = values.len() as f64;
+    let absolute_sum = if numpy_exact {
+        let absolute: Vec<f64> = scaled.iter().map(|value| value.abs()).collect();
+        numpy_pairwise_sum(&absolute)
+    } else {
+        scaled.iter().map(|value| value.abs()).sum::<f64>()
+    };
+    let mean_abs = finite_checked(absolute_sum / count)?;
+    Ok((scaled, 1e-10 * mean_abs.max(1.0)))
+}
+
+/// Sorted distinct labels of one discrete side (exact `f64` equality,
+/// with `-0.0` canonicalised to `0.0` as `numpy.unique` treats them).
+fn sorted_unique_labels(values: &[f64]) -> Vec<f64> {
+    let mut labels: Vec<f64> = values
+        .iter()
+        .map(|&value| canonical_category_value(value))
+        .collect();
+    labels.sort_by(f64::total_cmp);
+    labels.dedup();
+    labels
+}
+
+/// Position of `value` among sorted unique `labels` (the label list was
+/// built from values containing it, so a miss is defensive only).
+fn label_position(labels: &[f64], value: f64) -> Result<usize, SeriesError> {
+    let lookup = canonical_category_value(value);
+    labels
+        .binary_search_by(|candidate| candidate.total_cmp(&lookup))
+        .map_err(|_| SeriesError::ArithmeticOverflow)
+}
+
+/// Ross mutual information between one continuous variable `continuous`
+/// and one discrete variable `discrete` (scikit-learn `_compute_mi_cd`,
+/// `n_neighbors = 3`): for every repeated label, the radius is the
+/// next-lower `f64` from the k-th nearest other continuous value
+/// (`k = min(3, count - 1)`), `m_all` counts continuous points within
+/// that radius (KD-tree query, self included), and
+/// `MI = psi(n) + mean psi(k) - mean psi(label_count) - mean psi(m)`
+/// clamped at 0. Through `psi(m) = H_{m-1} - gamma` the Euler
+/// constant cancels, leaving harmonic numbers. The neighbour-distance
+/// arithmetic mirrors scikit-learn's exactly: its brute-force
+/// `kneighbors` path (used when `k >= count / 2`) computes the
+/// Euclidean distance as `sqrt(-2ab + a^2 + b^2)` from the dot product
+/// and row norms, its KD-tree path uses `sqrt((a-b)^2)`, and
+/// `query_radius` compares squared loop distances against `radius^2`.
+fn discrete_continuous_mi(
+    continuous: &[f64],
+    discrete: &[f64],
+    harmonics: &[f64],
+) -> Result<f64, SeriesError> {
+    let rows = continuous.len();
+    let labels = sorted_unique_labels(discrete);
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); labels.len()];
+    for (row, &value) in discrete.iter().enumerate() {
+        let position = label_position(&labels, value)?;
+        groups[position].push(row);
+    }
+    let mut radius = vec![0.0_f64; rows];
+    let mut label_count = vec![0_usize; rows];
+    let mut k_all = vec![0_usize; rows];
+    for group in &groups {
+        let count = group.len();
+        for &row in group {
+            label_count[row] = count;
+        }
+        if count <= 1 {
+            continue;
+        }
+        let k = MI_N_NEIGHBORS.min(count - 1);
+        // scikit-learn's `algorithm="auto"` picks brute force when
+        // `n_neighbors >= n_samples // 2`, so the k-th distance there
+        // comes from the pairwise dot-product formula; larger groups
+        // use the KD-tree's squared-difference loop.
+        let brute = k >= count / 2;
+        for &row in group {
+            let mut differences: Vec<f64> = Vec::with_capacity(count - 1);
+            for &other in group {
+                if other == row {
+                    continue;
+                }
+                let distance = if brute {
+                    // Euclidean from the dot product and row norms,
+                    // in scikit-learn's `-2xy + x^2 + y^2` order. The
+                    // sum can round to a tiny negative value for points
+                    // that are equal to within one ulp; scikit-learn's
+                    // `sqrt` of that would be NaN, but its distance
+                    // matrices never surface a negative squared norm,
+                    // so clamp at zero (the exact distance is 0).
+                    let (a, b) = (continuous[row], continuous[other]);
+                    let squared = finite_checked(-2.0 * a * b + a * a + b * b)?;
+                    if squared > 0.0 {
+                        squared.sqrt()
+                    } else {
+                        0.0
+                    }
+                } else {
+                    let difference = finite_checked(continuous[other] - continuous[row])?;
+                    finite_checked(difference * difference)?.sqrt()
+                };
+                differences.push(distance);
+            }
+            // `differences.len() == count - 1 >= k`, so index `k - 1`
+            // selects the k-th nearest other point.
+            let (_, kth, _) = differences.select_nth_unstable_by(k - 1, f64::total_cmp);
+            radius[row] = if *kth > 0.0 { kth.next_down() } else { *kth };
+            k_all[row] = k;
+        }
+    }
+    // scikit-learn ignores points with a unique label (no neighbour
+    // evidence); a column with no repeated label leaves nothing to
+    // estimate and is an explicit error here instead of its NaN.
+    let masked: Vec<usize> = (0..rows).filter(|&row| label_count[row] > 1).collect();
+    if masked.is_empty() {
+        return Err(SeriesError::NoRepeatedLabel {
+            rows,
+            distinct_labels: labels.len(),
+        });
+    }
+    let mut k_sum = 0.0_f64;
+    let mut label_sum = 0.0_f64;
+    let mut m_sum = 0.0_f64;
+    for &row in &masked {
+        let squared_radius = finite_checked(radius[row] * radius[row])?;
+        let mut m = 0_usize;
+        for &other in &masked {
+            let difference = finite_checked(continuous[other] - continuous[row])?;
+            if finite_checked(difference * difference)? <= squared_radius {
+                m += 1;
+            }
+        }
+        k_sum += harmonics[k_all[row] - 1];
+        label_sum += harmonics[label_count[row] - 1];
+        m_sum += harmonics[m - 1];
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let count = masked.len() as f64;
+    let last_harmonic = *harmonics
+        .get(masked.len() - 1)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let raw = finite_checked(last_harmonic + k_sum / count - label_sum / count - m_sum / count)?;
+    Ok(if raw > 0.0 { raw } else { 0.0 })
+}
+
+/// Mutual information between two discrete variables, exactly
+/// scikit-learn `mutual_info_score` on the contingency table: unique
+/// labels sorted ascending (row-major nonzero cells), natural-log
+/// terms `p_ij (log n_ij - log N) + p_ij (-log(n_i n_j) + 2 log N)`
+/// summed in that order, per-cell terms below machine epsilon zeroed,
+/// and the total clipped at 0.
+fn discrete_mutual_info(x: &[f64], y: &[f64]) -> Result<f64, SeriesError> {
+    let x_labels = sorted_unique_labels(x);
+    let y_labels = sorted_unique_labels(y);
+    let mut x_counts = vec![0_usize; x_labels.len()];
+    let mut y_counts = vec![0_usize; y_labels.len()];
+    let mut table: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for (&x_value, &y_value) in x.iter().zip(y) {
+        let x_index = label_position(&x_labels, x_value)?;
+        let y_index = label_position(&y_labels, y_value)?;
+        x_counts[x_index] += 1;
+        y_counts[y_index] += 1;
+        *table.entry((x_index, y_index)).or_insert(0) += 1;
+    }
+    if x_labels.len() == 1 || y_labels.len() == 1 {
+        return Ok(0.0);
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let total = x.len() as f64;
+    let log_total = total.ln();
+    let mut sum = 0.0_f64;
+    for (&(x_index, y_index), &count) in &table {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "contingency counts are at most the row count, far below 2^53"
+        )]
+        let cell = count as f64;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "contingency counts are at most the row count, far below 2^53"
+        )]
+        let row_total = x_counts[x_index] as f64;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "contingency counts are at most the row count, far below 2^53"
+        )]
+        let column_total = y_counts[y_index] as f64;
+        let probability = cell / total;
+        let mut term = probability * (cell.ln() - log_total);
+        term += probability * (-(row_total * column_total).ln() + log_total + log_total);
+        if term.abs() < f64::EPSILON {
+            term = 0.0;
+        }
+        sum += term;
+    }
+    let clipped = if sum > 0.0 { sum } else { 0.0 };
+    finite_checked(clipped)
 }
 
 /// Univariate feature selection over a flat row-major feature matrix
@@ -2041,6 +2380,88 @@ pub(crate) fn compute_feature_selection(
         n_features,
         method,
         "feature_selection_series (mutual_info)",
+        &FeatureSelectionOptions::default(),
+    )
+}
+
+/// Explicit options of the extended `feature_selection_series` call:
+/// an optional SelectKBest-style `k`, an optional score threshold
+/// (inclusive, direction per [`SelectionThresholdMode`]), and the
+/// mutual-information discreteness mode. Defaults reproduce the
+/// historical export exactly (no support mask, continuous Kraskov MI).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FeatureSelectionOptions {
+    pub(crate) k: Option<u32>,
+    pub(crate) threshold: Option<f64>,
+    pub(crate) threshold_mode: SelectionThresholdMode,
+    pub(crate) mutual_info_mode: MutualInfoMode,
+}
+
+impl Default for FeatureSelectionOptions {
+    fn default() -> Self {
+        Self {
+            k: None,
+            threshold: None,
+            threshold_mode: SelectionThresholdMode::AtLeast,
+            mutual_info_mode: MutualInfoMode::Continuous,
+        }
+    }
+}
+
+/// The extended `feature_selection_series` computation: the same scores
+/// and full ranking as [`compute_feature_selection`], plus the optional
+/// support mask. `threshold_mode` defaults to `"at_least"` and
+/// `mutual_info_mode` to `"continuous"` when omitted; the modes are
+/// parsed before any matrix work, and a non-finite threshold is an
+/// `InvalidSelectionThreshold` error. `k` is clamped by the ranking
+/// length (`k > n_features` keeps everything, `k = 0` keeps nothing),
+/// and threshold filtering happens before the `k` prefix, so the mask is
+/// always `ranking` filtered by the threshold and truncated to `k` —
+/// never a truncation inconsistent with the ranking.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the flat boundary's explicit optional selection options (k/threshold/modes) over the existing matrix/target/method; grouping them into a struct would only hide the same fields"
+)]
+pub(crate) fn compute_feature_selection_options(
+    features: &[f64],
+    target: &[f64],
+    n_features: u32,
+    method: &str,
+    k: Option<u32>,
+    threshold: Option<f64>,
+    threshold_mode: Option<&str>,
+    mutual_info_mode: Option<&str>,
+) -> Result<FeatureSelection, SeriesError> {
+    let threshold_mode = match threshold_mode {
+        Some(mode) => parse_selection_threshold_mode(mode)?,
+        None => SelectionThresholdMode::AtLeast,
+    };
+    let mutual_info_mode = match mutual_info_mode {
+        Some(mode) => parse_mutual_info_mode(mode)?,
+        None => MutualInfoMode::Continuous,
+    };
+    // Defaults take the historical path unchanged (and keep it the
+    // single production caller of the base entry point).
+    if k.is_none()
+        && threshold.is_none()
+        && threshold_mode == SelectionThresholdMode::AtLeast
+        && mutual_info_mode == MutualInfoMode::Continuous
+    {
+        return compute_feature_selection(features, target, n_features, method);
+    }
+    let options = FeatureSelectionOptions {
+        k,
+        threshold,
+        threshold_mode,
+        mutual_info_mode,
+    };
+    compute_feature_selection_for(
+        features,
+        target,
+        n_features,
+        method,
+        "feature_selection_series (mutual_info)",
+        &options,
     )
 }
 
@@ -2048,12 +2469,17 @@ pub(crate) fn compute_feature_selection(
 /// into a mutual-info `TooMuchWork` error, so a caller delegating
 /// to the same scoring under its own export name (the multi-series
 /// selection below) names itself in that error.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive selection pipeline: shape checks, scoring dispatch, ranking and optional support mask; splitting it would scatter the shared validation"
+)]
 fn compute_feature_selection_for(
     features: &[f64],
     target: &[f64],
     n_features: u32,
     method: &str,
     mutual_info_operation: &'static str,
+    options: &FeatureSelectionOptions,
 ) -> Result<FeatureSelection, SeriesError> {
     if n_features == 0 {
         return Err(SeriesError::InvalidFeatureShape {
@@ -2077,6 +2503,11 @@ fn compute_feature_selection_for(
     validate_values(features)?;
     validate_values(target)?;
     let method = parse_selection_method(method)?;
+    if let Some(threshold) = options.threshold {
+        if !threshold.is_finite() {
+            return Err(SeriesError::InvalidSelectionThreshold { threshold });
+        }
+    }
     let required = if method == SelectionMethod::MutualInfo {
         MI_N_NEIGHBORS + 1
     } else {
@@ -2139,7 +2570,9 @@ fn compute_feature_selection_for(
             }
             f_scores
         }
-        SelectionMethod::MutualInfo => mutual_info_scores(&columns, target)?,
+        SelectionMethod::MutualInfo => {
+            mutual_info_scores(&columns, target, options.mutual_info_mode)?
+        }
     };
     let criterion: Vec<f64> = match method {
         SelectionMethod::Pearson | SelectionMethod::Spearman => {
@@ -2153,7 +2586,39 @@ fn compute_feature_selection_for(
             .total_cmp(&criterion[a])
             .then_with(|| a.cmp(&b))
     });
-    Ok(FeatureSelection { scores, ranking })
+    let support = if options.k.is_some() || options.threshold.is_some() {
+        let mut support = vec![false; ncols];
+        let mut remaining = match options.k {
+            Some(k) => Some(usize::try_from(k).map_err(|_| SeriesError::ArithmeticOverflow)?),
+            None => None,
+        };
+        for &index in &ranking {
+            if let Some(threshold) = options.threshold {
+                let keep = match options.threshold_mode {
+                    SelectionThresholdMode::AtLeast => criterion[index] >= threshold,
+                    SelectionThresholdMode::AtMost => criterion[index] <= threshold,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if let Some(remaining) = remaining.as_mut() {
+                if *remaining == 0 {
+                    break;
+                }
+                *remaining -= 1;
+            }
+            support[index] = true;
+        }
+        Some(support)
+    } else {
+        None
+    };
+    Ok(FeatureSelection {
+        scores,
+        ranking,
+        support,
+    })
 }
 
 /// Multi-entry feature-selection result computed internally; never
@@ -2237,6 +2702,7 @@ pub(crate) fn compute_multi_feature_selection(
         n_candidates,
         method,
         "multi_series_feature_selection_series (mutual_info)",
+        &FeatureSelectionOptions::default(),
     )?;
     let ranking = selection
         .ranking
