@@ -1002,16 +1002,23 @@ export const SHOWCASE: ShowcaseEntry[] = [
         minPeriods,
         columns,
       );
-      const columnCount = columns.split(",").filter((column) => column.trim() !== "").length;
-      const width = Math.max(1, columnCount);
-      const means: number[] = [];
+      const selected = columns
+        .split(",")
+        .map((column) => column.trim())
+        .filter((column) => column !== "");
+      const width = Math.max(1, selected.length);
+      // The chart plots the first column of every row, so name the series
+      // after that column instead of always claiming it is the mean (the
+      // default column order starts with median).
+      const charted = selected[0] ?? "value";
+      const firstColumn: number[] = [];
       for (let index = 0; index + width <= rows.length; index += width) {
-        means.push(rows[index] as number);
+        firstColumn.push(rows[index] as number);
       }
-      const anchors = countWindowAnchors(ctx, kind, means.length, window, minPeriods);
+      const anchors = countWindowAnchors(ctx, kind, firstColumn.length, window, minPeriods);
       return {
-        summary: `${means.length} ${kind} feature rows × ${width} selected column(s) (${columns})`,
-        series: [series(`${kind} selected mean`, means, [...anchors])],
+        summary: `${firstColumn.length} ${kind} feature rows × ${width} selected column(s) (${columns}); charting "${charted}"`,
+        series: [series(`${kind} selected ${charted}`, firstColumn, [...anchors])],
       };
     },
   },
@@ -1231,7 +1238,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       booleanInput("biasCorrected", "Bias corrected (SciPy bias=False)", false),
     ],
     run: (ctx) => {
-      const ddof = numberParam(ctx, "ddof");
+      const ddof = integerParam(ctx, "ddof", 0);
       const biasCorrected = booleanParam(ctx, "biasCorrected");
       return {
         summary: `Moments over the cleaned series (ddof=${ddof}, bias corrected=${biasCorrected}).`,
@@ -1397,7 +1404,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
           ctx.values,
           textParam(ctx, "regression"),
           textParam(ctx, "nlagsMode"),
-          numberParam(ctx, "nlags"),
+          integerParam(ctx, "nlags", 0),
         ),
       ];
       return {
@@ -1483,9 +1490,6 @@ export const SHOWCASE: ShowcaseEntry[] = [
         );
       }
       const maxLag = Math.min(integerParam(ctx, "maxLag", 1), ctx.values.length - 1);
-      if (maxLag < 1) {
-        throw new Error(`lag features need max_lag >= 1 (got ${maxLag})`);
-      }
       const matrix = [...ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag)];
       const rows = ctx.values.length - maxLag;
       // Show only rows/lags that exist: at small n the matrix can
@@ -1972,7 +1976,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     ],
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const requestedOrder = numberParam(ctx, "maxOrder");
+      const requestedOrder = integerParam(ctx, "maxOrder", 0);
       let fittedOrder: number | null = null;
       const flat = callForecastWithZeroActualShift(
         (vals) => {
@@ -2136,10 +2140,10 @@ export const SHOWCASE: ShowcaseEntry[] = [
         (vals) => ctx.wasm.ar_forecast_options_series(
           slice.trainTimestamps,
           vals,
-          numberParam(ctx, "order"),
+          integerParam(ctx, "order", 0),
           slice.horizon,
           textParam(ctx, "criterion"),
-          numberParam(ctx, "maxOrder"),
+          integerParam(ctx, "maxOrder", 1),
           ...preprocessingArgs(ctx),
           periodArgs(ctx),
         ),
@@ -2178,16 +2182,16 @@ export const SHOWCASE: ShowcaseEntry[] = [
         (vals) => ctx.wasm.arima_forecast_series(
           slice.trainTimestamps,
           vals,
-          numberParam(ctx, "p"),
-          numberParam(ctx, "d"),
-          numberParam(ctx, "q"),
-          numberParam(ctx, "bigP"),
-          numberParam(ctx, "bigD"),
-          numberParam(ctx, "bigQ"),
+          integerParam(ctx, "p", 0),
+          integerParam(ctx, "d", 0),
+          integerParam(ctx, "q", 0),
+          integerParam(ctx, "bigP", 0),
+          integerParam(ctx, "bigD", 0),
+          integerParam(ctx, "bigQ", 0),
           period,
           slice.horizon,
           textParam(ctx, "criterion"),
-          numberParam(ctx, "maxOrder"),
+          integerParam(ctx, "maxOrder", 0),
           new Float64Array(0),
           new Float64Array(0),
           0,
@@ -2226,7 +2230,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       const exog = Float64Array.from({ length: n }, (_, i) => Math.sin(i / 5));
       const futureExog = Float64Array.from({ length: slice.horizon }, (_, i) => Math.sin((n + i) / 5));
       const flat = callForecastWithZeroActualShift(
-        (vals) => ctx.wasm.ar_exog_forecast_series(slice.trainTimestamps, vals, numberParam(ctx, "order"), slice.horizon, exog, 1, futureExog, numberParam(ctx, "alpha")),
+        (vals) => ctx.wasm.ar_exog_forecast_series(slice.trainTimestamps, vals, integerParam(ctx, "order", 1), slice.horizon, exog, 1, futureExog, numberParam(ctx, "alpha")),
         slice.trainValues,
         slice.horizon,
       );
@@ -2246,7 +2250,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     run: (ctx) => {
       const slice = forecastSlice(ctx);
       const flat = callForecastWithZeroActualShift(
-        (vals) => ctx.wasm.ar_direct_forecast_series(slice.trainTimestamps, vals, numberParam(ctx, "order"), slice.horizon, new Float64Array(0), 0, new Float64Array(0), numberParam(ctx, "alpha")),
+        (vals) => ctx.wasm.ar_direct_forecast_series(slice.trainTimestamps, vals, integerParam(ctx, "order", 1), slice.horizon, new Float64Array(0), 0, new Float64Array(0), numberParam(ctx, "alpha")),
         slice.trainValues,
         slice.horizon,
       );
@@ -2269,8 +2273,8 @@ export const SHOWCASE: ShowcaseEntry[] = [
       const out = ctx.wasm.residual_diagnostics_series(
         ctx.timestamps.slice(1),
         residuals,
-        numberParam(ctx, "maxLag"),
-        numberParam(ctx, "modelDf"),
+        integerParam(ctx, "maxLag", 1),
+        integerParam(ctx, "modelDf", 0),
       );
       const q = out[out.length - 3];
       const pValue = out[out.length - 2];
@@ -2504,7 +2508,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       numberInput("sampleCount", "Slice length", 60, { min: 1 }),
     ],
     run: (ctx) => {
-      const count = Math.min(ctx.values.length, numberParam(ctx, "sampleCount"));
+      const count = Math.min(ctx.values.length, integerParam(ctx, "sampleCount", 1));
       const direction = textParam(ctx, "direction");
       const reversedTs = BigInt64Array.from([...ctx.timestamps.slice(0, count)].reverse());
       const reversedValues = Float64Array.from([...ctx.values.slice(0, count)].reverse());
@@ -2539,7 +2543,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       numberInput("sampleCount", "Slice length", 60, { min: 1 }),
     ],
     run: (ctx) => {
-      const count = Math.min(ctx.values.length, numberParam(ctx, "sampleCount"));
+      const count = Math.min(ctx.values.length, integerParam(ctx, "sampleCount", 1));
       const policy = textParam(ctx, "policy");
       const ts = ctx.timestamps.slice(0, count);
       const vals = ctx.values.slice(0, count);

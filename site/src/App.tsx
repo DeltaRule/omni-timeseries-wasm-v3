@@ -992,8 +992,17 @@ export default function App() {
     );
   }, [wasm, activeClean, multiMethod, includeCalendarSines, bundle]);
 
+  // The base context is expensive to build (period estimation runs WASM
+  // FFTs and the median gap sorts every timestamp), so memoise it on the
+  // loaded series only: editing an input re-runs just the affected
+  // function through the runner cache below instead of rebuilding it.
+  const showcaseContext = useMemo(
+    () => (wasm && activeClean ? makeShowcaseContext(wasm, activeClean) : null),
+    [wasm, activeClean],
+  );
+
   const showcaseResults = useMemo(() => {
-    if (!wasm || !activeClean) {
+    if (!showcaseContext || !activeClean) {
       return [];
     }
     showcaseRunCacheRef.current ??= new WeakMap();
@@ -1002,12 +1011,8 @@ export default function App() {
       cache = new Map();
       showcaseRunCacheRef.current.set(activeClean, cache);
     }
-    return runShowcase(
-      makeShowcaseContext(wasm, activeClean),
-      showcaseParamOverrides,
-      cache,
-    );
-  }, [wasm, activeClean, showcaseParamOverrides]);
+    return runShowcase(showcaseContext, showcaseParamOverrides, cache);
+  }, [showcaseContext, activeClean, showcaseParamOverrides]);
 
   const showcaseTotalMs = showcaseResults.reduce(
     (total, result) => total + result.durationMs,

@@ -944,6 +944,21 @@ describe("showcase inputs and timing", () => {
       ["scale_matrix_series", { maxLag: 2.5 }],
       ["feature_selection_series", { maxLag: 2.5 }],
       ["autocorrelation_series", { maxLag: 2.5 }],
+      ["descriptive_stats_series", { ddof: 0.5 }],
+      // u32 order/lag/count inputs at the boundary: a fraction would be
+      // silently truncated (or a negative value wrapped) by WASM.
+      ["arima_forecast_series", { p: 1.5 }],
+      ["arima_forecast_series", { maxOrder: 1.5 }],
+      ["ar_forecast_series", { maxOrder: 1.5 }],
+      ["ar_forecast_options_series", { order: 1.5 }],
+      ["ar_forecast_options_series", { maxOrder: 1.5 }],
+      ["ar_exog_forecast_series", { order: 1.5 }],
+      ["ar_direct_forecast_series", { order: 1.5 }],
+      ["kpss_test_series", { nlags: 1.5 }],
+      ["residual_diagnostics_series", { maxLag: 1.5 }],
+      ["residual_diagnostics_series", { modelDf: 1.5 }],
+      ["sort_series", { sampleCount: 1.5 }],
+      ["deduplicate_series", { sampleCount: 1.5 }],
     ];
     for (const [name, overrides] of cases) {
       const results = runShowcase(
@@ -954,6 +969,23 @@ describe("showcase inputs and timing", () => {
       expect(result?.status, name).toBe("error");
       expect(result?.summary, name).toContain("must be an integer");
     }
+  });
+
+  it("names the charted count-window selected column from the column list", () => {
+    const clean = sampleClean(30);
+    const run = (columns: string) =>
+      runShowcase(
+        makeShowcaseContext(permissiveStub(30), clean),
+        { rolling_features_window_selected_series: { columns } },
+      ).find((result) => result.name === "rolling_features_window_selected_series");
+    // The default column order starts with median, so a hard-coded
+    // "mean" legend mislabelled the plotted values.
+    const medianFirst = run("median,mean");
+    expect(medianFirst?.status).toBe("ok");
+    expect(medianFirst?.series?.[0]?.name).toContain("selected median");
+    expect(medianFirst?.summary).toContain('charting "median"');
+    const slopeFirst = run("slope,median");
+    expect(slopeFirst?.series?.[0]?.name).toContain("selected slope");
   });
 
   it("keeps every parameterised entry's default at its pre-input value", () => {
