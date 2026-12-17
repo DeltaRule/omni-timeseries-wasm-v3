@@ -1922,14 +1922,18 @@ pub(crate) fn mutual_info_scores(
             jittered_columns.push(column.clone());
             continue;
         }
-        let (scaled, amplitude) = scale_for_mutual_info(column, numpy_exact)?;
+        // A single continuous column reduces at unit stride (pairwise);
+        // a multi-column continuous mask reduces axis 0 with a stride
+        // (sequential), matching NumPy.
+        let (scaled, amplitude) = scale_for_mutual_info(column, numpy_exact, columns.len() == 1)?;
         amplitudes.push(amplitude);
         jittered_columns.push(scaled);
     }
     let (mut jittered_target, target_amplitude) = if target_discrete {
         (target.to_vec(), 0.0)
     } else {
-        scale_for_mutual_info(target, numpy_exact)?
+        // The target is always a 1-D array (unit stride).
+        scale_for_mutual_info(target, numpy_exact, true)?
     };
     // Jitter draws: continuous feature columns row-major (discrete
     // columns consume no draws), then the continuous target
@@ -2054,10 +2058,24 @@ fn kraskov_mi_cc(
     Ok(if raw > 0.0 { raw } else { 0.0 })
 }
 
+/// NumPy's `f64` reduction order for one axis-0 reduction: pairwise
+/// summation (8 accumulators, 128-element blocks, recursive halving)
+/// when the reduced axis is contiguous, and plain sequential
+/// accumulation otherwise. NumPy's pairwise kernel is only selected at
+/// unit stride, so a 1-D array or a single-column matrix reduces
+/// pairwise, while the axis-0 reduction of a multi-column matrix walks
+/// each column with a stride and accumulates in order.
+pub(crate) fn numpy_reduction_sum(values: &[f64], contiguous: bool) -> f64 {
+    if contiguous {
+        numpy_pairwise_sum(values)
+    } else {
+        values.iter().sum()
+    }
+}
+
 /// NumPy's pairwise summation for `f64` reductions (8 accumulators,
-/// 128-element blocks, recursive halving). `numpy.std`/`numpy.mean` use
-/// it, so the discrete mutual-information modes scale their continuous
-/// sides with the same rounding as scikit-learn's `scale`.
+/// 128-element blocks, recursive halving), used by
+/// [`numpy_reduction_sum`] for contiguous reductions.
 fn numpy_pairwise_sum(values: &[f64]) -> f64 {
     const BLOCK: usize = 128;
     let n = values.len();
@@ -2099,10 +2117,13 @@ fn numpy_pairwise_sum(values: &[f64]) -> f64 {
 }
 
 /// Population standard deviation exactly as `numpy.std` computes it
-/// (pairwise-summed mean and squared deviations), used only by the
-/// discrete MI modes so their neighbour-radius boundaries agree with
-/// scikit-learn.
-fn numpy_standard_deviation(values: &[f64]) -> Result<f64, SeriesError> {
+/// (mean and squared deviations reduced in NumPy's order, see
+/// [`numpy_reduction_sum`]), used only by the discrete MI modes so
+/// their neighbour-radius boundaries agree with scikit-learn.
+pub(crate) fn numpy_standard_deviation(
+    values: &[f64],
+    contiguous: bool,
+) -> Result<f64, SeriesError> {
     if values.is_empty() {
         return Err(SeriesError::EmptyInput);
     }
@@ -2111,7 +2132,7 @@ fn numpy_standard_deviation(values: &[f64]) -> Result<f64, SeriesError> {
         reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
     )]
     let count = values.len() as f64;
-    let mean = finite_checked(numpy_pairwise_sum(values) / count)?;
+    let mean = finite_checked(numpy_reduction_sum(values, contiguous) / count)?;
     let squared: Vec<f64> = values
         .iter()
         .map(|&value| {
@@ -2119,22 +2140,27 @@ fn numpy_standard_deviation(values: &[f64]) -> Result<f64, SeriesError> {
             difference * difference
         })
         .collect();
-    let variance = finite_checked(numpy_pairwise_sum(&squared) / count)?;
+    let variance = finite_checked(numpy_reduction_sum(&squared, contiguous) / count)?;
     finite_checked(variance.sqrt())
 }
 
 /// Scale one continuous MI side by its population std and return the
 /// `1e-10 * max(1, mean |scaled|)` jitter amplitude, exactly as
 /// scikit-learn's `scale(with_mean=False)` plus jitter setup. With
-/// `numpy_exact` the std and mean use NumPy's pairwise summation (the
-/// discrete modes); otherwise the crate's shifted/scaled moments and
-/// sequential sum keep the historical continuous path bit-identical.
+/// `numpy_exact` the std and mean use NumPy's reduction order (the
+/// discrete modes): `contiguous` says whether the reduced axis is
+/// unit-stride (a 1-D target, or a single continuous feature column) or
+/// strided (the axis-0 reduction of a multi-column continuous mask),
+/// which selects pairwise versus sequential accumulation. Otherwise the
+/// crate's shifted/scaled moments and sequential sum keep the
+/// historical continuous path bit-identical.
 fn scale_for_mutual_info(
     values: &[f64],
     numpy_exact: bool,
+    contiguous: bool,
 ) -> Result<(Vec<f64>, f64), SeriesError> {
     let std = if numpy_exact {
-        numpy_standard_deviation(values)?
+        numpy_standard_deviation(values, contiguous)?
     } else {
         compute_population_moments(values)?.std
     };
@@ -2149,7 +2175,7 @@ fn scale_for_mutual_info(
     let count = values.len() as f64;
     let absolute_sum = if numpy_exact {
         let absolute: Vec<f64> = scaled.iter().map(|value| value.abs()).collect();
-        numpy_pairwise_sum(&absolute)
+        numpy_reduction_sum(&absolute, contiguous)
     } else {
         scaled.iter().map(|value| value.abs()).sum::<f64>()
     };
@@ -2229,9 +2255,19 @@ fn discrete_continuous_mi(
                 }
                 let distance = if brute {
                     // Euclidean from the dot product and row norms,
-                    // in scikit-learn's `-2xy + x^2 + y^2` order.
+                    // in scikit-learn's `-2xy + x^2 + y^2` order. The
+                    // sum can round to a tiny negative value for points
+                    // that are equal to within one ulp; scikit-learn's
+                    // `sqrt` of that would be NaN, but its distance
+                    // matrices never surface a negative squared norm,
+                    // so clamp at zero (the exact distance is 0).
                     let (a, b) = (continuous[row], continuous[other]);
-                    finite_checked(-2.0 * a * b + a * a + b * b)?.sqrt()
+                    let squared = finite_checked(-2.0 * a * b + a * a + b * b)?;
+                    if squared > 0.0 {
+                        squared.sqrt()
+                    } else {
+                        0.0
+                    }
                 } else {
                     let difference = finite_checked(continuous[other] - continuous[row])?;
                     finite_checked(difference * difference)?.sqrt()

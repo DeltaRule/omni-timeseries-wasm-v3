@@ -4963,6 +4963,63 @@ fn feature_selection_discrete_mutual_info_tiny_inputs_and_unique_labels() {
 }
 
 #[test]
+fn feature_selection_discrete_mutual_info_clamps_near_equal_brute_distances() {
+    // Two points one ulp apart inside a repeated-label group make the
+    // brute-force Euclidean distance `-2xy + x^2 + y^2` round to a tiny
+    // negative value. Clamping at zero (as scikit-learn's
+    // `euclidean_distances` does) keeps the Ross radius finite instead
+    // of NaN; expected is mutual_info_regression(X, y,
+    // discrete_features=True, random_state=42).
+    let selection = compute_feature_selection_options(
+        &[0.0, 0.0, 1.0, 1.0],
+        &[1.0, 1.000_000_000_158_743_5, 3.0, 4.0],
+        1,
+        "mutual_info",
+        None,
+        None,
+        None,
+        Some("discrete_features"),
+    )
+    .unwrap();
+    assert_close_slice(
+        &selection.scores,
+        &[0.333_333_333_333_333_15],
+        1e-12,
+        "near-equal brute-force distance",
+    );
+}
+
+#[test]
+fn numpy_reduction_order_matches_numpy_contiguous_and_strided() {
+    // 137 deterministic values. NumPy reduces a 1-D array (unit
+    // stride) with pairwise summation, but an axis-0 reduction of a
+    // multi-column matrix walks each column with a stride and
+    // accumulates sequentially; the two orders round differently.
+    // Expected values are numpy 2.5.5:
+    //   np.std(v) == 245.4505459373019
+    //   np.std(np.column_stack([v, v, v]), axis=0)[0]
+    //             == 245.45054593730188
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "loop index below 101 is exact in f64"
+    )]
+    let values: Vec<f64> = (0..137)
+        .map(|i| {
+            let scaled = (i * 37 % 101) as f64 / 7.0 - 3.0;
+            scaled * 10.0_f64.powi(i % 5 - 2)
+        })
+        .collect();
+    assert_eq!(
+        numpy_standard_deviation(&values, true).unwrap(),
+        245.4505459373019
+    );
+    assert_eq!(
+        numpy_standard_deviation(&values, false).unwrap(),
+        245.45054593730188
+    );
+}
+
+#[test]
 fn feature_selection_export_appends_support_mask() {
     // Two perfectly correlated columns: scores [1, 1], ranking [0, 1]
     // (exact tie to the lower index), and k = 1 keeps only feature 0.
