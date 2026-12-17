@@ -370,10 +370,139 @@ export function runFeatureSelection(wasm, timestamps, values, method) {
 }
 
 /**
+ * Page-side re-fit of the one-step-ahead SES fitted (smoothed-level)
+ * path under the WASM export's recursion (`src/forecast.rs`
+ * `ses_core`/`ses_sse`): the level before the first observation is
+ * `y_0`, the fitted value at `t` is the level before `t`, and the level
+ * then moves `alpha` of the way to `y_t`; SSE is over `t = 1..n-1`.
+ *
+ * The flat WASM layout returns only `[forecasts, mae, rmse, mape]`:
+ * there is no fitted-values or parameter slot, so this helper grids +
+ * golden-sections the same 1-D SSE objective to reconstruct the path.
+ * It is **not** the WASM model's parameter (WASM optimises alpha with
+ * Nelder-Mead in logit space and can stop at a different value), so the
+ * page must label the overlay as a page-side re-fit, never as the
+ * model's smoothed path. Returns the fitted values (`fitted[t]` for
+ * every `t`, including `t = 0`), the reconstructed `alpha`, and the
+ * final `level`.
+ *
+ * This exists because a multi-step SES forecast is constant by
+ * definition: drawn alone it reads as a broken straight line, when in
+ * fact the varying part of the model is this one-step path. Plotting
+ * the two together (and labelling the flat segment as the level) is the
+ * fix, not altering SES mathematics.
+ */
+export function sesOneStepFitted(values) {
+  const data = Array.from(values);
+  const n = data.length;
+  if (n < 2) {
+    throw new Error(`SES fitted path needs at least 2 samples (got ${n})`);
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (!Number.isFinite(data[i])) {
+      throw new Error(`non-finite value at index ${i} cannot be SES-fitted`);
+    }
+  }
+  let overflowIndex = -1;
+  const sseAt = (alpha) => {
+    let level = data[0];
+    let total = 0;
+    for (let t = 0; t < n; t += 1) {
+      if (t > 0) {
+        const error = data[t] - level;
+        total += error * error;
+        if (!Number.isFinite(total)) {
+          // Overflow only invalidates this alpha: the search keeps
+          // looking for a finite-SSE one instead of aborting on the
+          // first oversized candidate. The first offending index is
+          // kept for the error raised when every alpha overflows.
+          if (overflowIndex < 0) overflowIndex = t;
+          return Number.POSITIVE_INFINITY;
+        }
+      }
+      level += alpha * (data[t] - level);
+    }
+    return total;
+  };
+  // Coarse grid over [0, 1] (first minimum wins ties: a constant
+  // series has SSE 0 at every alpha and any alpha fits it), then a
+  // golden-section refinement inside the winning grid cell.
+  let bestAlpha = 0;
+  let bestSse = Number.POSITIVE_INFINITY;
+  for (let k = 0; k <= 100; k += 1) {
+    const alpha = k / 100;
+    const sse = sseAt(alpha);
+    if (sse < bestSse) {
+      bestSse = sse;
+      bestAlpha = alpha;
+    }
+  }
+  if (!Number.isFinite(bestSse)) {
+    throw new Error(
+      `SES fitted path overflowed: squared error is not finite at index ${overflowIndex}`,
+    );
+  }
+  let lo = Math.max(0, bestAlpha - 0.01);
+  let hi = Math.min(1, bestAlpha + 0.01);
+  const invPhi = (Math.sqrt(5) - 1) / 2;
+  let c = hi - invPhi * (hi - lo);
+  let d = lo + invPhi * (hi - lo);
+  let fc = sseAt(c);
+  let fd = sseAt(d);
+  for (let iter = 0; iter < 60 && hi > lo; iter += 1) {
+    if (fc < fd) {
+      hi = d;
+      d = c;
+      fd = fc;
+      c = hi - invPhi * (hi - lo);
+      fc = sseAt(c);
+    } else {
+      lo = c;
+      c = d;
+      fc = fd;
+      d = lo + invPhi * (hi - lo);
+      fd = sseAt(d);
+    }
+  }
+  const refinedAlpha = (lo + hi) / 2;
+  // Keep the grid winner on ties: a constant series has SSE 0 at every
+  // alpha (so the first minimum, 0, wins) and a boundary optimum must
+  // stay exactly at 0 or 1 instead of drifting just inside it.
+  const alpha = sseAt(refinedAlpha) < bestSse ? refinedAlpha : bestAlpha;
+  const fitted = [];
+  let level = data[0];
+  for (let t = 0; t < n; t += 1) {
+    fitted.push(level);
+    level += alpha * (data[t] - level);
+  }
+  return { alpha, values: fitted, level };
+}
+
+/**
+ * Describe the page-side SES fitted overlay for the model line: always
+ * says it is a re-fit (not the WASM model's parameter), and names the
+ * documented alpha = 1 boundary when the optimum sits there (on the
+ * bundled AirPassengers training slice it does, so the overlay tracks
+ * the observations one step behind rather than visibly smoothing them).
+ */
+export function describeSesFitted(alpha) {
+  const shown = formatNumber(alpha, 3);
+  // Decide from the displayed 3-dp value, so the "α = 1 boundary" wording
+  // only appears when the caption actually shows α ≈ 1.000.
+  if (Number(shown) >= 1) {
+    return `page-side re-fit of the one-step SES fitted path at α ≈ ${shown} (the α = 1 boundary, so the overlay tracks the observations one step behind rather than visibly smoothing them; not the WASM model's parameter)`;
+  }
+  return `page-side re-fit of the one-step SES fitted path at α ≈ ${shown} (not the WASM model's parameter)`;
+}
+
+/**
  * Fit one forecast model on the training slice only. The WASM export
  * returns `[forecasts (horizon), mae, rmse, mape]` with metrics over the
  * training window; the held-out metrics are scored here against
- * `testValues`, which must not have entered the fit.
+ * `testValues`, which must not have entered the fit. For SES the result
+ * also carries the varying one-step fitted path (`fitted`, see
+ * `sesOneStepFitted`) because the multi-step forecasts are the constant
+ * final level by definition; every other model has `fitted: null`.
  */
 export function runForecast(wasm, model, trainTimestamps, trainValues, testValues) {
   const handler = FORECAST_MODELS[model];
@@ -398,6 +527,7 @@ export function runForecast(wasm, model, trainTimestamps, trainValues, testValue
     model,
     label: handler.label,
     forecasts,
+    fitted: model === "ses" ? sesOneStepFitted(trainValues) : null,
     trainMetrics: { mae, rmse, mape },
     testMetrics: computeMetrics(testValues, forecasts),
   };
@@ -508,16 +638,33 @@ function escapeXml(text) {
  * `values.length - trainCount` observations. Actual (solid) and forecast
  * (dashed) differ by pattern as well as colour, and the train/test split is
  * a labelled dotted line, so the chart never relies on colour alone.
- * Non-finite timestamps, values, or forecasts are rejected with an error
- * naming the offending input and index, instead of being plotted (a NaN
- * would otherwise be emitted as an invalid `NaN` SVG point).
+ *
+ * When `fitted` is provided (`{ values, level }`: one fitted value per
+ * training sample plus the final level), the chart also draws a page-side
+ * re-fit of the one-step fitted (smoothed-level) path over the training
+ * slice. This is used for SES: its multi-step forecast is the constant final
+ * level by definition, so this path is the varying part (otherwise the chart
+ * would show only a flat line). It is a re-fit, not the WASM model's
+ * parameter, and the caption says so. The dashed forecast is anchored at
+ * `forecasts[0]` (the WASM final level), never at the page-side fit's level,
+ * so the whole dashed segment is flat and consistent with its other points.
+ *
+ * Non-finite timestamps, values, forecasts, or fitted values are rejected
+ * with an error naming the offending input and index, instead of being
+ * plotted (a NaN would otherwise be emitted as an invalid `NaN` SVG point).
  */
-export function buildLineChartSvg({ timestamps, values, forecasts, trainCount }) {
+export function buildLineChartSvg({ timestamps, values, forecasts, trainCount, fitted = null }) {
   const n = values.length;
   const horizon = n - trainCount;
+  const hasFitted = fitted != null;
   if (timestamps.length !== n || forecasts.length !== horizon || horizon <= 0) {
     throw new Error(
       `chart inputs disagree: ${timestamps.length} timestamps, ${n} values, ${forecasts.length} forecasts, train count ${trainCount}`,
+    );
+  }
+  if (hasFitted && fitted.values.length !== trainCount) {
+    throw new Error(
+      `chart inputs disagree: ${fitted.values.length} fitted values but train count ${trainCount}`,
     );
   }
   for (let i = 0; i < timestamps.length; i += 1) {
@@ -544,6 +691,22 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount })
       );
     }
   }
+  if (hasFitted) {
+    for (let i = 0; i < fitted.values.length; i += 1) {
+      if (!Number.isFinite(fitted.values[i])) {
+        throw new Error(
+          `chart fitted values must be finite: non-finite value in fitted at index ${i}: ` +
+            `fitted.values[${i}] is not finite (${fitted.values[i]})`,
+        );
+      }
+    }
+    if (!Number.isFinite(fitted.level)) {
+      throw new Error(
+        `chart fitted values must be finite: non-finite final level: ` +
+          `fitted.level is not finite (${fitted.level})`,
+      );
+    }
+  }
   const width = 720;
   const height = 340;
   const pad = { top: 28, right: 16, bottom: 38, left: 54 };
@@ -551,7 +714,11 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount })
   const plotH = height - pad.top - pad.bottom;
   let min = Infinity;
   let max = -Infinity;
-  for (const value of [...values, ...forecasts]) {
+  for (const value of [
+    ...values,
+    ...forecasts,
+    ...(hasFitted ? fitted.values : []),
+  ]) {
     min = Math.min(min, value);
     max = Math.max(max, value);
   }
@@ -564,9 +731,17 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount })
     pairs.map(([index, value]) => `${x(index).toFixed(1)},${y(value).toFixed(1)}`).join(" ");
 
   const actualPoints = points(Array.from(values, (value, i) => [i, value]));
-  const forecastPairs = [[trainCount - 1, values[trainCount - 1]]];
+  // Anchor the dashed segment at the WASM model's own first forecast (the
+  // final level for SES), not at the page-side re-fit's level: every dashed
+  // point then comes from the same fit, so the segment is flat end to end.
+  // Without a fitted path, keep connecting from the last actual value.
+  const forecastAnchor = hasFitted ? forecasts[0] : values[trainCount - 1];
+  const forecastPairs = [[trainCount - 1, forecastAnchor]];
   forecasts.forEach((value, i) => forecastPairs.push([trainCount + i, value]));
   const forecastPoints = points(forecastPairs);
+  const fittedPoints = hasFitted
+    ? points(Array.from(fitted.values, (value, i) => [i, value]))
+    : "";
   const splitX = (x(trainCount - 1) + x(trainCount)) / 2;
 
   const yTicks = [];
@@ -585,15 +760,22 @@ export function buildLineChartSvg({ timestamps, values, forecasts, trainCount })
     );
   }
   const firstTestYear = formatMonth(timestamps[trainCount]).slice(0, 4);
+  // Keep the dash description for every model (the forecast line is always
+  // dashed); SES additionally gets the dash-dot page-side fitted path described.
+  const forecastAdjective = hasFitted ? "constant-level " : "";
+  const fittedLabel = hasFitted
+    ? ", plus a dash-dot page-side re-fit of the one-step SES fitted (smoothed-level) path over the training slice (not the WASM model's parameter)"
+    : "";
 
   return (
     `<svg viewBox="0 0 ${width} ${height}" role="img" ` +
-    `aria-label="Line chart of monthly AirPassengers values from ${formatMonth(timestamps[0])} to ${formatMonth(timestamps[n - 1])}, with a dashed ${horizon}-month forecast fitted on the first ${trainCount} months and drawn over the held-out months from ${firstTestYear}">` +
+    `aria-label="Line chart of monthly AirPassengers values from ${formatMonth(timestamps[0])} to ${formatMonth(timestamps[n - 1])}, with a dashed ${horizon}-month ${forecastAdjective}forecast fitted on the first ${trainCount} months and drawn over the held-out months from ${firstTestYear}${fittedLabel}">` +
     `<title>AirPassengers: actual values and held-out forecast</title>` +
     yTicks.join("") +
     xTicks.join("") +
     `<line class="chart-split" x1="${splitX.toFixed(1)}" y1="${pad.top}" x2="${splitX.toFixed(1)}" y2="${pad.top + plotH}"/>` +
     `<text class="chart-text" x="${(splitX + 6).toFixed(1)}" y="${pad.top + 14}">train / test split</text>` +
+    (hasFitted ? `<polyline class="chart-fitted" points="${fittedPoints}"/>` : "") +
     `<polyline class="chart-actual" points="${actualPoints}"/>` +
     `<polyline class="chart-forecast" points="${forecastPoints}"/>` +
     `</svg>`
@@ -736,15 +918,23 @@ async function initBrowser() {
         trainValues,
         testValues,
       );
-      document.getElementById("forecast-model-name").textContent =
-        `${forecast.label}: flat [forecasts, mae, rmse, mape] from WASM ` +
-        `(training metrics), with held-out months scored in this page.`;
+      const sesFitted = forecast.fitted;
+      document.getElementById("forecast-model-name").textContent = sesFitted
+        ? `${forecast.label}: flat [forecasts, mae, rmse, mape] from WASM (training metrics), with held-out months scored in this page. The multi-step forecast is the constant final WASM level by definition; the chart's dash-dot overlay is a ${describeSesFitted(sesFitted.alpha)}.`
+        : `${forecast.label}: flat [forecasts, mae, rmse, mape] from WASM (training metrics), with held-out months scored in this page.`;
       document.getElementById("chart").innerHTML = buildLineChartSvg({
         timestamps,
         values,
         forecasts: forecast.forecasts,
         trainCount: TRAIN_COUNT,
+        fitted: sesFitted,
       });
+      const caption = document.getElementById("chart-caption");
+      if (caption) {
+        caption.textContent = sesFitted
+          ? `Solid line: observed values. Dash-dot line (training slice): a ${describeSesFitted(sesFitted.alpha)}. Dashed line: the constant multi-step SES forecast (WASM final level), fitted on the first 120 months (1949–1958) only and drawn over the held-out final 24 months (1959–1960). The vertical dotted line marks the train/test split. The chart is inline SVG drawn by this page, not a chart library.`
+          : "Solid line: observed values. Dashed line: the selected model's 24-month forecast, fitted on the first 120 months (1949–1958) only and drawn over the held-out final 24 months (1959–1960) so it can be compared with the observations. The vertical dotted line marks the train/test split. The same values are in the prediction table below; the chart is inline SVG drawn by this page, not a chart library.";
+      }
       renderRows("forecast-body", [
         ["MAE", formatNumber(forecast.trainMetrics.mae), formatNumber(forecast.testMetrics.mae)],
         ["RMSE", formatNumber(forecast.trainMetrics.rmse), formatNumber(forecast.testMetrics.rmse)],

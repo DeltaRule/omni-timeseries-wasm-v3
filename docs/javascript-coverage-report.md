@@ -155,6 +155,7 @@ used the V8 offsets directly:
 | Recorded baseline (this change) | 794 / 794 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 | Recorded baseline (statistics-variants increment) | 798 / 798 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 | Recorded baseline (ADF autolag/KPSS/seasonal-options increment, §10.9; demo ADF call widened) | 802 / 802 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
+| Recorded baseline (re-record after the intervening demo increments; SES fitted-path overlay and overflow invalidation) | 992 / 992 (100.0%) | 221 / 221 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 
 Branch totals grow between the first union run and the baseline
 without any measured-source logic changing in `demo.js`: the
@@ -167,7 +168,13 @@ grow because the refactor added the exported-`main` entry guard
 (all covered, below). Two consecutive audit runs at the recorded
 baseline produced identical counts and uncovered sets
 (deterministic offline suites, no network/timing input); the
-`--compare` run after recording was clean.
+`--compare` run after recording was clean. The last row re-records
+the baseline after `demo.js` grew through the intervening
+API-option and SES fitted-path work (including the overflow
+invalidation that keeps the alpha search alive when only some
+candidates overflow): the union suites still execute
+every measured line and branch, so the recorded percentages stay
+at 100%.
 
 ### What the first union run found
 
@@ -352,17 +359,16 @@ browser, and — for the new web scenarios — no wasm-pack build:
 
 ### `demo/demo.js`
 
-No uncovered lines (794 / 794) and no uncovered branches
-(161 / 161, `uncovered_branches`: none). The closing braces at
-793-794 are covered under the corrected code-unit attribution:
-their first code units lie inside the executed module range.
-The 792 / 794 recorded by the first version of this audit was
-an artefact of querying V8 ranges (UTF-16 code units) with
-UTF-8 byte offsets; recomputing the same captured V8 data in
-code units covers both lines (and the entry guard's inner
+No uncovered lines (992 / 992) and no uncovered branches
+(221 / 221, `uncovered_branches`: none). The entry guard's inner
 branches execute across the suites — `readyState: "complete"`
 in every real/stub ready scenario and `"loading"` in
-`loading-short-dataset`).
+`loading-short-dataset`. The earlier offset-correction note still
+explains the first baseline's artefact: V8 ranges are UTF-16 code
+units, and querying them with UTF-8 byte offsets had fabricated
+uncovered lines at the then-end-of-file (the 792 / 794 of the
+first audit version); recomputing the same captured V8 data in
+code units covered them.
 
 ### `verification/check_javascript.mjs`
 

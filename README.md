@@ -736,7 +736,9 @@ locally in WASM:
   parameters) fitted on the first 120 months only, mirroring the golden
   train/test split. The chart is inline SVG drawn by `demo.js` (solid =
   observed, dashed = forecast over the held-out 1959–1960 months, dotted =
-  train/test split; never colour alone), and the metrics table shows the
+  train/test split, dash-dot = the page-side SES one-step fitted re-fit over
+  the training slice when SES is selected; never colour alone), and the
+  metrics table shows the
   WASM training metrics from the flat `[forecasts, mae, rmse, mape]`
   output alongside held-out metrics scored in the page, which never
   entered the fit.
