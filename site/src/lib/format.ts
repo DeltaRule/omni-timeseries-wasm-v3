@@ -205,11 +205,18 @@ export function formatRunDuration(ms: number): string {
   if (ms < 0.001) {
     return "<0.001 ms";
   }
-  if (ms < 1) {
-    return `${(ms * 1000).toFixed(ms < 0.01 ? 2 : 1)} µs`;
+  // Pick each unit from the *rounded* value: 0.99996 ms rounds to
+  // "1000.0 µs" and 999.96 ms to "1000.0 ms", so a value that rounds up
+  // to the next unit is promoted instead of printing 1000.0 of the
+  // smaller one.
+  const micros = ms * 1000;
+  const microDigits = ms < 0.01 ? 2 : 1;
+  if (ms < 1 && Number(micros.toFixed(microDigits)) < 1000) {
+    return `${micros.toFixed(microDigits)} µs`;
   }
-  if (ms < 1000) {
-    return `${ms.toFixed(ms < 10 ? 2 : 1)} ms`;
+  const milliDigits = ms < 10 ? 2 : 1;
+  if (ms < 1000 && Number(ms.toFixed(milliDigits)) < 1000) {
+    return `${ms.toFixed(milliDigits)} ms`;
   }
   return `${(ms / 1000).toFixed(2)} s`;
 }

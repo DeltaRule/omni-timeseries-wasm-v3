@@ -933,6 +933,51 @@ describe("showcase inputs and timing", () => {
     }
   });
 
+  it("rejects out-of-range fit fractions and window ends instead of clamping them", () => {
+    const clean = sampleClean(10);
+    const cases: [string, Record<string, ShowcaseParamValue>, RegExp][] = [
+      // Both fit-fraction runners used Math.max(1, ...) on any typed
+      // value: 0 fitted a single row (one-hot then failed with a
+      // misleading UNKNOWN_CATEGORY) and 2 fitted "200%" of the rows.
+      ["scale_matrix_series", { fitFraction: 0 }, /"fitFraction".*\[0\.1, 1\]/],
+      ["scale_matrix_series", { fitFraction: 1.5 }, /"fitFraction".*\[0\.1, 1\]/],
+      ["one_hot_encode_series", { fitFraction: 0 }, /"fitFraction".*\[0\.1, 1\]/],
+      ["one_hot_encode_series", { fitFraction: 2 }, /"fitFraction".*\[0\.1, 1\]/],
+      // endFraction=0 is an empty window, which the export always
+      // rejects; it must be a named error, not an opaque WASM one.
+      ["placeholder_count_in_window", { endFraction: 0 }, /"endFraction".*\(0, 1\]/],
+      ["placeholder_count_in_window", { endFraction: 1.2 }, /"endFraction".*\(0, 1\]/],
+      // A positive fraction below 1/n still selects zero samples.
+      ["placeholder_count_in_window", { endFraction: 0.05 }, /selects no samples.*1\/10/],
+    ];
+    for (const [name, overrides, pattern] of cases) {
+      const results = runShowcase(
+        makeShowcaseContext(permissiveStub(10), clean),
+        { [name]: overrides },
+      );
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, `${name} ${JSON.stringify(overrides)}`).toBe("error");
+      expect(result?.summary, `${name} ${JSON.stringify(overrides)}`).toMatch(pattern);
+    }
+  });
+
+  it("accepts the edge fit fraction and the whole-series window end", () => {
+    const clean = sampleClean(10);
+    const results = runShowcase(makeShowcaseContext(permissiveStub(10), clean), {
+      scale_matrix_series: { fitFraction: 1 },
+      one_hot_encode_series: { fitFraction: 0.1 },
+      placeholder_count_in_window: { endFraction: 1 },
+    });
+    for (const name of [
+      "scale_matrix_series",
+      "one_hot_encode_series",
+      "placeholder_count_in_window",
+    ]) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, `${name}: ${result?.summary}`).toBe("ok");
+    }
+  });
+
   it("rejects invalid text and fractional segment inputs instead of silently reinterpreting them", () => {
     const clean = sampleClean(30);
     const cases: [string, Record<string, ShowcaseParamValue>, RegExp][] = [

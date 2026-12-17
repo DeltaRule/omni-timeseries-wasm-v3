@@ -179,6 +179,16 @@ describe("formatRunDuration", () => {
     expect(formatRunDuration(1234)).toBe("1.23 s");
   });
 
+  it("promotes values that round up to the next unit instead of printing 1000.0", () => {
+    // 0.99996 ms formats as 999.96 µs, which toFixed(1) rounds to
+    // "1000.0 µs" unless the unit is chosen after rounding.
+    expect(formatRunDuration(0.99996)).toBe("1.00 ms");
+    expect(formatRunDuration(999.96)).toBe("1.00 s");
+    // Just below the rounding boundary the smaller unit is kept.
+    expect(formatRunDuration(0.9994)).toBe("999.4 µs");
+    expect(formatRunDuration(999.4)).toBe("999.4 ms");
+  });
+
   it("passes non-finite and negative values through as text", () => {
     expect(formatRunDuration(Number.NaN)).toBe("NaN");
     expect(formatRunDuration(-1)).toBe("-1");

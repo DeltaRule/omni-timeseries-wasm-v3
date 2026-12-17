@@ -245,6 +245,28 @@ function integerParam(ctx: ShowcaseContext, key: string, min = 0): number {
   return value;
 }
 
+/**
+ * Read a numeric input that must be a fraction in `[min, max]`. The UI
+ * number field advertises its range but still accepts typed values
+ * outside it; the fit-fraction runners used to clamp those silently
+ * (and a zero fit slice made one-hot encoding fail with a misleading
+ * UNKNOWN_CATEGORY), so reject them instead, naming the parameter.
+ */
+function fractionParam(
+  ctx: ShowcaseContext,
+  key: string,
+  min: number,
+  max: number,
+): number {
+  const value = numberParam(ctx, key);
+  if (!(value >= min && value <= max)) {
+    throw new Error(
+      `parameter "${key}" must be a fraction in [${min}, ${max}] (got ${value})`,
+    );
+  }
+  return value;
+}
+
 export function textParam(ctx: ShowcaseContext, key: string): string {
   const raw = rawParam(ctx, key);
   if (typeof raw === "string") {
@@ -823,7 +845,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     blurb: "Samples in the half-open window [first, end fraction of the series).",
     params: [
       numberInput("endFraction", "Window end (fraction of samples)", 0.5, {
-        min: 0,
+        min: 0.01,
         max: 1,
         step: 0.05,
         help: "0.5 = midpoint (default); 1 = the whole series",
@@ -832,10 +854,20 @@ export const SHOWCASE: ShowcaseEntry[] = [
     run: (ctx) => {
       const n = ctx.values.length;
       const fraction = numberParam(ctx, "endFraction");
-      if (!(fraction >= 0 && fraction <= 1)) {
-        throw new Error(`parameter "endFraction" must be in [0, 1] (got ${fraction})`);
+      // The export requires start < end, so the window must hold at
+      // least one sample: fraction 0 (or any fraction below 1/n) would
+      // silently become an empty window and always error in WASM.
+      if (!(fraction > 0 && fraction <= 1)) {
+        throw new Error(
+          `parameter "endFraction" must be in (0, 1] (got ${fraction})`,
+        );
       }
       const endIndex = Math.floor(n * fraction);
+      if (endIndex < 1) {
+        throw new Error(
+          `parameter "endFraction" selects no samples: floor(${n} × ${fraction}) = 0; use a fraction >= 1/${n}`,
+        );
+      }
       const end =
         endIndex >= n
           ? (ctx.timestamps[n - 1] as bigint) + 1n
@@ -1643,9 +1675,10 @@ export const SHOWCASE: ShowcaseEntry[] = [
       }
       const maxLag = Math.min(integerParam(ctx, "maxLag", 1), ctx.values.length - 2);
       const method = textParam(ctx, "method");
+      const fitFraction = fractionParam(ctx, "fitFraction", 0.1, 1);
       const matrix = ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag);
       const rows = ctx.values.length - maxLag;
-      const fitRows = Math.max(1, Math.floor(rows * numberParam(ctx, "fitFraction")));
+      const fitRows = Math.max(1, Math.floor(rows * fitFraction));
       const scaled = ctx.wasm.scale_matrix_series(
         matrix.slice(0, fitRows * maxLag),
         matrix,
@@ -1670,6 +1703,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     ],
     run: (ctx) => {
       const features = textParam(ctx, "features");
+      const fitFraction = fractionParam(ctx, "fitFraction", 0.1, 1);
       const zoneInput = textParam(ctx, "zone").trim();
       const { value, zone } = zoneInput
         ? { value: ctx.wasm.calendar_features_series(ctx.timestamps, features, zoneInput), zone: zoneInput }
@@ -1678,7 +1712,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       if (nFeatures < 1) {
         throw new Error("one-hot encoding needs at least one calendar feature");
       }
-      const fitRows = Math.max(1, Math.floor(ctx.values.length * numberParam(ctx, "fitFraction")));
+      const fitRows = Math.max(1, Math.floor(ctx.values.length * fitFraction));
       const encoded = ctx.wasm.one_hot_encode_series(
         value.slice(0, fitRows * nFeatures),
         value,
