@@ -66,7 +66,7 @@ from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.stattools import acf as sm_acf
-from statsmodels.tsa.stattools import adfuller
+from statsmodels.tsa.stattools import adfuller, grangercausalitytests
 from statsmodels.tsa.stattools import kpss as sm_kpss
 from statsmodels.tsa.stattools import pacf as sm_pacf
 from statsmodels.tsa.tsatools import freq_to_period
@@ -660,6 +660,25 @@ def test_missing_data_cases_cover_methods_kinds_and_recorded_seed():
         "cubic_spline",
     }
     assert upsample_kinds == interpolate_kinds
+
+
+def test_air_and_co2_fixtures_cover_granger_cases():
+    # The bivariate Granger cases pair the two real series on each
+    # fixture, in both directions, with explicitly recorded columns.
+    for fixture_id in ("air_passengers", "mauna_loa_co2"):
+        fixture = load_fixture(fixture_id)
+        cases = [case for case in fixture["cases"] if case["operation"] == "granger"]
+        assert len(cases) >= 2, f"{fixture_id}: expected bivariate Granger cases"
+        for case in cases:
+            assert case["max_lag"] >= 1
+            assert len(case["x_values"]) == len(
+                case.get("y_values", fixture["_values"])
+            )
+            assert len(case["expected"]) == 9 * case["max_lag"]
+        assert {case["id"] for case in cases} >= {
+            "granger_y_fixture_x_other",
+            "granger_y_other_x_fixture",
+        }
 
 
 def test_air_and_co2_fixtures_cover_every_forecast_model():
@@ -1398,6 +1417,21 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             expected["critical_1pct"],
             context,
         )
+    elif operation == "granger":
+        # Both columns are recorded in the case (the candidate cause and
+        # sometimes the target override the fixture series); recompute
+        # statsmodels' four tests per lag through a fresh call.
+        y = np.asarray(case.get("y_values", values), dtype=float)
+        x = np.asarray(case["x_values"], dtype=float)
+        assert len(y) == len(x), context
+        results = grangercausalitytests(np.column_stack([y, x]), case["max_lag"])
+        granger_flat: list[float] = []
+        for lag in range(1, case["max_lag"] + 1):
+            tests = results[lag][0]
+            granger_flat.append(float(lag))
+            for key in ("ssr_ftest", "ssr_chi2test", "lrtest", "params_ftest"):
+                granger_flat.extend([float(tests[key][0]), float(tests[key][1])])
+        assert_close_list(granger_flat, case["expected"], context)
     elif operation == "seasonal_decompose":
         expected = case["expected"]
         extrapolate_field = case.get("extrapolate_trend", "0")

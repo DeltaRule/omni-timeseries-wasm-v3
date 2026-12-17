@@ -14,14 +14,14 @@ use crate::limits::{
 };
 use crate::resampling::trailing_window_total_samples;
 use crate::special_functions::{
-    mackinnon_critical_values, mackinnon_p_value, mackinnon_tables, normal_ppf,
+    chi2_sf, f_sf, mackinnon_critical_values, mackinnon_p_value, mackinnon_tables, normal_ppf,
 };
 use crate::validation::{
     checked_work, finite_checked, finite_sum, max_value, mean_from_sum, min_value,
     parse_adf_autolag, parse_adf_regression, parse_confint_alpha, parse_extrapolate_trend,
     parse_kpss_lags_mode, parse_kpss_regression, parse_pacf_method, parse_seasonal_model,
-    validate_exog_matrix, validate_series, AdfAutolag, AdfRegression, ExtrapolateTrend,
-    KpssLagsMode, KpssRegression, PacfMethod, SeasonalModel,
+    validate_exog_matrix, validate_series, validate_values, AdfAutolag, AdfRegression,
+    ExtrapolateTrend, KpssLagsMode, KpssRegression, PacfMethod, SeasonalModel,
 };
 
 /// Descriptive statistics computed internally; never exposed as a struct.
@@ -2732,5 +2732,210 @@ pub(crate) fn compute_stl_decomposition(
         seasonal: season,
         trend: trend_component,
         resid,
+    })
+}
+
+/// One lag's four Granger non-causality statistics and p-values,
+/// lifted from statsmodels `grangercausalitytests`.
+///
+/// The restricted model regresses `y_t` on its own lags
+/// `y_{t-1}..y_{t-L}` plus a constant; the joint model adds the
+/// candidate cause's lags `x_{t-1}..x_{t-L}`. `ssr_f`/`params_f` are
+/// the same nested-restriction F statistic (the parameter Wald form
+/// reduces to the SSR form in least squares), `ssr_chi2` its
+/// chi-square form, and `lr` the likelihood-ratio statistic; the
+/// flat export writes `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p,
+/// lr, lr_p, params_f, params_f_p]` per lag.
+#[derive(Debug, PartialEq)]
+pub(crate) struct GrangerLagResult {
+    pub(crate) lag: usize,
+    pub(crate) ssr_f: f64,
+    pub(crate) ssr_f_p: f64,
+    pub(crate) ssr_chi2: f64,
+    pub(crate) ssr_chi2_p: f64,
+    pub(crate) lr: f64,
+    pub(crate) lr_p: f64,
+    pub(crate) params_f: f64,
+    pub(crate) params_f_p: f64,
+}
+
+impl GrangerLagResult {
+    /// The documented flat per-lag record:
+    /// `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p,
+    /// params_f, params_f_p]`.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "lag is bounded by the series length, far below 2^53"
+    )]
+    pub(crate) fn flat(&self) -> [f64; 9] {
+        [
+            self.lag as f64,
+            self.ssr_f,
+            self.ssr_f_p,
+            self.ssr_chi2,
+            self.ssr_chi2_p,
+            self.lr,
+            self.lr_p,
+            self.params_f,
+            self.params_f_p,
+        ]
+    }
+}
+
+/// Bivariate Granger causality of `x` on `y` for every lag
+/// `1..=max_lag`, matching statsmodels `grangercausalitytests` with
+/// `addconst=True` on the column pair `[y, x]`.
+///
+/// Each lag `L` uses rows `t = L..n-1` (statsmodels' `lagmat2ds`
+/// `trim="both"` alignment): the target `y_t`, the own lags
+/// `y_{t-1}..y_{t-L}`, the candidate lags `x_{t-1}..x_{t-L}`, and a
+/// constant. The residual sums of squares of the restricted and joint
+/// regressions give statsmodels' `ssr_ftest` (F with `L` and
+/// `n - 3L - 1` degrees of freedom), `ssr_chi2test` (chi-square with
+/// `L`), `lrtest` (likelihood ratio, chi-square with `L`), and
+/// `params_ftest` (the Wald F of the zero restriction on the candidate
+/// lags, numerically the same nested-restriction F).
+///
+/// Domain: equal-length finite `y`/`x` on one validated timestamp
+/// axis, `max_lag >= 1` with `n > 3 * max_lag + 1` (statsmodels'
+/// residual-degrees-of-freedom rule), and non-constant `y`/`x`.
+/// QR work `sum_L (n-L) * ((2L+1)^2 + (L+1)^2)` and the joint design
+/// entries `(n-L) * (2L+1)` are checked against [`MAX_QR_WORK`] and
+/// [`MAX_DESIGN_ENTRIES`] before any design is allocated.
+pub(crate) fn compute_granger_causality(
+    timestamps_ms: &[i64],
+    y: &[f64],
+    x: &[f64],
+    max_lag: u32,
+) -> Result<Vec<GrangerLagResult>, SeriesError> {
+    validate_series(timestamps_ms, y)?;
+    if x.len() != y.len() {
+        return Err(SeriesError::GrangerLengthMismatch {
+            y: y.len(),
+            x: x.len(),
+        });
+    }
+    validate_values(x)?;
+    let n = y.len();
+    let max_lag = usize::try_from(max_lag).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    // `3 * max_lag + 1` can overflow 32-bit `usize` for u32::MAX on WASM;
+    // an overflowing bound means every series is too short, same error.
+    let domain_bound = max_lag
+        .checked_mul(3)
+        .and_then(|product| product.checked_add(1));
+    if max_lag == 0 || domain_bound.is_none_or(|bound| n <= bound) {
+        return Err(SeriesError::InvalidGrangerLag {
+            max_lag: u32::try_from(max_lag).map_err(|_| SeriesError::ArithmeticOverflow)?,
+            observations: n,
+        });
+    }
+    // Constant inputs make the regression infeasible (statsmodels raises
+    // InfeasibleTestError for a zero total sum of squares or a constant
+    // candidate column); the contract reports the same condition as
+    // ZeroVariance instead of a NaN statistic.
+    if min_value(y)? == max_value(y)? || min_value(x)? == max_value(x)? {
+        return Err(SeriesError::ZeroVariance);
+    }
+    // Budget every lag's two QR sweeps before any design is allocated:
+    // the dominant term is rows * parameters^2 (Householder QR).
+    let mut total_work: u128 = 0;
+    for lag in 1..=max_lag {
+        let rows = n - lag;
+        let joint_params = 2 * lag + 1;
+        let restricted_params = lag + 1;
+        let entries = rows as u128 * joint_params as u128;
+        if entries > MAX_DESIGN_ENTRIES as u128 {
+            return Err(SeriesError::DesignTooLarge {
+                entries,
+                limit: MAX_DESIGN_ENTRIES,
+            });
+        }
+        total_work +=
+            rows as u128 * ((joint_params as u128).pow(2) + (restricted_params as u128).pow(2));
+    }
+    checked_work("granger_causality_series", total_work, MAX_QR_WORK)?;
+
+    let mut results = Vec::with_capacity(max_lag);
+    for lag in 1..=max_lag {
+        results.push(granger_lag(y, x, lag)?);
+    }
+    Ok(results)
+}
+
+/// One lag of [`compute_granger_causality`]: build both designs,
+/// solve them by Householder QR, and derive the four statistics.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "row/lag counts are bounded by the series length, far below 2^53, so f64 is exact"
+)]
+fn granger_lag(y: &[f64], x: &[f64], lag: usize) -> Result<GrangerLagResult, SeriesError> {
+    let n = y.len();
+    let rows = n - lag;
+    let joint_params = 2 * lag + 1;
+    let restricted_params = lag + 1;
+
+    // Centred total sum of squares of the target over the regression
+    // rows: statsmodels errors when it is zero (constant target there).
+    let mut target_sum = 0.0_f64;
+    for &value in &y[lag..] {
+        target_sum += value;
+    }
+    let target_mean = mean_from_sum(target_sum, rows)?;
+    let mut tss = 0.0_f64;
+    for &value in &y[lag..] {
+        let deviation = value - target_mean;
+        tss += deviation * deviation;
+    }
+    if !tss.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    if tss == 0.0 {
+        return Err(SeriesError::ZeroVariance);
+    }
+
+    let joint_stride = joint_params + 1;
+    let restricted_stride = restricted_params + 1;
+    let mut joint = vec![0.0_f64; rows * joint_stride];
+    let mut restricted = vec![0.0_f64; rows * restricted_stride];
+    for (row, t) in (lag..n).enumerate() {
+        let joint_row = row * joint_stride;
+        let restricted_row = row * restricted_stride;
+        // Predictors first, response in the last column (the
+        // least-squares QR contract): [y lags, x lags, const | y_t].
+        for offset in 1..=lag {
+            joint[joint_row + offset - 1] = y[t - offset];
+            joint[joint_row + lag + offset - 1] = x[t - offset];
+            restricted[restricted_row + offset - 1] = y[t - offset];
+        }
+        joint[joint_row + 2 * lag] = 1.0;
+        restricted[restricted_row + lag] = 1.0;
+        joint[joint_row + joint_params] = y[t];
+        restricted[restricted_row + restricted_params] = y[t];
+    }
+    let (_, joint_ssr, _) = least_squares_qr(&mut joint, rows, joint_params, false)?;
+    let (_, restricted_ssr, _) = least_squares_qr(&mut restricted, rows, restricted_params, false)?;
+    if joint_ssr == 0.0 || joint_ssr / tss < f64::EPSILON {
+        return Err(SeriesError::ZeroResidualVariance);
+    }
+
+    let rows_f = rows as f64;
+    let lag_f = lag as f64;
+    let df_resid = rows_f - joint_params as f64;
+    let ssr_difference = restricted_ssr - joint_ssr;
+    let ssr_f = finite_checked(ssr_difference / joint_ssr / lag_f * df_resid)?;
+    let ssr_chi2 = finite_checked(rows_f * ssr_difference / joint_ssr)?;
+    let lr = finite_checked(rows_f * (restricted_ssr / joint_ssr).ln())?;
+    Ok(GrangerLagResult {
+        lag,
+        ssr_f,
+        ssr_f_p: finite_checked(f_sf(ssr_f, lag_f, df_resid))?,
+        ssr_chi2,
+        ssr_chi2_p: finite_checked(chi2_sf(ssr_chi2, lag_f))?,
+        lr,
+        lr_p: finite_checked(chi2_sf(lr, lag_f))?,
+        // The Wald F for the L zero restrictions on the candidate lags
+        // is algebraically the same nested-restriction statistic.
+        params_f: ssr_f,
+        params_f_p: finite_checked(f_sf(ssr_f, lag_f, df_resid))?,
     })
 }

@@ -315,6 +315,15 @@
     },
     {
       "error_cases": 0,
+      "export": "granger_causality_series",
+      "float_comparisons": 126,
+      "max_abs_error": 9.322320693172514e-12,
+      "max_rel_error": 6.259860972337842e-12,
+      "operation": "granger",
+      "success_cases": 4
+    },
+    {
+      "error_cases": 0,
       "export": "has_regular_grid_series",
       "float_comparisons": 0,
       "max_abs_error": 0.0,

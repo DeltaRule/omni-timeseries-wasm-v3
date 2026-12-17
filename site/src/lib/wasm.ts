@@ -91,6 +91,12 @@ export interface TimeSeriesWasm {
     nlagsMode: string,
     nlags: number,
   ): Float64Array;
+  granger_causality_series(
+    timestampsMs: Timestamps,
+    y: Values,
+    x: Values,
+    maxLag: number,
+  ): Float64Array;
   seasonal_decompose_series(
     timestampsMs: Timestamps,
     values: Values,

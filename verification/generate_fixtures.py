@@ -98,7 +98,7 @@ from statsmodels.tsa.seasonal import STL as sm_stl
 from statsmodels.tsa.seasonal import seasonal_decompose as sm_seasonal_decompose
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.stattools import acf as sm_acf
-from statsmodels.tsa.stattools import adfuller
+from statsmodels.tsa.stattools import adfuller, grangercausalitytests
 from statsmodels.tsa.stattools import kpss as sm_kpss
 from statsmodels.tsa.stattools import pacf as sm_pacf
 
@@ -744,6 +744,63 @@ def reference_stl(
         "trend": [float(v) for v in result.trend],
         "resid": [float(v) for v in result.resid],
     }
+
+
+GRANGER_TESTS = ("ssr_ftest", "ssr_chi2test", "lrtest", "params_ftest")
+
+
+def reference_granger(y: np.ndarray, x: np.ndarray, max_lag: int) -> list[float]:
+    """Flat per-lag Granger reference via statsmodels.
+
+    Layout (9 values per lag, lag-major):
+    ``[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p,
+    params_f, params_f_p]`` -- ``grangercausalitytests`` with
+    ``addconst=True`` on the column pair ``[y, x]`` (the null is that
+    ``x`` does not Granger-cause ``y``).
+    """
+    data = np.column_stack([np.asarray(y, dtype=float), np.asarray(x, dtype=float)])
+    results = grangercausalitytests(data, int(max_lag))
+    flat: list[float] = []
+    for lag in range(1, int(max_lag) + 1):
+        tests = results[lag][0]
+        flat.append(float(lag))
+        for key in GRANGER_TESTS:
+            statistic, p_value = tests[key][0], tests[key][1]
+            flat.extend([float(statistic), float(p_value)])
+    return flat
+
+
+def granger_cases(values: np.ndarray, other: np.ndarray) -> list[dict]:
+    """Bivariate Granger cases pairing two fixture datasets.
+
+    Both columns are recorded explicitly in each case, so the expected
+    values are self-contained: the fixture series is the target and
+    the other dataset's leading window the candidate cause, then the
+    roles swap (the overlap prefix keeps both columns equal-length).
+    """
+    values = np.asarray(values, dtype=float)
+    other = np.asarray(other, dtype=float)
+    overlap = min(len(values), len(other))
+    y = values[:overlap]
+    x = other[:overlap]
+    return [
+        {
+            "id": "granger_y_fixture_x_other",
+            "operation": "granger",
+            "max_lag": 4,
+            "y_values": [float(v) for v in y],
+            "x_values": [float(v) for v in x],
+            "expected": reference_granger(y, x, 4),
+        },
+        {
+            "id": "granger_y_other_x_fixture",
+            "operation": "granger",
+            "max_lag": 3,
+            "y_values": [float(v) for v in x],
+            "x_values": [float(v) for v in y],
+            "expected": reference_granger(x, y, 3),
+        },
+    ]
 
 
 def reference_lag_features(values: np.ndarray, max_lag: int) -> list[float]:
@@ -4746,7 +4803,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             ar_order=3,
             fixture_id="air_passengers",
         )
-        + forecast_error_cases(train_n=120, period=12),
+        + forecast_error_cases(train_n=120, period=12)
+        + granger_cases(values, loaded["mauna_loa_co2"][1]),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]
@@ -4822,7 +4880,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             ar_order=3,
             fixture_id="mauna_loa_co2",
         )
-        + forecast_error_cases(train_n=444, period=12),
+        + forecast_error_cases(train_n=444, period=12)
+        + granger_cases(values, loaded["air_passengers"][1]),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

@@ -2093,6 +2093,265 @@ fn kpss_matches_statsmodels_level_trend_and_lag_modes() {
 }
 
 #[test]
+fn granger_matches_statsmodels_per_lag_statistics() {
+    // statsmodels grangercausalitytests(np.column_stack([y, x]), 3)
+    // on the deterministic integer-modulation series below; every
+    // reported statistic and p-value is pinned at the global 1e-8.
+    let n = 30_usize;
+    let y: Vec<f64> = (0..n)
+        .map(|t| ((t * 7) % 13) as f64 + 0.1 * t as f64)
+        .collect();
+    let x: Vec<f64> = (0..n)
+        .map(|t| ((t * 5) % 11) as f64 - 0.05 * t as f64)
+        .collect();
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    let results = compute_granger_causality(&timestamps, &y, &x, 3).unwrap();
+    assert_eq!(results.len(), 3);
+    // [lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p,
+    //  params_f, params_f_p] per lag, from statsmodels.
+    let expected: [[f64; 9]; 3] = [
+        [
+            1.0,
+            1.936_396_505_255_914_2,
+            0.175_852_652_677_124_94,
+            2.159_826_871_246_981,
+            0.141_660_650_624_553,
+            2.083_181_211_488_408_7,
+            0.148_929_510_538_544_6,
+            1.936_396_505_255_923_8,
+            0.175_852_652_677_124_08,
+        ],
+        [
+            2.0,
+            1.800_057_929_066_999_6,
+            0.187_806_033_153_384_07,
+            4.382_749_740_337_043,
+            0.111_762_983_346_160_6,
+            4.071_797_951_703_019,
+            0.130_563_056_695_381_7,
+            1.800_057_929_067_002_7,
+            0.187_806_033_153_383_5,
+        ],
+        [
+            3.0,
+            4.456_598_791_942_676,
+            0.014_909_028_021_774_724,
+            18.049_225_107_367_84,
+            0.000_429_686_123_772_663_27,
+            13.821_810_763_798_68,
+            0.003_158_010_802_203_632_7,
+            4.456_598_791_942_702,
+            0.014_909_028_021_774_37,
+        ],
+    ];
+    for (result, row) in results.iter().zip(expected) {
+        let context = format!("granger lag {row:?}");
+        let actual = [
+            result.lag as f64,
+            result.ssr_f,
+            result.ssr_f_p,
+            result.ssr_chi2,
+            result.ssr_chi2_p,
+            result.lr,
+            result.lr_p,
+            result.params_f,
+            result.params_f_p,
+        ];
+        for (index, (actual_value, expected_value)) in actual.iter().zip(row.iter()).enumerate() {
+            assert_close(
+                *actual_value,
+                *expected_value,
+                1e-8,
+                &format!("{context} index {index}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn granger_detects_a_leading_indicator() {
+    // x drives y with one lag: every lag-1 p-value is small.
+    let n = 80_usize;
+    let x: Vec<f64> = (0..n).map(|t| ((t * 11) % 17) as f64 * 0.1).collect();
+    let mut y = vec![0.0_f64; n];
+    for t in 2..n {
+        y[t] = 0.4 * y[t - 1] + 0.8 * x[t - 1] + 0.01 * ((t * 5) % 7) as f64;
+    }
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    let lag_one = compute_granger_causality(&timestamps, &y, &x, 1).unwrap();
+    let first = &lag_one[0];
+    for p_value in [
+        first.ssr_f_p,
+        first.ssr_chi2_p,
+        first.lr_p,
+        first.params_f_p,
+    ] {
+        assert!(
+            p_value < 0.01,
+            "expected a small lag-1 p-value, got {p_value}"
+        );
+    }
+    // Determinism: the same call repeats bit-for-bit.
+    assert_eq!(
+        compute_granger_causality(&timestamps, &y, &x, 3).unwrap(),
+        compute_granger_causality(&timestamps, &y, &x, 3).unwrap()
+    );
+}
+
+#[test]
+fn granger_rejects_invalid_inputs_with_stable_codes() {
+    let n = 30_usize;
+    let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+    let y: Vec<f64> = (0..n).map(|t| (t as f64 * 0.3).sin()).collect();
+    let x: Vec<f64> = (0..n).map(|t| (t as f64 * 0.2).cos()).collect();
+    // y/x length mismatch.
+    assert_eq!(
+        compute_granger_causality(&timestamps, &y, &x[..n - 1], 2),
+        Err(SeriesError::GrangerLengthMismatch { y: n, x: n - 1 })
+    );
+    // Non-finite candidate values.
+    let mut bad_x = x.clone();
+    bad_x[5] = f64::NAN;
+    assert_eq!(
+        compute_granger_causality(&timestamps, &y, &bad_x, 2),
+        Err(SeriesError::NonFiniteValue { index: 5 })
+    );
+    // Lag domain: zero, and no residual degrees of freedom.
+    assert_eq!(
+        compute_granger_causality(&timestamps, &y, &x, 0),
+        Err(SeriesError::InvalidGrangerLag {
+            max_lag: 0,
+            observations: n,
+        })
+    );
+    assert_eq!(
+        compute_granger_causality(&timestamps, &y, &x, 10),
+        Err(SeriesError::InvalidGrangerLag {
+            max_lag: 10,
+            observations: n,
+        })
+    );
+    // Constant target or candidate.
+    assert_eq!(
+        compute_granger_causality(&timestamps, &[3.0; 30], &x, 2),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_granger_causality(&timestamps, &y, &[3.0; 30], 2),
+        Err(SeriesError::ZeroVariance)
+    );
+    // Exactly collinear candidate: the joint design is singular.
+    let collinear: Vec<f64> = y.iter().map(|value| 2.0 * value + 1.0).collect();
+    assert_eq!(
+        compute_granger_causality(&timestamps, &y, &collinear, 1),
+        Err(SeriesError::SingularDesign)
+    );
+    // Perfect own-lag fit: zero residual variance in the joint model.
+    let mut exact = vec![0.0_f64; n];
+    exact[0] = 1.0;
+    for t in 1..n {
+        exact[t] = 2.0 * exact[t - 1] + 1.0;
+    }
+    assert_eq!(
+        compute_granger_causality(&timestamps, &exact, &x, 1),
+        Err(SeriesError::ZeroResidualVariance)
+    );
+    // QR work budget: n=5,000 with max_lag=100 is far over 40M units.
+    let big_n = 5_000_usize;
+    let big_timestamps: Vec<i64> = (0..big_n as i64).map(|i| i * 1_000).collect();
+    let big_y: Vec<f64> = (0..big_n)
+        .map(|t| (t % 13) as f64 + 0.001 * t as f64)
+        .collect();
+    let big_x: Vec<f64> = (0..big_n)
+        .map(|t| (t % 7) as f64 - 0.002 * t as f64)
+        .collect();
+    assert!(matches!(
+        compute_granger_causality(&big_timestamps, &big_y, &big_x, 100),
+        Err(SeriesError::TooMuchWork { .. })
+    ));
+    // Budget is checked before the lag loop: a huge max_lag on a
+    // small-but-valid series still errors instead of allocating.
+    let small_n = 400_usize;
+    let small_timestamps: Vec<i64> = (0..small_n as i64).map(|i| i * 1_000).collect();
+    let small_y: Vec<f64> = (0..small_n).map(|t| (t % 5) as f64).collect();
+    let small_x: Vec<f64> = (0..small_n).map(|t| (t % 3) as f64).collect();
+    assert!(matches!(
+        compute_granger_causality(&small_timestamps, &small_y, &small_x, 100),
+        Err(SeriesError::TooMuchWork { .. })
+    ));
+    // Design-entry cap: a valid lag domain whose largest joint design
+    // is over 1,000,000 entries errors before allocating it.
+    let wide_n = 2_000_usize;
+    let wide_timestamps: Vec<i64> = (0..wide_n as i64).map(|i| i * 1_000).collect();
+    let wide_y: Vec<f64> = (0..wide_n)
+        .map(|t| (t % 17) as f64 + 0.001 * t as f64)
+        .collect();
+    let wide_x: Vec<f64> = (0..wide_n)
+        .map(|t| (t % 11) as f64 - 0.002 * t as f64)
+        .collect();
+    assert!(matches!(
+        compute_granger_causality(&wide_timestamps, &wide_y, &wide_x, 600),
+        Err(SeriesError::DesignTooLarge { .. })
+    ));
+}
+
+#[test]
+fn granger_error_codes_and_messages_are_stable() {
+    for (error, code) in [
+        (
+            SeriesError::GrangerLengthMismatch { y: 30, x: 29 },
+            "GRANGER_LENGTH_MISMATCH",
+        ),
+        (
+            SeriesError::InvalidGrangerLag {
+                max_lag: 10,
+                observations: 30,
+            },
+            "INVALID_GRANGER_LAG",
+        ),
+    ] {
+        assert_eq!(error.code(), code);
+        assert_eq!(error.boundary_message(), format!("[{code}] {error}"));
+        assert!(!error.to_string().is_empty());
+    }
+}
+
+#[test]
+fn survival_functions_match_reference_values_and_boundaries() {
+    // Boundary branches return the exact natural values.
+    assert_eq!(beta_i(2.0, 3.0, 0.0), 0.0);
+    assert_eq!(beta_i(2.0, 3.0, 1.0), 1.0);
+    assert_eq!(chi2_sf(0.0, 3.0), 1.0);
+    assert_eq!(f_sf(0.0, 2.0, 5.0), 1.0);
+    // Interior values from SciPy (betainc / f.sf / chi2.sf).
+    assert_close(beta_i(2.0, 3.0, 0.5), 0.687_5, 1e-12, "beta_i");
+    assert_close(
+        f_sf(3.0, 2.0, 10.0),
+        0.095_367_431_640_624_97,
+        1e-12,
+        "f_sf",
+    );
+    assert_close(
+        f_sf(0.5, 1.0, 1.0),
+        0.608_173_447_969_392_8,
+        1e-12,
+        "f_sf 1,1",
+    );
+    assert_close(
+        chi2_sf(3.84, 2.0),
+        0.146_606_962_130_350_13,
+        1e-12,
+        "chi2_sf",
+    );
+    assert_close(
+        chi2_sf(0.5, 1.0),
+        0.479_500_122_186_953_37,
+        1e-12,
+        "chi2_sf 1",
+    );
+}
+
+#[test]
 fn inferred_period_maps_every_freq_to_period_arm() {
     // statsmodels freq_to_period table over the §10.4 patterns:
     // yearly 1, quarterly 4, monthly 12, weekly 52, daily 7,
