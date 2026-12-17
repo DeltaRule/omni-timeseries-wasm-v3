@@ -15,6 +15,7 @@ import {
   computeMetrics,
   detrendByIndex,
   estimatePeriod,
+  exclusiveEndAfterMs,
   extrapolatedFutureTimestamps,
   featureMaxLagForLength,
   forecastTrainCount,
@@ -30,7 +31,6 @@ import {
   runMultiFeatureSelection,
   selectCleanColumn,
   sesOneStepFitted,
-  upsampleGridEndExclusive,
 } from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -438,14 +438,14 @@ describe("cleanSeries", () => {
     // (`grid_start + k*step < grid_end`), so passing `last` dropped
     // the final point — a 3-point daily series upsampled to only
     // 2 points and the UI counts were off by one.
-    expect(upsampleGridEndExclusive(172800000n)).toBe(172800001n);
-    expect(upsampleGridEndExclusive(0n)).toBe(1n);
-    expect(upsampleGridEndExclusive(-1000n)).toBe(-999n);
+    expect(exclusiveEndAfterMs(172800000n)).toBe(172800001n);
+    expect(exclusiveEndAfterMs(0n)).toBe(1n);
+    expect(exclusiveEndAfterMs(-1000n)).toBe(-999n);
     // i64-max guard: no representable last+1, clamp instead of
     // overflowing the bigint->i64 conversion.
     const i64Max = 2n ** 63n - 1n;
-    expect(upsampleGridEndExclusive(i64Max)).toBe(i64Max);
-    expect(upsampleGridEndExclusive(i64Max - 1n)).toBe(i64Max);
+    expect(exclusiveEndAfterMs(i64Max)).toBe(i64Max);
+    expect(exclusiveEndAfterMs(i64Max - 1n)).toBe(i64Max);
 
     const { wasm } = stubWasm();
     const stub = wasm as unknown as Record<string, unknown>;

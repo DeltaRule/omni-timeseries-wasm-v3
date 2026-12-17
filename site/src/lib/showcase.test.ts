@@ -475,6 +475,33 @@ describe("showcase registry", () => {
     expect(data[0]?.label).not.toBe("0");
   });
 
+  it("downsample runner passes an exclusive end just past the last sample", () => {
+    // Regression: the range ended at last + medianGap, so whenever the
+    // bucket did not divide it exactly the final bucket started after
+    // the last sample and the export rejected it as [EMPTY_BUCKET]
+    // (bucketMultiplier=1 failed on every bundled fixture).
+    const clean = sampleClean(30);
+    const stub = permissiveStub(clean.values.length) as unknown as Record<string, unknown>;
+    let seen: { start: bigint; end: bigint; bucket: bigint } | null = null;
+    stub.downsample_series = (
+      _ts: unknown,
+      _values: unknown,
+      start: bigint,
+      end: bigint,
+      bucket: bigint,
+    ) => {
+      seen = { start, end, bucket };
+      return Float64Array.from([1, 2, 3]);
+    };
+    const result = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+    ).find((r) => r.name === "downsample_series");
+    expect(result?.status, result?.summary).toBe("ok");
+    const first = clean.timestamps[0] as bigint;
+    const last = clean.timestamps[clean.timestamps.length - 1] as bigint;
+    expect(seen).toEqual({ start: first, end: last + 1n, bucket: 4n * 2678400000n });
+  });
+
   it("labels upsampled charts with grid dates, not bare indices", () => {
     // Regression: the upsample runners passed no timestamps, so
     // points() labelled them "0","1","2",… — a date-less axis that

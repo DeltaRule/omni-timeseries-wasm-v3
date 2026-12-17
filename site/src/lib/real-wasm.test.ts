@@ -802,6 +802,24 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     );
   }, 120_000);
 
+  it("downsample showcase accepts the minimum bucket multiplier (real WASM)", () => {
+    // Regression: the range ended at last + medianGap, so with a bucket
+    // that did not divide it the trailing bucket started after the last
+    // sample and the export rejected the whole call as [EMPTY_BUCKET].
+    // bucketMultiplier=1 (the control's minimum) failed on every fixture.
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    for (const bucketMultiplier of [1, 3]) {
+      const result = runShowcase(makeShowcaseContext(wasm, clean), {
+        downsample_series: { bucketMultiplier },
+      }).find((r) => r.name === "downsample_series");
+      expect(result?.status, `${bucketMultiplier}: ${result?.summary}`).toBe("ok");
+    }
+  }, 120_000);
+
   it("count-window chart anchors match the real export for every kind", () => {
     // The anchors mirror the export's clipped-window emission rule; the
     // direct export length is the independent oracle for the slice, and

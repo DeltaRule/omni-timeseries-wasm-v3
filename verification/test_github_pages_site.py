@@ -1437,17 +1437,17 @@ def test_latest_review_fixes_upsample_endpoint_unterminated_quote_sniffing_heade
     # showcase runners pass the i64-guarded exclusive end
     # (last + 1) instead of `last`, which dropped the endpoint.
     assert (
-        "export function upsampleGridEndExclusive(lastMs: bigint): bigint" in pipeline
+        "export function exclusiveEndAfterMs(lastMs: bigint): bigint" in pipeline
     )
     assert "lastMs >= I64_MAX_MS ? I64_MAX_MS : lastMs + 1n" in pipeline
-    assert "upsampleGridEndExclusive(last)" in pipeline
+    assert "exclusiveEndAfterMs(last)" in pipeline
     assert "upsampleGridEnd," in pipeline
     assert "        first,\n        last,\n        upsampleStep" not in pipeline
-    assert "upsampleGridEndExclusive," in showcase
-    assert showcase.count("upsampleGridEndExclusive(last)") == 2
+    assert "exclusiveEndAfterMs," in showcase
+    assert showcase.count("exclusiveEndAfterMs(last)") == 2
     pipeline_test = (SITE / "src" / "lib" / "pipeline.test.ts").read_text()
     assert "last+1 as the exclusive upsample grid end" in pipeline_test
-    assert "upsampleGridEndExclusive(i64Max)" in pipeline_test
+    assert "exclusiveEndAfterMs(i64Max)" in pipeline_test
     showcase_test = (SITE / "src" / "lib" / "showcase.test.ts").read_text()
     assert "pass last+1 as the exclusive grid end" in showcase_test
     real_wasm = (SITE / "src" / "lib" / "real-wasm.test.ts").read_text()

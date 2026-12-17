@@ -2121,20 +2121,21 @@ export function gridStartTimestamps(
 const I64_MAX_MS = 2n ** 63n - 1n;
 
 /**
- * Exclusive `grid_end_ms` for an upsample grid that must include
- * the final observed point. Both upsample exports place points at
- * `grid_start + k*step < grid_end` (half-open), so passing the
- * last timestamp itself drops that endpoint: a 3-point daily
- * series upsampled onto its own median-gap grid returned only
- * 2 points, and the counts shown in the UI were off by one.
- * `last + 1` includes the endpoint (grid points are integer ms,
- * so `< last + 1` means `<= last`). At the i64 maximum there is
- * no representable `last + 1`; clamp to i64 max instead of
- * overflowing the bigint→i64 conversion (the endpoint is then
- * necessarily omitted — no caller can name an exclusive end
- * beyond it).
+ * Exclusive end just past the final observed point, for half-open
+ * `[start, end)` ranges. Both upsample exports place points at
+ * `grid_start + k*step < grid_end` (half-open), so passing the last
+ * timestamp itself drops that endpoint: a 3-point daily series
+ * upsampled onto its own median-gap grid returned only 2 points, and
+ * the counts shown in the UI were off by one. `downsample_series` has
+ * the same half-open range, and a range ending at `last + gap` leaves
+ * a trailing empty bucket whenever the bucket size does not divide
+ * it. `last + 1` includes the endpoint (points are integer ms, so
+ * `< last + 1` means `<= last`). At the i64 maximum there is no
+ * representable `last + 1`; clamp to i64 max instead of overflowing
+ * the bigint→i64 conversion (the endpoint is then necessarily omitted
+ * — no caller can name an exclusive end beyond it).
  */
-export function upsampleGridEndExclusive(lastMs: bigint): bigint {
+export function exclusiveEndAfterMs(lastMs: bigint): bigint {
   return lastMs >= I64_MAX_MS ? I64_MAX_MS : lastMs + 1n;
 }
 
@@ -2222,7 +2223,7 @@ export function runAnalysisBundle(
   // The upsample grids are half-open (`grid_start + k*step <
   // grid_end`): passing `last` would drop the final grid point.
   // `last + 1` (i64-guarded) includes the observed endpoint.
-  const upsampleGridEnd = upsampleGridEndExclusive(last);
+  const upsampleGridEnd = exclusiveEndAfterMs(last);
   const upsampledLinearSection = attempt(() =>
     [
       ...wasm.upsample_series_linear(

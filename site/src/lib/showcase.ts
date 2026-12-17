@@ -21,6 +21,7 @@ import {
   callForecastWithZeroActualShift,
   cleanColumnOptions,
   estimatePeriod,
+  exclusiveEndAfterMs,
   featureMaxLagForLength,
   forecastTrainCount,
   gridStartTimestamps,
@@ -28,7 +29,6 @@ import {
   medianGapMs,
   runAdfTest,
   tryZones,
-  upsampleGridEndExclusive,
   type CleanSeries,
   type WasmForecastFlat,
 } from "./pipeline";
@@ -1117,7 +1117,13 @@ export const SHOWCASE: ShowcaseEntry[] = [
     run: (ctx) => {
       const bucket = rollingWindowMs(ctx, numberParam(ctx, "bucketMultiplier"));
       const firstTs = ctx.timestamps[0] as bigint;
-      const end = (ctx.timestamps[ctx.timestamps.length - 1] as bigint) + (ctx.medianGap > 0n ? ctx.medianGap : 1n);
+      const lastTs = ctx.timestamps[ctx.timestamps.length - 1] as bigint;
+      // Half-open [first, end): end just past the last sample so the
+      // bucket containing it is the final bucket. Ending at
+      // last + medianGap left a trailing bucket that starts after the
+      // last sample whenever bucket did not divide the range, and the
+      // export rejects that empty bucket for the whole call.
+      const end = exclusiveEndAfterMs(lastTs);
       const aggregation = textParam(ctx, "aggregation");
       const out = ctx.wasm.downsample_series(ctx.timestamps, ctx.values, firstTs, end, bucket, aggregation);
       // Bucket k is labelled by its bucket start (first + k*bucket), not
@@ -1147,7 +1153,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
         ctx.timestamps,
         ctx.values,
         first,
-        upsampleGridEndExclusive(last),
+        exclusiveEndAfterMs(last),
         step,
         ctx.wasm.largest_gap_ms(ctx.timestamps),
       );
@@ -1248,7 +1254,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
         ctx.timestamps,
         ctx.values,
         first,
-        upsampleGridEndExclusive(last),
+        exclusiveEndAfterMs(last),
         step,
         ctx.wasm.largest_gap_ms(ctx.timestamps),
         kind,
