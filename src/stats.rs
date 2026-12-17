@@ -1883,6 +1883,40 @@ pub(crate) fn compute_seasonal_decomposition_options(
     extrapolate_trend: &str,
     zone: &str,
 ) -> Result<SeasonalDecomposition, SeriesError> {
+    compute_seasonal_decomposition_charged(
+        "seasonal_decompose_series",
+        timestamps_ms,
+        values,
+        period,
+        model,
+        two_sided,
+        extrapolate_trend,
+        zone,
+    )
+}
+
+/// [`compute_seasonal_decomposition_options`] with the work-budget
+/// error charged to `operation`: the Theta forecast reuses the classical
+/// decomposition but must report its own export name when the filter
+/// budget is exceeded (§10.3).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the decomposition options plus the charging export name; a test-only budget path needs the same shape"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive decomposition (period resolution, trend filter, extrapolation, seasonal tiling, residuals) over the shared trend window; the steps are not reused separately"
+)]
+pub(crate) fn compute_seasonal_decomposition_charged(
+    operation: &'static str,
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    model: &str,
+    two_sided: bool,
+    extrapolate_trend: &str,
+    zone: &str,
+) -> Result<SeasonalDecomposition, SeriesError> {
     validate_series(timestamps_ms, values)?;
     let model = parse_seasonal_model(model)?;
     let extrapolate = parse_extrapolate_trend(extrapolate_trend)?;
@@ -1926,7 +1960,7 @@ pub(crate) fn compute_seasonal_decomposition_options(
     };
     let trend_count = n - filter_len + 1;
     checked_work(
-        "seasonal_decompose_series",
+        operation,
         trend_count as u128 * filter_len as u128,
         MAX_SEASONAL_FILTER_VISITS,
     )?;

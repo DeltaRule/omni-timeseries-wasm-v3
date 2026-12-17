@@ -742,6 +742,18 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
             .unwrap_err()
             .to_string()
         }
+        Some("forecast_theta") => {
+            let train_n = train_length(case, context);
+            compute_theta_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "period", context),
+                required_u32(case, "horizon", context),
+                optional_bool(case, "deseasonalize", true, context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
         Some("forecast_ar_options") => {
             let train_n = train_length(case, context);
             compute_ar_forecast_options(
@@ -2024,6 +2036,18 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
             .unwrap_or_else(|error| panic!("{context}: ar failed: {error}"));
             assert_forecast_result(&result, case, tolerance, &context);
         }
+        Some("forecast_theta") => {
+            let train_n = train_length(case, &context);
+            let result = compute_theta_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_u32(case, "period", &context),
+                required_u32(case, "horizon", &context),
+                optional_bool(case, "deseasonalize", true, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: theta failed: {error}"));
+            assert_forecast_result(&result, case, tolerance, &context);
+        }
         Some("forecast_seasonal_naive_options") => {
             let train_n = train_length(case, &context);
             let result = compute_seasonal_naive_forecast_options(
@@ -2657,6 +2681,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "forecast_holt" => "holt_forecast_series",
         "forecast_holt_winters" => "holt_winters_forecast_series",
         "forecast_ar" => "ar_forecast_series",
+        "forecast_theta" => "theta_forecast_series",
         "forecast_seasonal_naive_options" => "seasonal_naive_forecast_options_series",
         "forecast_ses_options" => "simple_exponential_smoothing_forecast_options_series",
         "forecast_holt_options" => "holt_forecast_options_series",

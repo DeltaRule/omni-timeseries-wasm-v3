@@ -98,7 +98,8 @@
 //!   `docs/data-contract.md` §10.2.
 //! * The prediction exports (seasonal-naive, simple exponential
 //!   smoothing, Holt linear trend, Holt-Winters additive/
-//!   multiplicative, and OLS AR(p)) fit on the validated series as
+//!   multiplicative, OLS AR(p), and the Theta method with optional
+//!   classical deseasonalisation) fit on the validated series as
 //!   given (observation order; no cadence inferred, no scaling) and
 //!   return a flat `[forecasts (horizon), mae, rmse, mape]` array:
 //!   point forecasts plus training metrics over a documented fitted
@@ -385,8 +386,8 @@ pub use ffi::{
     seasonal_decompose_series, seasonal_naive_forecast_options_series,
     seasonal_naive_forecast_series, simple_exponential_smoothing_forecast_options_series,
     simple_exponential_smoothing_forecast_series, sort_series, spectrogram_series,
-    stl_decompose_series, upsample_series, upsample_series_linear, welch_psd_series,
-    zoned_timestamp_to_epoch_ms,
+    stl_decompose_series, theta_forecast_series, upsample_series, upsample_series_linear,
+    welch_psd_series, zoned_timestamp_to_epoch_ms,
 };
 
 #[cfg(test)]

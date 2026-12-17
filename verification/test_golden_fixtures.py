@@ -61,6 +61,7 @@ from statsmodels.tools.sm_exceptions import (
 from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
 from statsmodels.tsa.ar_model import AutoReg
 from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.forecasting.theta import ThetaModel
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.statespace.sarimax import SARIMAX
@@ -150,6 +151,7 @@ FORECAST_OPERATIONS = {
     "forecast_holt",
     "forecast_holt_winters",
     "forecast_ar",
+    "forecast_theta",
     "forecast_seasonal_naive_options",
     "forecast_ses_options",
     "forecast_holt_options",
@@ -2091,6 +2093,68 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 f"{context}: max forecast deviation from ARIMA is "
                 f"{fixture_max_rel:.3f} (AutoReg path {max_rel:.3f}), bound 0.15"
             )
+        elif operation == "forecast_theta":
+            # Theta model: statsmodels ThetaModel (no ACF seasonality
+            # test; the explicit deseasonalize flag decides), then the
+            # fitted-window metrics through the public
+            # ExponentialSmoothing API at the fitted alpha (the
+            # generator recurses by hand instead).
+            period = case["period"]
+            deseasonalize = case["deseasonalize"]
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    category=ConvergenceWarning,
+                    message="Optimization failed to converge.*",
+                )
+                theta_model = ThetaModel(
+                    train,
+                    period=period,
+                    deseasonalize=deseasonalize,
+                    use_test=False,
+                )
+                theta_results = theta_model.fit()
+            theta_forecasts = np.asarray(theta_results.forecast(horizon), dtype=float)
+            assert_close_list(theta_forecasts, expected["forecasts"], context)
+            alpha = float(theta_results.params["alpha"])
+            multiplicative = theta_model.method.startswith("mul")
+            if deseasonalize:
+                theta_decomposition = seasonal_decompose(
+                    train,
+                    model=("mul" if multiplicative else "add"),
+                    period=period,
+                )
+                theta_seasonal = np.asarray(theta_decomposition.seasonal, dtype=float)
+                theta_adjusted = (
+                    train / theta_seasonal if multiplicative else train - theta_seasonal
+                )
+            else:
+                theta_seasonal = None
+                theta_adjusted = np.asarray(train, dtype=float)
+            ses_fit = ExponentialSmoothing(
+                theta_adjusted,
+                initialization_method="known",
+                initial_level=theta_adjusted[0],
+            ).fit(smoothing_level=alpha, optimized=False)
+            theta_fitted = np.asarray(ses_fit.fittedvalues, dtype=float)
+            if theta_seasonal is not None:
+                theta_fitted = (
+                    theta_fitted * theta_seasonal
+                    if multiplicative
+                    else theta_fitted + theta_seasonal
+                )
+            assert_metrics_close(
+                metric_dict(train[1:], theta_fitted[1:]),
+                expected,
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
+            assert_metrics_close(
+                metric_dict(test, theta_forecasts),
+                case["test_metrics"],
+                context,
+                RECOMPUTE_TOLERANCE,
+            )
         elif operation == "forecast_ar_options":
             # §10.12 AR: AutoReg AIC/BIC search recomputed exactly
             # (selected order must match), conditional-OLS forecasts
@@ -2795,6 +2859,14 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
         assert case["train_n"] - case["order"] <= case["order"] + 1, (
             f"{context}: AR order is within domain"
         )
+    elif case["operation"] == "forecast_theta":
+        if case["horizon"] == 0:
+            pass  # zero horizon is the documented error
+        else:
+            # Deseasonalising requires period >= 2 with two cycles.
+            assert case["deseasonalize"] and (
+                case["period"] < 2 or 2 * case["period"] > case["train_n"]
+            ), f"{context}: theta period is within domain"
     elif case["operation"] == "forecast_ar_options":
         # A search over orders 1..=max_order needs max_order >= 1.
         assert case.get("criterion", "") in ("AIC", "BIC"), (

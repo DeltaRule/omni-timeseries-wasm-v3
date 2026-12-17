@@ -7,7 +7,7 @@ use crate::error::SeriesError;
 use crate::limits::{
     MAX_DESIGN_ENTRIES, MAX_FORECAST_FIT_SAMPLE_VISITS, MAX_FORECAST_POINTS, MAX_QR_WORK,
 };
-use crate::stats::least_squares_qr;
+use crate::stats::{compute_seasonal_decomposition_charged, least_squares_qr};
 use crate::validation::{
     checked_work, compute_mean, finite_checked, mean_from_sum, parse_forecast_criterion,
     parse_forecast_scale, parse_forecast_transform, parse_seasonal_model, validate_series,
@@ -1629,6 +1629,258 @@ pub(crate) fn fit_ar_forecast(
         parameters: beta,
         selected: None,
     })
+}
+
+// ---------------------------------------------------------------------
+// Theta method (§10.3): classical deseasonalisation (optional) plus a
+// deterministic SES/OLS trend combination.
+// ---------------------------------------------------------------------
+
+/// Fixed multi-start set for the Theta method's SES smoothing
+/// parameter (the same three interior starts as the legacy SES
+/// export), and the per-start Nelder-Mead evaluation cap. Work is
+/// `starts * evaluations * observations`, checked against
+/// `MAX_FORECAST_FIT_SAMPLE_VISITS` before optimisation.
+const THETA_STARTS: &[&[f64]] = &[&[0.1], &[0.5], &[0.9]];
+const THETA_EVALS: usize = 500;
+
+/// Theta-method fit on an already-validated series whose period and
+/// sample domain the caller has checked (see
+/// [`compute_theta_forecast`]). `deseasonalized` is the series the
+/// model actually fits (deseasonalised when requested), `seasonal`
+/// its full-length classical seasonal component (empty when not
+/// deseasonalising) and `seasonal_model` the decomposition model in
+/// use. Returns the flat-export core with metrics left to the
+/// caller.
+fn fit_theta_forecast(
+    deseasonalized: &[f64],
+    seasonal: &[f64],
+    seasonal_model: SeasonalModel,
+    period_usize: usize,
+    horizon_usize: usize,
+    deseasonalize: bool,
+) -> Result<ForecastResult, SeriesError> {
+    let n = deseasonalized.len();
+    // OLS slope of value on t = 0..n-1 (statsmodels' trend term).
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "n is bounded by the fit-work budget, far below 2^53"
+    )]
+    let count = n as f64;
+    let mean_t = (count - 1.0) / 2.0;
+    let mean_y = compute_mean(deseasonalized)?;
+    let (mut numerator, mut denominator) = (0.0_f64, 0.0_f64);
+    for (index, &value) in deseasonalized.iter().enumerate() {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "index is bounded by the fit-work budget, far below 2^53"
+        )]
+        let centred_t = index as f64 - mean_t;
+        numerator = finite_checked(numerator + centred_t * finite_checked(value - mean_y)?)?;
+        denominator = finite_checked(denominator + centred_t * centred_t)?;
+    }
+    // n >= 2 keeps the t-variance strictly positive; a constant series
+    // has zero y-variance but still a defined slope (zero), so it is
+    // rejected earlier as an unidentifiable fit.
+    let b0 = finite_checked(numerator / denominator)?;
+
+    checked_forecast_fit_work("theta_forecast_series", THETA_STARTS, THETA_EVALS, n)?;
+    let objective = |parameters: &[f64]| ses_sse(deseasonalized, parameters[0]);
+    let (parameters, _) = optimise_smoothing_parameters(THETA_STARTS, THETA_EVALS, objective)?;
+    let alpha = parameters[0];
+    let (fitted_all, level) = ses_run(deseasonalized, alpha)?;
+
+    // statsmodels' combination: trend weight (theta - 1) / theta with
+    // theta = 2 (both weights 1/2), plus the SES one-step forecast.
+    let trend_weight = 0.5_f64;
+    let h_offset = if alpha > 0.0 {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "n is bounded by the fit-work budget, far below 2^53"
+        )]
+        let count = n as f64;
+        finite_checked(1.0 / alpha - (1.0 - alpha).powf(count) / alpha)?
+    } else {
+        0.0
+    };
+    let multiplicative = seasonal_model == SeasonalModel::Multiplicative;
+    let mut forecasts = Vec::with_capacity(horizon_usize);
+    for step in 0..horizon_usize {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "horizon is capped at 1,000,000, far below 2^53"
+        )]
+        let step_f = step as f64;
+        let h = finite_checked(step_f + h_offset)?;
+        let trend = finite_checked(b0 * h)?;
+        let mut forecast = finite_checked(trend_weight * trend + level)?;
+        if deseasonalize {
+            let phase = (n + step) % period_usize;
+            let seasonal_value = *seasonal.get(phase).ok_or(SeriesError::ArithmeticOverflow)?;
+            forecast = if multiplicative {
+                finite_checked(forecast * seasonal_value)?
+            } else {
+                finite_checked(forecast + seasonal_value)?
+            };
+        }
+        forecasts.push(forecast);
+    }
+
+    // In-sample one-step fitted values on the raw scale: the SES
+    // prediction re-seasonalised with the same in-sample indices.
+    let mut fitted = Vec::with_capacity(n - 1);
+    for index in 1..n {
+        let base = *fitted_all
+            .get(index)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        let raw = if deseasonalize {
+            let seasonal_value = *seasonal.get(index).ok_or(SeriesError::ArithmeticOverflow)?;
+            if multiplicative {
+                finite_checked(base * seasonal_value)?
+            } else {
+                finite_checked(base + seasonal_value)?
+            }
+        } else {
+            base
+        };
+        fitted.push(raw);
+    }
+    Ok(ForecastResult {
+        forecasts,
+        fitted,
+        fitted_start_index: 1,
+        mae: 0.0,
+        rmse: 0.0,
+        mape: 0.0,
+        parameters: vec![b0, alpha],
+        selected: None,
+    })
+}
+
+/// Theta-method forecast (§10.3): deseasonalise (optionally) with the
+/// classical decomposition at `period`, fit an OLS linear trend and a
+/// simple exponential smoothing level with `alpha` optimised
+/// deterministically for training SSE, then combine them with the
+/// Theta(2) weights (1/2 trend, 1/2 SES) and re-seasonalise.
+/// Forecasts are steps `1..=horizon` after the last training
+/// observation; metrics cover `t = 1..n-1` on the raw scale.
+///
+/// `deseasonalize = false` ignores `period` entirely (as statsmodels
+/// does); `true` requires the classical-decomposition domain
+/// (`period >= 2`, at least two complete cycles) and never infers the
+/// period from the axis (`period = 0` is an `InvalidPeriod` error even
+/// on a regular grid). A constant series is
+/// rejected (`ZeroVariance`): the SES smoothing parameter is
+/// unidentifiable when every alpha fits exactly.
+pub(crate) fn compute_theta_forecast(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    deseasonalize: bool,
+) -> Result<ForecastResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    let n = values.len();
+    let (deseasonalized, seasonal, seasonal_model, period_usize) = if deseasonalize {
+        // The classical decomposition treats `period = 0` as "infer the
+        // period from the axis", but the Theta fit indexes the seasonal
+        // phase by the period: the documented domain is an explicit
+        // `period >= 2` with at least two complete cycles. Reject 0 here,
+        // before the decomposition can infer a period the later phase
+        // arithmetic would not use (which used to divide by zero), so
+        // the call always returns a catchable error.
+        if period < 2 {
+            return Err(SeriesError::InvalidPeriod {
+                period,
+                observations: n,
+            });
+        }
+        // statsmodels' "auto" decomposition model: multiplicative when
+        // every value is positive, additive otherwise; a multiplicative
+        // decomposition with a non-positive seasonal index falls back
+        // to additive.
+        let initial_model = if values.iter().all(|&value| value > 0.0) {
+            SeasonalModel::Multiplicative
+        } else {
+            SeasonalModel::Additive
+        };
+        let initial_name = if initial_model == SeasonalModel::Multiplicative {
+            "multiplicative"
+        } else {
+            "additive"
+        };
+        let mut decomposition = compute_seasonal_decomposition_charged(
+            "theta_forecast_series",
+            timestamps_ms,
+            values,
+            period,
+            initial_name,
+            true,
+            "0",
+            "UTC",
+        )?;
+        let mut model = initial_model;
+        if model == SeasonalModel::Multiplicative
+            && decomposition.seasonal.iter().any(|&value| value <= 0.0)
+        {
+            model = SeasonalModel::Additive;
+            decomposition = compute_seasonal_decomposition_charged(
+                "theta_forecast_series",
+                timestamps_ms,
+                values,
+                period,
+                "additive",
+                true,
+                "0",
+                "UTC",
+            )?;
+        }
+        let period_usize = usize::try_from(period).map_err(|_| SeriesError::ArithmeticOverflow)?;
+        let adjusted: Vec<f64> = values
+            .iter()
+            .zip(&decomposition.seasonal)
+            .map(|(&value, &seasonal_value)| {
+                if model == SeasonalModel::Multiplicative {
+                    finite_checked(value / seasonal_value)
+                } else {
+                    finite_checked(value - seasonal_value)
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        (adjusted, decomposition.seasonal, model, period_usize)
+    } else {
+        if n < 2 {
+            return Err(SeriesError::InsufficientSamples {
+                required: 2,
+                actual: n,
+            });
+        }
+        (values.to_vec(), Vec::new(), SeasonalModel::Additive, 0)
+    };
+    // The SES smoothing parameter is unidentifiable on a constant
+    // series (every alpha fits exactly), so the fit is rejected rather
+    // than returning an arbitrary start-dependent parameter.
+    let first = values[0];
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality against the first sample detects the constant series, whose SES alpha is unidentified"
+    )]
+    let constant = values.iter().all(|&value| value == first);
+    if constant {
+        return Err(SeriesError::ZeroVariance);
+    }
+    with_training_metrics(
+        values,
+        fit_theta_forecast(
+            &deseasonalized,
+            &seasonal,
+            seasonal_model,
+            period_usize,
+            horizon_usize,
+            deseasonalize,
+        )?,
+    )
 }
 
 // ---------------------------------------------------------------------

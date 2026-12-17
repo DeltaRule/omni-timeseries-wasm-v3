@@ -103,6 +103,8 @@ per-function regions the LCOV record does not.
 | Recorded baseline (forecast-options period-search review fix, §10.12) | 8493 / 8625 | 98.47% | 132 |
 | Recorded baseline (forecast-options AR-search review fix, §10.12) | 8512 / 8645 | 98.46% | 133 |
 | Recorded baseline (§10.9 STL decomposition increment) | 10420 / 10569 | 98.59% | 149 |
+| Recorded baseline (§10.3 Theta-method forecast increment) | 10569 / 10743 | 98.38% | 174 |
+| Recorded baseline (Theta period-zero guard re-record) | 10575 / 10749 | 98.38% | 174 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -125,6 +127,8 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (forecast-options period-search review fix, §10.12) | 9231 / 9991 | 92.39% | 760 |
 | Recorded baseline (forecast-options AR-search review fix, §10.12) | 9246 / 10004 | 92.42% | 758 |
 | Recorded baseline (§10.9 STL decomposition increment) | 11481 / 12365 | 92.85% | 884 |
+| Recorded baseline (§10.3 Theta-method forecast increment) | 11648 / 12566 | 92.69% | 918 |
+| Recorded baseline (Theta period-zero guard re-record) | 11651 / 12569 | 92.7% | 918 |
 
 Whole production files at the current (§10.12 forecast-options
 AR-search review fix)
@@ -1176,3 +1180,90 @@ New uncovered items are the two defensive STL LOESS arms
 table above. Five pre-existing `?` edges changed region attribution
 between runs (unchanged code) and are listed in the attribution-drift
 section.
+
+### §10.3 Theta-method forecast re-record (current baseline)
+
+The baseline was re-recorded for the Theta-method forecast export
+(`theta_forecast_series`: classical deseasonalisation at an explicit
+period, OLS trend slope, SES level with a deterministic multi-start
+Nelder-Mead `alpha`, combined with the Theta(2) 1/2 weights). Non-test
+coverage stands at 10,575 / 10,749 lines (98.38%) and 11,651 / 12,569
+regions (92.7%). The new code is exercised natively by the Theta unit
+tests (flat layout, determinism, exact seasonal pattern, domain errors,
+work budgets), the boundary sweep, and the AirPassengers/CO2 golden cases
+(deseasonalised and raw) against statsmodels `ThetaModel`; in WASM by the
+`theta_forecast_export_end_to_end_in_wasm` test and the golden WASM run.
+
+Mechanical shifts: the Theta fit adds 235 lines to
+`src/forecast.rs` after line 1643, so every later uncovered line and
+region reappears exactly once at +235 with the same triage as its
+pre-shift entry (the historical entries above are kept as the record).
+`src/ffi.rs` gains the Theta wrapper before its test module (non-test
+cutoff 2777 -> 2814), shifting every later wrapper region; those remain
+the WASM-only `.map_err(to_js_value)`/`?` edges described above. The
+shared classical decomposition was split into a thin options wrapper and
+a charged helper (the Theta path reports its own export name on the
+filter budget), shifting later `src/stats.rs` ranges by the wrapper's
+length; the `MAX_SEASONAL_FILTER_VISITS` doc note shifts later
+`src/limits.rs` ranges by two lines. Their triage is unchanged.
+
+Re-recorded again for the Theta period-zero guard: `period = 0` with
+`deseasonalize = true` is now rejected with `InvalidPeriod` before the
+classical decomposition can infer a period from the axis (previously
+the seasonal phase arithmetic divided by the caller's zero period and
+panicked on any regular grid whose frequency was inferable). The guard
+is covered by the Theta domain unit tests, the boundary sweep's daily
+regression case and the WASM end-to-end test, so non-test coverage is
+10,575 / 10,749 lines (98.38%, still 174 uncovered) and
+11,651 / 12,569 regions (92.7%, still 918 uncovered). Every span after
+the insertion reappears at +15 (the two doc-comment lines shift the
+narrow band before it by +2); no line or region changed coverage
+status.
+
+New uncovered items are defensive or unidentifiable-fit edges:
+`src/forecast.rs:1704` is the `finite_checked` `?` on the Theta
+step offset (extreme alpha/series overflow, already guarded by the
+validated finite inputs); the multiplicative -> additive decomposition
+fallback is unreachable for positive inputs because the phase means of
+positive ratios stay positive (retained to mirror statsmodels); the
+deseasonalised-series `collect::<Result<_, _>>()?` edge shares the same
+finite guard as the transform edges above. The Theta wrapper's own body
+(`src/ffi.rs:1783-1793`) is WASM-only like every wrapper, and the
+charged-helper wrapper in `src/stats.rs` is exercised through both
+callers (the Theta decomposition-budget unit test pins the charged name).
+
+Complete list of the current uncovered non-test lines that are new or
+moved (all other ranges are unchanged from the lists above):
+- src/ffi.rs:1783-1793
+- src/forecast.rs:1704
+- src/forecast.rs:1827-1837
+- src/forecast.rs:1850
+- src/forecast.rs:2025
+- src/forecast.rs:2030
+- src/forecast.rs:2037
+- src/forecast.rs:2042
+- src/forecast.rs:2068
+- src/forecast.rs:2310-2313
+- src/forecast.rs:2349
+- src/forecast.rs:2361
+- src/forecast.rs:2503
+- src/forecast.rs:2529
+- src/forecast.rs:3117
+- src/forecast.rs:3142-3145
+- src/stats.rs:1994
+- src/stats.rs:2029
+- src/stats.rs:2045
+- src/stats.rs:2095
+- src/stats.rs:2140
+- src/stats.rs:2159
+- src/stats.rs:2301
+- src/stats.rs:2331-2332
+
+Current region spans that are new or moved, at their current homes
+(same categories as the line triage: shifted spans inherit their
+pre-shift reason; new Theta spans are `?`/error edges already guarded
+by the domain checks and finite-input validation):
+- src/ffi.rs: src/ffi.rs:1783:1-1789:31, src/ffi.rs:1790:18-1790:40, src/ffi.rs:1790:18-1791:30, src/ffi.rs:1790:41-1790:54, src/ffi.rs:1790:56-1790:62, src/ffi.rs:1790:64-1790:70, src/ffi.rs:1791:30-1791:31, src/ffi.rs:1792:5-1792:27, src/ffi.rs:1793:1-1793:2, src/ffi.rs:1868:26-1868:27, src/ffi.rs:1925:26-1925:27, src/ffi.rs:1989:26-1989:27, src/ffi.rs:2063:26-2063:27, src/ffi.rs:2138:26-2138:27, src/ffi.rs:2594:26-2594:27, src/ffi.rs:2626:94-2626:95, src/ffi.rs:2658:88-2658:89, src/ffi.rs:2687:96-2687:97, src/ffi.rs:2730:26-2730:27, src/ffi.rs:2770:26-2770:27, src/ffi.rs:2811:26-2811:27
+- src/forecast.rs: src/forecast.rs:1671:46-1671:47, src/forecast.rs:1679:90-1679:91, src/forecast.rs:1680:74-1680:75, src/forecast.rs:1685:53-1685:54, src/forecast.rs:1689:94-1689:95, src/forecast.rs:1691:61-1691:62, src/forecast.rs:1702:72-1702:73, src/forecast.rs:1704:9-1704:12, src/forecast.rs:1714:50-1714:51, src/forecast.rs:1715:43-1715:44, src/forecast.rs:1716:72-1716:73, src/forecast.rs:1719:93-1719:94, src/forecast.rs:1721:58-1721:59, src/forecast.rs:1723:58-1723:59, src/forecast.rs:1735:52-1735:53, src/forecast.rs:1737:93-1737:94, src/forecast.rs:1739:54-1739:55, src/forecast.rs:1741:54-1741:55, src/forecast.rs:1827:13-1827:44, src/forecast.rs:1828:13-1828:26, src/forecast.rs:1828:29-1828:67, src/forecast.rs:1828:29-1837:14, src/forecast.rs:1829:17-1829:40, src/forecast.rs:1830:17-1830:30, src/forecast.rs:1831:17-1831:23, src/forecast.rs:1832:17-1832:23, src/forecast.rs:1833:17-1833:27, src/forecast.rs:1834:17-1834:21, src/forecast.rs:1837:14-1837:15, src/forecast.rs:1839:96-1839:97, src/forecast.rs:1850:39-1850:40, src/forecast.rs:2025:23-2025:47, src/forecast.rs:2030:19-2030:43, src/forecast.rs:2037:13-2037:37, src/forecast.rs:2042:9-2042:33, src/forecast.rs:2055:63-2055:64, src/forecast.rs:2068:13-2068:53, src/forecast.rs:2081:9-2081:49, src/forecast.rs:2141:52-2141:53, src/forecast.rs:2229:65-2229:66, src/forecast.rs:2234:56-2234:57, src/forecast.rs:2235:54-2235:55, src/forecast.rs:2238:91-2238:92, src/forecast.rs:2239:60-2239:61, src/forecast.rs:2258:52-2258:53, src/forecast.rs:2263:91-2263:92, src/forecast.rs:2264:56-2264:57, src/forecast.rs:2272:61-2272:62, src/forecast.rs:2276:60-2276:61, src/forecast.rs:2277:54-2277:55, src/forecast.rs:2287:70-2287:71, src/forecast.rs:2310:9-2313:11, src/forecast.rs:2316:40-2316:41, src/forecast.rs:2320:55-2320:56, src/forecast.rs:2322:70-2322:71, src/forecast.rs:2325:9-2325:45, src/forecast.rs:2327:56-2327:57, src/forecast.rs:2347:42-2347:43, src/forecast.rs:2349:9-2349:44, src/forecast.rs:2361:13-2361:14, src/forecast.rs:2363:52-2363:53, src/forecast.rs:2364:55-2364:56, src/forecast.rs:2366:44-2366:45, src/forecast.rs:2368:53-2368:54, src/forecast.rs:2381:44-2381:45, src/forecast.rs:2384:59-2384:60, src/forecast.rs:2385:70-2385:71, src/forecast.rs:2387:77-2387:78, src/forecast.rs:2392:46-2392:47, src/forecast.rs:2395:59-2395:60, src/forecast.rs:2396:59-2396:60, src/forecast.rs:2397:52-2397:53, src/forecast.rs:2399:17-2399:54, src/forecast.rs:2425:86-2425:87, src/forecast.rs:2441:85-2441:86, src/forecast.rs:2445:48-2445:49, src/forecast.rs:2450:70-2450:71, src/forecast.rs:2503:36-2503:40, src/forecast.rs:2529:36-2529:46, src/forecast.rs:2562:84-2562:85, src/forecast.rs:2601:95-2601:96, src/forecast.rs:2658:96-2658:97, src/forecast.rs:2704:10-2704:11, src/forecast.rs:2709:67-2709:68, src/forecast.rs:2729:57-2729:58, src/forecast.rs:2777:6-2777:7, src/forecast.rs:2837:6-2837:7, src/forecast.rs:2908:96-2908:97, src/forecast.rs:2953:10-2953:11, src/forecast.rs:2957:21-2957:72, src/forecast.rs:2983:87-2983:88, src/forecast.rs:2994:6-2994:7, src/forecast.rs:3084:72-3084:73, src/forecast.rs:3091:14-3091:15, src/forecast.rs:3117:62-3117:63, src/forecast.rs:3142:21-3145:23, src/forecast.rs:3150:80-3150:81, src/forecast.rs:3158:14-3158:15, src/forecast.rs:3192:15-3192:16, src/forecast.rs:3194:88-3194:89, src/forecast.rs:3205:76-3205:77
+- src/stats.rs: src/stats.rs:1940:92-1940:93, src/stats.rs:1985:47-1985:48, src/stats.rs:1994:62-1994:63, src/stats.rs:1996:56-1996:57, src/stats.rs:2003:77-2003:78, src/stats.rs:2018:56-2018:57, src/stats.rs:2020:56-2020:57, src/stats.rs:2029:13-2029:49, src/stats.rs:2036:86-2036:87, src/stats.rs:2038:9-2038:45, src/stats.rs:2045:11-2045:12, src/stats.rs:2056:73-2056:74, src/stats.rs:2058:73-2058:74, src/stats.rs:2095:9-2095:45, src/stats.rs:2102:58-2102:59, src/stats.rs:2104:5-2104:6, src/stats.rs:2108:9-2108:45, src/stats.rs:2120:58-2120:59, src/stats.rs:2137:73-2137:74, src/stats.rs:2138:60-2138:61, src/stats.rs:2140:13-2140:49, src/stats.rs:2142:57-2142:58, src/stats.rs:2143:51-2143:52, src/stats.rs:2146:65-2146:66, src/stats.rs:2155:54-2155:55, src/stats.rs:2156:44-2156:45, src/stats.rs:2159:9-2159:45, src/stats.rs:2161:42-2161:43, src/stats.rs:2301:5-2301:6, src/stats.rs:2331:9-2331:18, src/stats.rs:2331:9-2331:30, src/stats.rs:2332:9-2332:15, src/stats.rs:2632:94-2632:95, src/stats.rs:2729:30-2729:31
+

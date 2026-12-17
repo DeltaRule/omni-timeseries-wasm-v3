@@ -6189,6 +6189,187 @@ fn ar_forecast_matches_ols_on_literal_series() {
 }
 
 #[test]
+fn theta_forecast_flattens_and_is_deterministic() {
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..24).map(|t| 20.0 + t as f64 * 0.5).collect();
+    let first = compute_theta_forecast(&timestamps, &values, 0, 5, false).unwrap();
+    let second = compute_theta_forecast(&timestamps, &values, 0, 5, false).unwrap();
+    assert_eq!(first, second, "theta estimation is deterministic");
+    assert_eq!(first.forecasts.len(), 5);
+    assert_eq!(first.fitted.len(), values.len() - 1);
+    assert_eq!(first.fitted_start_index, 1);
+    assert_eq!(first.parameters.len(), 2);
+    let flat = first.into_flat();
+    assert_eq!(flat.len(), 5 + 3);
+    // Deseasonalize=false ignores the period entirely (statsmodels'
+    // contract), including period 0.
+    let ignored = compute_theta_forecast(&timestamps, &values, 0, 2, false).unwrap();
+    assert_eq!(ignored.forecasts.len(), 2);
+}
+
+#[test]
+fn theta_forecast_deseasonalizes_exact_repeating_pattern() {
+    // Two identical cycles: the classical decomposition removes the
+    // pattern exactly, leaving a constant level, so the forecasts
+    // repeat it and the training metrics are zero.
+    let pattern = [10.0, 20.0, 10.0, 20.0];
+    let values: Vec<f64> = (0..16).map(|t| pattern[t % 4]).collect();
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let result = compute_theta_forecast(&timestamps, &values, 4, 8, true).unwrap();
+    assert_close_slice(
+        &result.forecasts,
+        &[10.0, 20.0, 10.0, 20.0, 10.0, 20.0, 10.0, 20.0],
+        1e-9,
+        "theta seasonal forecasts",
+    );
+    assert!(result.mae < 1e-9, "theta seasonal mae {}", result.mae);
+    assert!(result.rmse < 1e-9, "theta seasonal rmse {}", result.rmse);
+}
+
+#[test]
+fn theta_forecast_deseasonalizes_exact_repeating_pattern_additively() {
+    // Non-positive values force statsmodels' additive decomposition. The
+    // pattern [10, -20, 10, -20] repeats exactly, so the centred seasonal
+    // component is [15, -15, 15, -15] and the adjusted series is the
+    // constant -5: the Theta fit reproduces the pattern and every
+    // training metric is zero. A sign error in the additive
+    // adjust/re-seasonalise path would flip the forecast pattern, which
+    // the multiplicative golden fixtures cannot catch.
+    let pattern = [10.0, -20.0, 10.0, -20.0];
+    let values: Vec<f64> = (0..16).map(|t| pattern[t % 4]).collect();
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let result = compute_theta_forecast(&timestamps, &values, 4, 8, true).unwrap();
+    assert_close_slice(
+        &result.forecasts,
+        &[10.0, -20.0, 10.0, -20.0, 10.0, -20.0, 10.0, -20.0],
+        1e-9,
+        "theta additive seasonal forecasts",
+    );
+    assert!(result.mae < 1e-9, "theta additive mae {}", result.mae);
+    assert!(result.rmse < 1e-9, "theta additive rmse {}", result.rmse);
+    assert!(result.mape < 1e-9, "theta additive mape {}", result.mape);
+}
+
+#[test]
+fn theta_forecast_rejects_invalid_domains() {
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..24).map(|t| 10.0 + (t % 6) as f64).collect();
+    assert_eq!(
+        compute_theta_forecast(&timestamps, &values, 4, 0, true),
+        Err(SeriesError::InvalidHorizon { horizon: 0 })
+    );
+    assert_eq!(
+        compute_theta_forecast(
+            &timestamps,
+            &values,
+            4,
+            MAX_FORECAST_POINTS as u32 + 1,
+            true
+        ),
+        Err(SeriesError::TooManyForecasts {
+            horizon: MAX_FORECAST_POINTS as u32 + 1,
+            limit: MAX_FORECAST_POINTS
+        })
+    );
+    assert_eq!(
+        compute_theta_forecast(&timestamps, &values, 1, 1, true),
+        Err(SeriesError::InvalidPeriod {
+            period: 1,
+            observations: 24
+        })
+    );
+    // Period 0 is not inferred even on a regular axis the decomposition
+    // could infer from (daily): the Theta domain needs an explicit period
+    // and used to divide by the caller's 0 in the seasonal phase.
+    let daily: Vec<i64> = (0..16).map(|i| i * 86_400_000).collect();
+    assert_eq!(
+        compute_theta_forecast(&daily, &values[..16], 0, 1, true),
+        Err(SeriesError::InvalidPeriod {
+            period: 0,
+            observations: 16
+        })
+    );
+    // Fewer than two complete cycles.
+    assert_eq!(
+        compute_theta_forecast(&timestamps, &values, 13, 1, true),
+        Err(SeriesError::InvalidPeriod {
+            period: 13,
+            observations: 24
+        })
+    );
+    // A single observation cannot fit SES or a trend.
+    assert_eq!(
+        compute_theta_forecast(&[0], &[1.0], 0, 1, false),
+        Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: 1
+        })
+    );
+    // Constant series: the smoothing parameter is unidentifiable.
+    assert_eq!(
+        compute_theta_forecast(&timestamps[..8], &[4.0; 8], 2, 1, true),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_theta_forecast(&timestamps[..8], &[4.0; 8], 0, 1, false),
+        Err(SeriesError::ZeroVariance)
+    );
+    // A zero actual inside the metric window makes MAPE undefined.
+    let mut with_zero = values.clone();
+    with_zero[5] = 0.0;
+    assert_eq!(
+        compute_theta_forecast(&timestamps, &with_zero, 0, 1, false),
+        Err(SeriesError::ZeroActualValue { index: 5 })
+    );
+    // Series structure wins over everything else.
+    assert_eq!(
+        compute_theta_forecast(&[0, 0], &[1.0, 2.0], 0, 1, false),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 0
+        })
+    );
+}
+
+#[test]
+fn theta_forecast_work_is_budgeted_before_optimisation() {
+    // 3 starts * 500 evaluations * 26,667 observations = 40,000,500
+    // visits, just over MAX_FORECAST_FIT_SAMPLE_VISITS (40,000,000).
+    let n = (MAX_FORECAST_FIT_SAMPLE_VISITS / (3 * 500)) + 1;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| 1.0 + (i % 7) as f64).collect();
+    match compute_theta_forecast(&timestamps, &values, 0, 1, false) {
+        Err(SeriesError::TooMuchWork {
+            operation,
+            work,
+            limit,
+        }) => {
+            assert_eq!(operation, "theta_forecast_series");
+            assert_eq!(limit, MAX_FORECAST_FIT_SAMPLE_VISITS);
+            assert_eq!(work, 3 * 500 * n as u128);
+        }
+        other => panic!("expected TooMuchWork, got {other:?}"),
+    }
+    // The classical decomposition's own filter budget is charged to the
+    // Theta export, not to `seasonal_decompose_series`: n = 20,000 at
+    // period 10,000 costs 10,000 * 10,001 weighted visits.
+    let long: Vec<i64> = (0..20_000).map(|i| i as i64 * 1_000).collect();
+    let wavy: Vec<f64> = (0..20_000).map(|i| 1.0 + (i % 11) as f64).collect();
+    match compute_theta_forecast(&long, &wavy, 10_000, 1, true) {
+        Err(SeriesError::TooMuchWork {
+            operation,
+            work,
+            limit,
+        }) => {
+            assert_eq!(operation, "theta_forecast_series");
+            assert_eq!(limit, MAX_SEASONAL_FILTER_VISITS);
+            assert_eq!(work, 10_000 * 10_001);
+        }
+        other => panic!("expected decomposition TooMuchWork, got {other:?}"),
+    }
+}
+
+#[test]
 fn forecast_exports_reject_invalid_horizon_order_and_series() {
     let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (1..=10).map(f64::from).collect();

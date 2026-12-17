@@ -305,6 +305,15 @@
       "success_cases": 3
     },
     {
+      "error_cases": 4,
+      "export": "theta_forecast_series",
+      "float_comparisons": 108,
+      "max_abs_error": 0.0032844564921674646,
+      "max_rel_error": 0.0000792456671078561,
+      "operation": "forecast_theta",
+      "success_cases": 4
+    },
+    {
       "error_cases": 0,
       "export": "has_regular_grid_series",
       "float_comparisons": 0,

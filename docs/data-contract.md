@@ -8,8 +8,8 @@ the analytics exports (descriptive statistics, rolling std,
 ACF/PACF, ADF, seasonal decomposition; §10.1), the feature
 exports (lag features, rolling features, differencing, dominant FFT,
 feature selection; §10.2), and the prediction exports (seasonal-naive,
-simple exponential smoothing, Holt linear trend, Holt-Winters, AR(p);
-§10.3), and the calendar/frequency exports (frequency inference, the
+simple exponential smoothing, Holt linear trend, Holt-Winters, AR(p),
+and the Theta method; §10.3), and the calendar/frequency exports (frequency inference, the
 regular-grid gate, ISO date-time parsing/formatting in explicit
 zones, business-day grids, and resampling onto an inferred grid;
 §10.4), the sorting/deduplication/multi-series exports
@@ -482,6 +482,7 @@ bench service (owner non-goal) and the audit is never a hook.
 | `holt_forecast_series` | `(timestamps_ms, values, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 1` (§10.3) |
 | `holt_winters_forecast_series` | `(timestamps_ms, values, period, horizon, model) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 0` (§10.3) |
 | `ar_forecast_series` | `(timestamps_ms, values, order, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = order` (§10.3) |
+| `theta_forecast_series` | `(timestamps_ms, values, period, horizon, deseasonalize) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 1`; `period` consulted only when `deseasonalize` (§10.3) |
 | `arima_forecast_series` | `(timestamps_ms, values, p, d, q, big_p, big_d, big_q, seasonal_period, horizon, criterion, max_order, exog, future_exog, n_exog, alpha) => Float64Array` | flat `[forecasts (horizon), lower?, upper?, mae, rmse, mape, aic, bic, p, q, P, Q]` (§10.13) |
 | `ar_exog_forecast_series` | `(timestamps_ms, values, order, horizon, exog, n_exog, future_exog, alpha) => Float64Array` | flat `[forecasts (horizon), lower?, upper?, mae, rmse, mape]` (§10.13) |
 | `ar_direct_forecast_series` | `(timestamps_ms, values, order, horizon, exog, n_exog, future_exog, alpha) => Float64Array` | flat `[forecasts (horizon), lower?, upper?, mae, rmse, mape]`; direct (non-recursive) strategy (§10.13) |
@@ -948,6 +949,40 @@ string), then the model's sample domain, then fitting.
   trend, transforms, internal preprocessing, wider smoothing
   search, and `AIC`/`BIC` order/period selection over these same
   cores without changing this section's exports.
+- **Theta method** (`theta_forecast_series(ts, values, period,
+  horizon, deseasonalize)`). The forecast combines a linear trend and
+  an SES level with the Theta(2) weights (1/2 each), following
+  statsmodels `ThetaModel`: when `deseasonalize`, remove the classical
+  decomposition's seasonal component at `period` (multiplicative when
+  every value is positive, additive otherwise; a multiplicative
+  decomposition whose seasonal index is non-positive falls back to
+  additive, as statsmodels does), giving `y~`; fit the OLS slope `b0`
+  of `y~` on `u = 0..n−1`; fit SES with initial level `y~_0` and
+  `alpha` optimised for SSE over `t = 1..n−1`; forecast step
+  `h = 1..horizon` as
+  `0.5·b0·(h−1 + 1/alpha − (1−alpha)^n/alpha) + level` (the
+  `h`-dependent term is omitted at `alpha = 0`), then add (additive)
+  or multiply (multiplicative) the seasonal index for phase
+  `(n + h − 1) mod period`. `deseasonalize = false` ignores `period`
+  entirely (statsmodels' behaviour; `period = 0` is accepted), while
+  `true` requires the classical domain `period >= 2` with at least
+  two complete cycles. Training metrics cover `t = 1..n−1` on the raw
+  scale: the SES one-step fitted values re-seasonalised with the
+  in-sample seasonal indices (the SES component's fitted window, as
+  for SES). The statsmodels seasonality ACF test is deliberately not
+  run (`use_test=False`): the explicit `deseasonalize` flag decides.
+  `n >= 2` is required, and a constant series is `ZeroVariance`
+  (every `alpha` fits exactly, so the smoothing parameter is
+  unidentifiable). `alpha` comes from the same deterministic
+  multi-start Nelder-Mead as the smoothers (starts
+  `{0.1, 0.5, 0.9}`, 500 evaluations per start); `3 · 500 · n` work is
+  checked against `MAX_FORECAST_FIT_SAMPLE_VISITS` before optimisation
+  (implied `n <= 26,666`), on top of the decomposition's own
+  `MAX_SEASONAL_FILTER_VISITS` budget. Verification against
+  statsmodels on the AirPassengers/CO2 splits uses per-case relative
+  tolerances (forecasts and metrics 1e-4 deseasonalised, 1e-3
+  without: the SES optimum sits on the `alpha = 1` boundary there,
+  where statsmodels stops at 0.99987).
 
 ### 10.4 Calendar/frequency exports: inference, regular grids, zones
 
@@ -2810,6 +2845,7 @@ contract cannot drift per call site.
 | Welch/spectrogram segment domain (§10.11) | `nperseg > n`, `nperseg < 2`, and `noverlap >= nperseg` error; six periodic windows; `nfft = nperseg` and constant detrend fixed. | SciPy truncates `nperseg` to the signal length with a warning, accepts `nperseg = 1`, zero-pads via `nfft`, and exposes ~20 windows plus detrend options. | Silent truncation/zero-padding would change the frequency grid the caller asked for; fixing the remaining choices keeps the PSD scaling convention (§10.11) the only moving part, verified against SciPy at the same pinned options. |
 
 | Smoother optimisation | Deterministic multi-start Nelder-Mead over the smoothing parameters only, from fixed heuristic initial states (SES level `y_0`; Holt OLS-on-first-10 state; Holt-Winters two-period-means state), minimising SSE over the documented metric window. | statsmodels `ExponentialSmoothing.fit(optimized=True)` uses L-BFGS-B, by default jointly over smoothers *and* estimated initial states/level/seasonals (`initialization_method="estimated"`), or smoothers only with its heuristic/known initialisation. | Different search + different (fixed) initial states cannot reproduce statsmodels' parameters exactly, and Nelder-Mead has no global guarantee; the contract therefore verifies by metrics/forecast closeness (per-case 6%/15% relative tolerances against the heuristic-init fit, measured ≤3.6% forecast deviation on the golden series — §10.3), not exact parity. |
+| Theta method (§10.3) | Explicit `deseasonalize` flag (no ACF seasonality test), fixed Theta(2), SES `alpha` by deterministic multi-start Nelder-Mead with initial level `y_0`, constant series error `ZeroVariance`, and training metrics from the re-seasonalised SES one-step fitted values. | statsmodels `ThetaModel` runs a period-ACF seasonality test by default (`use_test=True`), estimates `alpha` with L-BFGS-B, and exposes no training fitted values (a constant series fits with an arbitrary `alpha`). | The explicit flag makes deseasonalisation caller-controlled and reproducible; the documented fitted window and the constant-series error keep the metrics finite and comparable to the other §10.3 exports, verified against `ThetaModel` at per-case relative tolerances (1e-4/1e-3). |
 | Holt-Winters initial seasonals | One seasonal index per phase from the first period only, detrended by the two-period-means trend line. | statsmodels' heuristic averages detrended values over up to five cycles under a centred moving average; its estimated init fits them jointly. | The two-period rule is the documented Hyndman "simple" initialisation, needs only the contract's two-cycle domain, and is reproducible without a centred-MA edge policy; on long training slices the first-cycle indices wash out within a few periods. |
 | Smoother metric windows | SES/Holt metrics start at `t = 1` (the `t = 0` fitted value is the initial state itself); Holt-Winters starts at `t = 0`; AR/seasonal-naive at their first predictable index. | statsmodels returns a length-`n` `fittedvalues` array (including an initial-state fitted value at `t = 0`, and for ARIMA Kalman-smoothed early values) whose naive all-rows metrics include those convention-dependent edges. | A metric window must be a documented set of one-step errors; including a trivially-zero SES first error (or an ARIMA diffuse-init residual) would make MAE/RMSE incomparable across models. Windows are per-model constants of the contract (§10.3). |
 | AR estimation | Conditional OLS on `[1, lags]` (statsmodels `AutoReg`'s estimator), Householder QR, perfect fits accepted, singular designs error. (The legacy `ar_forecast_series` and the §10.13 `ar_exog_forecast_series` estimator; the §10.13 ARIMA export is the separate CSS row below.) | statsmodels `ARIMA(p, 0, 0, trend="c")` maximises the Kalman-filter likelihood with diffuse initialisation over all observations, and its OLS/pinv fallbacks report statistics for singular designs. | Conditional OLS is a closed-form, exactly reproducible estimator — the same one verified at 1e-6 against `AutoReg` — while ARIMA-MLE parity is only metric-level (train RMSE within 0.2% on the golden splits, forecasts up to 7.8% apart at horizon 24; §10.3). A pseudo-inverse AR fit for collinear lags would be a meaningless forecast handed to JS. |
@@ -2845,6 +2881,7 @@ const {
   dominant_fft_series, feature_selection_series,
   seasonal_naive_forecast_series, simple_exponential_smoothing_forecast_series,
   holt_forecast_series, holt_winters_forecast_series, ar_forecast_series,
+  theta_forecast_series,
 } = require("../pkg/time_series_wasm_v3.js");
 
 const ts = [0n, 1000n, 2000n];
@@ -2873,10 +2910,11 @@ seasonal_naive_forecast_series(ts, vs, 2, 2);          // [2, 3, mae, rmse, mape
 simple_exponential_smoothing_forecast_series(ts, vs, 2); // [level, level, mae, rmse, mape]
 holt_forecast_series(ts, vs, 2);                        // [4, 5, ~0, ~0, ~0] on [1, 2, 3]
 infer_frequency_series(ts3, "UTC");              // "s" on a 1000 ms cadence (§10.4)
-// Holt-Winters needs >= 2 cycles and AR(p) needs n - p > p + 1
-// observations, so those two are called on longer series in the
-// runnable example: holt_winters_forecast_series(ts16, vs16, 4, 2, "additive")
-// and ar_forecast_series(ts10, vs10, 2, 2), each returning
+// Holt-Winters, Theta (deseasonalising) and AR(p) need longer series,
+// so those are called on longer series in the runnable example:
+// holt_winters_forecast_series(ts16, vs16, 4, 2, "additive"),
+// theta_forecast_series(ts16, vs16, 4, 2, true) and
+// ar_forecast_series(ts10, vs10, 2, 2), each returning
 // [forecasts (horizon), mae, rmse, mape].
 ```
 

@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 68), each executed against the currently loaded cleaned series
+// (all 69), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -2100,6 +2100,32 @@ export const SHOWCASE: ShowcaseEntry[] = [
       return {
         summary: `AR(${fittedOrder}) ${forecastSummary(flat)}`,
       };
+    },
+  },
+  {
+    name: "theta_forecast_series",
+    family: "Forecasts",
+    blurb: "Theta-method forecast on a training fraction (optional classical deseasonalisation).",
+    params: [
+      PERIOD_PARAM,
+      HORIZON_PARAM,
+      TRAIN_FRACTION_PARAM,
+      booleanInput("deseasonalize", "Deseasonalize", true),
+    ],
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const flat = callForecastWithZeroActualShift(
+        (vals) => ctx.wasm.theta_forecast_series(
+          slice.trainTimestamps,
+          vals,
+          periodArgs(ctx),
+          slice.horizon,
+          booleanParam(ctx, "deseasonalize"),
+        ),
+        slice.trainValues,
+        slice.horizon,
+      );
+      return { summary: `${forecastSummary(flat)}; Theta period${periodNote(ctx)}` };
     },
   },
 
