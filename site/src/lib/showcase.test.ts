@@ -1054,6 +1054,7 @@ describe("showcase inputs and timing", () => {
       ["scale_matrix_series", { maxLag: 2.5 }],
       ["feature_selection_series", { maxLag: 2.5 }],
       ["autocorrelation_series", { maxLag: 2.5 }],
+      ["augmented_dickey_fuller_series", { maxLag: 1.5 }],
       ["descriptive_stats_series", { ddof: 0.5 }],
       // u32 order/lag/count inputs at the boundary: a fraction would be
       // silently truncated (or a negative value wrapped) by WASM.

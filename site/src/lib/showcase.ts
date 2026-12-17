@@ -1411,7 +1411,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     ],
     run: (ctx) => {
       const outcome = runAdfTest(ctx.wasm, ctx.timestamps, ctx.values, {
-        maxLag: numberParam(ctx, "maxLag"),
+        maxLag: integerParam(ctx, "maxLag", 0),
         regression: textParam(ctx, "regression"),
         autolag: textParam(ctx, "autolag"),
       });

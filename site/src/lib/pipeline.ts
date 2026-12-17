@@ -1164,9 +1164,11 @@ export interface AdfOutcome {
 /** Explicit ADF inputs; every field defaults to the page's original call. */
 export interface AdfOptions {
   /**
-   * Requested lag. A positive value is honoured up to the series' valid
-   * domain (`adfMaxLagForLength`); 0/undefined keeps the preferred lag
-   * (`adfLagForLength`).
+   * Requested lag, a non-negative integer. A positive value is honoured
+   * up to the series' valid domain (`adfMaxLagForLength`); 0/undefined
+   * keeps the preferred lag (`adfLagForLength`). Fractions are rejected
+   * rather than truncated: the export takes a `u32`, so 1.9 would silently
+   * fit lag 1 and 0.5 would silently fall back to the preferred lag.
    */
   maxLag?: number;
   /** `"c"` (default), `"ct"`, `"ctt"` or `"n"`. */
@@ -1203,11 +1205,15 @@ export function runAdfTest(
 ): AdfOutcome {
   const regression = options.regression ?? "c";
   const autolag = options.autolag ?? "";
-  // The export takes max_lag as u32: truncate here so the labelled lag is
-  // the one actually fitted (a fractional input would otherwise be
-  // silently truncated across the WASM boundary). 0/negative keeps the
-  // preferred default lag.
-  const requestedLag = Math.trunc(options.maxLag ?? 0);
+  const requestedLag = options.maxLag ?? 0;
+  // The export takes max_lag as u32. Validate instead of truncating: a
+  // fractional input would otherwise silently fit a different lag than
+  // requested (1.9 becomes 1, and 0.5 falls back to the preferred lag).
+  if (!Number.isInteger(requestedLag) || requestedLag < 0) {
+    throw new Error(
+      `ADF maxLag must be an integer >= 0 (got ${requestedLag})`,
+    );
+  }
   // The lag domain depends on the deterministic columns of the chosen
   // regression (ct/ctt allow fewer lags than c), so cap with it. An
   // explicit request is honoured across the whole domain: capping it at
