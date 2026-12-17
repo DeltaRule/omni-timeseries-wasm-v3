@@ -630,10 +630,13 @@ README "Licence and dataset attribution"); the crate's MIT licence
 
 ## 5. Unsupported features (explicit)
 
-The following are **not** supported by any export. Each is either a
-deliberate contract fix (one documented option, not a menu) or out of
-scope; silent absence is never implied — if a feature matters, it
-needs a contract change first.
+Each entry below states its scope: either no export offers it, or it
+exists only in the named explicit opt-in export and never in a default
+("unsupported" does not mean "disabled" where an opt-in exists). Each
+is either a deliberate contract fix (one documented option, not a
+menu) or out of scope; silent absence is never implied — if a feature
+matters, it needs a contract change first. Researched follow-ons are
+kept under "Future work" at the end of this section.
 
 **Platform / process**
 
@@ -686,8 +689,11 @@ needs a contract change first.
   `interpolate_series`, `upsample_series` kinds), alongside the
   explicit linear `upsample_series_linear` and
   `resample_onto_inferred_grid_series` `"interpolate"` mode
-  (§2.7). No extrapolation in any export, including every §2.9
-  kind (leading/trailing missing runs error).
+  (§2.7). No interpolation or imputation extrapolates, including
+  every §2.9 kind (leading/trailing missing runs error); the §10.9
+  seasonal-decompose `extrapolate_trend` option is the only edge
+  fill (least-squares trend/resid lines at existing sample indices,
+  a decomposition option rather than new samples).
 - No sorting, deduplication, or merging/joining/concatenation/
   alignment *inside* the strict single-series exports: they still
   reject unsorted/duplicated input and take one series per call
@@ -779,6 +785,23 @@ needs a contract change first.
   gates it with `has_regular_grid_series` or resamples onto the
   inferred grid (§2.7). Missing samples are explicit caller
   preprocessing, never a forecast-internal fill.
+
+**Future work (researched follow-ons, not shipped)**
+
+"Unsupported" above is not a permanent "disabled": these follow-ons
+are recorded in the repository so the plan is not rediscovered per
+ticket. Each needs a contract change and its own verification before
+it can ship.
+
+- **Phillips-Perron test** (contract §10.9/§11): add `arch` pinned and
+  verified to the Python harness, replicate its `Z_alpha`/`Z_t`
+  corrections and Newey-West lag truncation, and verify on the same
+  fixtures. KPSS is the stationarity-null test offered today.
+- **`ETSModel` selection, `VAR`/`VARMAX`, and general state-space
+  (`UnobservedComponents`) fitting** (contract §10.13 decision note
+  and §11): a Kalman-filter MLE core with an explicit
+  convergence/error policy is the missing piece; the pinned Python
+  stack already provides the reference implementations.
 
 ## 6. Known deviations from SciPy / statsmodels / scikit-learn / pandas
 

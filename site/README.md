@@ -145,7 +145,10 @@ datasets are gitignored build output; regenerate them with
   `[CODE]` error instead of breaking the page.
 - **Showcase all 67 WASM functions.** The *All WASM functions* tab
   runs one live runner per export (`src/lib/showcase.ts`) against the
-  current dataset and renders its result, chart and/or table.
+  current dataset and renders its result, chart and/or table. A
+  function that cannot run on this dataset is still executed and
+  shows its caught `[CODE]` error card: unsupported on this input
+  never means hidden or disabled.
 - **Existing datasets.** The dataset selector offers the five
   verified fixtures (AirPassengers, Mauna Loa CO₂, sunspots, the
   seeded synthetic series, the generated DST business-day series)

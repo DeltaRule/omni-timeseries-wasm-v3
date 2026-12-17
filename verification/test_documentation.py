@@ -334,6 +334,81 @@ def test_api_reference_section5_matches_calendar_exports():
     )
 
 
+def test_unsupported_list_scopes_optin_exports_and_keeps_future_work():
+    # "Unsupported should not mean disabled": a capability that exists as
+    # an explicit opt-in export must be named as such, never flatly denied.
+    # Regression guard for the stale blanket claims left after the §10.7
+    # count-window and §10.13 interval increments (the same class of drift
+    # the calendar §5 guard above pins).
+    readme = collapsed(README_MD)
+    for stale in [
+        "Everything in this list is unsupported by every export",
+        "no count-based or centred rolling windows",
+        "returned fitted values/parameters/intervals",
+        "the future WASM/Python parity harness",
+    ]:
+        assert stale not in readme, f"README still states stale claim: {stale!r}"
+    for phrase in [
+        "Each entry states its scope",
+        "does not mean the capability is disabled entirely",
+        "§10.13 prediction intervals are the documented exceptions",
+    ]:
+        assert phrase in readme, f"README missing scoped unsupported wording: {phrase!r}"
+
+    api = collapsed(API_REFERENCE)
+    assert "The following are **not** supported by any export" not in api, (
+        "api-reference §5 still claims every listed capability is unsupported everywhere"
+    )
+    section5 = api.split("## 5. Unsupported features (explicit)", 1)[1].split(
+        "## 6. Known deviations", 1
+    )[0]
+    for phrase in [
+        "Each entry below states its scope",
+        "does not mean \"disabled\" where an opt-in exists",
+        "Count-based",
+        "Future work",
+        "Phillips-Perron",
+        "ETSModel",
+        "VAR/VARMAX",
+        "Kalman-filter",
+    ]:
+        assert phrase in section5, f"api-reference §5 missing: {phrase!r}"
+
+
+def test_unsupported_list_scopes_interpolation_and_damped_trend():
+    # Review feedback on this ticket: the remaining blanket claims must
+    # name their scope too. The §10.4 ``upsample_series_linear`` and
+    # inferred-grid ``"interpolate"`` mode fill samples like the §10.6
+    # kinds, the §10.9 ``extrapolate_trend`` option fills trend/resid
+    # edge lines, and damped trend exists as the §10.12 options-export
+    # opt-in. Pin the scoped wording so none of the three can drift back
+    # to a blanket denial.
+    readme = collapsed(README_MD)
+    for stale in [
+        "no damped trend, Box-Cox or other transforms, and no scaling",
+        "no extrapolation or missing-sample filling outside the explicit §10.6 calls",
+    ]:
+        assert stale not in readme, f"README still states stale claim: {stale!r}"
+    for phrase in [
+        "no interpolating call extrapolates",
+        '`upsample_series_linear` / `resample_onto_inferred_grid_series` `"interpolate"` mode',
+        "damped trend and log/Box-Cox transforms exist only as the §10.12 options-export opt-ins",
+    ]:
+        assert phrase in readme, f"README missing scoped wording: {phrase!r}"
+
+    api = collapsed(API_REFERENCE)
+    section5 = api.split("## 5. Unsupported features (explicit)", 1)[1].split(
+        "## 6. Known deviations", 1
+    )[0]
+    stale = "No extrapolation in any export, including every §2.9 kind"
+    assert stale not in section5, f"api-reference §5 still states stale claim: {stale!r}"
+    for phrase in [
+        "No interpolation or imputation extrapolates",
+        "§10.9 seasonal-decompose `extrapolate_trend` option is the only edge fill",
+    ]:
+        assert phrase in section5, f"api-reference §5 missing: {phrase!r}"
+
+
 def test_real_data_sources_and_licences_are_recorded():
     fixture_ids = {
         "air_passengers",

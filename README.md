@@ -33,9 +33,14 @@ deduplication, concat, merge/join, and exact-match alignment onto an
 explicit or inferred grid — contract §10.5), and the missing-data
 exports (opt-in NaN-as-missing forward/back/zero-fill imputation,
 dense interpolation, and grid upsampling in linear/nearest/
-previous/next/not-a-knot-cubic-spline kinds — contract §10.6), and the count-based/EWMA rolling exports (count-window
+previous/next/not-a-knot-cubic-spline kinds — contract §10.6), the
+count-based/EWMA rolling exports (count-window
 trailing/centred/forward mean/std/features and EWMA mean/std —
-contract §10.7)
+contract §10.7), and the forecast-options/ARIMA-family exports
+(§10.12 damped trend, log/Box-Cox transforms, internal preprocessing
+and AIC/BIC order/period searches; §10.13 CSS ARIMA/SARIMA with exog
+and prediction intervals, AR-with-exog, direct multi-step AR, and
+Ljung-Box residual diagnostics)
 complete
 the verified surface — all checked against
 SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependency is
@@ -1047,8 +1052,11 @@ normative copies in `verification/fixtures/*.json`):
 
 ## Unsupported features (explicit)
 
-Everything in this list is unsupported by every export (full list:
-`docs/api-reference.md` §5):
+Each entry states its scope: either no export offers it, or it exists
+only in the named explicit opt-in export (never in a default) —
+"unsupported" elsewhere does not mean the capability is disabled
+entirely. Full scoped list, including the researched follow-ons kept
+for future work: `docs/api-reference.md` §5.
 
 - **No CI/CD test pipeline by owner decision** — no hosted general
   test pipeline exists in this repository and the full checks are
@@ -1057,16 +1065,24 @@ Everything in this list is unsupported by every export (full list:
   tests its build script runs) and deploys it to GitHub Pages.
 - No server/CLI/file, CSV or JSON I/O inside the crate, no
   streaming/incremental updates, no model persistence or returned
-  fitted values/parameters/intervals.
+  fitted coefficients/smoothing parameters (reported AIC/BIC,
+  selected orders and the §10.13 prediction intervals are the
+  documented exceptions).
 - No general IANA timezone database, historical DST rules outside
   the stated eras, holiday calendars, or leap-second representation
   (the §10.4 supported zone set only; `:60` errors); the
   pre-existing epoch-ms exports still do no calendar or frequency
-  inference internally; no count-based or centred rolling
-  windows; no interpolation kinds beyond the explicit §10.6 set
-  (linear/nearest/previous/next/not-a-knot cubic spline; no polynomial
-  kind), and no
-  extrapolation, and no filling outside the explicit §10.6 calls. Sorting, deduplication, and
+  inference internally; no centred/forward *time-based* rolling
+  windows (count-based trailing/centred/forward and EWMA rolling
+  exist only as the explicit §10.7 opt-ins); no interpolation kinds
+  beyond the explicit §10.6 set (linear/nearest/previous/next/
+  not-a-knot cubic spline; no polynomial kind), no interpolating call
+  extrapolates, and no missing-sample filling exists outside the
+  explicit interpolating calls (the §10.6 exports and the §10.4
+  `upsample_series_linear` / `resample_onto_inferred_grid_series`
+  `"interpolate"` mode; the §10.9 `extrapolate_trend` edge-line fill
+  is a decomposition option inside the observed range, not new
+  samples). Sorting, deduplication, and
   multi-series merge/concat/alignment exist only as the explicit
   opt-in §10.5 exports — every strict export still rejects
   unsorted/duplicated input and takes one series per call, and
@@ -1087,12 +1103,14 @@ Everything in this list is unsupported by every export (full list:
 - No automatic period/order/model selection in the default
   forecast exports (the ADF `autolag` search, §10.9, and the §10.12
   `*_forecast_options_series` `AIC`/`BIC` searches are the explicit,
-  selection-returning exceptions), no damped trend, Box-Cox or
-  other transforms, no scaling inside the legacy forecast exports
-  (the §10.11 matrix scaler is caller preprocessing; the §10.12
-  options exports carry the pinned in-export opt-ins),
+  selection-returning exceptions), and no damped trend, Box-Cox or
+  other transforms, or scaling, inside the legacy forecast exports
+  (damped trend and log/Box-Cox transforms exist only as the §10.12
+  options-export opt-ins; the §10.11 matrix scaler is caller
+  preprocessing),
   no ETSModel/state-space/VAR selection (researched follow-ons,
-  contract §11); MA/ARMA/ARIMA/SARIMA, exogenous regressors,
+  contract §11, kept under "Future work" in
+  `docs/api-reference.md` §5); MA/ARMA/ARIMA/SARIMA, exogenous regressors,
   prediction intervals, direct multi-step AR, and residual
   diagnostics exist only as the explicit §10.13 exports (the
   legacy AR export stays conditional-OLS AR(p)).
@@ -1248,7 +1266,7 @@ pre-commit run --hook-stage pre-push wasm-pack-test --all-files
 | --- | --- |
 | `wasm-pack-test` | `wasm-pack test --node` |
 | `release-artefact-check` | `python3 verification/check_release_artefact.py` — builds the release `--target nodejs` package and runs `node examples/node_placeholder.cjs` against it, builds the release `--target web` package, copies the demo assets into that scratch web build and runs the offline browser-glue harness (`node --test demo/demo.web.test.mjs`, Node >= 20 stdlib only, minimal DOM, no network) against it, and verifies the measured `.wasm` size/SHA-256 of both against the values recorded above and in `DOCKER.md` (re-record both documents in the same change when the artefact moves, like the parity report; the failure message prints the measured values) |
-| `verification-pytest` | `python3 -m pytest verification/ -q` (the future WASM/Python parity harness extends this hook) |
+| `verification-pytest` | `python3 -m pytest verification/ -q` (the WASM/Python parity/verification harness extends this hook as exports are added) |
 | `cargo-audit` | `python3 verification/audit_dependencies.py --cargo-only` — pinned `cargo-audit` over `Cargo.lock` (warnings also fail); see "Dependency vulnerability audit (local only)" below |
 | `pip-audit` | `python3 verification/audit_dependencies.py --pip-only` — pinned `pip-audit` over `requirements-verification.txt`; see below |
 

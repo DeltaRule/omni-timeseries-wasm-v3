@@ -27,28 +27,15 @@ Build, export, and test Rust code compiled to WebAssembly with
 - **wasm-bindgen surface** — export a small, typed surface with
   `#[wasm_bindgen]` and keep internal types private. Accept flat,
   copyable inputs (`&[f64]`, `Vec<f64>`, `&str`) at the boundary where
-  practical and document allocations. The current exports in
-  `src/lib.rs` (wrappers in `src/ffi.rs`) are the placeholder `crate_version` plus
-  `placeholder_summary` (`&[i64]`, `&[f64]`, `&str`),
-  `placeholder_mean` (`Vec<f64>`), and `placeholder_count_in_window`
-  (`&[i64]`, scalar `i64` bounds), plus the data-contract primitives
-  `largest_gap_ms`, `count_gaps_over_ms`, `rolling_mean_series`,
-  `downsample_series`, and `upsample_series_linear` (flat slices,
-  scalar `i64` bounds, `&str` aggregation), plus the analytics exports
-  `descriptive_stats_series`, `rolling_std_series`,
-  `autocorrelation_series`, `partial_autocorrelation_series`,
-  `augmented_dickey_fuller_series`, and `seasonal_decompose_series`
-  (flat slices, `u32` lag/period counts, `&str` regression/model),
-  plus the feature exports `lag_features_series`,
-  `differenced_series`, `rolling_features_series`,
-  `dominant_fft_series`, and `feature_selection_series` (flat
-  slices/`Vec<f64>` matrix, `u32` lags/feature counts, `&str`
-  method), plus the prediction exports `seasonal_naive_forecast_series`,
-  `simple_exponential_smoothing_forecast_series`, `holt_forecast_series`,
-  `holt_winters_forecast_series`, and `ar_forecast_series` (flat
-  slices, `u32` period/order/horizon counts, `&str` seasonal model;
-  flat `[forecasts, mae, rmse, mape]` output) — all returning
-  `Result` at the boundary, with internal types private.
+  practical and document allocations. The exported surface is the
+  `#[wasm_bindgen]` wrappers in `src/ffi.rs`, re-exported by
+  `src/lib.rs`: flat slices/`Vec<f64>`, scalar `i64`/`u32` counts, and
+  `&str` options, with every fallible call returning `Result` at the
+  boundary and internal types private. The current export list is
+  canonical in `README.md` "Exported API" and
+  `docs/api-reference.md` §2 and is deliberately not duplicated here,
+  where it would go stale (the verification harness asserts the
+  documented set matches the code).
 - **cdylib+rlib** — `[lib] crate-type = ["cdylib", "rlib"]` in
   `Cargo.toml`: `wasm-pack` builds the `cdylib` for WebAssembly while
   native unit tests keep working through the `rlib` type.
