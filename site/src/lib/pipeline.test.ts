@@ -5,6 +5,7 @@ import {
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
   adfLagForLength,
+  adfMaxLagForLength,
   arForecastWithFallback,
   arOrderForTrainCount,
   bucketStartTimestamps,
@@ -564,6 +565,13 @@ describe("small-dataset parameter helpers", () => {
     expect(() => adfLagForLength(5, "ct")).toThrow(/at least 6 samples/);
     expect(() => adfLagForLength(7, "ctt")).toThrow(/at least 8 samples/);
     expect(() => adfLagForLength(1, "n")).toThrow(/at least 2 samples/);
+    // The preferred-lag cap applies only to the default helper; the full
+    // domain stays available so explicit user lags are not capped at 4.
+    expect(adfMaxLagForLength(8)).toBe(2);
+    expect(adfMaxLagForLength(12)).toBe(4);
+    expect(adfMaxLagForLength(468)).toBe(232);
+    expect(adfMaxLagForLength(468, "ct")).toBe(231);
+    expect(() => adfMaxLagForLength(3)).toThrow(/at least 4 samples/);
   });
 
   it("featureMaxLagForLength leaves a valid number of target rows", () => {
@@ -989,6 +997,39 @@ describe("small-dataset parameter helpers", () => {
       values: [0, 0.5, -3, -2, -1, 2],
     });
     expect(seen[2]).toBe("2:c:AIC");
+  });
+
+  it("runAdfTest honours an explicit max lag above the preferred lag", () => {
+    // Regression: every explicit lag was capped at ADF_PREFERRED_LAG (4),
+    // so the showcase's max-lag input silently did nothing above 4 even
+    // when the series' domain allowed it (n=100 allows 48 under "c").
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const seen: number[] = [];
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      _v: unknown,
+      lag: number,
+    ) => {
+      seen.push(lag);
+      return Float64Array.from([0, 0.5, -3, -2, -1, lag]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 100 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from(
+      { length: 100 },
+      (_, i) => Math.sin(i) + i / 10,
+    );
+    expect(runAdfTest(wasm, timestamps, values, { maxLag: 10 }).lag).toBe(10);
+    expect(seen).toEqual([10]);
+    // Beyond the domain the request is still capped to the largest valid
+    // lag (never passed to the export and rejected there).
+    expect(runAdfTest(wasm, timestamps, values, { maxLag: 999 }).lag).toBe(48);
+    expect(seen[1]).toBe(48);
+    // 0 keeps the preferred default rather than the domain maximum.
+    expect(runAdfTest(wasm, timestamps, values, { maxLag: 0 }).lag).toBe(4);
+    expect(seen[2]).toBe(4);
   });
 
   it("runAnalysisBundle labels the ADF lag actually used after fallback", () => {

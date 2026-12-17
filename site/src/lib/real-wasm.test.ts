@@ -117,10 +117,11 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     );
   }
 
-  it("ACF/PACF showcase runners error (not ok/NaN) at n=1 against real WASM", () => {
+  it("ACF/PACF showcase runners report lag 0 (not ok/NaN) at n=1 against real WASM", () => {
     // Regression: at n=1 maxLag=0, so lag-1 ACF/PACF do not exist; the
-    // runners used to report ok cards claiming `lag-1 ACF = NaN`
-    // (verified against this real build).
+    // runners once reported ok cards claiming `lag-1 ACF = NaN`, then
+    // rejected the UI-offered maxLag=0 with a misleading sample-count
+    // error. maxLag=0 is valid and the export returns [1.0].
     const clean: CleanSeries = {
       timestamps: BigInt64Array.from([0n]),
       values: Float64Array.from([42]),
@@ -136,8 +137,8 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     const results = runShowcase(makeShowcaseContext(wasm, clean));
     for (const name of ["autocorrelation_series", "partial_autocorrelation_series"]) {
       const result = results.find((r) => r.name === name);
-      expect(result?.status, name).toBe("error");
-      expect(result?.summary, name).toMatch(/at least 2 samples/);
+      expect(result?.status, name).toBe("ok");
+      expect(result?.summary, name).toContain("lag-0");
       expect(result?.summary, name).not.toContain("NaN");
     }
   });

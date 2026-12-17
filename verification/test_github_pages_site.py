@@ -1202,16 +1202,18 @@ def test_latest_review_fixes_acf_stride_dash_race_column_reset_vitest_fixtures()
     charts = (SITE / "src" / "components" / "Charts.tsx").read_text()
     dropzone = (SITE / "src" / "lib" / "dropzone.ts").read_text()
 
-    # (1)+(2) ACF/PACF runners refuse maxLag < 1 (no bogus ok/NaN at n=1)
-    # and never fall back to a NaN lag-1 summary.
+    # (1)+(2) ACF/PACF runners handle maxLag 0 (a UI-offered value) by
+    # reporting the export's lag-0 value, never a bogus ok/NaN lag-1
+    # summary. Exactly ACF and PACF guard the lag-1 summary on maxLag > 0.
     assert "acf[1] ?? Number.NaN" not in showcase
     assert "pacf[1] ?? Number.NaN" not in showcase
-    # Exactly ACF and PACF refuse maxLag < 1 (integerParam already
-    # guarantees maxLag >= 1 elsewhere, e.g. lag_features_series), and
-    # the messages below pin exactly which two.
-    assert showcase.count("if (maxLag < 1)") == 2
-    assert "ACF needs at least 2 samples" in showcase
-    assert "PACF needs at least 2 samples" in showcase
+    assert "if (maxLag < 1)" not in showcase
+    assert "ACF needs at least 2 samples" not in showcase
+    assert "PACF needs at least 2 samples" not in showcase
+    assert showcase.count("maxLag > 0 && acf[1] === undefined") == 1
+    assert showcase.count("maxLag > 0 && pacf[1] === undefined") == 1
+    assert "lag-0 ACF = " in showcase
+    assert "lag-0 PACF = " in showcase
 
     # (3)+(4) One shared ceil-stride helper caps points and always
     # includes the final point; both chart builders use it (no floor

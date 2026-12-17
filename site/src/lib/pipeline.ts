@@ -1115,25 +1115,18 @@ function adfDeterministicCount(regression: string): number {
 }
 
 /**
- * Largest valid ADF lag for `n` samples under `regression`, capped at
- * the preferred lag.
+ * Largest valid ADF lag for `n` samples under `regression` (the full
+ * WASM/statsmodels domain, no preferred-lag cap).
  *
  * The WASM/statsmodels domain is
  * `lag <= floor(n/2) - ntrend - 1` (`ntrend` deterministic columns,
  * see `adfDeterministicCount`), and the regression itself additionally
  * needs observations (`n - lag - 1`) to exceed parameters
- * (`lag + 1 + ntrend`) — the same bound. The old site formula
- * `min(4, n - 3)` ignored the `n/2` domain: at n=8 (the bundled
- * calendar fixture, and any small dropped CSV) it passed lag 4 and
- * the export rejected it with `[LAG_TOO_LARGE]`, even though lag 2 is
- * perfectly valid. It also assumed regression `"c"`: `"ct"`/`"ctt"`
- * have a smaller domain, so at n=8 they were passed lag 2 and failed
- * with `[LAG_TOO_LARGE]` even though lag 1 (ct) or lag 0 (ctt) is
- * valid. When even lag 0 is outside the domain this throws a clear
- * message the caller's error section can show instead of passing a
- * doomed parameter.
+ * (`lag + 1 + ntrend`) — the same bound. When even lag 0 is outside
+ * the domain this throws a clear message the caller's error section
+ * can show instead of passing a doomed parameter.
  */
-export function adfLagForLength(n: number, regression = "c"): number {
+export function adfMaxLagForLength(n: number, regression = "c"): number {
   const ntrend = adfDeterministicCount(regression);
   const maxAllowed = Math.floor(n / 2) - ntrend - 1;
   if (maxAllowed < 0) {
@@ -1142,7 +1135,24 @@ export function adfLagForLength(n: number, regression = "c"): number {
         `(even lag 0 is outside the valid lag domain for n=${n})`,
     );
   }
-  return Math.min(ADF_PREFERRED_LAG, maxAllowed);
+  return maxAllowed;
+}
+
+/**
+ * Preferred ADF lag for `n` samples under `regression`: the largest
+ * valid lag capped at `ADF_PREFERRED_LAG`.
+ *
+ * The old site formula `min(4, n - 3)` ignored the `n/2` domain: at
+ * n=8 (the bundled calendar fixture, and any small dropped CSV) it
+ * passed lag 4 and the export rejected it with `[LAG_TOO_LARGE]`,
+ * even though lag 2 is perfectly valid. It also assumed regression
+ * `"c"`: `"ct"`/`"ctt"` have a smaller domain, so at n=8 they were
+ * passed lag 2 and failed with `[LAG_TOO_LARGE]` even though lag 1
+ * (ct) or lag 0 (ctt) is valid. Explicit user lags are not capped at
+ * the preferred lag (see `adfMaxLagForLength` and `runAdfTest`).
+ */
+export function adfLagForLength(n: number, regression = "c"): number {
+  return Math.min(ADF_PREFERRED_LAG, adfMaxLagForLength(n, regression));
 }
 
 export interface AdfOutcome {
@@ -1153,7 +1163,11 @@ export interface AdfOutcome {
 
 /** Explicit ADF inputs; every field defaults to the page's original call. */
 export interface AdfOptions {
-  /** Requested lag (0 = the largest valid lag for this series). */
+  /**
+   * Requested lag. A positive value is honoured up to the series' valid
+   * domain (`adfMaxLagForLength`); 0/undefined keeps the preferred lag
+   * (`adfLagForLength`).
+   */
   maxLag?: number;
   /** `"c"` (default), `"ct"`, `"ctt"` or `"n"`. */
   regression?: string;
@@ -1162,8 +1176,9 @@ export interface AdfOptions {
 }
 
 /**
- * Run the ADF test at the largest valid lag, falling back to smaller
- * lags when the regression design itself is degenerate at that lag.
+ * Run the ADF test at the requested lag (the preferred lag by default),
+ * falling back to smaller lags when the regression design itself is
+ * degenerate at that lag.
  *
  * Being inside the lag *domain* is not enough on small/deterministic
  * series: at the preferred lag the lagged-difference columns can be
@@ -1190,14 +1205,19 @@ export function runAdfTest(
   const autolag = options.autolag ?? "";
   // The export takes max_lag as u32: truncate here so the labelled lag is
   // the one actually fitted (a fractional input would otherwise be
-  // silently truncated across the WASM boundary), and keep 0/negative
-  // meaning "largest valid lag" as before.
+  // silently truncated across the WASM boundary). 0/negative keeps the
+  // preferred default lag.
   const requestedLag = Math.trunc(options.maxLag ?? 0);
   // The lag domain depends on the deterministic columns of the chosen
-  // regression (ct/ctt allow fewer lags than c), so cap with it.
-  const maxValidLag = adfLagForLength(values.length, regression);
+  // regression (ct/ctt allow fewer lags than c), so cap with it. An
+  // explicit request is honoured across the whole domain: capping it at
+  // the preferred lag silently ignored every larger (but valid) input.
+  // Only an unset/zero request falls back to the preferred lag.
+  const maxValidLag = adfMaxLagForLength(values.length, regression);
   const startLag =
-    requestedLag > 0 ? Math.min(requestedLag, maxValidLag) : maxValidLag;
+    requestedLag > 0
+      ? Math.min(requestedLag, maxValidLag)
+      : adfLagForLength(values.length, regression);
   if (autolag !== "") {
     // Autolag searches the lag itself up to the same valid cap the
     // explicit path uses (the export validates max_lag against n).

@@ -318,22 +318,38 @@ describe("showcase registry", () => {
     }
   });
 
-  it("ACF/PACF runners error clearly at n=1 instead of reporting ok/NaN", () => {
-    // Regression (real WASM): n=1 gives maxLag=0, acf[1]/pacf[1] are
-    // undefined, and the `?? NaN` summary claimed an ok lag-1 value.
+  it("ACF/PACF runners report the lag-0 value for maxLag=0 instead of a sample-count error", () => {
+    // Regression: maxLag=0 is a UI-offered value and the export returns
+    // [1.0] for it, but the runners rejected it with a misleading
+    // "needs at least 2 samples" error. n=1 resolves to maxLag=0 on both.
+    const pairs = [
+      ["autocorrelation_series", "ACF"],
+      ["partial_autocorrelation_series", "PACF"],
+    ] as const;
     const clean = sampleClean(1);
     const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
     const results = runShowcase(ctx);
-    for (const [name, label] of [
-      ["autocorrelation_series", "ACF"],
-      ["partial_autocorrelation_series", "PACF"],
-    ] as const) {
+    for (const [name, label] of pairs) {
       const result = results.find((r) => r.name === name);
-      expect(result?.status, `${name} n=1`).toBe("error");
-      expect(result?.summary, `${name} n=1`).toMatch(/at least 2 samples/);
+      expect(result?.status, `${name} n=1`).toBe("ok");
+      expect(result?.summary, `${name} n=1`).toContain(`lag-0 ${label}`);
+      expect(result?.summary, `${name} n=1`).not.toMatch(/at least 2 samples/);
       expect(result?.summary, `${name} n=1`).not.toContain("NaN");
       expect(result?.summary, `${name} n=1`).not.toContain("undefined");
-      void label;
+    }
+    // An explicit maxLag=0 on a longer series behaves the same way.
+    const thirty = sampleClean(30);
+    const explicitZero = runShowcase(
+      makeShowcaseContext(permissiveStub(thirty.values.length), thirty),
+      {
+        autocorrelation_series: { maxLag: 0 },
+        partial_autocorrelation_series: { maxLag: 0 },
+      },
+    );
+    for (const [name, label] of pairs) {
+      const result = explicitZero.find((r) => r.name === name);
+      expect(result?.status, `${name} maxLag=0`).toBe("ok");
+      expect(result?.summary, `${name} maxLag=0`).toContain(`lag-0 ${label}`);
     }
     // n=2 has a genuine lag-1 value on both runners.
     const two = sampleClean(2);
@@ -611,6 +627,30 @@ describe("showcase registry", () => {
     const adf = results.find((r) => r.name === "augmented_dickey_fuller_series");
     expect(adf?.status).toBe("ok");
     expect(adf?.summary).toContain("lag 1");
+  });
+
+  it("ADF runner honours a max-lag input above the preferred lag", () => {
+    // Regression: runAdfTest capped every explicit lag at 4, so the
+    // showcase's max-lag input did nothing above 4 even when the series'
+    // domain allowed it (n=100 allows 48 under regression "c").
+    const clean = sampleClean(100);
+    const stub = permissiveStub(100) as unknown as Record<string, unknown>;
+    const seen: number[] = [];
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      _v: unknown,
+      lag: number,
+    ) => {
+      seen.push(lag);
+      return Float64Array.from([0, 0.5, -3, -2, -1, lag]);
+    };
+    const result = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+      { augmented_dickey_fuller_series: { maxLag: 10 } },
+    ).find((r) => r.name === "augmented_dickey_fuller_series");
+    expect(result?.status).toBe("ok");
+    expect(result?.summary).toContain("lag 10");
+    expect(seen).toEqual([10]);
   });
 
   it("AR runner falls back to a smaller order when the design is singular", () => {

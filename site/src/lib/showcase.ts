@@ -1281,14 +1281,6 @@ export const SHOWCASE: ShowcaseEntry[] = [
         integerParam(ctx, "maxLag", 0),
         Math.max(0, ctx.values.length - 1),
       );
-      if (maxLag < 1) {
-        // n=1: maxLag=0, so there is no lag-1 value to report. Calling
-        // the export anyway and formatting `acf[1] ?? NaN` produced an
-        // "ok" card claiming `lag-1 ACF = NaN` (verified vs real WASM).
-        throw new Error(
-          `ACF needs at least 2 samples for a lag-1 value (got n=${ctx.values.length})`,
-        );
-      }
       const alpha = numberParam(ctx, "alpha");
       const raw = [
         ...ctx.wasm.autocorrelation_series(
@@ -1304,17 +1296,25 @@ export const SHOWCASE: ShowcaseEntry[] = [
       // With alpha > 0 the export returns [acf, lower, upper]; chart the
       // ACF block only so bands never masquerade as lag values.
       const acf = alpha > 0 ? raw.slice(0, maxLag + 1) : raw;
-      if (acf[1] === undefined) {
+      if (maxLag > 0 && acf[1] === undefined) {
         throw new Error(
           `ACF returned no lag-1 value for n=${ctx.values.length} (maxLag=${maxLag})`,
         );
       }
+      // maxLag=0 is a valid request (the export returns [1.0], plus its
+      // length-1 bands): summarise the lag-0 value instead of claiming the
+      // series is too short. The band at lag 0 starts one block after the
+      // ACF; at lag >= 1 the summary keeps showing the lag-1 band.
+      const bandLag = maxLag === 0 ? 0 : 1;
       const band =
         alpha > 0 && raw.length === 3 * (maxLag + 1)
-          ? ` (${Math.round((1 - alpha) * 100)}% band: ${formatNumber(raw[maxLag + 2] as number)} … ${formatNumber(raw[2 * (maxLag + 1) + 1] as number)})`
+          ? ` (${Math.round((1 - alpha) * 100)}% band: ${formatNumber(raw[maxLag + 1 + bandLag] as number)} … ${formatNumber(raw[2 * (maxLag + 1) + bandLag] as number)})`
           : "";
       return {
-        summary: `lag-1 ACF = ${formatNumber(acf[1])}${band}`,
+        summary:
+          maxLag === 0
+            ? `lag-0 ACF = ${formatNumber(acf[0] as number)}${band}`
+            : `lag-1 ACF = ${formatNumber(acf[1])}${band}`,
         series: [series("ACF", acf)],
       };
     },
@@ -1333,13 +1333,6 @@ export const SHOWCASE: ShowcaseEntry[] = [
         integerParam(ctx, "maxLag", 0),
         Math.floor(ctx.values.length / 2),
       );
-      if (maxLag < 1) {
-        // Same n=1 defect as ACF: maxLag=0 has no lag-1 PACF, so an
-        // "ok" card must never claim `lag-1 PACF = NaN`.
-        throw new Error(
-          `PACF needs at least 2 samples for a lag-1 value (got n=${ctx.values.length})`,
-        );
-      }
       const alpha = numberParam(ctx, "alpha");
       const raw = [
         ...ctx.wasm.partial_autocorrelation_series(
@@ -1351,13 +1344,18 @@ export const SHOWCASE: ShowcaseEntry[] = [
         ),
       ];
       const pacf = alpha > 0 ? raw.slice(0, maxLag + 1) : raw;
-      if (pacf[1] === undefined) {
+      if (maxLag > 0 && pacf[1] === undefined) {
         throw new Error(
           `PACF returned no lag-1 value for n=${ctx.values.length} (maxLag=${maxLag})`,
         );
       }
+      // maxLag=0 is valid and returns [1.0]: report the lag-0 value rather
+      // than the old "needs 2 samples" error that a UI-offered 0 hit.
       return {
-        summary: `lag-1 PACF = ${formatNumber(pacf[1])}`,
+        summary:
+          maxLag === 0
+            ? `lag-0 PACF = ${formatNumber(pacf[0] as number)}`
+            : `lag-1 PACF = ${formatNumber(pacf[1])}`,
         series: [series("PACF", pacf)],
       };
     },
@@ -1367,7 +1365,10 @@ export const SHOWCASE: ShowcaseEntry[] = [
     family: "Statistics & decomposition",
     blurb: "ADF unit-root test with lag fallback on singular designs, selectable regression/autolag (MacKinnon p).",
     params: [
-      numberInput("maxLag", "Max lag (0 = largest valid)", 4, { min: 0 }),
+      numberInput("maxLag", "Max lag (0 = default 4)", 4, {
+        min: 0,
+        help: "Explicit lags are honoured up to the series' valid lag domain",
+      }),
       selectInput("regression", "Regression", "c", ["c", "ct", "ctt", "n"]),
       selectInput("autolag", "Autolag", "", ["", "AIC", "BIC", "t-stat"], {
         help: "Empty = use the explicit lag (with fallback); otherwise the export searches the lag",
