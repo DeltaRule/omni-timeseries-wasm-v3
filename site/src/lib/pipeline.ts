@@ -1486,6 +1486,23 @@ export interface MultiFeatureExclusion {
   reason: string;
 }
 
+/**
+ * Per-period outcome of one calendar-sine candidate: ranked in the
+ * selection table (with its rank and score) or excluded before the
+ * WASM call (with the reason, e.g. a constant sine on this axis).
+ * Always one entry per period in `CALENDAR_SINE_PERIODS` order when
+ * the sines are on, so day/week/month/year are all accounted for even
+ * when only some of them vary on the current axis.
+ */
+export interface CalendarCandidateStatus {
+  period: CalendarSinePeriod;
+  name: string;
+  status: "ranked" | "excluded";
+  rank: number | null;
+  score: number | null;
+  reason: string | null;
+}
+
 export interface BestEntryPerTargetRow {
   targetName: string;
   targetColumnIndex: number;
@@ -1505,6 +1522,12 @@ export interface MultiFeatureSelection {
   zone: string | null;
   rows: MultiFeatureRow[];
   excluded: MultiFeatureExclusion[];
+  /**
+   * One entry per calendar period (day/week/month/year) when the
+   * sines are on, empty when they are off: whether that period was
+   * ranked and where, or why it was excluded.
+   */
+  calendarCandidates: CalendarCandidateStatus[];
   bestPerTarget: BestEntryPerTargetRow[];
   bestPerTargetNote: string | null;
 }
@@ -1776,6 +1799,37 @@ export function runMultiFeatureSelection(
       }
     });
   }
+  // Complete per-period view of the date candidates: a period that
+  // was ranked keeps its rank/score, and a period excluded before the
+  // WASM call (constant on this axis) is still listed with its reason
+  // instead of silently disappearing from the day/week/month/year set.
+  const calendarCandidates: CalendarCandidateStatus[] = includeCalendarSines
+    ? CALENDAR_SINE_PERIODS.map((period) => {
+        const name = `date (${period} sine)`;
+        const ranked = rows.find((row) => row.kind === "calendar" && row.period === period);
+        if (ranked) {
+          return {
+            period,
+            name,
+            status: "ranked",
+            rank: ranked.rank,
+            score: ranked.score,
+            reason: null,
+          };
+        }
+        const exclusion = excluded.find(
+          (entry) => entry.kind === "calendar" && entry.period === period,
+        );
+        return {
+          period,
+          name,
+          status: "excluded",
+          rank: null,
+          score: null,
+          reason: exclusion?.reason ?? "excluded from the ranking",
+        };
+      })
+    : [];
   return {
     method: methodName,
     targetName: target.name,
@@ -1783,6 +1837,7 @@ export function runMultiFeatureSelection(
     zone,
     rows,
     excluded,
+    calendarCandidates,
     bestPerTarget,
     bestPerTargetNote,
   };
