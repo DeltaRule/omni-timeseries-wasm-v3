@@ -864,7 +864,12 @@ business-day series), copied from `verification/fixtures/` at build
 time by `site/scripts/prepare-data.mjs` (never duplicated by hand;
 licences in `NOTICE`). The **All WASM functions** tab runs one live
 runner per export against the current dataset
-(`site/src/lib/showcase.ts`), error cards included.
+(`site/src/lib/showcase.ts`), error cards included. Every card
+reports how long its function took, and every export that takes
+arguments exposes them as editable inputs on its card: change a
+value and that function re-runs immediately with the merged values
+(defaults for everything untouched), with a per-card and a global
+reset.
 
 **Pre-commit gates** (in `.pre-commit-config.yaml`, stage
 `pre-commit`, `files:`-filtered to site/WASM changes): the fast,

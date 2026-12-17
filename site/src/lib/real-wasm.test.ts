@@ -753,4 +753,38 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
       }
     }
   }, 120_000);
+
+  it("custom showcase inputs run against real WASM and are reported per card", () => {
+    // Non-default values across several families: the runners must pass
+    // them through to the real exports (the stub suite pins the wiring,
+    // this pins that the chosen values are actually valid WASM domains).
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    const overrides: Record<string, Record<string, number | string | boolean>> = {
+      autocorrelation_series: { maxLag: 5 },
+      descriptive_stats_series: { ddof: 1, biasCorrected: true },
+      downsample_series: { aggregation: "count", bucketMultiplier: 6 },
+      impute_series: { method: "zero_fill" },
+      simple_exponential_smoothing_forecast_series: {
+        horizon: 4,
+        trainFraction: 0.6,
+      },
+      sort_series: { direction: "descending" },
+    };
+    const results = runShowcase(makeShowcaseContext(wasm, clean), overrides);
+    for (const name of Object.keys(overrides)) {
+      const result = results.find((r) => r.name === name);
+      expect(result?.status, `${name}: ${result?.summary}`).toBe("ok");
+      expect(result?.durationMs, name).toBeGreaterThanOrEqual(0);
+      expect(
+        result?.params.some((state) => state.value !== state.spec.defaultValue),
+        name,
+      ).toBe(true);
+    }
+    const acf = results.find((r) => r.name === "autocorrelation_series");
+    expect(acf?.series?.[0]?.data).toHaveLength(6); // lags 0..5
+  }, 120_000);
 });

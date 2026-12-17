@@ -149,6 +149,14 @@ datasets are gitignored build output; regenerate them with
   function that cannot run on this dataset is still executed and
   shows its caught `[CODE]` error card: unsupported on this input
   never means hidden or disabled.
+- **Custom inputs and per-function timing.** Every card times its
+  function (wall clock around the runner, shown as a badge; the tab
+  header sums them) and every export that takes arguments renders
+  them as typed controls (number/text/boolean/select) inside its
+  card's *Inputs* box. Values start at the defaults the page always
+  used and are merged per function: changing one re-runs that
+  function immediately, stale keys are ignored, and both per-card
+  and global resets restore the defaults.
 - **Existing datasets.** The dataset selector offers the five
   verified fixtures (AirPassengers, Mauna Loa CO₂, sunspots, the
   seeded synthetic series, the generated DST business-day series)

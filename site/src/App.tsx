@@ -80,12 +80,15 @@ import {
   makeShowcaseContext,
   runShowcase,
   type ChartSeries,
+  type ShowcaseParamOverrides,
+  type ShowcaseParamValue,
 } from "@/lib/showcase";
 import {
   formatDateMs,
   formatDurationMs,
   formatInt,
   formatNumber,
+  formatRunDuration,
   stridedIndices,
   timestampsNeedTimeLabels,
 } from "@/lib/format";
@@ -594,6 +597,11 @@ export default function App() {
   // single-column CSV can still be tested for date relevance.
   const [includeCalendarSines, setIncludeCalendarSines] = useState(true);
   const [familyFilter, setFamilyFilter] = useState<string>("all");
+  // Per-function input overrides for the showcase tab, keyed by export
+  // name then parameter key. Changing one re-runs the showcase with the
+  // merged values (defaults for everything untouched).
+  const [showcaseParamOverrides, setShowcaseParamOverrides] =
+    useState<ShowcaseParamOverrides>({});
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Sequencing for overlapping file picks/drops: each handleFile call
@@ -982,8 +990,37 @@ export default function App() {
     if (!wasm || !activeClean) {
       return [];
     }
-    return runShowcase(makeShowcaseContext(wasm, activeClean));
-  }, [wasm, activeClean]);
+    return runShowcase(
+      makeShowcaseContext(wasm, activeClean),
+      showcaseParamOverrides,
+    );
+  }, [wasm, activeClean, showcaseParamOverrides]);
+
+  const showcaseTotalMs = showcaseResults.reduce(
+    (total, result) => total + result.durationMs,
+    0,
+  );
+  const showcaseOverrideCount = Object.values(showcaseParamOverrides).reduce(
+    (count, params) => count + Object.keys(params).length,
+    0,
+  );
+
+  const setShowcaseParam = (name: string, key: string, value: ShowcaseParamValue) => {
+    setShowcaseParamOverrides((previous) => ({
+      ...previous,
+      [name]: { ...previous[name], [key]: value },
+    }));
+  };
+  const resetShowcaseParams = (name: string) => {
+    setShowcaseParamOverrides((previous) => {
+      if (!(name in previous)) {
+        return previous;
+      }
+      const next = { ...previous };
+      delete next[name];
+      return next;
+    });
+  };
 
   const showcaseFiltered = useMemo(
     () =>
@@ -2224,11 +2261,15 @@ export default function App() {
             <div className="flex flex-wrap items-center gap-3">
               <p className="text-sm text-muted-foreground">
                 Every export runs live against the current cleaned dataset (
-                {formatInt(activeClean.values.length)} samples). A card in the error
-                state is a caught <code>[CODE]</code> error for this dataset —
-                the boundary returned a value, not a crash. The pre-commit{" "}
-                <code>site-wasm-coverage</code> hook fails any commit where an
-                export stops being called from this site.
+                {formatInt(activeClean.values.length)} samples). Each card shows
+                how long its function took and lets you fill in your own inputs:
+                open <strong>Inputs</strong> on a card, change a value and the
+                function re-runs immediately with the merged values (defaults for
+                everything untouched). A card in the error
+                state is a caught <code>[CODE]</code> error for this dataset or
+                those inputs — the boundary returned a value, not a crash. The
+                pre-commit <code>site-wasm-coverage</code> hook fails any commit
+                where an export stops being called from this site.
               </p>
               <div className="w-56 space-y-2">
                 <Label htmlFor="family-filter">Filter by family</Label>
@@ -2249,10 +2290,32 @@ export default function App() {
               <Badge variant="outline">
                 {showcaseOk} of {showcaseResults.length} ran on this dataset
               </Badge>
+              <Badge variant="outline" className="gap-1 font-mono">
+                <Clock className="h-3 w-3" aria-hidden />
+                {formatRunDuration(showcaseTotalMs)} total
+              </Badge>
+              {showcaseOverrideCount > 0 ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setShowcaseParamOverrides({})}
+                >
+                  Reset all {showcaseOverrideCount} custom input
+                  {showcaseOverrideCount === 1 ? "" : "s"}
+                </Button>
+              ) : null}
             </div>
             <div className="grid gap-4 xl:grid-cols-2">
               {showcaseFiltered.map((result) => (
-                <ShowcaseCard key={result.name} result={result} />
+                <ShowcaseCard
+                  key={result.name}
+                  result={result}
+                  onParamChange={(key, value) =>
+                    setShowcaseParam(result.name, key, value)
+                  }
+                  onParamReset={() => resetShowcaseParams(result.name)}
+                />
               ))}
             </div>
           </TabsContent>

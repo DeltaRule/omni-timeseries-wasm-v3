@@ -727,3 +727,104 @@ describe("showcase registry", () => {
     expect(results.every((r) => r.status === "ok" || r.name === "descriptive_stats_series")).toBe(true);
   });
 });
+
+describe("showcase inputs and timing", () => {
+  it("times every runner and reports non-negative durations", () => {
+    const clean = sampleClean();
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(clean.values.length), clean),
+    );
+    for (const result of results) {
+      expect(Number.isFinite(result.durationMs), result.name).toBe(true);
+      expect(result.durationMs, result.name).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it("declares unique, well-formed inputs for every parameterised entry", () => {
+    for (const entry of SHOWCASE) {
+      const keys = (entry.params ?? []).map((spec) => spec.key);
+      expect(new Set(keys).size, entry.name).toBe(keys.length);
+      for (const spec of entry.params ?? []) {
+        const where = `${entry.name}.${spec.key}`;
+        expect(["number", "text", "boolean", "select"], where).toContain(spec.kind);
+        if (spec.kind === "select") {
+          expect(spec.options, where).toBeDefined();
+          expect(spec.options, where).toContain(String(spec.defaultValue));
+        }
+      }
+    }
+  });
+
+  it("exposes inputs for every export that takes arguments", () => {
+    // Only the genuinely no-argument exports may have no controls.
+    const noArgs = new Set([
+      "crate_version",
+      "placeholder_mean",
+      "largest_gap_ms",
+      "dominant_fft_series",
+    ]);
+    for (const entry of SHOWCASE) {
+      if (!noArgs.has(entry.name)) {
+        expect((entry.params ?? []).length, entry.name).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("merges overrides into the running context and ignores stale keys", () => {
+    const clean = sampleClean(30);
+    const stub = permissiveStub(30) as unknown as Record<string, unknown>;
+    const seen: number[] = [];
+    stub.differenced_series = (_t: unknown, _v: unknown, lag: number) => {
+      seen.push(lag);
+      return Float64Array.from([1, 2, 3]);
+    };
+    const results = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+      { differenced_series: { lag: 4, notAnInput: 99 } },
+    );
+    expect(seen).toEqual([4]);
+    const params = results.find((r) => r.name === "differenced_series")?.params ?? [];
+    expect(params.map((state) => [state.spec.key, state.value])).toEqual([["lag", 4]]);
+  });
+
+  it("a horizon/training-fraction override reaches the forecast call", () => {
+    const clean = sampleClean(30);
+    const stub = permissiveStub(30) as unknown as Record<string, unknown>;
+    const seen: { horizon: number; train: number }[] = [];
+    stub.simple_exponential_smoothing_forecast_series = (
+      _t: unknown,
+      values: readonly number[],
+      horizon: number,
+    ) => {
+      seen.push({ horizon, train: values.length });
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 5),
+        1,
+        2,
+        3,
+      ]);
+    };
+    runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+      {
+        simple_exponential_smoothing_forecast_series: {
+          horizon: 3,
+          trainFraction: 0.5,
+        },
+      },
+    );
+    expect(seen).toEqual([{ horizon: 3, train: 15 }]);
+  });
+
+  it("turns invalid numeric input into a clear error card", () => {
+    const clean = sampleClean(30);
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(30), clean),
+      { differenced_series: { lag: "" } },
+    );
+    const result = results.find((r) => r.name === "differenced_series");
+    expect(result?.status).toBe("error");
+    expect(result?.summary).toContain('parameter "lag"');
+    expect(result?.summary).not.toContain("NaN");
+  });
+});

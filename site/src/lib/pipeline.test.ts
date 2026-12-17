@@ -943,6 +943,38 @@ describe("small-dataset parameter helpers", () => {
     expect(calls).toBe(1); // not a design-degeneracy: no retry storm
   });
 
+  it("runAdfTest forwards regression, a capped explicit max lag and autolag", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const seen: string[] = [];
+    stub.augmented_dickey_fuller_series = (
+      _t: unknown,
+      _v: unknown,
+      lag: number,
+      regression: string,
+      autolag: string,
+    ) => {
+      seen.push(`${lag}:${regression}:${autolag}`);
+      return Float64Array.from([0, 0.5, -3, -2, -1, lag]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
+    // n=8 admits lag 2 at most, so an explicit 99 is capped, and the
+    // regression choice is forwarded.
+    expect(
+      runAdfTest(wasm, timestamps, values, { maxLag: 99, regression: "ct" }).lag,
+    ).toBe(2);
+    expect(seen[0]).toBe("2:ct:");
+    // Autolag is one export call; the used lag comes from the flat result.
+    expect(runAdfTest(wasm, timestamps, values, { autolag: "AIC" })).toEqual({
+      lag: 2,
+      values: [0, 0.5, -3, -2, -1, 2],
+    });
+    expect(seen[1]).toBe("2:c:AIC");
+  });
+
   it("runAnalysisBundle labels the ADF lag actually used after fallback", () => {
     const { wasm } = stubWasm();
     const stub = wasm as unknown as Record<string, unknown>;

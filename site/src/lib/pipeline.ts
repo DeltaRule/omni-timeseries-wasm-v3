@@ -1104,6 +1104,16 @@ export interface AdfOutcome {
   values: number[];
 }
 
+/** Explicit ADF inputs; every field defaults to the page's original call. */
+export interface AdfOptions {
+  /** Requested lag (0 = the largest valid lag for this series). */
+  maxLag?: number;
+  /** `"c"` (default), `"ct"`, `"ctt"` or `"n"`. */
+  regression?: string;
+  /** `""` (default, explicit lag) or `"AIC"`/`"BIC"`/`"t-stat"`. */
+  autolag?: string;
+}
+
 /**
  * Run the ADF test at the largest valid lag, falling back to smaller
  * lags when the regression design itself is degenerate at that lag.
@@ -1127,11 +1137,44 @@ export function runAdfTest(
   wasm: TimeSeriesWasm,
   timestamps: BigInt64Array,
   values: Float64Array,
+  options: AdfOptions = {},
 ): AdfOutcome {
-  const startLag = adfLagForLength(values.length);
+  const regression = options.regression ?? "c";
+  const autolag = options.autolag ?? "";
+  const requestedLag = options.maxLag ?? 0;
+  const startLag = Math.min(
+    requestedLag > 0 ? requestedLag : adfLagForLength(values.length),
+    adfLagForLength(values.length),
+  );
+  if (autolag !== "") {
+    // Autolag searches the lag itself up to the same valid cap the
+    // explicit path uses (the export validates max_lag against n).
+    const raw = wasm.augmented_dickey_fuller_series(
+      timestamps,
+      values,
+      startLag,
+      regression,
+      autolag,
+      [],
+      0,
+    );
+    const usedLag = raw[5];
+    return {
+      lag: Number.isFinite(usedLag) ? (usedLag as number) : startLag,
+      values: [...raw],
+    };
+  }
   for (let lag = startLag; lag >= 0; lag -= 1) {
     try {
-      const raw = wasm.augmented_dickey_fuller_series(timestamps, values, lag, "c", "", [], 0);
+      const raw = wasm.augmented_dickey_fuller_series(
+        timestamps,
+        values,
+        lag,
+        regression,
+        "",
+        [],
+        0,
+      );
       return { lag, values: [...raw] };
     } catch (error) {
       const code = extractErrorCode(errorMessage(error));
