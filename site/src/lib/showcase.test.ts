@@ -949,6 +949,11 @@ describe("showcase inputs and timing", () => {
       ["placeholder_count_in_window", { endFraction: 1.2 }, /"endFraction".*\(0, 1\]/],
       // A positive fraction below 1/n still selects zero samples.
       ["placeholder_count_in_window", { endFraction: 0.05 }, /selects no samples.*1\/10/],
+      // concat_series partitions must both be non-empty: 0/1 always
+      // create a zero-length part and 0.05 floors to zero on 10 samples.
+      ["concat_series", { firstFraction: 0 }, /"firstFraction".*\(0, 1\)/],
+      ["concat_series", { firstFraction: 1 }, /"firstFraction".*\(0, 1\)/],
+      ["concat_series", { firstFraction: 0.05 }, /leaves a part empty.*1\/10/],
     ];
     for (const [name, overrides, pattern] of cases) {
       const results = runShowcase(
@@ -967,15 +972,35 @@ describe("showcase inputs and timing", () => {
       scale_matrix_series: { fitFraction: 1 },
       one_hot_encode_series: { fitFraction: 0.1 },
       placeholder_count_in_window: { endFraction: 1 },
+      concat_series: { firstFraction: 0.1 },
     });
     for (const name of [
       "scale_matrix_series",
       "one_hot_encode_series",
       "placeholder_count_in_window",
+      "concat_series",
     ]) {
       const result = results.find((r) => r.name === name);
       expect(result?.status, `${name}: ${result?.summary}`).toBe("ok");
     }
+  });
+
+  it("describes the count window by the samples it selects instead of rounding to 100%", () => {
+    const clean = sampleClean(10);
+    const run = (endFraction: number) =>
+      runShowcase(makeShowcaseContext(permissiveStub(10), clean), {
+        placeholder_count_in_window: { endFraction },
+      }).find((r) => r.name === "placeholder_count_in_window");
+    // floor(10 × 0.999) = 9 samples: the old summary rounded the
+    // fraction to "100%" while still excluding the last sample.
+    const partial = run(0.999);
+    expect(partial?.status).toBe("ok");
+    expect(partial?.summary).toContain("9 of 10");
+    expect(partial?.summary).not.toContain("100%");
+    // Only the full window is described as covering all samples.
+    const whole = run(1);
+    expect(whole?.status).toBe("ok");
+    expect(whole?.summary).toContain("10 of 10");
   });
 
   it("rejects invalid text and fractional segment inputs instead of silently reinterpreting them", () => {

@@ -877,8 +877,11 @@ export const SHOWCASE: ShowcaseEntry[] = [
         ctx.timestamps[0] as bigint,
         end,
       );
+      // Describe the window by the samples it actually selects: rounding
+      // the requested fraction to a whole percent printed "100%" for e.g.
+      // 0.999 while the last sample was still excluded.
       return {
-        summary: `count in [first, ${Math.round(fraction * 100)}% of samples) = ${count} of ${n}`,
+        summary: `count in [first, ${endIndex} of ${n} samples) = ${count}`,
       };
     },
   },
@@ -2598,11 +2601,28 @@ export const SHOWCASE: ShowcaseEntry[] = [
       numberInput("firstFraction", "First part fraction", 0.5, { min: 0, max: 1, step: 0.05 }),
     ],
     run: (ctx) => {
-      const first = Math.min(
-        ctx.values.length,
-        Math.max(0, Math.floor(ctx.values.length * numberParam(ctx, "firstFraction"))),
-      );
-      const second = ctx.values.length - first;
+      const n = ctx.values.length;
+      const fraction = numberParam(ctx, "firstFraction");
+      // The export rejects zero-length partitions, so a fraction of 0 or
+      // 1 (or any fraction below 1/n) can only ever error: validate here
+      // and name the input instead of passing an empty part to WASM.
+      if (!(fraction > 0 && fraction < 1)) {
+        throw new Error(
+          `parameter "firstFraction" must be in (0, 1) so both parts are non-empty (got ${fraction})`,
+        );
+      }
+      if (n < 2) {
+        throw new Error(
+          `concat_series needs at least 2 samples to split into two non-empty parts (got ${n})`,
+        );
+      }
+      const first = Math.floor(n * fraction);
+      if (first < 1 || first >= n) {
+        throw new Error(
+          `parameter "firstFraction" leaves a part empty: floor(${n} × ${fraction}) = ${first}; use a fraction >= 1/${n} and < 1`,
+        );
+      }
+      const second = n - first;
       const out = ctx.wasm.concat_series(ctx.timestamps, ctx.values, [first, second]);
       const matches = [...out].every((v, i) => v === ctx.values[i]);
       return { summary: `concat of parts [${first}, ${second}] reproduces the series: ${matches}` };
