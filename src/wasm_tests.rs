@@ -458,8 +458,9 @@ fn feature_exports_end_to_end() {
         1.1, 6.2, 2.0, 2.0, 4.9, 5.0, 2.9, 4.1, 1.0, 4.2, 2.8, 6.0, 4.8, 2.1, 3.0, 6.1, 0.9, 4.0,
     ];
     let target = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-    let selection = feature_selection_series(&features, &target, 3, "pearson")
-        .unwrap_or_else(|err| panic!("feature selection failed: {err:?}"));
+    let selection =
+        feature_selection_series(&features, &target, 3, "pearson", None, None, None, None)
+            .unwrap_or_else(|err| panic!("feature selection failed: {err:?}"));
     assert_eq!(selection.len(), 6);
     assert!((selection[0] - 0.996_902_831_533_563_5).abs() < 1e-12);
     assert_eq!(&selection[3..], &[1.0, 0.0, 2.0]);
@@ -723,8 +724,10 @@ fn feature_errors_are_returned_not_panics() {
         differenced_series(&timestamps, &values, 0).unwrap_err(),
         rolling_features_series(&timestamps, &values, 0).unwrap_err(),
         dominant_fft_series(&timestamps, &[5.0, 5.0, 5.0]).unwrap_err(),
-        feature_selection_series(&[1.0, 2.0], &values, 1, "kendall").unwrap_err(),
-        feature_selection_series(&[1.0, 2.0], &values, 2, "pearson").unwrap_err(),
+        feature_selection_series(&[1.0, 2.0], &values, 1, "kendall", None, None, None, None)
+            .unwrap_err(),
+        feature_selection_series(&[1.0, 2.0], &values, 2, "pearson", None, None, None, None)
+            .unwrap_err(),
     ] {
         assert!(error.as_string().is_some(), "error should be a message");
     }

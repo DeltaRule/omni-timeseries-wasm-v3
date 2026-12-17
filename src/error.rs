@@ -119,6 +119,16 @@ pub(crate) enum SeriesError {
     InvalidLag { lag: u32 },
     /// Feature-selection method `&str` was not recognised.
     UnknownSelectionMethod(String),
+    /// Feature-selection score threshold was non-finite
+    /// (`feature_selection_series`'s optional `threshold`).
+    InvalidSelectionThreshold { threshold: f64 },
+    /// Feature-selection threshold-mode `&str` was not recognised
+    /// (`"at_least"` / `"at_most"`).
+    UnknownSelectionThresholdMode(String),
+    /// Mutual-information discreteness-mode `&str` was not recognised
+    /// (`"continuous"` / `"discrete_features"` / `"discrete_target"` /
+    /// `"discrete"`).
+    UnknownMutualInfoMode(String),
     /// Flat feature matrix shape did not match rows x features.
     InvalidFeatureShape {
         entries: usize,
@@ -538,6 +548,20 @@ impl fmt::Display for SeriesError {
                 f,
                 "unknown selection method {method:?}: expected \"pearson\", \
                  \"spearman\", \"f_regression\" or \"mutual_info\""
+            ),
+            Self::InvalidSelectionThreshold { threshold } => write!(
+                f,
+                "invalid selection threshold {threshold}: threshold must be finite"
+            ),
+            Self::UnknownSelectionThresholdMode(mode) => write!(
+                f,
+                "unknown selection threshold mode {mode:?}: expected \"at_least\" or \
+                 \"at_most\""
+            ),
+            Self::UnknownMutualInfoMode(mode) => write!(
+                f,
+                "unknown mutual-information mode {mode:?}: expected \"continuous\", \
+                 \"discrete_features\", \"discrete_target\" or \"discrete\""
             ),
             Self::InvalidFeatureShape {
                 entries,
@@ -991,6 +1015,9 @@ impl SeriesError {
             Self::DesignTooLarge { .. } => "DESIGN_TOO_LARGE",
             Self::InvalidLag { .. } => "INVALID_LAG",
             Self::UnknownSelectionMethod(_) => "UNKNOWN_SELECTION_METHOD",
+            Self::InvalidSelectionThreshold { .. } => "INVALID_SELECTION_THRESHOLD",
+            Self::UnknownSelectionThresholdMode(_) => "UNKNOWN_SELECTION_THRESHOLD_MODE",
+            Self::UnknownMutualInfoMode(_) => "UNKNOWN_MUTUAL_INFO_MODE",
             Self::InvalidFeatureShape { .. } => "INVALID_FEATURE_SHAPE",
             Self::InsufficientSamples { .. } => "INSUFFICIENT_SAMPLES",
             Self::TooManyFeatures { .. } => "TOO_MANY_FEATURES",

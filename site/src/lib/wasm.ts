@@ -221,6 +221,10 @@ export interface TimeSeriesWasm {
     target: Values,
     nFeatures: number,
     method: string,
+    k?: number,
+    threshold?: number,
+    thresholdMode?: string,
+    mutualInfoMode?: string,
   ): Float64Array;
   multi_series_feature_selection_series(
     values: Values,

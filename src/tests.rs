@@ -771,6 +771,20 @@ fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
             "UNKNOWN_SELECTION_METHOD",
         ),
         (
+            SeriesError::InvalidSelectionThreshold {
+                threshold: f64::NAN,
+            },
+            "INVALID_SELECTION_THRESHOLD",
+        ),
+        (
+            SeriesError::UnknownSelectionThresholdMode("above".to_owned()),
+            "UNKNOWN_SELECTION_THRESHOLD_MODE",
+        ),
+        (
+            SeriesError::UnknownMutualInfoMode("categorical".to_owned()),
+            "UNKNOWN_MUTUAL_INFO_MODE",
+        ),
+        (
             SeriesError::InvalidFeatureShape {
                 entries: 2,
                 rows: 3,
@@ -900,7 +914,7 @@ fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
             "INVALID_MAX_ORDER",
         ),
     ];
-    assert_eq!(cases.len(), 61, "one row per SeriesError variant");
+    assert_eq!(cases.len(), 64, "one row per SeriesError variant");
     let mut codes: Vec<&str> = cases.iter().map(|(_, code)| *code).collect();
     codes.sort_unstable();
     codes.dedup();
@@ -4743,6 +4757,439 @@ fn feature_selection_matches_scipy_and_sklearn_scores() {
 }
 
 #[test]
+fn feature_selection_discrete_mutual_info_matches_sklearn() {
+    // 8 rows x 3 columns, integer-coded discrete values in columns 0/2.
+    // Expected values are scikit-learn's: column 0/2 repeat a pattern,
+    // so the Ross continuous-discrete estimator has repeated labels.
+    let features = [
+        0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 2.0, 0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 0.0, 2.0, 2.0, 2.0,
+        2.0, 1.0, 2.0, 1.0, 2.0, 1.0,
+    ];
+    let continuous_target = [1.0, 4.0, 2.0, 8.0, 3.0, 7.0, 5.0, 9.0];
+    let discrete_target = [0.0, 1.0, 0.0, 2.0, 0.0, 1.0, 2.0, 1.0];
+    let run = |mode: &str| {
+        compute_feature_selection_options(
+            &features,
+            &continuous_target,
+            3,
+            "mutual_info",
+            None,
+            None,
+            None,
+            Some(mode),
+        )
+        .unwrap()
+    };
+    let continuous = run("continuous");
+    assert_eq!(continuous.support, None);
+    // mutual_info_regression(discrete_features=True, random_state=42).
+    let discrete_features = run("discrete_features");
+    assert_close_slice(
+        &discrete_features.scores,
+        &[
+            0.341_666_666_666_666_34,
+            0.103_273_809_523_809_71,
+            0.341_666_666_666_666_34,
+        ],
+        1e-12,
+        "discrete-features MI",
+    );
+    // mutual_info_classif(discrete_features=True): the DD
+    // contingency estimator (mutual_info_score).
+    let both_discrete = compute_feature_selection_options(
+        &features,
+        &discrete_target,
+        3,
+        "mutual_info",
+        None,
+        None,
+        None,
+        Some("discrete"),
+    )
+    .unwrap();
+    assert_close_slice(
+        &both_discrete.scores,
+        &[
+            0.670_215_921_788_226,
+            0.042_474_759_198_849_24,
+            0.670_215_921_788_226,
+        ],
+        1e-12,
+        "discrete MI",
+    );
+    // mutual_info_classif(discrete_features=False): continuous columns
+    // are scaled/jittered in column order, then the CD estimator runs
+    // against the raw discrete target.
+    let discrete_target_only = compute_feature_selection_options(
+        &features,
+        &discrete_target,
+        3,
+        "mutual_info",
+        None,
+        None,
+        None,
+        Some("discrete_target"),
+    )
+    .unwrap();
+    assert_close_slice(
+        &discrete_target_only.scores,
+        &[0.359_523_809_523_809_13, 0.0, 0.306_249_999_999_999_9],
+        1e-12,
+        "discrete-target MI",
+    );
+}
+
+#[test]
+fn feature_selection_discrete_mutual_info_on_discretised_air_passengers() {
+    // Real AirPassengers values discretised into 20-unit bins, scored
+    // against the next bin (classification) and the next raw value
+    // (regression with discrete features). Expected values are
+    // scikit-learn's mutual_info_classif(X, y) and
+    // mutual_info_regression(X, y, discrete_features=True,
+    // random_state=42) on this exact lag matrix.
+    let csv = include_str!("../verification/fixtures/air_passengers.csv");
+    let values: Vec<f64> = csv
+        .lines()
+        .skip(1)
+        .map(|line| {
+            line.split(',')
+                .nth(1)
+                .expect("value column")
+                .parse()
+                .expect("numeric value")
+        })
+        .collect();
+    let discrete: Vec<f64> = values.iter().map(|value| (value / 20.0).floor()).collect();
+    let max_lag = 4_usize;
+    let mut features = Vec::new();
+    let mut target_discrete = Vec::new();
+    let mut target_continuous = Vec::new();
+    for t in max_lag..values.len() {
+        for lag in 1..=max_lag {
+            features.push(discrete[t - lag]);
+        }
+        target_discrete.push(discrete[t]);
+        target_continuous.push(values[t]);
+    }
+    let n_features = u32::try_from(max_lag).unwrap();
+    let both_discrete = compute_feature_selection_options(
+        &features,
+        &target_discrete,
+        n_features,
+        "mutual_info",
+        None,
+        None,
+        None,
+        Some("discrete"),
+    )
+    .unwrap();
+    assert_close_slice(
+        &both_discrete.scores,
+        &[
+            1.758_446_888_823_743_2,
+            1.548_791_619_129_562,
+            1.558_900_893_399_969_3,
+            1.462_099_825_011_789_1,
+        ],
+        1e-12,
+        "discretised AirPassengers DD MI",
+    );
+    let discrete_features = compute_feature_selection_options(
+        &features,
+        &target_continuous,
+        n_features,
+        "mutual_info",
+        None,
+        None,
+        None,
+        Some("discrete_features"),
+    )
+    .unwrap();
+    assert_close_slice(
+        &discrete_features.scores,
+        &[
+            1.247_223_096_015_234_8,
+            0.932_383_625_560_545_8,
+            0.820_516_183_765_865_7,
+            0.830_395_221_518_861_7,
+        ],
+        1e-12,
+        "discretised AirPassengers CD MI",
+    );
+}
+
+#[test]
+fn feature_selection_discrete_mutual_info_tiny_inputs_and_unique_labels() {
+    // 6 rows exercise the pairwise-summation small-vector branch used
+    // for the continuous-side scaling; expected is scikit-learn
+    // mutual_info_regression(discrete_features=True, random_state=42).
+    let features = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let target = [1.0, 2.0, 4.0, 8.0, 9.0, 20.0];
+    let selection = compute_feature_selection_options(
+        &features,
+        &target,
+        1,
+        "mutual_info",
+        None,
+        None,
+        None,
+        Some("discrete_features"),
+    )
+    .unwrap();
+    assert_close_slice(
+        &selection.scores,
+        &[0.172_222_222_222_222_28],
+        1e-12,
+        "tiny CD MI",
+    );
+    // A discrete column whose labels are all unique has no repeated
+    // label for the Ross estimator: explicit error instead of NaN.
+    assert_eq!(
+        compute_feature_selection_options(
+            &[0.0, 1.0, 2.0, 3.0],
+            &[1.0, 2.0, 4.0, 8.0],
+            1,
+            "mutual_info",
+            None,
+            None,
+            None,
+            Some("discrete_features"),
+        ),
+        Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: 1,
+        })
+    );
+}
+
+#[test]
+fn feature_selection_export_appends_support_mask() {
+    // Two perfectly correlated columns: scores [1, 1], ranking [0, 1]
+    // (exact tie to the lower index), and k = 1 keeps only feature 0.
+    let flat = feature_selection_series(
+        &[1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 4.0, 8.0],
+        &[1.0, 2.0, 3.0, 4.0],
+        2,
+        "pearson",
+        Some(1),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_close_slice(
+        &flat,
+        &[1.0, 1.0, 0.0, 1.0, 1.0, 0.0],
+        1e-12,
+        "feature-selection support mask",
+    );
+}
+
+#[test]
+fn feature_selection_air_passengers_select_k_best_matches_sklearn() {
+    // Full AirPassengers lag matrix (lags 1..=12 vs x_t): Pearson puts
+    // lag 12 first, and the k/threshold support masks are exactly
+    // scikit-learn SelectKBest(k=5).get_support() / the criterion cut.
+    let csv = include_str!("../verification/fixtures/air_passengers.csv");
+    let values: Vec<f64> = csv
+        .lines()
+        .skip(1)
+        .map(|line| {
+            line.split(',')
+                .nth(1)
+                .expect("value column")
+                .parse()
+                .expect("numeric value")
+        })
+        .collect();
+    let max_lag = 12_usize;
+    let mut matrix = Vec::new();
+    for t in max_lag..values.len() {
+        for lag in 1..=max_lag {
+            matrix.push(values[t - lag]);
+        }
+    }
+    let target = &values[max_lag..];
+    let run = |k: Option<u32>, threshold: Option<f64>, mode: Option<&str>| {
+        compute_feature_selection_options(
+            &matrix,
+            target,
+            u32::try_from(max_lag).unwrap(),
+            "pearson",
+            k,
+            threshold,
+            mode,
+            None,
+        )
+        .unwrap()
+    };
+    let full = run(None, None, None);
+    assert_eq!(full.ranking[0], 11, "lag 12 ranks first under Pearson");
+    assert!((full.scores[11] - 0.990_527_369_208_544_5).abs() < 1e-12);
+    // SelectKBest(k=5).fit(lag_matrix, target).get_support().
+    assert_eq!(
+        run(Some(5), None, None).support.unwrap(),
+        vec![true, true, false, false, false, false, false, false, false, true, true, true]
+    );
+    // |r| >= 0.9 keeps exactly the three scores above 0.9; at_most is
+    // the inclusive complement (no score is exactly 0.9).
+    assert_eq!(
+        run(None, Some(0.9), Some("at_least")).support.unwrap(),
+        vec![true, false, false, false, false, false, false, false, false, false, true, true]
+    );
+    assert_eq!(
+        run(None, Some(0.9), Some("at_most")).support.unwrap(),
+        vec![false, true, true, true, true, true, true, true, true, true, false, false]
+    );
+}
+
+#[test]
+fn feature_selection_k_and_threshold_build_the_ranking_consistent_support_mask() {
+    // AirPassengers lag matrix 1..=12 vs x_t: Pearson puts lag 12 first
+    // (index 11), then lag 1, lag 11, ... Exactly the ranking prefix /
+    // threshold filter documented by the contract.
+    let values: Vec<f64> = [
+        112.0, 118.0, 132.0, 129.0, 121.0, 135.0, 148.0, 148.0, 136.0, 119.0, 104.0, 118.0, 115.0,
+        126.0, 141.0, 135.0, 125.0, 149.0, 170.0, 170.0, 158.0, 133.0, 114.0, 140.0,
+    ]
+    .to_vec();
+    let max_lag = 6_usize;
+    let mut matrix = Vec::new();
+    for t in max_lag..values.len() {
+        for lag in 1..=max_lag {
+            matrix.push(values[t - lag]);
+        }
+    }
+    let target = &values[max_lag..];
+    let run = |k: Option<u32>, threshold: Option<f64>, mode: Option<&str>| {
+        compute_feature_selection_options(
+            &matrix,
+            target,
+            u32::try_from(max_lag).unwrap(),
+            "pearson",
+            k,
+            threshold,
+            mode,
+            None,
+        )
+        .unwrap()
+    };
+    let full = run(None, None, None);
+    assert_eq!(full.support, None);
+    // The full ranking is deterministic; k keeps its prefix.
+    let k3 = run(Some(3), None, None);
+    assert_eq!(k3.ranking, full.ranking);
+    let support3 = k3.support.unwrap();
+    for (position, &index) in full.ranking.iter().enumerate() {
+        assert_eq!(
+            support3[index],
+            position < 3,
+            "k=3 support at rank {position}"
+        );
+    }
+    // k = 0 keeps nothing, k > n_features keeps everything.
+    assert!(run(Some(0), None, None)
+        .support
+        .unwrap()
+        .iter()
+        .all(|&s| !s));
+    assert!(run(Some(99), None, None)
+        .support
+        .unwrap()
+        .iter()
+        .all(|&s| s));
+    // Threshold on the ranking criterion (|r|), inclusive, before k.
+    let criterion: Vec<f64> = full.scores.iter().map(|score| score.abs()).collect();
+    let cut = 0.9;
+    let thresholded = run(None, Some(cut), Some("at_least"));
+    let support = thresholded.support.unwrap();
+    for (index, (&kept, &value)) in support.iter().zip(&criterion).enumerate() {
+        assert_eq!(kept, value >= cut, "at_least {index}");
+    }
+    let below = run(None, Some(cut), Some("at_most")).support.unwrap();
+    for (index, (&kept, &value)) in below.iter().zip(&criterion).enumerate() {
+        assert_eq!(kept, value <= cut, "at_most {index}");
+    }
+    // Combined: threshold filter first, then the k prefix of what passes.
+    let combined = run(Some(2), Some(cut), Some("at_least")).support.unwrap();
+    let passing: Vec<usize> = full
+        .ranking
+        .iter()
+        .copied()
+        .filter(|&index| criterion[index] >= cut)
+        .collect();
+    for (index, &kept) in combined.iter().enumerate() {
+        assert_eq!(kept, passing.iter().take(2).any(|&j| j == index));
+    }
+    // An exact criterion tie keeps the lower index first (deterministic).
+    let tied = compute_feature_selection_options(
+        &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+        &[1.0, 2.0, 3.0, 4.0],
+        2,
+        "pearson",
+        Some(1),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(tied.ranking, vec![0, 1]);
+    assert_eq!(tied.support, Some(vec![true, false]));
+}
+
+#[test]
+fn feature_selection_options_reject_bad_threshold_and_modes() {
+    let features = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let target = [1.0, 2.0, 3.0];
+    let threshold_error = compute_feature_selection_options(
+        &features,
+        &target,
+        2,
+        "pearson",
+        None,
+        Some(f64::NAN),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            threshold_error,
+            SeriesError::InvalidSelectionThreshold { threshold } if threshold.is_nan()
+        ),
+        "{threshold_error:?}"
+    );
+    assert_eq!(
+        compute_feature_selection_options(
+            &features,
+            &target,
+            2,
+            "pearson",
+            None,
+            None,
+            Some("above"),
+            None,
+        ),
+        Err(SeriesError::UnknownSelectionThresholdMode(
+            "above".to_owned()
+        ))
+    );
+    assert_eq!(
+        compute_feature_selection_options(
+            &features,
+            &target,
+            2,
+            "mutual_info",
+            None,
+            None,
+            None,
+            Some("categorical"),
+        ),
+        Err(SeriesError::UnknownMutualInfoMode("categorical".to_owned()))
+    );
+}
+
+#[test]
 fn feature_selection_ranking_tie_breaks_by_lower_index() {
     // Identical columns tie exactly: index order wins.
     let identical = [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0];
@@ -5625,6 +6072,10 @@ fn exported_wrappers_delegate_on_valid_native_inputs() {
         &[1.0, 2.0, 3.0, 4.0],
         2,
         "pearson",
+        None,
+        None,
+        None,
+        None,
     )
     .unwrap();
     assert_close_slice(

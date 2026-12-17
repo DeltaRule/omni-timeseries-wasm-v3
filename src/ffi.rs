@@ -17,7 +17,7 @@ use crate::calendar::{
 use crate::error::{to_js_value, SeriesError};
 use crate::features::{
     compute_differenced, compute_dominant_fft, compute_dominant_windowed_fft,
-    compute_feature_selection, compute_lag_features, compute_lag_lead_features,
+    compute_feature_selection_options, compute_lag_features, compute_lag_lead_features,
     compute_multi_feature_selection, compute_one_hot_encode, compute_rolling_features,
     compute_rolling_features_selected, compute_scale_matrix, compute_spectrogram,
     compute_welch_psd,
@@ -1313,7 +1313,8 @@ pub fn spectrogram_series(
 }
 
 /// Univariate feature-selection scores and ranking over a flat
-/// row-major feature matrix.
+/// row-major feature matrix, with optional SelectKBest-style and
+/// discreteness options.
 ///
 /// JS inputs: `features: Float64Array | number[]` with
 /// `rows * n_features` entries (`n_features: number`, rows =
@@ -1322,31 +1323,72 @@ pub fn spectrogram_series(
 /// `lag_features_series`), and `method: string` (trimmed,
 /// case-sensitive: `"pearson"`/`"spearman"` `SciPy` correlations,
 /// `"f_regression"` scikit-learn F-statistics, `"mutual_info"`
-/// scikit-learn Kraskov MI with `n_neighbors=3`, `random_state=42`).
+/// scikit-learn MI with `n_neighbors=3`, `random_state=42`).
 /// Returns `[scores (n_features), ranking (n_features, as numbers)]`:
 /// scores in feature order (signed for correlations), ranking
 /// best-first by descending criterion (absolute correlation, else
-/// the score) with exact ties broken by the lower feature index —
-/// `SelectKBest` top-k is the ranking prefix. The `"mutual_info"`
-/// method is budgeted at 40,000,000 pair visits
-/// (`n_features * rows^2`), checked before scoring.
+/// the score) with exact ties broken by the lower feature index.
+///
+/// Optional trailing arguments (pass `undefined`/omit for the
+/// historical output):
+/// - `k?: number` — SelectKBest top-k support. `k = 0` keeps nothing;
+///   `k > n_features` keeps everything (clamped, exactly the ranking
+///   prefix `ranking[..min(k, n_features)]`).
+/// - `threshold?: number` (finite) — keep features whose ranking
+///   criterion is `>= threshold`.
+/// - `threshold_mode?: string` — `"at_least"` (default) or
+///   `"at_most"` (`<= threshold`); consulted only with `threshold`.
+/// - `mutual_info_mode?: string` for `"mutual_info"` only:
+///   `"continuous"` (default; Kraskov), `"discrete_features"`
+///   (`mutual_info_regression(discrete_features=True)`),
+///   `"discrete_target"` or `"discrete"`
+///   (`mutual_info_classif`, the latter with
+///   `discrete_features=True`).
+///
+/// When `k` or `threshold` is supplied, the flat result appends a
+/// support mask of `n_features` entries (`0`/`1` in feature order):
+/// `scores[support == 1]` is the selected score subset and the
+/// ranking entries with support form its best-first order. Threshold
+/// filtering precedes the `k` prefix, so the mask is never
+/// inconsistent with `ranking`. The `"mutual_info"` method is
+/// budgeted at 40,000,000 pair visits (`n_features * rows^2`),
+/// checked before scoring, in every MI mode.
 ///
 /// # Errors
 ///
 /// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for a
 /// shape-mismatched or too-small feature matrix, non-finite entries, an
-/// unknown method, a constant column or target (`ZeroVariance`), a
-/// perfect-correlation F statistic, or mutual-information work over
-/// budget (`TooMuchWork`). It never panics.
+/// unknown method or MI/threshold mode, a non-finite threshold, a
+/// constant column or target (`ZeroVariance`), a perfect-correlation F
+/// statistic, a discrete continuous-MI column without a repeated label,
+/// or mutual-information work over budget (`TooMuchWork`). It never
+/// panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the flat boundary's explicit optional selection options (k/threshold/modes) over the existing matrix/target/method; wasm-bindgen cannot take an options struct by value"
+)]
 #[wasm_bindgen]
 pub fn feature_selection_series(
     features: &[f64],
     target: &[f64],
     n_features: u32,
     method: &str,
+    k: Option<u32>,
+    threshold: Option<f64>,
+    threshold_mode: Option<String>,
+    mutual_info_mode: Option<String>,
 ) -> Result<Vec<f64>, JsValue> {
-    let selection =
-        compute_feature_selection(features, target, n_features, method).map_err(to_js_value)?;
+    let selection = compute_feature_selection_options(
+        features,
+        target,
+        n_features,
+        method,
+        k,
+        threshold,
+        threshold_mode.as_deref(),
+        mutual_info_mode.as_deref(),
+    )
+    .map_err(to_js_value)?;
     let mut output = selection.scores;
     for index in selection.ranking {
         #[allow(
@@ -1355,6 +1397,11 @@ pub fn feature_selection_series(
         )]
         let value = index as f64;
         output.push(value);
+    }
+    if let Some(support) = selection.support {
+        for selected in support {
+            output.push(if selected { 1.0 } else { 0.0 });
+        }
     }
     Ok(output)
 }

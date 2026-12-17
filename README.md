@@ -220,7 +220,7 @@ the `rlib`.
 | `spectrogram_series` | `fn(&[i64], &[f64], f64, &str, u32, u32, &str, bool) -> Result<Vec<f64>, JsValue>` | `(…, fs, window, nperseg, noverlap, scaling, normalised): Float64Array` — `[frequencies, segment_centres, sxx (freq-major)]` (§10.11) |
 | `scale_matrix_series` | `fn(&[f64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(fit_features, features, n_features: number, method: string): Float64Array` — fit-on-train standard/minmax scaling (§10.11) |
 | `one_hot_encode_series` | `fn(&[f64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(fit_values, values, n_features: number): Float64Array` — dense one-hot vs fit categories (§10.11) |
-| `feature_selection_series` | `fn(&[f64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(features, target, n_features: number, method: string): Float64Array` — `[scores, ranking]` over the row-major matrix |
+| `feature_selection_series` | `fn(&[f64], &[f64], u32, &str, Option<u32>, Option<f64>, Option<String>, Option<String>) -> Result<Vec<f64>, JsValue>` | `(features, target, n_features: number, method: string, k?: number, threshold?: number, threshold_mode?: string, mutual_info_mode?: string): Float64Array` — `[scores, ranking]`, plus a `0/1` support mask when `k`/`threshold` is supplied, over the row-major matrix |
 | `multi_series_feature_selection_series` | `fn(&[f64], u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(values, n_series: number, target_index: number, method: string): Float64Array` — `[scores, ranking]` of every other entry vs the chosen main entry (ranking as original column indices) |
 | `calendar_sine_series` | `fn(&[i64], &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, period: string, zone: string): Float64Array` — one `sin(pi·f)` per timestamp over its zone-local day/week/month/year |
 | `calendar_features_series` | `fn(&[i64], &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, features: string, zone: string): Float64Array` — flat `n × k` zone-local calendar fields/cyclic encodings (§10.11) |
@@ -336,9 +336,16 @@ Contract of the placeholder exports (the data-contract exports implement
   and `feature_selection_series` ranks a flat row-major feature
   matrix against an aligned target by `"pearson"`/`"spearman"`
   (SciPy correlations), `"f_regression"` (scikit-learn F), or
-  `"mutual_info"` (scikit-learn Kraskov MI, neighbours 3, seed 42),
+  `"mutual_info"` (scikit-learn MI, neighbours 3, seed 42),
   returning `[scores, ranking]` with criterion-descending order and
-  ties broken by the lower feature index. Constant columns/targets
+  ties broken by the lower feature index. Optional trailing
+  arguments add `k` (SelectKBest top-k support; `0` keeps nothing,
+  `k > n_features` clamps), an inclusive score `threshold`
+  (`"at_least"` default or `"at_most"`) and the MI discreteness mode
+  (`"discrete_features"` for `mutual_info_regression(discrete_features=
+  True)`, `"discrete_target"`/`"discrete"` for `mutual_info_classif`);
+  with `k`/`threshold` the flat output appends the `0/1` support mask
+  after the unchanged scores and ranking. Constant columns/targets
   and perfect-correlation F-statistics are errors, never NaN/∞.
   `multi_series_feature_selection_series` applies the same scoring
   to a flat multi-entry matrix (`rows × n_series` aligned samples,
@@ -512,7 +519,7 @@ fallible operations return `Result` at the boundary instead of aborting.
 
 ### Release artefact size
 
-Measured 2026-12-16 with the pinned toolchain (Rust 1.100.1,
+Measured 2026-12-17 with the pinned toolchain (Rust 1.100.1,
 wasm-pack 0.15.1, `wasm-bindgen 0.2.130`):
 
 ```sh
@@ -520,8 +527,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **507,827 bytes** (SHA-256
-`8fcc06c22fbce529d5f6ecec9730c4cf8d20aa198b6fb453d09f332877f6e487`; the
+`time_series_wasm_v3_bg.wasm` is **524,585 bytes** (SHA-256
+`d88d081dae0ebc0e55855187791cd4cef50148904245af0cc120deed063454c6`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -758,7 +765,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **507,827 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **524,585 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -1102,7 +1109,10 @@ for future work: `docs/api-reference.md` §5.
   Spectrally there is no `nfft` padding/detrend menu and no window
   beyond the six documented periodic windows.
 - No univariate methods beyond
-  pearson/spearman/f_regression/mutual_info, no discrete-data MI.
+  pearson/spearman/f_regression/mutual_info, and no multivariate
+  selection beyond the `feature_selection_series` `k`/threshold
+  plumbing. Discrete-data MI exists only as that export's explicit
+  `mutual_info_mode` option, never as the default.
   (Lead/calendar/scaled features and custom rolling-statistic sets
   exist only as the explicit §10.11 opt-ins, never in the defaults.)
 - No automatic period/order/model selection in the default
@@ -1157,7 +1167,12 @@ The load-bearing ones:
   errors instead of scikit-learn's `f64::MAX` cap. MI reproduces
   scikit-learn's `random_state=42` jitter exactly (strict-`<`
   neighbour counts; the KD-tree radius-0 edge is the one documented
-  implementation-defined difference).
+  implementation-defined difference), and its optional discrete modes
+  follow scikit-learn's `discrete_mask`/Ross/contingency estimators.
+  The optional `k`/threshold support mask is deterministic and
+  ranking-consistent (`k > n_features` clamps like `SelectKBest`,
+  `k = 0` is empty); threshold has no `SelectKBest` counterpart and is
+  applied before the `k` prefix.
 - **Prediction**: optimised smoothers use fixed heuristic initial
   states + multi-start Nelder-Mead (statsmodels defaults to
   L-BFGS-B over parameters *and* estimated initial states), so

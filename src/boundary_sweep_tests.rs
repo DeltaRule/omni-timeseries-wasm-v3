@@ -2372,8 +2372,10 @@ impl SweepApi for ExportedSweep {
         n_features: u32,
         method: &str,
     ) -> Result<Vec<f64>, String> {
-        super::feature_selection_series(features, target, n_features, method)
-            .map_err(js_error_to_string)
+        super::feature_selection_series(
+            features, target, n_features, method, None, None, None, None,
+        )
+        .map_err(js_error_to_string)
     }
 
     fn multi_series_feature_selection_series(

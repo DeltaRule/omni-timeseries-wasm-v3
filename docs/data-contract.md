@@ -751,7 +751,52 @@ then independently in Rust and in the pytest recomputation.
   F/MI — with exact criterion ties broken by the lower feature
   index. SelectKBest top-k selection is the ranking prefix
   (`ranking[..k]`); see §11 for sklearn's tie handling difference.
-  Scores are returned for all features (no hidden `k`).
+  Scores are returned for all features (the optional support mask
+  below is additive, never a hidden score truncation).
+- **Selection options (explicit; default output unchanged).**
+  `feature_selection_series` takes optional trailing `k` (`u32`),
+  `threshold` (`f64`), `threshold_mode` and `mutual_info_mode`
+  strings. With none supplied the output is exactly the historical
+  `[scores, ranking]`. With `k` and/or `threshold` supplied it is
+  `[scores (n), ranking (n), support (n)]`, where `support` is `0`/`1`
+  in feature order and is `1` exactly for the kept features: walk
+  `ranking` best-first, keep a feature when (no threshold, or the
+  criterion is `>= threshold` under `"at_least"` / `<= threshold`
+  under `"at_most"`; both inclusive) and, when `k` is supplied, at
+  most the first `k` features passing that filter. So
+  `scores[support == 1]` is the SelectKBest score subset and the
+  `ranking` entries with support are its best-first order. `k = 0`
+  keeps nothing; `k > n_features` is clamped to `n_features`
+  (exactly SelectKBest's `[-k:]` slice behaviour), never an error and
+  never a truncation inconsistent with the ranking. The threshold
+  compares the same criterion as the ordering (`|score|` for
+  Pearson/Spearman, the raw score for F/MI); a NaN/infinite
+  threshold is `InvalidSelectionThreshold`. `threshold_mode`
+  defaults to `"at_least"` and is consulted only with a threshold;
+  `mutual_info_mode` is consulted only for `"mutual_info"`.
+- **Mutual-information discreteness modes.** `mutual_info_mode`
+  selects scikit-learn's `_compute_mi` combination:
+  `"continuous"` (default, Kraskov CC as above),
+  `"discrete_features"` (`mutual_info_regression(
+  discrete_features=True)`: discrete columns stay raw and the
+  continuous target is scaled/jittered exactly as above),
+  `"discrete_target"` (`mutual_info_classif(discrete_features=False)`:
+  continuous columns are scaled/jittered and the discrete target
+  stays raw), and `"discrete"` (`mutual_info_classif(
+  discrete_features=True)`: the `mutual_info_score` contingency
+  estimator on both sides, no jitter). Discrete sides are
+  integer-coded columns (any finite `f64` labels; integrality is the
+  caller's coding convention). Continuous sides keep the seed-42
+  MT19937 jitter replication; discrete sides consume no jitter
+  draws. CD/DC are the Ross estimator with the same
+  `n_neighbors = 3`, DD the natural-log contingency MI; a discrete
+  column with no repeated label in a CD/DC pair is an
+  `InsufficientSamples` error (scikit-learn raises or returns NaN
+  there), and constant columns/targets stay `ZeroVariance` as
+  everywhere in this contract (scikit-learn can return 0). The
+  AirPassengers lag matrix and a discretised AirPassengers case are
+  verified against SelectKBest and `mutual_info_regression`/
+  `mutual_info_classif` respectively.
 
 ### 10.3 Prediction exports: fitted-window and leakage semantics
 
@@ -2698,8 +2743,8 @@ contract cannot drift per call site.
 | Differencing alignment | `x_t − x_{t−lag}` returned for `t = lag..n−1` only (no NaN prefix). | pandas `diff` keeps NaN for the first `lag` rows. | Same finite-or-omit rule as lag features, with the leakage alignment documented in §10.2. |
 | Dominant FFT | Raw periodogram power, period in observations, smallest-bin tie-break; constant series errors. | `numpy/scipy.fft.rfft` users must choose normalisation, DC handling, and argmax tie behaviour themselves; constant input gives an all-zero spectrum. | Fixing the scaling/bin/tie rules makes the flat output reproducible; an all-zero "dominant" bin would be a meaningless tie over every bin, so it errors like other zero-variance statistics. |
 | Selection constant/perfect cases | Constant column/target = `ZeroVariance` error for every method; perfect correlation under `f_regression` = `NonFiniteResult` error. | SciPy `pearsonr`/`spearmanr` return NaN for constant input (verified); scikit-learn `f_regression(force_finite=True)` (the default) returns `F=0` for constant and `F=f64::MAX` for perfect correlation. | The finite-or-error contract (§9) replaces both NaN sentinels and force-finite caps uniformly, as with descriptive moments and ACF; on every non-degenerate input the scores match the libraries exactly. |
-| MI jitter and duplicate radii | The `1e-10` jitter is reproduced exactly (legacy MT19937 polar Gaussian, seed 42, row-major then target draws) so jittered neighbour counts match scikit-learn; exact-duplicate joint points use the strict-`<` count definition (`n_x = 0` at radius 0). | scikit-learn adds the same jitter from its `RandomState` and counts via KD-tree `nextafter(radius, 0)` queries (whose radius-0 edge is implementation-defined). | Matches scikit-learn to 1e-8 on the golden real series, where the jitter alone moves MI by ~1e-2 on quantised data; the strict-count definition only differs at exact triple-duplicate points, where the KD-tree edge has no stable mathematical meaning. |
-| Selection ranking ties | Criterion-descending, exact ties to the lower feature index (documented, deterministic); top-k is the ranking prefix. | scikit-learn `SelectKBest` picks top-k via `argpartition`, whose tie handling is unspecified (verified behaviour varies with k/ordering). | A flat WASM ranking must be reproducible call-to-call; deterministic index tie-breaking is the only stable contract, and it agrees with SelectKBest whenever the criterion has no exact tie at the cut. |
+| MI jitter and duplicate radii | The `1e-10` jitter is reproduced exactly (legacy MT19937 polar Gaussian, seed 42, row-major then target draws) so jittered neighbour counts match scikit-learn; exact-duplicate joint points use the strict-`<` count definition (`n_x = 0` at radius 0). The optional discreteness modes follow scikit-learn's `discrete_mask` exactly (discrete sides are neither scaled nor jittered and consume no draws), use NumPy's pairwise-summation scaling on the continuous side so the Ross KD-tree radius boundaries agree, CD/DC are the Ross `_compute_mi_cd` estimator, and DD is `mutual_info_score`. | scikit-learn adds the same jitter from its `RandomState` and counts via KD-tree `nextafter(radius, 0)` queries (whose radius-0 edge is implementation-defined); its discrete modes are `mutual_info_regression(discrete_features=True)` / `mutual_info_classif`. | Matches scikit-learn to 1e-8 on the golden real series, where the jitter alone moves MI by ~1e-2 on quantised data; the strict-count definition only differs at exact triple-duplicate points, where the KD-tree edge has no stable mathematical meaning. The discrete modes are verified against scikit-learn on the AirPassengers lag matrix (classification and regression forms) within the global 1e-8 tolerance. |
+| Selection ranking ties | Criterion-descending, exact ties to the lower feature index (documented, deterministic); top-k is the ranking prefix, and the optional support mask is that prefix filtered by the threshold (threshold first, then `k`), so it is never a truncation inconsistent with the ranking. | scikit-learn `SelectKBest` picks top-k via `argpartition`, whose tie handling is unspecified (verified behaviour varies with k/ordering); it has no threshold option (a caller filters `scores_` afterwards). | A flat WASM ranking must be reproducible call-to-call; deterministic index tie-breaking is the only stable contract, and it agrees with SelectKBest whenever the criterion has no exact tie at the cut. `k > n_features` clamps exactly like SelectKBest's `[-k:]`, while `k = 0` is the explicit empty mask. |
 | Lag/lead selection (§10.11) | Lags and leads are separate explicit lists in one opt-in export; lead columns read after the row target and are labelled leakage-prone; the default lag matrix never contains them. Zero/current offsets are not selectable. | pandas `shift(-k)` frames happily mix leads into a feature matrix with no marking. | Future reads are legitimate only when labelled as such at the boundary; keeping them out of the default matrix makes the leak-free pairing the path of least resistance. |
 | Calendar features (§10.11) | Zone-local integer fields (Monday = 0 weekday, pandas spelling) plus cyclic sin/cos of the *integer* fields; timezone always explicit (§10.4 set). | pandas `.dt` accessors expose the same fields; typical recipes build fractional cyclic encodings from continuous time. | Integer-field cyclic encodings are the documented, reproducible definition here (no hidden fractional interpolation); fractional variants remain a caller-side composition from the raw fields. |
 | Scaling / one-hot fit semantics (§10.11) | Two-matrix calls: parameters/categories come only from the stated fit (training) matrix; parameters are not returned (re-pass the fit matrix); unseen one-hot categories error. Constant columns follow scikit-learn's scale-1 handling. | scikit-learn `fit`/`transform` objects persist parameters across calls and `OneHotEncoder(handle_unknown="ignore")` emits all-zero rows. | The flat stateless boundary cannot carry a fitted object; stating the fit slice per call is the leak-free contract, and an unseen-category error beats a silently empty encoding. |
