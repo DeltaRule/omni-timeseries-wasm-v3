@@ -6227,6 +6227,30 @@ fn theta_forecast_deseasonalizes_exact_repeating_pattern() {
 }
 
 #[test]
+fn theta_forecast_deseasonalizes_exact_repeating_pattern_additively() {
+    // Non-positive values force statsmodels' additive decomposition. The
+    // pattern [10, -20, 10, -20] repeats exactly, so the centred seasonal
+    // component is [15, -15, 15, -15] and the adjusted series is the
+    // constant -5: the Theta fit reproduces the pattern and every
+    // training metric is zero. A sign error in the additive
+    // adjust/re-seasonalise path would flip the forecast pattern, which
+    // the multiplicative golden fixtures cannot catch.
+    let pattern = [10.0, -20.0, 10.0, -20.0];
+    let values: Vec<f64> = (0..16).map(|t| pattern[t % 4]).collect();
+    let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
+    let result = compute_theta_forecast(&timestamps, &values, 4, 8, true).unwrap();
+    assert_close_slice(
+        &result.forecasts,
+        &[10.0, -20.0, 10.0, -20.0, 10.0, -20.0, 10.0, -20.0],
+        1e-9,
+        "theta additive seasonal forecasts",
+    );
+    assert!(result.mae < 1e-9, "theta additive mae {}", result.mae);
+    assert!(result.rmse < 1e-9, "theta additive rmse {}", result.rmse);
+    assert!(result.mape < 1e-9, "theta additive mape {}", result.mape);
+}
+
+#[test]
 fn theta_forecast_rejects_invalid_domains() {
     let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (0..24).map(|t| 10.0 + (t % 6) as f64).collect();
