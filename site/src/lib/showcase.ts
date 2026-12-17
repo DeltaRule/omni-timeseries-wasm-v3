@@ -13,6 +13,7 @@
 // card shows the caught code, which is itself the demonstration that
 // the boundary returns Result rather than aborting.
 import {
+  CALENDAR_SINE_PERIODS,
   FALLBACK_SEASONAL_PERIOD,
   arForecastWithFallback,
   arOrderForTrainCount,
@@ -1297,14 +1298,32 @@ export const SHOWCASE: ShowcaseEntry[] = [
   {
     name: "calendar_sine_series",
     family: "Calendar & frequency",
-    blurb: "sin(pi*f) over the zone-local year of each timestamp — the date candidate for multi-entry feature selection.",
+    blurb: "sin(pi*f) over the zone-local day/week/month/year of each timestamp — the date candidates for multi-entry feature selection.",
     run: (ctx) => {
+      // All four periods, not just year: each is a separate date
+      // candidate, and a period can be constant on a given axis
+      // (monthly midnights under "day") while another varies.
       const { value, zone } = tryZones((z) =>
-        ctx.wasm.calendar_sine_series(ctx.timestamps, "year", z),
+        CALENDAR_SINE_PERIODS.map((period) => ({
+          period,
+          values: [...ctx.wasm.calendar_sine_series(ctx.timestamps, period, z)],
+        })),
       );
+      const varying = value
+        .filter(({ values }) => values.some((sine) => sine !== values[0]))
+        .map(({ period }) => period);
       return {
-        summary: `year sine (zone ${zone}): ${summarizeArray("sine values", [...value])}`,
-        series: [series("year sine", [...value], [...ctx.timestamps])],
+        summary: `day/week/month/year sines (zone ${zone}); varying on this axis: ${varying.length > 0 ? varying.join(", ") : "none"}`,
+        series: value.map(({ period, values }) =>
+          series(`${period} sine`, values, [...ctx.timestamps]),
+        ),
+        table: {
+          head: ["Period", "Sine values"],
+          rows: value.map(({ period, values }) => [
+            period,
+            summarizeArray(period, values),
+          ]),
+        },
       };
     },
   },

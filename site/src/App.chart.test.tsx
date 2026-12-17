@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import {
+  CalendarCandidateTable,
   CalendarSineToggle,
   PipelineStepsList,
   SectionCard,
@@ -165,6 +166,40 @@ describe("SectionCard controls (App multiple-entries sine toggle)", () => {
     );
     expect(off).toContain('aria-pressed="false"');
     expect(off).toContain("Calendar sine candidates (day/week/month/year):");
+  });
+});
+
+describe("CalendarCandidateTable (App multiple-entries date candidates)", () => {
+  it("lists every period, ranked or excluded with its reason", () => {
+    // Regression: only the non-constant periods reached the ranking, so
+    // a monthly axis showed year and week while day (and month)
+    // silently disappeared. Every period now has a row.
+    const markup = renderToStaticMarkup(
+      <CalendarCandidateTable
+        zone="UTC"
+        candidates={[
+          { period: "day", name: "date (day sine)", status: "excluded", rank: null, score: null, reason: "constant day sine on this axis" },
+          { period: "week", name: "date (week sine)", status: "ranked", rank: 2, score: -0.008, reason: null },
+          { period: "month", name: "date (month sine)", status: "excluded", rank: null, score: null, reason: "constant month sine on this axis" },
+          { period: "year", name: "date (year sine)", status: "ranked", rank: 1, score: 0.26, reason: null },
+        ]}
+      />,
+    );
+    expect(markup).toContain("Calendar sine candidates (zone UTC)");
+    for (const period of ["day", "week", "month", "year"]) {
+      expect(markup).toContain(`>${period}<`);
+    }
+    expect(markup).toContain("constant day sine on this axis");
+    expect(markup).toContain("constant month sine on this axis");
+    expect(markup).toContain("ranked");
+    expect(markup).toContain("excluded");
+    expect(markup).toContain("0.260");
+  });
+
+  it("renders nothing when the sines are off", () => {
+    expect(
+      renderToStaticMarkup(<CalendarCandidateTable candidates={[]} zone={null} />),
+    ).toBe("");
   });
 });
 

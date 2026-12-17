@@ -70,6 +70,7 @@ import {
   runAnalysisBundle,
   runMultiFeatureSelection,
   selectCleanColumn,
+  type CalendarCandidateStatus,
   type ForecastModelKey,
   type ForecastOutcome,
   type Section,
@@ -351,6 +352,60 @@ export function CalendarSineToggle({
         mid-period, and returns toward <code>0</code> at the period end —
         toggle off to rank only the CSV columns.
       </p>
+    </div>
+  );
+}
+
+/**
+ * Complete per-period view of the calendar-sine date candidates in the
+ * multiple-entries feature selection: every period of the
+ * day/week/month/year set gets a row, whether it ranked (rank + score)
+ * or was excluded before the WASM call because it is constant on this
+ * axis (reason named). A period that cannot vary is never silently
+ * missing from the date picture. Exported for the SSR render test in
+ * App.chart.test.tsx.
+ */
+export function CalendarCandidateTable({
+  candidates,
+  zone,
+}: {
+  candidates: CalendarCandidateStatus[];
+  zone: string | null;
+}) {
+  if (candidates.length === 0) {
+    return null;
+  }
+  return (
+    <div className="space-y-2">
+      <p className="text-sm font-medium">
+        Calendar sine candidates{zone ? ` (zone ${zone})` : ""}
+      </p>
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Period</TableHead>
+            <TableHead>Status</TableHead>
+            <TableHead className="text-right">Rank</TableHead>
+            <TableHead className="text-right">Score</TableHead>
+            <TableHead>Reason</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {candidates.map((candidate) => (
+            <TableRow key={candidate.period}>
+              <TableCell>{candidate.period}</TableCell>
+              <TableCell>{candidate.status}</TableCell>
+              <TableCell className="text-right">{candidate.rank ?? "—"}</TableCell>
+              <TableCell className="text-right font-mono">
+                {candidate.score === null ? "—" : formatNumber(candidate.score)}
+              </TableCell>
+              <TableCell className="break-words text-xs text-muted-foreground">
+                {candidate.reason ?? ""}
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
     </div>
   );
 }
@@ -1936,7 +1991,7 @@ export default function App() {
             {multiSelection ? (
               <SectionCard
                 title="Feature selection — multiple entries"
-                description="multi_series_feature_selection_series ranks every other entry against the main “Value column to analyse” column above (e.g. temperature vs wind and humidity in a date/temperature/wind/humidity CSV). calendar_sine_series date candidates (day/week/month/year sines) rank in the same table, so date relevance reads directly off the ranking; constant candidates are excluded with the reason named instead of failing the ranking."
+                description="multi_series_feature_selection_series ranks every other entry against the main “Value column to analyse” column above (e.g. temperature vs wind and humidity in a date/temperature/wind/humidity CSV). calendar_sine_series date candidates (day/week/month/year sines) rank in the same table, so date relevance reads directly off the ranking; constant candidates are excluded with the reason named instead of failing the ranking, and the date-candidate table below still lists every period (ranked or excluded) so day/week/month/year are all accounted for."
                 section={multiSelection}
                 controls={
                   <CalendarSineToggle
@@ -1958,6 +2013,14 @@ export default function App() {
                         : " · calendar sines off"}
                       {value.rows[0]
                         ? ` · best correlate: ${value.rows[0].name} (score ${formatNumber(value.rows[0].score)})`
+                        : ""}
+                      {value.calendarCandidates.some(
+                        (candidate) => candidate.status === "excluded",
+                      )
+                        ? ` · date candidates excluded: ${value.calendarCandidates
+                            .filter((candidate) => candidate.status === "excluded")
+                            .map((candidate) => candidate.period)
+                            .join(", ")} (constant on this axis)`
                         : ""}
                     </p>
                     <LabelledBarChart
@@ -1991,6 +2054,10 @@ export default function App() {
                         ))}
                       </TableBody>
                     </Table>
+                    <CalendarCandidateTable
+                      candidates={value.calendarCandidates}
+                      zone={value.zone}
+                    />
                     {value.excluded.length > 0 ? (
                       <div className="space-y-1 text-xs text-muted-foreground">
                         <p className="font-medium text-foreground">

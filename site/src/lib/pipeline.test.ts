@@ -727,6 +727,8 @@ describe("small-dataset parameter helpers", () => {
     });
     expect(selection.targetName).toBe("temperature");
     expect(selection.zone).toBeNull();
+    // Sines off: no per-period date view to report.
+    expect(selection.calendarCandidates).toEqual([]);
     expect(selection.rows.map((row) => row.name)).toEqual(["humidity", "wind"]);
     expect(selection.rows[0]?.score).toBeCloseTo(-1, 12);
     expect(selection.rows[1]?.score).toBeCloseTo(0.8, 12);
@@ -765,6 +767,25 @@ describe("small-dataset parameter helpers", () => {
     expect(sineRows.map((row) => row.period)).toEqual(["day", "month", "year"]);
     expect(selection.rows[0]?.name).toBe("humidity");
     expect(selection.rows[selection.rows.length - 1]?.name).toBe("wind");
+    // Every period of the day/week/month/year set is accounted for:
+    // ranked ones keep their place, the constant week sine stays
+    // listed with its reason instead of vanishing from the date view.
+    expect(
+      selection.calendarCandidates.map((candidate) => [
+        candidate.period,
+        candidate.status,
+      ]),
+    ).toEqual([
+      ["day", "ranked"],
+      ["week", "excluded"],
+      ["month", "ranked"],
+      ["year", "ranked"],
+    ]);
+    expect(selection.calendarCandidates[1]?.reason).toMatch(/constant week sine/);
+    expect(selection.calendarCandidates[0]?.rank).toBeGreaterThan(0);
+    expect(selection.calendarCandidates[0]?.score).toBe(
+      sineRows.find((row) => row.period === "day")?.score,
+    );
     // A constant candidate column is excluded the same way.
     const constantCsv = [
       "timestamp_ms,temperature,wind,humidity",
@@ -787,6 +808,29 @@ describe("small-dataset parameter helpers", () => {
     expect(constantSelection.rows.map((row) => row.name)).toEqual(["wind"]);
     expect(constantSelection.bestPerTarget[2]?.bestName).toBeNull();
     expect(constantSelection.bestPerTarget[2]?.note).toMatch(/constant target/);
+  });
+
+  it("runMultiFeatureSelection can make the day sine the best correlate, not only year and week", () => {
+    const { wasm } = stubWasm();
+    // Sub-daily axis: the day sine varies, and a target following the
+    // stub's day pattern makes it the top-ranked entry. Previously the
+    // bundled monthly dataset (midnight samples) only ever surfaced the
+    // week/year sines because the day sine was constant there.
+    const lines = ["timestamp_ms,temperature"];
+    for (let i = 0; i < 24; i += 1) {
+      const value = Math.sin(Math.PI * ((i % 24) / 24));
+      lines.push(`${1_705_276_800_000 + i * 3_600_000},${value}`);
+    }
+    const clean = cleanSeries(wasm, parseDroppedCsv(lines.join("\n")));
+    const selection = runMultiFeatureSelection(wasm, clean, "pearson");
+    expect(selection.rows[0]?.name).toBe("date (day sine)");
+    expect(selection.rows[0]?.period).toBe("day");
+    expect(selection.bestPerTarget[0]?.bestPeriod).toBe("day");
+    expect(
+      selection.calendarCandidates
+        .filter((candidate) => candidate.status === "ranked")
+        .map((candidate) => candidate.period),
+    ).toEqual(["day", "month", "year"]);
   });
 
   it("runMultiFeatureSelection rejects a constant target and a candidate-free selection", () => {

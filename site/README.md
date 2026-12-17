@@ -134,7 +134,9 @@ datasets are gitignored build output; regenerate them with
   (`multi_series_feature_selection_series` plus the
   `calendar_sine_series` day/week/month/year date candidates,
   toggleable — every other CSV column ranked against the selected
-  main column, with constant candidates named as excluded and a
+  main column, with constant candidates named as excluded, a
+  per-period date-candidate table that keeps day/week/month/year
+  visible whether each ranked or was excluded, and a
   best-correlate-per-column table); and a forecast model selector (all six forecast
   variants) fitted on an 80% time split only, scored with held-out
   MAE/RMSE/MAPE next to the WASM training metrics. Every number is

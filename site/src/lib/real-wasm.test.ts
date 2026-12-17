@@ -643,6 +643,34 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     expect(sine[1]).toBe(1);
   }, 120_000);
 
+  it("multi-entry selection can make the day sine the best correlate (real WASM)", () => {
+    // Hourly axis over two days with the target following the day
+    // fraction exactly: sin(pi * hour/24) is the real day sine, so the
+    // day candidate must rank first. The monthly bundled dataset only
+    // ever surfaces year/week (day and month are constant at midnight
+    // on the 1st), which is exactly the "not only year and week" gap.
+    const lines = ["timestamp_ms,temperature"];
+    for (let i = 0; i < 48; i += 1) {
+      const value = Math.sin(Math.PI * ((i % 24) / 24));
+      lines.push(`${1705276800000 + i * 3_600_000},${value}`);
+    }
+    const clean = cleanSeries(wasm, parseDroppedCsv(lines.join("\n")));
+    const selection = runMultiFeatureSelection(wasm, clean, "pearson");
+    expect(selection.zone).toBe("UTC");
+    expect(selection.rows[0]?.period).toBe("day");
+    expect(selection.rows[0]?.name).toBe("date (day sine)");
+    expect(selection.rows[0]?.score).toBeCloseTo(1, 9);
+    expect(selection.bestPerTarget[0]?.bestPeriod).toBe("day");
+    // Every period is accounted for: ranked ones keep their place and
+    // any constant sine is listed with its reason instead of vanishing.
+    expect(selection.calendarCandidates.map((candidate) => candidate.period)).toEqual([
+      "day",
+      "week",
+      "month",
+      "year",
+    ]);
+  }, 120_000);
+
   it("manual mutual_info shrinks to the real WASM budget width at n=1838 and n=2000", () => {
     // Boundary against the *real* pair budget (40,000,000 visits =
     // rows^2 x lags): at n=1838 the full 12-lag matrix needs
