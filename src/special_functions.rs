@@ -581,14 +581,20 @@ pub(crate) fn pp_mackinnon_critical_values(
     Ok(values)
 }
 
+/// Probability of the 2.5% PP critical value.
+const PP_CRITICAL_2P5_PROBABILITY: f64 = 0.025;
+
 /// The 2.5% PP critical value: arch publishes only 1/5/10% critical-value
 /// surfaces, so this is the exact crossing of arch's adf-t p-value
-/// surface at probability 0.025, found by bisection between the 1% and
-/// 5% critical values (where the surface is monotone and the target is
-/// bracketed). It satisfies `p_value(critical_2p5pct) = 0.025` to
-/// machine precision, which is the defining property of a critical
-/// value; the golden fixture generator computes it with the same
-/// bisection over arch's own surface.
+/// surface at probability 0.025, found by bisection. The p-value surface
+/// is sample-size independent, so the finite-sample 1%/5% critical
+/// values do not always straddle the crossing: for short series both can
+/// lie below 0.025 (e.g. `n = 10` under `"c"`). The bracket therefore
+/// starts from the asymptotic 1% value (always below the crossing) and
+/// widens the upper end until it is above. The result satisfies
+/// `p_value(critical_2p5pct) = 0.025` to machine precision, which is the
+/// defining property of a critical value; the golden fixture generator
+/// computes the same crossing over arch's own surface.
 #[allow(
     clippy::float_cmp,
     reason = "exact equality here is the bisection's fixed-point termination test on the interval endpoints, not a value comparison"
@@ -598,9 +604,17 @@ pub(crate) fn pp_mackinnon_critical_2p5(
     regression: PpRegression,
 ) -> Result<f64, SeriesError> {
     let [critical_1, critical_5, _] = pp_mackinnon_critical_values(observations, regression)?;
-    let (mut low, mut high) = (critical_1, critical_5);
-    if !low.is_finite() || !high.is_finite() || low >= high {
+    // Asymptotic (1/n -> 0) 1% critical value, the first table coefficient.
+    let asymptotic_1 = pp_mackinnon_tables(regression).critical_coefficients[0][0];
+    let mut low = critical_1.min(critical_5).min(asymptotic_1);
+    let mut high = critical_1.max(critical_5);
+    if !low.is_finite() || !high.is_finite() {
         return Err(SeriesError::NonFiniteResult);
+    }
+    let mut step = (high - low).max(1.0);
+    while pp_mackinnon_p_value(high, regression) <= PP_CRITICAL_2P5_PROBABILITY {
+        high = finite_checked(high + step)?;
+        step *= 2.0;
     }
     for _ in 0..200 {
         let middle = f64::midpoint(low, high);
@@ -611,7 +625,7 @@ pub(crate) fn pp_mackinnon_critical_2p5(
         if !p_value.is_finite() {
             return Err(SeriesError::NonFiniteResult);
         }
-        if p_value > 0.025 {
+        if p_value > PP_CRITICAL_2P5_PROBABILITY {
             high = middle;
         } else {
             low = middle;

@@ -653,27 +653,42 @@ def _pp_automatic_lags(values: np.ndarray, regression: str) -> int:
     return int(min(bandwidth, len(values) - 1))
 
 
+def _pp_p_value(statistic: float, regression: str) -> float:
+    """arch's adf-t MacKinnon p-value surface at ``statistic``."""
+    return float(
+        arch_mackinnonp(
+            statistic, regression=regression, num_unit_roots=1, dist_type="adf-t"
+        )
+    )
+
+
 def _pp_critical_2p5(observations: int, regression: str) -> float:
     """The 2.5% PP critical value as the 0.025 crossing of arch's adf-t surface.
 
     arch publishes 1/5/10% critical-value surfaces only; this inverts
-    the p-value surface between the 1% and 5% critical values with the
-    same bisection the Rust implementation uses.
+    the p-value surface starting from the finite-sample 1% and 5%
+    critical values. The p-value surface does not depend on the sample
+    size, so for short series both seeds can lie below 0.025 (e.g.
+    n = 10 under "c"); the bracket is expanded until it straddles the
+    target before bisecting.
     """
     critical = arch_mackinnoncrit(
         1, regression=regression, nobs=observations, dist_type="adf-t"
     )
-    low, high = float(critical[0]), float(critical[1])
+    low, high = sorted((float(critical[0]), float(critical[1])))
+    step = max(high - low, 1.0)
+    while _pp_p_value(high, regression) <= 0.025:
+        high += step
+        step *= 2
+    step = max(high - low, 1.0)
+    while _pp_p_value(low, regression) >= 0.025:
+        low -= step
+        step *= 2
     for _ in range(200):
         middle = (low + high) / 2
         if middle == low or middle == high:
             break
-        if (
-            arch_mackinnonp(
-                middle, regression=regression, num_unit_roots=1, dist_type="adf-t"
-            )
-            > 0.025
-        ):
+        if _pp_p_value(middle, regression) > 0.025:
             high = middle
         else:
             low = middle

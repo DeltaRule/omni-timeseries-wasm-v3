@@ -1828,9 +1828,12 @@ budgets, then computation). Lags/periods still count observations
     adf-t response surfaces evaluated at the `m`-observation
     regression sample. The 2.5% critical value is not published by
     arch (only 1/5/10% surfaces exist), so it is the exact 0.025
-    crossing of the same p-value surface, by bisection between the
-    1% and 5% critical values (so `p_value(critical_2p5pct) =
-    0.025` by construction).
+    crossing of the same p-value surface, by bisection seeded with
+    the 1% and 5% critical values. The p-value surface does not
+    depend on the sample size, so on short series both seeds can lie
+    below 0.025 (e.g. `n = 10` under `"c"`); the bracket is widened
+    until it straddles the target, and `p_value(critical_2p5pct) =
+    0.025` holds by construction.
   - Errors instead of arch's `InfeasibleTestException`/NaN: a
     constant series is `ZeroVariance`, as is an exactly affine
     series under `"ct"` (constant first differences; the trend

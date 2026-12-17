@@ -202,6 +202,45 @@ def assert_close_list(actual, expected, context: str) -> None:
         assert_close(float(got), float(want), f"{context}[{index}]")
 
 
+def pp_critical_2p5(regression: str, critical_1: float, critical_5: float) -> float:
+    """The 0.025 crossing of arch's adf-t p-value surface.
+
+    The finite-sample 1%/5% PP critical values seed the bracket, but the
+    p-value surface is sample-size independent, so on short series both
+    seeds can lie below 0.025 (e.g. n = 10 under "c"); widen the bracket
+    until it straddles the target before bisecting.
+    """
+
+    def p_value(statistic: float) -> float:
+        return float(
+            arch_mackinnonp(
+                statistic,
+                regression=regression,
+                num_unit_roots=1,
+                dist_type="adf-t",
+            )
+        )
+
+    low, high = sorted((critical_1, critical_5))
+    step = max(high - low, 1.0)
+    while p_value(high) <= 0.025:
+        high += step
+        step *= 2
+    step = max(high - low, 1.0)
+    while p_value(low) >= 0.025:
+        low -= step
+        step *= 2
+    for _ in range(200):
+        middle = (low + high) / 2
+        if middle == low or middle == high:
+            break
+        if p_value(middle) > 0.025:
+            high = middle
+        else:
+            low = middle
+    return (low + high) / 2
+
+
 def assert_close_tol(
     actual: float, expected: float, context: str, tolerance: float
 ) -> None:
@@ -1455,25 +1494,13 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             assert_close(
                 float(tau.critical_values[key]), expected[label], f"{context} {label}"
             )
-        low, high = float(tau.critical_values["1%"]), float(tau.critical_values["5%"])
-        for _ in range(200):
-            middle = (low + high) / 2
-            if middle == low or middle == high:
-                break
-            if (
-                arch_mackinnonp(
-                    middle,
-                    regression=regression,
-                    num_unit_roots=1,
-                    dist_type="adf-t",
-                )
-                > 0.025
-            ):
-                high = middle
-            else:
-                low = middle
+        crossing = pp_critical_2p5(
+            regression,
+            float(tau.critical_values["1%"]),
+            float(tau.critical_values["5%"]),
+        )
         assert_close(
-            (low + high) / 2, expected["critical_2p5pct"], f"{context} critical_2p5pct"
+            crossing, expected["critical_2p5pct"], f"{context} critical_2p5pct"
         )
     elif operation == "granger":
         # Both columns are recorded in the case (the candidate cause and
@@ -3280,6 +3307,39 @@ def test_cases_match_independent_python_recomputation(fixture_id: str):
     fixture = load_fixture(fixture_id)
     for case in fixture["cases"]:
         recompute_case(fixture_id, fixture, case)
+
+
+@pytest.mark.parametrize(("n", "regression"), [(10, "c"), (15, "ct")])
+def test_phillips_perron_2p5_critical_value_brackets_short_series(n, regression):
+    # Regression guard: the finite-sample 1%/5% critical values seed the
+    # crossing search, but the adf-t p-value surface is sample-size
+    # independent, so for short series both seeds lie below 0.025; the
+    # search must widen its bracket instead of returning the 5% value.
+    values = 2.0 + np.sin(np.arange(n, dtype=float) * 0.7)
+    short = PhillipsPerron(values, lags=1, trend=regression)
+    critical_1 = float(short.critical_values["1%"])
+    critical_5 = float(short.critical_values["5%"])
+    assert (
+        arch_mackinnonp(
+            critical_5, regression=regression, num_unit_roots=1, dist_type="adf-t"
+        )
+        < 0.025
+    )
+    crossing = pp_critical_2p5(regression, critical_1, critical_5)
+    assert arch_mackinnonp(
+        crossing, regression=regression, num_unit_roots=1, dist_type="adf-t"
+    ) == pytest.approx(0.025, abs=1e-12)
+    # The crossing is a property of the p-value surface alone, so a
+    # long-series bracket finds the same value.
+    long_values = (
+        2.0 + np.sin(np.arange(500, dtype=float) * 0.7) + 0.01 * np.arange(500)
+    )
+    longer = PhillipsPerron(long_values, lags=1, trend=regression)
+    assert pp_critical_2p5(
+        regression,
+        float(longer.critical_values["1%"]),
+        float(longer.critical_values["5%"]),
+    ) == pytest.approx(crossing, abs=1e-12)
 
 
 def test_adf_recomputation_emits_no_warnings():

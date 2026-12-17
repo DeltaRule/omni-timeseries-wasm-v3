@@ -2301,6 +2301,57 @@ fn phillips_perron_matches_arch_constant_trend_and_lag_modes() {
 }
 
 #[test]
+fn phillips_perron_2p5_critical_value_is_bracketed_for_short_series() {
+    // The adf-t p-value surface is sample-size independent, so on short
+    // series the finite-sample 1% and 5% PP critical values can both lie
+    // below the 0.025 crossing (n = 10 under "c", n = 15 under "ct"):
+    // the search must widen its bracket instead of returning the 5%
+    // value unchanged, and it finds the same fixed crossing as a long
+    // series.
+    for (n, regression, pp_regression, expected) in [
+        (
+            10_usize,
+            "c",
+            PpRegression::Constant,
+            -3.122_115_726_278_236_6,
+        ),
+        (
+            15_usize,
+            "ct",
+            PpRegression::Trend,
+            -3.661_324_116_519_047_3,
+        ),
+    ] {
+        let context = format!("pp {regression} n={n}");
+        let [critical_1, critical_5, _] =
+            pp_mackinnon_critical_values(n - 1, pp_regression).unwrap();
+        assert!(
+            pp_mackinnon_p_value(critical_1, pp_regression) < 0.025
+                && pp_mackinnon_p_value(critical_5, pp_regression) < 0.025,
+            "{context}: both finite-sample seeds must lie below the target"
+        );
+        let crossing = pp_mackinnon_critical_2p5(n - 1, pp_regression).unwrap();
+        assert_close(crossing, expected, 1e-8, &format!("{context} crossing"));
+        assert_close(
+            pp_mackinnon_p_value(crossing, pp_regression),
+            0.025,
+            1e-8,
+            &format!("{context} p(crossing)"),
+        );
+        let values: Vec<f64> = (0..n).map(|i| 2.0 + (i as f64 * 0.7).sin()).collect();
+        let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+        let result = compute_phillips_perron(&timestamps, &values, regression, "explicit", 1)
+            .unwrap_or_else(|error| panic!("{context} failed: {error}"));
+        assert_close(
+            result.critical_values[2],
+            expected,
+            1e-8,
+            &format!("{context} critical_2p5pct"),
+        );
+    }
+}
+
+#[test]
 fn granger_matches_statsmodels_per_lag_statistics() {
     // statsmodels grangercausalitytests(np.column_stack([y, x]), 3)
     // on the deterministic integer-modulation series below; every
