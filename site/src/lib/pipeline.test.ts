@@ -8,6 +8,7 @@ import {
   arForecastWithFallback,
   arOrderForTrainCount,
   bucketStartTimestamps,
+  callForecastWithZeroActualShift,
   cleanColumnOptions,
   cleanSeries,
   computeMetrics,
@@ -542,7 +543,7 @@ describe("cleanSeries", () => {
 
 describe("small-dataset parameter helpers", () => {
   it("adfLagForLength stays inside the statsmodels/WASM lag domain", () => {
-    // Domain: lag <= floor(n/2) - 2 for regression "c", capped at 4.
+    // Domain: lag <= floor(n/2) - ntrend - 1, capped at 4.
     expect(adfLagForLength(4)).toBe(0);
     expect(adfLagForLength(5)).toBe(0);
     expect(adfLagForLength(6)).toBe(1);
@@ -553,6 +554,16 @@ describe("small-dataset parameter helpers", () => {
     for (const n of [0, 1, 2, 3]) {
       expect(() => adfLagForLength(n), `n=${n}`).toThrow(/at least 4 samples/);
     }
+    // The deterministic columns of the regression shrink the domain:
+    // ct at n=8 allows lag 1 (not the "c" cap 2), ctt allows 0, and
+    // "n" (no deterministic terms) allows one more than "c".
+    expect(adfLagForLength(8, "ct")).toBe(1);
+    expect(adfLagForLength(8, "ctt")).toBe(0);
+    expect(adfLagForLength(8, "n")).toBe(3);
+    expect(adfLagForLength(468, "ct")).toBe(4);
+    expect(() => adfLagForLength(5, "ct")).toThrow(/at least 6 samples/);
+    expect(() => adfLagForLength(7, "ctt")).toThrow(/at least 8 samples/);
+    expect(() => adfLagForLength(1, "n")).toThrow(/at least 2 samples/);
   });
 
   it("featureMaxLagForLength leaves a valid number of target rows", () => {
@@ -961,12 +972,13 @@ describe("small-dataset parameter helpers", () => {
       Array.from({ length: 8 }, (_, i) => BigInt(i * 86400000)),
     );
     const values = Float64Array.from([3, 5, 4, 7, 6, 8, 9, 11]);
-    // n=8 admits lag 2 at most, so an explicit 99 is capped, and the
-    // regression choice is forwarded.
+    // n=8 admits lag 2 at most under "c", but only lag 1 under "ct"
+    // (two deterministic columns), so an explicit 99 is capped to the
+    // regression's own domain, and the regression choice is forwarded.
     expect(
       runAdfTest(wasm, timestamps, values, { maxLag: 99, regression: "ct" }).lag,
-    ).toBe(2);
-    expect(seen[0]).toBe("2:ct:");
+    ).toBe(1);
+    expect(seen[0]).toBe("1:ct:");
     // A fractional lag is truncated to the u32 the export receives, so
     // the reported lag is exactly the fitted one.
     expect(runAdfTest(wasm, timestamps, values, { maxLag: 1.9 }).lag).toBe(1);
@@ -1352,6 +1364,49 @@ describe("forecast helpers", () => {
     expect(withZero.mae).toBe(30);
     expect(withZero.rmse).toBeCloseTo(Math.sqrt(1300), 10);
     expect(withZero.mape).toBeNull();
+  });
+
+  it("callForecastWithZeroActualShift reads metrics from the end past interval blocks and trailing values", () => {
+    const horizon = 3;
+    const train = Float64Array.from([1, 2, 3]);
+    // ARIMA-like layout with intervals:
+    // [forecasts, lower, upper, mae, rmse, mape, aic, bic, p, q, P, Q].
+    const withIntervals = Float64Array.from([
+      10, 11, 12,
+      -1, -2, -3,
+      20, 21, 22,
+      5, 6, 7,
+      100, 200, 1, 2, 1, 0,
+    ]);
+    const flat = callForecastWithZeroActualShift(
+      () => withIntervals,
+      train,
+      horizon,
+      6,
+    );
+    expect(flat.forecasts).toEqual([10, 11, 12]);
+    // The metrics after the upper interval block, never the bounds.
+    expect([flat.mae, flat.rmse, flat.mape]).toEqual([5, 6, 7]);
+    expect(flat.trailing).toEqual([100, 200, 1, 2, 1, 0]);
+
+    // No intervals: the selected period trails the metrics.
+    const plain = callForecastWithZeroActualShift(
+      () => Float64Array.from([10, 11, 12, 5, 6, 7, 12]),
+      train,
+      horizon,
+      1,
+    );
+    expect([plain.mae, plain.rmse, plain.mape]).toEqual([5, 6, 7]);
+    expect(plain.trailing).toEqual([12]);
+
+    // A layout the card cannot parse is a clear error, not misread metrics.
+    expect(() =>
+      callForecastWithZeroActualShift(
+        () => Float64Array.from([10, 11, 12, 5, 6]),
+        train,
+        horizon,
+      ),
+    ).toThrow(/forecast export returned 5 values/);
   });
 
   it("medianGapMs and forecastTrainCount follow the documented rules", () => {

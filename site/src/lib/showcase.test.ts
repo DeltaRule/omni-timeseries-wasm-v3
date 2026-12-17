@@ -90,6 +90,11 @@ function permissiveStub(n: number): TimeSeriesWasm {
   const fill = (len: number, value = 1) => Float64Array.from({ length: len }, () => value);
   const forecast = (horizon: number) =>
     Float64Array.from([...fill(horizon, 5), 1, 2, 3]);
+  // The *_options_series exports append their selected period/order (and
+  // ARIMA its aic/bic/orders) after the metrics; mirror that layout so
+  // the card parses the same shape the real boundary returns.
+  const forecastWithTrailing = (horizon: number, ...trailing: number[]) =>
+    Float64Array.from([...fill(horizon, 5), 1, 2, 3, ...trailing]);
   const stub = {
     crate_version: () => "0.1.0",
     placeholder_summary: () => "count=30",
@@ -198,11 +203,14 @@ function permissiveStub(n: number): TimeSeriesWasm {
     holt_forecast_series: (_t: unknown, _v: unknown, h: number) => forecast(h),
     holt_winters_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number) => forecast(h),
     ar_forecast_series: (_t: unknown, _v: unknown, _o: number, h: number) => forecast(h),
-    seasonal_naive_forecast_options_series: (_t: unknown, _v: unknown, _p: number, h: number) => forecast(h),
+    seasonal_naive_forecast_options_series: (_t: unknown, _v: unknown, _p: number, h: number) =>
+      forecastWithTrailing(h, 12),
     simple_exponential_smoothing_forecast_options_series: (_t: unknown, _v: unknown, h: number) => forecast(h),
     holt_forecast_options_series: (_t: unknown, _v: unknown, h: number) => forecast(h),
-    holt_winters_forecast_options_series: (_t: unknown, _v: unknown, _p: number, h: number) => forecast(h),
-    ar_forecast_options_series: (_t: unknown, _v: unknown, _o: number, h: number) => forecast(h),
+    holt_winters_forecast_options_series: (_t: unknown, _v: unknown, _p: number, h: number) =>
+      forecastWithTrailing(h, 12),
+    ar_forecast_options_series: (_t: unknown, _v: unknown, _o: number, h: number) =>
+      forecastWithTrailing(h, 2),
     arima_forecast_series: (
       _t: unknown,
       _v: unknown,
@@ -214,7 +222,7 @@ function permissiveStub(n: number): TimeSeriesWasm {
       _bq: number,
       _s: number,
       h: number,
-    ) => forecast(h),
+    ) => forecastWithTrailing(h, 10, 11, 1, 1, 1, 1),
     ar_exog_forecast_series: (_t: unknown, _v: unknown, _o: number, h: number) => forecast(h),
     ar_direct_forecast_series: (_t: unknown, _v: unknown, _o: number, h: number) => forecast(h),
     residual_diagnostics_series: () =>
@@ -958,6 +966,130 @@ describe("showcase inputs and timing", () => {
     expect(entry?.params?.find((spec) => spec.key === "scale")?.defaultValue).toBe(
       "standard",
     );
+  });
+
+  it("offers only select values the WASM parsers accept", () => {
+    const paramsOf = (name: string) =>
+      SHOWCASE.find((entry) => entry.name === name)?.params ?? [];
+    // parse_forecast_transform: ""/"none", "log", "boxcox" only.
+    expect(
+      paramsOf("seasonal_naive_forecast_options_series").find(
+        (spec) => spec.key === "transform",
+      )?.options,
+    ).toEqual(["", "log", "boxcox"]);
+    // parse_forecast_criterion: ""/"none", "AIC", "BIC" only ("t-stat"
+    // belongs to the ADF autolag, not the AR order search).
+    expect(
+      paramsOf("ar_forecast_options_series").find(
+        (spec) => spec.key === "criterion",
+      )?.options,
+    ).toEqual(["", "AIC", "BIC"]);
+  });
+
+  it("offsets one-sided and extrapolated seasonal-decomposition trends by the export's real start", () => {
+    const clean = sampleClean(12);
+    const stub = permissiveStub(12) as unknown as Record<string, unknown>;
+    const period = 4;
+    const filter = period + 1; // even period -> period + 1 weights
+    stub.seasonal_decompose_series = (
+      _t: unknown,
+      _v: unknown,
+      _period: number,
+      _model: string,
+      _twoSided: boolean,
+      extrapolate: string,
+    ) => {
+      const extrapolated = extrapolate.trim() !== "" && extrapolate.trim() !== "0";
+      const trendLength = extrapolated ? 12 : 12 - filter + 1;
+      return Float64Array.from([
+        ...Array.from({ length: 12 }, () => 0),
+        ...Array.from({ length: trendLength }, (_, i) => 100 + i),
+        ...Array.from({ length: trendLength }, () => 0),
+      ]);
+    };
+    const run = (params: Record<string, ShowcaseParamValue>) =>
+      runShowcase(makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean), {
+        seasonal_decompose_series: { period, ...params },
+      }).find((result) => result.name === "seasonal_decompose_series");
+    const cases: [Record<string, ShowcaseParamValue>, number][] = [
+      [{}, 2], // centred: filterLength/2
+      [{ twoSided: false }, filter - 1], // one-sided: filterLength-1
+      [{ extrapolateTrend: "period" }, 0], // full-length extrapolated trend
+      [{ twoSided: false, extrapolateTrend: "2" }, 0],
+    ];
+    for (const [params, offset] of cases) {
+      const result = run(params);
+      const where = JSON.stringify(params);
+      expect(result?.status, where).toBe("ok");
+      const data = result?.series?.[0]?.data ?? [];
+      expect(data, where).toHaveLength(offset === 0 ? 12 : 12 - filter + 1);
+      expect(data[0]?.label, where).toBe(
+        formatDateMs(clean.timestamps[offset] as bigint),
+      );
+      expect(data[0]?.value, where).toBe(100);
+    }
+  });
+
+  it("names only the requested calendar-sine periods in the summary", () => {
+    const clean = sampleClean(30);
+    const result = runShowcase(makeShowcaseContext(permissiveStub(30), clean), {
+      calendar_sine_series: { periods: "day,month" },
+    }).find((entry) => entry.name === "calendar_sine_series");
+    expect(result?.status).toBe("ok");
+    expect(result?.summary).toContain("day/month sines");
+    expect(result?.summary).not.toContain("week");
+    expect(result?.summary).not.toContain("year");
+  });
+
+  it("reports a direction-ignoring sort as a descending mismatch", () => {
+    const clean = sampleClean(10);
+    const stub = permissiveStub(10) as unknown as Record<string, unknown>;
+    // A broken export that always returns the ascending order.
+    stub.sort_series = (
+      timestamps: readonly bigint[],
+      values: readonly number[],
+    ) => {
+      const pairs = Array.from(timestamps, (ts, i) => ({
+        ts,
+        i,
+        value: values[i] as number,
+      }));
+      pairs.sort((a, b) =>
+        a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : a.i - b.i,
+      );
+      return Float64Array.from(pairs.map((pair) => pair.value));
+    };
+    const result = runShowcase(
+      makeShowcaseContext(stub as unknown as TimeSeriesWasm, clean),
+      { sort_series: { direction: "descending" } },
+    ).find((entry) => entry.name === "sort_series");
+    expect(result?.summary).toContain("matches the expected descending order: false");
+  });
+
+  it("option-forecast cards report the export's trailing selected period/order", () => {
+    const clean = sampleClean(30);
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(30), clean),
+      {
+        seasonal_naive_forecast_options_series: { period: 7 },
+        holt_winters_forecast_options_series: { period: 7 },
+        ar_forecast_options_series: { order: 1 },
+        arima_forecast_series: { period: 7 },
+      },
+    );
+    const summary = (name: string) =>
+      results.find((result) => result.name === name)?.summary ?? "";
+    // The stubs append 12 (period), 12 (period), 2 (order) and ARIMA's
+    // aic=10, bic=11, p=q=P=Q=1: those are the values the cards must
+    // show, never the input period 7.
+    expect(summary("seasonal_naive_forecast_options_series")).toContain(
+      "selected period 12",
+    );
+    expect(summary("holt_winters_forecast_options_series")).toContain(
+      "selected period 12",
+    );
+    expect(summary("ar_forecast_options_series")).toContain("selected order 2");
+    expect(summary("arima_forecast_series")).toContain("p=1, q=1, P=1, Q=1");
   });
 
   it("rejects fractional period/horizon instead of letting WASM truncate them", () => {

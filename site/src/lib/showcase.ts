@@ -738,7 +738,10 @@ const PERIOD_PARAM = numberInput("period", "Seasonal period (0 = detected/fallba
   min: 0,
 });
 const PREPROCESSING_PARAMS: ShowcaseParam[] = [
-  selectInput("transform", "Transform", "", ["", "log", "sqrt", "boxcox"]),
+  // Exactly what parse_forecast_transform accepts: ""/"none", "log",
+  // "boxcox". "sqrt" is not a WASM transform and would only produce a
+  // guaranteed [INVALID_ARGUMENT] card.
+  selectInput("transform", "Transform", "", ["", "log", "boxcox"]),
   numberInput("boxcoxLambda", "Box-Cox lambda (empty = estimate)", Number.NaN),
   selectInput("scale", "Scale", "", ["", "standard", "minmax"]),
   booleanInput("detrend", "Detrend", false),
@@ -1421,23 +1424,42 @@ export const SHOWCASE: ShowcaseEntry[] = [
     ],
     run: (ctx) => {
       const period = effectivePeriod(ctx);
+      const twoSided = booleanParam(ctx, "twoSided");
+      const extrapolate = textParam(ctx, "extrapolateTrend").trim();
       const raw = [
         ...ctx.wasm.seasonal_decompose_series(
           ctx.timestamps,
           ctx.values,
           period,
           textParam(ctx, "model"),
-          booleanParam(ctx, "twoSided"),
-          textParam(ctx, "extrapolateTrend"),
+          twoSided,
+          extrapolate,
           textParam(ctx, "zone"),
         ),
       ];
       const n = ctx.values.length;
       const filterLength = period % 2 === 0 ? period + 1 : period;
-      const offset = Math.floor(filterLength / 2);
-      const trend = raw.slice(n, n + (n - filterLength + 1));
+      // The export returns [seasonal (n), trend (m), resid (m)]. Without
+      // extrapolation the trend omits the undefined edges: a centred
+      // filter starts at filterLength/2, the one-sided (past-only)
+      // filter at filterLength-1. Extrapolation fills both edges, so the
+      // trend is full-length and starts at 0. Charting the two-sided
+      // offset in every case mislabelled the one-sided and truncated the
+      // extrapolated trend.
+      const extrapolated = extrapolate !== "" && extrapolate !== "0";
+      const offset = extrapolated
+        ? 0
+        : twoSided
+          ? Math.floor(filterLength / 2)
+          : filterLength - 1;
+      const trendLength = extrapolated ? n : n - filterLength + 1;
+      const trend = raw.slice(n, n + trendLength);
       return {
-        summary: `period=${period}${periodNote(ctx)}; trend/resid start at index ${offset} (statsmodels NaN edges omitted)`,
+        summary:
+          `period=${period}${periodNote(ctx)}; ${twoSided ? "two-sided" : "one-sided"} trend, ` +
+          (extrapolated
+            ? "extrapolated to the full series"
+            : `trend/resid start at index ${offset} (statsmodels NaN edges omitted)`),
         series: [
           series("trend", trend, [...ctx.timestamps], offset),
           series("seasonal", raw.slice(0, n), [...ctx.timestamps]),
@@ -2003,8 +2025,12 @@ export const SHOWCASE: ShowcaseEntry[] = [
         ),
         slice.trainValues,
         slice.horizon,
+        // The export appends its selected period after the metrics.
+        1,
       );
-      return { summary: `${forecastSummary(flat)}; seasonal-naive period${periodNote(ctx)}` };
+      return {
+        summary: `${forecastSummary(flat)}; seasonal-naive selected period ${formatNumber(flat.trailing[0] as number, 0)}`,
+      };
     },
   },
   {
@@ -2081,8 +2107,12 @@ export const SHOWCASE: ShowcaseEntry[] = [
         ),
         slice.trainValues,
         slice.horizon,
+        // The export appends its selected period after the metrics.
+        1,
       );
-      return { summary: `${forecastSummary(flat)}; Holt-Winters period${periodNote(ctx)}` };
+      return {
+        summary: `${forecastSummary(flat)}; Holt-Winters selected period ${formatNumber(flat.trailing[0] as number, 0)}`,
+      };
     },
   },
   {
@@ -2094,7 +2124,9 @@ export const SHOWCASE: ShowcaseEntry[] = [
       HORIZON_PARAM,
       TRAIN_FRACTION_PARAM,
       numberInput("order", "Explicit order", 1, { min: 0 }),
-      selectInput("criterion", "Order-search criterion", "AIC", ["", "AIC", "BIC", "t-stat"]),
+      // parse_forecast_criterion accepts only ""/"none", "AIC", "BIC";
+      // "t-stat" is an ADF autolag value, not an AR order criterion.
+      selectInput("criterion", "Order-search criterion", "AIC", ["", "AIC", "BIC"]),
       numberInput("maxOrder", "Max searched order", 3, { min: 1 }),
       ...PREPROCESSING_PARAMS,
     ],
@@ -2113,8 +2145,12 @@ export const SHOWCASE: ShowcaseEntry[] = [
         ),
         slice.trainValues,
         slice.horizon,
+        // The export appends its selected order after the metrics.
+        1,
       );
-      return { summary: forecastSummary(flat) };
+      return {
+        summary: `${forecastSummary(flat)}; AR selected order ${formatNumber(flat.trailing[0] as number, 0)}`,
+      };
     },
   },
   {
@@ -2137,6 +2173,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     ],
     run: (ctx) => {
       const slice = forecastSlice(ctx);
+      const period = periodArgs(ctx);
       const flat = callForecastWithZeroActualShift(
         (vals) => ctx.wasm.arima_forecast_series(
           slice.trainTimestamps,
@@ -2147,7 +2184,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
           numberParam(ctx, "bigP"),
           numberParam(ctx, "bigD"),
           numberParam(ctx, "bigQ"),
-          periodArgs(ctx),
+          period,
           slice.horizon,
           textParam(ctx, "criterion"),
           numberParam(ctx, "maxOrder"),
@@ -2158,8 +2195,19 @@ export const SHOWCASE: ShowcaseEntry[] = [
         ),
         slice.trainValues,
         slice.horizon,
+        // aic, bic, p, q, P, Q follow the metrics.
+        6,
       );
-      return { summary: `${forecastSummary(flat)}; ARIMA period${periodNote(ctx)}` };
+      const [aic, bic, p, q, bigP, bigQ] = flat.trailing;
+      return {
+        // Report the orders the export actually selected (trailing
+        // values), not just the period that was fed in.
+        summary:
+          `${forecastSummary(flat)}; selected ARIMA orders p=${formatNumber(p as number, 0)}, ` +
+          `q=${formatNumber(q as number, 0)}, P=${formatNumber(bigP as number, 0)}, ` +
+          `Q=${formatNumber(bigQ as number, 0)} (AIC ${formatNumber(aic as number, 1)}, ` +
+          `BIC ${formatNumber(bic as number, 1)}); seasonal period${periodNote(ctx)}`,
+      };
     },
   },
   {
@@ -2399,7 +2447,9 @@ export const SHOWCASE: ShowcaseEntry[] = [
         .filter(({ values }) => values.some((sine) => sine !== values[0]))
         .map(({ period }) => period);
       return {
-        summary: `day/week/month/year sines (zone ${zone}); varying on this axis: ${varying.length > 0 ? varying.join(", ") : "none"}`,
+        // Name the periods actually requested: a subset selection must
+        // not be reported as the full day/week/month/year set.
+        summary: `${periods.join("/")} sines (zone ${zone}); varying on this axis: ${varying.length > 0 ? varying.join(", ") : "none"}`,
         series: value.map(({ period, values }) =>
           series(`${period} sine`, values, [...ctx.timestamps]),
         ),
@@ -2459,12 +2509,24 @@ export const SHOWCASE: ShowcaseEntry[] = [
       const reversedTs = BigInt64Array.from([...ctx.timestamps.slice(0, count)].reverse());
       const reversedValues = Float64Array.from([...ctx.values.slice(0, count)].reverse());
       const sorted = ctx.wasm.sort_series(reversedTs, reversedValues, direction);
-      const expected = direction === "ascending"
-        ? [...ctx.values.slice(0, count)]
-        : [...ctx.values.slice(0, count)].reverse();
-      const matches = [...sorted].every((v, i) => v === expected[i]);
+      // Independent oracle for the export's documented stable timestamp
+      // sort: order the (timestamp, index) pairs in the requested
+      // direction (ties keep input order), then map to values. Comparing
+      // against the reversed input for "descending" only restated the
+      // input; this derives the descending order itself.
+      const descending = direction === "descending";
+      const order = Array.from(reversedTs.keys()).sort((a, b) => {
+        const ta = reversedTs[a] as bigint;
+        const tb = reversedTs[b] as bigint;
+        const byTimestamp = ta === tb ? 0 : (ta < tb) !== descending ? -1 : 1;
+        return byTimestamp !== 0 ? byTimestamp : a - b;
+      });
+      const expected = order.map((index) => reversedValues[index] as number);
+      const matches =
+        sorted.length === expected.length &&
+        [...sorted].every((value, i) => value === expected[i]);
       return {
-        summary: `${direction} sort of the reversed slice matches the expected order: ${matches}`,
+        summary: `${direction} sort of the reversed slice matches the expected ${direction} order: ${matches}`,
       };
     },
   },

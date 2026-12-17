@@ -524,13 +524,29 @@ export interface WasmForecastFlat {
   mape: number | null;
   /** Shift applied for the `[ZERO_ACTUAL_VALUE]` retry, else null. */
   shiftedBy: number | null;
+  /**
+   * Export-specific values after the metrics, in boundary order: the
+   * selected period/order of the `*_options_series` exports, or the
+   * ARIMA `aic, bic, p, q, P, Q` tail. Empty when the export appends
+   * nothing.
+   */
+  trailing: number[];
 }
 
 /**
  * Call a forecast `fit` (which returns the flat
- * `[forecasts…, mae, rmse, mape]` layout), recovering from
- * `[ZERO_ACTUAL_VALUE]` when a zero actual sits in the training metric
- * window.
+ * `[forecasts…, lower?, upper?, mae, rmse, mape, trailing…]` layout),
+ * recovering from `[ZERO_ACTUAL_VALUE]` when a zero actual sits in the
+ * training metric window.
+ *
+ * `trailingCount` is how many export-specific values follow the
+ * metrics (see `WasmForecastFlat.trailing`): 0 for the legacy exports
+ * and the SES/Holt options, 1 for the seasonal-naive/Holt-Winters/AR
+ * options (selected period/order), 6 for ARIMA
+ * (`aic, bic, p, q, P, Q`). With `alpha > 0` the ARIMA/AR-exog/AR-direct
+ * exports insert the lower/upper interval blocks *between* the
+ * forecasts and the metrics, so metrics and trailing values are always
+ * read from the end of the flat result, never from `horizon` onwards.
  *
  * The WASM exports bundle training metrics with the forecasts, so a
  * zero actual (bundled sunspots contain zeros) discards the forecasts
@@ -550,13 +566,26 @@ export function callForecastWithZeroActualShift(
   fit: (trainValues: Float64Array) => Float64Array,
   trainValues: Float64Array,
   horizon: number,
+  trailingCount = 0,
 ): WasmForecastFlat {
   const unpack = (
     raw: Float64Array,
     shiftedBy: number | null,
   ): WasmForecastFlat => {
     const all = [...raw];
-    const [mae, rmse, mape] = all.slice(horizon, horizon + 3) as [
+    const withoutIntervals = horizon + 3 + trailingCount;
+    const withIntervals = 3 * horizon + 3 + trailingCount;
+    if (all.length !== withoutIntervals && all.length !== withIntervals) {
+      throw new Error(
+        `forecast export returned ${all.length} values for horizon ${horizon} and ` +
+          `${trailingCount} trailing value(s); expected ${withoutIntervals} without ` +
+          `intervals or ${withIntervals} with lower/upper intervals`,
+      );
+    }
+    // Metrics (and the trailing selected values) sit at the end in both
+    // layouts; the interval blocks, when present, only push them back.
+    const metricStart = all.length - trailingCount - 3;
+    const [mae, rmse, mape] = all.slice(metricStart, metricStart + 3) as [
       number,
       number,
       number,
@@ -569,6 +598,7 @@ export function callForecastWithZeroActualShift(
       rmse,
       mape: shiftedBy !== null ? null : mape,
       shiftedBy,
+      trailing: all.slice(metricStart + 3),
     };
   };
   try {
@@ -1075,24 +1105,41 @@ export function sesOneStepFitted(values: readonly number[]): {
 export const ADF_PREFERRED_LAG = 4;
 
 /**
- * Largest valid ADF lag for `n` samples, capped at the preferred lag.
+ * Deterministic columns an ADF regression adds (statsmodels
+ * `regression`: `"c"` = constant, `"ct"` = constant + trend,
+ * `"ctt"` = constant + trend + trend², `"n"` = none). The lag domain
+ * shrinks by one observation per column.
+ */
+function adfDeterministicCount(regression: string): number {
+  return regression === "ct" ? 2 : regression === "ctt" ? 3 : regression === "n" ? 0 : 1;
+}
+
+/**
+ * Largest valid ADF lag for `n` samples under `regression`, capped at
+ * the preferred lag.
  *
- * The WASM/statsmodels domain for regression "c" (one deterministic
- * regressor) is `lag <= floor(n/2) - 2`, and the regression itself
- * additionally needs observations (`n - lag - 1`) to exceed parameters
- * (`lag + 2`) — the same bound. The old site formula
- * `min(4, n - 3)` ignores the `n/2` domain: at n=8 (the bundled
+ * The WASM/statsmodels domain is
+ * `lag <= floor(n/2) - ntrend - 1` (`ntrend` deterministic columns,
+ * see `adfDeterministicCount`), and the regression itself additionally
+ * needs observations (`n - lag - 1`) to exceed parameters
+ * (`lag + 1 + ntrend`) — the same bound. The old site formula
+ * `min(4, n - 3)` ignored the `n/2` domain: at n=8 (the bundled
  * calendar fixture, and any small dropped CSV) it passed lag 4 and
  * the export rejected it with `[LAG_TOO_LARGE]`, even though lag 2 is
- * perfectly valid. Below 4 samples no valid lag exists (even lag 0
- * exceeds the domain), so this throws a clear message the caller's
- * error section can show instead of passing a doomed parameter.
+ * perfectly valid. It also assumed regression `"c"`: `"ct"`/`"ctt"`
+ * have a smaller domain, so at n=8 they were passed lag 2 and failed
+ * with `[LAG_TOO_LARGE]` even though lag 1 (ct) or lag 0 (ctt) is
+ * valid. When even lag 0 is outside the domain this throws a clear
+ * message the caller's error section can show instead of passing a
+ * doomed parameter.
  */
-export function adfLagForLength(n: number): number {
-  const maxAllowed = Math.floor(n / 2) - 2;
+export function adfLagForLength(n: number, regression = "c"): number {
+  const ntrend = adfDeterministicCount(regression);
+  const maxAllowed = Math.floor(n / 2) - ntrend - 1;
   if (maxAllowed < 0) {
     throw new Error(
-      `ADF needs at least 4 samples (even lag 0 is outside the valid lag domain for n=${n})`,
+      `ADF (regression "${regression}") needs at least ${2 * (ntrend + 1)} samples ` +
+        `(even lag 0 is outside the valid lag domain for n=${n})`,
     );
   }
   return Math.min(ADF_PREFERRED_LAG, maxAllowed);
@@ -1146,7 +1193,9 @@ export function runAdfTest(
   // silently truncated across the WASM boundary), and keep 0/negative
   // meaning "largest valid lag" as before.
   const requestedLag = Math.trunc(options.maxLag ?? 0);
-  const maxValidLag = adfLagForLength(values.length);
+  // The lag domain depends on the deterministic columns of the chosen
+  // regression (ct/ctt allow fewer lags than c), so cap with it.
+  const maxValidLag = adfLagForLength(values.length, regression);
   const startLag =
     requestedLag > 0 ? Math.min(requestedLag, maxValidLag) : maxValidLag;
   if (autolag !== "") {

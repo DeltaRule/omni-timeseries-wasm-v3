@@ -1206,7 +1206,10 @@ def test_latest_review_fixes_acf_stride_dash_race_column_reset_vitest_fixtures()
     # and never fall back to a NaN lag-1 summary.
     assert "acf[1] ?? Number.NaN" not in showcase
     assert "pacf[1] ?? Number.NaN" not in showcase
-    assert showcase.count("if (maxLag < 1)") == 2
+    # ACF and PACF both refuse maxLag < 1; other lag-indexing runners
+    # (e.g. lag_features_series) legitimately share the same guard, so
+    # pin at least the two while the messages below pin exactly which.
+    assert showcase.count("if (maxLag < 1)") >= 2
     assert "ACF needs at least 2 samples" in showcase
     assert "PACF needs at least 2 samples" in showcase
 
