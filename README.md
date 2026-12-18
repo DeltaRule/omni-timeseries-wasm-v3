@@ -544,7 +544,7 @@ fallible operations return `Result` at the boundary instead of aborting.
 
 ### Release artefact size
 
-Measured 2026-12-17 with the pinned toolchain (Rust 1.100.1,
+Measured 2026-12-18 with the pinned toolchain (Rust 1.100.1,
 wasm-pack 0.15.1, `wasm-bindgen 0.2.130`):
 
 ```sh
@@ -552,8 +552,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **605,132 bytes** (SHA-256
-`b67cbd2b814521e06e4461dff866cc14c4e4fabfe68a1a31a0d54d81c203f3b3`; the
+`time_series_wasm_v3_bg.wasm` is **605,379 bytes** (SHA-256
+`1fced77175febf0f8ef21e0950a252aa2376b514da13bef5cf2f17913f26b347`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -802,7 +802,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **605,132 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **605,379 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
