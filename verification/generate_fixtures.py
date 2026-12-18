@@ -981,6 +981,13 @@ def garch_cases(
     where arch's SLSQP stops at an interior local optimum, so that full
     series is not a stable parity target. On the prefix the MLE is
     interior and both optimisers agree.
+
+    The AirPassengers case has no limit and arch's own fit records
+    persistence ``1.0000000000000002``: numerically on the IGARCH
+    boundary, not an interior MLE. This contract enforces
+    ``alpha + beta < 1`` by construction, so the Rust fit approaches the
+    same boundary from below; the case is kept as a documented boundary
+    comparison under the same per-case tolerances.
     """
     series = np.asarray(values, dtype=float)
     if limit is not None:

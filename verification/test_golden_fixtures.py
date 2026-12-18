@@ -3747,12 +3747,29 @@ def test_phillips_perron_2p5_critical_value_brackets_short_series(n, regression)
 
 
 def test_garch_cases_live_on_the_volatility_fixtures():
-    # GARCH is only a stable parity target on the two real series whose
-    # differenced MLE is interior (see garch_cases in the generator);
-    # every other fixture still carries the ARCH-LM test.
+    # GARCH is only asserted on the two real series with stable per-case
+    # tolerances (see garch_cases in the generator); every other fixture
+    # still carries the ARCH-LM test.
     for fixture_id in ("air_passengers", "sunspots"):
         operations = {case["operation"] for case in load_fixture(fixture_id)["cases"]}
         assert "garch" in operations, fixture_id
+    # arch's AirPassengers fit sits numerically on the IGARCH boundary
+    # (persistence 1.0000000000000002), so it is a documented boundary
+    # comparison against the enforced-stationary Rust fit, not an
+    # interior MLE.
+    air = next(
+        case
+        for case in load_fixture("air_passengers")["cases"]
+        if case["operation"] == "garch" and "expected" in case
+    )
+    assert air["expected"]["persistence"] >= 1.0
+    # The sunspots prefix is an interior MLE.
+    sunspots = next(
+        case
+        for case in load_fixture("sunspots")["cases"]
+        if case["operation"] == "garch" and "expected" in case
+    )
+    assert sunspots["expected"]["persistence"] < 1.0
 
 
 def test_adf_recomputation_emits_no_warnings():

@@ -425,7 +425,7 @@ the budget still caps the path that replaces it:
 | `ets_forecast_series` (§10.13) | `sum over candidates of starts * evaluations * n * 3` smoothing visits (level, trend, one ring-buffered seasonal slot) plus the winner's `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | 400,000,000 (`MAX_ETS_FIT_VISITS`) |
 | `unobserved_components_forecast_series` (§10.16) | `starts * evaluations_per_start * n * state_dim^3` dense Kalman covariance visits plus the winner's `2 * horizon * state_dim^3` forecast propagation | 400,000,000 (`MAX_UC_FIT_VISITS`); the core filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass |
 | `arch_lm_test_series` (§10.17) | auxiliary-regression QR work `rows * parameters^2` with `rows = n - lags`, `parameters = lags + 1` | 40,000,000 (`MAX_QR_WORK`), plus 1,000,000 design entries (`MAX_DESIGN_ENTRIES`) |
-| `garch_volatility_series` (§10.17) | `starts * evaluations_per_start * n` likelihood sample visits plus `horizon` forecast steps | 40,000,000 (`MAX_GARCH_FIT_VISITS`); `starts = 5`, evaluations per start derived from the budget and clamped to `100..=2,000` (below 100 errors `TooMuchWork`) |
+| `garch_volatility_series` (§10.17) | `(starts * evaluations_per_start + 16 + 1) * n` likelihood sample visits (the optimiser, arch's 16-candidate starting grid and the returned variance path) plus `horizon` forecast steps | 40,000,000 (`MAX_GARCH_FIT_VISITS`); `starts = 5`, evaluations per start derived from the budget and clamped to `100..=2,000` (below 100 errors `TooMuchWork`) |
 | `kalman_filter` state-space core (§10.13) | `observations * state_dim^3` dense covariance work (`T P T'` products dominate a step), plus `observations * state_dim` stored state entries for each of the predicted/filtered mean buffers | 400,000,000 (`MAX_STATESPACE_VISITS`) and 4,000,000 (`MAX_STATESPACE_STATE_ENTRIES`) |
 | merge/alignment outputs (§10.5) | output entries `rows x series` | 1,000,000 (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
 
@@ -3431,18 +3431,23 @@ domains, then shape/budget, then computation, as listed per export.
   - Fit: deterministic multi-start Nelder-Mead through the existing
     bounded optimiser (§9), `starts = 5` (arch's starting-value grid
     winner plus four fixed interior points), evaluation count derived
-    from `MAX_GARCH_FIT_VISITS` and clamped to `100..=2,000` per start.
+    from `MAX_GARCH_FIT_VISITS` after charging the 16 starting-grid
+    evaluations and the final variance path, and clamped to
+    `100..=2,000` per start.
   - Criteria use the four fitted parameters (`mu`, `omega`, `alpha`,
     `beta`): `AIC = -2 l + 8`, `BIC = -2 l + 4 log n` (arch's
     convention). Forecasts are `E[sigma2_{T+h}]`: the one-step
     recursion from the last innovation/variance, then
-    `omega + persistence * previous`.
+    `omega + persistence * previous`; a forecast that overflows is
+    `NonFiniteResult`, never `NonPositiveVariance`.
   - Errors instead of NaN: fewer than ten observations
     (`InsufficientSamples`), a constant series or zero squared-residual
     scale (`ZeroVariance`), a non-positive recursion variance
-    (`NonPositiveVariance`), and an optimiser that finds no finite
-    stationary likelihood (`GarchNonConvergence`); every returned value
-    is finite.
+    (`NonPositiveVariance`), an overflowing variance or likelihood
+    (`NonFiniteResult`), and a fit that cannot run or finds no finite
+    stationary likelihood (`GarchNonConvergence`, including a residual
+    scale whose optimiser bounds underflow/overflow); every returned
+    value is finite.
 - **Parity.** ARCH-LM is compared against statsmodels `het_arch` at the
   global 1e-8 native / 1e-6 WASM golden tolerance on the bundled
   fixtures (including AR(1) residuals of a bundled series). GARCH is
@@ -3454,7 +3459,12 @@ domains, then shape/budget, then computation, as listed per export.
   100-observation prefix: over the full differenced series the
   likelihood supremum is on the IGARCH boundary where arch's SLSQP
   returns an interior local optimum, so that series is not a stable
-  parity target). The generated parity report records the measured
+  parity target). The AirPassengers arch fit itself records persistence
+  `1.0000000000000002`, i.e. it sits numerically on the IGARCH boundary;
+  since this contract enforces `alpha + beta < 1`, its fit approaches the
+  same boundary from below and the case is a documented boundary
+  comparison at the stated tolerances, not an interior-MLE claim. The
+  generated parity report records the measured
   maximum over all ARCH-LM comparisons as 2.540862e-13 relative
   (2.939487e-9 absolute) and over all GARCH comparisons as 3.996483e-4
   relative (1.592810e-1 absolute); the largest GARCH deviations are the

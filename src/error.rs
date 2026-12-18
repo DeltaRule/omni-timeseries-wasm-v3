@@ -419,11 +419,13 @@ pub(crate) enum SeriesError {
     /// (`unobserved_components_forecast_series`).
     InvalidUcArOrder { order: u32 },
     /// A GARCH conditional-variance recursion produced a non-positive
-    /// value at `index` (`garch_volatility_series`; never NaN).
+    /// value at `index`, a position in the returned `sigma2` path
+    /// followed by the variance forecasts
+    /// (`garch_volatility_series`; never NaN).
     NonPositiveVariance { index: usize },
-    /// The GARCH optimiser found no finite likelihood at any start, or
-    /// the fitted point was not finite/stationary
-    /// (`garch_volatility_series`).
+    /// The GARCH optimiser found no finite likelihood at any start, the
+    /// fitted point was not finite/stationary, or the residual scale left
+    /// no representable optimiser bounds (`garch_volatility_series`).
     GarchNonConvergence,
 }
 

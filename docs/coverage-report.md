@@ -1915,7 +1915,7 @@ Region spans:
   src/uc.rs:801:67-801:68, src/uc.rs:806:79-806:80, src/uc.rs:808:52-808:53,
   src/uc.rs:812:45-812:46, src/uc.rs:819:6-819:7, src/uc.rs:824:62-824:63,
   src/uc.rs:825:51-825:52, src/uc.rs:826:51-826:52,
-### §10.17 ARCH-LM/GARCH re-record (current baseline)
+### §10.17 ARCH-LM/GARCH re-record (baseline at the initial implementation)
 
 Re-recorded after adding `src/garch.rs` and the two exports: 13820/14197 non-test lines (97.34%), 15558/16851 regions (92.33%). The table below triages every baseline span that is not already covered by an earlier section: the new module's guards and `?` edges, plus pre-existing spans whose line numbers shifted with this change (or drifted between coverage runs on unchanged source). Line numbers are revision-specific; the earlier sections keep their original analysis of the same constructs.
 
@@ -2141,3 +2141,71 @@ Re-recorded after adding `src/garch.rs` and the two exports: 13820/14197 non-tes
 | src/garch.rs:557:41-557:42 | `?` error edge on a covered line: the called helper's error case is documented and tested elsewhere; this edge is the propagation arm |
 | src/garch.rs:568:13-570:15 | defensive positivity guard: `omega > 0` plus non-negative terms keeps the recursion positive; retained against underflow/rounding |
 | src/var.rs:735:56-735:57 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+
+### §10.17 GARCH review-fix re-record (current baseline)
+
+Re-recorded after the GARCH review fixes (the work budget now charges the starting grid and final path, forecast overflow is `NON_FINITE_RESULT`, and the non-convergence path has a unit test): 13854/14228 non-test lines (97.37%), 15580/16874 regions (92.33%). The table below triages every baseline span not already covered by an earlier section; earlier sections keep their original line numbers, which are revision-specific.
+
+| Span | Why it stays uncovered |
+| --- | --- |
+| src/garch.rs:202 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:206 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:258 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:473 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:481 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:503 | conversion `?` edge: `usize`/`u32` to `u128` (or back) is infallible for in-memory shapes on the audit target, so the arm never takes its error path |
+| src/garch.rs:576 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:584 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:590 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:135:88-135:89 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:151:88-151:89 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:152:91-152:92 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:157:25-157:26 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:157:47-157:48 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:170:48-170:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:179:48-179:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:180:62-180:63 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:191:68-191:69 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:196:51-196:52 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:196:59-196:60 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:202:13-202:53 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:206:9-206:46 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:224:55-224:56 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:225:61-225:62 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:227:75-227:76 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:258:9-258:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:462:25-462:26 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:462:47-462:48 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:465:33-465:34 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:466:37-466:38 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:473:13-473:53 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:481:13-481:53 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:500:96-500:97 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:501:86-501:87 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:503:54-503:55 | conversion `?` edge: `usize`/`u32` to `u128` (or back) is infallible for in-memory shapes on the audit target, so the arm never takes its error path |
+| src/garch.rs:506:90-506:91 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:524:96-524:97 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:533:6-533:7 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:535:32-535:33 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:536:33-536:34 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:544:75-544:76 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:576:22-576:27 | untaken `other => other` arm: the reachable non-convergence path supplies `NonFiniteResult`; any other optimiser error is passed through unchanged |
+| src/garch.rs:580:84-580:85 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:582:79-582:80 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:584:9-584:53 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:586:51-586:52 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:590:9-590:53 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:602:71-602:72 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:603:87-603:88 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:611:41-611:42 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:620:6-620:7 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:863-865 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1210 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1282-1284 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:863:46-863:52 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:864:17-864:18 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:865:53-865:57 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1210:43-1210:65 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1282:1-1282:57 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1283:5-1283:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1284:1-1284:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |

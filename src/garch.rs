@@ -30,8 +30,10 @@
 //! `omega > 0` (log scale) and `alpha + beta < 1` (beta is
 //! `(1 - alpha) * fraction`), so the process is strictly stationary by
 //! construction. Starts are arch's own starting-value grid winner plus
-//! four fixed interior points; the deterministic work budget is
-//! [`MAX_GARCH_FIT_VISITS`] sample visits.
+//! four fixed interior points. The deterministic work budget is
+//! [`MAX_GARCH_FIT_VISITS`] sample visits, charged for the starting grid,
+//! every optimiser evaluation, the returned variance path and the
+//! forecast horizon; the per-start evaluation count is derived from it.
 //!
 //! The flat result is `[mu, omega, alpha, beta, persistence,
 //! log_likelihood, aic, bic, sigma2_0..sigma2_{n-1}, forecast_1..
@@ -42,7 +44,9 @@
 //! Every degenerate case is a stable `Result` error, never NaN: a
 //! constant series `ZERO_VARIANCE`, fewer than ten observations
 //! `INSUFFICIENT_SAMPLES`, a non-positive conditional variance
-//! `NON_POSITIVE_VARIANCE`, and no finite likelihood at any start
+//! `NON_POSITIVE_VARIANCE`, an overflowing variance or likelihood
+//! `NON_FINITE_RESULT`, and no finite likelihood at any start (or a
+//! residual scale with unrepresentable optimiser bounds)
 //! `GARCH_NON_CONVERGENCE`.
 
 use crate::error::SeriesError;
@@ -64,6 +68,10 @@ const GARCH_PARAMETER_COUNT: usize = 4;
 
 /// Number of deterministic optimiser starts.
 const GARCH_START_COUNT: usize = 5;
+
+/// Likelihood evaluations in arch's starting-value grid
+/// (`4` persistence candidates times `4` alpha candidates).
+const GARCH_STARTING_GRID_EVALUATIONS: usize = 16;
 
 /// Evaluation ceiling per optimiser start.
 const GARCH_MAX_EVALS_PER_START: usize = 2_000;
@@ -395,6 +403,38 @@ fn garch_decode(coordinates: &[f64]) -> Option<[f64; GARCH_PARAMETER_COUNT]> {
     Some([mu, omega, alpha, beta])
 }
 
+/// Multi-step variance forecasts `E[sigma2_{T+h}]`: the one-step
+/// recursion from the last innovation/variance, then the persistence
+/// recursion. Non-finite values (overflow) are `NonFiniteResult`; a
+/// zero/negative variance is `NonPositiveVariance` at the flat index
+/// `path_len + step` so it is never confused with an overflow.
+fn garch_variance_forecasts(
+    omega: f64,
+    alpha: f64,
+    beta: f64,
+    last_innovation: f64,
+    last_variance: f64,
+    horizon: usize,
+    path_len: usize,
+) -> Result<Vec<f64>, SeriesError> {
+    let persistence = alpha + beta;
+    let mut forecasts = Vec::with_capacity(horizon);
+    let mut previous = garch_variance_step(omega, alpha, beta, last_innovation, last_variance);
+    for step in 0..horizon {
+        if !previous.is_finite() {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        if previous <= 0.0 {
+            return Err(SeriesError::NonPositiveVariance {
+                index: path_len + step,
+            });
+        }
+        forecasts.push(previous);
+        previous = omega + persistence * previous;
+    }
+    Ok(forecasts)
+}
+
 /// Fit the constant-mean GARCH(1,1) and forecast `horizon` variance steps
 /// (contract §10.17; see the module docs).
 #[allow(
@@ -451,12 +491,23 @@ pub(crate) fn compute_garch_volatility(
         return Err(SeriesError::ZeroVariance);
     }
 
-    // Deterministic budget: each objective evaluation visits n samples.
+    // Deterministic budget, in n-sample likelihood passes: the starting
+    // grid (16 candidates), every optimiser evaluation (at most
+    // `starts * evaluations`), and the final returned variance path (1),
+    // plus the horizon forecast steps. The evaluation count per start is
+    // derived so that this whole charge, not just the optimiser loop,
+    // fits MAX_GARCH_FIT_VISITS.
     let starts = u128::try_from(GARCH_START_COUNT).map_err(|_| SeriesError::ArithmeticOverflow)?;
     let observations = u128::try_from(n).map_err(|_| SeriesError::ArithmeticOverflow)?;
-    let per_start = u128::try_from(MAX_GARCH_FIT_VISITS)
-        .map_err(|_| SeriesError::ArithmeticOverflow)?
-        .checked_div(starts.saturating_mul(observations))
+    let fixed_passes = u128::try_from(GARCH_STARTING_GRID_EVALUATIONS + 1)
+        .map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let horizon_work = u128::try_from(horizon).unwrap_or(u128::MAX);
+    let budget =
+        u128::try_from(MAX_GARCH_FIT_VISITS).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let affordable_passes = budget / observations;
+    let per_start = affordable_passes
+        .saturating_sub(fixed_passes)
+        .checked_div(starts)
         .unwrap_or(0);
     let evaluations = per_start.min(GARCH_MAX_EVALS_PER_START as u128);
     if evaluations < GARCH_MIN_EVALS_PER_START as u128 {
@@ -464,7 +515,9 @@ pub(crate) fn compute_garch_volatility(
             operation: "garch_volatility_series",
             work: starts
                 .saturating_mul(GARCH_MIN_EVALS_PER_START as u128)
-                .saturating_mul(observations),
+                .saturating_add(fixed_passes)
+                .saturating_mul(observations)
+                .saturating_add(horizon_work),
             limit: MAX_GARCH_FIT_VISITS,
         });
     }
@@ -473,8 +526,9 @@ pub(crate) fn compute_garch_volatility(
         "garch_volatility_series",
         starts
             .saturating_mul(evaluations as u128)
+            .saturating_add(fixed_passes)
             .saturating_mul(observations)
-            .saturating_add(u128::try_from(horizon).unwrap_or(u128::MAX)),
+            .saturating_add(horizon_work),
         MAX_GARCH_FIT_VISITS,
     )?;
 
@@ -555,23 +609,15 @@ pub(crate) fn compute_garch_volatility(
     let last_variance = *conditional_variance
         .last()
         .ok_or(SeriesError::EmptyResult)?;
-    let mut forecasts = Vec::with_capacity(horizon);
-    let mut previous = garch_variance_step(
+    let forecasts = garch_variance_forecasts(
         omega,
         alpha,
         beta,
         last_residual * last_residual,
         last_variance,
-    );
-    for _ in 0..horizon {
-        if !(previous.is_finite() && previous > 0.0) {
-            return Err(SeriesError::NonPositiveVariance {
-                index: conditional_variance.len(),
-            });
-        }
-        forecasts.push(previous);
-        previous = omega + persistence * previous;
-    }
+        horizon,
+        conditional_variance.len(),
+    )?;
     Ok(GarchResult {
         mu,
         omega,
@@ -814,6 +860,88 @@ mod tests {
             garch_path_and_loglikelihood(&values, 0.0, 0.0, 0.0, 0.1, 0.1).unwrap_err(),
             SeriesError::NonPositiveVariance { index: 0 }
         );
+    }
+
+    #[test]
+    fn forecast_overflow_is_non_finite_not_non_positive() {
+        // The one-step variance itself overflows.
+        assert_eq!(
+            garch_variance_forecasts(1e308, 0.5, 0.499_999, 1e308, 1e308, 1, 0).unwrap_err(),
+            SeriesError::NonFiniteResult
+        );
+        // The overflow can also appear one step after a finite forecast.
+        assert_eq!(
+            garch_variance_forecasts(1.7e308, 0.0, 0.5, 0.0, 0.0, 2, 0).unwrap_err(),
+            SeriesError::NonFiniteResult
+        );
+        // A genuinely non-positive variance keeps its own error, with the
+        // flat index after the returned path.
+        assert_eq!(
+            garch_variance_forecasts(0.0, 0.0, 0.0, 0.0, 0.0, 1, 7).unwrap_err(),
+            SeriesError::NonPositiveVariance { index: 7 }
+        );
+        let forecasts = garch_variance_forecasts(1.0, 0.1, 0.8, 2.0, 3.0, 2, 0).unwrap();
+        assert_eq!(forecasts.len(), 2);
+        assert!((forecasts[0] - 3.6).abs() <= 1e-12);
+        assert!((forecasts[1] - 4.24).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn garch_reports_non_convergence_when_the_scale_is_unrepresentable() {
+        // A subnormal residual scale: target * 1e-8 underflows to 0, so
+        // the log-omega lower bound is -inf and no start is meaningful.
+        let timestamps = short_timestamps(12);
+        let values: Vec<f64> = (0..12_usize)
+            .map(|index| {
+                if index.is_multiple_of(2) {
+                    1e-160
+                } else {
+                    2e-160
+                }
+            })
+            .collect();
+        let error = compute_garch_volatility(&timestamps, &values, 1).unwrap_err();
+        assert_eq!(error.code(), "GARCH_NON_CONVERGENCE");
+        assert!(error
+            .to_string()
+            .contains("GARCH optimisation did not converge"));
+        // Residual squares near f64::MAX keep the target finite, but
+        // target * 1e4 overflows, so the upper bound is +inf.
+        let mut values = [0.0; 10];
+        values[9] = 1e154;
+        assert_eq!(
+            compute_garch_volatility(&short_timestamps(10), &values, 1).unwrap_err(),
+            SeriesError::GarchNonConvergence
+        );
+    }
+
+    #[test]
+    fn garch_work_budget_charges_the_starting_grid_and_final_path() {
+        // MAX_GARCH_FIT_VISITS / (5 * 100 + 16 + 1) = 77,369.4..., so at
+        // n = 77,500 the affordable pass count (516) leaves only
+        // (516 - 17) / 5 = 99 evaluations per start: below the floor.
+        // Charging only the optimiser loop would have allowed 103.
+        let n = 77_500;
+        let timestamps: Vec<i64> = (0..n).map(|index| index * 1_000).collect();
+        let values: Vec<f64> = (0..n)
+            .map(|t| {
+                #[allow(clippy::cast_precision_loss)]
+                let t = t as f64;
+                (t % 7.0) - 3.0
+                    + if (t as usize).is_multiple_of(2) {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+            })
+            .collect();
+        assert!(matches!(
+            compute_garch_volatility(&timestamps, &values, 1).unwrap_err(),
+            SeriesError::TooMuchWork {
+                operation: "garch_volatility_series",
+                ..
+            }
+        ));
     }
 
     #[test]
