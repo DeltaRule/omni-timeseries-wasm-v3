@@ -14,7 +14,7 @@ import {
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
-// The full export surface of src/ffi.rs (78 functions). The pre-commit
+// The full export surface of src/ffi.rs (80 functions). The pre-commit
 // site-wasm-coverage hook re-derives this set from the Rust source; this
 // list pins it from the site side.
 const EXPECTED_EXPORTS = [
@@ -34,6 +34,8 @@ const EXPECTED_EXPORTS = [
   "augmented_dickey_fuller_series",
   "kpss_test_series",
   "phillips_perron_series",
+  "arch_lm_test_series",
+  "garch_volatility_series",
   "granger_causality_series",
   "var_fit_series",
   "var_select_order_series",
@@ -124,6 +126,9 @@ function permissiveStub(n: number): TimeSeriesWasm {
     augmented_dickey_fuller_series: () => fill(6),
     kpss_test_series: () => fill(7),
     phillips_perron_series: () => fill(7),
+    arch_lm_test_series: () => fill(5),
+    garch_volatility_series: (_t: unknown, _v: unknown, horizon: number) =>
+      fill(8 + n + Math.max(0, horizon)),
     granger_causality_series: (_t: unknown, _y: unknown, _x: unknown, maxLag: number) =>
       fill(9 * Math.max(0, maxLag)),
     var_fit_series: (
@@ -354,14 +359,14 @@ describe("showcase registry", () => {
     expect(SHOWCASE.map((entry) => entry.name).sort()).toEqual(
       [...EXPECTED_EXPORTS].sort(),
     );
-    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(78);
+    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(80);
   });
 
   it("runs every entry successfully against a permissive stub", () => {
     const clean = sampleClean();
     const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
     const results = runShowcase(ctx);
-    expect(results).toHaveLength(78);
+    expect(results).toHaveLength(80);
     for (const result of results) {
       expect(result.status, result.name).toBe("ok");
       expect(result.summary.length, result.name).toBeGreaterThan(0);
@@ -1147,7 +1152,7 @@ describe("showcase inputs and timing", () => {
     runShowcase(ctx, {}, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([1, 1]);
     // Only differenced_series' input changed: it re-runs, the rest reuse
-    // their previous results instead of executing all 78 again.
+    // their previous results instead of executing all 80 again.
     runShowcase(ctx, { differenced_series: { lag: 2 } }, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([2, 1]);
   });
@@ -1173,6 +1178,8 @@ describe("showcase inputs and timing", () => {
       ["ar_direct_forecast_series", { order: 1.5 }],
       ["kpss_test_series", { nlags: 1.5 }],
       ["phillips_perron_series", { lags: 1.5 }],
+      ["arch_lm_test_series", { lags: 1.5 }],
+      ["garch_volatility_series", { horizon: 1.5 }],
       ["residual_diagnostics_series", { maxLag: 1.5 }],
       ["residual_diagnostics_series", { modelDf: 1.5 }],
       ["sort_series", { sampleCount: 1.5 }],
@@ -1203,6 +1210,8 @@ describe("showcase inputs and timing", () => {
       ["arima_forecast_series", { maxOrder: MAX_U32 + 1 }, /"maxOrder".*\[0, 4294967295\]/],
       ["kpss_test_series", { nlags: MAX_U32 + 1 }, /"nlags".*\[0, 4294967295\]/],
       ["phillips_perron_series", { lags: MAX_U32 + 1 }, /"lags".*\[0, 4294967295\]/],
+      ["arch_lm_test_series", { lags: MAX_U32 + 1 }, /"lags".*\[0, 4294967295\]/],
+      ["garch_volatility_series", { horizon: MAX_U32 + 1 }, /"horizon".*\[1, 4294967295\]/],
       ["residual_diagnostics_series", { maxLag: MAX_U32 + 1 }, /"maxLag".*\[1, 4294967295\]/],
       ["residual_diagnostics_series", { modelDf: MAX_U32 + 1 }, /"modelDf".*\[0, 4294967295\]/],
       ["autocorrelation_series", { maxLag: MAX_U32 + 1 }, /"maxLag".*\[0, 4294967295\]/],

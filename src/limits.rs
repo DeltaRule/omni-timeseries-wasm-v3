@@ -263,6 +263,17 @@ pub(crate) const MAX_UC_FIT_VISITS: usize = 400_000_000;
 /// [`MAX_QR_WORK`] and their designs by [`MAX_DESIGN_ENTRIES`].
 pub(crate) const MAX_VAR_VISITS: usize = 40_000_000;
 
+/// Upper bound on sample visits by one `garch_volatility_series` fit:
+/// `(starts * evaluations_per_start + 16 + 1) * observations` (one pass
+/// over the series per likelihood evaluation: the optimiser, arch's
+/// 16-candidate starting grid and the returned variance path), plus the
+/// horizon forecast propagation. Checked (`TooMuchWork`) before
+/// optimisation starts; the evaluation count per start is derived from
+/// this budget and clamped to the documented floor/ceiling, and a shape
+/// whose share falls below the floor errors instead of returning a badly
+/// optimised fit.
+pub(crate) const MAX_GARCH_FIT_VISITS: usize = 40_000_000;
+
 /// Fixed neighbour count for the mutual-information estimator
 /// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
 pub(crate) const MI_N_NEIGHBORS: usize = 3;

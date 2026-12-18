@@ -40,6 +40,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import pytest
+from arch import arch_model
 from arch.unitroot import PhillipsPerron
 from arch.unitroot.unitroot import auto_bandwidth
 from arch.unitroot.unitroot import mackinnonp as arch_mackinnonp
@@ -56,7 +57,7 @@ from sklearn.feature_selection import (
 )
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
-from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 from statsmodels.tools.sm_exceptions import (
     ConvergenceWarning,
     EstimationWarning,
@@ -103,6 +104,7 @@ REQUIRED_OPERATIONS = {
     "adf",
     "kpss",
     "pp",
+    "arch_lm",
     "seasonal_decompose",
     "lag_features",
     "rolling_features",
@@ -748,9 +750,7 @@ def test_air_and_co2_fixtures_cover_every_forecast_model():
         assert FORECAST_OPERATIONS <= operations, (
             f"{fixture_id}: missing forecast operations {FORECAST_OPERATIONS - operations}"
         )
-        backtests = [
-            case for case in cases if case["operation"] == "forecast_backtest"
-        ]
+        backtests = [case for case in cases if case["operation"] == "forecast_backtest"]
         if fixture_id == "air_passengers":
             # Every §10.3 model selectable through the backtest is pinned
             # on the real monthly fixture, in both origin modes, so a
@@ -1534,6 +1534,59 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close(
             crossing, expected["critical_2p5pct"], f"{context} critical_2p5pct"
         )
+    elif operation == "arch_lm":
+        # Engle's ARCH-LM via statsmodels het_arch (the reference the
+        # contract names); the case may carry an explicit residual series.
+        series = np.asarray(case["values"], dtype=float) if "values" in case else values
+        lags = case.get("lags", 0)
+        lm, lm_p, f_value, f_p = het_arch(
+            series,
+            nlags=None if lags == 0 else lags,
+            result_object=True,
+        )[:4]
+        expected = case["expected"]
+        assert expected["lags"] == (min(10, len(series) // 5) if lags == 0 else lags), (
+            context
+        )
+        assert_close(float(lm), expected["lm"], context)
+        assert_close(float(lm_p), expected["lmpval"], context)
+        assert_close(float(f_value), expected["fval"], context)
+        assert_close(float(f_p), expected["fpval"], context)
+    elif operation == "garch":
+        # Constant-mean GARCH(1,1) from arch on the recorded series
+        # (rescale=False keeps likelihood/criteria on the input scale).
+        series = np.asarray(case["values"], dtype=float) if "values" in case else values
+        fit = arch_model(
+            series, mean="Constant", vol="GARCH", p=1, q=1, rescale=False
+        ).fit(disp="off")
+        forecasts = fit.forecast(
+            horizon=case["horizon"], reindex=False
+        ).variance.values[0]
+        expected = case["expected"]
+        parameters = [float(value) for value in np.asarray(fit.params)]
+        for key, actual in [
+            ("mu", parameters[0]),
+            ("omega", parameters[1]),
+            ("alpha", parameters[2]),
+            ("beta", parameters[3]),
+            ("persistence", parameters[2] + parameters[3]),
+            ("loglikelihood", float(fit.loglikelihood)),
+            ("aic", float(fit.aic)),
+            ("bic", float(fit.bic)),
+        ]:
+            assert_close_tol(actual, expected[key], context, STATSMODELS_TOLERANCE)
+        assert_close_list_tol(
+            [float(value) ** 2 for value in np.asarray(fit.conditional_volatility)],
+            expected["conditional_variance"],
+            context,
+            STATSMODELS_TOLERANCE,
+        )
+        assert_close_list_tol(
+            [float(value) for value in forecasts],
+            expected["forecasts"],
+            context,
+            STATSMODELS_TOLERANCE,
+        )
     elif operation == "granger":
         # Both columns are recorded in the case (the candidate cause and
         # sometimes the target override the fixture series); recompute
@@ -1588,18 +1641,14 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                     for key in ("aic", "bic", "hqic", "fpe")
                 ]
             )
-            flat = np.concatenate(
-                [criteria.ravel(), criteria.argmin(axis=0) + 1]
-            )
+            flat = np.concatenate([criteria.ravel(), criteria.argmin(axis=0) + 1])
             assert_close_list_tol(flat, expected, context, STATSMODELS_TOLERANCE)
             # Selected orders are integers: exact.
             assert flat[-4:].tolist() == expected[-4:].tolist(), context
         elif operation == "var_forecast":
             order = case["order"]
             future = (
-                np.asarray(case["exog_future"], dtype=float).reshape(
-                    -1, n_exog
-                )
+                np.asarray(case["exog_future"], dtype=float).reshape(-1, n_exog)
                 if n_exog
                 else None
             )
@@ -2345,9 +2394,7 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 )
         actuals = []
         for origin in origins:
-            actuals.extend(
-                [float(values[origin]), float(values[origin + horizon - 1])]
-            )
+            actuals.extend([float(values[origin]), float(values[origin + horizon - 1])])
         pooled_errors = []
         for one_error, h_error in zip(one_step_errors, h_step_errors, strict=True):
             pooled_errors.extend([one_error, h_error])
@@ -3447,6 +3494,16 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
             ), f"{context}: ETS seasonal domain is satisfied"
         else:
             assert case["train_n"] < 10, f"{context}: ETS length is within domain"
+    elif case["operation"] == "arch_lm":
+        # Rust requires lags < n.
+        assert case["lags"] >= len(timestamps), f"{context}: lag is within domain"
+    elif case["operation"] == "garch":
+        if "values" in case:
+            assert len(set(case["values"])) == 1, (
+                f"{context}: overridden series is not constant"
+            )
+        else:
+            assert case["horizon"] == 0, f"{context}: horizon is within domain"
     elif case["operation"] == "forecast_uc":
         if case["model"] not in (
             "irregular",
@@ -3459,9 +3516,7 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
             pass  # AR order outside 0..=3
         else:
             # Fewer than ten observations (the structural minimum).
-            assert case["train_n"] < 10, (
-                f"{context}: UC length is within domain"
-            )
+            assert case["train_n"] < 10, f"{context}: UC length is within domain"
     elif case["operation"] == "forecast_ar_options":
         # A search over orders 1..=max_order needs max_order >= 1.
         assert case.get("criterion", "") in ("AIC", "BIC"), (
@@ -3689,6 +3744,32 @@ def test_phillips_perron_2p5_critical_value_brackets_short_series(n, regression)
         float(longer.critical_values["1%"]),
         float(longer.critical_values["5%"]),
     ) == pytest.approx(crossing, abs=1e-12)
+
+
+def test_garch_cases_live_on_the_volatility_fixtures():
+    # GARCH is only asserted on the two real series with stable per-case
+    # tolerances (see garch_cases in the generator); every other fixture
+    # still carries the ARCH-LM test.
+    for fixture_id in ("air_passengers", "sunspots"):
+        operations = {case["operation"] for case in load_fixture(fixture_id)["cases"]}
+        assert "garch" in operations, fixture_id
+    # arch's AirPassengers fit sits numerically on the IGARCH boundary
+    # (persistence 1.0000000000000002), so it is a documented boundary
+    # comparison against the enforced-stationary Rust fit, not an
+    # interior MLE.
+    air = next(
+        case
+        for case in load_fixture("air_passengers")["cases"]
+        if case["operation"] == "garch" and "expected" in case
+    )
+    assert air["expected"]["persistence"] >= 1.0
+    # The sunspots prefix is an interior MLE.
+    sunspots = next(
+        case
+        for case in load_fixture("sunspots")["cases"]
+        if case["operation"] == "garch" and "expected" in case
+    )
+    assert sunspots["expected"]["persistence"] < 1.0
 
 
 def test_adf_recomputation_emits_no_warnings():

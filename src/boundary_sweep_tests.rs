@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 78 exports.
+//! never-panic / finite-or-error contract across all 80 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -53,6 +53,7 @@ use crate::error::*;
 use crate::ets::*;
 use crate::features::*;
 use crate::forecast::*;
+use crate::garch::*;
 use crate::limits::*;
 use crate::missing::*;
 use crate::multiseries::*;
@@ -73,7 +74,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 75] = [
+const FALLIBLE_EXPORTS: [&str; 77] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -149,6 +150,8 @@ const FALLIBLE_EXPORTS: [&str; 75] = [
     "var_select_order_series",
     "var_forecast_series",
     "var_irf_fevd_series",
+    "arch_lm_test_series",
+    "garch_volatility_series",
 ];
 
 /// `i64` scalar parameters (windows, bounds, thresholds, steps) at
@@ -706,6 +709,16 @@ trait SweepApi {
         regression: &str,
         lags_mode: &str,
         lags: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn arch_lm_test_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        lags: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn garch_volatility_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
     ) -> Result<Vec<f64>, String>;
     fn granger_causality_series(
         timestamps_ms: &[i64],
@@ -1445,6 +1458,44 @@ impl SweepApi for NativeSweep {
             result.critical_values[2],
             result.critical_values[3],
         ])
+    }
+
+    fn arch_lm_test_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        lags: u32,
+    ) -> Result<Vec<f64>, String> {
+        let result = compute_arch_lm(timestamps_ms, values, lags)
+            .map_err(|error| error.boundary_message())?;
+        Ok(vec![
+            result.statistic,
+            result.p_value,
+            result.f_statistic,
+            result.f_p_value,
+            result.lags as f64,
+        ])
+    }
+
+    fn garch_volatility_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        let result = compute_garch_volatility(timestamps_ms, values, horizon)
+            .map_err(|error| error.boundary_message())?;
+        let mut output = vec![
+            result.mu,
+            result.omega,
+            result.alpha,
+            result.beta,
+            result.persistence,
+            result.log_likelihood,
+            result.aic,
+            result.bic,
+        ];
+        output.extend(result.conditional_variance);
+        output.extend(result.forecasts);
+        Ok(output)
     }
 
     fn granger_causality_series(
@@ -2594,6 +2645,22 @@ impl SweepApi for ExportedSweep {
     ) -> Result<Vec<f64>, String> {
         super::phillips_perron_series(timestamps_ms, values, regression, lags_mode, lags)
             .map_err(js_error_to_string)
+    }
+
+    fn arch_lm_test_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        lags: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::arch_lm_test_series(timestamps_ms, values, lags).map_err(js_error_to_string)
+    }
+
+    fn garch_volatility_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::garch_volatility_series(timestamps_ms, values, horizon).map_err(js_error_to_string)
     }
 
     fn granger_causality_series(
@@ -4710,6 +4777,89 @@ fn sweep_phillips_perron<A: SweepApi>(
         let mode = pick_str(rng, &["", "auto", "legacy", "explicit", "fixed"]);
         let lags = pick_u32(rng, &[0, 1, 3, u32::MAX]);
         check(&case, regression, mode, lags, coverage);
+    }
+}
+
+fn sweep_arch_lm<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "arch_lm_test_series";
+    let check = |case: &SeriesCase, lags: u32, coverage: &mut Coverage| {
+        let context = format!("{export} case={} lags={lags}", case.label);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::arch_lm_test_series(&case.timestamps, &case.values, lags),
+            Some(5),
+        );
+        if let Some(values) = output {
+            for (index, label) in [(1, "LM"), (3, "F")] {
+                let p_value = values.get(index).copied().unwrap_or(f64::NAN);
+                assert!(
+                    (0.0..=1.0).contains(&p_value),
+                    "{context}: {label} p-value must lie in [0, 1], got {p_value}"
+                );
+            }
+        }
+    };
+    for case in pool {
+        for &lags in &[0_u32, 1, 3, u32::MAX] {
+            check(case, lags, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let lags = pick_u32(rng, &[0, 1, 2, 5, u32::MAX]);
+        check(&case, lags, coverage);
+    }
+}
+
+fn sweep_garch<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "garch_volatility_series";
+    let check = |case: &SeriesCase, horizon: u32, coverage: &mut Coverage| {
+        let context = format!("{export} case={} horizon={horizon}", case.label);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::garch_volatility_series(&case.timestamps, &case.values, horizon),
+            None,
+        );
+        if let Some(values) = output {
+            assert!(values.len() >= 8, "{context}: flat layout header");
+            let persistence = values[4];
+            assert!(
+                (0.0..1.0).contains(&persistence),
+                "{context}: persistence must lie in [0, 1), got {persistence}"
+            );
+            for (index, &variance) in values[8..].iter().enumerate() {
+                assert!(
+                    variance.is_finite() && variance > 0.0,
+                    "{context}: variance[{index}] must be positive, got {variance}"
+                );
+            }
+            let expected = 8 + usize::try_from(horizon).unwrap_or(usize::MAX) + case.values.len();
+            if horizon <= 100 {
+                assert_eq!(values.len(), expected, "{context}: flat layout length");
+            }
+        }
+    };
+    for case in pool {
+        for &horizon in &[0_u32, 1, 5, u32::MAX] {
+            check(case, horizon, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let horizon = pick_u32(rng, &[0, 1, 2, 5, 100, u32::MAX]);
+        check(&case, horizon, coverage);
     }
 }
 
@@ -8501,6 +8651,8 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_augmented_dickey_fuller::<A>(&mut rng, &pool, &mut coverage);
     sweep_kpss_test::<A>(&mut rng, &pool, &mut coverage);
     sweep_phillips_perron::<A>(&mut rng, &pool, &mut coverage);
+    sweep_arch_lm::<A>(&mut rng, &pool, &mut coverage);
+    sweep_garch::<A>(&mut rng, &pool, &mut coverage);
     sweep_granger::<A>(&mut rng, &pool, &mut coverage);
     sweep_seasonal_decompose::<A>(&mut rng, &pool, &mut coverage);
     sweep_stl::<A>(&mut rng, &pool, &mut coverage);

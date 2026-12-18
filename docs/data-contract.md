@@ -31,7 +31,9 @@ and residual diagnostics; §10.13), and the rolling-origin forecast
 backtest (expanding/sliding refits with per-fold and aggregate
 errors; §10.14), and the multivariate VAR(p) exports (equation-wise
 OLS with exog, AIC/BIC/HQIC/FPE order selection, multi-step forecasts,
-orthogonalised IRFs and FEVDs; §10.15) —
+orthogonalised IRFs and FEVDs; §10.15), and the
+conditional-heteroskedasticity exports (Engle ARCH-LM and
+constant-mean GARCH(1,1) fitting/forecasting; §10.17) —
 implements exactly the rules below, on the same validation instead of inventing its own. The
 rules are implemented in the `src/*.rs` modules behind `src/lib.rs`
 (canonical validation in `src/validation.rs`:
@@ -110,7 +112,8 @@ first stage in this order determines the error:
    count-based rolling kind string and window/min_periods counts,
    EWMA mode string and parameter (§10.7),
    ISO text shape and zone-era/DST wall-time resolution (§10.4),
-   lag/period counts, ADF regression string, ADF autolag string and
+   lag/period counts (including ARCH-LM's squared-lag domain and
+   GARCH's forecast horizon, §10.17), ADF regression string, ADF autolag string and
    exog shape/finiteness, KPSS regression and lags-mode strings,
    seasonal model string, seasonal `extrapolate_trend` string and
    zone string (§10.9),
@@ -135,8 +138,9 @@ first stage in this order determines the error:
    the §9 work budgets (`TooMuchWork`: FFT input size,
    rolling window samples (trailing-time and emitted count windows),
    EWMA std pair visits, autocorrelation pair visits, PACF
-   Levinson visits, seasonal filter visits, ADF/AR QR work,
-   mutual-information pair visits, smoother-fit objective visits,
+   Levinson visits, seasonal filter visits, ADF/AR/ARCH-LM QR work,
+   GARCH fit sample visits, mutual-information pair visits,
+   smoother-fit objective visits,
    period-search pipeline/fit visits plus winner-forecast horizon
    visits, ARIMA-family CSS fit visits),
    each derived from already-validated shape/window counts before
@@ -420,6 +424,8 @@ the budget still caps the path that replaces it:
 | `var_*_series` (§10.15) | fit Householder-QR work `n_series * nobs * params^2` (selection sums it over `p = 1..=maxlags` on the common window), MA/orthogonalisation `(sum_{h=1..periods} min(h, order) + 3*periods + 1) * n_series^3 + periods * n_series^2`, recursive prediction `steps * n_series * (1 + n_exog + order * n_series)` | QR and MA/prediction work each 40,000,000 (`MAX_QR_WORK` / `MAX_VAR_VISITS`); designs 1,000,000 entries (`MAX_DESIGN_ENTRIES`); forecast points 1,000,000 (`MAX_FORECAST_POINTS`); outputs 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) |
 | `ets_forecast_series` (§10.13) | `sum over candidates of starts * evaluations * n * 3` smoothing visits (level, trend, one ring-buffered seasonal slot) plus the winner's `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | 400,000,000 (`MAX_ETS_FIT_VISITS`) |
 | `unobserved_components_forecast_series` (§10.16) | `starts * evaluations_per_start * n * state_dim^3` dense Kalman covariance visits plus the winner's `2 * horizon * state_dim^3` forecast propagation | 400,000,000 (`MAX_UC_FIT_VISITS`); the core filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass |
+| `arch_lm_test_series` (§10.17) | auxiliary-regression QR work `rows * parameters^2` with `rows = n - lags`, `parameters = lags + 1` | 40,000,000 (`MAX_QR_WORK`), plus 1,000,000 design entries (`MAX_DESIGN_ENTRIES`) |
+| `garch_volatility_series` (§10.17) | `(starts * evaluations_per_start + 16 + 1) * n` likelihood sample visits (the optimiser, arch's 16-candidate starting grid and the returned variance path) plus `horizon` forecast steps | 40,000,000 (`MAX_GARCH_FIT_VISITS`); `starts = 5`, evaluations per start derived from the budget and clamped to `100..=2,000` (below 100 errors `TooMuchWork`) |
 | `kalman_filter` state-space core (§10.13) | `observations * state_dim^3` dense covariance work (`T P T'` products dominate a step), plus `observations * state_dim` stored state entries for each of the predicted/filtered mean buffers | 400,000,000 (`MAX_STATESPACE_VISITS`) and 4,000,000 (`MAX_STATESPACE_STATE_ENTRIES`) |
 | merge/alignment outputs (§10.5) | output entries `rows x series` | 1,000,000 (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
 
@@ -499,6 +505,8 @@ bench service (owner non-goal) and the audit is never a hook.
 | `forecast_backtest_series` | `(timestamps_ms, values, model, horizon, mode, initial_train, step, period, order) => Float64Array` | flat per-fold `[origin, one-step forecast/error, h-step forecast/error]` blocks then `mae, rmse, mape`; full test blocks `[origin, origin+horizon)` only, origins spaced by `step` from `n-horizon` back to the first origin with `initial_train` training samples (§10.14) |
 | `ets_forecast_series` | `(timestamps_ms, values, period, horizon, criterion, alpha) => Float64Array` | flat `[forecasts (horizon), lower (horizon), upper (horizon), selected_code, aic, bic]`; `selected_code = error*6 + trend*3 + seasonal`; intervals at level `1 - alpha` (`alpha = 0` = `0.05`) (§10.13) |
 | `unobserved_components_forecast_series` | `(timestamps_ms, values, model, seasonal_period, cycle, ar_order, horizon, alpha) => Float64Array` | flat `[forecasts (horizon), lower (horizon), upper (horizon), log_likelihood, aic, bic, parameters...]` over the documented structural model menu; intervals at level `1 - alpha` (`alpha = 0` = `0.05`) (§10.16) |
+| `arch_lm_test_series` | `(timestamps_ms, values, lags) => Float64Array` | `[lm_statistic, lm_p_value, f_statistic, f_p_value, lags]`; `lags = 0` selects statsmodels' default `min(10, n // 5)` (§10.17) |
+| `garch_volatility_series` | `(timestamps_ms, values, horizon) => Float64Array` | `[mu, omega, alpha, beta, persistence, log_likelihood, aic, bic, sigma2 (n), variance_forecasts (horizon)]` over the constant-mean GARCH(1,1) (§10.17) |
 | `arima_forecast_series` | `(timestamps_ms, values, p, d, q, big_p, big_d, big_q, seasonal_period, horizon, criterion, max_order, exog, future_exog, n_exog, alpha) => Float64Array` | flat `[forecasts (horizon), lower?, upper?, mae, rmse, mape, aic, bic, p, q, P, Q]` (§10.13) |
 | `ar_exog_forecast_series` | `(timestamps_ms, values, order, horizon, exog, n_exog, future_exog, alpha) => Float64Array` | flat `[forecasts (horizon), lower?, upper?, mae, rmse, mape]` (§10.13) |
 | `ar_direct_forecast_series` | `(timestamps_ms, values, order, horizon, exog, n_exog, future_exog, alpha) => Float64Array` | flat `[forecasts (horizon), lower?, upper?, mae, rmse, mape]`; direct (non-recursive) strategy (§10.13) |
@@ -3371,6 +3379,98 @@ Measured per-category maxima: half-widths 1.491e-3, point forecasts
 3.918e-5, log-likelihood/AIC/BIC 4.511e-5 relative; the criteria are
 asserted at 1e-3 per case by the golden harness.
 
+### 10.17 Conditional heteroskedasticity: ARCH-LM and GARCH(1,1)
+
+Two volatility exports join the analytics surface. Lags count
+observations (§10.1); the validated timestamp axis still establishes
+order/uniqueness/finiteness and no cadence is inferred. Validation
+order is the §3 canonical order followed by each export's scalar
+domains, then shape/budget, then computation, as listed per export.
+
+- **ARCH-LM** (`arch_lm_test_series(ts, values, lags)`, flat
+  `[lm_statistic, lm_p_value, f_statistic, f_p_value, lags]`;
+  statsmodels `het_arch`, i.e. `acorr_lm(resid**2, nlags)`): the null is
+  no ARCH effects.
+  - `lags = 0` is statsmodels' default `min(10, n // 5)`; an explicit
+    `lags` must be below `n` (`LagTooLarge` otherwise).
+  - The auxiliary regression is the squared series on a constant and
+    its first `lags` squared lags over the `rows = n - lags` complete
+    rows (statsmodels `lagmat(..., trim="both")`): row `t` regresses
+    `r_t^2` on `[1, r_{t-1}^2, ..., r_{t-lags}^2]`.
+  - `LM = rows * R^2` with `R^2` the ordinary centred coefficient of
+    determination, and `p = chi2.sf(LM, lags)`; the auxiliary
+    `F = (R^2/lags) / ((1-R^2)/(rows-lags-1))` and its p-value use the
+    `F(lags, rows-lags-1)` survival function.
+  - Errors instead of statsmodels' NaN: fewer than five observations
+    when `lags = 0` (the default would resolve to zero lags, leaving a
+    0/0 F), `rows <= lags + 1` (`InsufficientObservations`), a constant
+    series or constant squared series (`ZeroVariance`), a collinear
+    design (`SingularDesign`), a non-finite statistic
+    (`NonFiniteResult`), and over-budget QR work or design entries.
+  - Work: see §9 (`MAX_QR_WORK`, `MAX_DESIGN_ENTRIES`).
+- **GARCH(1,1)** (`garch_volatility_series(ts, values, horizon)`, flat
+  `[mu, omega, alpha, beta, persistence, log_likelihood, aic, bic,
+  sigma2 (n), variance_forecasts (horizon)]`; arch
+  `arch_model(y, mean="Constant", vol="GARCH", p=1, q=1)`):
+  - Model `y_t = mu + eps_t`, `eps_t = sqrt(sigma2_t) z_t`,
+    `sigma2_t = omega + alpha eps_{t-1}^2 + beta sigma2_{t-1}` with
+    Gaussian innovations. The likelihood is arch's Gaussian
+    quasi-MLE `-0.5 sum(log(2 pi) + log(sigma2_t) + eps_t^2/sigma2_t)`,
+    initialised by arch's EWMA backcast (`0.94^j` weights, normalised,
+    over the first `min(75, n)` squared residuals around the sample
+    mean).
+  - Constraints: `omega > 0`, `alpha >= 0`, `beta >= 0` and
+    `alpha + beta < 1` (strict stationarity). They are *enforced by
+    construction* in the optimiser coordinates (omega searched in log
+    space, `beta = (1 - alpha) * fraction` with `alpha` and the
+    fraction in `(0, 1)`), matching arch's inequality constraints
+    (`omega > 0`, `alpha, beta >= 0`, `sum < 1`); `persistence =
+    alpha + beta` is returned so a caller can see how close to the
+    boundary the fit is. `horizon >= 1` and at most
+    `MAX_FORECAST_POINTS` (`InvalidHorizon` / `TooManyForecasts`).
+  - Fit: deterministic multi-start Nelder-Mead through the existing
+    bounded optimiser (§9), `starts = 5` (arch's starting-value grid
+    winner plus four fixed interior points), evaluation count derived
+    from `MAX_GARCH_FIT_VISITS` after charging the 16 starting-grid
+    evaluations and the final variance path, and clamped to
+    `100..=2,000` per start.
+  - Criteria use the four fitted parameters (`mu`, `omega`, `alpha`,
+    `beta`): `AIC = -2 l + 8`, `BIC = -2 l + 4 log n` (arch's
+    convention). Forecasts are `E[sigma2_{T+h}]`: the one-step
+    recursion from the last innovation/variance, then
+    `omega + persistence * previous`; a forecast that overflows is
+    `NonFiniteResult`, never `NonPositiveVariance`.
+  - Errors instead of NaN: fewer than ten observations
+    (`InsufficientSamples`), a constant series or zero squared-residual
+    scale (`ZeroVariance`), a non-positive recursion variance
+    (`NonPositiveVariance`), an overflowing variance or likelihood
+    (`NonFiniteResult`), and a fit that cannot run or finds no finite
+    stationary likelihood (`GarchNonConvergence`, including a residual
+    scale whose optimiser bounds underflow/overflow); every returned
+    value is finite.
+- **Parity.** ARCH-LM is compared against statsmodels `het_arch` at the
+  global 1e-8 native / 1e-6 WASM golden tolerance on the bundled
+  fixtures (including AR(1) residuals of a bundled series). GARCH is
+  compared against arch `9.0.0` with `rescale=False` at documented
+  per-case relative tolerances: 2% for `mu`/`omega`/`alpha`/`beta`,
+  persistence, log-likelihood and AIC/BIC, and 5% for the
+  conditional-variance path and forecasts. The golden fixtures live on
+  the AirPassengers and Sunspots first differences (the Sunspots case a
+  100-observation prefix: over the full differenced series the
+  likelihood supremum is on the IGARCH boundary where arch's SLSQP
+  returns an interior local optimum, so that series is not a stable
+  parity target). The AirPassengers arch fit itself records persistence
+  `1.0000000000000002`, i.e. it sits numerically on the IGARCH boundary;
+  since this contract enforces `alpha + beta < 1`, its fit approaches the
+  same boundary from below and the case is a documented boundary
+  comparison at the stated tolerances, not an interior-MLE claim. The
+  generated parity report records the measured
+  maximum over all ARCH-LM comparisons as 2.540862e-13 relative
+  (2.939487e-9 absolute) and over all GARCH comparisons as 3.996483e-4
+  relative (1.592810e-1 absolute); the largest GARCH deviations are the
+  early conditional-variance path values, whose absolute scale is small
+  while parameters and forecasts agree far more tightly.
+
 ## 11. Research note: deviations from pandas / statsmodels
 
 Checked against the pinned verification environment (pandas 3.1.2,
@@ -3406,6 +3506,7 @@ contract cannot drift per call site.
 | ADF exog / MacKinnon handling | Optional flat `exog` (`n x n_exog`, row `t` on regression row `t`) appended after the deterministic regressors; MacKinnon p-values/critical values are the regression-only surfaces at the final sample size, unadjusted for exog/autolag (nominal with exog). | statsmodels 0.15 `adfuller` has no `exog` parameter (verified); where it exists in other libraries it is typically aligned to the regression sample, which shifts with the lag. | Exog is a documented extension beyond the pinned reference (§10.9), verified against an independent NumPy recomputation of the stated design; applying the no-exog MacKinnon surfaces unchanged mirrors statsmodels' own post-autolag handling and is labelled nominal rather than silently exact. |
 | KPSS p-values / degenerate inputs | Table-1 interpolation clamped to `[0.01, 0.10]` returns the boundary value as a finite output; constant/exactly-affine series and zero long-run-variance estimates error. | statsmodels `kpss` returns the same clamped boundary values but warns (`InterpolationWarning`), and returns NaN statistics for constant inputs. | The boundary clamp is statsmodels' value without its warning side-channel (a JS caller cannot branch on a Python warning); NaN statistics become catchable errors per §9. |
 | Phillips-Perron test | `phillips_perron_series` against pinned `arch` `PhillipsPerron`'s default Z-tau: constant/exactly-affine/degenerate inputs error (arch raises `InfeasibleTestException` or reports NaN), the Newey-West lag follows this contract's auto/legacy/explicit modes (arch defaults to Schwert), and only `trend` `"c"`/`"ct"` and Z-tau are exposed. | statsmodels 0.15 has no Phillips-Perron test (verified); `arch.unitroot.PhillipsPerron` implements Z-tau and Z-alpha for `"n"`/`"c"`/`"ct"`. | PP is verified against arch at the global tolerances; the unexposed variants are a deliberately smaller surface, not an unverified one. |
+| Conditional heteroskedasticity (§10.17) | `arch_lm_test_series` reproduces statsmodels `het_arch` exactly (same default lag, auxiliary squared-lag regression, LM/F statistics) and errors instead of returning NaN; `garch_volatility_series` fits arch's constant-mean GARCH(1,1) Gaussian QMLE with `alpha + beta < 1` enforced by construction, arch's EWMA backcast, deterministic multi-start Nelder-Mead, and arch's four-parameter AIC/BIC. | statsmodels `het_arch` returns NaN F statistics on degenerate designs; arch's default `rescale=True` reports the likelihood/criteria of the rescaled series (this contract always works on the input scale), its SLSQP can stop at an interior local optimum when the supremum is on the IGARCH boundary, and degenerate data yields NaN or an exception. | Parity is verified at the stated tolerances (ARCH-LM at the global golden tolerance; GARCH parameters/likelihood 2%, variance path and forecasts 5%), with boundary optima documented rather than asserted, and every degenerate input mapped to a stable error. |
 | ADF singular/perfect fits | `SingularDesign` / `ZeroResidualVariance` errors (rank cut-off relative to each column's scale). | statsmodels OLS falls back to a pseudo-inverse (`pinv`) and reports a statistic for singular/perfect-fit designs. | A pseudo-inverse t-statistic for an unidentifiable regression is not a meaningful number to hand a JS caller; an error is. |
 | Seasonal decomposition edges | Without extrapolation, trend/resid omit the undefined edge indices (centred: `filter_len/2` start; one-sided §10.9: `filter_len-1` start); every output finite. With `extrapolate_trend`, edges are filled by statsmodels' least-squares lines (full-length trend/resid). | statsmodels `seasonal_decompose` reports NaN trend/resid at undefined edges (verified) and fills them only under `extrapolate_trend`. | Omitting undefined indices (with the documented start offset) preserves every defined statsmodels value exactly and invents none; filling is available only as the explicit §10.9 option, replicating statsmodels' segment fits (including its back-segment range). |
 | Seasonal period/counting | `period` counts observations; at least two complete cycles required. `period=0` infers the period from the §10.4 frequency in the caller's `zone` (statsmodels `freq_to_period` table); an inferred yearly period of 1 fails the shared `period >= 2` domain. Centred two-sided filtering remains the default, one-sided an explicit §10.9 option. | statsmodels likewise counts observations and requires two cycles (matching), infers `period` from an index frequency when omitted, offers one-sided filters/`extrapolate_trend`, and decomposes trivially at period 1. | Inference stays opt-in via the documented sentinel + zone (never a silent reinterpretation of an explicit period), complete-pattern-only as in §10.4; period 1 has no seasonal content, so the existing domain error stands instead of a new degenerate path. |

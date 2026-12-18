@@ -98,6 +98,16 @@ export interface TimeSeriesWasm {
     lagsMode: string,
     lags: number,
   ): Float64Array;
+  arch_lm_test_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    lags: number,
+  ): Float64Array;
+  garch_volatility_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    horizon: number,
+  ): Float64Array;
   granger_causality_series(
     timestampsMs: Timestamps,
     y: Values,

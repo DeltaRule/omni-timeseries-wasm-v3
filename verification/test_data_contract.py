@@ -156,6 +156,11 @@ def test_implementation_enforces_the_contract():
         "fn gamma_q(",
         "MAX_ARIMA_FIT_VISITS",
         "fn compute_ets_forecast(",
+        "fn compute_arch_lm(",
+        "fn compute_garch_volatility(",
+        "MAX_GARCH_FIT_VISITS",
+        "GarchNonConvergence",
+        "NonPositiveVariance",
         "fn kalman_filter(",
         "fn optimise_bounded<F>(",
         "MAX_ETS_FIT_VISITS",
@@ -438,6 +443,17 @@ def test_rust_tests_cover_the_named_edge_cases():
         "arima_family_errors_carry_stable_codes_in_wasm",
         "expanded_features_exports_end_to_end_in_wasm",
         "spectral_expanded_exports_end_to_end_in_wasm",
+        "arch_lm_matches_statsmodels_on_a_literal_series",
+        "arch_lm_and_garch_wrappers_ok_paths_run_natively",
+        "arch_lm_rejects_oversized_design",
+        "backcast_rejects_overflowing_residual_squares",
+        "objective_and_path_guards_are_finite_or_error",
+        "garch_rejects_underflowed_variance_scale",
+        "path_reports_non_positive_variance",
+        "garch_matches_arch_on_a_short_series",
+        "garch_error_codes_are_stable",
+        "garch_fit_work_budget_rejects_a_long_series",
+        "arch_and_garch_reject_degenerate_inputs",
         "scale_timing_report",
     ]:
         assert test_name in LIB_RS, f"edge-case test missing: {test_name}"
@@ -511,6 +527,8 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "welch_psd_series",
         "spectrogram_series",
         "dominant_windowed_fft_series",
+        "arch_lm_test_series",
+        "garch_volatility_series",
         "duplicate timestamp",
         "empty bucket",
         "max_gap_ms",
@@ -796,3 +814,22 @@ def test_contract_defines_arima_family_rules():
         "direct multi-step",
     ]:
         assert phrase in text, f"contract missing §10.13 phrase: {phrase!r}"
+
+
+def test_contract_defines_volatility_rules():
+    text = contract()
+    for phrase in [
+        "Conditional heteroskedasticity: ARCH-LM and GARCH(1,1)",
+        "arch_lm_test_series",
+        "garch_volatility_series",
+        "het_arch",
+        "arch_model",
+        "alpha + beta < 1",
+        "MAX_GARCH_FIT_VISITS",
+        "NonPositiveVariance",
+        "GarchNonConvergence",
+        "2% for",
+        "5% for",
+        "rescale=False",
+    ]:
+        assert phrase in text, f"contract missing §10.17 phrase: {phrase!r}"

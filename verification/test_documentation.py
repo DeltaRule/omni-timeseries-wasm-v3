@@ -52,6 +52,8 @@ EXPECTED_EXPORTS = {
     "augmented_dickey_fuller_series",
     "kpss_test_series",
     "phillips_perron_series",
+    "arch_lm_test_series",
+    "garch_volatility_series",
     "granger_causality_series",
     "seasonal_decompose_series",
     "stl_decompose_series",
@@ -520,6 +522,12 @@ def test_parity_report_matches_fixtures_and_markdown():
             # both cases, so 1e-3 is the bound.
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 1e-3, f"{operation}: per-case bound"
+        elif operation == "garch":
+            # Constant-mean GARCH(1,1) against arch: 2% relative on
+            # parameters/likelihood/criteria and 5% on the
+            # conditional-variance path and forecasts (contract §10.17).
+            assert max_rel_error is not None, f"{operation}: missing max_rel_error"
+            assert max_rel_error <= 0.05, f"{operation}: per-case bound"
         elif operation == "forecast_backtest":
             # Only expected-relative comparisons are recorded: per-fold
             # forecasts at each model's documented tolerance (AR 1e-6,

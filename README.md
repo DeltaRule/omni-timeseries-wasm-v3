@@ -10,7 +10,8 @@ at the boundary. The placeholder exports prove the end-to-end pipeline
 ([`docs/data-contract.md`](docs/data-contract.md)) defines the validated
 axis, gap/duplicate policy, and rolling/resampling primitives, the
 analytics exports (descriptive statistics, rolling std, ACF/PACF, ADF
-(with autolag/exog options), KPSS, Phillips-Perron, Granger causality, seasonal
+(with autolag/exog options), KPSS, Phillips-Perron, ARCH-LM, GARCH(1,1)
+volatility, Granger causality, seasonal
 decomposition (with one-sided/extrapolation/period-inference options)) build on
 that contract, the feature exports
 (past-only lag features, rolling feature rows, differencing, dominant
@@ -160,7 +161,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-78-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-80-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -209,6 +210,8 @@ the `rlib`.
 | `augmented_dickey_fuller_series` | `fn(&[i64], &[f64], u32, &str, &str, &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, regression: string, autolag: string, exog: Float64Array \| number[], n_exog: number): Float64Array` — `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct, used_lag]` (defaults `""`/`[]`/`0` = explicit lag, no exog) |
 | `kpss_test_series` | `fn(&[i64], &[f64], &str, &str, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, regression: string, nlags_mode: string, nlags: number): Float64Array` — `[statistic, p_value, lags, critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]` |
 | `phillips_perron_series` | `fn(&[i64], &[f64], &str, &str, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, regression: string, lags_mode: string, lags: number): Float64Array` — `[statistic, p_value, lags, critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]` |
+| `arch_lm_test_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lags: number): Float64Array` — `[lm_statistic, lm_p_value, f_statistic, f_p_value, lags]` (`lags = 0` = statsmodels default `min(10, n // 5)`; §10.17) |
+| `garch_volatility_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[mu, omega, alpha, beta, persistence, log_likelihood, aic, bic, sigma2 (n), variance_forecasts (horizon)]` (§10.17) |
 | `granger_causality_series` | `fn(&[i64], &[f64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, y: Float64Array \| number[], x: Float64Array \| number[], max_lag: number): Float64Array` — lag-major `9 * max_lag`: per lag `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f, params_f_p]` (§10.9) |
 | `var_fit_series` | `fn(&[f64], u32, &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(endog: Float64Array \| number[], n_series: number, exog: Float64Array \| number[], n_exog: number, order: number): Float64Array` — flat row-major multi-column matrix; params `(1 + n_exog + n_series * order) x n_series`, residuals, `sigma_u`, then `aic, bic, hqic, fpe` (§10.15) |
 | `var_select_order_series` | `fn(&[f64], u32, &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(endog, n_series, exog, n_exog, maxlags: number): Float64Array` — `[aic, bic, hqic, fpe]` per order `1..=maxlags`, then the four selected orders (§10.15) |
@@ -329,7 +332,11 @@ Contract of the placeholder exports (the data-contract exports implement
   (`"c"`/`"ct"`, auto/legacy/explicit Newey-West lags) is the
   unit-root test with a long-run-variance correction, verified against
   arch `PhillipsPerron` (Z-tau; the 1/5/10% MacKinnon critical values
-  plus a 2.5% value from the p-value surface); `granger_causality_series`
+  plus a 2.5% value from the p-value surface); `arch_lm_test_series`
+  is Engle's ARCH-LM test on the squared series (statsmodels
+  `het_arch`), and `garch_volatility_series` fits a constant-mean
+  GARCH(1,1) by Gaussian QMLE and returns the conditional-variance
+  path and variance forecasts (contract §10.17); `granger_causality_series`
   takes a second equal-length candidate-cause column and returns the
   per-lag F, chi-square, likelihood-ratio and parameter-F statistics
   and p-values of statsmodels `grangercausalitytests` (a leading-
@@ -562,8 +569,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **679,096 bytes** (SHA-256
-`9330d74bcada60b4454c770de3e2a0fd02ea1d7e1a548cc432093549b3475050`; the
+`time_series_wasm_v3_bg.wasm` is **707,141 bytes** (SHA-256
+`d6c80c107b0951e6bdc447c84a691fd260ffb0d5ba340bbaf7a0595f41e0ef1f`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -603,10 +610,13 @@ the §10.13 ARIMA-family code (`src/arima.rs`: CSS ARIMA/SARIMA
 with exog and AIC/BIC search, AR-with-exog, direct multi-step AR,
 psi-weight prediction intervals, and Ljung-Box residual
 diagnostics, plus the general incomplete-gamma in
-`src/special_functions.rs`), the state-space core
+`src/special_functions.rs`), the §10.17 volatility code
+(`src/garch.rs`: the ARCH-LM squared-lag auxiliary regression and the
+GARCH(1,1) Gaussian likelihood recursion over the shared bounded
+optimiser), the state-space core
 (`src/statespace.rs`: diffuse Kalman filter with steady-state
 handling for the multivariate follow-ons, plus the bounded
-multi-start optimiser ETS selection fits with) and ETS selection
+multi-start optimiser ETS selection and GARCH fit with) and ETS selection
 (`src/ets.rs`: the error/trend/seasonal grid, innovations
 likelihood, AIC/AICc/BIC and prediction intervals),
 its error messages, the stable `[CODE]` error-code prefixes
@@ -659,6 +669,8 @@ the export — split or downsample the series upstream and retry.
 | `augmented_dickey_fuller_series` / `ar_forecast_series` | Householder QR `O(rows * params^2)` (+ AR prediction `O((rows + horizon) * order)`; ADF autolag sums the QR product over search candidates plus the final fit) | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap |
 | `kpss_test_series` | `O(n * (covlags + lags))` autocovariance pair visits (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `phillips_perron_series` | `O(n * (n_init + lags))` autocovariance pair visits over the `n - 1` regression residuals (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_PP_PAIR_VISITS`) |
+| `arch_lm_test_series` (§10.17) | Householder QR `O(rows * parameters^2)` with `rows = n - lags`, `parameters = lags + 1` | work `<= 40,000,000` (`MAX_QR_WORK`) and design entries `<= 1,000,000` (`MAX_DESIGN_ENTRIES`) |
+| `garch_volatility_series` (§10.17) | `O((starts * evaluations + 16 + 1) * n)` likelihood sample visits (optimiser, starting grid and final path) plus `horizon` forecast steps | visits `<= 40,000,000` (`MAX_GARCH_FIT_VISITS`); `starts = 5`, evaluations per start `100..=2,000` (derived from the budget; below 100 errors) |
 | `granger_causality_series` (§10.9) | Householder QR `O(sum_L (n-L) * ((2L+1)^2 + (L+1)^2))` over the joint + restricted design of every lag | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap; checked before allocating |
 | `var_*_series` (§10.15) | Householder QR `O(n_series * nobs * params^2)` per fit (order selection sums over `p = 1..=maxlags`); MA/orthogonalisation `O((periods * order + periods) * n_series^3)`; recursive forecasts `O(steps * n_series * (1 + n_exog + order * n_series))` | QR work `<= 40,000,000` (`MAX_QR_WORK`), MA/prediction work `<= 40,000,000` (`MAX_VAR_VISITS`), designs `<= 1,000,000` entries, outputs `<= 1,000,000` entries; all checked before the heavy computation |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
@@ -814,7 +826,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **679,096 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **707,141 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -976,7 +988,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 78 exports — over 20,000 calls asserting `Ok` with
+all 80 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
