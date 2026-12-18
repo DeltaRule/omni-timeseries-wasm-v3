@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 72 exports.
+//! never-panic / finite-or-error contract across all 73 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -71,7 +71,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 69] = [
+const FALLIBLE_EXPORTS: [&str; 70] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -102,6 +102,7 @@ const FALLIBLE_EXPORTS: [&str; 69] = [
     "holt_winters_forecast_series",
     "ar_forecast_series",
     "theta_forecast_series",
+    "forecast_backtest_series",
     "ets_forecast_series",
     "seasonal_naive_forecast_options_series",
     "simple_exponential_smoothing_forecast_options_series",
@@ -903,6 +904,21 @@ trait SweepApi {
         horizon: u32,
         deseasonalize: bool,
     ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the boundary signature"
+    )]
+    fn forecast_backtest_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        model: &str,
+        horizon: u32,
+        mode: &str,
+        initial_train: u32,
+        step: u32,
+        period: u32,
+        order: u32,
+    ) -> Result<Vec<f64>, String>;
     fn ets_forecast_series(
         timestamps_ms: &[i64],
         values: &[f64],
@@ -1635,6 +1651,35 @@ impl SweepApi for NativeSweep {
         compute_theta_forecast(timestamps_ms, values, period, horizon, deseasonalize)
             .map(|result| result.into_flat())
             .map_err(|error| error.boundary_message())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn forecast_backtest_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        model: &str,
+        horizon: u32,
+        mode: &str,
+        initial_train: u32,
+        step: u32,
+        period: u32,
+        order: u32,
+    ) -> Result<Vec<f64>, String> {
+        compute_forecast_backtest(
+            timestamps_ms,
+            values,
+            model,
+            horizon,
+            mode,
+            initial_train,
+            step,
+            period,
+            order,
+        )
+        .map_err(|error| error.boundary_message())
     }
     fn ets_forecast_series(
         timestamps_ms: &[i64],
@@ -2753,6 +2798,35 @@ impl SweepApi for ExportedSweep {
     ) -> Result<Vec<f64>, String> {
         super::theta_forecast_series(timestamps_ms, values, period, horizon, deseasonalize)
             .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn forecast_backtest_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        model: &str,
+        horizon: u32,
+        mode: &str,
+        initial_train: u32,
+        step: u32,
+        period: u32,
+        order: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::forecast_backtest_series(
+            timestamps_ms,
+            values,
+            model,
+            horizon,
+            mode,
+            initial_train,
+            step,
+            period,
+            order,
+        )
+        .map_err(js_error_to_string)
     }
     fn ets_forecast_series(
         timestamps_ms: &[i64],
@@ -6145,6 +6219,146 @@ fn sweep_theta<A: SweepApi>(
     }
 }
 
+fn sweep_backtest<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "forecast_backtest_series";
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one check helper mirroring the nine-argument boundary signature"
+    )]
+    let check = |case: &SeriesCase,
+                 model: &str,
+                 horizon: u32,
+                 mode: &str,
+                 initial_train: u32,
+                 step: u32,
+                 period: u32,
+                 order: u32,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} model={model} mode={mode} horizon={horizon} \
+             initial_train={initial_train} step={step} period={period} order={order}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::forecast_backtest_series(
+                &case.timestamps,
+                &case.values,
+                model,
+                horizon,
+                mode,
+                initial_train,
+                step,
+                period,
+                order,
+            ),
+            None,
+        );
+        if let Some(values) = output {
+            assert!(
+                values.len() >= 5 + 3,
+                "{context}: at least one fold block plus aggregates"
+            );
+            assert_eq!(
+                (values.len() - 3) % 5,
+                0,
+                "{context}: flat layout is fold blocks followed by 3 aggregates"
+            );
+            let folds = (values.len() - 3) / 5;
+            let mut previous = -1.0_f64;
+            for fold in 0..folds {
+                let origin = values[fold * 5];
+                assert!(
+                    origin > previous,
+                    "{context}: fold origins must be strictly increasing"
+                );
+                previous = origin;
+                assert!(
+                    origin >= f64::from(initial_train)
+                        && origin + f64::from(horizon) <= case.values.len() as f64,
+                    "{context}: fold {fold} test block must fit inside the series"
+                );
+            }
+            for aggregate in &values[values.len() - 3..] {
+                assert!(
+                    aggregate.is_finite(),
+                    "{context}: aggregate {aggregate} is not finite"
+                );
+            }
+        }
+    };
+    let models = [
+        "ar",
+        "seasonal_naive",
+        "ses",
+        "holt",
+        "holt_winters_additive",
+        "holt_winters_multiplicative",
+        "theta",
+    ];
+    for case in pool {
+        check(case, "ar", 1, "expanding", 2, 1, 0, 1, coverage);
+        check(case, "seasonal_naive", 1, "sliding", 2, 2, 2, 1, coverage);
+        check(case, "holt", 2, "expanding", 3, 2, 0, 1, coverage);
+        check(case, "nope", 1, "expanding", 2, 1, 0, 1, coverage);
+        check(case, "ar", 1, "nope", 2, 1, 0, 1, coverage);
+        check(case, "ar", 0, "expanding", 2, 1, 0, 1, coverage);
+        check(case, "ar", 1, "expanding", 0, 1, 0, 1, coverage);
+        check(case, "ar", 1, "expanding", 2, 0, 0, 1, coverage);
+        check(case, "ar", 1, "expanding", u32::MAX, 1, 0, 1, coverage);
+    }
+    // A known-valid series pins successful multi-fold layouts (the pool
+    // may be dominated by degenerate series that always error).
+    let valid = series_case(
+        "backtest-valid",
+        timestamps_every(20, 1_000),
+        (1..=20).map(|v| 10.0 + f64_of_usize(v) * 0.5).collect(),
+    );
+    check(&valid, "ar", 2, "expanding", 8, 4, 0, 1, coverage);
+    check(
+        &valid,
+        "holt_winters_additive",
+        2,
+        "sliding",
+        8,
+        4,
+        4,
+        1,
+        coverage,
+    );
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let model = models[rng.below(models.len())];
+        let mode = if rng.below(2) == 0 {
+            "expanding"
+        } else {
+            "sliding"
+        };
+        let horizon = pick_u32(rng, &horizon_pool(case.values.len()));
+        let initial_train = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let step = pick_u32(rng, &[0, 1, 2, 3, u32::MAX]);
+        let period = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let order = pick_u32(rng, &u32_param_pool(case.values.len()));
+        check(
+            &case,
+            model,
+            horizon,
+            mode,
+            initial_train,
+            step,
+            period,
+            order,
+            coverage,
+        );
+    }
+}
+
 /// §10.12 forecast-options exports sweep: every option pool
 /// (criteria, transforms with the lambda sentinel values including
 /// NaN/infinity, scales, damping/detrend/deseasonalise flags,
@@ -7912,6 +8126,10 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_rolling_features_window_selected::<A>(&mut rng, &pool, &mut coverage);
     sweep_spectral::<A>(&mut rng, &pool, &mut coverage);
     sweep_dominant_windowed::<A>(&mut rng, &pool, &mut coverage);
+    // Appended last: a new sweep consumes the shared seeded RNG, so
+    // keeping it at the end leaves every earlier export's random cases
+    // (and their recorded coverage) unchanged when an export is added.
+    sweep_backtest::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

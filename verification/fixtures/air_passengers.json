@@ -17,7 +17,7 @@
     "licence": "Rdatasets redistribution of R datasets::AirPassengers (Rdatasets repository licence GPL-3; Rdatasets records the underlying R data as believed free to redistribute)",
     "retrieved_via": "statsmodels==0.15.0 datasets.get_rdataset('AirPassengers', 'datasets')",
     "n_observations": 144,
-    "generated_on": "2026-12-17",
+    "generated_on": "2026-12-18",
     "generated_by": "verification/generate_fixtures.py",
     "sha256_csv": "2065b059540aa317aa7199b315605542ca017e053f9d6336e84715153887df4d"
   },
@@ -28804,6 +28804,548 @@
       "interval_relative_tolerance": 0.15
     },
     {
+      "id": "forecast_backtest_ar_expanding",
+      "operation": "forecast_backtest",
+      "model": "ar",
+      "mode": "expanding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          353.2074974202455,
+          424.9133969334856
+        ],
+        "one_step_errors": [
+          6.792502579754512,
+          -7.913396933485615
+        ],
+        "h_step_forecasts": [
+          313.37262492758856,
+          365.34571898453646
+        ],
+        "h_step_errors": [
+          91.62737507241144,
+          66.65428101546354
+        ],
+        "mae": 43.246888900278776,
+        "rmse": 56.89272577112038,
+        "mape": 10.459444580700973,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 1e-06,
+      "metric_relative_tolerance": 1e-06
+    },
+    {
+      "id": "forecast_backtest_ar_sliding",
+      "operation": "forecast_backtest",
+      "model": "ar",
+      "mode": "sliding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          353.2074974202455,
+          423.97007805182096
+        ],
+        "one_step_errors": [
+          6.792502579754512,
+          -6.970078051820963
+        ],
+        "h_step_forecasts": [
+          313.37262492758856,
+          359.4369589308768
+        ],
+        "h_step_errors": [
+          91.62737507241144,
+          72.56304106912319
+        ],
+        "mae": 44.488249193277525,
+        "rmse": 58.642328720822626,
+        "mape": 10.744832823647858,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 1e-06,
+      "metric_relative_tolerance": 1e-06
+    },
+    {
+      "id": "forecast_backtest_seasonal_naive_expanding",
+      "operation": "forecast_backtest",
+      "model": "seasonal_naive",
+      "mode": "expanding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          340.0,
+          360.0
+        ],
+        "one_step_errors": [
+          20.0,
+          57.0
+        ],
+        "h_step_forecasts": [
+          337.0,
+          405.0
+        ],
+        "h_step_errors": [
+          68.0,
+          27.0
+        ],
+        "mae": 43.0,
+        "rmse": 47.43943507252168,
+        "mape": 10.56618594013678,
+        "actual_scale": 403.5
+      }
+    },
+    {
+      "id": "forecast_backtest_seasonal_naive_sliding",
+      "operation": "forecast_backtest",
+      "model": "seasonal_naive",
+      "mode": "sliding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          340.0,
+          360.0
+        ],
+        "one_step_errors": [
+          20.0,
+          57.0
+        ],
+        "h_step_forecasts": [
+          337.0,
+          405.0
+        ],
+        "h_step_errors": [
+          68.0,
+          27.0
+        ],
+        "mae": 43.0,
+        "rmse": 47.43943507252168,
+        "mape": 10.56618594013678,
+        "actual_scale": 403.5
+      }
+    },
+    {
+      "id": "forecast_backtest_theta_expanding",
+      "operation": "forecast_backtest",
+      "model": "theta",
+      "mode": "expanding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          341.6152171294301,
+          411.3251165304095
+        ],
+        "one_step_errors": [
+          18.384782870569893,
+          5.6748834695904975
+        ],
+        "h_step_forecasts": [
+          351.4237377815108,
+          418.96121125295593
+        ],
+        "h_step_errors": [
+          53.576262218489205,
+          13.038788747044066
+        ],
+        "mae": 22.668679326423415,
+        "rmse": 29.200301491961465,
+        "mape": 5.6786780783148,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.0001,
+      "metric_relative_tolerance": 0.0001
+    },
+    {
+      "id": "forecast_backtest_theta_sliding",
+      "operation": "forecast_backtest",
+      "model": "theta",
+      "mode": "sliding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          341.6152171294301,
+          413.57797135892554
+        ],
+        "one_step_errors": [
+          18.384782870569893,
+          3.422028641074462
+        ],
+        "h_step_forecasts": [
+          351.4237377815108,
+          419.44273886312436
+        ],
+        "h_step_errors": [
+          53.576262218489205,
+          12.557261136875638
+        ],
+        "mae": 21.9850837167523,
+        "rmse": 29.059470064775503,
+        "mape": 5.515748658051127,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.0001,
+      "metric_relative_tolerance": 0.0001
+    },
+    {
+      "id": "forecast_backtest_ses_expanding",
+      "operation": "forecast_backtest",
+      "model": "ses",
+      "mode": "expanding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          336.99999959766865,
+          404.99999935925007
+        ],
+        "one_step_errors": [
+          23.000000402331352,
+          12.000000640749931
+        ],
+        "h_step_forecasts": [
+          336.99999959766865,
+          404.99999935925007
+        ],
+        "h_step_errors": [
+          68.00000040233135,
+          27.00000064074993
+        ],
+        "mae": 32.50000052154064,
+        "rmse": 38.81365778692727,
+        "mape": 8.076677675121054,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_backtest_ses_sliding",
+      "operation": "forecast_backtest",
+      "model": "ses",
+      "mode": "sliding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          336.99999959766865,
+          404.99999935925007
+        ],
+        "one_step_errors": [
+          23.000000402331352,
+          12.000000640749931
+        ],
+        "h_step_forecasts": [
+          336.99999959766865,
+          404.99999935925007
+        ],
+        "h_step_errors": [
+          68.00000040233135,
+          27.00000064074993
+        ],
+        "mae": 32.50000052154064,
+        "rmse": 38.81365778692727,
+        "mape": 8.076677675121054,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_backtest_holt_expanding",
+      "operation": "forecast_backtest",
+      "model": "holt",
+      "mode": "expanding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          339.06060568898016,
+          407.0606054505616
+        ],
+        "one_step_errors": [
+          20.93939431101984,
+          9.939394549438418
+        ],
+        "h_step_forecasts": [
+          361.7272723556469,
+          429.7272721172283
+        ],
+        "h_step_errors": [
+          43.2727276443531,
+          2.272727882771676
+        ],
+        "mae": 19.106061096895758,
+        "rmse": 24.571040107885462,
+        "mape": 4.8526912000837905,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_backtest_holt_sliding",
+      "operation": "forecast_backtest",
+      "model": "holt",
+      "mode": "sliding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          339.06060568898016,
+          408.9999994188547
+        ],
+        "one_step_errors": [
+          20.93939431101984,
+          8.000000581145287
+        ],
+        "h_step_forecasts": [
+          361.7272723556469,
+          452.9999994188548
+        ],
+        "h_step_errors": [
+          43.2727276443531,
+          -20.999999418854827
+        ],
+        "mae": 23.303030488843262,
+        "rmse": 26.532937911136784,
+        "mape": 5.820174718303109,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_backtest_holt_winters_additive_expanding",
+      "operation": "forecast_backtest",
+      "model": "holt_winters_additive",
+      "mode": "expanding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          353.8652107510174,
+          416.77630215313144
+        ],
+        "one_step_errors": [
+          6.1347892489825995,
+          0.22369784686856065
+        ],
+        "h_step_forecasts": [
+          373.4099501960278,
+          433.16760873306504
+        ],
+        "h_step_errors": [
+          31.590049803972192,
+          -1.1676087330650375
+        ],
+        "mae": 9.779036408222098,
+        "rmse": 16.10108875687526,
+        "mape": 2.4570111972273656,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_backtest_holt_winters_additive_sliding",
+      "operation": "forecast_backtest",
+      "model": "holt_winters_additive",
+      "mode": "sliding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          353.8652107510174,
+          415.15980288815433
+        ],
+        "one_step_errors": [
+          6.1347892489825995,
+          1.8401971118456686
+        ],
+        "h_step_forecasts": [
+          373.4099501960278,
+          425.10434754550187
+        ],
+        "h_step_errors": [
+          31.590049803972192,
+          6.8956524544981335
+        ],
+        "mae": 11.615172154824648,
+        "rmse": 16.48107425147514,
+        "mape": 2.8854076348422337,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_backtest_holt_winters_multiplicative_expanding",
+      "operation": "forecast_backtest",
+      "model": "holt_winters_multiplicative",
+      "mode": "expanding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          349.5691070669365,
+          415.8814375440524
+        ],
+        "one_step_errors": [
+          10.43089293306349,
+          1.1185624559475968
+        ],
+        "h_step_forecasts": [
+          365.96384699781305,
+          427.66484602098825
+        ],
+        "h_step_errors": [
+          39.03615300218695,
+          4.33515397901175
+        ],
+        "mae": 13.730190592552447,
+        "rmse": 20.32651907349596,
+        "mape": 3.451943704660575,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_backtest_holt_winters_multiplicative_sliding",
+      "operation": "forecast_backtest",
+      "model": "holt_winters_multiplicative",
+      "mode": "sliding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          349.5691070669365,
+          413.1854075804565
+        ],
+        "one_step_errors": [
+          10.43089293306349,
+          3.8145924195434873
+        ],
+        "h_step_forecasts": [
+          365.96384699781305,
+          418.46309809566515
+        ],
+        "h_step_errors": [
+          39.03615300218695,
+          13.536901904334854
+        ],
+        "mae": 16.704635064782195,
+        "rmse": 21.39172501860244,
+        "mape": 4.146084756976107,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
       "id": "forecast_seasonal_naive_horizon_zero_error",
       "operation": "forecast_seasonal_naive",
       "train_n": 120,
@@ -29016,6 +29558,18 @@
       "max_lag": 4,
       "model_df": 4,
       "expect_error": "invalid model_df"
+    },
+    {
+      "id": "forecast_backtest_too_short_error",
+      "operation": "forecast_backtest",
+      "model": "ar",
+      "mode": "expanding",
+      "initial_train": 1000000,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expect_error": "insufficient samples"
     },
     {
       "id": "granger_y_fixture_x_other",

@@ -152,6 +152,9 @@ pub(crate) enum SeriesError {
     /// Seasonal-naive period was zero or left no fitted observation
     /// (period must be at least 1 and less than the observation count).
     InvalidForecastPeriod { period: u32, observations: usize },
+    /// Rolling-origin backtest origin stride was zero
+    /// (`forecast_backtest_series`).
+    InvalidFoldStep { step: usize },
     /// A training actual value in the metric window was zero, so MAPE
     /// (a mean of |error / actual| terms) is undefined at that index.
     ZeroActualValue { index: usize },
@@ -635,6 +638,11 @@ impl fmt::Display for SeriesError {
                  observations: period must be at least 1 and less than the \
                  observation count"
             ),
+            Self::InvalidFoldStep { step } => write!(
+                f,
+                "invalid fold step {step}: step must advance by at least one \
+                 origin"
+            ),
             Self::ZeroActualValue { index } => write!(
                 f,
                 "zero actual value at index {index}: MAPE is undefined for a \
@@ -1095,6 +1103,7 @@ impl SeriesError {
             Self::TooManyForecasts { .. } => "TOO_MANY_FORECASTS",
             Self::InvalidOrder { .. } => "INVALID_ORDER",
             Self::InvalidForecastPeriod { .. } => "INVALID_FORECAST_PERIOD",
+            Self::InvalidFoldStep { .. } => "INVALID_FOLD_STEP",
             Self::ZeroActualValue { .. } => "ZERO_ACTUAL_VALUE",
             Self::TooMuchWork { .. } => "TOO_MUCH_WORK",
             Self::IrregularFrequency { .. } => "IRREGULAR_FREQUENCY",

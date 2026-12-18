@@ -63,6 +63,7 @@ EXPECTED_EXPORTS = {
     "multi_series_feature_selection_series",
     "calendar_sine_series",
     "seasonal_naive_forecast_series",
+    "forecast_backtest_series",
     "simple_exponential_smoothing_forecast_series",
     "holt_forecast_series",
     "holt_winters_forecast_series",
@@ -506,6 +507,14 @@ def test_parity_report_matches_fixtures_and_markdown():
             # both cases, so 1e-3 is the bound.
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 1e-3, f"{operation}: per-case bound"
+        elif operation == "forecast_backtest":
+            # Only expected-relative comparisons are recorded: per-fold
+            # forecasts at each model's documented tolerance (AR 1e-6,
+            # seasonal-naive global, Theta 1e-4, smoothers 6%). The
+            # scale-relative MAE/RMSE and percentage-point MAPE are not
+            # recorded, so the strictest documented bound (6%) applies.
+            assert max_rel_error is not None, f"{operation}: missing max_rel_error"
+            assert max_rel_error <= 0.06, f"{operation}: per-case bound"
         elif operation not in FORECAST_OPERATIONS:
             # Global-rule operations: max relative error stays within
             # the 1e-8 native relative tolerance (scaled outputs such

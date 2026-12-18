@@ -27,7 +27,9 @@ and the Welch/spectrogram/windowed-dominant spectral exports
 damped trend, transforms, internal preprocessing; §10.12), and
 the ARIMA-family exports (ARIMA/SARIMA by conditional sum of
 squares with exog, prediction intervals, direct multi-step AR,
-and residual diagnostics; §10.13) —
+and residual diagnostics; §10.13), and the rolling-origin forecast
+backtest (expanding/sliding refits with per-fold and aggregate
+errors; §10.14) —
 implements exactly the rules below, on the same validation instead of inventing its own. The
 rules are implemented in the `src/*.rs` modules behind `src/lib.rs`
 (canonical validation in `src/validation.rs`:
@@ -412,6 +414,7 @@ the budget still caps the path that replaces it:
 | `ar_exog_forecast_series` (§10.13) | `observations * parameters^2 + (observations + horizon) * (order + n_exog)` | 40,000,000 (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` |
 | `ar_direct_forecast_series` (§10.13) | sum over steps `h` of `rows_h * parameters^2`, plus `horizon * (order + n_exog)` prediction visits | 40,000,000 (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` per step model |
 | `residual_diagnostics_series` (§10.13) | `n * max_lag` direct ACF pair visits | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`, shared) |
+| `forecast_backtest_series` (§10.14) | sum over folds of that fold's fit plus horizon-forecast worst case: smoother `starts * evaluations * train_n + horizon`; AR `observations * parameters^2 + (observations + horizon) * order`; Theta `3 * 500 * train_n` plus `(period + 1) * train_n` classical-filter visits plus `horizon`; seasonal-naive `train_n + horizon` (each fold generates its whole `horizon`-step forecast, one charged visit per step, as the §10.12 searches charge their winner's deferred forecasts) | 400,000,000 (`MAX_BACKTEST_VISITS`), checked after fold construction and before the first refit |
 | `ets_forecast_series` (§10.13) | `sum over candidates of starts * evaluations * n * 3` smoothing visits (level, trend, one ring-buffered seasonal slot) plus the winner's `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | 400,000,000 (`MAX_ETS_FIT_VISITS`) |
 | `kalman_filter` state-space core (§10.13) | `observations * state_dim^3` dense covariance work (`T P T'` products dominate a step), plus `observations * state_dim` stored state entries for each of the predicted/filtered mean buffers | 400,000,000 (`MAX_STATESPACE_VISITS`) and 4,000,000 (`MAX_STATESPACE_STATE_ENTRIES`) |
 | merge/alignment outputs (§10.5) | output entries `rows x series` | 1,000,000 (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
@@ -489,6 +492,7 @@ bench service (owner non-goal) and the audit is never a hook.
 | `holt_winters_forecast_series` | `(timestamps_ms, values, period, horizon, model) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 0` (§10.3) |
 | `ar_forecast_series` | `(timestamps_ms, values, order, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = order` (§10.3) |
 | `theta_forecast_series` | `(timestamps_ms, values, period, horizon, deseasonalize) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 1`; `period` consulted only when `deseasonalize` (§10.3) |
+| `forecast_backtest_series` | `(timestamps_ms, values, model, horizon, mode, initial_train, step, period, order) => Float64Array` | flat per-fold `[origin, one-step forecast/error, h-step forecast/error]` blocks then `mae, rmse, mape`; full test blocks `[origin, origin+horizon)` only, origins spaced by `step` from `n-horizon` back to the first origin with `initial_train` training samples (§10.14) |
 | `ets_forecast_series` | `(timestamps_ms, values, period, horizon, criterion, alpha) => Float64Array` | flat `[forecasts (horizon), lower (horizon), upper (horizon), selected_code, aic, bic]`; `selected_code = error*6 + trend*3 + seasonal`; intervals at level `1 - alpha` (`alpha = 0` = `0.05`) (§10.13) |
 | `arima_forecast_series` | `(timestamps_ms, values, p, d, q, big_p, big_d, big_q, seasonal_period, horizon, criterion, max_order, exog, future_exog, n_exog, alpha) => Float64Array` | flat `[forecasts (horizon), lower?, upper?, mae, rmse, mape, aic, bic, p, q, P, Q]` (§10.13) |
 | `ar_exog_forecast_series` | `(timestamps_ms, values, order, horizon, exog, n_exog, future_exog, alpha) => Float64Array` | flat `[forecasts (horizon), lower?, upper?, mae, rmse, mape]` (§10.13) |
@@ -3016,6 +3020,79 @@ interval half-widths; forecasts and criteria are far closer (the CO2
 `AAM` case has the largest criterion gap, 0.42%, because the Rust
 multi-start finds a better optimum than the reference's L-BFGS-B
 trajectory).
+
+### 10.14 Rolling-origin forecast backtest
+
+`forecast_backtest_series(timestamps, values, model, horizon, mode,
+initial_train, step, period, order)` refits an existing §10.3 forecast
+core at every origin of a deterministic fold grid and scores the
+held-out targets. It is evaluation, not a new model: each fold's fit
+receives only its training slice (strictly before the origin), so no
+fold can see post-origin data.
+
+*Fold construction.* `initial_train >= 1` is the minimum training
+length (and the sliding window length), `step >= 1` the origin spacing,
+`horizon >= 1` the test-block length. Every fold must carry a complete
+test block `[origin, origin + horizon)` inside the series, so the grid
+is anchored at the end: origins are `n - horizon - k*step` for
+`k = 0, 1, ...` while `origin >= initial_train`, returned ascending.
+A trailing origin without a complete block is simply not a fold -
+folds are never truncated and non-dividing steps are usable (`step = 1`
+with `horizon > 1` yields every full origin). A too-short series
+(`n < initial_train + horizon`) is `InsufficientSamples`
+(`INSUFFICIENT_SAMPLES`). Expanding mode trains on `[0, origin)`;
+sliding mode on `[origin - initial_train, origin)` (a fixed window).
+`step = 0` is `INVALID_FOLD_STEP`, `initial_train = 0` is
+`INSUFFICIENT_SAMPLES`, `horizon = 0` is `INVALID_HORIZON`. The fold
+arithmetic is evaluated in 64-bit integers, so a valid huge `step`
+(e.g. `u32::MAX`) is simply one fold and a huge `initial_train` is a
+too-short series on both 32-bit wasm and 64-bit native - never an
+overflow. With `step == horizon` this is exactly
+`sklearn.model_selection.TimeSeriesSplit(n_splits =
+(n - initial_train) / horizon, test_size = horizon, gap = 0)` (plus
+`max_train_size = initial_train` for sliding mode) for every tail,
+dividing or not: the splitter's first test start is
+`n - n_splits*horizon`, exactly where the backwards walk lands. The
+fixture origins are generated by that splitter and asserted exactly.
+
+*Models.* `model` (trimmed, case-sensitive) selects an existing core:
+`"seasonal_naive"` (§10.3, uses `period`), `"ses"`, `"holt"`,
+`"holt_winters_additive"` / `"holt_winters_multiplicative"` (use
+`period`), `"ar"` (uses `order`) and `"theta"` (uses `period` with
+classical deseasonalisation). `mode` is `"expanding"` or `"sliding"`.
+Each fold carries the same per-fit domain checks and work budgets as
+its standalone export.
+
+*Output.* Flat `[fold blocks..., mae, rmse, mape]`, one block per
+origin: `[origin, one_step_forecast, one_step_error, h_step_forecast,
+h_step_error]` with `error = actual - forecast` (the h-step target is
+`origin + horizon - 1`; with `horizon = 1` the two entries coincide).
+The aggregates pool all `2 * folds` scored pairs: `MAE = mean |e|`,
+`RMSE = sqrt(mean e²)`, `MAPE = 100 · mean |e / y|` (percent). A zero
+actual among the scored targets is `ZeroActualValue`
+(`ZERO_ACTUAL_VALUE`) naming its original series index - never an
+infinite MAPE - and every emitted value is finite-checked.
+
+*Work budget.* The sum over folds of each fold's fit plus horizon-
+forecast worst case is checked against `MAX_BACKTEST_VISITS`
+(400,000,000) before the first refit; see §9.
+
+*Verification.* Golden cases on AirPassengers (initial_train 120,
+horizon 12, step 12, period 12, AR order 3; expanding and sliding) for
+AR, seasonal-naive, Theta, SES, Holt and Holt-Winters
+additive/multiplicative, and on Mauna Loa CO2 (444, 12, 12, 12, AR 3)
+for AR. Every fold's reference refits the same statsmodels/OLS model on
+that fold's training slice; origins match `TimeSeriesSplit` exactly;
+per-fold forecasts compare at the model's documented tolerance (1e-6
+AR, global seasonal-naive, 1e-4 Theta, 6% forecasts / 15% metrics for
+the SES/Holt/Holt-Winters smoothers) and errors/aggregates on the
+forecast's scale. MAPE is a percentage, so with a documented forecast
+tolerance it is compared in percentage points at that tolerance (a
+small pooled MAPE is unstable when the reference's one-step and h-step
+errors partly cancel); without one it keeps the metric relative rule.
+The golden harness additionally perturbs every sample at/after each
+origin and asserts that fold's forecasts are bit-identical, pinning
+no-leakage.
 
 ## 11. Research note: deviations from pandas / statsmodels
 

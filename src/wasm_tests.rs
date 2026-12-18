@@ -1526,6 +1526,84 @@ fn theta_forecast_export_end_to_end_in_wasm() {
 }
 
 #[wasm_bindgen_test]
+fn forecast_backtest_export_end_to_end_in_wasm() {
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..24)
+        .map(|t| 20.0 + (t % 4) as f64 + 0.25 * t as f64)
+        .collect();
+    let flat = forecast_backtest_series(&timestamps, &values, "ar", 2, "expanding", 16, 4, 0, 1)
+        .unwrap_or_else(|err| panic!("backtest failed: {err:?}"));
+    // Two origins (18, 22) for the end-anchored grid, each a
+    // five-entry block, plus aggregates.
+    assert_eq!(flat.len(), 2 * 5 + 3);
+    assert!(flat.iter().all(|value| value.is_finite()));
+    assert_eq!([flat[0], flat[5]], [18.0, 22.0]);
+    let sliding = forecast_backtest_series(&timestamps, &values, "holt", 2, "sliding", 12, 6, 0, 1)
+        .unwrap_or_else(|err| panic!("sliding backtest failed: {err:?}"));
+    assert_eq!((sliding.len() - 3) % 5, 0);
+    let too_short =
+        forecast_backtest_series(&timestamps, &values, "ar", 2, "expanding", 30, 4, 0, 1)
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        too_short.starts_with("[INSUFFICIENT_SAMPLES] "),
+        "{too_short}"
+    );
+    let model = forecast_backtest_series(&timestamps, &values, "nope", 2, "expanding", 16, 4, 0, 1)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(model.starts_with("[UNKNOWN_OPTION] "), "{model}");
+    let mode = forecast_backtest_series(&timestamps, &values, "ar", 2, "grow", 16, 4, 0, 1)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(mode.starts_with("[UNKNOWN_OPTION] "), "{mode}");
+    // Fold arithmetic is 32-bit on wasm32 but must not overflow for a
+    // valid huge step: the last origin (n - horizon) is the only fold.
+    let huge_step = forecast_backtest_series(
+        &timestamps,
+        &values,
+        "ar",
+        2,
+        "expanding",
+        16,
+        u32::MAX,
+        0,
+        1,
+    )
+    .unwrap_or_else(|err| panic!("huge-step backtest failed: {err:?}"));
+    assert_eq!(huge_step.len(), 5 + 3);
+    assert_eq!(huge_step[0], 22.0);
+    // A huge initial_train is a too-short series, not an overflow.
+    let huge_train = forecast_backtest_series(
+        &timestamps,
+        &values,
+        "ar",
+        2,
+        "expanding",
+        u32::MAX,
+        1,
+        0,
+        1,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        huge_train.starts_with("[INSUFFICIENT_SAMPLES] "),
+        "{huge_train}"
+    );
+    let zero_step =
+        forecast_backtest_series(&timestamps, &values, "ar", 2, "expanding", 16, 0, 0, 1)
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(zero_step.starts_with("[INVALID_FOLD_STEP] "), "{zero_step}");
+}
+
+#[wasm_bindgen_test]
 fn ets_forecast_export_end_to_end_in_wasm() {
     let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (0..24)

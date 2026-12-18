@@ -86,6 +86,7 @@ from scipy.signal import get_window as scipy_get_window
 from scipy.signal import spectrogram as scipy_spectrogram
 from scipy.signal import welch as scipy_welch
 from sklearn.feature_selection import f_regression, mutual_info_regression
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
 from statsmodels.datasets.sunspots import data as sunspots_data
 from statsmodels.stats.diagnostic import acorr_ljungbox
@@ -2800,6 +2801,165 @@ def forecast_cases(
     return cases
 
 
+def forecast_backtest_cases(
+    values: np.ndarray,
+    *,
+    initial_train: int,
+    horizon: int,
+    step: int,
+    period: int,
+    ar_order: int,
+    models: tuple[str, ...] = (
+        "ar",
+        "seasonal_naive",
+        "theta",
+        "ses",
+        "holt",
+        "holt_winters_additive",
+        "holt_winters_multiplicative",
+    ),
+) -> list[dict]:
+    """Rolling-origin backtest cases (§10.14).
+
+    Fold origins come from scikit-learn ``TimeSeriesSplit`` in the
+    documented equivalent configuration (``step == horizon``; the grid
+    is end-anchored, so a non-dividing tail matches too), and each
+    reference is the same statsmodels or OLS fit the standalone
+    forecast cases use, refit on that fold's training slice only.
+    Recorded per fold: origin, one-step and h-step forecasts/errors;
+    recorded aggregates: pooled MAE/RMSE/MAPE.
+    """
+    n = len(values)
+    require(step == horizon, "backtest fixture needs step == horizon for TimeSeriesSplit")
+    n_splits = (n - initial_train) // horizon
+    require(n_splits >= 1, "backtest fixture needs at least one fold")
+
+    def reference_forecasts(model: str, train: np.ndarray) -> list[float]:
+        if model == "seasonal_naive":
+            return reference_seasonal_naive_forecast(train, period, horizon)["forecasts"]
+        if model == "ses":
+            return reference_statsmodels_smoother_forecast(
+                train, horizon, trend=None, seasonal=None, fitted_start=1
+            )["forecasts"]
+        if model == "holt":
+            return reference_statsmodels_smoother_forecast(
+                train, horizon, trend="add", seasonal=None, fitted_start=1
+            )["forecasts"]
+        if model in ("holt_winters_additive", "holt_winters_multiplicative"):
+            return reference_statsmodels_smoother_forecast(
+                train,
+                horizon,
+                trend="add",
+                seasonal=(
+                    "add" if model == "holt_winters_additive" else "mul"
+                ),
+                seasonal_periods=period,
+                fitted_start=0,
+            )["forecasts"]
+        if model == "ar":
+            return reference_ar_ols_forecast(train, ar_order, horizon)["forecasts"]
+        if model == "theta":
+            return reference_theta_forecast(
+                train, horizon, period=period, deseasonalize=True
+            )["forecasts"]
+        raise AssertionError(f"unsupported backtest model {model}")
+
+    tolerances_by_model = {
+        "ar": {"forecast_relative_tolerance": 1e-6, "metric_relative_tolerance": 1e-6},
+        "seasonal_naive": {},
+        "theta": {"forecast_relative_tolerance": 1e-4, "metric_relative_tolerance": 1e-4},
+        "ses": {
+            "forecast_relative_tolerance": 0.06,
+            "metric_relative_tolerance": 0.15,
+        },
+        "holt": {
+            "forecast_relative_tolerance": 0.06,
+            "metric_relative_tolerance": 0.15,
+        },
+        "holt_winters_additive": {
+            "forecast_relative_tolerance": 0.06,
+            "metric_relative_tolerance": 0.15,
+        },
+        "holt_winters_multiplicative": {
+            "forecast_relative_tolerance": 0.06,
+            "metric_relative_tolerance": 0.15,
+        },
+    }
+    cases = []
+    for model in models:
+        for mode in ("expanding", "sliding"):
+            splitter = TimeSeriesSplit(
+                n_splits=n_splits,
+                test_size=horizon,
+                max_train_size=initial_train if mode == "sliding" else None,
+            )
+            origins: list[int] = []
+            one_step_forecasts: list[float] = []
+            one_step_errors: list[float] = []
+            h_step_forecasts: list[float] = []
+            h_step_errors: list[float] = []
+            for train_index, test_index in splitter.split(values):
+                origin = int(test_index[0])
+                require(
+                    int(train_index[-1]) + 1 == origin,
+                    "backtest fold train end must be the origin",
+                )
+                if mode == "sliding":
+                    require(
+                        len(train_index) == initial_train,
+                        "sliding backtest fold must have initial_train samples",
+                    )
+                train = values[train_index]
+                forecasts = reference_forecasts(model, train)
+                origins.append(origin)
+                one_step_forecasts.append(float(forecasts[0]))
+                h_step_forecasts.append(float(forecasts[-1]))
+                one_step_errors.append(float(values[origin]) - float(forecasts[0]))
+                h_step_errors.append(
+                    float(values[origin + horizon - 1]) - float(forecasts[-1])
+                )
+            actuals: list[float] = []
+            for origin in origins:
+                actuals.extend(
+                    [float(values[origin]), float(values[origin + horizon - 1])]
+                )
+            pooled_errors: list[float] = []
+            for one_error, h_error in zip(
+                one_step_errors, h_step_errors, strict=True
+            ):
+                pooled_errors.extend([one_error, h_error])
+            errors = np.asarray(pooled_errors, dtype=float)
+            actual = np.asarray(actuals, dtype=float)
+            case = {
+                "id": f"forecast_backtest_{model}_{mode}",
+                "operation": "forecast_backtest",
+                "model": model,
+                "mode": mode,
+                "initial_train": int(initial_train),
+                "step": int(step),
+                "horizon": int(horizon),
+                "period": int(period),
+                "order": int(ar_order),
+                "expected": {
+                    "origins": origins,
+                    "one_step_forecasts": one_step_forecasts,
+                    "one_step_errors": one_step_errors,
+                    "h_step_forecasts": h_step_forecasts,
+                    "h_step_errors": h_step_errors,
+                    "mae": float(np.mean(np.abs(errors))),
+                    "rmse": float(np.sqrt(np.mean(errors * errors))),
+                    "mape": float(100.0 * np.mean(np.abs(errors / actual))),
+                    # MAE/RMSE are in value units and their relative
+                    # error is judged against the series scale (an
+                    # error can be tiny while the forecast is large).
+                    "actual_scale": float(np.mean(np.abs(actual))),
+                },
+            }
+            case.update(tolerances_by_model[model])
+            cases.append(case)
+    return cases
+
+
 def forecast_error_cases(train_n: int, period: int) -> list[dict]:
     """Forecast domain errors, on the same strict training slice."""
     return [
@@ -2890,6 +3050,18 @@ def forecast_error_cases(train_n: int, period: int) -> list[dict]:
             "max_lag": 4,
             "model_df": 4,
             "expect_error": "invalid model_df",
+        },
+        {
+            "id": "forecast_backtest_too_short_error",
+            "operation": "forecast_backtest",
+            "model": "ar",
+            "mode": "expanding",
+            "initial_train": 1_000_000,
+            "step": 12,
+            "horizon": 12,
+            "period": int(period),
+            "order": 3,
+            "expect_error": "insufficient samples",
         },
     ]
 
@@ -5169,6 +5341,14 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             ar_order=3,
             fixture_id="air_passengers",
         )
+        + forecast_backtest_cases(
+            values,
+            initial_train=120,
+            horizon=12,
+            step=12,
+            period=12,
+            ar_order=3,
+        )
         + forecast_error_cases(train_n=120, period=12)
         + granger_cases(values, loaded["mauna_loa_co2"][1]),
     }
@@ -5245,6 +5425,15 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             period=12,
             ar_order=3,
             fixture_id="mauna_loa_co2",
+        )
+        + forecast_backtest_cases(
+            values,
+            initial_train=444,
+            horizon=12,
+            step=12,
+            period=12,
+            ar_order=3,
+            models=("ar",),
         )
         + forecast_error_cases(train_n=444, period=12)
         + granger_cases(values, loaded["air_passengers"][1]),

@@ -471,6 +471,7 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "holt_winters_forecast_series",
         "ar_forecast_series",
         "theta_forecast_series",
+        "forecast_backtest_series",
         "seasonal_naive_forecast_options_series",
         "simple_exponential_smoothing_forecast_options_series",
         "holt_forecast_options_series",

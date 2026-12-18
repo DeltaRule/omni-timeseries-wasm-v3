@@ -5,7 +5,8 @@
 
 use crate::error::SeriesError;
 use crate::limits::{
-    MAX_DESIGN_ENTRIES, MAX_FORECAST_FIT_SAMPLE_VISITS, MAX_FORECAST_POINTS, MAX_QR_WORK,
+    MAX_BACKTEST_VISITS, MAX_DESIGN_ENTRIES, MAX_FORECAST_FIT_SAMPLE_VISITS, MAX_FORECAST_POINTS,
+    MAX_QR_WORK,
 };
 use crate::stats::{compute_seasonal_decomposition_charged, least_squares_qr};
 use crate::validation::{
@@ -1692,6 +1693,7 @@ fn fit_theta_forecast(
     period_usize: usize,
     horizon_usize: usize,
     deseasonalize: bool,
+    operation: &'static str,
 ) -> Result<ForecastResult, SeriesError> {
     let n = deseasonalized.len();
     // OLS slope of value on t = 0..n-1 (statsmodels' trend term).
@@ -1717,7 +1719,7 @@ fn fit_theta_forecast(
     // rejected earlier as an unidentifiable fit.
     let b0 = finite_checked(numerator / denominator)?;
 
-    checked_forecast_fit_work("theta_forecast_series", THETA_STARTS, THETA_EVALS, n)?;
+    checked_forecast_fit_work(operation, THETA_STARTS, THETA_EVALS, n)?;
     let objective = |parameters: &[f64]| ses_sse(deseasonalized, parameters[0]);
     let (parameters, _) = optimise_smoothing_parameters(THETA_STARTS, THETA_EVALS, objective)?;
     let alpha = parameters[0];
@@ -1814,8 +1816,43 @@ pub(crate) fn compute_theta_forecast(
 ) -> Result<ForecastResult, SeriesError> {
     validate_series(timestamps_ms, values)?;
     let horizon_usize = validate_forecast_horizon(horizon)?;
+    let (deseasonalized, seasonal, seasonal_model, period_usize) = theta_prepare_inputs(
+        timestamps_ms,
+        values,
+        period,
+        deseasonalize,
+        "theta_forecast_series",
+    )?;
+    with_training_metrics(
+        values,
+        theta_fit(
+            values,
+            &deseasonalized,
+            &seasonal,
+            seasonal_model,
+            period_usize,
+            horizon_usize,
+            deseasonalize,
+            "theta_forecast_series",
+        )?,
+    )
+}
+
+/// The Theta fit's inputs: the series it actually fits
+/// (deseasonalised when requested), the full-length classical seasonal
+/// component (empty when not deseasonalising), the decomposition model
+/// in use and the period as `usize`. `deseasonalize = false` ignores
+/// `period` entirely; `true` requires the classical-decomposition
+/// domain (`period >= 2`, at least two complete cycles).
+fn theta_prepare_inputs(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    deseasonalize: bool,
+    operation: &'static str,
+) -> Result<(Vec<f64>, Vec<f64>, SeasonalModel, usize), SeriesError> {
     let n = values.len();
-    let (deseasonalized, seasonal, seasonal_model, period_usize) = if deseasonalize {
+    if deseasonalize {
         // The classical decomposition treats `period = 0` as "infer the
         // period from the axis", but the Theta fit indexes the seasonal
         // phase by the period: the documented domain is an explicit
@@ -1844,7 +1881,7 @@ pub(crate) fn compute_theta_forecast(
             "additive"
         };
         let mut decomposition = compute_seasonal_decomposition_charged(
-            "theta_forecast_series",
+            operation,
             timestamps_ms,
             values,
             period,
@@ -1859,7 +1896,7 @@ pub(crate) fn compute_theta_forecast(
         {
             model = SeasonalModel::Additive;
             decomposition = compute_seasonal_decomposition_charged(
-                "theta_forecast_series",
+                operation,
                 timestamps_ms,
                 values,
                 period,
@@ -1881,7 +1918,7 @@ pub(crate) fn compute_theta_forecast(
                 }
             })
             .collect::<Result<_, _>>()?;
-        (adjusted, decomposition.seasonal, model, period_usize)
+        Ok((adjusted, decomposition.seasonal, model, period_usize))
     } else {
         if n < 2 {
             return Err(SeriesError::InsufficientSamples {
@@ -1889,11 +1926,28 @@ pub(crate) fn compute_theta_forecast(
                 actual: n,
             });
         }
-        (values.to_vec(), Vec::new(), SeasonalModel::Additive, 0)
-    };
-    // The SES smoothing parameter is unidentifiable on a constant
-    // series (every alpha fits exactly), so the fit is rejected rather
-    // than returning an arbitrary start-dependent parameter.
+        Ok((values.to_vec(), Vec::new(), SeasonalModel::Additive, 0))
+    }
+}
+
+/// The Theta fit on prepared inputs, with the constant-series guard:
+/// the SES smoothing parameter is unidentifiable when every alpha
+/// fits exactly, so a constant series is rejected (`ZeroVariance`)
+/// rather than returning an arbitrary start-dependent parameter.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per Theta core input plus the caller's operation label for work-budget attribution"
+)]
+fn theta_fit(
+    values: &[f64],
+    deseasonalized: &[f64],
+    seasonal: &[f64],
+    seasonal_model: SeasonalModel,
+    period_usize: usize,
+    horizon_usize: usize,
+    deseasonalize: bool,
+    operation: &'static str,
+) -> Result<ForecastResult, SeriesError> {
     let first = values[0];
     #[allow(
         clippy::float_cmp,
@@ -1903,17 +1957,443 @@ pub(crate) fn compute_theta_forecast(
     if constant {
         return Err(SeriesError::ZeroVariance);
     }
-    with_training_metrics(
-        values,
-        fit_theta_forecast(
-            &deseasonalized,
-            &seasonal,
-            seasonal_model,
-            period_usize,
-            horizon_usize,
-            deseasonalize,
-        )?,
+    fit_theta_forecast(
+        deseasonalized,
+        seasonal,
+        seasonal_model,
+        period_usize,
+        horizon_usize,
+        deseasonalize,
+        operation,
     )
+}
+
+// ---------------------------------------------------------------------
+// §10.14 Rolling-origin forecast backtest: expanding or sliding origins,
+// per-fold one-step and h-step forecasts/errors, aggregate metrics.
+// ---------------------------------------------------------------------
+
+/// Model selectable through the backtest `model` string: the existing
+/// §10.3 forecast cores (seasonal-naive, SES, Holt, Holt-Winters
+/// additive/multiplicative, OLS AR, Theta).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BacktestModel {
+    SeasonalNaive,
+    Ses,
+    Holt,
+    HoltWintersAdditive,
+    HoltWintersMultiplicative,
+    Ar,
+    Theta,
+}
+
+/// Parse the backtest model string (trimmed, case-sensitive).
+pub(crate) fn parse_backtest_model(model: &str) -> Result<BacktestModel, SeriesError> {
+    match model.trim() {
+        "seasonal_naive" => Ok(BacktestModel::SeasonalNaive),
+        "ses" => Ok(BacktestModel::Ses),
+        "holt" => Ok(BacktestModel::Holt),
+        "holt_winters_additive" => Ok(BacktestModel::HoltWintersAdditive),
+        "holt_winters_multiplicative" => Ok(BacktestModel::HoltWintersMultiplicative),
+        "ar" => Ok(BacktestModel::Ar),
+        "theta" => Ok(BacktestModel::Theta),
+        other => Err(SeriesError::UnknownOption(other.to_owned())),
+    }
+}
+
+/// Origin-window mode: expanding (train `[0, origin)`) or sliding
+/// (train `[origin - initial_train, origin)`, a fixed `initial_train`
+/// observations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BacktestMode {
+    Expanding,
+    Sliding,
+}
+
+/// Parse the backtest mode string (trimmed, case-sensitive).
+pub(crate) fn parse_backtest_mode(mode: &str) -> Result<BacktestMode, SeriesError> {
+    match mode.trim() {
+        "expanding" => Ok(BacktestMode::Expanding),
+        "sliding" => Ok(BacktestMode::Sliding),
+        other => Err(SeriesError::UnknownOption(other.to_owned())),
+    }
+}
+
+/// Flat-layout widths of `forecast_backtest_series`: each fold emits
+/// `[origin, one_step_forecast, one_step_error, h_step_forecast,
+/// h_step_error]`, followed by the three aggregate metrics.
+pub(crate) const BACKTEST_FOLD_STRIDE: usize = 5;
+pub(crate) const BACKTEST_AGGREGATE_COUNT: usize = 3;
+
+/// Deterministic rolling-origin fold grid.
+///
+/// Every fold has a complete test block `[origin, origin + horizon)`
+/// inside the series, so origins run from `n - horizon` backwards by
+/// `step` while at least `initial_train` observations remain for
+/// training; the returned list is ascending. Anchoring at the end of
+/// the series (rather than starting at `initial_train` and truncating)
+/// keeps non-dividing steps usable - `step = 1` with `horizon > 1`
+/// yields every full origin - and never leaves a partial final block.
+/// A series too short for even one complete fold
+/// (`n < initial_train + horizon`) is `InsufficientSamples`.
+///
+/// With `step == horizon` this is exactly
+/// `sklearn.model_selection.TimeSeriesSplit(n_splits =
+/// (n - initial_train) / horizon, test_size = horizon, gap = 0)` (plus
+/// `max_train_size = initial_train` for sliding mode), for every tail:
+/// the splitter's first test start is `n - n_splits * horizon`, which
+/// is where the backwards walk lands when the tail does not divide.
+pub(crate) fn backtest_fold_origins(
+    n: usize,
+    initial_train: usize,
+    step: usize,
+    horizon: usize,
+) -> Result<Vec<usize>, SeriesError> {
+    if initial_train == 0 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 1,
+            actual: 0,
+        });
+    }
+    if step == 0 {
+        return Err(SeriesError::InvalidFoldStep { step });
+    }
+    // The grid is computed in `u64`: on wasm32 `usize` is 32 bits, and
+    // `initial_train + horizon` or a large (but valid) `step` can
+    // exceed it even though the series is far shorter. Widening keeps
+    // the fold grid identical on 32-bit wasm and 64-bit native hosts;
+    // an index is narrowed back only when it is known to be `< n`.
+    let n64 = n as u64;
+    let horizon64 = horizon as u64;
+    // Saturating sums only matter when a caller passes a huge
+    // `initial_train`/`horizon`/`step`; the series length `n` then
+    // decides the outcome exactly as on a 64-bit host.
+    let required = (initial_train as u64).saturating_add(horizon64);
+    if n64 < required || horizon == 0 {
+        // Too short for one fold; `horizon == 0` has no non-empty test
+        // block (the export rejects it earlier as INVALID_HORIZON).
+        return Err(SeriesError::InsufficientSamples {
+            required: usize::try_from(required).unwrap_or(usize::MAX),
+            actual: n,
+        });
+    }
+    let initial64 = initial_train as u64;
+    let mut origins = Vec::new();
+    let mut origin = n64 - horizon64;
+    loop {
+        origins.push(usize::try_from(origin).map_err(|_| SeriesError::ArithmeticOverflow)?);
+        match origin.checked_sub(step as u64) {
+            Some(previous) if previous >= initial64 => origin = previous,
+            _ => break,
+        }
+    }
+    origins.reverse();
+    Ok(origins)
+}
+
+/// Worst-case fit plus horizon-forecast visits of one fold, mirroring
+/// the per-model budgets the single forecast exports charge.
+const fn backtest_fold_work(
+    model: BacktestModel,
+    train_len: usize,
+    horizon: usize,
+    period: usize,
+    order: usize,
+) -> u128 {
+    let train = train_len as u128;
+    let horizon = horizon as u128;
+    match model {
+        BacktestModel::SeasonalNaive => train + horizon,
+        BacktestModel::Ses => 3 * 500 * train + horizon,
+        BacktestModel::Holt => 4 * 1_000 * train + horizon,
+        BacktestModel::HoltWintersAdditive | BacktestModel::HoltWintersMultiplicative => {
+            4 * 2_000 * train + horizon
+        }
+        BacktestModel::Ar => {
+            if order >= train_len {
+                return 0;
+            }
+            let p = order as u128;
+            let parameters = p + 1;
+            let observations = train - p;
+            observations * parameters * parameters + (observations + horizon) * p
+        }
+        BacktestModel::Theta => {
+            let filter = (period as u128).saturating_add(1);
+            3 * 500 * train + filter * train + horizon
+        }
+    }
+}
+
+/// Fit one backtest model on a training slice and return its horizon
+/// forecasts (the existing §10.3 cores, without the training-window
+/// metrics: the backtest scores the held-out targets itself).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one match arm per forecast core; splitting the dispatch would obscure the shared fold plumbing"
+)]
+fn backtest_fit(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon_usize: usize,
+    model: BacktestModel,
+    period: u32,
+    order: u32,
+) -> Result<Vec<f64>, SeriesError> {
+    let n = values.len();
+    match model {
+        BacktestModel::SeasonalNaive => {
+            let period_usize =
+                usize::try_from(period).map_err(|_| SeriesError::ArithmeticOverflow)?;
+            if period == 0 || period_usize >= n {
+                return Err(SeriesError::InvalidForecastPeriod {
+                    period,
+                    observations: n,
+                });
+            }
+            Ok(fit_seasonal_naive(values, period_usize, horizon_usize)?.forecasts)
+        }
+        BacktestModel::Ses => {
+            if n < 2 {
+                return Err(SeriesError::InsufficientSamples {
+                    required: 2,
+                    actual: n,
+                });
+            }
+            let starts: &[&[f64]] = &[&[0.1], &[0.5], &[0.9]];
+            let max_evals_per_start = 500_usize;
+            checked_forecast_fit_work("forecast_backtest_series", starts, max_evals_per_start, n)?;
+            Ok(fit_simple_exponential_smoothing(
+                values,
+                horizon_usize,
+                starts,
+                max_evals_per_start,
+            )?
+            .forecasts)
+        }
+        BacktestModel::Holt => {
+            if n < 2 {
+                return Err(SeriesError::InsufficientSamples {
+                    required: 2,
+                    actual: n,
+                });
+            }
+            let starts: &[&[f64]] = &[&[0.5, 0.1], &[0.9, 0.5], &[0.1, 0.05], &[0.8, 0.1]];
+            let max_evals_per_start = 1_000_usize;
+            checked_forecast_fit_work("forecast_backtest_series", starts, max_evals_per_start, n)?;
+            Ok(fit_holt(values, horizon_usize, starts, max_evals_per_start, false)?.forecasts)
+        }
+        BacktestModel::HoltWintersAdditive | BacktestModel::HoltWintersMultiplicative => {
+            let seasonal_model = if model == BacktestModel::HoltWintersMultiplicative {
+                SeasonalModel::Multiplicative
+            } else {
+                SeasonalModel::Additive
+            };
+            let period_usize =
+                usize::try_from(period).map_err(|_| SeriesError::ArithmeticOverflow)?;
+            if period < 2 || (n as u128) < 2 * u128::from(period) {
+                return Err(SeriesError::InvalidPeriod {
+                    period,
+                    observations: n,
+                });
+            }
+            if seasonal_model == SeasonalModel::Multiplicative {
+                for (index, &value) in values.iter().enumerate() {
+                    if value <= 0.0 {
+                        return Err(SeriesError::NonPositiveValue { index });
+                    }
+                }
+            }
+            let starts: &[&[f64]] = &[
+                &[0.5, 0.1, 0.1],
+                &[0.1, 0.1, 0.5],
+                &[0.9, 0.3, 0.1],
+                &[0.3, 0.05, 0.3],
+            ];
+            let max_evals_per_start = 2_000_usize;
+            checked_forecast_fit_work("forecast_backtest_series", starts, max_evals_per_start, n)?;
+            Ok(fit_holt_winters(
+                values,
+                period_usize,
+                horizon_usize,
+                seasonal_model,
+                starts,
+                max_evals_per_start,
+                false,
+            )?
+            .forecasts)
+        }
+        BacktestModel::Ar => {
+            if order == 0 {
+                return Err(SeriesError::InvalidOrder { order });
+            }
+            let (p, observations, parameters) = check_ar_domain(order, n)?;
+            check_ar_work(
+                "forecast_backtest_series",
+                observations,
+                parameters,
+                p,
+                horizon_usize,
+                0,
+            )?;
+            Ok(fit_ar_forecast(values, p, horizon_usize)?.forecasts)
+        }
+        BacktestModel::Theta => {
+            let (deseasonalized, seasonal, seasonal_model, period_usize) = theta_prepare_inputs(
+                timestamps_ms,
+                values,
+                period,
+                true,
+                "forecast_backtest_series",
+            )?;
+            Ok(theta_fit(
+                values,
+                &deseasonalized,
+                &seasonal,
+                seasonal_model,
+                period_usize,
+                horizon_usize,
+                true,
+                "forecast_backtest_series",
+            )?
+            .forecasts)
+        }
+    }
+}
+
+/// Aggregate MAE/RMSE/MAPE over the pooled per-fold `(actual, forecast,
+/// original series index)` entries. A zero actual errors
+/// (`ZeroActualValue`) instead of producing an infinite MAPE term.
+fn backtest_metrics(scored: &[(f64, f64, usize)]) -> Result<(f64, f64, f64), SeriesError> {
+    if scored.is_empty() {
+        return Err(SeriesError::EmptyInput);
+    }
+    let (mut abs_sum, mut sq_sum, mut mape_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for &(actual, forecast, index) in scored {
+        if actual == 0.0 {
+            return Err(SeriesError::ZeroActualValue { index });
+        }
+        let error = finite_checked(actual - forecast)?;
+        abs_sum = finite_checked(abs_sum + error.abs())?;
+        sq_sum = finite_checked(sq_sum + error * error)?;
+        mape_sum = finite_checked(mape_sum + finite_checked(error.abs() / actual.abs())?)?;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "count of an in-memory slice is far below 2^53, so f64 is exact here"
+    )]
+    let count = scored.len() as f64;
+    let mae = finite_checked(abs_sum / count)?;
+    let rmse = finite_checked((sq_sum / count).sqrt())?;
+    let mean_abs_pct_error = finite_checked(100.0 * (mape_sum / count))?;
+    Ok((mae, rmse, mean_abs_pct_error))
+}
+
+/// Rolling-origin forecast backtest (§10.14): refit `model` at every
+/// origin of the deterministic fold grid and score the held-out
+/// one-step and h-step targets. The flat layout is
+/// `[fold blocks..., mae, rmse, mape]` with each fold block
+/// `[origin, one_step_forecast, one_step_error, h_step_forecast,
+/// h_step_error]` (errors are `actual - forecast`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "boundary signature mirrored from ffi::forecast_backtest_series; every argument is a documented JS input"
+)]
+pub(crate) fn compute_forecast_backtest(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    model: &str,
+    horizon: u32,
+    mode: &str,
+    initial_train: u32,
+    step: u32,
+    period: u32,
+    order: u32,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon_usize = validate_forecast_horizon(horizon)?;
+    let mode = parse_backtest_mode(mode)?;
+    let model = parse_backtest_model(model)?;
+    let initial_train_usize =
+        usize::try_from(initial_train).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let step_usize = usize::try_from(step).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let period_usize = usize::try_from(period).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let order_usize = usize::try_from(order).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    let origins =
+        backtest_fold_origins(values.len(), initial_train_usize, step_usize, horizon_usize)?;
+    let mut total_work = 0_u128;
+    for &origin in &origins {
+        let train_len = match mode {
+            BacktestMode::Expanding => origin,
+            BacktestMode::Sliding => initial_train_usize,
+        };
+        total_work = total_work.saturating_add(backtest_fold_work(
+            model,
+            train_len,
+            horizon_usize,
+            period_usize,
+            order_usize,
+        ));
+    }
+    checked_work("forecast_backtest_series", total_work, MAX_BACKTEST_VISITS)?;
+    let mut output = Vec::with_capacity(
+        origins
+            .len()
+            .saturating_mul(BACKTEST_FOLD_STRIDE)
+            .saturating_add(BACKTEST_AGGREGATE_COUNT),
+    );
+    let mut scored: Vec<(f64, f64, usize)> = Vec::with_capacity(origins.len().saturating_mul(2));
+    for &origin in &origins {
+        let train_start = match mode {
+            BacktestMode::Expanding => 0,
+            BacktestMode::Sliding => origin - initial_train_usize,
+        };
+        let train_timestamps = timestamps_ms
+            .get(train_start..origin)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        let train_values = values
+            .get(train_start..origin)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        let forecasts = backtest_fit(
+            train_timestamps,
+            train_values,
+            horizon_usize,
+            model,
+            period,
+            order,
+        )?;
+        let one_step_forecast = *forecasts.first().ok_or(SeriesError::ArithmeticOverflow)?;
+        let h_step_forecast = *forecasts
+            .get(horizon_usize - 1)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        let one_step_actual = *values.get(origin).ok_or(SeriesError::ArithmeticOverflow)?;
+        let h_step_actual = *values
+            .get(origin + horizon_usize - 1)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        let one_step_error = finite_checked(one_step_actual - one_step_forecast)?;
+        let h_step_error = finite_checked(h_step_actual - h_step_forecast)?;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "an origin index is bounded by the in-memory series length, far below 2^53"
+        )]
+        let origin_f64 = origin as f64;
+        for value in [
+            origin_f64,
+            one_step_forecast,
+            one_step_error,
+            h_step_forecast,
+            h_step_error,
+        ] {
+            output.push(finite_checked(value)?);
+        }
+        scored.push((one_step_actual, one_step_forecast, origin));
+        scored.push((h_step_actual, h_step_forecast, origin + horizon_usize - 1));
+    }
+    let (mae, rmse, mean_abs_pct_error) = backtest_metrics(&scored)?;
+    output.push(mae);
+    output.push(rmse);
+    output.push(mean_abs_pct_error);
+    Ok(output)
 }
 
 // ---------------------------------------------------------------------

@@ -297,6 +297,17 @@ export interface TimeSeriesWasm {
     horizon: number,
     deseasonalize: boolean,
   ): Float64Array;
+  forecast_backtest_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    model: string,
+    horizon: number,
+    mode: string,
+    initialTrain: number,
+    step: number,
+    period: number,
+    order: number,
+  ): Float64Array;
   ets_forecast_series(
     timestampsMs: Timestamps,
     values: Values,

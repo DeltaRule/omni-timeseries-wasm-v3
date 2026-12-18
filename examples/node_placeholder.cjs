@@ -56,6 +56,7 @@ const {
   placeholder_summary,
   ar_forecast_series,
   theta_forecast_series,
+  forecast_backtest_series,
   ets_forecast_series,
   ar_forecast_options_series,
   arima_forecast_series,
@@ -575,6 +576,12 @@ const thetaForecast = theta_forecast_series(tenTs, tenVs, 0, 2, false);
 console.log(`theta_forecast_series(1..10, period ignored, 2) = ${thetaForecast}`);
 assert.ok(thetaForecast.every(Number.isFinite), "theta forecasts finite");
 assert.equal(thetaForecast.length, 2 + 3);
+
+const backtest = forecast_backtest_series(tenTs, tenVs, "ar", 2, "expanding", 6, 2, 0, 2);
+console.log(`forecast_backtest_series(1..10, ar, h=2, expanding, init=6, step=2) = ${backtest}`);
+assert.ok(backtest.every(Number.isFinite), "backtest outputs finite");
+assert.equal(backtest.length, 2 * 5 + 3);
+assert.deepEqual([backtest[0], backtest[5]], [6, 8], "backtest fold origins");
 
 const etsForecast = ets_forecast_series(tenTs, tenVs, 1, 2, "AIC", 0.05);
 console.log(`ets_forecast_series(1..10, non-seasonal, 2) = ${etsForecast}`);

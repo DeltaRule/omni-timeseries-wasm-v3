@@ -78308,6 +78308,84 @@
       "interval_relative_tolerance": 0.15
     },
     {
+      "id": "forecast_backtest_ar_expanding",
+      "operation": "forecast_backtest",
+      "model": "ar",
+      "mode": "expanding",
+      "initial_train": 444,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          444,
+          456
+        ],
+        "one_step_forecasts": [
+          361.35231877029094,
+          363.14994989850663
+        ],
+        "one_step_errors": [
+          0.8476812297090532,
+          0.09005010149337522
+        ],
+        "h_step_forecasts": [
+          360.17663316885904,
+          362.1900683621551
+        ],
+        "h_step_errors": [
+          2.213366831140945,
+          2.3199316378448884
+        ],
+        "mae": 1.3677574500470655,
+        "rmse": 1.658896321462601,
+        "mape": 0.37651224945812856,
+        "actual_scale": 363.085
+      },
+      "forecast_relative_tolerance": 1e-06,
+      "metric_relative_tolerance": 1e-06
+    },
+    {
+      "id": "forecast_backtest_ar_sliding",
+      "operation": "forecast_backtest",
+      "model": "ar",
+      "mode": "sliding",
+      "initial_train": 444,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          444,
+          456
+        ],
+        "one_step_forecasts": [
+          361.35231877029094,
+          363.15139853994845
+        ],
+        "one_step_errors": [
+          0.8476812297090532,
+          0.08860146005156366
+        ],
+        "h_step_forecasts": [
+          360.17663316885904,
+          362.2011556366771
+        ],
+        "h_step_errors": [
+          2.213366831140945,
+          2.308844363322919
+        ],
+        "mae": 1.3646234710561203,
+        "rmse": 1.6550051895060063,
+        "mape": 0.37565212347634763,
+        "actual_scale": 363.085
+      },
+      "forecast_relative_tolerance": 1e-06,
+      "metric_relative_tolerance": 1e-06
+    },
+    {
       "id": "forecast_seasonal_naive_horizon_zero_error",
       "operation": "forecast_seasonal_naive",
       "train_n": 444,
@@ -78844,6 +78922,18 @@
       "max_lag": 4,
       "model_df": 4,
       "expect_error": "invalid model_df"
+    },
+    {
+      "id": "forecast_backtest_too_short_error",
+      "operation": "forecast_backtest",
+      "model": "ar",
+      "mode": "expanding",
+      "initial_train": 1000000,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expect_error": "insufficient samples"
     },
     {
       "id": "granger_y_fixture_x_other",

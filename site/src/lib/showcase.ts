@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 72), each executed against the currently loaded cleaned series
+// (all 73), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -2182,6 +2182,54 @@ export const SHOWCASE: ShowcaseEntry[] = [
       );
       return {
         summary: `AR(${fittedOrder}) ${forecastSummary(flat)}`,
+      };
+    },
+  },
+  {
+    name: "forecast_backtest_series",
+    family: "Forecasts",
+    blurb: "Rolling-origin backtest: refits a forecast model at expanding or sliding origins and reports per-fold one-step/h-step errors plus pooled MAE/RMSE/MAPE.",
+    params: [
+      selectInput("model", "Backtest model", "ar", [
+        "seasonal_naive",
+        "ses",
+        "holt",
+        "holt_winters_additive",
+        "holt_winters_multiplicative",
+        "ar",
+        "theta",
+      ]),
+      selectInput("mode", "Origin mode", "expanding", ["expanding", "sliding"]),
+      numberInput("horizon", "Backtest horizon", 2, { min: 1 }),
+      numberInput("initialTrain", "Initial training samples", 4, { min: 1 }),
+      numberInput("step", "Origin step", 4, { min: 1 }),
+      PERIOD_PARAM,
+      numberInput("order", "AR order", 1, { min: 1 }),
+    ],
+    run: (ctx) => {
+      const raw = ctx.wasm.forecast_backtest_series(
+        ctx.timestamps,
+        ctx.values,
+        textParam(ctx, "model"),
+        integerParam(ctx, "horizon", 2),
+        textParam(ctx, "mode"),
+        integerParam(ctx, "initialTrain", 4),
+        integerParam(ctx, "step", 4),
+        periodArgs(ctx),
+        integerParam(ctx, "order", 1),
+      );
+      const folds = Math.max(0, Math.floor((raw.length - 3) / 5));
+      const origins: number[] = [];
+      for (let fold = 0; fold < folds; fold += 1) {
+        origins.push(raw[fold * 5] as number);
+      }
+      const aggregate = raw.length >= 3 ? raw.length - 3 : 0;
+      return {
+        summary:
+          `${folds} fold(s) at origins [${origins.join(", ")}]; ` +
+          `MAE=${formatNumber(raw[aggregate] as number)}, ` +
+          `RMSE=${formatNumber(raw[aggregate + 1] as number)}, ` +
+          `MAPE=${formatNumber(raw[aggregate + 2] as number)}%`,
       };
     },
   },
