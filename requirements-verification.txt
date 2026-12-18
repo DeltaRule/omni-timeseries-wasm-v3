@@ -10,7 +10,8 @@
 # list, rebuild the verify target, and re-record image sizes (see DOCKER.md).
 #
 # Direct dependencies:
-#   numpy, scipy, pandas, scikit-learn, statsmodels, matplotlib, requests, pytest
+#   numpy, scipy, pandas, scikit-learn, statsmodels, arch, matplotlib,
+#   requests, pytest
 # Remaining lines are their transitive dependencies.
 #
 # 2026-12-15 major/minor bump (re-verified, see docs/verification-harness.md):
@@ -21,9 +22,14 @@
 # statsmodels 0.15 adds formulaic/interface-meta/narwhals/wrapt and
 # typing-extensions transitives (patsy itself stays: statsmodels 0.15
 # still requires it alongside formulaic).
+# arch 9.0.0 is the Phillips-Perron golden reference
+# (arch.unitroot.PhillipsPerron, contract §10.9): its dependency
+# closure (numpy, pandas, scipy, statsmodels, packaging) is already
+# pinned above, so the pin adds no transitive line.
 # wrapt is pinned to the latest stable 2.5.2 rather than formulaic's
 # `wrapt>=1.17.0rc1` specifier (python >= 3.13), which otherwise
 # resolves to the 2.6.0.dev1 prerelease in a fresh venv.
+arch==9.0.0
 certifi==2026.11.20
 charset-normalizer==3.5.3
 cloudpickle==3.1.3

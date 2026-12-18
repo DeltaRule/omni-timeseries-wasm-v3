@@ -17,12 +17,12 @@ outputs); see `docs/project-skills.md`.
 
 | Path | Role |
 | --- | --- |
-| `requirements-verification.txt` | Pinned Python environment (harness only; never a runtime dependency of the crate). Every direct and transitive package is `==`-pinned for CPython 3.13. Direct stack: NumPy, SciPy, pandas, scikit-learn, statsmodels (plus matplotlib/requests/pytest used by the Docker `verify` smoke check). |
-| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments/correlations and FFT, scikit-learn `f_regression`/`mutual_info_regression`, statsmodels `adfuller` where those libraries define the reference statistic, and statsmodels `ExponentialSmoothing` (heuristic initialisation) plus NumPy OLS for the prediction cases (contract §10.3). Before writing anything it checks every generated CSV against the independent `EXPECTED_CSV_SHA256` pins in the same file (see *Regenerating fixtures*). |
+| `requirements-verification.txt` | Pinned Python environment (harness only; never a runtime dependency of the crate). Every direct and transitive package is `==`-pinned for CPython 3.13. Direct stack: NumPy, SciPy, pandas, scikit-learn, statsmodels, arch (plus matplotlib/requests/pytest used by the Docker `verify` smoke check). `arch` is the Phillips-Perron golden reference (§10.9), pinned since the PP export shipped. |
+| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments/correlations and FFT, scikit-learn `f_regression`/`mutual_info_regression`, statsmodels `adfuller` where those libraries define the reference statistic, statsmodels `ExponentialSmoothing` (heuristic initialisation) plus NumPy OLS for the prediction cases (contract §10.3), and arch `PhillipsPerron` for the Phillips-Perron cases (contract §10.9). Before writing anything it checks every generated CSV against the independent `EXPECTED_CSV_SHA256` pins in the same file (see *Regenerating fixtures*). |
 | `verification/fixtures/<id>.csv` | Dataset on the contract axis: `timestamp_ms,value` rows, period-start UTC epoch ms. |
 | `verification/fixtures/<id>.json` | Provenance/licence manifest, CSV SHA-256, tolerances, and golden cases. |
 | `src/golden_tests.rs` | Rust tests (`#[cfg(test)]`, native **and** `#[wasm_bindgen_test]`): embed the fixtures with `include_str!` and compare every case against the Rust implementations. |
-| `verification/test_golden_fixtures.py` | Pytest integrity checks plus a fully independent recomputation of every case (pandas time-based rolling/`resample`, SciPy `interp1d`/`stats`, statsmodels `acf`/`pacf`/`adfuller`/`seasonal_decompose`, NumPy reductions). |
+| `verification/test_golden_fixtures.py` | Pytest integrity checks plus a fully independent recomputation of every case (pandas time-based rolling/`resample`, SciPy `interp1d`/`stats`, statsmodels `acf`/`pacf`/`adfuller`/`seasonal_decompose`, NumPy reductions, arch `PhillipsPerron` for Phillips-Perron). |
 | `verification/test_fixture_hash_pins.py` | Offline checks of the `EXPECTED_CSV_SHA256` pins: pin == committed CSV == manifest hash per dataset, a same-shape revision fails regeneration with nothing overwritten, and the explicit `--accept-new-upstream-data` opt-in warns and writes the new data without editing any pin by itself. |
 | `docs/parity-report.json` / `docs/parity-report.md` | **Generated** parity report: max abs/rel error per golden operation (exported function) between native Rust actuals and Python fixture `expected` values. Written only by `cargo test --locked generate_parity_report -- --ignored --nocapture` (`src/golden_tests.rs`); do not hand-edit. |
 | `verification/test_documentation.py` | Static documentation checks: every export appears in README/`api-reference`/parity report/rustdoc, goals/non-goals (incl. no CI/CD), quickstart, unsupported list, deviation summaries, licences, and parity JSON↔Markdown consistency. |
@@ -97,7 +97,7 @@ F/mutual-information scores, ACF/PACF, seasonal decomposition, FFT,
 and all statsmodels smoother forecasts are bit-identical, so the
 Rust parity conclusions (1e-8 native / 1e-6 WASM, per-case forecast
 tolerances) stand unchanged — the regenerated parity report is the
-record. A clean `pip install --target` of the new pins (33 packages)
+record. A clean `pip install --target` of the new pins (34 packages)
 was also verified from scratch.
 
 **Warning policy.** Unexpected warnings are failures, not summary
@@ -128,7 +128,7 @@ prints everything else to stderr.
 ## Dependency vulnerability audit (local only)
 
 Exact pins give reproducibility, not safety: `Cargo.lock` (45 crates)
-and the 33-package `requirements-verification.txt` stack age between
+and the 34-package `requirements-verification.txt` stack age between
 deliberate bumps, and a CVE entering through either tree would go
 unnoticed without an advisory check. `verification/
 audit_dependencies.py` — the local-only project's slow-hook answer
@@ -604,7 +604,9 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   autolag cases (the MacKinnon surfaces are library-defined
   reference data), an independent NumPy least-squares design for
   the ADF `exog` cases (statsmodels 0.15 has no exog mode), and
-  statsmodels `kpss` for the KPSS cases, and statsmodels
+  statsmodels `kpss` for the KPSS cases, arch `PhillipsPerron`
+  (tau and rho) for the Phillips-Perron cases with the resolved lag
+  passed explicitly, and statsmodels
   `grangercausalitytests` (column pair `[y, x]`, `addconst=True`)
   for the bivariate Granger cases pairing the AirPassengers and CO2
   fixtures.
@@ -624,7 +626,9 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   `adfuller` (explicit and §10.9 autolag cases, with the flat
   boundary's `maxlag=0` mapped back to statsmodels' inferred-cap
   `maxlag=None`; `exog` cases via an independent NumPy design),
-  `kpss`, `grangercausalitytests`, and `seasonal_decompose` under the §10.9
+  `kpss`, arch's `PhillipsPerron` (statistic, Z-alpha cross-check,
+  p-value and 1/5/10% critical values, lag resolution), `grangercausalitytests`,
+  and `seasonal_decompose` under the §10.9
   `two_sided`/`extrapolate_trend` options and its own
   DatetimeIndex period inference for the `period=0` cases (whose
   NaN trend/resid edges are sliced to the contract's valid indices

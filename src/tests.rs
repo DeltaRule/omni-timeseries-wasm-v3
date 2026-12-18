@@ -2095,6 +2095,263 @@ fn kpss_matches_statsmodels_level_trend_and_lag_modes() {
 }
 
 #[test]
+fn phillips_perron_matches_arch_constant_trend_and_lag_modes() {
+    // Expected values from arch.unitroot.PhillipsPerron (9.0.0) on this
+    // series, with the auto/legacy lags resolved by the documented
+    // rules and passed explicitly to arch; 2.5% is the 0.025 crossing
+    // of arch's adf-t p-value surface.
+    let values: Vec<f64> = vec![
+        3.1, 3.4, 3.2, 3.9, 4.2, 4.0, 4.6, 4.4, 5.1, 5.0, 5.6, 5.4, 6.0, 5.8, 6.1, 6.4, 6.2, 6.9,
+        7.1, 6.8, 7.4, 7.2, 7.8, 8.0, 7.7, 8.3, 8.1, 8.6, 8.4, 9.0,
+    ];
+    let timestamps: Vec<i64> = (0..values.len() as i64).map(|i| i * 1_000).collect();
+    // (regression, mode, lags, statistic, alpha_statistic, p_value,
+    //  resolved lags, critical_10pct, critical_5pct, critical_2p5pct,
+    //  critical_1pct)
+    type PpCase = (
+        &'static str,
+        &'static str,
+        u32,
+        f64,
+        f64,
+        f64,
+        usize,
+        f64,
+        f64,
+        f64,
+        f64,
+    );
+    let cases: [PpCase; 6] = [
+        (
+            "c",
+            "auto",
+            0,
+            -0.559_162_619_003_033_7,
+            -0.257_393_317_145_082_96,
+            0.877_271_285_505_869_3,
+            11,
+            -2.622_923_454_016_155,
+            -2.967_859_043_011_193_5,
+            -3.122_115_726_278_236_6,
+            -3.679_122_669_236_131,
+        ),
+        (
+            "c",
+            "legacy",
+            0,
+            -0.551_793_631_690_932,
+            -0.266_461_510_780_395_7,
+            0.878_812_409_682_660_2,
+            9,
+            -2.622_923_454_016_155,
+            -2.967_859_043_011_193_5,
+            -3.122_115_726_278_236_6,
+            -3.679_122_669_236_131,
+        ),
+        (
+            "c",
+            "explicit",
+            3,
+            -0.537_427_037_501_347_5,
+            -0.325_927_740_678_566_8,
+            0.881_773_319_553_274_9,
+            3,
+            -2.622_923_454_016_155,
+            -2.967_859_043_011_193_5,
+            -3.122_115_726_278_236_6,
+            -3.679_122_669_236_131,
+        ),
+        (
+            "ct",
+            "auto",
+            0,
+            -6.941_563_399_261_772_5,
+            -44.030_876_943_302_324,
+            2.853_966_619_736_716_7e-09,
+            3,
+            -3.221_773_412_194_022,
+            -3.574_432_424_043_626_3,
+            -3.661_324_116_519_047_3,
+            -4.309_732_289_146_746,
+        ),
+        (
+            "ct",
+            "legacy",
+            0,
+            -6.884_035_300_115_846,
+            -49.192_967_426_598_27,
+            4.280_984_912_607_65e-09,
+            9,
+            -3.221_773_412_194_022,
+            -3.574_432_424_043_626_3,
+            -3.661_324_116_519_047_3,
+            -4.309_732_289_146_746,
+        ),
+        (
+            "ct",
+            "explicit",
+            3,
+            -6.941_563_399_261_772_5,
+            -44.030_876_943_302_324,
+            2.853_966_619_736_716_7e-09,
+            3,
+            -3.221_773_412_194_022,
+            -3.574_432_424_043_626_3,
+            -3.661_324_116_519_047_3,
+            -4.309_732_289_146_746,
+        ),
+    ];
+    for (
+        regression,
+        mode,
+        lags,
+        statistic,
+        alpha_statistic,
+        p_value,
+        used_lags,
+        c10,
+        c5,
+        c25,
+        c1,
+    ) in cases
+    {
+        let result = compute_phillips_perron(&timestamps, &values, regression, mode, lags)
+            .unwrap_or_else(|error| panic!("pp {regression}/{mode} failed: {error}"));
+        let context = format!("pp {regression}/{mode}");
+        assert_close(result.statistic, statistic, 1e-8, &context);
+        assert_close(
+            result.alpha_statistic,
+            alpha_statistic,
+            1e-8,
+            &format!("{context} Z-alpha"),
+        );
+        assert_close(result.p_value, p_value, 1e-8, &context);
+        assert_eq!(result.lags, used_lags, "{context}: lags");
+        for (actual, expected, label) in [
+            (result.critical_values[0], c10, "critical_10pct"),
+            (result.critical_values[1], c5, "critical_5pct"),
+            (result.critical_values[2], c25, "critical_2p5pct"),
+            (result.critical_values[3], c1, "critical_1pct"),
+        ] {
+            assert_close(actual, expected, 1e-8, &format!("{context} {label}"));
+        }
+    }
+    // Explicit lag must be < n.
+    assert_eq!(
+        compute_phillips_perron(&timestamps, &values, "c", "explicit", 30),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 30,
+            max_allowed: 29,
+        })
+    );
+    // Unknown regression / mode spellings are errors.
+    assert_eq!(
+        compute_phillips_perron(&timestamps, &values, "n", "auto", 0),
+        Err(SeriesError::UnknownPpRegression("n".to_owned()))
+    );
+    assert_eq!(
+        compute_phillips_perron(&timestamps, &values, "c", "fixed", 0),
+        Err(SeriesError::UnknownPpLagsMode("fixed".to_owned()))
+    );
+    // Constant series: no variation (arch InfeasibleTestException).
+    assert_eq!(
+        compute_phillips_perron(&timestamps[..10], &[4.0; 10], "c", "auto", 0),
+        Err(SeriesError::ZeroVariance)
+    );
+    // Perfectly linear series under "ct": exact trend regression.
+    let linear: Vec<f64> = (1..=12).map(f64::from).collect();
+    let linear_ts: Vec<i64> = (0..12).map(|i| i * 1_000).collect();
+    assert_eq!(
+        compute_phillips_perron(&linear_ts, &linear, "ct", "explicit", 2),
+        Err(SeriesError::ZeroVariance)
+    );
+    // ... but under "c" the regression also fits a linear series exactly
+    // (delta y is constant and the design holds a constant), so it errors
+    // too -- matching arch's InfeasibleTestException for an exact fit.
+    assert!(matches!(
+        compute_phillips_perron(&linear_ts, &linear, "c", "explicit", 2),
+        Err(SeriesError::ZeroResidualVariance)
+    ));
+    assert_eq!(
+        compute_phillips_perron(&[], &[], "c", "auto", 0),
+        Err(SeriesError::EmptyInput)
+    );
+    // Too few observations for the regression (n = 3 under "ct").
+    assert!(matches!(
+        compute_phillips_perron(&timestamps[..3], &values[..3], "ct", "auto", 0),
+        Err(SeriesError::InsufficientObservations { .. })
+    ));
+    // Newey-West estimator work budget: explicit lags near n on a
+    // 10,000-point series charge ~50M pair visits before the loop.
+    let big_ts: Vec<i64> = (0..10_000).map(|i| i * 1_000).collect();
+    let big_values: Vec<f64> = (0..10_000).map(|i| (i as f64 * 0.01).sin() + 2.0).collect();
+    assert!(matches!(
+        compute_phillips_perron(&big_ts, &big_values, "c", "explicit", 9_999),
+        Err(SeriesError::TooMuchWork { .. })
+    ));
+    // Automatic-bandwidth scan budget: at n = 1,500,000 the scan
+    // (`~4 * (n/100)^(2/9)` lags of pair visits) exceeds the same
+    // cap before any autocovariance product is formed.
+    let huge_ts: Vec<i64> = (0..1_500_000).map(|i| i * 1_000).collect();
+    let huge_values: Vec<f64> = (0..1_500_000).map(|i| (i % 7) as f64).collect();
+    assert!(matches!(
+        compute_phillips_perron(&huge_ts, &huge_values, "c", "auto", 0),
+        Err(SeriesError::TooMuchWork { .. })
+    ));
+}
+
+#[test]
+fn phillips_perron_2p5_critical_value_is_bracketed_for_short_series() {
+    // The adf-t p-value surface is sample-size independent, so on short
+    // series the finite-sample 1% and 5% PP critical values can both lie
+    // below the 0.025 crossing (n = 10 under "c", n = 15 under "ct"):
+    // the search must widen its bracket instead of returning the 5%
+    // value unchanged, and it finds the same fixed crossing as a long
+    // series.
+    for (n, regression, pp_regression, expected) in [
+        (
+            10_usize,
+            "c",
+            PpRegression::Constant,
+            -3.122_115_726_278_236_6,
+        ),
+        (
+            15_usize,
+            "ct",
+            PpRegression::Trend,
+            -3.661_324_116_519_047_3,
+        ),
+    ] {
+        let context = format!("pp {regression} n={n}");
+        let [critical_1, critical_5, _] =
+            pp_mackinnon_critical_values(n - 1, pp_regression).unwrap();
+        assert!(
+            pp_mackinnon_p_value(critical_1, pp_regression) < 0.025
+                && pp_mackinnon_p_value(critical_5, pp_regression) < 0.025,
+            "{context}: both finite-sample seeds must lie below the target"
+        );
+        let crossing = pp_mackinnon_critical_2p5(n - 1, pp_regression).unwrap();
+        assert_close(crossing, expected, 1e-8, &format!("{context} crossing"));
+        assert_close(
+            pp_mackinnon_p_value(crossing, pp_regression),
+            0.025,
+            1e-8,
+            &format!("{context} p(crossing)"),
+        );
+        let values: Vec<f64> = (0..n).map(|i| 2.0 + (i as f64 * 0.7).sin()).collect();
+        let timestamps: Vec<i64> = (0..n as i64).map(|i| i * 1_000).collect();
+        let result = compute_phillips_perron(&timestamps, &values, regression, "explicit", 1)
+            .unwrap_or_else(|error| panic!("{context} failed: {error}"));
+        assert_close(
+            result.critical_values[2],
+            expected,
+            1e-8,
+            &format!("{context} critical_2p5pct"),
+        );
+    }
+}
+
+#[test]
 fn granger_matches_statsmodels_per_lag_statistics() {
     // statsmodels grangercausalitytests(np.column_stack([y, x]), 3)
     // on the deterministic integer-modulation series below; every
@@ -6936,6 +7193,9 @@ fn exported_wrappers_delegate_on_valid_native_inputs() {
     let kpss = kpss_test_series(&adf_timestamps, &adf_values, "c", "", 0).unwrap();
     assert_eq!(kpss.len(), 7);
     assert!(kpss.iter().all(|value| value.is_finite()));
+    let pp = phillips_perron_series(&adf_timestamps, &adf_values, "c", "", 0).unwrap();
+    assert_eq!(pp.len(), 7);
+    assert!(pp.iter().all(|value| value.is_finite()));
     assert!(adf.iter().all(|value| value.is_finite()));
     // Period 2 (even): trend length 8 - 3 + 1 = 6, so the flat
     // output is seasonal (8) + trend (6) + resid (6).

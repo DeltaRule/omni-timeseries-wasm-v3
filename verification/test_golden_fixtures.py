@@ -40,6 +40,9 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import pytest
+from arch.unitroot import PhillipsPerron
+from arch.unitroot.unitroot import auto_bandwidth
+from arch.unitroot.unitroot import mackinnonp as arch_mackinnonp
 from scipy import stats as scipy_stats
 from scipy.fft import rfft as scipy_rfft
 from scipy.interpolate import CubicSpline, interp1d
@@ -96,6 +99,7 @@ REQUIRED_OPERATIONS = {
     "pacf",
     "adf",
     "kpss",
+    "pp",
     "seasonal_decompose",
     "lag_features",
     "rolling_features",
@@ -196,6 +200,45 @@ def assert_close_list(actual, expected, context: str) -> None:
     )
     for index, (got, want) in enumerate(zip(actual, expected, strict=True)):
         assert_close(float(got), float(want), f"{context}[{index}]")
+
+
+def pp_critical_2p5(regression: str, critical_1: float, critical_5: float) -> float:
+    """The 0.025 crossing of arch's adf-t p-value surface.
+
+    The finite-sample 1%/5% PP critical values seed the bracket, but the
+    p-value surface is sample-size independent, so on short series both
+    seeds can lie below 0.025 (e.g. n = 10 under "c"); widen the bracket
+    until it straddles the target before bisecting.
+    """
+
+    def p_value(statistic: float) -> float:
+        return float(
+            arch_mackinnonp(
+                statistic,
+                regression=regression,
+                num_unit_roots=1,
+                dist_type="adf-t",
+            )
+        )
+
+    low, high = sorted((critical_1, critical_5))
+    step = max(high - low, 1.0)
+    while p_value(high) <= 0.025:
+        high += step
+        step *= 2
+    step = max(high - low, 1.0)
+    while p_value(low) >= 0.025:
+        low -= step
+        step *= 2
+    for _ in range(200):
+        middle = (low + high) / 2
+        if middle == low or middle == high:
+            break
+        if p_value(middle) > 0.025:
+            high = middle
+        else:
+            low = middle
+    return (low + high) / 2
 
 
 def assert_close_tol(
@@ -1417,6 +1460,47 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             float(kpss_result.critical_values["1%"]),
             expected["critical_1pct"],
             context,
+        )
+    elif operation == "pp":
+        expected = case["expected"]
+        regression = case["regression"]
+        mode = case.get("lags_mode", "")
+        n = len(values)
+        centred = values - values.mean()
+        nobs = n - 1
+        pp_columns = [centred[:-1], np.ones(nobs)]
+        if regression == "ct":
+            pp_columns.append(np.arange(1, nobs + 1, dtype=float))
+        design = np.column_stack(pp_columns)
+        beta, *_ = np.linalg.lstsq(design, centred[1:], rcond=None)
+        residuals = centred[1:] - design @ beta
+        if mode in ("", "auto"):
+            resolved = int(min(float(auto_bandwidth(residuals, kernel="ba")), n - 1))
+        elif mode == "legacy":
+            resolved = min(int(np.ceil(12 * (n / 100) ** 0.25)), n - 1)
+        else:
+            resolved = int(case["lags"])
+        tau = PhillipsPerron(values, lags=resolved, trend=regression)
+        rho = PhillipsPerron(values, lags=resolved, trend=regression, test_type="rho")
+        assert tau.lags == expected["lags"], context
+        assert_close(float(tau.stat), expected["statistic"], context)
+        assert_close(float(rho.stat), expected["alpha_statistic"], context)
+        assert_close(float(tau.pvalue), expected["p_value"], context)
+        for key, label in (
+            ("10%", "critical_10pct"),
+            ("5%", "critical_5pct"),
+            ("1%", "critical_1pct"),
+        ):
+            assert_close(
+                float(tau.critical_values[key]), expected[label], f"{context} {label}"
+            )
+        crossing = pp_critical_2p5(
+            regression,
+            float(tau.critical_values["1%"]),
+            float(tau.critical_values["5%"]),
+        )
+        assert_close(
+            crossing, expected["critical_2p5pct"], f"{context} critical_2p5pct"
         )
     elif operation == "granger":
         # Both columns are recorded in the case (the candidate cause and
@@ -3225,6 +3309,39 @@ def test_cases_match_independent_python_recomputation(fixture_id: str):
         recompute_case(fixture_id, fixture, case)
 
 
+@pytest.mark.parametrize(("n", "regression"), [(10, "c"), (15, "ct")])
+def test_phillips_perron_2p5_critical_value_brackets_short_series(n, regression):
+    # Regression guard: the finite-sample 1%/5% critical values seed the
+    # crossing search, but the adf-t p-value surface is sample-size
+    # independent, so for short series both seeds lie below 0.025; the
+    # search must widen its bracket instead of returning the 5% value.
+    values = 2.0 + np.sin(np.arange(n, dtype=float) * 0.7)
+    short = PhillipsPerron(values, lags=1, trend=regression)
+    critical_1 = float(short.critical_values["1%"])
+    critical_5 = float(short.critical_values["5%"])
+    assert (
+        arch_mackinnonp(
+            critical_5, regression=regression, num_unit_roots=1, dist_type="adf-t"
+        )
+        < 0.025
+    )
+    crossing = pp_critical_2p5(regression, critical_1, critical_5)
+    assert arch_mackinnonp(
+        crossing, regression=regression, num_unit_roots=1, dist_type="adf-t"
+    ) == pytest.approx(0.025, abs=1e-12)
+    # The crossing is a property of the p-value surface alone, so a
+    # long-series bracket finds the same value.
+    long_values = (
+        2.0 + np.sin(np.arange(500, dtype=float) * 0.7) + 0.01 * np.arange(500)
+    )
+    longer = PhillipsPerron(long_values, lags=1, trend=regression)
+    assert pp_critical_2p5(
+        regression,
+        float(longer.critical_values["1%"]),
+        float(longer.critical_values["5%"]),
+    ) == pytest.approx(crossing, abs=1e-12)
+
+
 def test_adf_recomputation_emits_no_warnings():
     # Regression guard for the statsmodels 0.15 adfuller deprecation:
     # without result_object=True the recomputation emits a
@@ -3294,6 +3411,7 @@ def test_this_test_file_imports_only_the_pinned_stack_and_stdlib():
         "scipy",
         "sklearn",
         "statsmodels",
+        "arch",
     }
     assert imported <= allowed, imported - allowed
 

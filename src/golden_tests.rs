@@ -1629,6 +1629,47 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 );
             }
         }
+        Some("pp") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected Phillips-Perron result"));
+            let actual = compute_phillips_perron(
+                timestamps,
+                values,
+                required_str(case, "regression", &context),
+                optional_str(case, "lags_mode", "", &context),
+                optional_u32(case, "lags", 0, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: Phillips-Perron failed: {error}"));
+            assert_eq!(
+                actual.lags as i64,
+                required_i64(expected, "lags", &context),
+                "{context}: PP lags"
+            );
+            let mut compared = vec![
+                (actual.statistic, "statistic"),
+                (actual.p_value, "p_value"),
+                (actual.critical_values[0], "critical_10pct"),
+                (actual.critical_values[1], "critical_5pct"),
+                (actual.critical_values[2], "critical_2p5pct"),
+                (actual.critical_values[3], "critical_1pct"),
+            ];
+            if expected.get("alpha_statistic").is_some() {
+                compared.push((actual.alpha_statistic, "alpha_statistic"));
+            }
+            for (actual_value, key) in compared {
+                let expected_value = expected
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{context}: expected PP {key} not numeric"));
+                assert_close(
+                    actual_value,
+                    expected_value,
+                    tolerance,
+                    &format!("{context} {key}"),
+                );
+            }
+        }
         Some("granger") => {
             let y_values = match case.get("y_values") {
                 Some(_) => required_f64_array(case, "y_values", &context),
@@ -2819,6 +2860,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "seasonal_decompose" => "seasonal_decompose_series",
         "stl" => "stl_decompose_series",
         "kpss" => "kpss_test_series",
+        "pp" => "phillips_perron_series",
         "granger" => "granger_causality_series",
         "lag_features" => "lag_features_series",
         "rolling_features" => "rolling_features_series",

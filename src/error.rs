@@ -266,6 +266,12 @@ pub(crate) enum SeriesError {
     /// KPSS truncation-lag mode `&str` was not recognised
     /// (`kpss_test_series`).
     UnknownKpssLagsMode(String),
+    /// Phillips-Perron regression `&str` was not recognised
+    /// (`phillips_perron_series`).
+    UnknownPpRegression(String),
+    /// Phillips-Perron truncation-lag mode `&str` was not recognised
+    /// (`phillips_perron_series`).
+    UnknownPpLagsMode(String),
     /// Seasonal `extrapolate_trend` argument was not recognised
     /// (`seasonal_decompose_series`).
     UnknownExtrapolateTrend(String),
@@ -810,6 +816,16 @@ impl fmt::Display for SeriesError {
                 "unknown KPSS lags mode {mode:?}: expected \"auto\" (or \"\" \
                  for the default), \"legacy\" or \"explicit\""
             ),
+            Self::UnknownPpRegression(regression) => write!(
+                f,
+                "unknown Phillips-Perron regression {regression:?}: expected \
+                 \"c\" (constant) or \"ct\" (constant and linear trend)"
+            ),
+            Self::UnknownPpLagsMode(mode) => write!(
+                f,
+                "unknown Phillips-Perron lags mode {mode:?}: expected \"auto\" \
+                 (or \"\" for the default), \"legacy\" or \"explicit\""
+            ),
             Self::UnknownExtrapolateTrend(value) => write!(
                 f,
                 "unknown extrapolate_trend {value:?}: expected \"0\" (or \"\" \
@@ -1111,6 +1127,8 @@ impl SeriesError {
             Self::InvalidExogShape { .. } => "INVALID_EXOG_SHAPE",
             Self::UnknownKpssRegression(_) => "UNKNOWN_KPSS_REGRESSION",
             Self::UnknownKpssLagsMode(_) => "UNKNOWN_KPSS_LAGS_MODE",
+            Self::UnknownPpRegression(_) => "UNKNOWN_PP_REGRESSION",
+            Self::UnknownPpLagsMode(_) => "UNKNOWN_PP_LAGS_MODE",
             Self::UnknownExtrapolateTrend(_) => "UNKNOWN_EXTRAPOLATE_TREND",
             Self::FrequencyPeriodUnknown { .. } => "FREQUENCY_PERIOD_UNKNOWN",
             Self::UnknownCalendarPeriod(_) => "UNKNOWN_CALENDAR_PERIOD",

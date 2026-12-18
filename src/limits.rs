@@ -154,6 +154,17 @@ pub(crate) const MAX_QR_WORK: usize = 40_000_000;
 /// residual regression for `"ct"` is linear and unbudgeted.
 pub(crate) const MAX_KPSS_PAIR_VISITS: usize = 40_000_000;
 
+/// Upper bound on autocovariance pair visits by one
+/// `phillips_perron_series` call: the automatic-lag scan
+/// (`sum_{i=0..n_init} (m-i)` visits over the `m = n - 1` regression
+/// residuals) plus the Newey-West long-run-variance estimator
+/// (`sum_{i=1..lags} (m-i)` visits at the resolved truncation lag).
+/// Both sums are computed in `u128` from shape counts and checked
+/// (`TooMuchWork`) before the corresponding dot-product loop runs; the
+/// PP regression itself is a fixed three-column QR solve, linear in
+/// `n`.
+pub(crate) const MAX_PP_PAIR_VISITS: usize = 40_000_000;
+
 /// Upper bound on multi-series output entries (`rows x series`) produced
 /// by one `merge_series`, `align_series`, or
 /// `align_series_onto_inferred_grid` call. Checked before allocating the

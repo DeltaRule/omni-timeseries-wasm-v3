@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 71 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 72 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -47,8 +47,8 @@ use crate::rolling::{
 use crate::stats::{
     compute_augmented_dickey_fuller_options, compute_autocorrelation, compute_descriptive_stats,
     compute_granger_causality, compute_kpss_test, compute_partial_autocorrelation,
-    compute_rolling_std, compute_seasonal_decomposition_options, compute_stl_decomposition,
-    StlOptions,
+    compute_phillips_perron, compute_rolling_std, compute_seasonal_decomposition_options,
+    compute_stl_decomposition, StlOptions,
 };
 use crate::validation::{compute_mean, parse_summary_mode, SummaryMode};
 /// Return the crate version (`CARGO_PKG_VERSION`).
@@ -704,6 +704,65 @@ pub fn kpss_test_series(
     nlags: u32,
 ) -> Result<Vec<f64>, JsValue> {
     let result = compute_kpss_test(timestamps_ms, values, regression, nlags_mode, nlags)
+        .map_err(to_js_value)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "resolved lag is bounded by the series length, far below 2^53"
+    )]
+    let lags = result.lags as f64;
+    Ok(vec![
+        result.statistic,
+        result.p_value,
+        lags,
+        result.critical_values[0],
+        result.critical_values[1],
+        result.critical_values[2],
+        result.critical_values[3],
+    ])
+}
+
+/// Phillips-Perron unit-root test (arch `PhillipsPerron`, default
+/// `test_type="tau"`): the null is a unit root (the ADF null), with
+/// the serial correlation of the test regression absorbed by a
+/// Newey-West long-run-variance correction instead of lagged
+/// differences.
+///
+/// JS inputs: series as above, `regression: string` (trimmed,
+/// case-sensitive: `"c"` = constant, the arch default; `"ct"` =
+/// constant and linear trend), `lags_mode: string` (trimmed,
+/// case-sensitive: `""`/`"auto"` = data-dependent Andrews/Newey-West
+/// bandwidth on the regression residuals, the KPSS-style
+/// data-dependent default; `"legacy"` = Schwert
+/// `ceil(12 * (n/100)^(1/4))`, arch's PP default; `"explicit"` = the
+/// `lags` argument), and `lags: number` (the explicit Newey-West
+/// truncation lag, `< n`; consulted only in `"explicit"` mode).
+/// Returns the flat array `[statistic, p_value, lags,
+/// critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]`;
+/// `lags` is the resolved truncation lag, the statistic is arch's
+/// Z-tau correction, and the p-value/critical values are arch's
+/// `MacKinnon` ADF-t response surfaces (the 2.5% value is the 0.025
+/// crossing of the same p-value surface, since arch publishes only
+/// 1/5/10% critical-value surfaces). Autocovariance pair visits for
+/// the automatic-bandwidth scan and the long-run-variance estimator
+/// are each budgeted at 40,000,000 (`TooMuchWork`).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, an unknown regression or lags mode, an explicit
+/// `lags >= n`, too few observations, a constant series (or an
+/// exactly affine series under `"ct"`), a singular regression, a
+/// degenerate residual/long-run-variance estimate, over-budget pair
+/// visits, or a non-finite result. It never panics.
+#[wasm_bindgen]
+pub fn phillips_perron_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    regression: &str,
+    lags_mode: &str,
+    lags: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_phillips_perron(timestamps_ms, values, regression, lags_mode, lags)
         .map_err(to_js_value)?;
     #[allow(
         clippy::cast_precision_loss,

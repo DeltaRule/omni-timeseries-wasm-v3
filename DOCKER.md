@@ -14,7 +14,7 @@ site-test-gated — and deploys it to GitHub Pages.)
 | Stage | Base | Contents | Use |
 | --- | --- | --- | --- |
 | `wasm-builder` | `rust:1.100.1-slim-bookworm` | Rust 1.100.1, `wasm32-unknown-unknown` target, wasm-pack 0.15.1; runs `wasm-pack build --release` into `/out/pkg` and copies the static browser demo (`demo/`) plus `LICENSE`/`NOTICE` next to the WASM package | Builds the WASM crate + demo page |
-| `python-verify` | `python:3.13.5-slim-bookworm` | CPython 3.13.5, pip 25.1.1, fully pinned stack from `requirements-verification.txt` (NumPy, SciPy, pandas, scikit-learn, statsmodels, …), `libgomp1`, non-root user | Separate target: environment for the later verification harness |
+| `python-verify` | `python:3.13.5-slim-bookworm` | CPython 3.13.5, pip 25.1.1, fully pinned stack from `requirements-verification.txt` (NumPy, SciPy, pandas, scikit-learn, statsmodels, arch, …), `libgomp1`, non-root user | Separate target: environment for the later verification harness |
 | `verify` | `python-verify` + WASM pkg | `python-verify` plus the `wasm-pack` output and `verification/smoke_check.py` | `docker run` executes the smoke check by default |
 | `runtime` (default) | `debian:bookworm-slim` | No toolchain, no Python, no packages installed; the `wasm-pack` output under `/app/pkg`, owned by non-root `appuser` (uid/gid 10001) | The deliverable image |
 
@@ -157,7 +157,8 @@ pull; "uncompressed" is what `docker images` reports as `SIZE`.
 
 For comparison, the release artefact measured from a native
 `wasm-pack build --release --locked --target web` with the same pinned
-versions (wasm-pack 0.15.1, re-measured 2026-12-17 for the
+versions (wasm-pack 0.15.1, re-measured 2026-12-18 for the
+§10.9 Phillips-Perron increment; the previous re-measure was for the
 §10.9 STL decomposition increment; the previous re-measure was for the
 §10.2 feature-selection k/threshold and discrete-MI increment
 including its review fixes; the previous re-measure was for the
@@ -174,8 +175,8 @@ count-window/EWMA rolling increment, the §10.6
 validation-precedence alignment, the missing-data increment,
 and for the explicit-import expansion that removed the
 non-test lib's wildcard imports — see `README.md` "Exported API"):
-`time_series_wasm_v3_bg.wasm` is **595,795 bytes** (SHA-256
-`3f7492c217de6f5bacd058c04109f5e61bc75b00b11ac0be1a1d3a70774c43b7`).
+`time_series_wasm_v3_bg.wasm` is **605,379 bytes** (SHA-256
+`1fced77175febf0f8ef21e0950a252aa2376b514da13bef5cf2f17913f26b347`).
 The local pre-push `release-artefact-check` hook
 (`python3 verification/check_release_artefact.py`) re-measures this
 record on every push: it builds the release `--target nodejs` and
@@ -191,7 +192,8 @@ both documents in the same change (like the parity report).
 The earlier `crate_version`-only scaffold measured 13,747 bytes, the
 placeholder-only surface 53,703 bytes, and the data-contract surface
 65,761 bytes; the analytics code (descriptive moments, ACF/PACF, ADF
-QR solve with MacKinnon tables, seasonal decomposition), the
+QR solve and the Phillips-Perron correction with the MacKinnon
+tables, seasonal decomposition), the
 feature code (lag/rolling features, direct DFT + Bluestein FFT,
 selection scores including the Kraskov MI estimator, work-budget
 checks), the prediction code
@@ -229,7 +231,7 @@ vs 398,028,800 B tar / 110,909,258 B gzipped (new) — a delta of
 −4,935,680 B tar / −2,472,012 B gzipped was applied to the previously
 recorded `verify` row (≈202 MB / ≈657 MB → ≈200 MB / ≈652 MB). The
 new stack was verified by installing `requirements-verification.txt`
-from scratch into a clean target (33 exact pins) and running the full
+from scratch into a clean target (34 exact pins) and running the full
 verification suite against it natively (see
 `docs/verification-harness.md`); confirm the absolute `verify` size on
 a Docker host with the commands below when one is available:

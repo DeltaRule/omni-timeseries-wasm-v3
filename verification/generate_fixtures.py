@@ -76,6 +76,10 @@ import numpy as np
 import pandas as pd
 import statsmodels
 import statsmodels.api as sm
+from arch.unitroot import PhillipsPerron
+from arch.unitroot.unitroot import auto_bandwidth
+from arch.unitroot.unitroot import mackinnoncrit as arch_mackinnoncrit
+from arch.unitroot.unitroot import mackinnonp as arch_mackinnonp
 from scipy import stats as scipy_stats
 from scipy.fft import rfft as scipy_rfft
 from scipy.signal import get_window as scipy_get_window
@@ -621,6 +625,107 @@ def reference_kpss(
         "critical_5pct": float(result.critical_values["5%"]),
         "critical_2p5pct": float(result.critical_values["2.5%"]),
         "critical_1pct": float(result.critical_values["1%"]),
+    }
+
+
+def _pp_regression_residuals(values: np.ndarray, regression: str) -> np.ndarray:
+    """Residuals of the PP test regression (mean-centred, arch's stat fit)."""
+    nobs = len(values) - 1
+    centred = values - values.mean()
+    columns = [centred[:-1], np.ones(nobs)]
+    if regression == "ct":
+        columns.append(np.arange(1, nobs + 1, dtype=float))
+    design = np.column_stack(columns)
+    beta, *_ = np.linalg.lstsq(design, centred[1:], rcond=None)
+    return centred[1:] - design @ beta
+
+
+def _pp_automatic_lags(values: np.ndarray, regression: str) -> int:
+    """Andrews/Newey-West Bartlett bandwidth on the PP residuals, truncated.
+
+    Mirrors the documented ``"auto"`` rule: arch's ``auto_bandwidth``
+    applied to the test-regression residuals, truncated to an integer
+    lag and capped at ``n - 1``.
+    """
+    bandwidth = float(
+        auto_bandwidth(_pp_regression_residuals(values, regression), kernel="ba")
+    )
+    return int(min(bandwidth, len(values) - 1))
+
+
+def _pp_p_value(statistic: float, regression: str) -> float:
+    """arch's adf-t MacKinnon p-value surface at ``statistic``."""
+    return float(
+        arch_mackinnonp(
+            statistic, regression=regression, num_unit_roots=1, dist_type="adf-t"
+        )
+    )
+
+
+def _pp_critical_2p5(observations: int, regression: str) -> float:
+    """The 2.5% PP critical value as the 0.025 crossing of arch's adf-t surface.
+
+    arch publishes 1/5/10% critical-value surfaces only; this inverts
+    the p-value surface starting from the finite-sample 1% and 5%
+    critical values. The p-value surface does not depend on the sample
+    size, so for short series both seeds can lie below 0.025 (e.g.
+    n = 10 under "c"); the bracket is expanded until it straddles the
+    target before bisecting.
+    """
+    critical = arch_mackinnoncrit(
+        1, regression=regression, nobs=observations, dist_type="adf-t"
+    )
+    low, high = sorted((float(critical[0]), float(critical[1])))
+    step = max(high - low, 1.0)
+    while _pp_p_value(high, regression) <= 0.025:
+        high += step
+        step *= 2
+    step = max(high - low, 1.0)
+    while _pp_p_value(low, regression) >= 0.025:
+        low -= step
+        step *= 2
+    for _ in range(200):
+        middle = (low + high) / 2
+        if middle == low or middle == high:
+            break
+        if _pp_p_value(middle, regression) > 0.025:
+            high = middle
+        else:
+            low = middle
+    return (low + high) / 2
+
+
+def reference_phillips_perron(
+    values: np.ndarray, regression: str, lags_mode: str, lags: int = 0
+) -> dict:
+    """Phillips-Perron Z-tau/Z-alpha statistic, p-value, lags and critical values.
+
+    The truncation lag is resolved by the documented rules (auto: the
+    arch ``auto_bandwidth`` plug-in on the PP residuals; legacy:
+    Schwert; explicit: the caller's value) and passed explicitly to
+    ``arch.unitroot.PhillipsPerron``, the golden reference for the
+    statistic, p-value and 1/5/10% critical values. The 2.5% critical
+    value is the 0.025 crossing of arch's adf-t p-value surface.
+    """
+    n = len(values)
+    if lags_mode in ("", "auto"):
+        resolved = _pp_automatic_lags(values, regression)
+    elif lags_mode == "legacy":
+        resolved = min(int(np.ceil(12 * (n / 100) ** 0.25)), n - 1)
+    else:
+        resolved = int(lags)
+    tau = PhillipsPerron(values, lags=resolved, trend=regression)
+    rho = PhillipsPerron(values, lags=resolved, trend=regression, test_type="rho")
+    observations = n - 1
+    return {
+        "statistic": float(tau.stat),
+        "alpha_statistic": float(rho.stat),
+        "p_value": float(tau.pvalue),
+        "lags": int(tau.lags),
+        "critical_10pct": float(tau.critical_values["10%"]),
+        "critical_5pct": float(tau.critical_values["5%"]),
+        "critical_2p5pct": _pp_critical_2p5(observations, regression),
+        "critical_1pct": float(tau.critical_values["1%"]),
     }
 
 
@@ -4099,6 +4204,50 @@ def analytic_cases(
             "nlags_mode": "explicit",
             "nlags": 3,
             "expected": reference_kpss(values, "ct", 3),
+        },
+        {
+            "id": "pp_constant_auto",
+            "operation": "pp",
+            "regression": "c",
+            "lags_mode": "auto",
+            "expected": reference_phillips_perron(values, "c", "auto"),
+        },
+        {
+            "id": "pp_constant_legacy",
+            "operation": "pp",
+            "regression": "c",
+            "lags_mode": "legacy",
+            "expected": reference_phillips_perron(values, "c", "legacy"),
+        },
+        {
+            "id": "pp_constant_explicit",
+            "operation": "pp",
+            "regression": "c",
+            "lags_mode": "explicit",
+            "lags": 3,
+            "expected": reference_phillips_perron(values, "c", "explicit", 3),
+        },
+        {
+            "id": "pp_trend_auto",
+            "operation": "pp",
+            "regression": "ct",
+            "lags_mode": "auto",
+            "expected": reference_phillips_perron(values, "ct", "auto"),
+        },
+        {
+            "id": "pp_trend_legacy",
+            "operation": "pp",
+            "regression": "ct",
+            "lags_mode": "legacy",
+            "expected": reference_phillips_perron(values, "ct", "legacy"),
+        },
+        {
+            "id": "pp_trend_explicit",
+            "operation": "pp",
+            "regression": "ct",
+            "lags_mode": "explicit",
+            "lags": 3,
+            "expected": reference_phillips_perron(values, "ct", "explicit", 3),
         },
     ]
     for model in seasonal_models:

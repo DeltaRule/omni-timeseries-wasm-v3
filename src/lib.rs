@@ -64,7 +64,8 @@
 //!   and every division is guarded against a zero divisor.
 //! * The analytics exports (descriptive statistics, rolling standard
 //!   deviation, autocorrelation/partial autocorrelation, the
-//!   Augmented Dickey-Fuller test, seasonal decomposition, and STL)
+//!   Augmented Dickey-Fuller and Phillips-Perron tests, KPSS,
+//!   seasonal decomposition, and STL)
 //!   treat
 //!   lags and seasonal periods as *observation counts* (the
 //!   statsmodels convention), never as millisecond durations: the
@@ -223,7 +224,7 @@
 //! scaling *inside* the legacy forecast/statistic exports
 //! (explicit fit-on-train matrix scaling exists as the §10.11
 //! `scale_matrix_series` opt-in and the §10.12 internal
-//! preprocessing opt-ins), Phillips-Perron test (researched follow-on, §10.9),
+//! preprocessing opt-ins),
 //! general state-space/`VAR`/`VARMAX` fitting
 //! (researched follow-ons needing the multivariate Kalman surface,
 //! §10.13 decision note and §11; ETS selection ships as the explicit
@@ -395,9 +396,9 @@ pub use ffi::{
     holt_winters_forecast_series, impute_series, infer_frequency_series, interpolate_series,
     iso_timestamp_to_epoch_ms, kpss_test_series, lag_features_series, lag_lead_features_series,
     largest_gap_ms, merge_series, multi_series_feature_selection_series, one_hot_encode_series,
-    partial_autocorrelation_series, placeholder_count_in_window, placeholder_mean,
-    placeholder_summary, resample_onto_inferred_grid_series, residual_diagnostics_series,
-    rolling_features_selected_series, rolling_features_series,
+    partial_autocorrelation_series, phillips_perron_series, placeholder_count_in_window,
+    placeholder_mean, placeholder_summary, resample_onto_inferred_grid_series,
+    residual_diagnostics_series, rolling_features_selected_series, rolling_features_series,
     rolling_features_window_selected_series, rolling_features_window_series, rolling_mean_series,
     rolling_mean_window_series, rolling_std_series, rolling_std_window_series, scale_matrix_series,
     seasonal_decompose_series, seasonal_naive_forecast_options_series,
