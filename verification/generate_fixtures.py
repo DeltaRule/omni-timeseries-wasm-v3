@@ -51,7 +51,8 @@ Each dataset produces a pair of files under ``verification/fixtures/``:
   ``expected`` value is computed here from the CSV data (NumPy
   explicit formulas, SciPy ``stats`` moments and correlations, SciPy
   FFT, scikit-learn ``f_regression``/``mutual_info_regression``,
-  statsmodels ``adfuller``), implementing the contract semantics of
+  statsmodels ``adfuller``/``het_arch`` and arch ``arch_model``),
+  implementing the contract semantics of
   ``docs/data-contract.md`` (half-open windows, trailing
   ``(t - window, t]`` rolling statistics, aggregate-only
   downsampling, explicit linear upsampling, observation-lag ACF/PACF
@@ -76,6 +77,7 @@ import numpy as np
 import pandas as pd
 import statsmodels
 import statsmodels.api as sm
+from arch import arch_model
 from arch.unitroot import PhillipsPerron
 from arch.unitroot.unitroot import auto_bandwidth
 from arch.unitroot.unitroot import mackinnoncrit as arch_mackinnoncrit
@@ -89,7 +91,7 @@ from sklearn.feature_selection import f_regression, mutual_info_regression
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
 from statsmodels.datasets.sunspots import data as sunspots_data
-from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 from statsmodels.tools.sm_exceptions import (
     ConvergenceWarning,
     EstimationWarning,
@@ -731,6 +733,55 @@ def reference_phillips_perron(
     }
 
 
+def reference_arch_lm(values: np.ndarray, lags: int) -> dict:
+    """Engle ARCH-LM test exactly as statsmodels ``het_arch`` computes it.
+
+    ``lags == 0`` is the documented default sentinel: statsmodels'
+    ``nlags=None`` resolves to ``min(10, n // 5)``.
+    """
+    resolved = min(10, len(values) // 5) if lags == 0 else int(lags)
+    lm, lm_p, f_value, f_p = het_arch(
+        values,
+        nlags=None if lags == 0 else resolved,
+        result_object=True,
+    )[:4]
+    return {
+        "lm": float(lm),
+        "lmpval": float(lm_p),
+        "fval": float(f_value),
+        "fpval": float(f_p),
+        "lags": int(resolved),
+    }
+
+
+def reference_garch(values: np.ndarray, horizon: int) -> dict:
+    """Constant-mean GARCH(1,1) fit and variance forecasts from arch.
+
+    ``rescale=False`` keeps every reported quantity on the input
+    scale (arch's default rescaling would report the likelihood and
+    criteria of the rescaled series); the model is
+    ``arch_model(y, mean="Constant", vol="GARCH", p=1, q=1)``.
+    """
+    fit = arch_model(values, mean="Constant", vol="GARCH", p=1, q=1, rescale=False).fit(
+        disp="off"
+    )
+    forecasts = fit.forecast(horizon=horizon, reindex=False).variance.values[0]
+    parameters = [float(value) for value in np.asarray(fit.params)]
+    variance = [float(value) ** 2 for value in np.asarray(fit.conditional_volatility)]
+    return {
+        "mu": parameters[0],
+        "omega": parameters[1],
+        "alpha": parameters[2],
+        "beta": parameters[3],
+        "persistence": parameters[2] + parameters[3],
+        "loglikelihood": float(fit.loglikelihood),
+        "aic": float(fit.aic),
+        "bic": float(fit.bic),
+        "conditional_variance": variance,
+        "forecasts": [float(value) for value in forecasts],
+    }
+
+
 def reference_seasonal_decompose(values: np.ndarray, period: int, model: str) -> dict:
     """Classical decomposition, centred filter, edge indices omitted.
 
@@ -911,6 +962,43 @@ def granger_cases(values: np.ndarray, other: np.ndarray) -> list[dict]:
     ]
 
 
+def garch_cases(
+    values: np.ndarray, horizon: int = 5, limit: int | None = None
+) -> list[dict]:
+    """GARCH(1,1) case on the first differences of a fixture series.
+
+    The differenced series is recorded in the case (like Granger's
+    explicit columns), so the expected values are self-contained and
+    the fixture axis is only used for its prefix timestamps. The
+    per-case tolerances are the contract §10.17 documented ones:
+    2% relative on parameters/log-likelihood/criteria and 5% on the
+    conditional-variance path and forecasts (the Rust optimiser is
+    Nelder-Mead, not arch's SLSQP).
+
+    ``limit`` truncates the input before differencing. The sunspots case
+    uses a 100-observation prefix: over the full differenced series the
+    likelihood's supremum is on the IGARCH boundary (alpha + beta -> 1),
+    where arch's SLSQP stops at an interior local optimum, so that full
+    series is not a stable parity target. On the prefix the MLE is
+    interior and both optimisers agree.
+    """
+    series = np.asarray(values, dtype=float)
+    if limit is not None:
+        series = series[: limit + 1]
+    differenced = np.diff(series)
+    return [
+        {
+            "id": "garch_constant_diff",
+            "operation": "garch",
+            "values": [float(v) for v in differenced],
+            "horizon": int(horizon),
+            "parameter_relative_tolerance": 0.02,
+            "variance_relative_tolerance": 0.05,
+            "expected": reference_garch(differenced, horizon),
+        }
+    ]
+
+
 VAR_SEED = 20261218
 
 
@@ -931,9 +1019,7 @@ def var_model_data() -> tuple[np.ndarray, np.ndarray]:
     y = np.zeros((n, 2))
     for t in range(2, n):
         y[t] = intercept + a1 @ y[t - 1] + a2 @ y[t - 2] + rng.normal(0.0, 1.0, 2)
-    exog = np.column_stack(
-        [np.linspace(-1.0, 1.0, n), np.sin(np.arange(n) / 5.0)]
-    )
+    exog = np.column_stack([np.linspace(-1.0, 1.0, n), np.sin(np.arange(n) / 5.0)])
     return y, exog
 
 
@@ -949,15 +1035,16 @@ def reference_var_components(
     """
     y = np.asarray(y, dtype=float)
     n, k = y.shape
-    n_exog = 0 if exog is None else np.asarray(exog).shape[1]
+    exog_values = None if exog is None else np.asarray(exog, dtype=float)
+    n_exog = 0 if exog_values is None else exog_values.shape[1]
     nobs = n - start
     parameters = 1 + n_exog + k * order
     design = np.empty((nobs, parameters))
     for row in range(nobs):
         t = start + row
         design[row, 0] = 1.0
-        if n_exog:
-            design[row, 1 : 1 + n_exog] = exog[t]
+        if exog_values is not None:
+            design[row, 1 : 1 + n_exog] = exog_values[t]
         for lag in range(1, order + 1):
             design[row, 1 + n_exog + (lag - 1) * k : 1 + n_exog + lag * k] = y[t - lag]
     sample = y[start:]
@@ -1023,6 +1110,9 @@ def reference_var_forecast(
     k = y.shape[1]
     n = y.shape[0]
     n_exog = 0 if exog is None else exog.shape[1]
+    future_values = (
+        None if exog_future is None else np.asarray(exog_future, dtype=float)
+    )
     coefs = np.empty((order, k, k))
     for lag in range(1, order + 1):
         block = params[1 + n_exog + (lag - 1) * k : 1 + n_exog + lag * k]
@@ -1030,8 +1120,8 @@ def reference_var_forecast(
     forecasts = np.zeros((steps, k))
     for step in range(steps):
         value = params[0].copy()
-        if n_exog:
-            value += exog_future[step] @ params[1 : 1 + n_exog]
+        if future_values is not None:
+            value += future_values[step] @ params[1 : 1 + n_exog]
         for lag in range(1, order + 1):
             if step < lag:
                 prior = y[n + step - lag]
@@ -1980,7 +2070,9 @@ def reference_uc_forecast(
         with np.errstate(all="ignore"):
             for start in _uc_reference_starts(model_fit):
                 try:
-                    results = model_fit.fit(start_params=start, disp=False, maxiter=5000)
+                    results = model_fit.fit(
+                        start_params=start, disp=False, maxiter=5000
+                    )
                 except (ValueError, np.linalg.LinAlgError, FloatingPointError):
                     continue
                 if not np.isfinite(results.llf):
@@ -3238,7 +3330,9 @@ def forecast_cases(
     )
     cases.append(_residual_diagnostics_case(train, train_n=train_n))
     cases += ets_cases(train, period=period, horizon=horizon, fixture_id=fixture_id)
-    cases += uc_cases(train, seasonal_period=period, horizon=horizon, fixture_id=fixture_id)
+    cases += uc_cases(
+        train, seasonal_period=period, horizon=horizon, fixture_id=fixture_id
+    )
     if fixture_id == "mauna_loa_co2":
         # On the strict split every criterion selects the same ETS model,
         # so a wrong criterion dispatch would stay invisible. This shorter
@@ -3283,13 +3377,17 @@ def forecast_backtest_cases(
     recorded aggregates: pooled MAE/RMSE/MAPE.
     """
     n = len(values)
-    require(step == horizon, "backtest fixture needs step == horizon for TimeSeriesSplit")
+    require(
+        step == horizon, "backtest fixture needs step == horizon for TimeSeriesSplit"
+    )
     n_splits = (n - initial_train) // horizon
     require(n_splits >= 1, "backtest fixture needs at least one fold")
 
     def reference_forecasts(model: str, train: np.ndarray) -> list[float]:
         if model == "seasonal_naive":
-            return reference_seasonal_naive_forecast(train, period, horizon)["forecasts"]
+            return reference_seasonal_naive_forecast(train, period, horizon)[
+                "forecasts"
+            ]
         if model == "ses":
             return reference_statsmodels_smoother_forecast(
                 train, horizon, trend=None, seasonal=None, fitted_start=1
@@ -3303,9 +3401,7 @@ def forecast_backtest_cases(
                 train,
                 horizon,
                 trend="add",
-                seasonal=(
-                    "add" if model == "holt_winters_additive" else "mul"
-                ),
+                seasonal=("add" if model == "holt_winters_additive" else "mul"),
                 seasonal_periods=period,
                 fitted_start=0,
             )["forecasts"]
@@ -3320,7 +3416,10 @@ def forecast_backtest_cases(
     tolerances_by_model = {
         "ar": {"forecast_relative_tolerance": 1e-6, "metric_relative_tolerance": 1e-6},
         "seasonal_naive": {},
-        "theta": {"forecast_relative_tolerance": 1e-4, "metric_relative_tolerance": 1e-4},
+        "theta": {
+            "forecast_relative_tolerance": 1e-4,
+            "metric_relative_tolerance": 1e-4,
+        },
         "ses": {
             "forecast_relative_tolerance": 0.06,
             "metric_relative_tolerance": 0.15,
@@ -3377,13 +3476,11 @@ def forecast_backtest_cases(
                     [float(values[origin]), float(values[origin + horizon - 1])]
                 )
             pooled_errors: list[float] = []
-            for one_error, h_error in zip(
-                one_step_errors, h_step_errors, strict=True
-            ):
+            for one_error, h_error in zip(one_step_errors, h_step_errors, strict=True):
                 pooled_errors.extend([one_error, h_error])
             errors = np.asarray(pooled_errors, dtype=float)
             actual = np.asarray(actuals, dtype=float)
-            case = {
+            case: dict[str, object] = {
                 "id": f"forecast_backtest_{model}_{mode}",
                 "operation": "forecast_backtest",
                 "model": model,
@@ -4912,7 +5009,36 @@ def analytic_cases(
             "lags": 3,
             "expected": reference_phillips_perron(values, "ct", "explicit", 3),
         },
+        {
+            "id": "arch_lm_default",
+            "operation": "arch_lm",
+            "lags": 0,
+            "expected": reference_arch_lm(values, 0),
+        },
+        {
+            "id": "arch_lm_explicit",
+            "operation": "arch_lm",
+            "lags": 3,
+            "expected": reference_arch_lm(values, 3),
+        },
     ]
+    if len(values) >= 20:
+        # ARCH effects on the residuals of a bundled series: AR(1) OLS
+        # residuals recorded explicitly in the case (like Granger's
+        # columns), so the expected values are self-contained.
+        lagged = values[:-1]
+        current = values[1:]
+        slope, intercept = np.polyfit(lagged, current, 1)
+        residuals = current - (intercept + slope * lagged)
+        cases.append(
+            {
+                "id": "arch_lm_ar1_residuals",
+                "operation": "arch_lm",
+                "lags": 2,
+                "values": [float(v) for v in residuals],
+                "expected": reference_arch_lm(residuals, 2),
+            }
+        )
     for model in seasonal_models:
         cases.append(
             {
@@ -5647,6 +5773,25 @@ def error_cases(
             "normalised": False,
             "expect_error": "unknown spectral window",
         },
+        {
+            "id": "arch_lm_lag_too_large_error",
+            "operation": "arch_lm",
+            "lags": int(len(timestamps_ms)),
+            "expect_error": "exceeds the maximum allowed lag",
+        },
+        {
+            "id": "garch_invalid_horizon_error",
+            "operation": "garch",
+            "horizon": 0,
+            "expect_error": "invalid horizon",
+        },
+        {
+            "id": "garch_constant_series_error",
+            "operation": "garch",
+            "horizon": 1,
+            "values": [7.0] * int(len(timestamps_ms)),
+            "expect_error": "zero variance",
+        },
     ]
 
 
@@ -5841,7 +5986,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             ar_order=3,
         )
         + forecast_error_cases(train_n=120, period=12)
-        + granger_cases(values, loaded["mauna_loa_co2"][1]),
+        + granger_cases(values, loaded["mauna_loa_co2"][1])
+        + garch_cases(values),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]
@@ -6002,7 +6148,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             }
         ]
         + ets_cases(values[:200], period=1, horizon=24, fixture_id="sunspots")
-        + uc_cases(values[:200], seasonal_period=1, horizon=6, fixture_id="sunspots"),
+        + uc_cases(values[:200], seasonal_period=1, horizon=6, fixture_id="sunspots")
+        + garch_cases(values, limit=100),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

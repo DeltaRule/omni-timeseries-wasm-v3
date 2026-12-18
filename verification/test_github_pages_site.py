@@ -49,6 +49,8 @@ EXPECTED_EXPORTS = {
     "augmented_dickey_fuller_series",
     "kpss_test_series",
     "phillips_perron_series",
+    "arch_lm_test_series",
+    "garch_volatility_series",
     "granger_causality_series",
     "seasonal_decompose_series",
     "stl_decompose_series",

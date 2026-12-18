@@ -64,7 +64,8 @@
 //!   and every division is guarded against a zero divisor.
 //! * The analytics exports (descriptive statistics, rolling standard
 //!   deviation, autocorrelation/partial autocorrelation, the
-//!   Augmented Dickey-Fuller and Phillips-Perron tests, KPSS,
+//!   Augmented Dickey-Fuller and Phillips-Perron tests, KPSS, ARCH-LM,
+//!   GARCH(1,1) volatility fitting/forecasting,
 //!   seasonal decomposition, and STL)
 //!   treat
 //!   lags and seasonal periods as *observation counts* (the
@@ -143,9 +144,10 @@
 //!   Levinson-Durbin at `MAX_PACF_LEVINSON_VISITS` coefficient
 //!   visits, seasonal trend filtering at
 //!   `MAX_SEASONAL_FILTER_VISITS` weighted visits, STL LOESS at
-//!   `MAX_STL_VISITS`, ADF/AR
+//!   `MAX_STL_VISITS`, ADF/AR/ARCH-LM
 //!   least-squares QR (plus AR fitted/forecast prediction) at
-//!   `MAX_QR_WORK`, mutual information at
+//!   `MAX_QR_WORK`, the GARCH fit at `MAX_GARCH_FIT_VISITS`,
+//!   mutual information at
 //!   `MAX_MUTUAL_INFO_PAIR_VISITS` pair visits, and optimised
 //!   smoother fits at `MAX_FORECAST_FIT_SAMPLE_VISITS` worst-case
 //!   objective visits (streaming SSE, no per-evaluation fitted
@@ -382,6 +384,7 @@ mod ets;
 mod features;
 mod ffi;
 mod forecast;
+mod garch;
 mod limits;
 mod missing;
 mod multiseries;
@@ -396,17 +399,17 @@ mod var;
 
 pub use ffi::{
     align_series, align_series_onto_inferred_grid, ar_direct_forecast_series,
-    ar_exog_forecast_series, ar_forecast_options_series, ar_forecast_series, arima_forecast_series,
-    augmented_dickey_fuller_series, autocorrelation_series, business_day_grid_series,
-    calendar_features_series, calendar_sine_series, concat_series, count_gaps_over_ms,
-    crate_version, deduplicate_series, descriptive_stats_series, differenced_series,
-    dominant_fft_series, dominant_windowed_fft_series, downsample_series,
+    ar_exog_forecast_series, ar_forecast_options_series, ar_forecast_series, arch_lm_test_series,
+    arima_forecast_series, augmented_dickey_fuller_series, autocorrelation_series,
+    business_day_grid_series, calendar_features_series, calendar_sine_series, concat_series,
+    count_gaps_over_ms, crate_version, deduplicate_series, descriptive_stats_series,
+    differenced_series, dominant_fft_series, dominant_windowed_fft_series, downsample_series,
     epoch_ms_to_iso_timestamp, ets_forecast_series, ewma_series, ewma_std_series,
-    feature_selection_series, forecast_backtest_series, granger_causality_series,
-    has_regular_grid_series, holt_forecast_options_series, holt_forecast_series,
-    holt_winters_forecast_options_series, holt_winters_forecast_series, impute_series,
-    infer_frequency_series, interpolate_series, iso_timestamp_to_epoch_ms, kpss_test_series,
-    lag_features_series, lag_lead_features_series, largest_gap_ms, merge_series,
+    feature_selection_series, forecast_backtest_series, garch_volatility_series,
+    granger_causality_series, has_regular_grid_series, holt_forecast_options_series,
+    holt_forecast_series, holt_winters_forecast_options_series, holt_winters_forecast_series,
+    impute_series, infer_frequency_series, interpolate_series, iso_timestamp_to_epoch_ms,
+    kpss_test_series, lag_features_series, lag_lead_features_series, largest_gap_ms, merge_series,
     multi_series_feature_selection_series, one_hot_encode_series, partial_autocorrelation_series,
     phillips_perron_series, placeholder_count_in_window, placeholder_mean, placeholder_summary,
     resample_onto_inferred_grid_series, residual_diagnostics_series,

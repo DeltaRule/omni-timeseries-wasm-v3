@@ -5,6 +5,7 @@ use crate::error::*;
 use crate::ets::*;
 use crate::features::*;
 use crate::forecast::*;
+use crate::garch::*;
 use crate::limits::*;
 use crate::resampling::*;
 use crate::rolling::*;
@@ -928,8 +929,13 @@ fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
             SeriesError::InvalidMaxOrder { max_order: 0 },
             "INVALID_MAX_ORDER",
         ),
+        (
+            SeriesError::NonPositiveVariance { index: 4 },
+            "NON_POSITIVE_VARIANCE",
+        ),
+        (SeriesError::GarchNonConvergence, "GARCH_NON_CONVERGENCE"),
     ];
-    assert_eq!(cases.len(), 66, "one row per SeriesError variant");
+    assert_eq!(cases.len(), 68, "one row per SeriesError variant");
     let mut codes: Vec<&str> = cases.iter().map(|(_, code)| *code).collect();
     codes.sort_unstable();
     codes.dedup();
@@ -12913,6 +12919,143 @@ fn unobserved_components_work_budget_rejects_a_long_seasonal_model() {
         .unwrap_err(),
         SeriesError::TooMuchWork {
             operation: "unobserved_components_forecast_series",
+            ..
+        }
+    ));
+}
+
+// ---------------------------------------------------------------------
+// Conditional heteroskedasticity: ARCH-LM and GARCH(1,1) (§10.17).
+// ---------------------------------------------------------------------
+
+/// One deterministic heteroskedastic series used by the volatility tests.
+fn volatility_series() -> (Vec<i64>, Vec<f64>) {
+    let timestamps: Vec<i64> = (0..80).map(|index| index * 1_000).collect();
+    let values: Vec<f64> = (0..80)
+        .map(|t| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = t as f64;
+            ((t * 13.0) % 23.0) - 11.0
+                + if (t as usize).is_multiple_of(2) {
+                    3.0
+                } else {
+                    -4.0
+                }
+        })
+        .collect();
+    (timestamps, values)
+}
+
+#[test]
+fn arch_lm_and_garch_wrappers_ok_paths_run_natively() {
+    let (timestamps, values) = volatility_series();
+    let arch_lm = arch_lm_test_series(&timestamps, &values, 3).unwrap();
+    assert_eq!(arch_lm.len(), 5);
+    assert_eq!(arch_lm[4], 3.0);
+    assert!(arch_lm.iter().all(|value| value.is_finite()));
+    assert!((0.0..=1.0).contains(&arch_lm[1]));
+    assert!((0.0..=1.0).contains(&arch_lm[3]));
+    // Default lag sentinel (statsmodels min(10, n // 5) = 10 here).
+    let arch_lm_default = arch_lm_test_series(&timestamps, &values, 0).unwrap();
+    assert_eq!(arch_lm_default[4], 10.0);
+    let garch = garch_volatility_series(&timestamps, &values, 5).unwrap();
+    assert_eq!(garch.len(), 8 + values.len() + 5);
+    assert!(garch.iter().all(|value| value.is_finite()));
+    assert!(garch[4] >= 0.0 && garch[4] < 1.0, "persistence in [0, 1)");
+    assert!(garch[8..].iter().all(|value| *value > 0.0));
+}
+
+#[test]
+fn arch_lm_matches_statsmodels_on_a_literal_series() {
+    // statsmodels het_arch([4, 1, 9, 2, 7, 3, 8, 1, 6, 5, 2, 9], nlags=2)
+    // from the pinned reference stack.
+    let timestamps: Vec<i64> = (0..12).map(|index| index * 1_000).collect();
+    let values = [4.0, 1.0, 9.0, 2.0, 7.0, 3.0, 8.0, 1.0, 6.0, 5.0, 2.0, 9.0];
+    let result = compute_arch_lm(&timestamps, &values, 2).unwrap();
+    assert_eq!(result.lags, 2);
+    assert_close(result.statistic, 7.210_268_423_814_094, 1e-8, "LM");
+    assert_close(result.p_value, 0.027_183_796_179_087_75, 1e-8, "LM p");
+    assert_close(result.f_statistic, 9.046_009_909_617_06, 1e-8, "F");
+    assert_close(result.f_p_value, 0.011_467_492_464_106_761, 1e-8, "F p");
+}
+
+#[test]
+fn arch_and_garch_reject_degenerate_inputs() {
+    // Error paths go through the compute layer: the exported wrappers
+    // build a JsValue there, which is a WASM extern (see the boundary
+    // sweep's native impl note).
+    let (timestamps, values) = volatility_series();
+    assert_eq!(
+        compute_arch_lm(&timestamps, &values, 80).unwrap_err(),
+        SeriesError::LagTooLarge {
+            max_lag: 80,
+            max_allowed: 79
+        }
+    );
+    let constant = [5.0_f64; 80];
+    assert_eq!(
+        compute_arch_lm(&timestamps, &constant, 1).unwrap_err(),
+        SeriesError::ZeroVariance
+    );
+    assert_eq!(
+        compute_garch_volatility(&timestamps, &constant, 1).unwrap_err(),
+        SeriesError::ZeroVariance
+    );
+    assert_eq!(
+        compute_garch_volatility(&timestamps, &values, 0).unwrap_err(),
+        SeriesError::InvalidHorizon { horizon: 0 }
+    );
+    assert_eq!(
+        compute_garch_volatility(&timestamps[..9], &values[..9], 1).unwrap_err(),
+        SeriesError::InsufficientSamples {
+            required: 10,
+            actual: 9
+        }
+    );
+}
+
+#[test]
+fn garch_error_codes_are_stable() {
+    for (error, code, needle) in [
+        (
+            SeriesError::NonPositiveVariance { index: 4 },
+            "NON_POSITIVE_VARIANCE",
+            "non-positive conditional variance",
+        ),
+        (
+            SeriesError::GarchNonConvergence,
+            "GARCH_NON_CONVERGENCE",
+            "GARCH optimisation did not converge",
+        ),
+    ] {
+        assert_eq!(error.code(), code);
+        let message = error.to_string();
+        assert!(message.contains(needle), "{message}");
+    }
+}
+
+#[test]
+fn garch_fit_work_budget_rejects_a_long_series() {
+    // starts * floor evaluations * n = 5 * 100 * 100_000 exceeds
+    // MAX_GARCH_FIT_VISITS (40,000,000).
+    let n = 100_000;
+    let timestamps: Vec<i64> = (0..n).map(|index| index * 1_000).collect();
+    let values: Vec<f64> = (0..n)
+        .map(|t| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = t as f64;
+            (t % 7.0) - 3.0
+                + if (t as usize).is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                }
+        })
+        .collect();
+    assert!(matches!(
+        compute_garch_volatility(&timestamps, &values, 1).unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "garch_volatility_series",
             ..
         }
     ));

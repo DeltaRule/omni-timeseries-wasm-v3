@@ -360,6 +360,22 @@ fn analytics_exports_end_to_end() {
     let pp_explicit = phillips_perron_series(&timestamps, &adf_values, "ct", "explicit", 2)
         .unwrap_or_else(|err| panic!("pp explicit failed: {err:?}"));
     assert_eq!(pp_explicit[2], 2.0);
+    // ARCH-LM and GARCH(1,1): flat layouts with finite values and a
+    // stationary fitted persistence.
+    let heteroskedastic: Vec<f64> = (0..80)
+        .map(|t| ((t * 13) % 23) as f64 - 11.0 + if t % 2 == 0 { 3.0 } else { -4.0 })
+        .collect();
+    let hetero_timestamps: Vec<i64> = (0..80).map(|i| i * 1_000).collect();
+    let arch = arch_lm_test_series(&hetero_timestamps, &heteroskedastic, 3)
+        .unwrap_or_else(|err| panic!("arch lm failed: {err:?}"));
+    assert_eq!(arch.len(), 5);
+    assert_eq!(arch[4], 3.0);
+    assert!(arch.iter().all(|v| v.is_finite()));
+    let garch = garch_volatility_series(&hetero_timestamps, &heteroskedastic, 5)
+        .unwrap_or_else(|err| panic!("garch failed: {err:?}"));
+    assert_eq!(garch.len(), 8 + 80 + 5);
+    assert!(garch.iter().all(|v| v.is_finite()));
+    assert!(garch[4] > 0.0 && garch[4] < 1.0, "persistence in (0, 1)");
     // Flat layout: [seasonal (16), trend (12), resid (12)].
     let seasonal_values = [
         12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0, 17.0,
@@ -467,6 +483,10 @@ fn analytics_errors_are_returned_not_panics() {
         phillips_perron_series(&timestamps, &values, "c", "fixed", 0).unwrap_err(),
         phillips_perron_series(&timestamps, &values, "c", "explicit", 10).unwrap_err(),
         phillips_perron_series(&timestamps, &constant, "c", "", 0).unwrap_err(),
+        // ARCH-LM oversized lag and GARCH constant/horizon errors.
+        arch_lm_test_series(&timestamps, &values, 10).unwrap_err(),
+        garch_volatility_series(&timestamps, &constant, 1).unwrap_err(),
+        garch_volatility_series(&timestamps, &values, 0).unwrap_err(),
         seasonal_decompose_series(&timestamps, &values, 6, "additive", true, "0", "UTC")
             .unwrap_err(),
         seasonal_decompose_series(&timestamps, &values, 2, "geometric", true, "0", "UTC")

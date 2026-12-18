@@ -418,6 +418,13 @@ pub(crate) enum SeriesError {
     /// documented `0..=3` domain
     /// (`unobserved_components_forecast_series`).
     InvalidUcArOrder { order: u32 },
+    /// A GARCH conditional-variance recursion produced a non-positive
+    /// value at `index` (`garch_volatility_series`; never NaN).
+    NonPositiveVariance { index: usize },
+    /// The GARCH optimiser found no finite likelihood at any start, or
+    /// the fitted point was not finite/stationary
+    /// (`garch_volatility_series`).
+    GarchNonConvergence,
 }
 
 impl fmt::Display for SeriesError {
@@ -1086,6 +1093,17 @@ impl fmt::Display for SeriesError {
                 "invalid unobserved-components AR order {order}: expected \
                  0 (no autoregressive component) or 1..=3"
             ),
+            Self::NonPositiveVariance { index } => write!(
+                f,
+                "non-positive conditional variance at index {index}: the \
+                 GARCH recursion must stay strictly positive"
+            ),
+            Self::GarchNonConvergence => write!(
+                f,
+                "GARCH optimisation did not converge: no start produced a \
+                 finite, stationary likelihood (try a longer or \
+                 better-scaled series)"
+            ),
         }
     }
 }
@@ -1226,6 +1244,8 @@ impl SeriesError {
             Self::InvalidPeriods { .. } => "INVALID_PERIODS",
             Self::UnknownUcModel(_) => "UNKNOWN_UC_MODEL",
             Self::InvalidUcArOrder { .. } => "INVALID_UC_AR_ORDER",
+            Self::NonPositiveVariance { .. } => "NON_POSITIVE_VARIANCE",
+            Self::GarchNonConvergence => "GARCH_NON_CONVERGENCE",
         }
     }
 

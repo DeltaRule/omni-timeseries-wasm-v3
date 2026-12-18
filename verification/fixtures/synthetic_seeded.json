@@ -701,6 +701,66 @@
       }
     },
     {
+      "id": "arch_lm_default",
+      "operation": "arch_lm",
+      "lags": 0,
+      "expected": {
+        "lm": 4.035833183582476,
+        "lmpval": 0.40117807668483857,
+        "fval": 0.9439493902888967,
+        "fpval": 0.4674642914311067,
+        "lags": 4
+      }
+    },
+    {
+      "id": "arch_lm_explicit",
+      "operation": "arch_lm",
+      "lags": 3,
+      "expected": {
+        "lm": 3.7840948842711564,
+        "lmpval": 0.28574159078426675,
+        "fval": 1.244570638440887,
+        "fpval": 0.32648346359907604,
+        "lags": 3
+      }
+    },
+    {
+      "id": "arch_lm_ar1_residuals",
+      "operation": "arch_lm",
+      "lags": 2,
+      "values": [
+        4.469104754354667,
+        -9.165923799450397,
+        2.376335620026417,
+        -10.216767094394982,
+        7.417930569970416,
+        -0.8437049494653195,
+        -2.709491949876927,
+        -7.745257753713219,
+        11.01346289915071,
+        -1.6982768575507734,
+        2.7353157794547585,
+        3.49749144847393,
+        3.7047003631957693,
+        20.82306439929892,
+        -3.7058470497691474,
+        -6.1816185518898195,
+        -9.255789546938786,
+        4.873959828064862,
+        10.799274732348124,
+        -1.3445327922203205,
+        -9.298108289916946,
+        -9.5453217591525
+      ],
+      "expected": {
+        "lm": 1.4837151021666672,
+        "lmpval": 0.4762284746807818,
+        "fval": 0.6811073840137555,
+        "fpval": 0.5193412261348682,
+        "lags": 2
+      }
+    },
+    {
       "id": "seasonal_decompose_additive",
       "operation": "seasonal_decompose",
       "period": 4,
@@ -5949,6 +6009,49 @@
       "scaling": "density",
       "normalised": false,
       "expect_error": "unknown spectral window"
+    },
+    {
+      "id": "arch_lm_lag_too_large_error",
+      "operation": "arch_lm",
+      "lags": 23,
+      "expect_error": "exceeds the maximum allowed lag"
+    },
+    {
+      "id": "garch_invalid_horizon_error",
+      "operation": "garch",
+      "horizon": 0,
+      "expect_error": "invalid horizon"
+    },
+    {
+      "id": "garch_constant_series_error",
+      "operation": "garch",
+      "horizon": 1,
+      "values": [
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0
+      ],
+      "expect_error": "zero variance"
     },
     {
       "id": "calendar_sine_day",

@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 78 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 80 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -30,6 +30,7 @@ use crate::forecast::{
     compute_seasonal_naive_forecast_options, compute_simple_exponential_smoothing_forecast,
     compute_simple_exponential_smoothing_forecast_options, compute_theta_forecast,
 };
+use crate::garch::{compute_arch_lm, compute_garch_volatility};
 use crate::missing::{compute_impute_series, compute_interpolate_series, compute_upsample_series};
 use crate::multiseries::{
     compute_aligned_onto_inferred_grid, compute_aligned_series, compute_concatenated_series,
@@ -782,6 +783,90 @@ pub fn phillips_perron_series(
         result.critical_values[2],
         result.critical_values[3],
     ])
+}
+
+/// Engle's ARCH-LM test for conditional heteroskedasticity
+/// (statsmodels `het_arch`, contract §10.17): the null is no ARCH
+/// effects.
+///
+/// JS inputs: series as above and `lags: number` (the highest squared
+/// lag in the auxiliary regression; `0` selects statsmodels' default
+/// `min(10, n // 5)`). Returns the flat array `[lm_statistic,
+/// lm_p_value, f_statistic, f_p_value, lags]`: the LM statistic is
+/// `rows * R^2` from regressing the squared series on a constant and
+/// its `lags` squared lags, with chi-square (`lags` degrees of freedom)
+/// and auxiliary F p-values.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, `lags >= n`, too few complete rows for the
+/// regression, a constant series, a collinear design, over-budget QR
+/// work, or a non-finite result. It never panics.
+#[wasm_bindgen]
+pub fn arch_lm_test_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    lags: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_arch_lm(timestamps_ms, values, lags).map_err(to_js_value)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "resolved lag is bounded by the series length, far below 2^53"
+    )]
+    let lags = result.lags as f64;
+    Ok(vec![
+        result.statistic,
+        result.p_value,
+        result.f_statistic,
+        result.f_p_value,
+        lags,
+    ])
+}
+
+/// GARCH(1,1) volatility fit and forecast with a constant mean
+/// (arch `arch_model(y, mean="Constant", vol="GARCH", p=1, q=1)`,
+/// contract §10.17): Gaussian maximum likelihood over
+/// `sigma2_t = omega + alpha eps_{t-1}^2 + beta sigma2_{t-1}`, with
+/// `alpha + beta < 1` enforced by the optimiser's parameterisation.
+///
+/// JS inputs: series as above and `horizon: number` (forecast steps,
+/// `>= 1`). Returns the flat array `[mu, omega, alpha, beta,
+/// persistence, log_likelihood, aic, bic, sigma2 (n), variance_forecasts
+/// (horizon)]`, where `persistence = alpha + beta`, `sigma2` is the
+/// in-sample conditional-variance path and the forecasts are the
+/// `1..=horizon` step variance expectations. `AIC`/`BIC` use the four
+/// fitted parameters, arch's convention. The fit is deterministic
+/// multi-start Nelder-Mead via the existing bounded optimiser; parameter
+/// and likelihood parity with arch is documented per-case (2% relative)
+/// and variance forecasts at 5% relative (contract §10.17).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series or horizon, fewer than ten observations, a constant
+/// series, over-budget fit work, a non-positive conditional variance,
+/// or a failed/non-converged optimisation. It never panics.
+#[wasm_bindgen]
+pub fn garch_volatility_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_garch_volatility(timestamps_ms, values, horizon).map_err(to_js_value)?;
+    let mut output =
+        Vec::with_capacity(8 + result.conditional_variance.len() + result.forecasts.len());
+    output.push(result.mu);
+    output.push(result.omega);
+    output.push(result.alpha);
+    output.push(result.beta);
+    output.push(result.persistence);
+    output.push(result.log_likelihood);
+    output.push(result.aic);
+    output.push(result.bic);
+    output.extend(result.conditional_variance);
+    output.extend(result.forecasts);
+    Ok(output)
 }
 
 /// Classical seasonal decomposition (statsmodels

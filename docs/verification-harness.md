@@ -17,8 +17,8 @@ outputs); see `docs/project-skills.md`.
 
 | Path | Role |
 | --- | --- |
-| `requirements-verification.txt` | Pinned Python environment (harness only; never a runtime dependency of the crate). Every direct and transitive package is `==`-pinned for CPython 3.13. Direct stack: NumPy, SciPy, pandas, scikit-learn, statsmodels, arch (plus matplotlib/requests/pytest used by the Docker `verify` smoke check). `arch` is the Phillips-Perron golden reference (§10.9), pinned since the PP export shipped. |
-| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments/correlations and FFT, scikit-learn `f_regression`/`mutual_info_regression`, statsmodels `adfuller` where those libraries define the reference statistic, statsmodels `ExponentialSmoothing` (heuristic initialisation) plus NumPy OLS for the prediction cases (contract §10.3), and arch `PhillipsPerron` for the Phillips-Perron cases (contract §10.9). Before writing anything it checks every generated CSV against the independent `EXPECTED_CSV_SHA256` pins in the same file (see *Regenerating fixtures*). |
+| `requirements-verification.txt` | Pinned Python environment (harness only; never a runtime dependency of the crate). Every direct and transitive package is `==`-pinned for CPython 3.13. Direct stack: NumPy, SciPy, pandas, scikit-learn, statsmodels, arch (plus matplotlib/requests/pytest used by the Docker `verify` smoke check). `arch` is the Phillips-Perron golden reference (§10.9), pinned since the PP export shipped, and also the GARCH(1,1) reference (§10.17); statsmodels provides the ARCH-LM reference (`het_arch`). |
+| `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments/correlations and FFT, scikit-learn `f_regression`/`mutual_info_regression`, statsmodels `adfuller` where those libraries define the reference statistic, statsmodels `ExponentialSmoothing` (heuristic initialisation) plus NumPy OLS for the prediction cases (contract §10.3), arch `PhillipsPerron` for the Phillips-Perron cases (contract §10.9), statsmodels `het_arch` for ARCH-LM and arch `arch_model` for GARCH(1,1) (contract §10.17). Before writing anything it checks every generated CSV against the independent `EXPECTED_CSV_SHA256` pins in the same file (see *Regenerating fixtures*). |
 | `verification/fixtures/<id>.csv` | Dataset on the contract axis: `timestamp_ms,value` rows, period-start UTC epoch ms. |
 | `verification/fixtures/<id>.json` | Provenance/licence manifest, CSV SHA-256, tolerances, and golden cases. |
 | `src/golden_tests.rs` | Rust tests (`#[cfg(test)]`, native **and** `#[wasm_bindgen_test]`): embed the fixtures with `include_str!` and compare every case against the Rust implementations. |
@@ -561,7 +561,14 @@ interval half-widths `1e-4` (statsmodels exact closed form) or `0.15`
 structural (`forecast_uc`) cases carry forecasts `0.06`, interval
 half-widths `0.15` and log-likelihood/AIC/BIC `1e-3` relative against
 the multi-start exact-diffuse statsmodels reference (its parameter
-vector is recorded but not tolerance-checked) — those cases
+vector is recorded but not tolerance-checked), and GARCH cases carry
+`parameter_relative_tolerance` `0.02` (mu/omega/alpha/beta,
+persistence, log-likelihood and AIC/BIC) and
+`variance_relative_tolerance` `0.05` (conditional-variance path and
+variance forecasts) against arch fitted with `rescale=False` (arch's
+default rescaling would report the likelihood and criteria of the
+rescaled series), while ARCH-LM cases use the global rule against
+statsmodels `het_arch` — those cases
 assert metric/forecast closeness to the statsmodels
 heuristic-initialisation reference, and pytest additionally bounds
 the reference against statsmodels' default estimated-initialisation
@@ -624,7 +631,11 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   the ADF `exog` cases (statsmodels 0.15 has no exog mode), and
   statsmodels `kpss` for the KPSS cases, arch `PhillipsPerron`
   (tau and rho) for the Phillips-Perron cases with the resolved lag
-  passed explicitly, and statsmodels
+  passed explicitly, statsmodels `het_arch` for the ARCH-LM cases,
+  arch `arch_model(..., mean="Constant", vol="GARCH", p=1, q=1,
+  rescale=False).fit()` for the GARCH(1,1) cases (first differences of
+  the AirPassengers and a Sunspots prefix, recorded explicitly in the
+  case), and statsmodels
   `grangercausalitytests` (column pair `[y, x]`, `addconst=True`)
   for the bivariate Granger cases pairing the AirPassengers and CO2
   fixtures, and statsmodels `VAR(endog, exog)` `fit`/`select_order`
@@ -647,7 +658,10 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   boundary's `maxlag=0` mapped back to statsmodels' inferred-cap
   `maxlag=None`; `exog` cases via an independent NumPy design),
   `kpss`, arch's `PhillipsPerron` (statistic, Z-alpha cross-check,
-  p-value and 1/5/10% critical values, lag resolution), `grangercausalitytests`,
+  p-value and 1/5/10% critical values, lag resolution), `het_arch`
+  for ARCH-LM, arch `arch_model(..., rescale=False)` for the GARCH
+  parameters, likelihood, criteria, variance path and forecasts,
+  `grangercausalitytests`,
   and `seasonal_decompose` under the §10.9
   `two_sided`/`extrapolate_trend` options and its own
   DatetimeIndex period inference for the `period=0` cases (whose

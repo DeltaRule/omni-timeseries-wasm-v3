@@ -31,7 +31,11 @@ the Markdown table against the JSON.
   selection uses per-case `0.06` (forecasts), `0.01` (AIC/BIC) and
   `0.15` (simulated interval half-widths; exact-form intervals use
   `1e-4`) relative tolerances, with the selected code exact, for
-  the same optimiser reason (contract §10.13).
+  the same optimiser reason (contract §10.13). GARCH(1,1) uses
+  `0.02` (parameters/persistence/log-likelihood/AIC/BIC) and
+  `0.05` (conditional-variance path and forecasts) relative
+  tolerances against arch, also an optimiser difference
+  (contract §10.17).
 - **Integer-exact rows.** Counts, gaps, timestamps, bucket/grid
   starts, rankings, and indices are compared exactly and record
   no float comparisons; `max_abs_error = 0` there is by
@@ -60,6 +64,7 @@ masking any material drift; case/comparison counts are exact.
 | `adf` | `augmented_dickey_fuller_series` | 24 | 0 | 120 | 3.856915e-13 | 7.134602e-13 |
 | `align_inferred_series` | `align_series_onto_inferred_grid` | 3 | 4 | 368 | 2.273737e-13 | 1.711687e-16 |
 | `align_series` | `align_series` | 8 | 4 | 1730 | 2.273737e-13 | 1.718765e-16 |
+| `arch_lm` | `arch_lm_test_series` | 12 | 4 | 48 | 2.939487e-9 | 2.540862e-13 |
 | `business_day_grid` | `business_day_grid_series` | 1 | 0 | 0 | 0 | n/a |
 | `calendar_features` | `calendar_features_series` | 5 | 4 | 7600 | 1.110223e-16 | 1.612489e-16 |
 | `calendar_sine` | `calendar_sine_series` | 20 | 4 | 3808 | 1.110223e-16 | 1.408285e-16 |
@@ -93,6 +98,7 @@ masking any material drift; case/comparison counts are exact.
 | `forecast_ses_options` | `simple_exponential_smoothing_forecast_options_series` | 3 | 0 | 81 | 8.996748e-3 | 5.315786e-3 |
 | `forecast_theta` | `theta_forecast_series` | 4 | 4 | 108 | 3.284456e-3 | 7.924567e-5 |
 | `forecast_uc` | `unobserved_components_forecast_series` | 14 | 3 | 570 | 1.210747e-1 | 1.491437e-3 |
+| `garch` | `garch_volatility_series` | 2 | 8 | 269 | 1.592810e-1 | 3.996483e-4 |
 | `granger` | `granger_causality_series` | 4 | 0 | 126 | 9.322321e-12 | 6.259861e-12 |
 | `has_regular_grid` | `has_regular_grid_series` | 5 | 0 | 0 | 0 | n/a |
 | `impute_series` | `impute_series` | 20 | 12 | 4720 | 0 | 0 |

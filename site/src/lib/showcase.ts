@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 78), each executed against the currently loaded cleaned series
+// (all 80), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -1525,6 +1525,64 @@ export const SHOWCASE: ShowcaseEntry[] = [
           ["statistic", "p-value", "lags", "critical 10%", "critical 5%", "critical 2.5%", "critical 1%"],
           raw,
         ),
+      };
+    },
+  },
+  {
+    name: "arch_lm_test_series",
+    family: "Statistics & decomposition",
+    blurb: "Engle ARCH-LM test for conditional heteroskedasticity: LM/F statistics and p-values (statsmodels het_arch).",
+    params: [
+      numberInput("lags", "Squared lags (0 = statsmodels default)", 0, { min: 0 }),
+    ],
+    run: (ctx) => {
+      const raw = [
+        ...ctx.wasm.arch_lm_test_series(
+          ctx.timestamps,
+          ctx.values,
+          integerParam(ctx, "lags", 0),
+        ),
+      ];
+      return {
+        summary: `ARCH-LM ${formatNumber(raw[0])} at ${raw[4]} lags (null: no ARCH effects).`,
+        details: labelledDetails(
+          ["LM statistic", "LM p-value", "F statistic", "F p-value", "lags"],
+          raw,
+        ),
+      };
+    },
+  },
+  {
+    name: "garch_volatility_series",
+    family: "Statistics & decomposition",
+    blurb: "GARCH(1,1) constant-mean volatility fit and variance forecasts: parameters, persistence, log-likelihood, AIC/BIC and the conditional-variance path (arch).",
+    params: [HORIZON_PARAM],
+    run: (ctx) => {
+      // A horizon above the forecast-point cap is the documented error;
+      // clamp so the demo card runs on the loaded series.
+      const horizon = Math.min(integerParam(ctx, "horizon", 1), 1_000_000);
+      const raw = [
+        ...ctx.wasm.garch_volatility_series(
+          ctx.timestamps,
+          ctx.values,
+          horizon,
+        ),
+      ];
+      const n = ctx.values.length;
+      const header = raw.slice(0, 8);
+      const forecasts = raw.slice(8 + n);
+      return {
+        summary: `GARCH(1,1) persistence ${formatNumber(header[4])} (alpha ${formatNumber(header[2])}, beta ${formatNumber(header[3])}).`,
+        details: [
+          ...labelledDetails(
+            ["mu", "omega", "alpha", "beta", "persistence", "log-likelihood", "AIC", "BIC"],
+            header,
+          ),
+          ...labelledDetails(
+            forecasts.map((_, index) => `variance forecast h=${index + 1}`),
+            forecasts,
+          ),
+        ],
       };
     },
   },

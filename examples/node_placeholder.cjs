@@ -28,6 +28,8 @@ const {
   augmented_dickey_fuller_series,
   kpss_test_series,
   phillips_perron_series,
+  arch_lm_test_series,
+  garch_volatility_series,
   granger_causality_series,
   autocorrelation_series,
   count_gaps_over_ms,
@@ -340,6 +342,20 @@ assert.ok(pp.every(Number.isFinite), "pp outputs finite");
 assert.ok(pp[1] >= 0 && pp[1] <= 1, "pp p-value in [0, 1]");
 const ppExplicit = phillips_perron_series(tenTs, adfValues, "ct", "explicit", 2);
 assert.equal(ppExplicit[2], 2, "explicit mode reports the requested lag");
+// ARCH-LM test: [lm, lm_p, f, f_p, lags].
+const archLm = arch_lm_test_series(tenTs, adfValues, 2);
+console.log(`arch_lm_test_series(..., 2) = ${archLm}`);
+assert.equal(archLm.length, 5);
+assert.equal(archLm[4], 2);
+assert.ok(archLm.every(Number.isFinite), "arch-lm outputs finite");
+assert.ok(archLm[1] >= 0 && archLm[1] <= 1, "arch-lm p-value in [0, 1]");
+// GARCH(1,1): [mu, omega, alpha, beta, persistence, loglik, aic, bic,
+// sigma2 (n), variance forecasts (h)].
+const garch = garch_volatility_series(tenTs, adfValues, 5);
+console.log(`garch_volatility_series(..., 5) = ${garch}`);
+assert.equal(garch.length, 8 + adfValues.length + 5);
+assert.ok(garch.every(Number.isFinite), "garch outputs finite");
+assert.ok(garch[4] >= 0 && garch[4] < 1, "garch persistence in [0, 1)");
 // Granger causality: flat per-lag blocks of
 // [lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f, params_f_p].
 const grangerX = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0, 5.0, 3.0];
