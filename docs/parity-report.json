@@ -3,6 +3,7 @@
   "notes": [
     "Integer-valued results (counts, gaps, timestamps, rankings, indices) are compared exactly in the golden tests and contribute no float comparisons; their recorded max_abs_error is 0 by construction.",
     "Forecast rows pool the horizon forecasts and the mae/rmse/mape training metrics of that model over its golden cases.",
+    "Rolling-origin backtest rows record only expected-relative comparisons: its mae/rmse are judged against the series scale and its mape in percentage points, so those are omitted instead of being reported as |actual - expected| / |expected|.",
     "crate_version has no golden case: it returns the exact CARGO_PKG_VERSION string, asserted by the native crate_version test.",
     "Regenerate with the command in generated_by, review the diff, and commit the regenerated docs/parity-report.json and docs/parity-report.md together."
   ],
@@ -235,9 +236,9 @@
     {
       "error_cases": 2,
       "export": "forecast_backtest_series",
-      "float_comparisons": 120,
+      "float_comparisons": 78,
       "max_abs_error": 15.231381768899837,
-      "max_rel_error": 0.843904197961044,
+      "max_rel_error": 0.03582974828849408,
       "operation": "forecast_backtest",
       "success_cases": 16
     },

@@ -508,11 +508,8 @@ def test_baseline_is_internally_consistent_and_matches_sources():
                 BASELINE["files"][name][key][field] for name in expected_sources
             ), (key, field)
     # The audit found the wrappers worth covering: the recorded
-    # baseline must not silently regress to wrapper-scale gaps. The
-    # floor sits at 97.5% because WASM-only wrapper edges cannot run in
-    # the native suite (the §10.14 forecast_backtest_series export adds
-    # its own to_js_value regions) and a few guards stay defensive.
-    assert non_test["percent"] >= 97.5
+    # baseline must not silently regress to wrapper-scale gaps.
+    assert non_test["percent"] >= 98.0
 
 
 def test_report_triages_every_baseline_range():

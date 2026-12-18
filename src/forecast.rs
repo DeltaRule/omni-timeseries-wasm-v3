@@ -2027,16 +2027,22 @@ pub(crate) const BACKTEST_AGGREGATE_COUNT: usize = 3;
 
 /// Deterministic rolling-origin fold grid.
 ///
-/// Origins are `initial_train + k * step` for `k = 0, 1, ...` while the
-/// origin is inside the series (`origin < n`); every origin must have a
-/// complete test block `[origin, origin + horizon)`, so a final origin
-/// whose block would be empty or shorter than `horizon` is an
-/// `InsufficientSamples` error instead of a silently truncated fold.
-/// This is exactly `sklearn.model_selection.TimeSeriesSplit` with
-/// `n_splits = (n - initial_train) / horizon`, `test_size = horizon`,
-/// `gap = 0` when `step == horizon` and the tail divides evenly
-/// (`(n - initial_train) % horizon == 0`); with `max_train_size =
-/// initial_train` too for sliding mode.
+/// Every fold has a complete test block `[origin, origin + horizon)`
+/// inside the series, so origins run from `n - horizon` backwards by
+/// `step` while at least `initial_train` observations remain for
+/// training; the returned list is ascending. Anchoring at the end of
+/// the series (rather than starting at `initial_train` and truncating)
+/// keeps non-dividing steps usable - `step = 1` with `horizon > 1`
+/// yields every full origin - and never leaves a partial final block.
+/// A series too short for even one complete fold
+/// (`n < initial_train + horizon`) is `InsufficientSamples`.
+///
+/// With `step == horizon` this is exactly
+/// `sklearn.model_selection.TimeSeriesSplit(n_splits =
+/// (n - initial_train) / horizon, test_size = horizon, gap = 0)` (plus
+/// `max_train_size = initial_train` for sliding mode), for every tail:
+/// the splitter's first test start is `n - n_splits * horizon`, which
+/// is where the backwards walk lands when the tail does not divide.
 pub(crate) fn backtest_fold_origins(
     n: usize,
     initial_train: usize,
@@ -2063,32 +2069,25 @@ pub(crate) fn backtest_fold_origins(
     // `initial_train`/`horizon`/`step`; the series length `n` then
     // decides the outcome exactly as on a 64-bit host.
     let required = (initial_train as u64).saturating_add(horizon64);
-    if n64 < required {
+    if n64 < required || horizon == 0 {
+        // Too short for one fold; `horizon == 0` has no non-empty test
+        // block (the export rejects it earlier as INVALID_HORIZON).
         return Err(SeriesError::InsufficientSamples {
             required: usize::try_from(required).unwrap_or(usize::MAX),
             actual: n,
         });
     }
+    let initial64 = initial_train as u64;
     let mut origins = Vec::new();
-    let mut origin = initial_train as u64;
-    while origin < n64 {
-        let block_end = origin.saturating_add(horizon64);
-        if block_end > n64 {
-            // The final fold is empty or partial: no full h-step target.
-            return Err(SeriesError::InsufficientSamples {
-                required: usize::try_from(block_end).unwrap_or(usize::MAX),
-                actual: n,
-            });
-        }
+    let mut origin = n64 - horizon64;
+    loop {
         origins.push(usize::try_from(origin).map_err(|_| SeriesError::ArithmeticOverflow)?);
-        origin = origin.saturating_add(step as u64);
+        match origin.checked_sub(step as u64) {
+            Some(previous) if previous >= initial64 => origin = previous,
+            _ => break,
+        }
     }
-    if origins.is_empty() {
-        return Err(SeriesError::InsufficientSamples {
-            required: usize::try_from(required).unwrap_or(usize::MAX),
-            actual: n,
-        });
-    }
+    origins.reverse();
     Ok(origins)
 }
 

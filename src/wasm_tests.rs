@@ -1533,10 +1533,11 @@ fn forecast_backtest_export_end_to_end_in_wasm() {
         .collect();
     let flat = forecast_backtest_series(&timestamps, &values, "ar", 2, "expanding", 16, 4, 0, 1)
         .unwrap_or_else(|err| panic!("backtest failed: {err:?}"));
-    // Two origins (16, 20), each a five-entry block, plus aggregates.
+    // Two origins (18, 22) for the end-anchored grid, each a
+    // five-entry block, plus aggregates.
     assert_eq!(flat.len(), 2 * 5 + 3);
     assert!(flat.iter().all(|value| value.is_finite()));
-    assert_eq!([flat[0], flat[5]], [16.0, 20.0]);
+    assert_eq!([flat[0], flat[5]], [18.0, 22.0]);
     let sliding = forecast_backtest_series(&timestamps, &values, "holt", 2, "sliding", 12, 6, 0, 1)
         .unwrap_or_else(|err| panic!("sliding backtest failed: {err:?}"));
     assert_eq!((sliding.len() - 3) % 5, 0);
@@ -1560,7 +1561,7 @@ fn forecast_backtest_export_end_to_end_in_wasm() {
         .unwrap_or_else(|| panic!("error should be a message"));
     assert!(mode.starts_with("[UNKNOWN_OPTION] "), "{mode}");
     // Fold arithmetic is 32-bit on wasm32 but must not overflow for a
-    // valid huge step: the first origin is simply the only fold.
+    // valid huge step: the last origin (n - horizon) is the only fold.
     let huge_step = forecast_backtest_series(
         &timestamps,
         &values,
@@ -1574,7 +1575,7 @@ fn forecast_backtest_export_end_to_end_in_wasm() {
     )
     .unwrap_or_else(|err| panic!("huge-step backtest failed: {err:?}"));
     assert_eq!(huge_step.len(), 5 + 3);
-    assert_eq!(huge_step[0], 16.0);
+    assert_eq!(huge_step[0], 22.0);
     // A huge initial_train is a too-short series, not an overflow.
     let huge_train = forecast_backtest_series(
         &timestamps,

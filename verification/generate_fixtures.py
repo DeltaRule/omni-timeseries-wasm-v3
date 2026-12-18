@@ -2822,18 +2822,15 @@ def forecast_backtest_cases(
     """Rolling-origin backtest cases (§10.14).
 
     Fold origins come from scikit-learn ``TimeSeriesSplit`` in the
-    documented equivalent configuration (``step == horizon`` and an
-    evenly divisible tail), and each reference is the same statsmodels
-    or OLS fit the standalone forecast cases use, refit on that fold's
-    training slice only. Recorded per fold: origin, one-step and
-    h-step forecasts/errors; recorded aggregates: pooled MAE/RMSE/MAPE.
+    documented equivalent configuration (``step == horizon``; the grid
+    is end-anchored, so a non-dividing tail matches too), and each
+    reference is the same statsmodels or OLS fit the standalone
+    forecast cases use, refit on that fold's training slice only.
+    Recorded per fold: origin, one-step and h-step forecasts/errors;
+    recorded aggregates: pooled MAE/RMSE/MAPE.
     """
     n = len(values)
     require(step == horizon, "backtest fixture needs step == horizon for TimeSeriesSplit")
-    require(
-        (n - initial_train) % horizon == 0,
-        "backtest fixture tail must divide evenly by the horizon",
-    )
     n_splits = (n - initial_train) // horizon
     require(n_splits >= 1, "backtest fixture needs at least one fold")
 

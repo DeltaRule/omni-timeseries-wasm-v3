@@ -1180,7 +1180,11 @@ fn assert_backtest_result(output: &[f64], case: &Value, tolerance: f64, context:
         let expected_value = required_f64_from(expected, key, context);
         match metric_tol {
             Some(relative) => {
-                parity_record(aggregates[index], expected_value);
+                // Not recorded in the parity report: this rule is
+                // relative to the series scale, not to the expected
+                // metric, so |actual - expected| / |expected| would
+                // misstate it (a small metric can carry a large ratio
+                // while staying well inside the documented tolerance).
                 let allowed = relative * actual_scale.abs() + 1e-12;
                 assert!(
                     (aggregates[index] - expected_value).abs() <= allowed,
@@ -1205,7 +1209,8 @@ fn assert_backtest_result(output: &[f64], case: &Value, tolerance: f64, context:
     let expected_mape = required_f64_from(expected, "mape", context);
     match forecast_tol {
         Some(forecast_tol) => {
-            parity_record(aggregates[2], expected_mape);
+            // Not recorded: MAPE is judged in percentage points here,
+            // an absolute rule on a value that can be near zero.
             let allowed = 100.0 * forecast_tol + 1e-12;
             assert!(
                 (aggregates[2] - expected_mape).abs() <= allowed,
@@ -3229,6 +3234,7 @@ fn parity_report_json(aggregates: &[ParityAggregate]) -> String {
         "notes": [
             "Integer-valued results (counts, gaps, timestamps, rankings, indices) are compared exactly in the golden tests and contribute no float comparisons; their recorded max_abs_error is 0 by construction.",
             "Forecast rows pool the horizon forecasts and the mae/rmse/mape training metrics of that model over its golden cases.",
+            "Rolling-origin backtest rows record only expected-relative comparisons: its mae/rmse are judged against the series scale and its mape in percentage points, so those are omitted instead of being reported as |actual - expected| / |expected|.",
             "crate_version has no golden case: it returns the exact CARGO_PKG_VERSION string, asserted by the native crate_version test.",
             "Regenerate with the command in generated_by, review the diff, and commit the regenerated docs/parity-report.json and docs/parity-report.md together."
         ],

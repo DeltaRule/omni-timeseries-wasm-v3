@@ -1916,21 +1916,25 @@ pub fn theta_forecast_series(
 /// case-sensitive), `horizon: number` (test-block length, at least 1),
 /// `mode: string` (`"expanding"`: train `[0, origin)`, or `"sliding"`:
 /// train `[origin - initial_train, origin)`), `initial_train: number`
-/// (first origin and sliding window length), `step: number` (origin
-/// spacing, at least 1), `period: number` (observations per cycle for
-/// the seasonal models and Theta) and `order: number` (AR order).
+/// (minimum training length and sliding window length), `step: number`
+/// (origin spacing, at least 1), `period: number` (observations per
+/// cycle for the seasonal models and Theta) and `order: number` (AR
+/// order).
 ///
-/// Fold grid: origins are `initial_train + k*step` while the origin is
-/// inside the series, and every origin must have a complete test block
-/// `[origin, origin + horizon)`; a too-short series or an empty/partial
-/// final fold is `INSUFFICIENT_SAMPLES` and `step = 0` is
-/// `INVALID_FOLD_STEP`. The grid is computed in 64-bit integers, so it
-/// is identical on 32-bit wasm and 64-bit native hosts (a huge `step`
-/// yields one fold, a huge `initial_train` is a too-short series).
-/// When `step == horizon` and
-/// `(n - initial_train) % horizon == 0` this is exactly
-/// `sklearn.model_selection.TimeSeriesSplit` (with
-/// `max_train_size = initial_train` for sliding mode).
+/// Fold grid: every fold has a complete test block
+/// `[origin, origin + horizon)` inside the series, so origins run from
+/// `n - horizon` backwards by `step` while `initial_train` training
+/// samples remain (ascending in the output). A trailing origin without
+/// a complete block is not a fold, so non-dividing steps are usable
+/// (`step = 1` with `horizon > 1` yields every full origin); a
+/// too-short series (`n < initial_train + horizon`) is
+/// `INSUFFICIENT_SAMPLES` and `step = 0` is `INVALID_FOLD_STEP`. The
+/// grid is computed in 64-bit integers, so it is identical on 32-bit
+/// wasm and 64-bit native hosts (a huge `step` yields one fold, a huge
+/// `initial_train` is a too-short series). With `step == horizon` this
+/// is exactly `sklearn.model_selection.TimeSeriesSplit` (with
+/// `max_train_size = initial_train` for sliding mode) for every tail,
+/// not only an evenly dividing one.
 ///
 /// Returns the flat array `[fold blocks..., mae, rmse, mape]`, one
 /// fold block per origin: `[origin, one_step_forecast, one_step_error,
@@ -1946,7 +1950,7 @@ pub fn theta_forecast_series(
 /// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
 /// invalid series, a zero or over-cap horizon, an unknown model/mode, a
 /// zero `initial_train` (`INSUFFICIENT_SAMPLES`) or `step`
-/// (`INVALID_FOLD_STEP`), a too-short series or empty/partial final fold
+/// (`INVALID_FOLD_STEP`), a too-short series for one complete fold
 /// (`INSUFFICIENT_SAMPLES`), a model parameter/sample domain
 /// error (period, order, positivity), over-budget work
 /// (`TOO_MUCH_WORK`), a zero actual in the scored window

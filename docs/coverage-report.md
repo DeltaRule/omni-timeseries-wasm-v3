@@ -1591,3 +1591,102 @@ Uncovered non-test line ranges (current baseline):
 Uncovered non-test region spans (current baseline):
 - src/ets.rs:276:42-276:43, src/ets.rs:287:90-287:91, src/ets.rs:288:74-288:75, src/ets.rs:291:9-291:45, src/ets.rs:293:56-293:57, src/ets.rs:294:60-294:61, src/ets.rs:399:84-399:85, src/ets.rs:404:68-404:69, src/ets.rs:406:42-406:54, src/ets.rs:417:25-417:33, src/ets.rs:428:21-428:61, src/ets.rs:435:45-435:46, src/ets.rs:454:25-454:61, src/ets.rs:460:38-460:50, src/ets.rs:546:38-546:50, src/ets.rs:549:17-549:57, src/ets.rs:555:13-555:53, src/ets.rs:583:9-583:49, src/ets.rs:594:9-594:49, src/ets.rs:663:91-663:92, src/ets.rs:678:67-678:68, src/ets.rs:684:77-684:78, src/ets.rs:685:74-685:75, src/ets.rs:803:38-803:41, src/ets.rs:842:17-842:18, src/ets.rs:860:48-860:49, src/ets.rs:951:92-951:93, src/ets.rs:963:9-963:49, src/ets.rs:983:48-983:49, src/ets.rs:1012:27-1012:44, src/ets.rs:1028:58-1028:59, src/ets.rs:1040:6-1040:7, src/ets.rs:1041:65-1041:66, src/ets.rs:1046:13-1046:53, src/ets.rs:1048:55-1048:56, src/ets.rs:1049:51-1049:52, src/ets.rs:1050:51-1050:52
 - src/stats.rs:106:63-106:64, src/stats.rs:182:73-182:74, src/stats.rs:191:44-191:45, src/stats.rs:192:44-192:45, src/stats.rs:193:44-193:45, src/stats.rs:197:9-202:11, src/stats.rs:198:18-198:21, src/stats.rs:199:19-199:22, src/stats.rs:205:9-205:49, src/stats.rs:213:70-213:71, src/stats.rs:214:54-214:55, src/stats.rs:216:57-216:58, src/stats.rs:217:67-217:68, src/stats.rs:224:88-224:89, src/stats.rs:225:49-225:50, src/stats.rs:229:93-229:94, src/stats.rs:263:73-263:74, src/stats.rs:267:52-267:53, src/stats.rs:304:52-304:53, src/stats.rs:310:86-310:87, src/stats.rs:345:31-345:32, src/stats.rs:346:31-346:32, src/stats.rs:347:47-347:48, src/stats.rs:371:38-371:39, src/stats.rs:397:48-397:49, src/stats.rs:400:74-400:75, src/stats.rs:406:35-406:36, src/stats.rs:408:78-408:79, src/stats.rs:411:34-411:35, src/stats.rs:416:33-416:34, src/stats.rs:417:43-417:44, src/stats.rs:523:58-523:59, src/stats.rs:531:62-531:63, src/stats.rs:533:38-533:39, src/stats.rs:535:61-535:62, src/stats.rs:536:52-536:53, src/stats.rs:537:52-537:53, src/stats.rs:539:70-539:71, src/stats.rs:561:58-561:59, src/stats.rs:562:52-562:53, src/stats.rs:570:58-570:59, src/stats.rs:571:58-571:59, src/stats.rs:615:84-615:85, src/stats.rs:620:88-620:89, src/stats.rs:629:91-629:92, src/stats.rs:639:56-639:57, src/stats.rs:640:75-640:76, src/stats.rs:642:9-642:46, src/stats.rs:645:9-645:49, src/stats.rs:658:76-658:77, src/stats.rs:660:52-660:53, src/stats.rs:665:84-665:85, src/stats.rs:722:84-722:85, src/stats.rs:727:71-727:72, src/stats.rs:736:91-736:92, src/stats.rs:744:67-744:68, src/stats.rs:770:6-770:7, src/stats.rs:772:56-772:57, src/stats.rs:782:49-782:50, src/stats.rs:784:71-784:72, src/stats.rs:786:9-786:46, src/stats.rs:789:9-789:49, src/stats.rs:794:70-794:71, src/stats.rs:795:64-795:65, src/stats.rs:802:75-802:76, src/stats.rs:807:56-807:57, src/stats.rs:808:86-808:87, src/stats.rs:811:55-811:56, src/stats.rs:816:56-816:57, src/stats.rs:819:56-819:57, src/stats.rs:820:66-820:67, src/stats.rs:824:64-824:65, src/stats.rs:844:25-844:26, src/stats.rs:844:47-844:48, src/stats.rs:866:13-869:15, src/stats.rs:872:76-872:77, src/stats.rs:884:68-884:69, src/stats.rs:886:65-886:66, src/stats.rs:890:71-890:72, src/stats.rs:891:39-891:40, src/stats.rs:952:17-952:57, src/stats.rs:970:13-970:52, src/stats.rs:989:13-989:53, src/stats.rs:992:13-992:52, src/stats.rs:1002:66-1002:67, src/stats.rs:1011:88-1011:89, src/stats.rs:1017:87-1017:88, src/stats.rs:1027:17-1027:57, src/stats.rs:1030:43-1030:44, src/stats.rs:1032:13-1032:52, src/stats.rs:1041:13-1041:53, src/stats.rs:1090:48-1090:49, src/stats.rs:1100:38-1100:39, src/stats.rs:1112:37-1112:38, src/stats.rs:1119:39-1119:40, src/stats.rs:1123:62-1123:63, src/stats.rs:1123:64-1123:65, src/stats.rs:1127:79-1127:80, src/stats.rs:1153:9-1153:54, src/stats.rs:1158:48-1158:49, src/stats.rs:1161:9-1161:54, src/stats.rs:1164:9-1164:49, src/stats.rs:1166:73-1166:74, src/stats.rs:1268:88-1268:89, src/stats.rs:1279:13-1279:56, src/stats.rs:1289:96-1289:97, src/stats.rs:1290:96-1290:97, src/stats.rs:1293:77-1293:78, src/stats.rs:1299:91-1299:92, src/stats.rs:1301:95-1301:96, src/stats.rs:1309:25-1309:26, src/stats.rs:1309:47-1309:48, src/stats.rs:1323:19-1323:20, src/stats.rs:1358:9-1361:11, src/stats.rs:1398:66-1398:67, src/stats.rs:1409:95-1409:96, src/stats.rs:1411:65-1411:66, src/stats.rs:1419:29-1419:31, src/stats.rs:1430:6-1430:7, src/stats.rs:1451:60-1451:61, src/stats.rs:1453:53-1453:54, src/stats.rs:1468:48-1468:49, src/stats.rs:1472:48-1472:49, src/stats.rs:1481:22-1481:33, src/stats.rs:1481:36-1481:39, src/stats.rs:1481:49-1481:62, src/stats.rs:1484:9-1484:49, src/stats.rs:1497:39-1497:40, src/stats.rs:1499:72-1499:73, src/stats.rs:1501:61-1501:62, src/stats.rs:1587:92-1587:93, src/stats.rs:1591:91-1591:92, src/stats.rs:1621:74-1621:75, src/stats.rs:1629:17-1629:53, src/stats.rs:1631:61-1631:62, src/stats.rs:1636:55-1636:56, src/stats.rs:1651:17-1651:57, src/stats.rs:1667:17-1667:57, src/stats.rs:1687:68-1687:69, src/stats.rs:1687:76-1687:77, src/stats.rs:1692:76-1692:77, src/stats.rs:1692:84-1692:85, src/stats.rs:1693:47-1693:48, src/stats.rs:1694:53-1694:54, src/stats.rs:1699:48-1699:49, src/stats.rs:1700:85-1700:86, src/stats.rs:1701:70-1701:71, src/stats.rs:1703:17-1703:57, src/stats.rs:1724:63-1724:64, src/stats.rs:1724:65-1724:66, src/stats.rs:1728:77-1728:78, src/stats.rs:1728:79-1728:80, src/stats.rs:1729:45-1729:46, src/stats.rs:1731:40-1731:41, src/stats.rs:1733:9-1733:46, src/stats.rs:1736:9-1736:49, src/stats.rs:1742:44-1742:45, src/stats.rs:1743:60-1743:61, src/stats.rs:1745:52-1745:53, src/stats.rs:1746:48-1746:49, src/stats.rs:1752:71-1752:72, src/stats.rs:1768:13-1768:53, src/stats.rs:1792:72-1792:73, src/stats.rs:1793:76-1793:77, src/stats.rs:1797:5-1797:20, src/stats.rs:1940:92-1940:93, src/stats.rs:1985:47-1985:48, src/stats.rs:1994:62-1994:63, src/stats.rs:1996:56-1996:57, src/stats.rs:2003:77-2003:78, src/stats.rs:2018:56-2018:57, src/stats.rs:2020:56-2020:57, src/stats.rs:2029:13-2029:49, src/stats.rs:2036:86-2036:87, src/stats.rs:2038:9-2038:45, src/stats.rs:2045:11-2045:12, src/stats.rs:2056:73-2056:74, src/stats.rs:2058:73-2058:74, src/stats.rs:2095:9-2095:45, src/stats.rs:2102:58-2102:59, src/stats.rs:2104:5-2104:6, src/stats.rs:2108:9-2108:45, src/stats.rs:2120:58-2120:59, src/stats.rs:2137:73-2137:74, src/stats.rs:2138:60-2138:61, src/stats.rs:2140:13-2140:49, src/stats.rs:2142:57-2142:58, src/stats.rs:2143:51-2143:52, src/stats.rs:2146:65-2146:66, src/stats.rs:2155:54-2155:55, src/stats.rs:2156:44-2156:45, src/stats.rs:2159:9-2159:45, src/stats.rs:2161:42-2161:43, src/stats.rs:2301:5-2301:6, src/stats.rs:2331:9-2331:18, src/stats.rs:2331:9-2331:30, src/stats.rs:2332:9-2332:15, src/stats.rs:2632:94-2632:95, src/stats.rs:2729:30-2729:31, src/stats.rs:2820:88-2820:89, src/stats.rs:2828:89-2828:90, src/stats.rs:2840:20-2840:21, src/stats.rs:2840:37-2840:38, src/stats.rs:2840:54-2840:55, src/stats.rs:2840:71-2840:72, src/stats.rs:2887:54-2887:55, src/stats.rs:2920:99-2920:100, src/stats.rs:2929:78-2929:79, src/stats.rs:2930:71-2930:72, src/stats.rs:2931:72-2931:73, src/stats.rs:2935:62-2935:63, src/stats.rs:2937:61-2937:62, src/stats.rs:2939:49-2939:50, src/stats.rs:2943:65-2943:66
+
+### §10.14 follow-up re-record (current spans)
+
+Re-recorded after the fold-grid follow-up (end-anchored full folds, so a
+non-dividing tail is usable and `step == horizon` matches
+`TimeSeriesSplit` exactly) and the native wrapper test. These are the
+current homes of the uncovered non-test lines and regions for the two
+files this change touched; they supersede earlier entries for those
+files. The `forecast_backtest_series` wrapper success path is now
+covered natively (`backtest_ffi_wrapper_matches_the_compute_core`), so
+only its WASM-only `to_js_value` error edge remains, triaged above.
+
+Lines:
+
+- src/ffi.rs:
+  src/ffi.rs:965-974, src/ffi.rs:976-977, src/ffi.rs:1897-1907, src/ffi.rs:2024-2035
+- src/forecast.rs:
+  src/forecast.rs:189, src/forecast.rs:250, src/forecast.rs:422, src/forecast.rs:665
+  src/forecast.rs:1043, src/forecast.rs:1055, src/forecast.rs:1069, src/forecast.rs:1580
+  src/forecast.rs:1739, src/forecast.rs:1897-1907, src/forecast.rs:1920, src/forecast.rs:2269
+  src/forecast.rs:2538, src/forecast.rs:2543, src/forecast.rs:2550, src/forecast.rs:2555
+  src/forecast.rs:2581, src/forecast.rs:2594, src/forecast.rs:2771, src/forecast.rs:2823-2826
+  src/forecast.rs:2838, src/forecast.rs:2862, src/forecast.rs:2874, src/forecast.rs:3016
+  src/forecast.rs:3042, src/forecast.rs:3630, src/forecast.rs:3655-3658
+
+Regions:
+
+- src/ffi.rs:
+  src/ffi.rs:92:78-92:79, src/ffi.rs:93:64-93:65, src/ffi.rs:145:86-145:87, src/ffi.rs:146:38-146:49
+  src/ffi.rs:146:50-146:88, src/ffi.rs:182:89-182:90, src/ffi.rs:183:38-183:49, src/ffi.rs:183:50-183:88
+  src/ffi.rs:253:26-253:27, src/ffi.rs:292:26-292:27, src/ffi.rs:408:26-408:27, src/ffi.rs:448:30-448:31
+  src/ffi.rs:654:26-654:27, src/ffi.rs:707:30-707:31, src/ffi.rs:766:30-766:31, src/ffi.rs:847:26-847:27
+  src/ffi.rs:918:26-918:27, src/ffi.rs:965:1-970:31, src/ffi.rs:971:19-971:44, src/ffi.rs:971:19-971:95
+  src/ffi.rs:971:45-971:58, src/ffi.rs:971:60-971:61, src/ffi.rs:971:95-971:96, src/ffi.rs:972:22-972:40
+  src/ffi.rs:972:22-972:59, src/ffi.rs:973:19-973:27, src/ffi.rs:974:9-974:37, src/ffi.rs:976:5-976:15
+  src/ffi.rs:977:1-977:2, src/ffi.rs:1353:84-1353:85, src/ffi.rs:1576:26-1576:27, src/ffi.rs:1696:30-1696:31
+  src/ffi.rs:1738:30-1738:31, src/ffi.rs:1770:30-1770:31, src/ffi.rs:1799:92-1799:93, src/ffi.rs:1835:30-1835:31
+  src/ffi.rs:1868:97-1868:98, src/ffi.rs:1897:1-1903:31, src/ffi.rs:1904:18-1904:40, src/ffi.rs:1904:18-1905:30
+  src/ffi.rs:1904:41-1904:54, src/ffi.rs:1904:56-1904:62, src/ffi.rs:1904:64-1904:70, src/ffi.rs:1905:30-1905:31
+  src/ffi.rs:1906:5-1906:27, src/ffi.rs:1907:1-1907:2, src/ffi.rs:2024:1-2031:31, src/ffi.rs:2032:18-2032:38
+  src/ffi.rs:2032:18-2033:30, src/ffi.rs:2032:39-2032:52, src/ffi.rs:2032:54-2032:60, src/ffi.rs:2032:62-2032:68
+  src/ffi.rs:2032:70-2032:77, src/ffi.rs:2033:30-2033:31, src/ffi.rs:2034:5-2034:27, src/ffi.rs:2035:1-2035:2
+  src/ffi.rs:2110:26-2110:27, src/ffi.rs:2167:26-2167:27, src/ffi.rs:2231:26-2231:27, src/ffi.rs:2305:26-2305:27
+  src/ffi.rs:2380:26-2380:27, src/ffi.rs:2836:26-2836:27, src/ffi.rs:2868:94-2868:95, src/ffi.rs:2900:88-2900:89
+  src/ffi.rs:2929:96-2929:97, src/ffi.rs:2972:26-2972:27, src/ffi.rs:3012:26-3012:27, src/ffi.rs:3053:26-3053:27
+- src/forecast.rs:
+  src/forecast.rs:108:54-108:55, src/forecast.rs:109:56-109:57, src/forecast.rs:110:94-110:95, src/forecast.rs:117:46-117:47
+  src/forecast.rs:118:55-118:56, src/forecast.rs:119:72-119:73, src/forecast.rs:135:48-135:49, src/forecast.rs:189:17-189:30
+  src/forecast.rs:250:13-250:26, src/forecast.rs:422:14-422:47, src/forecast.rs:499:92-499:93, src/forecast.rs:509:64-509:65
+  src/forecast.rs:526:54-526:55, src/forecast.rs:584:53-584:54, src/forecast.rs:644:72-644:73, src/forecast.rs:660:55-660:56
+  src/forecast.rs:662:74-662:75, src/forecast.rs:665:9-665:45, src/forecast.rs:667:56-667:57, src/forecast.rs:668:60-668:61
+  src/forecast.rs:692:83-692:84, src/forecast.rs:693:98-693:99, src/forecast.rs:829:85-829:86, src/forecast.rs:831:78-831:79
+  src/forecast.rs:842:10-842:11, src/forecast.rs:850:10-850:11, src/forecast.rs:857:63-857:64, src/forecast.rs:866:66-866:67
+  src/forecast.rs:937:48-937:49, src/forecast.rs:940:48-940:49, src/forecast.rs:948:70-948:71, src/forecast.rs:949:86-949:87
+  src/forecast.rs:957:56-957:57, src/forecast.rs:958:54-958:55, src/forecast.rs:960:74-960:75, src/forecast.rs:965:51-965:52
+  src/forecast.rs:970:48-970:49, src/forecast.rs:974:64-974:65, src/forecast.rs:976:58-976:59, src/forecast.rs:983:64-983:65
+  src/forecast.rs:985:58-985:59, src/forecast.rs:1027:89-1027:90, src/forecast.rs:1034:83-1034:84, src/forecast.rs:1039:88-1039:89
+  src/forecast.rs:1043:21-1043:57, src/forecast.rs:1045:88-1045:89, src/forecast.rs:1048:98-1048:99, src/forecast.rs:1055:21-1055:57
+  src/forecast.rs:1057:88-1057:89, src/forecast.rs:1061:71-1061:72, src/forecast.rs:1069:13-1069:56, src/forecast.rs:1256:93-1256:94
+  src/forecast.rs:1257:59-1257:60, src/forecast.rs:1259:81-1259:82, src/forecast.rs:1260:87-1260:88, src/forecast.rs:1267:93-1267:94
+  src/forecast.rs:1273:62-1273:63, src/forecast.rs:1275:81-1275:82, src/forecast.rs:1276:87-1276:88, src/forecast.rs:1337:85-1337:86
+  src/forecast.rs:1352:10-1352:11, src/forecast.rs:1362:10-1362:11, src/forecast.rs:1412:6-1412:7, src/forecast.rs:1442:92-1442:93
+  src/forecast.rs:1530:79-1530:80, src/forecast.rs:1537:80-1537:81, src/forecast.rs:1538:77-1538:78, src/forecast.rs:1580:9-1580:52
+  src/forecast.rs:1582:73-1582:74, src/forecast.rs:1584:80-1584:81, src/forecast.rs:1587:52-1587:53, src/forecast.rs:1588:76-1588:77
+  src/forecast.rs:1588:78-1588:79, src/forecast.rs:1605:55-1605:56, src/forecast.rs:1630:68-1630:69, src/forecast.rs:1632:65-1632:66
+  src/forecast.rs:1638:60-1638:61, src/forecast.rs:1655:76-1655:77, src/forecast.rs:1706:46-1706:47, src/forecast.rs:1714:90-1714:91
+  src/forecast.rs:1715:74-1715:75, src/forecast.rs:1720:53-1720:54, src/forecast.rs:1724:94-1724:95, src/forecast.rs:1726:61-1726:62
+  src/forecast.rs:1737:72-1737:73, src/forecast.rs:1739:9-1739:12, src/forecast.rs:1749:50-1749:51, src/forecast.rs:1750:43-1750:44
+  src/forecast.rs:1751:72-1751:73, src/forecast.rs:1754:93-1754:94, src/forecast.rs:1756:58-1756:59, src/forecast.rs:1758:58-1758:59
+  src/forecast.rs:1770:52-1770:53, src/forecast.rs:1772:93-1772:94, src/forecast.rs:1774:54-1774:55, src/forecast.rs:1776:54-1776:55
+  src/forecast.rs:1897:13-1897:44, src/forecast.rs:1898:13-1898:26, src/forecast.rs:1898:29-1898:67, src/forecast.rs:1898:29-1907:14
+  src/forecast.rs:1899:17-1899:26, src/forecast.rs:1900:17-1900:30, src/forecast.rs:1901:17-1901:23, src/forecast.rs:1902:17-1902:23
+  src/forecast.rs:1903:17-1903:27, src/forecast.rs:1904:17-1904:21, src/forecast.rs:1907:14-1907:15, src/forecast.rs:1909:96-1909:97
+  src/forecast.rs:1920:39-1920:40, src/forecast.rs:2084:90-2084:91, src/forecast.rs:2147:85-2147:86, src/forecast.rs:2154:71-2154:72
+  src/forecast.rs:2165:98-2165:99, src/forecast.rs:2171:14-2171:15, src/forecast.rs:2183:98-2183:99, src/forecast.rs:2193:85-2193:86
+  src/forecast.rs:2214:98-2214:99, src/forecast.rs:2223:14-2223:15, src/forecast.rs:2238:14-2238:15, src/forecast.rs:2239:57-2239:58
+  src/forecast.rs:2258:14-2258:15, src/forecast.rs:2269:9-2269:44, src/forecast.rs:2276:54-2276:55, src/forecast.rs:2277:56-2277:57
+  src/forecast.rs:2278:56-2278:57, src/forecast.rs:2279:88-2279:89, src/forecast.rs:2279:90-2279:91, src/forecast.rs:2286:46-2286:47
+  src/forecast.rs:2287:55-2287:56, src/forecast.rs:2288:72-2288:73, src/forecast.rs:2318:84-2318:85, src/forecast.rs:2319:88-2319:89
+  src/forecast.rs:2320:92-2320:93, src/forecast.rs:2321:90-2321:91, src/forecast.rs:2353:52-2353:53, src/forecast.rs:2356:52-2356:53
+  src/forecast.rs:2365:90-2365:91, src/forecast.rs:2368:52-2368:53, src/forecast.rs:2369:89-2369:90, src/forecast.rs:2372:52-2372:53
+  src/forecast.rs:2373:81-2373:82, src/forecast.rs:2374:75-2374:76, src/forecast.rs:2387:46-2387:47, src/forecast.rs:2538:23-2538:47
+  src/forecast.rs:2543:19-2543:43, src/forecast.rs:2550:13-2550:37, src/forecast.rs:2555:9-2555:33, src/forecast.rs:2568:63-2568:64
+  src/forecast.rs:2581:13-2581:53, src/forecast.rs:2594:9-2594:49, src/forecast.rs:2654:52-2654:53, src/forecast.rs:2742:65-2742:66
+  src/forecast.rs:2747:56-2747:57, src/forecast.rs:2748:54-2748:55, src/forecast.rs:2751:91-2751:92, src/forecast.rs:2752:60-2752:61
+  src/forecast.rs:2771:52-2771:53, src/forecast.rs:2773:48-2773:49, src/forecast.rs:2776:91-2776:92, src/forecast.rs:2777:56-2777:57
+  src/forecast.rs:2789:60-2789:61, src/forecast.rs:2790:54-2790:55, src/forecast.rs:2800:70-2800:71, src/forecast.rs:2823:9-2826:11
+  src/forecast.rs:2829:40-2829:41, src/forecast.rs:2833:55-2833:56, src/forecast.rs:2834:66-2834:67, src/forecast.rs:2835:70-2835:71
+  src/forecast.rs:2838:9-2838:45, src/forecast.rs:2840:56-2840:57, src/forecast.rs:2862:9-2862:44, src/forecast.rs:2874:13-2874:14
+  src/forecast.rs:2876:52-2876:53, src/forecast.rs:2877:55-2877:56, src/forecast.rs:2879:44-2879:45, src/forecast.rs:2881:53-2881:54
+  src/forecast.rs:2894:44-2894:45, src/forecast.rs:2897:59-2897:60, src/forecast.rs:2898:70-2898:71, src/forecast.rs:2900:77-2900:78
+  src/forecast.rs:2905:46-2905:47, src/forecast.rs:2908:59-2908:60, src/forecast.rs:2909:59-2909:60, src/forecast.rs:2910:52-2910:53
+  src/forecast.rs:2938:86-2938:87, src/forecast.rs:2954:85-2954:86, src/forecast.rs:2958:48-2958:49, src/forecast.rs:2963:70-2963:71
+  src/forecast.rs:3016:36-3016:40, src/forecast.rs:3042:36-3042:46, src/forecast.rs:3075:84-3075:85, src/forecast.rs:3114:95-3114:96
+  src/forecast.rs:3171:96-3171:97, src/forecast.rs:3217:10-3217:11, src/forecast.rs:3222:67-3222:68, src/forecast.rs:3242:57-3242:58
+  src/forecast.rs:3290:6-3290:7, src/forecast.rs:3350:6-3350:7, src/forecast.rs:3421:96-3421:97, src/forecast.rs:3451:64-3451:65
+  src/forecast.rs:3466:10-3466:11, src/forecast.rs:3496:87-3496:88, src/forecast.rs:3507:6-3507:7, src/forecast.rs:3604:14-3604:15
+  src/forecast.rs:3630:62-3630:63, src/forecast.rs:3655:21-3658:23, src/forecast.rs:3663:80-3663:81, src/forecast.rs:3671:14-3671:15
+  src/forecast.rs:3679:85-3679:86, src/forecast.rs:3705:15-3705:16, src/forecast.rs:3707:88-3707:89

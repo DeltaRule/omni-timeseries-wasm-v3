@@ -6958,15 +6958,18 @@ fn backtest_fold_origins_are_the_timeseries_split_grid() {
         vec![8, 11, 14, 17]
     );
     assert_eq!(backtest_fold_origins(20, 8, 4, 4).unwrap(), vec![8, 12, 16]);
-    // A final origin with a partial test block is an explicit error,
-    // never a silently truncated h-step fold: origin 20 needs 23 rows.
+    // A non-dividing tail still matches TimeSeriesSplit exactly: the
+    // grid is anchored at the end, so the last test block is [18, 21)
+    // and n_splits = (21 - 8) / 3 = 4 starts at 21 - 4*3 = 9.
     assert_eq!(
-        backtest_fold_origins(21, 8, 3, 3),
-        Err(SeriesError::InsufficientSamples {
-            required: 23,
-            actual: 21
-        })
+        backtest_fold_origins(21, 8, 3, 3).unwrap(),
+        vec![9, 12, 15, 18]
     );
+    // Non-dividing steps are usable: step = 1 with horizon > 1 yields
+    // every full origin instead of erroring on the partial tail.
+    let every_origin = backtest_fold_origins(20, 8, 1, 3).unwrap();
+    assert_eq!(every_origin, (8..=17).collect::<Vec<_>>());
+    assert!(every_origin.iter().all(|&origin| origin + 3 <= 20));
     // Too short for even the first fold.
     assert_eq!(
         backtest_fold_origins(10, 8, 3, 3),
@@ -6986,20 +6989,20 @@ fn backtest_fold_origins_are_the_timeseries_split_grid() {
         backtest_fold_origins(20, 8, 0, 3),
         Err(SeriesError::InvalidFoldStep { step: 0 })
     );
-    // A step larger than the series is valid: the first origin is the
-    // only fold. The grid is computed in u64, so this is the same on
-    // 32-bit wasm (where `initial_train + step` does not fit usize)
-    // as on 64-bit native.
+    // A step larger than the series is valid: the last origin (n -
+    // horizon) is the only fold. The grid is computed in u64, so this
+    // is the same on 32-bit wasm (where `initial_train + step` does not
+    // fit usize) as on 64-bit native.
     assert_eq!(
         backtest_fold_origins(20, 8, u32::MAX as usize, 3).unwrap(),
-        vec![8]
+        vec![17]
     );
     assert_eq!(
         backtest_fold_origins(20, 8, usize::MAX, 3).unwrap(),
-        vec![8]
+        vec![17]
     );
     // horizon = 0 is rejected by the export before this, but the
-    // internal grid stays total: with no origin inside the series it
+    // internal grid stays total: it has no non-empty test block, so it
     // errors instead of returning an empty fold list.
     assert_eq!(
         backtest_fold_origins(5, 5, 1, 0),
@@ -7036,8 +7039,9 @@ fn backtest_layout_matches_per_fold_forecasts_and_aggregates() {
         .collect();
     let output =
         compute_forecast_backtest(&timestamps, &values, "ar", 3, "expanding", 12, 6, 0, 2).unwrap();
-    // Origins 12, 18, 24 (origin 30 is not inside the series).
-    let origins = [12_usize, 18, 24];
+    // The grid is anchored at the end: origins 15, 21, 27 (the last
+    // complete test block ends at 30).
+    let origins = [15_usize, 21, 27];
     assert_eq!(output.len(), origins.len() * BACKTEST_FOLD_STRIDE + 3);
     let mut pooled: Vec<(f64, f64)> = Vec::new();
     for (fold, &origin) in origins.iter().enumerate() {
@@ -7086,6 +7090,25 @@ fn backtest_layout_matches_per_fold_forecasts_and_aggregates() {
 }
 
 #[test]
+fn backtest_ffi_wrapper_matches_the_compute_core() {
+    // The native suite otherwise reaches the backtest through the
+    // compute core (boundary_sweep_tests mirrors the wrapper), so call
+    // the export's success path here to keep the wrapper itself
+    // covered. Its error edge constructs a JsValue, which only wasm
+    // can run (covered by wasm-pack test --node).
+    let timestamps: Vec<i64> = (0..30).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..30)
+        .map(|t| 5.0 + t as f64 * 0.3 + (t % 4) as f64)
+        .collect();
+    let exported =
+        forecast_backtest_series(&timestamps, &values, "ar", 2, "expanding", 12, 6, 0, 1)
+            .unwrap_or_else(|error| panic!("native wrapper returned {error:?}"));
+    let core =
+        compute_forecast_backtest(&timestamps, &values, "ar", 2, "expanding", 12, 6, 0, 1).unwrap();
+    assert_eq!(exported, core);
+}
+
+#[test]
 fn backtest_sliding_window_uses_the_last_initial_train_samples() {
     let timestamps: Vec<i64> = (0..30).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (0..30)
@@ -7093,7 +7116,7 @@ fn backtest_sliding_window_uses_the_last_initial_train_samples() {
         .collect();
     let output =
         compute_forecast_backtest(&timestamps, &values, "ar", 2, "sliding", 12, 6, 0, 1).unwrap();
-    for (fold, &origin) in [12_usize, 18, 24].iter().enumerate() {
+    for (fold, &origin) in [16_usize, 22, 28].iter().enumerate() {
         let reference = compute_ar_forecast(
             &timestamps[origin - 12..origin],
             &values[origin - 12..origin],
@@ -7127,15 +7150,15 @@ fn backtest_never_reads_post_origin_samples() {
         let clean =
             compute_forecast_backtest(&timestamps, &values, "ar", 2, mode, 12, 6, 0, 1).unwrap();
         let mut perturbed = values.clone();
-        // Every sample from origin 18 on is replaced: folds at origins
-        // <= 18 train strictly before it and must be bit-identical,
+        // Every sample from origin 22 on is replaced: folds at origins
+        // <= 22 train strictly before it and must be bit-identical,
         // while a fold that leaked post-origin data would change.
-        for value in &mut perturbed[18..] {
+        for value in &mut perturbed[22..] {
             *value = 1_000_000.0;
         }
         let dirty =
             compute_forecast_backtest(&timestamps, &perturbed, "ar", 2, mode, 12, 6, 0, 1).unwrap();
-        for (fold, &origin) in [12_usize, 18].iter().enumerate() {
+        for (fold, &origin) in [16_usize, 22].iter().enumerate() {
             let base = fold * BACKTEST_FOLD_STRIDE;
             assert_eq!(
                 clean[base + 1],
@@ -7155,10 +7178,11 @@ fn backtest_never_reads_post_origin_samples() {
 fn backtest_rejects_zero_actual_in_the_scored_window() {
     let timestamps: Vec<i64> = (0..30).map(|i| i * 1_000).collect();
     let mut values: Vec<f64> = (0..30).map(|t| 10.0 + t as f64).collect();
-    values[12] = 0.0;
+    // The first fold's origin (16) is a scored one-step target.
+    values[16] = 0.0;
     assert_eq!(
         compute_forecast_backtest(&timestamps, &values, "ar", 2, "expanding", 12, 6, 0, 1),
-        Err(SeriesError::ZeroActualValue { index: 12 })
+        Err(SeriesError::ZeroActualValue { index: 16 })
     );
 }
 
@@ -7196,7 +7220,7 @@ fn backtest_rejects_unknown_model_mode_and_invalid_parameters() {
         ),
         Err(SeriesError::InvalidPeriod {
             period: 0,
-            observations: 12
+            observations: 16
         })
     );
 }
