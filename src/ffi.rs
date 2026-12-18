@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 73 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 77 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -51,6 +51,9 @@ use crate::stats::{
     compute_stl_decomposition, StlOptions,
 };
 use crate::validation::{compute_mean, parse_summary_mode, SummaryMode};
+use crate::var::{
+    compute_var_fit, compute_var_forecast, compute_var_irf_fevd, compute_var_select_order,
+};
 /// Return the crate version (`CARGO_PKG_VERSION`).
 ///
 /// Exported alongside the time-series functions to prove the
@@ -3052,4 +3055,206 @@ pub fn align_series_onto_inferred_grid(
     )
     .map_err(to_js_value)?;
     Ok(aligned.values)
+}
+
+/// Fit a VAR(p) over a flat multi-column matrix by equation-wise OLS
+/// (contract §10.15; statsmodels `VAR(endog, exog).fit(p)` with the
+/// default `trend="c"` intercept).
+///
+/// JS inputs: `endog: Float64Array | number[]` is the flat row-major
+/// `rows x n_series` matrix (the `feature_selection_series` matrix
+/// convention, one row per observation), `n_series: number` its column
+/// count (`>= 1`), `exog: Float64Array | number[]` an optional flat
+/// row-major `rows x n_exog` matrix (`n_exog = 0` means no exogenous
+/// columns and `exog` must be empty), and `order: number` the lag order
+/// `p >= 1`.
+///
+/// Returns a flat array:
+/// 1. `params`: `(1 + n_exog + n_series * order) * n_series`
+///    coefficients, regressor-major (statsmodels `params` layout:
+///    intercept row, `n_exog` exogenous rows, then lag `1..=order`, each
+///    lag with `n_series` rows, each row holding the `n_series`
+///    equation coefficients);
+/// 2. `residuals`: `(rows - order) * n_series`, time-major;
+/// 3. `sigma_u`: `n_series * n_series` unbiased residual covariance,
+///    row-major;
+/// 4. `aic, bic, hqic, fpe` at the fitted order.
+///
+/// Validation order: matrix shape (`n_series >= 1`, non-empty,
+/// `endog.len()` divisible by `n_series`), finite `endog` entries,
+/// `exog` shape/finiteness, `order >= 1`, then at least one observation
+/// beyond the parameters (`rows - order > 1 + n_exog + n_series *
+/// order`, so `df_resid >= 1`), then the design/work budgets. The QR
+/// work `n_series * nobs * params^2` is budgeted at 40,000,000 units
+/// (`TooMuchWork`), the design at 1,000,000 entries (`DesignTooLarge`),
+/// and the returned array at 1,000,000 entries (`TooManyEntries`), all
+/// checked before the heavy computation.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid matrix shape (`INVALID_VAR_SHAPE`), an empty matrix, a
+/// non-finite input, an invalid `exog` shape, `order = 0`
+/// (`INVALID_VAR_ORDER`), insufficient observations (`INSUFFICIENT_OBSERVATIONS`),
+/// a singular design (`SINGULAR_DESIGN`), a singular residual covariance
+/// (`SINGULAR_RESIDUAL_COVARIANCE`), an exceeded design/work/output cap,
+/// or a non-finite result. It never panics.
+#[wasm_bindgen]
+pub fn var_fit_series(
+    endog: &[f64],
+    n_series: u32,
+    exog: &[f64],
+    n_exog: u32,
+    order: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let fit = compute_var_fit(endog, n_series, exog, n_exog, order).map_err(to_js_value)?;
+    let mut output = fit.params;
+    output.extend(fit.residuals);
+    output.extend(fit.sigma_u);
+    output.extend([fit.aic, fit.bic, fit.hqic, fit.fpe]);
+    Ok(output)
+}
+
+/// Select the VAR lag order over `p = 1..=maxlags` by AIC, BIC, HQIC
+/// and FPE (contract §10.15; statsmodels `VAR.select_order`).
+///
+/// JS inputs: as [`var_fit_series`] (flat row-major `endog` matrix,
+/// `n_series`, optional flat `exog` matrix, `n_exog`) plus
+/// `maxlags: number` (`>= 1`).
+///
+/// Every candidate order is fitted on the same target window
+/// `maxlags..rows` (statsmodels' `offset = maxlags - p`), so the
+/// criteria are comparable. Returns `maxlags * 4 + 4` entries: for
+/// `p = 1..=maxlags` in ascending order `[aic, bic, hqic, fpe]`, then the
+/// selected order per criterion in the same order (exact integers as
+/// `f64`). statsmodels also considers `p = 0` when a trend or exogenous
+/// term is present; this contract starts at `1` because every fitted VAR
+/// here has order `>= 1` (a documented deviation, contract §11).
+///
+/// Validation order: matrix shape/finiteness as in [`var_fit_series`],
+/// `maxlags >= 1`, then at least one observation beyond the parameters
+/// of the largest candidate (`rows - maxlags > 1 + n_exog + n_series *
+/// maxlags`), then the QR work budget `sum_p n_series * nobs * params_p^2`
+/// at 40,000,000 units (`TooMuchWork`).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid matrix shape or non-finite input, `maxlags = 0`
+/// (`INVALID_MAX_ORDER`), insufficient observations, a singular design,
+/// a singular residual covariance, or exceeded work/output caps. It
+/// never panics.
+#[wasm_bindgen]
+pub fn var_select_order_series(
+    endog: &[f64],
+    n_series: u32,
+    exog: &[f64],
+    n_exog: u32,
+    maxlags: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let selection =
+        compute_var_select_order(endog, n_series, exog, n_exog, maxlags).map_err(to_js_value)?;
+    let mut output = Vec::with_capacity(4 * selection.criteria.len() + 4);
+    for row in &selection.criteria {
+        output.extend_from_slice(row);
+    }
+    for selected in selection.selected {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "a selected lag order is at most maxlags (u32), exactly representable in f64"
+        )]
+        output.push(selected as f64);
+    }
+    Ok(output)
+}
+
+/// Multi-step VAR(p) forecasts (contract §10.15; statsmodels
+/// `VARResults.forecast`).
+///
+/// JS inputs: as [`var_fit_series`] plus `steps: number` (`>= 1`) and
+/// `exog_future: Float64Array | number[]`, the flat row-major
+/// `steps x n_exog` future exogenous matrix (one row per forecast step;
+/// required when `n_exog > 0` and must be empty otherwise).
+///
+/// Returns `steps * n_series` forecasts, step-major (step `h` then
+/// series `0..n_series`), for steps `1..=steps` after the last observed
+/// row. The recursion uses the fitted intercept/exog coefficients and
+/// `A_i` lag matrices exactly like statsmodels (`forecast(y[-p:],
+/// steps, exog_future)`), so the future exogenous path is caller
+/// supplied, never extrapolated.
+///
+/// Validation order: matrix shape/finiteness, `order >= 1`, `steps >= 1`,
+/// observation sufficiency, `steps * n_series <= 1,000,000` forecast
+/// points (`TooManyForecasts`), future-exog shape/finiteness, then the
+/// prediction work `steps * n_series * (1 + order * n_series)` at
+/// 40,000,000 units (`TooMuchWork`) and the fit's own QR budget.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid matrix shape or non-finite input, `order = 0`, `steps = 0`
+/// (`INVALID_HORIZON`), insufficient observations, an invalid future-exog
+/// shape (`INVALID_FUTURE_EXOG_SHAPE`), a singular design or residual
+/// covariance, or exceeded forecast/work budgets. It never panics.
+#[wasm_bindgen]
+pub fn var_forecast_series(
+    endog: &[f64],
+    n_series: u32,
+    exog: &[f64],
+    n_exog: u32,
+    order: u32,
+    steps: u32,
+    exog_future: &[f64],
+) -> Result<Vec<f64>, JsValue> {
+    compute_var_forecast(endog, n_series, exog, n_exog, order, steps, exog_future)
+        .map_err(to_js_value)
+}
+
+/// Orthogonalised impulse responses and forecast-error variance
+/// decompositions of a VAR(p) (contract §10.15; statsmodels
+/// `VARResults.irf` / `VARResults.fevd`).
+///
+/// JS inputs: as [`var_fit_series`] plus `periods: number` (`>= 1`),
+/// the number of horizons.
+///
+/// Returns a flat array:
+/// 1. orthogonalised IRFs, `(periods + 1) * n_series * n_series`,
+///    horizon-major (`h = 0..=periods`), then response equation, then
+///    shock: entry `(response, shock)` is the response of `response` to
+///    a one-standard-deviation shock in `shock`, using the lower
+///    Cholesky factor of `sigma_u` in the given variable order (no
+///    reordering);
+/// 2. FEVD, `n_series * periods * n_series`, response-major, then
+///    horizon (`h = 0..periods-1`), then shock: the share of the
+///    `h`-step forecast-error variance of `response` attributable to
+///    `shock` (each `(response, horizon)` row sums to 1).
+///
+/// Validation order: matrix shape/finiteness, `order >= 1`,
+/// `periods >= 1` (`INVALID_PERIODS`), observation sufficiency, then the
+/// MA/orthogonalisation work budget at 40,000,000 matrix multiply-add
+/// terms (`TooMuchWork`), the output entry cap, and the fit's own QR
+/// budget. A singular `sigma_u` (perfect fit / collinear residuals) is
+/// an error, never a NaN factor.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid matrix shape or non-finite input, `order = 0`,
+/// `periods = 0`, insufficient observations, a singular design or
+/// residual covariance, an overflowed MA coefficient, or exceeded
+/// work/output caps. It never panics.
+#[wasm_bindgen]
+pub fn var_irf_fevd_series(
+    endog: &[f64],
+    n_series: u32,
+    exog: &[f64],
+    n_exog: u32,
+    order: u32,
+    periods: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let irfs =
+        compute_var_irf_fevd(endog, n_series, exog, n_exog, order, periods).map_err(to_js_value)?;
+    let mut output = irfs.irfs;
+    output.extend(irfs.fevd);
+    Ok(output)
 }

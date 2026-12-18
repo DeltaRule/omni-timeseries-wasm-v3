@@ -104,6 +104,37 @@ export interface TimeSeriesWasm {
     x: Values,
     maxLag: number,
   ): Float64Array;
+  var_fit_series(
+    endog: Values,
+    nSeries: number,
+    exog: Values,
+    nExog: number,
+    order: number,
+  ): Float64Array;
+  var_select_order_series(
+    endog: Values,
+    nSeries: number,
+    exog: Values,
+    nExog: number,
+    maxlags: number,
+  ): Float64Array;
+  var_forecast_series(
+    endog: Values,
+    nSeries: number,
+    exog: Values,
+    nExog: number,
+    order: number,
+    steps: number,
+    exogFuture: Values,
+  ): Float64Array;
+  var_irf_fevd_series(
+    endog: Values,
+    nSeries: number,
+    exog: Values,
+    nExog: number,
+    order: number,
+    periods: number,
+  ): Float64Array;
   seasonal_decompose_series(
     timestampsMs: Timestamps,
     values: Values,

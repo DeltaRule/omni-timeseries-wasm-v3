@@ -126,6 +126,10 @@ masking any material drift; case/comparison counts are exact.
 | `summary` | `placeholder_summary` | 4 | 0 | 12 | 1.136868e-13 | 7.140831e-16 |
 | `upsample_linear` | `upsample_series_linear` | 4 | 8 | 396 | 1.136868e-13 | 2.389027e-16 |
 | `upsample_series` | `upsample_series` | 20 | 8 | 1210 | 9.947598e-14 | 2.317277e-14 |
+| `var_fit` | `var_fit_series` | 2 | 1 | 272 | 6.439294e-15 | 2.085447e-12 |
+| `var_forecast` | `var_forecast_series` | 2 | 0 | 20 | 4.440892e-15 | 2.261122e-15 |
+| `var_irf_fevd` | `var_irf_fevd_series` | 2 | 0 | 72 | 1.984524e-15 | 3.257968e-14 |
+| `var_select_order` | `var_select_order_series` | 2 | 0 | 36 | 7.216450e-16 | 5.871743e-14 |
 | `welch_psd` | `welch_psd_series` | 8 | 4 | 128 | 5.456968e-12 | 8.305015e-14 |
 | `zoned_to_epoch_ms` | `zoned_timestamp_to_epoch_ms` | 1 | 1 | 0 | 0 | n/a |
 

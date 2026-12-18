@@ -25,7 +25,11 @@ dominant-bin phase) extend it, and the
 prediction exports (seasonal-naive, simple exponential smoothing,
 Holt linear trend, Holt-Winters additive/multiplicative, OLS
 AR(p), the Theta method, and ETS model selection with prediction
-intervals), and the calendar/frequency exports (deterministic frequency
+intervals), and the VAR exports (multivariate VAR(p) by
+equation-wise OLS with intercept/exog, AIC/BIC/HQIC/FPE order
+selection, multi-step forecasts, and orthogonalised impulse
+responses / forecast-error variance decompositions — contract
+§10.15), and the calendar/frequency exports (deterministic frequency
 inference with an irregular-axis error, the regular-grid gate, ISO
 date-time parsing/formatting in explicit zones with DST rules for
 `UTC`/fixed offsets/`America/New_York`/`Europe/London`,
@@ -156,7 +160,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-73-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-77-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -206,6 +210,10 @@ the `rlib`.
 | `kpss_test_series` | `fn(&[i64], &[f64], &str, &str, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, regression: string, nlags_mode: string, nlags: number): Float64Array` — `[statistic, p_value, lags, critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]` |
 | `phillips_perron_series` | `fn(&[i64], &[f64], &str, &str, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, regression: string, lags_mode: string, lags: number): Float64Array` — `[statistic, p_value, lags, critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]` |
 | `granger_causality_series` | `fn(&[i64], &[f64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, y: Float64Array \| number[], x: Float64Array \| number[], max_lag: number): Float64Array` — lag-major `9 * max_lag`: per lag `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f, params_f_p]` (§10.9) |
+| `var_fit_series` | `fn(&[f64], u32, &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(endog: Float64Array \| number[], n_series: number, exog: Float64Array \| number[], n_exog: number, order: number): Float64Array` — flat row-major multi-column matrix; params `(1 + n_exog + n_series * order) x n_series`, residuals, `sigma_u`, then `aic, bic, hqic, fpe` (§10.15) |
+| `var_select_order_series` | `fn(&[f64], u32, &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(endog, n_series, exog, n_exog, maxlags: number): Float64Array` — `[aic, bic, hqic, fpe]` per order `1..=maxlags`, then the four selected orders (§10.15) |
+| `var_forecast_series` | `fn(&[f64], u32, &[f64], u32, u32, u32, &[f64]) -> Result<Vec<f64>, JsValue>` | `(endog, n_series, exog, n_exog, order: number, steps: number, exog_future: Float64Array \| number[]): Float64Array` — `steps x n_series` forecasts, step-major (§10.15) |
+| `var_irf_fevd_series` | `fn(&[f64], u32, &[f64], u32, u32, u32) -> Result<Vec<f64>, JsValue>` | `(endog, n_series, exog, n_exog, order: number, periods: number): Float64Array` — orthogonalised IRFs `(periods+1) x k x k`, then FEVD `k x periods x k` (§10.15) |
 | `seasonal_decompose_series` | `fn(&[i64], &[f64], u32, &str, bool, &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, model: string, two_sided: boolean, extrapolate_trend: string, zone: string): Float64Array` — `[seasonal (n), trend (m), resid (m)]` (defaults `true`/`"0"`, explicit period) |
 | `stl_decompose_series` | `fn(&[i64], &[f64], u32, u32, u32, u32, bool, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, seasonal: number, trend: number, low_pass: number, robust: boolean, inner_iter: number, outer_iter: number): Float64Array` — `[seasonal (n), trend (n), resid (n)]` (zero window/iteration sentinels = statsmodels defaults; §10.9) |
 | `lag_features_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` — flat `(n-max_lag) × max_lag` past-only matrix |
@@ -651,6 +659,7 @@ the export — split or downsample the series upstream and retry.
 | `kpss_test_series` | `O(n * (covlags + lags))` autocovariance pair visits (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `phillips_perron_series` | `O(n * (n_init + lags))` autocovariance pair visits over the `n - 1` regression residuals (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_PP_PAIR_VISITS`) |
 | `granger_causality_series` (§10.9) | Householder QR `O(sum_L (n-L) * ((2L+1)^2 + (L+1)^2))` over the joint + restricted design of every lag | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap; checked before allocating |
+| `var_*_series` (§10.15) | Householder QR `O(n_series * nobs * params^2)` per fit (order selection sums over `p = 1..=maxlags`); MA/orthogonalisation `O((periods * order + periods) * n_series^3)`; recursive forecasts `O(steps * n_series * (1 + order * n_series))` | QR work `<= 40,000,000` (`MAX_QR_WORK`), MA/prediction work `<= 40,000,000` (`MAX_VAR_VISITS`), designs `<= 1,000,000` entries, outputs `<= 1,000,000` entries; all checked before the heavy computation |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters/Theta fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 (Theta 26,666; options path: 11,428 / 5,000 / 3,333 per candidate, plus 301·n Box-Cox estimate visits when estimating `lambda`) |
 | ETS selection | `O(candidates * starts * evaluations * n)` smoothing visits plus `2 * horizon * d^3` interval propagation (two dense `d x d` matrix products per step) | visits `<= 400,000,000` (`MAX_ETS_FIT_VISITS`); the general Kalman core is capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) plus `observations * state_dim <= 4,000,000` stored state entries (`MAX_STATESPACE_STATE_ENTRIES`) |
@@ -965,7 +974,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 73 exports — over 20,000 calls asserting `Ok` with
+all 77 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -1165,9 +1174,12 @@ for future work: `docs/api-reference.md` §5.
   ETSModel selection exists only as the explicit
   `ets_forecast_series` §10.13 export (auto error/trend/seasonal over
   the documented grid, AIC/AICc/BIC, prediction intervals), and
-  VAR/VARMAX or general state-space fitting is still not offered
-  (researched follow-ons, contract §11, kept under "Future work" in
-  `docs/api-reference.md` §5); MA/ARMA/ARIMA/SARIMA, exogenous regressors,
+  VAR(p) ships as the explicit §10.15 exports (`var_fit_series`,
+  `var_select_order_series`, `var_forecast_series`,
+  `var_irf_fevd_series`; no structural VAR, no VECM, no
+  reordering) while VARMAX and general state-space
+  (`UnobservedComponents`) fitting remain researched follow-ons
+  (contract §11, `docs/api-reference.md` §5); MA/ARMA/ARIMA/SARIMA, exogenous regressors,
   prediction intervals, direct multi-step AR, and residual
   diagnostics exist only as the explicit §10.13 exports (the
   legacy AR export stays conditional-OLS AR(p)).
@@ -1233,6 +1245,14 @@ The load-bearing ones:
   statsmodels simulates. Metric
   windows are per-model documented constants, and a zero actual in
   the window errors MAPE instead of producing inf/NaN.
+- **VAR** is equation-wise OLS with an always-present intercept
+  (statsmodels SVD least squares; here Householder QR), order
+  selection starting at `p = 1` (statsmodels also considers `p = 0`
+  with a trend/exog), singular designs/covariances error instead of
+  pseudo-inverse/NaN criteria, forecasts require the caller's future
+  exog path, and orthogonalised IRFs/FEVDs use the lower Cholesky
+  factor in the given variable order (no reordering). Everything else
+  matches statsmodels at the global golden tolerance.
 
 - **Calendar/frequency**: inference labels only complete patterns
   and errors `IRREGULAR_FREQUENCY` otherwise (pandas returns

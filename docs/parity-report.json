@@ -639,6 +639,42 @@
       "success_cases": 20
     },
     {
+      "error_cases": 1,
+      "export": "var_fit_series",
+      "float_comparisons": 272,
+      "max_abs_error": 6.439293542825908e-15,
+      "max_rel_error": 2.0854473153822606e-12,
+      "operation": "var_fit",
+      "success_cases": 2
+    },
+    {
+      "error_cases": 0,
+      "export": "var_forecast_series",
+      "float_comparisons": 20,
+      "max_abs_error": 4.440892098500626e-15,
+      "max_rel_error": 2.2611223135065683e-15,
+      "operation": "var_forecast",
+      "success_cases": 2
+    },
+    {
+      "error_cases": 0,
+      "export": "var_irf_fevd_series",
+      "float_comparisons": 72,
+      "max_abs_error": 1.9845236565174673e-15,
+      "max_rel_error": 3.2579678786346086e-14,
+      "operation": "var_irf_fevd",
+      "success_cases": 2
+    },
+    {
+      "error_cases": 0,
+      "export": "var_select_order_series",
+      "float_comparisons": 36,
+      "max_abs_error": 7.216449660063518e-16,
+      "max_rel_error": 5.871742696393037e-14,
+      "operation": "var_select_order",
+      "success_cases": 2
+    },
+    {
       "error_cases": 4,
       "export": "welch_psd_series",
       "float_comparisons": 128,

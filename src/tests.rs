@@ -12,6 +12,7 @@ use crate::special_functions::*;
 use crate::statespace::*;
 use crate::stats::*;
 use crate::validation::*;
+use crate::var::*;
 
 #[test]
 fn crate_version_matches_package_version() {
@@ -12360,4 +12361,304 @@ fn ets_internal_guards_are_explicit_errors() {
         .unwrap_err(),
         SeriesError::NonFiniteResult
     );
+}
+
+// -- VAR(p) (§10.15) -----------------------------------------------------
+
+/// Deterministic 2-series sample with one exogenous column, used by the
+/// VAR unit tests (the golden fixture covers full statsmodels parity;
+/// these tests pin the documented layout, recursion and error surface).
+fn var_sample() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let endog = vec![
+        0.0,
+        0.0,
+        0.479_734_584_973_022_24,
+        -0.099_080_812_035_037_16,
+        0.754_008_267_658_174_4,
+        -0.103_229_324_786_987_71,
+        0.931_568_035_527_623_9,
+        -0.043_568_609_665_312_86,
+        1.096_917_138_959_928_2,
+        0.052_191_556_379_785_34,
+        1.279_702_921_881_262_3,
+        0.084_234_031_715_605_37,
+        1.439_395_114_901_184_8,
+        0.140_480_687_446_821_07,
+        1.534_712_872_948_731_6,
+        0.253_653_049_032_636_63,
+        1.557_327_942_097_285_2,
+        0.299_004_011_921_758_63,
+        1.527_802_854_758_387_7,
+        0.319_248_373_679_056_9,
+    ];
+    let exog = vec![
+        0.0,
+        0.263_597_348_398_076_14,
+        0.509_184_901_534_868_5,
+        0.720_735_492_403_948_3,
+        0.885_968_950_681_656_4,
+        0.997_703_978_875_882_5,
+        1.054_648_713_412_841,
+        1.061_542_940_869_162_3,
+        1.028_636_317_317_906,
+        0.970_560_004_029_933_6,
+    ];
+    let future_exog = vec![0.2, -0.3, 0.4];
+    (endog, exog, future_exog)
+}
+
+#[test]
+fn var_fit_layout_and_coefficients() {
+    let (endog, exog, _) = var_sample();
+    let fit = compute_var_fit(&endog, 2, &exog, 1, 1).unwrap();
+    assert_eq!(fit.n_series, 2);
+    assert_eq!(fit.n_exog, 1);
+    assert_eq!(fit.order, 1);
+    assert_eq!(fit.params.len(), 8);
+    assert_eq!(fit.residuals.len(), 18);
+    assert_eq!(fit.sigma_u.len(), 4);
+    // Regressor-major statsmodels layout: intercept row, exog row,
+    // lag-1 row (series 0), lag-1 row (series 1).
+    for (actual, expected) in fit.params.iter().zip([
+        0.322_279_621_482_764_9,
+        -0.112_585_563_218_398_88,
+        0.579_470_570_573_225,
+        0.011_860_978_284_392_365,
+        0.339_844_076_155_889_4,
+        0.163_760_889_006_526_3,
+        0.471_820_464_078_571_76,
+        0.585_026_741_385_760_7,
+    ]) {
+        assert_close(*actual, expected, 1e-8, "VAR params");
+    }
+    // Symmetric covariance with positive diagonal.
+    assert_eq!(fit.sigma_u[1], fit.sigma_u[2]);
+    assert!(fit.sigma_u[0] > 0.0 && fit.sigma_u[3] > 0.0);
+    for (actual, expected) in [
+        (fit.aic, -13.449_297_011_686_454),
+        (fit.bic, -13.273_986_276_276_482),
+        (fit.hqic, -13.827_616_997_150_198),
+        (fit.fpe, 1.647_828_991_080_663e-6),
+    ] {
+        assert_close(actual, expected, 1e-8, "VAR criterion");
+    }
+}
+
+#[test]
+fn var_forecast_matches_the_documented_recursion() {
+    let (endog, exog, future_exog) = var_sample();
+    let actual = compute_var_forecast(&endog, 2, &exog, 1, 1, 3, &future_exog).unwrap();
+    let expected = [
+        1.108_016_401_146_686_6,
+        0.326_749_821_906_584_3,
+        0.679_158_513_133_621_7,
+        0.256_463_277_740_263_34,
+        0.905_880_469_893_880_7,
+        0.153_416_305_643_968_08,
+    ];
+    assert_close_slice(&actual, &expected, 1e-8, "VAR forecast");
+}
+
+#[test]
+fn var_irf_fevd_layout_and_invariants() {
+    let (endog, exog, _) = var_sample();
+    let irfs = compute_var_irf_fevd(&endog, 2, &exog, 1, 1, 3).unwrap();
+    assert_eq!(irfs.irfs.len(), (3 + 1) * 2 * 2);
+    assert_eq!(irfs.fevd.len(), 2 * 3 * 2);
+    // Horizon 0 is the lower Cholesky factor of sigma_u.
+    let fit = compute_var_fit(&endog, 2, &exog, 1, 1).unwrap();
+    let factor = cholesky_lower(&fit.sigma_u, 2).unwrap();
+    assert_close_slice(&irfs.irfs[..4], &factor, 1e-8, "VAR IRF h=0");
+    // Every response/horizon FEVD row sums to one (shares of the
+    // forecast-error variance).
+    for response in 0..2 {
+        for horizon in 0..3 {
+            let row = &irfs.fevd[(response * 3 + horizon) * 2..(response * 3 + horizon + 1) * 2];
+            assert_close(row.iter().sum::<f64>(), 1.0, 1e-8, "FEVD share sum");
+        }
+    }
+    // First response, first horizon, first shock pinned exactly.
+    assert_close(irfs.fevd[0], 1.0, 1e-8, "FEVD entry");
+}
+
+#[test]
+fn var_rejects_invalid_inputs_with_stable_codes() {
+    let (endog, exog, future_exog) = var_sample();
+    // Zero columns.
+    assert_eq!(
+        compute_var_fit(&endog, 0, &[], 0, 1).unwrap_err(),
+        SeriesError::InvalidVarShape {
+            entries: 20,
+            n_series: 0
+        }
+    );
+    // Column count does not divide the flat input.
+    assert_eq!(
+        compute_var_fit(&endog[..19], 2, &[], 0, 1).unwrap_err(),
+        SeriesError::InvalidVarShape {
+            entries: 19,
+            n_series: 2
+        }
+    );
+    // Empty matrix.
+    assert_eq!(
+        compute_var_fit(&[], 2, &[], 0, 1).unwrap_err(),
+        SeriesError::EmptyInput
+    );
+    // Non-finite entry.
+    let mut bad = endog.clone();
+    bad[3] = f64::NAN;
+    assert_eq!(
+        compute_var_fit(&bad, 2, &[], 0, 1).unwrap_err(),
+        SeriesError::NonFiniteValue { index: 3 }
+    );
+    // Exog shape must be rows x n_exog.
+    assert_eq!(
+        compute_var_fit(&endog, 2, &exog[..5], 1, 1).unwrap_err(),
+        SeriesError::InvalidExogShape {
+            entries: 5,
+            observations: 10,
+            n_exog: 1
+        }
+    );
+    // Order domain.
+    assert_eq!(
+        compute_var_fit(&endog, 2, &[], 0, 0).unwrap_err(),
+        SeriesError::InvalidVarOrder { order: 0 }
+    );
+    // One observation beyond the parameters is required:
+    // rows - order must exceed 1 + n_exog + k * order.
+    assert_eq!(
+        compute_var_fit(&endog[..8], 2, &[], 0, 3).unwrap_err(),
+        SeriesError::InsufficientObservations {
+            observations: 1,
+            parameters: 7
+        }
+    );
+    // Forecast horizon and future-exog domain.
+    assert_eq!(
+        compute_var_forecast(&endog, 2, &exog, 1, 1, 0, &[]).unwrap_err(),
+        SeriesError::InvalidHorizon { horizon: 0 }
+    );
+    assert_eq!(
+        compute_var_forecast(&endog, 2, &exog, 1, 1, 3, &future_exog[..2]).unwrap_err(),
+        SeriesError::InvalidFutureExogShape {
+            entries: 2,
+            horizon: 3,
+            n_exog: 1
+        }
+    );
+    // No exog means the future-exog matrix must be empty.
+    assert_eq!(
+        compute_var_forecast(&endog, 2, &[], 0, 1, 3, &future_exog).unwrap_err(),
+        SeriesError::InvalidFutureExogShape {
+            entries: 3,
+            horizon: 3,
+            n_exog: 0
+        }
+    );
+    // IRF periods domain.
+    assert_eq!(
+        compute_var_irf_fevd(&endog, 2, &exog, 1, 1, 0).unwrap_err(),
+        SeriesError::InvalidPeriods { periods: 0 }
+    );
+    // A huge periods count is rejected by the closed-form MA budget
+    // without looping over it (never a panic; the +1 horizon count is
+    // checked on 32-bit hosts too).
+    assert!(matches!(
+        compute_var_irf_fevd(&endog, 2, &[], 0, 1, u32::MAX).unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "var_irf_fevd_series",
+            ..
+        }
+    ));
+    // A huge maxlags is an observation-count error (or an arithmetic
+    // overflow on a 32-bit host), never a panic.
+    assert!(compute_var_select_order(&endog, 2, &[], 0, u32::MAX).is_err());
+}
+
+#[test]
+fn var_fit_rejects_a_singular_residual_covariance() {
+    // y_t = 1 + y_{t-1} fits exactly: zero residuals leave a singular
+    // covariance (statsmodels would report -inf criteria / NaNs).
+    let endog = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    assert_eq!(
+        compute_var_fit(&endog, 1, &[], 0, 1).unwrap_err(),
+        SeriesError::SingularResidualCovariance
+    );
+}
+
+#[test]
+fn var_fit_work_is_budgeted_before_the_qr() {
+    // 20 series x 300 rows x order 10: design entries fit the cap but
+    // n_series * rows * params^2 exceeds MAX_QR_WORK.
+    let rows = 300;
+    let n_series = 20;
+    let mut endog = Vec::with_capacity(rows * n_series);
+    for row in 0..rows {
+        for column in 0..n_series {
+            endog.push(((row * 7 + column * 13) % 97) as f64 / 10.0);
+        }
+    }
+    assert!(matches!(
+        compute_var_fit(&endog, n_series as u32, &[], 0, 10).unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "var_fit_series",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn var_forecast_work_is_budgeted_before_the_recursion() {
+    // 2 series, order 100, 200,000 steps: forecast points fit the cap
+    // but steps * k * (1 + order * k) exceeds MAX_VAR_VISITS.
+    let rows = 320;
+    let n_series = 2;
+    let mut endog = Vec::with_capacity(rows * n_series);
+    for row in 0..rows {
+        for column in 0..n_series {
+            endog.push(((row * 17 + column * 5) % 89) as f64 / 10.0);
+        }
+    }
+    assert!(matches!(
+        compute_var_forecast(&endog, n_series as u32, &[], 0, 100, 200_000, &[]).unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "var_forecast_series",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn var_error_messages_and_codes_are_stable() {
+    for (error, code, needle) in [
+        (
+            SeriesError::InvalidVarShape {
+                entries: 3,
+                n_series: 2,
+            },
+            "INVALID_VAR_SHAPE",
+            "invalid VAR matrix shape",
+        ),
+        (
+            SeriesError::InvalidVarOrder { order: 0 },
+            "INVALID_VAR_ORDER",
+            "invalid VAR order",
+        ),
+        (
+            SeriesError::SingularResidualCovariance,
+            "SINGULAR_RESIDUAL_COVARIANCE",
+            "singular residual covariance",
+        ),
+        (
+            SeriesError::InvalidPeriods { periods: 0 },
+            "INVALID_PERIODS",
+            "invalid periods",
+        ),
+    ] {
+        assert_eq!(error.code(), code);
+        let message = error.to_string();
+        assert!(message.contains(needle), "{message}");
+    }
 }

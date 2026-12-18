@@ -38,6 +38,7 @@ use crate::resampling::*;
 use crate::rolling::*;
 use crate::stats::*;
 use crate::validation::*;
+use crate::var::*;
 
 const NATIVE_TOLERANCE: f64 = 1e-8;
 const WASM_TOLERANCE: f64 = 1e-6;
@@ -401,6 +402,18 @@ fn optional_f64_array(case: &Value, key: &str, context: &str) -> Vec<f64> {
         None => Vec::new(),
         Some(_) => required_f64_array(case, key, context),
     }
+}
+
+/// `(endog, n_series, exog, n_exog)` of a VAR case: the multi-column
+/// matrix is embedded in the case (the fixture axis is unrelated) and
+/// the exogenous columns default to none.
+fn case_var_inputs(case: &Value, context: &str) -> (Vec<f64>, u32, Vec<f64>, u32) {
+    (
+        required_f64_array(case, "endog_values", context),
+        required_u32(case, "n_series", context),
+        optional_f64_array(case, "exog_values", context),
+        optional_u32(case, "n_exog", 0, context),
+    )
 }
 
 /// Assert a flat §10.13 forecast layout against a golden case:
@@ -1067,6 +1080,19 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
                 required_u32(case, "n_features", context),
                 required_str(case, "method", context),
             )
+            .unwrap_err()
+            .to_string()
+        }
+        Some("var_fit") => {
+            let (endog, n_series, exog, n_exog) = case_var_inputs(case, context);
+            compute_var_fit(
+                &endog,
+                n_series,
+                &exog,
+                n_exog,
+                required_u32(case, "order", context),
+            )
+            .map(|_| ())
             .unwrap_err()
             .to_string()
         }
@@ -2937,6 +2963,94 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 &context,
             );
         }
+        Some("var_fit") => {
+            let (endog, n_series, exog, n_exog) = case_var_inputs(case, &context);
+            let fit = compute_var_fit(
+                &endog,
+                n_series,
+                &exog,
+                n_exog,
+                required_u32(case, "order", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: VAR fit failed: {error}"));
+            let mut flat = fit.params;
+            flat.extend(fit.residuals);
+            flat.extend(fit.sigma_u);
+            flat.extend([fit.aic, fit.bic, fit.hqic, fit.fpe]);
+            assert_close_slice(
+                &flat,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("var_select_order") => {
+            let (endog, n_series, exog, n_exog) = case_var_inputs(case, &context);
+            let selection = compute_var_select_order(
+                &endog,
+                n_series,
+                &exog,
+                n_exog,
+                required_u32(case, "maxlags", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: VAR order selection failed: {error}"));
+            let mut flat = Vec::new();
+            for row in &selection.criteria {
+                flat.extend_from_slice(row);
+            }
+            for selected in selection.selected {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "a selected lag order is at most maxlags (u32), exactly representable in f64"
+                )]
+                flat.push(selected as f64);
+            }
+            let expected = required_f64_array(case, "expected", &context);
+            assert_close_slice(&flat, &expected, tolerance, &context);
+            // Selected orders are integers and must match exactly.
+            for (actual, want) in flat.iter().zip(expected.iter()).skip(flat.len() - 4) {
+                assert_eq!(actual, want, "{context}: selected order");
+            }
+        }
+        Some("var_forecast") => {
+            let (endog, n_series, exog, n_exog) = case_var_inputs(case, &context);
+            let actual = compute_var_forecast(
+                &endog,
+                n_series,
+                &exog,
+                n_exog,
+                required_u32(case, "order", &context),
+                required_u32(case, "steps", &context),
+                &optional_f64_array(case, "exog_future", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: VAR forecast failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("var_irf_fevd") => {
+            let (endog, n_series, exog, n_exog) = case_var_inputs(case, &context);
+            let irfs = compute_var_irf_fevd(
+                &endog,
+                n_series,
+                &exog,
+                n_exog,
+                required_u32(case, "order", &context),
+                required_u32(case, "periods", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: VAR IRF/FEVD failed: {error}"));
+            let mut flat = irfs.irfs;
+            flat.extend(irfs.fevd);
+            assert_close_slice(
+                &flat,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
         other => panic!("{context}: unsupported operation {other:?}"),
     }
 }
@@ -3101,6 +3215,10 @@ fn export_for_operation(operation: &str) -> &'static str {
         "forecast_ar" => "ar_forecast_series",
         "forecast_theta" => "theta_forecast_series",
         "forecast_backtest" => "forecast_backtest_series",
+        "var_fit" => "var_fit_series",
+        "var_select_order" => "var_select_order_series",
+        "var_forecast" => "var_forecast_series",
+        "var_irf_fevd" => "var_irf_fevd_series",
         "forecast_ets" => "ets_forecast_series",
         "forecast_seasonal_naive_options" => "seasonal_naive_forecast_options_series",
         "forecast_ses_options" => "simple_exponential_smoothing_forecast_options_series",

@@ -472,7 +472,12 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `max_lag` and the explicitly recorded bivariate columns
   `y_values`/`x_values`; expected flat lag-major
   `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f,
-  params_f_p]` per lag), `lag_features`
+  params_f_p]` per lag), `var_fit` / `var_select_order` /
+  `var_forecast` / `var_irf_fevd` (with the case's embedded flat
+  row-major `endog_values` matrix, `n_series`, optional
+  `exog_values`/`n_exog`, and `order`/`maxlags`/`steps`/`periods`/
+  `exog_future` as applicable; expected flat layouts identical to the
+  four §10.15 exports), `lag_features`
   (with `max_lag`; expected flat
   past-only matrix), `rolling_features` (with `window_ms`; expected
   flat `n × 7` rows), `differenced` (with `lag`), `dominant_fft`
@@ -614,7 +619,9 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   passed explicitly, and statsmodels
   `grangercausalitytests` (column pair `[y, x]`, `addconst=True`)
   for the bivariate Granger cases pairing the AirPassengers and CO2
-  fixtures.
+  fixtures, and statsmodels `VAR(endog, exog)` `fit`/`select_order`
+  (`p >= 1` slice) / `forecast` / `irf`/`fevd` for the §10.15 VAR
+  cases on the synthetic fixture's embedded seeded matrix.
 - Generator (features): explicit NumPy loops for the past-only lag
   matrix, rolling feature rows (direct centred slope/autocorrelation
   formulas) and lagged differences; `numpy.fft.rfft` raw power for
