@@ -755,6 +755,19 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
             .unwrap_err()
             .to_string()
         }
+        Some("forecast_backtest") => compute_forecast_backtest(
+            timestamps,
+            values,
+            required_str(case, "model", context),
+            required_u32(case, "horizon", context),
+            required_str(case, "mode", context),
+            required_u32(case, "initial_train", context),
+            required_u32(case, "step", context),
+            optional_u32(case, "period", 0, context),
+            optional_u32(case, "order", 1, context),
+        )
+        .unwrap_err()
+        .to_string(),
         Some("forecast_ets") => {
             let train_n = train_length(case, context);
             compute_ets_forecast(
@@ -1062,6 +1075,129 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
     assert!(
         message.contains(expected_error),
         "{context}: error {message:?} does not contain {expected_error:?}"
+    );
+}
+
+/// Assert a rolling-origin backtest's flat output against a golden
+/// case: per-fold `[origin, one-step forecast/error, h-step
+/// forecast/error]` blocks (origins exact, values under the case's
+/// forecast relative tolerance or the global one) followed by the
+/// pooled `[mae, rmse, mape]` aggregates (metric tolerance rule).
+fn assert_backtest_result(output: &[f64], case: &Value, tolerance: f64, context: &str) {
+    let expected = case
+        .get("expected")
+        .unwrap_or_else(|| panic!("{context}: missing expected backtest"));
+    let origins = required_i64_array(expected, "origins", context);
+    let folds = origins.len();
+    assert_eq!(
+        output.len(),
+        folds * BACKTEST_FOLD_STRIDE + BACKTEST_AGGREGATE_COUNT,
+        "{context}: flat layout length"
+    );
+    let forecast_tol = case
+        .get("forecast_relative_tolerance")
+        .and_then(Value::as_f64);
+    let metric_tol = case
+        .get("metric_relative_tolerance")
+        .and_then(Value::as_f64);
+    let compare =
+        |actual: f64, expected_value: f64, relative: Option<f64>, label: &str| match relative {
+            Some(relative) => assert_close_rel(actual, expected_value, relative, label),
+            None => assert_close(actual, expected_value, tolerance, label),
+        };
+    // Errors are `actual - forecast`, so their own magnitude can be tiny
+    // even when the forecast is large; a relative error tolerance is
+    // therefore applied on the forecast's scale, not on the error's.
+    let compare_error =
+        |actual: f64, expected_value: f64, scale: f64, relative: Option<f64>, label: &str| {
+            match relative {
+                Some(relative) => {
+                    parity_record(actual, expected_value);
+                    let allowed = relative * scale.abs() + 1e-12;
+                    assert!(
+                        (actual - expected_value).abs() <= allowed,
+                        "{label}: actual {actual} differs from Python expected \
+                         {expected_value} by more than {relative} of {scale}"
+                    );
+                }
+                None => assert_close(actual, expected_value, tolerance, label),
+            }
+        };
+    for (forecast_key, error_key, forecast_offset, error_offset) in [
+        ("one_step_forecasts", "one_step_errors", 1_usize, 2_usize),
+        ("h_step_forecasts", "h_step_errors", 3, 4),
+    ] {
+        let expected_forecasts = required_f64_array(expected, forecast_key, context);
+        let expected_errors = required_f64_array(expected, error_key, context);
+        assert_eq!(
+            expected_forecasts.len(),
+            folds,
+            "{context}: {forecast_key} length"
+        );
+        assert_eq!(
+            expected_errors.len(),
+            folds,
+            "{context}: {error_key} length"
+        );
+        for (fold, (expected_forecast, expected_error)) in
+            expected_forecasts.iter().zip(&expected_errors).enumerate()
+        {
+            let base = fold * BACKTEST_FOLD_STRIDE;
+            compare(
+                output[base + forecast_offset],
+                *expected_forecast,
+                forecast_tol,
+                &format!("{context} {forecast_key}[{fold}]"),
+            );
+            compare_error(
+                output[base + error_offset],
+                *expected_error,
+                *expected_forecast,
+                forecast_tol,
+                &format!("{context} {error_key}[{fold}]"),
+            );
+        }
+    }
+    for (fold, origin) in origins.iter().enumerate() {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "origin indices in the fixture are far below 2^53"
+        )]
+        let expected_origin = *origin as f64;
+        assert_eq!(
+            output[fold * BACKTEST_FOLD_STRIDE],
+            expected_origin,
+            "{context}: fold {fold} origin"
+        );
+    }
+    let aggregates = &output[folds * BACKTEST_FOLD_STRIDE..];
+    let actual_scale = required_f64_from(expected, "actual_scale", context);
+    for (index, key) in ["mae", "rmse"].iter().enumerate() {
+        let expected_value = required_f64_from(expected, key, context);
+        match metric_tol {
+            Some(relative) => {
+                parity_record(aggregates[index], expected_value);
+                let allowed = relative * actual_scale.abs() + 1e-12;
+                assert!(
+                    (aggregates[index] - expected_value).abs() <= allowed,
+                    "{context} {key}: actual {} differs from Python expected \
+                     {expected_value} by more than {relative} of {actual_scale}",
+                    aggregates[index]
+                );
+            }
+            None => assert_close(
+                aggregates[index],
+                expected_value,
+                tolerance,
+                &format!("{context} {key}"),
+            ),
+        }
+    }
+    compare(
+        aggregates[2],
+        required_f64_from(expected, "mape", context),
+        metric_tol,
+        &format!("{context} mape"),
     );
 }
 
@@ -2226,6 +2362,68 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
             .unwrap_or_else(|error| panic!("{context}: theta failed: {error}"));
             assert_forecast_result(&result, case, tolerance, &context);
         }
+        Some("forecast_backtest") => {
+            let model = required_str(case, "model", &context);
+            let mode = required_str(case, "mode", &context);
+            let horizon = required_u32(case, "horizon", &context);
+            let initial_train = required_u32(case, "initial_train", &context);
+            let step = required_u32(case, "step", &context);
+            let period = optional_u32(case, "period", 0, &context);
+            let order = optional_u32(case, "order", 1, &context);
+            let output = compute_forecast_backtest(
+                timestamps,
+                values,
+                model,
+                horizon,
+                mode,
+                initial_train,
+                step,
+                period,
+                order,
+            )
+            .unwrap_or_else(|error| panic!("{context}: backtest failed: {error}"));
+            assert_backtest_result(&output, case, tolerance, &context);
+            // No fold may read post-origin data: perturbing every
+            // sample at/after a fold's origin leaves that fold's
+            // forecasts bit-identical (a leaked tail would change them).
+            let origins = required_i64_array(
+                case.get("expected")
+                    .unwrap_or_else(|| panic!("{context}: missing expected")),
+                "origins",
+                &context,
+            );
+            for (fold, &origin) in origins.iter().enumerate() {
+                let origin = usize::try_from(origin)
+                    .unwrap_or_else(|_| panic!("{context}: origin does not fit usize"));
+                let mut perturbed = values.clone();
+                for value in &mut perturbed[origin..] {
+                    *value += 1_000.0;
+                }
+                let perturbed_output = compute_forecast_backtest(
+                    timestamps,
+                    &perturbed,
+                    model,
+                    horizon,
+                    mode,
+                    initial_train,
+                    step,
+                    period,
+                    order,
+                )
+                .unwrap_or_else(|error| panic!("{context}: perturbed backtest failed: {error}"));
+                let base = fold * BACKTEST_FOLD_STRIDE;
+                assert_eq!(
+                    output[base + 1],
+                    perturbed_output[base + 1],
+                    "{context}: fold {fold} one-step forecast leaked post-origin data"
+                );
+                assert_eq!(
+                    output[base + 3],
+                    perturbed_output[base + 3],
+                    "{context}: fold {fold} h-step forecast leaked post-origin data"
+                );
+            }
+        }
         Some("forecast_ets") => {
             let train_n = train_length(case, &context);
             let result = compute_ets_forecast(
@@ -2875,6 +3073,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "forecast_holt_winters" => "holt_winters_forecast_series",
         "forecast_ar" => "ar_forecast_series",
         "forecast_theta" => "theta_forecast_series",
+        "forecast_backtest" => "forecast_backtest_series",
         "forecast_ets" => "ets_forecast_series",
         "forecast_seasonal_naive_options" => "seasonal_naive_forecast_options_series",
         "forecast_ses_options" => "simple_exponential_smoothing_forecast_options_series",

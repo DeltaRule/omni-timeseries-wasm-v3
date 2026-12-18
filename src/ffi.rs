@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 72 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 73 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -24,8 +24,8 @@ use crate::features::{
     compute_welch_psd,
 };
 use crate::forecast::{
-    compute_ar_forecast, compute_ar_forecast_options, compute_holt_forecast,
-    compute_holt_forecast_options, compute_holt_winters_forecast,
+    compute_ar_forecast, compute_ar_forecast_options, compute_forecast_backtest,
+    compute_holt_forecast, compute_holt_forecast_options, compute_holt_winters_forecast,
     compute_holt_winters_forecast_options, compute_seasonal_naive_forecast,
     compute_seasonal_naive_forecast_options, compute_simple_exponential_smoothing_forecast,
     compute_simple_exponential_smoothing_forecast_options, compute_theta_forecast,
@@ -1904,6 +1904,76 @@ pub fn theta_forecast_series(
     let result = compute_theta_forecast(timestamps_ms, values, period, horizon, deseasonalize)
         .map_err(to_js_value)?;
     Ok(result.into_flat())
+}
+
+/// Rolling-origin forecast backtest (§10.14): refits `model` at every
+/// origin of a deterministic fold grid and scores the held-out one-step
+/// and `horizon`-step targets.
+///
+/// JS inputs: series as above, `model: string` (`"seasonal_naive"`,
+/// `"ses"`, `"holt"`, `"holt_winters_additive"`,
+/// `"holt_winters_multiplicative"`, `"ar"` or `"theta"`; trimmed,
+/// case-sensitive), `horizon: number` (test-block length, at least 1),
+/// `mode: string` (`"expanding"`: train `[0, origin)`, or `"sliding"`:
+/// train `[origin - initial_train, origin)`), `initial_train: number`
+/// (first origin and sliding window length), `step: number` (origin
+/// spacing, at least 1), `period: number` (observations per cycle for
+/// the seasonal models and Theta) and `order: number` (AR order).
+///
+/// Fold grid: origins are `initial_train + k*step` while the origin is
+/// inside the series, and every origin must have a complete test block
+/// `[origin, origin + horizon)`; a too-short series or an empty/partial
+/// final fold is `INSUFFICIENT_SAMPLES`. When `step == horizon` and
+/// `(n - initial_train) % horizon == 0` this is exactly
+/// `sklearn.model_selection.TimeSeriesSplit` (with
+/// `max_train_size = initial_train` for sliding mode).
+///
+/// Returns the flat array `[fold blocks..., mae, rmse, mape]`, one
+/// fold block per origin: `[origin, one_step_forecast, one_step_error,
+/// h_step_forecast, h_step_error]`; errors are `actual - forecast` and
+/// the aggregates are over the pooled one-step and h-step pairs (MAPE
+/// in percent, a zero actual is `ZERO_ACTUAL_VALUE`). Each fold trains
+/// only on samples strictly before its origin (no leakage). Python
+/// reference: each model's §10.3 statsmodels/OLS reference refit per
+/// training slice.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, a zero or over-cap horizon, an unknown model/mode, a
+/// zero `initial_train` or `step`, a too-short series or empty/partial
+/// final fold (`INSUFFICIENT_SAMPLES`), a model parameter/sample domain
+/// error (period, order, positivity), over-budget work
+/// (`TOO_MUCH_WORK`), a zero actual in the scored window
+/// (`ZERO_ACTUAL_VALUE`), or a non-finite result. It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "wasm-bindgen boundary signature: each of the nine flat JS inputs is documented in the export contract (README Exported API table); grouping them would change the generated .d.ts"
+)]
+#[wasm_bindgen]
+pub fn forecast_backtest_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    model: &str,
+    horizon: u32,
+    mode: &str,
+    initial_train: u32,
+    step: u32,
+    period: u32,
+    order: u32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_forecast_backtest(
+        timestamps_ms,
+        values,
+        model,
+        horizon,
+        mode,
+        initial_train,
+        step,
+        period,
+        order,
+    )
+    .map_err(to_js_value)
 }
 
 /// ETS model selection with prediction intervals (§10.13): fits the

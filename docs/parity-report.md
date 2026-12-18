@@ -81,6 +81,7 @@ masking any material drift; case/comparison counts are exact.
 | `forecast_ar_exog` | `ar_exog_forecast_series` | 2 | 0 | 54 | 3.365130e-11 | 1.064898e-13 |
 | `forecast_ar_options` | `ar_forecast_options_series` | 6 | 2 | 162 | 1.080025e-11 | 3.003057e-14 |
 | `forecast_arima` | `arima_forecast_series` | 7 | 2 | 285 | 2.003036e1 | 7.656916e-2 |
+| `forecast_backtest` | `forecast_backtest_series` | 12 | 2 | 132 | 1.562540e-4 | 8.499097e-6 |
 | `forecast_ets` | `ets_forecast_series` | 12 | 1 | 492 | 4.514661e0 | 9.883875e-2 |
 | `forecast_holt` | `holt_forecast_series` | 2 | 0 | 54 | 7.799281e-7 | 1.199856e-8 |
 | `forecast_holt_options` | `holt_forecast_options_series` | 3 | 2 | 81 | 4.975375e-7 | 1.183287e-8 |

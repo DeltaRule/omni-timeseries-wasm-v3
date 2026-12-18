@@ -122,7 +122,11 @@
 //!   is the ETS-selection export using the state-space core's bounded
 //!   multi-start optimiser: it fits the documented error/trend/seasonal
 //!   grid, selects by AIC/AICc/BIC and returns
-//!   `[forecasts, lower, upper, selected_code, aic, bic]`.
+//!   `[forecasts, lower, upper, selected_code, aic, bic]`. The §10.14
+//!   rolling-origin `forecast_backtest_series` refits one of these
+//!   forecast cores at expanding/sliding origins and returns per-fold
+//!   one-step/h-step forecasts and errors plus pooled MAE/RMSE/MAPE;
+//!   each fold trains strictly before its origin.
 //! * Super-linear exports carry deterministic work budgets checked
 //!   before the heavy computation (`TooMuchWork`): dominant FFT input
 //!   capped at `MAX_FFT_POINTS` samples (Bluestein `O(n log n)`
@@ -146,7 +150,9 @@
 //!   smoother fits at `MAX_FORECAST_FIT_SAMPLE_VISITS` worst-case
 //!   objective visits (streaming SSE, no per-evaluation fitted
 //!   allocation), the ETS selection at `MAX_ETS_FIT_VISITS`
-//!   smoothing visits, and the general Kalman core at
+//!   smoothing visits, the rolling-origin backtest at
+//!   `MAX_BACKTEST_VISITS` summed fold visits, and the general Kalman
+//!   core at
 //!   `MAX_STATESPACE_VISITS` dense covariance work plus
 //!   `MAX_STATESPACE_STATE_ENTRIES` stored state entries. Measured scale
 //!   timings live in
@@ -391,14 +397,15 @@ pub use ffi::{
     crate_version, deduplicate_series, descriptive_stats_series, differenced_series,
     dominant_fft_series, dominant_windowed_fft_series, downsample_series,
     epoch_ms_to_iso_timestamp, ets_forecast_series, ewma_series, ewma_std_series,
-    feature_selection_series, granger_causality_series, has_regular_grid_series,
-    holt_forecast_options_series, holt_forecast_series, holt_winters_forecast_options_series,
-    holt_winters_forecast_series, impute_series, infer_frequency_series, interpolate_series,
-    iso_timestamp_to_epoch_ms, kpss_test_series, lag_features_series, lag_lead_features_series,
-    largest_gap_ms, merge_series, multi_series_feature_selection_series, one_hot_encode_series,
-    partial_autocorrelation_series, phillips_perron_series, placeholder_count_in_window,
-    placeholder_mean, placeholder_summary, resample_onto_inferred_grid_series,
-    residual_diagnostics_series, rolling_features_selected_series, rolling_features_series,
+    feature_selection_series, forecast_backtest_series, granger_causality_series,
+    has_regular_grid_series, holt_forecast_options_series, holt_forecast_series,
+    holt_winters_forecast_options_series, holt_winters_forecast_series, impute_series,
+    infer_frequency_series, interpolate_series, iso_timestamp_to_epoch_ms, kpss_test_series,
+    lag_features_series, lag_lead_features_series, largest_gap_ms, merge_series,
+    multi_series_feature_selection_series, one_hot_encode_series, partial_autocorrelation_series,
+    phillips_perron_series, placeholder_count_in_window, placeholder_mean, placeholder_summary,
+    resample_onto_inferred_grid_series, residual_diagnostics_series,
+    rolling_features_selected_series, rolling_features_series,
     rolling_features_window_selected_series, rolling_features_window_series, rolling_mean_series,
     rolling_mean_window_series, rolling_std_series, rolling_std_window_series, scale_matrix_series,
     seasonal_decompose_series, seasonal_naive_forecast_options_series,

@@ -63,6 +63,7 @@ EXPECTED_EXPORTS = {
     "multi_series_feature_selection_series",
     "calendar_sine_series",
     "seasonal_naive_forecast_series",
+    "forecast_backtest_series",
     "simple_exponential_smoothing_forecast_series",
     "holt_forecast_series",
     "holt_winters_forecast_series",
@@ -500,10 +501,12 @@ def test_parity_report_matches_fixtures_and_markdown():
             # the 15% allowance.
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 0.15, f"{operation}: per-case bound"
-        elif operation == "forecast_theta":
+        elif operation in ("forecast_theta", "forecast_backtest"):
             # Per-case tolerances (1e-4 deseasonalised, 1e-3 at the
             # SES alpha = 1 boundary); the recorded maximum covers
-            # both cases, so 1e-3 is the bound.
+            # both cases, so 1e-3 is the bound. The backtest pools
+            # AR (1e-6), seasonal-naive (global) and Theta folds, so
+            # its maximum is the Theta one.
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 1e-3, f"{operation}: per-case bound"
         elif operation not in FORECAST_OPERATIONS:

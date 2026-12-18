@@ -1526,6 +1526,42 @@ fn theta_forecast_export_end_to_end_in_wasm() {
 }
 
 #[wasm_bindgen_test]
+fn forecast_backtest_export_end_to_end_in_wasm() {
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..24)
+        .map(|t| 20.0 + (t % 4) as f64 + 0.25 * t as f64)
+        .collect();
+    let flat = forecast_backtest_series(&timestamps, &values, "ar", 2, "expanding", 16, 4, 0, 1)
+        .unwrap_or_else(|err| panic!("backtest failed: {err:?}"));
+    // Two origins (16, 20), each a five-entry block, plus aggregates.
+    assert_eq!(flat.len(), 2 * 5 + 3);
+    assert!(flat.iter().all(|value| value.is_finite()));
+    assert_eq!([flat[0], flat[5]], [16.0, 20.0]);
+    let sliding = forecast_backtest_series(&timestamps, &values, "holt", 2, "sliding", 12, 6, 0, 1)
+        .unwrap_or_else(|err| panic!("sliding backtest failed: {err:?}"));
+    assert_eq!((sliding.len() - 3) % 5, 0);
+    let too_short =
+        forecast_backtest_series(&timestamps, &values, "ar", 2, "expanding", 30, 4, 0, 1)
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        too_short.starts_with("[INSUFFICIENT_SAMPLES] "),
+        "{too_short}"
+    );
+    let model = forecast_backtest_series(&timestamps, &values, "nope", 2, "expanding", 16, 4, 0, 1)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(model.starts_with("[UNKNOWN_OPTION] "), "{model}");
+    let mode = forecast_backtest_series(&timestamps, &values, "ar", 2, "grow", 16, 4, 0, 1)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(mode.starts_with("[UNKNOWN_OPTION] "), "{mode}");
+}
+
+#[wasm_bindgen_test]
 fn ets_forecast_export_end_to_end_in_wasm() {
     let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (0..24)

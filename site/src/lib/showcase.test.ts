@@ -14,7 +14,7 @@ import {
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
-// The full export surface of src/ffi.rs (72 functions). The pre-commit
+// The full export surface of src/ffi.rs (73 functions). The pre-commit
 // site-wasm-coverage hook re-derives this set from the Rust source; this
 // list pins it from the site side.
 const EXPECTED_EXPORTS = [
@@ -50,6 +50,7 @@ const EXPECTED_EXPORTS = [
   "holt_winters_forecast_series",
   "ar_forecast_series",
   "theta_forecast_series",
+  "forecast_backtest_series",
   "ets_forecast_series",
   "seasonal_naive_forecast_options_series",
   "simple_exponential_smoothing_forecast_options_series",
@@ -215,6 +216,17 @@ function permissiveStub(n: number): TimeSeriesWasm {
     ar_forecast_series: (_t: unknown, _v: unknown, _o: number, h: number) => forecast(h),
     theta_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number, _d: boolean) =>
       forecast(h),
+    forecast_backtest_series: (
+      _t: unknown,
+      _v: unknown,
+      _m: string,
+      h: number,
+      _mode: string,
+      _initial: number,
+      _step: number,
+      _p: number,
+      _o: number,
+    ) => Float64Array.from([0, 1, 0.5, h, 0.5, 0.1, 0.2, 1.0]),
     ets_forecast_series: (
       _t: unknown,
       _v: unknown,
@@ -296,14 +308,14 @@ describe("showcase registry", () => {
     expect(SHOWCASE.map((entry) => entry.name).sort()).toEqual(
       [...EXPECTED_EXPORTS].sort(),
     );
-    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(72);
+    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(73);
   });
 
   it("runs every entry successfully against a permissive stub", () => {
     const clean = sampleClean();
     const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
     const results = runShowcase(ctx);
-    expect(results).toHaveLength(72);
+    expect(results).toHaveLength(73);
     for (const result of results) {
       expect(result.status, result.name).toBe("ok");
       expect(result.summary.length, result.name).toBeGreaterThan(0);
@@ -1089,7 +1101,7 @@ describe("showcase inputs and timing", () => {
     runShowcase(ctx, {}, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([1, 1]);
     // Only differenced_series' input changed: it re-runs, the rest reuse
-    // their previous results instead of executing all 72 again.
+    // their previous results instead of executing all 73 again.
     runShowcase(ctx, { differenced_series: { lag: 2 } }, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([2, 1]);
   });

@@ -54,6 +54,7 @@ from sklearn.feature_selection import (
     f_regression,
     mutual_info_regression,
 )
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
 from statsmodels.stats.diagnostic import acorr_ljungbox
 from statsmodels.tools.sm_exceptions import (
@@ -734,7 +735,11 @@ def test_air_and_co2_fixtures_cover_every_forecast_model():
         cases = [
             case
             for case in fixture["cases"]
-            if case["operation"].startswith("forecast_") and "expected" in case
+            if case["operation"].startswith("forecast_")
+            # The backtest carries its own fold grid instead of the
+            # single strict train/test split asserted below.
+            and case["operation"] != "forecast_backtest"
+            and "expected" in case
         ]
         operations = {case["operation"] for case in cases}
         assert FORECAST_OPERATIONS <= operations, (
@@ -2108,6 +2113,153 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close(float(lb.iloc[0, 0]), expected["lb_stat"], context)
         assert_close(float(lb.iloc[0, 1]), expected["lb_pvalue"], context)
         assert case["max_lag"] - case["model_df"] == expected["df"], context
+    elif operation == "forecast_backtest":
+        # Rolling-origin backtest: origins from TimeSeriesSplit in the
+        # documented equivalent configuration, each fold refit on its
+        # own training slice only, scored against the held-out targets.
+        horizon = int(case["horizon"])
+        initial_train = int(case["initial_train"])
+        step = int(case["step"])
+        mode = case["mode"]
+        model = case["model"]
+        period = int(case["period"])
+        order = int(case["order"])
+        expected = case["expected"]
+        forecast_tol = float(
+            case.get("forecast_relative_tolerance", RECOMPUTE_TOLERANCE)
+        )
+        metric_tol = float(case.get("metric_relative_tolerance", RECOMPUTE_TOLERANCE))
+        assert step == horizon, context
+        n_splits = (len(values) - initial_train) // horizon
+        splitter = TimeSeriesSplit(
+            n_splits=n_splits,
+            test_size=horizon,
+            max_train_size=initial_train if mode == "sliding" else None,
+        )
+        origins = []
+        one_step_forecasts = []
+        h_step_forecasts = []
+        for train_index, test_index in splitter.split(values):
+            origin = int(test_index[0])
+            assert int(train_index[-1]) + 1 == origin, context
+            assert max(train_index) < origin, context  # no leakage
+            origins.append(origin)
+            train = values[train_index]
+            if model == "seasonal_naive":
+                forecasts = [
+                    float(train[-period + (h % period)]) for h in range(horizon)
+                ]
+            elif model == "ar":
+                autoreg = AutoReg(train, lags=order, trend="c").fit()
+                forecasts = [
+                    float(v) for v in np.asarray(autoreg.forecast(horizon), dtype=float)
+                ]
+            elif model == "theta":
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        category=ConvergenceWarning,
+                        message="Optimization failed to converge.*",
+                    )
+                    theta_results = ThetaModel(
+                        train, period=period, deseasonalize=True, use_test=False
+                    ).fit()
+                forecasts = [
+                    float(v)
+                    for v in np.asarray(theta_results.forecast(horizon), dtype=float)
+                ]
+            elif model in ("ses", "holt", "holt_winters_additive"):
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        category=ConvergenceWarning,
+                        message="Optimization failed to converge.*",
+                    )
+                    smoother_fit = ExponentialSmoothing(
+                        train,
+                        trend=None if model == "ses" else "add",
+                        seasonal="add" if model == "holt_winters_additive" else None,
+                        seasonal_periods=(
+                            period if model == "holt_winters_additive" else None
+                        ),
+                        initialization_method="heuristic",
+                    ).fit(optimized=True)
+                forecasts = [
+                    float(v)
+                    for v in np.asarray(smoother_fit.forecast(horizon), dtype=float)
+                ]
+            else:  # pragma: no cover
+                raise AssertionError(f"unknown backtest model {model}")
+            one_step_forecasts.append(forecasts[0])
+            h_step_forecasts.append(forecasts[-1])
+        assert origins == expected["origins"], context
+        assert_close_list_tol(
+            one_step_forecasts,
+            expected["one_step_forecasts"],
+            f"{context} one-step forecasts",
+            forecast_tol,
+        )
+        assert_close_list_tol(
+            h_step_forecasts,
+            expected["h_step_forecasts"],
+            f"{context} h-step forecasts",
+            forecast_tol,
+        )
+        one_step_errors = [
+            float(values[origin]) - forecast
+            for origin, forecast in zip(origins, one_step_forecasts, strict=True)
+        ]
+        h_step_errors = [
+            float(values[origin + horizon - 1]) - forecast
+            for origin, forecast in zip(origins, h_step_forecasts, strict=True)
+        ]
+        # Errors are differences of actual and forecast: judge their
+        # agreement on the forecast's scale, not the error's own.
+        for label, got_errors, want_errors, scale_forecasts in [
+            (
+                "one-step errors",
+                one_step_errors,
+                expected["one_step_errors"],
+                one_step_forecasts,
+            ),
+            (
+                "h-step errors",
+                h_step_errors,
+                expected["h_step_errors"],
+                h_step_forecasts,
+            ),
+        ]:
+            for index, (got, want, scale) in enumerate(
+                zip(got_errors, want_errors, scale_forecasts, strict=True)
+            ):
+                allowed = forecast_tol * abs(scale) + 1e-12
+                assert abs(got - want) <= allowed, (
+                    f"{context} {label}[{index}]: {got!r} differs from "
+                    f"fixture {want!r} by more than {forecast_tol} of {scale}"
+                )
+        actuals = []
+        for origin in origins:
+            actuals.extend(
+                [float(values[origin]), float(values[origin + horizon - 1])]
+            )
+        pooled_errors = []
+        for one_error, h_error in zip(one_step_errors, h_step_errors, strict=True):
+            pooled_errors.extend([one_error, h_error])
+        errors = np.asarray(pooled_errors, dtype=float)
+        actual_scale = float(np.mean(np.abs(np.asarray(actuals, dtype=float))))
+        mae = float(np.mean(np.abs(errors)))
+        rmse = float(np.sqrt(np.mean(errors * errors)))
+        mape = float(100.0 * np.mean(np.abs(errors / np.asarray(actuals))))
+        metric_abs = metric_tol * actual_scale + 1e-12
+        assert abs(mae - expected["mae"]) <= metric_abs, (
+            f"{context} mae: {mae!r} differs from fixture {expected['mae']!r}"
+        )
+        assert abs(rmse - expected["rmse"]) <= metric_abs, (
+            f"{context} rmse: {rmse!r} differs from fixture {expected['rmse']!r}"
+        )
+        assert abs(mape - expected["mape"]) <= metric_tol * abs(expected["mape"]) + 1e-12, (
+            f"{context} mape: {mape!r} differs from fixture {expected['mape']!r}"
+        )
     elif operation.startswith("forecast_"):
         # Strict temporal split: every fit below sees the training
         # slice only; the held-out slice is used solely to recompute
@@ -3104,6 +3256,11 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
             assert case["deseasonalize"] and (
                 case["period"] < 2 or 2 * case["period"] > case["train_n"]
             ), f"{context}: theta period is within domain"
+    elif case["operation"] == "forecast_backtest":
+        # Too short for even the first fold's full test block.
+        assert case["initial_train"] + case["horizon"] > len(timestamps), (
+            f"{context}: fold grid fits the series"
+        )
     elif case["operation"] == "forecast_ets":
         # Fewer than ten observations (the ETS minimum) or a seasonal
         # period without two complete cycles.

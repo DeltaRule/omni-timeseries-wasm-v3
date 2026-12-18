@@ -606,7 +606,7 @@ export default function App() {
     useState<ShowcaseParamOverrides>({});
   // One reuse cache per loaded series (WeakMap: a replaced dataset's
   // cache is collectable): editing one function's inputs re-runs only
-  // that function, not all 72 on every keystroke.
+  // that function, not all 73 on every keystroke.
   const showcaseRunCacheRef = useRef<WeakMap<object, ShowcaseRunCache> | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);

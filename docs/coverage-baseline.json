@@ -3102,7 +3102,7 @@
       ]
     },
     "src/ffi.rs": {
-      "non_test_cutoff_line": 2977,
+      "non_test_cutoff_line": 3047,
       "non_test_lines": {
         "total": 969,
         "covered": 934,
@@ -3625,7 +3625,7 @@
       ]
     },
     "src/forecast.rs": {
-      "non_test_cutoff_line": 3249,
+      "non_test_cutoff_line": 3706,
       "non_test_lines": {
         "total": 2116,
         "covered": 2074,
@@ -4999,7 +4999,7 @@
       ]
     },
     "src/lib.rs": {
-      "non_test_cutoff_line": 411,
+      "non_test_cutoff_line": 418,
       "non_test_lines": {
         "total": 0,
         "covered": 0,
@@ -5028,7 +5028,7 @@
       "uncovered_regions_non_test": []
     },
     "src/limits.rs": {
-      "non_test_cutoff_line": 241,
+      "non_test_cutoff_line": 252,
       "non_test_lines": {
         "total": 0,
         "covered": 0,
