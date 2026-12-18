@@ -3808,28 +3808,46 @@ fn optimised_smoothers_reject_fit_work_over_budget() {
 
 #[test]
 fn backtest_rejects_fold_work_over_budget() {
-    // 990 expanding SES folds: sum over origins 10..=999 of
-    // 3 * 500 * origin = 749,917,500 visits, over MAX_BACKTEST_VISITS.
-    // The budget is checked after fold construction and before the
-    // first refit, so this errors without fitting anything.
+    // Expanding SES folds: the charged work is the sum over origins of
+    // (3 * 500 * origin + horizon) visits - the fit plus one visit per
+    // generated horizon forecast step - which is over MAX_BACKTEST_VISITS
+    // for both horizons here. The budget is checked after fold
+    // construction and before the first refit, so this errors without
+    // fitting anything.
     let n = 1_000_usize;
     let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
     let values: Vec<f64> = (0..n).map(|i| 10.0 + (i % 7) as f64).collect();
-    let error = compute_forecast_backtest(&timestamps, &values, "ses", 1, "expanding", 10, 1, 0, 1)
+    for horizon in [1_u32, 2] {
+        let error = compute_forecast_backtest(
+            &timestamps,
+            &values,
+            "ses",
+            horizon,
+            "expanding",
+            10,
+            1,
+            0,
+            1,
+        )
         .unwrap_err();
-    match error {
-        SeriesError::TooMuchWork {
-            operation,
-            work,
-            limit,
-        } => {
-            assert_eq!(operation, "forecast_backtest_series");
-            assert_eq!(limit, MAX_BACKTEST_VISITS);
-            let expected: u128 = (10..n).map(|origin| 3 * 500 * origin as u128).sum();
-            assert_eq!(work, expected);
-            assert!(work > MAX_BACKTEST_VISITS as u128);
+        match error {
+            SeriesError::TooMuchWork {
+                operation,
+                work,
+                limit,
+            } => {
+                assert_eq!(operation, "forecast_backtest_series");
+                assert_eq!(limit, MAX_BACKTEST_VISITS);
+                let first_origin = 10_u128;
+                let last_origin = n as u128 - u128::from(horizon);
+                let folds = last_origin - first_origin + 1;
+                let origin_sum = (first_origin + last_origin) * folds / 2;
+                let expected = 3 * 500 * origin_sum + folds * u128::from(horizon);
+                assert_eq!(work, expected, "horizon {horizon}");
+                assert!(work > MAX_BACKTEST_VISITS as u128);
+            }
+            other => panic!("expected TooMuchWork, got {other:?}"),
         }
-        other => panic!("expected TooMuchWork, got {other:?}"),
     }
     // The same call on a short series stays inside the budget and runs.
     let short = 40_usize;

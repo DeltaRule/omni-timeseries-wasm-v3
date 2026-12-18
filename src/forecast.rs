@@ -2091,8 +2091,8 @@ pub(crate) fn backtest_fold_origins(
     Ok(origins)
 }
 
-/// Worst-case fit visits of one fold, mirroring the per-model budgets
-/// the single forecast exports charge (see `MAX_BACKTEST_VISITS`).
+/// Worst-case fit plus horizon-forecast visits of one fold, mirroring
+/// the per-model budgets the single forecast exports charge.
 const fn backtest_fold_work(
     model: BacktestModel,
     train_len: usize,
@@ -2103,11 +2103,11 @@ const fn backtest_fold_work(
     let train = train_len as u128;
     let horizon = horizon as u128;
     match model {
-        BacktestModel::SeasonalNaive => train,
-        BacktestModel::Ses => 3 * 500 * train,
-        BacktestModel::Holt => 4 * 1_000 * train,
+        BacktestModel::SeasonalNaive => train + horizon,
+        BacktestModel::Ses => 3 * 500 * train + horizon,
+        BacktestModel::Holt => 4 * 1_000 * train + horizon,
         BacktestModel::HoltWintersAdditive | BacktestModel::HoltWintersMultiplicative => {
-            4 * 2_000 * train
+            4 * 2_000 * train + horizon
         }
         BacktestModel::Ar => {
             if order >= train_len {
@@ -2120,7 +2120,7 @@ const fn backtest_fold_work(
         }
         BacktestModel::Theta => {
             let filter = (period as u128).saturating_add(1);
-            3 * 500 * train + filter * train
+            3 * 500 * train + filter * train + horizon
         }
     }
 }

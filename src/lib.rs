@@ -151,7 +151,7 @@
 //!   objective visits (streaming SSE, no per-evaluation fitted
 //!   allocation), the ETS selection at `MAX_ETS_FIT_VISITS`
 //!   smoothing visits, the rolling-origin backtest at
-//!   `MAX_BACKTEST_VISITS` summed fold visits, and the general Kalman
+//!   `MAX_BACKTEST_VISITS` summed fold fit/forecast visits, and the general Kalman
 //!   core at
 //!   `MAX_STATESPACE_VISITS` dense covariance work plus
 //!   `MAX_STATESPACE_STATE_ENTRIES` stored state entries. Measured scale

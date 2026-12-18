@@ -83,15 +83,15 @@ pub(crate) const MAX_MUTUAL_INFO_PAIR_VISITS: usize = 40_000_000;
 /// candidates generate no horizon forecasts).
 pub(crate) const MAX_FORECAST_FIT_SAMPLE_VISITS: usize = 40_000_000;
 
-/// Upper bound on total worst-case fit visits by one
+/// Upper bound on total worst-case visits by one
 /// `forecast_backtest_series` call: the sum over its folds of each
-/// fold's model fit work (the same per-model terms the single-fit
-/// budgets charge: smoother `starts * evaluations * observations`,
-/// AR QR plus prediction loops, Theta optimisation plus classical
-/// decomposition filter visits, seasonal-naive one pass). Checked
-/// (`TooMuchWork`) after fold construction and before the first fold
-/// is fitted, so a small `step` over a long series cannot run an
-/// unbounded number of refits synchronously.
+/// fold's fit plus horizon-forecast work (the same per-model terms
+/// the single-fit budgets charge: smoother `starts * evaluations *
+/// observations`, AR QR plus prediction loops, Theta optimisation
+/// plus classical filter visits, seasonal-naive one pass, and one
+/// visit per forecast step generated). Checked (`TooMuchWork`)
+/// after fold construction and before the first fold is fitted, so
+/// a small `step` over a long series cannot run unbounded refits.
 pub(crate) const MAX_BACKTEST_VISITS: usize = 400_000_000;
 
 /// Upper bound on direct autocovariance pair visits by one

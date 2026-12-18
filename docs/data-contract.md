@@ -414,7 +414,7 @@ the budget still caps the path that replaces it:
 | `ar_exog_forecast_series` (§10.13) | `observations * parameters^2 + (observations + horizon) * (order + n_exog)` | 40,000,000 (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` |
 | `ar_direct_forecast_series` (§10.13) | sum over steps `h` of `rows_h * parameters^2`, plus `horizon * (order + n_exog)` prediction visits | 40,000,000 (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` per step model |
 | `residual_diagnostics_series` (§10.13) | `n * max_lag` direct ACF pair visits | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`, shared) |
-| `forecast_backtest_series` (§10.14) | sum over folds of that fold's model-fit worst case: smoother `starts * evaluations * train_n`; AR `observations * parameters^2 + (observations + horizon) * order`; Theta `3 * 500 * train_n` plus `(period + 1) * train_n` classical-filter visits; seasonal-naive `train_n` | 400,000,000 (`MAX_BACKTEST_VISITS`), checked after fold construction and before the first refit |
+| `forecast_backtest_series` (§10.14) | sum over folds of that fold's fit plus horizon-forecast worst case: smoother `starts * evaluations * train_n + horizon`; AR `observations * parameters^2 + (observations + horizon) * order`; Theta `3 * 500 * train_n` plus `(period + 1) * train_n` classical-filter visits plus `horizon`; seasonal-naive `train_n + horizon` (each fold generates its whole `horizon`-step forecast, one charged visit per step, as the §10.12 searches charge their winner's deferred forecasts) | 400,000,000 (`MAX_BACKTEST_VISITS`), checked after fold construction and before the first refit |
 | `ets_forecast_series` (§10.13) | `sum over candidates of starts * evaluations * n * 3` smoothing visits (level, trend, one ring-buffered seasonal slot) plus the winner's `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | 400,000,000 (`MAX_ETS_FIT_VISITS`) |
 | `kalman_filter` state-space core (§10.13) | `observations * state_dim^3` dense covariance work (`T P T'` products dominate a step), plus `observations * state_dim` stored state entries for each of the predicted/filtered mean buffers | 400,000,000 (`MAX_STATESPACE_VISITS`) and 4,000,000 (`MAX_STATESPACE_STATE_ENTRIES`) |
 | merge/alignment outputs (§10.5) | output entries `rows x series` | 1,000,000 (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
@@ -3073,9 +3073,9 @@ actual among the scored targets is `ZeroActualValue`
 (`ZERO_ACTUAL_VALUE`) naming its original series index - never an
 infinite MAPE - and every emitted value is finite-checked.
 
-*Work budget.* The sum over folds of each fold's model-fit worst case
-is checked against `MAX_BACKTEST_VISITS` (400,000,000) before the
-first refit; see §9.
+*Work budget.* The sum over folds of each fold's fit plus horizon-
+forecast worst case is checked against `MAX_BACKTEST_VISITS`
+(400,000,000) before the first refit; see §9.
 
 *Verification.* Golden cases on AirPassengers (initial_train 120,
 horizon 12, step 12, period 12, AR order 3; expanding and sliding) for
