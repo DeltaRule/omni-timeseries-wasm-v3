@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 73 exports.
+//! never-panic / finite-or-error contract across all 77 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -60,6 +60,7 @@ use crate::resampling::*;
 use crate::rolling::*;
 use crate::stats::*;
 use crate::validation::*;
+use crate::var::*;
 
 /// Fixed seed for the sweep generator (non-zero, as xorshift
 /// requires). Changing it changes the seeded cases; the systematic
@@ -71,7 +72,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 70] = [
+const FALLIBLE_EXPORTS: [&str; 74] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -142,6 +143,10 @@ const FALLIBLE_EXPORTS: [&str; 70] = [
     "welch_psd_series",
     "spectrogram_series",
     "dominant_windowed_fft_series",
+    "var_fit_series",
+    "var_select_order_series",
+    "var_forecast_series",
+    "var_irf_fevd_series",
 ];
 
 /// `i64` scalar parameters (windows, bounds, thresholds, steps) at
@@ -1118,6 +1123,37 @@ trait SweepApi {
         series_lengths: &[u32],
         zone: &str,
         missing_policy: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn var_fit_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        order: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn var_select_order_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        maxlags: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn var_forecast_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        order: u32,
+        steps: u32,
+        exog_future: &[f64],
+    ) -> Result<Vec<f64>, String>;
+    fn var_irf_fevd_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        order: u32,
+        periods: u32,
     ) -> Result<Vec<f64>, String>;
 }
 
@@ -2231,6 +2267,69 @@ impl SweepApi for NativeSweep {
         .map(|aligned| aligned.values)
         .map_err(|error| error.boundary_message())
     }
+
+    fn var_fit_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        order: u32,
+    ) -> Result<Vec<f64>, String> {
+        let fit = compute_var_fit(endog, n_series, exog, n_exog, order)
+            .map_err(|error| error.boundary_message())?;
+        let mut output = fit.params;
+        output.extend(fit.residuals);
+        output.extend(fit.sigma_u);
+        output.extend([fit.aic, fit.bic, fit.hqic, fit.fpe]);
+        Ok(output)
+    }
+
+    fn var_select_order_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        maxlags: u32,
+    ) -> Result<Vec<f64>, String> {
+        let selection = compute_var_select_order(endog, n_series, exog, n_exog, maxlags)
+            .map_err(|error| error.boundary_message())?;
+        let mut output = Vec::new();
+        for row in &selection.criteria {
+            output.extend_from_slice(row);
+        }
+        for selected in selection.selected {
+            output.push(f64_of_usize(selected));
+        }
+        Ok(output)
+    }
+
+    fn var_forecast_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        order: u32,
+        steps: u32,
+        exog_future: &[f64],
+    ) -> Result<Vec<f64>, String> {
+        compute_var_forecast(endog, n_series, exog, n_exog, order, steps, exog_future)
+            .map_err(|error| error.boundary_message())
+    }
+
+    fn var_irf_fevd_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        order: u32,
+        periods: u32,
+    ) -> Result<Vec<f64>, String> {
+        let irfs = compute_var_irf_fevd(endog, n_series, exog, n_exog, order, periods)
+            .map_err(|error| error.boundary_message())?;
+        let mut output = irfs.irfs;
+        output.extend(irfs.fevd);
+        Ok(output)
+    }
 }
 
 /// WASM API: the real exported functions. Never instantiated on
@@ -3232,6 +3331,52 @@ impl SweepApi for ExportedSweep {
             missing_policy,
         )
         .map_err(js_error_to_string)
+    }
+
+    fn var_fit_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        order: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::var_fit_series(endog, n_series, exog, n_exog, order).map_err(js_error_to_string)
+    }
+
+    fn var_select_order_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        maxlags: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::var_select_order_series(endog, n_series, exog, n_exog, maxlags)
+            .map_err(js_error_to_string)
+    }
+
+    fn var_forecast_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        order: u32,
+        steps: u32,
+        exog_future: &[f64],
+    ) -> Result<Vec<f64>, String> {
+        super::var_forecast_series(endog, n_series, exog, n_exog, order, steps, exog_future)
+            .map_err(js_error_to_string)
+    }
+
+    fn var_irf_fevd_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        order: u32,
+        periods: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::var_irf_fevd_series(endog, n_series, exog, n_exog, order, periods)
+            .map_err(js_error_to_string)
     }
 }
 
@@ -8059,6 +8204,98 @@ fn sweep_residual_diagnostics<A: SweepApi>(
     }
 }
 
+fn sweep_var<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage: &mut Coverage) {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one check helper mirroring the flat VAR inputs plus the sweep parameters"
+    )]
+    let check = |case: &SeriesCase,
+                 order: u32,
+                 maxlags: u32,
+                 steps: u32,
+                 periods: u32,
+                 with_exog: bool,
+                 coverage: &mut Coverage| {
+        let n = case.values.len();
+        let mut endog = Vec::new();
+        for (t, &value) in case.values.iter().enumerate() {
+            endog.push(value);
+            let previous = if t == 0 { value } else { case.values[t - 1] };
+            endog.push(previous + 0.1 * f64_of_usize(t % 5));
+        }
+        let exog: Vec<f64> = (0..n).map(|t| f64_of_usize(t) / 10.0).collect();
+        let (exog_slice, n_exog, future): (&[f64], u32, Vec<f64>) = if with_exog {
+            // One future exog row per forecast step (n_exog = 1 here), not
+            // one per observation: the exog training matrix is n x 1.
+            let steps_usize = usize::try_from(steps).unwrap_or(0);
+            let future = (0..steps_usize).map(|i| f64_of_usize(i) / 7.0).collect();
+            (&exog, 1, future)
+        } else {
+            (&[], 0, Vec::new())
+        };
+        let context = format!("var_fit_series case={} order={order}", case.label);
+        check_vec(
+            coverage,
+            "var_fit_series",
+            &context,
+            A::var_fit_series(&endog, 2, exog_slice, n_exog, order),
+            None,
+        );
+        let context = format!(
+            "var_select_order_series case={} maxlags={maxlags}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            "var_select_order_series",
+            &context,
+            A::var_select_order_series(&endog, 2, exog_slice, n_exog, maxlags),
+            None,
+        );
+        let context = format!(
+            "var_forecast_series case={} order={order} steps={steps} n_exog={n_exog}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            "var_forecast_series",
+            &context,
+            A::var_forecast_series(&endog, 2, exog_slice, n_exog, order, steps, &future),
+            Some(len128(usize::try_from(steps).unwrap_or(0) * 2)),
+        );
+        let context = format!(
+            "var_irf_fevd_series case={} order={order} periods={periods}",
+            case.label
+        );
+        let periods_usize = usize::try_from(periods).unwrap_or(0);
+        check_vec(
+            coverage,
+            "var_irf_fevd_series",
+            &context,
+            A::var_irf_fevd_series(&endog, 2, exog_slice, n_exog, order, periods),
+            Some(len128((2 * periods_usize + 1) * 4)),
+        );
+    };
+    for case in pool {
+        let n = case.values.len();
+        let max_order = if n > 4 { (n - 2) / 3 } else { 1 };
+        let order = u32::try_from(1 + rng.below(max_order.max(1))).unwrap_or(u32::MAX);
+        check(case, order, 2, 3, 3, false, coverage);
+        check(case, order, 1, 1, 1, true, coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let n = case.values.len();
+        let max_order = if n > 4 { (n - 2) / 3 } else { 1 };
+        let order = u32::try_from(1 + rng.below(max_order.max(1))).unwrap_or(u32::MAX);
+        let maxlags = u32::try_from(rng.below(5)).unwrap_or(0);
+        let steps = u32::try_from(1 + rng.below(4)).unwrap_or(u32::MAX);
+        let periods = u32::try_from(1 + rng.below(4)).unwrap_or(u32::MAX);
+        let with_exog = rng.coin();
+        check(&case, order, maxlags, steps, periods, with_exog, coverage);
+    }
+}
+
 /// Run the whole sweep against one boundary implementation and
 /// return its coverage ledger.
 fn run_boundary_sweep<A: SweepApi>() -> Coverage {
@@ -8130,6 +8367,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     // keeping it at the end leaves every earlier export's random cases
     // (and their recorded coverage) unchanged when an export is added.
     sweep_backtest::<A>(&mut rng, &pool, &mut coverage);
+    sweep_var::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

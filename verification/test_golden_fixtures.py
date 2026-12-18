@@ -63,6 +63,7 @@ from statsmodels.tools.sm_exceptions import (
     InterpolationWarning,
 )
 from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
+from statsmodels.tsa.api import VAR
 from statsmodels.tsa.ar_model import AutoReg
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.exponential_smoothing.ets import ETSModel
@@ -1546,6 +1547,78 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             for key in ("ssr_ftest", "ssr_chi2test", "lrtest", "params_ftest"):
                 granger_flat.extend([float(tests[key][0]), float(tests[key][1])])
         assert_close_list(granger_flat, case["expected"], context)
+    elif operation.startswith("var_"):
+        # Multi-column VAR cases embed their own flat row-major matrix;
+        # statsmodels VAR is the independent reference for the fitted
+        # coefficients (with intercept/exog rows), residuals, covariance,
+        # information criteria, forecasts and orth IRF/FEVD.
+        endog = np.asarray(case["endog_values"], dtype=float).reshape(
+            -1, case["n_series"]
+        )
+        n_exog = case.get("n_exog", 0)
+        exog = (
+            np.asarray(case["exog_values"], dtype=float).reshape(-1, n_exog)
+            if n_exog
+            else None
+        )
+        model = VAR(endog, exog=exog)
+        expected = np.asarray(case["expected"], dtype=float)
+        if operation == "var_fit":
+            order = case["order"]
+            result = model.fit(order)
+            k = endog.shape[1]
+            parameters = 1 + n_exog + k * order
+            flat = np.concatenate(
+                [
+                    result.params.ravel(),
+                    result.resid.ravel(),
+                    result.sigma_u.ravel(),
+                    [result.aic, result.bic, result.hqic, result.fpe],
+                ]
+            )
+            assert flat.size == parameters * k + (len(endog) - order) * k + k * k + 4
+            assert_close_list_tol(flat, expected, context, STATSMODELS_TOLERANCE)
+        elif operation == "var_select_order":
+            selection = model.select_order(case["maxlags"])
+            criteria = np.column_stack(
+                [
+                    np.asarray(selection.ics[key])[1:]
+                    for key in ("aic", "bic", "hqic", "fpe")
+                ]
+            )
+            flat = np.concatenate(
+                [criteria.ravel(), criteria.argmin(axis=0) + 1]
+            )
+            assert_close_list_tol(flat, expected, context, STATSMODELS_TOLERANCE)
+            # Selected orders are integers: exact.
+            assert flat[-4:].tolist() == expected[-4:].tolist(), context
+        elif operation == "var_forecast":
+            order = case["order"]
+            future = (
+                np.asarray(case["exog_future"], dtype=float).reshape(
+                    -1, n_exog
+                )
+                if n_exog
+                else None
+            )
+            flat = model.fit(order).forecast(
+                endog[-order:], case["steps"], exog_future=future
+            )
+            assert_close_list_tol(
+                flat.ravel(), expected, context, STATSMODELS_TOLERANCE
+            )
+        elif operation == "var_irf_fevd":
+            periods = case["periods"]
+            result = model.fit(case["order"])
+            orth = result.irf(periods).orth_irfs
+            decomp = result.fevd(periods).decomp
+            flat = np.concatenate([orth.ravel(), decomp.ravel()])
+            assert_close_list_tol(flat, expected, context, STATSMODELS_TOLERANCE)
+            # FEVD shares sum to one per response/horizon.
+            totals = decomp.sum(axis=2)
+            assert np.allclose(totals, 1.0, atol=1e-9), context
+        else:  # pragma: no cover - guarded by the fixture operation set
+            raise AssertionError(f"{context}: unknown VAR operation {operation}")
     elif operation == "seasonal_decompose":
         expected = case["expected"]
         extrapolate_field = case.get("extrapolate_trend", "0")
@@ -3277,6 +3350,9 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
     elif case["operation"] == "lag_features":
         # Rust requires max_lag < n (at least one complete row).
         assert case["max_lag"] >= len(timestamps), f"{context}: lag is within domain"
+    elif case["operation"] == "var_fit":
+        # A fitted VAR requires order >= 1.
+        assert case["order"] == 0, f"{context}: VAR order is within domain"
     elif case["operation"] == "differenced":
         assert case["lag"] >= len(timestamps), f"{context}: lag is within domain"
     elif case["operation"] == "forecast_seasonal_naive":

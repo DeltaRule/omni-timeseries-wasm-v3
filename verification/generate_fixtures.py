@@ -910,6 +910,282 @@ def granger_cases(values: np.ndarray, other: np.ndarray) -> list[dict]:
     ]
 
 
+VAR_SEED = 20261218
+
+
+def var_model_data() -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic 2-series VAR(2) sample plus a 2-column exog path.
+
+    Seeded ``Generator(PCG64, seed=VAR_SEED)``: a stationary VAR(2) with
+    ``A1 = [[0.5, 0.1], [-0.2, 0.4]]``, ``A2 = [[0.2, -0.1], [0.1, 0.25]]``
+    and intercept ``[1.0, -0.5]``, 60 observations, standard-normal
+    innovations. The exogenous path is a linear ramp plus a sinusoid, so
+    it is neither collinear with the intercept nor with the lags.
+    """
+    rng = np.random.default_rng(VAR_SEED)
+    n = 60
+    a1 = np.array([[0.5, 0.1], [-0.2, 0.4]])
+    a2 = np.array([[0.2, -0.1], [0.1, 0.25]])
+    intercept = np.array([1.0, -0.5])
+    y = np.zeros((n, 2))
+    for t in range(2, n):
+        y[t] = intercept + a1 @ y[t - 1] + a2 @ y[t - 2] + rng.normal(0.0, 1.0, 2)
+    exog = np.column_stack(
+        [np.linspace(-1.0, 1.0, n), np.sin(np.arange(n) / 5.0)]
+    )
+    return y, exog
+
+
+def reference_var_components(
+    y: np.ndarray, exog: np.ndarray | None, order: int, start: int
+) -> dict:
+    """Equation-wise OLS VAR fit on target rows ``start..n``.
+
+    Mirrors statsmodels ``_estimate_var`` (``offset = start - order``)
+    with explicit NumPy: design ``[1, exog_t, y_{t-1}, ..., y_{t-p}]``,
+    ``lstsq`` coefficients, residuals, unbiased covariance and the
+    Lütkepohl information criteria from the ML covariance.
+    """
+    y = np.asarray(y, dtype=float)
+    n, k = y.shape
+    n_exog = 0 if exog is None else np.asarray(exog).shape[1]
+    nobs = n - start
+    parameters = 1 + n_exog + k * order
+    design = np.empty((nobs, parameters))
+    for row in range(nobs):
+        t = start + row
+        design[row, 0] = 1.0
+        if n_exog:
+            design[row, 1 : 1 + n_exog] = exog[t]
+        for lag in range(1, order + 1):
+            design[row, 1 + n_exog + (lag - 1) * k : 1 + n_exog + lag * k] = y[t - lag]
+    sample = y[start:]
+    params, *_ = np.linalg.lstsq(design, sample, rcond=1e-15)
+    resid = sample - design @ params
+    df_resid = nobs - parameters
+    sse = resid.T @ resid
+    sigma_u = sse / df_resid
+    sigma_u_mle = sse / nobs
+    log_det = np.linalg.slogdet(sigma_u_mle)[1]
+    free_params = order * k * k + k * (1 + n_exog)
+    aic = log_det + 2.0 / nobs * free_params
+    bic = log_det + np.log(nobs) / nobs * free_params
+    hqic = log_det + 2.0 * np.log(np.log(nobs)) / nobs * free_params
+    fpe = ((nobs + parameters) / df_resid) ** k * np.exp(log_det)
+    return {
+        "params": params,
+        "resid": resid,
+        "sigma_u": sigma_u,
+        "nobs": nobs,
+        "df_resid": df_resid,
+        "criteria": [float(aic), float(bic), float(hqic), float(fpe)],
+    }
+
+
+def reference_var_fit(
+    y: np.ndarray, exog: np.ndarray | None, order: int
+) -> list[float]:
+    """Flat ``var_fit_series`` layout: params, residuals, sigma_u, ICs."""
+    fit = reference_var_components(y, exog, order, order)
+    return (
+        [float(v) for v in fit["params"].ravel()]
+        + [float(v) for v in fit["resid"].ravel()]
+        + [float(v) for v in fit["sigma_u"].ravel()]
+        + fit["criteria"]
+    )
+
+
+def reference_var_select_order(
+    y: np.ndarray, exog: np.ndarray | None, maxlags: int
+) -> list[float]:
+    """Flat ``var_select_order_series`` layout over ``p = 1..=maxlags``."""
+    rows = []
+    for order in range(1, maxlags + 1):
+        fit = reference_var_components(y, exog, order, maxlags)
+        rows.append(fit["criteria"])
+    criteria = np.asarray(rows)
+    selected = criteria.argmin(axis=0) + 1
+    flat = [float(v) for v in criteria.ravel()] + [float(v) for v in selected]
+    return flat
+
+
+def reference_var_forecast(
+    y: np.ndarray,
+    exog: np.ndarray | None,
+    order: int,
+    steps: int,
+    exog_future: np.ndarray | None,
+) -> list[float]:
+    """Flat ``var_forecast_series`` layout (statsmodels ``forecast``)."""
+    fit = reference_var_components(y, exog, order, order)
+    params = fit["params"]
+    k = y.shape[1]
+    n = y.shape[0]
+    n_exog = 0 if exog is None else exog.shape[1]
+    coefs = np.empty((order, k, k))
+    for lag in range(1, order + 1):
+        block = params[1 + n_exog + (lag - 1) * k : 1 + n_exog + lag * k]
+        coefs[lag - 1] = block.T
+    forecasts = np.zeros((steps, k))
+    for step in range(steps):
+        value = params[0].copy()
+        if n_exog:
+            value += exog_future[step] @ params[1 : 1 + n_exog]
+        for lag in range(1, order + 1):
+            if step < lag:
+                prior = y[n + step - lag]
+            else:
+                prior = forecasts[step - lag]
+            value += coefs[lag - 1] @ prior
+        forecasts[step] = value
+    return [float(v) for v in forecasts.ravel()]
+
+
+def reference_var_irf_fevd(
+    y: np.ndarray, exog: np.ndarray | None, order: int, periods: int
+) -> list[float]:
+    """Flat ``var_irf_fevd_series`` layout: orth IRFs then FEVD.
+
+    Explicit MA recursion ``Phi_h = sum_j Phi_{h-j} A_j``, orthogonalised
+    by the lower Cholesky factor of ``sigma_u``; the FEVD normalises the
+    cumulative squared orthogonal responses by the forecast-error MSE
+    diagonal (statsmodels ``irf``/``fevd``).
+    """
+    fit = reference_var_components(y, exog, order, order)
+    params = fit["params"]
+    sigma_u = fit["sigma_u"]
+    k = y.shape[1]
+    n_exog = 0 if exog is None else exog.shape[1]
+    coefs = np.empty((order, k, k))
+    for lag in range(1, order + 1):
+        block = params[1 + n_exog + (lag - 1) * k : 1 + n_exog + lag * k]
+        coefs[lag - 1] = block.T
+    factor = np.linalg.cholesky(sigma_u)
+    phi = np.zeros((periods + 1, k, k))
+    phi[0] = np.eye(k)
+    for horizon in range(1, periods + 1):
+        for lag in range(1, min(horizon, order) + 1):
+            phi[horizon] += phi[horizon - lag] @ coefs[lag - 1]
+    orth = np.array([matrix @ factor for matrix in phi])
+    cumulative = (orth[:periods] ** 2).cumsum(axis=0)
+    covariance = np.zeros((k, k))
+    mse = np.empty((periods, k))
+    for horizon in range(periods):
+        covariance += phi[horizon] @ sigma_u @ phi[horizon].T
+        mse[horizon] = np.diag(covariance)
+    fevd = np.empty_like(cumulative)
+    for horizon in range(periods):
+        fevd[horizon] = (cumulative[horizon].T / mse[horizon]).T
+    decomp = fevd.swapaxes(0, 1)
+    return [float(v) for v in orth.ravel()] + [float(v) for v in decomp.ravel()]
+
+
+def var_cases() -> list[dict]:
+    """VAR(p) golden cases: a 2-series VAR(2) with/without exog.
+
+    The multi-column data is embedded in each case (the fixture's own
+    single-column axis is unrelated), so the expected values are
+    self-contained exactly like the Granger column pairs.
+    """
+    y, exog = var_model_data()
+    flat = [float(v) for v in y.ravel()]
+    flat_exog = [float(v) for v in exog.ravel()]
+    steps = 5
+    periods = 4
+    cases: list[dict] = []
+    for suffix, extra, future in (
+        ("no_exog", {}, None),
+        (
+            "exog",
+            {"exog_values": flat_exog, "n_exog": 2},
+            exog[-steps:],
+        ),
+    ):
+        exog_arg = exog if extra else None
+        cases.append(
+            {
+                "id": f"var_fit_{suffix}",
+                "operation": "var_fit",
+                "endog_values": flat,
+                "n_series": 2,
+                "order": 2,
+                **extra,
+                "expected": reference_var_fit(y, exog_arg, 2),
+            }
+        )
+        if future is not None:
+            cases.append(
+                {
+                    "id": f"var_forecast_{suffix}",
+                    "operation": "var_forecast",
+                    "endog_values": flat,
+                    "n_series": 2,
+                    "order": 2,
+                    "steps": steps,
+                    **extra,
+                    "exog_future": [float(v) for v in future.ravel()],
+                    "expected": reference_var_forecast(y, exog_arg, 2, steps, future),
+                }
+            )
+        else:
+            cases.append(
+                {
+                    "id": f"var_forecast_{suffix}",
+                    "operation": "var_forecast",
+                    "endog_values": flat,
+                    "n_series": 2,
+                    "order": 2,
+                    "steps": steps,
+                    "expected": reference_var_forecast(y, None, 2, steps, None),
+                }
+            )
+        cases.append(
+            {
+                "id": f"var_irf_fevd_{suffix}",
+                "operation": "var_irf_fevd",
+                "endog_values": flat,
+                "n_series": 2,
+                "order": 2,
+                "periods": periods,
+                **extra,
+                "expected": reference_var_irf_fevd(y, exog_arg, 2, periods),
+            }
+        )
+    cases.append(
+        {
+            "id": "var_select_order_no_exog",
+            "operation": "var_select_order",
+            "endog_values": flat,
+            "n_series": 2,
+            "maxlags": 4,
+            "expected": reference_var_select_order(y, None, 4),
+        }
+    )
+    cases.append(
+        {
+            "id": "var_select_order_exog",
+            "operation": "var_select_order",
+            "endog_values": flat,
+            "n_series": 2,
+            "exog_values": flat_exog,
+            "n_exog": 2,
+            "maxlags": 3,
+            "expected": reference_var_select_order(y, exog, 3),
+        }
+    )
+    cases.append(
+        {
+            "id": "var_fit_order_zero_error",
+            "operation": "var_fit",
+            "endog_values": flat,
+            "n_series": 2,
+            "order": 0,
+            "expect_error": "invalid VAR order",
+        }
+    )
+    return cases
+
+
 def reference_lag_features(values: np.ndarray, max_lag: int) -> list[float]:
     """Past-only lag matrix, flattened row-major.
 
@@ -5562,7 +5838,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             diff_lags=[1, 4],
             expected_frequency=reference_inferred_frequency(ts),
         )
-        + multi_feature_cases(values),
+        + multi_feature_cases(values)
+        + var_cases(),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

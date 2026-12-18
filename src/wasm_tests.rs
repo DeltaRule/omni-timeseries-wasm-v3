@@ -1836,3 +1836,80 @@ fn arima_family_errors_carry_stable_codes_in_wasm() {
         "unexpected direct oversized-order error: {direct}"
     );
 }
+
+#[wasm_bindgen_test]
+fn var_exports_end_to_end_in_wasm() {
+    // Well-conditioned 2-series sample (10 rows); the exact literals are
+    // the native VAR unit-test sample, so all four exports have enough
+    // observations and a positive-definite residual covariance.
+    let rows = 10_usize;
+    let endog = vec![
+        0.0,
+        0.0,
+        0.47973458497302224,
+        -0.09908081203503716,
+        0.7540082676581744,
+        -0.10322932478698771,
+        0.9315680355276239,
+        -0.04356860966531286,
+        1.0969171389599282,
+        0.05219155637978534,
+        1.2797029218812623,
+        0.08423403171560537,
+        1.4393951149011848,
+        0.14048068744682107,
+        1.5347128729487316,
+        0.25365304903263663,
+        1.5573279420972852,
+        0.29900401192175863,
+        1.5278028547583877,
+        0.3192483736790569,
+    ];
+    let exog = vec![
+        0.0,
+        0.26359734839807614,
+        0.5091849015348685,
+        0.7207354924039483,
+        0.8859689506816564,
+        0.9977039788758825,
+        1.054648713412841,
+        1.0615429408691623,
+        1.028636313317906,
+        0.9705600040299336,
+    ];
+    let future = vec![0.2, -0.3, 0.4];
+
+    let fit = var_fit_series(&endog, 2, &exog, 1, 1)
+        .unwrap_or_else(|err| panic!("VAR fit failed: {err:?}"));
+    // params (4 regressors x 2 equations) + residuals + sigma_u + 4 ICs.
+    assert_eq!(fit.len(), 4 * 2 + (rows - 1) * 2 + 4 + 4);
+    assert!(fit.iter().all(|value| value.is_finite()));
+
+    let selection = var_select_order_series(&endog, 2, &[], 0, 2)
+        .unwrap_or_else(|err| panic!("VAR selection failed: {err:?}"));
+    assert_eq!(selection.len(), 2 * 4 + 4);
+    for selected in &selection[8..] {
+        assert!((1.0..=2.0).contains(selected), "selected {selected}");
+    }
+
+    let forecast = var_forecast_series(&endog, 2, &exog, 1, 1, 3, &future)
+        .unwrap_or_else(|err| panic!("VAR forecast failed: {err:?}"));
+    assert_eq!(forecast.len(), 6);
+    assert!(forecast.iter().all(|value| value.is_finite()));
+
+    let irf = var_irf_fevd_series(&endog, 2, &[], 0, 1, 2)
+        .unwrap_or_else(|err| panic!("VAR IRF/FEVD failed: {err:?}"));
+    assert_eq!(irf.len(), 3 * 4 + 2 * 2 * 2);
+    assert!(irf.iter().all(|value| value.is_finite()));
+
+    let order = var_fit_series(&endog, 2, &[], 0, 0)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(order.starts_with("[INVALID_VAR_ORDER] "), "{order}");
+    let shape = var_fit_series(&endog[..7], 2, &[], 0, 1)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(shape.starts_with("[INVALID_VAR_SHAPE] "), "{shape}");
+}

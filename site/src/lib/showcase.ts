@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 73), each executed against the currently loaded cleaned series
+// (all 77), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -454,6 +454,30 @@ function labelledDetails(
     label,
     value: formatNumber(values[i] as number, digits),
   }));
+}
+
+/** Two-series VAR inputs: the loaded series plus its one-step lagged
+ * copy (a leading-indicator second equation), and a normalised time
+ * exog path with `futureSteps` continuation rows (one per forecast
+ * step, matching the `steps x n_exog` future-exog contract). */
+function varInputs(
+  ctx: ShowcaseContext,
+  futureSteps = 3,
+): {
+  endog: number[];
+  exog: number[];
+  futureExog: number[];
+} {
+  const n = ctx.values.length;
+  const endog: number[] = [];
+  for (let t = 0; t < n; t += 1) {
+    endog.push(ctx.values[t] as number);
+    endog.push(t === 0 ? (ctx.values[0] as number) : (ctx.values[t - 1] as number));
+  }
+  const scale = Math.max(1, n);
+  const exog = Array.from({ length: n }, (_, t) => t / scale);
+  const futureExog = Array.from({ length: futureSteps }, (_, h) => (n + h) / scale);
+  return { endog, exog, futureExog };
 }
 
 function twoSeries(ctx: ShowcaseContext): {
@@ -2230,6 +2254,96 @@ export const SHOWCASE: ShowcaseEntry[] = [
           `MAE=${formatNumber(raw[aggregate] as number)}, ` +
           `RMSE=${formatNumber(raw[aggregate + 1] as number)}, ` +
           `MAPE=${formatNumber(raw[aggregate + 2] as number)}%`,
+      };
+    },
+  },
+  {
+    name: "var_fit_series",
+    family: "Statistics & decomposition",
+    blurb: "VAR(p) fit on a two-series matrix by equation-wise OLS: coefficients (intercept, exog, lag rows), residuals, residual covariance and AIC/BIC/HQIC/FPE.",
+    params: [numberInput("order", "Lag order", 1, { min: 1 })],
+    run: (ctx) => {
+      const { endog, exog } = varInputs(ctx);
+      const order = integerParam(ctx, "order", 1);
+      const raw = ctx.wasm.var_fit_series(endog, 2, exog, 1, order);
+      const k = 2;
+      const params = (1 + 1 + k * order) * k;
+      const rows = endog.length / k;
+      const offset = params + Math.max(0, rows - order) * k + k * k;
+      return {
+        summary:
+          `VAR(${order}) on 2 series, ${rows} rows: ` +
+          `AIC=${formatNumber(raw[offset] as number)}, ` +
+          `BIC=${formatNumber(raw[offset + 1] as number)}, ` +
+          `FPE=${formatNumber(raw[offset + 3] as number)}`,
+      };
+    },
+  },
+  {
+    name: "var_select_order_series",
+    family: "Statistics & decomposition",
+    blurb: "VAR order selection by AIC/BIC/HQIC/FPE over 1..=maxlags, each candidate scored on the same target window.",
+    params: [numberInput("maxlags", "Max lags", 2, { min: 1 })],
+    run: (ctx) => {
+      const { endog, exog } = varInputs(ctx);
+      const maxlags = integerParam(ctx, "maxlags", 2);
+      const raw = ctx.wasm.var_select_order_series(endog, 2, exog, 1, maxlags);
+      const selected = Array.from(raw.slice(Math.max(0, raw.length - 4)));
+      return {
+        summary:
+          `Selected orders over 1..=${maxlags}: ` +
+          `AIC=${selected[0]}, BIC=${selected[1]}, HQIC=${selected[2]}, FPE=${selected[3]}`,
+      };
+    },
+  },
+  {
+    name: "var_forecast_series",
+    family: "Forecasts",
+    blurb: "Multi-step VAR(p) forecasts on a two-series matrix with a caller-supplied future exog path.",
+    params: [
+      numberInput("order", "Lag order", 1, { min: 1 }),
+      numberInput("steps", "Forecast steps", 3, { min: 1 }),
+    ],
+    run: (ctx) => {
+      const steps = integerParam(ctx, "steps", 3);
+      const { endog, exog, futureExog } = varInputs(ctx, steps);
+      const raw = ctx.wasm.var_forecast_series(
+        endog,
+        2,
+        exog,
+        1,
+        integerParam(ctx, "order", 1),
+        steps,
+        futureExog,
+      );
+      return {
+        summary:
+          `${steps}-step VAR forecast (series 0): ` +
+          Array.from({ length: steps }, (_, h) =>
+            formatNumber(raw[h * 2] as number),
+          ).join(", "),
+      };
+    },
+  },
+  {
+    name: "var_irf_fevd_series",
+    family: "Statistics & decomposition",
+    blurb: "Orthogonalised impulse responses (Cholesky in the given variable order) and forecast-error variance decompositions of a two-series VAR(p).",
+    params: [
+      numberInput("order", "Lag order", 1, { min: 1 }),
+      numberInput("periods", "IRF periods", 3, { min: 1 }),
+    ],
+    run: (ctx) => {
+      const { endog, exog } = varInputs(ctx, 0);
+      const periods = integerParam(ctx, "periods", 3);
+      const raw = ctx.wasm.var_irf_fevd_series(endog, 2, exog, 1, integerParam(ctx, "order", 1), periods);
+      const fevdOffset = (periods + 1) * 4;
+      const base = fevdOffset + (periods - 1) * 2;
+      return {
+        summary:
+          `FEVD of series 0 at h=${periods - 1}: ` +
+          `shock0=${formatNumber((raw[base] as number) * 100)}%, ` +
+          `shock1=${formatNumber((raw[base + 1] as number) * 100)}%`,
       };
     },
   },

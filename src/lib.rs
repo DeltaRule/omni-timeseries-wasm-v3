@@ -388,6 +388,7 @@ mod special_functions;
 mod statespace;
 mod stats;
 mod validation;
+mod var;
 
 pub use ffi::{
     align_series, align_series_onto_inferred_grid, ar_direct_forecast_series,
@@ -412,6 +413,7 @@ pub use ffi::{
     seasonal_naive_forecast_series, simple_exponential_smoothing_forecast_options_series,
     simple_exponential_smoothing_forecast_series, sort_series, spectrogram_series,
     stl_decompose_series, theta_forecast_series, upsample_series, upsample_series_linear,
+    var_fit_series, var_forecast_series, var_irf_fevd_series, var_select_order_series,
     welch_psd_series, zoned_timestamp_to_epoch_ms,
 };
 

@@ -396,6 +396,21 @@ pub(crate) enum SeriesError {
     /// `n - 3 * max_lag - 1 <= 0` (statsmodels' rule is
     /// `n > 3 * maxlag + 1`).
     InvalidGrangerLag { max_lag: u32, observations: usize },
+    /// A flat multi-column VAR matrix was empty in its column count or
+    /// its entry count did not divide by the column count into whole
+    /// rows (`var_*_series`; contract §10.15).
+    InvalidVarShape { entries: usize, n_series: u32 },
+    /// A VAR lag order was zero (`var_*_series`; a fitted VAR has
+    /// `order >= 1`).
+    InvalidVarOrder { order: u32 },
+    /// The residual covariance of a VAR fit was singular, so its
+    /// Cholesky factorisation / log-determinant (information criteria,
+    /// orthogonalised IRFs) is undefined. statsmodels returns `-inf`
+    /// criteria and NaNs there; this contract errors instead.
+    SingularResidualCovariance,
+    /// Impulse-response / variance-decomposition `periods` was zero
+    /// (`var_irf_fevd_series` needs at least one horizon).
+    InvalidPeriods { periods: u32 },
 }
 
 impl fmt::Display for SeriesError {
@@ -1036,6 +1051,23 @@ impl fmt::Display for SeriesError {
                  observations: max_lag must be at least 1 and leave positive \
                  residual degrees of freedom (n > 3 * max_lag + 1)"
             ),
+            Self::InvalidVarShape { entries, n_series } => write!(
+                f,
+                "invalid VAR matrix shape: {entries} flat entries do not form whole \
+                 rows of {n_series} series (the column count must divide the flat input)"
+            ),
+            Self::InvalidVarOrder { order } => {
+                write!(f, "invalid VAR order {order}: order must be at least 1 lag")
+            }
+            Self::SingularResidualCovariance => write!(
+                f,
+                "singular residual covariance: the VAR residuals are collinear or fit \
+                 perfectly, so the Cholesky factor / information criteria are undefined"
+            ),
+            Self::InvalidPeriods { periods } => write!(
+                f,
+                "invalid periods {periods}: impulse responses need at least one horizon"
+            ),
         }
     }
 }
@@ -1170,6 +1202,10 @@ impl SeriesError {
             Self::InvalidStlWindow { .. } => "INVALID_STL_WINDOW",
             Self::GrangerLengthMismatch { .. } => "GRANGER_LENGTH_MISMATCH",
             Self::InvalidGrangerLag { .. } => "INVALID_GRANGER_LAG",
+            Self::InvalidVarShape { .. } => "INVALID_VAR_SHAPE",
+            Self::InvalidVarOrder { .. } => "INVALID_VAR_ORDER",
+            Self::SingularResidualCovariance => "SINGULAR_RESIDUAL_COVARIANCE",
+            Self::InvalidPeriods { .. } => "INVALID_PERIODS",
         }
     }
 

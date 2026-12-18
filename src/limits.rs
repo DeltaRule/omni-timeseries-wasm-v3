@@ -242,6 +242,15 @@ pub(crate) const MAX_STATESPACE_STATE_ENTRIES: usize = 4_000_000;
 /// before any candidate is fitted.
 pub(crate) const MAX_ETS_FIT_VISITS: usize = 400_000_000;
 
+/// Upper bound on matrix multiply-add terms by one VAR export
+/// (`var_irf_fevd_series`'s MA recursion, orthogonalisation and
+/// forecast-error covariance updates; `var_forecast_series`'s
+/// recursive prediction), counted from shape/order/period counts and
+/// checked (`TooMuchWork`) before the corresponding loop runs. The
+/// shared least-squares fits are separately budgeted by
+/// [`MAX_QR_WORK`] and their designs by [`MAX_DESIGN_ENTRIES`].
+pub(crate) const MAX_VAR_VISITS: usize = 40_000_000;
+
 /// Fixed neighbour count for the mutual-information estimator
 /// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
 pub(crate) const MI_N_NEIGHBORS: usize = 3;
