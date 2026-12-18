@@ -9253,18 +9253,18 @@
       ]
     },
     "src/var.rs": {
-      "non_test_cutoff_line": 836,
+      "non_test_cutoff_line": 839,
       "non_test_lines": {
-        "total": 575,
-        "covered": 539,
+        "total": 576,
+        "covered": 540,
         "uncovered": 36,
-        "percent": 93.74
+        "percent": 93.75
       },
       "whole_file_lines": {
-        "total": 575,
-        "covered": 539,
+        "total": 576,
+        "covered": 540,
         "uncovered": 36,
-        "percent": 93.74
+        "percent": 93.75
       },
       "uncovered_ranges_non_test": [
         [
@@ -9316,41 +9316,41 @@
           644
         ],
         [
-          725,
-          728
+          728,
+          731
         ],
         [
-          755,
-          755
+          758,
+          758
         ],
         [
-          769,
-          769
+          772,
+          772
         ],
         [
-          806,
-          806
+          809,
+          809
         ],
         [
-          823,
-          823
+          826,
+          826
         ],
         [
-          828,
-          828
+          831,
+          831
         ]
       ],
       "non_test_regions": {
-        "total": 694,
-        "covered": 636,
-        "uncovered": 58,
-        "percent": 91.64
+        "total": 697,
+        "covered": 638,
+        "uncovered": 59,
+        "percent": 91.54
       },
       "whole_file_regions": {
-        "total": 694,
-        "covered": 636,
-        "uncovered": 58,
-        "percent": 91.64
+        "total": 697,
+        "covered": 638,
+        "uncovered": 59,
+        "percent": 91.54
       },
       "uncovered_regions_non_test": [
         [
@@ -9662,100 +9662,107 @@
           0
         ],
         [
-          709,
+          711,
           48,
-          709,
+          711,
           49,
           0
         ],
         [
-          712,
+          714,
           85,
-          712,
+          714,
           86,
           0
         ],
         [
-          713,
+          715,
           76,
-          713,
+          715,
           77,
           0
         ],
         [
-          714,
+          716,
+          76,
+          716,
+          77,
+          0
+        ],
+        [
+          717,
           78,
-          714,
+          717,
           79,
           0
         ],
         [
-          715,
+          718,
           48,
-          715,
-          49,
-          0
-        ],
-        [
-          719,
-          48,
-          719,
+          718,
           49,
           0
         ],
         [
           722,
-          71,
-          722,
-          72,
-          0
-        ],
-        [
-          723,
           48,
-          723,
+          722,
           49,
           0
         ],
         [
           725,
-          9,
+          71,
+          725,
+          72,
+          0
+        ],
+        [
+          726,
+          48,
+          726,
+          49,
+          0
+        ],
+        [
           728,
+          9,
+          731,
           11,
           0
         ],
         [
-          755,
+          758,
           17,
-          755,
+          758,
           57,
           0
         ],
         [
-          769,
+          772,
           21,
-          769,
+          772,
           61,
           0
         ],
         [
-          806,
+          809,
           17,
-          806,
+          809,
           57,
           0
         ],
         [
-          823,
+          826,
           17,
-          823,
+          826,
           68,
           0
         ],
         [
-          828,
+          831,
           21,
-          828,
+          831,
           61,
           0
         ]
@@ -9763,27 +9770,27 @@
     }
   },
   "non_test_lines": {
-    "total": 13202,
-    "covered": 12872,
+    "total": 13203,
+    "covered": 12873,
     "uncovered": 330,
     "percent": 97.5
   },
   "whole_file_lines": {
-    "total": 14079,
-    "covered": 13700,
+    "total": 14080,
+    "covered": 13701,
     "uncovered": 379,
     "percent": 97.31
   },
   "non_test_regions": {
-    "total": 15628,
-    "covered": 14428,
-    "uncovered": 1200,
+    "total": 15631,
+    "covered": 14430,
+    "uncovered": 1201,
     "percent": 92.32
   },
   "whole_file_regions": {
-    "total": 17261,
-    "covered": 16012,
-    "uncovered": 1249,
+    "total": 17264,
+    "covered": 16014,
+    "uncovered": 1250,
     "percent": 92.76
   }
 }

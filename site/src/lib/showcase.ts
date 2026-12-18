@@ -458,8 +458,12 @@ function labelledDetails(
 
 /** Two-series VAR inputs: the loaded series plus its one-step lagged
  * copy (a leading-indicator second equation), and a normalised time
- * exog path with its future continuation. */
-function varInputs(ctx: ShowcaseContext): {
+ * exog path with `futureSteps` continuation rows (one per forecast
+ * step, matching the `steps x n_exog` future-exog contract). */
+function varInputs(
+  ctx: ShowcaseContext,
+  futureSteps = 3,
+): {
   endog: number[];
   exog: number[];
   futureExog: number[];
@@ -472,7 +476,7 @@ function varInputs(ctx: ShowcaseContext): {
   }
   const scale = Math.max(1, n);
   const exog = Array.from({ length: n }, (_, t) => t / scale);
-  const futureExog = Array.from({ length: 3 }, (_, h) => (n + h) / scale);
+  const futureExog = Array.from({ length: futureSteps }, (_, h) => (n + h) / scale);
   return { endog, exog, futureExog };
 }
 
@@ -2301,12 +2305,8 @@ export const SHOWCASE: ShowcaseEntry[] = [
       numberInput("steps", "Forecast steps", 3, { min: 1 }),
     ],
     run: (ctx) => {
-      const { endog, exog, futureExog } = varInputs(ctx);
       const steps = integerParam(ctx, "steps", 3);
-      const future = futureExog.slice(0, steps);
-      if (future.length < steps) {
-        throw new Error(`needs ${steps} future exog rows, has ${future.length}`);
-      }
+      const { endog, exog, futureExog } = varInputs(ctx, steps);
       const raw = ctx.wasm.var_forecast_series(
         endog,
         2,
@@ -2314,7 +2314,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
         1,
         integerParam(ctx, "order", 1),
         steps,
-        future,
+        futureExog,
       );
       return {
         summary:
@@ -2334,14 +2334,14 @@ export const SHOWCASE: ShowcaseEntry[] = [
       numberInput("periods", "IRF periods", 3, { min: 1 }),
     ],
     run: (ctx) => {
-      const { endog, exog } = varInputs(ctx);
+      const { endog, exog } = varInputs(ctx, 0);
       const periods = integerParam(ctx, "periods", 3);
       const raw = ctx.wasm.var_irf_fevd_series(endog, 2, exog, 1, integerParam(ctx, "order", 1), periods);
       const fevdOffset = (periods + 1) * 4;
       const base = fevdOffset + (periods - 1) * 2;
       return {
         summary:
-          `FEVD of series 0 at h=${periods}: ` +
+          `FEVD of series 0 at h=${periods - 1}: ` +
           `shock0=${formatNumber((raw[base] as number) * 100)}%, ` +
           `shock1=${formatNumber((raw[base + 1] as number) * 100)}%`,
       };

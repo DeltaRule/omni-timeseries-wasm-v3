@@ -8225,10 +8225,10 @@ fn sweep_var<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverag
         }
         let exog: Vec<f64> = (0..n).map(|t| f64_of_usize(t) / 10.0).collect();
         let (exog_slice, n_exog, future): (&[f64], u32, Vec<f64>) = if with_exog {
+            // One future exog row per forecast step (n_exog = 1 here), not
+            // one per observation: the exog training matrix is n x 1.
             let steps_usize = usize::try_from(steps).unwrap_or(0);
-            let future = (0..steps_usize.saturating_mul(n))
-                .map(|i| f64_of_usize(i) / 7.0)
-                .collect();
+            let future = (0..steps_usize).map(|i| f64_of_usize(i) / 7.0).collect();
             (&exog, 1, future)
         } else {
             (&[], 0, Vec::new())

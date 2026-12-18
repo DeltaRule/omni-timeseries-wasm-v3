@@ -691,10 +691,12 @@ pub(crate) fn compute_var_irf_fevd(
     }
     let n_series = shape.n_series;
     // Matrix multiply-add terms: the MA recursion (`sum_h min(h, p)`
-    // products of k x k matrices), the orthogonalisation and the
-    // forecast-error covariance updates. The MA step count is the
-    // closed form of `sum_{h=1..periods} min(h, order)`, so a huge
-    // `periods` is rejected by the budget without looping over it.
+    // products of k x k matrices), the orthogonalisation, and the two
+    // k x k products per horizon in the forecast-error covariance
+    // (`Phi_h sigma_u` and `scaled Phi_h'`), plus the FEVD squares.
+    // The MA step count is the closed form of
+    // `sum_{h=1..periods} min(h, order)`, so a huge `periods` is
+    // rejected by the budget without looping over it.
     let periods_count = work(periods);
     let order_count = work(order);
     let ma_steps = if periods <= order {
@@ -710,6 +712,7 @@ pub(crate) fn compute_var_irf_fevd(
     let ma_work = ma_steps
         .checked_mul(cube)
         .and_then(|value| value.checked_add(work(periods_plus_one).checked_mul(cube)?))
+        .and_then(|value| value.checked_add(work(periods).checked_mul(cube)?))
         .and_then(|value| value.checked_add(work(periods).checked_mul(cube)?))
         .and_then(|value| value.checked_add(work(periods).checked_mul(square)?))
         .ok_or(SeriesError::ArithmeticOverflow)?;
