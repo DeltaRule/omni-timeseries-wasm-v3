@@ -84,8 +84,10 @@
 //! variance) is the same error. Degenerate inputs error with stable
 //! codes: constant series `ZERO_VARIANCE`, fewer than ten observations
 //! `INSUFFICIENT_SAMPLES`, non-finite values `NON_FINITE_VALUE`, an
-//! unknown model name `UNKNOWN_UC_MODEL`, a bad seasonal period
-//! `INVALID_PERIOD`, an AR order outside `0..=3` `INVALID_UC_AR_ORDER`.
+//! unknown model name `UNKNOWN_UC_MODEL`, a seasonal period of one or
+//! above `n / 2` (fewer than two cycles, including any huge caller
+//! period) `INVALID_PERIOD`, an AR order outside `0..=3`
+//! `INVALID_UC_AR_ORDER`.
 
 use crate::arima::pacf_to_coeffs;
 use crate::error::SeriesError;
@@ -152,7 +154,7 @@ enum UcParameterKind {
 impl UcSpec {
     /// State dimension `m`.
     const fn state_dim(self) -> usize {
-        let mut dimension = 0;
+        let mut dimension: usize = 0;
         if self.level {
             dimension += 1;
         }
@@ -160,7 +162,11 @@ impl UcSpec {
             dimension += 1;
         }
         if self.seasonal >= 2 {
-            dimension += self.seasonal - 1;
+            // Saturating: a caller-supplied u32 period can be huge, and on
+            // the 32-bit wasm target `seasonal - 1` plus the other
+            // components would otherwise wrap usize. The fit path rejects
+            // any period above n / 2 before this dimension is used.
+            dimension = dimension.saturating_add(self.seasonal - 1);
         }
         if self.cycle {
             dimension += 2;
@@ -713,7 +719,11 @@ pub(crate) fn compute_uc_forecast(
             actual: n,
         });
     }
-    if spec.seasonal == 1 || (spec.seasonal >= 2 && n < 2 * spec.seasonal) {
+    if spec.seasonal == 1 || (spec.seasonal >= 2 && spec.seasonal > n / 2) {
+        // Written as `seasonal > n / 2` (equivalent to `n < 2 * seasonal`
+        // for integers): forming `2 * seasonal` would overflow usize on
+        // the 32-bit wasm target for a huge caller period, panicking in
+        // debug instead of returning this documented domain error.
         return Err(SeriesError::InvalidPeriod {
             period: seasonal_period,
             observations: n,

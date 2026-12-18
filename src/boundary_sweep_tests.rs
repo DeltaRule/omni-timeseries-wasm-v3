@@ -6734,6 +6734,21 @@ fn sweep_uc<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage
         check(&case, "irregular", 0, false, 2, 3, 0.05, coverage);
         check(&case, "bogus", 0, false, 0, 1, 0.05, coverage);
         check(&case, "local level", 1, false, 0, 1, 2.0, coverage);
+        // Huge caller periods must be the documented INVALID_PERIOD error
+        // on every target: on wasm32 (usize = u32) forming `2 * period`
+        // used to overflow and panic. The second call also crosses the
+        // option set so the state-dimension arithmetic sees the period.
+        check(&case, "local level", u32::MAX, false, 0, 1, 0.05, coverage);
+        check(
+            &case,
+            "local linear trend",
+            u32::MAX,
+            true,
+            3,
+            1,
+            0.05,
+            coverage,
+        );
     }
     for _ in 0..3 {
         let case = short(&seeded_case(rng, pool));

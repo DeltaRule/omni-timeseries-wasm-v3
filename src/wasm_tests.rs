@@ -1795,6 +1795,26 @@ fn unobserved_components_export_end_to_end_in_wasm() {
     .as_string()
     .unwrap_or_else(|| panic!("error should be a message"));
     assert!(period.starts_with("[INVALID_PERIOD] "), "{period}");
+    // A caller period near u32::MAX must stay a domain error: it used to
+    // overflow usize on 32-bit wasm when the two-cycle rule was formed as
+    // `2 * seasonal_period`.
+    let huge_period = unobserved_components_forecast_series(
+        &timestamps,
+        &values,
+        "local level",
+        u32::MAX,
+        false,
+        0,
+        1,
+        0.05,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        huge_period.starts_with("[INVALID_PERIOD] "),
+        "{huge_period}"
+    );
     let order = unobserved_components_forecast_series(
         &timestamps,
         &values,

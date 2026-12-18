@@ -3262,7 +3262,9 @@ Optional components combine with every entry:
   `gamma_t = -sum_{j=1..s-1} gamma_{t-j} + omega_t`; the period must
   leave at least two complete cycles (`n >= 2 * seasonal_period`,
   `INVALID_PERIOD` otherwise, as must `seasonal_period = 1`; `0` is no
-  seasonal component).
+  seasonal component). The check is evaluated as
+  `seasonal_period > n / 2` so a huge `u32` period is a domain error
+  on every target instead of a 32-bit `usize` overflow.
 - `cycle = true`: a stochastic damped cycle with two states and shared
   disturbance variance, transition
   `damping * [[cos f, sin f], [-sin f, cos f]]`.
@@ -3303,9 +3305,13 @@ top of `k_params`), so the criteria are directly comparable to
 `[forecasts (horizon), lower (horizon), upper (horizon),
 log_likelihood, aic, bic, parameters...]`. Forecasts propagate the
 final filtered state and covariance through the transition, and each
-interval is `forecast +- z_{1-alpha/2} * sqrt(Z P_h Z' + H)` with `H`
-the irregular variance (so a horizon carries the full forecast-error
-variance, statsmodels' `var_pred_mean`).
+interval is `forecast +- z_{1-alpha/2} * sqrt(Z P_h Z' + H)` with
+`H = sigma2.irregular`: that is the full forecast-error variance of
+the observation. statsmodels' `conf_int` on `get_forecast()` is
+`z * sqrt(var_pred_mean)`, and its `var_pred_mean` is the
+forecast-error covariance `Z P_h Z' + H` (the name mentions the mean
+but the stored value includes the observation variance, as verified
+numerically), so the half-widths are directly comparable.
 
 *Optimisation, convergence and error policy.* Deterministic
 multi-start Nelder-Mead over logistic-bounded coordinates
@@ -3340,11 +3346,17 @@ state_dim^3` against `MAX_UC_FIT_VISITS` (400,000,000) before fitting
 (§9). The core filter additionally enforces its own
 `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass.
 
-*Verification.* Golden cases on AirPassengers and Mauna Loa CO2
-(100-observation training slices): local level, local linear trend,
-smooth trend, trend + seasonal(12), a CO2 smooth-trend + seasonal(12),
-and an AirPassengers AR(2); plus an ETS-style error set. The references
-are multi-start exact-diffuse statsmodels fits (the same parameter menu,
+*Verification.* Golden cases on AirPassengers, Mauna Loa CO2 and
+Sunspots (100-observation training slices), 14 in total:
+AirPassengers local level, local linear trend, smooth trend, local
+linear trend + seasonal(12) and irregular AR(2); CO2 local level,
+local linear trend, smooth trend, local linear trend + seasonal(12)
+and smooth trend + seasonal(12); Sunspots local level, local linear
+trend, smooth trend and local level + cycle
+(`forecast_uc_local_level_cycle`, the only cycle case). Three error
+cases on the calendar fixture cover insufficient samples, an unknown
+model and an invalid AR order. The references are multi-start
+exact-diffuse statsmodels fits (the same parameter menu,
 `stochastic_cycle`/`damped_cycle` when a cycle is requested).
 Per-case tolerances: forecasts 6% relative, interval half-widths 15%
 relative, log-likelihood/AIC/BIC 1e-3 relative. The fitted parameter
@@ -3352,8 +3364,12 @@ vector is returned for inspection but not part of the acceptance
 parity (a variance at the boundary can move while the likelihood is
 flat). The generated parity report records the measured maximum over
 all structural comparisons as 1.491437e-3 relative (1.210747e-1
-absolute); that maximum is a forecast comparison (the criteria are
-asserted at 1e-3 per case by the golden harness).
+absolute); both maxima come from interval half-width comparisons
+(`forecast_uc_local_linear_trend_s12` on CO2 for the relative one,
+`forecast_uc_smooth_trend` on AirPassengers for the absolute one).
+Measured per-category maxima: half-widths 1.491e-3, point forecasts
+3.918e-5, log-likelihood/AIC/BIC 4.511e-5 relative; the criteria are
+asserted at 1e-3 per case by the golden harness.
 
 ## 11. Research note: deviations from pandas / statsmodels
 

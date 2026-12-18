@@ -12822,6 +12822,15 @@ fn unobserved_components_reject_degenerate_inputs() {
             observations: 30
         }
     );
+    // A huge caller period must be the documented domain error on every
+    // target: on 32-bit wasm `2 * seasonal` would overflow usize.
+    assert_eq!(
+        run(&values, &timestamps, "local level", u32::MAX, 0, 1, 0.05),
+        SeriesError::InvalidPeriod {
+            period: u32::MAX,
+            observations: 30
+        }
+    );
     assert_eq!(
         run(
             &values[..20],

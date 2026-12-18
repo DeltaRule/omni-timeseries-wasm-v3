@@ -136,7 +136,7 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.9 Granger causality increment) | 11930 / 12880 | 92.62% | 950 |
 | Recorded baseline (§10.9 Phillips-Perron increment) | 13450 / 14506 | 92.72% | 1056 |
 | Recorded baseline (§10.14 rolling-origin forecast backtest increment) | 13775 / 14865 | 92.67% | 1090 |
-| Recorded baseline (§10.16 unobserved-components increment) | 15126 / 16370 | 92.4% | 1244 |
+| Recorded baseline (§10.16 unobserved-components increment) | 15127 / 16371 | 92.4% | 1244 |
 
 Whole production files at the current (§10.14 rolling-origin forecast
 backtest increment)
@@ -1789,7 +1789,7 @@ module `src/uc.rs` (496 non-test lines, 98.99% covered) on top of the
 existing diffuse Kalman core. Non-test coverage is
 13429 / 13789 lines
 (97.39%, 360 uncovered) and
-15126 / 16370 regions
+15127 / 16371 regions
 (92.4%, 1244 uncovered).
 The module is exercised natively by the model-menu/layout/determinism
 test, the degenerate-input and work-budget domains, the AR mapping and
@@ -1897,3 +1897,21 @@ Region spans (same categories as above):
   src/uc.rs:776:83-776:84, src/uc.rs:778:77-778:78, src/uc.rs:791:67-791:68,
   src/uc.rs:796:79-796:80, src/uc.rs:798:52-798:53, src/uc.rs:802:45-802:46,
   src/uc.rs:809:6-809:7, src/uc.rs:814:62-814:63, src/uc.rs:816:51-816:52
+
+Addendum after the overflow-fix `src/uc.rs` comment lines (same
+categories as above; historical lists are kept as the record):
+
+Line edges: src/uc.rs:260, src/uc.rs:321, src/uc.rs:460, src/uc.rs:779,
+src/uc.rs:783
+
+Region spans:
+  src/uc.rs:234:96-234:97, src/uc.rs:236:89-236:90, src/uc.rs:260:9-260:10,
+  src/uc.rs:321:9-321:10, src/uc.rs:460:13-460:14, src/uc.rs:514:98-514:99,
+  src/uc.rs:544:49-544:50, src/uc.rs:545:52-545:53, src/uc.rs:553:10-553:11,
+  src/uc.rs:677:46-677:47, src/uc.rs:679:45-679:46, src/uc.rs:682:51-682:52,
+  src/uc.rs:683:62-683:63, src/uc.rs:685:51-685:52, src/uc.rs:758:96-758:97,
+  src/uc.rs:772:6-772:7, src/uc.rs:779:13-779:33, src/uc.rs:783:18-783:31,
+  src/uc.rs:786:83-786:84, src/uc.rs:787:77-787:78, src/uc.rs:788:77-788:78,
+  src/uc.rs:801:67-801:68, src/uc.rs:806:79-806:80, src/uc.rs:808:52-808:53,
+  src/uc.rs:812:45-812:46, src/uc.rs:819:6-819:7, src/uc.rs:824:62-824:63,
+  src/uc.rs:825:51-825:52, src/uc.rs:826:51-826:52,
