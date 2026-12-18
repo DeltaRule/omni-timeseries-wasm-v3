@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 77 exports.
+//! never-panic / finite-or-error contract across all 78 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -59,6 +59,7 @@ use crate::multiseries::*;
 use crate::resampling::*;
 use crate::rolling::*;
 use crate::stats::*;
+use crate::uc::*;
 use crate::validation::*;
 use crate::var::*;
 
@@ -72,7 +73,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 74] = [
+const FALLIBLE_EXPORTS: [&str; 75] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -105,6 +106,7 @@ const FALLIBLE_EXPORTS: [&str; 74] = [
     "theta_forecast_series",
     "forecast_backtest_series",
     "ets_forecast_series",
+    "unobserved_components_forecast_series",
     "seasonal_naive_forecast_options_series",
     "simple_exponential_smoothing_forecast_options_series",
     "holt_forecast_options_series",
@@ -936,6 +938,20 @@ trait SweepApi {
         clippy::too_many_arguments,
         reason = "test-only sweep trait mirroring the boundary signature"
     )]
+    fn unobserved_components_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        model: &str,
+        seasonal_period: u32,
+        cycle: bool,
+        ar_order: u32,
+        horizon: u32,
+        alpha: f64,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the boundary signature"
+    )]
     fn seasonal_naive_forecast_options_series(
         timestamps_ms: &[i64],
         values: &[f64],
@@ -1728,6 +1744,34 @@ impl SweepApi for NativeSweep {
         compute_ets_forecast(timestamps_ms, values, period, horizon, criterion, alpha)
             .map(|result| result.into_flat())
             .map_err(|error| error.boundary_message())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn unobserved_components_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        model: &str,
+        seasonal_period: u32,
+        cycle: bool,
+        ar_order: u32,
+        horizon: u32,
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        compute_uc_forecast(
+            timestamps_ms,
+            values,
+            model,
+            seasonal_period,
+            cycle,
+            ar_order,
+            horizon,
+            alpha,
+        )
+        .map(|result| result.into_flat())
+        .map_err(|error| error.boundary_message())
     }
 
     #[allow(
@@ -2937,6 +2981,33 @@ impl SweepApi for ExportedSweep {
     ) -> Result<Vec<f64>, String> {
         super::ets_forecast_series(timestamps_ms, values, period, horizon, criterion, alpha)
             .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep mirror of the boundary signature"
+    )]
+    fn unobserved_components_forecast_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        model: &str,
+        seasonal_period: u32,
+        cycle: bool,
+        ar_order: u32,
+        horizon: u32,
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        super::unobserved_components_forecast_series(
+            timestamps_ms,
+            values,
+            model,
+            seasonal_period,
+            cycle,
+            ar_order,
+            horizon,
+            alpha,
+        )
+        .map_err(js_error_to_string)
     }
 
     #[allow(
@@ -6582,6 +6653,115 @@ fn sweep_ets<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverag
     }
 }
 
+/// §10.16 structural state-space sweep: the documented model menu,
+/// seasonal/cycle/AR options, horizons and alpha values crossed with
+/// (truncated) series. Every call is a full multi-start maximum
+/// likelihood fit, so the series are capped at 40 observations and the
+/// seasonal period stays small: the dense Kalman work grows with the
+/// state dimension cubed. Flat layouts are `3 * horizon + 3` outputs
+/// plus the fitted parameter vector.
+fn sweep_uc<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage: &mut Coverage) {
+    let export = "unobserved_components_forecast_series";
+    let models = [
+        "",
+        "irregular",
+        "local level",
+        "local linear trend",
+        "smooth trend",
+        "local quadratic trend",
+    ];
+    let check = |case: &SeriesCase,
+                 model: &str,
+                 seasonal: u32,
+                 cycle: bool,
+                 ar: u32,
+                 horizon: u32,
+                 alpha: f64,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} model={model:?} seasonal={seasonal} cycle={cycle} ar={ar} \
+             horizon={horizon} alpha={alpha}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::unobserved_components_forecast_series(
+                &case.timestamps,
+                &case.values,
+                model,
+                seasonal,
+                cycle,
+                ar,
+                horizon,
+                alpha,
+            ),
+            None,
+        );
+        if let Some(values) = output {
+            let horizon = usize::try_from(horizon).unwrap_or(0);
+            assert!(
+                values.len() >= 3 * horizon + 3,
+                "{context}: layout shorter than 3*horizon + 3"
+            );
+            for step in 0..horizon {
+                assert!(
+                    values[horizon + step] <= values[step]
+                        && values[step] <= values[2 * horizon + step],
+                    "{context}: interval ordering at step {step}"
+                );
+            }
+            for value in &values[3 * horizon..] {
+                assert!(value.is_finite(), "{context}: non-finite summary value");
+            }
+        }
+    };
+    let short = |case: &SeriesCase| {
+        let values = case.values.len().min(40);
+        let timestamps = case.timestamps.len().min(40);
+        series_case(
+            &case.label,
+            case.timestamps[..timestamps].to_vec(),
+            case.values[..values].to_vec(),
+        )
+    };
+    for case in pool {
+        let case = short(case);
+        check(&case, "local level", 0, false, 0, 1, 0.05, coverage);
+        check(&case, "local linear trend", 4, false, 0, 2, 0.0, coverage);
+        check(&case, "smooth trend", 0, true, 0, 1, 0.1, coverage);
+        check(&case, "irregular", 0, false, 2, 3, 0.05, coverage);
+        check(&case, "bogus", 0, false, 0, 1, 0.05, coverage);
+        check(&case, "local level", 1, false, 0, 1, 2.0, coverage);
+        // Huge caller periods must be the documented INVALID_PERIOD error
+        // on every target: on wasm32 (usize = u32) forming `2 * period`
+        // used to overflow and panic. The second call also crosses the
+        // option set so the state-dimension arithmetic sees the period.
+        check(&case, "local level", u32::MAX, false, 0, 1, 0.05, coverage);
+        check(
+            &case,
+            "local linear trend",
+            u32::MAX,
+            true,
+            3,
+            1,
+            0.05,
+            coverage,
+        );
+    }
+    for _ in 0..3 {
+        let case = short(&seeded_case(rng, pool));
+        let model = models[rng.below(models.len())];
+        let seasonal = [0_u32, 2, 4, 1][rng.below(4)];
+        let cycle = rng.below(2) == 0;
+        let ar = [0_u32, 1, 2, 4][rng.below(4)];
+        let horizon = pick_u32(rng, &horizon_pool(case.values.len()));
+        let alpha = [0.0, 0.05, 0.5, 1.0][rng.below(4)];
+        check(&case, model, seasonal, cycle, ar, horizon, alpha, coverage);
+    }
+}
+
 fn sweep_forecast_options<A: SweepApi>(
     rng: &mut XorShift64Star,
     pool: &[SeriesCase],
@@ -8368,6 +8548,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     // (and their recorded coverage) unchanged when an export is added.
     sweep_backtest::<A>(&mut rng, &pool, &mut coverage);
     sweep_var::<A>(&mut rng, &pool, &mut coverage);
+    sweep_uc::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

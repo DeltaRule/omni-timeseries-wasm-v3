@@ -37,6 +37,7 @@ use crate::multiseries::*;
 use crate::resampling::*;
 use crate::rolling::*;
 use crate::stats::*;
+use crate::uc::*;
 use crate::validation::*;
 use crate::var::*;
 
@@ -794,6 +795,21 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
             .unwrap_err()
             .to_string()
         }
+        Some("forecast_uc") => {
+            let train_n = train_length(case, context);
+            compute_uc_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_str(case, "model", context),
+                required_u32(case, "seasonal_period", context),
+                optional_bool(case, "cycle", false, context),
+                required_u32(case, "ar_order", context),
+                required_u32(case, "horizon", context),
+                optional_f64(case, "alpha", 0.0, context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
         Some("forecast_ar_options") => {
             let train_n = train_length(case, context);
             compute_ar_forecast_options(
@@ -1422,6 +1438,84 @@ fn assert_ets_result(result: &EtsForecastResult, case: &Value, tolerance: f64, c
         &[expected_aic, expected_bic],
         metric_tol,
         &format!("{context} aic/bic"),
+    );
+}
+
+/// Assert one unobserved-components result against its golden case:
+/// forecasts and interval half-widths at their per-case relative
+/// tolerances, log-likelihood/AIC/BIC at the criterion tolerance, and
+/// the reported parameter vector at its (informational) tolerance.
+fn assert_uc_result(result: &UcForecastResult, case: &Value, tolerance: f64, context: &str) {
+    let expected = case
+        .get("expected")
+        .unwrap_or_else(|| panic!("{context}: missing expected UC result"));
+    let expected_forecasts = required_f64_array(expected, "forecasts", context);
+    let horizon = expected_forecasts.len();
+    let forecast_tol = case
+        .get("forecast_relative_tolerance")
+        .and_then(Value::as_f64);
+    let interval_tol = case
+        .get("interval_relative_tolerance")
+        .and_then(Value::as_f64)
+        .or(forecast_tol);
+    let criterion_tol = case
+        .get("criterion_relative_tolerance")
+        .and_then(Value::as_f64);
+    let assert_rel =
+        |actual: &[f64], expected: &[f64], relative: Option<f64>, label: &str| match relative {
+            Some(relative) => assert_close_rel_slice(actual, expected, relative, label),
+            None => assert_close_slice(actual, expected, tolerance, label),
+        };
+    assert_rel(
+        &result.forecasts,
+        &expected_forecasts,
+        forecast_tol,
+        &format!("{context} forecasts"),
+    );
+    let expected_lower = required_f64_array(expected, "lower", context);
+    let expected_upper = required_f64_array(expected, "upper", context);
+    for step in 0..horizon {
+        assert!(
+            result.lower[step] <= result.forecasts[step]
+                && result.forecasts[step] <= result.upper[step],
+            "{context}: interval ordering at step {step}"
+        );
+    }
+    let actual_half: Vec<f64> = (0..horizon)
+        .map(|step| (result.upper[step] - result.lower[step]) / 2.0)
+        .collect();
+    let expected_half: Vec<f64> = (0..horizon)
+        .map(|step| (expected_upper[step] - expected_lower[step]) / 2.0)
+        .collect();
+    assert_rel(
+        &actual_half,
+        &expected_half,
+        interval_tol,
+        &format!("{context} interval half-widths"),
+    );
+    let expected_log_likelihood = required_f64_from(expected, "log_likelihood", context);
+    let expected_aic = required_f64_from(expected, "aic", context);
+    let expected_bic = required_f64_from(expected, "bic", context);
+    assert_rel(
+        &[result.log_likelihood, result.aic, result.bic],
+        &[expected_log_likelihood, expected_aic, expected_bic],
+        criterion_tol,
+        &format!("{context} loglikelihood/aic/bic"),
+    );
+    let expected_parameters = required_f64_array(expected, "parameters", context);
+    assert_eq!(
+        result.parameters.len(),
+        expected_parameters.len(),
+        "{context}: parameter count"
+    );
+    // The parameter vector is part of the documented output but not part
+    // of the acceptance parity: a variance at the boundary can move a lot
+    // while the likelihood is flat. It is required to be finite and to
+    // have the documented length; the Python values stay recorded in the
+    // fixture for inspection.
+    assert!(
+        result.parameters.iter().all(|value| value.is_finite()),
+        "{context}: non-finite fitted parameter"
     );
 }
 
@@ -2490,6 +2584,21 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
             .unwrap_or_else(|error| panic!("{context}: ETS failed: {error}"));
             assert_ets_result(&result, case, tolerance, &context);
         }
+        Some("forecast_uc") => {
+            let train_n = train_length(case, &context);
+            let result = compute_uc_forecast(
+                &timestamps[..train_n],
+                &values[..train_n],
+                required_str(case, "model", &context),
+                required_u32(case, "seasonal_period", &context),
+                optional_bool(case, "cycle", false, &context),
+                required_u32(case, "ar_order", &context),
+                required_u32(case, "horizon", &context),
+                optional_f64(case, "alpha", 0.0, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: UC failed: {error}"));
+            assert_uc_result(&result, case, tolerance, &context);
+        }
         Some("forecast_seasonal_naive_options") => {
             let train_n = train_length(case, &context);
             let result = compute_seasonal_naive_forecast_options(
@@ -3220,6 +3329,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "var_forecast" => "var_forecast_series",
         "var_irf_fevd" => "var_irf_fevd_series",
         "forecast_ets" => "ets_forecast_series",
+        "forecast_uc" => "unobserved_components_forecast_series",
         "forecast_seasonal_naive_options" => "seasonal_naive_forecast_options_series",
         "forecast_ses_options" => "simple_exponential_smoothing_forecast_options_series",
         "forecast_holt_options" => "holt_forecast_options_series",

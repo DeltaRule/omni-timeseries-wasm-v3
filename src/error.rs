@@ -411,6 +411,13 @@ pub(crate) enum SeriesError {
     /// Impulse-response / variance-decomposition `periods` was zero
     /// (`var_irf_fevd_series` needs at least one horizon).
     InvalidPeriods { periods: u32 },
+    /// Unobserved-components model name was not recognised
+    /// (`unobserved_components_forecast_series`).
+    UnknownUcModel(String),
+    /// Unobserved-components autoregressive order was outside its
+    /// documented `0..=3` domain
+    /// (`unobserved_components_forecast_series`).
+    InvalidUcArOrder { order: u32 },
 }
 
 impl fmt::Display for SeriesError {
@@ -1068,6 +1075,17 @@ impl fmt::Display for SeriesError {
                 f,
                 "invalid periods {periods}: impulse responses need at least one horizon"
             ),
+            Self::UnknownUcModel(model) => write!(
+                f,
+                "unknown unobserved-components model {model:?}: expected \
+                 \"irregular\", \"local level\", \"local linear trend\" or \
+                 \"smooth trend\""
+            ),
+            Self::InvalidUcArOrder { order } => write!(
+                f,
+                "invalid unobserved-components AR order {order}: expected \
+                 0 (no autoregressive component) or 1..=3"
+            ),
         }
     }
 }
@@ -1206,6 +1224,8 @@ impl SeriesError {
             Self::InvalidVarOrder { .. } => "INVALID_VAR_ORDER",
             Self::SingularResidualCovariance => "SINGULAR_RESIDUAL_COVARIANCE",
             Self::InvalidPeriods { .. } => "INVALID_PERIODS",
+            Self::UnknownUcModel(_) => "UNKNOWN_UC_MODEL",
+            Self::InvalidUcArOrder { .. } => "INVALID_UC_AR_ORDER",
         }
     }
 

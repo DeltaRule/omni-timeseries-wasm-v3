@@ -18,6 +18,15 @@
 //! implemented (every current and planned crate model has one
 //! observed series at the boundary).
 //!
+//! The initial distribution `(a_0, P_0)` describes `x_0`, so the
+//! first observation is `y_0 = Z x_0 + d + epsilon_0` with no
+//! transition applied before it; `T` acts between observations
+//! (`x_t = T x_{t-1} + c + R eta_t`). This is the statsmodels
+//! indexing convention, which matters only for the diffuse block:
+//! a proper initial covariance is propagated identically either
+//! way, while the exact diffuse likelihood depends on whether `T`
+//! is applied before the first observation.
+//!
 //! # Diffuse initialisation
 //!
 //! `x_0 ~ N(a_0, P_* + kappa P_inf)` with `kappa -> infinity` and
@@ -84,7 +93,7 @@
 
 #![allow(
     dead_code,
-    reason = "general state-space core: the ETS export uses optimise_bounded, and the Kalman filter is exercised by the unit tests and kept for the VAR/state-space follow-ons the contract records"
+    reason = "general state-space core: the ETS export uses optimise_bounded, the §10.16 unobserved-components export uses the Kalman filter and the optimiser, and the remaining helpers are exercised by the unit tests"
 )]
 
 use crate::error::SeriesError;
@@ -136,6 +145,23 @@ pub(crate) struct KalmanOutcome {
     pub(crate) predicted_states: Vec<f64>,
     /// Filtered state means `a_{t|t}` (`n x m`, row-major).
     pub(crate) filtered_states: Vec<f64>,
+    /// Filtered state covariance `P_{n|n}` (proper part, `m x m`,
+    /// row-major) after the last observation. The diffuse part is
+    /// resolved (or exactly zero) whenever this is usable for
+    /// forecasting.
+    pub(crate) filtered_covariance: Vec<f64>,
+    /// Observations processed while the diffuse block was active.
+    /// The `2 pi` diffuse constant omitted from
+    /// [`Self::log_likelihood`] is `diffuse_observations / 2 *
+    /// log(2 pi)`; callers that compare against statsmodels add it
+    /// back (statsmodels includes it for exact diffuse
+    /// initialisation).
+    pub(crate) diffuse_observations: usize,
+    /// Whether any diffuse covariance entry is still numerically
+    /// non-zero after the last observation (forecast variances would be
+    /// unbounded; the caller must reject rather than return a finite
+    /// interval).
+    pub(crate) unresolved_diffuse: bool,
     /// Whether the steady-state freeze engaged before the last step.
     pub(crate) steady_state: bool,
 }
@@ -314,30 +340,35 @@ pub(crate) fn kalman_filter(
     let mut previous_gain = vec![0.0_f64; m];
     let mut previous_f = f64::NAN;
     let mut steady_state = false;
+    let mut diffuse_observations = 0_usize;
 
-    for &observation in observations {
-        // Prediction: a = T a + c.
-        let previous_state = state.clone();
-        let mut predicted = model.state_intercept.clone();
-        for row in 0..m {
-            let mut total = model.state_intercept[row];
-            for column in 0..m {
-                total += transition[row * m + column] * previous_state[column];
+    for (step, &observation) in observations.iter().enumerate() {
+        // Prediction between observations (none before the first one,
+        // matching the initial-distribution convention in the module
+        // docs): a = T a + c.
+        if step > 0 {
+            let previous_state = state.clone();
+            let mut predicted = model.state_intercept.clone();
+            for row in 0..m {
+                let mut total = model.state_intercept[row];
+                for column in 0..m {
+                    total += transition[row * m + column] * previous_state[column];
+                }
+                predicted[row] = total;
             }
-            predicted[row] = total;
-        }
-        state = predicted;
-        if !frozen {
-            // Covariance prediction: P_inf = T P_inf T';
-            // P_* = T P_* T' + RQR'. Skipped once frozen: F and the gain
-            // are constant, so the fixed point is already in place.
-            sandwich(m, transition, &p_inf, &mut next_p_inf, &mut scratch);
-            std::mem::swap(&mut p_inf, &mut next_p_inf);
-            sandwich(m, transition, &p_star, &mut next_p_star, &mut scratch);
-            for (slot, &addition) in next_p_star.iter_mut().zip(&state_variance) {
-                *slot += addition;
+            state = predicted;
+            if !frozen {
+                // Covariance prediction: P_inf = T P_inf T';
+                // P_* = T P_* T' + RQR'. Skipped once frozen: F and the gain
+                // are constant, so the fixed point is already in place.
+                sandwich(m, transition, &p_inf, &mut next_p_inf, &mut scratch);
+                std::mem::swap(&mut p_inf, &mut next_p_inf);
+                sandwich(m, transition, &p_star, &mut next_p_star, &mut scratch);
+                for (slot, &addition) in next_p_star.iter_mut().zip(&state_variance) {
+                    *slot += addition;
+                }
+                std::mem::swap(&mut p_star, &mut next_p_star);
             }
-            std::mem::swap(&mut p_star, &mut next_p_star);
         }
         predicted_states.extend_from_slice(&state);
 
@@ -377,6 +408,7 @@ pub(crate) fn kalman_filter(
         let diffuse = f_inf > STEADY_STATE_TOLERANCE && diffuse_scale > STEADY_STATE_TOLERANCE;
         if diffuse {
             // Exact diffuse step: drop the 2 pi constant and v^2/F.
+            diffuse_observations += 1;
             log_likelihood += -0.5 * f_inf.ln();
             for row in 0..m {
                 gain[row] = m_inf[row] / f_inf;
@@ -443,8 +475,81 @@ pub(crate) fn kalman_filter(
         log_likelihood,
         predicted_states,
         filtered_states,
+        filtered_covariance: p_star,
+        diffuse_observations,
+        unresolved_diffuse: p_inf
+            .iter()
+            .any(|&value| value.abs() > STEADY_STATE_TOLERANCE),
         steady_state,
     })
+}
+
+/// Point forecasts and forecast-error variances from a filtered state:
+/// `mean_h = Z T^h a + d` and `var_h = Z P_h Z' + H` with
+/// `P_h = T P_{h-1} T' + R Q R'` starting from the filtered
+/// `(a, P)`. Used by the unobserved-components export; every output is
+/// finite-checked.
+pub(crate) fn forecast_from_filtered(
+    model: &StateSpaceModel,
+    filtered_state: &[f64],
+    filtered_covariance: &[f64],
+    horizon: usize,
+) -> Result<(Vec<f64>, Vec<f64>), SeriesError> {
+    let m = model.state_dim;
+    if filtered_state.len() != m || filtered_covariance.len() != m * m {
+        return Err(SeriesError::ArithmeticOverflow);
+    }
+    let r = model.state_disturbance.len().checked_div(m).unwrap_or(0);
+    let mut state_variance = vec![0.0_f64; m * m];
+    for row in 0..m {
+        for column in 0..m {
+            let mut total = 0.0_f64;
+            for inner_row in 0..r {
+                for inner_column in 0..r {
+                    total += model.state_disturbance[row * r + inner_row]
+                        * model.state_variance[inner_row * r + inner_column]
+                        * model.state_disturbance[column * r + inner_column];
+                }
+            }
+            state_variance[row * m + column] = total;
+        }
+    }
+    let mut state = filtered_state.to_vec();
+    let mut covariance = filtered_covariance.to_vec();
+    let mut next = vec![0.0_f64; m * m];
+    let mut scratch = vec![0.0_f64; m * m];
+    let mut means = Vec::with_capacity(horizon);
+    let mut variances = Vec::with_capacity(horizon);
+    for _ in 0..horizon {
+        let previous = state.clone();
+        for row in 0..m {
+            let mut total = model.state_intercept[row];
+            for column in 0..m {
+                total += model.transition[row * m + column] * previous[column];
+            }
+            state[row] = total;
+        }
+        sandwich(m, &model.transition, &covariance, &mut next, &mut scratch);
+        for (slot, &addition) in next.iter_mut().zip(&state_variance) {
+            *slot += addition;
+        }
+        covariance.clone_from_slice(&next);
+        let mean = dot(&model.observation, &state) + model.observation_intercept;
+        let mut variance = model.observation_variance;
+        for row in 0..m {
+            let mut product = 0.0_f64;
+            for column in 0..m {
+                product += covariance[row * m + column] * model.observation[column];
+            }
+            variance += model.observation[row] * product;
+        }
+        if !(mean.is_finite() && variance.is_finite() && variance >= 0.0) {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        means.push(mean);
+        variances.push(variance);
+    }
+    Ok((means, variances))
 }
 
 /// One fitted point of a bounded multi-start optimisation.

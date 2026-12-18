@@ -113,6 +113,7 @@ EXPECTED_EXPORTS = {
     "var_select_order_series",
     "var_forecast_series",
     "var_irf_fevd_series",
+    "unobserved_components_forecast_series",
 }
 
 # Golden operations whose results are integers compared exactly; they
@@ -146,6 +147,7 @@ FORECAST_OPERATIONS = {
     "forecast_ar",
     "forecast_theta",
     "forecast_ets",
+    "forecast_uc",
 }
 
 
@@ -503,6 +505,13 @@ def test_parity_report_matches_fixtures_and_markdown():
             # statsmodels heuristic-init fit with the documented
             # multi-start optimiser deviation; simulated intervals carry
             # the 15% allowance.
+            assert max_rel_error is not None, f"{operation}: missing max_rel_error"
+            assert max_rel_error <= 0.15, f"{operation}: per-case bound"
+        elif operation == "forecast_uc":
+            # Structural state-space MLE: forecasts (6%), interval
+            # half-widths (15%) and criteria (1e-3) are compared against
+            # a multi-start statsmodels UnobservedComponents fit. The
+            # recorded maximum covers the forecast/interval comparisons.
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 0.15, f"{operation}: per-case bound"
         elif operation == "forecast_theta":

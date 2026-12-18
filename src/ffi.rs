@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 77 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 78 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -50,6 +50,7 @@ use crate::stats::{
     compute_phillips_perron, compute_rolling_std, compute_seasonal_decomposition_options,
     compute_stl_decomposition, StlOptions,
 };
+use crate::uc::compute_uc_forecast;
 use crate::validation::{compute_mean, parse_summary_mode, SummaryMode};
 use crate::var::{
     compute_var_fit, compute_var_forecast, compute_var_irf_fevd, compute_var_select_order,
@@ -2034,6 +2035,72 @@ pub fn ets_forecast_series(
 ) -> Result<Vec<f64>, JsValue> {
     let result = compute_ets_forecast(timestamps_ms, values, period, horizon, criterion, alpha)
         .map_err(to_js_value)?;
+    Ok(result.into_flat())
+}
+
+/// Unobserved-components (structural) model fit and forecast (§10.16):
+/// maximum likelihood over the diffuse Kalman filter, with a documented
+/// model menu, parameter constraints and deterministic multi-start
+/// optimisation.
+///
+/// JS inputs: series as above, `model: string` (one of
+/// `"irregular"`, `"local level"`, `"local linear trend"`,
+/// `"smooth trend"`; see `docs/data-contract.md` §10.16),
+/// `seasonal_period: number` (`0` = none, otherwise `>= 2` with at least
+/// two complete cycles), `cycle: boolean` (adds a stochastic damped
+/// cycle), `ar_order: number` (`0` = none, `1..=3` adds a stationary
+/// autoregressive component), `horizon: number` (`>= 1`) and
+/// `alpha: number` (significance for the `1 - alpha` prediction
+/// intervals; `0` selects the documented default `0.05`, otherwise
+/// `0 < alpha < 1`).
+///
+/// Returns flat `[forecasts (horizon), lower (horizon), upper (horizon),
+/// log_likelihood, aic, bic, parameters...]`. The parameter vector is,
+/// in order and only for included components: `sigma2.irregular`,
+/// `sigma2.level`, `sigma2.trend`, `sigma2.seasonal`,
+/// `sigma2.cycle`, `sigma2.ar`, `frequency.cycle`, `damping.cycle`,
+/// `ar.L1..ar.Lp`. Python reference:
+/// `statsmodels.tsa.statespace.structural.UnobservedComponents` with
+/// `use_exact_diffuse=True` (see `docs/data-contract.md` §10.16 for the
+/// documented per-case tolerances and the criteria convention).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series (including non-finite values), a zero or over-cap
+/// horizon, fewer than ten observations, a constant series
+/// (`ZERO_VARIANCE`), an unknown `model` name (`UNKNOWN_UC_MODEL`), a
+/// seasonal period of one or fewer than two cycles
+/// (`INVALID_PERIOD`), an AR order above three (`INVALID_UC_AR_ORDER`),
+/// an invalid `alpha`, over-budget work (`TOO_MUCH_WORK`), an unresolved
+/// diffuse block or a non-converging fit (`NON_FINITE_RESULT`). It never
+/// panics and never returns NaN.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the documented flat boundary signature: series, model menu, three component options, horizon and interval level"
+)]
+#[wasm_bindgen]
+pub fn unobserved_components_forecast_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    model: &str,
+    seasonal_period: u32,
+    cycle: bool,
+    ar_order: u32,
+    horizon: u32,
+    alpha: f64,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_uc_forecast(
+        timestamps_ms,
+        values,
+        model,
+        seasonal_period,
+        cycle,
+        ar_order,
+        horizon,
+        alpha,
+    )
+    .map_err(to_js_value)?;
     Ok(result.into_flat())
 }
 

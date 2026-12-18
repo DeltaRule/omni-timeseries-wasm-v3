@@ -58,6 +58,7 @@ const {
   theta_forecast_series,
   forecast_backtest_series,
   ets_forecast_series,
+  unobserved_components_forecast_series,
   ar_forecast_options_series,
   arima_forecast_series,
   ar_exog_forecast_series,
@@ -577,7 +578,11 @@ console.log(`theta_forecast_series(1..10, period ignored, 2) = ${thetaForecast}`
 assert.ok(thetaForecast.every(Number.isFinite), "theta forecasts finite");
 assert.equal(thetaForecast.length, 2 + 3);
 
-const backtest = forecast_backtest_series(tenTs, tenVs, "ar", 2, "expanding", 6, 2, 0, 2);
+// A non-degenerate series for the backtest: the perfectly linear 1..10
+// design is exactly collinear at AR(2), which this contract rejects with
+// SINGULAR_DESIGN rather than pseudo-inverting.
+const backtestVs = [3, 5, 4, 7, 6, 9, 8, 11, 10, 13];
+const backtest = forecast_backtest_series(tenTs, backtestVs, "ar", 2, "expanding", 6, 2, 0, 2);
 console.log(`forecast_backtest_series(1..10, ar, h=2, expanding, init=6, step=2) = ${backtest}`);
 assert.ok(backtest.every(Number.isFinite), "backtest outputs finite");
 assert.equal(backtest.length, 2 * 5 + 3);
@@ -588,6 +593,16 @@ console.log(`ets_forecast_series(1..10, non-seasonal, 2) = ${etsForecast}`);
 assert.ok(etsForecast.every(Number.isFinite), "ets outputs finite");
 assert.equal(etsForecast.length, 3 * 2 + 3);
 assert.ok(Number.isInteger(etsForecast[6]) && etsForecast[6] >= 0 && etsForecast[6] <= 11, "ets selected code");
+
+// §10.16 structural state-space MLE: local level on the ten-point series
+// returns [forecasts, lower, upper, loglik, aic, bic, sigma2.irregular,
+// sigma2.level] with ordered intervals.
+const ucForecast = unobserved_components_forecast_series(tenTs, tenVs, "local level", 0, false, 0, 2, 0.05);
+console.log(`unobserved_components_forecast_series(1..10, local level, 2) = ${ucForecast}`);
+assert.ok(ucForecast.every(Number.isFinite), "unobserved components outputs finite");
+assert.equal(ucForecast.length, 3 * 2 + 3 + 2);
+assert.ok(ucForecast[2] <= ucForecast[0] && ucForecast[0] <= ucForecast[4], "uc interval ordering");
+assert.ok(ucForecast[9] >= 0 && ucForecast[10] >= 0, "uc variances non-negative");
 
 // §10.12 options exports: damped trend, log transform, AIC order
 // search (selected order appended), and internal detrending.

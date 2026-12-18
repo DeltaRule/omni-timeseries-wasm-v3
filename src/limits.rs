@@ -242,6 +242,18 @@ pub(crate) const MAX_STATESPACE_STATE_ENTRIES: usize = 4_000_000;
 /// before any candidate is fitted.
 pub(crate) const MAX_ETS_FIT_VISITS: usize = 400_000_000;
 
+/// Upper bound on Kalman-filter visits by one
+/// `unobserved_components_forecast_series` call: the deterministic
+/// multi-start structural fit charges
+/// `starts * evaluations_per_start * observations * state_dim^3`
+/// (the dense covariance work of one filter pass, the same unit as
+/// [`MAX_STATESPACE_VISITS`]) plus the winner's forecast propagation
+/// `2 * horizon * state_dim^3`. The evaluation count per start is
+/// derived from this budget (clamped to the documented floor/ceiling)
+/// and the whole charge is checked (`TooMuchWork`) before any
+/// optimisation starts.
+pub(crate) const MAX_UC_FIT_VISITS: usize = 400_000_000;
+
 /// Upper bound on matrix multiply-add terms by one VAR export
 /// (`var_irf_fevd_series`'s MA recursion, orthogonalisation and
 /// forecast-error covariance updates; `var_forecast_series`'s

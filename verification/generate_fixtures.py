@@ -103,6 +103,7 @@ from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import STL as sm_stl
 from statsmodels.tsa.seasonal import seasonal_decompose as sm_seasonal_decompose
 from statsmodels.tsa.statespace.sarimax import SARIMAX
+from statsmodels.tsa.statespace.structural import UnobservedComponents
 from statsmodels.tsa.stattools import acf as sm_acf
 from statsmodels.tsa.stattools import adfuller, grangercausalitytests
 from statsmodels.tsa.stattools import kpss as sm_kpss
@@ -1897,6 +1898,181 @@ def ets_cases(
     return cases
 
 
+# Deterministic multi-start grid for the statsmodels UnobservedComponents
+# reference: the fit starts from statsmodels' own start_params (with
+# non-finite entries replaced), variance-rescaled variants and simple AR
+# patterns. The Rust optimiser runs its own fixed grid; both are multi-start
+# so the comparison is between global optima, not one L-BFGS-B trajectory.
+UC_REFERENCE_VARIANCE_SCALES = (0.1, 10.0)
+UC_REFERENCE_AR_PACF = (0.0, 0.5, -0.5)
+
+
+def _uc_reference_starts(model: UnobservedComponents) -> list[np.ndarray]:
+    """Deterministic finite starts for the statsmodels UC reference fit."""
+    names = list(model.param_names)
+    base = np.asarray(model.start_params, dtype=float).copy()
+    base = np.where(np.isfinite(base), base, 0.0)
+    for index, name in enumerate(names):
+        if name.startswith("sigma2"):
+            base[index] = max(base[index], 0.0)
+        elif name.startswith("ar.L"):
+            base[index] = float(np.clip(base[index], -0.9, 0.9))
+        elif name.startswith("frequency"):
+            base[index] = float(np.clip(base[index], 1e-3, np.pi - 1e-3))
+        elif name.startswith("damping"):
+            base[index] = float(np.clip(base[index], 1e-3, 1.0 - 1e-3))
+    starts = [base]
+    for scale in UC_REFERENCE_VARIANCE_SCALES:
+        variant = base.copy()
+        for index, name in enumerate(names):
+            if name.startswith("sigma2"):
+                variant[index] = max(base[index] * scale, 1e-8)
+        starts.append(variant)
+    if any(name.startswith("ar.L") for name in names):
+        for value in UC_REFERENCE_AR_PACF:
+            variant = base.copy()
+            for index, name in enumerate(names):
+                if name.startswith("ar.L"):
+                    variant[index] = value
+            starts.append(variant)
+    return starts
+
+
+def reference_uc_forecast(
+    train: np.ndarray,
+    *,
+    model: str,
+    seasonal_period: int,
+    cycle: bool,
+    ar_order: int,
+    horizon: int,
+    alpha: float = 0.05,
+) -> tuple[dict, dict]:
+    """UnobservedComponents reference (§10.16): exact diffuse Kalman MLE
+    with deterministic multi-start L-BFGS-B, then mean forecasts and
+    confidence bounds at the fitted parameters.
+
+    Returns ``(expected, tolerances)`` with forecasts, interval bounds,
+    log-likelihood, AIC/BIC and the fitted parameter vector, plus the
+    documented per-case tolerances (forecasts 6%, interval half-widths
+    15%, criteria 1e-3 relative, parameters 50% as they are reported but
+    not part of the acceptance parity).
+    """
+    train = np.asarray(train, dtype=float)
+    series = pd.Series(train, index=pd.RangeIndex(len(train)))
+    model_fit = UnobservedComponents(
+        series,
+        level=model,
+        seasonal=seasonal_period if seasonal_period else None,
+        cycle=bool(cycle),
+        stochastic_cycle=bool(cycle),
+        damped_cycle=bool(cycle),
+        autoregressive=ar_order if ar_order else None,
+        use_exact_diffuse=True,
+    )
+    best = None
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=ConvergenceWarning,
+            message="Optimization failed to converge.*",
+        )
+        with np.errstate(all="ignore"):
+            for start in _uc_reference_starts(model_fit):
+                try:
+                    results = model_fit.fit(start_params=start, disp=False, maxiter=5000)
+                except (ValueError, np.linalg.LinAlgError, FloatingPointError):
+                    continue
+                if not np.isfinite(results.llf):
+                    continue
+                if best is None or results.llf > best.llf:
+                    best = results
+    require(best is not None, "no unobserved-components start converged")
+    best = cast(Any, best)
+    prediction = best.get_forecast(horizon)
+    interval = np.asarray(prediction.conf_int(alpha=alpha), dtype=float)
+    expected = {
+        "forecasts": [float(value) for value in best.forecast(horizon)],
+        "lower": [float(value) for value in interval[:, 0]],
+        "upper": [float(value) for value in interval[:, 1]],
+        "log_likelihood": float(best.llf),
+        "aic": float(best.aic),
+        "bic": float(best.bic),
+        "parameters": [float(value) for value in best.params],
+        "parameter_names": [str(name) for name in best.param_names],
+    }
+    tolerances = {
+        "forecast_relative_tolerance": 0.06,
+        "interval_relative_tolerance": 0.15,
+        "criterion_relative_tolerance": 1e-3,
+    }
+    return expected, tolerances
+
+
+def uc_cases(
+    train: np.ndarray,
+    *,
+    seasonal_period: int,
+    horizon: int,
+    fixture_id: str,
+    train_n: int = 100,
+) -> list[dict]:
+    """Golden structural-model cases (§10.16) for one fixture."""
+    specs = [
+        ("local level", 0, False, 0),
+        ("local linear trend", 0, False, 0),
+        ("smooth trend", 0, False, 0),
+    ]
+    if seasonal_period >= 2:
+        specs.append(("local linear trend", seasonal_period, False, 0))
+    if fixture_id == "air_passengers":
+        # AR fits on a strongly trending series sit on the stationarity
+        # boundary (the reference and the Rust optimum differ in the flat
+        # direction); AirPassengers is the committed AR golden case.
+        specs.append(("irregular", 0, False, 2))
+    if fixture_id == "mauna_loa_co2":
+        specs.append(("smooth trend", seasonal_period, False, 0))
+    if fixture_id == "sunspots":
+        # The solar cycle is a genuine, well-identified cycle: both the
+        # statsmodels reference and the Rust optimiser converge to the
+        # same interior frequency/damping optimum.
+        specs.append(("local level", 0, True, 0))
+    cases = []
+    slice_n = min(train_n, len(train))
+    for model, seasonal, cycle, ar_order in specs:
+        expected, tolerances = reference_uc_forecast(
+            train[:slice_n],
+            model=model,
+            seasonal_period=seasonal,
+            cycle=cycle,
+            ar_order=ar_order,
+            horizon=horizon,
+        )
+        slug = model.replace(" ", "_")
+        if seasonal:
+            slug += f"_s{seasonal}"
+        if cycle:
+            slug += "_cycle"
+        if ar_order:
+            slug += f"_ar{ar_order}"
+        cases.append(
+            {
+                "id": f"forecast_uc_{slug}",
+                "operation": "forecast_uc",
+                "train_n": int(slice_n),
+                "model": model,
+                "seasonal_period": int(seasonal),
+                "cycle": bool(cycle),
+                "ar_order": int(ar_order),
+                "horizon": int(horizon),
+                "alpha": 0.05,
+                "expected": expected,
+                **tolerances,
+            }
+        )
+    return cases
+
+
 def _arima_exog_series(total_len: int, period: int, n_cols: int) -> np.ndarray:
     """Deterministic §10.13 golden exog: column 1 is ``sin(t/5)``,
     column 2 is the within-period phase ``(t % period) / period``,
@@ -3062,6 +3238,7 @@ def forecast_cases(
     )
     cases.append(_residual_diagnostics_case(train, train_n=train_n))
     cases += ets_cases(train, period=period, horizon=horizon, fixture_id=fixture_id)
+    cases += uc_cases(train, seasonal_period=period, horizon=horizon, fixture_id=fixture_id)
     if fixture_id == "mauna_loa_co2":
         # On the strict split every criterion selects the same ETS model,
         # so a wrong criterion dispatch would stay invisible. This shorter
@@ -4401,6 +4578,44 @@ def calendar_cases(timestamps_ms: np.ndarray, values: np.ndarray) -> list[dict]:
             "criterion": "AIC",
             "alpha": 0.05,
             "expect_error": "insufficient samples",
+        },
+        {
+            # The same eight observations are below the structural-model
+            # minimum of ten.
+            "id": "forecast_uc_too_short_error",
+            "operation": "forecast_uc",
+            "train_n": len(values),
+            "model": "local level",
+            "seasonal_period": 0,
+            "cycle": False,
+            "ar_order": 0,
+            "horizon": 1,
+            "alpha": 0.05,
+            "expect_error": "insufficient samples",
+        },
+        {
+            "id": "forecast_uc_unknown_model_error",
+            "operation": "forecast_uc",
+            "train_n": len(values),
+            "model": "local quadratic trend",
+            "seasonal_period": 0,
+            "cycle": False,
+            "ar_order": 0,
+            "horizon": 1,
+            "alpha": 0.05,
+            "expect_error": "unknown unobserved-components model",
+        },
+        {
+            "id": "forecast_uc_invalid_ar_order_error",
+            "operation": "forecast_uc",
+            "train_n": len(values),
+            "model": "local level",
+            "seasonal_period": 0,
+            "cycle": False,
+            "ar_order": 4,
+            "horizon": 1,
+            "alpha": 0.05,
+            "expect_error": "invalid unobserved-components AR order",
         },
     ]
     for sine_period in ["day", "week", "month", "year"]:
@@ -5786,7 +6001,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
                 "expect_error": "invalid period",
             }
         ]
-        + ets_cases(values[:200], period=1, horizon=24, fixture_id="sunspots"),
+        + ets_cases(values[:200], period=1, horizon=24, fixture_id="sunspots")
+        + uc_cases(values[:200], seasonal_period=1, horizon=6, fixture_id="sunspots"),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

@@ -1688,6 +1688,185 @@ fn ets_forecast_export_end_to_end_in_wasm() {
 }
 
 #[wasm_bindgen_test]
+fn unobserved_components_export_end_to_end_in_wasm() {
+    let timestamps: Vec<i64> = (0..48).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..48)
+        .map(|t| 20.0 + 0.2 * t as f64 + 3.0 * ((t % 12) as f64) + (t % 5) as f64)
+        .collect();
+    // Local level: [forecasts (3), lower (3), upper (3), loglik, aic,
+    // bic, sigma2.irregular, sigma2.level].
+    let flat = unobserved_components_forecast_series(
+        &timestamps,
+        &values,
+        "local level",
+        0,
+        false,
+        0,
+        3,
+        0.05,
+    )
+    .unwrap_or_else(|err| panic!("uc failed: {err:?}"));
+    assert_eq!(flat.len(), 3 * 3 + 3 + 2);
+    assert!(flat.iter().all(|value| value.is_finite()));
+    for step in 0..3 {
+        assert!(flat[3 + step] <= flat[step]);
+        assert!(flat[step] <= flat[6 + step]);
+    }
+    // Deterministic: the multi-start search has no randomness.
+    let repeat = unobserved_components_forecast_series(
+        &timestamps,
+        &values,
+        "local level",
+        0,
+        false,
+        0,
+        3,
+        0.05,
+    )
+    .unwrap();
+    assert_eq!(flat, repeat);
+    // Every documented menu entry runs; the seasonal/cycle/AR options
+    // append their parameters.
+    for (model, seasonal, cycle, ar) in [
+        ("irregular", 0, false, 0),
+        ("local linear trend", 12, false, 0),
+        ("smooth trend", 4, true, 0),
+        ("local level", 0, false, 1),
+    ] {
+        let case = unobserved_components_forecast_series(
+            &timestamps,
+            &values,
+            model,
+            seasonal,
+            cycle,
+            ar,
+            2,
+            0.1,
+        )
+        .unwrap_or_else(|err| panic!("uc {model} failed: {err:?}"));
+        assert!(case.len() > 2 * 3 + 3);
+        assert!(case.iter().all(|value| value.is_finite()));
+    }
+    let constant = unobserved_components_forecast_series(
+        &timestamps,
+        &[3.0; 48],
+        "local level",
+        0,
+        false,
+        0,
+        1,
+        0.05,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(constant.starts_with("[ZERO_VARIANCE] "), "{constant}");
+    let short = unobserved_components_forecast_series(
+        &timestamps[..8],
+        &values[..8],
+        "local level",
+        0,
+        false,
+        0,
+        1,
+        0.05,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(short.starts_with("[INSUFFICIENT_SAMPLES] "), "{short}");
+    let model =
+        unobserved_components_forecast_series(&timestamps, &values, "bogus", 0, false, 0, 1, 0.05)
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(model.starts_with("[UNKNOWN_UC_MODEL] "), "{model}");
+    let period = unobserved_components_forecast_series(
+        &timestamps,
+        &values,
+        "local level",
+        1,
+        false,
+        0,
+        1,
+        0.05,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(period.starts_with("[INVALID_PERIOD] "), "{period}");
+    // A caller period near u32::MAX must stay a domain error: it used to
+    // overflow usize on 32-bit wasm when the two-cycle rule was formed as
+    // `2 * seasonal_period`.
+    let huge_period = unobserved_components_forecast_series(
+        &timestamps,
+        &values,
+        "local level",
+        u32::MAX,
+        false,
+        0,
+        1,
+        0.05,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        huge_period.starts_with("[INVALID_PERIOD] "),
+        "{huge_period}"
+    );
+    let order = unobserved_components_forecast_series(
+        &timestamps,
+        &values,
+        "local level",
+        0,
+        false,
+        4,
+        1,
+        0.05,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(order.starts_with("[INVALID_UC_AR_ORDER] "), "{order}");
+    let alpha = unobserved_components_forecast_series(
+        &timestamps,
+        &values,
+        "local level",
+        0,
+        false,
+        0,
+        1,
+        2.0,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(alpha.starts_with("[INVALID_CONFINT_ALPHA] "), "{alpha}");
+    let non_finite = unobserved_components_forecast_series(
+        &timestamps,
+        &{
+            let mut bad = values.clone();
+            bad[2] = f64::NAN;
+            bad
+        },
+        "local level",
+        0,
+        false,
+        0,
+        1,
+        0.05,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        non_finite.starts_with("[NON_FINITE_VALUE] "),
+        "{non_finite}"
+    );
+}
+
+#[wasm_bindgen_test]
 fn arima_family_exports_end_to_end_in_wasm() {
     let timestamps: Vec<i64> = (0..14).map(|i| i * 1_000).collect();
     let values = [

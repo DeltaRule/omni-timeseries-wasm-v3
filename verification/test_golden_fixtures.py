@@ -71,6 +71,7 @@ from statsmodels.tsa.forecasting.theta import ThetaModel
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.statespace.sarimax import SARIMAX
+from statsmodels.tsa.statespace.structural import UnobservedComponents
 from statsmodels.tsa.stattools import acf as sm_acf
 from statsmodels.tsa.stattools import adfuller, grangercausalitytests
 from statsmodels.tsa.stattools import kpss as sm_kpss
@@ -167,6 +168,7 @@ FORECAST_OPERATIONS = {
     "forecast_arima",
     "forecast_ar_exog",
     "forecast_ar_direct",
+    "forecast_uc",
     # The rolling-origin backtest carries its own fold grid (asserted in
     # its own branch), but it still lives on the two real monthly
     # fixtures and must not silently disappear from them.
@@ -2655,6 +2657,67 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             ), f"{context}: interval half-widths"
             assert np.all(reference_interval[:, 0] <= reference_forecasts)
             assert np.all(reference_forecasts <= reference_interval[:, 1])
+        elif operation == "forecast_uc":
+            # §10.16 structural state-space: rebuild the statsmodels
+            # UnobservedComponents model from the recorded specification,
+            # evaluate the exact diffuse likelihood at the recorded
+            # parameter vector, and recompute forecasts, intervals and the
+            # criteria from first principles (k = fitted parameters +
+            # diffuse states, the statsmodels df_model convention).
+            expected = case["expected"]
+            train = fixture["_values"][: case["train_n"]]
+            horizon = case["horizon"]
+            series = pd.Series(train, index=pd.RangeIndex(len(train)))
+            uc_model = UnobservedComponents(
+                series,
+                level=case["model"],
+                seasonal=case["seasonal_period"] or None,
+                cycle=bool(case["cycle"]),
+                stochastic_cycle=bool(case["cycle"]),
+                damped_cycle=bool(case["cycle"]),
+                autoregressive=case["ar_order"] or None,
+                use_exact_diffuse=True,
+            )
+            params = np.asarray(expected["parameters"], dtype=float)
+            assert list(uc_model.param_names) == expected["parameter_names"]
+            loglike = float(uc_model.loglike(params))
+            assert abs(loglike - expected["log_likelihood"]) <= (
+                STATSMODELS_TOLERANCE * max(1.0, abs(expected["log_likelihood"]))
+            ), f"{context}: loglikelihood {loglike} vs {expected['log_likelihood']}"
+            filtered = uc_model.filter(params)
+            forecasts = np.asarray(filtered.forecast(horizon), dtype=float)
+            assert np.allclose(
+                forecasts, expected["forecasts"], rtol=1e-6, atol=1e-6
+            ), f"{context}: forecasts"
+            interval = np.asarray(
+                filtered.get_forecast(horizon).conf_int(alpha=case["alpha"]),
+                dtype=float,
+            )
+            assert np.allclose(
+                interval[:, 0], expected["lower"], rtol=1e-6, atol=1e-6
+            ), f"{context}: lower bounds"
+            assert np.allclose(
+                interval[:, 1], expected["upper"], rtol=1e-6, atol=1e-6
+            ), f"{context}: upper bounds"
+            pure_irregular = (
+                case["model"] == "irregular"
+                and case["seasonal_period"] == 0
+                and not case["cycle"]
+                and case["ar_order"] == 0
+            )
+            diffuse = uc_model.k_states - case["ar_order"] - int(pure_irregular)
+            k = len(params) + diffuse
+            assert int(filtered.df_model) == k, (
+                f"{context}: statsmodels df_model {filtered.df_model} != {k}"
+            )
+            assert abs((-2.0 * loglike + 2.0 * k) - expected["aic"]) <= (
+                STATSMODELS_TOLERANCE * max(1.0, abs(expected["aic"]))
+            ), f"{context}: aic"
+            assert abs(
+                (-2.0 * loglike + k * float(np.log(len(train)))) - expected["bic"]
+            ) <= STATSMODELS_TOLERANCE * max(1.0, abs(expected["bic"])), (
+                f"{context}: bic"
+            )
         elif operation == "forecast_ar_options":
             # §10.12 AR: AutoReg AIC/BIC search recomputed exactly
             # (selected order must match), conditional-OLS forecasts
@@ -3384,6 +3447,21 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
             ), f"{context}: ETS seasonal domain is satisfied"
         else:
             assert case["train_n"] < 10, f"{context}: ETS length is within domain"
+    elif case["operation"] == "forecast_uc":
+        if case["model"] not in (
+            "irregular",
+            "local level",
+            "local linear trend",
+            "smooth trend",
+        ):
+            pass  # unknown model name is the documented error
+        elif case["ar_order"] > 3:
+            pass  # AR order outside 0..=3
+        else:
+            # Fewer than ten observations (the structural minimum).
+            assert case["train_n"] < 10, (
+                f"{context}: UC length is within domain"
+            )
     elif case["operation"] == "forecast_ar_options":
         # A search over orders 1..=max_order needs max_order >= 1.
         assert case.get("criterion", "") in ("AIC", "BIC"), (

@@ -17,7 +17,7 @@
     "licence": "Generated for this project; no external data",
     "retrieved_via": "calendar_dst_business_day fixture definition in the generator (pandas CustomBusinessDay/BDay, offline)",
     "n_observations": 8,
-    "generated_on": "2026-12-17",
+    "generated_on": "2026-12-18",
     "generated_by": "verification/generate_fixtures.py",
     "sha256_csv": "afbefa91b2e1664cc86bf9feb92764cb1bb497176e227e3f65f7fb7794a5fdf5"
   },
@@ -155,6 +155,42 @@
       "criterion": "AIC",
       "alpha": 0.05,
       "expect_error": "insufficient samples"
+    },
+    {
+      "id": "forecast_uc_too_short_error",
+      "operation": "forecast_uc",
+      "train_n": 8,
+      "model": "local level",
+      "seasonal_period": 0,
+      "cycle": false,
+      "ar_order": 0,
+      "horizon": 1,
+      "alpha": 0.05,
+      "expect_error": "insufficient samples"
+    },
+    {
+      "id": "forecast_uc_unknown_model_error",
+      "operation": "forecast_uc",
+      "train_n": 8,
+      "model": "local quadratic trend",
+      "seasonal_period": 0,
+      "cycle": false,
+      "ar_order": 0,
+      "horizon": 1,
+      "alpha": 0.05,
+      "expect_error": "unknown unobserved-components model"
+    },
+    {
+      "id": "forecast_uc_invalid_ar_order_error",
+      "operation": "forecast_uc",
+      "train_n": 8,
+      "model": "local level",
+      "seasonal_period": 0,
+      "cycle": false,
+      "ar_order": 4,
+      "horizon": 1,
+      "alpha": 0.05,
+      "expect_error": "invalid unobserved-components AR order"
     },
     {
       "id": "calendar_sine_dst_day",

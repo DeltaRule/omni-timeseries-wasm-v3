@@ -160,7 +160,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-77-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-78-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -245,6 +245,7 @@ the `rlib`.
 | `theta_forecast_series` | `fn(&[i64], &[f64], u32, u32, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, deseasonalize: boolean): Float64Array` — `[forecasts, mae, rmse, mape]` (§10.3) |
 | `forecast_backtest_series` | `fn(&[i64], &[f64], &str, u32, &str, u32, u32, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, model: string, horizon: number, mode: string, initial_train: number, step: number, period: number, order: number): Float64Array` — rolling-origin refits: `[origin, one-step forecast/error, h-step forecast/error] per fold + mae, rmse, mape` (§10.14) |
 | `ets_forecast_series` | `fn(&[i64], &[f64], u32, u32, &str, f64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, criterion: string, alpha: number): Float64Array` — `[forecasts, lower, upper, selected_code, aic, bic]` (§10.13) |
+| `unobserved_components_forecast_series` | `fn(&[i64], &[f64], &str, u32, bool, u32, u32, f64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, model: string, seasonalPeriod: number, cycle: boolean, arOrder: number, horizon: number, alpha: number): Float64Array` — `[forecasts, lower, upper, loglik, aic, bic, parameters…]` over the structural model menu (§10.16) |
 | `seasonal_naive_forecast_options_series` | `fn(&[i64], &[f64], u32, u32, &str, &[u32], &str, f64, &str, bool, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, criterion: string, periodCandidates: number[], transform: string, boxcoxLambda: number, scale: string, detrend: boolean, deseasonalise: boolean): Float64Array` — `[forecasts, mae, rmse, mape, selected_period]` (§10.12) |
 | `simple_exponential_smoothing_forecast_options_series` | `fn(&[i64], &[f64], u32, &str, f64, &str, bool, bool, u32) -> Result<Vec<f64>, JsValue>` | `(…, horizon: number, transform: string, boxcoxLambda: number, scale: string, detrend: boolean, deseasonalise: boolean, seasonalPeriod: number): Float64Array` — `[forecasts, mae, rmse, mape]` (§10.12) |
 | `holt_forecast_options_series` | `fn(&[i64], &[f64], u32, bool, &str, f64, &str, bool, bool, u32) -> Result<Vec<f64>, JsValue>` | `(…, horizon: number, dampedTrend: boolean, transform, boxcoxLambda, scale, detrend, deseasonalise, seasonalPeriod): Float64Array` — `[forecasts, mae, rmse, mape]` (§10.12) |
@@ -561,8 +562,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **605,379 bytes** (SHA-256
-`1fced77175febf0f8ef21e0950a252aa2376b514da13bef5cf2f17913f26b347`; the
+`time_series_wasm_v3_bg.wasm` is **679,096 bytes** (SHA-256
+`9330d74bcada60b4454c770de3e2a0fd02ea1d7e1a548cc432093549b3475050`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -663,6 +664,7 @@ the export — split or downsample the series upstream and retry.
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters/Theta fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 (Theta 26,666; options path: 11,428 / 5,000 / 3,333 per candidate, plus 301·n Box-Cox estimate visits when estimating `lambda`) |
 | ETS selection | `O(candidates * starts * evaluations * n)` smoothing visits plus `2 * horizon * d^3` interval propagation (two dense `d x d` matrix products per step) | visits `<= 400,000,000` (`MAX_ETS_FIT_VISITS`); the general Kalman core is capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) plus `observations * state_dim <= 4,000,000` stored state entries (`MAX_STATESPACE_STATE_ENTRIES`) |
+| Unobserved components (§10.16) | `O(starts * evaluations * n * state_dim^3)` dense Kalman covariance work plus `2 * horizon * state_dim^3` forecast propagation | visits `<= 400,000,000` (`MAX_UC_FIT_VISITS`); `starts = clamp(params + 1, 4, 6)`, evaluations per start `100..=600` (derived from the budget; below 100 errors); the general Kalman core caps each pass separately |
 | Forecast-options period searches / AR options (§10.12) | seasonal-naive `candidates * n + horizon` visits and Holt-Winters `candidates * starts * evals * n + horizon` visits (horizon charged once, for the winner's deferred forecasts — losing candidates generate none); AR QR + prediction work per candidate (or the single explicit-order fit; the search retains the winner's fit and generates its forecasts once, never refitting) | both `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS` / `MAX_QR_WORK`), plus 301·n Box-Cox estimate visits when estimating `lambda` on either AR path |
 | resampled/design/feature/forecast outputs | linear in output | 1,000,000 entries each (`MAX_RESAMPLED_POINTS`, `MAX_DESIGN_ENTRIES`, `MAX_FEATURE_ENTRIES`, `MAX_FORECAST_POINTS`) |
 | `merge_series` / `align_series` / `align_series_onto_inferred_grid` | linearithmic in total input | output entries `rows x series <= 1,000,000` (`MAX_MULTISERIES_ENTRIES`), checked before allocating |
@@ -812,7 +814,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **605,379 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **679,096 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -974,7 +976,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 77 exports — over 20,000 calls asserting `Ok` with
+all 78 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -1177,8 +1179,10 @@ for future work: `docs/api-reference.md` §5.
   VAR(p) ships as the explicit §10.15 exports (`var_fit_series`,
   `var_select_order_series`, `var_forecast_series`,
   `var_irf_fevd_series`; no structural VAR, no VECM, no
-  reordering) while VARMAX and general state-space
-  (`UnobservedComponents`) fitting remain researched follow-ons
+  reordering), unobserved-components fitting ships as the explicit
+  §10.16 `unobserved_components_forecast_series` (structural menu,
+  exact diffuse Kalman MLE, prediction intervals), while VARMAX
+  remains a researched follow-on
   (contract §11, `docs/api-reference.md` §5); MA/ARMA/ARIMA/SARIMA, exogenous regressors,
   prediction intervals, direct multi-step AR, and residual
   diagnostics exist only as the explicit §10.13 exports (the

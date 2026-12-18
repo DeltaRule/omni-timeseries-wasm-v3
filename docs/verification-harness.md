@@ -510,7 +510,11 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `forecast_ets` (AirPassengers, CO2 and sunspots; with
   `train_n`/`horizon`/`period`/`criterion`/`alpha`; expected object
   `forecasts`/`lower`/`upper`/`selected`/`selected_label`/`aic`/
-  `aicc`/`bic`/`interval_method`), and the §10.14 rolling-origin
+  `aicc`/`bic`/`interval_method`), `forecast_uc` (AirPassengers, CO2
+  and sunspots; with `train_n`/`model`/`seasonal_period`/`cycle`/
+  `ar_order`/`horizon`/`alpha`; expected object
+  `forecasts`/`lower`/`upper`/`log_likelihood`/`aic`/`bic`/
+  `parameters`/`parameter_names`), and the §10.14 rolling-origin
   backtests `forecast_backtest` (AirPassengers and CO2; with
   `model`/`mode`/`initial_train`/`step`/`horizon`/`period`/`order`;
   origins from `TimeSeriesSplit` in the documented equivalent
@@ -553,7 +557,11 @@ carry `1e-4`/`1e-4` deseasonalised (`1e-3`/`1e-3` without, where the
 SES optimum sits on the `alpha = 1` boundary and statsmodels stops at
 0.99987), and ETS cases carry forecasts `0.06`, AIC/BIC `0.01` and
 interval half-widths `1e-4` (statsmodels exact closed form) or `0.15`
-(its seeded simulation), with the selected code/label exact — those cases
+(its seeded simulation), with the selected code/label exact, and
+structural (`forecast_uc`) cases carry forecasts `0.06`, interval
+half-widths `0.15` and log-likelihood/AIC/BIC `1e-3` relative against
+the multi-start exact-diffuse statsmodels reference (its parameter
+vector is recorded but not tolerance-checked) — those cases
 assert metric/forecast closeness to the statsmodels
 heuristic-initialisation reference, and pytest additionally bounds
 the reference against statsmodels' default estimated-initialisation
