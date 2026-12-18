@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 71 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 72 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 

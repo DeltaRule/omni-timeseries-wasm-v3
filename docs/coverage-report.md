@@ -106,7 +106,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.3 Theta-method forecast increment) | 10569 / 10743 | 98.38% | 174 |
 | Recorded baseline (Theta period-zero guard re-record) | 10575 / 10749 | 98.38% | 174 |
 | Recorded baseline (§10.9 Granger causality increment) | 10761 / 10952 | 98.26% | 191 |
-| Recorded baseline (§10.9 Phillips-Perron increment) | 11960 / 12199 | 98.04% | 239 |
+| Recorded baseline (§10.9 Phillips-Perron increment) | 11966 / 12205 | 98.04% | 239 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -132,7 +132,7 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.3 Theta-method forecast increment) | 11648 / 12566 | 92.69% | 918 |
 | Recorded baseline (Theta period-zero guard re-record) | 11651 / 12569 | 92.7% | 918 |
 | Recorded baseline (§10.9 Granger causality increment) | 11930 / 12880 | 92.62% | 950 |
-| Recorded baseline (§10.9 Phillips-Perron increment) | 13442 / 14497 | 92.72% | 1055 |
+| Recorded baseline (§10.9 Phillips-Perron increment) | 13450 / 14506 | 92.72% | 1056 |
 
 Whole production files at the current (§10.12 forecast-options
 AR-search review fix)

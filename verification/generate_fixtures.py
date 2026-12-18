@@ -708,7 +708,7 @@ def reference_phillips_perron(
     value is the 0.025 crossing of arch's adf-t p-value surface.
     """
     n = len(values)
-    if lags_mode == "auto":
+    if lags_mode in ("", "auto"):
         resolved = _pp_automatic_lags(values, regression)
     elif lags_mode == "legacy":
         resolved = min(int(np.ceil(12 * (n / 100) ** 0.25)), n - 1)
