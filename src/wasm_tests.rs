@@ -1559,6 +1559,47 @@ fn forecast_backtest_export_end_to_end_in_wasm() {
         .as_string()
         .unwrap_or_else(|| panic!("error should be a message"));
     assert!(mode.starts_with("[UNKNOWN_OPTION] "), "{mode}");
+    // Fold arithmetic is 32-bit on wasm32 but must not overflow for a
+    // valid huge step: the first origin is simply the only fold.
+    let huge_step = forecast_backtest_series(
+        &timestamps,
+        &values,
+        "ar",
+        2,
+        "expanding",
+        16,
+        u32::MAX,
+        0,
+        1,
+    )
+    .unwrap_or_else(|err| panic!("huge-step backtest failed: {err:?}"));
+    assert_eq!(huge_step.len(), 5 + 3);
+    assert_eq!(huge_step[0], 16.0);
+    // A huge initial_train is a too-short series, not an overflow.
+    let huge_train = forecast_backtest_series(
+        &timestamps,
+        &values,
+        "ar",
+        2,
+        "expanding",
+        u32::MAX,
+        1,
+        0,
+        1,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        huge_train.starts_with("[INSUFFICIENT_SAMPLES] "),
+        "{huge_train}"
+    );
+    let zero_step =
+        forecast_backtest_series(&timestamps, &values, "ar", 2, "expanding", 16, 0, 0, 1)
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(zero_step.starts_with("[INVALID_FOLD_STEP] "), "{zero_step}");
 }
 
 #[wasm_bindgen_test]

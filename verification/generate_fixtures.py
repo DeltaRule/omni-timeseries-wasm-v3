@@ -2809,7 +2809,15 @@ def forecast_backtest_cases(
     step: int,
     period: int,
     ar_order: int,
-    models: tuple[str, ...] = ("ar", "seasonal_naive", "theta", "ses", "holt"),
+    models: tuple[str, ...] = (
+        "ar",
+        "seasonal_naive",
+        "theta",
+        "ses",
+        "holt",
+        "holt_winters_additive",
+        "holt_winters_multiplicative",
+    ),
 ) -> list[dict]:
     """Rolling-origin backtest cases (§10.14).
 
@@ -2840,12 +2848,14 @@ def forecast_backtest_cases(
             return reference_statsmodels_smoother_forecast(
                 train, horizon, trend="add", seasonal=None, fitted_start=1
             )["forecasts"]
-        if model == "holt_winters_additive":
+        if model in ("holt_winters_additive", "holt_winters_multiplicative"):
             return reference_statsmodels_smoother_forecast(
                 train,
                 horizon,
                 trend="add",
-                seasonal="add",
+                seasonal=(
+                    "add" if model == "holt_winters_additive" else "mul"
+                ),
                 seasonal_periods=period,
                 fitted_start=0,
             )["forecasts"]
@@ -2870,6 +2880,10 @@ def forecast_backtest_cases(
             "metric_relative_tolerance": 0.15,
         },
         "holt_winters_additive": {
+            "forecast_relative_tolerance": 0.06,
+            "metric_relative_tolerance": 0.15,
+        },
+        "holt_winters_multiplicative": {
             "forecast_relative_tolerance": 0.06,
             "metric_relative_tolerance": 0.15,
         },

@@ -17,7 +17,7 @@
     "licence": "Rdatasets redistribution of R datasets::AirPassengers (Rdatasets repository licence GPL-3; Rdatasets records the underlying R data as believed free to redistribute)",
     "retrieved_via": "statsmodels==0.15.0 datasets.get_rdataset('AirPassengers', 'datasets')",
     "n_observations": 144,
-    "generated_on": "2026-12-17",
+    "generated_on": "2026-12-18",
     "generated_by": "verification/generate_fixtures.py",
     "sha256_csv": "2065b059540aa317aa7199b315605542ca017e053f9d6336e84715153887df4d"
   },
@@ -29184,6 +29184,162 @@
         "mae": 23.303030488843262,
         "rmse": 26.532937911136784,
         "mape": 5.820174718303109,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_backtest_holt_winters_additive_expanding",
+      "operation": "forecast_backtest",
+      "model": "holt_winters_additive",
+      "mode": "expanding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          353.8652107510174,
+          416.77630215313144
+        ],
+        "one_step_errors": [
+          6.1347892489825995,
+          0.22369784686856065
+        ],
+        "h_step_forecasts": [
+          373.4099501960278,
+          433.16760873306504
+        ],
+        "h_step_errors": [
+          31.590049803972192,
+          -1.1676087330650375
+        ],
+        "mae": 9.779036408222098,
+        "rmse": 16.10108875687526,
+        "mape": 2.4570111972273656,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_backtest_holt_winters_additive_sliding",
+      "operation": "forecast_backtest",
+      "model": "holt_winters_additive",
+      "mode": "sliding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          353.8652107510174,
+          415.15980288815433
+        ],
+        "one_step_errors": [
+          6.1347892489825995,
+          1.8401971118456686
+        ],
+        "h_step_forecasts": [
+          373.4099501960278,
+          425.10434754550187
+        ],
+        "h_step_errors": [
+          31.590049803972192,
+          6.8956524544981335
+        ],
+        "mae": 11.615172154824648,
+        "rmse": 16.48107425147514,
+        "mape": 2.8854076348422337,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_backtest_holt_winters_multiplicative_expanding",
+      "operation": "forecast_backtest",
+      "model": "holt_winters_multiplicative",
+      "mode": "expanding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          349.5691070669365,
+          415.8814375440524
+        ],
+        "one_step_errors": [
+          10.43089293306349,
+          1.1185624559475968
+        ],
+        "h_step_forecasts": [
+          365.96384699781305,
+          427.66484602098825
+        ],
+        "h_step_errors": [
+          39.03615300218695,
+          4.33515397901175
+        ],
+        "mae": 13.730190592552447,
+        "rmse": 20.32651907349596,
+        "mape": 3.451943704660575,
+        "actual_scale": 403.5
+      },
+      "forecast_relative_tolerance": 0.06,
+      "metric_relative_tolerance": 0.15
+    },
+    {
+      "id": "forecast_backtest_holt_winters_multiplicative_sliding",
+      "operation": "forecast_backtest",
+      "model": "holt_winters_multiplicative",
+      "mode": "sliding",
+      "initial_train": 120,
+      "step": 12,
+      "horizon": 12,
+      "period": 12,
+      "order": 3,
+      "expected": {
+        "origins": [
+          120,
+          132
+        ],
+        "one_step_forecasts": [
+          349.5691070669365,
+          413.1854075804565
+        ],
+        "one_step_errors": [
+          10.43089293306349,
+          3.8145924195434873
+        ],
+        "h_step_forecasts": [
+          365.96384699781305,
+          418.46309809566515
+        ],
+        "h_step_errors": [
+          39.03615300218695,
+          13.536901904334854
+        ],
+        "mae": 16.704635064782195,
+        "rmse": 21.39172501860244,
+        "mape": 4.146084756976107,
         "actual_scale": 403.5
       },
       "forecast_relative_tolerance": 0.06,

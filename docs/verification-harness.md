@@ -505,7 +505,12 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `forecast_ets` (AirPassengers, CO2 and sunspots; with
   `train_n`/`horizon`/`period`/`criterion`/`alpha`; expected object
   `forecasts`/`lower`/`upper`/`selected`/`selected_label`/`aic`/
-  `aicc`/`bic`/`interval_method`),
+  `aicc`/`bic`/`interval_method`), and the §10.14 rolling-origin
+  backtests `forecast_backtest` (AirPassengers and CO2; with
+  `model`/`mode`/`initial_train`/`step`/`horizon`/`period`/`order`;
+  origins from `TimeSeriesSplit` in the documented equivalent
+  configuration, expected per-fold `origins`/one-step and h-step
+  forecast/error arrays plus pooled `mae`/`rmse`/`mape`),
   and the §10.11 expanded-feature operations `lag_lead_features`
   (with `lags`/`leads`), `calendar_features` (with
   `features`/`zone`; pandas generator fields, `zoneinfo` pytest

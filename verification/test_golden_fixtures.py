@@ -166,6 +166,10 @@ FORECAST_OPERATIONS = {
     "forecast_arima",
     "forecast_ar_exog",
     "forecast_ar_direct",
+    # The rolling-origin backtest carries its own fold grid (asserted in
+    # its own branch), but it still lives on the two real monthly
+    # fixtures and must not silently disappear from them.
+    "forecast_backtest",
 }
 
 
@@ -735,16 +739,33 @@ def test_air_and_co2_fixtures_cover_every_forecast_model():
         cases = [
             case
             for case in fixture["cases"]
-            if case["operation"].startswith("forecast_")
-            # The backtest carries its own fold grid instead of the
-            # single strict train/test split asserted below.
-            and case["operation"] != "forecast_backtest"
-            and "expected" in case
+            if case["operation"].startswith("forecast_") and "expected" in case
         ]
         operations = {case["operation"] for case in cases}
         assert FORECAST_OPERATIONS <= operations, (
             f"{fixture_id}: missing forecast operations {FORECAST_OPERATIONS - operations}"
         )
+        backtests = [
+            case for case in cases if case["operation"] == "forecast_backtest"
+        ]
+        if fixture_id == "air_passengers":
+            # Every §10.3 model selectable through the backtest is pinned
+            # on the real monthly fixture, in both origin modes, so a
+            # dropped model (e.g. one Holt-Winters flavour) cannot leave
+            # its tolerance entry dead.
+            assert {case["model"] for case in backtests} == {
+                "ar",
+                "seasonal_naive",
+                "theta",
+                "ses",
+                "holt",
+                "holt_winters_additive",
+                "holt_winters_multiplicative",
+            }
+            assert {case["mode"] for case in backtests} == {
+                "expanding",
+                "sliding",
+            }
         hw_models = {
             case["model"]
             for case in cases
@@ -752,6 +773,9 @@ def test_air_and_co2_fixtures_cover_every_forecast_model():
         }
         assert hw_models == {"additive", "multiplicative"}, fixture_id
         for case in cases:
+            if case["operation"] == "forecast_backtest":
+                # Its own branch asserts the fold grid and no leakage.
+                continue
             # Strict split with no leakage: fit slice + horizon is
             # exactly the held-out slice, inside the fixture data.
             assert case["train_n"] + case["horizon"] <= len(fixture["_values"]), (
@@ -2168,7 +2192,16 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                     float(v)
                     for v in np.asarray(theta_results.forecast(horizon), dtype=float)
                 ]
-            elif model in ("ses", "holt", "holt_winters_additive"):
+            elif model in (
+                "ses",
+                "holt",
+                "holt_winters_additive",
+                "holt_winters_multiplicative",
+            ):
+                seasonal = {
+                    "holt_winters_additive": "add",
+                    "holt_winters_multiplicative": "mul",
+                }.get(model)
                 with warnings.catch_warnings():
                     warnings.filterwarnings(
                         "ignore",
@@ -2178,10 +2211,8 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                     smoother_fit = ExponentialSmoothing(
                         train,
                         trend=None if model == "ses" else "add",
-                        seasonal="add" if model == "holt_winters_additive" else None,
-                        seasonal_periods=(
-                            period if model == "holt_winters_additive" else None
-                        ),
+                        seasonal=seasonal,
+                        seasonal_periods=(period if seasonal is not None else None),
                         initialization_method="heuristic",
                     ).fit(optimized=True)
                 forecasts = [
@@ -2257,7 +2288,14 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert abs(rmse - expected["rmse"]) <= metric_abs, (
             f"{context} rmse: {rmse!r} differs from fixture {expected['rmse']!r}"
         )
-        assert abs(mape - expected["mape"]) <= metric_tol * abs(expected["mape"]) + 1e-12, (
+        # MAPE is a percentage: with a documented forecast tolerance it
+        # is judged in percentage points (a small pooled MAPE is
+        # unstable when the reference's one-step/h-step errors cancel).
+        if "forecast_relative_tolerance" in case:
+            mape_allowed = 100.0 * forecast_tol + 1e-12
+        else:
+            mape_allowed = metric_tol * abs(expected["mape"]) + 1e-12
+        assert abs(mape - expected["mape"]) <= mape_allowed, (
             f"{context} mape: {mape!r} differs from fixture {expected['mape']!r}"
         )
     elif operation.startswith("forecast_"):

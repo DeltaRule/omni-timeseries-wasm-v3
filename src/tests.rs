@@ -668,6 +668,10 @@ fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
         ),
         (SeriesError::InvalidStep { step_ms: 0 }, "INVALID_STEP"),
         (
+            SeriesError::InvalidFoldStep { step: 0 },
+            "INVALID_FOLD_STEP",
+        ),
+        (
             SeriesError::InvalidMaxGap { max_gap_ms: -1 },
             "INVALID_MAX_GAP",
         ),
@@ -923,7 +927,7 @@ fn every_variant_has_a_unique_stable_code_with_verbatim_message() {
             "INVALID_MAX_ORDER",
         ),
     ];
-    assert_eq!(cases.len(), 65, "one row per SeriesError variant");
+    assert_eq!(cases.len(), 66, "one row per SeriesError variant");
     let mut codes: Vec<&str> = cases.iter().map(|(_, code)| *code).collect();
     codes.sort_unstable();
     codes.dedup();
@@ -3799,6 +3803,40 @@ fn optimised_smoothers_reject_fit_work_over_budget() {
             work: hw_n as u128 * 4 * 2_000,
             limit: MAX_FORECAST_FIT_SAMPLE_VISITS,
         })
+    );
+}
+
+#[test]
+fn backtest_rejects_fold_work_over_budget() {
+    // 990 expanding SES folds: sum over origins 10..=999 of
+    // 3 * 500 * origin = 749,917,500 visits, over MAX_BACKTEST_VISITS.
+    // The budget is checked after fold construction and before the
+    // first refit, so this errors without fitting anything.
+    let n = 1_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| 10.0 + (i % 7) as f64).collect();
+    let error = compute_forecast_backtest(&timestamps, &values, "ses", 1, "expanding", 10, 1, 0, 1)
+        .unwrap_err();
+    match error {
+        SeriesError::TooMuchWork {
+            operation,
+            work,
+            limit,
+        } => {
+            assert_eq!(operation, "forecast_backtest_series");
+            assert_eq!(limit, MAX_BACKTEST_VISITS);
+            let expected: u128 = (10..n).map(|origin| 3 * 500 * origin as u128).sum();
+            assert_eq!(work, expected);
+            assert!(work > MAX_BACKTEST_VISITS as u128);
+        }
+        other => panic!("expected TooMuchWork, got {other:?}"),
+    }
+    // The same call on a short series stays inside the budget and runs.
+    let short = 40_usize;
+    let timestamps: Vec<i64> = (0..short).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..short).map(|i| 10.0 + (i % 7) as f64).collect();
+    assert!(
+        compute_forecast_backtest(&timestamps, &values, "ses", 1, "expanding", 10, 1, 0, 1).is_ok()
     );
 }
 
@@ -6946,7 +6984,47 @@ fn backtest_fold_origins_are_the_timeseries_split_grid() {
     );
     assert_eq!(
         backtest_fold_origins(20, 8, 0, 3),
-        Err(SeriesError::InvalidStep { step_ms: 0 })
+        Err(SeriesError::InvalidFoldStep { step: 0 })
+    );
+    // A step larger than the series is valid: the first origin is the
+    // only fold. The grid is computed in u64, so this is the same on
+    // 32-bit wasm (where `initial_train + step` does not fit usize)
+    // as on 64-bit native.
+    assert_eq!(
+        backtest_fold_origins(20, 8, u32::MAX as usize, 3).unwrap(),
+        vec![8]
+    );
+    assert_eq!(
+        backtest_fold_origins(20, 8, usize::MAX, 3).unwrap(),
+        vec![8]
+    );
+    // horizon = 0 is rejected by the export before this, but the
+    // internal grid stays total: with no origin inside the series it
+    // errors instead of returning an empty fold list.
+    assert_eq!(
+        backtest_fold_origins(5, 5, 1, 0),
+        Err(SeriesError::InsufficientSamples {
+            required: 5,
+            actual: 5
+        })
+    );
+    // A huge initial_train is a too-short series, not an arithmetic
+    // overflow: `initial_train + horizon` is evaluated in u64.
+    // On wasm32 `u32::MAX + 3` does not fit usize and the reported
+    // `required` saturates (the code is INSUFFICIENT_SAMPLES either way).
+    assert_eq!(
+        backtest_fold_origins(20, u32::MAX as usize, 1, 3),
+        Err(SeriesError::InsufficientSamples {
+            required: (u32::MAX as usize).saturating_add(3),
+            actual: 20
+        })
+    );
+    assert_eq!(
+        backtest_fold_origins(20, usize::MAX, 1, 3),
+        Err(SeriesError::InsufficientSamples {
+            required: usize::MAX,
+            actual: 20
+        })
     );
 }
 
@@ -7150,6 +7228,96 @@ fn backtest_supports_every_documented_model_with_finite_output() {
             "{model}: non-finite output"
         );
         assert_eq!(first.len() % BACKTEST_FOLD_STRIDE, 3, "{model}: layout");
+    }
+}
+
+#[test]
+fn backtest_rejects_a_one_sample_first_fold() {
+    // initial_train = 1 is a legal grid, but the SES/Holt cores need two
+    // observations; the fold fails with the core's domain error.
+    let timestamps: Vec<i64> = (0..6).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..6).map(|i| 5.0 + i as f64).collect();
+    for model in ["ses", "holt"] {
+        assert_eq!(
+            compute_forecast_backtest(&timestamps, &values, model, 1, "expanding", 1, 1, 0, 1),
+            Err(SeriesError::InsufficientSamples {
+                required: 2,
+                actual: 1
+            }),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn backtest_rejects_non_positive_values_for_multiplicative_holt_winters() {
+    let timestamps: Vec<i64> = (0..30).map(|i| i * 1_000).collect();
+    let mut values: Vec<f64> = (0..30).map(|i| 10.0 + (i % 4) as f64).collect();
+    values[3] = 0.0;
+    assert_eq!(
+        compute_forecast_backtest(
+            &timestamps,
+            &values,
+            "holt_winters_multiplicative",
+            2,
+            "expanding",
+            12,
+            6,
+            4,
+            1
+        ),
+        Err(SeriesError::NonPositiveValue { index: 3 })
+    );
+}
+
+#[test]
+fn backtest_ar_order_at_or_above_the_training_length_is_rejected() {
+    let timestamps: Vec<i64> = (0..8).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..8).map(|i| 5.0 + (i % 3) as f64).collect();
+    // The first origin trains on two samples; an AR(2) needs p + 1.
+    let error = compute_forecast_backtest(&timestamps, &values, "ar", 1, "expanding", 2, 1, 0, 2)
+        .unwrap_err();
+    assert!(
+        matches!(error, SeriesError::InsufficientObservations { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn backtest_attributes_theta_decomposition_work_to_the_backtest() {
+    // One Theta fold whose classical-decomposition filter visits
+    // ((period + 1) * train_n ~ 99,000,000) exceed the shared
+    // MAX_SEASONAL_FILTER_VISITS while the whole backtest
+    // (3*500 + period + 1 per training sample ~ 250,000,000) stays
+    // under MAX_BACKTEST_VISITS: the error must name the backtest
+    // export, not the standalone theta_forecast_series.
+    let n = 100_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| 10.0 + (i % 13) as f64).collect();
+    let initial_train = u32::try_from(n - 2).unwrap();
+    let error = compute_forecast_backtest(
+        &timestamps,
+        &values,
+        "theta",
+        2,
+        "expanding",
+        initial_train,
+        7,
+        1_000,
+        1,
+    )
+    .unwrap_err();
+    match error {
+        SeriesError::TooMuchWork {
+            operation,
+            work,
+            limit,
+        } => {
+            assert_eq!(operation, "forecast_backtest_series");
+            assert_eq!(limit, MAX_SEASONAL_FILTER_VISITS);
+            assert!(work > MAX_SEASONAL_FILTER_VISITS as u128);
+        }
+        other => panic!("expected decomposition TooMuchWork, got {other:?}"),
     }
 }
 

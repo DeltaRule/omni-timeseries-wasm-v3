@@ -8100,7 +8100,6 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_holt_winters::<A>(&mut rng, &pool, &mut coverage);
     sweep_ar::<A>(&mut rng, &pool, &mut coverage);
     sweep_theta::<A>(&mut rng, &pool, &mut coverage);
-    sweep_backtest::<A>(&mut rng, &pool, &mut coverage);
     sweep_ets::<A>(&mut rng, &pool, &mut coverage);
     sweep_forecast_options::<A>(&mut rng, &pool, &mut coverage);
     sweep_arima_family::<A>(&mut rng, &pool, &mut coverage);
@@ -8127,6 +8126,10 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_rolling_features_window_selected::<A>(&mut rng, &pool, &mut coverage);
     sweep_spectral::<A>(&mut rng, &pool, &mut coverage);
     sweep_dominant_windowed::<A>(&mut rng, &pool, &mut coverage);
+    // Appended last: a new sweep consumes the shared seeded RNG, so
+    // keeping it at the end leaves every earlier export's random cases
+    // (and their recorded coverage) unchanged when an export is added.
+    sweep_backtest::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

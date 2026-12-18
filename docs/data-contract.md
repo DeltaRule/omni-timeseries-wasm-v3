@@ -27,7 +27,9 @@ and the Welch/spectrogram/windowed-dominant spectral exports
 damped trend, transforms, internal preprocessing; §10.12), and
 the ARIMA-family exports (ARIMA/SARIMA by conditional sum of
 squares with exog, prediction intervals, direct multi-step AR,
-and residual diagnostics; §10.13) —
+and residual diagnostics; §10.13), and the rolling-origin forecast
+backtest (expanding/sliding refits with per-fold and aggregate
+errors; §10.14) —
 implements exactly the rules below, on the same validation instead of inventing its own. The
 rules are implemented in the `src/*.rs` modules behind `src/lib.rs`
 (canonical validation in `src/validation.rs`:
@@ -3038,8 +3040,12 @@ the test-block length. Origins are `initial_train + k*step` for
 `InsufficientSamples` (`INSUFFICIENT_SAMPLES`) - folds are never
 silently truncated. Expanding mode trains on `[0, origin)`; sliding
 mode on `[origin - initial_train, origin)` (a fixed window).
-`step = 0` is `INVALID_STEP`, `initial_train = 0` is
-`INSUFFICIENT_SAMPLES`, `horizon = 0` is `INVALID_HORIZON`. This is
+`step = 0` is `INVALID_FOLD_STEP`, `initial_train = 0` is
+`INSUFFICIENT_SAMPLES`, `horizon = 0` is `INVALID_HORIZON`. The fold
+arithmetic is evaluated in 64-bit integers, so a valid huge `step`
+(e.g. `u32::MAX`) is simply one fold and a huge `initial_train` is a
+too-short series on both 32-bit wasm and 64-bit native - never an
+overflow. This is
 exactly `sklearn.model_selection.TimeSeriesSplit(n_splits =
 (n - initial_train) / horizon, test_size = horizon, gap = 0)` (plus
 `max_train_size = initial_train` for sliding mode) when
@@ -3069,16 +3075,21 @@ is checked against `MAX_BACKTEST_VISITS` (400,000,000) before the
 first refit; see §9.
 
 *Verification.* Golden cases on AirPassengers (initial_train 120,
-horizon 12, step 12, period 12, AR order 3; expanding and sliding) and
-Mauna Loa CO2 (444, 12, 12, 12, AR 3) for AR, seasonal-naive, Theta,
-SES and Holt. Every fold's reference refits the same statsmodels/OLS
-model on that fold's training slice; origins match `TimeSeriesSplit`
-exactly; per-fold forecasts compare at the model's documented
-tolerance (1e-6 AR, global seasonal-naive, 1e-4 Theta, 6% forecasts /
-15% metrics for the SES/Holt smoothers) and errors/aggregates on the
-forecast's scale. The golden harness additionally perturbs every sample
-at/after each origin and asserts that fold's forecasts are
-bit-identical, pinning no-leakage.
+horizon 12, step 12, period 12, AR order 3; expanding and sliding) for
+AR, seasonal-naive, Theta, SES, Holt and Holt-Winters
+additive/multiplicative, and on Mauna Loa CO2 (444, 12, 12, 12, AR 3)
+for AR. Every fold's reference refits the same statsmodels/OLS model on
+that fold's training slice; origins match `TimeSeriesSplit` exactly;
+per-fold forecasts compare at the model's documented tolerance (1e-6
+AR, global seasonal-naive, 1e-4 Theta, 6% forecasts / 15% metrics for
+the SES/Holt/Holt-Winters smoothers) and errors/aggregates on the
+forecast's scale. MAPE is a percentage, so with a documented forecast
+tolerance it is compared in percentage points at that tolerance (a
+small pooled MAPE is unstable when the reference's one-step and h-step
+errors partly cancel); without one it keeps the metric relative rule.
+The golden harness additionally perturbs every sample at/after each
+origin and asserts that fold's forecasts are bit-identical, pinning
+no-leakage.
 
 ## 11. Research note: deviations from pandas / statsmodels
 

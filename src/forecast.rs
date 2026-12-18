@@ -1693,6 +1693,7 @@ fn fit_theta_forecast(
     period_usize: usize,
     horizon_usize: usize,
     deseasonalize: bool,
+    operation: &'static str,
 ) -> Result<ForecastResult, SeriesError> {
     let n = deseasonalized.len();
     // OLS slope of value on t = 0..n-1 (statsmodels' trend term).
@@ -1718,7 +1719,7 @@ fn fit_theta_forecast(
     // rejected earlier as an unidentifiable fit.
     let b0 = finite_checked(numerator / denominator)?;
 
-    checked_forecast_fit_work("theta_forecast_series", THETA_STARTS, THETA_EVALS, n)?;
+    checked_forecast_fit_work(operation, THETA_STARTS, THETA_EVALS, n)?;
     let objective = |parameters: &[f64]| ses_sse(deseasonalized, parameters[0]);
     let (parameters, _) = optimise_smoothing_parameters(THETA_STARTS, THETA_EVALS, objective)?;
     let alpha = parameters[0];
@@ -1815,8 +1816,13 @@ pub(crate) fn compute_theta_forecast(
 ) -> Result<ForecastResult, SeriesError> {
     validate_series(timestamps_ms, values)?;
     let horizon_usize = validate_forecast_horizon(horizon)?;
-    let (deseasonalized, seasonal, seasonal_model, period_usize) =
-        theta_prepare_inputs(timestamps_ms, values, period, deseasonalize)?;
+    let (deseasonalized, seasonal, seasonal_model, period_usize) = theta_prepare_inputs(
+        timestamps_ms,
+        values,
+        period,
+        deseasonalize,
+        "theta_forecast_series",
+    )?;
     with_training_metrics(
         values,
         theta_fit(
@@ -1827,6 +1833,7 @@ pub(crate) fn compute_theta_forecast(
             period_usize,
             horizon_usize,
             deseasonalize,
+            "theta_forecast_series",
         )?,
     )
 }
@@ -1842,6 +1849,7 @@ fn theta_prepare_inputs(
     values: &[f64],
     period: u32,
     deseasonalize: bool,
+    operation: &'static str,
 ) -> Result<(Vec<f64>, Vec<f64>, SeasonalModel, usize), SeriesError> {
     let n = values.len();
     if deseasonalize {
@@ -1873,7 +1881,7 @@ fn theta_prepare_inputs(
             "additive"
         };
         let mut decomposition = compute_seasonal_decomposition_charged(
-            "theta_forecast_series",
+            operation,
             timestamps_ms,
             values,
             period,
@@ -1888,7 +1896,7 @@ fn theta_prepare_inputs(
         {
             model = SeasonalModel::Additive;
             decomposition = compute_seasonal_decomposition_charged(
-                "theta_forecast_series",
+                operation,
                 timestamps_ms,
                 values,
                 period,
@@ -1926,6 +1934,10 @@ fn theta_prepare_inputs(
 /// the SES smoothing parameter is unidentifiable when every alpha
 /// fits exactly, so a constant series is rejected (`ZeroVariance`)
 /// rather than returning an arbitrary start-dependent parameter.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per Theta core input plus the caller's operation label for work-budget attribution"
+)]
 fn theta_fit(
     values: &[f64],
     deseasonalized: &[f64],
@@ -1934,6 +1946,7 @@ fn theta_fit(
     period_usize: usize,
     horizon_usize: usize,
     deseasonalize: bool,
+    operation: &'static str,
 ) -> Result<ForecastResult, SeriesError> {
     let first = values[0];
     #[allow(
@@ -1951,6 +1964,7 @@ fn theta_fit(
         period_usize,
         horizon_usize,
         deseasonalize,
+        operation,
     )
 }
 
@@ -2036,38 +2050,42 @@ pub(crate) fn backtest_fold_origins(
         });
     }
     if step == 0 {
-        return Err(SeriesError::InvalidStep { step_ms: 0 });
+        return Err(SeriesError::InvalidFoldStep { step });
     }
-    let required = initial_train
-        .checked_add(horizon)
-        .ok_or(SeriesError::ArithmeticOverflow)?;
-    if n < required {
+    // The grid is computed in `u64`: on wasm32 `usize` is 32 bits, and
+    // `initial_train + horizon` or a large (but valid) `step` can
+    // exceed it even though the series is far shorter. Widening keeps
+    // the fold grid identical on 32-bit wasm and 64-bit native hosts;
+    // an index is narrowed back only when it is known to be `< n`.
+    let n64 = n as u64;
+    let horizon64 = horizon as u64;
+    // Saturating sums only matter when a caller passes a huge
+    // `initial_train`/`horizon`/`step`; the series length `n` then
+    // decides the outcome exactly as on a 64-bit host.
+    let required = (initial_train as u64).saturating_add(horizon64);
+    if n64 < required {
         return Err(SeriesError::InsufficientSamples {
-            required,
+            required: usize::try_from(required).unwrap_or(usize::MAX),
             actual: n,
         });
     }
     let mut origins = Vec::new();
-    let mut origin = initial_train;
-    while origin < n {
-        let block_end = origin
-            .checked_add(horizon)
-            .ok_or(SeriesError::ArithmeticOverflow)?;
-        if block_end > n {
+    let mut origin = initial_train as u64;
+    while origin < n64 {
+        let block_end = origin.saturating_add(horizon64);
+        if block_end > n64 {
             // The final fold is empty or partial: no full h-step target.
             return Err(SeriesError::InsufficientSamples {
-                required: block_end,
+                required: usize::try_from(block_end).unwrap_or(usize::MAX),
                 actual: n,
             });
         }
-        origins.push(origin);
-        origin = origin
-            .checked_add(step)
-            .ok_or(SeriesError::ArithmeticOverflow)?;
+        origins.push(usize::try_from(origin).map_err(|_| SeriesError::ArithmeticOverflow)?);
+        origin = origin.saturating_add(step as u64);
     }
     if origins.is_empty() {
         return Err(SeriesError::InsufficientSamples {
-            required,
+            required: usize::try_from(required).unwrap_or(usize::MAX),
             actual: n,
         });
     }
@@ -2222,8 +2240,13 @@ fn backtest_fit(
             Ok(fit_ar_forecast(values, p, horizon_usize)?.forecasts)
         }
         BacktestModel::Theta => {
-            let (deseasonalized, seasonal, seasonal_model, period_usize) =
-                theta_prepare_inputs(timestamps_ms, values, period, true)?;
+            let (deseasonalized, seasonal, seasonal_model, period_usize) = theta_prepare_inputs(
+                timestamps_ms,
+                values,
+                period,
+                true,
+                "forecast_backtest_series",
+            )?;
             Ok(theta_fit(
                 values,
                 &deseasonalized,
@@ -2232,6 +2255,7 @@ fn backtest_fit(
                 period_usize,
                 horizon_usize,
                 true,
+                "forecast_backtest_series",
             )?
             .forecasts)
         }

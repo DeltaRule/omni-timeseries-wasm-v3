@@ -1923,7 +1923,11 @@ pub fn theta_forecast_series(
 /// Fold grid: origins are `initial_train + k*step` while the origin is
 /// inside the series, and every origin must have a complete test block
 /// `[origin, origin + horizon)`; a too-short series or an empty/partial
-/// final fold is `INSUFFICIENT_SAMPLES`. When `step == horizon` and
+/// final fold is `INSUFFICIENT_SAMPLES` and `step = 0` is
+/// `INVALID_FOLD_STEP`. The grid is computed in 64-bit integers, so it
+/// is identical on 32-bit wasm and 64-bit native hosts (a huge `step`
+/// yields one fold, a huge `initial_train` is a too-short series).
+/// When `step == horizon` and
 /// `(n - initial_train) % horizon == 0` this is exactly
 /// `sklearn.model_selection.TimeSeriesSplit` (with
 /// `max_train_size = initial_train` for sliding mode).
@@ -1941,8 +1945,9 @@ pub fn theta_forecast_series(
 ///
 /// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
 /// invalid series, a zero or over-cap horizon, an unknown model/mode, a
-/// zero `initial_train` or `step`, a too-short series or empty/partial
-/// final fold (`INSUFFICIENT_SAMPLES`), a model parameter/sample domain
+/// zero `initial_train` (`INSUFFICIENT_SAMPLES`) or `step`
+/// (`INVALID_FOLD_STEP`), a too-short series or empty/partial final fold
+/// (`INSUFFICIENT_SAMPLES`), a model parameter/sample domain
 /// error (period, order, positivity), over-budget work
 /// (`TOO_MUCH_WORK`), a zero actual in the scored window
 /// (`ZERO_ACTUAL_VALUE`), or a non-finite result. It never panics.

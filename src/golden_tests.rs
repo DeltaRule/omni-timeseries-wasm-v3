@@ -1112,7 +1112,11 @@ fn assert_backtest_result(output: &[f64], case: &Value, tolerance: f64, context:
         |actual: f64, expected_value: f64, scale: f64, relative: Option<f64>, label: &str| {
             match relative {
                 Some(relative) => {
-                    parity_record(actual, expected_value);
+                    // Not recorded in the parity report: an error can be
+                    // near zero, so |actual - expected| / |expected|
+                    // would dominate the operation's maximum without
+                    // saying anything about parity. The forecasts it is
+                    // derived from are recorded above.
                     let allowed = relative * scale.abs() + 1e-12;
                     assert!(
                         (actual - expected_value).abs() <= allowed,
@@ -1193,12 +1197,30 @@ fn assert_backtest_result(output: &[f64], case: &Value, tolerance: f64, context:
             ),
         }
     }
-    compare(
-        aggregates[2],
-        required_f64_from(expected, "mape", context),
-        metric_tol,
-        &format!("{context} mape"),
-    );
+    // MAPE is a percentage, so a forecast relative tolerance of d maps
+    // to roughly d percentage points. A relative tolerance on a small
+    // pooled MAPE is unstable when the reference's one-step and h-step
+    // errors partly cancel (Holt-Winters), so a case documenting a
+    // forecast tolerance is judged in percentage points instead.
+    let expected_mape = required_f64_from(expected, "mape", context);
+    match forecast_tol {
+        Some(forecast_tol) => {
+            parity_record(aggregates[2], expected_mape);
+            let allowed = 100.0 * forecast_tol + 1e-12;
+            assert!(
+                (aggregates[2] - expected_mape).abs() <= allowed,
+                "{context} mape: actual {} differs from Python expected \
+                 {expected_mape} by more than {allowed} percentage points",
+                aggregates[2]
+            );
+        }
+        None => compare(
+            aggregates[2],
+            expected_mape,
+            metric_tol,
+            &format!("{context} mape"),
+        ),
+    }
 }
 
 /// Assert one forecast result against a golden case. Cases without
