@@ -569,8 +569,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **707,021 bytes** (SHA-256
-`9d3f6ca5d403995c6346ed5c5734817b45924d3f650cb85b77cb3c7653718ae6`; the
+`time_series_wasm_v3_bg.wasm` is **707,141 bytes** (SHA-256
+`d6c80c107b0951e6bdc447c84a691fd260ffb0d5ba340bbaf7a0595f41e0ef1f`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -826,7 +826,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **707,021 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **707,141 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
