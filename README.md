@@ -569,8 +569,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **679,096 bytes** (SHA-256
-`9330d74bcada60b4454c770de3e2a0fd02ea1d7e1a548cc432093549b3475050`; the
+`time_series_wasm_v3_bg.wasm` is **707,021 bytes** (SHA-256
+`9d3f6ca5d403995c6346ed5c5734817b45924d3f650cb85b77cb3c7653718ae6`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -610,10 +610,13 @@ the §10.13 ARIMA-family code (`src/arima.rs`: CSS ARIMA/SARIMA
 with exog and AIC/BIC search, AR-with-exog, direct multi-step AR,
 psi-weight prediction intervals, and Ljung-Box residual
 diagnostics, plus the general incomplete-gamma in
-`src/special_functions.rs`), the state-space core
+`src/special_functions.rs`), the §10.17 volatility code
+(`src/garch.rs`: the ARCH-LM squared-lag auxiliary regression and the
+GARCH(1,1) Gaussian likelihood recursion over the shared bounded
+optimiser), the state-space core
 (`src/statespace.rs`: diffuse Kalman filter with steady-state
 handling for the multivariate follow-ons, plus the bounded
-multi-start optimiser ETS selection fits with) and ETS selection
+multi-start optimiser ETS selection and GARCH fit with) and ETS selection
 (`src/ets.rs`: the error/trend/seasonal grid, innovations
 likelihood, AIC/AICc/BIC and prediction intervals),
 its error messages, the stable `[CODE]` error-code prefixes
@@ -823,7 +826,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **679,096 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **707,021 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
