@@ -12540,6 +12540,16 @@ fn var_rejects_invalid_inputs_with_stable_codes() {
         compute_var_forecast(&endog, 2, &exog, 1, 1, 0, &[]).unwrap_err(),
         SeriesError::InvalidHorizon { horizon: 0 }
     );
+    // Order is validated before the horizon/periods, matching the
+    // documented order.
+    assert_eq!(
+        compute_var_forecast(&endog, 2, &[], 0, 0, 0, &[]).unwrap_err(),
+        SeriesError::InvalidVarOrder { order: 0 }
+    );
+    assert_eq!(
+        compute_var_irf_fevd(&endog, 2, &[], 0, 0, 0).unwrap_err(),
+        SeriesError::InvalidVarOrder { order: 0 }
+    );
     assert_eq!(
         compute_var_forecast(&endog, 2, &exog, 1, 1, 3, &future_exog[..2]).unwrap_err(),
         SeriesError::InvalidFutureExogShape {
@@ -12612,7 +12622,7 @@ fn var_fit_work_is_budgeted_before_the_qr() {
 #[test]
 fn var_forecast_work_is_budgeted_before_the_recursion() {
     // 2 series, order 100, 200,000 steps: forecast points fit the cap
-    // but steps * k * (1 + order * k) exceeds MAX_VAR_VISITS.
+    // but steps * k * (1 + n_exog + order * k) exceeds MAX_VAR_VISITS.
     let rows = 320;
     let n_series = 2;
     let mut endog = Vec::with_capacity(rows * n_series);
@@ -12623,6 +12633,41 @@ fn var_forecast_work_is_budgeted_before_the_recursion() {
     }
     assert!(matches!(
         compute_var_forecast(&endog, n_series as u32, &[], 0, 100, 200_000, &[]).unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "var_forecast_series",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn var_forecast_work_counts_the_exogenous_term() {
+    // 20 series, order 1, 50,000 steps and 20 exogenous columns:
+    // steps * k * (1 + n_exog + order * k) = 41,000,000 exceeds
+    // MAX_VAR_VISITS, while the endogenous-only count (21,000,000)
+    // would pass. Rejected before the fit or the recursion runs.
+    let rows = 45;
+    let n_series = 20;
+    let mut endog = Vec::with_capacity(rows * n_series);
+    for row in 0..rows {
+        for column in 0..n_series {
+            endog.push(((row * 11 + column * 7) % 83) as f64 / 10.0);
+        }
+    }
+    let n_exog = 20;
+    let exog: Vec<f64> = (0..rows * n_exog).map(|i| (i % 13) as f64 / 4.0).collect();
+    let future = vec![0.5_f64; 50_000 * n_exog];
+    assert!(matches!(
+        compute_var_forecast(
+            &endog,
+            n_series as u32,
+            &exog,
+            n_exog as u32,
+            1,
+            50_000,
+            &future
+        )
+        .unwrap_err(),
         SeriesError::TooMuchWork {
             operation: "var_forecast_series",
             ..

@@ -580,11 +580,11 @@ pub(crate) fn compute_var_forecast(
     exog_future: &[f64],
 ) -> Result<Vec<f64>, SeriesError> {
     let shape = validate_var_inputs(endog, n_series, exog, n_exog)?;
+    let order = require_order(order)?;
     if steps == 0 {
         return Err(SeriesError::InvalidHorizon { horizon: 0 });
     }
     let steps = count_to_usize(steps)?;
-    let order = require_order(order)?;
     let parameters = shape.parameters(order)?;
     let rows = shape
         .n_obs
@@ -611,7 +611,9 @@ pub(crate) fn compute_var_forecast(
     validate_future_exog(exog_future, steps, n_exog)?;
     let prediction_work = work(steps)
         .checked_mul(work(shape.n_series))
-        .and_then(|value| value.checked_mul(1 + work(order) * work(shape.n_series)))
+        .and_then(|value| {
+            value.checked_mul(1 + work(shape.n_exog) + work(order) * work(shape.n_series))
+        })
         .ok_or(SeriesError::ArithmeticOverflow)?;
     checked_work("var_forecast_series", prediction_work, MAX_VAR_VISITS)?;
     let fit = fit_at(endog, exog, shape, order, order, "var_forecast_series")?;
@@ -668,11 +670,11 @@ pub(crate) fn compute_var_irf_fevd(
     periods: u32,
 ) -> Result<VarIrfs, SeriesError> {
     let shape = validate_var_inputs(endog, n_series, exog, n_exog)?;
+    let order = require_order(order)?;
     if periods == 0 {
         return Err(SeriesError::InvalidPeriods { periods: 0 });
     }
     let periods = count_to_usize(periods)?;
-    let order = require_order(order)?;
     let parameters = shape.parameters(order)?;
     let rows = shape
         .n_obs

@@ -1695,8 +1695,8 @@ Regions:
 The baseline was re-recorded for the §10.15 VAR(p) slice (new
 `src/var.rs`, four wrappers in `src/ffi.rs`, four error variants in
 `src/error.rs`). Non-test coverage stands at
-12,870 / 13,200 lines (97.50%)
-and 14,423 / 15,625 regions (92.31%). Earlier counts in this file are
+12,872 / 13,202 lines (97.50%)
+and 14,428 / 15,628 regions (92.32%). Earlier counts in this file are
 historical; the entries below are the ranges and regions that are new
 or moved by this slice, listed at their current homes.
 
@@ -1748,13 +1748,13 @@ All are WASM-only wrapper `.map_err(to_js_value)` edges (exercised under `wasm-p
 | src/var.rs:463-466 | Output-entry cap: defensive, the input-shape and forecast caps bound the same allocation first; retained so a future layout change cannot allocate past the documented cap. |
 | src/var.rs:521-524 | Output-entry cap: defensive, the input-shape and forecast caps bound the same allocation first; retained so a future layout change cannot allocate past the documented cap. |
 | src/var.rs:606-609 | Forecast-point cap: the `steps * n_series` check above already bounds this; retained so the limit arithmetic is reported instead of saturating. |
-| src/var.rs:642 | Overflow guard on a finite-input path: every accepted value is finite, and the guard keeps an extreme-scale product from ever emitting inf/NaN (contract §9). |
-| src/var.rs:723-726 | Output-entry cap: defensive, the input-shape and forecast caps bound the same allocation first; retained so a future layout change cannot allocate past the documented cap. |
-| src/var.rs:753 | Overflow guard on a finite-input path: every accepted value is finite, and the guard keeps an extreme-scale product from ever emitting inf/NaN (contract §9). |
-| src/var.rs:767 | Overflow guard on a finite-input path: every accepted value is finite, and the guard keeps an extreme-scale product from ever emitting inf/NaN (contract §9). |
-| src/var.rs:804 | Overflow guard on a finite-input path: every accepted value is finite, and the guard keeps an extreme-scale product from ever emitting inf/NaN (contract §9). |
-| src/var.rs:821 | Singular-covariance guard: golden and unit cases are positive definite; a perfect fit or collinear residuals errors here instead of returning statsmodels' NaN Cholesky / `-inf` criteria. |
-| src/var.rs:826 | Overflow guard on a finite-input path: every accepted value is finite, and the guard keeps an extreme-scale product from ever emitting inf/NaN (contract §9). |
+| src/var.rs:644 | Overflow guard on a finite-input path: every accepted value is finite, and the guard keeps an extreme-scale product from ever emitting inf/NaN (contract §9). |
+| src/var.rs:725-728 | Output-entry cap: defensive, the input-shape and forecast caps bound the same allocation first; retained so a future layout change cannot allocate past the documented cap. |
+| src/var.rs:755 | Overflow guard on a finite-input path: every accepted value is finite, and the guard keeps an extreme-scale product from ever emitting inf/NaN (contract §9). |
+| src/var.rs:769 | Overflow guard on a finite-input path: every accepted value is finite, and the guard keeps an extreme-scale product from ever emitting inf/NaN (contract §9). |
+| src/var.rs:806 | Overflow guard on a finite-input path: every accepted value is finite, and the guard keeps an extreme-scale product from ever emitting inf/NaN (contract §9). |
+| src/var.rs:823 | Singular-covariance guard: golden and unit cases are positive definite; a perfect fit or collinear residuals errors here instead of returning statsmodels' NaN Cholesky / `-inf` criteria. |
+| src/var.rs:828 | Overflow guard on a finite-input path: every accepted value is finite, and the guard keeps an extreme-scale product from ever emitting inf/NaN (contract §9). |
 
 Regions:
 
@@ -1766,15 +1766,15 @@ Grouped by triage: guard-line artifacts, `?`/conversion edges on covered lines, 
   src/var.rs:408:61-408:62, src/var.rs:40:52-40:53, src/var.rs:440:45-440:46, src/var.rs:447:11-447:12
   src/var.rs:458:77-458:78, src/var.rs:459:87-459:88, src/var.rs:461:48-461:49, src/var.rs:489:44-489:45
   src/var.rs:490:53-490:54, src/var.rs:506:49-506:50, src/var.rs:510:52-510:53, src/var.rs:513:52-513:53
-  src/var.rs:515:69-515:70, src/var.rs:519:48-519:49, src/var.rs:586:38-586:39, src/var.rs:587:37-587:38
-  src/var.rs:588:45-588:46, src/var.rs:595:11-595:12, src/var.rs:604:48-604:49, src/var.rs:615:48-615:49
-  src/var.rs:674:42-674:43, src/var.rs:675:37-675:38, src/var.rs:676:45-676:46, src/var.rs:683:11-683:12
-  src/var.rs:707:48-707:49, src/var.rs:710:85-710:86, src/var.rs:711:76-711:77, src/var.rs:712:78-712:79
-  src/var.rs:713:48-713:49, src/var.rs:717:48-717:49, src/var.rs:720:71-720:72, src/var.rs:721:48-721:49
+  src/var.rs:515:69-515:70, src/var.rs:519:48-519:49, src/var.rs:587:38-587:39
+  src/var.rs:588:45-588:46, src/var.rs:595:11-595:12, src/var.rs:604:48-604:49, src/var.rs:617:48-617:49
+  src/var.rs:677:42-677:43, src/var.rs:678:45-678:46, src/var.rs:685:11-685:12
+  src/var.rs:709:48-709:49, src/var.rs:712:85-712:86, src/var.rs:713:76-713:77, src/var.rs:714:78-714:79
+  src/var.rs:715:48-715:49, src/var.rs:719:48-719:49, src/var.rs:722:71-722:72, src/var.rs:723:48-723:49
 
 - guard-line region artifact (see the line triage):
   src/var.rs:181:9-184:11, src/var.rs:238:17-238:57, src/var.rs:258:21-258:61, src/var.rs:285:17-285:57
   src/var.rs:295:21-295:72, src/var.rs:313:9-313:49, src/var.rs:367:13-367:53, src/var.rs:392:9-395:11
   src/var.rs:463:9-466:11, src/var.rs:521:9-524:11, src/var.rs:606:9-609:11, src/var.rs:607:22-607:62
-  src/var.rs:608:20-608:39, src/var.rs:642:17-642:57, src/var.rs:723:9-726:11, src/var.rs:753:17-753:57
-  src/var.rs:767:21-767:61, src/var.rs:804:17-804:57, src/var.rs:821:17-821:68, src/var.rs:826:21-826:61
+  src/var.rs:608:20-608:39, src/var.rs:644:17-644:57, src/var.rs:725:9-728:11, src/var.rs:755:17-755:57
+  src/var.rs:769:21-769:61, src/var.rs:806:17-806:57, src/var.rs:823:17-823:68, src/var.rs:828:21-828:61

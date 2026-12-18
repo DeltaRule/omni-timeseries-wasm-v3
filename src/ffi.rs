@@ -3186,7 +3186,7 @@ pub fn var_select_order_series(
 /// Validation order: matrix shape/finiteness, `order >= 1`, `steps >= 1`,
 /// observation sufficiency, `steps * n_series <= 1,000,000` forecast
 /// points (`TooManyForecasts`), future-exog shape/finiteness, then the
-/// prediction work `steps * n_series * (1 + order * n_series)` at
+/// prediction work `steps * n_series * (1 + n_exog + order * n_series)` at
 /// 40,000,000 units (`TooMuchWork`) and the fit's own QR budget.
 ///
 /// # Errors
