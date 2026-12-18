@@ -67,6 +67,7 @@ EXPECTED_EXPORTS = {
     "theta_forecast_series",
     "forecast_backtest_series",
     "ets_forecast_series",
+    "unobserved_components_forecast_series",
     "seasonal_naive_forecast_options_series",
     "simple_exponential_smoothing_forecast_options_series",
     "holt_forecast_options_series",

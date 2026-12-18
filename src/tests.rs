@@ -11,6 +11,7 @@ use crate::rolling::*;
 use crate::special_functions::*;
 use crate::statespace::*;
 use crate::stats::*;
+use crate::uc::*;
 use crate::validation::*;
 use crate::var::*;
 
@@ -11679,15 +11680,16 @@ fn kalman_filter_diffuse_local_level_matches_closed_form() {
 
 /// An observation orthogonal to the unresolved diffuse direction
 /// (`F_inf = 0`) must not discard `P_inf`: a later observation can still
-/// resolve it. The transition swaps the two states, so the first step
-/// sees no diffuse information while the second one does.
+/// resolve it. The transition swaps the two states, so with the
+/// observation on state 2 the first step sees no diffuse information
+/// while the second one (after the swap) does.
 #[test]
 fn kalman_filter_keeps_diffuse_covariance_until_it_resolves() {
     let model = StateSpaceModel {
         state_dim: 2,
         transition: vec![0.0, 1.0, 1.0, 0.0],
         state_intercept: vec![0.0, 0.0],
-        observation: vec![1.0, 0.0],
+        observation: vec![0.0, 1.0],
         observation_intercept: 0.0,
         state_disturbance: vec![1.0, 0.0, 0.0, 1.0],
         state_variance: vec![0.0, 0.0, 0.0, 0.0],
@@ -11701,6 +11703,7 @@ fn kalman_filter_keeps_diffuse_covariance_until_it_resolves() {
     // Step 2: F_inf = 1, diffuse contribution -1/2 log(1) = 0.
     let expected = -0.5 * ((2.0 * std::f64::consts::PI).ln() + 0.25);
     assert!((outcome.log_likelihood - expected).abs() < 1e-12);
+    assert_eq!(outcome.diffuse_observations, 1);
 }
 
 /// A proper-prior one-state model must agree with the direct
@@ -12706,4 +12709,202 @@ fn var_error_messages_and_codes_are_stable() {
         let message = error.to_string();
         assert!(message.contains(needle), "{message}");
     }
+}
+
+// ---------------------------------------------------------------------
+// Unobserved-components structural models (§10.16).
+// ---------------------------------------------------------------------
+
+/// One deterministic non-constant series long enough for every menu entry.
+fn uc_series() -> (Vec<i64>, Vec<f64>) {
+    let timestamps: Vec<i64> = (0..30).map(|index| index * 1_000).collect();
+    let values: Vec<f64> = (0..30)
+        .map(|t| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = t as f64;
+            20.0 + 0.2 * t + 3.0 * (t % 12.0) + (t % 5.0)
+        })
+        .collect();
+    (timestamps, values)
+}
+
+#[test]
+fn unobserved_components_model_menu_layout_and_determinism() {
+    let (timestamps, values) = uc_series();
+    // (model, seasonal, cycle, ar order, fitted parameter count)
+    let cases = [
+        ("irregular", 0, false, 0, 1_usize),
+        ("local level", 0, false, 0, 2),
+        ("local linear trend", 0, false, 0, 3),
+        ("smooth trend", 0, false, 0, 2),
+        ("local linear trend", 12, false, 0, 4),
+        ("local level", 6, false, 0, 3),
+        ("local level", 0, true, 0, 5),
+        ("smooth trend", 4, true, 0, 6),
+        ("local level", 0, false, 3, 6),
+    ];
+    for (model, seasonal, cycle, ar_order, parameters) in cases {
+        let result = compute_uc_forecast(
+            &timestamps,
+            &values,
+            model,
+            seasonal,
+            cycle,
+            ar_order,
+            4,
+            0.05,
+        )
+        .unwrap_or_else(|error| panic!("{model} {seasonal} {cycle} {ar_order}: {error}"));
+        let flat = result.clone().into_flat();
+        assert_eq!(
+            flat.len(),
+            3 * 4 + 3 + parameters,
+            "{model} {seasonal} {cycle} {ar_order}"
+        );
+        assert!(flat.iter().all(|value| value.is_finite()));
+        // The multi-start search is deterministic: no randomness.
+        let repeat = compute_uc_forecast(
+            &timestamps,
+            &values,
+            model,
+            seasonal,
+            cycle,
+            ar_order,
+            4,
+            0.05,
+        )
+        .unwrap()
+        .into_flat();
+        assert_eq!(flat, repeat, "{model}: fit must be deterministic");
+    }
+}
+
+#[test]
+fn unobserved_components_reject_degenerate_inputs() {
+    let (timestamps, values) = uc_series();
+    let run = |values: &[f64],
+               timestamps: &[i64],
+               model: &str,
+               seasonal: u32,
+               ar_order: u32,
+               horizon: u32,
+               alpha: f64| {
+        compute_uc_forecast(
+            timestamps, values, model, seasonal, false, ar_order, horizon, alpha,
+        )
+        .unwrap_err()
+    };
+    assert_eq!(
+        run(&[3.0; 30], &timestamps, "local level", 0, 0, 1, 0.05),
+        SeriesError::ZeroVariance
+    );
+    assert_eq!(
+        run(&values[..5], &timestamps[..5], "local level", 0, 0, 1, 0.05),
+        SeriesError::InsufficientSamples {
+            required: 10,
+            actual: 5
+        }
+    );
+    let mut non_finite = values.clone();
+    non_finite[3] = f64::NAN;
+    assert_eq!(
+        run(&non_finite, &timestamps, "local level", 0, 0, 1, 0.05),
+        SeriesError::NonFiniteValue { index: 3 }
+    );
+    assert_eq!(
+        run(&values, &timestamps, "local quadratic trend", 0, 0, 1, 0.05),
+        SeriesError::UnknownUcModel("local quadratic trend".to_owned())
+    );
+    assert_eq!(
+        run(&values, &timestamps, "local level", 1, 0, 1, 0.05),
+        SeriesError::InvalidPeriod {
+            period: 1,
+            observations: 30
+        }
+    );
+    assert_eq!(
+        run(
+            &values[..20],
+            &timestamps[..20],
+            "local level",
+            12,
+            0,
+            1,
+            0.05
+        ),
+        SeriesError::InvalidPeriod {
+            period: 12,
+            observations: 20
+        }
+    );
+    assert_eq!(
+        run(&values, &timestamps, "local level", 0, 4, 1, 0.05),
+        SeriesError::InvalidUcArOrder { order: 4 }
+    );
+    assert_eq!(
+        run(&values, &timestamps, "local level", 0, 0, 0, 0.05),
+        SeriesError::InvalidHorizon { horizon: 0 }
+    );
+    assert_eq!(
+        run(&values, &timestamps, "local level", 0, 0, 1, 2.0),
+        SeriesError::InvalidConfintAlpha { alpha: 2.0 }
+    );
+}
+
+#[test]
+fn unobserved_components_ar_mapping_is_the_levinson_recursion() {
+    // Partial autocorrelations map to AR coefficients by the Levinson
+    // recursion: [0.5, -0.3] -> [0.65, -0.3] (independently derived:
+    // phi_11 = 0.5, phi_22 = -0.3, phi_21 = phi_11 - phi_22 * phi_11).
+    let coefficients = crate::arima::pacf_to_coeffs(&[0.5, -0.3]);
+    assert_eq!(coefficients.len(), 2);
+    assert!((coefficients[0] - 0.65).abs() < 1e-12);
+    assert!((coefficients[1] + 0.3).abs() < 1e-12);
+    assert!(crate::arima::pacf_to_coeffs(&[]).is_empty());
+}
+
+#[test]
+fn unobserved_components_error_codes_are_stable() {
+    for (error, code) in [
+        (
+            SeriesError::UnknownUcModel("bogus".to_owned()),
+            "UNKNOWN_UC_MODEL",
+        ),
+        (
+            SeriesError::InvalidUcArOrder { order: 9 },
+            "INVALID_UC_AR_ORDER",
+        ),
+    ] {
+        assert_eq!(error.code(), code);
+        assert!(error.boundary_message().starts_with(&format!("[{code}] ")));
+    }
+}
+
+#[test]
+fn unobserved_components_work_budget_rejects_a_long_seasonal_model() {
+    let timestamps: Vec<i64> = (0..5_000).map(|index| index * 1_000).collect();
+    let values: Vec<f64> = (0..5_000)
+        .map(|t| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = t as f64;
+            (t % 12.0) + t * 1e-3
+        })
+        .collect();
+    assert!(matches!(
+        compute_uc_forecast(
+            &timestamps,
+            &values,
+            "local linear trend",
+            12,
+            false,
+            0,
+            1,
+            0.05
+        )
+        .unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "unobserved_components_forecast_series",
+            ..
+        }
+    ));
 }

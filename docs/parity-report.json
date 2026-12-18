@@ -333,6 +333,15 @@
       "success_cases": 4
     },
     {
+      "error_cases": 3,
+      "export": "unobserved_components_forecast_series",
+      "float_comparisons": 570,
+      "max_abs_error": 0.12107469260945436,
+      "max_rel_error": 0.0014914373598381443,
+      "operation": "forecast_uc",
+      "success_cases": 14
+    },
+    {
       "error_cases": 0,
       "export": "granger_causality_series",
       "float_comparisons": 126,

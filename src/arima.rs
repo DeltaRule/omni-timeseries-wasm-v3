@@ -145,7 +145,7 @@ struct ArimaFit {
 /// `1 - a_1 B - .. - a_k B^k` has roots outside the unit circle, so
 /// AR factors built this way are stationary and MA factors built
 /// this way are invertible for every optimiser point.
-fn pacf_to_coeffs(pacf: &[f64]) -> Vec<f64> {
+pub(crate) fn pacf_to_coeffs(pacf: &[f64]) -> Vec<f64> {
     // Plain arithmetic by design: inputs are `tanh` outputs in
     // (-1, 1) (or NaN if an optimiser point went non-finite, which
     // then propagates to a non-finite objective the caller maps

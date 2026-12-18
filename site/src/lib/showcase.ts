@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 77), each executed against the currently loaded cleaned series
+// (all 78), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -2416,6 +2416,52 @@ export const SHOWCASE: ShowcaseEntry[] = [
               ((flat[2 * horizon + step] as number) - (flat[horizon + step] as number)) / 2,
             ),
           )}`,
+      };
+    },
+  },
+
+  {
+    name: "unobserved_components_forecast_series",
+    family: "Forecasts",
+    blurb: "Structural state-space MLE (level/trend/seasonal/cycle/AR) with prediction intervals, on a training fraction.",
+    params: [
+      PERIOD_PARAM,
+      HORIZON_PARAM,
+      TRAIN_FRACTION_PARAM,
+      selectInput("model", "Structural model", "local linear trend", [
+        "irregular",
+        "local level",
+        "local linear trend",
+        "smooth trend",
+      ]),
+      booleanInput("cycle", "Cycle component", false),
+      numberInput("arOrder", "AR order (0-3)", 0, { min: 0, max: 3, step: 1 }),
+      numberInput("alpha", "Interval significance (0 = 0.05)", 0.05, {
+        min: 0,
+        max: 1,
+        step: 0.01,
+      }),
+    ],
+    run: (ctx) => {
+      const slice = forecastSlice(ctx);
+      const flat = ctx.wasm.unobserved_components_forecast_series(
+        slice.trainTimestamps,
+        slice.trainValues,
+        textParam(ctx, "model"),
+        periodArgs(ctx),
+        booleanParam(ctx, "cycle"),
+        integerParam(ctx, "arOrder", 0, 3),
+        slice.horizon,
+        numberParam(ctx, "alpha"),
+      );
+      const horizon = slice.horizon;
+      return {
+        summary:
+          `logL=${formatNumber(flat[3 * horizon] as number)}, ` +
+          `AIC=${formatNumber(flat[3 * horizon + 1] as number)}, ` +
+          `BIC=${formatNumber(flat[3 * horizon + 2] as number)}; ` +
+          summarizeArray("forecasts", Array.from(flat.slice(0, horizon))) +
+          `; ${flat.length - (3 * horizon + 3)} fitted parameters`,
       };
     },
   },

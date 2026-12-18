@@ -50,7 +50,7 @@ per-function regions the LCOV record does not.
 - Counted lines: every LCOV `DA` line of every production module
   (`src/lib.rs` plus `src/arima.rs`, `src/calendar.rs`, `src/error.rs`, `src/ets.rs`, `src/features.rs`, `src/ffi.rs`,
   `src/forecast.rs`, `src/limits.rs`, `src/missing.rs`, `src/multiseries.rs`, `src/resampling.rs`, `src/rolling.rs`,
-  `src/special_functions.rs`, `src/statespace.rs`, `src/stats.rs`, `src/validation.rs`).
+  `src/special_functions.rs`, `src/statespace.rs`, `src/stats.rs`, `src/uc.rs`, `src/validation.rs`).
   Within a file, non-test lines are those before its first
   `#[cfg(test)]` module declaration (`src/lib.rs` is the only
   production file that still declares test modules, at its recorded
@@ -108,6 +108,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.9 Granger causality increment) | 10761 / 10952 | 98.26% | 191 |
 | Recorded baseline (§10.9 Phillips-Perron increment) | 11966 / 12205 | 98.04% | 239 |
 | Recorded baseline (§10.14 rolling-origin forecast backtest increment) | 12317 / 12557 | 98.09% | 240 |
+| Recorded baseline (§10.16 unobserved-components increment) | 13429 / 13789 | 97.39% | 360 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -135,6 +136,7 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.9 Granger causality increment) | 11930 / 12880 | 92.62% | 950 |
 | Recorded baseline (§10.9 Phillips-Perron increment) | 13450 / 14506 | 92.72% | 1056 |
 | Recorded baseline (§10.14 rolling-origin forecast backtest increment) | 13775 / 14865 | 92.67% | 1090 |
+| Recorded baseline (§10.16 unobserved-components increment) | 15126 / 16370 | 92.4% | 1244 |
 
 Whole production files at the current (§10.14 rolling-origin forecast
 backtest increment)
@@ -1779,3 +1781,119 @@ Grouped by triage: guard-line artifacts, `?`/conversion edges on covered lines, 
   src/var.rs:463:9-466:11, src/var.rs:521:9-524:11, src/var.rs:606:9-609:11, src/var.rs:607:22-607:62
   src/var.rs:608:20-608:39, src/var.rs:644:17-644:57, src/var.rs:728:9-731:11, src/var.rs:758:17-758:57
   src/var.rs:772:21-772:61, src/var.rs:809:17-809:57, src/var.rs:826:17-826:68, src/var.rs:831:21-831:61
+
+## §10.16 unobserved-components re-record
+
+`unobserved_components_forecast_series` adds the structural state-space
+module `src/uc.rs` (496 non-test lines, 98.99% covered) on top of the
+existing diffuse Kalman core. Non-test coverage is
+13429 / 13789 lines
+(97.39%, 360 uncovered) and
+15126 / 16370 regions
+(92.4%, 1244 uncovered).
+The module is exercised natively by the model-menu/layout/determinism
+test, the degenerate-input and work-budget domains, the AR mapping and
+stationary-covariance tests, the boundary sweep, and the
+AirPassengers/CO2/sunspots golden cases; in WASM by the end-to-end
+export test and the golden WASM run.
+
+Mechanical shifts: the new export adds lines in `src/error.rs` (two
+variants), `src/ffi.rs` (the wrapper), `src/statespace.rs` (the forecast
+helper and outcome fields) and `src/lib.rs` (module/export list), so
+later uncovered spans in those files reappear at their shifted homes
+with the same triage as their pre-shift entries (the historical lists
+above are kept as the record).
+
+New uncovered non-test lines (all other ranges are unchanged from the
+lists above):
+- `src/error.rs`: `src/error.rs:854-856`, `src/error.rs:1190`, `src/error.rs:1260-1262`
+- `src/ffi.rs`: `src/ffi.rs:969-978`, `src/ffi.rs:980-981`, `src/ffi.rs:1901-1911`, `src/ffi.rs:2028-2039`, `src/ffi.rs:2083-2105`, `src/ffi.rs:3170-3183`, `src/ffi.rs:3215-3221`, `src/ffi.rs:3223-3226`, `src/ffi.rs:3228`, `src/ffi.rs:3233`, `src/ffi.rs:3235-3236`, `src/ffi.rs:3267-3278`, `src/ffi.rs:3314-3321`, `src/ffi.rs:3323-3327`
+- `src/statespace.rs`: `src/statespace.rs:500`, `src/statespace.rs:547`
+- `src/uc.rs`: `src/uc.rs:253`, `src/uc.rs:314`, `src/uc.rs:453`, `src/uc.rs:768`, `src/uc.rs:772`
+
+`src/uc.rs` line triage: 253/314/453 are loop/function exit brace edges
+of fully executed recursions; 768/772 are the objective's non-finite
+fallbacks (a failed start ranks as `+inf`; the tested starts are finite).
+`src/ffi.rs` ranges are the wrapper body (WASM-only, as every wrapper);
+`src/error.rs` and `src/statespace.rs` ranges are shifted copies of
+already-triaged spans.
+
+Current region spans that are new or moved, at their current homes
+(same categories as the line triage: shifted spans inherit their
+pre-shift reason):
+- `src/error.rs` (shifted `to_js_value` boundary edges (WASM-only)):
+  src/error.rs:854:46-854:52, src/error.rs:855:17-855:18, src/error.rs:856:53-856:57,
+  src/error.rs:916:39-916:45, src/error.rs:1190:43-1190:65, src/error.rs:1260:1-1260:57,
+  src/error.rs:1261:5-1261:49, src/error.rs:1262:1-1262:2,
+- `src/ffi.rs` (shifted wrapper-body spans (every wrapper is WASM-only)):
+  src/ffi.rs:96:78-96:79, src/ffi.rs:97:64-97:65, src/ffi.rs:149:86-149:87,
+  src/ffi.rs:150:38-150:49, src/ffi.rs:150:50-150:88, src/ffi.rs:186:89-186:90,
+  src/ffi.rs:187:38-187:49, src/ffi.rs:187:50-187:88, src/ffi.rs:257:26-257:27,
+  src/ffi.rs:296:26-296:27, src/ffi.rs:412:26-412:27, src/ffi.rs:452:30-452:31,
+  src/ffi.rs:658:26-658:27, src/ffi.rs:711:30-711:31, src/ffi.rs:770:30-770:31,
+  src/ffi.rs:851:26-851:27, src/ffi.rs:922:26-922:27, src/ffi.rs:969:1-974:31,
+  src/ffi.rs:975:19-975:44, src/ffi.rs:975:19-975:95, src/ffi.rs:975:45-975:58,
+  src/ffi.rs:975:60-975:61, src/ffi.rs:975:95-975:96, src/ffi.rs:976:22-976:40,
+  src/ffi.rs:976:22-976:59, src/ffi.rs:977:19-977:27, src/ffi.rs:978:9-978:37,
+  src/ffi.rs:980:5-980:15, src/ffi.rs:981:1-981:2, src/ffi.rs:1357:84-1357:85,
+  src/ffi.rs:1580:26-1580:27, src/ffi.rs:1700:30-1700:31, src/ffi.rs:1742:30-1742:31,
+  src/ffi.rs:1774:30-1774:31, src/ffi.rs:1803:92-1803:93, src/ffi.rs:1839:30-1839:31,
+  src/ffi.rs:1872:97-1872:98, src/ffi.rs:1901:1-1907:31, src/ffi.rs:1908:18-1908:40,
+  src/ffi.rs:1908:18-1909:30, src/ffi.rs:1908:41-1908:54, src/ffi.rs:1908:56-1908:62,
+  src/ffi.rs:1908:64-1908:70, src/ffi.rs:1909:30-1909:31, src/ffi.rs:1910:5-1910:27,
+  src/ffi.rs:1911:1-1911:2, src/ffi.rs:2028:1-2035:31, src/ffi.rs:2036:18-2036:38,
+  src/ffi.rs:2036:18-2037:30, src/ffi.rs:2036:39-2036:52, src/ffi.rs:2036:54-2036:60,
+  src/ffi.rs:2036:62-2036:68, src/ffi.rs:2036:70-2036:77, src/ffi.rs:2037:30-2037:31,
+  src/ffi.rs:2038:5-2038:27, src/ffi.rs:2039:1-2039:2, src/ffi.rs:2083:1-2092:31,
+  src/ffi.rs:2093:18-2093:37, src/ffi.rs:2093:18-2103:26, src/ffi.rs:2094:9-2094:22,
+  src/ffi.rs:2095:9-2095:15, src/ffi.rs:2096:9-2096:14, src/ffi.rs:2097:9-2097:24,
+  src/ffi.rs:2098:9-2098:14, src/ffi.rs:2099:9-2099:17, src/ffi.rs:2103:26-2103:27,
+  src/ffi.rs:2104:5-2104:27, src/ffi.rs:2105:1-2105:2, src/ffi.rs:2180:26-2180:27,
+  src/ffi.rs:2237:26-2237:27, src/ffi.rs:2375:26-2375:27, src/ffi.rs:2450:26-2450:27,
+  src/ffi.rs:2906:26-2906:27, src/ffi.rs:2938:94-2938:95, src/ffi.rs:2970:88-2970:89,
+  src/ffi.rs:2999:96-2999:97, src/ffi.rs:3042:26-3042:27, src/ffi.rs:3082:26-3082:27,
+  src/ffi.rs:3123:26-3123:27, src/ffi.rs:3170:1-3176:31, src/ffi.rs:3177:15-3177:30,
+  src/ffi.rs:3177:15-3177:89, src/ffi.rs:3177:31-3177:36, src/ffi.rs:3177:38-3177:46,
+  src/ffi.rs:3177:48-3177:52, src/ffi.rs:3177:89-3177:90, src/ffi.rs:3178:22-3178:32,
+  src/ffi.rs:3179:5-3179:33, src/ffi.rs:3180:5-3180:31, src/ffi.rs:3181:5-3181:11,
+  src/ffi.rs:3181:5-3181:57, src/ffi.rs:3181:20-3181:27, src/ffi.rs:3181:29-3181:36,
+  src/ffi.rs:3182:5-3182:15, src/ffi.rs:3183:1-3183:2, src/ffi.rs:3215:1-3221:31,
+  src/ffi.rs:3223:9-3223:33, src/ffi.rs:3223:9-3223:94, src/ffi.rs:3223:34-3223:39,
+  src/ffi.rs:3223:41-3223:49, src/ffi.rs:3223:51-3223:55, src/ffi.rs:3223:94-3223:95,
+  src/ffi.rs:3224:22-3224:40, src/ffi.rs:3224:22-3224:74, src/ffi.rs:3225:16-3225:35,
+  src/ffi.rs:3226:9-3226:38, src/ffi.rs:3228:21-3228:39, src/ffi.rs:3233:9-3233:37,
+  src/ffi.rs:3235:5-3235:15, src/ffi.rs:3236:1-3236:2, src/ffi.rs:3267:1-3275:31,
+  src/ffi.rs:3276:5-3276:25, src/ffi.rs:3276:5-3277:30, src/ffi.rs:3276:26-3276:31,
+  src/ffi.rs:3276:33-3276:41, src/ffi.rs:3276:43-3276:47, src/ffi.rs:3276:49-3276:55,
+  src/ffi.rs:3276:57-3276:62, src/ffi.rs:3278:1-3278:2, src/ffi.rs:3314:1-3321:31,
+  src/ffi.rs:3323:9-3323:29, src/ffi.rs:3323:9-3323:97, src/ffi.rs:3323:30-3323:35,
+  src/ffi.rs:3323:37-3323:45, src/ffi.rs:3323:47-3323:51, src/ffi.rs:3323:53-3323:59,
+  src/ffi.rs:3323:97-3323:98, src/ffi.rs:3324:22-3324:31, src/ffi.rs:3325:5-3325:29,
+  src/ffi.rs:3326:5-3326:15, src/ffi.rs:3327:1-3327:2,
+- `src/statespace.rs` (shifted `?`/finite-check edges on covered lines):
+  src/statespace.rs:218:80-218:81, src/statespace.rs:500:9-500:52, src/statespace.rs:547:13-547:53,
+- `src/uc.rs` (`?`/finite-check error edges on covered lines, exit brace edges and the objective's non-finite fallbacks):
+  src/uc.rs:227:96-227:97, src/uc.rs:229:89-229:90, src/uc.rs:253:9-253:10, src/uc.rs:314:9-314:10,
+  src/uc.rs:453:13-453:14, src/uc.rs:507:98-507:99, src/uc.rs:537:49-537:50,
+  src/uc.rs:538:52-538:53, src/uc.rs:546:10-546:11, src/uc.rs:670:46-670:47,
+  src/uc.rs:672:45-672:46, src/uc.rs:675:51-675:52, src/uc.rs:676:62-676:63,
+  src/uc.rs:678:51-678:52, src/uc.rs:747:96-747:97, src/uc.rs:761:6-761:7, src/uc.rs:768:13-768:33,
+  src/uc.rs:772:18-772:31, src/uc.rs:775:83-775:84, src/uc.rs:776:77-776:78,
+  src/uc.rs:777:77-777:78, src/uc.rs:790:67-790:68, src/uc.rs:795:79-795:80,
+  src/uc.rs:797:52-797:53, src/uc.rs:801:45-801:46, src/uc.rs:808:6-808:7, src/uc.rs:813:62-813:63,
+  src/uc.rs:814:51-814:52, src/uc.rs:815:51-815:52,
+
+Addendum after the final `src/uc.rs` documentation line shift:
+
+Line edges: src/uc.rs:254, src/uc.rs:315, src/uc.rs:454, src/uc.rs:769, src/uc.rs:773
+
+Region spans (same categories as above):
+  src/uc.rs:228:96-228:97, src/uc.rs:230:89-230:90, src/uc.rs:254:9-254:10,
+  src/uc.rs:315:9-315:10, src/uc.rs:454:13-454:14, src/uc.rs:508:98-508:99,
+  src/uc.rs:538:49-538:50, src/uc.rs:539:52-539:53, src/uc.rs:547:10-547:11,
+  src/uc.rs:671:46-671:47, src/uc.rs:673:45-673:46, src/uc.rs:676:51-676:52,
+  src/uc.rs:677:62-677:63, src/uc.rs:679:51-679:52, src/uc.rs:748:96-748:97,
+  src/uc.rs:762:6-762:7, src/uc.rs:769:13-769:33, src/uc.rs:773:18-773:31,
+  src/uc.rs:776:83-776:84, src/uc.rs:778:77-778:78, src/uc.rs:791:67-791:68,
+  src/uc.rs:796:79-796:80, src/uc.rs:798:52-798:53, src/uc.rs:802:45-802:46,
+  src/uc.rs:809:6-809:7, src/uc.rs:814:62-814:63, src/uc.rs:816:51-816:52

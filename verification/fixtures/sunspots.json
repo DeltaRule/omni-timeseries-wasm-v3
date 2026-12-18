@@ -17,7 +17,7 @@
     "licence": "This data is public domain.",
     "retrieved_via": "statsmodels==0.15.0 datasets.sunspots.load_pandas() (bundled with the package; offline)",
     "n_observations": 309,
-    "generated_on": "2026-12-17",
+    "generated_on": "2026-12-18",
     "generated_by": "verification/generate_fixtures.py",
     "sha256_csv": "b60ba9560ea2cf1706d7a2d27bbb707fe1abd5e6b408524658730e6f60ff548d"
   },
@@ -48595,6 +48595,218 @@
       "forecast_relative_tolerance": 0.06,
       "metric_relative_tolerance": 0.01,
       "interval_relative_tolerance": 0.0001
+    },
+    {
+      "id": "forecast_uc_local_level",
+      "operation": "forecast_uc",
+      "train_n": 100,
+      "model": "local level",
+      "seasonal_period": 0,
+      "cycle": false,
+      "ar_order": 0,
+      "horizon": 6,
+      "alpha": 0.05,
+      "expected": {
+        "forecasts": [
+          6.799999999909696,
+          6.799999999909696,
+          6.799999999909696,
+          6.799999999909696,
+          6.799999999909696,
+          6.799999999909696
+        ],
+        "lower": [
+          -36.42263945952126,
+          -54.32604292415784,
+          -68.06380757938683,
+          -79.64527891678375,
+          -89.84875999575665,
+          -99.073412009031
+        ],
+        "upper": [
+          50.022639459340645,
+          67.92604292397723,
+          81.66380757920624,
+          93.24527891660316,
+          103.44875999557605,
+          112.6734120088504
+        ],
+        "log_likelihood": -447.6459416882916,
+        "aic": 901.2918833765832,
+        "bic": 909.1073939345475,
+        "parameters": [
+          1.6265664837458954e-08,
+          486.32476590688
+        ],
+        "parameter_names": [
+          "sigma2.irregular",
+          "sigma2.level"
+        ]
+      },
+      "forecast_relative_tolerance": 0.06,
+      "interval_relative_tolerance": 0.15,
+      "criterion_relative_tolerance": 0.001
+    },
+    {
+      "id": "forecast_uc_local_linear_trend",
+      "operation": "forecast_uc",
+      "train_n": 100,
+      "model": "local linear trend",
+      "seasonal_period": 0,
+      "cycle": false,
+      "ar_order": 0,
+      "horizon": 6,
+      "alpha": 0.05,
+      "expected": {
+        "forecasts": [
+          9.499903196911982,
+          12.199806571739693,
+          14.899709946567404,
+          17.599613321395115,
+          20.299516696222824,
+          22.999420071050537
+        ],
+        "lower": [
+          -33.390441773043484,
+          -83.70517567081086,
+          -145.5794872079256,
+          -217.31744395498407,
+          -297.779309486226,
+          -386.1422926942395
+        ],
+        "upper": [
+          52.390248166867444,
+          108.10478881429026,
+          175.37890710106043,
+          252.5166705977743,
+          338.3783428786717,
+          432.1411328363405
+        ],
+        "log_likelihood": -443.29042963265783,
+        "aic": 896.5808592653157,
+        "bic": 909.6067101952561,
+        "parameters": [
+          1.703942420155154e-05,
+          0.009227787537288954,
+          478.85724906286
+        ],
+        "parameter_names": [
+          "sigma2.irregular",
+          "sigma2.level",
+          "sigma2.trend"
+        ]
+      },
+      "forecast_relative_tolerance": 0.06,
+      "interval_relative_tolerance": 0.15,
+      "criterion_relative_tolerance": 0.001
+    },
+    {
+      "id": "forecast_uc_smooth_trend",
+      "operation": "forecast_uc",
+      "train_n": 100,
+      "model": "smooth trend",
+      "seasonal_period": 0,
+      "cycle": false,
+      "ar_order": 0,
+      "horizon": 6,
+      "alpha": 0.05,
+      "expected": {
+        "forecasts": [
+          9.499999998147683,
+          12.199999997024625,
+          14.899999995901567,
+          17.599999994778507,
+          20.299999993655447,
+          22.999999992532388
+        ],
+        "lower": [
+          -33.388704620056544,
+          -83.7020589738092,
+          -145.574838399485,
+          -217.3111097420829,
+          -297.77114619633755,
+          -386.1321661896167
+        ],
+        "upper": [
+          52.3887046163519,
+          108.10205896785844,
+          175.37483839128814,
+          252.5111097316399,
+          338.3711461836484,
+          432.13216617468146
+        ],
+        "log_likelihood": -443.29042607924976,
+        "aic": 894.5808521584995,
+        "bic": 905.0015329024519,
+        "parameters": [
+          6.983961014712756e-08,
+          478.83917753034325
+        ],
+        "parameter_names": [
+          "sigma2.irregular",
+          "sigma2.trend"
+        ]
+      },
+      "forecast_relative_tolerance": 0.06,
+      "interval_relative_tolerance": 0.15,
+      "criterion_relative_tolerance": 0.001
+    },
+    {
+      "id": "forecast_uc_local_level_cycle",
+      "operation": "forecast_uc",
+      "train_n": 100,
+      "model": "local level",
+      "seasonal_period": 0,
+      "cycle": true,
+      "ar_order": 0,
+      "horizon": 6,
+      "alpha": 0.05,
+      "expected": {
+        "forecasts": [
+          27.749172263019844,
+          48.766889181732225,
+          62.62969806294169,
+          65.39339579648697,
+          57.37355777317897,
+          42.55193195844043
+        ],
+        "lower": [
+          -2.883714443985003,
+          1.4130915191148432,
+          5.365212417919928,
+          4.291655799924975,
+          -4.247063562639767,
+          -19.138827085327293
+        ],
+        "upper": [
+          58.38205897002469,
+          96.1206868443496,
+          119.89418370796346,
+          126.49513579304897,
+          118.99417910899771,
+          104.24269100220815
+        ],
+        "log_likelihood": -406.57656996335635,
+        "aic": 829.1531399267127,
+        "bic": 849.9945014146174,
+        "parameters": [
+          7.887546243764712e-10,
+          29.13826617760283,
+          119.32572228419319,
+          0.6103072353924559,
+          0.9413193476384601
+        ],
+        "parameter_names": [
+          "sigma2.irregular",
+          "sigma2.level",
+          "sigma2.cycle",
+          "frequency.cycle",
+          "damping.cycle"
+        ]
+      },
+      "forecast_relative_tolerance": 0.06,
+      "interval_relative_tolerance": 0.15,
+      "criterion_relative_tolerance": 0.001
     }
   ]
 }

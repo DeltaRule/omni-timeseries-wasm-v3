@@ -154,7 +154,9 @@
 //!   `MAX_BACKTEST_VISITS` summed fold fit/forecast visits, and the general Kalman
 //!   core at
 //!   `MAX_STATESPACE_VISITS` dense covariance work plus
-//!   `MAX_STATESPACE_STATE_ENTRIES` stored state entries. Measured scale
+//!   `MAX_STATESPACE_STATE_ENTRIES` stored state entries (the §10.16
+//!   unobserved-components structural fit charges its own
+//!   `MAX_UC_FIT_VISITS` over the same dense-covariance unit). Measured scale
 //!   timings live in
 //!   `docs/api-reference.md` §2.6 and the manual timing audit
 //!   (`docs/timing-report.md`), reproducible via `scale_timing_report`.
@@ -231,10 +233,11 @@
 //! (explicit fit-on-train matrix scaling exists as the §10.11
 //! `scale_matrix_series` opt-in and the §10.12 internal
 //! preprocessing opt-ins),
-//! general state-space/`VAR`/`VARMAX` fitting
+//! multivariate state-space/`VARMAX`/VECM fitting
 //! (researched follow-ons needing the multivariate Kalman surface,
 //! §10.13 decision note and §11; ETS selection ships as the explicit
-//! `ets_forecast_series`, and SARIMA, exog forecasting,
+//! `ets_forecast_series`, unobserved-components fitting as the explicit
+//! `unobserved_components_forecast_series` (§10.16), and SARIMA, exog forecasting,
 //! prediction intervals, direct multi-step AR, and residual
 //! diagnostics ship as the explicit §10.13 exports). Library options are fixed to
 //! the documented values in `docs/data-contract.md` (§§10–11), or
@@ -387,6 +390,7 @@ mod rolling;
 mod special_functions;
 mod statespace;
 mod stats;
+mod uc;
 mod validation;
 mod var;
 
@@ -412,9 +416,9 @@ pub use ffi::{
     seasonal_decompose_series, seasonal_naive_forecast_options_series,
     seasonal_naive_forecast_series, simple_exponential_smoothing_forecast_options_series,
     simple_exponential_smoothing_forecast_series, sort_series, spectrogram_series,
-    stl_decompose_series, theta_forecast_series, upsample_series, upsample_series_linear,
-    var_fit_series, var_forecast_series, var_irf_fevd_series, var_select_order_series,
-    welch_psd_series, zoned_timestamp_to_epoch_ms,
+    stl_decompose_series, theta_forecast_series, unobserved_components_forecast_series,
+    upsample_series, upsample_series_linear, var_fit_series, var_forecast_series,
+    var_irf_fevd_series, var_select_order_series, welch_psd_series, zoned_timestamp_to_epoch_ms,
 };
 
 #[cfg(test)]

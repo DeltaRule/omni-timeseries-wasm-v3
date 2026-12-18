@@ -347,6 +347,16 @@ export interface TimeSeriesWasm {
     criterion: string,
     alpha: number,
   ): Float64Array;
+  unobserved_components_forecast_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    model: string,
+    seasonalPeriod: number,
+    cycle: boolean,
+    arOrder: number,
+    horizon: number,
+    alpha: number,
+  ): Float64Array;
   seasonal_naive_forecast_options_series(
     timestampsMs: Timestamps,
     values: Values,
