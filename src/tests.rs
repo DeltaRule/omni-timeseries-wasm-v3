@@ -10526,9 +10526,8 @@ fn lomb_scargle_work_budget_and_output_cap() {
             limit: MAX_LOMB_SCARGLE_VISITS,
         })
     );
-    // Two samples are fitted exactly, so every frequency has power
-    // n/2 (raw) or 1 (normalised) and both SciPy denominator clamps
-    // are exercised.
+    // Two samples are fitted exactly, so every frequency has raw
+    // power Σy²/2 = 2.5 for y = [1, 2] and normalised power 1.
     let raw = compute_lomb_scargle(
         &[0, 1_000],
         &[1.0, 2.0],

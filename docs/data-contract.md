@@ -2322,9 +2322,11 @@ cycles per second. Values enter as given: no mean is subtracted
 (`floating_mean=False`), the pinned SciPy defaults; a series with an
 offset should be mean-centred by the caller first. `normalised =
 false` is SciPy `normalize=False` (raw power scaled by `n/4`);
-`normalised = true` divides by the mean square `Σy²/n`
-(`normalize=True`), and an all-zero series is `ZeroVariance` instead
-of SciPy's non-finite result.
+`normalised = true` is SciPy `normalize=True`, which computes
+`pgram = 2·(a·YC + b·YS)` and multiplies it by `0.5/YY` with
+`YY = Σy²/n` (uniform weights), i.e. `2/Σy²` times the unnormalised
+power; an all-zero series is `ZeroVariance` instead of SciPy's
+non-finite result.
 
 The frequency grid is either explicit or a range. An explicit
 non-empty `frequencies` grid must be finite and strictly positive in

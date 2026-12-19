@@ -1498,8 +1498,8 @@ pub fn dominant_windowed_fft_series(
 /// `frequency_step: number` with empty `frequencies` (finite
 /// `start > 0`, `end > start`, `step > 0`; the grid is
 /// `start + k*step < end`), `normalised: boolean` (`SciPy`'s
-/// `normalize`: raw power scaled by `n/4` versus power over the
-/// mean square `Σy²/n`), and `include_peak: boolean` (append the
+/// `normalize`: raw power scaled by `n/4`, or `2/Σy²` times the
+/// unnormalised power (`YY = Σy²/n`); `include_peak: boolean` (append the
 /// first maximum in caller order). The epoch-ms axis maps to
 /// `SciPy`'s `x` as seconds since the first sample
 /// (`(t_i - t_0)/1000`), so frequencies are angular frequencies in

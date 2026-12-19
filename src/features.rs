@@ -1571,9 +1571,9 @@ fn lomb_scargle_frequency_grid(
 /// is fitted (`floating_mean=False`); a series with an offset should
 /// be mean-centred by the caller first. `normalised` selects
 /// `normalize=False` (raw periodogram power, scaled by
-/// `observations/4` exactly as `SciPy`) or `normalize=True` (power
-/// divided by `Σ y²/observations`; an all-zero series is
-/// `ZeroVariance` instead of `SciPy`'s non-finite result).
+/// `observations/4` exactly as `SciPy`) or `normalize=True`
+/// (`0.5·pgram/YY` with `pgram = 2·(a·YC + b·YS)`, `YY = Σ y²/observations`,
+/// i.e. `2/Σ y²` times the unnormalised power; all-zero is `ZeroVariance`).
 ///
 /// Returns the flat concatenation `[frequencies (m), powers (m)]`,
 /// with `[peak_frequency, peak_power]` appended when `include_peak`

@@ -109,6 +109,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.9 Phillips-Perron increment) | 11966 / 12205 | 98.04% | 239 |
 | Recorded baseline (§10.14 rolling-origin forecast backtest increment) | 12317 / 12557 | 98.09% | 240 |
 | Recorded baseline (§10.16 unobserved-components increment) | 13429 / 13789 | 97.39% | 360 |
+| Recorded baseline (§10.11 Lomb-Scargle spectral increment) | 14037 / 14431 | 97.27% | 394 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -137,6 +138,7 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.9 Phillips-Perron increment) | 13450 / 14506 | 92.72% | 1056 |
 | Recorded baseline (§10.14 rolling-origin forecast backtest increment) | 13775 / 14865 | 92.67% | 1090 |
 | Recorded baseline (§10.16 unobserved-components increment) | 15127 / 16371 | 92.4% | 1244 |
+| Recorded baseline (§10.11 Lomb-Scargle spectral increment) | 15764 / 17073 | 92.33% | 1309 |
 
 Whole production files at the current (§10.14 rolling-origin forecast
 backtest increment)
