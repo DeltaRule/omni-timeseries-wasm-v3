@@ -1474,7 +1474,11 @@ pub(crate) fn compute_dominant_windowed_fft(
 ///   `k = 0..ceil((end-start)/step) - 1` (half-open `[start, end)`),
 ///   requiring finite `start > 0`, `end > start` and `step > 0`.
 ///   An all-zero range is the documented "nothing supplied"
-///   sentinel and reports `EmptyFrequencyGrid`.
+///   sentinel and reports `EmptyFrequencyGrid`. The generated grid
+///   must also hold at least two distinct values *after* f64
+///   rounding (a step far below one ulp of `start` can collapse every
+///   entry to `start`), otherwise it reports
+///   `TooFewDistinctFrequencies` exactly like an explicit grid.
 ///
 /// The generated/echoed grid length is capped so the flat output
 /// (`2*m`, plus two peak entries) fits `MAX_FEATURE_ENTRIES`, and the
@@ -1549,6 +1553,19 @@ fn lomb_scargle_frequency_grid(
     let count = ratio.ceil() as usize;
     if count < 2 {
         return Err(SeriesError::TooFewDistinctFrequencies { distinct: count });
+    }
+    // The grid is non-decreasing (`step > 0`), so it has at least two
+    // distinct values exactly when its last entry differs from its
+    // first. Rounding can collapse a multi-entry range to a single
+    // frequency (for example a step below half an ulp of `start`), and
+    // that degenerate grid must be rejected here just as the explicit
+    // grid path rejects duplicate frequencies. The bit comparison is
+    // exact for the finite positive values this path accepts; a
+    // non-finite endpoint differs from `start` and is reported by the
+    // grid loop's finiteness check below.
+    let last = start + count_f64(count - 1) * step;
+    if last.to_bits() == start.to_bits() {
+        return Err(SeriesError::TooFewDistinctFrequencies { distinct: 1 });
     }
     check_limits(count)?;
     let mut grid = Vec::with_capacity(count);

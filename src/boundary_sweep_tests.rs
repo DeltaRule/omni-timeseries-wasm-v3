@@ -6440,7 +6440,7 @@ fn sweep_lomb_scargle<A: SweepApi>(
         &[1.0, f64::NAN],
         &[1.0, f64::INFINITY],
     ];
-    let ranges: [(f64, f64, f64); 8] = [
+    let ranges: [(f64, f64, f64); 9] = [
         (0.0, 0.0, 0.0),
         (1.0, 4.0, 1.0),
         (1.0, 2.0, 0.25),
@@ -6449,6 +6449,9 @@ fn sweep_lomb_scargle<A: SweepApi>(
         (-1.0, 2.0, 0.5),
         (f64::NAN, 2.0, 1.0),
         (1.0, f64::INFINITY, 1.0),
+        // Two entries that both round to start (start + eps/2 ties to
+        // even): the range grid must reject itself like [start, start].
+        (1.0, 1.0 + f64::EPSILON, f64::EPSILON / 2.0),
     ];
     #[allow(
         clippy::too_many_arguments,

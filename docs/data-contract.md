@@ -2334,7 +2334,9 @@ every entry, with at least two distinct values; the range arguments
 are then ignored (pass zeroes). An empty `frequencies` selects the
 half-open range `start + k·step < end`, requiring finite `start > 0`,
 `end > start` and `step > 0`; an all-zero range is
-`EmptyFrequencyGrid`. Fewer than two distinct frequencies is
+`EmptyFrequencyGrid`. Both modes must yield at least two distinct
+frequencies *after* f64 rounding (a range step below half an ulp of
+`start` can collapse every generated entry to `start`); fewer is
 `TooFewDistinctFrequencies`. The output is
 `[frequencies (m), powers (m)]`, plus `[peak_frequency, peak_power]`
 when `include_peak` is true; the peak is the first maximum in caller

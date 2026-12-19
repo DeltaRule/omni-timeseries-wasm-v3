@@ -10435,6 +10435,20 @@ fn lomb_scargle_rejects_bad_series_and_frequency_grids() {
         call(&timestamps, &values, &[], 1.0, 2.0, 1.0),
         Err(SeriesError::TooFewDistinctFrequencies { distinct: 1 })
     );
+    // Two range entries that round to the same f64 (start + eps/2 ties
+    // to even, back to start) are a degenerate grid, rejected exactly
+    // like the explicit [1.0, 1.0] grid above.
+    assert_eq!(
+        call(
+            &timestamps,
+            &values,
+            &[],
+            1.0,
+            1.0 + f64::EPSILON,
+            f64::EPSILON / 2.0
+        ),
+        Err(SeriesError::TooFewDistinctFrequencies { distinct: 1 })
+    );
     assert_eq!(
         call(&timestamps, &[0.0, 0.0, 0.0, 0.0], &grid, 0.0, 0.0, 0.0),
         Ok(vec![1.0, 2.0, 0.0, 0.0])

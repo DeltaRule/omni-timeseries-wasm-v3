@@ -1550,6 +1550,13 @@ fn lomb_scargle_export_end_to_end_in_wasm() {
             0.0,
             "[TOO_FEW_DISTINCT_FREQUENCIES]",
         ),
+        (
+            &[][..],
+            1.0,
+            1.0 + f64::EPSILON,
+            f64::EPSILON / 2.0,
+            "[TOO_FEW_DISTINCT_FREQUENCIES]",
+        ),
         (&[0.0, 1.0][..], 0.0, 0.0, 0.0, "[INVALID_FREQUENCY]"),
         (&[][..], -1.0, 1.0, 1.0, "[INVALID_FREQUENCY_RANGE]"),
     ] {
