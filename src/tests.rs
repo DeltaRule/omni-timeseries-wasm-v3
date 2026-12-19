@@ -6,6 +6,7 @@ use crate::ets::*;
 use crate::features::*;
 use crate::forecast::*;
 use crate::garch::*;
+use crate::johansen::*;
 use crate::limits::*;
 use crate::resampling::*;
 use crate::rolling::*;
@@ -13053,6 +13054,226 @@ fn var_error_messages_and_codes_are_stable() {
             SeriesError::InvalidPeriods { periods: 0 },
             "INVALID_PERIODS",
             "invalid periods",
+        ),
+    ] {
+        assert_eq!(error.code(), code);
+        let message = error.to_string();
+        assert!(message.contains(needle), "{message}");
+    }
+}
+
+// -- Johansen cointegration test (§10.18) -------------------------------
+
+/// Deterministic 2-series sample used by the Johansen unit tests
+/// (the golden fixture covers full statsmodels parity; these tests pin
+/// the layout, the pinned statsmodels 0.15 alignment, the critical
+/// values and the error surface).
+fn johansen_sample() -> Vec<f64> {
+    let n = 40;
+    let mut endog = Vec::with_capacity(n * 2);
+    for t in 0..n {
+        #[allow(clippy::cast_precision_loss)]
+        let t = t as f64;
+        let first = (0.3 * t).sin() + 0.05 * t;
+        let second = (0.2 * t).cos() + 0.04 * t + 0.5 * first + 0.1 * ((t % 3.0) - 1.0);
+        endog.push(first);
+        endog.push(second);
+    }
+    endog
+}
+
+#[test]
+fn johansen_matches_statsmodels_reference_values() {
+    let endog = johansen_sample();
+    let flat = compute_johansen_cointegration(&endog, 2, 1, 0).unwrap();
+    // k=2: eig 2, evec 4, trace 2, max 2, trace CV 6, max CV 6.
+    assert_eq!(flat.len(), 22);
+    let expected = [
+        0.791_309_494_142_737_2,
+        0.018_737_211_827_850_32,
+        2.303_751_390_944_704_7,
+        1.015_591_799_588_519,
+        -0.788_723_339_508_471_3,
+        -1.301_103_381_604_315_8,
+        60.261_081_537_281_45,
+        0.718_769_142_655_953_6,
+        59.542_312_394_625_49,
+        0.718_769_142_655_953_6,
+        13.4294,
+        15.4943,
+        19.9349,
+        2.7055,
+        3.8415,
+        6.6349,
+        12.2971,
+        14.2639,
+        18.52,
+        2.7055,
+        3.8415,
+        6.6349,
+    ];
+    assert_close_slice(&flat, &expected, 1e-8, "Johansen");
+    // Eigenvalues are in decreasing order.
+    assert!(flat[0] >= flat[1]);
+}
+
+#[test]
+fn johansen_k_ar_diff_zero_follows_the_pinned_statsmodels_alignment() {
+    // statsmodels 0.15 (the pinned reference) pairs Delta y_t with y_t
+    // when k_ar_diff = 0; the crate reproduces that alignment exactly.
+    let endog = johansen_sample();
+    let flat = compute_johansen_cointegration(&endog, 2, 0, 0).unwrap();
+    assert_eq!(flat.len(), 22);
+    assert_close_slice(
+        &flat[..2],
+        &[0.106_218_537_907_847_99, 0.057_286_803_947_702_69],
+        1e-8,
+        "Johansen k=0 eigenvalues",
+    );
+    assert_close_slice(
+        &flat[6..8],
+        &[6.680_199_465_598_491, 2.300_734_118_745_605],
+        1e-8,
+        "Johansen k=0 trace",
+    );
+}
+
+#[test]
+fn johansen_critical_values_follow_the_rank_and_det_order() {
+    let endog = johansen_sample();
+    // Two series, constant: rank 0 uses the 2-series row, rank 1 the
+    // 1-series row (identical at every det_order for the last rank).
+    let constant = compute_johansen_cointegration(&endog, 2, 1, 0).unwrap();
+    assert_eq!(
+        &constant[10..16],
+        &[13.4294, 15.4943, 19.9349, 2.7055, 3.8415, 6.6349]
+    );
+    assert_eq!(
+        &constant[16..22],
+        &[12.2971, 14.2639, 18.52, 2.7055, 3.8415, 6.6349]
+    );
+    // No deterministic term shifts the 2-series trace row.
+    let none = compute_johansen_cointegration(&endog, 2, 1, -1).unwrap();
+    assert_eq!(&none[10..13], &[10.4741, 12.3212, 16.364]);
+    // Linear trend shifts it again.
+    let trend = compute_johansen_cointegration(&endog, 2, 1, 1).unwrap();
+    assert_eq!(&trend[10..13], &[16.1619, 18.3985, 23.1485]);
+}
+
+#[test]
+fn johansen_rejects_invalid_inputs_with_stable_codes() {
+    let endog = johansen_sample();
+    assert_eq!(
+        compute_johansen_cointegration(&endog, 2, 1, 2).unwrap_err(),
+        SeriesError::InvalidDetOrder { det_order: 2 }
+    );
+    assert_eq!(
+        compute_johansen_cointegration(&endog, 0, 1, 0).unwrap_err(),
+        SeriesError::InvalidVarShape {
+            entries: endog.len(),
+            n_series: 0,
+        }
+    );
+    assert_eq!(
+        compute_johansen_cointegration(&endog, 3, 1, 0).unwrap_err(),
+        SeriesError::InvalidVarShape {
+            entries: endog.len(),
+            n_series: 3,
+        }
+    );
+    let mut non_finite = endog.clone();
+    non_finite[10] = f64::INFINITY;
+    assert_eq!(
+        compute_johansen_cointegration(&non_finite, 2, 1, 0).unwrap_err(),
+        SeriesError::NonFiniteValue { index: 10 }
+    );
+    // 13 series is above the critical-value tables' range.
+    let wide: Vec<f64> = (0..13 * 20)
+        .map(|index| (index % 11) as f64 + 0.5)
+        .collect();
+    assert_eq!(
+        compute_johansen_cointegration(&wide, 13, 0, 0).unwrap_err(),
+        SeriesError::UnsupportedSeriesCount {
+            n_series: 13,
+            limit: 12,
+        }
+    );
+    // A lag beyond the sample leaves no rows.
+    assert!(matches!(
+        compute_johansen_cointegration(&endog, 2, u32::MAX, 0).unwrap_err(),
+        SeriesError::InsufficientObservations { .. }
+    ));
+    // Duplicated series make the lagged differences collinear.
+    let duplicated: Vec<f64> = (0..30)
+        .flat_map(|t| {
+            #[allow(clippy::cast_precision_loss)]
+            let value = (t as f64 * 0.3).sin() + 0.05 * t as f64;
+            [value, value]
+        })
+        .collect();
+    assert_eq!(
+        compute_johansen_cointegration(&duplicated, 2, 1, 0).unwrap_err(),
+        SeriesError::SingularDesign
+    );
+    // A perfectly linear series leaves zero residual variance for S00.
+    assert_eq!(
+        compute_johansen_cointegration(&[1.0, 2.0, 3.0, 4.0, 5.0], 1, 0, 0).unwrap_err(),
+        SeriesError::SingularResidualCovariance
+    );
+}
+
+#[test]
+fn johansen_rejects_an_oversized_auxiliary_design() {
+    // One series, 1,000,002 rows, one lagged difference and a constant:
+    // the auxiliary design is 1,000,000 x 3 (3,000,000 entries) while
+    // the deterministic work (~21,000,000 units) stays under
+    // MAX_JOHANSEN_VISITS, so the design cap is the deciding error.
+    let rows = 1_000_002;
+    let endog: Vec<f64> = (0..rows)
+        .map(|index| {
+            #[allow(clippy::cast_precision_loss)]
+            let index = index as f64;
+            (index % 17.0) + 0.001 * index
+        })
+        .collect();
+    assert!(matches!(
+        compute_johansen_cointegration(&endog, 1, 1, 0).unwrap_err(),
+        SeriesError::DesignTooLarge { .. }
+    ));
+}
+
+#[test]
+fn johansen_work_is_budgeted_before_allocating() {
+    // 12 series, 2,000 rows, 12 lagged differences: 2 * T * params^2
+    // exceeds MAX_JOHANSEN_VISITS.
+    let rows = 2_000;
+    let endog: Vec<f64> = (0..rows * 12)
+        .map(|index| (index % 7) as f64 + 0.01 * index as f64)
+        .collect();
+    assert!(matches!(
+        compute_johansen_cointegration(&endog, 12, 12, 0).unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "johansen_cointegration_series",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn johansen_error_messages_and_codes_are_stable() {
+    for (error, code, needle) in [
+        (
+            SeriesError::InvalidDetOrder { det_order: -3 },
+            "INVALID_DET_ORDER",
+            "invalid det_order",
+        ),
+        (
+            SeriesError::UnsupportedSeriesCount {
+                n_series: 13,
+                limit: 12,
+            },
+            "UNSUPPORTED_SERIES_COUNT",
+            "unsupported series count",
         ),
     ] {
         assert_eq!(error.code(), code);

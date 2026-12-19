@@ -116,6 +116,7 @@ EXPECTED_EXPORTS = {
     "var_select_order_series",
     "var_forecast_series",
     "var_irf_fevd_series",
+    "johansen_cointegration_series",
     "unobserved_components_forecast_series",
 }
 

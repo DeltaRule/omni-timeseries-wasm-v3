@@ -33,6 +33,7 @@ use crate::ets::*;
 use crate::features::*;
 use crate::forecast::*;
 use crate::garch::*;
+use crate::johansen::*;
 use crate::missing::*;
 use crate::multiseries::*;
 use crate::resampling::*;
@@ -1172,6 +1173,21 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
                 &exog,
                 n_exog,
                 required_u32(case, "order", context),
+            )
+            .map(|_| ())
+            .unwrap_err()
+            .to_string()
+        }
+        Some("johansen") => {
+            let endog = required_f64_array(case, "endog_values", context);
+            let n_series = required_u32(case, "n_series", context);
+            let det_order = i32::try_from(required_i64(case, "det_order", context))
+                .unwrap_or_else(|_| panic!("{context}: det_order is not an i32"));
+            compute_johansen_cointegration(
+                &endog,
+                n_series,
+                required_u32(case, "k_ar_diff", context),
+                det_order,
             )
             .map(|_| ())
             .unwrap_err()
@@ -3363,6 +3379,25 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 &context,
             );
         }
+        Some("johansen") => {
+            let endog = required_f64_array(case, "endog_values", &context);
+            let n_series = required_u32(case, "n_series", &context);
+            let det_order = i32::try_from(required_i64(case, "det_order", &context))
+                .unwrap_or_else(|_| panic!("{context}: det_order is not an i32"));
+            let actual = compute_johansen_cointegration(
+                &endog,
+                n_series,
+                required_u32(case, "k_ar_diff", &context),
+                det_order,
+            )
+            .unwrap_or_else(|error| panic!("{context}: Johansen test failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
         other => panic!("{context}: unsupported operation {other:?}"),
     }
 }
@@ -3533,6 +3568,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "var_select_order" => "var_select_order_series",
         "var_forecast" => "var_forecast_series",
         "var_irf_fevd" => "var_irf_fevd_series",
+        "johansen" => "johansen_cointegration_series",
         "forecast_ets" => "ets_forecast_series",
         "forecast_uc" => "unobserved_components_forecast_series",
         "forecast_seasonal_naive_options" => "seasonal_naive_forecast_options_series",

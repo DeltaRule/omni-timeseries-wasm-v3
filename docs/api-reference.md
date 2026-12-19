@@ -140,6 +140,8 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `InvalidVarShape` | `INVALID_VAR_SHAPE` | A flat multi-column VAR matrix has zero columns or its entry count does not divide into whole rows. | Fixable input: pass a non-empty matrix whose flat length is `rows * n_series` with `n_series >= 1`. |
 | `InvalidVarOrder` | `INVALID_VAR_ORDER` | VAR lag order is zero. | Fixable input: pass `order >= 1` (a VAR(0) is a mean-only model, not offered). |
 | `InvalidPeriods` | `INVALID_PERIODS` | IRF/FEVD `periods` is zero. | Fixable input: pass `periods >= 1`. |
+| `InvalidDetOrder` | `INVALID_DET_ORDER` | Johansen `det_order` is not `-1`, `0` or `1`. | Fixable input: pass `-1` (no deterministic term), `0` (constant) or `1` (linear trend). |
+| `UnsupportedSeriesCount` | `UNSUPPORTED_SERIES_COUNT` | Johansen `n_series` exceeds the 12-series critical-value tables. | Fixable input: pass at most 12 series (statsmodels warns and returns NaNs above 12). |
 | `SingularResidualCovariance` | `SINGULAR_RESIDUAL_COVARIANCE` | The VAR residual covariance is singular (perfect fit or collinear residuals), so its Cholesky factor / log-determinant is undefined. | Data-domain: use a non-degenerate series or a lower order; statsmodels returns `-inf` criteria / NaNs here. |
 | `InsufficientObservations` | `INSUFFICIENT_OBSERVATIONS` | Too few regression observations for the parameter count. | Fixable input: supply more observations or fewer parameters (smaller lag/order). |
 | `SingularDesign` | `SINGULAR_DESIGN` | Least-squares/Levinson system is exactly singular. | Data-domain: remove collinear regressors/data choices; no pseudo-inverse fallback. |
@@ -364,6 +366,7 @@ window sizes, `R` = feature-matrix rows, `C` = features.
 | `granger_causality_series` (§10.9) | `sum_{L=1..max_lag} (n-L) * ((2L+1)^2 + (L+1)^2)` Householder-QR work (joint plus restricted design per lag) | `<= 40,000,000` (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` on the largest joint design `(n-L) * (2L+1)` | Summed over every lag and checked before any design is allocated; a large `max_lag` relative to `n` is cubic without the budget |
 | `ar_forecast_series` | QR `O(observations * parameters^2)` + fitted/forecast prediction `O((observations + horizon) * order)` | total work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` / `MAX_FORECAST_POINTS` | `horizon * order` is unbounded without the budget (horizon alone may be 1,000,000) |
 | `var_*_series` (§2.12, §10.15) | Fit QR `n_series * nobs * params^2` (selection sums it over `p = 1..=maxlags`); MA/orthogonalisation `(sum_h min(h,p) + 3*periods + 1) * n_series^3 + periods * n_series^2`; prediction `steps * n_series * (1 + n_exog + order * n_series)` | QR and MA/prediction work each `<= 40,000,000` (`MAX_QR_WORK` / `MAX_VAR_VISITS`), designs `<= 1,000,000` entries, outputs `<= 1,000,000` entries and `steps * n_series <= 1,000,000` forecast points | All checked from shape/order counts before any design, factor or forecast buffer is allocated |
+| `johansen_cointegration_series` (§2.13, §10.18) | Level detrending `observations * n_series` (doubled for `det_order = 1`); auxiliary QR `2 * T * (k_ar_diff*n_series + d + 1)^2` with `T = observations - k_ar_diff - 1`, `d = 1` when `det_order >= 0`; moment products `T * 2*n_series^2`; eigen/normalisation `64 * n_series^3` | `<= 40,000,000` (`MAX_JOHANSEN_VISITS`); the QR term also `<= 40,000,000` (`MAX_QR_WORK`); design `<= 1,000,000` entries; output `<= 1,000,000` entries | All checked from shape counts before any matrix is allocated |
 | forecast-options smoothers (§2.5, §10.12) | `O(candidates * starts * evals * n)` worst-case visits, plus one `horizon` term for a Holt-Winters search's winner forecasts (per-candidate fits generate fitted values only), plus 301·n Box-Cox estimate visits when estimating `lambda` | `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`) | Expanded starts: SES 7×500, Holt 8×1,000, Holt-Winters 6×2,000 per candidate; the error names the options export |
 | `seasonal_naive_forecast_options_series` (§2.5, §10.12) | `candidates * n + horizon` visits for the whole period search (pipeline/fit visits per candidate plus winner-only forecast visits, charged before the loop; explicit-period path is `candidates = 1`; losing candidates generate no horizon forecasts) plus 301·n Box-Cox estimate visits when estimating `lambda` | `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`) | The error names the options export |
 | `ar_forecast_options_series` (§2.5, §10.12) | Explicit-order path: the `ar_forecast_series` QR + prediction work plus 301·n estimate visits; search path: sum over candidate orders of the same per-order work, plus 301·n estimate visits | `<= 40,000,000` (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` (per candidate on the search path) | Each candidate (or the single explicit fit) is budgeted as a full fit-plus-forecast, estimate included, before any design is allocated and before `lambda` is estimated; on the search path the winner's fit is retained (horizon forecasts generated once, covered by the per-candidate `horizon · order` terms — no winner refit) |
@@ -599,6 +602,37 @@ sufficiency, then the work budgets
 `TOO_MANY_ENTRIES`, `TOO_MANY_FORECASTS`, `NON_FINITE_VALUE`,
 `NON_FINITE_RESULT`); no non-finite value is ever returned.
 
+### 2.13 Johansen cointegration rank test (contract §10.18)
+
+Multivariate Johansen test over the same flat row-major
+`rows x n_series` matrix convention as §2.12 (observation order, no
+timestamp axis), with at most 12 series (the critical-value tables'
+range). Reference: statsmodels
+`tsa.vector_ar.vecm.coint_johansen(endog, det_order, k_ar_diff)`
+(pinned 0.15.0).
+
+| Export | Inputs | Output | Semantics |
+| --- | --- | --- | --- |
+| `johansen_cointegration_series(endog, n_series, k_ar_diff, det_order)` | flat endog matrix + `1 <= n_series <= 12` + `k_ar_diff >= 0` + `det_order` in `-1/0/1` | Flat `n_series^2 + 9*n_series`: `[eig (k), evec (k*k row-major), trace_stat (k), max_eig_stat (k), trace_crit (k*3), max_eig_crit (k*3)]` | VAR(`k_ar_diff`) auxiliary regressions by Householder QR; `S00/S01/S11/S10` moment matrices with divisor `T`; generalized eigenproblem solved through its symmetric reduction (Jacobi); eigenvectors normalised `d' S11 d = I` and sign-pinned per column (first non-zero entry positive); statistics `-T*sum ln(1-lambda)` / `-T*ln(1-lambda)`; critical values from the MacKinnon-Haug-Michelis tables at `n = k - rank` series |
+
+`det_order` selects the deterministic terms exactly as statsmodels:
+`-1` none, `0` a constant in the auxiliary regressions, `1` a linear
+trend removed from the levels plus a constant in the auxiliary
+regressions. Eigenvalues are returned in decreasing order and the
+critical-value blocks are rank-major with the 90/95/99% levels.
+
+Validation order: matrix shape (`n_series >= 1`, non-empty,
+`endog.len()` divisible by `n_series`), finite endog entries,
+`det_order` in `-1..=1`, `n_series <= 12`, observation sufficiency
+(`T > k_ar_diff * n_series + d`, `d = 1` when `det_order >= 0`),
+work budget, design cap, output cap. Errors are the stable
+`[CODE] message` `Result` of §1.1 (`INVALID_VAR_SHAPE`, `EMPTY_INPUT`,
+`NON_FINITE_VALUE`, `INVALID_DET_ORDER`, `UNSUPPORTED_SERIES_COUNT`,
+`INSUFFICIENT_OBSERVATIONS`, `SINGULAR_DESIGN`,
+`SINGULAR_RESIDUAL_COVARIANCE`, `TOO_MUCH_WORK`, `DESIGN_TOO_LARGE`,
+`TOO_MANY_ENTRIES`, `NON_FINITE_RESULT`); no non-finite value is ever
+returned.
+
 ## 3. Per-function Python reference and tolerances
 
 Golden fixtures (`verification/fixtures/`) store Python-computed
@@ -689,6 +723,7 @@ results (counts, gaps, timestamps, rankings, indices) are compared
 | `ar_direct_forecast_series` | Generator + pytest: independent NumPy direct-OLS recomputation of the documented per-step design (no single statsmodels class) | **Per-case: 1e-6 pure relative** |
 | `residual_diagnostics_series` | Generator + pytest: statsmodels `acf(adjusted=False)` + `acorr_ljungbox` on the recorded residuals | **Global** |
 | `var_fit_series` / `var_select_order_series` / `var_forecast_series` / `var_irf_fevd_series` (§10.15) | Generator: explicit NumPy OLS, Lütkepohl criteria, MA-recursion and FEVD formulas. Pytest: statsmodels `VAR(endog, exog)` `fit` / `select_order` (`p >= 1` slice) / `forecast` / `irf` + `fevd` | **Global (1e-8 native / 1e-6 WASM); selected orders and integer indices exact** |
+| `johansen_cointegration_series` (§10.18) | Generator: explicit NumPy transcription of statsmodels 0.15 `coint_johansen` (two-stage detrending, lagged-difference auxiliary regressions, `S00/S01/S11/S10`, generalized eigenproblem, `d' S11 d = I` normalisation, MacKinnon critical-value tables). Pytest: statsmodels `coint_johansen(endog, det_order, k_ar_diff)` | **Global (1e-8 native / 1e-6 WASM); eigenvectors compared after the documented per-column sign pin** |
 
 For the optimised smoothers the measured outcome on the golden splits
 (AirPassengers train 120 / horizon 24; CO2 train 444 / horizon 24) is:

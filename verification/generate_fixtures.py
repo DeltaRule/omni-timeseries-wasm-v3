@@ -1285,6 +1285,173 @@ def var_cases() -> list[dict]:
     return cases
 
 
+JOHANSEN_SEED = 20261219
+
+
+def johansen_model_data() -> np.ndarray:
+    """Deterministic 3-series cointegrated sample.
+
+    Seeded ``Generator(PCG64, seed=JOHANSEN_SEED)``: two independent
+    random walks drive three observed series; the third is (mostly) a
+    linear combination of the first two, so the system has two common
+    trends and one stationary cointegrating relation. 80 observations.
+    """
+    rng = np.random.default_rng(JOHANSEN_SEED)
+    n = 80
+    common_1 = np.cumsum(rng.normal(0.0, 1.0, n))
+    common_2 = np.cumsum(rng.normal(0.0, 1.0, n))
+    noise = rng.normal(0.0, 0.5, (n, 3))
+    return np.column_stack(
+        [
+            common_1 + noise[:, 0],
+            common_2 + noise[:, 1],
+            0.8 * common_1 + 0.3 * common_2 + noise[:, 2],
+        ]
+    )
+
+
+def _johansen_detrend(y: np.ndarray, order: int) -> np.ndarray:
+    """statsmodels' ``detrend``: OLS on a Vandermonde polynomial of
+    ``linspace(-1, 1, n)`` (degree ``order``), or no-op for ``-1``."""
+    if order == -1:
+        return np.asarray(y, dtype=float).copy()
+    x = np.vander(np.linspace(-1, 1, len(y)), order + 1)
+    return y - x @ (np.linalg.pinv(x) @ y)
+
+
+def _johansen_lagmat(dx: np.ndarray, lags: int) -> np.ndarray:
+    """Forward-trimmed lag matrix: row ``r`` is
+    ``[dx[r-1], ..., dx[r-lags]]`` with zero padding before the start."""
+    n, k = dx.shape
+    z = np.zeros((n, k * lags))
+    for row in range(n):
+        for lag in range(1, lags + 1):
+            if row - lag >= 0:
+                z[row, (lag - 1) * k : lag * k] = dx[row - lag]
+    return z
+
+
+def _johansen_resid(y: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Residual of ``y`` on ``x`` by the Moore-Penrose inverse."""
+    if x.size == 0:
+        return y.copy()
+    return y - x @ (np.linalg.pinv(x) @ y)
+
+
+def _johansen_canonical_evec(evec: np.ndarray) -> np.ndarray:
+    """Sign-pin each eigenvector column: first non-zero entry positive.
+
+    statsmodels only flips the whole matrix by its first non-zero
+    entry, leaving LAPACK's per-column signs arbitrary; the export pins
+    each column so parity is checkable across libraries.
+    """
+    d = np.array(evec, dtype=float, copy=True)
+    for column in range(d.shape[1]):
+        entries = d[:, column]
+        non_zero = np.flatnonzero(entries != 0)
+        if non_zero.size and entries[non_zero[0]] < 0:
+            d[:, column] = -entries
+    return d
+
+
+def reference_johansen(
+    endog: np.ndarray, det_order: int, k_ar_diff: int
+) -> list[float]:
+    """Flat ``johansen_cointegration_series`` layout.
+
+    Explicit NumPy transcription of the statsmodels 0.15
+    ``coint_johansen`` steps: detrend the levels, build the lagged
+    differences, residualise the aligned differences and lagged level,
+    form the moment matrices, solve the generalized eigenproblem,
+    normalise ``d' S11 d = I`` and emit the statistics and critical
+    values.
+    """
+    from statsmodels.tsa.coint_tables import c_sja, c_sjt
+
+    endog = np.asarray(endog, dtype=float)
+    n, k = endog.shape
+    f = 0 if det_order > -1 else det_order
+    levels = _johansen_detrend(endog, det_order)
+    dx = np.diff(levels, axis=0)
+    z = _johansen_lagmat(dx, k_ar_diff)[k_ar_diff:]
+    z = _johansen_detrend(z, f)
+    dx = _johansen_detrend(dx[k_ar_diff:], f)
+    r0t = _johansen_resid(dx, z)
+    lx = _johansen_detrend(levels[: (n - k_ar_diff)][1:], f)
+    rkt = _johansen_resid(lx, z)
+    rows = rkt.shape[0]
+    skk = rkt.T @ rkt / rows
+    sk0 = rkt.T @ r0t / rows
+    s00 = r0t.T @ r0t / rows
+    sig = sk0 @ np.linalg.solve(s00, sk0.T)
+    eigenvalues, eigenvectors = np.linalg.eig(np.linalg.solve(skk, sig))
+    eigenvalues = np.real(eigenvalues)
+    eigenvectors = np.real(eigenvectors)
+    # d' S11 d = I, exactly statsmodels' Cholesky normalisation.
+    factor = np.linalg.inv(np.linalg.cholesky(eigenvectors.T @ skk @ eigenvectors))
+    normalised = eigenvectors @ factor
+    order = np.argsort(eigenvalues)[::-1]
+    eigenvalues = eigenvalues[order]
+    normalised = _johansen_canonical_evec(normalised[:, order])
+    log_terms = np.log1p(-eigenvalues)
+    trace = np.array([-rows * np.sum(log_terms[i:]) for i in range(k)])
+    max_eig = np.array([-rows * log_terms[i] for i in range(k)])
+    trace_cv = np.array([c_sjt(k - i, det_order) for i in range(k)]).ravel()
+    max_eig_cv = np.array([c_sja(k - i, det_order) for i in range(k)]).ravel()
+    return [
+        float(value)
+        for value in np.concatenate(
+            [eigenvalues, normalised.ravel(), trace, max_eig, trace_cv, max_eig_cv]
+        )
+    ]
+
+
+def johansen_cases() -> list[dict]:
+    """Johansen cointegration cases on the bundled 3-series sample.
+
+    The multivariate data is embedded in each case (the fixture's own
+    single-column axis is unrelated), like the VAR and Granger cases.
+    """
+    y = johansen_model_data()
+    flat = [float(v) for v in y.ravel()]
+    cases: list[dict] = []
+    for det_order in (-1, 0, 1):
+        cases.append(
+            {
+                "id": f"johansen_det_order_{det_order}",
+                "operation": "johansen",
+                "endog_values": flat,
+                "n_series": 3,
+                "k_ar_diff": 1,
+                "det_order": det_order,
+                "expected": reference_johansen(y, det_order, 1),
+            }
+        )
+    cases.append(
+        {
+            "id": "johansen_k_ar_diff_2",
+            "operation": "johansen",
+            "endog_values": flat,
+            "n_series": 3,
+            "k_ar_diff": 2,
+            "det_order": 0,
+            "expected": reference_johansen(y, 0, 2),
+        }
+    )
+    cases.append(
+        {
+            "id": "johansen_invalid_det_order_error",
+            "operation": "johansen",
+            "endog_values": flat,
+            "n_series": 3,
+            "k_ar_diff": 1,
+            "det_order": 2,
+            "expect_error": "invalid det_order",
+        }
+    )
+    return cases
+
+
 def reference_lag_features(values: np.ndarray, max_lag: int) -> list[float]:
     """Past-only lag matrix, flattened row-major.
 
@@ -6333,7 +6500,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             expected_frequency=reference_inferred_frequency(ts),
         )
         + multi_feature_cases(values)
-        + var_cases(),
+        + var_cases()
+        + johansen_cases(),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

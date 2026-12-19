@@ -414,6 +414,15 @@
       "success_cases": 1
     },
     {
+      "error_cases": 1,
+      "export": "johansen_cointegration_series",
+      "float_comparisons": 144,
+      "max_abs_error": 2.9487523534044158e-12,
+      "max_rel_error": 9.07848854015226e-14,
+      "operation": "johansen",
+      "success_cases": 4
+    },
+    {
       "error_cases": 0,
       "export": "kpss_test_series",
       "float_comparisons": 96,
