@@ -1554,6 +1554,12 @@ export function runForecastModel(
   // ARIMA appends aic, bic, p, q, P, Q after the metrics (no intervals
   // are requested below, alpha = 0).
   const trailingCount = model === "arima" ? 6 : 0;
+  // ARIMA's seasonal form needs enough cycles to estimate. The decision
+  // is made once from the training slice (the fit that is scored) and
+  // reused by the future refit: deciding per fit length let the held-out
+  // and future segments silently use different specifications when the
+  // series sat near the threshold.
+  const arimaSeasonal = period >= 2 && trainCount > 2 * period + 4;
   const makeFit = (
     fitTimestamps: BigInt64Array,
     fitHorizon: number,
@@ -1595,17 +1601,18 @@ export function runForecastModel(
         // seasonal pattern on seasonal data; ARIMA(1,1,1) gives the
         // non-seasonal case a decaying ARMA path instead of a constant.
         // Seasonal differencing needs enough cycles, so fall back to the
-        // non-seasonal form (an explicit, labelled choice) on short series.
-        const seasonal = period >= 2 && fitTimestamps.length > 2 * period + 4;
+        // non-seasonal form (an explicit, labelled choice) on short series;
+        // `arimaSeasonal` is shared by the held-out fit and the future refit
+        // so the specification cannot change between them.
         return wasm.arima_forecast_series(
           fitTimestamps,
           vals,
-          seasonal ? 0 : 1,
+          arimaSeasonal ? 0 : 1,
           1,
           1,
           0,
-          seasonal ? 1 : 0,
-          seasonal ? 1 : 0,
+          arimaSeasonal ? 1 : 0,
+          arimaSeasonal ? 1 : 0,
           period,
           fitHorizon,
           "",

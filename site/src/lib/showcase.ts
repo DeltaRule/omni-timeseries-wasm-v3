@@ -836,6 +836,24 @@ export function intervalPercent(alpha: number | undefined): string {
   return `${formatNumber((1 - alpha) * 100, 0)}% `;
 }
 
+/**
+ * Significance level an export actually used. ETS and unobserved
+ * components treat `alpha = 0` as their documented `0.05` default (their
+ * bounds are always returned), so labels must name the level the bounds
+ * were computed at rather than omitting it. Exports where `0` means "no
+ * intervals" (ARIMA, AR-exog, AR-direct) pass their alpha through
+ * unchanged.
+ */
+export function resolvedIntervalAlpha(
+  alpha: number | undefined,
+  fallback = 0.05,
+): number | undefined {
+  if (alpha === undefined) {
+    return undefined;
+  }
+  return alpha === 0 ? fallback : alpha;
+}
+
 /** Whether every forecast step is the same value (a flat path). */
 export function isConstantForecast(forecasts: readonly number[]): boolean {
   return (
@@ -2727,12 +2745,15 @@ export const SHOWCASE: ShowcaseEntry[] = [
       const lower = Array.from(flat.slice(horizon, 2 * horizon));
       const upper = Array.from(flat.slice(2 * horizon, 3 * horizon));
       const flatNote = constantForecastNote(forecasts, "the selected ETS model has a flat level path");
+      // The export reads 0 as its 0.05 default; the label must name the
+      // level the bounds were actually computed at.
+      const intervalAlpha = resolvedIntervalAlpha(numberParam(ctx, "alpha"));
       return {
         summary:
           `ETS selected ${selected}; AIC=${formatNumber(flat[3 * horizon + 1] as number)}, ` +
           `BIC=${formatNumber(flat[3 * horizon + 2] as number)}; ` +
           summarizeArray("forecasts", forecasts) +
-          `; 95%-style interval half-widths ${summarizeArray(
+          `; ${intervalPercent(intervalAlpha)}interval half-widths ${summarizeArray(
             "half-widths",
             Array.from({ length: horizon }, (_, step) =>
               ((upper[step] as number) - (lower[step] as number)) / 2,
@@ -2744,7 +2765,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
           forecasts,
           lower,
           upper,
-          intervalAlpha: numberParam(ctx, "alpha"),
+          intervalAlpha,
         }),
       };
     },
@@ -2789,12 +2810,21 @@ export const SHOWCASE: ShowcaseEntry[] = [
       const lower = Array.from(flat.slice(horizon, 2 * horizon));
       const upper = Array.from(flat.slice(2 * horizon, 3 * horizon));
       const flatNote = constantForecastNote(forecasts, "the structural state has no trend/seasonal update");
+      // The export reads 0 as its 0.05 default; the label must name the
+      // level the bounds were actually computed at.
+      const intervalAlpha = resolvedIntervalAlpha(numberParam(ctx, "alpha"));
       return {
         summary:
           `logL=${formatNumber(flat[3 * horizon] as number)}, ` +
           `AIC=${formatNumber(flat[3 * horizon + 1] as number)}, ` +
           `BIC=${formatNumber(flat[3 * horizon + 2] as number)}; ` +
           summarizeArray("forecasts", forecasts) +
+          `; ${intervalPercent(intervalAlpha)}interval half-widths ${summarizeArray(
+            "half-widths",
+            Array.from({ length: horizon }, (_, step) =>
+              ((upper[step] as number) - (lower[step] as number)) / 2,
+            ),
+          )}` +
           `; ${flat.length - (3 * horizon + 3)} fitted parameters` +
           (flatNote ? `; ${flatNote}` : ""),
         series: forecastChartSeries(ctx, "Unobserved components", {
@@ -2803,7 +2833,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
           forecasts,
           lower,
           upper,
-          intervalAlpha: numberParam(ctx, "alpha"),
+          intervalAlpha,
         }),
       };
     },

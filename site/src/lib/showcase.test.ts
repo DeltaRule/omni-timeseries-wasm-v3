@@ -10,6 +10,7 @@ import {
   intervalPercent,
   isConstantForecast,
   makeShowcaseContext,
+  resolvedIntervalAlpha,
   runShowcase,
   summarizeArray,
   tryZones,
@@ -529,6 +530,43 @@ describe("showcase registry", () => {
     expect(intervalPercent(0.05)).toBe("95% ");
     expect(intervalPercent(0)).toBe("");
     expect(intervalPercent(undefined)).toBe("");
+    // ETS/UC treat 0 as their 0.05 default, so labels resolve it first;
+    // other exports keep 0 (= no intervals) and undefined as-is.
+    expect(resolvedIntervalAlpha(0)).toBe(0.05);
+    expect(resolvedIntervalAlpha(0, 0.1)).toBe(0.1);
+    expect(resolvedIntervalAlpha(0.2)).toBe(0.2);
+    expect(resolvedIntervalAlpha(undefined)).toBeUndefined();
+  });
+
+  it("names the interval level ETS and unobserved components actually used", () => {
+    const clean = sampleClean();
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    for (const name of [
+      "ets_forecast_series",
+      "unobserved_components_forecast_series",
+    ]) {
+      // alpha = 0 is the export's documented "use 0.05" sentinel: the
+      // summary and chart must still say 95%, not omit the level.
+      const zero = runShowcase(ctx, { [name]: { alpha: 0 } }).find(
+        (result) => result.name === name,
+      );
+      expect(zero?.status, name).toBe("ok");
+      expect(zero?.summary, name).toContain("95% interval half-widths");
+      expect(
+        zero?.series?.some((entry) => entry.name.includes("95% interval lower")),
+        name,
+      ).toBe(true);
+      // A non-default level is named with the level actually requested.
+      const ten = runShowcase(ctx, { [name]: { alpha: 0.1 } }).find(
+        (result) => result.name === name,
+      );
+      expect(ten?.status, name).toBe("ok");
+      expect(ten?.summary, name).toContain("90% interval half-widths");
+      expect(
+        ten?.series?.some((entry) => entry.name.includes("90% interval lower")),
+        name,
+      ).toBe(true);
+    }
   });
 
   it("summarizeArray handles a parser-maximum-size array without spreading it", () => {

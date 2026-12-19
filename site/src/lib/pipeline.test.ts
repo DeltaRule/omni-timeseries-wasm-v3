@@ -1801,6 +1801,28 @@ describe("forecast helpers", () => {
     );
   });
 
+  it("ARIMA keeps one seasonal specification across the held-out fit and the future refit", () => {
+    // n = 20 → trainCount = 16, and 2*period + 4 = 18 for period 7. The
+    // old per-fit-length check chose the non-seasonal form for the
+    // training fit (16 <= 18) but the seasonal form for the refit on all
+    // 20 samples, silently switching the model between the two charted
+    // segments. The decision is now made once from the training slice.
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 20 }, (_, i) => BigInt(i) * 2_678_400_000n),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: 20 }, (_, i) => 100 + i + (i % 7)),
+    );
+    const { wasm, calls } = stubWasm();
+    runForecastModel(wasm, "arima", timestamps, values, 7);
+    const arimaCalls = calls.filter((call) =>
+      call.startsWith("arima_forecast_series:"),
+    );
+    expect(arimaCalls).toHaveLength(2);
+    expect(new Set(arimaCalls).size).toBe(1);
+    expect(arimaCalls[0]).toBe("arima_forecast_series:1,1,1,0,0,0,7");
+  });
+
   it("runForecastModel recovers forecasts and scores for zero-containing series (shift retry)", () => {
     // Regression (real WASM): every forecast export fails the WHOLE
     // call with [ZERO_ACTUAL_VALUE] when a zero actual sits in the
