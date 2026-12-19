@@ -12,7 +12,8 @@
 # format/lint/unit-test checks (Rust fmt/clippy/test and rustdoc with
 # warnings denied, Python lint/format and type checks, and JavaScript
 # syntax/demo tests), plus the site/ hooks: the WASM-export coverage
-# check (fast, stdlib only) and the GitHub Pages-ready site build
+# check, the manual-forecast-model picker check (both fast, stdlib
+# only) and the GitHub Pages-ready site build
 # (heavier, but `files:`-filtered to site/src changes). Slow
 # hooks (stage `pre-push`) run the WASM test, the release-artefact check
 # (release nodejs/web builds, the
@@ -181,6 +182,24 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
         files: ^(site/(src|scripts)/|src/ffi\.rs|src/lib\.rs)
+
+      # Fast site hook: every #[wasm_bindgen] forecast/model export in
+      # src/ffi.rs (js_name honoured) must be selectable in manual pick
+      # mode in BOTH pickers -- the site (FORECAST_MODEL_KEYS +
+      # FORECAST_MODEL_EXPORTS + runForecastModel dispatch in
+      # site/src/lib/pipeline.ts, rendered by App.tsx) and the demo
+      # (FORECAST_MODELS runners in demo/demo.js plus the
+      # #prediction-model options in demo/index.html). Only
+      # genuinely non-model exports may be allowlisted, with a
+      # documented reason (site/scripts/check-manual-forecast-models.mjs).
+      # Node >= 20 standard library only (no npm install needed).
+      - id: site-manual-forecast-models
+        name: every WASM forecast model is selectable in the site + demo manual pickers
+        entry: node site/scripts/check-manual-forecast-models.mjs
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^(site/(src|scripts)/|demo/|src/ffi\.rs|src/lib\.rs)
 
       # Site build hook: building site/ is the point of the
       # GitHub-Pages-ready directory (site/dist/), so commits touching

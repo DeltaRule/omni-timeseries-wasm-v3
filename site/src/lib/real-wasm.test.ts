@@ -15,6 +15,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { parseDroppedCsv } from "./csv";
 import { formatDateMs, formatNumber } from "./format";
 import {
+  FORECAST_MODEL_KEYS,
   cleanColumnOptions,
   cleanSeries,
   forecastTrainCount,
@@ -209,9 +210,9 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
         11,
       );
       expect(outcome.zeroActualShift, model).not.toBeNull();
-      expect(outcome.trainMetrics.mape, model).toBeNull();
-      expect(Number.isFinite(outcome.trainMetrics.mae), model).toBe(true);
-      expect(Number.isFinite(outcome.trainMetrics.rmse), model).toBe(true);
+      expect(outcome.trainMetrics?.mape, model).toBeNull();
+      expect(Number.isFinite(outcome.trainMetrics?.mae), model).toBe(true);
+      expect(Number.isFinite(outcome.trainMetrics?.rmse), model).toBe(true);
       expect(outcome.forecasts.length, model).toBe(outcome.horizon);
       expect(
         outcome.forecasts.every((v) => Number.isFinite(v)),
@@ -580,7 +581,7 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     expect(result.stages[0]?.detail).toMatch(/missing sample/);
     expect(result.bestLag?.lag).toBeGreaterThanOrEqual(1);
     expect(result.featureRankings.filter((s) => s.status === "ok").length).toBeGreaterThanOrEqual(3);
-    expect(result.forecastCandidates).toHaveLength(6);
+    expect(result.forecastCandidates).toHaveLength(FORECAST_MODEL_KEYS.length);
     expect(result.bestForecast).not.toBeNull();
     // The pick must be the head of the ranked leaderboard, on its
     // declared basis — never a training RMSE compared against other

@@ -23,6 +23,7 @@ import {
   extractErrorCode,
   formatMonth,
   formatNumber,
+  formatMetric,
   parseDatasetCsv,
   runAnalysis,
   describeSesFitted,
@@ -195,6 +196,10 @@ test("format helpers pass non-finite text through; splitSeries rejects an empty 
   assert.equal(formatNumber(1.2345), "1.23");
   assert.equal(formatNumber(Number.NaN), "NaN");
   assert.equal(formatNumber(Infinity), "Infinity");
+  // Metric cells may be null (no metrics) or undefined (absent field).
+  assert.equal(formatMetric(1.2345), "1.23");
+  assert.equal(formatMetric(null), "n/a");
+  assert.equal(formatMetric(undefined), "n/a");
   assert.equal(formatMonth(0n), "1970-01");
   assert.equal(formatMonth(2678400000), "1970-02");
   const { timestamps, values } = parseDatasetCsv(SAMPLE_CSV);
@@ -297,6 +302,96 @@ function stubWasm() {
       1,
       1,
     ],
+    theta_forecast_series: (t, v, period, horizon, deseasonalize) => {
+      assert.equal(period, 12);
+      assert.equal(deseasonalize, true);
+      return [...Array.from({ length: horizon }, () => 60), 1, 2, 3];
+    },
+    ets_forecast_series: (t, v, period, horizon, criterion, alpha) => {
+      assert.equal(period, 12);
+      assert.equal(criterion, "");
+      assert.equal(alpha, 0);
+      // [forecasts, lower, upper, selected, aic, bic] -- no metrics.
+      return [
+        ...Array.from({ length: horizon }, () => 50),
+        ...Array.from({ length: horizon }, () => 40),
+        ...Array.from({ length: horizon }, () => 60),
+        4,
+        10,
+        11,
+      ];
+    },
+    arima_forecast_series: (
+      t,
+      v,
+      p,
+      d,
+      q,
+      bigP,
+      bigD,
+      bigQ,
+      period,
+      horizon,
+    ) => {
+      assert.deepEqual([p, d, q, bigP, bigD, bigQ], [0, 1, 1, 0, 0, 0]);
+      assert.equal(period, 12);
+      // [forecasts, mae, rmse, mape, aic, bic, p, q, P, Q].
+      return [
+        ...Array.from({ length: horizon }, () => 40),
+        1,
+        2,
+        3,
+        10,
+        11,
+        1,
+        1,
+        0,
+        0,
+      ];
+    },
+    ar_exog_forecast_series: (t, v, order, horizon, exog, nExog, futureExog, alpha) => {
+      assert.equal(order, 3);
+      assert.equal(exog.length, 0);
+      assert.equal(nExog, 0);
+      assert.equal(futureExog.length, 0);
+      assert.equal(alpha, 0);
+      return [...Array.from({ length: horizon }, () => 30), 1, 2, 3];
+    },
+    ar_direct_forecast_series: (t, v, order, horizon, exog, nExog, futureExog, alpha) => {
+      assert.equal(order, 3);
+      assert.equal(exog.length, 0);
+      assert.equal(nExog, 0);
+      assert.equal(futureExog.length, 0);
+      assert.equal(alpha, 0);
+      return [...Array.from({ length: horizon }, () => 20), 1, 2, 3];
+    },
+    unobserved_components_forecast_series: (
+      t,
+      v,
+      model,
+      seasonalPeriod,
+      cycle,
+      arOrder,
+      horizon,
+      alpha,
+    ) => {
+      assert.equal(model, "local level");
+      assert.equal(seasonalPeriod, 0);
+      assert.equal(cycle, false);
+      assert.equal(arOrder, 0);
+      assert.equal(alpha, 0);
+      // [forecasts, lower, upper, loglik, aic, bic, parameters...]
+      return [
+        ...Array.from({ length: horizon }, () => 10),
+        ...Array.from({ length: horizon }, () => 5),
+        ...Array.from({ length: horizon }, () => 15),
+        0,
+        1,
+        2,
+        0.5,
+        0.5,
+      ];
+    },
   };
 }
 
@@ -484,6 +579,12 @@ test("runForecast dispatches every documented model to its WASM export", () => {
     ["ar", [90, 90], { mae: 1, rmse: 1, mape: 1 }],
     ["ses", [80, 80], { mae: 1, rmse: 1, mape: 1 }],
     ["holt", [70, 70], { mae: 1, rmse: 1, mape: 1 }],
+    ["theta", [60, 60], { mae: 1, rmse: 2, mape: 3 }],
+    ["ets", [50, 50], null],
+    ["arima", [40, 40], { mae: 1, rmse: 2, mape: 3 }],
+    ["ar-exog", [30, 30], { mae: 1, rmse: 2, mape: 3 }],
+    ["ar-direct", [20, 20], { mae: 1, rmse: 2, mape: 3 }],
+    ["unobserved-components", [10, 10], null],
   ];
   for (const [model, forecasts, trainMetrics] of expectations) {
     const result = runForecast(

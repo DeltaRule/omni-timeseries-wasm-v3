@@ -111,6 +111,101 @@ export const FORECAST_MODELS = {
     run: (wasm, timestamps, values, horizon) =>
       wasm.holt_forecast_series(timestamps, values, horizon),
   },
+  theta: {
+    label: "Theta method (period 12, deseasonalised)",
+    run: (wasm, timestamps, values, horizon) =>
+      wasm.theta_forecast_series(
+        timestamps,
+        values,
+        PERIOD_MONTHS,
+        horizon,
+        true,
+      ),
+  },
+  ets: {
+    label: "ETS (auto-selected by AIC)",
+    // Flat layout [forecasts, lower, upper, selected, aic, bic]: no
+    // shared training metrics, so the prediction table shows n/a.
+    metrics: false,
+    run: (wasm, timestamps, values, horizon) =>
+      wasm.ets_forecast_series(
+        timestamps,
+        values,
+        PERIOD_MONTHS,
+        horizon,
+        "",
+        0,
+      ),
+  },
+  arima: {
+    label: "ARIMA(0,1,1)",
+    // Flat layout [forecasts, mae, rmse, mape, aic, bic, p, q, P, Q].
+    trailing: 6,
+    run: (wasm, timestamps, values, horizon) =>
+      wasm.arima_forecast_series(
+        timestamps,
+        values,
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        PERIOD_MONTHS,
+        horizon,
+        "",
+        0,
+        new Float64Array(0),
+        new Float64Array(0),
+        0,
+        0,
+      ),
+  },
+  "ar-exog": {
+    label: "AR(3) with exogenous support",
+    run: (wasm, timestamps, values, horizon) =>
+      wasm.ar_exog_forecast_series(
+        timestamps,
+        values,
+        AR_ORDER,
+        horizon,
+        new Float64Array(0),
+        0,
+        new Float64Array(0),
+        0,
+      ),
+  },
+  "ar-direct": {
+    label: "Direct multi-step AR(3)",
+    run: (wasm, timestamps, values, horizon) =>
+      wasm.ar_direct_forecast_series(
+        timestamps,
+        values,
+        AR_ORDER,
+        horizon,
+        new Float64Array(0),
+        0,
+        new Float64Array(0),
+        0,
+      ),
+  },
+  "unobserved-components": {
+    label: "Unobserved components (local level)",
+    // Flat layout [forecasts, lower, upper, loglik, aic, bic, parameters…]:
+    // no shared training metrics.
+    metrics: false,
+    run: (wasm, timestamps, values, horizon) =>
+      wasm.unobserved_components_forecast_series(
+        timestamps,
+        values,
+        "local level",
+        0,
+        false,
+        0,
+        horizon,
+        0,
+      ),
+  },
 };
 
 // Decimal-only field shapes for the CSV parser. `BigInt("")` is `0n` and
@@ -216,6 +311,11 @@ export function formatMonth(timestampMs) {
 /** Format a finite number with a fixed number of decimals; pass text through. */
 export function formatNumber(value, digits = 2) {
   return Number.isFinite(value) ? value.toFixed(digits) : String(value);
+}
+
+/** Table cell for a metric that an export may not report (null -> n/a). */
+export function formatMetric(value, digits = 2) {
+  return value === null || value === undefined ? "n/a" : formatNumber(value, digits);
 }
 
 /**
@@ -518,17 +618,27 @@ export function runForecast(wasm, model, trainTimestamps, trainValues, testValue
     horizon,
     `${model} forecasts`,
   );
-  const [mae, rmse, mape] = finiteArray(
-    raw.slice(horizon),
-    3,
-    `${model} training metrics`,
-  );
+  // Exports with a metric tail carry it after the forecasts (and any
+  // interval blocks): read the three metrics from just before the
+  // export-specific trailing values, never blindly after the horizon.
+  // ETS / unobserved components return no shared training metrics.
+  let trainMetrics = null;
+  if (handler.metrics !== false) {
+    const trailing = handler.trailing ?? 0;
+    const metricStart = Math.max(horizon, raw.length - trailing - 3);
+    const [mae, rmse, mape] = finiteArray(
+      raw.slice(metricStart, metricStart + 3),
+      3,
+      `${model} training metrics`,
+    );
+    trainMetrics = { mae, rmse, mape };
+  }
   return {
     model,
     label: handler.label,
     forecasts,
     fitted: model === "ses" ? sesOneStepFitted(trainValues) : null,
-    trainMetrics: { mae, rmse, mape },
+    trainMetrics,
     testMetrics: computeMetrics(testValues, forecasts),
   };
 }
@@ -936,9 +1046,9 @@ async function initBrowser() {
           : "Solid line: observed values. Dashed line: the selected model's 24-month forecast, fitted on the first 120 months (1949–1958) only and drawn over the held-out final 24 months (1959–1960) so it can be compared with the observations. The vertical dotted line marks the train/test split. The same values are in the prediction table below; the chart is inline SVG drawn by this page, not a chart library.";
       }
       renderRows("forecast-body", [
-        ["MAE", formatNumber(forecast.trainMetrics.mae), formatNumber(forecast.testMetrics.mae)],
-        ["RMSE", formatNumber(forecast.trainMetrics.rmse), formatNumber(forecast.testMetrics.rmse)],
-        ["MAPE (%)", formatNumber(forecast.trainMetrics.mape), formatNumber(forecast.testMetrics.mape)],
+        ["MAE", formatMetric(forecast.trainMetrics?.mae), formatNumber(forecast.testMetrics.mae)],
+        ["RMSE", formatMetric(forecast.trainMetrics?.rmse), formatNumber(forecast.testMetrics.rmse)],
+        ["MAPE (%)", formatMetric(forecast.trainMetrics?.mape), formatNumber(forecast.testMetrics.mape)],
       ]);
     };
 

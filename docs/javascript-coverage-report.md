@@ -155,7 +155,7 @@ used the V8 offsets directly:
 | Recorded baseline (this change) | 794 / 794 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 | Recorded baseline (statistics-variants increment) | 798 / 798 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 | Recorded baseline (ADF autolag/KPSS/seasonal-options increment, §10.9; demo ADF call widened) | 802 / 802 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
-| Recorded baseline (re-record after the intervening demo increments; SES fitted-path overlay and overflow invalidation) | 992 / 992 (100.0%) | 221 / 221 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
+| Recorded baseline (re-record after the intervening demo increments; SES fitted-path overlay and overflow invalidation) | 1102 / 1102 (100.0%) | 237 / 237 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 
 Branch totals grow between the first union run and the baseline
 without any measured-source logic changing in `demo.js`: the
@@ -359,8 +359,8 @@ browser, and — for the new web scenarios — no wasm-pack build:
 
 ### `demo/demo.js`
 
-No uncovered lines (992 / 992) and no uncovered branches
-(221 / 221, `uncovered_branches`: none). The entry guard's inner
+No uncovered lines (1102 / 1102) and no uncovered branches
+(237 / 237, `uncovered_branches`: none). The entry guard's inner
 branches execute across the suites — `readyState: "complete"`
 in every real/stub ready scenario and `"loading"` in
 `loading-short-dataset`. The earlier offset-correction note still

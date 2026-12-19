@@ -32,11 +32,12 @@ wasm-pack build --release --locked --target web --out-dir site/public/wasm
 
 node site/scripts/prepare-data.mjs
 node site/scripts/check-wasm-coverage.mjs
-# The gate's own tests are Node-stdlib only and NOT picked up by
+node site/scripts/check-manual-forecast-models.mjs
+# The gates' own tests are Node-stdlib only and NOT picked up by
 # Vitest (which only includes site/src/**): run them explicitly so
 # scanner/parser regressions fail the build (and the pre-commit
 # site-build hook) instead of passing silently.
-node --test site/scripts/check-wasm-coverage.test.mjs site/scripts/prepare-data.test.mjs
+node --test site/scripts/check-wasm-coverage.test.mjs site/scripts/check-manual-forecast-models.test.mjs site/scripts/prepare-data.test.mjs
 
 # Always reinstall from the lockfile: `npm ci` deletes any existing
 # node_modules/ first, so dependencies can never go stale relative to

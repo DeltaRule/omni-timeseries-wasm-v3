@@ -17,6 +17,7 @@ import {
 } from "./auto-pipeline";
 import { parseDroppedCsv } from "./csv";
 import {
+  FORECAST_MODEL_KEYS,
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
   adfLagForLength,
@@ -172,6 +173,69 @@ function stubWasm() {
       calls.push("ar_forecast_series");
       return forecast(h, 80);
     },
+    theta_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number) => {
+      calls.push("theta_forecast_series");
+      return forecast(h, 300);
+    },
+    ets_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number) => {
+      calls.push("ets_forecast_series");
+      // [forecasts, lower, upper, selected, aic, bic] -- no metrics.
+      return Float64Array.from([
+        ...Array.from({ length: h }, () => 300),
+        ...Array.from({ length: h }, () => 290),
+        ...Array.from({ length: h }, () => 310),
+        4,
+        10,
+        11,
+      ]);
+    },
+    arima_forecast_series: (_t: unknown, _v: unknown, ...rest: unknown[]) => {
+      calls.push("arima_forecast_series");
+      const h = rest[7] as number;
+      // [forecasts, mae, rmse, mape, aic, bic, p, q, P, Q].
+      return Float64Array.from([
+        ...Array.from({ length: h }, () => 300),
+        1,
+        2,
+        3,
+        10,
+        11,
+        1,
+        1,
+        0,
+        0,
+      ]);
+    },
+    ar_exog_forecast_series: (_t: unknown, _v: unknown, _o: number, h: number) => {
+      calls.push("ar_exog_forecast_series");
+      return forecast(h, 300);
+    },
+    ar_direct_forecast_series: (_t: unknown, _v: unknown, _o: number, h: number) => {
+      calls.push("ar_direct_forecast_series");
+      return forecast(h, 300);
+    },
+    unobserved_components_forecast_series: (
+      _t: unknown,
+      _v: unknown,
+      _m: string,
+      _sp: number,
+      _c: boolean,
+      _ao: number,
+      h: number,
+    ) => {
+      calls.push("unobserved_components_forecast_series");
+      // [forecasts, lower, upper, loglik, aic, bic, parameters...]
+      return Float64Array.from([
+        ...Array.from({ length: h }, () => 300),
+        ...Array.from({ length: h }, () => 290),
+        ...Array.from({ length: h }, () => 310),
+        0,
+        1,
+        2,
+        0.5,
+        0.5,
+      ]);
+    },
   };
   return { wasm: wasm as unknown as TimeSeriesWasm, calls };
 }
@@ -215,7 +279,7 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
     // Held-out actuals are 116,119,122,125; SES fills 120 -> the winner.
     expect(result.bestForecast?.outcome.model).toBe("ses");
     expect(result.bestForecast?.basis).toBe("held-out");
-    expect(result.forecastCandidates).toHaveLength(6);
+    expect(result.forecastCandidates).toHaveLength(FORECAST_MODEL_KEYS.length);
     expect(result.forecastCandidates.every((c) => c.outcome.status === "ok")).toBe(true);
     expect(result.stages[3]?.detail).toMatch(/best Simple exponential smoothing/);
   });

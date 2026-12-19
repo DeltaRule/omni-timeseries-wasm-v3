@@ -773,7 +773,7 @@ def test_report_triages_every_baseline_range_per_file():
         "NODE_V8_COVERAGE",
         "byte-identical",
         "not** a gate",
-        "992 / 992",
+        "1102 / 1102",
         "UTF-16 code units, not UTF-8",
     ]:
         assert phrase in REPORT, f"javascript coverage report missing: {phrase!r}"

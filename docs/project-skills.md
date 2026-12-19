@@ -214,11 +214,12 @@ no-npm constraint. Verification is the Vitest suite
 (`site/src/lib/*.test.ts`, including `real-wasm.test.ts` which runs
 the real pipeline/showcase against the built WASM package over the
 bundled fixtures and is skipped only when that package is absent),
-the Node-stdlib WASM-coverage checker and prepare-data tests
-(`site/scripts/*.test.mjs`, run by `site/build.sh` since Vitest only
-covers `site/src/**`), the static
+the Node-stdlib WASM-coverage and manual-forecast-model checkers and
+prepare-data tests (`site/scripts/*.test.mjs`, run by `site/build.sh`
+since Vitest only covers `site/src/**`), the static
 Python gate (`verification/test_github_pages_site.py`), and the
-pre-commit `site-wasm-coverage`/`site-build` hooks, plus a manual
+pre-commit `site-wasm-coverage`/`site-manual-forecast-models`/
+`site-build` hooks, plus a manual
 serve-and-open pass over `site/dist/` (see `site/README.md`).
 
 `omni-skill-search "ui design review"` also returns `ui-design-review`,
