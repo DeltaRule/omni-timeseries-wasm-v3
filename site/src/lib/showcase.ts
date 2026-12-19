@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 82), each executed against the currently loaded cleaned series
+// (all 84), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -2699,6 +2699,92 @@ export const SHOWCASE: ShowcaseEntry[] = [
         summary:
           `Johansen (k=2): lambda=[${formatNumber(raw[0] as number)}, ${formatNumber(raw[1] as number)}]; ` +
           `trace(rank 0)=${formatNumber(raw[traceOffset] as number)} vs 95% CV ${formatNumber(raw[cvOffset + 1] as number)}`,
+      };
+    },
+  },
+  {
+    name: "vecm_fit_series",
+    family: "Statistics & decomposition",
+    blurb:
+      "VECM fit on a two-series matrix by the two-step reduced-rank estimator: normalised beta, alpha, the short-run Gamma matrices, deterministic/exogenous coefficients, residual covariance and AIC/BIC/HQIC.",
+    params: [
+      numberInput("kArDiff", "Lagged differences", 1, { min: 0 }),
+      numberInput("cointRank", "Cointegration rank", 1, { min: 0 }),
+      selectInput("deterministic", "Deterministic terms", "co", [
+        "nc",
+        "co",
+        "ci",
+        "lo",
+        "li",
+        "cili",
+        "colo",
+      ]),
+    ],
+    run: (ctx) => {
+      const { endog } = varInputs(ctx);
+      const kArDiff = integerParam(ctx, "kArDiff", 0);
+      const cointRank = integerParam(ctx, "cointRank", 0);
+      const deterministic = textParam(ctx, "deterministic");
+      const raw = ctx.wasm.vecm_fit_series(
+        endog,
+        2,
+        [],
+        0,
+        kArDiff,
+        cointRank,
+        deterministic,
+      );
+      const criteria = Array.from(raw.slice(Math.max(0, raw.length - 3)));
+      return {
+        summary:
+          `VECM (${kArDiff} lagged differences, rank ${cointRank}, ${deterministic}): ` +
+          `AIC=${formatNumber(criteria[0] as number)}, ` +
+          `BIC=${formatNumber(criteria[1] as number)}, ` +
+          `HQIC=${formatNumber(criteria[2] as number)} (${raw.length} entries)`,
+      };
+    },
+  },
+  {
+    name: "vecm_forecast_series",
+    family: "Forecasts",
+    blurb:
+      "Multi-step level forecasts from a VECM by its level VAR recursion (future exogenous path supplied by the caller).",
+    params: [
+      numberInput("kArDiff", "Lagged differences", 1, { min: 0 }),
+      numberInput("cointRank", "Cointegration rank", 1, { min: 0 }),
+      numberInput("steps", "Forecast steps", 3, { min: 1 }),
+    ],
+    run: (ctx) => {
+      const { endog } = varInputs(ctx);
+      const steps = integerParam(ctx, "steps", 3);
+      const raw = ctx.wasm.vecm_forecast_series(
+        endog,
+        2,
+        [],
+        0,
+        integerParam(ctx, "kArDiff", 0),
+        integerParam(ctx, "cointRank", 0),
+        "co",
+        steps,
+        [],
+      );
+      const rows = endog.length / 2;
+      const extended = observationTimestamps(ctx, rows + steps);
+      const label = seriesLabel(ctx);
+      const forecastSeries = (index: number): number[] =>
+        Array.from({ length: steps }, (_, h) => raw[h * 2 + index] as number);
+      return {
+        summary:
+          `${steps}-step VECM level forecast (series 0): ` +
+          Array.from({ length: steps }, (_, h) =>
+            formatNumber(raw[h * 2] as number),
+          ).join(", "),
+        series: [
+          series(`${label} series 0 observed`, Array.from({ length: rows }, (_, i) => endog[i * 2] as number), extended, 0),
+          series(`${label} series 1 observed`, Array.from({ length: rows }, (_, i) => endog[i * 2 + 1] as number), extended, 0, true),
+          series(`VECM ${steps}-step forecast series 0`, forecastSeries(0), extended, rows, true),
+          series(`VECM ${steps}-step forecast series 1`, forecastSeries(1), extended, rows, true),
+        ],
       };
     },
   },

@@ -16,6 +16,7 @@ use crate::stats::*;
 use crate::uc::*;
 use crate::validation::*;
 use crate::var::*;
+use crate::vecm::*;
 
 #[test]
 fn crate_version_matches_package_version() {
@@ -13649,4 +13650,390 @@ fn garch_fit_work_budget_rejects_a_long_series() {
             ..
         }
     ));
+}
+
+#[test]
+fn vecm_fit_and_forecast_match_the_statsmodels_reference() {
+    // statsmodels 0.15 `VECM(y, k_ar_diff=1, coint_rank=1,
+    // deterministic="co").fit()` / `.predict(4)` on a seeded 2-series
+    // cointegrated sample (40 observations), cross-checked against the
+    // independent NumPy transcription used by the fixture generator.
+    const ENDOG: [f64; 80] = [
+        1.6262999288467939,
+        1.1149730301460212,
+        2.2898058691693253,
+        1.5814531460002055,
+        2.286008716069642,
+        1.686552763185431,
+        0.2838289849544798,
+        0.23690893478464853,
+        0.12108992196700669,
+        0.14103474170515143,
+        -0.23286353110238442,
+        -0.005014636563327887,
+        -0.34413380439224983,
+        -0.1821323492383369,
+        -0.8807748699037655,
+        -0.707488117793202,
+        -1.152390197173456,
+        -0.940868869470328,
+        -1.4315586372599038,
+        -1.0805317657999696,
+        -2.6173288599493305,
+        -1.9621609167451735,
+        -1.7487450395429807,
+        -1.335459113325724,
+        -0.8418880314373665,
+        -0.7628943650243276,
+        0.8688053477539719,
+        0.567535920966778,
+        0.9556542375981969,
+        0.5073591050299895,
+        0.2903924413580156,
+        0.2706103234705757,
+        -0.058554097115760095,
+        -0.03228904649248411,
+        -1.875703706298658,
+        -1.2682740442491005,
+        -0.7675358295470083,
+        -0.5250937308543556,
+        -1.9997621535983436,
+        -1.0500055302747415,
+        -2.8885467250533097,
+        -2.0079244611335025,
+        -3.0656375937562275,
+        -2.3686616261825115,
+        -1.732604488541711,
+        -1.2069782082566771,
+        -1.2986822502583801,
+        -0.9768541755498217,
+        -2.567404644356613,
+        -1.6266052208824935,
+        -3.197863406900989,
+        -2.2341489259381446,
+        -2.5723855569984133,
+        -1.8644343035277735,
+        -2.8546130178552382,
+        -1.9967881076924427,
+        -3.4732351796528076,
+        -2.39741469004818,
+        -3.5531627170187052,
+        -2.591636356738717,
+        -3.1044973841141927,
+        -2.1530678001371832,
+        -0.9359596689430001,
+        -0.7370326261125283,
+        -2.2854675276729473,
+        -1.6306315912511276,
+        -2.719471023342013,
+        -1.9550378617460265,
+        -3.6518210134879108,
+        -2.659135961504961,
+        -6.0516613814403275,
+        -4.234856667471782,
+        -6.978758715062851,
+        -4.845000635137225,
+        -8.042042133292677,
+        -5.598240630164851,
+        -7.08254919527186,
+        -4.943504976572633,
+        -6.935720787034214,
+        -4.817921708803862,
+    ];
+    const BETA: [f64; 2] = [1.0, -1.433755570799288];
+    const ALPHA: [f64; 2] = [1.847774436455374, 1.795259548066834];
+    const GAMMA: [f64; 4] = [
+        -0.46730059166456894,
+        0.670223909519936,
+        -0.28057372500578925,
+        0.4214716115863092,
+    ];
+    const DET_COEF: [f64; 2] = [-0.2876293740614965, -0.20885441685249173];
+    const SIGMA: [f64; 4] = [
+        0.9218058425075621,
+        0.6175219064685186,
+        0.6175219064685186,
+        0.4231898495294607,
+    ];
+    const CRITERIA: [f64; 3] = [-4.26323942754379, -3.8753900739243834, -4.12524559235125];
+    const FORECAST: [f64; 8] = [
+        -7.259529531683338,
+        -5.065307465609779,
+        -7.556319113609579,
+        -5.282399521467362,
+        -7.818698780922431,
+        -5.468331838769224,
+        -8.068510188775864,
+        -5.643242356192655,
+    ];
+    let fit = compute_vecm_fit(&ENDOG, 2, &[], 0, 1, 1, "co").unwrap();
+    assert_close_slice(&fit.beta, &BETA, 1e-8, "beta");
+    assert_close_slice(&fit.alpha, &ALPHA, 1e-8, "alpha");
+    assert_close_slice(&fit.gamma, &GAMMA, 1e-8, "gamma");
+    assert_close_slice(&fit.det_coef, &DET_COEF, 1e-8, "det_coef");
+    assert_close_slice(&fit.sigma_u, &SIGMA, 1e-8, "sigma_u");
+    assert_close_slice(&[fit.aic, fit.bic, fit.hqic], &CRITERIA, 1e-8, "criteria");
+    let forecast = compute_vecm_forecast(&ENDOG, 2, &[], 0, 1, 1, "co", 4, &[]).unwrap();
+    assert_close_slice(&forecast, &FORECAST, 1e-8, "forecast");
+}
+
+/// Deterministic 2-series cointegrated sample for the VECM unit tests
+/// (a fixed LCG drives two common trends plus stationary noise, so the
+/// moment matrices are well conditioned and the values reproducible).
+fn vecm_sample() -> Vec<f64> {
+    let n = 60;
+    let mut state = 12_345_u64;
+    let mut noise = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        #[allow(clippy::cast_precision_loss)]
+        let unit = ((state >> 33) as f64) / ((1_u64 << 31) as f64);
+        unit - 1.0
+    };
+    let mut level_a = 0.0_f64;
+    let mut level_b = 0.0_f64;
+    let mut endog = Vec::with_capacity(n * 2);
+    for _ in 0..n {
+        level_a += noise();
+        level_b += noise();
+        endog.push(level_a + 0.1 * noise());
+        endog.push(level_b + 0.5 * level_a + 0.1 * noise());
+    }
+    endog
+}
+
+#[test]
+fn vecm_rank_zero_reduces_to_differenced_var_ols() {
+    let endog = vecm_sample();
+    let n = endog.len() / 2;
+    let fit = compute_vecm_fit(&endog, 2, &[], 0, 1, 0, "co").unwrap();
+    // Rank 0: no cointegration vectors or loadings.
+    assert!(fit.beta.is_empty() && fit.alpha.is_empty() && fit.det_coef_coint.is_empty());
+    // The same model fitted by the VAR export on the differenced series
+    // (intercept plus one lag): its params are [intercept, lag 1] and
+    // its sigma_u is unbiased, while the VECM reports the ML covariance.
+    let mut differences = Vec::with_capacity((n - 1) * 2);
+    for row in 1..n {
+        for series in 0..2 {
+            differences.push(endog[row * 2 + series] - endog[(row - 1) * 2 + series]);
+        }
+    }
+    let reference = compute_var_fit(&differences, 2, &[], 0, 1).unwrap();
+    let t_rows = differences.len() / 2 - 1;
+    let parameters = 1 + 2;
+    let df_resid = t_rows - parameters;
+    #[allow(clippy::cast_precision_loss)]
+    let correction = df_resid as f64 / t_rows as f64;
+    for equation in 0..2 {
+        assert_close(
+            fit.det_coef[equation],
+            reference.params[equation],
+            1e-8,
+            "rank-0 intercept",
+        );
+        for series in 0..2 {
+            assert_close(
+                fit.gamma[equation * 2 + series],
+                reference.params[(1 + series) * 2 + equation],
+                1e-8,
+                "rank-0 gamma",
+            );
+        }
+    }
+    for index in 0..4 {
+        assert_close(
+            fit.sigma_u[index],
+            reference.sigma_u[index] * correction,
+            1e-8,
+            "rank-0 sigma",
+        );
+    }
+    // No lagged differences, rank 0, no deterministic terms: m = 0, so
+    // every criterion is the log-determinant itself.
+    let degenerate = compute_vecm_fit(&endog, 2, &[], 0, 0, 0, "n").unwrap();
+    assert_eq!(degenerate.aic, degenerate.bic);
+    assert_eq!(degenerate.aic, degenerate.hqic);
+}
+
+#[test]
+fn vecm_deterministic_menu_maps_to_statsmodels_spellings() {
+    let none = parse_vecm_deterministic(" n ").unwrap();
+    assert!(none == parse_vecm_deterministic("").unwrap());
+    assert!(none == parse_vecm_deterministic("nc").unwrap());
+    assert_eq!(none.outside_columns() + none.inside_columns(), 0);
+    for (spelling, outside, inside) in [
+        ("co", 1, 0),
+        ("ci", 0, 1),
+        ("lo", 1, 0),
+        ("li", 0, 1),
+        ("coli", 1, 1),
+        ("cili", 0, 2),
+        ("colo", 2, 0),
+        ("cilo", 1, 1),
+    ] {
+        let terms = parse_vecm_deterministic(spelling).unwrap();
+        assert_eq!(terms.outside_columns(), outside, "{spelling}");
+        assert_eq!(terms.inside_columns(), inside, "{spelling}");
+    }
+    assert_eq!(
+        parse_vecm_deterministic("cico"),
+        Err(SeriesError::UnknownDeterministic("cico".to_owned()))
+    );
+    // The inside constant is estimated in `det_coef_coint`; the outside
+    // one in `det_coef`; a rank-1 fit keeps beta's first row at 1.
+    let endog = vecm_sample();
+    let inside = compute_vecm_fit(&endog, 2, &[], 0, 1, 1, "ci").unwrap();
+    assert_eq!(inside.det_coef_coint.len(), 1);
+    assert!(inside.det_coef.is_empty());
+    assert_close(inside.beta[0], 1.0, 1e-12, "inside beta normalisation");
+    let outside = compute_vecm_fit(&endog, 2, &[], 0, 1, 1, "co").unwrap();
+    assert!(outside.det_coef_coint.is_empty());
+    assert_eq!(outside.det_coef.len(), 2);
+    assert_close(outside.beta[0], 1.0, 1e-12, "outside beta normalisation");
+}
+
+#[test]
+fn vecm_rejects_invalid_inputs_with_stable_codes() {
+    let endog = vecm_sample();
+    assert_eq!(
+        compute_vecm_fit(&endog, 0, &[], 0, 1, 0, "co").unwrap_err(),
+        SeriesError::InvalidVarShape {
+            entries: endog.len(),
+            n_series: 0,
+        }
+    );
+    assert_eq!(
+        compute_vecm_fit(&endog[..7], 2, &[], 0, 1, 0, "co").unwrap_err(),
+        SeriesError::InvalidVarShape {
+            entries: 7,
+            n_series: 2,
+        }
+    );
+    let mut non_finite = endog.clone();
+    non_finite[3] = f64::NAN;
+    assert_eq!(
+        compute_vecm_fit(&non_finite, 2, &[], 0, 1, 0, "co").unwrap_err(),
+        SeriesError::NonFiniteValue { index: 3 }
+    );
+    assert_eq!(
+        compute_vecm_fit(&endog, 2, &[1.0], 1, 1, 0, "co").unwrap_err(),
+        SeriesError::InvalidExogShape {
+            entries: 1,
+            observations: 60,
+            n_exog: 1,
+        }
+    );
+    assert_eq!(
+        compute_vecm_fit(&endog, 2, &[], 0, 1, 3, "co").unwrap_err(),
+        SeriesError::InvalidCointRank {
+            rank: 3,
+            n_series: 2,
+        }
+    );
+    assert_eq!(
+        compute_vecm_fit(&endog, 2, &[], 0, 1, 1, "xx").unwrap_err(),
+        SeriesError::UnknownDeterministic("xx".to_owned())
+    );
+    assert!(matches!(
+        compute_vecm_fit(&endog, 2, &[], 0, u32::MAX, 1, "co").unwrap_err(),
+        SeriesError::InsufficientObservations { .. }
+    ));
+    assert!(matches!(
+        compute_vecm_forecast(&endog, 2, &[], 0, 1, 1, "co", 0, &[]).unwrap_err(),
+        SeriesError::InvalidHorizon { horizon: 0 }
+    ));
+    assert!(matches!(
+        compute_vecm_forecast(&endog, 2, &[], 0, 1, 1, "co", 2, &[1.0]).unwrap_err(),
+        SeriesError::InvalidFutureExogShape { .. }
+    ));
+    // Rank k with an inside trend and two lagged differences is valid.
+    let full = compute_vecm_fit(&endog, 2, &[], 0, 2, 2, "cili").unwrap();
+    assert_eq!(full.beta.len(), 4);
+    assert_eq!(full.det_coef_coint.len(), 4);
+    // A constant exogenous column duplicates the "co" constant: the
+    // short-run design is singular (statsmodels would pseudo-invert).
+    let constant_exog = vec![1.0; endog.len() / 2];
+    assert_eq!(
+        compute_vecm_fit(&endog, 2, &constant_exog, 1, 1, 1, "co").unwrap_err(),
+        SeriesError::SingularDesign
+    );
+    // Two estimation rows for three series leave the level moment
+    // matrix singular (statsmodels would return a NaN factor).
+    let short: Vec<f64> = (0..9)
+        .map(|index| {
+            #[allow(clippy::cast_precision_loss)]
+            let value = index as f64;
+            value + 0.5 * ((index % 3) as f64)
+        })
+        .collect();
+    assert_eq!(
+        compute_vecm_fit(&short, 3, &[], 0, 0, 1, "n").unwrap_err(),
+        SeriesError::SingularResidualCovariance
+    );
+}
+
+#[test]
+fn vecm_work_is_budgeted_before_allocating() {
+    // 12 series over 2,000 rows with 12 lagged differences:
+    // (3*12 + d) * T * (q + 1)^2 is far above 40,000,000.
+    let rows = 2_000;
+    let endog: Vec<f64> = (0..rows * 12)
+        .map(|index| {
+            #[allow(clippy::cast_precision_loss)]
+            let value = index as f64;
+            (value % 7.0) + 0.01 * value
+        })
+        .collect();
+    for error in [
+        compute_vecm_fit(&endog, 12, &[], 0, 12, 1, "co").unwrap_err(),
+        compute_vecm_forecast(&endog, 12, &[], 0, 12, 1, "co", 1, &[]).unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            SeriesError::TooMuchWork {
+                operation: "vecm_fit_series" | "vecm_forecast_series",
+                ..
+            }
+        ));
+    }
+    // The forecast point cap is checked before the prediction budget.
+    let sample = vecm_sample();
+    assert!(matches!(
+        compute_vecm_forecast(&sample, 2, &[], 0, 1, 1, "co", u32::MAX, &[]).unwrap_err(),
+        SeriesError::TooManyForecasts { .. }
+    ));
+    // The prediction budget is separate from the fit budget and checked
+    // before the fit: 1,000 lagged differences over 2 series and 100,000
+    // steps is ~4e8 matrix multiply-add terms.
+    let rows = 3002;
+    let wide: Vec<f64> = (0..rows * 2)
+        .map(|index| {
+            #[allow(clippy::cast_precision_loss)]
+            let value = index as f64;
+            (value * 0.37).sin() + 0.001 * value
+        })
+        .collect();
+    assert!(matches!(
+        compute_vecm_forecast(&wide, 2, &[], 0, 1_000, 1, "n", 100_000, &[]).unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "vecm_forecast_series",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn vecm_error_messages_and_codes_are_stable() {
+    let rank = SeriesError::InvalidCointRank {
+        rank: 4,
+        n_series: 3,
+    };
+    assert_eq!(rank.code(), "INVALID_COINT_RANK");
+    assert!(rank.to_string().contains("invalid cointegration rank 4"));
+    let deterministic = SeriesError::UnknownDeterministic("zz".to_owned());
+    assert_eq!(deterministic.code(), "UNKNOWN_DETERMINISTIC");
+    assert!(deterministic
+        .to_string()
+        .contains("unknown deterministic terms"));
 }

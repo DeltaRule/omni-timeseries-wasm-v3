@@ -1452,6 +1452,424 @@ def johansen_cases() -> list[dict]:
     return cases
 
 
+VECM_SEED = 20261220
+
+
+def vecm_model_data() -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic 3-series cointegrated sample plus two exog columns.
+
+    The endogenous matrix is the bundled Johansen sample (two common
+    trends and one stationary cointegrating relation, 80 observations);
+    the exogenous matrix is a seeded standard-normal draw so the exog
+    cases are reproducible too.
+    """
+    y = johansen_model_data()
+    rng = np.random.default_rng(VECM_SEED)
+    exog = rng.normal(0.0, 1.0, (len(y), 2))
+    return y, exog
+
+
+def _vecm_outside(deterministic: str) -> int:
+    """Deterministic columns outside the cointegration relation."""
+    return int("co" in deterministic) + int("lo" in deterministic)
+
+
+def _vecm_endog_matrices(
+    y: np.ndarray,
+    exog: np.ndarray | None,
+    diff_lags: int,
+    deterministic: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """statsmodels ``_endog_matrices``: aligned targets and short-run design."""
+    p = diff_lags + 1
+    k = y.shape[1]
+    delta_y = np.diff(y, axis=0).T
+    delta_y_1_t = delta_y[:, p - 1 :]
+    t_rows = delta_y_1_t.shape[1]
+    y_lag1 = y[p - 1 : -1].T
+    stacks = [y_lag1]
+    if "ci" in deterministic:
+        stacks.append(np.ones(t_rows))
+    if "li" in deterministic:
+        stacks.append((np.arange(t_rows) + p)[None, :])
+    y_lag1 = np.vstack(stacks)
+    delta_x = np.zeros((diff_lags * k, t_rows))
+    for column in range(t_rows if diff_lags > 0 else 0):
+        delta_x[:, column] = delta_y[
+            :, column + p - 2 : None if column - 1 < 0 else column - 1 : -1
+        ].T.reshape(k * (p - 1))
+    stacks = [delta_x]
+    if "co" in deterministic:
+        stacks.append(np.ones(t_rows))
+    if "lo" in deterministic:
+        stacks.append((np.arange(t_rows) + p + 1)[None, :])
+    if exog is not None:
+        stacks.append(exog[-t_rows:].T)
+    delta_x = np.vstack(stacks)
+    return delta_y_1_t, y_lag1, delta_x
+
+
+def _vecm_fit(
+    y: np.ndarray,
+    exog: np.ndarray | None,
+    diff_lags: int,
+    rank: int,
+    deterministic: str,
+) -> dict:
+    """Two-step reduced-rank VECM estimator (statsmodels ``_estimate_vecm_ml``).
+
+    Explicit NumPy transcription: residualise the differenced series and
+    the lagged levels on the short-run regressors, form the moment
+    matrices, solve the generalized eigenproblem through its symmetric
+    Cholesky reduction, normalise ``beta`` so its first ``rank`` rows are
+    the identity, then regress for ``alpha`` and the short-run matrices.
+    """
+    delta_y, y_lag1, delta_x = _vecm_endog_matrices(y, exog, diff_lags, deterministic)
+    k = y.shape[1]
+    t_rows = delta_y.shape[1]
+    design_t = delta_x.T
+    if design_t.shape[1]:
+        xx_inv = np.linalg.inv(design_t.T @ design_t)
+    else:
+        xx_inv = np.zeros((0, 0))
+
+    def residualise(matrix: np.ndarray) -> np.ndarray:
+        if not design_t.shape[1]:
+            return matrix
+        return matrix - matrix @ design_t @ xx_inv @ design_t.T
+
+    r0 = residualise(delta_y)
+    r1 = residualise(y_lag1)
+    s00 = r0 @ r0.T / t_rows
+    s01 = r0 @ r1.T / t_rows
+    s11 = r1 @ r1.T / t_rows
+    l11 = np.linalg.cholesky(s11)
+    l00 = np.linalg.cholesky(s00)
+    x = np.linalg.solve(l11, s01.T)
+    ct = np.linalg.solve(l00, x.T)
+    eigenvalues, eigenvectors = np.linalg.eigh(ct.T @ ct)
+    order = np.argsort(eigenvalues)[::-1]
+    w = eigenvectors[:, order]
+    v = np.linalg.solve(l11.T, w)
+    if rank > 0:
+        beta_tilde = v[:, :rank]
+        beta_tilde = beta_tilde @ np.linalg.inv(beta_tilde[:rank])
+        alpha = s01 @ beta_tilde @ np.linalg.inv(beta_tilde.T @ s11 @ beta_tilde)
+    else:
+        beta_tilde = np.zeros((y_lag1.shape[0], 0))
+        alpha = np.zeros((k, 0))
+    if design_t.shape[1]:
+        gamma = (
+            (delta_y - alpha @ beta_tilde.T @ y_lag1)
+            @ delta_x.T
+            @ np.linalg.inv(delta_x @ delta_x.T)
+        )
+    else:
+        gamma = np.zeros((k, 0))
+    residual = delta_y - alpha @ beta_tilde.T @ y_lag1 - gamma @ delta_x
+    sigma_u = residual @ residual.T / t_rows
+    return {
+        "beta": beta_tilde[:k],
+        "det_coint": beta_tilde[k:],
+        "alpha": alpha,
+        "gamma": gamma[:, : k * diff_lags],
+        "det_coef": gamma[
+            :, k * diff_lags : k * diff_lags + _vecm_outside(deterministic)
+        ],
+        "exog_coefs": gamma[:, k * diff_lags + _vecm_outside(deterministic) :],
+        "sigma_u": sigma_u,
+        "t_rows": t_rows,
+    }
+
+
+def _vecm_free_parameters(
+    k: int,
+    diff_lags: int,
+    rank: int,
+    n_outside: int,
+    n_exog: int,
+    n_inside: int,
+) -> int:
+    """Free VECM parameters: alpha, beta up to r^2 restrictions, Gamma, det."""
+    return (
+        diff_lags * k * k
+        + k * (n_outside + n_exog)
+        + 2 * k * rank
+        - rank * rank
+        + n_inside * rank
+    )
+
+
+def reference_vecm_fit(
+    y: np.ndarray,
+    exog: np.ndarray | None,
+    diff_lags: int,
+    rank: int,
+    deterministic: str,
+) -> list[float]:
+    """Flat ``vecm_fit_series`` layout.
+
+    ``[beta (k*r), det_coef_coint (d*r), alpha (k*r), gamma (k*k*p),
+    det_coef (k*out), exog_coefs (k*e), sigma_u (k*k), aic, bic, hqic]``.
+    The criteria are ``ln|sigma_u| + c * m / T`` with ``c = 2``,
+    ``ln T`` and ``2 ln(ln T)`` over the free-parameter count ``m``.
+    """
+    fitted = _vecm_fit(y, exog, diff_lags, rank, deterministic)
+    k = y.shape[1]
+    t_rows = fitted["t_rows"]
+    n_exog = 0 if exog is None else exog.shape[1]
+    free = _vecm_free_parameters(
+        k,
+        diff_lags,
+        rank,
+        _vecm_outside(deterministic),
+        n_exog,
+        fitted["det_coint"].shape[0],
+    )
+    log_det = np.linalg.slogdet(fitted["sigma_u"])[1]
+    criteria = np.asarray(
+        [
+            log_det + 2.0 * free / t_rows,
+            log_det + np.log(t_rows) * free / t_rows,
+            log_det + 2.0 * np.log(np.log(t_rows)) * free / t_rows,
+        ]
+    )
+    parts = [
+        fitted["beta"],
+        fitted["det_coint"],
+        fitted["alpha"],
+        fitted["gamma"],
+        fitted["det_coef"],
+        fitted["exog_coefs"],
+        fitted["sigma_u"],
+        criteria,
+    ]
+    return [float(v) for v in np.concatenate([p.ravel() for p in parts])]
+
+
+def reference_vecm_forecast(
+    y: np.ndarray,
+    exog: np.ndarray | None,
+    diff_lags: int,
+    rank: int,
+    deterministic: str,
+    steps: int,
+    exog_future: np.ndarray | None,
+) -> list[float]:
+    """Flat ``vecm_forecast_series`` layout (step-major levels).
+
+    The level VAR representation from the fitted VECM, iterated exactly
+    like statsmodels ``VECMResults.predict`` with the deterministic terms
+    continued (inside constants through ``alpha``, trends at
+    ``n_obs + 1 + h`` outside / ``n_obs + h`` inside, future exog rows).
+    """
+    fitted = _vecm_fit(y, exog, diff_lags, rank, deterministic)
+    k = y.shape[1]
+    k_ar = diff_lags + 1
+    beta = fitted["beta"]
+    det_coint = fitted["det_coint"]
+    alpha = fitted["alpha"]
+    gamma = fitted["gamma"]
+    det_coef = fitted["det_coef"]
+    exog_coefs = fitted["exog_coefs"]
+    var = np.zeros((k_ar, k, k))
+    var[0] = alpha @ beta.T + np.identity(k)
+    if diff_lags > 0:
+        var[0] += gamma[:, :k]
+        var[k_ar - 1] = -gamma[:, k * (k_ar - 2) :]
+        for index in range(1, k_ar - 1):
+            var[index] = (
+                gamma[:, k * index : k * (index + 1)]
+                - gamma[:, k * (index - 1) : k * index]
+            )
+    n = len(y)
+    forecasts = np.zeros((steps, k))
+    for step in range(steps):
+        if "co" in deterministic:
+            forecasts[step] += det_coef[:, 0]
+        if "lo" in deterministic:
+            column = 1 if "co" in deterministic else 0
+            forecasts[step] += det_coef[:, column] * (n + 1 + step)
+        if exog is not None and exog_future is not None:
+            forecasts[step] += exog_future[step] @ exog_coefs.T
+        if "ci" in deterministic:
+            forecasts[step] += (alpha @ det_coint[:1].T).ravel()
+        if "li" in deterministic:
+            row = 1 if "ci" in deterministic else 0
+            forecasts[step] += (alpha @ det_coint[row : row + 1].T).ravel() * (n + step)
+    for step in range(steps):
+        value = forecasts[step]
+        for index in range(1, k_ar + 1):
+            prior = y[n - (index - step)] if step < index else forecasts[step - index]
+            value = value + var[index - 1] @ prior
+        forecasts[step] = value
+    return [float(v) for v in forecasts.ravel()]
+
+
+def vecm_cases() -> list[dict]:
+    """VECM fitting/forecasting cases on the bundled 3-series sample.
+
+    The multivariate data is embedded in each case (the fixture's own
+    single-column axis is unrelated), like the VAR, Granger and Johansen
+    cases. Covers the statsmodels deterministic menu, rank edges
+    (0 and k), a second lag order and exogenous columns.
+    """
+    y, exog = vecm_model_data()
+    flat = [float(v) for v in y.ravel()]
+    flat_exog = [float(v) for v in exog.ravel()]
+    steps = 5
+    cases: list[dict] = []
+    for deterministic in ("n", "co", "ci", "lo", "li", "coli", "cili", "colo", "cilo"):
+        cases.append(
+            {
+                "id": f"vecm_fit_det_{deterministic}",
+                "operation": "vecm_fit",
+                "endog_values": flat,
+                "n_series": 3,
+                "k_ar_diff": 1,
+                "coint_rank": 1,
+                "deterministic": deterministic,
+                "expected": reference_vecm_fit(y, None, 1, 1, deterministic),
+            }
+        )
+    for rank in (0, 3):
+        cases.append(
+            {
+                "id": f"vecm_fit_rank_{rank}",
+                "operation": "vecm_fit",
+                "endog_values": flat,
+                "n_series": 3,
+                "k_ar_diff": 1,
+                "coint_rank": rank,
+                "deterministic": "co",
+                "expected": reference_vecm_fit(y, None, 1, rank, "co"),
+            }
+        )
+    cases.append(
+        {
+            "id": "vecm_fit_rank_0_ci",
+            "operation": "vecm_fit",
+            "endog_values": flat,
+            "n_series": 3,
+            "k_ar_diff": 1,
+            "coint_rank": 0,
+            "deterministic": "ci",
+            "expected": reference_vecm_fit(y, None, 1, 0, "ci"),
+        }
+    )
+    cases.append(
+        {
+            "id": "vecm_fit_k_ar_diff_2",
+            "operation": "vecm_fit",
+            "endog_values": flat,
+            "n_series": 3,
+            "k_ar_diff": 2,
+            "coint_rank": 1,
+            "deterministic": "ci",
+            "expected": reference_vecm_fit(y, None, 2, 1, "ci"),
+        }
+    )
+    cases.append(
+        {
+            "id": "vecm_fit_exog",
+            "operation": "vecm_fit",
+            "endog_values": flat,
+            "n_series": 3,
+            "exog_values": flat_exog,
+            "n_exog": 2,
+            "k_ar_diff": 1,
+            "coint_rank": 1,
+            "deterministic": "co",
+            "expected": reference_vecm_fit(y, exog, 1, 1, "co"),
+        }
+    )
+    for deterministic in ("co", "ci"):
+        cases.append(
+            {
+                "id": f"vecm_forecast_det_{deterministic}",
+                "operation": "vecm_forecast",
+                "endog_values": flat,
+                "n_series": 3,
+                "k_ar_diff": 1,
+                "coint_rank": 1,
+                "deterministic": deterministic,
+                "steps": steps,
+                "expected": reference_vecm_forecast(
+                    y, None, 1, 1, deterministic, steps, None
+                ),
+            }
+        )
+    cases.append(
+        {
+            "id": "vecm_forecast_k_ar_diff_2",
+            "operation": "vecm_forecast",
+            "endog_values": flat,
+            "n_series": 3,
+            "k_ar_diff": 2,
+            "coint_rank": 1,
+            "deterministic": "ci",
+            "steps": steps,
+            "expected": reference_vecm_forecast(y, None, 2, 1, "ci", steps, None),
+        }
+    )
+    future_exog = exog[-steps:]
+    cases.append(
+        {
+            "id": "vecm_forecast_exog",
+            "operation": "vecm_forecast",
+            "endog_values": flat,
+            "n_series": 3,
+            "exog_values": flat_exog,
+            "n_exog": 2,
+            "k_ar_diff": 1,
+            "coint_rank": 1,
+            "deterministic": "co",
+            "steps": steps,
+            "exog_future": [float(v) for v in future_exog.ravel()],
+            "expected": reference_vecm_forecast(
+                y, exog, 1, 1, "co", steps, future_exog
+            ),
+        }
+    )
+    cases.append(
+        {
+            "id": "vecm_invalid_rank_error",
+            "operation": "vecm_fit",
+            "endog_values": flat,
+            "n_series": 3,
+            "k_ar_diff": 1,
+            "coint_rank": 4,
+            "deterministic": "co",
+            "expect_error": "invalid cointegration rank",
+        }
+    )
+    cases.append(
+        {
+            "id": "vecm_invalid_deterministic_error",
+            "operation": "vecm_fit",
+            "endog_values": flat,
+            "n_series": 3,
+            "k_ar_diff": 1,
+            "coint_rank": 1,
+            "deterministic": "xx",
+            "expect_error": "unknown deterministic terms",
+        }
+    )
+    cases.append(
+        {
+            "id": "vecm_insufficient_observations_error",
+            "operation": "vecm_fit",
+            "endog_values": flat,
+            "n_series": 3,
+            "k_ar_diff": 79,
+            "coint_rank": 1,
+            "deterministic": "co",
+            "expect_error": "insufficient observations",
+        }
+    )
+    return cases
+
+
 def reference_lag_features(values: np.ndarray, max_lag: int) -> list[float]:
     """Past-only lag matrix, flattened row-major.
 
@@ -6501,7 +6919,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
         )
         + multi_feature_cases(values)
         + var_cases()
-        + johansen_cases(),
+        + johansen_cases()
+        + vecm_cases(),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

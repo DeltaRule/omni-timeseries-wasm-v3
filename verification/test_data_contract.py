@@ -258,6 +258,7 @@ def test_implementation_enforces_the_contract():
         "MAX_SEASONAL_FILTER_VISITS",
         "MAX_QR_WORK",
         "MAX_JOHANSEN_VISITS",
+        "MAX_VECM_VISITS",
         "MAX_MUTUAL_INFO_PAIR_VISITS",
         "MAX_FORECAST_FIT_SAMPLE_VISITS",
         "fn checked_work(",
@@ -464,6 +465,12 @@ def test_rust_tests_cover_the_named_edge_cases():
         "johansen_rejects_invalid_inputs_with_stable_codes",
         "johansen_work_is_budgeted_before_allocating",
         "johansen_error_messages_and_codes_are_stable",
+        "vecm_fit_and_forecast_match_the_statsmodels_reference",
+        "vecm_rank_zero_reduces_to_differenced_var_ols",
+        "vecm_deterministic_menu_maps_to_statsmodels_spellings",
+        "vecm_rejects_invalid_inputs_with_stable_codes",
+        "vecm_work_is_budgeted_before_allocating",
+        "vecm_error_messages_and_codes_are_stable",
         "arch_and_garch_reject_degenerate_inputs",
         "scale_timing_report",
     ]:
@@ -540,6 +547,8 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "dominant_windowed_fft_series",
         "lomb_scargle_series",
         "johansen_cointegration_series",
+        "vecm_fit_series",
+        "vecm_forecast_series",
         "arch_lm_test_series",
         "garch_volatility_series",
         "duplicate timestamp",
@@ -635,6 +644,7 @@ def test_contract_defines_work_budgets_and_complexity_limits():
         "MAX_STL_VISITS",
         "MAX_QR_WORK",
         "MAX_JOHANSEN_VISITS",
+        "MAX_VECM_VISITS",
         "MAX_MUTUAL_INFO_PAIR_VISITS",
         "MAX_FORECAST_FIT_SAMPLE_VISITS",
         "MAX_ETS_FIT_VISITS",
@@ -849,3 +859,25 @@ def test_contract_defines_volatility_rules():
         "rescale=False",
     ]:
         assert phrase in text, f"contract missing §10.17 phrase: {phrase!r}"
+
+
+def test_contract_defines_vecm_rules():
+    text = contract()
+    for phrase in [
+        "Vector error correction: VECM fitting and forecasting",
+        "vecm_fit_series",
+        "vecm_forecast_series",
+        "VECM",
+        "coint_rank",
+        "det_coef_coint",
+        "exog_coefs",
+        "sigma_u",
+        "aic, bic, hqic",
+        "UNKNOWN_DETERMINISTIC",
+        "INVALID_COINT_RANK",
+        "MAX_VECM_VISITS",
+        '`"co"`',
+        '`"ci"`',
+        "INVALID_FUTURE_EXOG_SHAPE",
+    ]:
+        assert phrase in text, f"contract missing §10.19 phrase: {phrase!r}"

@@ -430,6 +430,13 @@ pub(crate) enum SeriesError {
     /// critical-value tables cover (`johansen_cointegration_series`;
     /// statsmodels warns and returns NaNs above 12).
     UnsupportedSeriesCount { n_series: u32, limit: u32 },
+    /// The VECM deterministic-term string was not one of the documented
+    /// statsmodels `VECM` spellings (`vecm_fit_series` /
+    /// `vecm_forecast_series`; contract §10.19).
+    UnknownDeterministic(String),
+    /// The VECM cointegration rank was outside `0..=n_series`
+    /// (`vecm_fit_series` / `vecm_forecast_series`; contract §10.19).
+    InvalidCointRank { rank: u32, n_series: u32 },
     /// Unobserved-components model name was not recognised
     /// (`unobserved_components_forecast_series`).
     UnknownUcModel(String),
@@ -1133,6 +1140,17 @@ impl fmt::Display for SeriesError {
                 "unsupported series count {n_series}: the Johansen critical \
                  values are tabulated for at most {limit} series"
             ),
+            Self::UnknownDeterministic(value) => write!(
+                f,
+                "unknown deterministic terms {value:?}: expected \"\" (or \"n\"/\"nc\") \
+                 for none, \"co\", \"ci\", \"lo\", \"li\", \"coli\", \"cili\", \"colo\" \
+                 or \"cilo\""
+            ),
+            Self::InvalidCointRank { rank, n_series } => write!(
+                f,
+                "invalid cointegration rank {rank}: must be at most the series \
+                 count {n_series}"
+            ),
             Self::UnknownUcModel(model) => write!(
                 f,
                 "unknown unobserved-components model {model:?}: expected \
@@ -1299,6 +1317,8 @@ impl SeriesError {
             Self::InvalidPeriods { .. } => "INVALID_PERIODS",
             Self::InvalidDetOrder { .. } => "INVALID_DET_ORDER",
             Self::UnsupportedSeriesCount { .. } => "UNSUPPORTED_SERIES_COUNT",
+            Self::UnknownDeterministic(_) => "UNKNOWN_DETERMINISTIC",
+            Self::InvalidCointRank { .. } => "INVALID_COINT_RANK",
             Self::UnknownUcModel(_) => "UNKNOWN_UC_MODEL",
             Self::InvalidUcArOrder { .. } => "INVALID_UC_AR_ORDER",
             Self::NonPositiveVariance { .. } => "NON_POSITIVE_VARIANCE",

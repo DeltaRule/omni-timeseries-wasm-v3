@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 82 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 84 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -57,6 +57,7 @@ use crate::validation::{compute_mean, parse_summary_mode, SummaryMode};
 use crate::var::{
     compute_var_fit, compute_var_forecast, compute_var_irf_fevd, compute_var_select_order,
 };
+use crate::vecm::{compute_vecm_fit, compute_vecm_forecast};
 /// Return the crate version (`CARGO_PKG_VERSION`).
 ///
 /// Exported alongside the time-series functions to prove the
@@ -3535,4 +3536,165 @@ pub fn johansen_cointegration_series(
     det_order: i32,
 ) -> Result<Vec<f64>, JsValue> {
     compute_johansen_cointegration(endog, n_series, k_ar_diff, det_order).map_err(to_js_value)
+}
+
+/// Fit a VECM over a flat multi-column matrix by the two-step
+/// reduced-rank maximum-likelihood estimator (contract §10.19;
+/// statsmodels `VECM(endog, exog, k_ar_diff=...,
+/// coint_rank=..., deterministic=...).fit()`).
+///
+/// JS inputs: `endog: Float64Array | number[]`, the flat row-major
+/// `rows x n_series` observation matrix (the §10.15 matrix convention:
+/// observation order, no timestamp axis); `n_series: number` (`>= 1`);
+/// `exog: Float64Array | number[]`, an optional flat row-major
+/// `rows x n_exog` matrix (`n_exog = 0` means no exogenous columns and
+/// `exog` must be empty); `k_ar_diff: number` (`>= 0`), the number of
+/// lagged differences (`k_ar = k_ar_diff + 1` lags in levels);
+/// `coint_rank: number` (`0..=n_series`), the rank of the
+/// cointegration matrix `Pi = alpha beta'`; and `deterministic:
+/// string`, the statsmodels `VECM` deterministic-term spelling
+/// (trimmed, case-sensitive): `""`/`"n"`/`"nc"` none, `"co"` constant
+/// outside the cointegration relation, `"ci"` constant inside it,
+/// `"lo"` linear trend outside, `"li"` linear trend inside, and the
+/// combinations `"coli"`, `"cili"`, `"colo"`, `"cilo"`.
+///
+/// Returns a flat array, in order:
+/// 1. `beta`: `n_series * coint_rank`, row-major `n_series x r`,
+///    normalised so its first `r` rows are the identity (statsmodels
+///    `beta`);
+/// 2. `det_coef_coint`: `d * coint_rank`, row-major `d x r`, the
+///    deterministic coefficients inside the relation (`d` is 1 for a
+///    `"ci"` constant and/or 1 for an `"li"` trend; statsmodels
+///    `det_coef_coint`);
+/// 3. `alpha`: `n_series * coint_rank`, row-major (statsmodels
+///    `alpha`);
+/// 4. `gamma`: `n_series * n_series * k_ar_diff`, row-major
+///    `n_series x (n_series * k_ar_diff)`, lag-major columns within each
+///    equation (statsmodels `gamma`);
+/// 5. `det_coef`: `n_series * d_out`, row-major, the coefficients on the
+///    deterministic terms outside the relation (`d_out` is 1 for a
+///    `"co"` constant and/or 1 for a `"lo"` trend, constant first;
+///    statsmodels `det_coef`);
+/// 6. `exog_coefs`: `n_series * n_exog`, row-major (statsmodels
+///    `exog_coefs`);
+/// 7. `sigma_u`: `n_series * n_series`, row-major maximum-likelihood
+///    residual covariance (divisor `T`; statsmodels `sigma_u`);
+/// 8. `aic, bic, hqic`: the information criteria
+///    `ln|sigma_u| + c * m / T` with `c = 2`, `ln T` and
+///    `2 ln(ln T)`, and the VECM free-parameter count
+///    `m = k_ar_diff*K^2 + K*(d_out + n_exog) + 2*K*r - r^2 + d*r`.
+///
+/// Validation order: matrix shape (`n_series >= 1`, non-empty,
+/// `endog.len()` divisible by `n_series`), finite `endog` entries,
+/// `exog` shape/finiteness, the deterministic string, `coint_rank <=
+/// n_series` (`INVALID_COINT_RANK`), observation sufficiency
+/// (`T = rows - k_ar > k_ar_diff * n_series + d_out + n_exog`), then the
+/// work budget, the design cap and the output cap. The deterministic
+/// work is budgeted at 40,000,000 units (`TooMuchWork`), the aggregate
+/// QR work also at 40,000,000 (`MAX_QR_WORK`), the augmented design at
+/// 1,000,000 entries (`DesignTooLarge`) and the flat output at
+/// 1,000,000 entries (`TooManyEntries`), all checked before the heavy
+/// computation.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid matrix shape (`INVALID_VAR_SHAPE`), an empty matrix, a
+/// non-finite input (`NON_FINITE_VALUE`), an invalid `exog` shape
+/// (`INVALID_EXOG_SHAPE`), an unknown deterministic string
+/// (`UNKNOWN_DETERMINISTIC`), a rank above `n_series`
+/// (`INVALID_COINT_RANK`), insufficient observations
+/// (`INSUFFICIENT_OBSERVATIONS`), a singular auxiliary design
+/// (`SINGULAR_DESIGN`), a singular moment matrix or residual
+/// covariance (`SINGULAR_RESIDUAL_COVARIANCE`), an exceeded
+/// work/design/output cap, or a non-finite result. It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the export mirrors the ticket's flat VECM signature (matrix, exog matrix, lag order, rank, deterministic terms)"
+)]
+#[wasm_bindgen]
+pub fn vecm_fit_series(
+    endog: &[f64],
+    n_series: u32,
+    exog: &[f64],
+    n_exog: u32,
+    k_ar_diff: u32,
+    coint_rank: u32,
+    deterministic: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let fit = compute_vecm_fit(
+        endog,
+        n_series,
+        exog,
+        n_exog,
+        k_ar_diff,
+        coint_rank,
+        deterministic,
+    )
+    .map_err(to_js_value)?;
+    Ok(fit.into_flat())
+}
+
+/// Multi-step level forecasts of a VECM (contract §10.19;
+/// statsmodels `VECM(...).fit().predict(steps, exog_fc=...)`).
+///
+/// JS inputs: as [`vecm_fit_series`] plus `steps: number` (`>= 1`) and
+/// `exog_future: Float64Array | number[]`, the flat row-major
+/// `steps x n_exog` future exogenous matrix (required when `n_exog > 0`
+/// and empty otherwise).
+///
+/// Returns `steps * n_series` forecasts, step-major (step `h` then
+/// series `0..n_series`) for steps `1..=steps` after the last observed
+/// row. The fitted VECM is converted to its level VAR(`k_ar`)
+/// representation and iterated from the last `k_ar` observed rows:
+/// `y_{T+h} = sum_i A_i y_{T+h-i} + deterministic_h`, with the
+/// deterministic terms continued exactly as statsmodels does - the
+/// outside constant, the inside constant through `alpha`, the continued
+/// linear trend for `"lo"`/`"li"` (`n_obs + 1 + h` / `n_obs + h` with
+/// `h` zero-based) and the caller's future exogenous path - never
+/// extrapolated silently.
+///
+/// Validation order: as [`vecm_fit_series`], then `steps >= 1`,
+/// observation sufficiency, `steps * n_series <= 1,000,000` forecast
+/// points (`TooManyForecasts`), future-exog shape/finiteness, the
+/// prediction work at 40,000,000 units (`TooMuchWork`), and the fit's
+/// own work/design budget.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid matrix shape or non-finite input, an unknown deterministic
+/// string, an invalid rank, `steps = 0` (`INVALID_HORIZON`),
+/// insufficient observations, an invalid future-exog shape
+/// (`INVALID_FUTURE_EXOG_SHAPE`), a singular design or moment matrix, an
+/// exceeded work/design/forecast cap, or a non-finite forecast. It
+/// never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the export mirrors the ticket's flat VECM forecast signature (the fit arguments plus the horizon and future exog path)"
+)]
+#[wasm_bindgen]
+pub fn vecm_forecast_series(
+    endog: &[f64],
+    n_series: u32,
+    exog: &[f64],
+    n_exog: u32,
+    k_ar_diff: u32,
+    coint_rank: u32,
+    deterministic: &str,
+    steps: u32,
+    exog_future: &[f64],
+) -> Result<Vec<f64>, JsValue> {
+    compute_vecm_forecast(
+        endog,
+        n_series,
+        exog,
+        n_exog,
+        k_ar_diff,
+        coint_rank,
+        deterministic,
+        steps,
+        exog_future,
+    )
+    .map_err(to_js_value)
 }

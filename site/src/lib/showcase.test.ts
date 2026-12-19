@@ -19,7 +19,7 @@ import {
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
-// The full export surface of src/ffi.rs (82 functions). The pre-commit
+// The full export surface of src/ffi.rs (84 functions). The pre-commit
 // site-wasm-coverage hook re-derives this set from the Rust source; this
 // list pins it from the site side.
 const EXPECTED_EXPORTS = [
@@ -105,6 +105,8 @@ const EXPECTED_EXPORTS = [
   "dominant_windowed_fft_series",
   "lomb_scargle_series",
   "johansen_cointegration_series",
+  "vecm_fit_series",
+  "vecm_forecast_series",
 ];
 
 function permissiveStub(n: number): TimeSeriesWasm {
@@ -174,6 +176,35 @@ function permissiveStub(n: number): TimeSeriesWasm {
       _p: unknown,
       _det: unknown,
     ) => fill(nSeries * nSeries + 9 * nSeries),
+    vecm_fit_series: (
+      _e: unknown,
+      nSeries: number,
+      _x: unknown,
+      _nx: unknown,
+      kArDiff: number,
+      cointRank: number,
+      deterministic: string,
+    ) => {
+      const outside = Number(deterministic.includes("co")) + Number(deterministic.includes("lo"));
+      const inside = Number(deterministic.includes("ci")) + Number(deterministic.includes("li"));
+      const q = nSeries * kArDiff + outside;
+      return fill(
+        nSeries * q +
+          (2 * nSeries + inside) * cointRank +
+          nSeries * nSeries +
+          3,
+      );
+    },
+    vecm_forecast_series: (
+      _e: unknown,
+      nSeries: number,
+      _x: unknown,
+      _nx: unknown,
+      _p: unknown,
+      _r: unknown,
+      _det: unknown,
+      steps: number,
+    ) => fill(nSeries * steps),
     seasonal_decompose_series: (_t: unknown, _v: unknown, period: number) => {
       const filter = period % 2 === 0 ? period + 1 : period;
       const count = Math.max(0, n - filter + 1);
@@ -388,14 +419,14 @@ describe("showcase registry", () => {
     expect(SHOWCASE.map((entry) => entry.name).sort()).toEqual(
       [...EXPECTED_EXPORTS].sort(),
     );
-    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(82);
+    expect(new Set(SHOWCASE.map((entry) => entry.name)).size).toBe(84);
   });
 
   it("runs every entry successfully against a permissive stub", () => {
     const clean = sampleClean();
     const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
     const results = runShowcase(ctx);
-    expect(results).toHaveLength(82);
+    expect(results).toHaveLength(84);
     for (const result of results) {
       expect(result.status, result.name).toBe("ok");
       expect(result.summary.length, result.name).toBeGreaterThan(0);
@@ -1355,7 +1386,7 @@ describe("showcase inputs and timing", () => {
     runShowcase(ctx, {}, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([1, 1]);
     // Only differenced_series' input changed: it re-runs, the rest reuse
-    // their previous results instead of executing all 82 again.
+    // their previous results instead of executing all 84 again.
     runShowcase(ctx, { differenced_series: { lag: 2 } }, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([2, 1]);
   });

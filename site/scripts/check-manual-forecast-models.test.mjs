@@ -391,8 +391,9 @@ test("the real repository is fully covered", () => {
       "seasonal_naive_forecast_options_series",
       "simple_exponential_smoothing_forecast_options_series",
       "var_forecast_series",
+      "vecm_forecast_series",
     ],
   );
-  assert.equal(allowlistedCount, 7);
+  assert.equal(allowlistedCount, 8);
   assert.ok(forecastExportCount > allowlistedCount);
 });

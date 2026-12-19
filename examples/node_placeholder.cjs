@@ -53,6 +53,8 @@ const {
   dominant_windowed_fft_series,
   lomb_scargle_series,
   johansen_cointegration_series,
+  vecm_fit_series,
+  vecm_forecast_series,
   largest_gap_ms,
   partial_autocorrelation_series,
   placeholder_count_in_window,
@@ -535,6 +537,17 @@ console.log(`johansen_cointegration_series(2 series, k_ar_diff=1, det_order=0) =
 assert.equal(johansen.length, 22);
 assert.ok(johansen[0] >= johansen[1], "johansen eigenvalues are descending");
 assert.ok(johansen[2 + 4] >= 0, "johansen trace statistic is non-negative");
+
+// VECM fit and level forecast on the same cointegrated levels (one
+// lagged difference, rank 1, constant outside the relation). The fit
+// returns beta, det. coefficients, alpha, Gamma, sigma_u and criteria;
+// the forecast iterates the implied level VAR.
+const vecm = vecm_fit_series(johansenEndog, 2, [], 0, 1, 1, "co");
+console.log(`vecm_fit_series(2 series, k_ar_diff=1, coint_rank=1, "co") = ${vecm}`);
+assert.ok(vecm.length > 0, "vecm fit returned parameters");
+const vecmForecast = vecm_forecast_series(johansenEndog, 2, [], 0, 1, 1, "co", 3, []);
+console.log(`vecm_forecast_series(..., steps=3) = ${vecmForecast}`);
+assert.equal(vecmForecast.length, 6, "vecm forecast is step-major (3 steps x 2 series)");
 
 // Selection over the lag matrix against the current values (the
 // leak-free pairing): lag-2 (column 1) wins, ranking encoded as

@@ -79,7 +79,7 @@ from statsmodels.tsa.stattools import adfuller, grangercausalitytests
 from statsmodels.tsa.stattools import kpss as sm_kpss
 from statsmodels.tsa.stattools import pacf as sm_pacf
 from statsmodels.tsa.tsatools import freq_to_period
-from statsmodels.tsa.vector_ar.vecm import coint_johansen
+from statsmodels.tsa.vector_ar.vecm import VECM, coint_johansen
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = ROOT / "verification" / "fixtures"
@@ -1649,6 +1649,83 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             context,
             STATSMODELS_TOLERANCE,
         )
+    elif operation in ("vecm_fit", "vecm_forecast"):
+        # Multi-column VECM cases embed their own flat row-major matrix;
+        # statsmodels VECM is the independent reference for alpha, beta
+        # (normalised), the short-run Gamma matrices, sigma_u, the
+        # criteria derived from its log-likelihood, and the level
+        # forecasts of the VECM recursion.
+        vecm_endog = np.asarray(case["endog_values"], dtype=float).reshape(
+            -1, case["n_series"]
+        )
+        vecm_n_exog = case.get("n_exog", 0)
+        vecm_exog = (
+            np.asarray(case["exog_values"], dtype=float).reshape(-1, vecm_n_exog)
+            if vecm_n_exog
+            else None
+        )
+        vecm_result = VECM(
+            vecm_endog,
+            exog=vecm_exog,
+            k_ar_diff=case["k_ar_diff"],
+            coint_rank=case["coint_rank"],
+            deterministic=case["deterministic"],
+        ).fit()
+        expected = np.asarray(case["expected"], dtype=float)
+        if operation == "vecm_forecast":
+            vecm_future = (
+                np.asarray(case["exog_future"], dtype=float).reshape(-1, vecm_n_exog)
+                if vecm_n_exog
+                else None
+            )
+            forecasts = vecm_result.predict(case["steps"], exog_fc=vecm_future)
+            assert_close_list_tol(
+                forecasts.ravel(), expected, context, STATSMODELS_TOLERANCE
+            )
+        else:
+            vecm_k = vecm_endog.shape[1]
+            vecm_t = vecm_result.nobs
+            vecm_rank = case["coint_rank"]
+            vecm_inside = vecm_result.det_coef_coint.shape[0]
+            # statsmodels' det_coef stacks the deterministic terms and the
+            # exogenous coefficients; this contract splits them (the exog
+            # block is returned separately as exog_coefs).
+            vecm_outside = vecm_result.det_coef.shape[1] - vecm_n_exog
+            # The VECM results expose no information criteria; derive
+            # them from the statsmodels likelihood exactly as the
+            # contract defines them: ln|sigma_u| = -2/T (llf + K T/2
+            # ln(2 pi) + K T/2), then ln|sigma_u| + c*m/T with the
+            # reduced-rank free-parameter count m.
+            vecm_llf = float(np.real(vecm_result.llf))
+            vecm_log_det = -(2.0 / vecm_t) * (
+                vecm_llf + vecm_k * vecm_t / 2 * np.log(2 * np.pi) + vecm_k * vecm_t / 2
+            )
+            vecm_free = (
+                case["k_ar_diff"] * vecm_k * vecm_k
+                + vecm_k * (vecm_outside + vecm_n_exog)
+                + 2 * vecm_k * vecm_rank
+                - vecm_rank * vecm_rank
+                + vecm_inside * vecm_rank
+            )
+            vecm_criteria = [
+                vecm_log_det + 2.0 * vecm_free / vecm_t,
+                vecm_log_det + np.log(vecm_t) * vecm_free / vecm_t,
+                vecm_log_det + 2.0 * np.log(np.log(vecm_t)) * vecm_free / vecm_t,
+            ]
+            vecm_flat = np.concatenate(
+                [
+                    vecm_result.beta.ravel(),
+                    vecm_result.det_coef_coint.ravel(),
+                    vecm_result.alpha.ravel(),
+                    vecm_result.gamma.ravel(),
+                    vecm_result.det_coef[:, :vecm_outside].ravel(),
+                    vecm_result.exog_coefs.ravel(),
+                    vecm_result.sigma_u.ravel(),
+                    vecm_criteria,
+                ]
+            )
+            assert vecm_flat.size == expected.size, context
+            assert_close_list_tol(vecm_flat, expected, context, STATSMODELS_TOLERANCE)
     elif operation.startswith("var_"):
         # Multi-column VAR cases embed their own flat row-major matrix;
         # statsmodels VAR is the independent reference for the fitted
@@ -3542,6 +3619,36 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
         assert case["det_order"] not in (-1, 0, 1), (
             f"{context}: det_order is within domain"
         )
+    elif case["operation"] == "vecm_fit":
+        # One of: rank outside 0..=k, an undocumented deterministic
+        # spelling, or no estimation row beyond the short-run
+        # regressors.
+        vecm_rows = len(case["endog_values"]) // case["n_series"]
+        vecm_k_ar = case["k_ar_diff"] + 1
+        vecm_regressors = (
+            case["k_ar_diff"] * case["n_series"]
+            + int("co" in case["deterministic"])
+            + int("lo" in case["deterministic"])
+            + case.get("n_exog", 0)
+        )
+        assert (
+            case["coint_rank"] > case["n_series"]
+            or case["deterministic"]
+            not in (
+                "",
+                "n",
+                "nc",
+                "co",
+                "ci",
+                "lo",
+                "li",
+                "coli",
+                "cili",
+                "colo",
+                "cilo",
+            )
+            or vecm_rows - vecm_k_ar <= vecm_regressors
+        ), f"{context}: VECM inputs are within domain"
     elif case["operation"] == "differenced":
         assert case["lag"] >= len(timestamps), f"{context}: lag is within domain"
     elif case["operation"] == "forecast_seasonal_naive":
