@@ -14024,6 +14024,52 @@ fn vecm_work_is_budgeted_before_allocating() {
 }
 
 #[test]
+fn vecm_checks_work_budget_before_output_cap() {
+    // Documented order (§10.19): work budget -> design cap -> output cap.
+    // Two rows of 1,000 series at rank 0 have a flat output of
+    // K^2 + 3 = 1,000,003 entries (over MAX_MULTISERIES_ENTRIES), but the
+    // eigen sweep alone is 128 * K^3 work, far over MAX_VECM_VISITS: the
+    // work error must win (checking the output cap first returned
+    // TOO_MANY_ENTRIES).
+    let endog = vec![0.0_f64; 2_000];
+    assert!(matches!(
+        compute_vecm_fit(&endog, 1_000, &[], 0, 0, 0, "n").unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "vecm_fit_series",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn vecm_output_cap_is_exact_at_its_boundary() {
+    // K*q + (2K + d)*r + K^2 + 3 = 999,996 + 1 + 3 entries at exactly the
+    // cap for one series with 999,996 short-run columns (rank 0). After the
+    // work check the cap is subsumed by the budget for every reachable
+    // shape, so its boundary is pinned directly.
+    let entries = fit_output_entries(1, 999_996, 0, 0).unwrap();
+    assert_eq!(entries, MAX_MULTISERIES_ENTRIES);
+    assert_eq!(check_output_cap(entries), Ok(()));
+    assert_eq!(
+        check_output_cap(entries + 1).unwrap_err(),
+        SeriesError::TooManyEntries {
+            count: 1_000_001,
+            limit: MAX_MULTISERIES_ENTRIES,
+        }
+    );
+    // The formula is the actual flat length of a fitted model: K=2,
+    // q=3 (one lagged difference plus an outside constant), d=0, r=1
+    // gives 6 + 4 + 4 + 3 = 17.
+    let sample = vecm_sample();
+    let flat_len = compute_vecm_fit(&sample, 2, &[], 0, 1, 1, "co")
+        .unwrap()
+        .into_flat()
+        .len();
+    assert_eq!(fit_output_entries(2, 3, 0, 1).unwrap(), flat_len);
+    assert_eq!(flat_len, 17);
+}
+
+#[test]
 fn vecm_error_messages_and_codes_are_stable() {
     let rank = SeriesError::InvalidCointRank {
         rank: 4,

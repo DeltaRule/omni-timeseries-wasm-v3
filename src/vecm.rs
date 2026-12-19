@@ -384,43 +384,28 @@ fn invert_matrix(matrix: &[f64], size: usize) -> Result<Vec<f64>, SeriesError> {
     Ok(inverse)
 }
 
-/// Fit the VECM after validation, budgeting and layout.
+/// Check the VECM's deterministic work budget and augmented-design cap
+/// from shape counts, before any matrix is allocated.
 ///
-/// The estimator follows statsmodels `VECM._estimate_vecm_ml`:
-/// residualise `delta_y` and `y_lag1` on `delta_x`, form
-/// `S00/S01/S11`, solve the generalized eigenproblem for the
-/// cointegration vectors, normalise `beta` so its first `r` rows are the
-/// identity, and regress `delta_y` on `[beta' y_lag1, delta_x]` for
-/// `alpha` and the short-run coefficients. `sigma_u` is the
-/// maximum-likelihood residual covariance.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one cohesive VECM pipeline: residualisation, moment matrices, eigenproblem, normalisation, alpha/gamma/sigma OLS and criteria; splitting it would thread the same buffers through helpers for no reuse"
-)]
-#[allow(
-    clippy::similar_names,
-    reason = "the moment matrices are the standard S00/S01/S10/S11 from Lütkepohl, kept verbatim so the statsmodels parity is checkable"
-)]
-fn fit_prepared(
-    endog: &[f64],
-    exog: &[f64],
+/// This is the documented order of contract §10.19: the total
+/// `MAX_VECM_VISITS` budget first, then the aggregate QR term against
+/// `MAX_QR_WORK`, then the shared design against `MAX_DESIGN_ENTRIES`.
+/// `vecm_fit_series` checks its flat-output cap after these.
+fn check_fit_work(
     shape: VecmShape,
     deterministic: VecmDeterministic,
     layout: VecmLayout,
-    coint_rank: usize,
+    rank: usize,
     operation: &'static str,
-) -> Result<VecmFit, SeriesError> {
+) -> Result<(), SeriesError> {
     let n_series = shape.n_series;
-    let n_exog = shape.n_exog;
     let n_rows = layout.n_rows;
-    let n_lags = layout.n_lags;
     let k_ar_diff = layout.k_ar_diff;
     let n_short_run = layout.n_short_run;
     let n_inside = deterministic.inside_columns();
-    let n_outside = deterministic.outside_columns();
-    let rank = coint_rank;
-    let lag_columns = n_series * k_ar_diff;
-    let coint_columns = n_series + n_inside;
+    let coint_columns = n_series
+        .checked_add(n_inside)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
 
     // Deterministic work: the data/lag layout, the (2*K + d + K)
     // augmented QR factorisations of the T x (q+1) design (two target
@@ -475,6 +460,80 @@ fn fit_prepared(
             limit: MAX_DESIGN_ENTRIES,
         });
     }
+    Ok(())
+}
+
+/// Entries in the flat `vecm_fit_series` output from shape counts:
+/// `K*q + (2K + d)*r + K^2 + 3` (`beta`/`det_coef_coint`/`alpha`, gamma,
+/// deterministic/exogenous coefficients, `sigma_u`, three criteria).
+pub(crate) fn fit_output_entries(
+    n_series: usize,
+    n_short_run: usize,
+    n_inside: usize,
+    rank: usize,
+) -> Result<usize, SeriesError> {
+    n_series
+        .checked_mul(n_short_run)
+        .and_then(|value| {
+            value.checked_add(
+                n_series
+                    .checked_mul(2)?
+                    .checked_add(n_inside)?
+                    .checked_mul(rank)?,
+            )
+        })
+        .and_then(|value| value.checked_add(n_series.checked_mul(n_series)?))
+        .and_then(|value| value.checked_add(3))
+        .ok_or(SeriesError::ArithmeticOverflow)
+}
+
+/// Reject a flat fit output above `MAX_MULTISERIES_ENTRIES`.
+pub(crate) fn check_output_cap(output_entries: usize) -> Result<(), SeriesError> {
+    if output_entries > MAX_MULTISERIES_ENTRIES {
+        return Err(SeriesError::TooManyEntries {
+            count: work(output_entries),
+            limit: MAX_MULTISERIES_ENTRIES,
+        });
+    }
+    Ok(())
+}
+
+/// Fit the VECM after validation, budgeting and layout.
+///
+/// The estimator follows statsmodels `VECM._estimate_vecm_ml`:
+/// residualise `delta_y` and `y_lag1` on `delta_x`, form
+/// `S00/S01/S11`, solve the generalized eigenproblem for the
+/// cointegration vectors, normalise `beta` so its first `r` rows are the
+/// identity, and regress `delta_y` on `[beta' y_lag1, delta_x]` for
+/// `alpha` and the short-run coefficients. `sigma_u` is the
+/// maximum-likelihood residual covariance.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive VECM pipeline: residualisation, moment matrices, eigenproblem, normalisation, alpha/gamma/sigma OLS and criteria; splitting it would thread the same buffers through helpers for no reuse"
+)]
+#[allow(
+    clippy::similar_names,
+    reason = "the moment matrices are the standard S00/S01/S10/S11 from Lütkepohl, kept verbatim so the statsmodels parity is checkable"
+)]
+fn fit_prepared(
+    endog: &[f64],
+    exog: &[f64],
+    shape: VecmShape,
+    deterministic: VecmDeterministic,
+    layout: VecmLayout,
+    coint_rank: usize,
+) -> Result<VecmFit, SeriesError> {
+    let n_series = shape.n_series;
+    let n_exog = shape.n_exog;
+    let n_rows = layout.n_rows;
+    let n_lags = layout.n_lags;
+    let k_ar_diff = layout.k_ar_diff;
+    let n_short_run = layout.n_short_run;
+    let n_inside = deterministic.inside_columns();
+    let n_outside = deterministic.outside_columns();
+    let rank = coint_rank;
+    let lag_columns = n_series * k_ar_diff;
+    let coint_columns = n_series + n_inside;
 
     // The two target matrices and the shared short-run design, aligned on
     // rows t = k_ar..n_obs-1 (statsmodels `_endog_matrices`).
@@ -738,32 +797,14 @@ pub(crate) fn compute_vecm_fit(
         validate_vecm_inputs(endog, n_series, exog, n_exog, coint_rank, deterministic)?;
     let layout = vecm_layout(shape, deterministic_terms, k_ar_diff)?;
     let rank = count_to_usize(coint_rank)?;
-    let output_entries = shape
-        .n_series
-        .checked_mul(layout.n_short_run)
-        .and_then(|value| {
-            value.checked_add(
-                (2 * shape.n_series + deterministic_terms.inside_columns()).checked_mul(rank)?,
-            )
-        })
-        .and_then(|value| value.checked_add(shape.n_series.checked_mul(shape.n_series)?))
-        .and_then(|value| value.checked_add(3))
-        .ok_or(SeriesError::ArithmeticOverflow)?;
-    if output_entries > MAX_MULTISERIES_ENTRIES {
-        return Err(SeriesError::TooManyEntries {
-            count: work(output_entries),
-            limit: MAX_MULTISERIES_ENTRIES,
-        });
-    }
-    fit_prepared(
-        endog,
-        exog,
-        shape,
-        deterministic_terms,
-        layout,
+    check_fit_work(shape, deterministic_terms, layout, rank, "vecm_fit_series")?;
+    check_output_cap(fit_output_entries(
+        shape.n_series,
+        layout.n_short_run,
+        deterministic_terms.inside_columns(),
         rank,
-        "vecm_fit_series",
-    )
+    )?)?;
+    fit_prepared(endog, exog, shape, deterministic_terms, layout, rank)
 }
 
 /// Multi-step level forecasts of a fitted VECM.
@@ -821,15 +862,14 @@ pub(crate) fn compute_vecm_forecast(
         .ok_or(SeriesError::ArithmeticOverflow)?;
     checked_work("vecm_forecast_series", prediction_work, MAX_VAR_VISITS)?;
     let rank = count_to_usize(coint_rank)?;
-    let fit = fit_prepared(
-        endog,
-        exog,
+    check_fit_work(
         shape,
         deterministic_terms,
         layout,
         rank,
         "vecm_forecast_series",
     )?;
+    let fit = fit_prepared(endog, exog, shape, deterministic_terms, layout, rank)?;
     let n_series = shape.n_series;
     let n_lags = layout.n_lags;
     let k_ar_diff = layout.k_ar_diff;

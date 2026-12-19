@@ -3027,16 +3027,15 @@ coverage status.
 
 ## Re-record after the §10.19 VECM export
 
-The VECM fitting/forecasting exports add `src/vecm.rs` (641 non-test lines), two boundary wrappers in `src/ffi.rs`, two error variants in `src/error.rs`, the deterministic-term parser in `src/validation.rs`, `MAX_VECM_VISITS` in `src/limits.rs`, and the generalized eigen core split in `src/johansen.rs`. The baseline was regenerated in the same change: the global non-test line percentage is 97.02% (the floor in `verification/test_coverage_audit.py` follows the recorded baseline) and `src/vecm.rs` is at 98.44%.
+The VECM fitting/forecasting exports add `src/vecm.rs` (667 non-test lines), two boundary wrappers in `src/ffi.rs`, two error variants in `src/error.rs`, the deterministic-term parser in `src/validation.rs`, `MAX_VECM_VISITS` in `src/limits.rs`, and the generalized eigen core split in `src/johansen.rs`. The baseline was regenerated in the same change: the global non-test line percentage is 97.06% (the floor in `verification/test_coverage_audit.py` follows the recorded baseline) and `src/vecm.rs` is at 99.1%.
 
 ### `src/vecm.rs` triage
 
 | Range / region | Triage |
 | --- | --- |
-| src/vecm.rs:473-476 | design-entry cap: with the documented work budget a million-entry augmented design needs a multi-million-row matrix, which the sweep does not generate; kept for policy symmetry (the same cap in `src/johansen.rs` is triaged identically) |
-| src/vecm.rs:753-756 | fit-output cap: `k*q + (2k+d)r + k^2 + 3` stays far below `MAX_MULTISERIES_ENTRIES` at the sweep's series counts; retained for policy symmetry |
-| src/vecm.rs:870 | loop-exit edge of the short-run Gamma assembly (the body is covered by the `k_ar_diff = 2` forecast golden case) |
-| src/vecm.rs:936 | defensive non-finite guard in the level recursion: finite inputs and finite coefficients cannot overflow at the contract's scale |
+| src/vecm.rs:458-461 | design-entry cap: with the documented work budget a million-entry augmented design needs a multi-million-row matrix, which the sweep does not generate; kept for policy symmetry (the same cap in `src/johansen.rs` is triaged identically) |
+| src/vecm.rs:910 | loop-exit edge of the short-run Gamma assembly (the body is covered by the `k_ar_diff = 2` forecast golden case) |
+| src/vecm.rs:976 | defensive non-finite guard in the level recursion: finite inputs and finite coefficients cannot overflow at the contract's scale |
 | src/vecm.rs:151:44-151:45 | `u32 -> usize` conversion edge, infallible on the 32/64-bit targets the crate supports |
 | src/vecm.rs:223:48-223:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
 | src/vecm.rs:228:48-228:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
@@ -3045,60 +3044,63 @@ The VECM fitting/forecasting exports add `src/vecm.rs` (641 non-test lines), two
 | src/vecm.rs:325:85-325:86 | `least_squares_qr` error edge of the level-target residualisation (the differenced-target edge is covered by the singular-exog unit case) |
 | src/vecm.rs:361:81-361:82 | finite check of the Gauss-Jordan pivot division (overflow only) |
 | src/vecm.rs:374:18-374:19 | finite check of the Gauss-Jordan elimination update (overflow only) |
-| src/vecm.rs:432:48-432:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
-| src/vecm.rs:436:48-436:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
-| src/vecm.rs:440:48-440:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
-| src/vecm.rs:443:80-443:81 | checked-arithmetic overflow guard (`checked_mul` on work counts) |
-| src/vecm.rs:444:85-444:86 | checked-arithmetic overflow guard (`checked_mul` on work counts) |
+| src/vecm.rs:408:48-408:49 | checked-arithmetic overflow guard on the cointegration-relation column count (overflow only) |
+| src/vecm.rs:417:48-417:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:421:48-421:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:425:48-425:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:428:80-428:81 | checked-arithmetic overflow guard (`checked_mul` on work counts) |
+| src/vecm.rs:429:85-429:86 | checked-arithmetic overflow guard (`checked_mul` on work counts) |
+| src/vecm.rs:430:48-430:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:433:48-433:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:437:48-437:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:441:48-441:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
 | src/vecm.rs:445:48-445:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
-| src/vecm.rs:448:48-448:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
-| src/vecm.rs:452:48-452:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:451:48-451:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:453:50-453:51 | aggregate QR budget: the QR term is a subset of the total work, so once `MAX_VECM_VISITS` passes this second check cannot fail; kept to pin the QR budget explicitly (mirrors `src/johansen.rs`) |
 | src/vecm.rs:456:48-456:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
-| src/vecm.rs:460:48-460:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
-| src/vecm.rs:466:48-466:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
-| src/vecm.rs:468:50-468:51 | aggregate QR budget: the QR term is a subset of the total work, so once `MAX_VECM_VISITS` passes this second check cannot fail; kept to pin the QR budget explicitly (mirrors `src/johansen.rs`) |
-| src/vecm.rs:471:48-471:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
-| src/vecm.rs:473:9-476:11 | design-entry cap error edge (see the range triage above) |
-| src/vecm.rs:506:18-506:19 | finite check of a lagged-difference design entry: finite inputs of ordinary scale cannot overflow |
-| src/vecm.rs:525:87-525:88 | `residualise_targets` error edge for the level block (see 325) |
-| src/vecm.rs:527:75-527:76 | cross-product non-finite guard for `S01` (overflow only) |
-| src/vecm.rs:528:80-528:81 | cross-product non-finite guard for `S11` (overflow only) |
-| src/vecm.rs:531:50-531:51 | moment-matrix divisor finite check (overflow only) |
-| src/vecm.rs:563:52-563:53 | singular `beta[:r]` normalisation block: statsmodels raises `LinAlgError`; the block is generically invertible, so no fixture hits it |
-| src/vecm.rs:571:71-571:72 | finite check inside the beta normalisation product (overflow only) |
-| src/vecm.rs:592:70-592:71 | finite check inside `S11 beta` (overflow only) |
-| src/vecm.rs:602:66-602:67 | finite check of the `beta' S11 beta` moment (overflow only) |
-| src/vecm.rs:613:70-613:71 | finite check inside `S01 beta` (overflow only) |
-| src/vecm.rs:623:67-623:68 | finite check of the alpha OLS product (overflow only) |
-| src/vecm.rs:642:76-642:77 | finite check of the short-run target (overflow only) |
-| src/vecm.rs:645:96-645:97 | `fit_equations` error edge (singular short-run design is covered by the constant-exog unit case; this `?` site is not) |
-| src/vecm.rs:676:73-676:74 | finite check of a residual entry (overflow only) |
-| src/vecm.rs:679:88-679:89 | cross-product non-finite guard for `sigma_u` (overflow only) |
-| src/vecm.rs:681:50-681:51 | covariance divisor finite check (overflow only) |
-| src/vecm.rs:692:48-692:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
-| src/vecm.rs:697:56-697:57 | checked parameter-count arithmetic (overflow only) |
-| src/vecm.rs:699:95-699:96 | checked parameter-count arithmetic (overflow only) |
-| src/vecm.rs:699:97-699:98 | checked parameter-count arithmetic (overflow only) |
-| src/vecm.rs:700:71-700:72 | checked parameter-count arithmetic (overflow only) |
-| src/vecm.rs:700:87-700:88 | checked parameter-count arithmetic (overflow only) |
-| src/vecm.rs:701:71-701:72 | checked parameter-count arithmetic (overflow only) |
-| src/vecm.rs:703:48-703:49 | checked parameter-count arithmetic (overflow only) |
-| src/vecm.rs:705:61-705:62 | AIC finite check: `log_det` is finite and `T > 0`, so only an overflowing parameter count could trip it |
-| src/vecm.rs:706:70-706:71 | BIC finite check (see AIC) |
-| src/vecm.rs:710:75-710:76 | HQIC finite check (see AIC) |
-| src/vecm.rs:740:42-740:43 | `u32 -> usize` conversion edge (infallible on supported targets) |
-| src/vecm.rs:746:94-746:95 | checked output-count arithmetic (overflow only) |
-| src/vecm.rs:749:87-749:88 | checked output-count arithmetic (overflow only) |
-| src/vecm.rs:751:48-751:49 | checked output-count arithmetic (overflow only) |
-| src/vecm.rs:753:9-756:11 | fit-output cap error edge (see the range triage above) |
-| src/vecm.rs:802:38-802:39 | `steps u32 -> usize` conversion edge (infallible on supported targets) |
-| src/vecm.rs:805:48-805:49 | checked horizon arithmetic (overflow only; the `u32::MAX` steps case errors earlier on the point cap) |
-| src/vecm.rs:816:86-816:87 | checked prediction-work arithmetic (overflow only) |
-| src/vecm.rs:817:48-817:49 | checked prediction-work arithmetic (overflow only) |
-| src/vecm.rs:821:48-821:49 | checked prediction-work arithmetic (overflow only) |
-| src/vecm.rs:823:42-823:43 | `u32 -> usize` conversion edge (infallible on supported targets) |
-| src/vecm.rs:870:5-870:6 | loop-exit edge (see the range triage above) |
-| src/vecm.rs:936:17-936:57 | defensive non-finite guard (see the range triage above) |
+| src/vecm.rs:458:9-461:11 | design-entry cap error edge (see the range triage above) |
+| src/vecm.rs:565:18-565:19 | finite check of a lagged-difference design entry: finite inputs of ordinary scale cannot overflow |
+| src/vecm.rs:584:87-584:88 | `residualise_targets` error edge for the level block (see 325) |
+| src/vecm.rs:586:75-586:76 | cross-product non-finite guard for `S01` (overflow only) |
+| src/vecm.rs:587:80-587:81 | cross-product non-finite guard for `S11` (overflow only) |
+| src/vecm.rs:590:50-590:51 | moment-matrix divisor finite check (overflow only) |
+| src/vecm.rs:622:52-622:53 | singular `beta[:r]` normalisation block: statsmodels raises `LinAlgError`; the block is generically invertible, so no fixture hits it |
+| src/vecm.rs:630:71-630:72 | finite check inside the beta normalisation product (overflow only) |
+| src/vecm.rs:651:70-651:71 | finite check inside `S11 beta` (overflow only) |
+| src/vecm.rs:661:66-661:67 | finite check of the `beta' S11 beta` moment (overflow only) |
+| src/vecm.rs:672:70-672:71 | finite check inside `S01 beta` (overflow only) |
+| src/vecm.rs:682:67-682:68 | finite check of the alpha OLS product (overflow only) |
+| src/vecm.rs:701:76-701:77 | finite check of the short-run target (overflow only) |
+| src/vecm.rs:704:96-704:97 | `fit_equations` error edge (singular short-run design is covered by the constant-exog unit case; this `?` site is not) |
+| src/vecm.rs:735:73-735:74 | finite check of a residual entry (overflow only) |
+| src/vecm.rs:738:88-738:89 | cross-product non-finite guard for `sigma_u` (overflow only) |
+| src/vecm.rs:740:50-740:51 | covariance divisor finite check (overflow only) |
+| src/vecm.rs:751:48-751:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:756:56-756:57 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:758:95-758:96 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:758:97-758:98 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:759:71-759:72 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:759:87-759:88 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:760:71-760:72 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:762:48-762:49 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:764:61-764:62 | AIC finite check: `log_det` is finite and `T > 0`, so only an overflowing parameter count could trip it |
+| src/vecm.rs:765:70-765:71 | BIC finite check (see AIC) |
+| src/vecm.rs:769:75-769:76 | HQIC finite check (see AIC) |
+| src/vecm.rs:480:36-480:37 | checked output-count arithmetic (overflow only) |
+| src/vecm.rs:481:43-481:44 | checked output-count arithmetic (overflow only) |
+| src/vecm.rs:482:39-482:40 | checked output-count arithmetic (overflow only) |
+| src/vecm.rs:485:75-485:76 | checked output-count arithmetic (overflow only) |
+| src/vecm.rs:799:42-799:43 | `u32 -> usize` conversion edge (infallible on supported targets) |
+| src/vecm.rs:806:6-806:7 | `fit_output_entries` overflow edge (overflow only); the output cap itself is subsumed by the work budget for every reachable shape, and its boundary is unit-tested directly |
+| src/vecm.rs:806:8-806:9 | fit-output cap error edge: after the work budget the cap cannot bind for any reachable shape; the cap boundary is unit-tested directly (`vecm_output_cap_is_exact_at_its_boundary`) |
+| src/vecm.rs:843:38-843:39 | `steps u32 -> usize` conversion edge (infallible on supported targets) |
+| src/vecm.rs:846:48-846:49 | checked horizon arithmetic (overflow only; the `u32::MAX` steps case errors earlier on the point cap) |
+| src/vecm.rs:857:86-857:87 | checked prediction-work arithmetic (overflow only) |
+| src/vecm.rs:858:48-858:49 | checked prediction-work arithmetic (overflow only) |
+| src/vecm.rs:862:48-862:49 | checked prediction-work arithmetic (overflow only) |
+| src/vecm.rs:864:42-864:43 | `u32 -> usize` conversion edge (infallible on supported targets) |
+| src/vecm.rs:910:5-910:6 | loop-exit edge (see the range triage above) |
+| src/vecm.rs:976:17-976:57 | defensive non-finite guard (see the range triage above) |
 
 ### Shifted spans in the other modules (revision-specific line numbers)
 

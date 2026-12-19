@@ -514,8 +514,8 @@ def test_baseline_is_internally_consistent_and_matches_sources():
     # error edges), the §10.16 unobserved-components module adds
     # 496 non-test lines at 98.99%, the §10.11 Lomb-Scargle export
     # adds its native-covered core plus the usual WASM-only wrapper
-    # lines, and the §10.19 VECM module adds 650 non-test lines at
-    # 98.46%; the global percentage is 97.03%. 97.0 still fails a
+    # lines, and the §10.19 VECM module adds 667 non-test lines at
+    # 99.1%; the global percentage is 97.06%. 97.0 still fails a
     # wrapper-scale regression.
     assert non_test["percent"] >= 97.0
 
