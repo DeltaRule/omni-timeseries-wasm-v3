@@ -51,6 +51,7 @@ EXPECTED_EXPORTS = {
     "phillips_perron_series",
     "arch_lm_test_series",
     "garch_volatility_series",
+    "gjr_garch_volatility_series",
     "granger_causality_series",
     "seasonal_decompose_series",
     "stl_decompose_series",

@@ -376,6 +376,12 @@ fn analytics_exports_end_to_end() {
     assert_eq!(garch.len(), 8 + 80 + 5);
     assert!(garch.iter().all(|v| v.is_finite()));
     assert!(garch[4] > 0.0 && garch[4] < 1.0, "persistence in (0, 1)");
+    // GJR-GARCH(1,1): same smoke shape with the asymmetric gamma.
+    let gjr = gjr_garch_volatility_series(&hetero_timestamps, &heteroskedastic, 5)
+        .unwrap_or_else(|err| panic!("gjr garch failed: {err:?}"));
+    assert_eq!(gjr.len(), 9 + 80 + 5);
+    assert!(gjr.iter().all(|v| v.is_finite()));
+    assert!(gjr[5] > 0.0 && gjr[5] < 1.0, "gjr persistence in (0, 1)");
     // Flat layout: [seasonal (16), trend (12), resid (12)].
     let seasonal_values = [
         12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0, 17.0,
@@ -487,6 +493,8 @@ fn analytics_errors_are_returned_not_panics() {
         arch_lm_test_series(&timestamps, &values, 10).unwrap_err(),
         garch_volatility_series(&timestamps, &constant, 1).unwrap_err(),
         garch_volatility_series(&timestamps, &values, 0).unwrap_err(),
+        gjr_garch_volatility_series(&timestamps, &constant, 1).unwrap_err(),
+        gjr_garch_volatility_series(&timestamps, &values, 0).unwrap_err(),
         seasonal_decompose_series(&timestamps, &values, 6, "additive", true, "0", "UTC")
             .unwrap_err(),
         seasonal_decompose_series(&timestamps, &values, 2, "geometric", true, "0", "UTC")

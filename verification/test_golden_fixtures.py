@@ -1590,6 +1590,42 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             context,
             STATSMODELS_TOLERANCE,
         )
+    elif operation == "gjr_garch":
+        # Constant-mean GJR-GARCH(1,1) from arch on the recorded series
+        # (rescale=False keeps likelihood/criteria on the input scale).
+        series = np.asarray(case["values"], dtype=float) if "values" in case else values
+        fit = arch_model(
+            series, mean="Constant", vol="GARCH", p=1, o=1, q=1, rescale=False
+        ).fit(disp="off")
+        forecasts = fit.forecast(
+            horizon=case["horizon"], reindex=False
+        ).variance.values[0]
+        expected = case["expected"]
+        parameters = [float(value) for value in np.asarray(fit.params)]
+        for key, actual in [
+            ("mu", parameters[0]),
+            ("omega", parameters[1]),
+            ("alpha", parameters[2]),
+            ("gamma", parameters[3]),
+            ("beta", parameters[4]),
+            ("persistence", parameters[2] + parameters[4] + parameters[3] / 2.0),
+            ("loglikelihood", float(fit.loglikelihood)),
+            ("aic", float(fit.aic)),
+            ("bic", float(fit.bic)),
+        ]:
+            assert_close_tol(actual, expected[key], context, STATSMODELS_TOLERANCE)
+        assert_close_list_tol(
+            [float(value) ** 2 for value in np.asarray(fit.conditional_volatility)],
+            expected["conditional_variance"],
+            context,
+            STATSMODELS_TOLERANCE,
+        )
+        assert_close_list_tol(
+            [float(value) for value in forecasts],
+            expected["forecasts"],
+            context,
+            STATSMODELS_TOLERANCE,
+        )
     elif operation == "granger":
         # Both columns are recorded in the case (the candidate cause and
         # sometimes the target override the fixture series); recompute
@@ -3683,7 +3719,7 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
     elif case["operation"] == "arch_lm":
         # Rust requires lags < n.
         assert case["lags"] >= len(timestamps), f"{context}: lag is within domain"
-    elif case["operation"] == "garch":
+    elif case["operation"] in ("garch", "gjr_garch"):
         if "values" in case:
             assert len(set(case["values"])) == 1, (
                 f"{context}: overridden series is not constant"
@@ -3939,6 +3975,7 @@ def test_garch_cases_live_on_the_volatility_fixtures():
     for fixture_id in ("air_passengers", "sunspots"):
         operations = {case["operation"] for case in load_fixture(fixture_id)["cases"]}
         assert "garch" in operations, fixture_id
+        assert "gjr_garch" in operations, fixture_id
     # arch's AirPassengers fit sits numerically on the IGARCH boundary
     # (persistence 1.0000000000000002), so it is a documented boundary
     # comparison against the enforced-stationary Rust fit, not an
@@ -3956,6 +3993,24 @@ def test_garch_cases_live_on_the_volatility_fixtures():
         if case["operation"] == "garch" and "expected" in case
     )
     assert sunspots["expected"]["persistence"] < 1.0
+    # The GJR cases are boundary comparisons too: AirPassengers sits on
+    # the IGARCH boundary (persistence ~1), and arch's sunspots fit puts
+    # alpha and gamma on their box bounds (alpha = 1, gamma = -1), so only
+    # its persistence (0.61) is interior.
+    air_gjr = next(
+        case
+        for case in load_fixture("air_passengers")["cases"]
+        if case["operation"] == "gjr_garch" and "expected" in case
+    )
+    assert air_gjr["expected"]["persistence"] > 0.99
+    sunspots_gjr = next(
+        case
+        for case in load_fixture("sunspots")["cases"]
+        if case["operation"] == "gjr_garch" and "expected" in case
+    )
+    assert sunspots_gjr["expected"]["alpha"] == pytest.approx(1.0)
+    assert sunspots_gjr["expected"]["gamma"] == pytest.approx(-1.0)
+    assert sunspots_gjr["expected"]["persistence"] < 1.0
 
 
 def test_adf_recomputation_emits_no_warnings():

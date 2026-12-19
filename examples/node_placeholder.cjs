@@ -30,6 +30,7 @@ const {
   phillips_perron_series,
   arch_lm_test_series,
   garch_volatility_series,
+  gjr_garch_volatility_series,
   granger_causality_series,
   autocorrelation_series,
   count_gaps_over_ms,
@@ -360,6 +361,13 @@ console.log(`garch_volatility_series(..., 5) = ${garch}`);
 assert.equal(garch.length, 8 + adfValues.length + 5);
 assert.ok(garch.every(Number.isFinite), "garch outputs finite");
 assert.ok(garch[4] >= 0 && garch[4] < 1, "garch persistence in [0, 1)");
+// GJR-GARCH(1,1): [mu, omega, alpha, gamma, beta, persistence, loglik,
+// aic, bic, sigma2 (n), variance forecasts (h)].
+const gjrGarch = gjr_garch_volatility_series(tenTs, adfValues, 5);
+console.log(`gjr_garch_volatility_series(..., 5) = ${gjrGarch}`);
+assert.equal(gjrGarch.length, 9 + adfValues.length + 5);
+assert.ok(gjrGarch.every(Number.isFinite), "gjr garch outputs finite");
+assert.ok(gjrGarch[5] >= 0 && gjrGarch[5] < 1, "gjr garch persistence in [0, 1)");
 // Granger causality: flat per-lag blocks of
 // [lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f, params_f_p].
 const grangerX = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0, 5.0, 3.0];

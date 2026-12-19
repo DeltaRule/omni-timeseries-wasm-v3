@@ -112,6 +112,8 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.11 Lomb-Scargle spectral increment) | 14037 / 14431 | 97.27% | 394 |
 | Recorded baseline (§10.11 Lomb-Scargle range-distinctness review fix) | 14041 / 14435 | 97.27% | 394 |
 | Recorded baseline (§10.18 Johansen work-budget review fix) | 14451 / 14862 | 97.23% | 411 |
+| Recorded baseline (§10.19 VECM increment) | 15195 / 15656 | 97.06% | 461 |
+| Recorded baseline (§10.17 GJR-GARCH increment) | 15519 / 15994 | 97.03% | 475 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -143,6 +145,8 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.11 Lomb-Scargle spectral increment) | 15764 / 17073 | 92.33% | 1309 |
 | Recorded baseline (§10.11 Lomb-Scargle range-distinctness review fix) | 15770 / 17079 | 92.34% | 1309 |
 | Recorded baseline (§10.18 Johansen work-budget review fix) | 16418 / 17767 | 92.41% | 1349 |
+| Recorded baseline (§10.19 VECM increment) | 17384 / 18819 | 92.37% | 1435 |
+| Recorded baseline (§10.17 GJR-GARCH increment) | 17742 / 19207 | 92.37% | 1465 |
 
 Whole production files at the current (§10.14 rolling-origin forecast
 backtest increment)
@@ -3362,3 +3366,537 @@ The inserted lines move the recorded spans below; the constructs are unchanged, 
 | src/validation.rs:1051:9-1051:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
 | src/validation.rs:1066:62-1066:63 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
 | src/validation.rs:1081:62-1081:63 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+
+## Re-record after the §10.17 GJR-GARCH export
+
+The GJR-GARCH(1,1) fit/forecast export extends `src/garch.rs` with the
+asymmetric core (threshold recursion, objective, path/log-likelihood,
+arch starting grid, coordinate transform, variance forecasts), adds its
+`src/ffi.rs` wrapper, and the unit/golden/boundary tests that exercise
+them. The baseline was regenerated with the documented command
+(`python3 verification/coverage_audit.py --json-out docs/coverage-baseline.json`),
+never hand-edited.
+
+Recorded totals: non-test lines 15519 / 15994 (97.03%, 475 uncovered),
+non-test regions 17742 / 19207 (92.37%, 1465 uncovered); whole files
+16772 / 17296 lines (96.97%) and 20091 / 21605 regions (92.99%).
+`src/garch.rs` is 684 / 708 non-test lines (96.61%) and 756 / 826
+regions (91.53%).
+
+Relative to the previous baseline the uncovered sets change only in
+`src/garch.rs` (+15 lines, +28 regions), `src/forecast.rs` (-1 line,
++5/-3 regions of attribution drift) and `src/calendar.rs` (-1 region of
+attribution drift); `src/ffi.rs` keeps its recorded spans (code before
+the new wrapper) or shifts them by +49 (code after it) and gains one
+new `.map_err` edge. Every span that is not a shifted pre-GJR construct
+is triaged below; line numbers are revision-specific and the earlier
+sections keep the analysis of the same constructs.
+
+### `src/garch.rs` GJR spans
+
+| Span | Triage |
+| --- | --- |
+| src/garch.rs:760:13-760:33 | invalid-state arm of the GJR objective (non-finite or non-positive variance): the decode transform keeps `omega > 0` and every innovation coefficient non-negative, so only overflow could take it; retained so the simplex scores an invalid state `+inf` instead of propagating NaN |
+| src/garch.rs:765:13-765:33 | non-finite accumulated-likelihood arm of the GJR objective: same overflow-only premise as 760 |
+| src/garch.rs:804:13-804:53 | defensive non-finite guard in the GJR path/log-likelihood: inputs are finite-checked and the bounded recursion stays finite, so this is the finite-output guarantee, not an expected path |
+| src/garch.rs:832:21-832:29 | candidate-skip arm of the GJR starting grid: `abg < 1` and `alpha + gamma/2 <= 0.3` keep `omega > 0` and `beta > 0` for every grid candidate; retained for exhaustiveness |
+| src/garch.rs:904:9-904:20 | interior-start `None` arm of `gjr_garch_coordinates`: the starting grid yields `beta > 0` and `0 < fraction < 1` by construction; retained so a non-interior start is dropped instead of encoded |
+| src/garch.rs:979:25-979:26 | min/max `?` error edge of the constant-series check: the series is validated non-empty and finite first, so the helper cannot error |
+| src/garch.rs:979:47-979:48 | second min/max `?` error edge of the constant-series check (same as 979:25-979:26) |
+| src/garch.rs:982:59-982:60 | `garch_fit_scale` error edge: validated finite non-constant series; the helper's non-finite-sum arms are triaged at their own site |
+| src/garch.rs:990:32-990:33 | min/max `?` error edge of the optimisation lower bound (same as 979:25-979:26) |
+| src/garch.rs:991:33-991:34 | min/max `?` error edge of the optimisation upper bound (same as 979:25-979:26) |
+| src/garch.rs:1000:79-1000:80 | `gjr_garch_starting_values` error edge: the grid always contains an interior candidate, so the `GarchNonConvergence` fallback is retained for exhaustiveness |
+| src/garch.rs:1010:5-1010:6 | closing-brace region artifact of the arch-start `if let Some(...)` block: the push is covered and the untaken `None` arm is the 904:9-904:20 guard |
+| src/garch.rs:1014:9-1014:10 | closing-brace region artifact of the fixed-start loop (same as 1010:5-1010:6) |
+| src/garch.rs:1017:9-1017:53 | empty-start guard: the arch winner plus four fixed starts always produce a non-empty list; retained for exhaustiveness |
+| src/garch.rs:1029-1033 (src/garch.rs:1029:23-1029:28) | optimiser `map_err` closure: its only error is the non-finite objective arm above, so the `NonFiniteResult -> GarchNonConvergence` mapping is retained to keep failures stable (the GARCH twin's mapping is pinned by the convergence unit test) |
+| src/garch.rs:1030:45-1030:77 | `NonFiniteResult -> GarchNonConvergence` mapping arm (see 1029:23-1029:28) |
+| src/garch.rs:1031:22-1031:27 | pass-through arm of the optimiser error mapping (see 1029:23-1029:28) |
+| src/garch.rs:1032:9-1032:10 | closing brace of the optimiser error mapping (region artifact) |
+| src/garch.rs:1033:6-1033:7 | `?` edge of the optimiser call (see 1029:23-1029:28) |
+| src/garch.rs:1035:88-1035:89 | decode `?` edge after optimisation: the bounded search stays inside the decoded domain by construction |
+| src/garch.rs:1037:90-1037:91 | path/log-likelihood `?` edge: its error arms are the defensive guards triaged above |
+| src/garch.rs:1039:9-1039:53 | post-optimisation non-finite likelihood guard: retained against a rounding escape (same as the GARCH twin) |
+| src/garch.rs:1041:65-1041:66 | `finite_checked` persistence `?` edge: the parameters are finite and persistence `< 1` by the transform |
+| src/garch.rs:1045:9-1045:53 | persistence `>= 1` post-check: enforced by the transform; a rounding escape is a failed fit, never an unstable forecast |
+| src/garch.rs:1057:71-1057:72 | AIC `finite_checked` `?` edge: the likelihood is finite and the parameter count fixed |
+| src/garch.rs:1058:87-1058:88 | BIC `finite_checked` `?` edge (same as 1057:71-1057:72) |
+| src/garch.rs:1063:41-1063:42 | `.last()` `EmptyResult` edge: the conditional-variance path has exactly `n >= 20` entries |
+| src/garch.rs:1074:6-1074:7 | forecast `?` edge: the forecast recursion's guards are exercised by `gjr_forecast_recursion_uses_the_last_residual_sign`; the fitted variance at the last point is positive |
+
+### Shifted pre-GJR `src/garch.rs` spans
+
+The GJR core moves the later GARCH constructs; these are the same spans
+the earlier §10.17 section triaged, at their new line numbers (the
+construct mapping is unchanged, not a constant offset):
+
+    src/garch.rs:253, src/garch.rs:257, src/garch.rs:309, src/garch.rs:500, src/garch.rs:508, src/garch.rs:537, src/garch.rs:647, src/garch.rs:655, src/garch.rs:661
+    src/garch.rs:186:88-186:89
+    src/garch.rs:202:88-202:89
+    src/garch.rs:203:91-203:92
+    src/garch.rs:208:25-208:26
+    src/garch.rs:208:47-208:48
+    src/garch.rs:221:48-221:49
+    src/garch.rs:230:48-230:49
+    src/garch.rs:231:62-231:63
+    src/garch.rs:242:68-242:69
+    src/garch.rs:247:51-247:52
+    src/garch.rs:247:59-247:60
+    src/garch.rs:253:13-253:53
+    src/garch.rs:257:9-257:46
+    src/garch.rs:275:55-275:56
+    src/garch.rs:276:61-276:62
+    src/garch.rs:278:75-278:76
+    src/garch.rs:309:9-309:49
+    src/garch.rs:492:33-492:34
+    src/garch.rs:493:48-493:49
+    src/garch.rs:500:13-500:53
+    src/garch.rs:508:13-508:53
+    src/garch.rs:534:96-534:97
+    src/garch.rs:535:97-535:98
+    src/garch.rs:537:54-537:55
+    src/garch.rs:540:90-540:91
+    src/garch.rs:558:96-558:97
+    src/garch.rs:567:6-567:7
+    src/garch.rs:595:25-595:26
+    src/garch.rs:595:47-595:48
+    src/garch.rs:606:32-606:33
+    src/garch.rs:607:33-607:34
+    src/garch.rs:615:75-615:76
+    src/garch.rs:647:22-647:27
+    src/garch.rs:651:84-651:85
+    src/garch.rs:653:79-653:80
+    src/garch.rs:655:9-655:53
+    src/garch.rs:657:51-657:52
+    src/garch.rs:661:9-661:53
+    src/garch.rs:673:71-673:72
+    src/garch.rs:674:87-674:88
+    src/garch.rs:682:41-682:42
+    src/garch.rs:691:6-691:7
+
+### `src/ffi.rs` re-record
+
+The GJR wrapper inserts 49 lines at `src/ffi.rs:874`; every recorded span
+after that point shifts by +49 and every span before it stays put, so
+the earlier WASM-only triage applies unchanged. The one new span is the
+wrapper's own `.map_err(to_js_value)` edge,
+`src/ffi.rs:906:90-906:91`, which joins the WASM-only group (it can only
+be taken by constructing the thrown `JsValue` through a WASM extern).
+The recorded spans are:
+
+    src/ffi.rs:1105-1114
+    src/ffi.rs:1116-1117
+    src/ffi.rs:1577-1598
+    src/ffi.rs:2098-2108
+    src/ffi.rs:2225-2236
+    src/ffi.rs:2280-2302
+    src/ffi.rs:3367-3380
+    src/ffi.rs:3412-3418
+    src/ffi.rs:3420-3423
+    src/ffi.rs:3425
+    src/ffi.rs:3430
+    src/ffi.rs:3432-3433
+    src/ffi.rs:3464-3475
+    src/ffi.rs:3511-3518
+    src/ffi.rs:3520-3524
+    src/ffi.rs:3581-3588
+    src/ffi.rs:3665-3685
+    src/ffi.rs:3726-3749
+    src/ffi.rs:99:78-99:79
+    src/ffi.rs:100:64-100:65
+    src/ffi.rs:152:86-152:87
+    src/ffi.rs:153:38-153:49
+    src/ffi.rs:153:50-153:88
+    src/ffi.rs:189:89-189:90
+    src/ffi.rs:190:38-190:49
+    src/ffi.rs:190:50-190:88
+    src/ffi.rs:260:26-260:27
+    src/ffi.rs:299:26-299:27
+    src/ffi.rs:415:26-415:27
+    src/ffi.rs:455:30-455:31
+    src/ffi.rs:661:26-661:27
+    src/ffi.rs:714:30-714:31
+    src/ffi.rs:773:30-773:31
+    src/ffi.rs:814:83-814:84
+    src/ffi.rs:858:95-858:96
+    src/ffi.rs:906:90-906:91
+    src/ffi.rs:987:26-987:27
+    src/ffi.rs:1058:26-1058:27
+    src/ffi.rs:1105:1-1110:31
+    src/ffi.rs:1111:19-1111:44
+    src/ffi.rs:1111:19-1111:95
+    src/ffi.rs:1111:45-1111:58
+    src/ffi.rs:1111:60-1111:61
+    src/ffi.rs:1111:95-1111:96
+    src/ffi.rs:1112:22-1112:40
+    src/ffi.rs:1112:22-1112:59
+    src/ffi.rs:1113:19-1113:27
+    src/ffi.rs:1114:9-1114:37
+    src/ffi.rs:1116:5-1116:15
+    src/ffi.rs:1117:1-1117:2
+    src/ffi.rs:1493:84-1493:85
+    src/ffi.rs:1577:1-1586:31
+    src/ffi.rs:1587:5-1587:25
+    src/ffi.rs:1587:5-1597:26
+    src/ffi.rs:1588:9-1588:22
+    src/ffi.rs:1589:9-1589:15
+    src/ffi.rs:1590:9-1590:20
+    src/ffi.rs:1591:9-1591:24
+    src/ffi.rs:1592:9-1592:22
+    src/ffi.rs:1593:9-1593:23
+    src/ffi.rs:1598:1-1598:2
+    src/ffi.rs:1777:26-1777:27
+    src/ffi.rs:1897:30-1897:31
+    src/ffi.rs:1939:30-1939:31
+    src/ffi.rs:1971:30-1971:31
+    src/ffi.rs:2000:92-2000:93
+    src/ffi.rs:2036:30-2036:31
+    src/ffi.rs:2069:97-2069:98
+    src/ffi.rs:2098:1-2104:31
+    src/ffi.rs:2105:18-2105:40
+    src/ffi.rs:2105:18-2106:30
+    src/ffi.rs:2105:41-2105:54
+    src/ffi.rs:2105:56-2105:62
+    src/ffi.rs:2105:64-2105:70
+    src/ffi.rs:2106:30-2106:31
+    src/ffi.rs:2107:5-2107:27
+    src/ffi.rs:2108:1-2108:2
+    src/ffi.rs:2225:1-2232:31
+    src/ffi.rs:2233:18-2233:38
+    src/ffi.rs:2233:18-2234:30
+    src/ffi.rs:2233:39-2233:52
+    src/ffi.rs:2233:54-2233:60
+    src/ffi.rs:2233:62-2233:68
+    src/ffi.rs:2233:70-2233:77
+    src/ffi.rs:2234:30-2234:31
+    src/ffi.rs:2235:5-2235:27
+    src/ffi.rs:2236:1-2236:2
+    src/ffi.rs:2280:1-2289:31
+    src/ffi.rs:2290:18-2290:37
+    src/ffi.rs:2290:18-2300:26
+    src/ffi.rs:2291:9-2291:22
+    src/ffi.rs:2292:9-2292:15
+    src/ffi.rs:2293:9-2293:14
+    src/ffi.rs:2294:9-2294:24
+    src/ffi.rs:2295:9-2295:14
+    src/ffi.rs:2296:9-2296:17
+    src/ffi.rs:2300:26-2300:27
+    src/ffi.rs:2301:5-2301:27
+    src/ffi.rs:2302:1-2302:2
+    src/ffi.rs:2377:26-2377:27
+    src/ffi.rs:2434:26-2434:27
+    src/ffi.rs:2498:26-2498:27
+    src/ffi.rs:2572:26-2572:27
+    src/ffi.rs:2647:26-2647:27
+    src/ffi.rs:3103:26-3103:27
+    src/ffi.rs:3135:94-3135:95
+    src/ffi.rs:3167:88-3167:89
+    src/ffi.rs:3196:96-3196:97
+    src/ffi.rs:3239:26-3239:27
+    src/ffi.rs:3279:26-3279:27
+    src/ffi.rs:3320:26-3320:27
+    src/ffi.rs:3367:1-3373:31
+    src/ffi.rs:3374:15-3374:30
+    src/ffi.rs:3374:15-3374:89
+    src/ffi.rs:3374:31-3374:36
+    src/ffi.rs:3374:38-3374:46
+    src/ffi.rs:3374:48-3374:52
+    src/ffi.rs:3374:89-3374:90
+    src/ffi.rs:3375:22-3375:32
+    src/ffi.rs:3376:5-3376:33
+    src/ffi.rs:3377:5-3377:31
+    src/ffi.rs:3378:5-3378:11
+    src/ffi.rs:3378:5-3378:57
+    src/ffi.rs:3378:20-3378:27
+    src/ffi.rs:3378:29-3378:36
+    src/ffi.rs:3379:5-3379:15
+    src/ffi.rs:3380:1-3380:2
+    src/ffi.rs:3412:1-3418:31
+    src/ffi.rs:3420:9-3420:33
+    src/ffi.rs:3420:9-3420:94
+    src/ffi.rs:3420:34-3420:39
+    src/ffi.rs:3420:41-3420:49
+    src/ffi.rs:3420:51-3420:55
+    src/ffi.rs:3420:94-3420:95
+    src/ffi.rs:3421:22-3421:40
+    src/ffi.rs:3421:22-3421:74
+    src/ffi.rs:3422:16-3422:35
+    src/ffi.rs:3423:9-3423:38
+    src/ffi.rs:3425:21-3425:39
+    src/ffi.rs:3430:9-3430:37
+    src/ffi.rs:3432:5-3432:15
+    src/ffi.rs:3433:1-3433:2
+    src/ffi.rs:3464:1-3472:31
+    src/ffi.rs:3473:5-3473:25
+    src/ffi.rs:3473:5-3474:30
+    src/ffi.rs:3473:26-3473:31
+    src/ffi.rs:3473:33-3473:41
+    src/ffi.rs:3473:43-3473:47
+    src/ffi.rs:3473:49-3473:55
+    src/ffi.rs:3473:57-3473:62
+    src/ffi.rs:3475:1-3475:2
+    src/ffi.rs:3511:1-3518:31
+    src/ffi.rs:3520:9-3520:29
+    src/ffi.rs:3520:9-3520:97
+    src/ffi.rs:3520:30-3520:35
+    src/ffi.rs:3520:37-3520:45
+    src/ffi.rs:3520:47-3520:51
+    src/ffi.rs:3520:53-3520:59
+    src/ffi.rs:3520:97-3520:98
+    src/ffi.rs:3521:22-3521:31
+    src/ffi.rs:3522:5-3522:29
+    src/ffi.rs:3523:5-3523:15
+    src/ffi.rs:3524:1-3524:2
+    src/ffi.rs:3581:1-3586:31
+    src/ffi.rs:3587:5-3587:35
+    src/ffi.rs:3587:5-3587:95
+    src/ffi.rs:3587:36-3587:41
+    src/ffi.rs:3587:43-3587:51
+    src/ffi.rs:3588:1-3588:2
+    src/ffi.rs:3665:1-3673:31
+    src/ffi.rs:3674:15-3674:31
+    src/ffi.rs:3674:15-3683:26
+    src/ffi.rs:3675:9-3675:14
+    src/ffi.rs:3676:9-3676:17
+    src/ffi.rs:3677:9-3677:13
+    src/ffi.rs:3678:9-3678:15
+    src/ffi.rs:3679:9-3679:18
+    src/ffi.rs:3683:26-3683:27
+    src/ffi.rs:3684:5-3684:24
+    src/ffi.rs:3685:1-3685:2
+    src/ffi.rs:3726:1-3736:31
+    src/ffi.rs:3737:5-3737:26
+    src/ffi.rs:3737:5-3748:26
+    src/ffi.rs:3738:9-3738:14
+    src/ffi.rs:3739:9-3739:17
+    src/ffi.rs:3740:9-3740:13
+    src/ffi.rs:3741:9-3741:15
+    src/ffi.rs:3742:9-3742:18
+    src/ffi.rs:3743:9-3743:19
+    src/ffi.rs:3744:9-3744:22
+    src/ffi.rs:3749:1-3749:2
+
+### Attribution drift on unchanged source
+
+Run-to-run region attribution, no source change: `src/forecast.rs`
+line 3470 is now covered, regions 2773:48-2773:49, 2829:40-2829:41,
+3451:64-3451:65, 3671:14-3671:15 and 3718:76-3718:77 are newly recorded
+while 109:56-109:57, 2694:47-2694:48 and 3470:21-3470:72 dropped; in
+`src/calendar.rs` the region 1933:53-1933:54 dropped. These are the same
+defensive `?`/guard edges as the earlier drift sections:
+
+    src/forecast.rs:108:54-108:55
+    src/forecast.rs:110:94-110:95
+    src/forecast.rs:117:46-117:47
+    src/forecast.rs:118:55-118:56
+    src/forecast.rs:119:72-119:73
+    src/forecast.rs:135:48-135:49
+    src/forecast.rs:189:17-189:30
+    src/forecast.rs:250:13-250:26
+    src/forecast.rs:422:14-422:47
+    src/forecast.rs:499:92-499:93
+    src/forecast.rs:509:64-509:65
+    src/forecast.rs:526:54-526:55
+    src/forecast.rs:584:53-584:54
+    src/forecast.rs:644:72-644:73
+    src/forecast.rs:660:55-660:56
+    src/forecast.rs:662:74-662:75
+    src/forecast.rs:665:9-665:45
+    src/forecast.rs:667:56-667:57
+    src/forecast.rs:668:60-668:61
+    src/forecast.rs:692:83-692:84
+    src/forecast.rs:693:98-693:99
+    src/forecast.rs:829:85-829:86
+    src/forecast.rs:831:78-831:79
+    src/forecast.rs:842:10-842:11
+    src/forecast.rs:850:10-850:11
+    src/forecast.rs:857:63-857:64
+    src/forecast.rs:866:66-866:67
+    src/forecast.rs:937:48-937:49
+    src/forecast.rs:940:48-940:49
+    src/forecast.rs:948:70-948:71
+    src/forecast.rs:949:86-949:87
+    src/forecast.rs:957:56-957:57
+    src/forecast.rs:958:54-958:55
+    src/forecast.rs:960:74-960:75
+    src/forecast.rs:965:51-965:52
+    src/forecast.rs:970:48-970:49
+    src/forecast.rs:974:64-974:65
+    src/forecast.rs:976:58-976:59
+    src/forecast.rs:983:64-983:65
+    src/forecast.rs:985:58-985:59
+    src/forecast.rs:1027:89-1027:90
+    src/forecast.rs:1034:83-1034:84
+    src/forecast.rs:1039:88-1039:89
+    src/forecast.rs:1043:21-1043:57
+    src/forecast.rs:1045:88-1045:89
+    src/forecast.rs:1048:98-1048:99
+    src/forecast.rs:1055:21-1055:57
+    src/forecast.rs:1057:88-1057:89
+    src/forecast.rs:1061:71-1061:72
+    src/forecast.rs:1069:13-1069:56
+    src/forecast.rs:1256:93-1256:94
+    src/forecast.rs:1257:59-1257:60
+    src/forecast.rs:1259:81-1259:82
+    src/forecast.rs:1260:87-1260:88
+    src/forecast.rs:1267:93-1267:94
+    src/forecast.rs:1273:62-1273:63
+    src/forecast.rs:1275:81-1275:82
+    src/forecast.rs:1276:87-1276:88
+    src/forecast.rs:1337:85-1337:86
+    src/forecast.rs:1352:10-1352:11
+    src/forecast.rs:1362:10-1362:11
+    src/forecast.rs:1412:6-1412:7
+    src/forecast.rs:1442:92-1442:93
+    src/forecast.rs:1530:79-1530:80
+    src/forecast.rs:1537:80-1537:81
+    src/forecast.rs:1538:77-1538:78
+    src/forecast.rs:1580:9-1580:52
+    src/forecast.rs:1582:73-1582:74
+    src/forecast.rs:1584:80-1584:81
+    src/forecast.rs:1587:52-1587:53
+    src/forecast.rs:1588:76-1588:77
+    src/forecast.rs:1588:78-1588:79
+    src/forecast.rs:1605:55-1605:56
+    src/forecast.rs:1630:68-1630:69
+    src/forecast.rs:1632:65-1632:66
+    src/forecast.rs:1638:60-1638:61
+    src/forecast.rs:1655:76-1655:77
+    src/forecast.rs:1706:46-1706:47
+    src/forecast.rs:1714:90-1714:91
+    src/forecast.rs:1715:74-1715:75
+    src/forecast.rs:1720:53-1720:54
+    src/forecast.rs:1724:94-1724:95
+    src/forecast.rs:1726:61-1726:62
+    src/forecast.rs:1737:72-1737:73
+    src/forecast.rs:1739:9-1739:12
+    src/forecast.rs:1749:50-1749:51
+    src/forecast.rs:1750:43-1750:44
+    src/forecast.rs:1751:72-1751:73
+    src/forecast.rs:1754:93-1754:94
+    src/forecast.rs:1756:58-1756:59
+    src/forecast.rs:1758:58-1758:59
+    src/forecast.rs:1770:52-1770:53
+    src/forecast.rs:1772:93-1772:94
+    src/forecast.rs:1774:54-1774:55
+    src/forecast.rs:1776:54-1776:55
+    src/forecast.rs:1897:13-1897:44
+    src/forecast.rs:1898:13-1898:26
+    src/forecast.rs:1898:29-1898:67
+    src/forecast.rs:1898:29-1907:14
+    src/forecast.rs:1899:17-1899:26
+    src/forecast.rs:1900:17-1900:30
+    src/forecast.rs:1901:17-1901:23
+    src/forecast.rs:1902:17-1902:23
+    src/forecast.rs:1903:17-1903:27
+    src/forecast.rs:1904:17-1904:21
+    src/forecast.rs:1907:14-1907:15
+    src/forecast.rs:1909:96-1909:97
+    src/forecast.rs:1920:39-1920:40
+    src/forecast.rs:2084:90-2084:91
+    src/forecast.rs:2147:85-2147:86
+    src/forecast.rs:2154:71-2154:72
+    src/forecast.rs:2165:98-2165:99
+    src/forecast.rs:2171:14-2171:15
+    src/forecast.rs:2183:98-2183:99
+    src/forecast.rs:2193:85-2193:86
+    src/forecast.rs:2214:98-2214:99
+    src/forecast.rs:2223:14-2223:15
+    src/forecast.rs:2238:14-2238:15
+    src/forecast.rs:2239:57-2239:58
+    src/forecast.rs:2258:14-2258:15
+    src/forecast.rs:2269:9-2269:44
+    src/forecast.rs:2276:54-2276:55
+    src/forecast.rs:2277:56-2277:57
+    src/forecast.rs:2278:56-2278:57
+    src/forecast.rs:2279:88-2279:89
+    src/forecast.rs:2279:90-2279:91
+    src/forecast.rs:2286:46-2286:47
+    src/forecast.rs:2287:55-2287:56
+    src/forecast.rs:2288:72-2288:73
+    src/forecast.rs:2318:84-2318:85
+    src/forecast.rs:2319:88-2319:89
+    src/forecast.rs:2320:92-2320:93
+    src/forecast.rs:2321:90-2321:91
+    src/forecast.rs:2353:52-2353:53
+    src/forecast.rs:2356:52-2356:53
+    src/forecast.rs:2365:90-2365:91
+    src/forecast.rs:2368:52-2368:53
+    src/forecast.rs:2369:89-2369:90
+    src/forecast.rs:2372:52-2372:53
+    src/forecast.rs:2373:81-2373:82
+    src/forecast.rs:2374:75-2374:76
+    src/forecast.rs:2387:46-2387:47
+    src/forecast.rs:2538:23-2538:47
+    src/forecast.rs:2543:19-2543:43
+    src/forecast.rs:2550:13-2550:37
+    src/forecast.rs:2555:9-2555:33
+    src/forecast.rs:2568:63-2568:64
+    src/forecast.rs:2581:13-2581:53
+    src/forecast.rs:2594:9-2594:49
+    src/forecast.rs:2654:52-2654:53
+    src/forecast.rs:2742:65-2742:66
+    src/forecast.rs:2747:56-2747:57
+    src/forecast.rs:2748:54-2748:55
+    src/forecast.rs:2751:91-2751:92
+    src/forecast.rs:2752:60-2752:61
+    src/forecast.rs:2771:52-2771:53
+    src/forecast.rs:2773:48-2773:49
+    src/forecast.rs:2776:91-2776:92
+    src/forecast.rs:2777:56-2777:57
+    src/forecast.rs:2785:61-2785:62
+    src/forecast.rs:2789:60-2789:61
+    src/forecast.rs:2790:54-2790:55
+    src/forecast.rs:2800:70-2800:71
+    src/forecast.rs:2823:9-2826:11
+    src/forecast.rs:2829:40-2829:41
+    src/forecast.rs:2833:55-2833:56
+    src/forecast.rs:2834:66-2834:67
+    src/forecast.rs:2835:70-2835:71
+    src/forecast.rs:2838:9-2838:45
+    src/forecast.rs:2840:56-2840:57
+    src/forecast.rs:2860:42-2860:43
+    src/forecast.rs:2862:9-2862:44
+    src/forecast.rs:2874:13-2874:14
+    src/forecast.rs:2876:52-2876:53
+    src/forecast.rs:2877:55-2877:56
+    src/forecast.rs:2879:44-2879:45
+    src/forecast.rs:2881:53-2881:54
+    src/forecast.rs:2894:44-2894:45
+    src/forecast.rs:2897:59-2897:60
+    src/forecast.rs:2898:70-2898:71
+    src/forecast.rs:2900:77-2900:78
+    src/forecast.rs:2905:46-2905:47
+    src/forecast.rs:2908:59-2908:60
+    src/forecast.rs:2909:59-2909:60
+    src/forecast.rs:2910:52-2910:53
+    src/forecast.rs:2938:86-2938:87
+    src/forecast.rs:2954:85-2954:86
+    src/forecast.rs:2958:48-2958:49
+    src/forecast.rs:2963:70-2963:71
+    src/forecast.rs:3016:36-3016:40
+    src/forecast.rs:3042:36-3042:46
+    src/forecast.rs:3075:84-3075:85
+    src/forecast.rs:3114:95-3114:96
+    src/forecast.rs:3171:96-3171:97
+    src/forecast.rs:3217:10-3217:11
+    src/forecast.rs:3222:67-3222:68
+    src/forecast.rs:3242:57-3242:58
+    src/forecast.rs:3290:6-3290:7
+    src/forecast.rs:3350:6-3350:7
+    src/forecast.rs:3421:96-3421:97
+    src/forecast.rs:3451:64-3451:65
+    src/forecast.rs:3466:10-3466:11
+    src/forecast.rs:3496:87-3496:88
+    src/forecast.rs:3507:6-3507:7
+    src/forecast.rs:3597:72-3597:73
+    src/forecast.rs:3604:14-3604:15
+    src/forecast.rs:3630:62-3630:63
+    src/forecast.rs:3655:21-3658:23
+    src/forecast.rs:3663:80-3663:81
+    src/forecast.rs:3671:14-3671:15
+    src/forecast.rs:3679:85-3679:86
+    src/forecast.rs:3705:15-3705:16
+    src/forecast.rs:3707:88-3707:89
+    src/forecast.rs:3718:76-3718:77
