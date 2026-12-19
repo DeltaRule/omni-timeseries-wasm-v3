@@ -3916,8 +3916,10 @@ Line-number shifts come from the new error variants (`src/error.rs`,
 cutoff 1360 -> 1397), the new MSTL wrapper (`src/ffi.rs`, 3750 -> 3826),
 the STL-driver split plus MSTL implementation (`src/stats.rs`, 3273 ->
 3533) and the re-export (`src/lib.rs`, 438 -> 439). The MSTL wrapper's
-own regions are WASM-only boundary edges (the native boundary sweep calls
-the wrapper's `Ok` path but error construction needs a `JsValue`). The
+own regions are WASM-only boundary edges: the native boundary sweep
+mirrors the wrapper against the core function instead of calling it, and
+the wrapper's error construction needs a `JsValue`, so the wrapper
+itself is exercised only under `wasm-pack test --node`. The
 entries below are the recorded spans that moved or are new; each keeps
 its earlier triage, with revision-specific line numbers.
 
