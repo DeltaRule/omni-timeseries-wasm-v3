@@ -1342,6 +1342,37 @@ describe("small-dataset parameter helpers", () => {
     const outcome = runForecastModel(wasm, "ar", timestamps.slice(0, 20), values, 2);
     expect(outcome.order).toBe(1);
     expect(outcome.label).toBe("AR(1) by OLS");
+
+    // The other AR-shaped picker entries share the same fallback: a
+    // singular design at the maximum order must shrink, not fail.
+    for (const [model, exportName, label] of [
+      ["ar-exog", "ar_exog_forecast_series", "AR(1) with exogenous support"],
+      ["ar-direct", "ar_direct_forecast_series", "Direct AR(1)"],
+    ] as const) {
+      const seenVariant: number[] = [];
+      stub[exportName] = (_t: unknown, _v: unknown, order: number, horizon: number) => {
+        seenVariant.push(order);
+        if (order >= 2) throw new Error("[SINGULAR_DESIGN] singular design");
+        return Float64Array.from([
+          ...Array.from({ length: horizon }, () => 5),
+          1,
+          2,
+          3,
+        ]);
+      };
+      const variant = runForecastModel(
+        wasm,
+        model,
+        timestamps.slice(0, 20),
+        values,
+        2,
+      );
+      // Training fit shrinks 3 -> 2 -> 1; the future refit then reuses
+      // the fitted order 1.
+      expect(seenVariant).toEqual([3, 2, 1, 1]);
+      expect(variant.order).toBe(1);
+      expect(variant.label).toBe(label);
+    }
   });
 
   it("runAnalysisBundle carries no dead, unrendered computations", () => {

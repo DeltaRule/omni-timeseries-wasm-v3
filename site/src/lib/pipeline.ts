@@ -1402,27 +1402,26 @@ export function arOrderForTrainCount(trainCount: number): number {
 }
 
 /**
- * AR forecast trying orders `maxOrder, maxOrder-1, ..., 1`, falling
- * back only on `[SINGULAR_DESIGN]`. On perfectly periodic/trending
- * training slices the lag columns of a higher-order AR are exact
- * linear combinations of each other (an alternating 40/60 series is
- * singular at p=2 and p=3 but fits exactly at p=1; a linear trend is
- * likewise singular above p=1), so the largest valid-by-count order
- * can be unfittable while a smaller order is a perfectly legitimate
- * AR model. The order actually used is returned for labelling; any
- * other error propagates unchanged.
+ * Forecast at orders `maxOrder, maxOrder-1, ..., 1`, falling back only
+ * on `[SINGULAR_DESIGN]`. On perfectly periodic/trending training
+ * slices the lag columns of a higher-order AR are exact linear
+ * combinations of each other (an alternating 40/60 series is singular
+ * at p=2 and p=3 but fits exactly at p=1; a linear trend is likewise
+ * singular above p=1), so the largest valid-by-count order can be
+ * unfittable while a smaller order is a perfectly legitimate AR model.
+ * The order actually used is returned for labelling; any other error
+ * propagates unchanged.
+ *
+ * Shared by every AR-shaped export in the picker (`ar`, `ar-exog`,
+ * `ar-direct`) so the fallback cannot apply to only one of them.
  */
-export function arForecastWithFallback(
-  wasm: TimeSeriesWasm,
-  timestamps: BigInt64Array,
-  values: Float64Array,
+export function forecastWithOrderFallback(
   maxOrder: number,
-  horizon: number,
+  fit: (order: number) => Float64Array,
 ): { order: number; raw: Float64Array } {
   for (let order = maxOrder; order >= 1; order -= 1) {
     try {
-      const raw = wasm.ar_forecast_series(timestamps, values, order, horizon);
-      return { order, raw };
+      return { order, raw: fit(order) };
     } catch (error) {
       const code = extractErrorCode(errorMessage(error));
       if (code !== "SINGULAR_DESIGN" || order === 1) {
@@ -1432,6 +1431,46 @@ export function arForecastWithFallback(
   }
   // Unreachable: the loop returns or throws at order 1.
   throw new Error("AR order search exhausted");
+}
+
+/**
+ * `ar_forecast_series` with the shared singular-design order fallback
+ * (see `forecastWithOrderFallback`).
+ */
+export function arForecastWithFallback(
+  wasm: TimeSeriesWasm,
+  timestamps: BigInt64Array,
+  values: Float64Array,
+  maxOrder: number,
+  horizon: number,
+): { order: number; raw: Float64Array } {
+  return forecastWithOrderFallback(maxOrder, (order) =>
+    wasm.ar_forecast_series(timestamps, values, order, horizon),
+  );
+}
+
+/**
+ * Display label for a forecast model. AR-shaped models report the
+ * order actually fitted (after the singular-design fallback), never
+ * the attempted maximum.
+ */
+function forecastModelLabel(
+  model: ForecastModelKey,
+  fittedOrder: number | null,
+): string {
+  if (fittedOrder === null) {
+    return FORECAST_MODEL_LABELS[model];
+  }
+  switch (model) {
+    case "ar":
+      return `AR(${fittedOrder}) by OLS`;
+    case "ar-exog":
+      return `AR(${fittedOrder}) with exogenous support`;
+    case "ar-direct":
+      return `Direct AR(${fittedOrder})`;
+    default:
+      return FORECAST_MODEL_LABELS[model];
+  }
 }
 
 /**
@@ -1552,34 +1591,42 @@ export function runForecastModel(
           0,
           0,
         );
-      case "ar-exog":
-        if (recordOrder) {
-          fittedOrder = arMaxOrder;
-        }
-        return wasm.ar_exog_forecast_series(
-          fitTimestamps,
-          vals,
-          arMaxOrder,
-          fitHorizon,
-          new Float64Array(0),
-          0,
-          new Float64Array(0),
-          0,
+      case "ar-exog": {
+        const fitted = forecastWithOrderFallback(arMaxOrder, (order) =>
+          wasm.ar_exog_forecast_series(
+            fitTimestamps,
+            vals,
+            order,
+            fitHorizon,
+            new Float64Array(0),
+            0,
+            new Float64Array(0),
+            0,
+          ),
         );
-      case "ar-direct":
         if (recordOrder) {
-          fittedOrder = arMaxOrder;
+          fittedOrder = fitted.order;
         }
-        return wasm.ar_direct_forecast_series(
-          fitTimestamps,
-          vals,
-          arMaxOrder,
-          fitHorizon,
-          new Float64Array(0),
-          0,
-          new Float64Array(0),
-          0,
+        return fitted.raw;
+      }
+      case "ar-direct": {
+        const fitted = forecastWithOrderFallback(arMaxOrder, (order) =>
+          wasm.ar_direct_forecast_series(
+            fitTimestamps,
+            vals,
+            order,
+            fitHorizon,
+            new Float64Array(0),
+            0,
+            new Float64Array(0),
+            0,
+          ),
         );
+        if (recordOrder) {
+          fittedOrder = fitted.order;
+        }
+        return fitted.raw;
+      }
       case "unobserved-components":
         return wasm.unobserved_components_forecast_series(
           fitTimestamps,
@@ -1673,10 +1720,7 @@ export function runForecastModel(
 
   return {
     model,
-    label:
-      model === "ar" && fittedOrder !== null
-        ? `AR(${fittedOrder}) by OLS`
-        : FORECAST_MODEL_LABELS[model],
+    label: forecastModelLabel(model, fittedOrder),
     forecasts,
     futureForecasts,
     futureRefitOnAllSamples,

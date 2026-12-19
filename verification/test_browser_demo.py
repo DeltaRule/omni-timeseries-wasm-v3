@@ -39,6 +39,27 @@ README = (ROOT / "README.md").read_text()
 
 DEMO_ASSETS = ["index.html", "styles.css", "demo.js", "air_passengers.csv"]
 
+
+def is_web_target_js(text):
+    """Whether wasm-pack JS output is the browser (`--target web`) glue.
+
+    wasm-pack 0.15.1 emits the default export in an export list --
+    ``export { initSync, __wbg_init as default };`` -- rather than the
+    older ``export default __wbg_init;``. The nodejs target instead
+    emits CommonJS (``module.exports``), and the bundler target imports
+    the ``.wasm`` file itself; neither can be loaded by the browser demo
+    harness, so only the ESM web shape counts.
+    """
+    if "module.exports" in text:
+        return False
+    if re.search(r"from\s+['\"][^'\"]+_bg\.wasm['\"]", text):
+        return False
+    return bool(
+        re.search(r"export\s*\{[^}]*\b__wbg_init\s+as\s+default\b", text)
+        or re.search(r"export\s+default\s+__wbg_init\b", text)
+    )
+
+
 # The three export families the ticket requires end-to-end in a browser.
 REQUIRED_EXPORTS = [
     # Analysis.
@@ -292,6 +313,23 @@ def test_web_glue_harness_is_offline_stdlib_only_and_wired_into_release_gate():
     assert "copy_demo_assets" in checker
 
 
+def test_web_target_detection_matches_wasm_pack_output():
+    # wasm-pack 0.15.1 web target: default export in an export list.
+    assert is_web_target_js(
+        "let wasm;\nexport function initSync(module) {}\n"
+        "export { initSync, __wbg_init as default };\n"
+    )
+    # Older wasm-bindgen web output: a literal default export.
+    assert is_web_target_js("function __wbg_init() {}\nexport default __wbg_init;\n")
+    # nodejs target: CommonJS, no ESM default export for the harness.
+    assert not is_web_target_js("let wasm;\nmodule.exports = __wbg_init;\n")
+    # bundler target: ESM default export, but it imports the .wasm module.
+    assert not is_web_target_js(
+        'import * as wasm from "./time_series_wasm_v3_bg.wasm";\n'
+        "export { initSync, __wbg_init as default };\n"
+    )
+
+
 def test_web_glue_tests_fail_loudly_without_a_built_web_package(tmp_path):
     node = shutil.which("node")
     if node is None:
@@ -335,16 +373,16 @@ def test_web_glue_tests_pass_against_a_built_web_package_when_present():
         )
     # pkg/ may hold the nodejs-target release build instead: the
     # release-artefact-check hook writes it there for the Node example,
-    # and it has no default export for the browser glue to initialise.
-    # Only a web-target package is usable here; otherwise skip (the
-    # release gate already ran the same harness against its scratch web
-    # build).
-    if "export default" not in (pkg / "time_series_wasm_v3.js").read_text(
-        encoding="utf-8"
+    # and it has no ESM default export for the browser glue to
+    # initialise. Only a web-target package is usable here; otherwise
+    # skip (the release gate already ran the same harness against its
+    # scratch web build).
+    if not is_web_target_js(
+        (pkg / "time_series_wasm_v3.js").read_text(encoding="utf-8")
     ):
         pytest.skip(
-            "pkg/ holds a nodejs-target release build, not the web package "
-            "the browser demo loads (run ./demo/build.sh to rebuild it)"
+            "pkg/ holds a nodejs/bundler-target release build, not the web "
+            "package the browser demo loads (run ./demo/build.sh to rebuild it)"
         )
     result = subprocess.run(  # noqa: S603 - test runs shutil.which-resolved node with a fixed argv list; no shell
         [node, "--test", "demo/demo.web.test.mjs"],
