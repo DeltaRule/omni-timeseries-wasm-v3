@@ -189,7 +189,9 @@ Three local hooks in the root `.pre-commit-config.yaml` (stage
   plus the `#prediction-model` options in `demo/index.html`), and
   unless each key's own `runForecastModel` switch case dispatches the
   export its manifest entry maps it to (helper calls such as the AR
-  fallback are resolved; a call elsewhere in the file does not count).
+  fallback are resolved; a call elsewhere in the file does not count)
+  and each `FORECAST_MODELS` entry calls the export its key maps to (a
+  swapped runner fails even when the union of calls is complete).
   Only genuinely non-model exports (the backtest helper, the
   `*_forecast_options_series` variants and multivariate VAR) are
   allowlisted, each with a documented reason in the script; the

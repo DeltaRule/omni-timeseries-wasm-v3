@@ -31,6 +31,10 @@ function wiredFixture() {
     },
     demoKeys: ["holt", "ses"],
     demoCalled: new Set(["holt_forecast_series", "ses_forecast_series"]),
+    demoDispatch: {
+      holt: ["holt_forecast_series"],
+      ses: ["ses_forecast_series"],
+    },
     demoOptions: ["holt", "ses"],
     allowlist: {},
   };
@@ -206,6 +210,41 @@ test("a model key with no runner case fails", () => {
   );
 });
 
+test("a demo key whose entry dispatches another export fails", () => {
+  // Swapping two runners keeps the union of wasm calls complete (both
+  // exports are still called somewhere in FORECAST_MODELS), so the
+  // old union-only check passed; each key must be tied to its export.
+  const fixture = wiredFixture();
+  const problems = checkManualForecastCoverage({
+    ...fixture,
+    demoDispatch: {
+      holt: ["ses_forecast_series"],
+      ses: ["holt_forecast_series"],
+    },
+  });
+  const joined = problems.join("\n");
+  assert.match(
+    joined,
+    /holt: FORECAST_MODEL_EXPORTS maps to holt_forecast_series but its FORECAST_MODELS entry in demo\/demo\.js dispatches ses_forecast_series/,
+  );
+  assert.match(
+    joined,
+    /ses: FORECAST_MODEL_EXPORTS maps to ses_forecast_series but its FORECAST_MODELS entry in demo\/demo\.js dispatches holt_forecast_series/,
+  );
+});
+
+test("a demo entry that calls no wasm export fails", () => {
+  const fixture = wiredFixture();
+  const problems = checkManualForecastCoverage({
+    ...fixture,
+    demoDispatch: { holt: [], ses: ["ses_forecast_series"] },
+  });
+  assert.match(
+    problems.join("\n"),
+    /holt: FORECAST_MODEL_EXPORTS maps to holt_forecast_series but its FORECAST_MODELS entry in demo\/demo\.js dispatches no wasm export/,
+  );
+});
+
 test("a runner case for an unknown model key fails", () => {
   const fixture = wiredFixture();
   const problems = checkManualForecastCoverage({
@@ -288,7 +327,7 @@ export const FORECAST_MODEL_EXPORTS: Record<ForecastModelKey, string> = {
   const demo = `
 export const FORECAST_MODELS = {
   ar: {
-    label: "AR",
+    label: "AR (mentions wasm.fake_forecast_series( in a string)",
     run: (wasm, t, v, h) => wasm.ar_forecast_series(t, v, 3, h),
   },
   "holt-winters-additive": {
@@ -299,6 +338,10 @@ export const FORECAST_MODELS = {
 `;
   const parsed = parseDemoForecastModels(demo);
   assert.deepEqual(parsed.keys, ["ar", "holt-winters-additive"]);
+  assert.deepEqual(parsed.dispatch, {
+    ar: ["ar_forecast_series"],
+    "holt-winters-additive": ["holt_winters_forecast_series"],
+  });
   assert.deepEqual(
     [...parsed.called].sort(),
     ["ar_forecast_series", "holt_winters_forecast_series"],

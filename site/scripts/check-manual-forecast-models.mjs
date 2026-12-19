@@ -13,9 +13,10 @@
 //          `runForecastModel` switch case actually dispatching the
 //          export (directly or through a local helper function), or
 //        * listed in the explicit allowlist below.
-//   3. Each wired export must also be a FORECAST_MODELS entry in
-//      demo/demo.js that calls `wasm.<export>(`, and every demo model
-//      key must have a matching <option> in demo/index.html.
+//   3. Each wired export must also be called by the FORECAST_MODELS
+//      entry in demo/demo.js for the SAME key (`wasm.<export>(` inside
+//      that entry, not merely somewhere in the registry), and every
+//      demo model key must have a matching <option> in demo/index.html.
 //   4. Site and demo key sets must agree, and the allowlist must stay
 //      minimal: a stale entry (not an export, not forecast-shaped, or
 //      already wired) fails the gate.
@@ -355,26 +356,35 @@ export function parseForecastRunnerDispatch(pipelineText) {
 
 /**
  * The manual forecast registry in demo/demo.js: top-level
- * `FORECAST_MODELS` keys and every `wasm.<export>(` call inside it.
+ * `FORECAST_MODELS` keys, the WASM export(s) each entry calls, and the
+ * union of all of them.
  */
 export function parseDemoForecastModels(demoText) {
   const body = objectBodyAfter(stripComments(demoText), "FORECAST_MODELS");
   if (body === null) {
-    return { keys: [], called: new Set() };
+    return { keys: [], dispatch: {}, called: new Set() };
   }
   const keys = [];
+  const dispatch = {};
   for (const entry of topLevelEntries(body)) {
     const match = entry.match(/^(?:"([^"]+)"|'([^']+)'|([A-Za-z_$][\w$]*))\s*:/);
-    if (match) {
-      keys.push(match[1] ?? match[2] ?? match[3]);
-    }
+    if (!match) continue;
+    const key = match[1] ?? match[2] ?? match[3];
+    keys.push(key);
+    // Strings are blanked: a label that merely mentions `wasm.x(` is
+    // not a call.
+    dispatch[key] = [
+      ...new Set(
+        [
+          ...stripComments(entry, { stripStrings: true }).matchAll(
+            /\bwasm\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g,
+          ),
+        ].map((call) => call[1]),
+      ),
+    ].sort();
   }
-  const called = new Set(
-    [...body.matchAll(/\bwasm\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map(
-      (match) => match[1],
-    ),
-  );
-  return { keys, called };
+  const called = new Set(Object.values(dispatch).flat());
+  return { keys, dispatch, called };
 }
 
 /** The `<option value="...">` values of the #prediction-model select. */
@@ -408,6 +418,7 @@ export function checkManualForecastCoverage({
   siteDispatch = {},
   demoKeys,
   demoCalled,
+  demoDispatch = {},
   demoOptions,
   siteSelectorUsesKeys = true,
   allowlist = NON_PICKER_FORECAST_EXPORTS,
@@ -498,6 +509,23 @@ export function checkManualForecastCoverage({
     }
   }
 
+  // The demo mirror of that check: each FORECAST_MODELS entry must call
+  // the export the key is mapped to, so swapping two runners (theta
+  // running ARIMA and vice versa) fails even though the union of calls
+  // still contains both exports.
+  for (const key of demoKeys) {
+    const expectedExport = siteExportByKey.get(key);
+    if (expectedExport === undefined) continue;
+    const dispatched = new Set(demoDispatch[key] ?? []);
+    if (!dispatched.has(expectedExport)) {
+      problems.push(
+        `${key}: FORECAST_MODEL_EXPORTS maps to ${expectedExport} but its FORECAST_MODELS entry in demo/demo.js dispatches ${
+          [...dispatched].sort().join(", ") || "no wasm export"
+        }`,
+      );
+    }
+  }
+
   // The mappings only name real exports.
   for (const name of [...wiredSite].sort()) {
     if (!exportSet.has(name)) {
@@ -568,6 +596,7 @@ export function runCheck(root) {
     siteDispatch: parseForecastRunnerDispatch(pipelineText).cases,
     demoKeys: demo.keys,
     demoCalled: demo.called,
+    demoDispatch: demo.dispatch,
     demoOptions: parseDemoForecastOptions(indexHtml),
     siteSelectorUsesKeys: /FORECAST_MODEL_KEYS\s*\.\s*map\s*\(/.test(appText),
   });

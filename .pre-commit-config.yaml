@@ -189,7 +189,8 @@ repos:
       # FORECAST_MODEL_EXPORTS + runForecastModel dispatch in
       # site/src/lib/pipeline.ts, rendered by App.tsx) and the demo
       # (FORECAST_MODELS runners in demo/demo.js plus the
-      # #prediction-model options in demo/index.html). Only
+      # #prediction-model options in demo/index.html), each key tied to
+      # the export it actually dispatches in both runners. Only
       # genuinely non-model exports may be allowlisted, with a
       # documented reason (site/scripts/check-manual-forecast-models.mjs).
       # Node >= 20 standard library only (no npm install needed).
