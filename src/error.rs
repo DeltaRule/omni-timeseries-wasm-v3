@@ -423,6 +423,13 @@ pub(crate) enum SeriesError {
     /// Impulse-response / variance-decomposition `periods` was zero
     /// (`var_irf_fevd_series` needs at least one horizon).
     InvalidPeriods { periods: u32 },
+    /// The Johansen deterministic-term selector was not `-1`, `0` or
+    /// `1` (`johansen_cointegration_series`; contract §10.18).
+    InvalidDetOrder { det_order: i32 },
+    /// The Johansen test was asked for more series than the
+    /// critical-value tables cover (`johansen_cointegration_series`;
+    /// statsmodels warns and returns NaNs above 12).
+    UnsupportedSeriesCount { n_series: u32, limit: u32 },
     /// Unobserved-components model name was not recognised
     /// (`unobserved_components_forecast_series`).
     UnknownUcModel(String),
@@ -1116,6 +1123,16 @@ impl fmt::Display for SeriesError {
                 f,
                 "invalid periods {periods}: impulse responses need at least one horizon"
             ),
+            Self::InvalidDetOrder { det_order } => write!(
+                f,
+                "invalid det_order {det_order}: expected -1 (no deterministic \
+                 term), 0 (constant) or 1 (linear trend)"
+            ),
+            Self::UnsupportedSeriesCount { n_series, limit } => write!(
+                f,
+                "unsupported series count {n_series}: the Johansen critical \
+                 values are tabulated for at most {limit} series"
+            ),
             Self::UnknownUcModel(model) => write!(
                 f,
                 "unknown unobserved-components model {model:?}: expected \
@@ -1280,6 +1297,8 @@ impl SeriesError {
             Self::InvalidVarOrder { .. } => "INVALID_VAR_ORDER",
             Self::SingularResidualCovariance => "SINGULAR_RESIDUAL_COVARIANCE",
             Self::InvalidPeriods { .. } => "INVALID_PERIODS",
+            Self::InvalidDetOrder { .. } => "INVALID_DET_ORDER",
+            Self::UnsupportedSeriesCount { .. } => "UNSUPPORTED_SERIES_COUNT",
             Self::UnknownUcModel(_) => "UNKNOWN_UC_MODEL",
             Self::InvalidUcArOrder { .. } => "INVALID_UC_AR_ORDER",
             Self::NonPositiveVariance { .. } => "NON_POSITIVE_VARIANCE",

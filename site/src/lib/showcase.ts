@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 81), each executed against the currently loaded cleaned series
+// (all 82), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -2673,6 +2673,32 @@ export const SHOWCASE: ShowcaseEntry[] = [
           `FEVD of series 0 at h=${periods - 1}: ` +
           `shock0=${formatNumber((raw[base] as number) * 100)}%, ` +
           `shock1=${formatNumber((raw[base + 1] as number) * 100)}%`,
+      };
+    },
+  },
+  {
+    name: "johansen_cointegration_series",
+    family: "Statistics & decomposition",
+    blurb: "Johansen cointegration rank test on a two-series matrix: eigenvalues (descending), sign-pinned eigenvectors, trace/max-eigenvalue statistics and 90/95/99% critical values per rank.",
+    params: [
+      numberInput("kArDiff", "Lagged differences", 1, { min: 0 }),
+      selectInput("detOrder", "Deterministic terms", "0", ["-1", "0", "1"]),
+    ],
+    run: (ctx) => {
+      const { endog } = varInputs(ctx);
+      const raw = ctx.wasm.johansen_cointegration_series(
+        endog,
+        2,
+        integerParam(ctx, "kArDiff", 0),
+        integerParam(ctx, "detOrder", -1, 1),
+      );
+      const k = 2;
+      const traceOffset = k + k * k;
+      const cvOffset = traceOffset + 2 * k;
+      return {
+        summary:
+          `Johansen (k=2): lambda=[${formatNumber(raw[0] as number)}, ${formatNumber(raw[1] as number)}]; ` +
+          `trace(rank 0)=${formatNumber(raw[traceOffset] as number)} vs 95% CV ${formatNumber(raw[cvOffset + 1] as number)}`,
       };
     },
   },

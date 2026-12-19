@@ -477,7 +477,9 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   row-major `endog_values` matrix, `n_series`, optional
   `exog_values`/`n_exog`, and `order`/`maxlags`/`steps`/`periods`/
   `exog_future` as applicable; expected flat layouts identical to the
-  four §10.15 exports), `lag_features`
+  four §10.15 exports), `johansen` (with the embedded flat row-major
+  `endog_values` matrix, `n_series`, `k_ar_diff` and `det_order`;
+  expected flat layout identical to the §10.18 export), `lag_features`
   (with `max_lag`; expected flat
   past-only matrix), `rolling_features` (with `window_ms`; expected
   flat `n × 7` rows), `differenced` (with `lag`), `dominant_fft`

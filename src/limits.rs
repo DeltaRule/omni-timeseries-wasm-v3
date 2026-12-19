@@ -272,6 +272,19 @@ pub(crate) const MAX_UC_FIT_VISITS: usize = 400_000_000;
 /// [`MAX_QR_WORK`] and their designs by [`MAX_DESIGN_ENTRIES`].
 pub(crate) const MAX_VAR_VISITS: usize = 40_000_000;
 
+/// Upper bound on deterministic work by one
+/// `johansen_cointegration_series` call (§10.18): the level detrending
+/// (`2 * observations * n_series` for the mean, `9 * observations *
+/// n_series` for the linear-trend QR), the `2 * n_series` auxiliary QR
+/// factorisations of the shared design (`2 * n_series * rows *
+/// (k_ar_diff * n_series + det + 1)^2`, once per target column), the
+/// `S00/S01/S11/S10` moment products (`rows * 2 * n_series^2`) and the
+/// eigen/normalisation sweeps (`128 * n_series^3`). Checked
+/// (`TooMuchWork`) from shape counts before any matrix is allocated;
+/// the aggregate QR work is also checked against [`MAX_QR_WORK`] and
+/// the auxiliary design against [`MAX_DESIGN_ENTRIES`].
+pub(crate) const MAX_JOHANSEN_VISITS: usize = 40_000_000;
+
 /// Upper bound on sample visits by one `garch_volatility_series` fit:
 /// `(starts * evaluations_per_start + 16 + 1) * observations` (one pass
 /// over the series per likelihood evaluation: the optimiser, arch's

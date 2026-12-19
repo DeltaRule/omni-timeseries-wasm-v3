@@ -145,6 +145,12 @@ export interface TimeSeriesWasm {
     order: number,
     periods: number,
   ): Float64Array;
+  johansen_cointegration_series(
+    endog: Values,
+    nSeries: number,
+    kArDiff: number,
+    detOrder: number,
+  ): Float64Array;
   seasonal_decompose_series(
     timestampsMs: Timestamps,
     values: Values,

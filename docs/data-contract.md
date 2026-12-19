@@ -113,7 +113,8 @@ first stage in this order determines the error:
    EWMA mode string and parameter (§10.7),
    ISO text shape and zone-era/DST wall-time resolution (§10.4),
    lag/period counts (including ARCH-LM's squared-lag domain and
-   GARCH's forecast horizon, §10.17), ADF regression string, ADF autolag string and
+   GARCH's forecast horizon, §10.17), Johansen's series-count and
+   det_order domains (§10.18), ADF regression string, ADF autolag string and
    exog shape/finiteness, KPSS regression and lags-mode strings,
    seasonal model string, seasonal `extrapolate_trend` string and
    zone string (§10.9),
@@ -139,7 +140,8 @@ first stage in this order determines the error:
    rolling window samples (trailing-time and emitted count windows),
    EWMA std pair visits, autocorrelation pair visits, PACF
    Levinson visits, seasonal filter visits, ADF/AR/ARCH-LM QR work,
-   GARCH fit sample visits, mutual-information pair visits,
+   GARCH fit sample visits, Johansen deterministic work,
+   mutual-information pair visits,
    smoother-fit objective visits,
    period-search pipeline/fit visits plus winner-forecast horizon
    visits, ARIMA-family CSS fit visits),
@@ -423,6 +425,7 @@ the budget still caps the path that replaces it:
 | `residual_diagnostics_series` (§10.13) | `n * max_lag` direct ACF pair visits | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`, shared) |
 | `forecast_backtest_series` (§10.14) | sum over folds of that fold's fit plus horizon-forecast worst case: smoother `starts * evaluations * train_n + horizon`; AR `observations * parameters^2 + (observations + horizon) * order`; Theta `3 * 500 * train_n` plus `(period + 1) * train_n` classical-filter visits plus `horizon`; seasonal-naive `train_n + horizon` (each fold generates its whole `horizon`-step forecast, one charged visit per step, as the §10.12 searches charge their winner's deferred forecasts) | 400,000,000 (`MAX_BACKTEST_VISITS`), checked after fold construction and before the first refit |
 | `var_*_series` (§10.15) | fit Householder-QR work `n_series * nobs * params^2` (selection sums it over `p = 1..=maxlags` on the common window), MA/orthogonalisation `(sum_{h=1..periods} min(h, order) + 3*periods + 1) * n_series^3 + periods * n_series^2`, recursive prediction `steps * n_series * (1 + n_exog + order * n_series)` | QR and MA/prediction work each 40,000,000 (`MAX_QR_WORK` / `MAX_VAR_VISITS`); designs 1,000,000 entries (`MAX_DESIGN_ENTRIES`); forecast points 1,000,000 (`MAX_FORECAST_POINTS`); outputs 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) |
+| `johansen_cointegration_series` (§10.18) | level detrending `2 * observations * n_series` for the mean (`det_order = 0`) or `9 * observations * n_series` for the linear-trend QR (`det_order = 1`); auxiliary QR `2 * n_series * T * (k_ar_diff*n_series + d + 1)^2` with `T = observations - k_ar_diff - 1` and `d = 1` when `det_order >= 0` (the shared design is factorised once per target column); moment products `T * 2*n_series^2`; eigen/normalisation `128 * n_series^3` | 40,000,000 (`MAX_JOHANSEN_VISITS`); the aggregate auxiliary QR term also 40,000,000 (`MAX_QR_WORK`); auxiliary design 1,000,000 entries (`MAX_DESIGN_ENTRIES`); output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) |
 | `ets_forecast_series` (§10.13) | `sum over candidates of starts * evaluations * n * 3` smoothing visits (level, trend, one ring-buffered seasonal slot) plus the winner's `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | 400,000,000 (`MAX_ETS_FIT_VISITS`) |
 | `unobserved_components_forecast_series` (§10.16) | `starts * evaluations_per_start * n * state_dim^3` dense Kalman covariance visits plus the winner's `2 * horizon * state_dim^3` forecast propagation | 400,000,000 (`MAX_UC_FIT_VISITS`); the core filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass |
 | `arch_lm_test_series` (§10.17) | auxiliary-regression QR work `rows * parameters^2` with `rows = n - lags`, `parameters = lags + 1` | 40,000,000 (`MAX_QR_WORK`), plus 1,000,000 design entries (`MAX_DESIGN_ENTRIES`) |
@@ -3511,6 +3514,115 @@ domains, then shape/budget, then computation, as listed per export.
   relative (1.592810e-1 absolute); the largest GARCH deviations are the
   early conditional-variance path values, whose absolute scale is small
   while parameters and forecasts agree far more tightly.
+
+### 10.18 Johansen cointegration rank test
+
+`johansen_cointegration_series(endog, n_series, k_ar_diff, det_order)`
+is the multivariate cointegration rank test, mapped to statsmodels
+`tsa.vector_ar.vecm.coint_johansen(endog, det_order, k_ar_diff)`
+(pinned 0.15.0). `endog` reuses the §10.15 flat row-major matrix
+convention: `rows x n_series` observations in observation order,
+`entries = rows * n_series`, with no timestamp axis, cadence
+inference or gap handling. `k_ar_diff >= 0` is the number of lagged
+differences in the auxiliary VAR, and `det_order` selects the
+deterministic terms: `-1` none, `0` a constant, `1` a constant plus
+linear trend, exactly statsmodels' three documented values. At most
+12 series are supported because the critical-value tables stop
+there (statsmodels warns and returns NaNs above 12).
+
+*Algorithm (statsmodels 0.15 `coint_johansen`).* With `Y` the levels
+and `T = rows - k_ar_diff - 1`:
+
+1. Detrend `Y` by `det_order`: nothing (`-1`), the column mean
+   (`0`), or the OLS residual on `[t, 1]` with `t` a linear grid
+   (`1`) - statsmodels' `np.vander(np.linspace(-1, 1, n))` design.
+2. `dY = diff(Y)` (so `dY_s = Y_{s+1} - Y_s`) and
+   `Z_t = [dY_{t-1}, ..., dY_{t-k_ar_diff}]` for
+   `t = k_ar_diff+1..rows-1`, aligning the targets `dY_t` and the
+   level `Y_{t-k_ar_diff}` on the same `T = rows - k_ar_diff - 1`
+   rows (statsmodels' `lagmat(dx, k)[k:]`, `dx[k:]` and
+   `endog[:rows-k][1:]`; the level target is `Y_t` at
+   `k_ar_diff = 0`, `Y_{t-1}` at `k_ar_diff = 1`, and
+   `Y_{t-k_ar_diff}` for larger lags).
+3. When `det_order >= 0`, demean `Z`, the aligned `dY` and the
+   levels (statsmodels detrends each by a constant before the
+   auxiliary regressions; equivalently the regressions carry an
+   intercept).
+4. Residualise both targets on `Z` by Householder QR, giving
+   `R0` (differences) and `R1` (levels), then form the product
+   moments `S00 = R0'R0/T`, `S01 = R0'R1/T`,
+   `S10 = S01'`, `S11 = R1'R1/T`.
+5. Solve the generalized eigenproblem
+   `|lambda S11 - S10 S00^-1 S01| = 0`. The crate computes it through
+   the symmetric reduction `C = L11^-1 S10 L00^-T`
+   (`S11 = L11 L11'`, `S00 = L00 L00'`), i.e. the symmetric PSD
+   eigenproblem `C C' w = lambda w` by cyclic Jacobi rotations, then
+   `v = L11^-T w`; eigenvalues are returned in decreasing order.
+6. Normalise the eigenvectors exactly as statsmodels:
+   `d' S11 d = I` (the `v` above already satisfies it). statsmodels
+   then flips the whole matrix by the sign of its first non-zero
+   entry, which still leaves every other column's sign to LAPACK;
+   this contract additionally pins each column so its first
+   non-zero entry is positive, making parity checkable across
+   libraries (documented sign convention, not a different
+   normalisation).
+
+*Flat output layout* (`n_series^2 + 9 * n_series` entries):
+
+```text
+[eig (k), evec (k*k row-major), trace_stat (k), max_eig_stat (k),
+ trace_crit (k*3 rank-major), max_eig_crit (k*3 rank-major)]
+```
+
+- `eig`: the `k` eigenvalues in decreasing order.
+- `evec`: the eigenvectors as columns of a row-major `k x k`
+  matrix (`evec[i*k + j]` is entry `i` of relation `j`).
+- `trace_stat[r] = -T * sum_{j>=r} ln(1 - eig[j])` and
+  `max_eig_stat[r] = -T * ln(1 - eig[r])` for rank `r = 0..k-1`.
+- `trace_crit` / `max_eig_crit`: for each rank `r`, the
+  90/95/99% critical values with `n = k - r` series from the
+  MacKinnon-Haug-Michelis (1999) tables statsmodels uses
+  (`c_sjt` / `c_sja`).
+
+*Validation order.* Matrix shape (`n_series >= 1`, non-empty,
+`endog.len()` divisible by `n_series`), finite `endog` entries,
+`det_order` in `-1..=1` (`INVALID_DET_ORDER`), `n_series <= 12`
+(`UNSUPPORTED_SERIES_COUNT`), observation sufficiency (`T > k *
+k_ar_diff + d`, where `d = 1` when `det_order >= 0` else `0`;
+`INSUFFICIENT_OBSERVATIONS`), the deterministic work budget
+(`TOO_MUCH_WORK`), the auxiliary design cap (`DESIGN_TOO_LARGE`) and
+the output cap (`TOO_MANY_ENTRIES`).
+
+*Error codes.* The stable `[CODE] message` values of §3:
+`INVALID_VAR_SHAPE` (empty column count / ragged flat matrix),
+`EMPTY_INPUT`, `NON_FINITE_VALUE`, `INVALID_DET_ORDER`,
+`UNSUPPORTED_SERIES_COUNT`, `INSUFFICIENT_OBSERVATIONS`,
+`SINGULAR_DESIGN` (collinear lagged differences, e.g. duplicated
+series), `SINGULAR_RESIDUAL_COVARIANCE` (`S00`/`S11` not positive
+definite, e.g. a perfect fit), `TOO_MUCH_WORK`, `DESIGN_TOO_LARGE`,
+`TOO_MANY_ENTRIES` and `NON_FINITE_RESULT` (an eigenvalue at or above
+one, where statsmodels would take `log` of a non-positive number).
+Every emitted value is finite; nothing panics.
+
+*Work budget.* See §9: `MAX_JOHANSEN_VISITS` bounds the level
+detrending, the `2 * n_series` auxiliary QR factorisations (the same
+design is factorised once for each target column), the moment products
+and the eigen/normalisation sweeps; the aggregate QR work is also
+checked against `MAX_QR_WORK` and the auxiliary design against
+`MAX_DESIGN_ENTRIES`.
+
+*Verification.* Golden cases embed a seeded 3-series cointegrated
+sample (80 observations, two common trends) in the synthetic fixture
+and cover `det_order = -1/0/1` with `k_ar_diff = 1` plus
+`k_ar_diff = 2` at `det_order = 0`, generated by
+`verification/generate_fixtures.py` (explicit NumPy transcription of
+the steps above) and independently recomputed with statsmodels
+`coint_johansen` by `verification/test_golden_fixtures.py`. The
+eigenvalues, eigenvectors (after the documented sign pin), trace and
+maximum-eigenvalue statistics and both critical-value matrices match
+statsmodels within the global 1e-8 native / 1e-6 WASM golden
+tolerance. `src/golden_tests.rs` asserts the same committed cases
+(native 1e-8, WASM 1e-6).
 
 ## 11. Research note: deviations from pandas / statsmodels
 

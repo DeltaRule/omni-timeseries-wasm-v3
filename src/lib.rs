@@ -150,7 +150,8 @@
 //!   `MAX_LOMB_SCARGLE_VISITS` point-frequency visits, ADF/AR/ARCH-LM
 //!   least-squares QR (plus AR fitted/forecast prediction) at
 //!   `MAX_QR_WORK`, the GARCH fit at `MAX_GARCH_FIT_VISITS`,
-//!   mutual information at
+//!   the Johansen cointegration test at `MAX_JOHANSEN_VISITS`
+//!   deterministic work units, mutual information at
 //!   `MAX_MUTUAL_INFO_PAIR_VISITS` pair visits, and optimised
 //!   smoother fits at `MAX_FORECAST_FIT_SAMPLE_VISITS` worst-case
 //!   objective visits (streaming SSE, no per-evaluation fitted
@@ -240,7 +241,9 @@
 //! preprocessing opt-ins),
 //! multivariate state-space/`VARMAX`/VECM fitting
 //! (researched follow-ons needing the multivariate Kalman surface,
-//! §10.13 decision note and §11; ETS selection ships as the explicit
+//! §10.13 decision note and §11; the Johansen cointegration rank
+//! test ships as the explicit `johansen_cointegration_series`
+//! (contract §10.18), ETS selection ships as the explicit
 //! `ets_forecast_series`, unobserved-components fitting as the explicit
 //! `unobserved_components_forecast_series` (§10.16), and SARIMA, exog forecasting,
 //! prediction intervals, direct multi-step AR, and residual
@@ -388,6 +391,7 @@ mod features;
 mod ffi;
 mod forecast;
 mod garch;
+mod johansen;
 mod limits;
 mod missing;
 mod multiseries;
@@ -412,8 +416,8 @@ pub use ffi::{
     granger_causality_series, has_regular_grid_series, holt_forecast_options_series,
     holt_forecast_series, holt_winters_forecast_options_series, holt_winters_forecast_series,
     impute_series, infer_frequency_series, interpolate_series, iso_timestamp_to_epoch_ms,
-    kpss_test_series, lag_features_series, lag_lead_features_series, largest_gap_ms,
-    lomb_scargle_series, merge_series, multi_series_feature_selection_series,
+    johansen_cointegration_series, kpss_test_series, lag_features_series, lag_lead_features_series,
+    largest_gap_ms, lomb_scargle_series, merge_series, multi_series_feature_selection_series,
     one_hot_encode_series, partial_autocorrelation_series, phillips_perron_series,
     placeholder_count_in_window, placeholder_mean, placeholder_summary,
     resample_onto_inferred_grid_series, residual_diagnostics_series,

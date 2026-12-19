@@ -105,6 +105,7 @@ masking any material drift; case/comparison counts are exact.
 | `infer_frequency` | `infer_frequency_series` | 4 | 1 | 0 | 0 | n/a |
 | `interpolate_series` | `interpolate_series` | 20 | 12 | 4720 | 7.673862e-13 | 7.362830e-15 |
 | `iso_to_epoch_ms` | `iso_timestamp_to_epoch_ms` | 1 | 1 | 0 | 0 | n/a |
+| `johansen` | `johansen_cointegration_series` | 4 | 1 | 144 | 2.948752e-12 | 9.078489e-14 |
 | `kpss` | `kpss_test_series` | 16 | 0 | 96 | 5.160317e-13 | 4.346775e-13 |
 | `lag_features` | `lag_features_series` | 4 | 4 | 10410 | 0 | 0 |
 | `lag_lead_features` | `lag_lead_features_series` | 4 | 4 | 2772 | 0 | 0 |

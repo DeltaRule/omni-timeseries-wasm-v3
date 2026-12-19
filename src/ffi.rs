@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 81 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 82 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -31,6 +31,7 @@ use crate::forecast::{
     compute_simple_exponential_smoothing_forecast_options, compute_theta_forecast,
 };
 use crate::garch::{compute_arch_lm, compute_garch_volatility};
+use crate::johansen::compute_johansen_cointegration;
 use crate::missing::{compute_impute_series, compute_interpolate_series, compute_upsample_series};
 use crate::multiseries::{
     compute_aligned_onto_inferred_grid, compute_aligned_series, compute_concatenated_series,
@@ -3470,4 +3471,68 @@ pub fn var_irf_fevd_series(
     let mut output = irfs.irfs;
     output.extend(irfs.fevd);
     Ok(output)
+}
+
+/// Johansen cointegration rank test of a flat multivariate matrix
+/// (contract §10.18; statsmodels
+/// `tsa.vector_ar.vecm.coint_johansen(endog, det_order, k_ar_diff)`).
+///
+/// JS inputs: `endog: Float64Array | number[]`, the flat row-major
+/// `rows x n_series` observation matrix (the §10.15 matrix
+/// convention: observation order, no timestamp axis); `n_series:
+/// number` (`1..=12`, the critical-value tables' range);
+/// `k_ar_diff: number` (`>= 0`, the number of lagged differences in
+/// the auxiliary VAR); and `det_order: number`, the deterministic-term
+/// selector (`-1` none, `0` constant, `1` linear trend).
+///
+/// Runs the VAR(`k_ar_diff`) auxiliary regressions by Householder QR,
+/// forms `S00/S01/S11/S10` from the residual moment matrices
+/// (divisor `T`), and solves the generalized eigenproblem
+/// `|lambda S11 - S10 S00^-1 S01| = 0` through its symmetric
+/// reduction. Returns `n_series^2 + 9 * n_series` flat entries:
+/// 1. `eig`, `n_series` eigenvalues in decreasing order;
+/// 2. `evec`, `n_series x n_series` row-major: column `j` is the
+///    `j`-th eigenvector (cointegrating relation), normalised
+///    `d' S11 d = I` as statsmodels and sign-pinned so each column's
+///    first non-zero entry is positive (statsmodels flips only the
+///    whole matrix, leaving LAPACK's per-column signs arbitrary);
+/// 3. `trace_stat`, `n_series` trace statistics by rank
+///    `0..n_series-1` (`-T * sum_{j>=r} ln(1 - lambda_j)`);
+/// 4. `max_eig_stat`, `n_series` maximum-eigenvalue statistics
+///    (`-T * ln(1 - lambda_r)`);
+/// 5. `trace_crit`, `n_series x 3` rank-major 90/95/99% critical
+///    values of the trace statistic;
+/// 6. `max_eig_crit`, `n_series x 3` rank-major 90/95/99% critical
+///    values of the maximum-eigenvalue statistic.
+///
+/// Validation order: matrix shape (`n_series >= 1`, non-empty,
+/// `endog.len()` divisible by `n_series`), finite `endog` entries,
+/// `det_order` in `-1..=1` (`INVALID_DET_ORDER`), `n_series <= 12`
+/// (`UNSUPPORTED_SERIES_COUNT`), observation sufficiency
+/// (`rows = nobs - k_ar_diff - 1 > k_ar_diff * n_series + det`,
+/// where `det = 1` when `det_order >= 0`), the deterministic work
+/// budget at 40,000,000 units (`TooMuchWork`), the auxiliary design
+/// at 1,000,000 entries (`DesignTooLarge`) and the flat output at
+/// 1,000,000 entries (`TooManyEntries`).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid matrix shape (`INVALID_VAR_SHAPE`), an empty matrix, a
+/// non-finite input (`NON_FINITE_VALUE`), an invalid `det_order`
+/// (`INVALID_DET_ORDER`), more than 12 series
+/// (`UNSUPPORTED_SERIES_COUNT`), insufficient observations
+/// (`INSUFFICIENT_OBSERVATIONS`), a singular auxiliary design
+/// (`SINGULAR_DESIGN`), a singular moment matrix
+/// (`SINGULAR_RESIDUAL_COVARIANCE`), an exceeded work/design/output
+/// cap, or a non-finite result (an eigenvalue at or above 1). It
+/// never panics.
+#[wasm_bindgen]
+pub fn johansen_cointegration_series(
+    endog: &[f64],
+    n_series: u32,
+    k_ar_diff: u32,
+    det_order: i32,
+) -> Result<Vec<f64>, JsValue> {
+    compute_johansen_cointegration(endog, n_series, k_ar_diff, det_order).map_err(to_js_value)
 }

@@ -79,6 +79,7 @@ from statsmodels.tsa.stattools import adfuller, grangercausalitytests
 from statsmodels.tsa.stattools import kpss as sm_kpss
 from statsmodels.tsa.stattools import pacf as sm_pacf
 from statsmodels.tsa.tsatools import freq_to_period
+from statsmodels.tsa.vector_ar.vecm import coint_johansen
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = ROOT / "verification" / "fixtures"
@@ -1604,6 +1605,50 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             for key in ("ssr_ftest", "ssr_chi2test", "lrtest", "params_ftest"):
                 granger_flat.extend([float(tests[key][0]), float(tests[key][1])])
         assert_close_list(granger_flat, case["expected"], context)
+    elif operation == "johansen":
+        # Multi-column Johansen cases embed their own flat row-major
+        # matrix; statsmodels coint_johansen is the independent
+        # reference for the eigenvalues, eigenvectors, statistics and
+        # critical values.
+        johansen_endog = np.asarray(case["endog_values"], dtype=float).reshape(
+            -1, case["n_series"]
+        )
+        # statsmodels casts the (exactly real) complex eigenvalues
+        # LAPACK returns under NumPy 2.5, which warns; record rather
+        # than filter so the harness still treats every other warning
+        # as an error, and assert only that known category was raised.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            johansen_result = coint_johansen(
+                johansen_endog, case["det_order"], case["k_ar_diff"]
+            )
+        assert all(
+            issubclass(entry.category, np.exceptions.ComplexWarning) for entry in caught
+        ), [entry.category.__name__ for entry in caught]
+        johansen_k = johansen_endog.shape[1]
+        # Per-column sign pin (statsmodels only flips the whole matrix).
+        johansen_evec = np.array(np.real(johansen_result.evec), dtype=float, copy=True)
+        for johansen_column in range(johansen_k):
+            johansen_entries = johansen_evec[:, johansen_column]
+            johansen_non_zero = np.flatnonzero(johansen_entries != 0)
+            if johansen_non_zero.size and johansen_entries[johansen_non_zero[0]] < 0:
+                johansen_evec[:, johansen_column] = -johansen_entries
+        johansen_flat = np.concatenate(
+            [
+                np.real(johansen_result.eig),
+                johansen_evec.ravel(),
+                johansen_result.lr1,
+                johansen_result.lr2,
+                johansen_result.cvt.ravel(),
+                johansen_result.cvm.ravel(),
+            ]
+        )
+        assert_close_list_tol(
+            johansen_flat,
+            np.asarray(case["expected"], dtype=float),
+            context,
+            STATSMODELS_TOLERANCE,
+        )
     elif operation.startswith("var_"):
         # Multi-column VAR cases embed their own flat row-major matrix;
         # statsmodels VAR is the independent reference for the fitted
@@ -3492,6 +3537,11 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
     elif case["operation"] == "var_fit":
         # A fitted VAR requires order >= 1.
         assert case["order"] == 0, f"{context}: VAR order is within domain"
+    elif case["operation"] == "johansen":
+        # Critical values are only tabulated for det_order -1/0/1.
+        assert case["det_order"] not in (-1, 0, 1), (
+            f"{context}: det_order is within domain"
+        )
     elif case["operation"] == "differenced":
         assert case["lag"] >= len(timestamps), f"{context}: lag is within domain"
     elif case["operation"] == "forecast_seasonal_naive":

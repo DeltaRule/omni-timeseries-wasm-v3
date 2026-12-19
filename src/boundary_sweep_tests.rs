@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 81 exports.
+//! never-panic / finite-or-error contract across all 82 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -54,6 +54,7 @@ use crate::ets::*;
 use crate::features::*;
 use crate::forecast::*;
 use crate::garch::*;
+use crate::johansen::*;
 use crate::limits::*;
 use crate::missing::*;
 use crate::multiseries::*;
@@ -74,7 +75,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 78] = [
+const FALLIBLE_EXPORTS: [&str; 79] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -147,6 +148,7 @@ const FALLIBLE_EXPORTS: [&str; 78] = [
     "spectrogram_series",
     "dominant_windowed_fft_series",
     "lomb_scargle_series",
+    "johansen_cointegration_series",
     "var_fit_series",
     "var_select_order_series",
     "var_forecast_series",
@@ -1198,6 +1200,12 @@ trait SweepApi {
         n_exog: u32,
         order: u32,
         periods: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn johansen_cointegration_series(
+        endog: &[f64],
+        n_series: u32,
+        k_ar_diff: u32,
+        det_order: i32,
     ) -> Result<Vec<f64>, String>;
 }
 
@@ -2467,6 +2475,16 @@ impl SweepApi for NativeSweep {
         output.extend(irfs.fevd);
         Ok(output)
     }
+
+    fn johansen_cointegration_series(
+        endog: &[f64],
+        n_series: u32,
+        k_ar_diff: u32,
+        det_order: i32,
+    ) -> Result<Vec<f64>, String> {
+        compute_johansen_cointegration(endog, n_series, k_ar_diff, det_order)
+            .map_err(|error| error.boundary_message())
+    }
 }
 
 /// WASM API: the real exported functions. Never instantiated on
@@ -3583,6 +3601,16 @@ impl SweepApi for ExportedSweep {
         periods: u32,
     ) -> Result<Vec<f64>, String> {
         super::var_irf_fevd_series(endog, n_series, exog, n_exog, order, periods)
+            .map_err(js_error_to_string)
+    }
+
+    fn johansen_cointegration_series(
+        endog: &[f64],
+        n_series: u32,
+        k_ar_diff: u32,
+        det_order: i32,
+    ) -> Result<Vec<f64>, String> {
+        super::johansen_cointegration_series(endog, n_series, k_ar_diff, det_order)
             .map_err(js_error_to_string)
     }
 }
@@ -8828,6 +8856,124 @@ fn sweep_var<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverag
     }
 }
 
+fn sweep_johansen<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "johansen_cointegration_series";
+    let check = |case: &SeriesCase,
+                 n_series: u32,
+                 k_ar_diff: u32,
+                 det_order: i32,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} n_series={n_series} k_ar_diff={k_ar_diff} det_order={det_order}",
+            case.label
+        );
+        let expected = usize::try_from(n_series)
+            .ok()
+            .map(|k| len128(k.saturating_mul(k + 9)));
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::johansen_cointegration_series(&case.values, n_series, k_ar_diff, det_order),
+            expected,
+        );
+    };
+    for case in pool {
+        let n = case.values.len();
+        let k_ar_diff = u32::try_from(if n > 4 { (n - 2) / 2 } else { 0 }).unwrap_or(u32::MAX);
+        for det_order in [-1, 0, 1, 2, -2] {
+            check(case, 2, 1, det_order, coverage);
+            check(case, 1, k_ar_diff, det_order, coverage);
+            check(case, 3, 0, det_order, coverage);
+        }
+        // Non-finite entries and a non-dividing series count.
+        let mut non_finite = case.values.clone();
+        if let Some(first) = non_finite.first_mut() {
+            *first = f64::NAN;
+        }
+        let nan_case = SeriesCase {
+            label: format!("{}-nan", case.label),
+            timestamps: case.timestamps.clone(),
+            values: non_finite,
+        };
+        check(&nan_case, 2, 1, 0, coverage);
+        if !case.values.len().is_multiple_of(2) {
+            check(case, 2, 1, 0, coverage);
+        }
+        // A lag beyond the sample is an insufficient-observations error.
+        check(case, 2, u32::MAX, 0, coverage);
+        // Zero series is an invalid matrix shape.
+        check(case, 0, 1, 0, coverage);
+    }
+    // Work-budget error: 12 series, 2,000 rows and 12 lagged
+    // differences make the 2 * n_series auxiliary QR factorisations
+    // exceed MAX_JOHANSEN_VISITS.
+    let rows = 2_000;
+    let budget_endog: Vec<f64> = (0..rows * 12)
+        .map(|index| f64_of_usize(index % 7) + 0.01 * f64_of_usize(index))
+        .collect();
+    let budget_case = SeriesCase {
+        label: "johansen-budget".to_string(),
+        timestamps: (0..rows)
+            .map(|index| i64::try_from(index).unwrap_or(i64::MAX))
+            .collect(),
+        values: budget_endog,
+    };
+    check(&budget_case, 12, 12, 0, coverage);
+    // The systematic errors above are documented, not just "some Err":
+    // assert each stable code's message for one representative input.
+    let expect_error = |context: &str, result: Result<Vec<f64>, String>, needle: &str| match result
+    {
+        Err(message) => assert!(
+            message.contains(needle),
+            "{context}: error {message:?} does not contain {needle:?}"
+        ),
+        Ok(values) => panic!("{context}: expected an error, got {} values", values.len()),
+    };
+    let sample = pool
+        .iter()
+        .find(|case| case.values.len() >= 6)
+        .expect("the sweep pool has a multi-sample case");
+    expect_error(
+        "johansen det_order",
+        A::johansen_cointegration_series(&sample.values, 2, 1, 2),
+        "invalid det_order",
+    );
+    expect_error(
+        "johansen lag",
+        A::johansen_cointegration_series(&sample.values, 2, u32::MAX, 0),
+        "insufficient observations",
+    );
+    expect_error(
+        "johansen shape",
+        A::johansen_cointegration_series(&sample.values, 0, 1, 0),
+        "invalid VAR matrix shape",
+    );
+    let mut non_finite = sample.values.clone();
+    non_finite[0] = f64::INFINITY;
+    expect_error(
+        "johansen finiteness",
+        A::johansen_cointegration_series(&non_finite, 2, 1, 0),
+        "non-finite value",
+    );
+    expect_error(
+        "johansen budget",
+        A::johansen_cointegration_series(&budget_case.values, 12, 12, 0),
+        "too much work",
+    );
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let n_series = pick_u32(rng, &[1, 2, 3]);
+        let k_ar_diff = pick_u32(rng, &[0, 1, 2, 5, u32::MAX]);
+        let det_order = pick_u32(rng, &[0, 1, 2, 3]).wrapping_sub(1) as i32;
+        check(&case, n_series, k_ar_diff, det_order, coverage);
+    }
+}
+
 /// Run the whole sweep against one boundary implementation and
 /// return its coverage ledger.
 fn run_boundary_sweep<A: SweepApi>() -> Coverage {
@@ -8904,6 +9050,9 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_var::<A>(&mut rng, &pool, &mut coverage);
     sweep_uc::<A>(&mut rng, &pool, &mut coverage);
     sweep_lomb_scargle::<A>(&mut rng, &pool, &mut coverage);
+    // Appended after the Lomb-Scargle sweep for the same RNG-stability
+    // reason: earlier exports keep their seeded cases unchanged.
+    sweep_johansen::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

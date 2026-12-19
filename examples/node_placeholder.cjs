@@ -52,6 +52,7 @@ const {
   spectrogram_series,
   dominant_windowed_fft_series,
   lomb_scargle_series,
+  johansen_cointegration_series,
   largest_gap_ms,
   partial_autocorrelation_series,
   placeholder_count_in_window,
@@ -517,6 +518,23 @@ const lombRange = lomb_scargle_series(
 );
 console.log(`lomb_scargle_series(ramp, range [0.5, 2.5) step 0.5) = ${lombRange}`);
 assert.deepEqual([...lombRange.slice(0, 4)], [0.5, 1, 1.5, 2]);
+
+// Johansen cointegration rank test on two random-walk levels whose
+// spread is stationary (80 rows, constant, one lagged difference).
+const johansenRows = 80;
+const johansenEndog = [];
+let johansenLevelA = 0;
+let johansenLevelB = 0;
+for (let t = 0; t < johansenRows; t += 1) {
+  johansenLevelA += Math.sin(t * 0.7) + 0.4;
+  johansenLevelB += Math.cos(t * 0.3) + 0.2;
+  johansenEndog.push(johansenLevelA, johansenLevelB + 0.5 * johansenLevelA + ((t % 5) - 2) * 0.1);
+}
+const johansen = johansen_cointegration_series(johansenEndog, 2, 1, 0);
+console.log(`johansen_cointegration_series(2 series, k_ar_diff=1, det_order=0) = ${johansen}`);
+assert.equal(johansen.length, 22);
+assert.ok(johansen[0] >= johansen[1], "johansen eigenvalues are descending");
+assert.ok(johansen[2 + 4] >= 0, "johansen trace statistic is non-negative");
 
 // Selection over the lag matrix against the current values (the
 // leak-free pairing): lag-2 (column 1) wins, ranking encoded as

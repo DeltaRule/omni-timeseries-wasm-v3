@@ -30,7 +30,10 @@ intervals), and the VAR exports (multivariate VAR(p) by
 equation-wise OLS with intercept/exog, AIC/BIC/HQIC/FPE order
 selection, multi-step forecasts, and orthogonalised impulse
 responses / forecast-error variance decompositions — contract
-§10.15), and the calendar/frequency exports (deterministic frequency
+§10.15), and the Johansen cointegration rank test with trace /
+maximum-eigenvalue statistics and MacKinnon critical values
+(`johansen_cointegration_series`; contract §10.18), and the
+calendar/frequency exports (deterministic frequency
 inference with an irregular-axis error, the regular-grid gate, ISO
 date-time parsing/formatting in explicit zones with DST rules for
 `UTC`/fixed offsets/`America/New_York`/`Europe/London`,
@@ -161,7 +164,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-81-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-82-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -217,6 +220,7 @@ the `rlib`.
 | `var_select_order_series` | `fn(&[f64], u32, &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(endog, n_series, exog, n_exog, maxlags: number): Float64Array` — `[aic, bic, hqic, fpe]` per order `1..=maxlags`, then the four selected orders (§10.15) |
 | `var_forecast_series` | `fn(&[f64], u32, &[f64], u32, u32, u32, &[f64]) -> Result<Vec<f64>, JsValue>` | `(endog, n_series, exog, n_exog, order: number, steps: number, exog_future: Float64Array \| number[]): Float64Array` — `steps x n_series` forecasts, step-major (§10.15) |
 | `var_irf_fevd_series` | `fn(&[f64], u32, &[f64], u32, u32, u32) -> Result<Vec<f64>, JsValue>` | `(endog, n_series, exog, n_exog, order: number, periods: number): Float64Array` — orthogonalised IRFs `(periods+1) x k x k`, then FEVD `k x periods x k` (§10.15) |
+| `johansen_cointegration_series` | `fn(&[f64], u32, u32, i32) -> Result<Vec<f64>, JsValue>` | `(endog: Float64Array \| number[], n_series: number, k_ar_diff: number, det_order: number): Float64Array` — flat row-major multi-column matrix; `[eig (k), evec (k*k row-major), trace_stat (k), max_eig_stat (k), trace_crit (k*3), max_eig_crit (k*3)]`, statsmodels `coint_johansen` (§10.18) |
 | `seasonal_decompose_series` | `fn(&[i64], &[f64], u32, &str, bool, &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, model: string, two_sided: boolean, extrapolate_trend: string, zone: string): Float64Array` — `[seasonal (n), trend (m), resid (m)]` (defaults `true`/`"0"`, explicit period) |
 | `stl_decompose_series` | `fn(&[i64], &[f64], u32, u32, u32, u32, bool, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, seasonal: number, trend: number, low_pass: number, robust: boolean, inner_iter: number, outer_iter: number): Float64Array` — `[seasonal (n), trend (n), resid (n)]` (zero window/iteration sentinels = statsmodels defaults; §10.9) |
 | `lag_features_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` — flat `(n-max_lag) × max_lag` past-only matrix |
@@ -572,8 +576,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **714,506 bytes** (SHA-256
-`88c52c2072d87dd4759cf106073655ea4c64a2df8b5b5428ef6879c6063021e5`; the
+`time_series_wasm_v3_bg.wasm` is **739,072 bytes** (SHA-256
+`1bce0521c1fecf245916a8876588c11c0c04a24104a6a60741c9b4c707a7e7b7`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -677,6 +681,7 @@ the export — split or downsample the series upstream and retry.
 | `garch_volatility_series` (§10.17) | `O((starts * evaluations + 16 + 1) * n)` likelihood sample visits (optimiser, starting grid and final path) plus `horizon` forecast steps | visits `<= 40,000,000` (`MAX_GARCH_FIT_VISITS`); `starts = 5`, evaluations per start `100..=2,000` (derived from the budget; below 100 errors) |
 | `granger_causality_series` (§10.9) | Householder QR `O(sum_L (n-L) * ((2L+1)^2 + (L+1)^2))` over the joint + restricted design of every lag | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap; checked before allocating |
 | `var_*_series` (§10.15) | Householder QR `O(n_series * nobs * params^2)` per fit (order selection sums over `p = 1..=maxlags`); MA/orthogonalisation `O((periods * order + periods) * n_series^3)`; recursive forecasts `O(steps * n_series * (1 + n_exog + order * n_series))` | QR work `<= 40,000,000` (`MAX_QR_WORK`), MA/prediction work `<= 40,000,000` (`MAX_VAR_VISITS`), designs `<= 1,000,000` entries, outputs `<= 1,000,000` entries; all checked before the heavy computation |
+| `johansen_cointegration_series` (§10.18) | `2 * n_series` auxiliary QR factorisations `O(n_series * T * (k_ar_diff * n_series + d + 1)^2)` plus detrending, moment products and `O(n_series^3)` eigen/normalisation | work `<= 40,000,000` (`MAX_JOHANSEN_VISITS`), aggregate QR term also `<= 40,000,000` (`MAX_QR_WORK`), design `<= 1,000,000` entries, output `<= 1,000,000` entries; checked before allocating |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters/Theta fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 (Theta 26,666; options path: 11,428 / 5,000 / 3,333 per candidate, plus 301·n Box-Cox estimate visits when estimating `lambda`) |
 | ETS selection | `O(candidates * starts * evaluations * n)` smoothing visits plus `2 * horizon * d^3` interval propagation (two dense `d x d` matrix products per step) | visits `<= 400,000,000` (`MAX_ETS_FIT_VISITS`); the general Kalman core is capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) plus `observations * state_dim <= 4,000,000` stored state entries (`MAX_STATESPACE_STATE_ENTRIES`) |
@@ -832,7 +837,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **714,506 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **739,072 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -1005,7 +1010,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 81 exports — over 20,000 calls asserting `Ok` with
+all 82 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -1208,7 +1213,9 @@ for future work: `docs/api-reference.md` §5.
   VAR(p) ships as the explicit §10.15 exports (`var_fit_series`,
   `var_select_order_series`, `var_forecast_series`,
   `var_irf_fevd_series`; no structural VAR, no VECM, no
-  reordering), unobserved-components fitting ships as the explicit
+  reordering), the Johansen cointegration rank test ships as the
+  explicit §10.18 `johansen_cointegration_series` (rank test only,
+  not VECM estimation), unobserved-components fitting ships as the explicit
   §10.16 `unobserved_components_forecast_series` (structural menu,
   exact diffuse Kalman MLE, prediction intervals), while VARMAX
   remains a researched follow-on
