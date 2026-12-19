@@ -117,6 +117,8 @@ EXPECTED_EXPORTS = {
     "var_forecast_series",
     "var_irf_fevd_series",
     "johansen_cointegration_series",
+    "vecm_fit_series",
+    "vecm_forecast_series",
     "unobserved_components_forecast_series",
 }
 
@@ -538,6 +540,14 @@ def test_parity_report_matches_fixtures_and_markdown():
             # recorded, so the strictest documented bound (6%) applies.
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 0.06, f"{operation}: per-case bound"
+        elif operation == "vecm_fit":
+            # The fitted beta/det_coef_coint blocks contain structurally
+            # zero entries (a normalised beta row is exactly the
+            # identity), so a near-zero expected entry makes the relative
+            # ratio meaningless even when the absolute error is ~1e-14.
+            # The golden rule is absolute + relative at 1e-8 per value, so
+            # bound the recorded absolute maximum here instead.
+            assert row["max_abs_error"] <= 1e-8, operation
         elif operation not in FORECAST_OPERATIONS:
             # Global-rule operations: max relative error stays within
             # the 1e-8 native relative tolerance (scaled outputs such

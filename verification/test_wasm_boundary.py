@@ -160,6 +160,10 @@ def test_exports_are_the_small_typed_flat_surface():
         "pub fn dominant_windowed_fft_series(",
         "pub fn lomb_scargle_series(",
         "pub fn johansen_cointegration_series(",
+        "pub fn vecm_fit_series(",
+        "pub fn vecm_forecast_series(",
+        "coint_rank: u32",
+        "deterministic: &str",
         "pub fn arch_lm_test_series(",
         "pub fn garch_volatility_series(",
         "target_index: u32",
@@ -258,6 +262,8 @@ def test_exports_are_the_small_typed_flat_surface():
         "dominant_windowed_fft_series",
         "lomb_scargle_series",
         "johansen_cointegration_series",
+        "vecm_fit_series",
+        "vecm_forecast_series",
         "arch_lm_test_series",
         "garch_volatility_series",
         "unobserved_components_forecast_series",
@@ -265,7 +271,7 @@ def test_exports_are_the_small_typed_flat_surface():
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 82
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 84
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -396,6 +402,8 @@ def test_js_example_calls_exports_end_to_end():
         "dominant_windowed_fft_series",
         "lomb_scargle_series",
         "johansen_cointegration_series",
+        "vecm_fit_series",
+        "vecm_forecast_series",
     ]:
         assert name in script, name
     # i64 epoch-ms values must cross the JS boundary as bigint.
@@ -497,6 +505,8 @@ def test_boundary_sweep_covers_every_export_deterministically():
         "var_select_order_series",
         "var_forecast_series",
         "var_irf_fevd_series",
+        "vecm_fit_series",
+        "vecm_forecast_series",
     ]:
         assert name in sweep, name
     # Adversarial corners the sweep must keep generating.
@@ -534,7 +544,7 @@ def test_every_series_error_variant_has_one_stable_documented_code():
     # The documented code table covers every variant exactly once, the
     # Rust match is exhaustive over the same set, and each code is the
     # variant's SCREAMING_SNAKE spelling (unique, never reused).
-    assert len(variants) == 127, variants
+    assert len(variants) == 129, variants
     assert set(codes) == set(variants), (
         set(variants) - set(codes),
         set(codes) - set(variants),

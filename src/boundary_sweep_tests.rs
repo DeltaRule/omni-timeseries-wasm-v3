@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 82 exports.
+//! never-panic / finite-or-error contract across all 84 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -64,6 +64,7 @@ use crate::stats::*;
 use crate::uc::*;
 use crate::validation::*;
 use crate::var::*;
+use crate::vecm::*;
 
 /// Fixed seed for the sweep generator (non-zero, as xorshift
 /// requires). Changing it changes the seeded cases; the systematic
@@ -75,7 +76,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 79] = [
+const FALLIBLE_EXPORTS: [&str; 81] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -153,6 +154,8 @@ const FALLIBLE_EXPORTS: [&str; 79] = [
     "var_select_order_series",
     "var_forecast_series",
     "var_irf_fevd_series",
+    "vecm_fit_series",
+    "vecm_forecast_series",
     "arch_lm_test_series",
     "garch_volatility_series",
 ];
@@ -1206,6 +1209,30 @@ trait SweepApi {
         n_series: u32,
         k_ar_diff: u32,
         det_order: i32,
+    ) -> Result<Vec<f64>, String>;
+    fn vecm_fit_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        k_ar_diff: u32,
+        coint_rank: u32,
+        deterministic: &str,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sweep mirrors the export's flat VECM signature (matrix, exog matrix, lag order, rank, deterministic terms, horizon and future exog path)"
+    )]
+    fn vecm_forecast_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        k_ar_diff: u32,
+        coint_rank: u32,
+        deterministic: &str,
+        steps: u32,
+        exog_future: &[f64],
     ) -> Result<Vec<f64>, String>;
 }
 
@@ -2485,6 +2512,57 @@ impl SweepApi for NativeSweep {
         compute_johansen_cointegration(endog, n_series, k_ar_diff, det_order)
             .map_err(|error| error.boundary_message())
     }
+
+    fn vecm_fit_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        k_ar_diff: u32,
+        coint_rank: u32,
+        deterministic: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_vecm_fit(
+            endog,
+            n_series,
+            exog,
+            n_exog,
+            k_ar_diff,
+            coint_rank,
+            deterministic,
+        )
+        .map_err(|error| error.boundary_message())
+        .map(VecmFit::into_flat)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sweep mirrors the export's flat VECM signature (matrix, exog matrix, lag order, rank, deterministic terms, horizon and future exog path)"
+    )]
+    fn vecm_forecast_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        k_ar_diff: u32,
+        coint_rank: u32,
+        deterministic: &str,
+        steps: u32,
+        exog_future: &[f64],
+    ) -> Result<Vec<f64>, String> {
+        compute_vecm_forecast(
+            endog,
+            n_series,
+            exog,
+            n_exog,
+            k_ar_diff,
+            coint_rank,
+            deterministic,
+            steps,
+            exog_future,
+        )
+        .map_err(|error| error.boundary_message())
+    }
 }
 
 /// WASM API: the real exported functions. Never instantiated on
@@ -3612,6 +3690,56 @@ impl SweepApi for ExportedSweep {
     ) -> Result<Vec<f64>, String> {
         super::johansen_cointegration_series(endog, n_series, k_ar_diff, det_order)
             .map_err(js_error_to_string)
+    }
+
+    fn vecm_fit_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        k_ar_diff: u32,
+        coint_rank: u32,
+        deterministic: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::vecm_fit_series(
+            endog,
+            n_series,
+            exog,
+            n_exog,
+            k_ar_diff,
+            coint_rank,
+            deterministic,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sweep mirrors the export's flat VECM signature (matrix, exog matrix, lag order, rank, deterministic terms, horizon and future exog path)"
+    )]
+    fn vecm_forecast_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        k_ar_diff: u32,
+        coint_rank: u32,
+        deterministic: &str,
+        steps: u32,
+        exog_future: &[f64],
+    ) -> Result<Vec<f64>, String> {
+        super::vecm_forecast_series(
+            endog,
+            n_series,
+            exog,
+            n_exog,
+            k_ar_diff,
+            coint_rank,
+            deterministic,
+            steps,
+            exog_future,
+        )
+        .map_err(js_error_to_string)
     }
 }
 
@@ -8974,6 +9102,218 @@ fn sweep_johansen<A: SweepApi>(
     }
 }
 
+fn sweep_vecm<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage: &mut Coverage) {
+    let deterministic_pool = ["n", "co", "ci", "lo", "li", "cili", "colo"];
+    let expected_fit_len =
+        |n_series: u32, k_ar_diff: u32, coint_rank: u32, deterministic: &str| -> Option<u128> {
+            let k = usize::try_from(n_series).ok()?;
+            let lag = usize::try_from(k_ar_diff).unwrap_or(usize::MAX);
+            let rank = usize::try_from(coint_rank).unwrap_or(usize::MAX);
+            let outside = usize::from(deterministic.contains("co"))
+                + usize::from(deterministic.contains("lo"));
+            let inside = usize::from(deterministic.contains("ci"))
+                + usize::from(deterministic.contains("li"));
+            let q = k.saturating_mul(lag).saturating_add(outside);
+            Some(len128(
+                k.saturating_mul(q)
+                    .saturating_add(
+                        2usize
+                            .saturating_mul(k)
+                            .saturating_add(inside)
+                            .saturating_mul(rank),
+                    )
+                    .saturating_add(k.saturating_mul(k))
+                    .saturating_add(3),
+            ))
+        };
+    let check_fit = |case: &SeriesCase,
+                     n_series: u32,
+                     k_ar_diff: u32,
+                     coint_rank: u32,
+                     deterministic: &str,
+                     coverage: &mut Coverage| {
+        let context = format!(
+            "vecm_fit_series case={} n_series={n_series} k_ar_diff={k_ar_diff} \
+             coint_rank={coint_rank} deterministic={deterministic:?}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            "vecm_fit_series",
+            &context,
+            A::vecm_fit_series(
+                &case.values,
+                n_series,
+                &[],
+                0,
+                k_ar_diff,
+                coint_rank,
+                deterministic,
+            ),
+            expected_fit_len(n_series, k_ar_diff, coint_rank, deterministic),
+        );
+    };
+    let check_forecast = |case: &SeriesCase,
+                          n_series: u32,
+                          k_ar_diff: u32,
+                          coint_rank: u32,
+                          deterministic: &str,
+                          steps: u32,
+                          coverage: &mut Coverage| {
+        let context = format!(
+            "vecm_forecast_series case={} n_series={n_series} k_ar_diff={k_ar_diff} \
+             coint_rank={coint_rank} deterministic={deterministic:?} steps={steps}",
+            case.label
+        );
+        let expected = usize::try_from(n_series).ok().and_then(|k| {
+            usize::try_from(steps)
+                .ok()
+                .map(|s| len128(k.saturating_mul(s)))
+        });
+        check_vec(
+            coverage,
+            "vecm_forecast_series",
+            &context,
+            A::vecm_forecast_series(
+                &case.values,
+                n_series,
+                &[],
+                0,
+                k_ar_diff,
+                coint_rank,
+                deterministic,
+                steps,
+                &[],
+            ),
+            expected,
+        );
+    };
+    for case in pool {
+        let n = case.values.len();
+        let k_ar_diff = u32::try_from(if n > 4 { (n - 2) / 2 } else { 0 }).unwrap_or(u32::MAX);
+        for deterministic in deterministic_pool {
+            for rank in [0, 1, 2] {
+                check_fit(case, 2, 1, rank, deterministic, coverage);
+            }
+            check_fit(case, 1, k_ar_diff, 1, deterministic, coverage);
+            check_fit(case, 3, 0, 1, deterministic, coverage);
+            check_forecast(case, 2, 1, 1, deterministic, 3, coverage);
+        }
+        // Rank above the series count and an unknown deterministic spelling.
+        check_fit(case, 2, 1, 3, "co", coverage);
+        check_fit(case, 2, 1, 1, "xx", coverage);
+        // Non-finite entries and a non-dividing series count.
+        let mut non_finite = case.values.clone();
+        if let Some(first) = non_finite.first_mut() {
+            *first = f64::NAN;
+        }
+        let nan_case = SeriesCase {
+            label: format!("{}-nan", case.label),
+            timestamps: case.timestamps.clone(),
+            values: non_finite,
+        };
+        check_fit(&nan_case, 2, 1, 1, "co", coverage);
+        if !case.values.len().is_multiple_of(2) {
+            check_fit(case, 2, 1, 1, "co", coverage);
+        }
+        // A lag beyond the sample is an insufficient-observations error
+        // and a zero series count an invalid matrix shape.
+        check_fit(case, 2, u32::MAX, 1, "co", coverage);
+        check_fit(case, 0, 1, 1, "co", coverage);
+    }
+    // Work-budget error: 12 series, 2,000 rows and 12 lagged differences
+    // put the auxiliary QR factorisations over MAX_VECM_VISITS.
+    let rows = 2_000;
+    let budget_endog: Vec<f64> = (0..rows * 12)
+        .map(|index| f64_of_usize(index % 7) + 0.01 * f64_of_usize(index))
+        .collect();
+    let budget_case = SeriesCase {
+        label: "vecm-budget".to_string(),
+        timestamps: (0..rows)
+            .map(|index| i64::try_from(index).unwrap_or(i64::MAX))
+            .collect(),
+        values: budget_endog,
+    };
+    check_fit(&budget_case, 12, 12, 1, "co", coverage);
+    check_forecast(&budget_case, 12, 12, 1, "co", 1, coverage);
+    // The systematic errors above are documented, not just "some Err":
+    // assert each stable code's message for one representative input.
+    let expect_error = |context: &str, result: Result<Vec<f64>, String>, needle: &str| match result
+    {
+        Err(message) => assert!(
+            message.contains(needle),
+            "{context}: error {message:?} does not contain {needle:?}"
+        ),
+        Ok(values) => panic!("{context}: expected an error, got {} values", values.len()),
+    };
+    let sample = pool
+        .iter()
+        .find(|case| case.values.len() >= 6)
+        .expect("the sweep pool has a multi-sample case");
+    expect_error(
+        "vecm rank",
+        A::vecm_fit_series(&sample.values, 2, &[], 0, 1, 3, "co"),
+        "invalid cointegration rank",
+    );
+    expect_error(
+        "vecm deterministic",
+        A::vecm_fit_series(&sample.values, 2, &[], 0, 1, 1, "xx"),
+        "unknown deterministic terms",
+    );
+    expect_error(
+        "vecm lag",
+        A::vecm_fit_series(&sample.values, 2, &[], 0, u32::MAX, 1, "co"),
+        "insufficient observations",
+    );
+    expect_error(
+        "vecm shape",
+        A::vecm_fit_series(&sample.values, 0, &[], 0, 1, 1, "co"),
+        "invalid VAR matrix shape",
+    );
+    let mut non_finite = sample.values.clone();
+    non_finite[0] = f64::INFINITY;
+    expect_error(
+        "vecm finiteness",
+        A::vecm_fit_series(&non_finite, 2, &[], 0, 1, 1, "co"),
+        "non-finite value",
+    );
+    expect_error(
+        "vecm budget",
+        A::vecm_fit_series(&budget_case.values, 12, &[], 0, 12, 1, "co"),
+        "too much work",
+    );
+    expect_error(
+        "vecm forecast horizon",
+        A::vecm_forecast_series(&sample.values, 2, &[], 0, 1, 1, "co", 0, &[]),
+        "invalid horizon",
+    );
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let n_series = pick_u32(rng, &[1, 2, 3]);
+        let k_ar_diff = pick_u32(rng, &[0, 1, 2, 5, u32::MAX]);
+        let coint_rank = pick_u32(rng, &[0, 1, 2, 3, u32::MAX]);
+        let deterministic = pick_str(rng, &["n", "co", "ci", "lo", "li", "cili", "colo", "xx"]);
+        let steps = pick_u32(rng, &[0, 1, 3, u32::MAX]);
+        check_fit(
+            &case,
+            n_series,
+            k_ar_diff,
+            coint_rank,
+            deterministic,
+            coverage,
+        );
+        check_forecast(
+            &case,
+            n_series,
+            k_ar_diff,
+            coint_rank,
+            deterministic,
+            steps,
+            coverage,
+        );
+    }
+}
+
 /// Run the whole sweep against one boundary implementation and
 /// return its coverage ledger.
 fn run_boundary_sweep<A: SweepApi>() -> Coverage {
@@ -9053,6 +9393,8 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     // Appended after the Lomb-Scargle sweep for the same RNG-stability
     // reason: earlier exports keep their seeded cases unchanged.
     sweep_johansen::<A>(&mut rng, &pool, &mut coverage);
+    // Appended last for the same RNG-stability reason.
+    sweep_vecm::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

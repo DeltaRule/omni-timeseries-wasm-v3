@@ -426,6 +426,7 @@ the budget still caps the path that replaces it:
 | `forecast_backtest_series` (§10.14) | sum over folds of that fold's fit plus horizon-forecast worst case: smoother `starts * evaluations * train_n + horizon`; AR `observations * parameters^2 + (observations + horizon) * order`; Theta `3 * 500 * train_n` plus `(period + 1) * train_n` classical-filter visits plus `horizon`; seasonal-naive `train_n + horizon` (each fold generates its whole `horizon`-step forecast, one charged visit per step, as the §10.12 searches charge their winner's deferred forecasts) | 400,000,000 (`MAX_BACKTEST_VISITS`), checked after fold construction and before the first refit |
 | `var_*_series` (§10.15) | fit Householder-QR work `n_series * nobs * params^2` (selection sums it over `p = 1..=maxlags` on the common window), MA/orthogonalisation `(sum_{h=1..periods} min(h, order) + 3*periods + 1) * n_series^3 + periods * n_series^2`, recursive prediction `steps * n_series * (1 + n_exog + order * n_series)` | QR and MA/prediction work each 40,000,000 (`MAX_QR_WORK` / `MAX_VAR_VISITS`); designs 1,000,000 entries (`MAX_DESIGN_ENTRIES`); forecast points 1,000,000 (`MAX_FORECAST_POINTS`); outputs 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) |
 | `johansen_cointegration_series` (§10.18) | level detrending `2 * observations * n_series` for the mean (`det_order = 0`) or `9 * observations * n_series` for the linear-trend QR (`det_order = 1`); auxiliary QR `2 * n_series * T * (k_ar_diff*n_series + d + 1)^2` with `T = observations - k_ar_diff - 1` and `d = 1` when `det_order >= 0` (the shared design is factorised once per target column); moment products `T * 2*n_series^2`; eigen/normalisation `128 * n_series^3` | 40,000,000 (`MAX_JOHANSEN_VISITS`); the aggregate auxiliary QR term also 40,000,000 (`MAX_QR_WORK`); auxiliary design 1,000,000 entries (`MAX_DESIGN_ENTRIES`); output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) |
+| `vecm_fit_series` / `vecm_forecast_series` (§10.19) | data/lag layout `T * K * (k_ar_diff + 1)`; augmented QR `(3*K + d) * T * (q + 1)^2` with `q = k_ar_diff*K + out + n_exog` (two target blocks then the `K` short-run equations); moment products `T * (K^2 + K*(K+d) + (K+d)^2)`; eigen/normalisation `128 * (K+d)^3 + 4*r^3`; forecast recursion `steps * K * (out + n_exog + k_ar*K)` | 40,000,000 (`MAX_VECM_VISITS`); the aggregate QR term also 40,000,000 (`MAX_QR_WORK`); design 1,000,000 entries (`MAX_DESIGN_ENTRIES`); output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`); forecasts 1,000,000 points (`MAX_FORECAST_POINTS`) and prediction work 40,000,000 (`MAX_VAR_VISITS`) |
 | `ets_forecast_series` (§10.13) | `sum over candidates of starts * evaluations * n * 3` smoothing visits (level, trend, one ring-buffered seasonal slot) plus the winner's `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | 400,000,000 (`MAX_ETS_FIT_VISITS`) |
 | `unobserved_components_forecast_series` (§10.16) | `starts * evaluations_per_start * n * state_dim^3` dense Kalman covariance visits plus the winner's `2 * horizon * state_dim^3` forecast propagation | 400,000,000 (`MAX_UC_FIT_VISITS`); the core filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass |
 | `arch_lm_test_series` (§10.17) | auxiliary-regression QR work `rows * parameters^2` with `rows = n - lags`, `parameters = lags + 1` | 40,000,000 (`MAX_QR_WORK`), plus 1,000,000 design entries (`MAX_DESIGN_ENTRIES`) |
@@ -2909,15 +2910,16 @@ optimiser of the state-space core (`src/statespace.rs::optimise_bounded`,
 whose convergence/error policy is documented in the module and below),
 verified against `ETSModel`. `VAR(p)` itself is now implemented as
 the §10.15 exports by equation-wise OLS (a finite-sample
-least-squares estimator, no Kalman filter needed). The general
+least-squares estimator, no Kalman filter needed), and the VECM as the
+§10.19 exports by the two-step reduced-rank estimator on top of the
+§10.18 cointegration rank test. The general
 diffuse Kalman filter in the same module now backs the §10.16
 `unobserved_components_forecast_series` structural fit (exact
 diffuse likelihood, bounded multi-start optimiser). The remaining
-multivariate state-space surface, `VARMAX` and VECM (plus
-structural VAR restrictions and cointegration rank tests), needs a
-multivariate state and its own parameterisations, recorded
-explicitly in §11 instead of silently omitted. Holt-Winters
-(§10.3) remains the plain ETS-shaped smoother.
+multivariate state-space surface, `VARMAX` (plus structural VAR
+restrictions), needs a multivariate state and its own
+parameterisations, recorded explicitly in §11 instead of silently
+omitted. Holt-Winters (§10.3) remains the plain ETS-shaped smoother.
 
 **Verification.** Golden §10.13 cases live on the same strict
 AirPassengers (train 120) / CO2 (train 444) splits: airline-form
@@ -3624,6 +3626,165 @@ statsmodels within the global 1e-8 native / 1e-6 WASM golden
 tolerance. `src/golden_tests.rs` asserts the same committed cases
 (native 1e-8, WASM 1e-6).
 
+### 10.19 Vector error correction: VECM fitting and forecasting
+
+The two exports `vecm_fit_series(endog, n_series, exog, n_exog,
+k_ar_diff, coint_rank, deterministic)` and
+`vecm_forecast_series(endog, n_series, exog, n_exog, k_ar_diff,
+coint_rank, deterministic, steps, exog_future)` fit and forecast the
+VECM(`k_ar_diff`) of statsmodels
+`tsa.vector_ar.vecm.VECM(endog, exog, k_ar_diff=..., coint_rank=...,
+deterministic=...)` (pinned 0.15.0). `endog` reuses the §10.15 flat
+row-major matrix convention (`rows x n_series`, observation order, no
+timestamp axis), `exog` the optional `rows x n_exog` matrix
+(`n_exog = 0` means none and requires an empty `exog`), and
+`k_ar_diff >= 0` counts lagged differences (`k_ar = k_ar_diff + 1`
+lags in levels). `coint_rank` is the rank `r` of `Pi = alpha beta'`
+with the domain `0 <= r <= n_series` (`INVALID_COINT_RANK` outside):
+rank 0 is the pure differenced VAR (empty `alpha`/`beta`), rank
+`n_series` the full-rank case, and `k_ar_diff = 0` a model with no
+lagged differences.
+
+*Model.* With `T = rows - k_ar` estimation rows,
+
+```text
+Delta y_t = alpha beta' y_{t-1} + Gamma_1 Delta y_{t-1} + ...
+            + Gamma_{k_ar-1} Delta y_{t-k_ar+1} + C D_t + u_t,
+```
+
+where `D_t` holds the deterministic terms outside the relation and
+`beta` may carry deterministic rows (`det_coef_coint`) for terms
+restricted to it. `deterministic` is trimmed and case-sensitive, mapping
+exactly to statsmodels' menu (no `seasons`, no `exog_coint` argument
+here; the `ci`/`li` shortcuts cover the constant/trend-in-relation
+cases):
+
+| value | constant outside | constant inside | trend outside | trend inside |
+| --- | --- | --- | --- | --- |
+| `""`, `"n"`, `"nc"` | | | | |
+| `"co"` | x | | | |
+| `"ci"` | | x | | |
+| `"lo"` | | | x | |
+| `"li"` | | | | x |
+| `"coli"` | x | | | x |
+| `"cili"` | | x | | x |
+| `"colo"` | x | | x | |
+| `"cilo"` | | x | x | |
+
+Any other string is `UNKNOWN_DETERMINISTIC`.
+
+*Algorithm (statsmodels `_endog_matrices`, `_sij`,
+`_estimate_vecm_ml`).*
+
+1. Align `Delta y_t`, the lagged levels `y_{t-1}` (stacked below with
+   the inside deterministic rows, constant then trend) and the
+   short-run regressors `Z_t = [Delta y_{t-1}, ...,
+   Delta y_{t-k_ar+1}, outside terms, exog_t]` on
+   `t = k_ar..rows-1` (`T` rows).
+2. Residualise `Delta y` and the stacked levels on `Z` by Householder
+   QR, giving `R0` and `R1`.
+3. `S00 = R0'R0/T`, `S01 = R0'R1/T`, `S10 = S01'`, `S11 = R1'R1/T`.
+4. Generalized eigenproblem
+   `|lambda S11 - S10 S00^-1 S01| = 0` solved through the symmetric
+   reduction `C = L11^-1 S10 L00^-T` (`S11 = L11 L11'`,
+   `S00 = L00 L00'`), cyclic Jacobi on `C C'`, eigenvalues in
+   decreasing order; the first `r` `S11`-orthonormal vectors span the
+   cointegration space.
+5. Normalise `beta` so its first `r` rows are the identity:
+   `beta <- beta (beta[:r])^-1` (a singular block is
+   `SINGULAR_DESIGN`; statsmodels raises `LinAlgError`).
+6. `alpha = S01 beta (beta' S11 beta)^-1`.
+7. `Gamma` and the deterministic/exogenous coefficients by OLS of
+   `Delta y - alpha beta' y_{t-1}` on `Z`; `sigma_u = (1/T) sum_t u_t u_t'`.
+
+*`vecm_fit_series` flat output layout*:
+
+```text
+[beta (K*r), det_coef_coint (d*r), alpha (K*r), gamma (K*K*k_ar_diff),
+ det_coef (K*out), exog_coefs (K*n_exog), sigma_u (K*K), aic, bic, hqic]
+```
+
+- `beta`: row-major `K x r`, first `r` rows the identity
+  (statsmodels `beta`).
+- `det_coef_coint`: row-major `d x r`, inside deterministic rows in
+  the order constant then trend (statsmodels `det_coef_coint`).
+- `alpha`: row-major `K x r` (statsmodels `alpha`).
+- `gamma`: row-major `K x (K*k_ar_diff)`, equation-major, column
+  `(lag-1)*K + j` the coefficient on `Delta y_{t-lag, j}`
+  (statsmodels `gamma`).
+- `det_coef`: row-major `K x out`, outside deterministic columns in
+  the order constant then trend (statsmodels `det_coef` without its
+  trailing exogenous block).
+- `exog_coefs`: row-major `K x n_exog` (statsmodels `exog_coefs`).
+- `sigma_u`: row-major `K x K` maximum-likelihood residual covariance
+  (divisor `T`, as statsmodels returns it).
+- `aic, bic, hqic`: `ln|sigma_u| + c * m / T` with `c = 2`, `ln T`,
+  `2 ln(ln T)` and the reduced-rank free-parameter count
+  `m = k_ar_diff*K^2 + K*(out + n_exog) + 2*K*r - r^2 + d*r` (`alpha`,
+  `beta` up to its `r^2` normalisation restrictions, the short-run
+  matrices, the outside deterministic terms and the exogenous
+  coefficients). statsmodels' `VECMResults` exposes no criteria; these
+  are the §10.15 formulas applied to the VECM likelihood and
+  reduced-rank count, and they agree with
+  `-(2/T) (llf + K T/2 ln(2 pi) + K T/2)` from the statsmodels
+  log-likelihood.
+
+*`vecm_forecast_series(..., steps, exog_future)`.* `steps >= 1` and
+`exog_future` is the flat `steps x n_exog` future exogenous path
+(required when `n_exog > 0`, empty otherwise; never extrapolated).
+The VECM is converted to its level VAR(`k_ar`) representation
+`A_1 = I + alpha beta' + Gamma_1`, `A_i = Gamma_i - Gamma_{i-1}`,
+`A_{k_ar} = -Gamma_{k_ar-1}`, and iterated from the last `k_ar`
+observed rows exactly like statsmodels `VECMResults.predict`: the
+outside constant is added every step, the inside constant through
+`alpha`, the linear trends continue as `rows + 1 + h` (outside) and
+`rows + h` (inside) for zero-based `h`, and the future exogenous row
+enters with `exog_coefs`. Returns `steps * K` level forecasts,
+step-major, with `steps * K <= 1,000,000`.
+
+*Validation order.* Matrix shape (`n_series >= 1`, non-empty,
+`endog.len()` divisible by `n_series`), finite `endog` entries, `exog`
+shape/finiteness, the deterministic string, `coint_rank <= n_series`,
+then (forecast only) `steps >= 1`, observation sufficiency
+(`T > k_ar_diff*K + out + n_exog`, `INSUFFICIENT_OBSERVATIONS`), the
+forecast-point cap, future-exog shape/finiteness, the prediction work
+budget, and the fit work budget/design/output caps.
+
+*Error codes.* The stable `[CODE] message` values of §3:
+`INVALID_VAR_SHAPE` (empty column count / ragged flat matrix),
+`EMPTY_INPUT`, `NON_FINITE_VALUE`, `INVALID_EXOG_SHAPE`,
+`UNKNOWN_DETERMINISTIC`, `INVALID_COINT_RANK`,
+`INSUFFICIENT_OBSERVATIONS`, `INVALID_HORIZON`,
+`INVALID_FUTURE_EXOG_SHAPE`, `SINGULAR_DESIGN` (collinear short-run
+regressors or a singular `beta[:r]` normalisation block),
+`SINGULAR_RESIDUAL_COVARIANCE` (`S00`/`S11`/`sigma_u` not positive
+definite), `TOO_MUCH_WORK`, `DESIGN_TOO_LARGE`, `TOO_MANY_ENTRIES`,
+`TOO_MANY_FORECASTS` and `NON_FINITE_RESULT`. Every emitted value is
+finite; nothing panics.
+
+*Work budget.* See §9: `MAX_VECM_VISITS` bounds the data/lag layout,
+the `(3*K + d)` augmented QR factorisations of the shared
+`T x (q + 1)` design (two target blocks, then the `K` short-run
+equations), the moment products, the eigen/normalisation sweeps; the
+aggregate QR term is also checked against `MAX_QR_WORK`, the design
+against `MAX_DESIGN_ENTRIES`, the fit output against
+`MAX_MULTISERIES_ENTRIES`, and the forecast prediction against
+`MAX_VAR_VISITS` with its points against `MAX_FORECAST_POINTS`.
+
+*Verification.* Golden cases embed a bundled 3-series cointegrated
+sample (80 observations, two common trends) with seeded exogenous
+columns and cover `"n"`, `"co"`, `"ci"`, `"lo"`, `"li"`, `"coli"`,
+`"cili"`, `"colo"` and `"cilo"` at rank 1, ranks 0 and 3, rank 0 with
+`"ci"`, `k_ar_diff = 2`, exog columns, two forecast cases and an exog
+forecast, generated reproducibly by `verification/generate_fixtures.py`
+(explicit NumPy transcription of the steps above) and independently
+recomputed with statsmodels `VECM(...).fit()` / `.predict()` by
+`verification/test_golden_fixtures.py`. Alpha, beta, `Gamma`,
+`sigma_u`, the criteria derived from the statsmodels likelihood and the
+multi-step level forecasts match within the global 1e-8 native / 1e-6
+WASM golden tolerance. `src/golden_tests.rs` asserts the same committed
+cases (native 1e-8, WASM 1e-6).
+
 ## 11. Research note: deviations from pandas / statsmodels
 
 Checked against the pinned verification environment (pandas 3.1.2,
@@ -3689,9 +3850,10 @@ contract cannot drift per call site.
 | Prediction intervals (§10.13) | Psi-weight prediction intervals `forecast ± z_{1-alpha/2}·sqrt(sigma²·Σ psi²)` (integrated-model psi weights; unbiased CSS/OLS `sigma²`; parameter uncertainty excluded), offered only on the §10.13 AR/ARIMA-family exports (`alpha = 0` = none); direct-AR intervals use each step model's residual sd. Finite-or-error throughout. | `SARIMAX.get_forecast().conf_int()` uses the statespace prediction covariance at the MLE (also conditional on the parameters); AutoReg/direct methods have no directly comparable interval. | The psi-weight formula is the exact conditional forecast-error variance of the fitted model class, so intervals are comparable where a reference exists (golden airline/ARMA/exog cases, half-width tolerance §10.13); excluding parameter uncertainty matches the reference conditioning and is stated, not hidden. Legacy §10.3 layouts are unchanged (no intervals) to keep their bytes stable. |
 | Direct multi-step strategy (§10.13) | `ar_direct_forecast_series` fits one OLS model per horizon step and never feeds predictions back; metrics are the `h = 1` model's. | No direct-method export in statsmodels 0.15's ARIMA/AutoReg surface (the direct/recursive choice is a modelling decision usually made caller-side). | Recursive iteration compounds one-step errors and can drift off the direct models' error profile; offering the strategy as its own export (with per-step residual intervals) makes the choice explicit at the boundary instead of a caller-side loop over one-step fits. |
 | Residual diagnostics edges (§10.13) | `model_df >= max_lag` errors `InvalidModelDf`; constant residuals error `ZeroVariance`; `max_lag >= n` errors `LagTooLarge`. | `acorr_ljungbox` returns a NaN p-value at `df <= 0` and `acf` NaNs on constant input. | Same finite-or-error replacement as the ACF/PACF rows: every defined value matches statsmodels exactly (golden-verified), only the NaN sentinels become catchable errors. |
-| ETSModel selection / VARMAX / multivariate state-space | `ets_forecast_series` ships ETSModel selection over the documented grid (heuristic initial states, multi-start Nelder-Mead from the state-space core's bounded optimiser, AIC/AICc/BIC, delta-method intervals for non-exact models; §10.13). VAR(p) itself ships as the §10.15 exports (equation-wise OLS, criteria-based order selection, forecasts, orthogonalised IRF/FEVDs), and univariate `UnobservedComponents` fitting ships as the §10.16 export (exact diffuse Kalman MLE). VARMAX, VECM and structural VARs remain researched follow-ons: they need a multivariate state, stationarity transforms, covariance parameterisations (and, for VECM, cointegration rank tests and a reduced-rank estimator) of their own. | statsmodels fits all of these by statespace MLE with L-BFGS-B; for ETS the parity is by the documented per-case tolerances (selection exact, forecasts/criteria/interval half-widths bounded), VAR is verified at the global golden tolerance, and the structural model is verified at its documented per-case tolerances. | Shipping a half-verified multivariate state-space surface would break the crate's verified-parity rule; the ETS, VAR(p) and univariate structural slices are complete, and the remaining multivariate follow-ons stay explicit rather than silently approximated. |
+| ETSModel selection / VARMAX / multivariate state-space | `ets_forecast_series` ships ETSModel selection over the documented grid (heuristic initial states, multi-start Nelder-Mead from the state-space core's bounded optimiser, AIC/AICc/BIC, delta-method intervals for non-exact models; §10.13). VAR(p) itself ships as the §10.15 exports (equation-wise OLS, criteria-based order selection, forecasts, orthogonalised IRF/FEVDs), VECM fitting/forecasting ships as the §10.19 exports (cointegration rank test from §10.18, two-step reduced-rank estimator, level forecast recursion), and univariate `UnobservedComponents` fitting ships as the §10.16 export (exact diffuse Kalman MLE). VARMAX and structural VARs remain researched follow-ons: they need a multivariate state, stationarity transforms and covariance parameterisations of their own. | statsmodels fits all of these by statespace MLE with L-BFGS-B; for ETS the parity is by the documented per-case tolerances (selection exact, forecasts/criteria/interval half-widths bounded), VAR and VECM are verified at the global golden tolerance, and the structural model is verified at its documented per-case tolerances. | Shipping a half-verified multivariate state-space surface would break the crate's verified-parity rule; the ETS, VAR(p), VECM and univariate structural slices are complete, and the remaining multivariate follow-ons stay explicit rather than silently approximated. |
 | Unobserved components (§10.16) | Exact diffuse Kalman MLE with deterministic multi-start Nelder-Mead over log variances, cycle frequency/damping and stationary AR partial autocorrelations; statsmodels' parameter menu/state order and its exact-diffuse `df_model` criteria convention; the cycle frequency is bounded below by `2 pi / n` (period at most the sample); an unresolved diffuse block errors `NON_FINITE_RESULT`; constant/too-short/non-finite/bad-name inputs error with stable codes. | statsmodels `UnobservedComponents(...).fit(use_exact_diffuse=True)` by L-BFGS-B from heuristic start parameters (approximate diffuse by default; cycle frequency bound `(0, pi)`), whose start parameters can be NaN for degenerate AR fits and whose degenerate fits return NaN or raise. | Same structural model and exact diffuse likelihood, but a bounded deterministic optimiser instead of L-BFGS-B (documented per-case tolerances: forecasts 6%, interval half-widths 15%, log-likelihood/AIC/BIC 1e-3 relative); boundary variances are reported for inspection but are not part of the acceptance parity. |
 | VAR estimation and selection (§10.15) | Equation-wise OLS (Householder QR) on `[1, exog, lags]` with the intercept always present; order selection by AIC/BIC/HQIC/FPE over a common target window for `p = 1..=maxlags` using statsmodels' exact criteria formulas; singular design/covariance error instead of pseudo-inverse/NaN. Forecasts consume an explicit future-exog path; orthogonalised IRFs/FEVDs use the lower Cholesky factor in the given variable order (no reordering). | statsmodels `VAR(endog, exog).fit(p)` solves by SVD least squares (`rcond=1e-15`, falling back to a pseudo-inverse) and `select_order` includes `p = 0` when a trend/exog is present (returning NaN criteria when a candidate has no residual degrees of freedom); `forecast` takes caller future exog; `irf`/`fevd` default to Cholesky and allow reordering. | The estimator is the same least-squares problem: QR with explicit singular errors replaces the pseudo-inverse/NaN path, and starting selection at `p = 1` matches this API's `order >= 1` domain. Golden cases match statsmodels at the global tolerance for params/residuals/covariance/criteria/forecasts/IRFs/FEVDs, and selected orders exactly. |
+| VECM estimation and criteria (§10.19) | Two-step reduced-rank ML exactly as statsmodels `_estimate_vecm_ml` (auxiliary OLS, moment matrices, generalized eigenproblem through a symmetric Cholesky reduction, `beta[:r] = I` normalisation, `alpha`/`Gamma`/`sigma_u` by OLS); `coint_rank` restricted to `0..=n_series`; deterministic menu is the statsmodels string set without `seasons`/`exog_coint`; AIC/BIC/HQIC defined from the VECM likelihood and the reduced-rank free-parameter count; singular designs/covariances error instead of `LinAlgError`/NaN. | statsmodels `VECM(deterministic=...)` uses the same estimator but exposes no information criteria; it accepts `seasons`/`exog_coint` arrays and raises `LinAlgError` for singular auxiliary systems; `predict` continues the deterministic terms and requires future exog. | The estimator is the same; the criteria are the documented extension of the §10.15 formulas (statsmodels has none for VECM), the deterministic surface is the documented subset, and finite-or-error replaces the linear-algebra exceptions. Golden cases match statsmodels for alpha/beta/gamma/sigma_u and the forecasts at the global tolerance, and the criteria are derived from its likelihood. |
 | Forecast MAPE at zero actuals | A zero actual anywhere in the metric window errors the whole call (`ZeroActualValue`). | Library MAPE recipes divide by the actual and produce `inf`/`NaN` terms that then poison the mean silently. | Same finite-or-error rule as everywhere (§9): a MAPE that is undefined at one index is an error the caller can catch, not a sentinel in a flat array. |
 | Damped trend / Box-Cox / scaling / auto-selection (forecasts) | Offered only through the §10.12 `*_forecast_options_series` exports (damped `phi` in statsmodels' `[0.8, 0.995]` bounds, log/Box-Cox with caller or MLE-estimated `lambda`, fit-on-train detrend/deseasonalise/scale, `AIC`/`BIC` AR-order and seasonal-period searches); the §10.3 exports stay undamped, raw-scale, and fixed-order/period. | statsmodels exposes `damped_trend`, `use_boxcox` (`True`/float; no `"log"` spelling in 0.15), and `AutoReg` information criteria. | Preprocessing/selection inside a forecast is exactly where leakage and back-transform mistakes hide, so the options are separate exports with the composition, budgets, and raw-scale metrics pinned in §10.12 (optimisation stays multi-start Nelder-Mead, so smoother parity remains tolerance-based; AR selection mirrors `AutoReg`'s own-window criteria exactly on the common pre-scale SSR — so internal scaling cannot change the selected order — not an ADF-style common sample). |
 

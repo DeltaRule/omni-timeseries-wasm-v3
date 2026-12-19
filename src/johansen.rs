@@ -266,35 +266,49 @@ fn cross_product(
     Ok(product)
 }
 
-/// Solve the lower-triangular system `L X = B` (row-major, `size` columns).
-fn solve_lower(lower: &[f64], size: usize, rhs: &[f64]) -> Result<Vec<f64>, SeriesError> {
-    let mut solution = vec![0.0_f64; size * size];
-    for column in 0..size {
+/// Solve the lower-triangular system `L X = B` where `L` is
+/// `size x size` and `B` is `size x columns` (both row-major); the
+/// solution is `size x columns`.
+fn solve_lower(
+    lower: &[f64],
+    size: usize,
+    rhs: &[f64],
+    columns: usize,
+) -> Result<Vec<f64>, SeriesError> {
+    let mut solution = vec![0.0_f64; size * columns];
+    for column in 0..columns {
         for row in 0..size {
-            let mut sum = rhs[row * size + column];
+            let mut sum = rhs[row * columns + column];
             for inner in 0..row {
-                sum -= lower[row * size + inner] * solution[inner * size + column];
+                sum -= lower[row * size + inner] * solution[inner * columns + column];
             }
             let pivot = lower[row * size + row];
             debug_assert!(pivot != 0.0, "a Cholesky factor has positive pivots");
-            solution[row * size + column] = finite_checked(sum / pivot)?;
+            solution[row * columns + column] = finite_checked(sum / pivot)?;
         }
     }
     Ok(solution)
 }
 
-/// Solve the upper-triangular system `U X = B` (row-major, `size` columns).
-fn solve_upper(upper: &[f64], size: usize, rhs: &[f64]) -> Result<Vec<f64>, SeriesError> {
-    let mut solution = vec![0.0_f64; size * size];
-    for column in 0..size {
+/// Solve the upper-triangular system `U X = B` where `U` is
+/// `size x size` and `B` is `size x columns` (both row-major); the
+/// solution is `size x columns`.
+fn solve_upper(
+    upper: &[f64],
+    size: usize,
+    rhs: &[f64],
+    columns: usize,
+) -> Result<Vec<f64>, SeriesError> {
+    let mut solution = vec![0.0_f64; size * columns];
+    for column in 0..columns {
         for row in (0..size).rev() {
-            let mut sum = rhs[row * size + column];
+            let mut sum = rhs[row * columns + column];
             for inner in row + 1..size {
-                sum -= upper[row * size + inner] * solution[inner * size + column];
+                sum -= upper[row * size + inner] * solution[inner * columns + column];
             }
             let pivot = upper[row * size + row];
             debug_assert!(pivot != 0.0, "a Cholesky factor has positive pivots");
-            solution[row * size + column] = finite_checked(sum / pivot)?;
+            solution[row * columns + column] = finite_checked(sum / pivot)?;
         }
     }
     Ok(solution)
@@ -393,65 +407,82 @@ fn symmetric_eigen(matrix: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), Ser
 /// solved through the symmetric reduction
 /// `C = L11^-1 S10 L00^-T` (`S11 = L11 L11'`, `S00 = L00 L00'`):
 /// `C C' w = lambda w` is symmetric PSD and `v = L11^-T w` satisfies
-/// `v' S11 v = w' w = 1` (statsmodels' `d' S11 d = I`).
+/// `v' S11 v = w' w = 1`. `S11` is `size11 x size11`, `S00` is
+/// `size00 x size00` and `S10` is `size11 x size00` (the VECM's
+/// cointegration block is the rectangular case; the Johansen test is
+/// the square one).
 ///
 /// Returns `(eigenvalues descending, eigenvectors as columns)`.
+pub(crate) fn generalized_eigen_vectors(
+    s11: &[f64],
+    size11: usize,
+    s10: &[f64],
+    s00: &[f64],
+    size00: usize,
+) -> Result<(Vec<f64>, Vec<f64>), SeriesError> {
+    let l11 = cholesky_lower(s11, size11)?;
+    let l00 = cholesky_lower(s00, size00)?;
+    // x = L11^-1 S10  (size11 x size00)
+    let x = solve_lower(&l11, size11, s10, size00)?;
+    // xt = x'  (size00 x size11)
+    let mut x_transposed = vec![0.0_f64; size00 * size11];
+    for row in 0..size11 {
+        for column in 0..size00 {
+            x_transposed[column * size11 + row] = x[row * size00 + column];
+        }
+    }
+    // ct = L00^-1 x'  (size00 x size11)
+    let ct = solve_lower(&l00, size00, &x_transposed, size11)?;
+    // g = ct' ct = C C'
+    let mut g = vec![0.0_f64; size11 * size11];
+    for i in 0..size11 {
+        for j in 0..size11 {
+            let mut sum = 0.0_f64;
+            for inner in 0..size00 {
+                sum += ct[inner * size11 + i] * ct[inner * size11 + j];
+            }
+            g[i * size11 + j] = finite_checked(sum)?;
+        }
+    }
+    let (eigenvalues, eigenvectors) = symmetric_eigen(&g, size11)?;
+    let mut order: Vec<usize> = (0..size11).collect();
+    order.sort_by(|&left, &right| {
+        eigenvalues[right]
+            .partial_cmp(&eigenvalues[left])
+            .unwrap_or(Ordering::Equal)
+    });
+    let mut sorted_values = Vec::with_capacity(size11);
+    let mut sorted_vectors = vec![0.0_f64; size11 * size11];
+    for (position, &index) in order.iter().enumerate() {
+        sorted_values.push(eigenvalues[index]);
+        for row in 0..size11 {
+            sorted_vectors[row * size11 + position] = eigenvectors[row * size11 + index];
+        }
+    }
+    // v = L11^-T w (upper-triangular solve of L11^T v = w).
+    let mut l11_transposed = vec![0.0_f64; size11 * size11];
+    for row in 0..size11 {
+        for column in 0..size11 {
+            l11_transposed[row * size11 + column] = l11[column * size11 + row];
+        }
+    }
+    let vectors = solve_upper(&l11_transposed, size11, &sorted_vectors, size11)?;
+    Ok((sorted_values, vectors))
+}
+
+/// Square generalized eigenproblem wrapper for the Johansen test:
+/// [`generalized_eigen_vectors`] followed by the documented per-column
+/// sign pin (first non-zero entry positive). statsmodels flips only the
+/// whole matrix, leaving LAPACK's per-column signs arbitrary; pinning
+/// each column is a stronger deterministic rule that makes parity
+/// checkable.
 fn generalized_eigen(
     s11: &[f64],
     s10: &[f64],
     s00: &[f64],
     size: usize,
 ) -> Result<(Vec<f64>, Vec<f64>), SeriesError> {
-    let l11 = cholesky_lower(s11, size)?;
-    let l00 = cholesky_lower(s00, size)?;
-    // x = L11^-1 S10
-    let x = solve_lower(&l11, size, s10)?;
-    // ct = L00^-1 x'  (ct = C', C = x L00^-T)
-    let mut x_transposed = vec![0.0_f64; size * size];
-    for row in 0..size {
-        for column in 0..size {
-            x_transposed[column * size + row] = x[row * size + column];
-        }
-    }
-    let ct = solve_lower(&l00, size, &x_transposed)?;
-    // g = ct' ct = C C'
-    let mut g = vec![0.0_f64; size * size];
-    for i in 0..size {
-        for j in 0..size {
-            let mut sum = 0.0_f64;
-            for inner in 0..size {
-                sum += ct[inner * size + i] * ct[inner * size + j];
-            }
-            g[i * size + j] = finite_checked(sum)?;
-        }
-    }
-    let (eigenvalues, eigenvectors) = symmetric_eigen(&g, size)?;
-    let mut order: Vec<usize> = (0..size).collect();
-    order.sort_by(|&left, &right| {
-        eigenvalues[right]
-            .partial_cmp(&eigenvalues[left])
-            .unwrap_or(Ordering::Equal)
-    });
-    let mut sorted_values = Vec::with_capacity(size);
-    let mut sorted_vectors = vec![0.0_f64; size * size];
-    for (position, &index) in order.iter().enumerate() {
-        sorted_values.push(eigenvalues[index]);
-        for row in 0..size {
-            sorted_vectors[row * size + position] = eigenvectors[row * size + index];
-        }
-    }
-    // v = L11^-T w (upper-triangular solve of L11^T v = w).
-    let mut l11_transposed = vec![0.0_f64; size * size];
-    for row in 0..size {
-        for column in 0..size {
-            l11_transposed[row * size + column] = l11[column * size + row];
-        }
-    }
-    let mut vectors = solve_upper(&l11_transposed, size, &sorted_vectors)?;
-    // Sign pin: statsmodels flips the whole matrix by its first
-    // non-zero entry; pinning each column (first non-zero entry
-    // positive) is a stronger deterministic rule that removes
-    // LAPACK's arbitrary per-column signs, so parity is checkable.
+    let (values, mut vectors) = generalized_eigen_vectors(s11, size, s10, s00, size)?;
     for column in 0..size {
         for row in 0..size {
             let value = vectors[row * size + column];
@@ -465,7 +496,7 @@ fn generalized_eigen(
             }
         }
     }
-    Ok((sorted_values, vectors))
+    Ok((values, vectors))
 }
 
 /// Johansen cointegration rank test (contract §10.18).

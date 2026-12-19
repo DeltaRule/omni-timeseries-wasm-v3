@@ -303,7 +303,7 @@ pub(crate) fn cholesky_lower(matrix: &[f64], size: usize) -> Result<Vec<f64>, Se
 
 /// Log-determinant of a symmetric positive definite matrix via its
 /// Cholesky factor (`2 * sum log L_ii`, the `slogdet` statsmodels uses).
-fn log_determinant(matrix: &[f64], size: usize) -> Result<f64, SeriesError> {
+pub(crate) fn log_determinant(matrix: &[f64], size: usize) -> Result<f64, SeriesError> {
     let lower = cholesky_lower(matrix, size)?;
     let mut total = 0.0_f64;
     for index in 0..size {

@@ -479,7 +479,12 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `exog_future` as applicable; expected flat layouts identical to the
   four §10.15 exports), `johansen` (with the embedded flat row-major
   `endog_values` matrix, `n_series`, `k_ar_diff` and `det_order`;
-  expected flat layout identical to the §10.18 export), `lag_features`
+  expected flat layout identical to the §10.18 export), `vecm_fit` /
+  `vecm_forecast` (with the embedded flat row-major `endog_values`
+  matrix, `n_series`, optional `exog_values`/`n_exog`, `k_ar_diff`,
+  `coint_rank`, `deterministic` and `steps`/`exog_future` for the
+  forecast; expected flat layouts identical to the §10.19 exports),
+  `lag_features`
   (with `max_lag`; expected flat
   past-only matrix), `rolling_features` (with `window_ms`; expected
   flat `n × 7` rows), `differenced` (with `lag`), `dominant_fft`
@@ -647,7 +652,11 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   for the bivariate Granger cases pairing the AirPassengers and CO2
   fixtures, and statsmodels `VAR(endog, exog)` `fit`/`select_order`
   (`p >= 1` slice) / `forecast` / `irf`/`fevd` for the §10.15 VAR
-  cases on the synthetic fixture's embedded seeded matrix.
+  cases on the synthetic fixture's embedded seeded matrix, and
+  statsmodels `VECM(endog, exog, k_ar_diff, coint_rank,
+  deterministic)` `fit`/`predict` for the §10.19 VECM cases (the
+  criteria are derived from its `llf` and the documented reduced-rank
+  parameter count).
 - Generator (features): explicit NumPy loops for the past-only lag
   matrix, rolling feature rows (direct centred slope/autocorrelation
   formulas) and lagged differences; `numpy.fft.rfft` raw power for

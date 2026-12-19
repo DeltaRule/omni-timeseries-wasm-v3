@@ -137,11 +137,13 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `InvalidStlWindow` | `INVALID_STL_WINDOW` | An STL smoother window is even, below 3, or (trend/low-pass) not greater than the period. | Fixable input: pass odd windows `>= 3` with `trend > period` and `low_pass > period` (or `0` for the statsmodels defaults). |
 | `GrangerLengthMismatch` | `GRANGER_LENGTH_MISMATCH` | The Granger target `y` and candidate cause `x` arrays have different lengths (`granger_causality_series`). | Fixable input: pass both columns with one value per timestamp. |
 | `InvalidGrangerLag` | `INVALID_GRANGER_LAG` | Granger `max_lag` is zero, or `n <= 3 * max_lag + 1` leaves no residual degrees of freedom at the largest lag. | Fixable input: pass `max_lag >= 1` with `n > 3 * max_lag + 1` (statsmodels' rule). |
-| `InvalidVarShape` | `INVALID_VAR_SHAPE` | A flat multi-column VAR matrix has zero columns or its entry count does not divide into whole rows. | Fixable input: pass a non-empty matrix whose flat length is `rows * n_series` with `n_series >= 1`. |
+| `InvalidVarShape` | `INVALID_VAR_SHAPE` | A flat multi-column VAR/VECM matrix has zero columns or its entry count does not divide into whole rows. | Fixable input: pass a non-empty matrix whose flat length is `rows * n_series` with `n_series >= 1`. |
 | `InvalidVarOrder` | `INVALID_VAR_ORDER` | VAR lag order is zero. | Fixable input: pass `order >= 1` (a VAR(0) is a mean-only model, not offered). |
 | `InvalidPeriods` | `INVALID_PERIODS` | IRF/FEVD `periods` is zero. | Fixable input: pass `periods >= 1`. |
 | `InvalidDetOrder` | `INVALID_DET_ORDER` | Johansen `det_order` is not `-1`, `0` or `1`. | Fixable input: pass `-1` (no deterministic term), `0` (constant) or `1` (linear trend). |
 | `UnsupportedSeriesCount` | `UNSUPPORTED_SERIES_COUNT` | Johansen `n_series` exceeds the 12-series critical-value tables. | Fixable input: pass at most 12 series (statsmodels warns and returns NaNs above 12). |
+| `UnknownDeterministic` | `UNKNOWN_DETERMINISTIC` | VECM deterministic-term string not recognised. | Fixable input: pass `""`/`"n"`/`"nc"`, `"co"`, `"ci"`, `"lo"`, `"li"`, `"coli"`, `"cili"`, `"colo"` or `"cilo"` (trimmed, case-sensitive). |
+| `InvalidCointRank` | `INVALID_COINT_RANK` | VECM cointegration rank exceeds `n_series`. | Fixable input: pass `0 <= coint_rank <= n_series`. |
 | `SingularResidualCovariance` | `SINGULAR_RESIDUAL_COVARIANCE` | The VAR residual covariance is singular (perfect fit or collinear residuals), so its Cholesky factor / log-determinant is undefined. | Data-domain: use a non-degenerate series or a lower order; statsmodels returns `-inf` criteria / NaNs here. |
 | `InsufficientObservations` | `INSUFFICIENT_OBSERVATIONS` | Too few regression observations for the parameter count. | Fixable input: supply more observations or fewer parameters (smaller lag/order). |
 | `SingularDesign` | `SINGULAR_DESIGN` | Least-squares/Levinson system is exactly singular. | Data-domain: remove collinear regressors/data choices; no pseudo-inverse fallback. |
@@ -367,6 +369,7 @@ window sizes, `R` = feature-matrix rows, `C` = features.
 | `ar_forecast_series` | QR `O(observations * parameters^2)` + fitted/forecast prediction `O((observations + horizon) * order)` | total work `<= 40,000,000` (`MAX_QR_WORK`), on top of `MAX_DESIGN_ENTRIES` / `MAX_FORECAST_POINTS` | `horizon * order` is unbounded without the budget (horizon alone may be 1,000,000) |
 | `var_*_series` (§2.12, §10.15) | Fit QR `n_series * nobs * params^2` (selection sums it over `p = 1..=maxlags`); MA/orthogonalisation `(sum_h min(h,p) + 3*periods + 1) * n_series^3 + periods * n_series^2`; prediction `steps * n_series * (1 + n_exog + order * n_series)` | QR and MA/prediction work each `<= 40,000,000` (`MAX_QR_WORK` / `MAX_VAR_VISITS`), designs `<= 1,000,000` entries, outputs `<= 1,000,000` entries and `steps * n_series <= 1,000,000` forecast points | All checked from shape/order counts before any design, factor or forecast buffer is allocated |
 | `johansen_cointegration_series` (§2.13, §10.18) | Level detrending `2 * observations * n_series` for the mean (`det_order = 0`) or `9 * observations * n_series` for the linear-trend QR (`det_order = 1`); auxiliary QR `2 * n_series * T * (k_ar_diff*n_series + d + 1)^2` with `T = observations - k_ar_diff - 1`, `d = 1` when `det_order >= 0` (the shared design is factorised once per target column); moment products `T * 2*n_series^2`; eigen/normalisation `128 * n_series^3` | `<= 40,000,000` (`MAX_JOHANSEN_VISITS`); the aggregate QR term also `<= 40,000,000` (`MAX_QR_WORK`); design `<= 1,000,000` entries; output `<= 1,000,000` entries | All checked from shape counts before any matrix is allocated |
+| `vecm_fit_series` / `vecm_forecast_series` (§2.14, §10.19) | Layout `T * K * (k_ar_diff + 1)`; augmented QR `(3*K + d) * T * (q + 1)^2` with `q = k_ar_diff*K + out + n_exog` (two target blocks then the `K` short-run equations); moment products `T * (K^2 + K*(K+d) + (K+d)^2)`; eigen/normalisation `128 * (K+d)^3 + 4*r^3`; prediction `steps * K * (out + n_exog + k_ar*K)` | Fit `<= 40,000,000` (`MAX_VECM_VISITS`); the aggregate QR term also `<= 40,000,000` (`MAX_QR_WORK`); design `<= 1,000,000` entries; output `<= 1,000,000` entries; `steps * K <= 1,000,000` forecast points and prediction `<= 40,000,000` (`MAX_VAR_VISITS`) | All checked from shape counts before any matrix is allocated |
 | forecast-options smoothers (§2.5, §10.12) | `O(candidates * starts * evals * n)` worst-case visits, plus one `horizon` term for a Holt-Winters search's winner forecasts (per-candidate fits generate fitted values only), plus 301·n Box-Cox estimate visits when estimating `lambda` | `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`) | Expanded starts: SES 7×500, Holt 8×1,000, Holt-Winters 6×2,000 per candidate; the error names the options export |
 | `seasonal_naive_forecast_options_series` (§2.5, §10.12) | `candidates * n + horizon` visits for the whole period search (pipeline/fit visits per candidate plus winner-only forecast visits, charged before the loop; explicit-period path is `candidates = 1`; losing candidates generate no horizon forecasts) plus 301·n Box-Cox estimate visits when estimating `lambda` | `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`) | The error names the options export |
 | `ar_forecast_options_series` (§2.5, §10.12) | Explicit-order path: the `ar_forecast_series` QR + prediction work plus 301·n estimate visits; search path: sum over candidate orders of the same per-order work, plus 301·n estimate visits | `<= 40,000,000` (`MAX_QR_WORK`), plus `MAX_DESIGN_ENTRIES` (per candidate on the search path) | Each candidate (or the single explicit fit) is budgeted as a full fit-plus-forecast, estimate included, before any design is allocated and before `lambda` is estimated; on the search path the winner's fit is retained (horizon forecasts generated once, covered by the per-candidate `horizon · order` terms — no winner refit) |
@@ -633,6 +636,55 @@ work budget, design cap, output cap. Errors are the stable
 `TOO_MANY_ENTRIES`, `NON_FINITE_RESULT`); no non-finite value is ever
 returned.
 
+### 2.14 Vector error-correction model exports (contract §10.19)
+
+Multivariate VECM over the same flat row-major `rows x n_series` matrix
+convention as §2.12 (observation order, no timestamp axis), with an
+optional flat row-major `rows x n_exog` exogenous matrix and
+`k_ar_diff >= 0` lagged differences (`k_ar = k_ar_diff + 1` lags in
+levels). Reference: statsmodels
+`tsa.vector_ar.vecm.VECM(endog, exog, k_ar_diff, coint_rank,
+deterministic)` (`fit`, `predict`; pinned 0.15.0).
+
+| Export | Inputs | Output | Semantics |
+| --- | --- | --- | --- |
+| `vecm_fit_series(endog, n_series, exog, n_exog, k_ar_diff, coint_rank, deterministic)` | flat endog matrix + `n_series >= 1` + optional flat exog matrix + `k_ar_diff >= 0` + `0 <= coint_rank <= n_series` + deterministic string | Flat `[beta (k*r), det_coef_coint (d*r), alpha (k*r), gamma (k*k*p), det_coef (k*out), exog_coefs (k*e), sigma_u (k*k), aic, bic, hqic]` | Two-step reduced-rank ML: residualise `dy` and the lagged levels on the short-run regressors, generalized eigenproblem for `beta`, normalise `beta[:r] = I`, then `alpha`/`gamma`/`sigma_u` by OLS |
+| `vecm_forecast_series(..., steps, exog_future)` | as above + `steps >= 1` + flat `steps x n_exog` future exog matrix (required iff `n_exog > 0`) | Flat `steps x n_series`, step-major | Level forecasts from the VECM's implied VAR(`k_ar`) representation iterated from the last `k_ar` rows; deterministic terms continued as statsmodels |
+
+`deterministic` is trimmed and case-sensitive: `""`/`"n"`/`"nc"` none,
+`"co"` a constant outside the cointegration relation, `"ci"` a constant
+inside it, `"lo"`/`"li"` a linear trend outside/inside, and `"coli"`,
+`"cili"`, `"colo"`, `"cilo"` for the documented combinations (the
+statsmodels menu without seasons or `exog_coint`). Inside terms enter
+the cointegration relation (`det_coef_coint`, rows constant then trend);
+outside terms enter the short-run regression (`det_coef`, columns
+constant then trend) before the exogenous columns.
+
+The information criteria extend the §2.12 formulas to the VECM:
+`ln|sigma_u| + c * m / T` with `c = 2` (AIC), `ln T` (BIC) and
+`2 ln(ln T)` (HQIC), and the reduced-rank free-parameter count
+`m = k_ar_diff*K^2 + K*(out + n_exog) + 2*K*r - r^2 + d*r` (`alpha`,
+`beta` up to its `r^2` normalisation restrictions, the short-run
+matrices, the outside deterministic terms and the exogenous
+coefficients). `sigma_u` is the maximum-likelihood covariance
+(divisor `T`), as statsmodels returns it.
+
+Validation order: matrix shape (`n_series >= 1`, non-empty,
+`endog.len()` divisible by `n_series`), finite endog entries, exog
+matrix shape/finiteness, the deterministic string, `coint_rank <=
+n_series`, then (forecast only) `steps >= 1`, observation sufficiency
+(`T = rows - k_ar > k_ar_diff * n_series + out + n_exog`), the forecast
+point cap, future-exog shape/finiteness, the prediction work budget,
+and finally the fit work budget, design cap and output cap. Errors are
+the stable `[CODE] message` `Result` of §1.1 (`INVALID_VAR_SHAPE`,
+`EMPTY_INPUT`, `NON_FINITE_VALUE`, `INVALID_EXOG_SHAPE`,
+`UNKNOWN_DETERMINISTIC`, `INVALID_COINT_RANK`,
+`INSUFFICIENT_OBSERVATIONS`, `INVALID_HORIZON`,
+`INVALID_FUTURE_EXOG_SHAPE`, `SINGULAR_DESIGN`,
+`SINGULAR_RESIDUAL_COVARIANCE`, `TOO_MUCH_WORK`, `DESIGN_TOO_LARGE`,
+`TOO_MANY_ENTRIES`, `TOO_MANY_FORECASTS`, `NON_FINITE_RESULT`); no
+non-finite value is ever returned.
+
 ## 3. Per-function Python reference and tolerances
 
 Golden fixtures (`verification/fixtures/`) store Python-computed
@@ -724,6 +776,7 @@ results (counts, gaps, timestamps, rankings, indices) are compared
 | `residual_diagnostics_series` | Generator + pytest: statsmodels `acf(adjusted=False)` + `acorr_ljungbox` on the recorded residuals | **Global** |
 | `var_fit_series` / `var_select_order_series` / `var_forecast_series` / `var_irf_fevd_series` (§10.15) | Generator: explicit NumPy OLS, Lütkepohl criteria, MA-recursion and FEVD formulas. Pytest: statsmodels `VAR(endog, exog)` `fit` / `select_order` (`p >= 1` slice) / `forecast` / `irf` + `fevd` | **Global (1e-8 native / 1e-6 WASM); selected orders and integer indices exact** |
 | `johansen_cointegration_series` (§10.18) | Generator: explicit NumPy transcription of statsmodels 0.15 `coint_johansen` (two-stage detrending, lagged-difference auxiliary regressions, `S00/S01/S11/S10`, generalized eigenproblem, `d' S11 d = I` normalisation, MacKinnon critical-value tables). Pytest: statsmodels `coint_johansen(endog, det_order, k_ar_diff)` | **Global (1e-8 native / 1e-6 WASM); eigenvectors compared after the documented per-column sign pin** |
+| `vecm_fit_series` / `vecm_forecast_series` (§10.19) | Generator: explicit NumPy transcription of statsmodels 0.15 `VECM` (auxiliary OLS, `S00/S01/S11`, symmetric Cholesky eigen reduction, `beta[:r] = I` normalisation, `alpha`/`Gamma`/`sigma_u`, criteria from the likelihood and the reduced-rank parameter count, level forecast recursion). Pytest: statsmodels `VECM(endog, exog).fit()` / `.predict(steps, exog_fc=...)` | **Global (1e-8 native / 1e-6 WASM)** |
 
 For the optimised smoothers the measured outcome on the golden splits
 (AirPassengers train 120 / horizon 24; CO2 train 444 / horizon 24) is:
@@ -922,11 +975,14 @@ kept under "Future work" at the end of this section.
   explicit §2.12 exports (`var_fit_series`, `var_select_order_series`,
   `var_forecast_series`, `var_irf_fevd_series`; contract §10.15) with
   equation-wise OLS, criteria-based order selection, forecasts and
-  orthogonalised IRF/FEVDs. Unobserved-components fitting now ships as
+  orthogonalised IRF/FEVDs, and the VECM ships as the explicit §2.14
+  exports (`vecm_fit_series`, `vecm_forecast_series`; contract §10.19)
+  with the two-step reduced-rank estimator and level forecast
+  recursion. Unobserved-components fitting now ships as
   the explicit `unobserved_components_forecast_series` (§2.5, contract
   §10.16): the structural model menu, exact diffuse Kalman MLE and
   bounded multi-start optimisation over `src/statespace.rs`. Still not
-  offered: VARMAX, VECM and structural VARs (no alternate variable
+  offered: VARMAX and structural VARs (no alternate variable
   ordering / long-run restrictions) — researched follow-ons needing the
   multivariate Kalman-filter surface (contract §10.13 decision note and
   §11).
@@ -944,16 +1000,16 @@ are recorded in the repository so the plan is not rediscovered per
 ticket. Each needs a contract change and its own verification before
 it can ship.
 
-- **The VAR/VARMAX family beyond VAR(p): `VARMAX`, VECM and structural
-  VARs** (contract §10.13 decision note and §11): VAR(p) itself now
-  ships (§2.12, contract §10.15) with
-  equation-wise OLS, order selection, forecasts and orthogonalised
-  IRF/FEVDs, and the univariate `UnobservedComponents` fit ships as
-  §10.16. The remaining multivariate pieces need the
+- **The VAR/VARMAX family beyond VAR(p) and the VECM: `VARMAX` and
+  structural VARs** (contract §10.13 decision note and §11): VAR(p)
+  ships (§2.12, contract §10.15) with equation-wise OLS, order
+  selection, forecasts and orthogonalised IRF/FEVDs, the VECM ships
+  (§2.14, contract §10.19) with the two-step reduced-rank estimator and
+  level forecasts, and the univariate `UnobservedComponents` fit ships
+  as §10.16. The remaining multivariate pieces need the
   Kalman-filter MLE core (`src/statespace.rs`) with a
   multivariate state, stationarity transforms and covariance
-  parameterisations; VECM additionally needs cointegration rank tests
-  and a reduced-rank estimator. The pinned Python stack already
+  parameterisations. The pinned Python stack already
   provides the reference implementations.
 - **Volatility models beyond constant-mean GARCH(1,1)** (contract
   §10.17): asymmetric (GJR/EGARCH), higher-order or multivariate

@@ -151,6 +151,26 @@ export interface TimeSeriesWasm {
     kArDiff: number,
     detOrder: number,
   ): Float64Array;
+  vecm_fit_series(
+    endog: Values,
+    nSeries: number,
+    exog: Values,
+    nExog: number,
+    kArDiff: number,
+    cointRank: number,
+    deterministic: string,
+  ): Float64Array;
+  vecm_forecast_series(
+    endog: Values,
+    nSeries: number,
+    exog: Values,
+    nExog: number,
+    kArDiff: number,
+    cointRank: number,
+    deterministic: string,
+    steps: number,
+    exogFuture: Values,
+  ): Float64Array;
   seasonal_decompose_series(
     timestampsMs: Timestamps,
     values: Values,
