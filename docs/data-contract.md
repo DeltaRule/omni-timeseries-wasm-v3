@@ -425,7 +425,7 @@ the budget still caps the path that replaces it:
 | `residual_diagnostics_series` (§10.13) | `n * max_lag` direct ACF pair visits | 40,000,000 (`MAX_AUTOCORRELATION_PAIR_VISITS`, shared) |
 | `forecast_backtest_series` (§10.14) | sum over folds of that fold's fit plus horizon-forecast worst case: smoother `starts * evaluations * train_n + horizon`; AR `observations * parameters^2 + (observations + horizon) * order`; Theta `3 * 500 * train_n` plus `(period + 1) * train_n` classical-filter visits plus `horizon`; seasonal-naive `train_n + horizon` (each fold generates its whole `horizon`-step forecast, one charged visit per step, as the §10.12 searches charge their winner's deferred forecasts) | 400,000,000 (`MAX_BACKTEST_VISITS`), checked after fold construction and before the first refit |
 | `var_*_series` (§10.15) | fit Householder-QR work `n_series * nobs * params^2` (selection sums it over `p = 1..=maxlags` on the common window), MA/orthogonalisation `(sum_{h=1..periods} min(h, order) + 3*periods + 1) * n_series^3 + periods * n_series^2`, recursive prediction `steps * n_series * (1 + n_exog + order * n_series)` | QR and MA/prediction work each 40,000,000 (`MAX_QR_WORK` / `MAX_VAR_VISITS`); designs 1,000,000 entries (`MAX_DESIGN_ENTRIES`); forecast points 1,000,000 (`MAX_FORECAST_POINTS`); outputs 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) |
-| `johansen_cointegration_series` (§10.18) | level detrending `observations * n_series` (doubled for `det_order = 1`), auxiliary QR `2 * T * (k_ar_diff*n_series + d + 1)^2` with `T = observations - k_ar_diff - 1` and `d = 1` when `det_order >= 0`, moment products `T * 2*n_series^2`, eigen/normalisation `64 * n_series^3` | 40,000,000 (`MAX_JOHANSEN_VISITS`); the QR term also 40,000,000 (`MAX_QR_WORK`); auxiliary design 1,000,000 entries (`MAX_DESIGN_ENTRIES`); output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) |
+| `johansen_cointegration_series` (§10.18) | level detrending `2 * observations * n_series` for the mean (`det_order = 0`) or `9 * observations * n_series` for the linear-trend QR (`det_order = 1`); auxiliary QR `2 * n_series * T * (k_ar_diff*n_series + d + 1)^2` with `T = observations - k_ar_diff - 1` and `d = 1` when `det_order >= 0` (the shared design is factorised once per target column); moment products `T * 2*n_series^2`; eigen/normalisation `128 * n_series^3` | 40,000,000 (`MAX_JOHANSEN_VISITS`); the aggregate auxiliary QR term also 40,000,000 (`MAX_QR_WORK`); auxiliary design 1,000,000 entries (`MAX_DESIGN_ENTRIES`); output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) |
 | `ets_forecast_series` (§10.13) | `sum over candidates of starts * evaluations * n * 3` smoothing visits (level, trend, one ring-buffered seasonal slot) plus the winner's `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | 400,000,000 (`MAX_ETS_FIT_VISITS`) |
 | `unobserved_components_forecast_series` (§10.16) | `starts * evaluations_per_start * n * state_dim^3` dense Kalman covariance visits plus the winner's `2 * horizon * state_dim^3` forecast propagation | 400,000,000 (`MAX_UC_FIT_VISITS`); the core filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass |
 | `arch_lm_test_series` (§10.17) | auxiliary-regression QR work `rows * parameters^2` with `rows = n - lags`, `parameters = lags + 1` | 40,000,000 (`MAX_QR_WORK`), plus 1,000,000 design entries (`MAX_DESIGN_ENTRIES`) |
@@ -3536,9 +3536,14 @@ and `T = rows - k_ar_diff - 1`:
 1. Detrend `Y` by `det_order`: nothing (`-1`), the column mean
    (`0`), or the OLS residual on `[t, 1]` with `t` a linear grid
    (`1`) - statsmodels' `np.vander(np.linspace(-1, 1, n))` design.
-2. `dY = diff(Y)`, `Z_t = [dY_{t-1}, ..., dY_{t-k_ar_diff}]` for
-   `t = k_ar_diff..rows-2`, and align the targets `dY_t` and the
-   level `Y_{t-1}` on the same rows.
+2. `dY = diff(Y)` (so `dY_s = Y_{s+1} - Y_s`) and
+   `Z_t = [dY_{t-1}, ..., dY_{t-k_ar_diff}]` for
+   `t = k_ar_diff+1..rows-1`, aligning the targets `dY_t` and the
+   level `Y_{t-k_ar_diff}` on the same `T = rows - k_ar_diff - 1`
+   rows (statsmodels' `lagmat(dx, k)[k:]`, `dx[k:]` and
+   `endog[:rows-k][1:]`; the level target is `Y_t` at
+   `k_ar_diff = 0`, `Y_{t-1}` at `k_ar_diff = 1`, and
+   `Y_{t-k_ar_diff}` for larger lags).
 3. When `det_order >= 0`, demean `Z`, the aligned `dY` and the
    levels (statsmodels detrends each by a constant before the
    auxiliary regressions; equivalently the regressions carry an
@@ -3600,9 +3605,11 @@ one, where statsmodels would take `log` of a non-positive number).
 Every emitted value is finite; nothing panics.
 
 *Work budget.* See §9: `MAX_JOHANSEN_VISITS` bounds the level
-detrending, the two auxiliary QR regressions, the moment products and
-the eigen/normalisation sweeps; the auxiliary design is separately
-capped by `MAX_DESIGN_ENTRIES` and the QR term by `MAX_QR_WORK`.
+detrending, the `2 * n_series` auxiliary QR factorisations (the same
+design is factorised once for each target column), the moment products
+and the eigen/normalisation sweeps; the aggregate QR work is also
+checked against `MAX_QR_WORK` and the auxiliary design against
+`MAX_DESIGN_ENTRIES`.
 
 *Verification.* Golden cases embed a seeded 3-series cointegrated
 sample (80 observations, two common trends) in the synthetic fixture

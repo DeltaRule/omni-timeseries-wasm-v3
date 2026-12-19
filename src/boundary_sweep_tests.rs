@@ -8910,7 +8910,8 @@ fn sweep_johansen<A: SweepApi>(
         check(case, 0, 1, 0, coverage);
     }
     // Work-budget error: 12 series, 2,000 rows and 12 lagged
-    // differences exceed MAX_JOHANSEN_VISITS in the auxiliary QR.
+    // differences make the 2 * n_series auxiliary QR factorisations
+    // exceed MAX_JOHANSEN_VISITS.
     let rows = 2_000;
     let budget_endog: Vec<f64> = (0..rows * 12)
         .map(|index| f64_of_usize(index % 7) + 0.01 * f64_of_usize(index))

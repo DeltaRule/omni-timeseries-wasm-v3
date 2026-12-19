@@ -111,6 +111,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.16 unobserved-components increment) | 13429 / 13789 | 97.39% | 360 |
 | Recorded baseline (§10.11 Lomb-Scargle spectral increment) | 14037 / 14431 | 97.27% | 394 |
 | Recorded baseline (§10.11 Lomb-Scargle range-distinctness review fix) | 14041 / 14435 | 97.27% | 394 |
+| Recorded baseline (§10.18 Johansen work-budget review fix) | 14451 / 14862 | 97.23% | 411 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -141,6 +142,7 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.16 unobserved-components increment) | 15127 / 16371 | 92.4% | 1244 |
 | Recorded baseline (§10.11 Lomb-Scargle spectral increment) | 15764 / 17073 | 92.33% | 1309 |
 | Recorded baseline (§10.11 Lomb-Scargle range-distinctness review fix) | 15770 / 17079 | 92.34% | 1309 |
+| Recorded baseline (§10.18 Johansen work-budget review fix) | 16418 / 17767 | 92.41% | 1349 |
 
 Whole production files at the current (§10.14 rolling-origin forecast
 backtest increment)
@@ -2968,3 +2970,57 @@ edge; none is a new untested path.
 | src/johansen.rs:681:50-681:51 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
 | src/johansen.rs:701:59-701:60 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
 | src/johansen.rs:702:81-702:82 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+
+## Re-record after the §10.18 work-budget review fix
+
+The Johansen work budget now charges the auxiliary QR once per
+target column (`2 * n_series` factorisations of the shared design),
+the linear-trend detrending QR and the eigen-stage sweep cap, which
+added a few lines to `src/johansen.rs` and two to `src/limits.rs`.
+The baseline was regenerated in the same change; every entry below
+is the same construct as the previous section, shifted by the
+inserted lines (revision-specific line numbers). No path changed
+coverage status.
+
+| Range / region | Triage |
+| --- | --- |
+| src/johansen.rs:331 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:341 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:377 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:382 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:465 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:609-612 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:210:87-210:88 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:241:61-241:62 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:280:72-280:73 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:297:72-297:73 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:331:17-331:57 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:341:25-341:33 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:377:21-377:61 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:382:13-382:53 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:387:62-387:63 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:408:41-408:42 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:416:52-416:53 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:425:50-425:51 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:428:64-428:65 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:450:74-450:75 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:465:13-465:14 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:496:44-496:45 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:554:48-554:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:566:48-566:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:574:48-574:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:577:48-577:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:581:48-581:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:586:48-586:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:596:48-596:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:603:72-603:73 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:607:48-607:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:609:9-612:11 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:657:64-657:65 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:659:62-659:63 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:674:77-674:78 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:688:60-688:61 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:689:60-689:61 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:691:50-691:51 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:711:59-711:60 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:712:81-712:82 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |

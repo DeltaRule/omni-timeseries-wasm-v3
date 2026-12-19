@@ -13226,8 +13226,10 @@ fn johansen_rejects_invalid_inputs_with_stable_codes() {
 fn johansen_rejects_an_oversized_auxiliary_design() {
     // One series, 1,000,002 rows, one lagged difference and a constant:
     // the auxiliary design is 1,000,000 x 3 (3,000,000 entries) while
-    // the deterministic work (~21,000,000 units) stays under
-    // MAX_JOHANSEN_VISITS, so the design cap is the deciding error.
+    // the deterministic work (~22,000,000 units: two QR factorisations
+    // of that design plus the moment products and detrending) stays
+    // under MAX_JOHANSEN_VISITS, so the design cap is the deciding
+    // error.
     let rows = 1_000_002;
     let endog: Vec<f64> = (0..rows)
         .map(|index| {
@@ -13244,9 +13246,32 @@ fn johansen_rejects_an_oversized_auxiliary_design() {
 
 #[test]
 fn johansen_work_is_budgeted_before_allocating() {
-    // 12 series, 2,000 rows, 12 lagged differences: 2 * T * params^2
-    // exceeds MAX_JOHANSEN_VISITS.
+    // 12 series, 2,000 rows, 12 lagged differences: the 2 * n_series
+    // auxiliary QR factorisations (2 * 12 * T * 146^2) exceed
+    // MAX_JOHANSEN_VISITS.
     let rows = 2_000;
+    let endog: Vec<f64> = (0..rows * 12)
+        .map(|index| (index % 7) as f64 + 0.01 * index as f64)
+        .collect();
+    assert!(matches!(
+        compute_johansen_cointegration(&endog, 12, 12, 0).unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "johansen_cointegration_series",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn johansen_work_counts_every_auxiliary_qr_factorisation() {
+    // 12 series, 913 rows, 12 lagged differences and a constant:
+    // T = 900, parameters = 145, so the shared design is factorised
+    // 2 * 12 times at 900 * 146^2 units each. The old single-pair
+    // charge (2 * T * 146^2 ~ 38,400,000) fit MAX_JOHANSEN_VISITS, but
+    // the aggregate (~460,000,000) does not. The auxiliary design
+    // (131,400 entries) and the moment products (259,200) are small,
+    // so only the repeated QR work can reject the call.
+    let rows = 913;
     let endog: Vec<f64> = (0..rows * 12)
         .map(|index| (index % 7) as f64 + 0.01 * index as f64)
         .collect();

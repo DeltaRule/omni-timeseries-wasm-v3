@@ -136,9 +136,11 @@ fn work(value: usize) -> u128 {
     u128::try_from(value).unwrap_or(u128::MAX)
 }
 
-/// Deterministic number of Jacobi sweeps charged per `k x k` eigen
-/// solve (convergence is quadratic; the bound is generous).
-const JACOBI_SWEEP_CHARGE: u128 = 64;
+/// Deterministic work charge per `k x k` eigen solve, in units of
+/// `k^3`: the sweep loop is hard-capped at 100 sweeps (each an
+/// `O(k^3)` rotation pass) and the surrounding reduction/normalisation
+/// adds a few more `k^3` solves, so 128 bounds the whole eigen stage.
+const JACOBI_SWEEP_CHARGE: u128 = 128;
 
 /// Subtract the OLS fit on `[x, 1]` (`det_order = 1`) or the mean
 /// (`det_order = 0`) from every column; `-1` leaves the matrix as is
@@ -544,19 +546,30 @@ pub(crate) fn compute_johansen_cointegration(
     let parameters = usize::try_from(parameters64).unwrap_or(usize::MAX);
     // `parameters < rows <= observations`, so this cannot overflow.
     let lag_columns = n_series * k_ar_diff;
-    // Deterministic work: the level detrending, the two auxiliary QR
+    // Deterministic work: the level detrending, the auxiliary QR
     // regressions, the moment-matrix cross products, and the
     // eigen/normalisation sweeps.
     let qr_parameters = parameters
         .checked_add(1)
         .ok_or(SeriesError::ArithmeticOverflow)?;
-    let detrend_terms = if det_order == 1 { 2 } else { 1 };
+    // det_order = -1 detrends nothing; 0 is one mean pass plus one
+    // subtraction per entry; 1 is a 3-column Householder QR per series
+    // (the trend+intercept design) plus the update pass.
+    let detrend_terms = match det_order {
+        -1 => 0,
+        0 => 2,
+        _ => 9,
+    };
     let detrend_work = work(observations)
         .checked_mul(work(n_series))
         .and_then(|value| value.checked_mul(work(detrend_terms)))
         .ok_or(SeriesError::ArithmeticOverflow)?;
+    // Every target column of both stages is residualised on the SAME
+    // design, so it is factorised 2 * n_series times (each factorisation
+    // is a QR of the `rows x qr_parameters` augmented design).
     let qr_work = work(2)
-        .checked_mul(work(rows))
+        .checked_mul(work(n_series))
+        .and_then(|value| value.checked_mul(work(rows)))
         .and_then(|value| value.checked_mul(work(qr_parameters).pow(2)))
         .ok_or(SeriesError::ArithmeticOverflow)?;
     let moment_work = work(rows)
@@ -587,10 +600,7 @@ pub(crate) fn compute_johansen_cointegration(
             limit: MAX_DESIGN_ENTRIES,
         });
     }
-    let qr_only = work(rows)
-        .checked_mul(work(qr_parameters).pow(2))
-        .ok_or(SeriesError::ArithmeticOverflow)?;
-    checked_work("johansen_cointegration_series", qr_only, MAX_QR_WORK)?;
+    checked_work("johansen_cointegration_series", qr_work, MAX_QR_WORK)?;
     let output_entries = n_series
         .checked_mul(n_series)
         .and_then(|value| value.checked_add(9 * n_series))
