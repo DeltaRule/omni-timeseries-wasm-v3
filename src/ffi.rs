@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 85 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 86 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -48,9 +48,9 @@ use crate::rolling::{
 };
 use crate::stats::{
     compute_augmented_dickey_fuller_options, compute_autocorrelation, compute_descriptive_stats,
-    compute_granger_causality, compute_kpss_test, compute_partial_autocorrelation,
-    compute_phillips_perron, compute_rolling_std, compute_seasonal_decomposition_options,
-    compute_stl_decomposition, StlOptions,
+    compute_granger_causality, compute_kpss_test, compute_mstl_decomposition,
+    compute_partial_autocorrelation, compute_phillips_perron, compute_rolling_std,
+    compute_seasonal_decomposition_options, compute_stl_decomposition, MstlOptions, StlOptions,
 };
 use crate::uc::compute_uc_forecast;
 use crate::validation::{compute_mean, parse_summary_mode, SummaryMode};
@@ -1059,6 +1059,82 @@ pub fn stl_decompose_series(
     let mut output = Vec::with_capacity(3 * decomposition.seasonal.len());
     output.extend(&decomposition.seasonal);
     output.extend(&decomposition.trend);
+    output.extend(&decomposition.resid);
+    Ok(output)
+}
+
+/// MSTL multiple seasonal-trend decomposition using LOESS (statsmodels
+/// `MSTL`), for series with more than one seasonal period (hourly: day
+/// and week; energy: day and year).
+///
+/// JS inputs: series as above, `periods: Uint32Array | number[]`
+/// (seasonal periods in observations, each >= 2, strictly increasing and
+/// unique, with `n > 2 * max(periods)`), `seasonal: Uint32Array |
+/// number[]` (per-period seasonal smoother lengths: empty for the
+/// statsmodels MSTL defaults `7 + 4 * (i + 1)`, or one entry per period
+/// where `0` selects that default; otherwise odd and >= 3), `trend:
+/// number` and `low_pass: number` (shared smoother windows; `0` selects
+/// each STL fit's statsmodels default, otherwise odd, >= 3 and greater
+/// than every period), `iterate: number` (`0` selects 2; statsmodels
+/// forces one iteration for a single period), `inner_iter: number` (`0`
+/// selects 5) and `outer_iter: number` (`0` selects 0).
+///
+/// Returns the flat concatenation
+/// `[trend (n), seasonal_1 (n), ..., seasonal_k (n), resid (n)]` where
+/// `k = periods.length` and the seasonal blocks follow the caller's
+/// period order. Every component is full-length and
+/// `observed[i] = trend[i] + seasonal_1[i] + ... + seasonal_k[i] +
+/// resid[i]`.
+///
+/// The deterministic work budget is the sum over every per-period STL
+/// fit of `(outer_iter + 1) * inner_iter * ((n + 2 * period) *
+/// (seasonal + 3) + n * (trend + low_pass))`, checked before any
+/// smoothing (`TooMuchWork` above 400,000,000).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series, no periods or a period under 2, unsorted/duplicate
+/// periods, `n <= 2 * max(period)`, a seasonal-window count mismatch, an
+/// out-of-domain smoother window (`INVALID_STL_WINDOW`), over-budget
+/// LOESS work (`TooMuchWork`), or a non-finite component. It never
+/// panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the export takes the series plus the MSTL period list and the shared STL options, mirroring statsmodels' MSTL constructor and fit arguments"
+)]
+#[wasm_bindgen]
+pub fn mstl_decompose_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    periods: &[u32],
+    seasonal: &[u32],
+    trend: u32,
+    low_pass: u32,
+    iterate: u32,
+    inner_iter: u32,
+    outer_iter: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let decomposition = compute_mstl_decomposition(
+        timestamps_ms,
+        values,
+        MstlOptions {
+            periods: periods.to_vec(),
+            seasonal: seasonal.to_vec(),
+            trend,
+            low_pass,
+            iterate,
+            inner_iter,
+            outer_iter,
+        },
+    )
+    .map_err(to_js_value)?;
+    let mut output =
+        Vec::with_capacity(decomposition.trend.len() * (decomposition.seasonal.len() + 2));
+    output.extend(&decomposition.trend);
+    for component in &decomposition.seasonal {
+        output.extend(component);
+    }
     output.extend(&decomposition.resid);
     Ok(output)
 }

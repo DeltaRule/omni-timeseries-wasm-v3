@@ -97,6 +97,9 @@ def test_exports_are_the_small_typed_flat_surface():
         "pub fn partial_autocorrelation_series(",
         "pub fn augmented_dickey_fuller_series(",
         "pub fn seasonal_decompose_series(",
+        "pub fn stl_decompose_series(",
+        "pub fn mstl_decompose_series(",
+        "periods: &[u32]",
         "pub fn lag_features_series(",
         "pub fn differenced_series(",
         "pub fn rolling_features_series(",
@@ -268,12 +271,13 @@ def test_exports_are_the_small_typed_flat_surface():
         "arch_lm_test_series",
         "garch_volatility_series",
         "gjr_garch_volatility_series",
+        "mstl_decompose_series",
         "unobserved_components_forecast_series",
     ]
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 85
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 86
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -449,6 +453,7 @@ def test_boundary_sweep_covers_every_export_deterministically():
         "augmented_dickey_fuller_series",
         "granger_causality_series",
         "seasonal_decompose_series",
+        "mstl_decompose_series",
         "lag_features_series",
         "differenced_series",
         "rolling_features_series",
@@ -546,7 +551,7 @@ def test_every_series_error_variant_has_one_stable_documented_code():
     # The documented code table covers every variant exactly once, the
     # Rust match is exhaustive over the same set, and each code is the
     # variant's SCREAMING_SNAKE spelling (unique, never reused).
-    assert len(variants) == 129, variants
+    assert len(variants) == 132, variants
     assert set(codes) == set(variants), (
         set(variants) - set(codes),
         set(codes) - set(variants),

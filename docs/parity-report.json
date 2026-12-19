@@ -496,6 +496,15 @@
     },
     {
       "error_cases": 0,
+      "export": "mstl_decompose_series",
+      "float_comparisons": 10384,
+      "max_abs_error": 1.2050804798491299e-11,
+      "max_rel_error": 2.422474816728295e-9,
+      "operation": "mstl",
+      "success_cases": 12
+    },
+    {
+      "error_cases": 0,
       "export": "multi_series_feature_selection_series",
       "float_comparisons": 10,
       "max_abs_error": 1.4299672557172016e-13,

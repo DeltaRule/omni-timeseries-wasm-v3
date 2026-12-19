@@ -114,6 +114,7 @@ masking any material drift; case/comparison counts are exact.
 | `lomb_scargle` | `lomb_scargle_series` | 15 | 0 | 240 | 9.895302e-10 | 1.215051e-13 |
 | `mean` | `placeholder_mean` | 4 | 0 | 4 | 1.136868e-13 | 7.140831e-16 |
 | `merge_series` | `merge_series` | 12 | 4 | 1500 | 2.273737e-13 | 1.711687e-16 |
+| `mstl` | `mstl_decompose_series` | 12 | 0 | 10384 | 1.205080e-11 | 2.422475e-9 |
 | `multi_feature_selection` | `multi_series_feature_selection_series` | 5 | 0 | 10 | 1.429967e-13 | 1.018285e-12 |
 | `one_hot_encode` | `one_hot_encode_series` | 4 | 0 | 8335 | 0 | 0 |
 | `pacf` | `partial_autocorrelation_series` | 16 | 0 | 201 | 2.776807e-13 | 1.699088e-11 |

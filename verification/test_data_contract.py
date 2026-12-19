@@ -492,6 +492,7 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "augmented_dickey_fuller_series",
         "seasonal_decompose_series",
         "stl_decompose_series",
+        "mstl_decompose_series",
         "lag_features_series",
         "differenced_series",
         "rolling_features_series",

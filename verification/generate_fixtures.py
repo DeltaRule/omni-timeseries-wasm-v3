@@ -103,6 +103,7 @@ from statsmodels.tsa.ar_model import AutoReg
 from statsmodels.tsa.exponential_smoothing.ets import ETSModel
 from statsmodels.tsa.forecasting.theta import ThetaModel
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
+from statsmodels.tsa.seasonal import MSTL as sm_mstl
 from statsmodels.tsa.seasonal import STL as sm_stl
 from statsmodels.tsa.seasonal import seasonal_decompose as sm_seasonal_decompose
 from statsmodels.tsa.statespace.sarimax import SARIMAX
@@ -934,6 +935,114 @@ def reference_stl(
         "trend": [float(v) for v in result.trend],
         "resid": [float(v) for v in result.resid],
     }
+
+
+def reference_mstl(
+    values: np.ndarray,
+    periods: list[int],
+    *,
+    windows: list[int] | None = None,
+    iterate: int = 2,
+    trend: int = 0,
+    low_pass: int = 0,
+    inner_iter: int = 0,
+    outer_iter: int = 0,
+) -> list[float]:
+    """MSTL components via statsmodels ``MSTL``.
+
+    Zero sentinels mean "statsmodels default": the shared trend/low-pass
+    windows and the iteration counts are omitted from the reference
+    call, exactly the defaults the Rust export documents. Returns the
+    flat layout ``[trend (n), seasonal_1 (n), ..., seasonal_k (n),
+    resid (n)]``.
+    """
+    stl_kwargs: dict[str, int] = {}
+    if trend:
+        stl_kwargs["trend"] = int(trend)
+    if low_pass:
+        stl_kwargs["low_pass"] = int(low_pass)
+    if inner_iter:
+        stl_kwargs["inner_iter"] = int(inner_iter)
+    if outer_iter:
+        stl_kwargs["outer_iter"] = int(outer_iter)
+    result = sm_mstl(
+        values,
+        periods=tuple(int(period) for period in periods),
+        windows=None if windows is None else tuple(int(window) for window in windows),
+        iterate=int(iterate),
+        stl_kwargs=stl_kwargs or None,
+    ).fit()
+    seasonal = np.asarray(result.seasonal, dtype=float)
+    if seasonal.ndim == 1:
+        seasonal = seasonal[:, None]
+    flat = [float(value) for value in np.asarray(result.trend, dtype=float)]
+    for column in range(seasonal.shape[1]):
+        flat.extend(float(value) for value in seasonal[:, column])
+    flat.extend(float(value) for value in np.asarray(result.resid, dtype=float))
+    return flat
+
+
+def mstl_cases(values: np.ndarray, period: int) -> list[dict]:
+    """MSTL parity cases: one period on the fixture, then a synthetic
+    two-period series embedded in the case (``values`` override) under
+    the statsmodels defaults and with explicit windows/iterations."""
+    n = len(values)
+    period = int(period)
+    second = period + 5
+    cases: list[dict] = []
+    if n > 2 * period:
+        cases.append(
+            {
+                "id": "mstl_single_period",
+                "operation": "mstl",
+                "periods": [period],
+                "expected": reference_mstl(values, [period]),
+            }
+        )
+    if n <= 2 * max(period, second):
+        return cases
+    t = np.arange(n, dtype=float)
+    synthetic = (
+        0.03 * t
+        + 2.5 * np.sin(2 * np.pi * t / period)
+        + 1.25 * np.sin(2 * np.pi * t / second)
+        + 0.4 * np.cos(2 * np.pi * t / 7)
+        + 0.1 * np.sin(2 * np.pi * t / 3)
+    )
+    synthetic_values = [float(value) for value in synthetic]
+    periods = [period, second]
+    cases.append(
+        {
+            "id": "mstl_two_periods",
+            "operation": "mstl",
+            "periods": periods,
+            "values": synthetic_values,
+            "expected": reference_mstl(synthetic, periods),
+        }
+    )
+    explicit_windows = [7, 9]
+    explicit_trend = 2 * second + 1
+    cases.append(
+        {
+            "id": "mstl_two_periods_explicit_windows",
+            "operation": "mstl",
+            "periods": periods,
+            "values": synthetic_values,
+            "seasonal": explicit_windows,
+            "trend": explicit_trend,
+            "low_pass": explicit_trend,
+            "iterate": 3,
+            "expected": reference_mstl(
+                synthetic,
+                periods,
+                windows=explicit_windows,
+                iterate=3,
+                trend=explicit_trend,
+                low_pass=explicit_trend,
+            ),
+        }
+    )
+    return cases
 
 
 GRANGER_TESTS = ("ssr_ftest", "ssr_chi2test", "lrtest", "params_ftest")
@@ -5852,6 +5961,9 @@ def analytic_cases(
             },
         ]
     )
+    # MSTL (§10.9): one-period default, then a synthetic two-period
+    # series under the defaults and with explicit windows/iterations.
+    cases.extend(mstl_cases(values, seasonal_period))
     return cases
 
 

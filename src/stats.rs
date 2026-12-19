@@ -3010,6 +3010,24 @@ pub(crate) fn compute_stl_decomposition(
         + n as u128 * (trend as u128 + low_pass as u128);
     checked_work("stl_decompose_series", passes * per_pass, MAX_STL_VISITS)?;
 
+    stl_fit(
+        values, period, seasonal, trend, low_pass, inner_iter, outer_iter,
+    )
+}
+
+/// One resolved STL fit: the NETLIB inner/outer loop over `values` with
+/// every window already validated. Shared by the STL export and every
+/// per-period fit inside MSTL.
+fn stl_fit(
+    values: &[f64],
+    period: usize,
+    seasonal: usize,
+    trend: usize,
+    low_pass: usize,
+    inner_iter: usize,
+    outer_iter: usize,
+) -> Result<StlDecomposition, SeriesError> {
+    let n = values.len();
     let workspace_len = n + 2 * period;
     let mut work = StlWorkspace {
         w0: vec![0.0_f64; workspace_len],
@@ -3058,6 +3076,248 @@ pub(crate) fn compute_stl_decomposition(
     Ok(StlDecomposition {
         seasonal: season,
         trend: trend_component,
+        resid,
+    })
+}
+
+/// MSTL options: one or more strictly increasing seasonal periods plus
+/// the STL smoothing options shared by every per-period fit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MstlOptions {
+    /// Seasonal periods in observations, strictly increasing and each
+    /// `>= 2`. The caller's order is the output order.
+    pub(crate) periods: Vec<u32>,
+    /// Per-period seasonal smoother lengths, either empty (all
+    /// statsmodels defaults `7 + 4 * (i + 1)`) or exactly one entry per
+    /// period; `0` selects that period's default. Odd and `>= 3`.
+    pub(crate) seasonal: Vec<u32>,
+    /// Shared trend smoother length; `0` selects each STL fit's
+    /// statsmodels default. Odd, `>= 3` and greater than every period.
+    pub(crate) trend: u32,
+    /// Shared low-pass smoother length; `0` selects each STL fit's
+    /// statsmodels default. Odd, `>= 3` and greater than every period.
+    pub(crate) low_pass: u32,
+    /// Seasonal-refinement iterations; `0` selects the statsmodels MSTL
+    /// default 2 (statsmodels forces a single iteration for one period).
+    pub(crate) iterate: u32,
+    /// STL inner iterations per pass; `0` selects statsmodels' default 5.
+    pub(crate) inner_iter: u32,
+    /// STL robustness updates; `0` selects statsmodels' default 0.
+    pub(crate) outer_iter: u32,
+}
+
+/// MSTL result: full-length trend, one full-length seasonal component
+/// per requested period (in the caller's period order) and remainder.
+///
+/// The flat export layout is
+/// `[trend (n), seasonal_1 (n), ..., seasonal_k (n), resid (n)]`.
+#[derive(Debug, PartialEq)]
+pub(crate) struct MstlDecomposition {
+    pub(crate) trend: Vec<f64>,
+    pub(crate) seasonal: Vec<Vec<f64>>,
+    pub(crate) resid: Vec<f64>,
+}
+
+/// One resolved per-period STL configuration inside MSTL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MstlFit {
+    period: usize,
+    seasonal: usize,
+    trend: usize,
+    low_pass: usize,
+}
+
+/// statsmodels' default STL trend window for one period/seasonal pair,
+/// rounded up to odd.
+#[allow(clippy::cast_precision_loss, reason = "period is far below 2^53")]
+fn default_trend_window(period: u32, seasonal: usize) -> u32 {
+    let period_f = f64::from(period);
+    let seasonal_f = seasonal as f64;
+    let mut trend = (1.5 * period_f / (1.0 - 1.5 / seasonal_f)).ceil() as u32;
+    trend += u32::from(trend.is_multiple_of(2));
+    trend
+}
+
+/// statsmodels' default STL low-pass window: the smallest odd integer
+/// greater than `period`.
+fn default_low_pass_window(period: u32) -> u32 {
+    let mut low_pass = period + 1;
+    low_pass += u32::from(low_pass.is_multiple_of(2));
+    low_pass
+}
+
+/// MSTL multiple seasonal-trend decomposition (§10.9), modelled on
+/// statsmodels 0.15 `MSTL`: run one STL fit per period, iterating the
+/// whole period cycle `iterate` times (statsmodels forces one pass for
+/// a single period). Before each fit the period's current seasonal
+/// component is added back to the deseasonalised series and afterwards
+/// the freshly estimated component is subtracted again, so later
+/// periods see the earlier ones removed. The returned trend is the last
+/// fit's trend and the remainder is the final deseasonalised series
+/// minus it.
+///
+/// Defaults are statsmodels MSTL's: `iterate = 2`, seasonal windows
+/// `7 + 4 * (i + 1)` (11, 15, ...), and each STL fit's own default
+/// trend/low-pass windows. Periods must be strictly increasing and
+/// unique (statsmodels sorts silently; this contract rejects instead),
+/// each `>= 2`, with `n > 2 * max(period)` (statsmodels drops too-long
+/// periods with a warning). The summed STL LOESS work of every fit is
+/// budgeted against [`MAX_STL_VISITS`] before any smoothing.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive decomposition: period/window validation, the summed work budget, the per-period iteration driver and the final finite checks"
+)]
+pub(crate) fn compute_mstl_decomposition(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    options: MstlOptions,
+) -> Result<MstlDecomposition, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    // Destructure so the option bundle is genuinely consumed (the
+    // fields are read once and the vectors are used in place).
+    let MstlOptions {
+        periods,
+        seasonal: seasonal_windows,
+        trend,
+        low_pass,
+        iterate,
+        inner_iter,
+        outer_iter,
+    } = options;
+    let n = values.len();
+    if periods.is_empty() {
+        return Err(SeriesError::InvalidPeriod {
+            period: 0,
+            observations: n,
+        });
+    }
+    let mut previous: Option<u32> = None;
+    for (index, &period) in periods.iter().enumerate() {
+        if period < 2 {
+            return Err(SeriesError::InvalidPeriod {
+                period,
+                observations: n,
+            });
+        }
+        if let Some(prev) = previous {
+            if period == prev {
+                return Err(SeriesError::DuplicatePeriod { index, period });
+            }
+            if period < prev {
+                return Err(SeriesError::UnsortedPeriod {
+                    index,
+                    previous: prev,
+                    current: period,
+                });
+            }
+        }
+        previous = Some(period);
+    }
+    let max_period = periods.last().copied().unwrap_or(0);
+    // Strict: statsmodels drops periods >= n / 2, so n == 2 * max_period
+    // has no valid multi-seasonal content.
+    if (n as u128) <= 2 * u128::from(max_period) {
+        return Err(SeriesError::InvalidPeriod {
+            period: max_period,
+            observations: n,
+        });
+    }
+    let n_periods = periods.len();
+    if !seasonal_windows.is_empty() && seasonal_windows.len() != n_periods {
+        return Err(SeriesError::MstlWindowCountMismatch {
+            periods: n_periods,
+            windows: seasonal_windows.len(),
+        });
+    }
+    let inner_iter = if inner_iter == 0 {
+        5_usize
+    } else {
+        inner_iter as usize
+    };
+    let outer_iter = outer_iter as usize;
+    let requested_iterate = if iterate == 0 {
+        2_usize
+    } else {
+        iterate as usize
+    };
+    // statsmodels MSTL: `iterate = 1 if num_seasons == 1 else self.iterate`.
+    let iterate = if n_periods == 1 { 1 } else { requested_iterate };
+
+    let mut fits = Vec::with_capacity(n_periods);
+    let mut total_work: u128 = 0;
+    // Every period is fit `iterate` times, each fit running
+    // `(outer_iter + 1) * inner_iter` STL passes.
+    let passes = (outer_iter as u128 + 1) * inner_iter as u128 * iterate as u128;
+    for (index, &period_u32) in periods.iter().enumerate() {
+        let period = period_u32 as usize;
+        let default_seasonal =
+            7 + 4 * u32::try_from(index + 1).map_err(|_| SeriesError::ArithmeticOverflow)?;
+        let seasonal = resolve_stl_window(
+            "seasonal",
+            seasonal_windows.get(index).copied().unwrap_or(0),
+            period_u32,
+            default_seasonal,
+            false,
+        )?;
+        let trend = resolve_stl_window(
+            "trend",
+            trend,
+            period_u32,
+            default_trend_window(period_u32, seasonal),
+            true,
+        )?;
+        let low_pass = resolve_stl_window(
+            "low_pass",
+            low_pass,
+            period_u32,
+            default_low_pass_window(period_u32),
+            true,
+        )?;
+        let per_pass = (n as u128 + 2 * period as u128) * (seasonal as u128 + 3)
+            + n as u128 * (trend as u128 + low_pass as u128);
+        total_work = total_work
+            .checked_add(passes * per_pass)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        fits.push(MstlFit {
+            period,
+            seasonal,
+            trend,
+            low_pass,
+        });
+    }
+    checked_work("mstl_decompose_series", total_work, MAX_STL_VISITS)?;
+
+    let mut seasonal = vec![vec![0.0_f64; n]; n_periods];
+    let mut deseas = values.to_vec();
+    let mut trend = vec![0.0_f64; n];
+    for _ in 0..iterate {
+        for (index, fit) in fits.iter().enumerate() {
+            for (deseasonalised, component) in deseas.iter_mut().zip(&seasonal[index]) {
+                *deseasonalised = finite_checked(*deseasonalised + component)?;
+            }
+            let result = stl_fit(
+                &deseas,
+                fit.period,
+                fit.seasonal,
+                fit.trend,
+                fit.low_pass,
+                inner_iter,
+                outer_iter,
+            )?;
+            seasonal[index] = result.seasonal;
+            for (deseasonalised, component) in deseas.iter_mut().zip(&seasonal[index]) {
+                *deseasonalised = finite_checked(*deseasonalised - component)?;
+            }
+            trend = result.trend;
+        }
+    }
+    let mut resid = Vec::with_capacity(n);
+    for (deseasonalised, trend_value) in deseas.iter().zip(&trend) {
+        resid.push(finite_checked(deseasonalised - trend_value)?);
+    }
+    Ok(MstlDecomposition {
+        trend,
+        seasonal,
         resid,
     })
 }

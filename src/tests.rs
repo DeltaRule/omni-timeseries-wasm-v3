@@ -3392,6 +3392,370 @@ fn stl_rejects_loess_visits_over_budget() {
 }
 
 #[test]
+fn mstl_matches_statsmodels_components() {
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let values = [
+        12.0, 15.2, 14.4, 18.1, 13.3, 16.0, 15.2, 19.4, 14.1, 17.3, 30.0, 20.2, 15.4, 18.1, 17.3,
+        21.0, 16.2, 19.4, 18.1, 22.3, 17.0, 20.2, 19.4, 23.1,
+    ];
+    let options = MstlOptions {
+        periods: vec![4, 6],
+        seasonal: Vec::new(),
+        trend: 0,
+        low_pass: 0,
+        iterate: 0,
+        inner_iter: 0,
+        outer_iter: 0,
+    };
+    let result = compute_mstl_decomposition(&timestamps, &values, options).unwrap();
+    // Statsmodels MSTL(values, periods=(4, 6)).fit() with the defaults
+    // (iterate 2, seasonal windows 11/15).
+    assert_eq!(result.seasonal.len(), 2);
+    for component in &result.seasonal {
+        assert_eq!(component.len(), 24);
+    }
+    assert_eq!(result.trend.len(), 24);
+    assert_eq!(result.resid.len(), 24);
+    assert_close(result.trend[0], 16.146_720_669_607_31, 1e-8, "mstl trend");
+    assert_close(result.trend[10], 19.642_168_809_461_186, 1e-8, "mstl trend");
+    assert_close_slice(
+        &result.seasonal[0][..4],
+        &[
+            -4.345_188_212_451_769,
+            -0.690_246_954_779_722,
+            2.280_133_870_147_657_2,
+            2.534_054_394_594_942,
+        ],
+        1e-8,
+        "mstl seasonal 1",
+    );
+    assert_close_slice(
+        &result.seasonal[1][..4],
+        &[
+            -0.896_953_568_699_356_5,
+            -0.291_829_543_720_080_9,
+            -3.053_405_508_765_277_6,
+            -0.669_032_320_738_899_1,
+        ],
+        1e-8,
+        "mstl seasonal 2",
+    );
+    assert_close(
+        result.resid[10],
+        5.219_411_609_147_492_5,
+        1e-8,
+        "mstl resid",
+    );
+    // Additive identity across every component.
+    for (index, &value) in values.iter().enumerate() {
+        let reconstructed = result.trend[index]
+            + result.seasonal[0][index]
+            + result.seasonal[1][index]
+            + result.resid[index];
+        assert_close(value, reconstructed, 1e-8, "mstl reconstruction");
+    }
+    // Explicit per-period windows plus shared trend/low-pass and three
+    // refinement iterations:
+    // statsmodels MSTL(values, periods=(4, 6), windows=(7, 9),
+    // iterate=3, stl_kwargs={"trend": 13, "low_pass": 9}).fit().
+    let explicit = compute_mstl_decomposition(
+        &timestamps,
+        &values,
+        MstlOptions {
+            periods: vec![4, 6],
+            seasonal: vec![7, 9],
+            trend: 13,
+            low_pass: 9,
+            iterate: 3,
+            inner_iter: 0,
+            outer_iter: 0,
+        },
+    )
+    .unwrap();
+    assert_close(
+        explicit.trend[0],
+        14.758_877_503_800_319,
+        1e-8,
+        "mstl explicit trend",
+    );
+    assert_close_slice(
+        &explicit.seasonal[0][..4],
+        &[
+            -3.197_578_442_606_398_2,
+            0.306_416_644_449_459_1,
+            0.809_653_200_657_993_6,
+            2.290_570_931_396_46,
+        ],
+        1e-8,
+        "mstl explicit seasonal 1",
+    );
+    assert_close_slice(
+        &explicit.seasonal[1][..4],
+        &[
+            -0.873_310_297_448_626_8,
+            -0.317_007_389_098_549_53,
+            -1.545_520_165_687_926,
+            -0.238_979_120_459_049_04,
+        ],
+        1e-8,
+        "mstl explicit seasonal 2",
+    );
+    assert_close(
+        explicit.resid[10],
+        5.409_389_237_912_801_5,
+        1e-8,
+        "mstl explicit resid",
+    );
+}
+
+#[test]
+fn mstl_zero_sentinels_and_single_period_defaults() {
+    let timestamps: Vec<i64> = (0..48).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..48)
+        .map(|i| 10.0 + (i % 7) as f64 + (i / 7) as f64 * 0.5)
+        .collect();
+    let base = MstlOptions {
+        periods: vec![4, 6],
+        seasonal: Vec::new(),
+        trend: 0,
+        low_pass: 0,
+        iterate: 0,
+        inner_iter: 0,
+        outer_iter: 0,
+    };
+    let sentinel = compute_mstl_decomposition(&timestamps, &values, base.clone()).unwrap();
+    let zero_windows = compute_mstl_decomposition(
+        &timestamps,
+        &values,
+        MstlOptions {
+            seasonal: vec![0, 0],
+            ..base.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(sentinel, zero_windows);
+    // One period: statsmodels forces iterate to 1 and the default
+    // seasonal window is 11 (`7 + 4 * (i + 1)`, i = 0), so MSTL is
+    // exactly one default STL fit with seasonal 11 at the same
+    // iteration counts.
+    let single_mstl = compute_mstl_decomposition(
+        &timestamps,
+        &values,
+        MstlOptions {
+            periods: vec![12],
+            iterate: 5,
+            ..base.clone()
+        },
+    )
+    .unwrap();
+    let single_stl = compute_stl_decomposition(
+        &timestamps,
+        &values,
+        StlOptions {
+            period: 12,
+            seasonal: 11,
+            trend: 0,
+            low_pass: 0,
+            robust: false,
+            inner_iter: 0,
+            outer_iter: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(single_mstl.trend, single_stl.trend);
+    assert_eq!(single_mstl.seasonal, vec![single_stl.seasonal]);
+    assert_eq!(single_mstl.resid, single_stl.resid);
+    // Non-zero inner/outer iteration counts run the explicit branches
+    // (outer robustness passes included) and still reconstruct.
+    let iterated = compute_mstl_decomposition(
+        &timestamps,
+        &values,
+        MstlOptions {
+            periods: vec![4],
+            iterate: 2,
+            inner_iter: 1,
+            outer_iter: 1,
+            ..base.clone()
+        },
+    )
+    .unwrap();
+    for (index, &value) in values.iter().enumerate() {
+        assert_close(
+            value,
+            iterated.trend[index] + iterated.seasonal[0][index] + iterated.resid[index],
+            1e-8,
+            "mstl iterated reconstruction",
+        );
+    }
+}
+
+#[test]
+fn mstl_rejects_invalid_periods_windows_and_series() {
+    let timestamps: Vec<i64> = (0..24).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..24).map(|i| ((i * 7) % 11) as f64 + 1.0).collect();
+    let base = MstlOptions {
+        periods: vec![4],
+        seasonal: Vec::new(),
+        trend: 0,
+        low_pass: 0,
+        iterate: 0,
+        inner_iter: 0,
+        outer_iter: 0,
+    };
+    assert_eq!(
+        compute_mstl_decomposition(
+            &timestamps,
+            &values,
+            MstlOptions {
+                periods: Vec::new(),
+                ..base.clone()
+            }
+        ),
+        Err(SeriesError::InvalidPeriod {
+            period: 0,
+            observations: 24,
+        })
+    );
+    for period in [1_u32, 13] {
+        assert_eq!(
+            compute_mstl_decomposition(
+                &timestamps,
+                &values,
+                MstlOptions {
+                    periods: vec![period],
+                    ..base.clone()
+                }
+            ),
+            Err(SeriesError::InvalidPeriod {
+                period,
+                observations: 24,
+            })
+        );
+    }
+    assert_eq!(
+        compute_mstl_decomposition(
+            &timestamps,
+            &values,
+            MstlOptions {
+                periods: vec![4, 4],
+                ..base.clone()
+            }
+        ),
+        Err(SeriesError::DuplicatePeriod {
+            index: 1,
+            period: 4,
+        })
+    );
+    assert_eq!(
+        compute_mstl_decomposition(
+            &timestamps,
+            &values,
+            MstlOptions {
+                periods: vec![6, 4],
+                ..base.clone()
+            }
+        ),
+        Err(SeriesError::UnsortedPeriod {
+            index: 1,
+            previous: 6,
+            current: 4,
+        })
+    );
+    assert_eq!(
+        compute_mstl_decomposition(
+            &timestamps,
+            &values,
+            MstlOptions {
+                periods: vec![4, 6],
+                seasonal: vec![7],
+                ..base.clone()
+            }
+        ),
+        Err(SeriesError::MstlWindowCountMismatch {
+            periods: 2,
+            windows: 1,
+        })
+    );
+    for (seasonal, trend, low_pass, parameter, window) in [
+        (vec![8_u32], 0_u32, 0_u32, "seasonal", 8_u32),
+        (Vec::new(), 4, 0, "trend", 4),
+        (Vec::new(), 0, 3, "low_pass", 3),
+    ] {
+        let error = compute_mstl_decomposition(
+            &timestamps,
+            &values,
+            MstlOptions {
+                seasonal,
+                trend,
+                low_pass,
+                ..base.clone()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            SeriesError::InvalidStlWindow {
+                parameter,
+                window,
+                period: 4,
+            }
+        );
+        assert!(error.to_string().starts_with("invalid STL "));
+    }
+    let mut with_nan = values.clone();
+    with_nan[7] = f64::NAN;
+    assert_eq!(
+        compute_mstl_decomposition(&timestamps, &with_nan, base.clone()),
+        Err(SeriesError::NonFiniteValue { index: 7 })
+    );
+    assert_eq!(
+        compute_mstl_decomposition(&[], &[], base.clone()),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_mstl_decomposition(&timestamps, &values[..10], base),
+        Err(SeriesError::LengthMismatch {
+            timestamps: 24,
+            values: 10,
+        })
+    );
+}
+
+#[test]
+fn mstl_rejects_loess_visits_over_budget() {
+    // n=10,000, periods (4,000, 4,500), all windows 5,001, defaults:
+    // passes = (0 + 1) * 5 * 2 iterations = 10 and per-period per-pass
+    // visits (n + 2p) * 5,004 + n * 10,002:
+    //   p=4,000: 18,000 * 5,004 + 10,000 * 10,002 = 180,092,000
+    //   p=4,500: 19,000 * 5,004 + 10,000 * 10,002 = 195,096,000
+    // summed and multiplied by the passes: 10 * 385,188,000 =
+    // 3,851,880,000, far above the 400,000,000 budget.
+    let n = 10_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 13) as f64).collect();
+    assert_eq!(
+        compute_mstl_decomposition(
+            &timestamps,
+            &values,
+            MstlOptions {
+                periods: vec![4_000, 4_500],
+                seasonal: vec![5_001, 5_001],
+                trend: 5_001,
+                low_pass: 5_001,
+                iterate: 0,
+                inner_iter: 0,
+                outer_iter: 0,
+            }
+        ),
+        Err(SeriesError::TooMuchWork {
+            operation: "mstl_decompose_series",
+            work: 3_851_880_000,
+            limit: MAX_STL_VISITS,
+        })
+    );
+}
+
+#[test]
 fn lag_features_are_strictly_past_only() {
     let timestamps = [0, 1_000, 2_000, 3_000, 4_000];
     let values = [10.0, 20.0, 30.0, 40.0, 50.0];

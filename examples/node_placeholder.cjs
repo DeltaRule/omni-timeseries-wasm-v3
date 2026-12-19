@@ -87,6 +87,7 @@ const {
   ewma_std_series,
   seasonal_decompose_series,
   stl_decompose_series,
+  mstl_decompose_series,
   seasonal_naive_forecast_series,
   simple_exponential_smoothing_forecast_series,
   upsample_series_linear,
@@ -417,6 +418,19 @@ const stlRobust = stl_decompose_series(seasTs, seasValues, 4, 0, 0, 0, true, 0, 
 console.log(`stl_decompose_series(..., true, 0, 0) length = ${stlRobust.length}`);
 assert.equal(stlRobust.length, 3 * 16);
 assert.ok(stlRobust.every(Number.isFinite), "robust stl outputs finite");
+
+// MSTL: flat [trend(n), seasonal_1(n), seasonal_2(n), resid(n)]; the
+// seasonal windows default to the statsmodels MSTL values 11 and 15.
+const mstl = mstl_decompose_series(seasTs, seasValues, [4, 7], [], 0, 0, 0, 0, 0);
+console.log(`mstl_decompose_series(..., [4, 7]) length = ${mstl.length}`);
+assert.equal(mstl.length, 4 * 16);
+assert.ok(mstl.every(Number.isFinite), "mstl outputs finite");
+for (let i = 0; i < 16; i += 1) {
+  assert.ok(
+    Math.abs(seasValues[i] - (mstl[i] + mstl[16 + i] + mstl[32 + i] + mstl[48 + i])) < 1e-8,
+    "mstl additive identity",
+  );
+}
 
 // --- Feature extraction/selection exports (docs/data-contract.md §10.2) ---
 
@@ -814,6 +828,10 @@ assert.throws(
 assert.throws(
   () => stl_decompose_series(tenTs, tenVs, 2, 8, 0, 0, false, 0, 0),
   /invalid STL seasonal window/,
+);
+assert.throws(
+  () => mstl_decompose_series(tenTs, tenVs, [4, 2], [], 0, 0, 0, 0, 0),
+  /\[UNSORTED_PERIOD\] unsorted MSTL periods/,
 );
 console.log("analytics exports threw catchably (zero variance/lag/regression/period)");
 

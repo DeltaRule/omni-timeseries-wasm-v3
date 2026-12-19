@@ -468,7 +468,11 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `trend_start_index`), `stl` (with `period` and the optional
   `seasonal`/`trend`/`low_pass`/`robust`/`inner_iter`/`outer_iter`
   overrides, absent = the documented zero sentinels; expected object
-  `seasonal`/`trend`/`resid`, each full length), `granger` (with
+  `seasonal`/`trend`/`resid`, each full length), `mstl` (with
+  `periods`, optional `seasonal`/`trend`/`low_pass`/`iterate`/
+  `inner_iter`/`outer_iter` overrides, and an optional embedded
+  `values` series for the synthetic two-period case; expected flat
+  `[trend, seasonal_1, ..., seasonal_k, resid]`), `granger` (with
   `max_lag` and the explicitly recorded bivariate columns
   `y_values`/`x_values`; expected flat lag-major
   `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f,
@@ -650,7 +654,10 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   case), and statsmodels
   `grangercausalitytests` (column pair `[y, x]`, `addconst=True`)
   for the bivariate Granger cases pairing the AirPassengers and CO2
-  fixtures, and statsmodels `VAR(endog, exog)` `fit`/`select_order`
+  fixtures, statsmodels `MSTL(periods, windows, iterate, stl_kwargs)`
+  `.fit()` for the MSTL cases (single-period AirPassengers and the
+  synthetic two-period series under the defaults and explicit
+  windows/iterations), and statsmodels `VAR(endog, exog)` `fit`/`select_order`
   (`p >= 1` slice) / `forecast` / `irf`/`fevd` for the §10.15 VAR
   cases on the synthetic fixture's embedded seeded matrix, and
   statsmodels `VECM(endog, exog, k_ar_diff, coint_rank,
@@ -682,11 +689,13 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   `two_sided`/`extrapolate_trend` options and its own
   DatetimeIndex period inference for the `period=0` cases (whose
   NaN trend/resid edges are sliced to the contract's valid indices
-  before comparison), and for `stl` an independent pure-Python port
+  before comparison), for `stl` an independent pure-Python port
   of the NETLIB STL algorithm (written from the published algorithm,
   using `np.partition` for the robust median where the Rust side
   sorts) rather than statsmodels itself, which is the generator's
-  reference.
+  reference, and for `mstl` the same pure-Python STL port driven
+  through the MSTL period/iteration loop (again independent of the
+  generator's statsmodels `MSTL`).
 - Pytest recomputation (independent paths, features): column-sliced
   lag matrices (against the generator's explicit walks), pandas
   `diff` for differencing, pandas rolling aggregates +

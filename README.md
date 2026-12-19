@@ -229,6 +229,7 @@ the `rlib`.
 | `vecm_forecast_series` | `fn(&[f64], u32, &[f64], u32, u32, u32, &str, u32, &[f64]) -> Result<Vec<f64>, JsValue>` | `(endog, n_series, exog, n_exog, k_ar_diff: number, coint_rank: number, deterministic: string, steps: number, exog_future: Float64Array \| number[]): Float64Array` — `steps x n_series` level forecasts, step-major, statsmodels `VECM(...).fit().predict()` (§10.19) |
 | `seasonal_decompose_series` | `fn(&[i64], &[f64], u32, &str, bool, &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, model: string, two_sided: boolean, extrapolate_trend: string, zone: string): Float64Array` — `[seasonal (n), trend (m), resid (m)]` (defaults `true`/`"0"`, explicit period) |
 | `stl_decompose_series` | `fn(&[i64], &[f64], u32, u32, u32, u32, bool, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, seasonal: number, trend: number, low_pass: number, robust: boolean, inner_iter: number, outer_iter: number): Float64Array` — `[seasonal (n), trend (n), resid (n)]` (zero window/iteration sentinels = statsmodels defaults; §10.9) |
+| `mstl_decompose_series` | `fn(&[i64], &[f64], &[u32], &[u32], u32, u32, u32, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, periods: number[], seasonal: number[], trend: number, low_pass: number, iterate: number, inner_iter: number, outer_iter: number): Float64Array` — `[trend (n), seasonal_1 (n), ..., seasonal_k (n), resid (n)]` (zero sentinels = statsmodels MSTL defaults; §10.9) |
 | `lag_features_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number): Float64Array` — flat `(n-max_lag) × max_lag` past-only matrix |
 | `lag_lead_features_series` | `fn(&[i64], &[f64], &[u32], &[u32]) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lags: number[], leads: number[]): Float64Array` — non-contiguous lags then explicit leakage-prone leads (§10.11) |
 | `differenced_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lag: number): Float64Array` — `x_t - x_{t-lag}` |
@@ -363,7 +364,11 @@ Contract of the placeholder exports (the data-contract exports implement
   decomposition (§10.9), returning full-length
   `[seasonal (n), trend (n), resid (n)]` with configurable
   seasonal/trend/low-pass windows, robust fitting, and inner/outer
-  iteration counts (zero sentinels = statsmodels defaults).
+  iteration counts (zero sentinels = statsmodels defaults);
+  `mstl_decompose_series` extends it to multiple seasonal periods
+  (MSTL), returning `[trend (n), seasonal_1 (n), ..., seasonal_k (n),
+  resid (n)]` for a sorted unique period list under one shared work
+  budget (§10.9).
 - Feature exports (§10.2 of the contract): `lag_features_series`
   returns the strictly past-only `(n-max_lag) × max_lag` matrix
   aligned to target `x_t` (leakage rules documented there — splits
@@ -584,8 +589,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **792,293 bytes** (SHA-256
-`d563fc5ffd226587b1334f008a59c09a877d31cde28fe68cdac494daa8c7ab12`; the
+`time_series_wasm_v3_bg.wasm` is **796,933 bytes** (SHA-256
+`c6f541bb7809bda89addaac64a1eba9cb9381f0eaccb2d3e654bf8d66d060a1f`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -682,6 +687,7 @@ the export — split or downsample the series upstream and retry.
 | `autocorrelation_series` / `partial_autocorrelation_series` | `O(n * lag)` direct autocovariances, `O(n log n)` FFT above the visit budget; PACF adds Levinson-Durbin `O(lag^2)` (`"ywadjusted"`/`"ld"`) or per-lag QR regressions (`"ols"`, §10.8) | direct pair visits `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, FFT path for `n <= 1,000,000`); Levinson visits `<= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`); OLS total QR work `<= 40,000,000` (`MAX_QR_WORK`) |
 | `seasonal_decompose_series` | `O(trend_count * filter_len)` centred filter | filter visits `<= 40,000,000` (`MAX_SEASONAL_FILTER_VISITS`) |
 | `stl_decompose_series` (§10.9) | `O((outer_iter + 1) * inner_iter * n * (seasonal + trend + low_pass + period))` LOESS + moving-average visits | visits `<= 400,000,000` (`MAX_STL_VISITS`) |
+| `mstl_decompose_series` (§10.9) | the sum over every per-period STL fit (periods × iterate) of the STL visit formula above | the summed visits `<= 400,000,000` (`MAX_STL_VISITS`, shared) |
 | `augmented_dickey_fuller_series` / `ar_forecast_series` | Householder QR `O(rows * params^2)` (+ AR prediction `O((rows + horizon) * order)`; ADF autolag sums the QR product over search candidates plus the final fit) | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap |
 | `kpss_test_series` | `O(n * (covlags + lags))` autocovariance pair visits (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `phillips_perron_series` | `O(n * (n_init + lags))` autocovariance pair visits over the `n - 1` regression residuals (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_PP_PAIR_VISITS`) |
@@ -847,7 +853,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **792,293 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **796,933 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -1020,7 +1026,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 85 exports — over 20,000 calls asserting `Ok` with
+all 86 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:

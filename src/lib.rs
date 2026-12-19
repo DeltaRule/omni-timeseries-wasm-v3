@@ -66,7 +66,7 @@
 //!   deviation, autocorrelation/partial autocorrelation, the
 //!   Augmented Dickey-Fuller and Phillips-Perron tests, KPSS, ARCH-LM,
 //!   GARCH(1,1) volatility fitting/forecasting,
-//!   seasonal decomposition, and STL)
+//!   seasonal decomposition, STL, and MSTL)
 //!   treat
 //!   lags and seasonal periods as *observation counts* (the
 //!   statsmodels convention), never as millisecond durations: the
@@ -145,8 +145,8 @@
 //!   FFT-based (`O(n log n)`, `n <= MAX_FFT_POINTS`) above it, PACF
 //!   Levinson-Durbin at `MAX_PACF_LEVINSON_VISITS` coefficient
 //!   visits, seasonal trend filtering at
-//!   `MAX_SEASONAL_FILTER_VISITS` weighted visits, STL LOESS at
-//!   `MAX_STL_VISITS`, the Lomb-Scargle periodogram at
+//!   `MAX_SEASONAL_FILTER_VISITS` weighted visits, STL and MSTL LOESS
+//!   at `MAX_STL_VISITS`, the Lomb-Scargle periodogram at
 //!   `MAX_LOMB_SCARGLE_VISITS` point-frequency visits, ADF/AR/ARCH-LM
 //!   least-squares QR (plus AR fitted/forecast prediction) at
 //!   `MAX_QR_WORK`, the GARCH fit at `MAX_GARCH_FIT_VISITS`,
@@ -420,10 +420,11 @@ pub use ffi::{
     holt_winters_forecast_series, impute_series, infer_frequency_series, interpolate_series,
     iso_timestamp_to_epoch_ms, johansen_cointegration_series, kpss_test_series,
     lag_features_series, lag_lead_features_series, largest_gap_ms, lomb_scargle_series,
-    merge_series, multi_series_feature_selection_series, one_hot_encode_series,
-    partial_autocorrelation_series, phillips_perron_series, placeholder_count_in_window,
-    placeholder_mean, placeholder_summary, resample_onto_inferred_grid_series,
-    residual_diagnostics_series, rolling_features_selected_series, rolling_features_series,
+    merge_series, mstl_decompose_series, multi_series_feature_selection_series,
+    one_hot_encode_series, partial_autocorrelation_series, phillips_perron_series,
+    placeholder_count_in_window, placeholder_mean, placeholder_summary,
+    resample_onto_inferred_grid_series, residual_diagnostics_series,
+    rolling_features_selected_series, rolling_features_series,
     rolling_features_window_selected_series, rolling_features_window_series, rolling_mean_series,
     rolling_mean_window_series, rolling_std_series, rolling_std_window_series, scale_matrix_series,
     seasonal_decompose_series, seasonal_naive_forecast_options_series,

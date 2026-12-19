@@ -196,6 +196,17 @@ export interface TimeSeriesWasm {
     innerIter: number,
     outerIter: number,
   ): Float64Array;
+  mstl_decompose_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    periods: Uint32Array | number[],
+    seasonal: Uint32Array | number[],
+    trend: number,
+    lowPass: number,
+    iterate: number,
+    innerIter: number,
+    outerIter: number,
+  ): Float64Array;
   lag_features_series(
     timestampsMs: Timestamps,
     values: Values,

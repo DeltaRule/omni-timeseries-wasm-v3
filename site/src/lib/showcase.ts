@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 85), each executed against the currently loaded cleaned series
+// (all 86), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -1939,6 +1939,51 @@ export const SHOWCASE: ShowcaseEntry[] = [
           series("trend", raw.slice(n, 2 * n), [...ctx.timestamps]),
           series("seasonal", raw.slice(0, n), [...ctx.timestamps]),
           series("resid", raw.slice(2 * n), [...ctx.timestamps]),
+        ],
+      };
+    },
+  },
+  {
+    name: "mstl_decompose_series",
+    family: "Statistics & decomposition",
+    blurb: "MSTL multiple seasonal-trend decomposition: one STL pass per period, full-length trend, per-period seasonal components and remainder.",
+    params: [
+      numberInput("iterate", "Refinement iterations (0 = default 2)", 0, { min: 0 }),
+      numberInput("innerIter", "Inner iterations (0 = default)", 0, { min: 0 }),
+      numberInput("outerIter", "Outer iterations (0 = default)", 0, { min: 0 }),
+    ],
+    run: (ctx) => {
+      const n = ctx.values.length;
+      const cap = Math.max(2, Math.floor((n - 1) / 2));
+      const first = Math.max(2, Math.min(effectivePeriod(ctx), cap));
+      const second = Math.min(2 * first, cap);
+      const periods = second > first ? [first, second] : [first];
+      const raw = [
+        ...ctx.wasm.mstl_decompose_series(
+          ctx.timestamps,
+          ctx.values,
+          periods,
+          [],
+          0,
+          0,
+          integerParam(ctx, "iterate", 0),
+          integerParam(ctx, "innerIter", 0),
+          integerParam(ctx, "outerIter", 0),
+        ),
+      ];
+      // Flat layout: [trend (n), seasonal_1 (n), ..., seasonal_k (n), resid (n)].
+      return {
+        summary: `periods=${periods.join(",")}; MSTL trend, ${periods.length} seasonal component(s) and remainder (${n} points each).`,
+        series: [
+          series("trend", raw.slice(0, n), [...ctx.timestamps]),
+          ...periods.map((periodValue, index) =>
+            series(
+              `seasonal ${periodValue}`,
+              raw.slice((index + 1) * n, (index + 2) * n),
+              [...ctx.timestamps],
+            ),
+          ),
+          series("resid", raw.slice((periods.length + 1) * n), [...ctx.timestamps]),
         ],
       };
     },
