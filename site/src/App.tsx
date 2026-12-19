@@ -1568,7 +1568,7 @@ export default function App() {
                     ? headlineForecast.heldOutMetrics.mape !== null
                       ? `held-out MAPE ${formatNumber(headlineForecast.heldOutMetrics.mape)}%`
                       : "held-out MAPE unavailable (zero actual in held-out slice)"
-                    : isAutoTrainingSelection && headlineOutcome
+                    : isAutoTrainingSelection && headlineOutcome?.trainMetrics
                       ? headlineOutcome.trainMetrics.mape !== null
                         ? `training MAPE ${formatNumber(headlineOutcome.trainMetrics.mape)}% — no held-out score was available for any model`
                         : "training MAPE unavailable (zero actual in training slice) — no held-out score was available for any model"
@@ -1846,7 +1846,7 @@ export default function App() {
                   <CardHeader className="pb-3">
                     <CardTitle>Prediction — automatically picked best model</CardTitle>
                     <CardDescription>
-                      All six forecast models were fitted on the training slice
+                      All {FORECAST_MODEL_KEYS.length} forecast models were fitted on the training slice
                       only and scored on the same held-out tail. Models with a
                       held-out score are ranked by that score (training RMSE,
                       then model order, break ties) — held-out and training
@@ -1928,7 +1928,7 @@ export default function App() {
                                     {fmtMetric(candidate.outcome.value.testMetrics?.mape)}
                                   </TableCell>
                                   <TableCell className="text-right font-mono">
-                                    {fmtMetric(candidate.outcome.value.trainMetrics.rmse)}
+                                    {fmtMetric(candidate.outcome.value.trainMetrics?.rmse)}
                                   </TableCell>
                                 </>
                               ) : (
@@ -2027,9 +2027,9 @@ export default function App() {
                       <TableBody>
                         {(
                           [
-                            ["MAE", value.trainMetrics.mae, value.testMetrics?.mae],
-                            ["RMSE", value.trainMetrics.rmse, value.testMetrics?.rmse],
-                            ["MAPE (%)", value.trainMetrics.mape, value.testMetrics?.mape],
+                            ["MAE", value.trainMetrics?.mae, value.testMetrics?.mae],
+                            ["RMSE", value.trainMetrics?.rmse, value.testMetrics?.rmse],
+                            ["MAPE (%)", value.trainMetrics?.mape, value.testMetrics?.mape],
                           ] as const
                         ).map(([label, train, test]) => (
                           <TableRow key={label}>

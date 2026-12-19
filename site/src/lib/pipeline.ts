@@ -393,6 +393,12 @@ export const FORECAST_MODEL_KEYS = [
   "ar",
   "ses",
   "holt",
+  "theta",
+  "ets",
+  "arima",
+  "ar-exog",
+  "ar-direct",
+  "unobserved-components",
 ] as const;
 export type ForecastModelKey = (typeof FORECAST_MODEL_KEYS)[number];
 
@@ -403,6 +409,37 @@ export const FORECAST_MODEL_LABELS: Record<ForecastModelKey, string> = {
   ar: "AR(p) by OLS",
   ses: "Simple exponential smoothing",
   holt: "Holt linear trend",
+  theta: "Theta method (seasonal)",
+  ets: "ETS (auto-selected)",
+  arima: "ARIMA(0,1,1)",
+  "ar-exog": "AR(p) with exogenous support",
+  "ar-direct": "Direct multi-step AR(p)",
+  "unobserved-components": "Unobserved components (local level)",
+};
+
+/**
+ * The WASM export behind each manual forecast model. This is the
+ * machine-checked mapping: the pre-commit `site-manual-forecast-models`
+ * gate (site/scripts/check-manual-forecast-models.mjs) reads it and
+ * fails when an exported forecast model in src/ffi.rs is neither
+ * mapped here (and dispatched by `runForecastModel`) nor documented in
+ * that script's minimal non-picker allowlist. It must stay in sync
+ * with the `runForecastModel` switch and `FORECAST_MODELS` in
+ * demo/demo.js.
+ */
+export const FORECAST_MODEL_EXPORTS: Record<ForecastModelKey, string> = {
+  "holt-winters-additive": "holt_winters_forecast_series",
+  "holt-winters-multiplicative": "holt_winters_forecast_series",
+  "seasonal-naive": "seasonal_naive_forecast_series",
+  ar: "ar_forecast_series",
+  ses: "simple_exponential_smoothing_forecast_series",
+  holt: "holt_forecast_series",
+  theta: "theta_forecast_series",
+  ets: "ets_forecast_series",
+  arima: "arima_forecast_series",
+  "ar-exog": "ar_exog_forecast_series",
+  "ar-direct": "ar_direct_forecast_series",
+  "unobserved-components": "unobserved_components_forecast_series",
 };
 
 /**
@@ -496,8 +533,11 @@ export interface ForecastOutcome {
    * zero actual in the fitted window makes the WASM training MAPE
    * undefined (`[ZERO_ACTUAL_VALUE]` — see
    * `callForecastWithZeroActualShift`); MAE/RMSE are unaffected.
+   * Null for exports whose flat layout carries no training metrics
+   * (ETS and unobserved components return forecasts + intervals +
+   * criteria instead).
    */
-  trainMetrics: { mae: number; rmse: number; mape: number | null };
+  trainMetrics: { mae: number; rmse: number; mape: number | null } | null;
   testMetrics: { mae: number; rmse: number; mape: number | null } | null;
   /** Held-out horizon: number of tail samples scored (`n - trainCount`). */
   horizon: number;
@@ -1362,27 +1402,26 @@ export function arOrderForTrainCount(trainCount: number): number {
 }
 
 /**
- * AR forecast trying orders `maxOrder, maxOrder-1, ..., 1`, falling
- * back only on `[SINGULAR_DESIGN]`. On perfectly periodic/trending
- * training slices the lag columns of a higher-order AR are exact
- * linear combinations of each other (an alternating 40/60 series is
- * singular at p=2 and p=3 but fits exactly at p=1; a linear trend is
- * likewise singular above p=1), so the largest valid-by-count order
- * can be unfittable while a smaller order is a perfectly legitimate
- * AR model. The order actually used is returned for labelling; any
- * other error propagates unchanged.
+ * Forecast at orders `maxOrder, maxOrder-1, ..., 1`, falling back only
+ * on `[SINGULAR_DESIGN]`. On perfectly periodic/trending training
+ * slices the lag columns of a higher-order AR are exact linear
+ * combinations of each other (an alternating 40/60 series is singular
+ * at p=2 and p=3 but fits exactly at p=1; a linear trend is likewise
+ * singular above p=1), so the largest valid-by-count order can be
+ * unfittable while a smaller order is a perfectly legitimate AR model.
+ * The order actually used is returned for labelling; any other error
+ * propagates unchanged.
+ *
+ * Shared by every AR-shaped export in the picker (`ar`, `ar-exog`,
+ * `ar-direct`) so the fallback cannot apply to only one of them.
  */
-export function arForecastWithFallback(
-  wasm: TimeSeriesWasm,
-  timestamps: BigInt64Array,
-  values: Float64Array,
+export function forecastWithOrderFallback(
   maxOrder: number,
-  horizon: number,
+  fit: (order: number) => Float64Array,
 ): { order: number; raw: Float64Array } {
   for (let order = maxOrder; order >= 1; order -= 1) {
     try {
-      const raw = wasm.ar_forecast_series(timestamps, values, order, horizon);
-      return { order, raw };
+      return { order, raw: fit(order) };
     } catch (error) {
       const code = extractErrorCode(errorMessage(error));
       if (code !== "SINGULAR_DESIGN" || order === 1) {
@@ -1392,6 +1431,46 @@ export function arForecastWithFallback(
   }
   // Unreachable: the loop returns or throws at order 1.
   throw new Error("AR order search exhausted");
+}
+
+/**
+ * `ar_forecast_series` with the shared singular-design order fallback
+ * (see `forecastWithOrderFallback`).
+ */
+export function arForecastWithFallback(
+  wasm: TimeSeriesWasm,
+  timestamps: BigInt64Array,
+  values: Float64Array,
+  maxOrder: number,
+  horizon: number,
+): { order: number; raw: Float64Array } {
+  return forecastWithOrderFallback(maxOrder, (order) =>
+    wasm.ar_forecast_series(timestamps, values, order, horizon),
+  );
+}
+
+/**
+ * Display label for a forecast model. AR-shaped models report the
+ * order actually fitted (after the singular-design fallback), never
+ * the attempted maximum.
+ */
+function forecastModelLabel(
+  model: ForecastModelKey,
+  fittedOrder: number | null,
+): string {
+  if (fittedOrder === null) {
+    return FORECAST_MODEL_LABELS[model];
+  }
+  switch (model) {
+    case "ar":
+      return `AR(${fittedOrder}) by OLS`;
+    case "ar-exog":
+      return `AR(${fittedOrder}) with exogenous support`;
+    case "ar-direct":
+      return `Direct AR(${fittedOrder})`;
+    default:
+      return FORECAST_MODEL_LABELS[model];
+  }
 }
 
 /**
@@ -1423,6 +1502,12 @@ export function arForecastWithFallback(
  * multi-step SES segment is the constant final level by definition,
  * and the fitted path is the varying part a straight-line-only
  * chart was missing.
+ *
+ * Every model in `FORECAST_MODEL_KEYS` dispatches here (see
+ * `FORECAST_MODEL_EXPORTS`): the ETS and unobserved-components exports
+ * return forecasts plus intervals/criteria instead of the shared
+ * `[forecasts, mae, rmse, mape]` tail, so `trainMetrics` is null for
+ * them; the held-out score is still computed against their forecasts.
  */
 export function runForecastModel(
   wasm: TimeSeriesWasm,
@@ -1443,6 +1528,16 @@ export function runForecastModel(
   const trainTimestamps = timestamps.slice(0, trainCount);
   const trainValues = values.slice(0, trainCount);
   let fittedOrder: number | null = null;
+  const needsArOrder =
+    model === "ar" || model === "ar-exog" || model === "ar-direct";
+  // ETS and unobserved components return no shared training metrics:
+  // [forecasts, lower, upper, criteria/parameters...] instead of
+  // [forecasts, mae, rmse, mape].
+  const hasTrainingMetrics =
+    model !== "ets" && model !== "unobserved-components";
+  // ARIMA appends aic, bic, p, q, P, Q after the metrics (no intervals
+  // are requested below, alpha = 0).
+  const trailingCount = model === "arima" ? 6 : 0;
   const makeFit = (
     fitTimestamps: BigInt64Array,
     fitHorizon: number,
@@ -1473,21 +1568,131 @@ export function runForecastModel(
         return wasm.simple_exponential_smoothing_forecast_series(fitTimestamps, vals, fitHorizon);
       case "holt":
         return wasm.holt_forecast_series(fitTimestamps, vals, fitHorizon);
+      case "theta":
+        return wasm.theta_forecast_series(fitTimestamps, vals, period, fitHorizon, true);
+      case "ets":
+        return wasm.ets_forecast_series(fitTimestamps, vals, period, fitHorizon, "", 0);
+      case "arima":
+        return wasm.arima_forecast_series(
+          fitTimestamps,
+          vals,
+          0,
+          1,
+          1,
+          0,
+          0,
+          0,
+          period,
+          fitHorizon,
+          "",
+          0,
+          new Float64Array(0),
+          new Float64Array(0),
+          0,
+          0,
+        );
+      case "ar-exog": {
+        const fitted = forecastWithOrderFallback(arMaxOrder, (order) =>
+          wasm.ar_exog_forecast_series(
+            fitTimestamps,
+            vals,
+            order,
+            fitHorizon,
+            new Float64Array(0),
+            0,
+            new Float64Array(0),
+            0,
+          ),
+        );
+        if (recordOrder) {
+          fittedOrder = fitted.order;
+        }
+        return fitted.raw;
+      }
+      case "ar-direct": {
+        const fitted = forecastWithOrderFallback(arMaxOrder, (order) =>
+          wasm.ar_direct_forecast_series(
+            fitTimestamps,
+            vals,
+            order,
+            fitHorizon,
+            new Float64Array(0),
+            0,
+            new Float64Array(0),
+            0,
+          ),
+        );
+        if (recordOrder) {
+          fittedOrder = fitted.order;
+        }
+        return fitted.raw;
+      }
+      case "unobserved-components":
+        return wasm.unobserved_components_forecast_series(
+          fitTimestamps,
+          vals,
+          "local level",
+          0,
+          false,
+          0,
+          fitHorizon,
+          0,
+        );
       default:
         throw new Error(`unknown forecast model "${String(model)}"`);
     }
   };
-  // A zero actual in the fitted window fails the whole WASM call
-  // ([ZERO_ACTUAL_VALUE], MAPE undefined) — recover additive-capable
-  // models via the exact constant-shift retry; multiplicative keeps
-  // its [NON_POSITIVE_VALUE] error (see the helper's documentation).
+  const fitForecast = (
+    fit: (vals: Float64Array) => Float64Array,
+    vals: Float64Array,
+    steps: number,
+  ): {
+    forecasts: number[];
+    mae: number | null;
+    rmse: number | null;
+    mape: number | null;
+    shiftedBy: number | null;
+  } => {
+    if (!hasTrainingMetrics) {
+      const all = [...fit(vals)];
+      if (all.length < steps) {
+        throw new Error(
+          `forecast export returned ${all.length} values for horizon ${steps}`,
+        );
+      }
+      return {
+        forecasts: all.slice(0, steps),
+        mae: null,
+        rmse: null,
+        mape: null,
+        shiftedBy: null,
+      };
+    }
+    // A zero actual in the fitted window fails the whole WASM call
+    // ([ZERO_ACTUAL_VALUE], MAPE undefined) — recover additive-capable
+    // models via the exact constant-shift retry; multiplicative keeps
+    // its [NON_POSITIVE_VALUE] error (see the helper's documentation).
+    const flat = callForecastWithZeroActualShift(
+      fit,
+      vals,
+      steps,
+      trailingCount,
+    );
+    return {
+      forecasts: flat.forecasts,
+      mae: flat.mae,
+      rmse: flat.rmse,
+      mape: flat.mape,
+      shiftedBy: flat.shiftedBy,
+    };
+  };
   const trainFit = makeFit(
     trainTimestamps,
     horizon + futureSteps,
-    arOrderForTrainCount(trainCount),
+    needsArOrder ? arOrderForTrainCount(trainCount) : 0,
     true,
   );
-  const flat = callForecastWithZeroActualShift(trainFit, trainValues, horizon + futureSteps);
+  const flat = fitForecast(trainFit, trainValues, horizon + futureSteps);
   const forecasts = flat.forecasts.slice(0, horizon);
   const trainOriginFuture = flat.forecasts.slice(horizon);
   const testValues = [...values.slice(trainCount)];
@@ -1495,12 +1700,11 @@ export function runForecastModel(
   // Future segment: refit the same specification on all samples.
   // Any failure falls back to the training-origin tail above (the
   // fit was already asked for those steps), never to no forecast.
-  const fullArOrder =
-    model === "ar"
-      ? (fittedOrder ?? arOrderForTrainCount(values.length))
-      : 0;
+  const fullArOrder = needsArOrder
+    ? (fittedOrder ?? arOrderForTrainCount(values.length))
+    : 0;
   const fullRefit = attempt(() =>
-    callForecastWithZeroActualShift(
+    fitForecast(
       makeFit(timestamps, futureSteps, fullArOrder, false),
       values,
       futureSteps,
@@ -1509,19 +1713,20 @@ export function runForecastModel(
   const futureForecasts =
     fullRefit.status === "ok" ? fullRefit.value.forecasts : trainOriginFuture;
   const futureRefitOnAllSamples = fullRefit.status === "ok";
+  const trainMetrics =
+    flat.mae === null || flat.rmse === null
+      ? null
+      : { mae: flat.mae, rmse: flat.rmse, mape: flat.mape };
 
   return {
     model,
-    label:
-      model === "ar" && fittedOrder !== null
-        ? `AR(${fittedOrder}) by OLS`
-        : FORECAST_MODEL_LABELS[model],
+    label: forecastModelLabel(model, fittedOrder),
     forecasts,
     futureForecasts,
     futureRefitOnAllSamples,
     sesFitted:
       model === "ses" ? sesOneStepFitted([...trainValues]) : null,
-    trainMetrics: { mae: flat.mae, rmse: flat.rmse, mape: flat.mape },
+    trainMetrics,
     testMetrics: attempt(() => computeMetrics(testValues, forecasts)).status === "ok"
       ? computeMetrics(testValues, forecasts)
       : null,

@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "check:wasm-coverage": "node scripts/check-wasm-coverage.mjs"
+    "check:wasm-coverage": "node scripts/check-wasm-coverage.mjs",
+    "check:manual-forecast-models": "node scripts/check-manual-forecast-models.mjs"
   },
   "dependencies": {
     "@radix-ui/react-label": "^2.1.0",

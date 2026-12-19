@@ -1036,10 +1036,12 @@ def test_build_script_produces_the_hostable_dist_directory():
         "wasm-pack build --release --locked --target web --out-dir site/public/wasm",
         "node site/scripts/prepare-data.mjs",
         "node site/scripts/check-wasm-coverage.mjs",
-        # The coverage checker's own Node tests (Vitest only covers
+        "node site/scripts/check-manual-forecast-models.mjs",
+        # The coverage checkers' own Node tests (Vitest only covers
         # site/src/**) run in every build, as does the real-WASM
         # pipeline smoke test against the just-built package.
         "node --test site/scripts/check-wasm-coverage.test.mjs",
+        "site/scripts/check-manual-forecast-models.test.mjs",
         "site/scripts/prepare-data.test.mjs",
         "vitest run src/lib/real-wasm.test.ts",
         "npm --prefix site ci",
@@ -1103,6 +1105,26 @@ def test_precommit_auto_builds_and_checks_wasm_coverage():
     for relevant in ["site/src/lib/showcase.ts", "src/ffi.rs"]:
         assert re.search(pattern, relevant), relevant
     assert not re.search(pattern, "README.md")
+
+    # The manual-pick gate runs in the same fast stage, is filtered to
+    # every input it reads (both pickers and the Rust boundary), and
+    # documents its allowlist policy in the hook comment.
+    manual = hook_block("site-manual-forecast-models")
+    assert "entry: node site/scripts/check-manual-forecast-models.mjs" in manual
+    assert "stages: [pre-commit]" in manual
+    assert "pass_filenames: false" in manual
+    manual_files = re.search(r"(?m)^\s*files:\s*(\S+)\s*$", manual)
+    assert manual_files, "site-manual-forecast-models has no files filter"
+    manual_pattern = manual_files.group(1)
+    for relevant in [
+        "site/src/lib/pipeline.ts",
+        "site/src/App.tsx",
+        "demo/demo.js",
+        "demo/index.html",
+        "src/ffi.rs",
+    ]:
+        assert re.search(manual_pattern, relevant), relevant
+    assert not re.search(manual_pattern, "README.md")
 
     build = hook_block("site-build")
     assert "entry: sh site/build.sh" in build
@@ -1521,8 +1543,10 @@ def test_readme_documents_the_site_and_its_pages_hosting():
         "site/dist",
         ".github/workflows/pages.yml",
         "site-wasm-coverage",
+        "site-manual-forecast-models",
         "site-build",
         "node site/scripts/check-wasm-coverage.mjs",
+        "node site/scripts/check-manual-forecast-models.mjs",
         "npm --prefix site test",
     ]:
         assert marker in README, marker

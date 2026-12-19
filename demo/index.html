@@ -83,6 +83,12 @@
               <option value="ar">AR(3) by OLS</option>
               <option value="ses">Simple exponential smoothing</option>
               <option value="holt">Holt linear trend</option>
+              <option value="theta">Theta method (period 12, deseasonalised)</option>
+              <option value="ets">ETS (auto-selected by AIC)</option>
+              <option value="arima">ARIMA(0,1,1)</option>
+              <option value="ar-exog">AR(3) with exogenous support</option>
+              <option value="ar-direct">Direct multi-step AR(3)</option>
+              <option value="unobserved-components">Unobserved components (local level)</option>
             </select>
           </div>
           <div class="control actions">
@@ -177,19 +183,21 @@
       <section aria-labelledby="prediction-heading">
         <h2 id="prediction-heading">Prediction</h2>
         <p id="forecast-model-name">
-          Every forecast export returns a flat
-          <code>[forecasts, mae, rmse, mape]</code> over its fitted training
-          window. The held-out column is scored in this page (JavaScript) by
+          Most forecast exports return a flat
+          <code>[forecasts, mae, rmse, mape]</code> over their fitted training
+          window; ETS and unobserved components return their own
+          intervals/criteria instead, so the training column shows n/a for
+          them. The held-out column is scored in this page (JavaScript) by
           comparing those forecasts with the final 24 observed months, which
           never entered the fit.
         </p>
         <div class="table-scroll">
           <table>
-            <caption>Forecast accuracy: training metrics from WASM vs held-out months</caption>
+            <caption>Forecast accuracy: training metrics from WASM (where provided) vs held-out months</caption>
             <thead>
               <tr>
                 <th scope="col">Metric</th>
-                <th scope="col">Training (from WASM)</th>
+                <th scope="col">Training (from WASM, where provided)</th>
                 <th scope="col">Held-out 1959–1960 (from this page)</th>
               </tr>
             </thead>

@@ -288,7 +288,10 @@ export function rankForecastCandidates(
     if (heldOutRmse !== undefined && Number.isFinite(heldOutRmse)) {
       return { candidate, basis: "held-out" as const, score: heldOutRmse, order };
     }
-    if (Number.isFinite(outcome.trainMetrics.rmse)) {
+    if (
+      outcome.trainMetrics !== null &&
+      Number.isFinite(outcome.trainMetrics.rmse)
+    ) {
       return {
         candidate,
         basis: "training" as const,
@@ -300,7 +303,10 @@ export function rankForecastCandidates(
   });
   const trainTieBreak = (entry: RankedForecastCandidate): number =>
     entry.candidate.outcome.status === "ok"
-      ? finiteOrInfinity(entry.candidate.outcome.value.trainMetrics.rmse)
+      ? finiteOrInfinity(
+          entry.candidate.outcome.value.trainMetrics?.rmse ??
+            Number.POSITIVE_INFINITY,
+        )
       : Number.POSITIVE_INFINITY;
   return ranked.sort((a, b) => {
     const pool = FORECAST_POOL_ORDER[a.basis] - FORECAST_POOL_ORDER[b.basis];

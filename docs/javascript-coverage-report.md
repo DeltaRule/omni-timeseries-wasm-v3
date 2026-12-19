@@ -156,6 +156,7 @@ used the V8 offsets directly:
 | Recorded baseline (statistics-variants increment) | 798 / 798 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 | Recorded baseline (ADF autolag/KPSS/seasonal-options increment, §10.9; demo ADF call widened) | 802 / 802 (100.0%) | 161 / 161 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 | Recorded baseline (re-record after the intervening demo increments; SES fitted-path overlay and overflow invalidation) | 992 / 992 (100.0%) | 221 / 221 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
+| Recorded baseline (manual forecast-model pickers increment: every exported forecast model wired into the site and demo selectors, layout notes for exports without shared training metrics) | 1110 / 1110 (100.0%) | 239 / 239 (100.0%) | 189 / 189 (100.0%) | 61 / 61 (100.0%) |
 
 Branch totals grow between the first union run and the baseline
 without any measured-source logic changing in `demo.js`: the
@@ -168,13 +169,16 @@ grow because the refactor added the exported-`main` entry guard
 (all covered, below). Two consecutive audit runs at the recorded
 baseline produced identical counts and uncovered sets
 (deterministic offline suites, no network/timing input); the
-`--compare` run after recording was clean. The last row re-records
-the baseline after `demo.js` grew through the intervening
+`--compare` run after recording was clean. The second-to-last row
+re-recorded the baseline after `demo.js` grew through the intervening
 API-option and SES fitted-path work (including the overflow
 invalidation that keeps the alpha search alive when only some
-candidates overflow): the union suites still execute
-every measured line and branch, so the recorded percentages stay
-at 100%.
+candidates overflow); the last row re-records it for the manual
+forecast-model pickers increment (six more exported models wired into
+the demo's selector and dispatch, plus the per-export layout note that
+stops advertising training metrics for ETS/unobserved components). The
+union suites still execute every measured line and branch, so the
+recorded percentages stay at 100%.
 
 ### What the first union run found
 
@@ -359,8 +363,8 @@ browser, and — for the new web scenarios — no wasm-pack build:
 
 ### `demo/demo.js`
 
-No uncovered lines (992 / 992) and no uncovered branches
-(221 / 221, `uncovered_branches`: none). The entry guard's inner
+No uncovered lines (1110 / 1110) and no uncovered branches
+(239 / 239, `uncovered_branches`: none). The entry guard's inner
 branches execute across the suites — `readyState: "complete"`
 in every real/stub ready scenario and `"loading"` in
 `loading-short-dataset`. The earlier offset-correction note still

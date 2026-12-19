@@ -42,8 +42,10 @@ site/scripts/prepare-data.mjs` (clears stale generated files, then
 copies every existing `verification/fixtures/*.csv` into
 `site/public/data/` with a generated `datasets.json` manifest, plus
 the root `LICENSE`/`NOTICE`), `node
-site/scripts/check-wasm-coverage.mjs`, the Node-stdlib script tests
-(`node --test site/scripts/check-wasm-coverage.test.mjs
+site/scripts/check-wasm-coverage.mjs`, `node
+site/scripts/check-manual-forecast-models.mjs`, the Node-stdlib script
+tests (`node --test site/scripts/check-wasm-coverage.test.mjs
+site/scripts/check-manual-forecast-models.test.mjs
 site/scripts/prepare-data.test.mjs` — Vitest only covers `site/src/**`),
 `npm ci` on every build (pinned by `site/package-lock.json`;
 unconditional, so a stale `node_modules/` from an older lockfile can
@@ -61,7 +63,9 @@ npm --prefix site run dev        # prepare-data hook runs first, then Vite dev s
 npm --prefix site test           # Vitest unit tests (CSV parser, pipeline, showcase)
 npm --prefix site run typecheck  # tsc --noEmit
 node site/scripts/check-wasm-coverage.mjs   # every WASM export showcased + called?
+node site/scripts/check-manual-forecast-models.mjs  # every forecast model pickable (site + demo)?
 node --test site/scripts/check-wasm-coverage.test.mjs
+node --test site/scripts/check-manual-forecast-models.test.mjs
 ```
 
 `site/dist/`, `site/node_modules/`, `site/public/wasm/` and the copied
@@ -101,8 +105,8 @@ datasets are gitignored build output; regenerate them with
   `src/lib/auto-pipeline.ts`, derived from the WASM mutual-info
   pair-visit budget at the full 12-lag width, so 1,838+ samples
   are not attempted in auto mode) and reports the
-  consensus winner by mean rank; prediction fits **all six** forecast
-  models on the 80% training slice, scores each on the *whole*
+  consensus winner by mean rank; prediction fits **every** forecast
+  model in `FORECAST_MODEL_KEYS` on the 80% training slice, scores each on the *whole*
   held-out tail (to the last observed sample, no step cap), refits
   each on all samples for a future segment drawn beyond the end of
   the series, and auto-selects the best by held-out RMSE among models that have
@@ -137,8 +141,8 @@ datasets are gitignored build output; regenerate them with
   main column, with constant candidates named as excluded, a
   per-period date-candidate table that keeps day/week/month/year
   visible whether each ranked or was excluded, and a
-  best-correlate-per-column table); and a forecast model selector (all six forecast
-  variants) fitted on an 80% time split only, scored with held-out
+  best-correlate-per-column table); and a forecast model selector (every
+  forecast model in `FORECAST_MODEL_KEYS`) fitted on an 80% time split only, scored with held-out
   MAE/RMSE/MAPE next to the WASM training metrics. Every number is
   computed in the browser by the WASM module; one section failing
   (e.g. `IRREGULAR_FREQUENCY` on an irregular axis) shows its caught
@@ -168,15 +172,33 @@ datasets are gitignored build output; regenerate them with
 
 ## Pre-commit gates for the site
 
-Two local hooks in the root `.pre-commit-config.yaml` (stage
+Three local hooks in the root `.pre-commit-config.yaml` (stage
 `pre-commit`, `files:`-filtered to site/WASM changes):
 
 - `site-wasm-coverage` — fast and dependency-free (Node >= 20 stdlib):
   `node site/scripts/check-wasm-coverage.mjs` parses the exports from
   `src/ffi.rs` and fails the commit if any export loses its showcase
   entry or its actual call site under `site/src/`.
+- `site-manual-forecast-models` — fast and dependency-free (Node >= 20
+  stdlib): `node site/scripts/check-manual-forecast-models.mjs` parses
+  the forecast/model exports from `src/ffi.rs` (honouring `js_name`)
+  and fails the commit unless each applicable one is selectable in
+  manual pick mode in both pickers (`FORECAST_MODEL_KEYS` +
+  `FORECAST_MODEL_EXPORTS` + the `runForecastModel` dispatch in
+  `site/src/lib/pipeline.ts`, and `FORECAST_MODELS` in `demo/demo.js`
+  plus the `#prediction-model` options in `demo/index.html`), and
+  unless each key's own `runForecastModel` switch case dispatches the
+  export its manifest entry maps it to (helper calls such as the AR
+  fallback are resolved; a call elsewhere in the file does not count)
+  and each `FORECAST_MODELS` entry calls the export its key maps to (a
+  swapped runner fails even when the union of calls is complete).
+  Only genuinely non-model exports (the backtest helper, the
+  `*_forecast_options_series` variants and multivariate VAR) are
+  allowlisted, each with a documented reason in the script; the
+  script's own tests prove a newly added un-wired export fails and a
+  key switched to the wrong export fails.
 - `site-build` — `sh site/build.sh`: auto-builds the GitHub
   Pages-ready `site/dist/` (WASM package, dataset preparation,
-  coverage check, Vitest suite, type-check, Vite build) whenever the
+  coverage checks, Vitest suite, type-check, Vite build) whenever the
   site or the WASM surface changes. Every build reinstalls the pinned
   npm dependencies with `npm ci` from the lockfile.

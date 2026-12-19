@@ -805,13 +805,15 @@ locally in WASM:
   in a table (Pearson puts lag 12 first, score 0.991, as in the golden
   fixture).
 - **Prediction**: a forecast export (selector: Holt-Winters
-  additive/multiplicative, seasonal-naive, AR(3), SES, Holt — the golden
-  parameters) fitted on the first 120 months only, mirroring the golden
-  train/test split. The chart is inline SVG drawn by `demo.js` (solid =
-  observed, dashed = forecast over the held-out 1959–1960 months, dotted =
-  train/test split, dash-dot = the page-side SES one-step fitted re-fit over
-  the training slice when SES is selected; never colour alone), and the
-  metrics table shows the
+  additive/multiplicative, seasonal-naive, AR(3), SES, Holt, Theta,
+  ETS, ARIMA(0,1,1), AR with exog support, direct multi-step AR and
+  unobserved components — the golden parameters) fitted on the first
+  120 months only, mirroring the golden train/test split. The chart is
+  inline SVG drawn by `demo.js` (solid = observed, dashed = forecast
+  over the held-out 1959–1960 months, dotted = train/test split,
+  dash-dot = the page-side SES one-step fitted re-fit over the training
+  slice when SES is selected; never colour alone), and the metrics
+  table shows the
   WASM training metrics from the flat `[forecasts, mae, rmse, mape]`
   output alongside held-out metrics scored in the page, which never
   entered the fit.
@@ -912,13 +914,13 @@ through WASM (`sort_series`/`deduplicate_series`), missing samples
 are filled through `interpolate_series`/`impute_series`, and the
 page then shows descriptive statistics + ADF, rolling mean/std,
 ACF/PACF, seasonal decomposition and resampling charts, lag-feature
-selection with a method selector and scores, and a forecast (all six
-model variants, 80/20 time split) with held-out MAE/RMSE/MAPE next
+selection with a method selector and scores, and a forecast (every
+forecast model variant, 80/20 time split) with held-out MAE/RMSE/MAPE next
 to the WASM training metrics. **Auto mode (the default)** removes
 even those choices: upload one CSV and it runs, in order — NaN
 removal & cleaning first, then analysis, feature selection across
 every auto method with a consensus (mean-rank) winner, then
-prediction with all six models fitted and scored on the held-out
+prediction with every forecast model fitted and scored on the held-out
 tail and the best auto-selected (lowest held-out RMSE among models
 that have one — training RMSEs are never ranked against held-out
 ones; a training-only pick is labelled as such) — shown as a
@@ -944,7 +946,14 @@ reset.
 stdlib-only `site-wasm-coverage` hook
 (`node site/scripts/check-wasm-coverage.mjs`) parses the exports from
 `src/ffi.rs` and fails the commit if any export loses its showcase
-entry or an actual call site under `site/src/`; the `site-build`
+entry or an actual call site under `site/src/`; the fast
+`site-manual-forecast-models` hook
+(`node site/scripts/check-manual-forecast-models.mjs`) fails the
+commit if any applicable forecast/model export (js_name honoured) is
+not selectable in manual pick mode in both the site and demo pickers,
+or if a model key's own `runForecastModel` case does not dispatch the
+export its manifest entry names (only documented non-model exports are
+allowlisted); the `site-build`
 hook (`sh site/build.sh`) auto-builds `site/dist/` — and runs the
 site's Vitest suite and type-check — whenever the site or the WASM
 surface changes (every build reinstalls the pinned dependencies with
@@ -954,6 +963,7 @@ can never satisfy a build after the lockfile changes;
 `site/dist/` and the copied datasets are gitignored). Manual
 equivalents: `npm --prefix site test`,
 `node --test site/scripts/check-wasm-coverage.test.mjs`,
+`node --test site/scripts/check-manual-forecast-models.test.mjs`,
 `python3 -m pytest verification/test_github_pages_site.py -q`. Site
 internals, dataset/CSV rules and the exact hosting steps are in
 [`site/README.md`](site/README.md); nothing in `demo/` changed
@@ -1309,6 +1319,7 @@ commit stays quick:
 | `cargo-doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` (rustdoc, warnings denied) |
 | `node-check-demo-test` | `node verification/check_javascript.mjs` — runs `node --check` on each changed JS/CJS/MJS file, then `node --test demo/demo.test.mjs` (Node >= 20 standard library only; no npm, no `package.json`. The web-glue harness `demo/demo.web.test.mjs` is syntax-checked here but executed only in the pre-push release gate below, which builds the web package it needs) |
 | `site-wasm-coverage` | `node site/scripts/check-wasm-coverage.mjs` — Node >= 20 stdlib only (no npm install); parses the `#[wasm_bindgen]` exports from `src/ffi.rs` and fails the commit if any export is missing from the site showcase registry (`site/src/lib/showcase.ts`) or has no actual `.<export>(` call site in non-test `site/src` sources |
+| `site-manual-forecast-models` | `node site/scripts/check-manual-forecast-models.mjs` — Node >= 20 stdlib only (no npm install); parses the forecast/model exports from `src/ffi.rs` (honouring `js_name`) and fails the commit if any applicable one is not selectable in manual pick mode in both pickers: `FORECAST_MODEL_KEYS` + `FORECAST_MODEL_EXPORTS` + the `runForecastModel` dispatch in `site/src/lib/pipeline.ts` (rendered by `App.tsx`), and `FORECAST_MODELS` runners in `demo/demo.js` + `#prediction-model` options in `demo/index.html`; each key's own switch case must dispatch the export its manifest entry maps it to (local helper calls resolved), and each demo `FORECAST_MODELS` entry must call the export its key maps to, not merely call it somewhere in the file. Only genuinely non-model exports are allowlisted, each with a documented reason (backtest helper, `*_forecast_options_series` variants, multivariate VAR); its Node tests prove a newly added un-wired export fails and a mis-wired key/case or swapped demo runner mismatch fails |
 | `site-build` | `sh site/build.sh` — auto-builds the GitHub Pages-ready `site/dist/` (wasm-pack web package into `site/public/wasm/`, fixture-dataset preparation, the coverage check above, `npm ci` on every build from the pinned `site/package-lock.json` — never a stale `node_modules/` — the site Vitest suite, `tsc --noEmit`, and the Vite production build). `files:`-filtered to `site/`/`src/`/Cargo changes, so unrelated commits never trigger it |
 | `ruff-check`, `ruff-format` | Python lint (with `--fix`; `E4`/`E7`/`E9`/`F` plus bugbear `B`, pyupgrade `UP`, import-order `I` and security `S` — style families such as `PLR`/`SIM`/`RET` deliberately excluded; see `pyproject.toml`) and format for `verification/`, configured in `pyproject.toml` (`[tool.ruff]`, target `py313`) |
 | `mypy` | Python static type check for `verification/` (`python3 -m mypy verification/`), configured in `pyproject.toml` (`[tool.mypy]`, target `py313`, `ignore_missing_imports` for the stub-less scientific stack, `check_untyped_defs` so test-helper bodies are checked too). Pinned by the `mirrors-mypy` hook rev `v1.18.2` (`mypy==1.18.2`) in `.pre-commit-config.yaml` (the Ruff precedent; the hook installs its own pinned environment, so no host install is needed for the hook — for the manual command install `mypy==1.18.2` into the verification interpreter). Dev-only: not in `requirements-verification.txt`, not in the Docker `verify` image, and no CI/CD |

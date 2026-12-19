@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { parseDroppedCsv } from "./csv";
 import {
+  FORECAST_MODEL_EXPORTS,
+  FORECAST_MODEL_KEYS,
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
   adfLagForLength,
@@ -247,24 +249,146 @@ function stubWasm() {
       _vals: unknown,
       _period: number,
       horizon: number,
-    ) => forecast(horizon, 42),
+    ) => {
+      calls.push("seasonal_naive_forecast_series");
+      return forecast(horizon, 42);
+    },
     simple_exponential_smoothing_forecast_series: (
       _ts: unknown,
       _vals: unknown,
       horizon: number,
-    ) => forecast(horizon, 80),
-    holt_forecast_series: (_ts: unknown, _vals: unknown, horizon: number) =>
-      forecast(horizon, 70),
+    ) => {
+      calls.push("simple_exponential_smoothing_forecast_series");
+      return forecast(horizon, 80);
+    },
+    holt_forecast_series: (_ts: unknown, _vals: unknown, horizon: number) => {
+      calls.push("holt_forecast_series");
+      return forecast(horizon, 70);
+    },
     holt_winters_forecast_series: (
       _ts: unknown,
       _vals: unknown,
       _period: number,
       horizon: number,
       model: string,
-    ) => forecast(horizon, model === "additive" ? 100 : 200),
+    ) => {
+      calls.push(`holt_winters_forecast_series:${model}`);
+      return forecast(horizon, model === "additive" ? 100 : 200);
+    },
     ar_forecast_series: (_ts: unknown, _vals: unknown, order: number, horizon: number) => {
       calls.push(`ar_forecast_series:${order}`);
       return forecast(horizon, 90);
+    },
+    theta_forecast_series: (
+      _ts: unknown,
+      _vals: unknown,
+      _period: number,
+      horizon: number,
+      _deseasonalize: boolean,
+    ) => {
+      calls.push("theta_forecast_series");
+      return forecast(horizon, 60);
+    },
+    ets_forecast_series: (
+      _ts: unknown,
+      _vals: unknown,
+      _period: number,
+      horizon: number,
+      _criterion: string,
+      _alpha: number,
+    ) => {
+      calls.push("ets_forecast_series");
+      // [forecasts, lower, upper, selected, aic, bic] -- no metrics.
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 50),
+        ...Array.from({ length: horizon }, () => 40),
+        ...Array.from({ length: horizon }, () => 60),
+        4,
+        10,
+        11,
+      ]);
+    },
+    arima_forecast_series: (
+      _ts: unknown,
+      _vals: unknown,
+      _p: number,
+      _d: number,
+      _q: number,
+      _bigP: number,
+      _bigD: number,
+      _bigQ: number,
+      _period: number,
+      horizon: number,
+      _criterion: string,
+      _maxOrder: number,
+      _exog: unknown,
+      _futureExog: unknown,
+      _nExog: number,
+      _alpha: number,
+    ) => {
+      calls.push("arima_forecast_series");
+      // [forecasts, mae, rmse, mape, aic, bic, p, q, P, Q].
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 40),
+        1,
+        2,
+        3,
+        10,
+        11,
+        1,
+        1,
+        0,
+        0,
+      ]);
+    },
+    ar_exog_forecast_series: (
+      _ts: unknown,
+      _vals: unknown,
+      order: number,
+      horizon: number,
+      _exog: unknown,
+      _nExog: number,
+      _futureExog: unknown,
+      _alpha: number,
+    ) => {
+      calls.push(`ar_exog_forecast_series:${order}`);
+      return forecast(horizon, 30);
+    },
+    ar_direct_forecast_series: (
+      _ts: unknown,
+      _vals: unknown,
+      order: number,
+      horizon: number,
+      _exog: unknown,
+      _nExog: number,
+      _futureExog: unknown,
+      _alpha: number,
+    ) => {
+      calls.push(`ar_direct_forecast_series:${order}`);
+      return forecast(horizon, 20);
+    },
+    unobserved_components_forecast_series: (
+      _ts: unknown,
+      _vals: unknown,
+      _model: string,
+      _seasonalPeriod: number,
+      _cycle: boolean,
+      _arOrder: number,
+      horizon: number,
+      _alpha: number,
+    ) => {
+      calls.push("unobserved_components_forecast_series");
+      // [forecasts, lower, upper, loglik, aic, bic, parameters...]
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 10),
+        ...Array.from({ length: horizon }, () => 5),
+        ...Array.from({ length: horizon }, () => 15),
+        0,
+        1,
+        2,
+        0.5,
+        0.5,
+      ]);
     },
   };
   return { wasm: wasm as unknown as TimeSeriesWasm, calls };
@@ -1218,6 +1342,37 @@ describe("small-dataset parameter helpers", () => {
     const outcome = runForecastModel(wasm, "ar", timestamps.slice(0, 20), values, 2);
     expect(outcome.order).toBe(1);
     expect(outcome.label).toBe("AR(1) by OLS");
+
+    // The other AR-shaped picker entries share the same fallback: a
+    // singular design at the maximum order must shrink, not fail.
+    for (const [model, exportName, label] of [
+      ["ar-exog", "ar_exog_forecast_series", "AR(1) with exogenous support"],
+      ["ar-direct", "ar_direct_forecast_series", "Direct AR(1)"],
+    ] as const) {
+      const seenVariant: number[] = [];
+      stub[exportName] = (_t: unknown, _v: unknown, order: number, horizon: number) => {
+        seenVariant.push(order);
+        if (order >= 2) throw new Error("[SINGULAR_DESIGN] singular design");
+        return Float64Array.from([
+          ...Array.from({ length: horizon }, () => 5),
+          1,
+          2,
+          3,
+        ]);
+      };
+      const variant = runForecastModel(
+        wasm,
+        model,
+        timestamps.slice(0, 20),
+        values,
+        2,
+      );
+      // Training fit shrinks 3 -> 2 -> 1; the future refit then reuses
+      // the fitted order 1.
+      expect(seenVariant).toEqual([3, 2, 1, 1]);
+      expect(variant.order).toBe(1);
+      expect(variant.label).toBe(label);
+    }
   });
 
   it("runAnalysisBundle carries no dead, unrendered computations", () => {
@@ -1551,6 +1706,32 @@ describe("forecast helpers", () => {
     expect(hw.forecasts[0]).toBe(200);
   });
 
+  it("dispatches every FORECAST_MODEL_KEYS entry to its documented export", () => {
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 30 }, (_, i) => BigInt(i * 1000)),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: 30 }, (_, i) => 100 + (i % 5)),
+    );
+    for (const model of FORECAST_MODEL_KEYS) {
+      const { wasm, calls } = stubWasm();
+      const outcome = runForecastModel(wasm, model, timestamps, values, 2);
+      const exportName = FORECAST_MODEL_EXPORTS[model];
+      expect(exportName, model).toBeTruthy();
+      expect(
+        calls.some((call) => call === exportName || call.startsWith(`${exportName}:`)),
+        `${model} -> ${exportName}: ${calls.join(", ")}`,
+      ).toBe(true);
+      expect(outcome.model).toBe(model);
+      expect(outcome.label.length).toBeGreaterThan(0);
+      expect(outcome.forecasts.every((value) => Number.isFinite(value)), model).toBe(true);
+      // ETS and unobserved components carry no shared training metrics.
+      const metricless =
+        model === "ets" || model === "unobserved-components";
+      expect(outcome.trainMetrics === null, model).toBe(metricless);
+    }
+  });
+
   it("runForecastModel recovers forecasts and scores for zero-containing series (shift retry)", () => {
     // Regression (real WASM): every forecast export fails the WHOLE
     // call with [ZERO_ACTUAL_VALUE] when a zero actual sits in the
@@ -1600,9 +1781,9 @@ describe("forecast helpers", () => {
     for (const model of ["ses", "holt", "holt-winters-additive"] as const) {
       const outcome = runForecastModel(wasm, model, timestamps, values, 2);
       expect(outcome.zeroActualShift, model).toBe(1); // offset = 1 - min(0)
-      expect(outcome.trainMetrics.mape, model).toBeNull();
-      expect(Number.isFinite(outcome.trainMetrics.mae), model).toBe(true);
-      expect(Number.isFinite(outcome.trainMetrics.rmse), model).toBe(true);
+      expect(outcome.trainMetrics?.mape, model).toBeNull();
+      expect(Number.isFinite(outcome.trainMetrics?.mae), model).toBe(true);
+      expect(Number.isFinite(outcome.trainMetrics?.rmse), model).toBe(true);
       expect(outcome.forecasts.every((v) => Number.isFinite(v)), model).toBe(true);
       expect(outcome.testMetrics, model).not.toBeNull();
       expect(outcome.testMetrics?.mape, model).toBeNull(); // zero at index 18

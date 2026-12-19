@@ -15,6 +15,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { parseDroppedCsv } from "./csv";
 import { formatDateMs, formatNumber } from "./format";
 import {
+  FORECAST_MODEL_KEYS,
   cleanColumnOptions,
   cleanSeries,
   forecastTrainCount,
@@ -209,9 +210,9 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
         11,
       );
       expect(outcome.zeroActualShift, model).not.toBeNull();
-      expect(outcome.trainMetrics.mape, model).toBeNull();
-      expect(Number.isFinite(outcome.trainMetrics.mae), model).toBe(true);
-      expect(Number.isFinite(outcome.trainMetrics.rmse), model).toBe(true);
+      expect(outcome.trainMetrics?.mape, model).toBeNull();
+      expect(Number.isFinite(outcome.trainMetrics?.mae), model).toBe(true);
+      expect(Number.isFinite(outcome.trainMetrics?.rmse), model).toBe(true);
       expect(outcome.forecasts.length, model).toBe(outcome.horizon);
       expect(
         outcome.forecasts.every((v) => Number.isFinite(v)),
@@ -580,7 +581,7 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     expect(result.stages[0]?.detail).toMatch(/missing sample/);
     expect(result.bestLag?.lag).toBeGreaterThanOrEqual(1);
     expect(result.featureRankings.filter((s) => s.status === "ok").length).toBeGreaterThanOrEqual(3);
-    expect(result.forecastCandidates).toHaveLength(6);
+    expect(result.forecastCandidates).toHaveLength(FORECAST_MODEL_KEYS.length);
     expect(result.bestForecast).not.toBeNull();
     // The pick must be the head of the ranked leaderboard, on its
     // declared basis — never a training RMSE compared against other
@@ -753,6 +754,53 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
         ).toBeLessThanOrEqual(0.05 * range);
       } else {
         expect(outcome.sesFitted, model).toBeNull();
+      }
+    }
+  }, 120_000);
+
+  it("every manual forecast model runs and scores against real WASM on a positive seasonal series", () => {
+    // The manual picker must not offer a model the real exports reject:
+    // this dispatches EVERY FORECAST_MODEL_KEYS entry through
+    // runForecastModel on AirPassengers (all-positive, seasonal), so a
+    // newly wired model is proven against the real WASM boundary, not
+    // only the stub. ETS and unobserved components return no shared
+    // training metrics; every other export carries the metric tail.
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const clean = cleanSeries(
+      wasm,
+      parseDroppedCsv(text, {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      }),
+    );
+    const futureSteps = futureForecastHorizon(clean.values.length);
+    for (const model of FORECAST_MODEL_KEYS) {
+      const outcome = runForecastModel(
+        wasm,
+        model,
+        clean.timestamps,
+        clean.values,
+        12,
+      );
+      expect(outcome.model, model).toBe(model);
+      expect(outcome.horizon, model).toBe(
+        clean.values.length - outcome.trainCount,
+      );
+      expect(outcome.forecasts.length, model).toBe(outcome.horizon);
+      expect(outcome.forecasts.every((v) => Number.isFinite(v)), model).toBe(true);
+      expect(outcome.futureForecasts.length, model).toBe(futureSteps);
+      expect(
+        outcome.futureForecasts.every((v) => Number.isFinite(v)),
+        model,
+      ).toBe(true);
+      // AirPassengers has no zero actual, so no shift retry is needed.
+      expect(outcome.zeroActualShift, model).toBeNull();
+      expect(outcome.testMetrics, model).not.toBeNull();
+      expect(Number.isFinite(outcome.testMetrics?.rmse), model).toBe(true);
+      if (model === "ets" || model === "unobserved-components") {
+        expect(outcome.trainMetrics, model).toBeNull();
+      } else {
+        expect(outcome.trainMetrics, model).not.toBeNull();
+        expect(Number.isFinite(outcome.trainMetrics?.mae), model).toBe(true);
       }
     }
   }, 120_000);
