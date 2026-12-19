@@ -3994,8 +3994,9 @@ def test_garch_cases_live_on_the_volatility_fixtures():
     )
     assert sunspots["expected"]["persistence"] < 1.0
     # The GJR cases are boundary comparisons too: AirPassengers sits on
-    # the IGARCH boundary (persistence ~1) and the sunspots prefix is an
-    # interior MLE.
+    # the IGARCH boundary (persistence ~1), and arch's sunspots fit puts
+    # alpha and gamma on their box bounds (alpha = 1, gamma = -1), so only
+    # its persistence (0.61) is interior.
     air_gjr = next(
         case
         for case in load_fixture("air_passengers")["cases"]
@@ -4007,6 +4008,8 @@ def test_garch_cases_live_on_the_volatility_fixtures():
         for case in load_fixture("sunspots")["cases"]
         if case["operation"] == "gjr_garch" and "expected" in case
     )
+    assert sunspots_gjr["expected"]["alpha"] == pytest.approx(1.0)
+    assert sunspots_gjr["expected"]["gamma"] == pytest.approx(-1.0)
     assert sunspots_gjr["expected"]["persistence"] < 1.0
 
 

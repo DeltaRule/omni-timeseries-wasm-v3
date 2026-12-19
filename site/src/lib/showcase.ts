@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 84), each executed against the currently loaded cleaned series
+// (all 85), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
