@@ -118,8 +118,9 @@ datasets are gitignored build output; regenerate them with
   training slice: SES multi-step forecasts are a constant final level
   by definition, so that flat tail is correct SES behaviour rather
   than a broken forecast (the same flatness note is shown on its
-  showcase card). ARIMA is never the degenerate ARIMA(0,1,1): seasonal
-  data uses the airline form (0,1,1)(0,1,1,s) and non-seasonal data
+  showcase card). ARIMA is never the degenerate ARIMA(0,1,1): a
+  *detected* seasonal period uses the airline form (0,1,1)(0,1,1,s) and
+  no detected period (the fallback 2 is plumbing only) uses
   ARIMA(1,1,1), so its multi-step path varies with the data. Manual
   mode keeps the method/model selectors for users who want to pick.
 - **Analyse, feature-select, predict, score.** Descriptive stats and

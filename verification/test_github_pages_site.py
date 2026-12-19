@@ -1573,7 +1573,7 @@ def test_auto_mode_runs_nan_removal_then_features_then_prediction():
         "export function autoFeatureMethodsForLength(",
         "cleanSeries(wasm, parsed)",
         "runFeatureRanking(wasm, timestamps, values, method)",
-        "runForecastModel(wasm, model, timestamps, values, effectivePeriod)",
+        "runForecastModel(wasm, model, timestamps, values, period)",
         "FORECAST_MODEL_KEYS.map(",
         "NaN removal & cleaning",
         "2 · NaN removal & cleaning",
@@ -1598,7 +1598,7 @@ def test_auto_mode_runs_nan_removal_then_features_then_prediction():
     # derived from the already-cleaned series / FromParsed wrapper).
     assert auto.index(
         "runFeatureRanking(wasm, timestamps, values, method)"
-    ) < auto.index("runForecastModel(wasm, model, timestamps, values, effectivePeriod)")
+    ) < auto.index("runForecastModel(wasm, model, timestamps, values, period)")
     # The stage list is emitted clean -> analyse -> features -> forecast.
     stages_start = auto.index('id: "clean"', auto.index("clean,\n    period,"))
     stages_block = auto[stages_start : auto.index("],", stages_start)]

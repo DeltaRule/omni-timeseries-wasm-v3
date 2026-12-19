@@ -4,6 +4,7 @@ import { parseDroppedCsv } from "./csv";
 import {
   FORECAST_MODEL_EXPORTS,
   FORECAST_MODEL_KEYS,
+  FALLBACK_SEASONAL_PERIOD,
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
   adfLagForLength,
@@ -1047,6 +1048,33 @@ describe("small-dataset parameter helpers", () => {
     }
   });
 
+  it("runAnalysisBundle does not turn the fallback period into an ARIMA season", () => {
+    // A perfectly linear series has no detectable season, so estimatePeriod
+    // returns null. ARIMA must then take its non-seasonal (1,1,1) form even
+    // though the bundle's period-requiring sections still receive the
+    // labelled fallback. Regression: the bundle used to pass the fallback as
+    // if it were detected, making the non-seasonal ARIMA branch unreachable.
+    const { wasm, calls } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 60 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Array.from({ length: 60 }, (_, i) => 10 + 0.5 * i);
+    const csvText = [
+      "timestamp_ms,value",
+      ...Array.from(timestamps, (ts, i) => `${ts},${values[i]}`),
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csvText));
+    const bundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "arima",
+    });
+    expect(bundle.period).toBeNull();
+    expect(calls).toContain("arima_forecast_series:1,1,1,0,0,0,0");
+    expect(
+      calls.some((call) => call.startsWith("arima_forecast_series:0,1,1,0,1,1,")),
+    ).toBe(false);
+  });
+
   it("runForecastModel shrinks the AR order on a small training slice", () => {
     const { wasm, calls } = stubWasm();
     const timestamps = BigInt64Array.from(
@@ -1782,9 +1810,30 @@ describe("forecast helpers", () => {
     );
 
     const plain = stubWasm();
-    runForecastModel(plain.wasm, "arima", timestamps, values, 0);
+    runForecastModel(plain.wasm, "arima", timestamps, values, null);
     expect(plain.calls).toContain("arima_forecast_series:1,1,1,0,0,0,0");
-    expect(plain.calls).not.toContain("arima_forecast_series:0,1,1,0,0,0,0");
+    expect(plain.calls).not.toContain("arima_forecast_series:0,1,1,0,1,1,2");
+    // A null period still feeds the labelled plumbing fallback to
+    // exports that require a period (only ARIMA treats null as "no season").
+    let seasonalNaivePeriod: number | null = null;
+    const stub = plain.wasm as unknown as Record<string, unknown>;
+    stub.seasonal_naive_forecast_series = (
+      _ts: unknown,
+      _vals: unknown,
+      p: number,
+      horizon: number,
+    ) => {
+      seasonalNaivePeriod = p;
+      // [forecasts, mae, rmse, mape] -- the shared metric tail.
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 42),
+        1,
+        2,
+        3,
+      ]);
+    };
+    runForecastModel(plain.wasm, "seasonal-naive", timestamps, values, null);
+    expect(seasonalNaivePeriod).toBe(FALLBACK_SEASONAL_PERIOD);
 
     // Too short for seasonal differencing: explicit non-seasonal form.
     const short = stubWasm();

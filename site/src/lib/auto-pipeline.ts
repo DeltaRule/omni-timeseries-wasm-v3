@@ -740,7 +740,6 @@ export function runAutoPipeline(
   const { timestamps, values } = clean;
   const trainCount = forecastTrainCount(values.length);
   const period = estimatePeriod(wasm, timestamps, values, trainCount);
-  const effectivePeriod = period ?? FALLBACK_SEASONAL_PERIOD;
 
   // --- Analyse -------------------------------------------------------
   // Faithful to *both* sub-steps: descriptive stats ok alone does not
@@ -821,7 +820,7 @@ export function runAutoPipeline(
   // --- Prediction: every model, best by held-out RMSE ----------------
   const forecastCandidates: ForecastCandidate[] = FORECAST_MODEL_KEYS.map((model) => ({
     model,
-    outcome: attempt(() => runForecastModel(wasm, model, timestamps, values, effectivePeriod)),
+    outcome: attempt(() => runForecastModel(wasm, model, timestamps, values, period)),
   }));
   const bestForecast = pickBestForecast(forecastCandidates);
   const ranCount = forecastCandidates.filter((c) => c.outcome.status === "ok").length;

@@ -1519,6 +1519,15 @@ function forecastModelLabel(
  * and the fitted path is the varying part a straight-line-only
  * chart was missing.
  *
+ * `period` is the *detected* seasonal period in observations, or
+ * `null` when none was detected. Exports that require a period
+ * argument (seasonal-naive, Holt-Winters, theta, ETS) receive
+ * `FALLBACK_SEASONAL_PERIOD` for `null`; ARIMA only takes its
+ * seasonal form for an actually detected period, so the plumbing
+ * fallback never silently becomes an ARIMA season (a fallback of 2
+ * with seasonal differencing would otherwise be indistinguishable
+ * from real seasonality).
+ *
  * Every model in `FORECAST_MODEL_KEYS` dispatches here (see
  * `FORECAST_MODEL_EXPORTS`): the ETS and unobserved-components exports
  * return forecasts plus intervals/criteria instead of the shared
@@ -1530,7 +1539,7 @@ export function runForecastModel(
   model: ForecastModelKey,
   timestamps: BigInt64Array,
   values: Float64Array,
-  period: number,
+  period: number | null,
 ): ForecastOutcome {
   const trainCount = forecastTrainCount(values.length);
   const testLength = values.length - trainCount;
@@ -1539,6 +1548,9 @@ export function runForecastModel(
       `dataset has ${values.length} samples; the 80/20 time split needs at least 5 (got train ${trainCount}, test ${testLength})`,
     );
   }
+  // Exports that require a period argument still get the labelled
+  // plumbing fallback; the seasonal decision below never does.
+  const seasonalPeriod = period ?? FALLBACK_SEASONAL_PERIOD;
   const horizon = testLength;
   const futureSteps = futureForecastHorizon(values.length);
   const trainTimestamps = timestamps.slice(0, trainCount);
@@ -1554,12 +1566,16 @@ export function runForecastModel(
   // ARIMA appends aic, bic, p, q, P, Q after the metrics (no intervals
   // are requested below, alpha = 0).
   const trailingCount = model === "arima" ? 6 : 0;
-  // ARIMA's seasonal form needs enough cycles to estimate. The decision
-  // is made once from the training slice (the fit that is scored) and
-  // reused by the future refit: deciding per fit length let the held-out
-  // and future segments silently use different specifications when the
-  // series sat near the threshold.
-  const arimaSeasonal = period >= 2 && trainCount > 2 * period + 4;
+  // ARIMA's seasonal form needs enough cycles to estimate, and only a
+  // *detected* period counts as a season: `period` is null when
+  // estimatePeriod found none, and the FALLBACK_SEASONAL_PERIOD
+  // plumbing value must not turn that into a seasonal ARIMA. The
+  // decision is made once from the training slice (the fit that is
+  // scored) and reused by the future refit: deciding per fit length
+  // let the held-out and future segments silently use different
+  // specifications when the series sat near the threshold.
+  const arimaSeasonal =
+    period !== null && period >= 2 && trainCount > 2 * period + 4;
   const makeFit = (
     fitTimestamps: BigInt64Array,
     fitHorizon: number,
@@ -1568,11 +1584,11 @@ export function runForecastModel(
   ) => (vals: Float64Array): Float64Array => {
     switch (model) {
       case "holt-winters-additive":
-        return wasm.holt_winters_forecast_series(fitTimestamps, vals, period, fitHorizon, "additive");
+        return wasm.holt_winters_forecast_series(fitTimestamps, vals, seasonalPeriod, fitHorizon, "additive");
       case "holt-winters-multiplicative":
-        return wasm.holt_winters_forecast_series(fitTimestamps, vals, period, fitHorizon, "multiplicative");
+        return wasm.holt_winters_forecast_series(fitTimestamps, vals, seasonalPeriod, fitHorizon, "multiplicative");
       case "seasonal-naive":
-        return wasm.seasonal_naive_forecast_series(fitTimestamps, vals, period, fitHorizon);
+        return wasm.seasonal_naive_forecast_series(fitTimestamps, vals, seasonalPeriod, fitHorizon);
       case "ar": {
         const fitted = arForecastWithFallback(
           wasm,
@@ -1591,9 +1607,9 @@ export function runForecastModel(
       case "holt":
         return wasm.holt_forecast_series(fitTimestamps, vals, fitHorizon);
       case "theta":
-        return wasm.theta_forecast_series(fitTimestamps, vals, period, fitHorizon, true);
+        return wasm.theta_forecast_series(fitTimestamps, vals, seasonalPeriod, fitHorizon, true);
       case "ets":
-        return wasm.ets_forecast_series(fitTimestamps, vals, period, fitHorizon, "", 0);
+        return wasm.ets_forecast_series(fitTimestamps, vals, seasonalPeriod, fitHorizon, "", 0);
       case "arima": {
         // Never the degenerate ARIMA(0,1,1): its multi-step forecast is the
         // last level plus one MA shock, repeated for every step (a flat line
@@ -1603,7 +1619,10 @@ export function runForecastModel(
         // Seasonal differencing needs enough cycles, so fall back to the
         // non-seasonal form (an explicit, labelled choice) on short series;
         // `arimaSeasonal` is shared by the held-out fit and the future refit
-        // so the specification cannot change between them.
+        // so the specification cannot change between them. The period argument
+        // is the detected period (0 when none): with no seasonal terms it is
+        // unused, and passing the plumbing fallback here would blur which
+        // period was actually believed.
         return wasm.arima_forecast_series(
           fitTimestamps,
           vals,
@@ -1613,7 +1632,7 @@ export function runForecastModel(
           0,
           arimaSeasonal ? 1 : 0,
           arimaSeasonal ? 1 : 0,
-          period,
+          period ?? 0,
           fitHorizon,
           "",
           0,
@@ -2618,7 +2637,7 @@ export function runAnalysisBundle(
     forecast:
       reuse?.forecast ??
       attempt(() =>
-        runForecastModel(wasm, options.model, timestamps, values, effectivePeriod),
+        runForecastModel(wasm, options.model, timestamps, values, period),
       ),
   };
 }
