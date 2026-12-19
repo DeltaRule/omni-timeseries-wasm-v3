@@ -139,6 +139,8 @@ masking any material drift; case/comparison counts are exact.
 | `var_forecast` | `var_forecast_series` | 2 | 0 | 20 | 4.440892e-15 | 2.261122e-15 |
 | `var_irf_fevd` | `var_irf_fevd_series` | 2 | 0 | 72 | 1.984524e-15 | 3.257968e-14 |
 | `var_select_order` | `var_select_order_series` | 2 | 0 | 36 | 7.216450e-16 | 5.871743e-14 |
+| `vecm_fit` | `vecm_fit_series` | 14 | 3 | 427 | 6.217249e-14 | 1.001220e1 |
+| `vecm_forecast` | `vecm_forecast_series` | 4 | 0 | 60 | 2.309264e-14 | 3.588599e-15 |
 | `welch_psd` | `welch_psd_series` | 8 | 4 | 128 | 5.456968e-12 | 8.305015e-14 |
 | `zoned_to_epoch_ms` | `zoned_timestamp_to_epoch_ms` | 1 | 1 | 0 | 0 | n/a |
 

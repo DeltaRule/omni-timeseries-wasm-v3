@@ -534,6 +534,92 @@ pub(crate) fn parse_confint_alpha(alpha: f64) -> Result<Option<f64>, SeriesError
     }
 }
 
+/// VECM deterministic-term specification (`&str` at the boundary;
+/// statsmodels `VECM(deterministic=...)` spellings restricted to the
+/// non-seasonal, no-`exog_coint` forms): a constant and/or linear
+/// trend, each either outside or inside the cointegration relation.
+/// Combinations follow statsmodels' documented menu (`"coli"`,
+/// `"cili"`, `"colo"`, `"cilo"`); `"co"` with `"ci"` (or `"lo"` with
+/// `"li"`) never combine because statsmodels rejects that ambiguity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VecmDeterministic {
+    /// A constant outside the cointegration relation (`"co"`).
+    pub(crate) constant_outside: bool,
+    /// A constant inside the cointegration relation (`"ci"`).
+    pub(crate) constant_inside: bool,
+    /// A linear trend outside the cointegration relation (`"lo"`).
+    pub(crate) trend_outside: bool,
+    /// A linear trend inside the cointegration relation (`"li"`).
+    pub(crate) trend_inside: bool,
+}
+
+impl VecmDeterministic {
+    /// Number of deterministic columns outside the cointegration
+    /// relation (constant then trend, statsmodels' `delta_x` order).
+    pub(crate) const fn outside_columns(self) -> usize {
+        (if self.constant_outside { 1 } else { 0 }) + (if self.trend_outside { 1 } else { 0 })
+    }
+
+    /// Number of deterministic rows inside the cointegration relation
+    /// (constant then trend, statsmodels' `y_lag1` order).
+    pub(crate) const fn inside_columns(self) -> usize {
+        (if self.constant_inside { 1 } else { 0 }) + (if self.trend_inside { 1 } else { 0 })
+    }
+}
+
+/// Parse the VECM deterministic-term argument (trimmed, case-sensitive):
+/// the statsmodels `VECM` spellings `""`/`"n"`/`"nc"` (no deterministic
+/// terms), `"co"`, `"ci"`, `"lo"`, `"li"`, `"coli"`, `"cili"`,
+/// `"colo"` and `"cilo"`. Anything else is an error.
+pub(crate) fn parse_vecm_deterministic(value: &str) -> Result<VecmDeterministic, SeriesError> {
+    let none = VecmDeterministic {
+        constant_outside: false,
+        constant_inside: false,
+        trend_outside: false,
+        trend_inside: false,
+    };
+    match value.trim() {
+        "" | "n" | "nc" => Ok(none),
+        "co" => Ok(VecmDeterministic {
+            constant_outside: true,
+            ..none
+        }),
+        "ci" => Ok(VecmDeterministic {
+            constant_inside: true,
+            ..none
+        }),
+        "lo" => Ok(VecmDeterministic {
+            trend_outside: true,
+            ..none
+        }),
+        "li" => Ok(VecmDeterministic {
+            trend_inside: true,
+            ..none
+        }),
+        "coli" => Ok(VecmDeterministic {
+            constant_outside: true,
+            trend_inside: true,
+            ..none
+        }),
+        "cili" => Ok(VecmDeterministic {
+            constant_inside: true,
+            trend_inside: true,
+            ..none
+        }),
+        "colo" => Ok(VecmDeterministic {
+            constant_outside: true,
+            trend_outside: true,
+            ..none
+        }),
+        "cilo" => Ok(VecmDeterministic {
+            constant_inside: true,
+            trend_outside: true,
+            ..none
+        }),
+        other => Err(SeriesError::UnknownDeterministic(other.to_owned())),
+    }
+}
+
 /// Rolling-feature statistic selectable through the §10.11
 /// comma-separated column list (`rolling_features_selected_series` /
 /// `rolling_features_window_selected_series`). The spellings are the

@@ -115,6 +115,8 @@ EXPECTED_EXPORTS = {
     "var_forecast_series",
     "var_irf_fevd_series",
     "johansen_cointegration_series",
+    "vecm_fit_series",
+    "vecm_forecast_series",
 }
 
 SHADCN_COMPONENTS = [

@@ -42,6 +42,7 @@ use crate::stats::*;
 use crate::uc::*;
 use crate::validation::*;
 use crate::var::*;
+use crate::vecm::*;
 
 const NATIVE_TOLERANCE: f64 = 1e-8;
 const WASM_TOLERANCE: f64 = 1e-6;
@@ -1188,6 +1189,66 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
                 n_series,
                 required_u32(case, "k_ar_diff", context),
                 det_order,
+            )
+            .map(|_| ())
+            .unwrap_err()
+            .to_string()
+        }
+        Some("vecm_fit") => {
+            let endog = required_f64_array(case, "endog_values", context);
+            let exog = case
+                .get("exog_values")
+                .map(|_| required_f64_array(case, "exog_values", context))
+                .unwrap_or_default();
+            let n_exog = case
+                .get("n_exog")
+                .map(|_| required_u32(case, "n_exog", context))
+                .unwrap_or(0);
+            let deterministic = case
+                .get("deterministic")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing deterministic"));
+            compute_vecm_fit(
+                &endog,
+                required_u32(case, "n_series", context),
+                &exog,
+                n_exog,
+                required_u32(case, "k_ar_diff", context),
+                required_u32(case, "coint_rank", context),
+                deterministic,
+            )
+            .map(|_| ())
+            .unwrap_err()
+            .to_string()
+        }
+        Some("vecm_forecast") => {
+            let endog = required_f64_array(case, "endog_values", context);
+            let exog = case
+                .get("exog_values")
+                .map(|_| required_f64_array(case, "exog_values", context))
+                .unwrap_or_default();
+            let n_exog = case
+                .get("n_exog")
+                .map(|_| required_u32(case, "n_exog", context))
+                .unwrap_or(0);
+            let exog_future = case
+                .get("exog_future")
+                .map(|_| required_f64_array(case, "exog_future", context))
+                .unwrap_or_default();
+            let deterministic = case
+                .get("deterministic")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing deterministic"));
+            compute_vecm_forecast(
+                &endog,
+                required_u32(case, "n_series", context),
+                &exog,
+                n_exog,
+                required_u32(case, "k_ar_diff", context),
+                required_u32(case, "coint_rank", context),
+                deterministic,
+                required_u32(case, "steps", context),
+                &exog_future,
             )
             .map(|_| ())
             .unwrap_err()
@@ -3398,6 +3459,75 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 &context,
             );
         }
+        Some("vecm_fit") => {
+            let endog = required_f64_array(case, "endog_values", &context);
+            let exog = case
+                .get("exog_values")
+                .map(|_| required_f64_array(case, "exog_values", &context))
+                .unwrap_or_default();
+            let n_exog = case
+                .get("n_exog")
+                .map(|_| required_u32(case, "n_exog", &context))
+                .unwrap_or(0);
+            let deterministic = case
+                .get("deterministic")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing deterministic"));
+            let actual = compute_vecm_fit(
+                &endog,
+                required_u32(case, "n_series", &context),
+                &exog,
+                n_exog,
+                required_u32(case, "k_ar_diff", &context),
+                required_u32(case, "coint_rank", &context),
+                deterministic,
+            )
+            .unwrap_or_else(|error| panic!("{context}: VECM fit failed: {error}"))
+            .into_flat();
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
+        Some("vecm_forecast") => {
+            let endog = required_f64_array(case, "endog_values", &context);
+            let exog = case
+                .get("exog_values")
+                .map(|_| required_f64_array(case, "exog_values", &context))
+                .unwrap_or_default();
+            let n_exog = case
+                .get("n_exog")
+                .map(|_| required_u32(case, "n_exog", &context))
+                .unwrap_or(0);
+            let exog_future = case
+                .get("exog_future")
+                .map(|_| required_f64_array(case, "exog_future", &context))
+                .unwrap_or_default();
+            let deterministic = case
+                .get("deterministic")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{context}: missing deterministic"));
+            let actual = compute_vecm_forecast(
+                &endog,
+                required_u32(case, "n_series", &context),
+                &exog,
+                n_exog,
+                required_u32(case, "k_ar_diff", &context),
+                required_u32(case, "coint_rank", &context),
+                deterministic,
+                required_u32(case, "steps", &context),
+                &exog_future,
+            )
+            .unwrap_or_else(|error| panic!("{context}: VECM forecast failed: {error}"));
+            assert_close_slice(
+                &actual,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
+        }
         other => panic!("{context}: unsupported operation {other:?}"),
     }
 }
@@ -3569,6 +3699,8 @@ fn export_for_operation(operation: &str) -> &'static str {
         "var_forecast" => "var_forecast_series",
         "var_irf_fevd" => "var_irf_fevd_series",
         "johansen" => "johansen_cointegration_series",
+        "vecm_fit" => "vecm_fit_series",
+        "vecm_forecast" => "vecm_forecast_series",
         "forecast_ets" => "ets_forecast_series",
         "forecast_uc" => "unobserved_components_forecast_series",
         "forecast_seasonal_naive_options" => "seasonal_naive_forecast_options_series",

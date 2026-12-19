@@ -285,6 +285,20 @@ pub(crate) const MAX_VAR_VISITS: usize = 40_000_000;
 /// the auxiliary design against [`MAX_DESIGN_ENTRIES`].
 pub(crate) const MAX_JOHANSEN_VISITS: usize = 40_000_000;
 
+/// Upper bound on deterministic work by one `vecm_fit_series` /
+/// `vecm_forecast_series` call (§10.19): the data/lag layout
+/// (`T * K * (k_ar_diff + 1)`), the `(3 * K + d)` augmented QR
+/// factorisations of the shared `T x (q + 1)` design (two target blocks,
+/// then the `K` short-run equations; `q = k_ar_diff * K + deterministic
+/// outside + n_exog`, `d = deterministic inside`), the residual moment
+/// products (`T * (K^2 + K*(K+d) + (K+d)^2)`), the eigen/normalisation
+/// sweeps (`128 * (K+d)^3 + 4 * r^3`) and the forecast recursion is
+/// charged separately against [`MAX_VAR_VISITS`]. Checked
+/// (`TooMuchWork`) from shape counts before any matrix is allocated;
+/// the aggregate QR work is also checked against [`MAX_QR_WORK`] and
+/// the design against [`MAX_DESIGN_ENTRIES`].
+pub(crate) const MAX_VECM_VISITS: usize = 40_000_000;
+
 /// Upper bound on sample visits by one `garch_volatility_series` fit:
 /// `(starts * evaluations_per_start + 16 + 1) * observations` (one pass
 /// over the series per likelihood evaluation: the optimiser, arch's

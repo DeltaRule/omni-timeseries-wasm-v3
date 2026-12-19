@@ -3024,3 +3024,341 @@ coverage status.
 | src/johansen.rs:691:50-691:51 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
 | src/johansen.rs:711:59-711:60 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
 | src/johansen.rs:712:81-712:82 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+
+## Re-record after the §10.19 VECM export
+
+The VECM fitting/forecasting exports add `src/vecm.rs` (667 non-test lines), two boundary wrappers in `src/ffi.rs`, two error variants in `src/error.rs`, the deterministic-term parser in `src/validation.rs`, `MAX_VECM_VISITS` in `src/limits.rs`, and the generalized eigen core split in `src/johansen.rs`. The baseline was regenerated in the same change: the global non-test line percentage is 97.06% (the floor in `verification/test_coverage_audit.py` follows the recorded baseline) and `src/vecm.rs` is at 99.1%.
+
+### `src/vecm.rs` triage
+
+| Range / region | Triage |
+| --- | --- |
+| src/vecm.rs:458-461 | design-entry cap: with the documented work budget a million-entry augmented design needs a multi-million-row matrix, which the sweep does not generate; kept for policy symmetry (the same cap in `src/johansen.rs` is triaged identically) |
+| src/vecm.rs:910 | loop-exit edge of the short-run Gamma assembly (the body is covered by the `k_ar_diff = 2` forecast golden case) |
+| src/vecm.rs:976 | defensive non-finite guard in the level recursion: finite inputs and finite coefficients cannot overflow at the contract's scale |
+| src/vecm.rs:151:44-151:45 | `u32 -> usize` conversion edge, infallible on the 32/64-bit targets the crate supports |
+| src/vecm.rs:223:48-223:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:228:48-228:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:232:48-232:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:296:80-296:81 | finite check of a residual entry (overflow only) |
+| src/vecm.rs:325:85-325:86 | `least_squares_qr` error edge of the level-target residualisation (the differenced-target edge is covered by the singular-exog unit case) |
+| src/vecm.rs:361:81-361:82 | finite check of the Gauss-Jordan pivot division (overflow only) |
+| src/vecm.rs:374:18-374:19 | finite check of the Gauss-Jordan elimination update (overflow only) |
+| src/vecm.rs:408:48-408:49 | checked-arithmetic overflow guard on the cointegration-relation column count (overflow only) |
+| src/vecm.rs:417:48-417:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:421:48-421:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:425:48-425:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:428:80-428:81 | checked-arithmetic overflow guard (`checked_mul` on work counts) |
+| src/vecm.rs:429:85-429:86 | checked-arithmetic overflow guard (`checked_mul` on work counts) |
+| src/vecm.rs:430:48-430:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:433:48-433:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:437:48-437:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:441:48-441:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:445:48-445:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:451:48-451:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:453:50-453:51 | aggregate QR budget: the QR term is a subset of the total work, so once `MAX_VECM_VISITS` passes this second check cannot fail; kept to pin the QR budget explicitly (mirrors `src/johansen.rs`) |
+| src/vecm.rs:456:48-456:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:458:9-461:11 | design-entry cap error edge (see the range triage above) |
+| src/vecm.rs:565:18-565:19 | finite check of a lagged-difference design entry: finite inputs of ordinary scale cannot overflow |
+| src/vecm.rs:584:87-584:88 | `residualise_targets` error edge for the level block (see 325) |
+| src/vecm.rs:586:75-586:76 | cross-product non-finite guard for `S01` (overflow only) |
+| src/vecm.rs:587:80-587:81 | cross-product non-finite guard for `S11` (overflow only) |
+| src/vecm.rs:590:50-590:51 | moment-matrix divisor finite check (overflow only) |
+| src/vecm.rs:622:52-622:53 | singular `beta[:r]` normalisation block: statsmodels raises `LinAlgError`; the block is generically invertible, so no fixture hits it |
+| src/vecm.rs:630:71-630:72 | finite check inside the beta normalisation product (overflow only) |
+| src/vecm.rs:651:70-651:71 | finite check inside `S11 beta` (overflow only) |
+| src/vecm.rs:661:66-661:67 | finite check of the `beta' S11 beta` moment (overflow only) |
+| src/vecm.rs:672:70-672:71 | finite check inside `S01 beta` (overflow only) |
+| src/vecm.rs:682:67-682:68 | finite check of the alpha OLS product (overflow only) |
+| src/vecm.rs:701:76-701:77 | finite check of the short-run target (overflow only) |
+| src/vecm.rs:704:96-704:97 | `fit_equations` error edge (singular short-run design is covered by the constant-exog unit case; this `?` site is not) |
+| src/vecm.rs:735:73-735:74 | finite check of a residual entry (overflow only) |
+| src/vecm.rs:738:88-738:89 | cross-product non-finite guard for `sigma_u` (overflow only) |
+| src/vecm.rs:740:50-740:51 | covariance divisor finite check (overflow only) |
+| src/vecm.rs:751:48-751:49 | checked-arithmetic overflow guard, unreachable for shapes that already passed the observation/design/output caps |
+| src/vecm.rs:756:56-756:57 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:758:95-758:96 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:758:97-758:98 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:759:71-759:72 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:759:87-759:88 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:760:71-760:72 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:762:48-762:49 | checked parameter-count arithmetic (overflow only) |
+| src/vecm.rs:764:61-764:62 | AIC finite check: `log_det` is finite and `T > 0`, so only an overflowing parameter count could trip it |
+| src/vecm.rs:765:70-765:71 | BIC finite check (see AIC) |
+| src/vecm.rs:769:75-769:76 | HQIC finite check (see AIC) |
+| src/vecm.rs:480:36-480:37 | checked output-count arithmetic (overflow only) |
+| src/vecm.rs:481:43-481:44 | checked output-count arithmetic (overflow only) |
+| src/vecm.rs:482:39-482:40 | checked output-count arithmetic (overflow only) |
+| src/vecm.rs:485:75-485:76 | checked output-count arithmetic (overflow only) |
+| src/vecm.rs:799:42-799:43 | `u32 -> usize` conversion edge (infallible on supported targets) |
+| src/vecm.rs:806:6-806:7 | `fit_output_entries` overflow edge (overflow only); the output cap itself is subsumed by the work budget for every reachable shape, and its boundary is unit-tested directly |
+| src/vecm.rs:806:8-806:9 | fit-output cap error edge: after the work budget the cap cannot bind for any reachable shape; the cap boundary is unit-tested directly (`vecm_output_cap_is_exact_at_its_boundary`) |
+| src/vecm.rs:843:38-843:39 | `steps u32 -> usize` conversion edge (infallible on supported targets) |
+| src/vecm.rs:846:48-846:49 | checked horizon arithmetic (overflow only; the `u32::MAX` steps case errors earlier on the point cap) |
+| src/vecm.rs:857:86-857:87 | checked prediction-work arithmetic (overflow only) |
+| src/vecm.rs:858:48-858:49 | checked prediction-work arithmetic (overflow only) |
+| src/vecm.rs:862:48-862:49 | checked prediction-work arithmetic (overflow only) |
+| src/vecm.rs:864:42-864:43 | `u32 -> usize` conversion edge (infallible on supported targets) |
+| src/vecm.rs:910:5-910:6 | loop-exit edge (see the range triage above) |
+| src/vecm.rs:976:17-976:57 | defensive non-finite guard (see the range triage above) |
+
+### Shifted spans in the other modules (revision-specific line numbers)
+
+The inserted lines move the recorded spans below; the constructs are unchanged, so the earlier sections' triage applies as-is.
+
+| Range / region | Triage |
+| --- | --- |
+| src/error.rs:889-891 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1277 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1357-1359 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:889:46-889:52 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:890:17-890:18 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:891:53-891:57 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1277:43-1277:65 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1357:1-1357:57 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1358:5-1358:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1359:1-1359:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1056-1065 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1067-1068 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1528-1549 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2049-2059 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2176-2187 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2231-2253 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3318-3331 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3363-3369 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3371-3374 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3376 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3383-3384 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3415-3426 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3462-3469 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3471-3475 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3532-3539 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3616-3636 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3677-3700 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:99:78-99:79 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:100:64-100:65 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:152:86-152:87 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:153:38-153:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:153:50-153:88 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:189:89-189:90 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:190:38-190:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:190:50-190:88 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:260:26-260:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:299:26-299:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:415:26-415:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:455:30-455:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:661:26-661:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:714:30-714:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:773:30-773:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:814:83-814:84 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:858:95-858:96 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:938:26-938:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1009:26-1009:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1056:1-1061:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1062:19-1062:44 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1062:19-1062:95 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1062:45-1062:58 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1062:60-1062:61 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1062:95-1062:96 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1063:22-1063:40 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1063:22-1063:59 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1064:19-1064:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1065:9-1065:37 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1067:5-1067:15 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1068:1-1068:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1444:84-1444:85 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1528:1-1537:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1538:5-1538:25 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1538:5-1548:26 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1539:9-1539:22 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1540:9-1540:15 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1541:9-1541:20 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1542:9-1542:24 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1543:9-1543:22 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1544:9-1544:23 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1549:1-1549:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1728:26-1728:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1848:30-1848:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1890:30-1890:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1922:30-1922:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1951:92-1951:93 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1987:30-1987:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2020:97-2020:98 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2049:1-2055:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2056:18-2056:40 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2056:18-2057:30 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2056:41-2056:54 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2056:56-2056:62 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2056:64-2056:70 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2057:30-2057:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2058:5-2058:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2059:1-2059:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2176:1-2183:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2184:18-2184:38 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2184:18-2185:30 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2184:39-2184:52 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2184:54-2184:60 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2184:62-2184:68 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2184:70-2184:77 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2185:30-2185:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2186:5-2186:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2187:1-2187:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2231:1-2240:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2241:18-2241:37 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2241:18-2251:26 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2242:9-2242:22 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2243:9-2243:15 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2245:9-2245:24 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2246:9-2246:14 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2247:9-2247:17 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2251:26-2251:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2252:5-2252:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2253:1-2253:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2328:26-2328:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2385:26-2385:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2449:26-2449:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2523:26-2523:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2598:26-2598:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3054:26-3054:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3086:94-3086:95 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3118:88-3118:89 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3147:96-3147:97 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3190:26-3190:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3230:26-3230:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3271:26-3271:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3318:1-3324:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3325:15-3325:30 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3325:15-3325:89 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3325:31-3325:36 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3325:38-3325:46 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3325:48-3325:52 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3325:89-3325:90 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3326:22-3326:32 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3327:5-3327:33 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3328:5-3328:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3329:5-3329:11 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3329:5-3329:57 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3329:20-3329:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3329:29-3329:36 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3330:5-3330:15 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3331:1-3331:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3363:1-3369:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3371:9-3371:33 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3371:9-3371:94 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3371:34-3371:39 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3371:41-3371:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3371:51-3371:55 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3371:94-3371:95 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3372:22-3372:40 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3372:22-3372:74 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3373:16-3373:35 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3374:9-3374:38 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3376:21-3376:39 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3381:9-3381:37 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3383:5-3383:15 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3384:1-3384:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3415:1-3423:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3424:5-3424:25 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3424:5-3425:30 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3424:26-3424:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3424:33-3424:41 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3424:43-3424:47 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3424:49-3424:55 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3424:57-3424:62 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3426:1-3426:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3462:1-3469:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3471:9-3471:29 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3471:9-3471:97 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3471:30-3471:35 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3471:37-3471:45 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3471:47-3471:51 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3471:53-3471:59 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3471:97-3471:98 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3472:22-3472:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3473:5-3473:29 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3474:5-3474:15 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3475:1-3475:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3532:1-3537:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3538:5-3538:35 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3538:5-3538:95 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3538:36-3538:41 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3538:43-3538:51 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3539:1-3539:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3616:1-3624:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3625:15-3625:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3625:15-3634:26 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3626:9-3626:14 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3627:9-3627:17 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3628:9-3628:13 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3629:9-3629:15 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3630:9-3630:18 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3634:26-3634:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3635:5-3635:24 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3636:1-3636:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3677:1-3687:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3688:5-3688:26 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3688:5-3699:26 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3689:9-3689:14 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3690:9-3690:17 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3691:9-3691:13 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3692:9-3692:15 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3693:9-3693:18 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3694:9-3694:19 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3695:9-3695:22 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3700:1-3700:2 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:345 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:391 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:396 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:640-643 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:287:75-287:76 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:311:75-311:76 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:345:17-345:57 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:391:21-391:61 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:396:13-396:53 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:401:62-401:63 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:426:51-426:52 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:435:62-435:63 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:444:52-444:53 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:447:66-447:67 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:469:80-469:81 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:496:13-496:14 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:527:44-527:45 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:585:48-585:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:605:48-605:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:608:48-608:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:612:48-612:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:617:48-617:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:627:48-627:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:634:72-634:73 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:638:48-638:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:640:9-643:11 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:688:64-688:65 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:690:62-690:63 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:705:77-705:78 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:719:60-719:61 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:720:60-720:61 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:722:50-722:51 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:742:59-742:60 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/johansen.rs:743:81-743:82 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:754 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:890-893 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:925-928 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:978 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:1051 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:754:23-754:51 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:890:18-890:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:891:23-891:27 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:892:9-892:15 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:893:5-893:6 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:893:7-893:8 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:900:11-900:12 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:925:18-925:31 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:926:9-926:16 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:927:9-927:15 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:928:5-928:6 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:928:7-928:8 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:935:11-935:12 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:978:9-978:10 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:1051:9-1051:49 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:1066:62-1066:63 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:1081:62-1081:63 | shifted line number (revision-specific); the earlier section's triage of the same construct applies unchanged |

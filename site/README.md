@@ -151,7 +151,7 @@ datasets are gitignored build output; regenerate them with
   computed in the browser by the WASM module; one section failing
   (e.g. `IRREGULAR_FREQUENCY` on an irregular axis) shows its caught
   `[CODE]` error instead of breaking the page.
-- **Showcase all 82 WASM functions.** The *All WASM functions* tab
+- **Showcase all 84 WASM functions.** The *All WASM functions* tab
   runs one live runner per export (`src/lib/showcase.ts`) against the
   current dataset and renders its result, chart and/or table. A
   function that cannot run on this dataset is still executed and

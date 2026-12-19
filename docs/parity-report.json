@@ -720,6 +720,24 @@
       "success_cases": 2
     },
     {
+      "error_cases": 3,
+      "export": "vecm_fit_series",
+      "float_comparisons": 427,
+      "max_abs_error": 6.217248937900877e-14,
+      "max_rel_error": 10.01219704771441,
+      "operation": "vecm_fit",
+      "success_cases": 14
+    },
+    {
+      "error_cases": 0,
+      "export": "vecm_forecast_series",
+      "float_comparisons": 60,
+      "max_abs_error": 2.3092638912203256e-14,
+      "max_rel_error": 3.588598898492871e-15,
+      "operation": "vecm_forecast",
+      "success_cases": 4
+    },
+    {
       "error_cases": 4,
       "export": "welch_psd_series",
       "float_comparisons": 128,
