@@ -13,6 +13,7 @@ import {
   parseDemoForecastOptions,
   parseForecastModelExports,
   parseForecastModelKeys,
+  parseForecastRunnerDispatch,
   runCheck,
 } from "./check-manual-forecast-models.mjs";
 
@@ -24,6 +25,10 @@ function wiredFixture() {
     siteManifestKeys: ["holt", "ses"],
     siteExports: ["holt_forecast_series", "ses_forecast_series"],
     siteCalled: new Set(["holt_forecast_series", "ses_forecast_series"]),
+    siteDispatch: {
+      holt: ["holt_forecast_series"],
+      ses: ["ses_forecast_series"],
+    },
     demoKeys: ["holt", "ses"],
     demoCalled: new Set(["holt_forecast_series", "ses_forecast_series"]),
     demoOptions: ["holt", "ses"],
@@ -169,6 +174,86 @@ test("a mapped model the runner never calls fails", () => {
     siteCalled: new Set(["holt_forecast_series"]),
   });
   assert.match(problems.join("\n"), /ses_forecast_series: not dispatched by the site manual runner/);
+});
+
+test("a key whose own runner case dispatches another export fails", () => {
+  // The manifest says ses -> ses_forecast_series and both exports are
+  // called somewhere in the file, but the ses case actually runs holt:
+  // the old export-name-set check passed this, the key-tied check must not.
+  const fixture = wiredFixture();
+  const problems = checkManualForecastCoverage({
+    ...fixture,
+    siteDispatch: {
+      holt: ["holt_forecast_series"],
+      ses: ["holt_forecast_series"],
+    },
+  });
+  assert.match(
+    problems.join("\n"),
+    /ses: FORECAST_MODEL_EXPORTS maps to ses_forecast_series but its runForecastModel case dispatches holt_forecast_series/,
+  );
+});
+
+test("a model key with no runner case fails", () => {
+  const fixture = wiredFixture();
+  const problems = checkManualForecastCoverage({
+    ...fixture,
+    siteDispatch: { holt: ["holt_forecast_series"] },
+  });
+  assert.match(
+    problems.join("\n"),
+    /ses: no runForecastModel switch case/,
+  );
+});
+
+test("a runner case for an unknown model key fails", () => {
+  const fixture = wiredFixture();
+  const problems = checkManualForecastCoverage({
+    ...fixture,
+    siteDispatch: {
+      ...fixture.siteDispatch,
+      ghost: ["holt_forecast_series"],
+    },
+  });
+  assert.match(
+    problems.join("\n"),
+    /ghost: runForecastModel switch case has no FORECAST_MODEL_KEYS entry/,
+  );
+});
+
+test("the runner dispatch parser ties each case to its export, helpers resolved", () => {
+  const pipeline = `
+export function arForecastWithFallback(wasm, t, v, order, horizon) {
+  return wasm.ar_forecast_series(t, v, order, horizon);
+}
+export function runForecastModel(wasm, model, timestamps, values, period) {
+  const makeFit = (vals) => {
+    switch (model) {
+      case "ar":
+        return arForecastWithFallback(wasm, timestamps, vals, 3, 12);
+      case "holt-winters-additive":
+        return wasm.holt_winters_forecast_series(timestamps, vals, period, 12, "additive");
+      case "holt-winters-multiplicative": {
+        // A string that mentions wasm.fake_forecast_series( must not count.
+        const label = "wasm.fake_forecast_series(";
+        void label;
+        return wasm.holt_winters_forecast_series(timestamps, vals, period, 12, "multiplicative");
+      }
+      default:
+        throw new Error("unknown");
+    }
+  };
+  return makeFit(values);
+}
+`;
+  assert.deepEqual(parseForecastRunnerDispatch(pipeline), {
+    cases: {
+      ar: ["ar_forecast_series"],
+      "holt-winters-additive": ["holt_winters_forecast_series"],
+      "holt-winters-multiplicative": ["holt_winters_forecast_series"],
+    },
+    defaultCase: true,
+  });
 });
 
 test("the site selector must render the key list", () => {

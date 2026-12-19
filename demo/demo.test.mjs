@@ -597,6 +597,13 @@ test("runForecast dispatches every documented model to its WASM export", () => {
     assert.equal(result.model, model);
     assert.deepEqual(result.forecasts, forecasts, model);
     assert.deepEqual(result.trainMetrics, trainMetrics, model);
+    assert.match(
+      result.layoutNote,
+      trainMetrics === null
+        ? /no shared training metrics/
+        : /flat \[forecasts, mae, rmse, mape\]/,
+      model,
+    );
   }
   // Flat-layout guards on the forecast side, mirroring runAnalysis.
   assert.throws(

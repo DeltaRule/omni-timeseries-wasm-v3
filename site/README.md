@@ -186,11 +186,15 @@ Three local hooks in the root `.pre-commit-config.yaml` (stage
   manual pick mode in both pickers (`FORECAST_MODEL_KEYS` +
   `FORECAST_MODEL_EXPORTS` + the `runForecastModel` dispatch in
   `site/src/lib/pipeline.ts`, and `FORECAST_MODELS` in `demo/demo.js`
-  plus the `#prediction-model` options in `demo/index.html`). Only
-  genuinely non-model exports (the backtest helper, the
+  plus the `#prediction-model` options in `demo/index.html`), and
+  unless each key's own `runForecastModel` switch case dispatches the
+  export its manifest entry maps it to (helper calls such as the AR
+  fallback are resolved; a call elsewhere in the file does not count).
+  Only genuinely non-model exports (the backtest helper, the
   `*_forecast_options_series` variants and multivariate VAR) are
   allowlisted, each with a documented reason in the script; the
-  script's own tests prove a newly added un-wired export fails.
+  script's own tests prove a newly added un-wired export fails and a
+  key switched to the wrong export fails.
 - `site-build` — `sh site/build.sh`: auto-builds the GitHub
   Pages-ready `site/dist/` (WASM package, dataset preparation,
   coverage checks, Vitest suite, type-check, Vite build) whenever the

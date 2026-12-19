@@ -639,6 +639,14 @@ export function runForecast(wasm, model, trainTimestamps, trainValues, testValue
     forecasts,
     fitted: model === "ses" ? sesOneStepFitted(trainValues) : null,
     trainMetrics,
+    // What the export's flat tail actually is: the shared metric layout
+    // only for metric-bearing models; ETS / unobserved components return
+    // their own intervals/criteria, so the page must not advertise
+    // training metrics for them.
+    layoutNote:
+      trainMetrics === null
+        ? "flat export-specific layout from WASM (no shared training metrics; the training column shows n/a)"
+        : "flat [forecasts, mae, rmse, mape] from WASM (training metrics)",
     testMetrics: computeMetrics(testValues, forecasts),
   };
 }
@@ -1030,8 +1038,8 @@ async function initBrowser() {
       );
       const sesFitted = forecast.fitted;
       document.getElementById("forecast-model-name").textContent = sesFitted
-        ? `${forecast.label}: flat [forecasts, mae, rmse, mape] from WASM (training metrics), with held-out months scored in this page. The multi-step forecast is the constant final WASM level by definition; the chart's dash-dot overlay is a ${describeSesFitted(sesFitted.alpha)}.`
-        : `${forecast.label}: flat [forecasts, mae, rmse, mape] from WASM (training metrics), with held-out months scored in this page.`;
+        ? `${forecast.label}: ${forecast.layoutNote}, with held-out months scored in this page. The multi-step forecast is the constant final WASM level by definition; the chart's dash-dot overlay is a ${describeSesFitted(sesFitted.alpha)}.`
+        : `${forecast.label}: ${forecast.layoutNote}, with held-out months scored in this page.`;
       document.getElementById("chart").innerHTML = buildLineChartSvg({
         timestamps,
         values,

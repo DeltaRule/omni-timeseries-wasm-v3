@@ -9,8 +9,9 @@
 //   2. Each one must be either
 //        * wired into the site manual picker: a key in
 //          FORECAST_MODEL_KEYS (site/src/lib/pipeline.ts) mapped by
-//          FORECAST_MODEL_EXPORTS to that export, with a real
-//          `wasm.<export>(` call in the pipeline runner, or
+//          FORECAST_MODEL_EXPORTS to that export, with that key's own
+//          `runForecastModel` switch case actually dispatching the
+//          export (directly or through a local helper function), or
 //        * listed in the explicit allowlist below.
 //   3. Each wired export must also be a FORECAST_MODELS entry in
 //      demo/demo.js that calls `wasm.<export>(`, and every demo model
@@ -183,6 +184,176 @@ export function parseForecastModelExports(pipelineText) {
 }
 
 /**
+ * Index of the `{` opening a function body, given the `)` closing its
+ * parameter list. TypeScript return annotations may themselves contain
+ * braces (`): { order: number } {`), so a brace after `:` is only the
+ * body when it is not followed by another brace; a union/intersection
+ * or array type keeps scanning.
+ */
+function bodyBraceAfter(code, closeParen) {
+  let i = closeParen + 1;
+  const skipWhitespace = () => {
+    while (/\s/.test(code[i] ?? "")) i += 1;
+  };
+  skipWhitespace();
+  if (code[i] !== ":") {
+    return code[i] === "{" ? i : -1;
+  }
+  i += 1;
+  while (i < code.length) {
+    skipWhitespace();
+    if (code[i] === "{") {
+      const close = matchingBracketEnd(code, i);
+      if (close === -1) return -1;
+      let next = close + 1;
+      while (/\s/.test(code[next] ?? "")) next += 1;
+      if (code[next] === "{") return next;
+      if ("|&=>[".includes(code[next] ?? "")) {
+        i = next;
+        continue;
+      }
+      return i;
+    }
+    if (code[i] === ";") return -1;
+    i += 1;
+  }
+  return -1;
+}
+
+/** Body text of `function NAME(...) { ... }` in comment-stripped code. */
+function functionBody(code, name) {
+  const match = code.match(
+    new RegExp(`\\bfunction\\s+${name}\\s*\\(`),
+  );
+  if (!match) return null;
+  const openParen = (match.index ?? 0) + match[0].length - 1;
+  const closeParen = matchingBracketEnd(code, openParen, "(", ")");
+  if (closeParen === -1) return null;
+  const openBrace = bodyBraceAfter(code, closeParen);
+  if (openBrace === -1) return null;
+  const closeBrace = matchingBracketEnd(code, openBrace);
+  return closeBrace === -1 ? null : code.slice(openBrace + 1, closeBrace);
+}
+
+/** Names of the local `function NAME(...)` declarations in the file. */
+function localFunctionNames(code) {
+  return new Set(
+    [...code.matchAll(/\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)].map(
+      (match) => match[1],
+    ),
+  );
+}
+
+/**
+ * Every WASM export reachable from a function body: its direct
+ * `wasm.<export>(` calls plus the exports of local helper functions it
+ * calls (e.g. the `ar` case calls `arForecastWithFallback`, which calls
+ * `wasm.ar_forecast_series`), resolved recursively with a cycle guard.
+ */
+function wasmExportsCalledFrom(code, body, functionNames, seen) {
+  // Strings are blanked first: a label or message that merely mentions
+  // `wasm.some_forecast(` is not a call.
+  const bodyCode = stripComments(body, { stripStrings: true });
+  const called = new Set(
+    [...bodyCode.matchAll(/\bwasm\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map(
+      (match) => match[1],
+    ),
+  );
+  for (const match of bodyCode.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+    const name = match[1];
+    if (!functionNames.has(name) || seen.has(name)) continue;
+    seen.add(name);
+    const helperBody = functionBody(code, name);
+    if (helperBody === null) continue;
+    for (const exportName of wasmExportsCalledFrom(
+      code,
+      helperBody,
+      functionNames,
+      seen,
+    )) {
+      called.add(exportName);
+    }
+  }
+  return called;
+}
+
+/**
+ * The top-level `case "label":` / `default:` segments of a switch body,
+ * as `{ label, body }` entries (label null for `default`).
+ */
+function switchSegments(switchBody) {
+  const segments = [];
+  let depth = 0;
+  let i = 0;
+  let current = null;
+  const push = (end) => {
+    if (current !== null) {
+      segments.push({ ...current, body: switchBody.slice(current.bodyStart, end) });
+    }
+  };
+  while (i < switchBody.length) {
+    const ch = switchBody[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      i = skipQuoted(switchBody, i);
+      continue;
+    }
+    if (ch === "{" || ch === "(" || ch === "[") {
+      depth += 1;
+    } else if (ch === "}" || ch === ")" || ch === "]") {
+      depth -= 1;
+    } else if (depth === 0) {
+      const rest = switchBody.slice(i);
+      const caseMatch = rest.match(/^case\s+(["'])((?:\\.|(?!\1).)*)\1\s*:/);
+      const defaultMatch = rest.match(/^default\s*:/);
+      if (caseMatch) {
+        push(i);
+        current = { label: caseMatch[2], bodyStart: i + caseMatch[0].length };
+        i += caseMatch[0].length;
+        continue;
+      }
+      if (defaultMatch) {
+        push(i);
+        current = { label: null, bodyStart: i + defaultMatch[0].length };
+        i += defaultMatch[0].length;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  push(switchBody.length);
+  return segments;
+}
+
+/**
+ * The manual-model dispatch in `runForecastModel`
+ * (site/src/lib/pipeline.ts): `{ cases, defaultCase }`, where `cases`
+ * maps each switch label to the WASM exports that case actually calls
+ * (helpers resolved) and `defaultCase` records a `default:` arm.
+ */
+export function parseForecastRunnerDispatch(pipelineText) {
+  const code = stripComments(pipelineText);
+  const result = { cases: {}, defaultCase: false };
+  const body = functionBody(code, "runForecastModel");
+  if (body === null) return result;
+  const switchMatch = body.match(/\bswitch\s*\(\s*model\s*\)\s*\{/);
+  if (!switchMatch) return result;
+  const open = (switchMatch.index ?? 0) + switchMatch[0].length - 1;
+  const close = matchingBracketEnd(body, open);
+  if (close === -1) return result;
+  const functionNames = localFunctionNames(code);
+  for (const segment of switchSegments(body.slice(open + 1, close))) {
+    if (segment.label === null) {
+      result.defaultCase = true;
+    } else {
+      result.cases[segment.label] = [
+        ...wasmExportsCalledFrom(code, segment.body, functionNames, new Set()),
+      ].sort();
+    }
+  }
+  return result;
+}
+
+/**
  * The manual forecast registry in demo/demo.js: top-level
  * `FORECAST_MODELS` keys and every `wasm.<export>(` call inside it.
  */
@@ -234,6 +405,7 @@ export function checkManualForecastCoverage({
   siteManifestKeys,
   siteExports,
   siteCalled,
+  siteDispatch = {},
   demoKeys,
   demoCalled,
   demoOptions,
@@ -286,6 +458,42 @@ export function checkManualForecastCoverage({
     if (!wiredDemo.has(name)) {
       problems.push(
         `${name}: not dispatched by the demo manual runner (FORECAST_MODELS in demo/demo.js)`,
+      );
+    }
+  }
+
+  // Each key's own runForecastModel case must dispatch the export the
+  // manifest maps it to -- a call somewhere else in the file does not
+  // count (a key mapped to X but switched to Y is a wiring bug the
+  // old export-name-set check could not see).
+  const dispatchByKey = new Map(
+    Object.entries(siteDispatch).map(([key, names]) => [key, new Set(names)]),
+  );
+  const siteExportByKey = new Map(
+    siteManifestKeys.map((key, index) => [key, siteExports[index]]),
+  );
+  const siteKeySet = new Set(siteKeys);
+  for (const key of siteKeys) {
+    const dispatched = dispatchByKey.get(key);
+    if (dispatched === undefined) {
+      problems.push(
+        `${key}: no runForecastModel switch case in site/src/lib/pipeline.ts`,
+      );
+      continue;
+    }
+    const expectedExport = siteExportByKey.get(key);
+    if (expectedExport !== undefined && !dispatched.has(expectedExport)) {
+      problems.push(
+        `${key}: FORECAST_MODEL_EXPORTS maps to ${expectedExport} but its runForecastModel case dispatches ${
+          [...dispatched].sort().join(", ") || "no wasm export"
+        }`,
+      );
+    }
+  }
+  for (const key of [...dispatchByKey.keys()].sort()) {
+    if (!siteKeySet.has(key)) {
+      problems.push(
+        `${key}: runForecastModel switch case has no FORECAST_MODEL_KEYS entry`,
       );
     }
   }
@@ -357,6 +565,7 @@ export function runCheck(root) {
         (match) => match[1],
       ),
     ),
+    siteDispatch: parseForecastRunnerDispatch(pipelineText).cases,
     demoKeys: demo.keys,
     demoCalled: demo.called,
     demoOptions: parseDemoForecastOptions(indexHtml),

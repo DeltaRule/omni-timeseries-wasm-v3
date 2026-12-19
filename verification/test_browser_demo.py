@@ -333,6 +333,19 @@ def test_web_glue_tests_pass_against_a_built_web_package_when_present():
             "the pre-push release-artefact-check gate builds a scratch "
             "web package and runs the same harness in the pre-push stage"
         )
+    # pkg/ may hold the nodejs-target release build instead: the
+    # release-artefact-check hook writes it there for the Node example,
+    # and it has no default export for the browser glue to initialise.
+    # Only a web-target package is usable here; otherwise skip (the
+    # release gate already ran the same harness against its scratch web
+    # build).
+    if "export default" not in (pkg / "time_series_wasm_v3.js").read_text(
+        encoding="utf-8"
+    ):
+        pytest.skip(
+            "pkg/ holds a nodejs-target release build, not the web package "
+            "the browser demo loads (run ./demo/build.sh to rebuild it)"
+        )
     result = subprocess.run(  # noqa: S603 - test runs shutil.which-resolved node with a fixed argv list; no shell
         [node, "--test", "demo/demo.web.test.mjs"],
         cwd=ROOT,

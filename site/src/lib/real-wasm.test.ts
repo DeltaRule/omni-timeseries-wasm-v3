@@ -758,6 +758,53 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     }
   }, 120_000);
 
+  it("every manual forecast model runs and scores against real WASM on a positive seasonal series", () => {
+    // The manual picker must not offer a model the real exports reject:
+    // this dispatches EVERY FORECAST_MODEL_KEYS entry through
+    // runForecastModel on AirPassengers (all-positive, seasonal), so a
+    // newly wired model is proven against the real WASM boundary, not
+    // only the stub. ETS and unobserved components return no shared
+    // training metrics; every other export carries the metric tail.
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const clean = cleanSeries(
+      wasm,
+      parseDroppedCsv(text, {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      }),
+    );
+    const futureSteps = futureForecastHorizon(clean.values.length);
+    for (const model of FORECAST_MODEL_KEYS) {
+      const outcome = runForecastModel(
+        wasm,
+        model,
+        clean.timestamps,
+        clean.values,
+        12,
+      );
+      expect(outcome.model, model).toBe(model);
+      expect(outcome.horizon, model).toBe(
+        clean.values.length - outcome.trainCount,
+      );
+      expect(outcome.forecasts.length, model).toBe(outcome.horizon);
+      expect(outcome.forecasts.every((v) => Number.isFinite(v)), model).toBe(true);
+      expect(outcome.futureForecasts.length, model).toBe(futureSteps);
+      expect(
+        outcome.futureForecasts.every((v) => Number.isFinite(v)),
+        model,
+      ).toBe(true);
+      // AirPassengers has no zero actual, so no shift retry is needed.
+      expect(outcome.zeroActualShift, model).toBeNull();
+      expect(outcome.testMetrics, model).not.toBeNull();
+      expect(Number.isFinite(outcome.testMetrics?.rmse), model).toBe(true);
+      if (model === "ets" || model === "unobserved-components") {
+        expect(outcome.trainMetrics, model).toBeNull();
+      } else {
+        expect(outcome.trainMetrics, model).not.toBeNull();
+        expect(Number.isFinite(outcome.trainMetrics?.mae), model).toBe(true);
+      }
+    }
+  }, 120_000);
+
   it("custom showcase inputs run against real WASM and are reported per card", () => {
     // Non-default values across several families: the runners must pass
     // them through to the real exports (the stub suite pins the wiring,
