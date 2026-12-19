@@ -166,6 +166,7 @@ def test_exports_are_the_small_typed_flat_surface():
         "deterministic: &str",
         "pub fn arch_lm_test_series(",
         "pub fn garch_volatility_series(",
+        "pub fn gjr_garch_volatility_series(",
         "target_index: u32",
         "series_lengths: &[u32]",
         "direction: &str",
@@ -266,12 +267,13 @@ def test_exports_are_the_small_typed_flat_surface():
         "vecm_forecast_series",
         "arch_lm_test_series",
         "garch_volatility_series",
+        "gjr_garch_volatility_series",
         "unobserved_components_forecast_series",
     ]
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 84
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 85
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():

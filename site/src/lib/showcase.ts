@@ -1757,6 +1757,40 @@ export const SHOWCASE: ShowcaseEntry[] = [
     },
   },
   {
+    name: "gjr_garch_volatility_series",
+    family: "Statistics & decomposition",
+    blurb: "GJR-GARCH(1,1) asymmetric constant-mean volatility fit and variance forecasts: parameters (including the leverage gamma), persistence, log-likelihood, AIC/BIC and the conditional-variance path (arch).",
+    params: [HORIZON_PARAM],
+    run: (ctx) => {
+      // A horizon above the forecast-point cap is the documented error;
+      // clamp so the demo card runs on the loaded series.
+      const horizon = Math.min(integerParam(ctx, "horizon", 1), 1_000_000);
+      const raw = [
+        ...ctx.wasm.gjr_garch_volatility_series(
+          ctx.timestamps,
+          ctx.values,
+          horizon,
+        ),
+      ];
+      const n = ctx.values.length;
+      const header = raw.slice(0, 9);
+      const forecasts = raw.slice(9 + n);
+      return {
+        summary: `GJR-GARCH(1,1) persistence ${formatNumber(header[5])} (alpha ${formatNumber(header[2])}, gamma ${formatNumber(header[3])}, beta ${formatNumber(header[4])}).`,
+        details: [
+          ...labelledDetails(
+            ["mu", "omega", "alpha", "gamma", "beta", "persistence", "log-likelihood", "AIC", "BIC"],
+            header,
+          ),
+          ...labelledDetails(
+            forecasts.map((_, index) => `variance forecast h=${index + 1}`),
+            forecasts,
+          ),
+        ],
+      };
+    },
+  },
+  {
     name: "granger_causality_series",
     family: "Statistics & decomposition",
     blurb: "Lag-wise Granger causality of a one-step-lagged copy on the series: F, chi-square, LR and Wald p-values (statsmodels grangercausalitytests).",

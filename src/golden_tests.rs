@@ -790,6 +790,16 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
             .unwrap_err()
             .to_string()
         }
+        Some("gjr_garch") => {
+            let (case_timestamps, case_values) = case_series(fixture, case, context);
+            compute_gjr_garch_volatility(
+                &case_timestamps,
+                &case_values,
+                required_u32(case, "horizon", context),
+            )
+            .unwrap_err()
+            .to_string()
+        }
         Some("lag_features") => {
             compute_lag_features(timestamps, values, required_u32(case, "max_lag", context))
                 .unwrap_err()
@@ -2148,6 +2158,52 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 (actual.mu, "mu"),
                 (actual.omega, "omega"),
                 (actual.alpha, "alpha"),
+                (actual.beta, "beta"),
+                (actual.persistence, "persistence"),
+                (actual.log_likelihood, "loglikelihood"),
+                (actual.aic, "aic"),
+                (actual.bic, "bic"),
+            ] {
+                assert_close_rel(
+                    actual_value,
+                    required_f64_from(expected, key, &context),
+                    parameter_tolerance,
+                    &format!("{context} {key}"),
+                );
+            }
+            assert_close_rel_slice(
+                &actual.conditional_variance,
+                &required_f64_array(expected, "conditional_variance", &context),
+                variance_tolerance,
+                &format!("{context} conditional_variance"),
+            );
+            assert_close_rel_slice(
+                &actual.forecasts,
+                &required_f64_array(expected, "forecasts", &context),
+                variance_tolerance,
+                &format!("{context} forecasts"),
+            );
+        }
+        Some("gjr_garch") => {
+            let (case_timestamps, case_values) = case_series(fixture, case, &context);
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected GJR-GARCH result"));
+            let parameter_tolerance =
+                optional_f64(case, "parameter_relative_tolerance", 0.02, &context);
+            let variance_tolerance =
+                optional_f64(case, "variance_relative_tolerance", 0.05, &context);
+            let actual = compute_gjr_garch_volatility(
+                &case_timestamps,
+                &case_values,
+                required_u32(case, "horizon", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: GJR-GARCH failed: {error}"));
+            for (actual_value, key) in [
+                (actual.mu, "mu"),
+                (actual.omega, "omega"),
+                (actual.alpha, "alpha"),
+                (actual.gamma, "gamma"),
                 (actual.beta, "beta"),
                 (actual.persistence, "persistence"),
                 (actual.log_likelihood, "loglikelihood"),
@@ -3679,6 +3735,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "pp" => "phillips_perron_series",
         "arch_lm" => "arch_lm_test_series",
         "garch" => "garch_volatility_series",
+        "gjr_garch" => "gjr_garch_volatility_series",
         "granger" => "granger_causality_series",
         "lag_features" => "lag_features_series",
         "rolling_features" => "rolling_features_series",
@@ -3830,7 +3887,7 @@ fn parity_report_json(aggregates: &[ParityAggregate]) -> String {
         "tolerances": {
             "native": { "absolute": NATIVE_TOLERANCE, "relative": NATIVE_TOLERANCE },
             "wasm": { "absolute": WASM_TOLERANCE, "relative": WASM_TOLERANCE },
-            "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3); ETS selection: 0.06 forecasts / 0.01 AIC-BIC / 0.15 simulated interval half-widths (1e-4 exact-form) relative, selected code exact (see docs/data-contract.md section 10.13); GARCH(1,1): 0.02 parameters/persistence/log-likelihood/AIC-BIC and 0.05 conditional-variance path/forecasts relative (see docs/data-contract.md section 10.17)"
+            "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3); ETS selection: 0.06 forecasts / 0.01 AIC-BIC / 0.15 simulated interval half-widths (1e-4 exact-form) relative, selected code exact (see docs/data-contract.md section 10.13); GARCH(1,1)/GJR-GARCH(1,1): 0.02 parameters/persistence/log-likelihood/AIC-BIC and 0.05 conditional-variance path/forecasts relative (see docs/data-contract.md section 10.17)"
         },
         "operations": operations,
         "notes": [
@@ -3894,11 +3951,11 @@ fn parity_report_markdown(aggregates: &[ParityAggregate]) -> String {
          \x20 selection uses per-case `0.06` (forecasts), `0.01` (AIC/BIC) and\n\
          \x20 `0.15` (simulated interval half-widths; exact-form intervals use\n\
          \x20 `1e-4`) relative tolerances, with the selected code exact, for\n\
-         \x20 the same optimiser reason (contract §10.13). GARCH(1,1) uses\n\
-         \x20 `0.02` (parameters/persistence/log-likelihood/AIC/BIC) and\n\
-         \x20 `0.05` (conditional-variance path and forecasts) relative\n\
-         \x20 tolerances against arch, also an optimiser difference\n\
-         \x20 (contract §10.17).\n\
+         \x20 the same optimiser reason (contract §10.13). GARCH(1,1) and\n\
+         \x20 GJR-GARCH(1,1) use `0.02` (parameters/persistence/\n\
+         \x20 log-likelihood/AIC/BIC) and `0.05` (conditional-variance path\n\
+         \x20 and forecasts) relative tolerances against arch, also an\n\
+         \x20 optimiser difference (contract §10.17).\n\
          - **Integer-exact rows.** Counts, gaps, timestamps, bucket/grid\n\
          \x20 starts, rankings, and indices are compared exactly and record\n\
          \x20 no float comparisons; `max_abs_error = 0` there is by\n\

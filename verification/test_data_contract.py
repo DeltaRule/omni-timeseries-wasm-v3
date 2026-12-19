@@ -551,6 +551,7 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "vecm_forecast_series",
         "arch_lm_test_series",
         "garch_volatility_series",
+        "gjr_garch_volatility_series",
         "duplicate timestamp",
         "empty bucket",
         "max_gap_ms",
@@ -845,12 +846,14 @@ def test_contract_defines_arima_family_rules():
 def test_contract_defines_volatility_rules():
     text = contract()
     for phrase in [
-        "Conditional heteroskedasticity: ARCH-LM and GARCH(1,1)",
+        "Conditional heteroskedasticity: ARCH-LM, GARCH(1,1) and GJR-GARCH(1,1)",
         "arch_lm_test_series",
         "garch_volatility_series",
+        "gjr_garch_volatility_series",
         "het_arch",
         "arch_model",
         "alpha + beta < 1",
+        "alpha + beta + gamma/2 < 1",
         "MAX_GARCH_FIT_VISITS",
         "NonPositiveVariance",
         "GarchNonConvergence",

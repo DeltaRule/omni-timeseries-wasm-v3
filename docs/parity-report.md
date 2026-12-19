@@ -31,11 +31,11 @@ the Markdown table against the JSON.
   selection uses per-case `0.06` (forecasts), `0.01` (AIC/BIC) and
   `0.15` (simulated interval half-widths; exact-form intervals use
   `1e-4`) relative tolerances, with the selected code exact, for
-  the same optimiser reason (contract §10.13). GARCH(1,1) uses
-  `0.02` (parameters/persistence/log-likelihood/AIC/BIC) and
-  `0.05` (conditional-variance path and forecasts) relative
-  tolerances against arch, also an optimiser difference
-  (contract §10.17).
+  the same optimiser reason (contract §10.13). GARCH(1,1) and
+  GJR-GARCH(1,1) use `0.02` (parameters/persistence/
+  log-likelihood/AIC/BIC) and `0.05` (conditional-variance path
+  and forecasts) relative tolerances against arch, also an
+  optimiser difference (contract §10.17).
 - **Integer-exact rows.** Counts, gaps, timestamps, bucket/grid
   starts, rankings, and indices are compared exactly and record
   no float comparisons; `max_abs_error = 0` there is by
@@ -99,6 +99,7 @@ masking any material drift; case/comparison counts are exact.
 | `forecast_theta` | `theta_forecast_series` | 4 | 4 | 108 | 3.284456e-3 | 7.924567e-5 |
 | `forecast_uc` | `unobserved_components_forecast_series` | 14 | 3 | 570 | 1.210747e-1 | 1.491437e-3 |
 | `garch` | `garch_volatility_series` | 2 | 8 | 269 | 1.592810e-1 | 3.996483e-4 |
+| `gjr_garch` | `gjr_garch_volatility_series` | 2 | 8 | 271 | 3.985881e-1 | 4.220111e-4 |
 | `granger` | `granger_causality_series` | 4 | 0 | 126 | 9.322321e-12 | 6.259861e-12 |
 | `has_regular_grid` | `has_regular_grid_series` | 5 | 0 | 0 | 0 | n/a |
 | `impute_series` | `impute_series` | 20 | 12 | 4720 | 0 | 0 |

@@ -13554,6 +13554,11 @@ fn arch_lm_and_garch_wrappers_ok_paths_run_natively() {
     assert!(garch.iter().all(|value| value.is_finite()));
     assert!(garch[4] >= 0.0 && garch[4] < 1.0, "persistence in [0, 1)");
     assert!(garch[8..].iter().all(|value| *value > 0.0));
+    let gjr = gjr_garch_volatility_series(&timestamps, &values, 5).unwrap();
+    assert_eq!(gjr.len(), 9 + values.len() + 5);
+    assert!(gjr.iter().all(|value| value.is_finite()));
+    assert!(gjr[5] >= 0.0 && gjr[5] < 1.0, "persistence in [0, 1)");
+    assert!(gjr[9..].iter().all(|value| *value > 0.0));
 }
 
 #[test]
@@ -13603,6 +13608,21 @@ fn arch_and_garch_reject_degenerate_inputs() {
             actual: 9
         }
     );
+    assert_eq!(
+        compute_gjr_garch_volatility(&timestamps, &constant, 1).unwrap_err(),
+        SeriesError::ZeroVariance
+    );
+    assert_eq!(
+        compute_gjr_garch_volatility(&timestamps, &values, 0).unwrap_err(),
+        SeriesError::InvalidHorizon { horizon: 0 }
+    );
+    assert_eq!(
+        compute_gjr_garch_volatility(&timestamps[..9], &values[..9], 1).unwrap_err(),
+        SeriesError::InsufficientSamples {
+            required: 10,
+            actual: 9
+        }
+    );
 }
 
 #[test]
@@ -13647,6 +13667,13 @@ fn garch_fit_work_budget_rejects_a_long_series() {
         compute_garch_volatility(&timestamps, &values, 1).unwrap_err(),
         SeriesError::TooMuchWork {
             operation: "garch_volatility_series",
+            ..
+        }
+    ));
+    assert!(matches!(
+        compute_gjr_garch_volatility(&timestamps, &values, 1).unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "gjr_garch_volatility_series",
             ..
         }
     ));

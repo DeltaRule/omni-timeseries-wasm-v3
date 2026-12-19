@@ -360,6 +360,15 @@
       "success_cases": 2
     },
     {
+      "error_cases": 8,
+      "export": "gjr_garch_volatility_series",
+      "float_comparisons": 271,
+      "max_abs_error": 0.3985881134058218,
+      "max_rel_error": 0.00042201111622427545,
+      "operation": "gjr_garch",
+      "success_cases": 2
+    },
+    {
       "error_cases": 0,
       "export": "granger_causality_series",
       "float_comparisons": 126,
@@ -759,7 +768,7 @@
   "schema_version": 1,
   "scope": "Native Rust (rlib) actuals vs Python-computed golden fixture expected values, over verification/fixtures/*.json",
   "tolerances": {
-    "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3); ETS selection: 0.06 forecasts / 0.01 AIC-BIC / 0.15 simulated interval half-widths (1e-4 exact-form) relative, selected code exact (see docs/data-contract.md section 10.13); GARCH(1,1): 0.02 parameters/persistence/log-likelihood/AIC-BIC and 0.05 conditional-variance path/forecasts relative (see docs/data-contract.md section 10.17)",
+    "forecast_exceptions": "seasonal-naive: global rule; AR: 1e-6 pure relative; optimised smoothers (SES/Holt/Holt-Winters): 0.06 forecasts / 0.15 metrics relative (see docs/data-contract.md section 10.3); ETS selection: 0.06 forecasts / 0.01 AIC-BIC / 0.15 simulated interval half-widths (1e-4 exact-form) relative, selected code exact (see docs/data-contract.md section 10.13); GARCH(1,1)/GJR-GARCH(1,1): 0.02 parameters/persistence/log-likelihood/AIC-BIC and 0.05 conditional-variance path/forecasts relative (see docs/data-contract.md section 10.17)",
     "native": {
       "absolute": 1e-8,
       "relative": 1e-8

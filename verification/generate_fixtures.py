@@ -783,6 +783,36 @@ def reference_garch(values: np.ndarray, horizon: int) -> dict:
     }
 
 
+def reference_gjr_garch(values: np.ndarray, horizon: int) -> dict:
+    """Constant-mean GJR-GARCH(1,1) fit and variance forecasts from arch.
+
+    ``rescale=False`` keeps every reported quantity on the input
+    scale; the model is
+    ``arch_model(y, mean="Constant", vol="GARCH", p=1, o=1, q=1)``
+    (arch's asymmetric GARCH is the GJR form). Persistence is
+    ``alpha + beta + gamma / 2``, arch's stationarity expression.
+    """
+    fit = arch_model(
+        values, mean="Constant", vol="GARCH", p=1, o=1, q=1, rescale=False
+    ).fit(disp="off")
+    forecasts = fit.forecast(horizon=horizon, reindex=False).variance.values[0]
+    parameters = [float(value) for value in np.asarray(fit.params)]
+    variance = [float(value) ** 2 for value in np.asarray(fit.conditional_volatility)]
+    return {
+        "mu": parameters[0],
+        "omega": parameters[1],
+        "alpha": parameters[2],
+        "gamma": parameters[3],
+        "beta": parameters[4],
+        "persistence": parameters[2] + parameters[4] + parameters[3] / 2.0,
+        "loglikelihood": float(fit.loglikelihood),
+        "aic": float(fit.aic),
+        "bic": float(fit.bic),
+        "conditional_variance": variance,
+        "forecasts": [float(value) for value in forecasts],
+    }
+
+
 def reference_seasonal_decompose(values: np.ndarray, period: int, model: str) -> dict:
     """Classical decomposition, centred filter, edge indices omitted.
 
@@ -1003,6 +1033,38 @@ def garch_cases(
             "parameter_relative_tolerance": 0.02,
             "variance_relative_tolerance": 0.05,
             "expected": reference_garch(differenced, horizon),
+        }
+    ]
+
+
+def gjr_garch_cases(
+    values: np.ndarray, horizon: int = 5, limit: int | None = None
+) -> list[dict]:
+    """GJR-GARCH(1,1) case on the first differences of a fixture series.
+
+    Same self-contained layout and per-case tolerances as
+    :func:`garch_cases` (contract §10.17): the differenced series is
+    recorded in the case, 2% relative on parameters/persistence/
+    log-likelihood/criteria and 5% on the conditional-variance path and
+    forecasts. arch is the independent reference; its ``p=1, o=1, q=1``
+    GARCH is the GJR form with the asymmetric ``gamma`` term.
+
+    ``limit`` truncates the input before differencing (the sunspots
+    case uses the same 100-observation prefix as GARCH).
+    """
+    series = np.asarray(values, dtype=float)
+    if limit is not None:
+        series = series[: limit + 1]
+    differenced = np.diff(series)
+    return [
+        {
+            "id": "gjr_garch_constant_diff",
+            "operation": "gjr_garch",
+            "values": [float(v) for v in differenced],
+            "horizon": int(horizon),
+            "parameter_relative_tolerance": 0.02,
+            "variance_relative_tolerance": 0.05,
+            "expected": reference_gjr_garch(differenced, horizon),
         }
     ]
 
@@ -6502,6 +6564,19 @@ def error_cases(
             "values": [7.0] * int(len(timestamps_ms)),
             "expect_error": "zero variance",
         },
+        {
+            "id": "gjr_garch_invalid_horizon_error",
+            "operation": "gjr_garch",
+            "horizon": 0,
+            "expect_error": "invalid horizon",
+        },
+        {
+            "id": "gjr_garch_constant_series_error",
+            "operation": "gjr_garch",
+            "horizon": 1,
+            "values": [7.0] * int(len(timestamps_ms)),
+            "expect_error": "zero variance",
+        },
     ]
 
 
@@ -6698,6 +6773,7 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
         + forecast_error_cases(train_n=120, period=12)
         + granger_cases(values, loaded["mauna_loa_co2"][1])
         + garch_cases(values)
+        + gjr_garch_cases(values)
         + lomb_scargle_cases(
             ts[[index for index in range(len(values)) if index % 5 != 2]],
             values[[index for index in range(len(values)) if index % 5 != 2]],
@@ -6865,7 +6941,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
         ]
         + ets_cases(values[:200], period=1, horizon=24, fixture_id="sunspots")
         + uc_cases(values[:200], seasonal_period=1, horizon=6, fixture_id="sunspots")
-        + garch_cases(values, limit=100),
+        + garch_cases(values, limit=100)
+        + gjr_garch_cases(values, limit=100),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

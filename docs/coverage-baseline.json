@@ -3178,7 +3178,7 @@
       ]
     },
     "src/ffi.rs": {
-      "non_test_cutoff_line": 3701,
+      "non_test_cutoff_line": 3750,
       "non_test_lines": {
         "total": 1179,
         "covered": 992,
@@ -6112,7 +6112,7 @@
       ]
     },
     "src/garch.rs": {
-      "non_test_cutoff_line": 635,
+      "non_test_cutoff_line": 1090,
       "non_test_lines": {
         "total": 390,
         "covered": 381,
