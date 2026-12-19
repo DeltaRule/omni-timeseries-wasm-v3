@@ -102,7 +102,7 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
         }
 
         const results = runShowcase(makeShowcaseContext(wasm, clean));
-        expect(results).toHaveLength(80);
+        expect(results).toHaveLength(81);
         for (const result of results) {
           expect(result.summary.length, result.name).toBeGreaterThan(0);
           // An *ok* card must never report a leaked JS `undefined`
@@ -171,7 +171,7 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
         expect(bundle.descriptive.value[1]).toBeGreaterThan(10_000);
       }
       const results = runShowcase(makeShowcaseContext(wasm, selected));
-      expect(results).toHaveLength(80);
+      expect(results).toHaveLength(81);
       for (const result of results) {
         if (result.status === "ok") {
           expect(result.summary, result.name).not.toContain("undefined");

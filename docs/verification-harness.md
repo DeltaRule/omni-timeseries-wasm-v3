@@ -531,8 +531,13 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   `rolling_features_window_selected` (with `columns`),
   `welch_psd` / `spectrogram` (with `fs`/`window`/`nperseg`/
   `noverlap`/`scaling`/`normalised`; SciPy `signal` at the pinned
-  contract §10.11 options), and `dominant_windowed_fft` (with
-  `window`/`normalised`; explicit rFFT phase/normalised power).
+  contract §10.11 options), `dominant_windowed_fft` (with
+  `window`/`normalised`; explicit rFFT phase/normalised power), and
+  `lomb_scargle` (with an explicit angular-frequency grid or
+  `frequency_start`/`frequency_end`/`frequency_step`,
+  `normalised`, `include_peak`; SciPy `signal.lombscargle` on the
+  documented epoch-ms-to-seconds mapping, including the gapped
+  AirPassengers `sample_indices` case).
   Error paths carry
   `expect_error` instead of `expected` and must fail with an error
   containing that substring (empty bucket, extrapolation outside the

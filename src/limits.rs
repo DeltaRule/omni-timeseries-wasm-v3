@@ -194,6 +194,15 @@ pub(crate) const MAX_MULTISERIES_ENTRIES: usize = 1_000_000;
 /// bin; the product is checked (`TooMuchWork`) before any segment runs.
 pub(crate) const MAX_SPECTRAL_VISITS: usize = 40_000_000;
 
+/// Upper bound on point-frequency visits by one Lomb-Scargle call,
+/// counted as `observations * frequencies` (one visit per sample and
+/// frequency: the tau search and the rotated projection each evaluate
+/// the sample's trig terms, charged together as one pair visit). The
+/// computation is inherently `O(observations * frequencies)` with no
+/// FFT acceleration (unevenly sampled data), so this product is
+/// checked (`TooMuchWork`) before any frequency is evaluated.
+pub(crate) const MAX_LOMB_SCARGLE_VISITS: usize = 40_000_000;
+
 /// Upper bound on worst-case objective visits by one ARIMA-family
 /// conditional-sum-of-squares fit (§10.13): `starts * evaluations * per-evaluation
 /// visits`, where one evaluation visits the differenced series once per

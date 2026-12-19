@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::error::SeriesError;
 use crate::limits::{
-    FFT_DIRECT_MAX_POINTS, MAX_FEATURE_ENTRIES, MAX_FFT_POINTS, MAX_MUTUAL_INFO_PAIR_VISITS,
-    MAX_ROLLING_WINDOW_SAMPLES, MAX_SPECTRAL_VISITS, MI_N_NEIGHBORS, MI_RANDOM_STATE_SEED,
+    FFT_DIRECT_MAX_POINTS, MAX_FEATURE_ENTRIES, MAX_FFT_POINTS, MAX_LOMB_SCARGLE_VISITS,
+    MAX_MUTUAL_INFO_PAIR_VISITS, MAX_ROLLING_WINDOW_SAMPLES, MAX_SPECTRAL_VISITS, MI_N_NEIGHBORS,
+    MI_RANDOM_STATE_SEED,
 };
 use crate::resampling::trailing_window_total_samples;
 use crate::stats::{centred_scaled_values, centred_scaled_with_scale, compute_population_moments};
@@ -1460,6 +1461,258 @@ pub(crate) fn compute_dominant_windowed_fft(
         phase,
         normalised_power,
     ])
+}
+
+/// Validate the Lomb-Scargle frequency grid and apply its caps.
+///
+/// Two documented input modes:
+///
+/// * explicit grid (`frequencies` non-empty): every entry must be
+///   finite and strictly positive, and at least two distinct values
+///   are required; the range arguments are then ignored (pass zeroes);
+/// * range (`frequencies` empty): `start + k*step` for
+///   `k = 0..ceil((end-start)/step) - 1` (half-open `[start, end)`),
+///   requiring finite `start > 0`, `end > start` and `step > 0`.
+///   An all-zero range is the documented "nothing supplied"
+///   sentinel and reports `EmptyFrequencyGrid`.
+///
+/// The generated/echoed grid length is capped so the flat output
+/// (`2*m`, plus two peak entries) fits `MAX_FEATURE_ENTRIES`, and the
+/// `observations * m` point-frequency work is checked against
+/// `MAX_LOMB_SCARGLE_VISITS` before any grid entry is allocated.
+fn lomb_scargle_frequency_grid(
+    operation: &'static str,
+    observations: usize,
+    frequencies: &[f64],
+    start: f64,
+    end: f64,
+    step: f64,
+    include_peak: bool,
+) -> Result<Vec<f64>, SeriesError> {
+    let check_limits = |count: usize| -> Result<(), SeriesError> {
+        let entries = 2_u128 * count as u128 + if include_peak { 2 } else { 0 };
+        if entries > MAX_FEATURE_ENTRIES as u128 {
+            return Err(SeriesError::TooManyFeatures {
+                count: entries,
+                limit: MAX_FEATURE_ENTRIES,
+            });
+        }
+        checked_work(
+            operation,
+            observations as u128 * count as u128,
+            MAX_LOMB_SCARGLE_VISITS,
+        )
+    };
+    if !frequencies.is_empty() {
+        let mut distinct: HashSet<u64> = HashSet::with_capacity(frequencies.len());
+        for (index, &frequency) in frequencies.iter().enumerate() {
+            if !frequency.is_finite() || frequency <= 0.0 {
+                return Err(SeriesError::InvalidFrequency { index, frequency });
+            }
+            distinct.insert(frequency.to_bits());
+        }
+        if distinct.len() < 2 {
+            return Err(SeriesError::TooFewDistinctFrequencies {
+                distinct: distinct.len(),
+            });
+        }
+        check_limits(frequencies.len())?;
+        return Ok(frequencies.to_vec());
+    }
+    if start == 0.0 && end == 0.0 && step == 0.0 {
+        return Err(SeriesError::EmptyFrequencyGrid);
+    }
+    if !(start.is_finite()
+        && end.is_finite()
+        && step.is_finite()
+        && start > 0.0
+        && end > start
+        && step > 0.0)
+    {
+        return Err(SeriesError::InvalidFrequencyRange { start, end, step });
+    }
+    let ratio = (end - start) / step;
+    // With at least two observations, a ratio this large already exceeds
+    // the work budget; reject before converting or allocating.
+    if !ratio.is_finite() || ratio > count_f64(MAX_LOMB_SCARGLE_VISITS) {
+        return Err(SeriesError::TooMuchWork {
+            operation,
+            work: u128::MAX,
+            limit: MAX_LOMB_SCARGLE_VISITS,
+        });
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "ratio is finite, positive and bounded by the work budget above, so ceil fits usize"
+    )]
+    let count = ratio.ceil() as usize;
+    if count < 2 {
+        return Err(SeriesError::TooFewDistinctFrequencies { distinct: count });
+    }
+    check_limits(count)?;
+    let mut grid = Vec::with_capacity(count);
+    for index in 0..count {
+        grid.push(finite_checked(start + count_f64(index) * step)?);
+    }
+    Ok(grid)
+}
+
+/// Lomb-Scargle periodogram (§10.11(d); `SciPy`
+/// `signal.lombscargle` with its default `precenter=False`,
+/// `floating_mean=False` and uniform weights).
+///
+/// The crate's epoch-ms axis is mapped explicitly to `SciPy`'s `x`
+/// units as **seconds since the first sample**:
+/// `x_i = (t_i - t_0) / 1000`. Frequencies are therefore angular
+/// frequencies in radians per second (`SciPy`'s `freqs` argument,
+/// not cycles per second). Values are used as given: no mean is
+/// subtracted (`precenter=False`) and no per-frequency floating mean
+/// is fitted (`floating_mean=False`); a series with an offset should
+/// be mean-centred by the caller first. `normalised` selects
+/// `normalize=False` (raw periodogram power, scaled by
+/// `observations/4` exactly as `SciPy`) or `normalize=True` (power
+/// divided by `Σ y²/observations`; an all-zero series is
+/// `ZeroVariance` instead of `SciPy`'s non-finite result).
+///
+/// Returns the flat concatenation `[frequencies (m), powers (m)]`,
+/// with `[peak_frequency, peak_power]` appended when `include_peak`
+/// is set (the first maximum in caller order, so ties are
+/// deterministic). The per-frequency arithmetic mirrors `SciPy`'s
+/// tau-rotated least-squares evaluation, so powers match it to
+/// ordinary floating-point accuracy. Validation order: series
+/// structure, sample count (at least two), frequency grid/range,
+/// output-entry cap, work budget.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "the flat boundary's explicit Lomb-Scargle inputs (grid or range, normalisation, peak) over the validated series; one cohesive call mirroring the export, kept together so the SciPy-reference arithmetic reads in one place"
+)]
+pub(crate) fn compute_lomb_scargle(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    frequencies: &[f64],
+    frequency_start: f64,
+    frequency_end: f64,
+    frequency_step: f64,
+    normalised: bool,
+    include_peak: bool,
+) -> Result<Vec<f64>, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let observations = values.len();
+    if observations < 2 {
+        return Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: observations,
+        });
+    }
+    let grid = lomb_scargle_frequency_grid(
+        "lomb_scargle_series",
+        observations,
+        frequencies,
+        frequency_start,
+        frequency_end,
+        frequency_step,
+        include_peak,
+    )?;
+    // Explicit mapping of the epoch-ms axis to SciPy's x units:
+    // seconds since the first sample (the i128 difference cannot
+    // overflow for i64 timestamps).
+    let origin = timestamps_ms[0];
+    let mut axis = Vec::with_capacity(observations);
+    for &timestamp in timestamps_ms {
+        let delta = i128::from(timestamp) - i128::from(origin);
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "epoch-ms deltas beyond 2^53 lose integer precision but stay finite; the trig arguments are finite-checked"
+        )]
+        let seconds = delta as f64 / 1000.0;
+        axis.push(seconds);
+    }
+    let count = count_f64(observations);
+    let weight = 1.0 / count;
+    let y_squared = if normalised {
+        let mut total = 0.0_f64;
+        for &value in values {
+            total += (weight * value) * value;
+        }
+        let total = finite_checked(total)?;
+        if total == 0.0 {
+            return Err(SeriesError::ZeroVariance);
+        }
+        Some(total)
+    } else {
+        None
+    };
+    let mut powers = Vec::with_capacity(grid.len());
+    let mut peak_index = 0_usize;
+    let mut peak_power = f64::NEG_INFINITY;
+    for &omega in &grid {
+        // SciPy's tau-rotated evaluation with uniform weights 1/n:
+        // first the phase offset from the raw moments, then the
+        // rotated projections.
+        let mut cc = 0.0_f64;
+        let mut cs = 0.0_f64;
+        for &time in &axis {
+            let angle = finite_checked(omega * time)?;
+            let (sin, cos) = angle.sin_cos();
+            cc += weight * cos * cos;
+            cs += weight * cos * sin;
+        }
+        let cc = finite_checked(cc)?;
+        let cs = finite_checked(cs)?;
+        let ss = 1.0 - cc;
+        let tau = 0.5 * (2.0 * cs).atan2(cc - ss);
+        let mut yc = 0.0_f64;
+        let mut ys = 0.0_f64;
+        let mut cc_rotated = 0.0_f64;
+        for (&time, &value) in axis.iter().zip(values) {
+            // The product was finite-checked above for this frequency.
+            let (sin, cos) = (omega * time - tau).sin_cos();
+            let weighted = weight * value;
+            yc += weighted * cos;
+            ys += weighted * sin;
+            cc_rotated += weight * cos * cos;
+        }
+        let yc = finite_checked(yc)?;
+        let ys = finite_checked(ys)?;
+        let cc_rotated = finite_checked(cc_rotated)?;
+        let ss_rotated = 1.0 - cc_rotated;
+        // SciPy clamps both denominators to `np.finfo(float).epsneg`.
+        let epsneg = f64::EPSILON / 2.0;
+        let cc_rotated = if cc_rotated < epsneg {
+            epsneg
+        } else {
+            cc_rotated
+        };
+        let ss_rotated = if ss_rotated < epsneg {
+            epsneg
+        } else {
+            ss_rotated
+        };
+        let a = yc / cc_rotated;
+        let b = ys / ss_rotated;
+        let raw = 2.0 * (a * yc + b * ys);
+        let power = match y_squared {
+            Some(total) => raw * (0.5 / total),
+            None => raw * (count / 4.0),
+        };
+        let power = finite_checked(power)?;
+        // Strict comparison keeps the first frequency on exact ties.
+        if power > peak_power {
+            peak_power = power;
+            peak_index = powers.len();
+        }
+        powers.push(power);
+    }
+    let peak_frequency = grid[peak_index];
+    let mut output = grid;
+    output.extend_from_slice(&powers);
+    if include_peak {
+        output.push(peak_frequency);
+        output.push(peak_power);
+    }
+    Ok(output)
 }
 
 /// Minimal complex number for the Bluestein FFT below (private; the

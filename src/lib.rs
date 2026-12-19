@@ -89,9 +89,11 @@
 //!   `rolling_features_window_selected_series` caller-chosen
 //!   rolling columns, and the spectral exports
 //!   `welch_psd_series` / `spectrogram_series` /
-//!   `dominant_windowed_fft_series` with pinned
-//!   `SciPy`-reference window/scaling conventions, normalised
-//!   power and dominant-bin phase; contract §10.11)
+//!   `dominant_windowed_fft_series` / `lomb_scargle_series` with
+//!   pinned `SciPy`-reference window/scaling conventions, normalised
+//!   power, dominant-bin phase and the uneven-sampling Lomb-Scargle
+//!   periodogram over an explicit angular-frequency grid or range;
+//!   contract §10.11)
 //!   follow the same validated contract; lag/difference/FFT/selection
 //!   counts are observations, rolling feature rows reuse the §7
 //!   trailing time window (the §10.7 count-window feature rows
@@ -144,7 +146,8 @@
 //!   Levinson-Durbin at `MAX_PACF_LEVINSON_VISITS` coefficient
 //!   visits, seasonal trend filtering at
 //!   `MAX_SEASONAL_FILTER_VISITS` weighted visits, STL LOESS at
-//!   `MAX_STL_VISITS`, ADF/AR/ARCH-LM
+//!   `MAX_STL_VISITS`, the Lomb-Scargle periodogram at
+//!   `MAX_LOMB_SCARGLE_VISITS` point-frequency visits, ADF/AR/ARCH-LM
 //!   least-squares QR (plus AR fitted/forecast prediction) at
 //!   `MAX_QR_WORK`, the GARCH fit at `MAX_GARCH_FIT_VISITS`,
 //!   mutual information at
@@ -409,9 +412,10 @@ pub use ffi::{
     granger_causality_series, has_regular_grid_series, holt_forecast_options_series,
     holt_forecast_series, holt_winters_forecast_options_series, holt_winters_forecast_series,
     impute_series, infer_frequency_series, interpolate_series, iso_timestamp_to_epoch_ms,
-    kpss_test_series, lag_features_series, lag_lead_features_series, largest_gap_ms, merge_series,
-    multi_series_feature_selection_series, one_hot_encode_series, partial_autocorrelation_series,
-    phillips_perron_series, placeholder_count_in_window, placeholder_mean, placeholder_summary,
+    kpss_test_series, lag_features_series, lag_lead_features_series, largest_gap_ms,
+    lomb_scargle_series, merge_series, multi_series_feature_selection_series,
+    one_hot_encode_series, partial_autocorrelation_series, phillips_perron_series,
+    placeholder_count_in_window, placeholder_mean, placeholder_summary,
     resample_onto_inferred_grid_series, residual_diagnostics_series,
     rolling_features_selected_series, rolling_features_series,
     rolling_features_window_selected_series, rolling_features_window_series, rolling_mean_series,

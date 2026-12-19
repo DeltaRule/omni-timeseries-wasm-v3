@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 80 exports.
+//! never-panic / finite-or-error contract across all 81 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -74,7 +74,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 77] = [
+const FALLIBLE_EXPORTS: [&str; 78] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -146,6 +146,7 @@ const FALLIBLE_EXPORTS: [&str; 77] = [
     "welch_psd_series",
     "spectrogram_series",
     "dominant_windowed_fft_series",
+    "lomb_scargle_series",
     "var_fit_series",
     "var_select_order_series",
     "var_forecast_series",
@@ -887,6 +888,20 @@ trait SweepApi {
         values: &[f64],
         window: &str,
         normalised: bool,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep trait mirroring the 8-parameter Lomb-Scargle boundary signature"
+    )]
+    fn lomb_scargle_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        frequencies: &[f64],
+        frequency_start: f64,
+        frequency_end: f64,
+        frequency_step: f64,
+        normalised: bool,
+        include_peak: bool,
     ) -> Result<Vec<f64>, String>;
     fn seasonal_naive_forecast_series(
         timestamps_ms: &[i64],
@@ -2235,6 +2250,33 @@ impl SweepApi for NativeSweep {
             .map_err(|e| e.boundary_message())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep impl mirroring the 8-parameter Lomb-Scargle boundary signature"
+    )]
+    fn lomb_scargle_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        frequencies: &[f64],
+        frequency_start: f64,
+        frequency_end: f64,
+        frequency_step: f64,
+        normalised: bool,
+        include_peak: bool,
+    ) -> Result<Vec<f64>, String> {
+        compute_lomb_scargle(
+            timestamps_ms,
+            values,
+            frequencies,
+            frequency_start,
+            frequency_end,
+            frequency_step,
+            normalised,
+            include_peak,
+        )
+        .map_err(|e| e.boundary_message())
+    }
+
     fn has_regular_grid_series(timestamps_ms: &[i64], zone: &str) -> Result<bool, String> {
         compute_has_regular_grid(timestamps_ms, zone).map_err(|e| e.boundary_message())
     }
@@ -2950,6 +2992,33 @@ impl SweepApi for ExportedSweep {
     ) -> Result<Vec<f64>, String> {
         super::dominant_windowed_fft_series(timestamps_ms, values, window, normalised)
             .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep impl mirroring the 8-parameter Lomb-Scargle boundary signature"
+    )]
+    fn lomb_scargle_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        frequencies: &[f64],
+        frequency_start: f64,
+        frequency_end: f64,
+        frequency_step: f64,
+        normalised: bool,
+        include_peak: bool,
+    ) -> Result<Vec<f64>, String> {
+        super::lomb_scargle_series(
+            timestamps_ms,
+            values,
+            frequencies,
+            frequency_start,
+            frequency_end,
+            frequency_step,
+            normalised,
+            include_peak,
+        )
+        .map_err(js_error_to_string)
     }
 
     fn seasonal_naive_forecast_series(
@@ -6351,6 +6420,136 @@ fn sweep_dominant_windowed<A: SweepApi>(
     }
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "drawn integers are bounded by 8, far below 2^53"
+)]
+fn sweep_lomb_scargle<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "lomb_scargle_series";
+    let grids: [&[f64]; 8] = [
+        &[1.0, 2.0],
+        &[0.5, 1.0, 2.0],
+        &[],
+        &[0.0, 1.0],
+        &[1.0, 1.0],
+        &[-1.0, 2.0],
+        &[1.0, f64::NAN],
+        &[1.0, f64::INFINITY],
+    ];
+    let ranges: [(f64, f64, f64); 8] = [
+        (0.0, 0.0, 0.0),
+        (1.0, 4.0, 1.0),
+        (1.0, 2.0, 0.25),
+        (1.0, 1.0, 1.0),
+        (1.0, 2.0, 0.0),
+        (-1.0, 2.0, 0.5),
+        (f64::NAN, 2.0, 1.0),
+        (1.0, f64::INFINITY, 1.0),
+    ];
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test-only sweep closure threading the Lomb-Scargle parameter tuple"
+    )]
+    let check = |case: &SeriesCase,
+                 frequencies: &[f64],
+                 start: f64,
+                 end: f64,
+                 step: f64,
+                 normalised: bool,
+                 include_peak: bool,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} frequencies={frequencies:?} start={start} end={end} step={step} normalised={normalised} include_peak={include_peak}",
+            case.label
+        );
+        let expected_len = if frequencies.is_empty() {
+            None
+        } else {
+            Some(len128(
+                2 * frequencies.len() + if include_peak { 2 } else { 0 },
+            ))
+        };
+        let _ = check_vec(
+            coverage,
+            export,
+            &context,
+            A::lomb_scargle_series(
+                &case.timestamps,
+                &case.values,
+                frequencies,
+                start,
+                end,
+                step,
+                normalised,
+                include_peak,
+            ),
+            expected_len,
+        );
+    };
+    for case in pool {
+        for &grid in &grids {
+            for normalised in [false, true] {
+                for include_peak in [false, true] {
+                    check(
+                        case,
+                        grid,
+                        0.0,
+                        0.0,
+                        0.0,
+                        normalised,
+                        include_peak,
+                        coverage,
+                    );
+                }
+            }
+        }
+        for &(start, end, step) in &ranges {
+            check(case, &[], start, end, step, false, true, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let grid = pick_str(rng, &["grid", "range"]);
+        if grid == "grid" {
+            let frequencies: Vec<f64> = (0..1 + rng.below(4))
+                .map(|_| rng.below(8) as f64 * 0.5)
+                .collect();
+            let normalised = rng.coin();
+            let include_peak = rng.coin();
+            check(
+                &case,
+                &frequencies,
+                0.0,
+                0.0,
+                0.0,
+                normalised,
+                include_peak,
+                coverage,
+            );
+        } else {
+            let start = rng.below(5) as f64 * 0.5;
+            let end = start + rng.below(8) as f64 * 0.5;
+            let step = rng.below(4) as f64 * 0.5;
+            let normalised = rng.coin();
+            let include_peak = rng.coin();
+            check(
+                &case,
+                &[],
+                start,
+                end,
+                step,
+                normalised,
+                include_peak,
+                coverage,
+            );
+        }
+    }
+}
+
 fn sweep_seasonal_naive<A: SweepApi>(
     rng: &mut XorShift64Star,
     pool: &[SeriesCase],
@@ -8701,6 +8900,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_backtest::<A>(&mut rng, &pool, &mut coverage);
     sweep_var::<A>(&mut rng, &pool, &mut coverage);
     sweep_uc::<A>(&mut rng, &pool, &mut coverage);
+    sweep_lomb_scargle::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

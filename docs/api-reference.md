@@ -212,6 +212,10 @@ the prefix exists only at the JS boundary (`to_js_value`).
 | `UnknownSpectralScaling` | `UNKNOWN_SPECTRAL_SCALING` | Spectral scaling string not recognised. | Fixable input: pass `"density"` or `"spectrum"` (pinned in contract §10.11). |
 | `InvalidSpectralSegment` | `INVALID_SPECTRAL_SEGMENT` | `nperseg < 2`, `nperseg > n`, or `noverlap >= nperseg`. | Fixable input: pass `2 <= nperseg <= n` and `noverlap < nperseg` (SciPy's `nperseg`-truncation is not applied). |
 | `InvalidSamplingFrequency` | `INVALID_SAMPLING_FREQUENCY` | `fs` is non-finite or `<= 0`. | Fixable input: pass a finite positive `fs` (`1.0` = cycles per observation). |
+| `InvalidFrequency` | `INVALID_FREQUENCY` | A Lomb-Scargle frequency is non-finite or `<= 0`. | Fixable input: every angular frequency must be finite and strictly positive. |
+| `InvalidFrequencyRange` | `INVALID_FREQUENCY_RANGE` | Lomb-Scargle range is not finite with `start > 0`, `end > start`, `step > 0`. | Fixable input: pass a positive increasing range and a positive step (or an explicit non-empty grid). |
+| `EmptyFrequencyGrid` | `EMPTY_FREQUENCY_GRID` | Lomb-Scargle got neither a frequency grid nor a range. | Fixable input: pass at least two frequencies or a positive start/end/step range. |
+| `TooFewDistinctFrequencies` | `TOO_FEW_DISTINCT_FREQUENCIES` | The Lomb-Scargle grid has fewer than two distinct frequencies. | Fixable input: widen the grid/range so at least two distinct frequencies remain. |
 | `UnknownForecastCriterion` | `UNKNOWN_FORECAST_CRITERION` | Forecast-options `criterion` string is not `""`/`"none"`/`"AIC"`/`"BIC"`. | Fixable input: pass a documented criterion spelling. |
 | `UnknownForecastTransform` | `UNKNOWN_FORECAST_TRANSFORM` | Forecast-options `transform` string is not `""`/`"none"`/`"log"`/`"boxcox"`. | Fixable input: pass a documented transform spelling. |
 | `UnknownForecastScale` | `UNKNOWN_FORECAST_SCALE` | Forecast-options `scale` string is not `""`/`"none"`/`"standard"`/`"minmax"`. | Fixable input: pass a documented scale spelling. |
@@ -339,6 +343,7 @@ window sizes, `R` = feature-matrix rows, `C` = features.
 | --- | --- | --- | --- |
 | `dominant_fft_series` / `dominant_windowed_fft_series` (§2.11) | `O(n log n)` above 1,024 samples (Bluestein); direct `O(n^2)` DFT at or below | `n <= 1,000,000` (`MAX_FFT_POINTS`) | Same raw `rfft` power scaling and smallest-bin tie-break on both paths (1e-9 relative tie tolerance on the FFT path); convolution buffers are `O(n)` |
 | `welch_psd_series` / `spectrogram_series` (§2.11) | Direct segment DFTs `O(segments · nperseg · bins)` | visits `segments · nperseg · (nperseg/2+1) <= 40,000,000` (`MAX_SPECTRAL_VISITS`); spectrogram total entries (frequencies + centres + `sxx`) `<= 1,000,000` (`MAX_FEATURE_ENTRIES`) | Exact integer phase steps per bin (SciPy-reference rounding); checked before any segment runs / before allocating `sxx` |
+| `lomb_scargle_series` (§2.11) | `O(observations · frequencies)` direct tau-rotated least squares (no FFT for uneven sampling) | point-frequency visits `observations · frequencies <= 40,000,000` (`MAX_LOMB_SCARGLE_VISITS`); flat output `<= 1,000,000` entries (`MAX_FEATURE_ENTRIES`) | Budget checked before evaluating any frequency; the frequency grid/range is validated first |
 | `rolling_features_series` / `rolling_features_selected_series` (§2.11) / `rolling_features_window_selected_series` (§2.11) | `O(sum w_i)` | `sum w_i <= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`, shared with rolling mean/std) | Two-pointer pre-scan computes the exact total first; median by linear selection, stats without centred copies; selected variants evaluate only the requested columns |
 | `ewma_std_series` (§2.10) | `O(n)` West incremental recurrence (one pass) | `n * (n + 1) <= 16,000,000` (`MAX_EWMA_STD_VISITS`, retained admission ceiling from the former direct two-pass evaluation) | Incremental weighted mean/sum-of-squares/bias-correction recurrences on the shift/scale-normalised series (no `1 - sum w^2` cancellation as `alpha -> 1`); ceiling checked before the scaled copy or any statistic runs |
 | `feature_selection_series` / `multi_series_feature_selection_series` (`"mutual_info"` only, all discreteness modes) | `O(C * R^2)` brute force (no KD-tree) for CC/CD/DC; DD is `O(R log R)` but conservatively charged the same budget | `C * R * R <= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`; for the multi-entry export `C = n_series - 1` candidates and the error names that export) | Pair differences computed once and reused for radius + counts; other methods are `O(C * R)` with no work budget |
@@ -556,6 +561,7 @@ one-sided doubling except DC/Nyquist.
 | `welch_psd_series(ts, values, fs, window, nperseg, noverlap, scaling, normalised)` | series + `fs > 0` + window (`boxcar\|hann\|hamming\|blackman\|bartlett\|flattop`) + `2 <= nperseg <= n`, `noverlap < nperseg` + `"density"\|"spectrum"` + bool | `[frequencies (bins), psd (bins)]` | SciPy `signal.welch` (`nfft=nperseg`, constant detrend, segment-mean average); frequencies `k·fs/nperseg`; `normalised` makes bins sum to 1; spectral work budget (§2.6) |
 | `spectrogram_series(ts, values, fs, window, nperseg, noverlap, scaling, normalised)` | as `welch_psd_series` | `[frequencies (bins), segment_centres (segments), sxx (bins×segments)]` | SciPy `signal.spectrogram` per segment (no averaging), freq-major `sxx`, centres `(start+nperseg/2)/fs`; `normalised` per segment; total-entry cap (`bins+segments+bins×segments <= 1,000,000`) + work budget (§2.6) |
 | `dominant_windowed_fft_series(ts, values, window, normalised)` | series (`n >= 2`, non-constant) + window + bool | `[period, power, bin, frequency, phase, normalised_power]` | Whole-series windowed periodogram (raw power, smallest-bin ties); `phase = arg(X_k)`; normalised share over non-DC bins, placed in the power slot when `normalised`; `dominant_fft_series` cap (§2.6) |
+| `lomb_scargle_series(ts, values, frequencies, frequency_start, frequency_end, frequency_step, normalised, include_peak)` | series (`n >= 2`) + explicit grid (non-empty: every entry finite `> 0`, `>= 2` distinct; range args ignored) or range (`frequencies` empty: `start > 0`, `end > start`, `step > 0`) + two bools | `[frequencies (m), powers (m)]`, plus `[peak_frequency, peak_power]` when `include_peak` | SciPy `signal.lombscargle` defaults (`precenter=False`, `floating_mean=False`, uniform weights); x = seconds since first sample, so frequencies are angular (`rad/s`); `normalised` = SciPy `normalize` (raw `n/4` scaling vs mean-square); work budget over `n · m` (§2.6) |
 
 ### 2.12 Vector autoregression exports (contract §10.15)
 
@@ -663,6 +669,7 @@ results (counts, gaps, timestamps, rankings, indices) are compared
 | `welch_psd_series` | SciPy `signal.welch(fs=, window=, nperseg=, noverlap=, nfft=nperseg, detrend="constant", scaling=)` (generator and pytest; normalised cases divide by the bin sum per contract §10.11) | Global |
 | `spectrogram_series` | SciPy `signal.spectrogram(fs=, window=, nperseg=, noverlap=, nfft=nperseg, detrend="constant", scaling=)` (generator and pytest; freq-major flattening) | Global |
 | `dominant_windowed_fft_series` | Explicit `scipy.fft.rfft` of the centred, `scipy.signal.get_window`-tapered series (generator NumPy/SciPy window spelling, pytest `scipy.fft.rfft`); phase = `arg(X_k)` | Global (bin exact) |
+| `lomb_scargle_series` | `scipy.signal.lombscargle(x, y, freqs, normalize=)` with `x = (timestamps_ms - timestamps_ms[0]) / 1000` (generator and pytest; default `precenter=False`, `floating_mean=False`, no weights); peak = first `argmax` | Global |
 | `seasonal_naive_forecast_series` | Explicit last-cycle repeat / shifted series | Global |
 | `simple_exponential_smoothing_forecast_series` | statsmodels `ExponentialSmoothing(initialization_method="heuristic").fit(optimized=True)` | **Per-case: forecasts 6% relative, metrics 15% relative** |
 | `holt_forecast_series` | statsmodels `ExponentialSmoothing` heuristic-init (as above) | **Per-case: 6% / 15% relative** |
@@ -838,7 +845,10 @@ kept under "Future work" at the end of this section.
   detrend options — both fixed per contract §10.11), and
   `dominant_fft_series` itself stays the raw single-bin export
   (window/phase/normalised power live in
-  `dominant_windowed_fft_series`).
+  `dominant_windowed_fft_series`); the Lomb-Scargle export pins
+  SciPy's `precenter=False`, `floating_mean=False` and uniform
+  weights (no mean-centring option), maps epoch-ms to seconds since
+  the first sample, and takes angular frequencies (`rad/s`).
 - Feature selection: univariate only the four documented base methods
   (`pearson`/`spearman`/`f_regression`/`mutual_info`). Discrete mutual
   information and `SelectKBest`-style `k`/score threshold exist only as

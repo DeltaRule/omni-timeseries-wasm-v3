@@ -232,6 +232,16 @@ export interface TimeSeriesWasm {
     window: string,
     normalised: boolean,
   ): Float64Array;
+  lomb_scargle_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    frequencies: Values,
+    frequencyStart: number,
+    frequencyEnd: number,
+    frequencyStep: number,
+    normalised: boolean,
+    includePeak: boolean,
+  ): Float64Array;
   differenced_series(
     timestampsMs: Timestamps,
     values: Values,

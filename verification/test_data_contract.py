@@ -410,6 +410,10 @@ def test_rust_tests_cover_the_named_edge_cases():
         "welch_and_spectrogram_match_scipy_segment_values",
         "spectral_exports_reject_bad_fs_windows_scalings_and_segments",
         "dominant_windowed_fft_reports_phase_and_normalised_power",
+        "lomb_scargle_matches_scipy_reference_values",
+        "lomb_scargle_range_mode_matches_an_explicit_grid",
+        "lomb_scargle_rejects_bad_series_and_frequency_grids",
+        "lomb_scargle_work_budget_and_output_cap",
         "forecast_options_parsers_are_explicit",
         "boxcox_roundtrip_and_lambda_estimate_match_scipy_mle",
         "damped_recursions_match_streaming_objectives_and_damp_the_trend",
@@ -527,6 +531,7 @@ def test_readme_and_node_example_are_wired_to_the_contract():
         "welch_psd_series",
         "spectrogram_series",
         "dominant_windowed_fft_series",
+        "lomb_scargle_series",
         "arch_lm_test_series",
         "garch_volatility_series",
         "duplicate timestamp",
@@ -602,7 +607,9 @@ def test_contract_defines_expanded_feature_rules():
         "welch_psd_series",
         "spectrogram_series",
         "dominant_windowed_fft_series",
+        "lomb_scargle_series",
         "MAX_SPECTRAL_VISITS",
+        "MAX_LOMB_SCARGLE_VISITS",
     ]:
         assert phrase in text, f"contract missing expanded-feature phrase: {phrase!r}"
 

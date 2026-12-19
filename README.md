@@ -161,7 +161,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-80-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-81-function showcase, and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -234,6 +234,7 @@ the `rlib`.
 | `dominant_windowed_fft_series` | `fn(&[i64], &[f64], &str, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, window: string, normalised: boolean): Float64Array` — `[period, power, bin, frequency, phase, normalised_power]` (§10.11) |
 | `welch_psd_series` | `fn(&[i64], &[f64], f64, &str, u32, u32, &str, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, fs: number, window: string, nperseg: number, noverlap: number, scaling: string, normalised: boolean): Float64Array` — `[frequencies, psd]` (§10.11) |
 | `spectrogram_series` | `fn(&[i64], &[f64], f64, &str, u32, u32, &str, bool) -> Result<Vec<f64>, JsValue>` | `(…, fs, window, nperseg, noverlap, scaling, normalised): Float64Array` — `[frequencies, segment_centres, sxx (freq-major)]` (§10.11) |
+| `lomb_scargle_series` | `fn(&[i64], &[f64], &[f64], f64, f64, f64, bool, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, frequencies, frequency_start, frequency_end, frequency_step, normalised, include_peak): Float64Array` — `[frequencies, powers]` (+ peak), SciPy `signal.lombscargle` on the irregular axis (§10.11) |
 | `scale_matrix_series` | `fn(&[f64], &[f64], u32, &str) -> Result<Vec<f64>, JsValue>` | `(fit_features, features, n_features: number, method: string): Float64Array` — fit-on-train standard/minmax scaling (§10.11) |
 | `one_hot_encode_series` | `fn(&[f64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(fit_values, values, n_features: number): Float64Array` — dense one-hot vs fit categories (§10.11) |
 | `feature_selection_series` | `fn(&[f64], &[f64], u32, &str, Option<u32>, Option<f64>, Option<String>, Option<String>) -> Result<Vec<f64>, JsValue>` | `(features, target, n_features: number, method: string, k?: number, threshold?: number, threshold_mode?: string, mutual_info_mode?: string): Float64Array` — `[scores, ranking]`, plus a `0/1` support mask when `k`/`threshold` is supplied, over the row-major matrix |
@@ -411,10 +412,12 @@ Contract of the placeholder exports (the data-contract exports implement
   of the seven documented rolling columns over the trailing-time
   and §10.7 count windows); and the spectral exports
   `welch_psd_series` / `spectrogram_series` /
-  `dominant_windowed_fft_series` (SciPy-reference Welch PSD and
-  spectrogram with six periodic windows and the pinned
-  density-vs-spectrum PSD scaling of contract §10.11, a normalised
-  power option, and dominant-bin phase).
+  `dominant_windowed_fft_series` / `lomb_scargle_series`
+  (SciPy-reference Welch PSD and spectrogram with six periodic
+  windows and the pinned density-vs-spectrum PSD scaling of
+  contract §10.11, a normalised power option, dominant-bin phase,
+  and the uneven-sampling Lomb-Scargle periodogram over an explicit
+  angular-frequency grid or half-open range, with an optional peak).
   The super-linear feature exports are bounded (see "Input-size
   limits and complexity" below): the FFT is a Bluestein `O(n log n)`
   transform above 1,024 samples (`n <= 1,000,000`), rolling
@@ -569,8 +572,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **707,141 bytes** (SHA-256
-`d6c80c107b0951e6bdc447c84a691fd260ffb0d5ba340bbaf7a0595f41e0ef1f`; the
+`time_series_wasm_v3_bg.wasm` is **714,475 bytes** (SHA-256
+`5007894e90e586401733225a035353678be1e6753d413aef7cc7bda439263775`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -661,6 +664,7 @@ the export — split or downsample the series upstream and retry.
 | --- | --- | --- |
 | `dominant_fft_series` / `dominant_windowed_fft_series` | `O(n log n)` Bluestein FFT above 1,024 samples (direct DFT at/below) | `n <= 1,000,000` (`MAX_FFT_POINTS`) |
 | `welch_psd_series` / `spectrogram_series` | direct segment DFTs `O(segments · nperseg · bins)` | visits `<= 40,000,000` (`MAX_SPECTRAL_VISITS`); spectrogram total entries (frequencies + centres + `sxx`) `<= 1,000,000` (`MAX_FEATURE_ENTRIES`) |
+| `lomb_scargle_series` | `O(observations · frequencies)` direct tau-rotated least squares (no FFT for uneven sampling) | point-frequency visits `<= 40,000,000` (`MAX_LOMB_SCARGLE_VISITS`); flat output `<= 1,000,000` entries (`MAX_FEATURE_ENTRIES`) |
 | `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` / `rolling_*_window_series` | `O(sum of window sizes)` | total (emitted, for count windows) window samples `<= 16,000,000` (`MAX_ROLLING_WINDOW_SAMPLES`, shared) |
 | `ewma_std_series` | `O(n)` West incremental recurrence | `n * (n + 1) <= 16,000,000` (`MAX_EWMA_STD_VISITS`, retained admission ceiling) |
 | `autocorrelation_series` / `partial_autocorrelation_series` | `O(n * lag)` direct autocovariances, `O(n log n)` FFT above the visit budget; PACF adds Levinson-Durbin `O(lag^2)` (`"ywadjusted"`/`"ld"`) or per-lag QR regressions (`"ols"`, §10.8) | direct pair visits `<= 40,000,000` (`MAX_AUTOCORRELATION_PAIR_VISITS`, FFT path for `n <= 1,000,000`); Levinson visits `<= 40,000,000` (`MAX_PACF_LEVINSON_VISITS`); OLS total QR work `<= 40,000,000` (`MAX_QR_WORK`) |
@@ -828,7 +832,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **707,141 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **714,475 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -998,7 +1002,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 80 exports — over 20,000 calls asserting `Ok` with
+all 81 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
