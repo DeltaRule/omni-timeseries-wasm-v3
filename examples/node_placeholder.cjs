@@ -51,6 +51,7 @@ const {
   welch_psd_series,
   spectrogram_series,
   dominant_windowed_fft_series,
+  lomb_scargle_series,
   largest_gap_ms,
   partial_autocorrelation_series,
   placeholder_count_in_window,
@@ -485,6 +486,38 @@ assert.equal(windowedDominant[2], 4);
 assert.ok(Math.abs(windowedDominant[1] - 9) < 1e-9, "windowed dominant power");
 assert.ok(Math.abs(Math.abs(windowedDominant[4]) - Math.PI) < 1e-9, "windowed dominant phase");
 
+// Lomb-Scargle on the ramp at angular frequencies [0.5, 1, 2] rad/s
+// (the epoch-ms axis maps to seconds since the first sample):
+// SciPy's raw powers [46.01341761, 5.68162218, 2.34144248], peak 0.5.
+const lomb = lomb_scargle_series(
+  zigTs,
+  ramp,
+  [0.5, 1.0, 2.0],
+  0,
+  0,
+  0,
+  false,
+  true,
+);
+console.log(`lomb_scargle_series(ramp, [0.5, 1, 2]) = ${lomb}`);
+assert.deepEqual([...lomb.slice(0, 3)], [0.5, 1, 2]);
+assert.ok(Math.abs(lomb[3] - 46.01341761) < 1e-8, "lomb raw power");
+assert.equal(lomb[6], 0.5);
+assert.equal(lomb[7], lomb[3]);
+// The same grid can be requested as a half-open range.
+const lombRange = lomb_scargle_series(
+  zigTs,
+  ramp,
+  [],
+  0.5,
+  2.5,
+  0.5,
+  false,
+  true,
+);
+console.log(`lomb_scargle_series(ramp, range [0.5, 2.5) step 0.5) = ${lombRange}`);
+assert.deepEqual([...lombRange.slice(0, 4)], [0.5, 1, 1.5, 2]);
+
 // Selection over the lag matrix against the current values (the
 // leak-free pairing): lag-2 (column 1) wins, ranking encoded as
 // numbers after the scores in the flat output.
@@ -864,6 +897,10 @@ assertThrowsCode(
 assertThrowsCode(
   () => welch_psd_series(zigTs, zigzag, 1.0, "kaiser", 4, 2, "density", false),
   "UNKNOWN_SPECTRAL_WINDOW",
+);
+assertThrowsCode(
+  () => lomb_scargle_series(zigTs, zigzag, [1.0, 1.0], 0, 0, 0, false, false),
+  "TOO_FEW_DISTINCT_FREQUENCIES",
 );
 assertThrowsCode(() => ewma_series(countTs, countVs, "decay", 0.5, true), "UNKNOWN_EWMA_MODE");
 assertThrowsCode(() => ewma_std_series(countTs, countVs, "alpha", 1.0, true), "INVALID_EWMA_PARAMETER");

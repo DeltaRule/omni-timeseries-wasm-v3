@@ -451,6 +451,15 @@
     },
     {
       "error_cases": 0,
+      "export": "lomb_scargle_series",
+      "float_comparisons": 240,
+      "max_abs_error": 9.89530235528946e-10,
+      "max_rel_error": 1.2150507901077494e-13,
+      "operation": "lomb_scargle",
+      "success_cases": 15
+    },
+    {
+      "error_cases": 0,
       "export": "placeholder_mean",
       "float_comparisons": 4,
       "max_abs_error": 1.1368683772161603e-13,

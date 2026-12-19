@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 80), each executed against the currently loaded cleaned series
+// (all 81), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -2054,6 +2054,57 @@ export const SHOWCASE: ShowcaseEntry[] = [
       return {
         summary: `${bins} bins × ${segments} segments (nperseg ${nperseg}, overlap ${noverlap}, ${scaling}); first segment charted`,
         series: [series(`spectrogram segment 0 (${scaling})`, firstSegment)],
+      };
+    },
+  },
+  {
+    name: "lomb_scargle_series",
+    family: "Features",
+    blurb:
+      "Lomb-Scargle periodogram for unevenly sampled series, from an explicit angular-frequency grid or a range.",
+    params: [
+      selectInput("mode", "Grid source", "grid", ["grid", "range"]),
+      numberInput("count", "Frequency count", 8, { min: 2, max: 64 }),
+      booleanInput("normalised", "Normalised", false),
+      booleanInput("includePeak", "Include peak", true),
+    ],
+    run: (ctx) => {
+      const mode = textParam(ctx, "mode");
+      const count = Math.max(2, Math.round(numberParam(ctx, "count")));
+      const n = ctx.timestamps.length;
+      const spanMs =
+        n > 1 ? Number(ctx.timestamps[n - 1] - ctx.timestamps[0]) : 0;
+      const spanSeconds = spanMs > 0 ? spanMs / 1000 : 1;
+      const step = (2 * Math.PI) / spanSeconds;
+      const frequencies =
+        mode === "grid"
+          ? Array.from({ length: count }, (_, index) => step * (index + 1))
+          : [];
+      const start = mode === "grid" ? 0 : step;
+      const end = mode === "grid" ? 0 : step + 4.5 * step;
+      const frequencyStep = mode === "grid" ? 0 : step;
+      const includePeak = booleanParam(ctx, "includePeak");
+      const flat = [
+        ...ctx.wasm.lomb_scargle_series(
+          ctx.timestamps,
+          ctx.values,
+          frequencies,
+          start,
+          end,
+          frequencyStep,
+          booleanParam(ctx, "normalised"),
+          includePeak,
+        ),
+      ];
+      const bins = mode === "grid" ? frequencies.length : 5;
+      const powers = flat.slice(bins, 2 * bins);
+      let peak = 0;
+      for (let index = 1; index < powers.length; index += 1) {
+        if ((powers[index] as number) > (powers[peak] as number)) peak = index;
+      }
+      return {
+        summary: `${powers.length} angular frequencies (${mode}${includePeak ? `, peak ${formatNumber(flat[2 * bins] as number)}` : ""}); max power ${formatNumber(powers[peak] as number)}`,
+        series: [series("Lomb-Scargle power", powers)],
       };
     },
   },

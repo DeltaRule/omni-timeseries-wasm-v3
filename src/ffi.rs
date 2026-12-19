@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 80 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 81 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -19,9 +19,9 @@ use crate::ets::compute_ets_forecast;
 use crate::features::{
     compute_differenced, compute_dominant_fft, compute_dominant_windowed_fft,
     compute_feature_selection_options, compute_lag_features, compute_lag_lead_features,
-    compute_multi_feature_selection, compute_one_hot_encode, compute_rolling_features,
-    compute_rolling_features_selected, compute_scale_matrix, compute_spectrogram,
-    compute_welch_psd,
+    compute_lomb_scargle, compute_multi_feature_selection, compute_one_hot_encode,
+    compute_rolling_features, compute_rolling_features_selected, compute_scale_matrix,
+    compute_spectrogram, compute_welch_psd,
 };
 use crate::forecast::{
     compute_ar_forecast, compute_ar_forecast_options, compute_forecast_backtest,
@@ -1483,6 +1483,67 @@ pub fn dominant_windowed_fft_series(
     normalised: bool,
 ) -> Result<Vec<f64>, JsValue> {
     compute_dominant_windowed_fft(timestamps_ms, values, window, normalised).map_err(to_js_value)
+}
+
+/// Lomb-Scargle periodogram for unevenly sampled series (§10.11;
+/// `SciPy` `signal.lombscargle` at its default `precenter=False`,
+/// `floating_mean=False` and uniform weights).
+///
+/// JS inputs: series as above (at least two samples, strictly
+/// increasing timestamps), the frequency grid either as
+/// `frequencies: Float64Array | number[]` (non-empty: every entry
+/// finite and positive, at least two distinct values; the range
+/// arguments are then ignored, so pass `0` for all three) or as a
+/// range `frequency_start: number` / `frequency_end: number` /
+/// `frequency_step: number` with empty `frequencies` (finite
+/// `start > 0`, `end > start`, `step > 0`; the grid is
+/// `start + k*step < end`, and must hold at least two distinct values
+/// after f64 rounding), `normalised: boolean` (`SciPy`'s
+/// `normalize`: raw power scaled by `n/4`, or `2/Σy²` times the
+/// unnormalised power (`YY = Σy²/n`); `include_peak: boolean` (append the
+/// first maximum in caller order). The epoch-ms axis maps to
+/// `SciPy`'s `x` as seconds since the first sample
+/// (`(t_i - t_0)/1000`), so frequencies are angular frequencies in
+/// radians per second. Values are used as given (no mean is
+/// subtracted; centre the series yourself when it has an offset).
+/// Returns `[frequencies (m), powers (m)]`, plus
+/// `[peak_frequency, peak_power]` when `include_peak` is true.
+/// Point-frequency work over 40,000,000 visits is `TooMuchWork`,
+/// checked before evaluating any frequency.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// an invalid series (fewer than two samples, all-equal timestamps,
+/// non-finite values), an invalid or too-short frequency grid, a
+/// zero-power series under `normalised`, a non-finite result, or
+/// over-budget work. It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "wasm-bindgen boundary signature: the documented Lomb-Scargle inputs (grid or range, normalisation, peak); grouping them would change the generated JS call shape"
+)]
+#[wasm_bindgen]
+pub fn lomb_scargle_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    frequencies: &[f64],
+    frequency_start: f64,
+    frequency_end: f64,
+    frequency_step: f64,
+    normalised: bool,
+    include_peak: bool,
+) -> Result<Vec<f64>, JsValue> {
+    compute_lomb_scargle(
+        timestamps_ms,
+        values,
+        frequencies,
+        frequency_start,
+        frequency_end,
+        frequency_step,
+        normalised,
+        include_peak,
+    )
+    .map_err(to_js_value)
 }
 
 /// Welch power spectral density (§10.11; `SciPy` `signal.welch`).

@@ -85,6 +85,7 @@ from arch.unitroot.unitroot import mackinnonp as arch_mackinnonp
 from scipy import stats as scipy_stats
 from scipy.fft import rfft as scipy_rfft
 from scipy.signal import get_window as scipy_get_window
+from scipy.signal import lombscargle as scipy_lombscargle
 from scipy.signal import spectrogram as scipy_spectrogram
 from scipy.signal import welch as scipy_welch
 from sklearn.feature_selection import f_regression, mutual_info_regression
@@ -1697,6 +1698,61 @@ def reference_dominant_windowed_fft(
         "phase": float(np.angle(spectrum[bin_index])),
         "normalised_power": normalised_power,
     }
+
+
+def lomb_scargle_axis(timestamps_ms: np.ndarray) -> np.ndarray:
+    """Map the epoch-ms axis to SciPy's x units: seconds since sample 0."""
+    return (np.asarray(timestamps_ms, dtype=np.int64) - int(timestamps_ms[0])).astype(
+        np.float64
+    ) / 1000.0
+
+
+def lomb_scargle_range(start: float, end: float, step: float) -> list[float]:
+    """Half-open ``[start, end)`` angular-frequency grid ``start + k*step``."""
+    require(
+        np.isfinite(start) and np.isfinite(end) and np.isfinite(step),
+        "non-finite Lomb-Scargle range",
+    )
+    require(start > 0 and end > start and step > 0, "invalid Lomb-Scargle range")
+    count = int(np.ceil((end - start) / step))
+    return [float(start + k * step) for k in range(count)]
+
+
+def reference_lomb_scargle(
+    timestamps_ms: np.ndarray,
+    values: np.ndarray,
+    frequencies: list[float],
+    normalised: bool,
+) -> dict:
+    """SciPy ``signal.lombscargle`` reference (§10.11).
+
+    The epoch-ms axis maps to seconds since the first sample; the
+    SciPy defaults are pinned (``precenter=False``,
+    ``floating_mean=False``, uniform weights). The peak is the first
+    maximum in caller order, like the Rust strict-``>`` scan.
+    """
+    require(len(values) >= 2, "Lomb-Scargle needs at least two observations")
+    powers = scipy_lombscargle(
+        lomb_scargle_axis(timestamps_ms),
+        np.asarray(values, dtype=np.float64),
+        np.asarray(frequencies, dtype=np.float64),
+        normalize=normalised,
+    )
+    powers = [float(value) for value in powers]
+    peak_index = int(np.argmax(powers))
+    return {
+        "frequencies": [float(value) for value in frequencies],
+        "powers": powers,
+        "peak_frequency": float(frequencies[peak_index]),
+        "peak_power": powers[peak_index],
+    }
+
+
+def lomb_frequency_grid(timestamps_ms: np.ndarray, count: int = 8) -> list[float]:
+    """Angular frequencies spanning one to ``count`` cycles over the axis."""
+    span_seconds = float(timestamps_ms[-1] - timestamps_ms[0]) / 1000.0
+    require(span_seconds > 0, "Lomb-Scargle needs a positive time span")
+    return [float(2.0 * np.pi * (index + 1) / span_seconds) for index in range(count)]
 
 
 def forecast_metric_dict(actual: np.ndarray, fitted: np.ndarray) -> dict:
@@ -5152,6 +5208,67 @@ def analytic_cases(
     return cases
 
 
+def lomb_scargle_cases(
+    timestamps_ms: np.ndarray,
+    values: np.ndarray,
+    *,
+    prefix: str = "lomb_scargle",
+    sample_indices: list[int] | None = None,
+) -> list[dict]:
+    """Lomb-Scargle parity cases: raw, normalised, and a range grid.
+
+    ``sample_indices`` records a gapped subset of the fixture axis so the
+    Rust runner can rebuild exactly the series the expected values were
+    computed on (the AirPassengers gap case).
+    """
+    frequencies = lomb_frequency_grid(timestamps_ms)
+    step = frequencies[1] - frequencies[0]
+    range_start = frequencies[0]
+    # A non-integral step multiple keeps `ceil((end-start)/step)` away from a
+    # boundary where a one-ulp JSON decimal difference could flip the count.
+    range_end = frequencies[0] + 4.5 * step
+    range_frequencies = lomb_scargle_range(range_start, range_end, step)
+    subset = {} if sample_indices is None else {"sample_indices": sample_indices}
+    return [
+        {
+            "id": f"{prefix}_power",
+            "operation": "lomb_scargle",
+            "frequencies": frequencies,
+            "normalised": False,
+            "include_peak": True,
+            **subset,
+            "expected": reference_lomb_scargle(
+                timestamps_ms, values, frequencies, False
+            ),
+        },
+        {
+            "id": f"{prefix}_normalised",
+            "operation": "lomb_scargle",
+            "frequencies": frequencies,
+            "normalised": True,
+            "include_peak": True,
+            **subset,
+            "expected": reference_lomb_scargle(
+                timestamps_ms, values, frequencies, True
+            ),
+        },
+        {
+            "id": f"{prefix}_range",
+            "operation": "lomb_scargle",
+            "frequencies": [],
+            "frequency_start": float(range_start),
+            "frequency_end": float(range_end),
+            "frequency_step": float(step),
+            "normalised": False,
+            "include_peak": True,
+            **subset,
+            "expected": reference_lomb_scargle(
+                timestamps_ms, values, range_frequencies, False
+            ),
+        },
+    ]
+
+
 def feature_cases(
     timestamps_ms: np.ndarray,
     values: np.ndarray,
@@ -5310,6 +5427,7 @@ def feature_cases(
                 "expected": reference_selection(values, feature_lag, method),
             }
         )
+    cases.extend(lomb_scargle_cases(timestamps_ms, values))
     return cases
 
 
@@ -5994,7 +6112,13 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
         )
         + forecast_error_cases(train_n=120, period=12)
         + granger_cases(values, loaded["mauna_loa_co2"][1])
-        + garch_cases(values),
+        + garch_cases(values)
+        + lomb_scargle_cases(
+            ts[[index for index in range(len(values)) if index % 5 != 2]],
+            values[[index for index in range(len(values)) if index % 5 != 2]],
+            prefix="lomb_scargle_gapped",
+            sample_indices=[index for index in range(len(values)) if index % 5 != 2],
+        ),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

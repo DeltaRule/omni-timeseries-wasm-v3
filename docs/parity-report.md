@@ -109,6 +109,7 @@ masking any material drift; case/comparison counts are exact.
 | `lag_features` | `lag_features_series` | 4 | 4 | 10410 | 0 | 0 |
 | `lag_lead_features` | `lag_lead_features_series` | 4 | 4 | 2772 | 0 | 0 |
 | `largest_gap_ms` | `largest_gap_ms` | 4 | 0 | 0 | 0 | n/a |
+| `lomb_scargle` | `lomb_scargle_series` | 15 | 0 | 240 | 9.895302e-10 | 1.215051e-13 |
 | `mean` | `placeholder_mean` | 4 | 0 | 4 | 1.136868e-13 | 7.140831e-16 |
 | `merge_series` | `merge_series` | 12 | 4 | 1500 | 2.273737e-13 | 1.711687e-16 |
 | `multi_feature_selection` | `multi_series_feature_selection_series` | 5 | 0 | 10 | 1.429967e-13 | 1.018285e-12 |

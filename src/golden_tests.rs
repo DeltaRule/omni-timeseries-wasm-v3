@@ -658,6 +658,33 @@ fn case_series(fixture: &Fixture, case: &Value, context: &str) -> (Vec<i64>, Vec
     (timestamps, values)
 }
 
+/// Case series for the Lomb-Scargle cases: a recorded `sample_indices`
+/// gapped subset of the fixture (the AirPassengers gap case), otherwise
+/// the ordinary [`case_series`] (fixture series or its `values`
+/// override on the prefix timestamps).
+fn lomb_case_series(fixture: &Fixture, case: &Value, context: &str) -> (Vec<i64>, Vec<f64>) {
+    match case.get("sample_indices") {
+        None => case_series(fixture, case, context),
+        Some(_) => {
+            let indices = required_i64_array(case, "sample_indices", context);
+            let mut timestamps = Vec::with_capacity(indices.len());
+            let mut values = Vec::with_capacity(indices.len());
+            for index_value in indices {
+                let index = usize::try_from(index_value).unwrap_or_else(|_| {
+                    panic!("{context}: sample index {index_value} not in range")
+                });
+                timestamps.push(*fixture.timestamps_ms.get(index).unwrap_or_else(|| {
+                    panic!("{context}: sample index {index_value} out of range")
+                }));
+                values.push(*fixture.values.get(index).unwrap_or_else(|| {
+                    panic!("{context}: sample index {index_value} out of range")
+                }));
+            }
+            (timestamps, values)
+        }
+    }
+}
+
 /// Fixture values with the case's recorded `missing_indices` set to
 /// NaN (the opt-in missing marker; the indices and seed are
 /// recorded in the case itself, never a stored NaN literal).
@@ -2506,6 +2533,65 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 );
             }
         }
+        Some("lomb_scargle") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected Lomb-Scargle result"));
+            let (case_timestamps, case_values) = lomb_case_series(fixture, case, &context);
+            let normalised = optional_bool(case, "normalised", false, &context);
+            let include_peak = optional_bool(case, "include_peak", false, &context);
+            let actual = compute_lomb_scargle(
+                &case_timestamps,
+                &case_values,
+                &optional_f64_array(case, "frequencies", &context),
+                optional_f64(case, "frequency_start", 0.0, &context),
+                optional_f64(case, "frequency_end", 0.0, &context),
+                optional_f64(case, "frequency_step", 0.0, &context),
+                normalised,
+                include_peak,
+            )
+            .unwrap_or_else(|error| panic!("{context}: Lomb-Scargle failed: {error}"));
+            let expected_frequencies = required_f64_array(expected, "frequencies", &context);
+            let expected_powers = required_f64_array(expected, "powers", &context);
+            assert_eq!(
+                expected_frequencies.len(),
+                expected_powers.len(),
+                "{context}: expected frequency/power length mismatch"
+            );
+            let bins = expected_frequencies.len();
+            let peak_entries = if include_peak { 2 } else { 0 };
+            assert_eq!(
+                actual.len(),
+                2 * bins + peak_entries,
+                "{context}: Lomb-Scargle output length"
+            );
+            assert_close_slice(
+                &actual[..bins],
+                &expected_frequencies,
+                tolerance,
+                &format!("{context} frequencies"),
+            );
+            assert_close_slice(
+                &actual[bins..2 * bins],
+                &expected_powers,
+                tolerance,
+                &format!("{context} powers"),
+            );
+            if include_peak {
+                assert_close(
+                    actual[2 * bins],
+                    required_f64_from(expected, "peak_frequency", &context),
+                    tolerance,
+                    &format!("{context} peak frequency"),
+                );
+                assert_close(
+                    actual[2 * bins + 1],
+                    required_f64_from(expected, "peak_power", &context),
+                    tolerance,
+                    &format!("{context} peak power"),
+                );
+            }
+        }
         Some("multi_feature_selection") => {
             let expected = case
                 .get("expected")
@@ -3488,6 +3574,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "welch_psd" => "welch_psd_series",
         "spectrogram" => "spectrogram_series",
         "dominant_windowed_fft" => "dominant_windowed_fft_series",
+        "lomb_scargle" => "lomb_scargle_series",
         _ => "unknown",
     }
 }

@@ -48,6 +48,7 @@ from scipy import stats as scipy_stats
 from scipy.fft import rfft as scipy_rfft
 from scipy.interpolate import CubicSpline, interp1d
 from scipy.signal import get_window as scipy_get_window
+from scipy.signal import lombscargle as scipy_lombscargle
 from scipy.signal import spectrogram as scipy_spectrogram
 from scipy.signal import welch as scipy_welch
 from sklearn.feature_selection import (
@@ -124,6 +125,7 @@ REQUIRED_OPERATIONS = {
     "welch_psd",
     "spectrogram",
     "dominant_windowed_fft",
+    "lomb_scargle",
     "feature_selection",
     "calendar_sine",
     "impute_series",
@@ -2018,6 +2020,33 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             expected["normalised_power"],
             context,
         )
+    elif operation == "lomb_scargle":
+        expected = case["expected"]
+        case_timestamps = timestamps
+        case_values = values
+        if "sample_indices" in case:
+            indices = np.asarray(case["sample_indices"], dtype=int)
+            case_timestamps = timestamps[indices]
+            case_values = values[indices]
+        x = (case_timestamps - case_timestamps[0]).astype(np.float64) / 1000.0
+        if case["frequencies"]:
+            frequencies = np.asarray(case["frequencies"], dtype=np.float64)
+        else:
+            start = float(case["frequency_start"])
+            end = float(case["frequency_end"])
+            step = float(case["frequency_step"])
+            count = int(np.ceil((end - start) / step))
+            frequencies = np.asarray(
+                [start + index * step for index in range(count)], dtype=np.float64
+            )
+        powers = scipy_lombscargle(
+            x, case_values, frequencies, normalize=case.get("normalised", False)
+        )
+        assert_close_list(frequencies, expected["frequencies"], context)
+        assert_close_list(powers, expected["powers"], context)
+        peak = int(np.argmax(powers))
+        assert_close(float(frequencies[peak]), expected["peak_frequency"], context)
+        assert_close(float(powers[peak]), expected["peak_power"], context)
     elif operation == "feature_selection":
         expected = case["expected"]
         max_lag = case["max_lag"]

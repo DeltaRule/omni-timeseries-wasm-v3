@@ -10231,6 +10231,350 @@ fn dominant_windowed_fft_reports_phase_and_normalised_power() {
 }
 
 #[test]
+fn lomb_scargle_matches_scipy_reference_values() {
+    // x maps to seconds since the first sample: [0, 1, 2.5, 5].
+    let timestamps = [0, 1_000, 2_500, 5_000];
+    let values = [1.0, 3.0, 2.0, 5.0];
+    let frequencies = [0.5, 1.25, 2.0];
+    // scipy.signal.lombscargle(x, y, freqs) at the default
+    // precenter=False / floating_mean=False.
+    let raw = compute_lomb_scargle(
+        &timestamps,
+        &values,
+        &frequencies,
+        0.0,
+        0.0,
+        0.0,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(raw.len(), 8);
+    assert_eq!(&raw[..3], frequencies.as_slice());
+    for (&actual, expected) in
+        raw[3..6]
+            .iter()
+            .zip([13.571046749881049, 6.985709946419844, 5.138650637183121])
+    {
+        assert!(
+            (actual - expected).abs() <= 1e-12 * expected.abs(),
+            "{raw:?}"
+        );
+    }
+    // Peak: first maximum in caller order.
+    assert_eq!(raw[6], 0.5);
+    assert_eq!(raw[7], raw[3]);
+    // scipy.signal.lombscargle(..., normalize=True).
+    let normalised = compute_lomb_scargle(
+        &timestamps,
+        &values,
+        &frequencies,
+        0.0,
+        0.0,
+        0.0,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(normalised.len(), 6);
+    for (&actual, expected) in
+        normalised[3..]
+            .iter()
+            .zip([0.6959511153785153, 0.35824153571383816, 0.2635205454965703])
+    {
+        assert!(
+            (actual - expected).abs() <= 1e-12 * expected.abs(),
+            "{normalised:?}"
+        );
+    }
+}
+
+#[test]
+fn lomb_scargle_range_mode_matches_an_explicit_grid() {
+    let timestamps = [0, 1_000, 2_500, 5_000];
+    let values = [1.0, 3.0, 2.0, 5.0];
+    let explicit = compute_lomb_scargle(
+        &timestamps,
+        &values,
+        &[1.0, 1.5, 2.0, 2.5],
+        0.0,
+        0.0,
+        0.0,
+        false,
+        true,
+    )
+    .unwrap();
+    // Half-open [start, end): 1, 1.5, 2, 2.5.
+    let ranged =
+        compute_lomb_scargle(&timestamps, &values, &[], 1.0, 3.0, 0.5, false, true).unwrap();
+    assert_eq!(explicit, ranged);
+    // The mapping is relative to the first timestamp, so shifting the
+    // whole axis leaves every power bit-identical.
+    let shifted = [
+        1_700_000_000_000_i64,
+        1_700_000_001_000,
+        1_700_000_002_500,
+        1_700_000_005_000,
+    ];
+    assert_eq!(
+        compute_lomb_scargle(
+            &shifted,
+            &values,
+            &[1.0, 1.5, 2.0, 2.5],
+            0.0,
+            0.0,
+            0.0,
+            false,
+            true,
+        )
+        .unwrap(),
+        explicit
+    );
+}
+
+#[test]
+fn lomb_scargle_rejects_bad_series_and_frequency_grids() {
+    let timestamps = [0, 1_000, 2_500, 5_000];
+    let values = [1.0, 3.0, 2.0, 5.0];
+    let grid = [1.0, 2.0];
+    let call = |timestamps: &[i64],
+                values: &[f64],
+                frequencies: &[f64],
+                start: f64,
+                end: f64,
+                step: f64| {
+        compute_lomb_scargle(
+            timestamps,
+            values,
+            frequencies,
+            start,
+            end,
+            step,
+            false,
+            false,
+        )
+    };
+    assert_eq!(
+        call(&timestamps[..1], &values[..1], &grid, 0.0, 0.0, 0.0),
+        Err(SeriesError::InsufficientSamples {
+            required: 2,
+            actual: 1,
+        })
+    );
+    // All-equal timestamps are the duplicate-timestamp case.
+    assert_eq!(
+        call(&[5, 5], &values[..2], &grid, 0.0, 0.0, 0.0),
+        Err(SeriesError::DuplicateTimestamp {
+            index: 1,
+            timestamp_ms: 5,
+        })
+    );
+    assert_eq!(
+        call(
+            &timestamps,
+            &[1.0, f64::NAN, 2.0, 5.0],
+            &grid,
+            0.0,
+            0.0,
+            0.0
+        ),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+    assert_eq!(
+        call(&timestamps, &values, &[], 0.0, 0.0, 0.0),
+        Err(SeriesError::EmptyFrequencyGrid)
+    );
+    assert_eq!(
+        call(&timestamps, &values, &[0.0, 1.0], 0.0, 0.0, 0.0),
+        Err(SeriesError::InvalidFrequency {
+            index: 0,
+            frequency: 0.0,
+        })
+    );
+    assert_eq!(
+        call(&timestamps, &values, &[-1.0, 1.0], 0.0, 0.0, 0.0),
+        Err(SeriesError::InvalidFrequency {
+            index: 0,
+            frequency: -1.0,
+        })
+    );
+    assert!(matches!(
+        call(&timestamps, &values, &[1.0, f64::INFINITY], 0.0, 0.0, 0.0),
+        Err(SeriesError::InvalidFrequency { index: 1, frequency }) if frequency.is_infinite()
+    ));
+    assert_eq!(
+        call(&timestamps, &values, &[1.0, 1.0], 0.0, 0.0, 0.0),
+        Err(SeriesError::TooFewDistinctFrequencies { distinct: 1 })
+    );
+    assert_eq!(
+        call(&timestamps, &values, &[], 0.0, 1.0, 1.0),
+        Err(SeriesError::InvalidFrequencyRange {
+            start: 0.0,
+            end: 1.0,
+            step: 1.0,
+        })
+    );
+    assert_eq!(
+        call(&timestamps, &values, &[], 1.0, 1.0, 1.0),
+        Err(SeriesError::InvalidFrequencyRange {
+            start: 1.0,
+            end: 1.0,
+            step: 1.0,
+        })
+    );
+    assert_eq!(
+        call(&timestamps, &values, &[], 1.0, 2.0, 0.0),
+        Err(SeriesError::InvalidFrequencyRange {
+            start: 1.0,
+            end: 2.0,
+            step: 0.0,
+        })
+    );
+    // A one-point range is not a spectrum.
+    assert_eq!(
+        call(&timestamps, &values, &[], 1.0, 2.0, 1.0),
+        Err(SeriesError::TooFewDistinctFrequencies { distinct: 1 })
+    );
+    // Two range entries that round to the same f64 (start + eps/2 ties
+    // to even, back to start) are a degenerate grid, rejected exactly
+    // like the explicit [1.0, 1.0] grid above.
+    assert_eq!(
+        call(
+            &timestamps,
+            &values,
+            &[],
+            1.0,
+            1.0 + f64::EPSILON,
+            f64::EPSILON / 2.0
+        ),
+        Err(SeriesError::TooFewDistinctFrequencies { distinct: 1 })
+    );
+    assert_eq!(
+        call(&timestamps, &[0.0, 0.0, 0.0, 0.0], &grid, 0.0, 0.0, 0.0),
+        Ok(vec![1.0, 2.0, 0.0, 0.0])
+    );
+    assert_eq!(
+        compute_lomb_scargle(&timestamps, &[0.0; 4], &grid, 0.0, 0.0, 0.0, true, false),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_lomb_scargle(
+            &timestamps,
+            &[1e308, 1e308, 1e308, 1e308],
+            &grid,
+            0.0,
+            0.0,
+            0.0,
+            true,
+            false
+        ),
+        Err(SeriesError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn lomb_scargle_work_budget_and_output_cap() {
+    let timestamps: Vec<i64> = (0..1_000).map(|index| index * 1_000).collect();
+    let values: Vec<f64> = (0..1_000).map(|index| (index as f64).sin()).collect();
+    let frequencies: Vec<f64> = (0..40_001).map(|index| 0.5 + index as f64 * 1e-3).collect();
+    assert_eq!(
+        compute_lomb_scargle(
+            &timestamps,
+            &values,
+            &frequencies,
+            0.0,
+            0.0,
+            0.0,
+            false,
+            false
+        ),
+        Err(SeriesError::TooMuchWork {
+            operation: "lomb_scargle_series",
+            work: 40_001_000,
+            limit: MAX_LOMB_SCARGLE_VISITS,
+        })
+    );
+    // The range path is budgeted before allocating the grid.
+    assert_eq!(
+        compute_lomb_scargle(&timestamps, &values, &[], 1.0, 100.0, 0.001, false, false),
+        Err(SeriesError::TooMuchWork {
+            operation: "lomb_scargle_series",
+            work: 99_000_000,
+            limit: MAX_LOMB_SCARGLE_VISITS,
+        })
+    );
+    // Both echoed frequencies and powers (plus the peak) count
+    // towards the flat-output cap.
+    assert_eq!(
+        compute_lomb_scargle(
+            &timestamps[..2],
+            &values[..2],
+            &[],
+            1.0,
+            600_001.0,
+            1.0,
+            false,
+            true
+        ),
+        Err(SeriesError::TooManyFeatures {
+            count: 1_200_002,
+            limit: MAX_FEATURE_ENTRIES,
+        })
+    );
+    // A range whose span/step ratio overflows f64 is rejected before
+    // conversion or allocation.
+    assert_eq!(
+        compute_lomb_scargle(
+            &timestamps[..2],
+            &values[..2],
+            &[],
+            1.0,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            false,
+            false
+        ),
+        Err(SeriesError::TooMuchWork {
+            operation: "lomb_scargle_series",
+            work: u128::MAX,
+            limit: MAX_LOMB_SCARGLE_VISITS,
+        })
+    );
+    // Two samples are fitted exactly, so every frequency has raw
+    // power Σy²/2 = 2.5 for y = [1, 2] and normalised power 1.
+    let raw = compute_lomb_scargle(
+        &[0, 1_000],
+        &[1.0, 2.0],
+        &[0.1, 0.2],
+        0.0,
+        0.0,
+        0.0,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(&raw[..2], &[0.1, 0.2]);
+    for &power in &raw[2..] {
+        assert!((power - 2.5).abs() < 1e-12, "{raw:?}");
+    }
+    let normalised = compute_lomb_scargle(
+        &[0, 1_000],
+        &[1.0, 2.0],
+        &[0.1, 0.2],
+        0.0,
+        0.0,
+        0.0,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(&normalised[..2], &[0.1, 0.2]);
+    for &power in &normalised[2..] {
+        assert!((power - 1.0).abs() < 1e-12, "{normalised:?}");
+    }
+}
+
+#[test]
 fn calendar_features_cover_every_documented_token() {
     // 2024-01-15T06:30:45.123Z: every token in one call (the golden
     // cases exercise a subset; this pins the remaining fields/arms).

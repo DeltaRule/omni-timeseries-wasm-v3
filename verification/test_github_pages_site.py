@@ -109,6 +109,7 @@ EXPECTED_EXPORTS = {
     "welch_psd_series",
     "spectrogram_series",
     "dominant_windowed_fft_series",
+    "lomb_scargle_series",
     "var_fit_series",
     "var_select_order_series",
     "var_forecast_series",

@@ -396,6 +396,7 @@ the budget still caps the path that replaces it:
 | --- | --- | --- |
 | `dominant_fft_series` / `dominant_windowed_fft_series` (§10.11) | input samples `n` | 1,000,000 (`MAX_FFT_POINTS`) |
 | `welch_psd_series` / `spectrogram_series` (§10.11) | direct-DFT visits `segments × nperseg × (nperseg/2+1)` | 40,000,000 (`MAX_SPECTRAL_VISITS`); spectrogram *total* output (frequencies + centres + `sxx`) also capped at 1,000,000 entries (`MAX_FEATURE_ENTRIES`) |
+| `lomb_scargle_series` (§10.11) | point-frequency visits `observations × frequencies` | 40,000,000 (`MAX_LOMB_SCARGLE_VISITS`); flat output also capped at 1,000,000 entries (`MAX_FEATURE_ENTRIES`) |
 | `rolling_mean_series` / `rolling_std_series` / `rolling_features_series` | `sum_i window_size_i` over all anchors | 16,000,000 (`MAX_ROLLING_WINDOW_SAMPLES`) |
 | `rolling_mean_window_series` / `rolling_std_window_series` / `rolling_features_window_series` (§10.7) | `sum` of emitted clipped window sizes | 16,000,000 (`MAX_ROLLING_WINDOW_SAMPLES`, shared) |
 | `ewma_std_series` (§10.7) | `n * (n + 1)` counted work units (retained admission ceiling; evaluation is one West pass) | 16,000,000 (`MAX_EWMA_STD_VISITS`) |
@@ -538,6 +539,7 @@ bench service (owner non-goal) and the audit is never a hook.
 | `welch_psd_series` | `(timestamps_ms, values, fs, window, nperseg, noverlap, scaling, normalised) => Float64Array` | flat `[frequencies (bins), psd (bins)]`, SciPy `signal.welch` segment averaging (§10.11) |
 | `spectrogram_series` | `(timestamps_ms, values, fs, window, nperseg, noverlap, scaling, normalised) => Float64Array` | flat `[frequencies (bins), segment_centres (segments), sxx (bins×segments freq-major)]` (§10.11) |
 | `dominant_windowed_fft_series` | `(timestamps_ms, values, window, normalised) => Float64Array` | `[period, power, bin, frequency, phase, normalised_power]` of the windowed periodogram (§10.11) |
+| `lomb_scargle_series` | `(timestamps_ms, values, frequencies, frequency_start, frequency_end, frequency_step, normalised, include_peak) => Float64Array` | `[frequencies (m), powers (m)]` (+ `[peak_frequency, peak_power]`), SciPy `signal.lombscargle` on the irregular axis (§10.11) |
 
 ### 10.1 Analytics exports: observation-order semantics
 
@@ -2238,7 +2240,7 @@ exports), column list, entry cap, shared
 `MAX_ROLLING_WINDOW_SAMPLES` budget.
 
 **(d) Spectral methods** (`welch_psd_series`, `spectrogram_series`,
-`dominant_windowed_fft_series`).
+`dominant_windowed_fft_series`, `lomb_scargle_series`).
 
 *Pinned PSD convention (decided before implementation; this
 bullet is normative).* Segments are extracted in observation order
@@ -2307,6 +2309,41 @@ P_j` over the searched bins (returned either way;
 `n/k` observations and frequency `k/n` cycles/observation. A
 constant series errors `ZeroVariance` as in `dominant_fft_series`.
 
+Lomb-Scargle (`lomb_scargle_series(ts, values, frequencies,
+frequency_start, frequency_end, frequency_step, normalised,
+include_peak)`) is the uneven-sampling spectrum: for every angular
+frequency it evaluates SciPy `signal.lombscargle`'s tau-rotated
+least-squares power directly on the irregular timestamps. The crate's
+epoch-ms axis maps explicitly to SciPy's `x` as **seconds since the
+first sample**, `x_i = (t_i - t_0)/1000`, so the frequency arguments
+are angular frequencies in radians per second (SciPy's `freqs`), not
+cycles per second. Values enter as given: no mean is subtracted
+(`precenter=False`) and no per-frequency floating mean is fitted
+(`floating_mean=False`), the pinned SciPy defaults; a series with an
+offset should be mean-centred by the caller first. `normalised =
+false` is SciPy `normalize=False` (raw power scaled by `n/4`);
+`normalised = true` is SciPy `normalize=True`, which computes
+`pgram = 2·(a·YC + b·YS)` and multiplies it by `0.5/YY` with
+`YY = Σy²/n` (uniform weights), i.e. `2/Σy²` times the unnormalised
+power; an all-zero series is `ZeroVariance` instead of SciPy's
+non-finite result.
+
+The frequency grid is either explicit or a range. An explicit
+non-empty `frequencies` grid must be finite and strictly positive in
+every entry, with at least two distinct values; the range arguments
+are then ignored (pass zeroes). An empty `frequencies` selects the
+half-open range `start + k·step < end`, requiring finite `start > 0`,
+`end > start` and `step > 0`; an all-zero range is
+`EmptyFrequencyGrid`. Both modes must yield at least two distinct
+frequencies *after* f64 rounding (a range step below half an ulp of
+`start` can collapse every generated entry to `start`); fewer is
+`TooFewDistinctFrequencies`. The output is
+`[frequencies (m), powers (m)]`, plus `[peak_frequency, peak_power]`
+when `include_peak` is true; the peak is the first maximum in caller
+order, so ties are deterministic. Point-frequency work `n·m` is
+budgeted at `MAX_LOMB_SCARGLE_VISITS` (§9) before any frequency is
+evaluated, and the flat output is capped at `MAX_FEATURE_ENTRIES`.
+
 **Verification.** Golden cases on AirPassengers, Mauna Loa CO2,
 sunspots, and `synthetic_seeded` (plus the DST fixture for
 zone-local calendar features): lag/lead matrices vs explicit
@@ -2320,7 +2357,11 @@ columns selected (pytest); Welch/spectrogram vs SciPy
 `signal.welch`/`signal.spectrogram` at the pinned options
 (density and spectrum, normalised variants); windowed dominant
 bins/phase/normalised power vs an explicit `scipy.fft.rfft`
-recomputation. All at the global 1e-8 native / 1e-6 WASM
+recomputation; Lomb-Scargle powers (raw and normalised, explicit grid
+and range) vs `scipy.signal.lombscargle` on the irregular
+`synthetic_seeded` axis and a gapped AirPassengers subset, with the
+epoch-ms axis mapped to seconds since the first sample exactly as the
+export documents. All at the global 1e-8 native / 1e-6 WASM
 tolerances. Unit/WASM tests pin the lead-leakage labelling, zone
 /DST calendar values, fit-on-train scaling (including held-out
 extrapolation and constant columns), unseen-category errors

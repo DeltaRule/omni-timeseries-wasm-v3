@@ -1509,6 +1509,136 @@ fn spectral_expanded_exports_end_to_end_in_wasm() {
 }
 
 #[wasm_bindgen_test]
+fn lomb_scargle_export_end_to_end_in_wasm() {
+    let timestamps = [0_i64, 1_000, 2_500, 5_000];
+    let values = [1.0, 3.0, 2.0, 5.0];
+    let flat = lomb_scargle_series(
+        &timestamps,
+        &values,
+        &[0.5, 1.25, 2.0],
+        0.0,
+        0.0,
+        0.0,
+        false,
+        true,
+    )
+    .unwrap_or_else(|err| panic!("lomb-scargle failed: {err:?}"));
+    assert_eq!(flat.len(), 8);
+    assert_eq!(&flat[..3], &[0.5, 1.25, 2.0]);
+    assert_eq!(flat[6], 0.5);
+    assert_eq!(flat[7], flat[3]);
+    let ranged = lomb_scargle_series(&timestamps, &values, &[], 1.0, 3.0, 0.5, false, true)
+        .unwrap_or_else(|err| panic!("lomb-scargle range failed: {err:?}"));
+    let explicit = lomb_scargle_series(
+        &timestamps,
+        &values,
+        &[1.0, 1.5, 2.0, 2.5],
+        0.0,
+        0.0,
+        0.0,
+        false,
+        true,
+    )
+    .unwrap_or_else(|err| panic!("lomb-scargle grid failed: {err:?}"));
+    assert_eq!(ranged, explicit);
+    for (frequencies, start, end, step, expected) in [
+        (&[][..], 0.0, 0.0, 0.0, "[EMPTY_FREQUENCY_GRID]"),
+        (
+            &[1.0, 1.0][..],
+            0.0,
+            0.0,
+            0.0,
+            "[TOO_FEW_DISTINCT_FREQUENCIES]",
+        ),
+        (
+            &[][..],
+            1.0,
+            1.0 + f64::EPSILON,
+            f64::EPSILON / 2.0,
+            "[TOO_FEW_DISTINCT_FREQUENCIES]",
+        ),
+        (&[0.0, 1.0][..], 0.0, 0.0, 0.0, "[INVALID_FREQUENCY]"),
+        (&[][..], -1.0, 1.0, 1.0, "[INVALID_FREQUENCY_RANGE]"),
+    ] {
+        let error = lomb_scargle_series(
+            &timestamps,
+            &values,
+            frequencies,
+            start,
+            end,
+            step,
+            false,
+            false,
+        )
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+        assert!(error.starts_with(expected), "{error}");
+    }
+    let short = lomb_scargle_series(
+        &timestamps[..1],
+        &values[..1],
+        &[1.0, 2.0],
+        0.0,
+        0.0,
+        0.0,
+        false,
+        false,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(short.starts_with("[INSUFFICIENT_SAMPLES]"), "{short}");
+    let duplicate = lomb_scargle_series(
+        &[5, 5],
+        &[1.0, 2.0],
+        &[1.0, 2.0],
+        0.0,
+        0.0,
+        0.0,
+        false,
+        false,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        duplicate.starts_with("[DUPLICATE_TIMESTAMP]"),
+        "{duplicate}"
+    );
+    let non_finite = lomb_scargle_series(
+        &timestamps,
+        &[1.0, f64::NAN, 2.0, 5.0],
+        &[1.0, 2.0],
+        0.0,
+        0.0,
+        0.0,
+        false,
+        false,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(non_finite.starts_with("[NON_FINITE_VALUE]"), "{non_finite}");
+    let long_timestamps: Vec<i64> = (0..1_000).map(|index| index * 1_000).collect();
+    let long_values: Vec<f64> = (0..1_000).map(|index| (index as f64).sin()).collect();
+    let budget = lomb_scargle_series(
+        &long_timestamps,
+        &long_values,
+        &[],
+        1.0,
+        100.0,
+        0.001,
+        false,
+        false,
+    )
+    .unwrap_err()
+    .as_string()
+    .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(budget.starts_with("[TOO_MUCH_WORK]"), "{budget}");
+}
+
+#[wasm_bindgen_test]
 fn theta_forecast_export_end_to_end_in_wasm() {
     let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (0..16).map(|t| 10.0 + (t % 4) as f64).collect();

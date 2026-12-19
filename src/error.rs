@@ -334,6 +334,18 @@ pub(crate) enum SeriesError {
     /// Sampling frequency was non-finite or not positive (the Welch /
     /// spectrogram exports take `fs` in cycles per observation unit).
     InvalidSamplingFrequency { fs: f64 },
+    /// A Lomb-Scargle frequency was non-finite or not strictly positive
+    /// (an angular frequency in radians per mapped time unit).
+    InvalidFrequency { index: usize, frequency: f64 },
+    /// The Lomb-Scargle frequency range was empty or outside its domain
+    /// (`start > 0`, `end > start`, `step > 0`, all finite).
+    InvalidFrequencyRange { start: f64, end: f64, step: f64 },
+    /// Neither a frequency grid nor a range was supplied to the
+    /// Lomb-Scargle export.
+    EmptyFrequencyGrid,
+    /// The Lomb-Scargle frequency grid held fewer than two distinct
+    /// frequencies (the periodogram needs at least two to be a spectrum).
+    TooFewDistinctFrequencies { distinct: usize },
     /// Forecast auto-selection criterion `&str` was not recognised
     /// (the §10.12 forecast-options exports).
     UnknownForecastCriterion(String),
@@ -976,6 +988,26 @@ impl fmt::Display for SeriesError {
                  number (samples per time unit; pass 1 for cycles per \
                  observation)"
             ),
+            Self::InvalidFrequency { index, frequency } => write!(
+                f,
+                "invalid frequency at index {index}: {frequency} (expected a \
+                 finite positive angular frequency)"
+            ),
+            Self::InvalidFrequencyRange { start, end, step } => write!(
+                f,
+                "invalid frequency range (start {start}, end {end}, step \
+                 {step}): expected finite start > 0, end > start and step > 0"
+            ),
+            Self::EmptyFrequencyGrid => write!(
+                f,
+                "empty frequency grid: provide at least two frequencies or a \
+                 positive start/end/step range"
+            ),
+            Self::TooFewDistinctFrequencies { distinct } => write!(
+                f,
+                "too few distinct frequencies ({distinct}): at least two are \
+                 required"
+            ),
             Self::UnknownForecastCriterion(criterion) => write!(
                 f,
                 "unknown forecast criterion {criterion:?}: expected \"AIC\", \
@@ -1225,6 +1257,10 @@ impl SeriesError {
             Self::UnknownSpectralScaling(_) => "UNKNOWN_SPECTRAL_SCALING",
             Self::InvalidSpectralSegment { .. } => "INVALID_SPECTRAL_SEGMENT",
             Self::InvalidSamplingFrequency { .. } => "INVALID_SAMPLING_FREQUENCY",
+            Self::InvalidFrequency { .. } => "INVALID_FREQUENCY",
+            Self::InvalidFrequencyRange { .. } => "INVALID_FREQUENCY_RANGE",
+            Self::EmptyFrequencyGrid => "EMPTY_FREQUENCY_GRID",
+            Self::TooFewDistinctFrequencies { .. } => "TOO_FEW_DISTINCT_FREQUENCIES",
             Self::UnknownForecastCriterion(_) => "UNKNOWN_FORECAST_CRITERION",
             Self::UnknownForecastTransform(_) => "UNKNOWN_FORECAST_TRANSFORM",
             Self::UnknownForecastScale(_) => "UNKNOWN_FORECAST_SCALE",
