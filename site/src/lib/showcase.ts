@@ -28,6 +28,7 @@ import {
   hasRegularGridInAnyZone,
   medianGapMs,
   runAdfTest,
+  sesOneStepFitted,
   tryZones,
   type CleanSeries,
   type WasmForecastFlat,
@@ -67,6 +68,8 @@ export interface ShowcaseContext {
   /** Detected seasonal period, or null when none was detected. */
   period: number | null;
   medianGap: bigint;
+  /** Display units of the loaded series, when the dataset declares them. */
+  units?: string;
   /**
    * Inputs for the entry being run, already merged with its declared
    * defaults (see `ShowcaseParam`). Runners read them through
@@ -779,15 +782,164 @@ function forecastSlice(ctx: ShowcaseContext, horizon = 12): {
   };
 }
 
-function forecastSummary(flat: WasmForecastFlat): string {
+function forecastSummary(
+  flat: WasmForecastFlat,
+  constantReason = "the model's multi-step path has no variation on this data",
+): string {
   const mapeText =
     flat.mape !== null ? `${formatNumber(flat.mape)}%` : "unavailable (zero actual in training window)";
   const base =
     `${summarizeArray("forecasts", flat.forecasts)}; training MAE=${formatNumber(flat.mae)}, ` +
     `RMSE=${formatNumber(flat.rmse)}, MAPE=${mapeText}`;
-  return flat.shiftedBy !== null
-    ? `${base}; zero actual in training window: fitted on the series shifted by +${formatNumber(flat.shiftedBy)} and shifted back (exact for additive models)`
-    : base;
+  const shifted =
+    flat.shiftedBy !== null
+      ? `${base}; zero actual in training window: fitted on the series shifted by +${formatNumber(flat.shiftedBy)} and shifted back (exact for additive models)`
+      : base;
+  const flatNote = constantForecastNote(flat.forecasts, constantReason);
+  return flatNote ? `${shifted}; ${flatNote}` : shifted;
+}
+
+/** Human label for the loaded value column (units appended when known). */
+function seriesLabel(ctx: ShowcaseContext): string {
+  const column =
+    ctx.clean.columnNames[ctx.clean.selectedColumnIndex] ?? "value";
+  return ctx.units ? `${column} (${ctx.units})` : column;
+}
+
+/**
+ * Timestamps for observation indices `0..count-1`: the loaded ones while
+ * they exist, then the median-gap grid beyond the end of the series (the
+ * same extrapolation the main chart uses for future steps).
+ */
+function observationTimestamps(ctx: ShowcaseContext, count: number): bigint[] {
+  const out: bigint[] = [];
+  const known = ctx.timestamps.length;
+  const lastKnown = known > 0 ? (ctx.timestamps[known - 1] as bigint) : 0n;
+  const lastGap =
+    known >= 2 ? lastKnown - (ctx.timestamps[known - 2] as bigint) : 0n;
+  const gap = ctx.medianGap > 0n ? ctx.medianGap : lastGap > 0n ? lastGap : 1n;
+  for (let i = 0; i < count; i += 1) {
+    out.push(
+      i < known
+        ? (ctx.timestamps[i] as bigint)
+        : lastKnown + BigInt(i - known + 1) * gap,
+    );
+  }
+  return out;
+}
+
+/** Interval label ("95% ") for a significance level, or "" when unset. */
+export function intervalPercent(alpha: number | undefined): string {
+  if (alpha === undefined || !(alpha > 0 && alpha < 1)) {
+    return "";
+  }
+  return `${formatNumber((1 - alpha) * 100, 0)}% `;
+}
+
+/** Whether every forecast step is the same value (a flat path). */
+export function isConstantForecast(forecasts: readonly number[]): boolean {
+  return (
+    forecasts.length > 1 && forecasts.every((value) => value === forecasts[0])
+  );
+}
+
+/**
+ * Explicit note for a legitimately flat forecast, so a constant line is
+ * never silently presented as if it varied. `reason` names why the model
+ * is flat by construction.
+ */
+export function constantForecastNote(
+  forecasts: readonly number[],
+  reason: string,
+): string | null {
+  return isConstantForecast(forecasts)
+    ? `multi-step forecast is constant (${reason})`
+    : null;
+}
+
+export interface ForecastChartInput {
+  trainValues: ArrayLike<number>;
+  horizon: number;
+  forecasts: readonly number[];
+  lower?: readonly number[] | null;
+  upper?: readonly number[] | null;
+  /** Significance level behind lower/upper (0.05 → "95%"). */
+  intervalAlpha?: number;
+  /** Optional varying fitted path over the training slice. */
+  fitted?: readonly number[] | null;
+  fittedName?: string;
+}
+
+/**
+ * Chart data for a forecast-model output: the observed/training history,
+ * the forecast trajectory continuing from the last training sample, and
+ * the prediction-interval bounds when the export returned them. Series
+ * names carry the loaded column's units and the horizon, and
+ * SeriesLineChart distinguishes every series by dash pattern as well as
+ * colour.
+ */
+export function forecastChartSeries(
+  ctx: ShowcaseContext,
+  modelLabel: string,
+  input: ForecastChartInput,
+): ChartSeries[] {
+  const { horizon, forecasts } = input;
+  if (forecasts.length < horizon) {
+    throw new Error(
+      `${modelLabel} returned ${forecasts.length} forecast step(s) for horizon ${horizon}`,
+    );
+  }
+  const trainCount = input.trainValues.length;
+  const extended = observationTimestamps(ctx, trainCount + horizon);
+  const label = seriesLabel(ctx);
+  const horizonText = `${horizon}-step`;
+  const seriesList: ChartSeries[] = [
+    series(`${label} observed`, Array.from(input.trainValues), extended, 0),
+  ];
+  if (input.fitted && input.fitted.length > 0) {
+    seriesList.push(
+      series(
+        input.fittedName ?? `${modelLabel} one-step fitted`,
+        input.fitted,
+        extended,
+        0,
+        true,
+      ),
+    );
+  }
+  seriesList.push(
+    series(
+      `${modelLabel} ${horizonText} forecast`,
+      forecasts.slice(0, horizon),
+      extended,
+      trainCount,
+      true,
+    ),
+  );
+  const level = intervalPercent(input.intervalAlpha);
+  for (const [boundName, bound] of [
+    ["lower", input.lower],
+    ["upper", input.upper],
+  ] as const) {
+    if (!bound) {
+      continue;
+    }
+    if (bound.length < horizon) {
+      throw new Error(
+        `${modelLabel} returned ${bound.length} ${boundName} bound(s) for horizon ${horizon}`,
+      );
+    }
+    seriesList.push(
+      series(
+        `${level}interval ${boundName} (${horizonText})`,
+        bound.slice(0, horizon),
+        extended,
+        trainCount,
+        true,
+      ),
+    );
+  }
+  return seriesList;
 }
 
 // Inputs shared by many runners. Each default reproduces the value the
@@ -2230,13 +2382,20 @@ export const SHOWCASE: ShowcaseEntry[] = [
         slice.trainValues,
         slice.horizon,
       );
-      return { summary: `${forecastSummary(flat)}; seasonal-naive period${periodNote(ctx)}` };
+      return {
+        summary: `${forecastSummary(flat, "seasonal-naive repeats the last cycle")}; seasonal-naive period${periodNote(ctx)}`,
+        series: forecastChartSeries(ctx, "Seasonal naive", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+        }),
+      };
     },
   },
   {
     name: "simple_exponential_smoothing_forecast_series",
     family: "Forecasts",
-    blurb: "SES forecast on a training fraction (constant final level by definition; the varying one-step fitted path is drawn on the main chart when SES is the selected model).",
+    blurb: "SES forecast on a training fraction (constant final level by definition; the varying one-step fitted path is drawn alongside).",
     params: [HORIZON_PARAM, TRAIN_FRACTION_PARAM],
     run: (ctx) => {
       const slice = forecastSlice(ctx);
@@ -2245,7 +2404,20 @@ export const SHOWCASE: ShowcaseEntry[] = [
         slice.trainValues,
         slice.horizon,
       );
-      return { summary: forecastSummary(flat) };
+      // SES's multi-step forecast is the final level at every step, so the
+      // chart also carries the varying one-step fitted path at the same
+      // optimal alpha: a flat line alone would look like a failure.
+      const fitted = sesOneStepFitted(Array.from(slice.trainValues));
+      return {
+        summary: `${forecastSummary(flat, "SES repeats its final level")}; fitted alpha=${formatNumber(fitted.alpha)}`,
+        series: forecastChartSeries(ctx, "SES", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+          fitted: fitted.values,
+          fittedName: `SES one-step fitted (alpha=${formatNumber(fitted.alpha)})`,
+        }),
+      };
     },
   },
   {
@@ -2260,7 +2432,14 @@ export const SHOWCASE: ShowcaseEntry[] = [
         slice.trainValues,
         slice.horizon,
       );
-      return { summary: forecastSummary(flat) };
+      return {
+        summary: forecastSummary(flat),
+        series: forecastChartSeries(ctx, "Holt", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+        }),
+      };
     },
   },
   {
@@ -2280,7 +2459,14 @@ export const SHOWCASE: ShowcaseEntry[] = [
         slice.trainValues,
         slice.horizon,
       );
-      return { summary: `${forecastSummary(flat)}; Holt-Winters period${periodNote(ctx)}` };
+      return {
+        summary: `${forecastSummary(flat)}; Holt-Winters period${periodNote(ctx)}`,
+        series: forecastChartSeries(ctx, "Holt-Winters", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+        }),
+      };
     },
   },
   {
@@ -2315,6 +2501,11 @@ export const SHOWCASE: ShowcaseEntry[] = [
       );
       return {
         summary: `AR(${fittedOrder}) ${forecastSummary(flat)}`,
+        series: forecastChartSeries(ctx, `AR(${fittedOrder})`, {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+        }),
       };
     },
   },
@@ -2425,12 +2616,23 @@ export const SHOWCASE: ShowcaseEntry[] = [
         steps,
         futureExog,
       );
+      const rows = endog.length / 2;
+      const extended = observationTimestamps(ctx, rows + steps);
+      const label = seriesLabel(ctx);
+      const forecastSeries = (index: number): number[] =>
+        Array.from({ length: steps }, (_, h) => raw[h * 2 + index] as number);
       return {
         summary:
           `${steps}-step VAR forecast (series 0): ` +
           Array.from({ length: steps }, (_, h) =>
             formatNumber(raw[h * 2] as number),
           ).join(", "),
+        series: [
+          series(`${label} series 0 observed`, Array.from({ length: rows }, (_, i) => endog[i * 2] as number), extended, 0),
+          series(`${label} series 1 observed`, Array.from({ length: rows }, (_, i) => endog[i * 2 + 1] as number), extended, 0, true),
+          series(`VAR ${steps}-step forecast series 0`, forecastSeries(0), extended, rows, true),
+          series(`VAR ${steps}-step forecast series 1`, forecastSeries(1), extended, rows, true),
+        ],
       };
     },
   },
@@ -2479,7 +2681,14 @@ export const SHOWCASE: ShowcaseEntry[] = [
         slice.trainValues,
         slice.horizon,
       );
-      return { summary: `${forecastSummary(flat)}; Theta period${periodNote(ctx)}` };
+      return {
+        summary: `${forecastSummary(flat)}; Theta period${periodNote(ctx)}`,
+        series: forecastChartSeries(ctx, "Theta", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+        }),
+      };
     },
   },
 
@@ -2514,17 +2723,29 @@ export const SHOWCASE: ShowcaseEntry[] = [
         "MNN", "MNA", "MNM", "MAN", "MAA", "MAM",
       ];
       const selected = labels[flat[3 * horizon] as number] ?? "?";
+      const forecasts = Array.from(flat.slice(0, horizon));
+      const lower = Array.from(flat.slice(horizon, 2 * horizon));
+      const upper = Array.from(flat.slice(2 * horizon, 3 * horizon));
+      const flatNote = constantForecastNote(forecasts, "the selected ETS model has a flat level path");
       return {
         summary:
           `ETS selected ${selected}; AIC=${formatNumber(flat[3 * horizon + 1] as number)}, ` +
           `BIC=${formatNumber(flat[3 * horizon + 2] as number)}; ` +
-          summarizeArray("forecasts", Array.from(flat.slice(0, horizon))) +
+          summarizeArray("forecasts", forecasts) +
           `; 95%-style interval half-widths ${summarizeArray(
             "half-widths",
             Array.from({ length: horizon }, (_, step) =>
-              ((flat[2 * horizon + step] as number) - (flat[horizon + step] as number)) / 2,
+              ((upper[step] as number) - (lower[step] as number)) / 2,
             ),
-          )}`,
+          )}${flatNote ? `; ${flatNote}` : ""}`,
+        series: forecastChartSeries(ctx, `ETS ${selected}`, {
+          trainValues: slice.trainValues,
+          horizon,
+          forecasts,
+          lower,
+          upper,
+          intervalAlpha: numberParam(ctx, "alpha"),
+        }),
       };
     },
   },
@@ -2564,13 +2785,26 @@ export const SHOWCASE: ShowcaseEntry[] = [
         numberParam(ctx, "alpha"),
       );
       const horizon = slice.horizon;
+      const forecasts = Array.from(flat.slice(0, horizon));
+      const lower = Array.from(flat.slice(horizon, 2 * horizon));
+      const upper = Array.from(flat.slice(2 * horizon, 3 * horizon));
+      const flatNote = constantForecastNote(forecasts, "the structural state has no trend/seasonal update");
       return {
         summary:
           `logL=${formatNumber(flat[3 * horizon] as number)}, ` +
           `AIC=${formatNumber(flat[3 * horizon + 1] as number)}, ` +
           `BIC=${formatNumber(flat[3 * horizon + 2] as number)}; ` +
-          summarizeArray("forecasts", Array.from(flat.slice(0, horizon))) +
-          `; ${flat.length - (3 * horizon + 3)} fitted parameters`,
+          summarizeArray("forecasts", forecasts) +
+          `; ${flat.length - (3 * horizon + 3)} fitted parameters` +
+          (flatNote ? `; ${flatNote}` : ""),
+        series: forecastChartSeries(ctx, "Unobserved components", {
+          trainValues: slice.trainValues,
+          horizon,
+          forecasts,
+          lower,
+          upper,
+          intervalAlpha: numberParam(ctx, "alpha"),
+        }),
       };
     },
   },
@@ -2608,6 +2842,11 @@ export const SHOWCASE: ShowcaseEntry[] = [
       );
       return {
         summary: `${forecastSummary(flat)}; seasonal-naive selected period ${formatNumber(flat.trailing[0] as number, 0)}`,
+        series: forecastChartSeries(ctx, "Seasonal naive (options)", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+        }),
       };
     },
   },
@@ -2630,7 +2869,14 @@ export const SHOWCASE: ShowcaseEntry[] = [
         slice.trainValues,
         slice.horizon,
       );
-      return { summary: forecastSummary(flat) };
+      return {
+        summary: forecastSummary(flat, "SES repeats its final level"),
+        series: forecastChartSeries(ctx, "SES (options)", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+        }),
+      };
     },
   },
   {
@@ -2651,7 +2897,14 @@ export const SHOWCASE: ShowcaseEntry[] = [
         slice.trainValues,
         slice.horizon,
       );
-      return { summary: forecastSummary(flat) };
+      return {
+        summary: forecastSummary(flat),
+        series: forecastChartSeries(ctx, "Holt (options)", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+        }),
+      };
     },
   },
   {
@@ -2690,6 +2943,11 @@ export const SHOWCASE: ShowcaseEntry[] = [
       );
       return {
         summary: `${forecastSummary(flat)}; Holt-Winters selected period ${formatNumber(flat.trailing[0] as number, 0)}`,
+        series: forecastChartSeries(ctx, "Holt-Winters (options)", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+        }),
       };
     },
   },
@@ -2728,6 +2986,11 @@ export const SHOWCASE: ShowcaseEntry[] = [
       );
       return {
         summary: `${forecastSummary(flat)}; AR selected order ${formatNumber(flat.trailing[0] as number, 0)}`,
+        series: forecastChartSeries(ctx, "AR (options)", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+        }),
       };
     },
   },
@@ -2781,10 +3044,19 @@ export const SHOWCASE: ShowcaseEntry[] = [
         // Report the orders the export actually selected (trailing
         // values), not just the period that was fed in.
         summary:
-          `${forecastSummary(flat)}; selected ARIMA orders p=${formatNumber(p as number, 0)}, ` +
+          `${forecastSummary(flat, "the selected ARIMA/SARIMA orders integrate to a flat path")}; ` +
+          `selected ARIMA orders p=${formatNumber(p as number, 0)}, ` +
           `q=${formatNumber(q as number, 0)}, P=${formatNumber(bigP as number, 0)}, ` +
           `Q=${formatNumber(bigQ as number, 0)} (AIC ${formatNumber(aic as number, 1)}, ` +
           `BIC ${formatNumber(bic as number, 1)}); seasonal period${periodNote(ctx)}`,
+        series: forecastChartSeries(ctx, "ARIMA/SARIMA", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+          lower: flat.lower,
+          upper: flat.upper,
+          intervalAlpha: numberParam(ctx, "alpha"),
+        }),
       };
     },
   },
@@ -2808,7 +3080,17 @@ export const SHOWCASE: ShowcaseEntry[] = [
         slice.trainValues,
         slice.horizon,
       );
-      return { summary: forecastSummary(flat) };
+      return {
+        summary: forecastSummary(flat),
+        series: forecastChartSeries(ctx, "AR with exog", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+          lower: flat.lower,
+          upper: flat.upper,
+          intervalAlpha: numberParam(ctx, "alpha"),
+        }),
+      };
     },
   },
   {
@@ -2828,7 +3110,17 @@ export const SHOWCASE: ShowcaseEntry[] = [
         slice.trainValues,
         slice.horizon,
       );
-      return { summary: forecastSummary(flat) };
+      return {
+        summary: forecastSummary(flat),
+        series: forecastChartSeries(ctx, "Direct AR", {
+          trainValues: slice.trainValues,
+          horizon: slice.horizon,
+          forecasts: flat.forecasts,
+          lower: flat.lower,
+          upper: flat.upper,
+          intervalAlpha: numberParam(ctx, "alpha"),
+        }),
+      };
     },
   },
   {
@@ -3320,6 +3612,7 @@ export function runShowcase(
 export function makeShowcaseContext(
   wasm: TimeSeriesWasm,
   clean: CleanSeries,
+  units?: string,
 ): ShowcaseContext {
   const trainCount = forecastTrainCount(clean.values.length);
   return {
@@ -3329,6 +3622,7 @@ export function makeShowcaseContext(
     clean,
     period: estimatePeriod(wasm, clean.timestamps, clean.values, trainCount),
     medianGap: medianGapMs([...clean.timestamps]),
+    units,
     params: {},
   };
 }

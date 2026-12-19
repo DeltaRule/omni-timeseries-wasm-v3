@@ -333,7 +333,7 @@ function stubWasm() {
       period,
       horizon,
     ) => {
-      assert.deepEqual([p, d, q, bigP, bigD, bigQ], [0, 1, 1, 0, 0, 0]);
+      assert.deepEqual([p, d, q, bigP, bigD, bigQ], [0, 1, 1, 0, 1, 1]);
       assert.equal(period, 12);
       // [forecasts, mae, rmse, mape, aic, bic, p, q, P, Q].
       return [

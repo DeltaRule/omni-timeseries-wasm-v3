@@ -1219,7 +1219,7 @@ def test_latest_review_fixes_dash_jsx_stale_data_dead_bundle_columns_tables_year
     assert "Value column to analyse" in app
     assert "selectCleanColumn" in app
     assert re.search(r"runAnalysisBundle\(\s*wasm,\s*activeClean,", app)
-    assert "makeShowcaseContext(wasm, activeClean)" in app
+    assert re.search(r"makeShowcaseContext\(\s*wasm,\s*activeClean", app)
     assert "columnNames" in pipeline and "selectedColumnIndex" in pipeline
     # (7) ACF/PACF/seasonal/downsampled charts have data tables.
     for marker in ["LabelledValuesTable", "SeriesDataTable"]:

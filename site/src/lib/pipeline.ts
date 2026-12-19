@@ -411,7 +411,7 @@ export const FORECAST_MODEL_LABELS: Record<ForecastModelKey, string> = {
   holt: "Holt linear trend",
   theta: "Theta method (seasonal)",
   ets: "ETS (auto-selected)",
-  arima: "ARIMA(0,1,1)",
+  arima: "ARIMA/SARIMA (airline on seasonal, ARIMA(1,1,1) else)",
   "ar-exog": "AR(p) with exogenous support",
   "ar-direct": "Direct multi-step AR(p)",
   "unobserved-components": "Unobserved components (local level)",
@@ -558,6 +558,15 @@ export interface ForecastOutcome {
 /** One flat WASM forecast result, unpacked (forecasts already un-shifted). */
 export interface WasmForecastFlat {
   forecasts: number[];
+  /**
+   * Prediction-interval bounds when the export returned them (requested
+   * with `alpha > 0` on the ARIMA/AR-exog/AR-direct/ETS/UC exports),
+   * aligned step-for-step with `forecasts`; null when no intervals were
+   * requested. Like the forecasts, they are shifted back after a
+   * `[ZERO_ACTUAL_VALUE]` retry.
+   */
+  lower: number[] | null;
+  upper: number[] | null;
   mae: number;
   rmse: number;
   /** Null when a zero actual made the training MAPE undefined. */
@@ -625,15 +634,22 @@ export function callForecastWithZeroActualShift(
     // Metrics (and the trailing selected values) sit at the end in both
     // layouts; the interval blocks, when present, only push them back.
     const metricStart = all.length - trailingCount - 3;
+    const hasIntervals = all.length === withIntervals;
     const [mae, rmse, mape] = all.slice(metricStart, metricStart + 3) as [
       number,
       number,
       number,
     ];
+    const unshift = (value: number): number =>
+      shiftedBy !== null ? value - shiftedBy : value;
     return {
-      forecasts: all
-        .slice(0, horizon)
-        .map((value) => (shiftedBy !== null ? value - shiftedBy : value)),
+      forecasts: all.slice(0, horizon).map(unshift),
+      lower: hasIntervals
+        ? all.slice(horizon, 2 * horizon).map(unshift)
+        : null,
+      upper: hasIntervals
+        ? all.slice(2 * horizon, 3 * horizon).map(unshift)
+        : null,
       mae,
       rmse,
       mape: shiftedBy !== null ? null : mape,
@@ -1572,16 +1588,24 @@ export function runForecastModel(
         return wasm.theta_forecast_series(fitTimestamps, vals, period, fitHorizon, true);
       case "ets":
         return wasm.ets_forecast_series(fitTimestamps, vals, period, fitHorizon, "", 0);
-      case "arima":
+      case "arima": {
+        // Never the degenerate ARIMA(0,1,1): its multi-step forecast is the
+        // last level plus one MA shock, repeated for every step (a flat line
+        // by construction). The airline form (0,1,1)(0,1,1,s) follows the
+        // seasonal pattern on seasonal data; ARIMA(1,1,1) gives the
+        // non-seasonal case a decaying ARMA path instead of a constant.
+        // Seasonal differencing needs enough cycles, so fall back to the
+        // non-seasonal form (an explicit, labelled choice) on short series.
+        const seasonal = period >= 2 && fitTimestamps.length > 2 * period + 4;
         return wasm.arima_forecast_series(
           fitTimestamps,
           vals,
-          0,
+          seasonal ? 0 : 1,
           1,
           1,
           0,
-          0,
-          0,
+          seasonal ? 1 : 0,
+          seasonal ? 1 : 0,
           period,
           fitHorizon,
           "",
@@ -1591,6 +1615,7 @@ export function runForecastModel(
           0,
           0,
         );
+      }
       case "ar-exog": {
         const fitted = forecastWithOrderFallback(arMaxOrder, (order) =>
           wasm.ar_exog_forecast_series(

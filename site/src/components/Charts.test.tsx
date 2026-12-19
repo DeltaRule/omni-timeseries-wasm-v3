@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ChartSeries } from "@/lib/showcase";
 
-import { SeriesLineChart, strokeDasharrayForSeries } from "./Charts";
+import { SeriesLineChart, seriesChartAriaLabel, strokeDasharrayForSeries } from "./Charts";
 
 function series(name: string, values: number[], dashed?: boolean): ChartSeries {
   return {
@@ -85,5 +85,15 @@ describe("strokeDasharrayForSeries", () => {
     expect(new Set(dashArrays).size).toBe(dashArrays.length);
     expect(markup).toContain("--color-s3");
     expect(markup).toContain("--color-s1");
+  });
+
+  it("names every series in the screen-reader label", () => {
+    expect(seriesChartAriaLabel([])).toBe("Empty line chart");
+    expect(
+      seriesChartAriaLabel([
+        series("observed", [1, 2]),
+        series("forecast", [3, 4], true),
+      ]),
+    ).toBe("Line chart with 2 series: observed; forecast");
   });
 });

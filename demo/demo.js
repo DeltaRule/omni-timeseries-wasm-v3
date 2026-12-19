@@ -138,7 +138,7 @@ export const FORECAST_MODELS = {
       ),
   },
   arima: {
-    label: "ARIMA(0,1,1)",
+    label: "SARIMA airline (0,1,1)(0,1,1,12)",
     // Flat layout [forecasts, mae, rmse, mape, aic, bic, p, q, P, Q].
     trailing: 6,
     run: (wasm, timestamps, values, horizon) =>
@@ -149,8 +149,8 @@ export const FORECAST_MODELS = {
         1,
         1,
         0,
-        0,
-        0,
+        1,
+        1,
         PERIOD_MONTHS,
         horizon,
         "",

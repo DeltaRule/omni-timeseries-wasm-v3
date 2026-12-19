@@ -98,8 +98,28 @@ function configFor(seriesList: ChartSeries[]): ChartConfig {
   return config;
 }
 
+/**
+ * Screen-reader description of a multi-series line chart: Recharts
+ * renders an SVG with no text alternative, so the card supplies one
+ * naming every series (colour is never the only distinction).
+ */
+export function seriesChartAriaLabel(seriesList: ChartSeries[]): string {
+  if (seriesList.length === 0) {
+    return "Empty line chart";
+  }
+  const names = seriesList.map((chartSeries) => chartSeries.name).join("; ");
+  return `Line chart with ${seriesList.length} series: ${names}`;
+}
+
 /** Multi-series line chart from showcase/pipeline ChartSeries data. */
-export function SeriesLineChart({ seriesList }: { seriesList: ChartSeries[] }) {
+export function SeriesLineChart({
+  seriesList,
+  ariaLabel,
+}: {
+  seriesList: ChartSeries[];
+  /** Screen-reader description of the chart (the SVG itself is not readable). */
+  ariaLabel?: string;
+}) {
   const rows = mergeSeries(seriesList);
   if (rows.length === 0) {
     return <p className="text-sm text-muted-foreground">No points to plot.</p>;
@@ -108,6 +128,8 @@ export function SeriesLineChart({ seriesList }: { seriesList: ChartSeries[] }) {
     <ChartContainer
       config={configFor(seriesList)}
       className="aspect-auto h-[260px] w-full"
+      role={ariaLabel ? "img" : undefined}
+      aria-label={ariaLabel}
     >
       <LineChart data={rows} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
         <CartesianGrid vertical={false} />
