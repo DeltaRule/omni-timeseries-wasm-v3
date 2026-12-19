@@ -509,7 +509,8 @@ describe("auto helpers", () => {
       outcome: { status: "error", message: "boom", code: "X" },
     };
     // Input deliberately scrambled; FORECAST_MODEL_KEYS order is
-    // [hw-add, hw-mult, seasonal-naive, ar, ses, holt].
+    // [hw-add, hw-mult, seasonal-naive, ar, ses, holt, theta, ets,
+    //  arima, ar-exog, ar-direct, unobserved-components].
     const ranked = rankForecastCandidates([
       failed,
       candidate("ar", 0.1, null), // training-only: best train number, still below held-out pool

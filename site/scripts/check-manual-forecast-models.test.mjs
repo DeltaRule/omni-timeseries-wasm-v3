@@ -15,6 +15,7 @@ import {
   parseForecastModelKeys,
   parseForecastRunnerDispatch,
   runCheck,
+  siteSelectorRendersKeys,
 } from "./check-manual-forecast-models.mjs";
 
 /** A minimal fully-wired fixture (two models). */
@@ -303,6 +304,21 @@ test("the site selector must render the key list", () => {
   assert.match(problems.join("\n"), /site selector does not render FORECAST_MODEL_KEYS/);
 });
 
+test("a commented-out site selector does not count as rendering the key list", () => {
+  const live =
+    "<SelectContent>{FORECAST_MODEL_KEYS.map((key) => (<SelectItem key={key} value={key} />))}</SelectContent>";
+  assert.equal(siteSelectorRendersKeys(live), true);
+  // The regression: commenting the map out leaves the raw text intact,
+  // so a raw-text check passes even though the UI renders no options.
+  const blockCommented =
+    "<SelectContent>{/* FORECAST_MODEL_KEYS.map((key) => (<SelectItem key={key} value={key} />)) */}</SelectContent>";
+  assert.equal(siteSelectorRendersKeys(blockCommented), false);
+  const lineCommented = "// FORECAST_MODEL_KEYS.map((key) => key)\n";
+  assert.equal(siteSelectorRendersKeys(lineCommented), false);
+  const inString = 'const hint = "FORECAST_MODEL_KEYS.map(";\n';
+  assert.equal(siteSelectorRendersKeys(inString), false);
+});
+
 test("parsers read the key list, manifest, demo registry and options", () => {
   const pipeline = `
 // FORECAST_MODEL_KEYS = ["commented"] as const;
@@ -350,6 +366,7 @@ export const FORECAST_MODELS = {
   const html = `
 <select id="prediction-model" name="prediction-model">
   <option value="ar">AR</option>
+  <!-- <option value="commented">Commented out: not rendered</option> -->
   <option value="ses" selected>SES</option>
 </select>
 <select id="feature-method"><option value="pearson">P</option></select>
@@ -361,6 +378,21 @@ test("the real repository is fully covered", () => {
   const root = new URL("../..", import.meta.url).pathname;
   const { problems, forecastExportCount, allowlistedCount } = runCheck(root);
   assert.deepEqual(problems, []);
-  assert.equal(allowlistedCount, Object.keys(NON_PICKER_FORECAST_EXPORTS).length);
+  // Pin the allowlist deliberately: growing it (e.g. allowlisting a new
+  // forecast model instead of wiring it into both pickers) must fail
+  // this test until the change is reviewed and recorded here.
+  assert.deepEqual(
+    Object.keys(NON_PICKER_FORECAST_EXPORTS).sort(),
+    [
+      "ar_forecast_options_series",
+      "forecast_backtest_series",
+      "holt_forecast_options_series",
+      "holt_winters_forecast_options_series",
+      "seasonal_naive_forecast_options_series",
+      "simple_exponential_smoothing_forecast_options_series",
+      "var_forecast_series",
+    ],
+  );
+  assert.equal(allowlistedCount, 7);
   assert.ok(forecastExportCount > allowlistedCount);
 });

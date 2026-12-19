@@ -387,14 +387,30 @@ export function parseDemoForecastModels(demoText) {
   return { keys, dispatch, called };
 }
 
-/** The `<option value="...">` values of the #prediction-model select. */
+/**
+ * The `<option value="...">` values of the #prediction-model select.
+ * HTML comments are stripped first: an option inside `<!-- ... -->`
+ * is never rendered, so it must not count as selectable.
+ */
 export function parseDemoForecastOptions(indexHtmlText) {
-  const selectMatch = indexHtmlText.match(
+  const html = indexHtmlText.replace(/<!--[\s\S]*?-->/g, "");
+  const selectMatch = html.match(
     /<select[^>]*\bid=["']prediction-model["'][^>]*>([\s\S]*?)<\/select>/,
   );
   if (!selectMatch) return [];
   return [...selectMatch[1].matchAll(/<option\b[^>]*\bvalue=["']([^"']+)["']/g)].map(
     (match) => match[1],
+  );
+}
+
+/**
+ * Whether site/src/App.tsx really renders the manual model list:
+ * `FORECAST_MODEL_KEYS.map(` must be live code, not a comment or a
+ * string (a commented-out selector renders no options at all).
+ */
+export function siteSelectorRendersKeys(appText) {
+  return /FORECAST_MODEL_KEYS\s*\.\s*map\s*\(/.test(
+    stripComments(appText, { stripStrings: true }),
   );
 }
 
@@ -598,7 +614,7 @@ export function runCheck(root) {
     demoCalled: demo.called,
     demoDispatch: demo.dispatch,
     demoOptions: parseDemoForecastOptions(indexHtml),
-    siteSelectorUsesKeys: /FORECAST_MODEL_KEYS\s*\.\s*map\s*\(/.test(appText),
+    siteSelectorUsesKeys: siteSelectorRendersKeys(appText),
   });
   return {
     problems,
