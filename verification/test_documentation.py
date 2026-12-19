@@ -55,6 +55,7 @@ EXPECTED_EXPORTS = {
     "arch_lm_test_series",
     "garch_volatility_series",
     "gjr_garch_volatility_series",
+    "egarch_volatility_series",
     "granger_causality_series",
     "seasonal_decompose_series",
     "stl_decompose_series",
@@ -528,10 +529,11 @@ def test_parity_report_matches_fixtures_and_markdown():
             # both cases, so 1e-3 is the bound.
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 1e-3, f"{operation}: per-case bound"
-        elif operation in ("garch", "gjr_garch"):
-            # Constant-mean GARCH(1,1)/GJR-GARCH(1,1) against arch: 2%
-            # relative on parameters/likelihood/criteria and 5% on the
-            # conditional-variance path and forecasts (contract §10.17).
+        elif operation in ("garch", "gjr_garch", "egarch"):
+            # Constant-mean GARCH(1,1)/GJR-GARCH(1,1)/EGARCH(1,1) against
+            # arch: 2% relative on parameters/likelihood/criteria and 5%
+            # on the conditional-variance path and forecasts (contract
+            # §10.17).
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 0.05, f"{operation}: per-case bound"
         elif operation == "forecast_backtest":

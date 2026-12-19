@@ -1,5 +1,6 @@
-//! Conditional heteroskedasticity: Engle's ARCH-LM test and GARCH(1,1)
-//! volatility fitting/forecasting with a constant mean (§10.17).
+//! Conditional heteroskedasticity: Engle's ARCH-LM test and GARCH(1,1)/
+//! GJR-GARCH(1,1)/EGARCH(1,1) volatility fitting/forecasting with a
+//! constant mean (§10.17).
 //!
 //! # ARCH-LM test
 //!
@@ -64,6 +65,26 @@
 //! `AIC = -2 l + 10` and `BIC = -2 l + 5 log n`, and the same
 //! forecast recursion (`E[sigma2_{T+h}]`, the first step from the last
 //! residual's sign, later steps at the persistence rate).
+//!
+//! # EGARCH(1,1)
+//!
+//! `egarch_volatility_series` adds the exponential (log-variance)
+//! asymmetric model, arch `arch_model(y, mean="Constant", vol="EGARCH",
+//! p=1, o=1, q=1)`:
+//!
+//! `ln sigma2_t = omega + alpha (|z_{t-1}| - E|z|) + gamma z_{t-1} +
+//! beta ln sigma2_{t-1}` with `z_t = eps_t / sigma_t`, a constant mean,
+//! normal innovations (`E|z| = sqrt(2/pi)`), the same EWMA backcast (in
+//! logs, arch's `backcast_transform`) and Gaussian likelihood. The
+//! variance is `exp(ln sigma2)`, strictly positive by construction, and
+//! stationarity is enforced as `0 <= beta < 1` (arch's `sum beta <= 1`
+//! constraint, interior in the optimiser box). The flat result is
+//! `[mu, omega, alpha, gamma, beta, persistence, log_likelihood, aic,
+//! bic, sigma2 (n), forecasts (h)]` with `persistence = beta` and the
+//! `k = 5` criteria. The first forecast is the exact one-step
+//! `exp(ln sigma2_{T+1})` (arch's analytic EGARCH forecast); later steps
+//! are the exact normal expectation `E[sigma2_{T+h}]` of the
+//! log-variance recursion, which arch only exposes by simulation.
 //!
 //! Every degenerate case is a stable `Result` error, never NaN: a
 //! constant series `ZERO_VARIANCE`, fewer than ten observations
@@ -1087,6 +1108,443 @@ pub(crate) fn compute_gjr_garch_volatility(
     })
 }
 
+/// Fitted EGARCH parameter count: `mu`, `omega`, `alpha`, `gamma`,
+/// `beta`.
+const EGARCH_PARAMETER_COUNT: usize = 5;
+
+/// Likelihood evaluations in arch's EGARCH starting-value grid
+/// (`4` alpha times `3` gamma times `4` beta candidates).
+const EGARCH_STARTING_GRID_EVALUATIONS: usize = 48;
+
+/// `E|z| = sqrt(2/pi)` for standard normal innovations (arch's
+/// `SQRT2_OV_PI`).
+const EGARCH_ABS_NORMAL_MEAN: f64 = 0.797_884_560_802_865_4;
+
+/// EGARCH(1,1) constant-mean fit: the log-variance parameters,
+/// persistence (`beta`), log-likelihood, information criteria, the
+/// in-sample conditional-variance path and the multi-step variance
+/// forecasts.
+#[derive(Debug, PartialEq)]
+pub(crate) struct EgarchResult {
+    pub(crate) mu: f64,
+    pub(crate) omega: f64,
+    pub(crate) alpha: f64,
+    pub(crate) gamma: f64,
+    pub(crate) beta: f64,
+    pub(crate) persistence: f64,
+    pub(crate) log_likelihood: f64,
+    pub(crate) aic: f64,
+    pub(crate) bic: f64,
+    pub(crate) conditional_variance: Vec<f64>,
+    pub(crate) forecasts: Vec<f64>,
+}
+
+/// One EGARCH(1,1) log-variance recursion step from the standardised
+/// innovation `z` and the previous log variance.
+fn egarch_log_variance_step(
+    omega: f64,
+    alpha: f64,
+    gamma: f64,
+    beta: f64,
+    z: f64,
+    previous: f64,
+) -> f64 {
+    omega + alpha * (z.abs() - EGARCH_ABS_NORMAL_MEAN) + gamma * z + beta * previous
+}
+
+/// Gaussian negative log-likelihood of the constant-mean EGARCH(1,1)
+/// at `(mu, omega, alpha, gamma, beta)`, streamed over the series.
+/// Invalid states (non-finite log variance, overflowed or underflowed
+/// variance) return `f64::INFINITY` so the simplex avoids them.
+fn egarch_negative_loglikelihood(
+    values: &[f64],
+    backcast: f64,
+    mu: f64,
+    omega: f64,
+    alpha: f64,
+    gamma: f64,
+    beta: f64,
+) -> f64 {
+    if !(mu.is_finite()
+        && omega.is_finite()
+        && alpha.is_finite()
+        && gamma.is_finite()
+        && beta.is_finite()
+        && (0.0..1.0).contains(&beta))
+    {
+        return f64::INFINITY;
+    }
+    let mut previous_log = backcast;
+    let mut previous_variance = backcast.exp();
+    if !(previous_variance.is_finite() && previous_variance > 0.0) {
+        return f64::INFINITY;
+    }
+    let mut total = 0.0_f64;
+    for (index, &value) in values.iter().enumerate() {
+        let log_variance = if index == 0 {
+            // arch omits the innovation terms before the first residual:
+            // the initial log variance is omega + beta * backcast.
+            omega + beta * previous_log
+        } else {
+            let z = (values[index - 1] - mu) / previous_variance.sqrt();
+            egarch_log_variance_step(omega, alpha, gamma, beta, z, previous_log)
+        };
+        if !log_variance.is_finite() {
+            return f64::INFINITY;
+        }
+        let variance = log_variance.exp();
+        if !(variance.is_finite() && variance > 0.0) {
+            return f64::INFINITY;
+        }
+        let residual = value - mu;
+        total += std::f64::consts::TAU.ln() + log_variance + residual * residual / variance;
+        if !total.is_finite() {
+            return f64::INFINITY;
+        }
+        previous_log = log_variance;
+        previous_variance = variance;
+    }
+    0.5 * total
+}
+
+/// The EGARCH(1,1) conditional-variance path and log-likelihood of one
+/// parameter point, with the objective's guards as stable errors.
+fn egarch_path_and_loglikelihood(
+    values: &[f64],
+    backcast: f64,
+    mu: f64,
+    omega: f64,
+    alpha: f64,
+    gamma: f64,
+    beta: f64,
+) -> Result<(Vec<f64>, f64), SeriesError> {
+    let mut path = Vec::with_capacity(values.len());
+    let mut previous_log = backcast;
+    let mut previous_variance = backcast.exp();
+    if !(previous_variance.is_finite() && previous_variance > 0.0) {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    let mut total = 0.0_f64;
+    for (index, &value) in values.iter().enumerate() {
+        let log_variance = if index == 0 {
+            omega + beta * previous_log
+        } else {
+            let z = (values[index - 1] - mu) / previous_variance.sqrt();
+            egarch_log_variance_step(omega, alpha, gamma, beta, z, previous_log)
+        };
+        if !log_variance.is_finite() {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        let variance = log_variance.exp();
+        if !variance.is_finite() {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        if variance <= 0.0 {
+            return Err(SeriesError::NonPositiveVariance { index });
+        }
+        let residual = value - mu;
+        total += std::f64::consts::TAU.ln() + log_variance + residual * residual / variance;
+        if !total.is_finite() {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        path.push(variance);
+        previous_log = log_variance;
+        previous_variance = variance;
+    }
+    Ok((path, -0.5 * total))
+}
+
+/// arch's EGARCH starting-value grid winner: for `(alpha, gamma, beta)`
+/// in `{0.01, 0.05, 0.1, 0.2} x {-0.1, 0, 0.1} x {0.5, 0.7, 0.9, 0.98}`
+/// the candidate `omega = (1 - beta) * ln(target)` (with `target` the
+/// mean squared residual) keeping the highest Gaussian likelihood at
+/// the fixed sample-mean location.
+fn egarch_starting_values(
+    values: &[f64],
+    mean: f64,
+    backcast: f64,
+    target: f64,
+) -> Result<[f64; EGARCH_PARAMETER_COUNT], SeriesError> {
+    let log_target = target.ln();
+    if !log_target.is_finite() {
+        return Err(SeriesError::GarchNonConvergence);
+    }
+    let mut best: Option<([f64; EGARCH_PARAMETER_COUNT], f64)> = None;
+    for alpha in [0.01_f64, 0.05, 0.1, 0.2] {
+        for gamma in [-0.1_f64, 0.0, 0.1] {
+            for beta in [0.5_f64, 0.7, 0.9, 0.98] {
+                let omega = (1.0 - beta) * log_target;
+                let candidate = [mean, omega, alpha, gamma, beta];
+                let value = egarch_negative_loglikelihood(
+                    values, backcast, mean, omega, alpha, gamma, beta,
+                );
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, best_value)| value < *best_value)
+                {
+                    best = Some((candidate, value));
+                }
+            }
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+        .ok_or(SeriesError::GarchNonConvergence)
+}
+
+/// Decode optimiser coordinates `[mu, omega, alpha, gamma, beta]` into
+/// the fitted parameters; `None` when a value is non-finite or
+/// persistence leaves `[0, 1)`.
+fn egarch_decode(coordinates: &[f64]) -> Option<[f64; EGARCH_PARAMETER_COUNT]> {
+    let &[mu, omega, alpha, gamma, beta] = coordinates else {
+        return None;
+    };
+    if !(mu.is_finite()
+        && omega.is_finite()
+        && alpha.is_finite()
+        && gamma.is_finite()
+        && beta.is_finite()
+        && (0.0..1.0).contains(&beta))
+    {
+        return None;
+    }
+    Some([mu, omega, alpha, gamma, beta])
+}
+
+/// `M(k) = E[exp(k alpha (|z| - E|z|) + k gamma z)]` for a standard
+/// normal `z`: the moment-generating factor of one future log-variance
+/// innovation, used by the exact multi-step EGARCH variance forecast.
+fn egarch_normal_exp_factor(k: f64, alpha: f64, gamma: f64) -> f64 {
+    let symmetric = k * alpha;
+    let asymmetric = k * gamma;
+    let positive = ((symmetric + asymmetric).powi(2) / 2.0).exp()
+        * crate::special_functions::normal_cdf(symmetric + asymmetric);
+    let negative = ((asymmetric - symmetric).powi(2) / 2.0).exp()
+        * crate::special_functions::normal_cdf(symmetric - asymmetric);
+    (-symmetric * EGARCH_ABS_NORMAL_MEAN).exp() * (positive + negative)
+}
+
+/// Multi-step EGARCH variance forecasts `E[sigma2_{T+h}]`.
+///
+/// The first forecast is the exact one-step `exp(ln sigma2_{T+1})`
+/// (arch's analytic EGARCH forecast). For `h >= 2` the log variance is
+/// an affine function of independent standard normals, so the normal
+/// moment-generating factors give the exact expectation
+/// `E[exp(beta^{h-1} x_{T+1} + omega sum_{j<h-1} beta^j)
+/// prod_{j=0}^{h-2} M(beta^j))]`; arch itself only offers those steps
+/// by simulation.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the recursion needs the four model parameters plus the last standardised residual/log variance, horizon and flat path offset"
+)]
+fn egarch_variance_forecasts(
+    omega: f64,
+    alpha: f64,
+    gamma: f64,
+    beta: f64,
+    last_z: f64,
+    last_log_variance: f64,
+    horizon: usize,
+    path_len: usize,
+) -> Result<Vec<f64>, SeriesError> {
+    let first_log = egarch_log_variance_step(omega, alpha, gamma, beta, last_z, last_log_variance);
+    if !first_log.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    let first = first_log.exp();
+    if !first.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    if first <= 0.0 {
+        return Err(SeriesError::NonPositiveVariance { index: path_len });
+    }
+    let mut forecasts = Vec::with_capacity(horizon);
+    forecasts.push(first);
+    if horizon > 1 {
+        // Linear predictor of E[ln sigma2] (the exponential's argument
+        // without the innovation terms) and the product of the normal
+        // moment factors, accumulated one step at a time.
+        let mut predictor = beta * first_log + omega;
+        let mut factor = egarch_normal_exp_factor(1.0, alpha, gamma);
+        let mut beta_power = 1.0_f64;
+        for step in 1..horizon {
+            let forecast = predictor.exp() * factor;
+            if !forecast.is_finite() {
+                return Err(SeriesError::NonFiniteResult);
+            }
+            if forecast <= 0.0 {
+                return Err(SeriesError::NonPositiveVariance {
+                    index: path_len + step,
+                });
+            }
+            forecasts.push(forecast);
+            predictor = beta * predictor + omega;
+            beta_power *= beta;
+            factor *= egarch_normal_exp_factor(beta_power, alpha, gamma);
+            if !factor.is_finite() {
+                return Err(SeriesError::NonFiniteResult);
+            }
+        }
+    }
+    Ok(forecasts)
+}
+
+/// Fit the constant-mean EGARCH(1,1) and forecast `horizon` variance
+/// steps (contract §10.17; see the module docs).
+#[allow(
+    clippy::float_cmp,
+    reason = "exact equality: a series is constant iff min and max are the identical value; an epsilon margin would misclassify near-constant series"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive validate/budget/optimise/forecast pipeline mirroring the GARCH fits; splitting it would thread the backcast, bounds and fitted parameters through helpers without adding reuse"
+)]
+pub(crate) fn compute_egarch_volatility(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<EgarchResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let horizon = validate_forecast_horizon(horizon)?;
+    let n = values.len();
+    if n < GARCH_MIN_OBSERVATIONS {
+        return Err(SeriesError::InsufficientSamples {
+            required: GARCH_MIN_OBSERVATIONS,
+            actual: n,
+        });
+    }
+    if min_value(values)? == max_value(values)? {
+        return Err(SeriesError::ZeroVariance);
+    }
+    let (mean, squared_backcast, target) = garch_fit_scale(values)?;
+    // arch's EGARCH backcast is the log of the EWMA squared-residual
+    // backcast (`backcast_transform`).
+    let backcast = squared_backcast.ln();
+    if !backcast.is_finite() {
+        return Err(SeriesError::GarchNonConvergence);
+    }
+    let evaluations = garch_evaluations_per_start(
+        n,
+        horizon,
+        "egarch_volatility_series",
+        EGARCH_STARTING_GRID_EVALUATIONS,
+    )?;
+
+    let low = min_value(values)?;
+    let high = max_value(values)?;
+    let span = high - low;
+    let log_target = target.ln();
+    let log_const = 10_000.0_f64.ln();
+    let lower_omega = log_target - log_const;
+    let upper_omega = log_target + log_const;
+    if !(lower_omega.is_finite() && upper_omega.is_finite()) {
+        return Err(SeriesError::GarchNonConvergence);
+    }
+    let bounds = [
+        (low - span, high + span),
+        (lower_omega, upper_omega),
+        (-5.0, 5.0),
+        (-5.0, 5.0),
+        (0.0, 0.999_999),
+    ];
+    let arch_start = egarch_starting_values(values, mean, backcast, target)?;
+    let fixed: [[f64; EGARCH_PARAMETER_COUNT]; 4] = [
+        [mean, 0.1 * log_target, 0.05, 0.0, 0.90],
+        [mean, 0.2 * log_target, 0.10, -0.05, 0.80],
+        [mean, 0.3 * log_target, 0.20, 0.10, 0.70],
+        [mean, 0.5 * log_target, 0.05, 0.20, 0.50],
+    ];
+    let mut starts: Vec<[f64; EGARCH_PARAMETER_COUNT]> = Vec::with_capacity(GARCH_START_COUNT);
+    for parameters in std::iter::once(&arch_start).chain(fixed.iter()) {
+        // Only interior starts (all coordinates strictly inside their
+        // bounds) are usable by the bounded optimiser.
+        let interior = parameters
+            .iter()
+            .zip(bounds)
+            .all(|(&value, (lower, upper))| value.is_finite() && value > lower && value < upper);
+        if interior {
+            starts.push(*parameters);
+        }
+    }
+    if starts.is_empty() {
+        return Err(SeriesError::GarchNonConvergence);
+    }
+    let start_refs: Vec<&[f64]> = starts
+        .iter()
+        .map(<[f64; EGARCH_PARAMETER_COUNT]>::as_slice)
+        .collect();
+    let objective = |coordinates: &[f64]| -> f64 {
+        match egarch_decode(coordinates) {
+            Some([mu, omega, alpha, gamma, beta]) => {
+                egarch_negative_loglikelihood(values, backcast, mu, omega, alpha, gamma, beta)
+            }
+            None => f64::INFINITY,
+        }
+    };
+    let optimised = optimise_bounded(&start_refs, &bounds, evaluations, objective).map_err(
+        |error| match error {
+            SeriesError::NonFiniteResult => SeriesError::GarchNonConvergence,
+            other => other,
+        },
+    )?;
+    let [mu, omega, alpha, gamma, beta] =
+        egarch_decode(&optimised.parameters).ok_or(SeriesError::GarchNonConvergence)?;
+    let (conditional_variance, log_likelihood) =
+        egarch_path_and_loglikelihood(values, backcast, mu, omega, alpha, gamma, beta)?;
+    if !log_likelihood.is_finite() {
+        return Err(SeriesError::GarchNonConvergence);
+    }
+    let persistence = beta;
+    if persistence >= 1.0 {
+        // Enforced by the optimiser bounds; a rounding escape is a
+        // failed fit, never an unstable forecast.
+        return Err(SeriesError::GarchNonConvergence);
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "parameter count is a small fixed constant"
+    )]
+    let parameters = EGARCH_PARAMETER_COUNT as f64;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "observation count is an in-memory length far below 2^53"
+    )]
+    let observations_f = n as f64;
+    let aic = finite_checked(-2.0 * log_likelihood + 2.0 * parameters)?;
+    let bic = finite_checked(-2.0 * log_likelihood + parameters * observations_f.ln())?;
+
+    let last_residual = values[n - 1] - mu;
+    let last_variance = *conditional_variance
+        .last()
+        .ok_or(SeriesError::EmptyResult)?;
+    let last_z = last_residual / last_variance.sqrt();
+    if !last_z.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    let forecasts = egarch_variance_forecasts(
+        omega,
+        alpha,
+        gamma,
+        beta,
+        last_z,
+        last_variance.ln(),
+        horizon,
+        conditional_variance.len(),
+    )?;
+    Ok(EgarchResult {
+        mu,
+        omega,
+        alpha,
+        gamma,
+        beta,
+        persistence,
+        log_likelihood,
+        aic,
+        bic,
+        conditional_variance,
+        forecasts,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1238,6 +1696,231 @@ mod tests {
         {
             assert_close_rel(*actual, expected, 0.05, &format!("forecast[{index}]"));
         }
+    }
+
+    #[test]
+    fn egarch_matches_arch_on_a_short_series() {
+        // arch 9.0.0 arch_model(SUNSPOTS_DIFF, mean="Constant",
+        // vol="EGARCH", p=1, o=1, q=1, rescale=False).fit(disp="off")
+        // (pinned in requirements-verification.txt); the h >= 2
+        // forecasts are arch's seeded simulation mean (200,000 paths),
+        // which the exact normal expectation reproduces at 5%.
+        let timestamps = short_timestamps(SUNSPOTS_DIFF.len());
+        let result = compute_egarch_volatility(&timestamps, &SUNSPOTS_DIFF, 5).unwrap();
+        for (actual, expected, label) in [
+            (result.mu, -1.031_300_361_105_105, "mu"),
+            (result.omega, 1.187_168_350_502_254, "omega"),
+            (result.alpha, 1.123_144_288_913_782_7, "alpha"),
+            (result.gamma, 0.510_468_268_566_232_5, "gamma"),
+            (result.beta, 0.760_037_093_147_278_3, "beta"),
+            (result.persistence, 0.760_037_093_147_278_3, "persistence"),
+            (result.log_likelihood, -165.123_598_869_706_63, "loglik"),
+            (result.aic, 340.247_197_739_413_25, "aic"),
+            (result.bic, 348.691_595_009_982_96, "bic"),
+        ] {
+            assert_close_rel(actual, expected, 0.02, label);
+        }
+        let expected_forecasts = [
+            282.308_852_69,
+            434.659_700_48,
+            523.482_989_34,
+            563.167_704_81,
+            556.624_791_85,
+        ];
+        assert_eq!(result.forecasts.len(), expected_forecasts.len());
+        for (index, (actual, expected)) in
+            result.forecasts.iter().zip(expected_forecasts).enumerate()
+        {
+            assert_close_rel(*actual, expected, 0.05, &format!("forecast[{index}]"));
+        }
+        assert!(result.persistence < 1.0);
+        assert_eq!(result.conditional_variance.len(), SUNSPOTS_DIFF.len());
+    }
+
+    #[test]
+    fn egarch_decode_enforces_stationarity_and_finiteness() {
+        let decoded = egarch_decode(&[0.0, 1.0, 0.1, -0.05, 0.5]).unwrap();
+        assert_eq!(decoded, [0.0, 1.0, 0.1, -0.05, 0.5]);
+        assert!(egarch_decode(&[0.0, 1.0, 0.1, 0.0]).is_none());
+        assert!(egarch_decode(&[0.0, 1.0, 0.1, 0.0, 1.0]).is_none());
+        assert!(egarch_decode(&[0.0, 1.0, 0.1, 0.0, -0.1]).is_none());
+        assert!(egarch_decode(&[f64::INFINITY, 1.0, 0.1, 0.0, 0.5]).is_none());
+        assert!(egarch_decode(&[0.0, f64::NAN, 0.1, 0.0, 0.5]).is_none());
+    }
+
+    #[test]
+    fn egarch_normal_exp_factor_matches_the_moment_definition() {
+        // k = 0 is the trivial factor 1; a normalising check for the
+        // alpha = gamma = 0 limit as well.
+        assert!((egarch_normal_exp_factor(0.0, 0.3, -0.2) - 1.0).abs() <= 1e-15);
+        assert!((egarch_normal_exp_factor(0.5, 0.0, 0.0) - 1.0).abs() <= 1e-15);
+        // E[exp(a|z| + g z)] > 1 whenever the exponent has positive
+        // mean (a > 0): the factor is not accidentally the log-normal
+        // exp(a^2/2 + g^2/2).
+        let factor = egarch_normal_exp_factor(1.0, 0.4, 0.2);
+        assert!(factor > 1.0);
+    }
+
+    #[test]
+    fn egarch_forecasts_are_exact_expectations() {
+        // h = 1 is deterministic: exp(omega + alpha(|z|-c) + gamma z +
+        // beta ln sigma2).
+        let forecasts = egarch_variance_forecasts(1.0, 0.1, 0.2, 0.8, -0.5, 2.0, 1, 0).unwrap();
+        let first_log = 1.0 + 0.1 * (0.5 - EGARCH_ABS_NORMAL_MEAN) + 0.2 * -0.5 + 0.8 * 2.0;
+        assert!((forecasts[0] - first_log.exp()).abs() <= 1e-12);
+        // A two-step forecast multiplies exp(beta x1 + omega) by M(1).
+        let two = egarch_variance_forecasts(1.0, 0.1, 0.2, 0.8, -0.5, 2.0, 2, 0).unwrap();
+        let expected = (0.8 * first_log + 1.0).exp() * egarch_normal_exp_factor(1.0, 0.1, 0.2);
+        assert!((two[1] - expected).abs() <= 1e-12 * expected);
+        // Overflow is a stable error, never a panic.
+        assert_eq!(
+            egarch_variance_forecasts(1e308, 1.0, 1.0, 1.0, 1.0, 1e308, 1, 0).unwrap_err(),
+            SeriesError::NonFiniteResult
+        );
+        assert_eq!(
+            egarch_variance_forecasts(0.0, 0.0, 0.0, 1.0, 0.0, -1e308, 1, 7).unwrap_err(),
+            SeriesError::NonPositiveVariance { index: 7 }
+        );
+    }
+
+    #[test]
+    fn egarch_negative_loglikelihood_rejects_invalid_states() {
+        let values = [1.0, 2.0];
+        let backcast = 1.0;
+        // Non-finite parameter or beta outside [0, 1).
+        assert!(
+            egarch_negative_loglikelihood(&values, backcast, 0.0, 0.0, 0.0, 0.0, 1.0).is_infinite()
+        );
+        assert!(
+            egarch_negative_loglikelihood(&values, backcast, f64::NAN, 0.0, 0.0, 0.0, 0.5)
+                .is_infinite()
+        );
+        // The backcast log underflows exp to zero.
+        assert!(
+            egarch_negative_loglikelihood(&values, -1e308, 0.0, 0.0, 0.0, 0.0, 0.5).is_infinite()
+        );
+        // The accumulated log variance overflows after the first step.
+        assert!(
+            egarch_negative_loglikelihood(&values, 700.0, 0.0, 1e308, 0.0, 0.0, 0.9).is_infinite()
+        );
+        // A huge residual over a unit variance overflows the total.
+        assert!(
+            egarch_negative_loglikelihood(&[1e200], 1.0, 0.0, 0.0, 0.0, 0.0, 0.0).is_infinite()
+        );
+        assert!(
+            egarch_negative_loglikelihood(&values, backcast, 0.0, 0.0, 0.0, 0.0, 0.5).is_finite()
+        );
+    }
+
+    #[test]
+    fn egarch_path_reports_non_positive_variance_and_overflow() {
+        // The backcast log underflows exp to zero.
+        assert_eq!(
+            egarch_path_and_loglikelihood(&[1.0], -1e308, 0.0, 0.0, 0.0, 0.0, 0.0).unwrap_err(),
+            SeriesError::NonFiniteResult
+        );
+        // The accumulated log variance overflows.
+        assert_eq!(
+            egarch_path_and_loglikelihood(&[1.0, 2.0], 700.0, 0.0, 1e308, 0.0, 0.0, 0.9)
+                .unwrap_err(),
+            SeriesError::NonFiniteResult
+        );
+        // exp(log variance) overflows to infinity.
+        assert_eq!(
+            egarch_path_and_loglikelihood(&[1.0], 1.0, 0.0, f64::MAX, 0.0, 0.0, 0.0).unwrap_err(),
+            SeriesError::NonFiniteResult
+        );
+        // exp(log variance) underflows to zero.
+        assert_eq!(
+            egarch_path_and_loglikelihood(&[1.0], 1.0, 0.0, -1e308, 0.0, 0.0, 0.0).unwrap_err(),
+            SeriesError::NonPositiveVariance { index: 0 }
+        );
+        // A huge residual over a unit variance overflows the total.
+        assert_eq!(
+            egarch_path_and_loglikelihood(&[1e200], 1.0, 0.0, 0.0, 0.0, 0.0, 0.0).unwrap_err(),
+            SeriesError::NonFiniteResult
+        );
+    }
+
+    #[test]
+    fn egarch_forecast_errors_are_typed() {
+        // The first log variance overflows.
+        assert_eq!(
+            egarch_variance_forecasts(1e308, 0.0, 0.0, 1.0, 1.0, 1e308, 1, 0).unwrap_err(),
+            SeriesError::NonFiniteResult
+        );
+        // A later step's exponential overflows.
+        assert_eq!(
+            egarch_variance_forecasts(700.0, 0.0, 0.0, 0.9, 0.0, 0.0, 2, 0).unwrap_err(),
+            SeriesError::NonFiniteResult
+        );
+        // A later step's exponential underflows to zero.
+        assert_eq!(
+            egarch_variance_forecasts(-700.0, 0.0, 0.0, 0.9, 0.0, 0.0, 2, 0).unwrap_err(),
+            SeriesError::NonPositiveVariance { index: 1 }
+        );
+    }
+
+    #[test]
+    fn egarch_rejects_unrepresentable_scale() {
+        // A subnormal residual scale leaves every starting omega outside
+        // arch's log(target) +/- log(10000) optimiser box.
+        let timestamps = short_timestamps(12);
+        let values: Vec<f64> = (0..12_usize)
+            .map(|index| {
+                if index.is_multiple_of(2) {
+                    1e-160
+                } else {
+                    2e-160
+                }
+            })
+            .collect();
+        assert_eq!(
+            compute_egarch_volatility(&timestamps, &values, 1).unwrap_err(),
+            SeriesError::GarchNonConvergence
+        );
+    }
+
+    #[test]
+    fn egarch_rejects_degenerate_inputs() {
+        let timestamps = short_timestamps(12);
+        assert_eq!(
+            compute_egarch_volatility(&timestamps, &[1.0; 12], 1).unwrap_err(),
+            SeriesError::ZeroVariance
+        );
+        assert_eq!(
+            compute_egarch_volatility(&timestamps[..5], &[1.0, 2.0, 3.0, 4.0, 5.0], 1).unwrap_err(),
+            SeriesError::InsufficientSamples {
+                required: GARCH_MIN_OBSERVATIONS,
+                actual: 5
+            }
+        );
+        assert_eq!(
+            compute_egarch_volatility(&timestamps, &SUNSPOTS_DIFF[..12], 0).unwrap_err(),
+            SeriesError::InvalidHorizon { horizon: 0 }
+        );
+        assert_eq!(
+            compute_egarch_volatility(
+                &timestamps,
+                &[
+                    1.0,
+                    f64::NAN,
+                    3.0,
+                    4.0,
+                    5.0,
+                    6.0,
+                    7.0,
+                    8.0,
+                    9.0,
+                    10.0,
+                    11.0,
+                    12.0
+                ],
+                1
+            )
+            .unwrap_err(),
+            SeriesError::NonFiniteValue { index: 1 }
+        );
     }
 
     #[test]

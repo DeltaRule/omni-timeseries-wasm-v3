@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 86 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 87 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -30,7 +30,10 @@ use crate::forecast::{
     compute_seasonal_naive_forecast_options, compute_simple_exponential_smoothing_forecast,
     compute_simple_exponential_smoothing_forecast_options, compute_theta_forecast,
 };
-use crate::garch::{compute_arch_lm, compute_garch_volatility, compute_gjr_garch_volatility};
+use crate::garch::{
+    compute_arch_lm, compute_egarch_volatility, compute_garch_volatility,
+    compute_gjr_garch_volatility,
+};
 use crate::johansen::compute_johansen_cointegration;
 use crate::missing::{compute_impute_series, compute_interpolate_series, compute_upsample_series};
 use crate::multiseries::{
@@ -904,6 +907,56 @@ pub fn gjr_garch_volatility_series(
 ) -> Result<Vec<f64>, JsValue> {
     let result =
         compute_gjr_garch_volatility(timestamps_ms, values, horizon).map_err(to_js_value)?;
+    let mut output =
+        Vec::with_capacity(9 + result.conditional_variance.len() + result.forecasts.len());
+    output.push(result.mu);
+    output.push(result.omega);
+    output.push(result.alpha);
+    output.push(result.gamma);
+    output.push(result.beta);
+    output.push(result.persistence);
+    output.push(result.log_likelihood);
+    output.push(result.aic);
+    output.push(result.bic);
+    output.extend(result.conditional_variance);
+    output.extend(result.forecasts);
+    Ok(output)
+}
+
+/// EGARCH(1,1) volatility fit and forecast with a constant mean
+/// (arch `arch_model(y, mean="Constant", vol="EGARCH", p=1, o=1, q=1)`,
+/// contract §10.17): Gaussian maximum likelihood over
+/// `ln sigma2_t = omega + alpha (|z_{t-1}| - E|z|) + gamma z_{t-1} +
+/// beta ln sigma2_{t-1}` with `z_t = eps_t / sigma_t` and
+/// `E|z| = sqrt(2/pi)`, with `0 <= beta < 1` (arch's stationarity
+/// constraint) enforced by the optimiser's bounds; the variance is
+/// `exp(ln sigma2)`, positive by construction.
+///
+/// JS inputs: series as above and `horizon: number` (forecast steps,
+/// `>= 1`). Returns the flat array `[mu, omega, alpha, gamma, beta,
+/// persistence, log_likelihood, aic, bic, sigma2 (n), variance_forecasts
+/// (horizon)]`, where `persistence = beta`, `sigma2` is the in-sample
+/// conditional-variance path and the forecasts are `E[sigma2_{T+h}]`
+/// (the first step exact, later steps the exact normal expectation of
+/// the log-variance recursion). `AIC`/`BIC` use the five fitted
+/// parameters, arch's convention. The fit is deterministic multi-start
+/// Nelder-Mead via the existing bounded optimiser; parameter and
+/// likelihood parity with arch is documented per-case (2% relative)
+/// and variance path/forecasts at 5% relative (contract §10.17).
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series or horizon, fewer than ten observations, a constant
+/// series, over-budget fit work, a non-positive conditional variance,
+/// or a failed/non-converged optimisation. It never panics.
+#[wasm_bindgen]
+pub fn egarch_volatility_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_egarch_volatility(timestamps_ms, values, horizon).map_err(to_js_value)?;
     let mut output =
         Vec::with_capacity(9 + result.conditional_variance.len() + result.forecasts.len());
     output.push(result.mu);

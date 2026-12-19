@@ -114,6 +114,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.18 Johansen work-budget review fix) | 14451 / 14862 | 97.23% | 411 |
 | Recorded baseline (§10.19 VECM increment) | 15195 / 15656 | 97.06% | 461 |
 | Recorded baseline (§10.17 GJR-GARCH increment) | 15519 / 15994 | 97.03% | 475 |
+| Recorded baseline (§10.17 EGARCH increment) | 16002 / 16526 | 96.83% | 524 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -147,6 +148,7 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.18 Johansen work-budget review fix) | 16418 / 17767 | 92.41% | 1349 |
 | Recorded baseline (§10.19 VECM increment) | 17384 / 18819 | 92.37% | 1435 |
 | Recorded baseline (§10.17 GJR-GARCH increment) | 17742 / 19207 | 92.37% | 1465 |
+| Recorded baseline (§10.17 EGARCH increment) | 18271 / 19787 | 92.34% | 1516 |
 
 Whole production files at the current (§10.14 rolling-origin forecast
 backtest increment)
@@ -4151,3 +4153,345 @@ its earlier triage, with revision-specific line numbers.
 | src/stats.rs:3524:61-3524:62 | shifted line number after the MSTL implementation (revision-specific); the earlier triage of the same Granger guard applies unchanged |
 | src/stats.rs:3526:49-3526:50 | shifted line number after the MSTL implementation (revision-specific); the earlier triage of the same Granger guard applies unchanged |
 | src/stats.rs:3530:65-3530:66 | shifted line number after the MSTL implementation (revision-specific); the earlier triage of the same Granger guard applies unchanged |
+
+
+## Re-record after the EGARCH(1,1) increment (§10.17)
+
+The baseline was re-recorded after adding `egarch_volatility_series`. `src/ffi.rs` gained one wrapper (its `JsValue` error edge is WASM-only and cannot execute natively), and `src/garch.rs` gained the EGARCH likelihood, path, starting grid and forecast code; the entries below are either revision-specific line shifts of already-triaged constructs or the new EGARCH defensive edges, triaged in the right-hand column.
+
+| Entry | Triage |
+| --- | --- |
+| src/ffi.rs:102:78-102:79 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:103:64-103:65 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:155:86-155:87 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:156:38-156:49 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:156:50-156:88 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:192:89-192:90 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:193:38-193:49 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:193:50-193:88 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:263:26-263:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:302:26-302:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:418:26-418:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:458:30-458:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:664:26-664:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:717:30-717:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:776:30-776:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:817:83-817:84 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:861:95-861:96 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:909:90-909:91 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:959:96-959:97 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1040:26-1040:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1111:26-1111:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1160-1184 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1160:1-1170:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1171:25-1171:51 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1171:25-1184:26 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1172:9-1172:22 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1173:9-1173:15 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1175:22-1175:38 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1176:23-1176:40 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1177:13-1177:18 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1178:13-1178:21 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1179:13-1179:20 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1184:26-1184:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1186-1189 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1186:9-1186:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1186:9-1186:91 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1186:28-1186:53 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1187:5-1187:40 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1188:22-1188:45 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1189:9-1189:33 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1191-1193 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1191:5-1191:40 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1234-1243 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1234:1-1239:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1240:19-1240:44 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1240:19-1240:95 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1240:45-1240:58 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1240:60-1240:61 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1240:95-1240:96 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1241:22-1241:40 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1241:22-1241:59 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1242:19-1242:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1243:9-1243:37 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1245-1246 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1245:5-1245:15 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1246:1-1246:2 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1622:84-1622:85 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1706-1727 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1706:1-1715:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1716:5-1716:25 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1716:5-1726:26 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1717:9-1717:22 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1718:9-1718:15 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1719:9-1719:20 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1720:9-1720:24 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1721:9-1721:22 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1722:9-1722:23 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1727:1-1727:2 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:1906:26-1906:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2026:30-2026:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2068:30-2068:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2100:30-2100:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2129:92-2129:93 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2165:30-2165:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2198:97-2198:98 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2227-2237 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2227:1-2233:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2234:18-2234:40 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2234:18-2235:30 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2234:41-2234:54 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2234:56-2234:62 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2234:64-2234:70 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2235:30-2235:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2236:5-2236:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2237:1-2237:2 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2354-2365 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2354:1-2361:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2362:18-2362:38 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2362:18-2363:30 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2362:39-2362:52 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2362:54-2362:60 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2362:62-2362:68 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2362:70-2362:77 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2363:30-2363:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2364:5-2364:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2365:1-2365:2 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2409-2431 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2409:1-2418:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2419:18-2419:37 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2419:18-2429:26 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2420:9-2420:22 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2421:9-2421:15 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2422:9-2422:14 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2423:9-2423:24 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2424:9-2424:14 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2425:9-2425:17 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2429:26-2429:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2430:5-2430:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2431:1-2431:2 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2506:26-2506:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2563:26-2563:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2627:26-2627:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2701:26-2701:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:2776:26-2776:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3232:26-3232:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3264:94-3264:95 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3296:88-3296:89 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3325:96-3325:97 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3368:26-3368:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3408:26-3408:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3449:26-3449:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3496-3509 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3496:1-3502:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3503:15-3503:30 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3503:15-3503:89 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3503:31-3503:36 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3503:38-3503:46 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3503:48-3503:52 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3503:89-3503:90 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3504:22-3504:32 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3505:5-3505:33 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3506:5-3506:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3507:5-3507:11 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3507:5-3507:57 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3507:20-3507:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3507:29-3507:36 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3541-3547 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3541:1-3547:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3549-3552 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3549:9-3549:33 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3549:9-3549:94 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3549:34-3549:39 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3549:41-3549:49 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3549:51-3549:55 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3549:94-3549:95 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3550:22-3550:40 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3550:22-3550:74 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3551:16-3551:35 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3552:9-3552:38 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3554 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3554:21-3554:39 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3559 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3559:9-3559:37 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3561-3562 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3561:5-3561:15 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3562:1-3562:2 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3593-3604 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3593:1-3601:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3602:5-3602:25 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3602:5-3603:30 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3602:26-3602:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3602:33-3602:41 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3602:43-3602:47 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3602:49-3602:55 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3602:57-3602:62 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3604:1-3604:2 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3640-3647 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3640:1-3647:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3649-3653 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3649:9-3649:29 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3649:9-3649:97 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3649:30-3649:35 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3649:37-3649:45 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3649:47-3649:51 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3649:53-3649:59 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3649:97-3649:98 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3650:22-3650:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3651:5-3651:29 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3652:5-3652:15 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3653:1-3653:2 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3710-3717 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3710:1-3715:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3716:5-3716:35 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3716:5-3716:95 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3716:36-3716:41 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3716:43-3716:51 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3717:1-3717:2 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3794-3814 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3794:1-3802:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3803:15-3803:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3803:15-3812:26 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3804:9-3804:14 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3805:9-3805:17 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3806:9-3806:13 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3807:9-3807:15 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3808:9-3808:18 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3812:26-3812:27 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3813:5-3813:24 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3814:1-3814:2 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3855-3878 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3855:1-3865:31 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3866:5-3866:26 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3866:5-3877:26 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3867:9-3867:14 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3868:9-3868:17 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3869:9-3869:13 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3870:9-3870:15 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3871:9-3871:18 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3872:9-3872:19 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3873:9-3873:22 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/ffi.rs:3878:1-3878:2 | WASM-only `JsValue` error edge (the EGARCH wrapper adds another such block, and the rest are revision-specific shifts); covered by `wasm-pack test --node`, the earlier section's triage applies unchanged |
+| src/garch.rs:207:88-207:89 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:223:88-223:89 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:224:91-224:92 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:229:25-229:26 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:229:47-229:48 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:242:48-242:49 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:251:48-251:49 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:252:62-252:63 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:263:68-263:69 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:268:51-268:52 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:268:59-268:60 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:274 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:274:13-274:53 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:278:9-278:46 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:296:55-296:56 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:297:61-297:62 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:299:75-299:76 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:330 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:330:9-330:49 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:513:33-513:34 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:514:48-514:49 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:521:13-521:53 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:529 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:529:13-529:53 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:555:96-555:97 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:556:97-556:98 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:558:54-558:55 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:561:90-561:91 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:579:96-579:97 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:588:6-588:7 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:616:25-616:26 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:616:47-616:48 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:627:32-627:33 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:628:33-628:34 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:636:75-636:76 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:668 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:668:22-668:27 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:672:84-672:85 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:674:79-674:80 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:676 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:676:9-676:53 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:678:51-678:52 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:682:9-682:53 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:694:71-694:72 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:695:87-695:88 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:703:41-703:42 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:712:6-712:7 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:781 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:781:13-781:33 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:786 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:786:13-786:33 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:825 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:825:13-825:53 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:853 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:853:21-853:29 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:925 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:925:9-925:20 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1000:25-1000:26 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1000:47-1000:48 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1003:59-1003:60 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1011:32-1011:33 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1012:33-1012:34 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1021:79-1021:80 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1031:5-1031:6 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1035:9-1035:10 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1038 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1038:9-1038:53 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1050-1054 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1050:23-1050:28 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1051:45-1051:77 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1052:22-1052:27 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1053:9-1053:10 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1054:6-1054:7 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1056:88-1056:89 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1058:90-1058:91 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1060 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1060:9-1060:53 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1062:65-1062:66 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1066 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1066:9-1066:53 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1078:71-1078:72 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1079:87-1079:88 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1084:41-1084:42 | shifted line number after the EGARCH implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1095:6-1095:7 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1193 | EGARCH likelihood's log-variance overflow guard: the optimiser box keeps it unreachable, and returning infinity makes the simplex avoid the state |
+| src/garch.rs:1193:13-1193:33 | EGARCH likelihood's log-variance overflow guard: the optimiser box keeps it unreachable, and returning infinity makes the simplex avoid the state |
+| src/garch.rs:1236 | EGARCH final-fit log-variance overflow guard; defensive because the fitted path is finite |
+| src/garch.rs:1236:13-1236:53 | EGARCH final-fit log-variance overflow guard; defensive because the fitted path is finite |
+| src/garch.rs:1270 | EGARCH starting-grid exhaustion guard: the fixed grid is never empty, retained for exhaustiveness |
+| src/garch.rs:1270:9-1270:53 | EGARCH starting-grid exhaustion guard: the fixed grid is never empty, retained for exhaustiveness |
+| src/garch.rs:1355 | EGARCH first forecast's overflow guard (a horizon-1 forecast of an overflowing variance) |
+| src/garch.rs:1355:9-1355:49 | EGARCH first forecast's overflow guard (a horizon-1 forecast of an overflowing variance) |
+| src/garch.rs:1384 | EGARCH moment-factor overflow guard after a later forecast step |
+| src/garch.rs:1384:17-1384:57 | EGARCH moment-factor overflow guard after a later forecast step |
+| src/garch.rs:1415:25-1415:26 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1415:47-1415:48 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1423 | EGARCH unrepresentable log-omega bounds guard: a finite positive target keeps both bounds finite, retained for exhaustiveness |
+| src/garch.rs:1423:9-1423:53 | EGARCH unrepresentable log-omega bounds guard: a finite positive target keeps both bounds finite, retained for exhaustiveness |
+| src/garch.rs:1432:32-1432:33 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1433:33-1433:34 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1440 | EGARCH no-interior-start guard; exercised by the subnormal-scale unit test |
+| src/garch.rs:1440:9-1440:53 | EGARCH no-interior-start guard; exercised by the subnormal-scale unit test |
+| src/garch.rs:1449:76-1449:77 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1480 | EGARCH objective's out-of-constraint decode arm: optimiser coordinates stay inside the box, retained for exhaustiveness |
+| src/garch.rs:1480:21-1480:34 | EGARCH objective's out-of-constraint decode arm: optimiser coordinates stay inside the box, retained for exhaustiveness |
+| src/garch.rs:1484-1488 | EGARCH optimiser error mapping (NonFiniteResult -> GarchNonConvergence) |
+| src/garch.rs:1484:23-1484:28 | EGARCH optimiser error mapping (NonFiniteResult -> GarchNonConvergence) |
+| src/garch.rs:1485:45-1485:77 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1486:22-1486:27 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1487:9-1487:10 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1488:6-1488:7 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1490:85-1490:86 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1492:87-1492:88 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1494 | EGARCH post-optimisation decode guard |
+| src/garch.rs:1494:9-1494:53 | EGARCH post-optimisation decode guard |
+| src/garch.rs:1500 | EGARCH persistence >= 1 rounding guard; the bounds enforce beta < 1 |
+| src/garch.rs:1500:9-1500:53 | EGARCH persistence >= 1 rounding guard; the bounds enforce beta < 1 |
+| src/garch.rs:1512:71-1512:72 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1513:87-1513:88 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1518:41-1518:42 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+| src/garch.rs:1521 | EGARCH last standardised residual finiteness guard |
+| src/garch.rs:1521:9-1521:49 | EGARCH last standardised residual finiteness guard |
+| src/garch.rs:1532:6-1532:7 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |

@@ -17,7 +17,7 @@ outputs); see `docs/project-skills.md`.
 
 | Path | Role |
 | --- | --- |
-| `requirements-verification.txt` | Pinned Python environment (harness only; never a runtime dependency of the crate). Every direct and transitive package is `==`-pinned for CPython 3.13. Direct stack: NumPy, SciPy, pandas, scikit-learn, statsmodels, arch (plus matplotlib/requests/pytest used by the Docker `verify` smoke check). `arch` is the Phillips-Perron golden reference (§10.9), pinned since the PP export shipped, and also the GARCH(1,1) reference (§10.17); statsmodels provides the ARCH-LM reference (`het_arch`). |
+| `requirements-verification.txt` | Pinned Python environment (harness only; never a runtime dependency of the crate). Every direct and transitive package is `==`-pinned for CPython 3.13. Direct stack: NumPy, SciPy, pandas, scikit-learn, statsmodels, arch (plus matplotlib/requests/pytest used by the Docker `verify` smoke check). `arch` is the Phillips-Perron golden reference (§10.9), pinned since the PP export shipped, and also the GARCH(1,1)/GJR-GARCH(1,1)/EGARCH(1,1) reference (§10.17); statsmodels provides the ARCH-LM reference (`het_arch`). |
 | `verification/generate_fixtures.py` | Local, manual regeneration script. The **only** component that touches the network. Computes every `expected` value from the dataset CSVs it writes: NumPy explicit loops for the contract primitives, SciPy `stats` moments/correlations and FFT, scikit-learn `f_regression`/`mutual_info_regression`, statsmodels `adfuller` where those libraries define the reference statistic, statsmodels `ExponentialSmoothing` (heuristic initialisation) plus NumPy OLS for the prediction cases (contract §10.3), arch `PhillipsPerron` for the Phillips-Perron cases (contract §10.9), statsmodels `het_arch` for ARCH-LM and arch `arch_model` for GARCH(1,1) (contract §10.17). Before writing anything it checks every generated CSV against the independent `EXPECTED_CSV_SHA256` pins in the same file (see *Regenerating fixtures*). |
 | `verification/fixtures/<id>.csv` | Dataset on the contract axis: `timestamp_ms,value` rows, period-start UTC epoch ms. |
 | `verification/fixtures/<id>.json` | Provenance/licence manifest, CSV SHA-256, tolerances, and golden cases. |
@@ -577,8 +577,8 @@ interval half-widths `1e-4` (statsmodels exact closed form) or `0.15`
 structural (`forecast_uc`) cases carry forecasts `0.06`, interval
 half-widths `0.15` and log-likelihood/AIC/BIC `1e-3` relative against
 the multi-start exact-diffuse statsmodels reference (its parameter
-vector is recorded but not tolerance-checked), and GARCH cases carry
-`parameter_relative_tolerance` `0.02` (mu/omega/alpha/beta,
+vector is recorded but not tolerance-checked), and GARCH-family cases
+carry `parameter_relative_tolerance` `0.02` (mu/omega/alpha/gamma/beta,
 persistence, log-likelihood and AIC/BIC) and
 `variance_relative_tolerance` `0.05` (conditional-variance path and
 variance forecasts) against arch fitted with `rescale=False` (arch's
@@ -651,7 +651,9 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   arch `arch_model(..., mean="Constant", vol="GARCH", p=1, q=1,
   rescale=False).fit()` for the GARCH(1,1) cases (first differences of
   the AirPassengers and a Sunspots prefix, recorded explicitly in the
-  case), and statsmodels
+  case), the same for `vol="GARCH", p=1, o=1, q=1` (GJR-GARCH) and
+  `vol="EGARCH", p=1, o=1, q=1` (EGARCH, whose multi-step forecasts are
+  arch's seeded simulation mean), and statsmodels
   `grangercausalitytests` (column pair `[y, x]`, `addconst=True`)
   for the bivariate Granger cases pairing the AirPassengers and CO2
   fixtures, statsmodels `MSTL(periods, windows, iterate, stl_kwargs)`
@@ -682,8 +684,9 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   `maxlag=None`; `exog` cases via an independent NumPy design),
   `kpss`, arch's `PhillipsPerron` (statistic, Z-alpha cross-check,
   p-value and 1/5/10% critical values, lag resolution), `het_arch`
-  for ARCH-LM, arch `arch_model(..., rescale=False)` for the GARCH
-  parameters, likelihood, criteria, variance path and forecasts,
+  for ARCH-LM, arch `arch_model(..., rescale=False)` for the
+  GARCH-family parameters, likelihood, criteria, variance path and
+  forecasts,
   `grangercausalitytests`,
   and `seasonal_decompose` under the §10.9
   `two_sided`/`extrapolate_trend` options and its own

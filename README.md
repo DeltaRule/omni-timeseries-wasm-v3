@@ -10,8 +10,8 @@ at the boundary. The placeholder exports prove the end-to-end pipeline
 ([`docs/data-contract.md`](docs/data-contract.md)) defines the validated
 axis, gap/duplicate policy, and rolling/resampling primitives, the
 analytics exports (descriptive statistics, rolling std, ACF/PACF, ADF
-(with autolag/exog options), KPSS, Phillips-Perron, ARCH-LM, GARCH(1,1)
-and GJR-GARCH(1,1) volatility, Granger causality, seasonal
+(with autolag/exog options), KPSS, Phillips-Perron, ARCH-LM, GARCH(1,1),
+GJR-GARCH(1,1) and EGARCH(1,1) volatility, Granger causality, seasonal
 decomposition (with one-sided/extrapolation/period-inference options)) build on
 that contract, the feature exports
 (past-only lag features, rolling feature rows, differencing, dominant
@@ -219,6 +219,7 @@ the `rlib`.
 | `arch_lm_test_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lags: number): Float64Array` — `[lm_statistic, lm_p_value, f_statistic, f_p_value, lags]` (`lags = 0` = statsmodels default `min(10, n // 5)`; §10.17) |
 | `garch_volatility_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[mu, omega, alpha, beta, persistence, log_likelihood, aic, bic, sigma2 (n), variance_forecasts (horizon)]` (§10.17) |
 | `gjr_garch_volatility_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[mu, omega, alpha, gamma, beta, persistence, log_likelihood, aic, bic, sigma2 (n), variance_forecasts (horizon)]` (§10.17) |
+| `egarch_volatility_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[mu, omega, alpha, gamma, beta, persistence, log_likelihood, aic, bic, sigma2 (n), variance_forecasts (horizon)]` (§10.17) |
 | `granger_causality_series` | `fn(&[i64], &[f64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, y: Float64Array \| number[], x: Float64Array \| number[], max_lag: number): Float64Array` — lag-major `9 * max_lag`: per lag `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f, params_f_p]` (§10.9) |
 | `var_fit_series` | `fn(&[f64], u32, &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(endog: Float64Array \| number[], n_series: number, exog: Float64Array \| number[], n_exog: number, order: number): Float64Array` — flat row-major multi-column matrix; params `(1 + n_exog + n_series * order) x n_series`, residuals, `sigma_u`, then `aic, bic, hqic, fpe` (§10.15) |
 | `var_select_order_series` | `fn(&[f64], u32, &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(endog, n_series, exog, n_exog, maxlags: number): Float64Array` — `[aic, bic, hqic, fpe]` per order `1..=maxlags`, then the four selected orders (§10.15) |
@@ -348,9 +349,12 @@ Contract of the placeholder exports (the data-contract exports implement
   is Engle's ARCH-LM test on the squared series (statsmodels
   `het_arch`), `garch_volatility_series` fits a constant-mean
   GARCH(1,1) by Gaussian QMLE and returns the conditional-variance
-  path and variance forecasts, and `gjr_garch_volatility_series` does
+  path and variance forecasts, `gjr_garch_volatility_series` does
   the same for the asymmetric GJR-GARCH(1,1) with its leverage
-  `gamma` (contract §10.17); `granger_causality_series`
+  `gamma`, and `egarch_volatility_series` fits the log-variance
+  EGARCH(1,1) (exponential asymmetry, persistence `beta`) with exact
+  normal-expectation multi-step forecasts (contract §10.17);
+  `granger_causality_series`
   takes a second equal-length candidate-cause column and returns the
   per-lag F, chi-square, likelihood-ratio and parameter-F statistics
   and p-values of statsmodels `grangercausalitytests` (a leading-
@@ -581,7 +585,7 @@ fallible operations return `Result` at the boundary instead of aborting.
 
 ### Release artefact size
 
-Measured 2026-12-18 with the pinned toolchain (Rust 1.100.1,
+Measured 2026-12-19 with the pinned toolchain (Rust 1.100.1,
 wasm-pack 0.15.1, `wasm-bindgen 0.2.130`):
 
 ```sh
@@ -589,8 +593,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **796,933 bytes** (SHA-256
-`c6f541bb7809bda89addaac64a1eba9cb9381f0eaccb2d3e654bf8d66d060a1f`; the
+`time_series_wasm_v3_bg.wasm` is **821,622 bytes** (SHA-256
+`54c941edba77d8cb1f7b72d9943ee125d5ada9f3bab0def69e97136111ce757a`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -632,8 +636,8 @@ psi-weight prediction intervals, and Ljung-Box residual
 diagnostics, plus the general incomplete-gamma in
 `src/special_functions.rs`), the §10.17 volatility code
 (`src/garch.rs`: the ARCH-LM squared-lag auxiliary regression and the
-GARCH(1,1)/GJR-GARCH(1,1) Gaussian likelihood recursions over the
-shared bounded optimiser), the state-space core
+GARCH(1,1)/GJR-GARCH(1,1)/EGARCH(1,1) Gaussian likelihood recursions
+over the shared bounded optimiser), the state-space core
 (`src/statespace.rs`: diffuse Kalman filter with steady-state
 handling for the multivariate follow-ons, plus the bounded
 multi-start optimiser ETS selection and GARCH fit with) and ETS selection
@@ -694,6 +698,7 @@ the export — split or downsample the series upstream and retry.
 | `arch_lm_test_series` (§10.17) | Householder QR `O(rows * parameters^2)` with `rows = n - lags`, `parameters = lags + 1` | work `<= 40,000,000` (`MAX_QR_WORK`) and design entries `<= 1,000,000` (`MAX_DESIGN_ENTRIES`) |
 | `garch_volatility_series` (§10.17) | `O((starts * evaluations + 16 + 1) * n)` likelihood sample visits (optimiser, starting grid and final path) plus `horizon` forecast steps | visits `<= 40,000,000` (`MAX_GARCH_FIT_VISITS`); `starts = 5`, evaluations per start `100..=2,000` (derived from the budget; below 100 errors) |
 | `gjr_garch_volatility_series` (§10.17) | `O((starts * evaluations + 64 + 1) * n)` likelihood sample visits (optimiser, GJR starting grid and final path) plus `horizon` forecast steps | visits `<= 40,000,000` (`MAX_GARCH_FIT_VISITS`, shared); `starts = 5`, evaluations per start `100..=2,000` (derived from the budget; below 100 errors) |
+| `egarch_volatility_series` (§10.17) | `O((starts * evaluations + 48 + 1) * n)` likelihood sample visits (optimiser, EGARCH starting grid and final path) plus `horizon` forecast steps | visits `<= 40,000,000` (`MAX_GARCH_FIT_VISITS`, shared); `starts = 5`, evaluations per start `100..=2,000` (derived from the budget; below 100 errors) |
 | `granger_causality_series` (§10.9) | Householder QR `O(sum_L (n-L) * ((2L+1)^2 + (L+1)^2))` over the joint + restricted design of every lag | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap; checked before allocating |
 | `var_*_series` (§10.15) | Householder QR `O(n_series * nobs * params^2)` per fit (order selection sums over `p = 1..=maxlags`); MA/orthogonalisation `O((periods * order + periods) * n_series^3)`; recursive forecasts `O(steps * n_series * (1 + n_exog + order * n_series))` | QR work `<= 40,000,000` (`MAX_QR_WORK`), MA/prediction work `<= 40,000,000` (`MAX_VAR_VISITS`), designs `<= 1,000,000` entries, outputs `<= 1,000,000` entries; all checked before the heavy computation |
 | `johansen_cointegration_series` (§10.18) | `2 * n_series` auxiliary QR factorisations `O(n_series * T * (k_ar_diff * n_series + d + 1)^2)` plus detrending, moment products and `O(n_series^3)` eigen/normalisation | work `<= 40,000,000` (`MAX_JOHANSEN_VISITS`), aggregate QR term also `<= 40,000,000` (`MAX_QR_WORK`), design `<= 1,000,000` entries, output `<= 1,000,000` entries; checked before allocating |
@@ -853,7 +858,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **796,933 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **821,622 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -1026,7 +1031,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 86 exports — over 20,000 calls asserting `Ok` with
+all 87 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
