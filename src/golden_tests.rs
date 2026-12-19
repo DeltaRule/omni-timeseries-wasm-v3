@@ -572,6 +572,20 @@ fn case_stl_options(case: &Value, context: &str) -> StlOptions {
     }
 }
 
+/// MSTL options of a case: `periods` is always explicit, absent window
+/// fields are the documented zero sentinels (statsmodels defaults).
+fn case_mstl_options(case: &Value, context: &str) -> MstlOptions {
+    MstlOptions {
+        periods: required_u32_array(case, "periods", context),
+        seasonal: optional_u32_array(case, "seasonal", context),
+        trend: optional_u32(case, "trend", 0, context),
+        low_pass: optional_u32(case, "low_pass", 0, context),
+        iterate: optional_u32(case, "iterate", 0, context),
+        inner_iter: optional_u32(case, "inner_iter", 0, context),
+        outer_iter: optional_u32(case, "outer_iter", 0, context),
+    }
+}
+
 /// Box-Cox lambda field: absent means the NaN estimate sentinel
 /// (§10.12); a recorded number is the caller-supplied lambda.
 fn case_boxcox_lambda(case: &Value, context: &str) -> f64 {
@@ -2026,6 +2040,26 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                     &format!("{context} {key}"),
                 );
             }
+        }
+        Some("mstl") => {
+            let (case_timestamps, case_values) = case_series(fixture, case, &context);
+            let actual = compute_mstl_decomposition(
+                &case_timestamps,
+                &case_values,
+                case_mstl_options(case, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: MSTL failed: {error}"));
+            let mut flat = actual.trend;
+            for component in &actual.seasonal {
+                flat.extend(component);
+            }
+            flat.extend(&actual.resid);
+            assert_close_slice(
+                &flat,
+                &required_f64_array(case, "expected", &context),
+                tolerance,
+                &context,
+            );
         }
         Some("kpss") => {
             let expected = case
@@ -3734,6 +3768,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "kpss" => "kpss_test_series",
         "pp" => "phillips_perron_series",
         "arch_lm" => "arch_lm_test_series",
+        "mstl" => "mstl_decompose_series",
         "garch" => "garch_volatility_series",
         "gjr_garch" => "gjr_garch_volatility_series",
         "granger" => "granger_causality_series",

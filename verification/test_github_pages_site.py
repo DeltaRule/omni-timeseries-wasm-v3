@@ -55,6 +55,7 @@ EXPECTED_EXPORTS = {
     "granger_causality_series",
     "seasonal_decompose_series",
     "stl_decompose_series",
+    "mstl_decompose_series",
     "lag_features_series",
     "differenced_series",
     "rolling_features_series",

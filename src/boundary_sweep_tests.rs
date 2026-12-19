@@ -76,7 +76,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 82] = [
+const FALLIBLE_EXPORTS: [&str; 83] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -96,6 +96,7 @@ const FALLIBLE_EXPORTS: [&str; 82] = [
     "granger_causality_series",
     "seasonal_decompose_series",
     "stl_decompose_series",
+    "mstl_decompose_series",
     "lag_features_series",
     "differenced_series",
     "rolling_features_series",
@@ -759,6 +760,21 @@ trait SweepApi {
         trend: u32,
         low_pass: u32,
         robust: bool,
+        inner_iter: u32,
+        outer_iter: u32,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the exported MSTL signature (series, period list, window list and five scalar options)"
+    )]
+    fn mstl_decompose_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        periods: &[u32],
+        seasonal: &[u32],
+        trend: u32,
+        low_pass: u32,
+        iterate: u32,
         inner_iter: u32,
         outer_iter: u32,
     ) -> Result<Vec<f64>, String>;
@@ -1643,6 +1659,41 @@ impl SweepApi for NativeSweep {
         let mut output = Vec::with_capacity(3 * decomposition.seasonal.len());
         output.extend(&decomposition.seasonal);
         output.extend(&decomposition.trend);
+        output.extend(&decomposition.resid);
+        Ok(output)
+    }
+
+    fn mstl_decompose_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        periods: &[u32],
+        seasonal: &[u32],
+        trend: u32,
+        low_pass: u32,
+        iterate: u32,
+        inner_iter: u32,
+        outer_iter: u32,
+    ) -> Result<Vec<f64>, String> {
+        let decomposition = compute_mstl_decomposition(
+            timestamps_ms,
+            values,
+            MstlOptions {
+                periods: periods.to_vec(),
+                seasonal: seasonal.to_vec(),
+                trend,
+                low_pass,
+                iterate,
+                inner_iter,
+                outer_iter,
+            },
+        )
+        .map_err(|error| error.boundary_message())?;
+        let mut output =
+            Vec::with_capacity(decomposition.trend.len() * (decomposition.seasonal.len() + 2));
+        output.extend(&decomposition.trend);
+        for component in &decomposition.seasonal {
+            output.extend(component);
+        }
         output.extend(&decomposition.resid);
         Ok(output)
     }
@@ -2888,6 +2939,31 @@ impl SweepApi for ExportedSweep {
             trend,
             low_pass,
             robust,
+            inner_iter,
+            outer_iter,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn mstl_decompose_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        periods: &[u32],
+        seasonal: &[u32],
+        trend: u32,
+        low_pass: u32,
+        iterate: u32,
+        inner_iter: u32,
+        outer_iter: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::mstl_decompose_series(
+            timestamps_ms,
+            values,
+            periods,
+            seasonal,
+            trend,
+            low_pass,
+            iterate,
             inner_iter,
             outer_iter,
         )
@@ -4203,6 +4279,26 @@ fn diff_len128(n: usize, lag: u32) -> u128 {
     len128(n).saturating_sub(u128::from(lag))
 }
 
+/// Documented MSTL flat length `n * (k + 2)` (`trend`, `k` seasonal
+/// components and `resid`), only for a period list the export accepts:
+/// non-empty, each `>= 2`, strictly increasing, and
+/// `n > 2 * max(period)`.
+fn mstl_len128(n: usize, periods: &[u32]) -> Option<u128> {
+    let (&max_period, _) = periods.split_last()?;
+    let mut previous = 0_u32;
+    for (index, &period) in periods.iter().enumerate() {
+        if period < 2 || (index > 0 && period <= previous) {
+            return None;
+        }
+        previous = period;
+    }
+    if len128(n) <= 2 * u128::from(max_period) {
+        return None;
+    }
+    let components = u128::try_from(periods.len()).ok()?.checked_add(2)?;
+    len128(n).checked_mul(components)
+}
+
 fn assert_forecast_metrics(export: &str, context: &str, output: &[f64]) {
     assert!(output.len() >= 3, "{context}: {export} output too short");
     for metric in output.iter().rev().take(3) {
@@ -5320,6 +5416,86 @@ fn sweep_stl<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverag
         let low_pass = pick_u32(rng, &[0, 1, 2, 3, 5, 9, u32::MAX]);
         let robust = rng.coin();
         check(&case, period, seasonal, trend, low_pass, robust, coverage);
+    }
+}
+
+fn sweep_mstl<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], coverage: &mut Coverage) {
+    let export = "mstl_decompose_series";
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "sweep closure mirrors the exported MSTL option set"
+    )]
+    let check = |case: &SeriesCase,
+                 periods: &[u32],
+                 seasonal: &[u32],
+                 trend: u32,
+                 low_pass: u32,
+                 iterate: u32,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} periods={periods:?} seasonal={seasonal:?} trend={trend} \
+             low_pass={low_pass} iterate={iterate}",
+            case.label
+        );
+        check_vec(
+            coverage,
+            export,
+            &context,
+            A::mstl_decompose_series(
+                &case.timestamps,
+                &case.values,
+                periods,
+                seasonal,
+                trend,
+                low_pass,
+                iterate,
+                0,
+                0,
+            ),
+            mstl_len128(case.values.len(), periods),
+        );
+    };
+    for case in pool {
+        // The shortest period list the domain accepts, then a pair;
+        // every rejection path: empty, period 1, unsorted, duplicate,
+        // max period too long for n, window-count mismatch and
+        // out-of-domain windows.
+        let max_valid = u32::try_from(case.values.len().saturating_sub(1) / 2).unwrap_or(u32::MAX);
+        check(case, &[], &[], 0, 0, 0, coverage);
+        check(case, &[1], &[], 0, 0, 0, coverage);
+        check(case, &[2], &[], 0, 0, 0, coverage);
+        check(case, &[2, 3], &[], 0, 0, 0, coverage);
+        check(case, &[3, 2], &[], 0, 0, 0, coverage);
+        check(case, &[2, 2], &[], 0, 0, 0, coverage);
+        check(
+            case,
+            &[2, max_valid.saturating_add(1)],
+            &[],
+            0,
+            0,
+            0,
+            coverage,
+        );
+        check(case, &[2, 3], &[0], 0, 0, 0, coverage);
+        check(case, &[2, 3], &[3, 7], 0, 0, 0, coverage);
+        check(case, &[2, 3], &[2, 8], 0, 0, 0, coverage);
+        check(case, &[2, 3], &[], 2, 2, 0, coverage);
+        check(case, &[2, 3], &[], 0, 0, 3, coverage);
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let periods: Vec<u32> = (0..rng.below(4))
+            .map(|_| pick_u32(rng, &[0, 1, 2, 3, 4, 8, u32::MAX]))
+            .collect();
+        let seasonal: Vec<u32> = (0..rng.below(3))
+            .map(|_| pick_u32(rng, &[0, 1, 2, 3, 7, 8, 9, u32::MAX]))
+            .collect();
+        let trend = pick_u32(rng, &[0, 1, 2, 3, 5, 9, u32::MAX]);
+        let low_pass = pick_u32(rng, &[0, 1, 2, 3, 5, 9, u32::MAX]);
+        let iterate = pick_u32(rng, &[0, 1, 2, 5, u32::MAX]);
+        check(
+            &case, &periods, &seasonal, trend, low_pass, iterate, coverage,
+        );
     }
 }
 
@@ -9429,6 +9605,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_granger::<A>(&mut rng, &pool, &mut coverage);
     sweep_seasonal_decompose::<A>(&mut rng, &pool, &mut coverage);
     sweep_stl::<A>(&mut rng, &pool, &mut coverage);
+    sweep_mstl::<A>(&mut rng, &pool, &mut coverage);
     sweep_lag_features::<A>(&mut rng, &pool, &mut coverage);
     sweep_differenced::<A>(&mut rng, &pool, &mut coverage);
     sweep_rolling_features::<A>(&mut rng, &pool, &mut coverage);

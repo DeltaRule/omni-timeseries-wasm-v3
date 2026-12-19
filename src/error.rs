@@ -400,6 +400,19 @@ pub(crate) enum SeriesError {
         window: u32,
         period: u32,
     },
+    /// MSTL periods were not strictly increasing
+    /// (`mstl_decompose_series`): statsmodels sorts silently, this
+    /// contract requires the caller's order to be the output order.
+    UnsortedPeriod {
+        index: usize,
+        previous: u32,
+        current: u32,
+    },
+    /// MSTL periods repeated a value (`mstl_decompose_series`).
+    DuplicatePeriod { index: usize, period: u32 },
+    /// The MSTL seasonal-window list was neither empty (all defaults)
+    /// nor one entry per period (`mstl_decompose_series`).
+    MstlWindowCountMismatch { periods: usize, windows: usize },
     /// The Granger target and candidate cause series had different
     /// lengths (`granger_causality_series`).
     GrangerLengthMismatch { y: usize, x: usize },
@@ -1099,6 +1112,27 @@ impl fmt::Display for SeriesError {
                  windows must be odd integers >= 3, and trend/low_pass must \
                  be greater than the period"
             ),
+            Self::UnsortedPeriod {
+                index,
+                previous,
+                current,
+            } => write!(
+                f,
+                "unsorted MSTL periods: period {current} at index {index} is \
+                 below the previous period {previous}; periods must be \
+                 strictly increasing (the caller's order is the output order)"
+            ),
+            Self::DuplicatePeriod { index, period } => write!(
+                f,
+                "duplicate MSTL period {period} at index {index}: each \
+                 seasonal period may appear only once"
+            ),
+            Self::MstlWindowCountMismatch { periods, windows } => write!(
+                f,
+                "invalid MSTL seasonal windows: {windows} provided for \
+                 {periods} periods; pass one window per period or none for \
+                 the statsmodels defaults"
+            ),
             Self::GrangerLengthMismatch { y, x } => write!(
                 f,
                 "length mismatch: {y} target (y) values for {x} candidate (x) \
@@ -1309,6 +1343,9 @@ impl SeriesError {
             Self::InvalidModelDf { .. } => "INVALID_MODEL_DF",
             Self::InvalidFutureExogShape { .. } => "INVALID_FUTURE_EXOG_SHAPE",
             Self::InvalidStlWindow { .. } => "INVALID_STL_WINDOW",
+            Self::UnsortedPeriod { .. } => "UNSORTED_PERIOD",
+            Self::DuplicatePeriod { .. } => "DUPLICATE_PERIOD",
+            Self::MstlWindowCountMismatch { .. } => "MSTL_WINDOW_COUNT_MISMATCH",
             Self::GrangerLengthMismatch { .. } => "GRANGER_LENGTH_MISMATCH",
             Self::InvalidGrangerLag { .. } => "INVALID_GRANGER_LAG",
             Self::InvalidVarShape { .. } => "INVALID_VAR_SHAPE",

@@ -408,6 +408,7 @@ the budget still caps the path that replaces it:
 | `partial_autocorrelation_series` with `"ols"` (§10.8) | total QR work `sum_k (n-k)(k+1)^2` over the per-lag regressions | 40,000,000 (`MAX_QR_WORK`), plus the 1,000,000-entry per-design cap (`MAX_DESIGN_ENTRIES`) |
 | `seasonal_decompose_series` | `trend_count * filter_len` weighted filter visits | 40,000,000 (`MAX_SEASONAL_FILTER_VISITS`) |
 | `stl_decompose_series` (§10.9) | `(outer_iter + 1) * inner_iter * ((n + 2 * period) * (seasonal + 3) + n * (trend + low_pass))` LOESS/moving-average visits | 400,000,000 (`MAX_STL_VISITS`) |
+| `mstl_decompose_series` (§10.9) | the sum of the STL visit formula over every per-period fit: `iterations * sum_i (outer_iter + 1) * inner_iter * ((n + 2 * period_i) * (seasonal_i + 3) + n * (trend_i + low_pass_i))` | the summed visits 400,000,000 (`MAX_STL_VISITS`, shared) |
 | `augmented_dickey_fuller_series` (QR, explicit mode) | `observations * parameters^2` | 40,000,000 (`MAX_QR_WORK`), plus the 1,000,000-entry design cap; autolag mode (§10.9) instead charges `sum over search candidates of rows_search * parameters_L^2` plus the largest final-fit product, capping the largest candidate/final design at the same entry cap |
 | `kpss_test_series` (§10.9) | automatic-lag scan `sum_{i=1..covlags} (n-i)` plus sigma-estimator visits `sum_{i=1..L} (n-i)`, each scan charged separately before its loop | 40,000,000 per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `phillips_perron_series` (§10.9) | automatic-bandwidth scan `sum_{i=0..n_init} (m-i)` plus Newey-West estimator visits `sum_{i=1..L} (m-i)` over the `m = n - 1` regression residuals, each scan charged separately before its loop | 40,000,000 per scan (`MAX_PP_PAIR_VISITS`) |
@@ -492,6 +493,7 @@ bench service (owner non-goal) and the audit is never a hook.
 | `granger_causality_series` | `(timestamps_ms, y, x, max_lag) => Float64Array` | flat lag-major `9 * max_lag`: per lag `[lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f, params_f_p]` (§10.9) |
 | `seasonal_decompose_series` | `(timestamps_ms, values, period, model, two_sided, extrapolate_trend, zone) => Float64Array` | flat `[seasonal (n), trend (m), resid (m)]`, `m = n - filter_len + 1` without extrapolation, `m = n` with it (defaults `two_sided=true`, `extrapolate_trend="0"`, explicit `period`; §10.9) |
 | `stl_decompose_series` | `(timestamps_ms, values, period, seasonal, trend, low_pass, robust, inner_iter, outer_iter) => Float64Array` | flat `[seasonal (n), trend (n), resid (n)]`, full-length components (zero window/iteration sentinels select the statsmodels defaults; §10.9) |
+| `mstl_decompose_series` | `(timestamps_ms, values, periods, seasonal, trend, low_pass, iterate, inner_iter, outer_iter) => Float64Array` | flat `[trend (n), seasonal_1 (n), ..., seasonal_k (n), resid (n)]`, full-length components (zero window/iteration sentinels select the statsmodels MSTL defaults; §10.9) |
 | `lag_features_series` | `(timestamps_ms, values, max_lag) => Float64Array` | flat `(n - max_lag) × max_lag` row-major, row `t` aligns to target `x_t` (§10.2) |
 | `differenced_series` | `(timestamps_ms, values, lag) => Float64Array` | `x_t - x_{t-lag}` for `t = lag..n-1` |
 | `rolling_features_series` | `(timestamps_ms, values, window_ms) => Float64Array` | flat `n × 7` row-major, `[mean, std, min, max, median, slope, autocorr_lag1]` per sample (§7 window) |
@@ -1705,7 +1707,7 @@ the constant/short-series OLS error paths, lag-0 band shapes, and
 the normal-quantile values. All at the global 1e-8 native /
 1e-6 WASM tolerances.
 
-### 10.9 ADF autolag/exog, KPSS, Phillips-Perron, seasonal decomposition and STL
+### 10.9 ADF autolag/exog, KPSS, Phillips-Perron, seasonal decomposition, STL and MSTL
 
 The §10.1 ADF and seasonal exports gain the options their
 references expose, plus one exogenous-regressor extension the
@@ -1942,6 +1944,43 @@ budgets, then computation). Lags/periods still count observations
   - Work is charged as documented in §9 (`MAX_STL_VISITS`), after
     the period/window domains resolve and before any workspace is
     allocated.
+- **MSTL** (`mstl_decompose_series(ts, values, periods, seasonal,
+  trend, low_pass, iterate, inner_iter, outer_iter)`, flat
+  `[trend (n), seasonal_1 (n), ..., seasonal_k (n), resid (n)]`;
+  statsmodels `MSTL`): multiple seasonal-trend decomposition by
+  LOESS, for series with several seasonal periods (hourly: day and
+  week; energy: day and year). One STL fit runs per period and the
+  whole period cycle is repeated `iterate` times: before each fit
+  that period's current seasonal component is added back to the
+  deseasonalised series and the freshly estimated component is
+  subtracted afterwards, so later periods see the earlier ones
+  removed. The returned trend is the last fit's trend and the
+  remainder is the final deseasonalised series minus it.
+  - `periods` is a non-empty list of observation counts, each
+    `>= 2`, **strictly increasing and unique**, with
+    `n > 2 * max(periods)`. Unsorted lists are `UnsortedPeriod`,
+    repeats `DuplicatePeriod` (statsmodels silently sorts only); a
+    period below 2 or a list whose
+    maximum leaves at most two cycles is `InvalidPeriod`
+    (statsmodels drops periods `>= n / 2` with a warning instead).
+    The caller's order is the output order.
+  - `seasonal` is either empty (all defaults) or exactly one entry
+    per period: `0` selects that period's statsmodels default
+    `7 + 4 * (i + 1)` (11, 15, ...), otherwise it must be odd and
+    `>= 3`. Any other length is `MstlWindowCountMismatch`.
+  - `trend` and `low_pass` are shared across periods: `0` selects each
+    STL fit's own default (trend from that period and seasonal
+    window, low-pass the smallest odd integer above the period);
+    otherwise they must be odd, `>= 3` and greater than **every**
+    period. Out-of-domain windows are `InvalidStlWindow`.
+  - `iterate`: `0` selects 2. For a single period statsmodels forces
+    one iteration regardless of the requested count (documented and
+    reproduced); `inner_iter` (`0` = 5) and `outer_iter` (`0` = 0)
+    are the STL iteration counts of every fit (non-robust MSTL, the
+    statsmodels default).
+  - Work is the sum over every fit, charged as documented in §9
+    (`MAX_STL_VISITS`, shared with STL), after all periods/windows
+    resolve and before any workspace is allocated.
 - **Granger causality** (`granger_causality_series(ts, y, x,
   max_lag)`, flat lag-major `9 * max_lag`; statsmodels
   `grangercausalitytests` with `addconst=True` on the column pair
@@ -2010,15 +2049,21 @@ period inference (`period=0`, UTC) on AirPassengers/CO2 vs
 statsmodels' own index-frequency inference; STL default,
 robust, and explicit-window/iteration cases vs statsmodels
 `STL(...).fit(inner_iter=, outer_iter=)` (every component, all
-`n` indices), and bivariate Granger cases pairing AirPassengers
-and CO2 in both directions vs statsmodels
-`grangercausalitytests` (every lag's four statistics and
-p-values). Unit/WASM tests pin
+`n` indices); MSTL single-period (AirPassengers, period 12) and
+synthetic two-period cases under the defaults and with explicit
+windows/iterations vs statsmodels
+`MSTL(periods=, windows=, iterate=, stl_kwargs=).fit()` (trend,
+every seasonal component and remainder, all `n` indices), and
+bivariate Granger cases pairing AirPassengers and CO2 in both
+directions vs statsmodels `grangercausalitytests` (every lag's
+four statistics and p-values). Unit/WASM tests pin
 the inferred-cap formula, the exog shape/domain errors, KPSS
 lag-mode/domain/constant errors, the extrapolation edge lines,
 the irregular/unmappable/unknown-zone inference errors, the STL
 window/period domains (including too-short series and non-finite
-input), the zero-sentinel defaults, the STL work budget, and the
+input), the zero-sentinel defaults, the STL work budget, the MSTL
+period ordering/uniqueness/count/window domains and its summed
+work budget, and the
 Granger lag/y-x-length/constant/perfect-fit domains with its QR
 work budget.
 
@@ -3863,6 +3908,9 @@ contract cannot drift per call site.
 | Seasonal period/counting | `period` counts observations; at least two complete cycles required. `period=0` infers the period from the §10.4 frequency in the caller's `zone` (statsmodels `freq_to_period` table); an inferred yearly period of 1 fails the shared `period >= 2` domain. Centred two-sided filtering remains the default, one-sided an explicit §10.9 option. | statsmodels likewise counts observations and requires two cycles (matching), infers `period` from an index frequency when omitted, offers one-sided filters/`extrapolate_trend`, and decomposes trivially at period 1. | Inference stays opt-in via the documented sentinel + zone (never a silent reinterpretation of an explicit period), complete-pattern-only as in §10.4; period 1 has no seasonal content, so the existing domain error stands instead of a new degenerate path. |
 | STL domain/work | `period >= 2` with two complete cycles, odd windows `>= 3` (trend/low-pass `> period`), and a deterministic LOESS visit budget (`MAX_STL_VISITS`) checked first; zero window/iteration sentinels select the statsmodels defaults. | statsmodels `STL` validates positivity/parity of period and windows but has no two-cycle check and no work budget, so a large period/window pair can run unbounded in one synchronous call. | The shared period domain keeps STL consistent with the classical decomposition, and the budget keeps the synchronous WASM call bounded; every in-domain result still matches statsmodels at the global tolerance. |
 | STL smoother degrees/jumps | Fixed at statsmodels' defaults: degree 1 for the seasonal, trend and low-pass LOESS, jump 1 for all three. | statsmodels exposes `seasonal_deg`/`trend_deg`/`low_pass_deg` (0 or 1) and `seasonal_jump`/`trend_jump`/`low_pass_jump`. | The ticket's option surface is the windows, robust flag and iteration counts; degrees/jumps change the estimator shape rather than a default-preserving option, and jump 1 keeps the documented budget formula exact. |
+| MSTL period list | Non-empty, strictly increasing and unique periods, each `>= 2`, with `n > 2 * max(period)`; violations are typed errors and the caller's order is the flat output order. | statsmodels `MSTL` sorts periods (pairing windows with them) and silently drops any period `>= n / 2` with a `UserWarning`. | Silent sorting would make the per-period flat layout depend on hidden normalisation, and dropping a requested component would return a shorter array than documented; rejecting keeps the layout exactly the caller's request. |
+| MSTL windows/defaults | `iterate` `0` = 2 (forced to 1 for a single period, as statsmodels does), per-period seasonal defaults `7 + 4 * (i + 1)`, shared optional trend/low-pass windows, non-robust STL inner/outer `5/0`; zero sentinels select the reference defaults. | statsmodels MSTL defaults are the same (`iterate=2`, windows `7 + 4 * (i + 1)`, `STL.fit()` defaults) but its `stl_kwargs` also exposes robust fitting, degrees and jumps. | The shared trend/low-pass plus per-period seasonal surface covers the documented multi-seasonal use; the unexposed knobs are deliberately a smaller surface, not an unverified one. |
+| MSTL work/parity | The summed per-period LOESS visits are checked against `MAX_STL_VISITS` before smoothing; golden fixtures match statsmodels 0.15 `MSTL` at the native 1e-8 rule (measured maxima over all MSTL cases: 1.205080e-11 absolute, 2.422475e-9 relative). | statsmodels has no work budget, so a large period/window/iteration product can run unbounded in one synchronous call. | The budget keeps the synchronous WASM call bounded while every in-domain result still matches the reference within the global tolerance. |
 
 | Lag feature rows | Rows for `t < max_lag` are omitted (output is the complete `(n−max_lag) × max_lag` matrix); strictly past-only columns. | pandas `shift` keeps NaN rows for the incomplete prefix (verified convention). | NaN would break the finite-output guarantee (§9); omitting the prefix rows is the same information with a documented alignment (row 0 ↔ target `x_{max_lag}`). Past-only is stricter than a generic shifted frame, which will happily shift by 0 or −1 into leakage. |
 | Rolling feature windows | §7 **time** windows reused by default (mean/std columns match the existing rolling exports exactly); the opt-in §10.7 `rolling_features_window_series` evaluates the same columns over emitted count windows. `slope` is OLS on timestamp-ms and `autocorr_lag1` falls back to defined `0.0` for < 2-sample/constant windows. | ML feature recipes usually use count-based `rolling(window=N)`; pandas slope/autocorr recipes NaN on short/constant windows. | The slope definition handles irregular spacing that an observation-index slope would silently misstate, whichever window kind supplies the slice. The `0.0` fallbacks are the documented feature definitions (§10.2), not sentinel NaNs. |
@@ -3911,7 +3959,7 @@ execution continues:
 const {
   augmented_dickey_fuller_series, autocorrelation_series, downsample_series,
   partial_autocorrelation_series, granger_causality_series,
-  seasonal_decompose_series, stl_decompose_series,
+  seasonal_decompose_series, stl_decompose_series, mstl_decompose_series,
   upsample_series_linear, rolling_mean_series, descriptive_stats_series,
   lag_features_series, rolling_features_series, differenced_series,
   dominant_fft_series, feature_selection_series,
@@ -3938,6 +3986,7 @@ kpss_test_series(ts, vs, "c", "", 0);                         // [stat, p, lags,
 phillips_perron_series(ts, vs, "c", "", 0);                  // [stat, p, lags, crit...] (§10.9)
 seasonal_decompose_series(ts, vs, 2, "additive", true, "0", "UTC"); // throws: < 2 cycles
 stl_decompose_series(ts, vs, 2, 0, 0, 0, false, 0, 0);       // [seasonal(3), trend(3), resid(3)] (§10.9)
+mstl_decompose_series(ts, vs, [2], [], 0, 0, 0, 0, 0);        // throws: n <= 2 * max(period) (§10.9)
 lag_features_series(ts, vs, 1);                              // [1, 2] (past-only rows)
 differenced_series(ts, vs, 1);                               // [1, 1]
 rolling_features_series(ts, vs, 2000n);                      // 3 rows x 7 cols (§10.2)

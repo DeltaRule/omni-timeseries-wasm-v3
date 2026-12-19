@@ -1219,6 +1219,59 @@ def stl_reference(
     }
 
 
+def mstl_reference(
+    values,
+    periods,
+    *,
+    windows=None,
+    iterate=0,
+    trend=0,
+    low_pass=0,
+    inner_iter=0,
+    outer_iter=0,
+):
+    """Pure-Python MSTL over the independent STL port above.
+
+    Mirrors statsmodels 0.15 ``MSTL``: per-period STL fits, adding the
+    current seasonal component back before each fit and subtracting the
+    new one after, ``iterate`` full cycles (forced to one for a single
+    period), default seasonal windows ``7 + 4 * (i + 1)``. Returns the
+    flat ``[trend, seasonal_1, ..., seasonal_k, resid]`` layout.
+    """
+    y = [float(value) for value in values]
+    n = len(y)
+    k = len(periods)
+    if windows is None or len(windows) == 0:
+        windows = [7 + 4 * (index + 1) for index in range(k)]
+    if len(windows) != k:
+        raise AssertionError(f"{len(windows)} MSTL windows for {k} periods")
+    iterate = 1 if k == 1 else (2 if iterate == 0 else int(iterate))
+    seasonal = [[0.0] * n for _ in range(k)]
+    deseas = list(y)
+    trend_component = [0.0] * n
+    for _ in range(iterate):
+        for index in range(k):
+            deseas = [deseas[j] + seasonal[index][j] for j in range(n)]
+            result = stl_reference(
+                deseas,
+                periods[index],
+                seasonal=windows[index],
+                trend=trend,
+                low_pass=low_pass,
+                inner_iter=inner_iter,
+                outer_iter=outer_iter,
+            )
+            seasonal[index] = list(result["seasonal"])
+            deseas = [deseas[j] - seasonal[index][j] for j in range(n)]
+            trend_component = list(result["trend"])
+    resid = [deseas[j] - trend_component[j] for j in range(n)]
+    flat = list(trend_component)
+    for index in range(k):
+        flat.extend(seasonal[index])
+    flat.extend(resid)
+    return flat
+
+
 def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
     timestamps = fixture["_timestamps_ms"]
     values = fixture["_values"]
@@ -1885,6 +1938,21 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         )
         for key in ("seasonal", "trend", "resid"):
             assert_close_list(result[key], expected[key], context)
+    elif operation == "mstl":
+        # Cases may embed their own series (the synthetic two-period
+        # one); otherwise the fixture series is decomposed.
+        case_values = np.asarray(case.get("values", values), dtype=float)
+        result = mstl_reference(
+            case_values,
+            case["periods"],
+            windows=case.get("seasonal"),
+            iterate=case.get("iterate", 0),
+            trend=case.get("trend", 0),
+            low_pass=case.get("low_pass", 0),
+            inner_iter=case.get("inner_iter", 0),
+            outer_iter=case.get("outer_iter", 0),
+        )
+        assert_close_list(result, case["expected"], context)
     elif operation == "lag_features":
         # Column-sliced lag matrix (generator walks t/lag explicitly).
         max_lag = case["max_lag"]

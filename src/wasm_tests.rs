@@ -447,6 +447,26 @@ fn analytics_exports_end_to_end() {
     .unwrap_or_else(|err| panic!("stl robust failed: {err:?}"));
     assert_eq!(stl_robust.len(), 3 * 16);
     assert!(stl_robust.iter().all(|v| v.is_finite()));
+    // MSTL: flat [trend (n), seasonal_1 (n), seasonal_2 (n), resid (n)],
+    // additive identity, statsmodels defaults.
+    let mstl = mstl_decompose_series(
+        &seasonal_timestamps,
+        &seasonal_values,
+        &[4, 7],
+        &[],
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+    .unwrap_or_else(|err| panic!("mstl failed: {err:?}"));
+    assert_eq!(mstl.len(), 4 * 16);
+    assert!(mstl.iter().all(|v| v.is_finite()));
+    for (index, &value) in seasonal_values.iter().enumerate() {
+        let reconstructed = mstl[index] + mstl[16 + index] + mstl[32 + index] + mstl[48 + index];
+        assert!((value - reconstructed).abs() < 1e-8);
+    }
     // Granger causality: flat per-lag blocks of
     // [lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p,
     // params_f, params_f_p] (statsmodels grangercausalitytests).
@@ -512,6 +532,17 @@ fn analytics_errors_are_returned_not_panics() {
         // At period 4, trend/low-pass 3 is not greater than the period.
         stl_decompose_series(&timestamps, &values, 4, 0, 3, 0, false, 0, 0).unwrap_err(),
         stl_decompose_series(&timestamps, &values, 4, 0, 0, 3, false, 0, 0).unwrap_err(),
+        // MSTL: no periods, period 1, unsorted/duplicate periods,
+        // too-long max period for n, window-count mismatch and
+        // out-of-domain windows.
+        mstl_decompose_series(&timestamps, &values, &[], &[], 0, 0, 0, 0, 0).unwrap_err(),
+        mstl_decompose_series(&timestamps, &values, &[1], &[], 0, 0, 0, 0, 0).unwrap_err(),
+        mstl_decompose_series(&timestamps, &values, &[4, 2], &[], 0, 0, 0, 0, 0).unwrap_err(),
+        mstl_decompose_series(&timestamps, &values, &[2, 2], &[], 0, 0, 0, 0, 0).unwrap_err(),
+        mstl_decompose_series(&timestamps, &values, &[2, 6], &[], 0, 0, 0, 0, 0).unwrap_err(),
+        mstl_decompose_series(&timestamps, &values, &[2, 3], &[7], 0, 0, 0, 0, 0).unwrap_err(),
+        mstl_decompose_series(&timestamps, &values, &[2, 3], &[8, 7], 0, 0, 0, 0, 0).unwrap_err(),
+        mstl_decompose_series(&timestamps, &values, &[2, 3], &[], 2, 2, 0, 0, 0).unwrap_err(),
     ] {
         assert!(error.as_string().is_some(), "error should be a message");
     }
@@ -530,6 +561,19 @@ fn analytics_errors_are_returned_not_panics() {
         5_001,
         5_001,
         true,
+        0,
+        0
+    )
+    .is_err());
+    assert!(mstl_decompose_series(&timestamps, &with_nan, &[2], &[], 0, 0, 0, 0, 0).is_err());
+    assert!(mstl_decompose_series(
+        &long_timestamps,
+        &long_values,
+        &[4_000, 4_500],
+        &[5_001, 5_001],
+        5_001,
+        5_001,
+        0,
         0,
         0
     )
