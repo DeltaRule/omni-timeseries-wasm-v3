@@ -1,6 +1,6 @@
 import { AlertTriangle, CheckCircle2, Clock, RotateCcw } from "lucide-react";
 
-import { SeriesLineChart } from "@/components/Charts";
+import { SeriesLineChart, seriesChartAriaLabel } from "@/components/Charts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -222,7 +222,10 @@ export function ShowcaseCard({
           </Table>
         ) : null}
         {result.series && result.series.length > 0 ? (
-          <SeriesLineChart seriesList={result.series} />
+          <SeriesLineChart
+            seriesList={result.series}
+            ariaLabel={seriesChartAriaLabel(result.series)}
+          />
         ) : null}
         {result.table ? (
           <Table>

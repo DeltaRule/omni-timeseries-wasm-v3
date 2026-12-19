@@ -7,6 +7,7 @@ import {
   PipelineStepsList,
   SectionCard,
   buildForecastChartSeries,
+  forecastFlatnessNote,
   lagRangeLabel,
   lagSectionLabel,
   resultsPlaceholderMessage,
@@ -346,5 +347,17 @@ describe("buildForecastChartSeries (main chart forecast segments)", () => {
     const series = buildForecastChartSeries(outcome, values, timestamps);
     expect(series).toHaveLength(1);
     expect(series[0]?.data[series[0].data.length - 1]?.index).toBe(4);
+  });
+
+  it("explains a constant forecast path instead of leaving a flat line silent", () => {
+    expect(
+      forecastFlatnessNote(outcomeOf({ forecasts: [1, 2, 3], trainCount: 4 })),
+    ).toBeNull();
+    expect(
+      forecastFlatnessNote(outcomeOf({ model: "ses", forecasts: [5, 5], trainCount: 4 })),
+    ).toContain("by definition");
+    expect(
+      forecastFlatnessNote(outcomeOf({ model: "arima", forecasts: [5, 5], trainCount: 4 })),
+    ).toContain("constant on this data");
   });
 });

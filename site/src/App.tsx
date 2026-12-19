@@ -77,6 +77,7 @@ import {
 } from "@/lib/pipeline";
 import {
   SHOWCASE_FAMILIES,
+  isConstantForecast,
   isDefaultShowcaseValue,
   makeShowcaseContext,
   runShowcase,
@@ -274,6 +275,22 @@ export function buildForecastChartSeries(
     );
   }
   return series;
+}
+
+/**
+ * One-line explanation when the selected model's held-out forecast is a
+ * constant path, so a flat line is never silent. SES is flat by
+ * definition (every step is the final level); any other model is flat
+ * for this particular data, which is stated rather than hidden.
+ * Exported for the chart tests in App.chart.test.tsx.
+ */
+export function forecastFlatnessNote(outcome: ForecastOutcome): string | null {
+  if (!isConstantForecast(outcome.forecasts)) {
+    return null;
+  }
+  return outcome.model === "ses"
+    ? "Multi-step SES forecasts are the constant final level by definition; the chart also draws the varying one-step fitted path."
+    : "The selected model's multi-step forecast is constant on this data (a flat path, not a hidden error).";
 }
 
 /**
@@ -996,9 +1013,16 @@ export default function App() {
   // FFTs and the median gap sorts every timestamp), so memoise it on the
   // loaded series only: editing an input re-runs just the affected
   // function through the runner cache below instead of rebuilding it.
+  const activeUnits =
+    datasetKey === "custom"
+      ? undefined
+      : datasets.find((d) => d.id === datasetKey)?.units;
   const showcaseContext = useMemo(
-    () => (wasm && activeClean ? makeShowcaseContext(wasm, activeClean) : null),
-    [wasm, activeClean],
+    () =>
+      wasm && activeClean
+        ? makeShowcaseContext(wasm, activeClean, activeUnits)
+        : null,
+    [wasm, activeClean, activeUnits],
   );
 
   const showcaseResults = useMemo(() => {
@@ -1630,6 +1654,11 @@ export default function App() {
               </CardHeader>
               <CardContent>
                 <SeriesLineChart seriesList={mainChartSeries} />
+                {headlineOutcome && forecastFlatnessNote(headlineOutcome) ? (
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    {forecastFlatnessNote(headlineOutcome)}
+                  </p>
+                ) : null}
               </CardContent>
             </Card>
 

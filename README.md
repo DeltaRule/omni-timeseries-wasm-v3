@@ -810,7 +810,7 @@ locally in WASM:
   fixture).
 - **Prediction**: a forecast export (selector: Holt-Winters
   additive/multiplicative, seasonal-naive, AR(3), SES, Holt, Theta,
-  ETS, ARIMA(0,1,1), AR with exog support, direct multi-step AR and
+  ETS, SARIMA airline, AR with exog support, direct multi-step AR and
   unobserved components — the golden parameters) fitted on the first
   120 months only, mirroring the golden train/test split. The chart is
   inline SVG drawn by `demo.js` (solid = observed, dashed = forecast
@@ -938,7 +938,10 @@ business-day series), copied from `verification/fixtures/` at build
 time by `site/scripts/prepare-data.mjs` (never duplicated by hand;
 licences in `NOTICE`). The **All WASM functions** tab runs one live
 runner per export against the current dataset
-(`site/src/lib/showcase.ts`), error cards included. Every card
+(`site/src/lib/showcase.ts`), error cards included. Forecast-model
+cards graph the training history and the forecast trajectory (with
+prediction-interval bounds when the export returns them), so a flat
+model is visible as such instead of only summarised in text. Every card
 reports how long its function took, and every export that takes
 arguments exposes them as editable inputs on its card: change a
 value and that function re-runs immediately with the merged values

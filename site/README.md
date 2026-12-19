@@ -117,7 +117,11 @@ datasets are gitignored build output; regenerate them with
   chart also draws the one-step fitted (smoothed-level) path over the
   training slice: SES multi-step forecasts are a constant final level
   by definition, so that flat tail is correct SES behaviour rather
-  than a broken forecast. Manual
+  than a broken forecast (the same flatness note is shown on its
+  showcase card). ARIMA is never the degenerate ARIMA(0,1,1): a
+  *detected* seasonal period uses the airline form (0,1,1)(0,1,1,s) and
+  no detected period (the fallback 2 is plumbing only) uses
+  ARIMA(1,1,1), so its multi-step path varies with the data. Manual
   mode keeps the method/model selectors for users who want to pick.
 - **Analyse, feature-select, predict, score.** Descriptive stats and
   the ADF test (largest lag valid for the sample size, up to 4, with
@@ -152,7 +156,12 @@ datasets are gitignored build output; regenerate them with
   current dataset and renders its result, chart and/or table. A
   function that cannot run on this dataset is still executed and
   shows its caught `[CODE]` error card: unsupported on this input
-  never means hidden or disabled.
+  never means hidden or disabled. Every forecast-model card graphs the
+  observed/training history, the forecast trajectory (labelled with its
+  horizon and the loaded column's units) and the prediction-interval
+  bounds when the export returns them; a forecast that is constant by
+  construction says so in its summary instead of silently drawing a
+  flat line.
 - **Custom inputs and per-function timing.** Every card times its
   function (wall clock around the runner, shown as a badge; the tab
   header sums them) and every export that takes arguments renders

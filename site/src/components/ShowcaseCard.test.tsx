@@ -166,4 +166,36 @@ describe("ShowcaseCard timing and inputs", () => {
     expect(markup).toContain("TOO_MUCH_WORK");
     expect(markup).not.toContain("Inputs (");
   });
+
+  it("renders a multi-series forecast chart with a screen-reader label", () => {
+    const markup = renderToStaticMarkup(
+      <ShowcaseCard
+        result={result({
+          name: "arima_forecast_series",
+          family: "Forecasts",
+          series: [
+            {
+              name: "value observed",
+              data: [
+                { index: 0, label: "1949-01-01", value: 112 },
+                { index: 1, label: "1949-02-01", value: 118 },
+              ],
+            },
+            {
+              name: "ARIMA 2-step forecast",
+              dashed: true,
+              data: [
+                { index: 2, label: "1949-03-01", value: 130 },
+                { index: 3, label: "1949-04-01", value: 140 },
+              ],
+            },
+          ],
+        })}
+      />,
+    );
+    expect(markup).toContain('role="img"');
+    expect(markup).toContain(
+      "Line chart with 2 series: value observed; ARIMA 2-step forecast",
+    );
+  });
 });

@@ -4,6 +4,7 @@ import { parseDroppedCsv } from "./csv";
 import {
   FORECAST_MODEL_EXPORTS,
   FORECAST_MODEL_KEYS,
+  FALLBACK_SEASONAL_PERIOD,
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
   adfLagForLength,
@@ -311,13 +312,13 @@ function stubWasm() {
     arima_forecast_series: (
       _ts: unknown,
       _vals: unknown,
-      _p: number,
-      _d: number,
-      _q: number,
-      _bigP: number,
-      _bigD: number,
-      _bigQ: number,
-      _period: number,
+      p: number,
+      d: number,
+      q: number,
+      bigP: number,
+      bigD: number,
+      bigQ: number,
+      period: number,
       horizon: number,
       _criterion: string,
       _maxOrder: number,
@@ -326,7 +327,7 @@ function stubWasm() {
       _nExog: number,
       _alpha: number,
     ) => {
-      calls.push("arima_forecast_series");
+      calls.push(`arima_forecast_series:${p},${d},${q},${bigP},${bigD},${bigQ},${period}`);
       // [forecasts, mae, rmse, mape, aic, bic, p, q, P, Q].
       return Float64Array.from([
         ...Array.from({ length: horizon }, () => 40),
@@ -1047,6 +1048,33 @@ describe("small-dataset parameter helpers", () => {
     }
   });
 
+  it("runAnalysisBundle does not turn the fallback period into an ARIMA season", () => {
+    // A perfectly linear series has no detectable season, so estimatePeriod
+    // returns null. ARIMA must then take its non-seasonal (1,1,1) form even
+    // though the bundle's period-requiring sections still receive the
+    // labelled fallback. Regression: the bundle used to pass the fallback as
+    // if it were detected, making the non-seasonal ARIMA branch unreachable.
+    const { wasm, calls } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 60 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Array.from({ length: 60 }, (_, i) => 10 + 0.5 * i);
+    const csvText = [
+      "timestamp_ms,value",
+      ...Array.from(timestamps, (ts, i) => `${ts},${values[i]}`),
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csvText));
+    const bundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "arima",
+    });
+    expect(bundle.period).toBeNull();
+    expect(calls).toContain("arima_forecast_series:1,1,1,0,0,0,0");
+    expect(
+      calls.some((call) => call.startsWith("arima_forecast_series:0,1,1,0,1,1,")),
+    ).toBe(false);
+  });
+
   it("runForecastModel shrinks the AR order on a small training slice", () => {
     const { wasm, calls } = stubWasm();
     const timestamps = BigInt64Array.from(
@@ -1646,6 +1674,10 @@ describe("forecast helpers", () => {
       6,
     );
     expect(flat.forecasts).toEqual([10, 11, 12]);
+    // Interval blocks are unpacked alongside the forecasts, not mistaken
+    // for metrics or trailing values.
+    expect(flat.lower).toEqual([-1, -2, -3]);
+    expect(flat.upper).toEqual([20, 21, 22]);
     // The metrics after the upper interval block, never the bounds.
     expect([flat.mae, flat.rmse, flat.mape]).toEqual([5, 6, 7]);
     expect(flat.trailing).toEqual([100, 200, 1, 2, 1, 0]);
@@ -1657,8 +1689,33 @@ describe("forecast helpers", () => {
       horizon,
       1,
     );
+    expect(plain.lower).toBeNull();
+    expect(plain.upper).toBeNull();
     expect([plain.mae, plain.rmse, plain.mape]).toEqual([5, 6, 7]);
     expect(plain.trailing).toEqual([12]);
+
+    // The zero-actual retry shifts the interval bounds back exactly like
+    // the forecasts (the additive model is shift-equivariant end to end).
+    const shifted = callForecastWithZeroActualShift(
+      (values) => {
+        if ((values[0] as number) === 0) {
+          throw new Error("[ZERO_ACTUAL_VALUE] MAPE is undefined for a zero actual");
+        }
+        return Float64Array.from([
+          10, 11, 12,
+          1, 2, 3,
+          19, 20, 21,
+          5, 6, 7,
+        ]);
+      },
+      Float64Array.from([0, 2, 3]),
+      horizon,
+    );
+    expect(shifted.shiftedBy).toBe(1);
+    expect(shifted.forecasts).toEqual([9, 10, 11]);
+    expect(shifted.lower).toEqual([0, 1, 2]);
+    expect(shifted.upper).toEqual([18, 19, 20]);
+    expect(shifted.mape).toBeNull();
 
     // A layout the card cannot parse is a clear error, not misread metrics.
     expect(() =>
@@ -1730,6 +1787,89 @@ describe("forecast helpers", () => {
         model === "ets" || model === "unobserved-components";
       expect(outcome.trainMetrics === null, model).toBe(metricless);
     }
+  });
+
+  it("manual ARIMA never uses the degenerate ARIMA(0,1,1) default", () => {
+    // ARIMA(0,1,1) forecasts are constant by construction (the last
+    // differenced value plus one MA shock, repeated), which read as a
+    // broken flat line. Seasonal data now gets the airline form and
+    // non-seasonal data ARIMA(1,1,1).
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 60 }, (_, i) => BigInt(i) * 2_678_400_000n),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: 60 }, (_, i) => 100 + i + (i % 12)),
+    );
+    const seasonal = stubWasm();
+    runForecastModel(seasonal.wasm, "arima", timestamps, values, 12);
+    expect(seasonal.calls).toContain(
+      "arima_forecast_series:0,1,1,0,1,1,12",
+    );
+    expect(seasonal.calls).not.toContain(
+      "arima_forecast_series:0,1,1,0,0,0,12",
+    );
+
+    const plain = stubWasm();
+    runForecastModel(plain.wasm, "arima", timestamps, values, null);
+    expect(plain.calls).toContain("arima_forecast_series:1,1,1,0,0,0,0");
+    expect(plain.calls).not.toContain("arima_forecast_series:0,1,1,0,1,1,2");
+    // A null period still feeds the labelled plumbing fallback to
+    // exports that require a period (only ARIMA treats null as "no season").
+    let seasonalNaivePeriod: number | null = null;
+    const stub = plain.wasm as unknown as Record<string, unknown>;
+    stub.seasonal_naive_forecast_series = (
+      _ts: unknown,
+      _vals: unknown,
+      p: number,
+      horizon: number,
+    ) => {
+      seasonalNaivePeriod = p;
+      // [forecasts, mae, rmse, mape] -- the shared metric tail.
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 42),
+        1,
+        2,
+        3,
+      ]);
+    };
+    runForecastModel(plain.wasm, "seasonal-naive", timestamps, values, null);
+    expect(seasonalNaivePeriod).toBe(FALLBACK_SEASONAL_PERIOD);
+
+    // Too short for seasonal differencing: explicit non-seasonal form.
+    const short = stubWasm();
+    runForecastModel(
+      short.wasm,
+      "arima",
+      timestamps.slice(0, 20),
+      values.slice(0, 20),
+      12,
+    );
+    expect(short.calls).toContain("arima_forecast_series:1,1,1,0,0,0,12");
+    expect(short.calls).not.toContain(
+      "arima_forecast_series:0,1,1,0,1,1,12",
+    );
+  });
+
+  it("ARIMA keeps one seasonal specification across the held-out fit and the future refit", () => {
+    // n = 20 → trainCount = 16, and 2*period + 4 = 18 for period 7. The
+    // old per-fit-length check chose the non-seasonal form for the
+    // training fit (16 <= 18) but the seasonal form for the refit on all
+    // 20 samples, silently switching the model between the two charted
+    // segments. The decision is now made once from the training slice.
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 20 }, (_, i) => BigInt(i) * 2_678_400_000n),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: 20 }, (_, i) => 100 + i + (i % 7)),
+    );
+    const { wasm, calls } = stubWasm();
+    runForecastModel(wasm, "arima", timestamps, values, 7);
+    const arimaCalls = calls.filter((call) =>
+      call.startsWith("arima_forecast_series:"),
+    );
+    expect(arimaCalls).toHaveLength(2);
+    expect(new Set(arimaCalls).size).toBe(1);
+    expect(arimaCalls[0]).toBe("arima_forecast_series:1,1,1,0,0,0,7");
   });
 
   it("runForecastModel recovers forecasts and scores for zero-containing series (shift retry)", () => {

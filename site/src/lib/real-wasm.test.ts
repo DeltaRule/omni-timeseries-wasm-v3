@@ -805,6 +805,67 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     }
   }, 120_000);
 
+  it("manual ARIMA forecasts vary on AirPassengers and CO2 while SES stays level-only", () => {
+    // Regression: manual ARIMA used to be ARIMA(0,1,1), whose multi-step
+    // forecast is a constant (the last level plus one MA shock, repeated),
+    // and SES is the constant final level by definition. ARIMA now uses the
+    // airline form on seasonal data, so its trajectory must vary; SES must
+    // stay explicitly level-only with a varying one-step fitted path.
+    for (const csvName of ["air_passengers.csv", "mauna_loa_co2.csv"]) {
+      const text = readFileSync(path.join(fixturesDir, csvName), "utf8");
+      const clean = cleanSeries(
+        wasm,
+        parseDroppedCsv(text, {
+          isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+        }),
+      );
+      const arima = runForecastModel(
+        wasm,
+        "arima",
+        clean.timestamps,
+        clean.values,
+        12,
+      );
+      expect(new Set(arima.forecasts).size, csvName).toBeGreaterThan(1);
+      expect(new Set(arima.futureForecasts).size, csvName).toBeGreaterThan(1);
+      const ses = runForecastModel(
+        wasm,
+        "ses",
+        clean.timestamps,
+        clean.values,
+        12,
+      );
+      expect(new Set(ses.forecasts).size, csvName).toBe(1);
+      expect(
+        new Set(ses.sesFitted?.values ?? []).size,
+        csvName,
+      ).toBeGreaterThan(1);
+    }
+  }, 120_000);
+
+  it("the ARIMA showcase card charts a varying forecast with its intervals (real WASM)", () => {
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const clean = cleanSeries(
+      wasm,
+      parseDroppedCsv(text, {
+        isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+      }),
+    );
+    const result = runShowcase(makeShowcaseContext(wasm, clean, "thousand passengers per month"), {
+      arima_forecast_series: { alpha: 0.05 },
+    }).find((r) => r.name === "arima_forecast_series");
+    expect(result?.status, result?.summary).toBe("ok");
+    const forecast = result?.series?.find((entry) =>
+      entry.name.includes("forecast"),
+    );
+    expect(new Set(forecast?.data.map((point) => point.value)).size).toBeGreaterThan(1);
+    expect(result?.series?.some((entry) => entry.name.includes("95% interval lower"))).toBe(true);
+    expect(result?.series?.some((entry) => entry.name.includes("95% interval upper"))).toBe(true);
+    expect(result?.series?.[0]?.name).toContain("thousand passengers per month");
+    // The flatness note only appears for a genuinely constant path.
+    expect(result?.summary).not.toContain("multi-step forecast is constant");
+  }, 120_000);
+
   it("custom showcase inputs run against real WASM and are reported per card", () => {
     // Non-default values across several families: the runners must pass
     // them through to the real exports (the stub suite pins the wiring,
@@ -998,6 +1059,11 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
       `MAPE=${formatNumber(raw[3 * horizon + 2] as number)}%`,
     );
     expect(result?.summary).toContain("p=0, q=1, P=0, Q=1");
+    // The interval blocks are charted, not just skipped over when
+    // reading the metrics from the end of the flat layout.
+    const names = result?.series?.map((entry) => entry.name) ?? [];
+    expect(names.some((name) => name.includes("95% interval lower"))).toBe(true);
+    expect(names.some((name) => name.includes("95% interval upper"))).toBe(true);
   }, 120_000);
 
   it("AR-exog and AR-direct with alpha > 0 report metrics after the interval blocks (real WASM)", () => {

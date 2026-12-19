@@ -5,7 +5,12 @@ import { formatDateMs } from "./format";
 import {
   MAX_U32,
   SHOWCASE,
+  constantForecastNote,
+  forecastChartSeries,
+  intervalPercent,
+  isConstantForecast,
   makeShowcaseContext,
+  resolvedIntervalAlpha,
   runShowcase,
   summarizeArray,
   tryZones,
@@ -387,6 +392,180 @@ describe("showcase registry", () => {
     for (const result of results) {
       expect(result.status, result.name).toBe("ok");
       expect(result.summary.length, result.name).toBeGreaterThan(0);
+    }
+  });
+
+  it("graphs every forecast-model card, leaving the non-trajectory ones unchanged", () => {
+    const clean = sampleClean();
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(clean.values.length), clean),
+    );
+    const noChart = new Set([
+      "forecast_backtest_series",
+      "residual_diagnostics_series",
+    ]);
+    for (const result of results.filter((r) => r.family === "Forecasts")) {
+      if (noChart.has(result.name)) {
+        expect(result.series, result.name).toBeUndefined();
+        continue;
+      }
+      expect(result.series?.length, result.name).toBeGreaterThanOrEqual(2);
+      const names = result.series?.map((entry) => entry.name) ?? [];
+      expect(new Set(names).size, result.name).toBe(names.length);
+      // History starts at the first observation; the forecast series
+      // continues after the training slice (never overlapping index 0).
+      expect(result.series?.[0]?.data[0]?.index, result.name).toBe(0);
+      const forecast = result.series?.find((entry) =>
+        entry.name.includes("forecast"),
+      );
+      expect(forecast, result.name).toBeDefined();
+      expect(forecast?.data[0]?.index, result.name).toBeGreaterThan(0);
+    }
+  });
+
+  it("labels SES's varying one-step fitted path next to its constant level forecast", () => {
+    const clean = sampleClean(30);
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(clean.values.length), clean),
+    );
+    const ses = results.find(
+      (result) => result.name === "simple_exponential_smoothing_forecast_series",
+    );
+    expect(ses?.status).toBe("ok");
+    // The flat multi-step path is explained in the summary, never silent.
+    expect(ses?.summary).toContain("fitted alpha=");
+    expect(ses?.summary).toContain("multi-step forecast is constant");
+    const fitted = ses?.series?.find((entry) =>
+      entry.name.includes("one-step fitted"),
+    );
+    expect(fitted).toBeDefined();
+    expect(new Set(fitted?.data.map((point) => point.value)).size).toBeGreaterThan(1);
+    const forecast = ses?.series?.find((entry) =>
+      entry.name.includes("forecast"),
+    );
+    expect(new Set(forecast?.data.map((point) => point.value)).size).toBe(1);
+  });
+
+  it("charts the ETS and unobserved-components prediction intervals", () => {
+    const clean = sampleClean();
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(clean.values.length), clean),
+    );
+    for (const name of [
+      "ets_forecast_series",
+      "unobserved_components_forecast_series",
+    ]) {
+      const result = results.find((entry) => entry.name === name);
+      expect(result?.status, name).toBe("ok");
+      const names = result?.series?.map((entry) => entry.name) ?? [];
+      expect(names.some((label) => label.includes("interval lower")), name).toBe(true);
+      expect(names.some((label) => label.includes("interval upper")), name).toBe(true);
+      expect(names.some((label) => label.includes("95%")), name).toBe(true);
+    }
+  });
+
+  it("charts both VAR equations and carries the dataset units", () => {
+    const clean = sampleClean();
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(clean.values.length), clean, "ppm"),
+    );
+    const varForecast = results.find(
+      (result) => result.name === "var_forecast_series",
+    );
+    expect(varForecast?.series).toHaveLength(4);
+    expect(varForecast?.series?.[0]?.name).toContain("ppm");
+    const holt = results.find((result) => result.name === "holt_forecast_series");
+    expect(holt?.series?.[0]?.name).toContain("ppm");
+  });
+
+  it("forecastChartSeries validates its layout and extrapolates future labels", () => {
+    const clean = sampleClean(24);
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    const chart = forecastChartSeries(ctx, "ARIMA", {
+      trainValues: clean.values.slice(0, 20),
+      horizon: 6,
+      forecasts: [101, 102, 103, 104, 105, 106],
+      lower: [99, 98, 97, 96, 95, 94],
+      upper: [103, 104, 105, 106, 107, 108],
+      intervalAlpha: 0.05,
+    });
+    expect(chart.map((entry) => entry.name)).toEqual([
+      "value observed",
+      "ARIMA 6-step forecast",
+      "95% interval lower (6-step)",
+      "95% interval upper (6-step)",
+    ]);
+    expect(chart[0]?.data[0]?.index).toBe(0);
+    expect(chart[1]?.data[0]?.index).toBe(20);
+    // Past the loaded timestamps, labels continue on the median-gap grid.
+    expect(chart[1]?.data[5]?.index).toBe(25);
+    expect(chart[1]?.data[5]?.label).toBe(
+      formatDateMs(25n * 2678400000n, false),
+    );
+    expect(() =>
+      forecastChartSeries(ctx, "ARIMA", {
+        trainValues: clean.values.slice(0, 20),
+        horizon: 6,
+        forecasts: [1, 2],
+      }),
+    ).toThrow(/2 forecast step/);
+    expect(() =>
+      forecastChartSeries(ctx, "ARIMA", {
+        trainValues: clean.values.slice(0, 20),
+        horizon: 2,
+        forecasts: [1, 2],
+        lower: [1],
+      }),
+    ).toThrow(/1 lower bound/);
+  });
+
+  it("flags constant forecasts explicitly and labels interval levels", () => {
+    expect(isConstantForecast([5, 5, 5])).toBe(true);
+    expect(isConstantForecast([5, 6, 5])).toBe(false);
+    expect(isConstantForecast([5])).toBe(false);
+    expect(constantForecastNote([5, 5], "SES repeats its final level")).toContain(
+      "SES repeats its final level",
+    );
+    expect(constantForecastNote([5, 6], "never shown")).toBeNull();
+    expect(intervalPercent(0.05)).toBe("95% ");
+    expect(intervalPercent(0)).toBe("");
+    expect(intervalPercent(undefined)).toBe("");
+    // ETS/UC treat 0 as their 0.05 default, so labels resolve it first;
+    // other exports keep 0 (= no intervals) and undefined as-is.
+    expect(resolvedIntervalAlpha(0)).toBe(0.05);
+    expect(resolvedIntervalAlpha(0, 0.1)).toBe(0.1);
+    expect(resolvedIntervalAlpha(0.2)).toBe(0.2);
+    expect(resolvedIntervalAlpha(undefined)).toBeUndefined();
+  });
+
+  it("names the interval level ETS and unobserved components actually used", () => {
+    const clean = sampleClean();
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    for (const name of [
+      "ets_forecast_series",
+      "unobserved_components_forecast_series",
+    ]) {
+      // alpha = 0 is the export's documented "use 0.05" sentinel: the
+      // summary and chart must still say 95%, not omit the level.
+      const zero = runShowcase(ctx, { [name]: { alpha: 0 } }).find(
+        (result) => result.name === name,
+      );
+      expect(zero?.status, name).toBe("ok");
+      expect(zero?.summary, name).toContain("95% interval half-widths");
+      expect(
+        zero?.series?.some((entry) => entry.name.includes("95% interval lower")),
+        name,
+      ).toBe(true);
+      // A non-default level is named with the level actually requested.
+      const ten = runShowcase(ctx, { [name]: { alpha: 0.1 } }).find(
+        (result) => result.name === name,
+      );
+      expect(ten?.status, name).toBe("ok");
+      expect(ten?.summary, name).toContain("90% interval half-widths");
+      expect(
+        ten?.series?.some((entry) => entry.name.includes("90% interval lower")),
+        name,
+      ).toBe(true);
     }
   });
 
