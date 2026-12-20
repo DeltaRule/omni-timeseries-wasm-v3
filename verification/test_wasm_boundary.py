@@ -281,11 +281,12 @@ def test_exports_are_the_small_typed_flat_surface():
         "mstl_decompose_series",
         "unobserved_components_forecast_series",
         "zivot_andrews_test_series",
+        "rfe_series",
     ]
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 90
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 91
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():

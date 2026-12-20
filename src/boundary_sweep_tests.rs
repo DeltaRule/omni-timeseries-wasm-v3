@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 90 exports.
+//! never-panic / finite-or-error contract across all 91 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -77,7 +77,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 87] = [
+const FALLIBLE_EXPORTS: [&str; 88] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -103,6 +103,7 @@ const FALLIBLE_EXPORTS: [&str; 87] = [
     "rolling_features_series",
     "dominant_fft_series",
     "feature_selection_series",
+    "rfe_series",
     "seasonal_naive_forecast_series",
     "simple_exponential_smoothing_forecast_series",
     "holt_forecast_series",
@@ -858,6 +859,12 @@ trait SweepApi {
         n_series: u32,
         target_index: u32,
         method: &str,
+    ) -> Result<Vec<f64>, String>;
+    fn rfe_series(
+        features: &[f64],
+        target: &[f64],
+        n_features: u32,
+        k: Option<u32>,
     ) -> Result<Vec<f64>, String>;
     fn calendar_sine_series(
         timestamps_ms: &[i64],
@@ -1904,6 +1911,25 @@ impl SweepApi for NativeSweep {
         let mut output = selection.scores;
         for index in selection.ranking {
             output.push(f64_of_usize(index));
+        }
+        Ok(output)
+    }
+
+    fn rfe_series(
+        features: &[f64],
+        target: &[f64],
+        n_features: u32,
+        k: Option<u32>,
+    ) -> Result<Vec<f64>, String> {
+        let elimination = compute_recursive_feature_elimination(features, target, n_features, k)
+            .map_err(|error| error.boundary_message())?;
+        let mut output: Vec<f64> = elimination.ranking.into_iter().map(f64_of_usize).collect();
+        if let Some(support) = elimination.support {
+            output.extend(
+                support
+                    .into_iter()
+                    .map(|selected| if selected { 1.0 } else { 0.0 }),
+            );
         }
         Ok(output)
     }
@@ -3225,6 +3251,15 @@ impl SweepApi for ExportedSweep {
     ) -> Result<Vec<f64>, String> {
         super::multi_series_feature_selection_series(values, n_series, target_index, method)
             .map_err(js_error_to_string)
+    }
+
+    fn rfe_series(
+        features: &[f64],
+        target: &[f64],
+        n_features: u32,
+        k: Option<u32>,
+    ) -> Result<Vec<f64>, String> {
+        super::rfe_series(features, target, n_features, k).map_err(js_error_to_string)
     }
 
     fn calendar_sine_series(
@@ -6550,6 +6585,69 @@ fn sweep_feature_selection<A: SweepApi>(rng: &mut XorShift64Star, coverage: &mut
         let n_features = pick_u32(rng, &[0, 1, 2, 3, cols32, u32::MAX]);
         let method = pick_str(rng, &SELECTION_METHODS_ALL);
         check(&case, n_features, method, coverage);
+    }
+}
+
+fn sweep_rfe<A: SweepApi>(rng: &mut XorShift64Star, coverage: &mut Coverage) {
+    let export = "rfe_series";
+    let check = |case: &FeatureCase, n_features: u32, k: Option<u32>, coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} n_features={n_features} k={k:?}",
+            case.label
+        );
+        let expected = u128::from(n_features) * if k.is_some() { 2 } else { 1 };
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::rfe_series(&case.features, &case.target, n_features, k),
+            Some(expected),
+        );
+        if let Some(values) = output {
+            let columns = usize::try_from(n_features).unwrap_or(0);
+            if columns > 0 {
+                let ranking = &values[..columns];
+                assert!(
+                    ranking
+                        .iter()
+                        .all(|rank| *rank >= 1.0 && rank.fract() == 0.0),
+                    "{context}: ranking is not a positive integer vector: {values:?}"
+                );
+                if k.is_some() {
+                    assert!(
+                        values[columns..]
+                            .iter()
+                            .all(|flag| *flag == 0.0 || *flag == 1.0),
+                        "{context}: support is not a 0/1 mask: {values:?}"
+                    );
+                }
+            }
+        }
+    };
+    for case in feature_case_pool() {
+        let mut n_features_pool = vec![0_u32, 1, 2, 3, u32::MAX];
+        if !case.target.is_empty() && case.features.len() % case.target.len() == 0 {
+            let cols = case.features.len() / case.target.len();
+            if let Ok(cols32) = u32::try_from(cols) {
+                n_features_pool.push(cols32);
+            }
+        }
+        for &n_features in &n_features_pool {
+            for k in [None, Some(0), Some(1), Some(u32::MAX)] {
+                check(&case, n_features, k, coverage);
+            }
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let (case, cols) = random_feature_case(rng);
+        let cols32 = u32::try_from(cols).unwrap_or(u32::MAX);
+        let n_features = pick_u32(rng, &[0, 1, 2, 3, cols32, u32::MAX]);
+        let k = match rng.next_u64() % 3 {
+            0 => None,
+            1 => Some(pick_u32(rng, &[0, 1, 2, 3, u32::MAX])),
+            _ => Some(cols32),
+        };
+        check(&case, n_features, k, coverage);
     }
 }
 
@@ -10023,6 +10121,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_rolling_features::<A>(&mut rng, &pool, &mut coverage);
     sweep_dominant_fft::<A>(&mut rng, &pool, &mut coverage);
     sweep_feature_selection::<A>(&mut rng, &mut coverage);
+    sweep_rfe::<A>(&mut rng, &mut coverage);
     sweep_multi_feature_selection::<A>(&mut rng, &pool, &mut coverage);
     sweep_calendar_sine::<A>(&mut rng, &pool, &mut coverage);
     sweep_seasonal_naive::<A>(&mut rng, &pool, &mut coverage);

@@ -2770,6 +2770,43 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 "{context}: ranking"
             );
         }
+        Some("rfe") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected RFE"));
+            let max_lag = required_u32(case, "max_lag", &context);
+            // Same leak-free pairing as the univariate selection case:
+            // the past-only lag matrix predicts the current value.
+            let matrix = compute_lag_features(timestamps, values, max_lag)
+                .unwrap_or_else(|error| panic!("{context}: lag matrix failed: {error}"));
+            let lag_usize = usize::try_from(max_lag).expect("max_lag fits in usize on this target");
+            let target = &values[lag_usize..];
+            let actual = compute_recursive_feature_elimination(
+                &matrix,
+                target,
+                max_lag,
+                Some(required_u32(case, "k", &context)),
+            )
+            .unwrap_or_else(|error| panic!("{context}: RFE failed: {error}"));
+            let actual_ranking: Vec<i64> = actual.ranking.iter().map(|&rank| rank as i64).collect();
+            assert_eq!(
+                actual_ranking,
+                required_i64_array(expected, "ranking", &context),
+                "{context}: ranking"
+            );
+            let support = actual
+                .support
+                .unwrap_or_else(|| panic!("{context}: requested k must emit support"));
+            let actual_support: Vec<i64> = support
+                .iter()
+                .map(|&selected| if selected { 1 } else { 0 })
+                .collect();
+            assert_eq!(
+                actual_support,
+                required_i64_array(expected, "support", &context),
+                "{context}: support"
+            );
+        }
         Some("calendar_sine") => {
             let actual = compute_calendar_sine(
                 timestamps,
@@ -4107,6 +4144,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "dominant_fft" => "dominant_fft_series",
         "feature_selection" => "feature_selection_series",
         "multi_feature_selection" => "multi_series_feature_selection_series",
+        "rfe" => "rfe_series",
         "calendar_sine" => "calendar_sine_series",
         "forecast_seasonal_naive" => "seasonal_naive_forecast_series",
         "forecast_ses" => "simple_exponential_smoothing_forecast_series",

@@ -383,6 +383,12 @@ export interface TimeSeriesWasm {
     targetIndex: number,
     method: string,
   ): Float64Array;
+  rfe_series(
+    features: Values,
+    target: Values,
+    nFeatures: number,
+    k?: number,
+  ): Float64Array;
   calendar_sine_series(
     timestampsMs: Timestamps,
     period: string,

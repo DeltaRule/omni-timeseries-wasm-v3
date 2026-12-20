@@ -123,6 +123,7 @@ masking any material drift; case/comparison counts are exact.
 | `pp` | `phillips_perron_series` | 24 | 0 | 168 | 3.646505e-11 | 7.184854e-12 |
 | `resample_inferred` | `resample_onto_inferred_grid_series` | 2 | 0 | 16 | 0 | 0 |
 | `residual_diagnostics` | `residual_diagnostics_series` | 2 | 2 | 24 | 2.664535e-15 | 3.305556e-15 |
+| `rfe` | `rfe_series` | 12 | 0 | 0 | 0 | n/a |
 | `rolling_features` | `rolling_features_series` | 4 | 0 | 6608 | 1.705303e-13 | 3.283865e-13 |
 | `rolling_features_selected` | `rolling_features_selected_series` | 4 | 4 | 2832 | 1.705303e-13 | 1.516243e-13 |
 | `rolling_features_window` | `rolling_features_window_series` | 8 | 0 | 13076 | 6.226963e-14 | 2.955021e-9 |

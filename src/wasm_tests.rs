@@ -669,6 +669,45 @@ fn feature_exports_end_to_end() {
 }
 
 #[wasm_bindgen_test]
+fn rfe_export_end_to_end_in_wasm() {
+    let features = [
+        1.1, 6.2, 2.0, 2.0, 4.9, 5.0, 2.9, 4.1, 1.0, 4.2, 2.8, 6.0, 4.8, 2.1, 3.0, 6.1, 0.9, 4.0,
+    ];
+    let target = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    // k = 1: [ranking (3), support (3)].
+    assert_eq!(
+        rfe_series(&features, &target, 3, Some(1)),
+        Ok(vec![2.0, 1.0, 3.0, 0.0, 1.0, 0.0])
+    );
+    // No k: the full elimination ranking only.
+    assert_eq!(
+        rfe_series(&features, &target, 3, None),
+        Ok(vec![2.0, 1.0, 3.0])
+    );
+    // k = 0 eliminates everything; k = n and k > n keep everything.
+    assert_eq!(
+        rfe_series(&features, &target, 3, Some(0)),
+        Ok(vec![3.0, 2.0, 4.0, 0.0, 0.0, 0.0])
+    );
+    for k in [3, 4] {
+        assert_eq!(
+            rfe_series(&features, &target, 3, Some(k)),
+            Ok(vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+        );
+    }
+    // Empty input, constant column/target, and rows < features are
+    // returned errors, never panics.
+    for result in [
+        rfe_series(&[], &[], 1, None),
+        rfe_series(&[3.0, 3.0, 3.0, 3.0], &target, 1, None),
+        rfe_series(&target, &[7.0, 7.0, 7.0, 7.0], 1, None),
+        rfe_series(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &target[..2], 3, None),
+    ] {
+        assert!(result.is_err(), "expected an error result");
+    }
+}
+
+#[wasm_bindgen_test]
 fn prediction_exports_end_to_end() {
     let timestamps: Vec<i64> = (0..16).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (1..=16).map(f64::from).collect();

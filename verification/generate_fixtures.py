@@ -57,8 +57,10 @@ Each dataset produces a pair of files under ``verification/fixtures/``:
   ``(t - window, t]`` rolling statistics, aggregate-only
   downsampling, explicit linear upsampling, observation-lag ACF/PACF
   and seasonal decomposition, past-only lag features, time-windowed
-  rolling feature rows, differencing, dominant FFT period/power, and
-  univariate feature-selection rankings against the current value).
+  rolling feature rows, differencing, dominant FFT period/power,
+  univariate feature-selection rankings against the current value, and
+  recursive feature elimination (scikit-learn ``RFE`` with an OLS base
+  estimator) on the same lag matrix).
   The Rust suites and ``verification/test_golden_fixtures.py`` are
   independent implementations that compare against these numbers.
 """
@@ -88,7 +90,8 @@ from scipy.signal import get_window as scipy_get_window
 from scipy.signal import lombscargle as scipy_lombscargle
 from scipy.signal import spectrogram as scipy_spectrogram
 from scipy.signal import welch as scipy_welch
-from sklearn.feature_selection import f_regression, mutual_info_regression
+from sklearn.feature_selection import RFE, f_regression, mutual_info_regression
+from sklearn.linear_model import LinearRegression
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
 from statsmodels.datasets.sunspots import data as sunspots_data
@@ -5008,6 +5011,29 @@ def reference_selection(values: np.ndarray, max_lag: int, method: str) -> dict:
     )
 
 
+def reference_rfe(values: np.ndarray, max_lag: int, k: int) -> dict:
+    """Recursive feature elimination on the lag matrix vs ``x_t``.
+
+    The Rust contract's reference: scikit-learn
+    ``RFE(LinearRegression(), step=1, n_features_to_select=k)`` over
+    the past-only lag matrix. ``ranking_`` and ``support_`` are recorded
+    verbatim (integers), so elimination order, ties (stable argsort:
+    lower feature index first) and the optional support mask are pinned
+    to the library result.
+    """
+    require(1 <= max_lag < len(values), "invalid RFE max_lag")
+    require(1 <= k <= max_lag, "invalid RFE feature count")
+    matrix = lag_matrix(values, max_lag)
+    target = values[max_lag:]
+    selector = RFE(LinearRegression(), n_features_to_select=int(k), step=1).fit(
+        matrix, target
+    )
+    return {
+        "ranking": [int(rank) for rank in selector.ranking_],
+        "support": [int(flag) for flag in selector.support_],
+    }
+
+
 def reference_multi_selection(
     series: list[np.ndarray], target_index: int, method: str
 ) -> dict:
@@ -6742,6 +6768,16 @@ def feature_cases(
                 "method": method,
                 "max_lag": int(feature_lag),
                 "expected": reference_selection(values, feature_lag, method),
+            }
+        )
+    for k in sorted({1, max(1, feature_lag // 2), feature_lag}):
+        cases.append(
+            {
+                "id": f"rfe_k{k}",
+                "operation": "rfe",
+                "max_lag": int(feature_lag),
+                "k": int(k),
+                "expected": reference_rfe(values, feature_lag, k),
             }
         )
     cases.extend(lomb_scargle_cases(timestamps_ms, values))

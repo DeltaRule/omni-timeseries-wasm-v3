@@ -258,6 +258,7 @@ the `rlib`.
 | `one_hot_encode_series` | `fn(&[f64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(fit_values, values, n_features: number): Float64Array` — dense one-hot vs fit categories (§10.11) |
 | `feature_selection_series` | `fn(&[f64], &[f64], u32, &str, Option<u32>, Option<f64>, Option<String>, Option<String>) -> Result<Vec<f64>, JsValue>` | `(features, target, n_features: number, method: string, k?: number, threshold?: number, threshold_mode?: string, mutual_info_mode?: string): Float64Array` — `[scores, ranking]`, plus a `0/1` support mask when `k`/`threshold` is supplied, over the row-major matrix |
 | `multi_series_feature_selection_series` | `fn(&[f64], u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(values, n_series: number, target_index: number, method: string): Float64Array` — `[scores, ranking]` of every other entry vs the chosen main entry (ranking as original column indices) |
+| `rfe_series` | `fn(&[f64], &[f64], u32, Option<u32>) -> Result<Vec<f64>, JsValue>` | `(features, target, n_features: number, k?: number): Float64Array` — recursive feature elimination over OLS: scikit-learn `ranking_` (`[ranking]`, or `[ranking, support]` with `k`) |
 | `calendar_sine_series` | `fn(&[i64], &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, period: string, zone: string): Float64Array` — one `sin(pi·f)` per timestamp over its zone-local day/week/month/year |
 | `calendar_features_series` | `fn(&[i64], &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, features: string, zone: string): Float64Array` — flat `n × k` zone-local calendar fields/cyclic encodings (§10.11) |
 | `seasonal_naive_forecast_series` | `fn(&[i64], &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
@@ -419,6 +420,13 @@ Contract of the placeholder exports (the data-contract exports implement
   with `k`/`threshold` the flat output appends the `0/1` support mask
   after the unchanged scores and ranking. Constant columns/targets
   and perfect-correlation F-statistics are errors, never NaN/∞.
+  `rfe_series` is the multivariate wrapper: recursive feature
+  elimination over an OLS base estimator (intercept, `step = 1`),
+  returning scikit-learn's `ranking_` (`[ranking]`, or
+  `[ranking, support]` when a feature count `k` is requested) with
+  the smallest absolute coefficient eliminated each round, exact
+  ties to the lower feature index, and `k` clamped like the selection
+  options (`0` eliminates all, `>= n_features` keeps all).
   `multi_series_feature_selection_series` applies the same scoring
   to a flat multi-entry matrix (`rows × n_series` aligned samples,
   as a multi-column CSV cleans to) against a chosen main entry
@@ -599,7 +607,7 @@ fallible operations return `Result` at the boundary instead of aborting.
 
 ### Release artefact size
 
-Measured 2026-12-19 with the pinned toolchain (Rust 1.100.1,
+Measured 2026-12-20 with the pinned toolchain (Rust 1.100.1,
 wasm-pack 0.15.1, `wasm-bindgen 0.2.130`):
 
 ```sh
@@ -607,8 +615,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **893,965 bytes** (SHA-256
-`8e2dc3c2500ec46a027eb8fb69461cbfcda80ba77ed542abf6cf617c07775b68`; the
+`time_series_wasm_v3_bg.wasm` is **897,876 bytes** (SHA-256
+`80f3eb028f22f8666fc34c64c80e35ce20cffaafeda7183c65cb95f628ca2b7d`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -617,8 +625,8 @@ bytes; the increase to the current figure is the analytics code
 Phillips-Perron correction with the MacKinnon tables, seasonal
 decomposition), the feature code (lag/rolling
 matrices, direct DFT + Bluestein FFT, Pearson/Spearman/F scores, the
-Kraskov MI estimator with its MT19937 jitter replication and the
-discrete MI modes), the
+Kraskov MI estimator with its MT19937 jitter replication, the
+discrete MI modes, and recursive feature elimination), the
 work-budget checks, the prediction
 code (seasonal-naive, the exponential-smoothing recursions with the
 Nelder-Mead optimiser, and the OLS AR(p) recursions),
@@ -724,6 +732,7 @@ the export — split or downsample the series upstream and retry.
 | `vecm_fit_series` / `vecm_forecast_series` (§10.19) | `(3*K + d)` augmented QR factorisations `O(T * (k_ar_diff * K + out + n_exog + 1)^2)` plus layout, moment products, `O((K+d)^3)` eigen/normalisation and the forecast recursion | fit work `<= 40,000,000` (`MAX_VECM_VISITS`), aggregate QR term also `<= 40,000,000` (`MAX_QR_WORK`), design `<= 1,000,000` entries, output `<= 1,000,000` entries, forecast points `<= 1,000,000` and prediction work `<= 40,000,000` (`MAX_VAR_VISITS`); checked before allocating |
 | `varmax_fit_series` / `varmax_forecast_series` (§10.20) | `O(evaluations * (n * (m^3 + k*m^2 + k^3) + 256 * m^3))` multivariate Kalman work (one filter pass plus the Lyapunov doubling solve per evaluation) plus the stationarity retraction `O((1 + 12) * (24 * ((p*k)^3 + (q*k)^3) + 26 * ((p*k)^2 + (q*k)^2)))` (certified Gelfand upper bounds by companion squaring), the two-step OLS start with its rank-deficient ridge retry `O(k * (rows * regressors^2 + regressors^3))`, the `O(parameters^2)` inverse-Hessian workspace and `O(parameters^2)` likelihood evaluations for the observed-information Hessian | visits `<= 400,000,000` (`MAX_VARMAX_FIT_VISITS`); one evaluation pool `200..=4,000` (derived from the budget; below 200 errors); the two-step start runs first and the fallbacks only with the remaining `>= 100` evaluations; the multivariate filter core caps each pass at `n * (m^3 + k*m^2 + k^3) <= 400,000,000` (`MAX_STATESPACE_VISITS`) |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
+| `rfe_series` (§10.2) | Householder QR `O(rows * Σ_m (m + 1)^2)` over every fitted size `m = k+1..=n_features` (one refit per elimination round) | QR work `<= 40,000,000` (`MAX_QR_WORK`) and matrix entries `<= 1,000,000` (`MAX_FEATURE_ENTRIES`) |
 | SES/Holt/Holt-Winters/Theta fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 (Theta 26,666; options path: 11,428 / 5,000 / 3,333 per candidate, plus 301·n Box-Cox estimate visits when estimating `lambda`) |
 | ETS selection | `O(candidates * starts * evaluations * n)` smoothing visits plus `2 * horizon * d^3` interval propagation (two dense `d x d` matrix products per step) | visits `<= 400,000,000` (`MAX_ETS_FIT_VISITS`); the general Kalman core is capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) plus `observations * state_dim <= 4,000,000` stored state entries (`MAX_STATESPACE_STATE_ENTRIES`) |
 | Unobserved components (§10.16) | `O(starts * evaluations * n * state_dim^3)` dense Kalman covariance work plus `2 * horizon * state_dim^3` forecast propagation | visits `<= 400,000,000` (`MAX_UC_FIT_VISITS`); `starts = clamp(params + 1, 4, 6)`, evaluations per start `100..=600` (derived from the budget; below 100 errors); the general Kalman core caps each pass separately |
@@ -878,7 +887,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **893,965 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **897,876 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -1051,7 +1060,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 90 exports — over 20,000 calls asserting `Ok` with
+all 91 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -1092,7 +1101,9 @@ feature exports (descriptive moments and Pearson/Spearman
 correlations vs `scipy.stats`, ACF/PACF/ADF/seasonal decomposition vs
 `statsmodels.tsa`, rolling std vs pandas `rolling(std, ddof=0)`,
 dominant FFT vs `numpy.fft.rfft`, F/MI selection scores vs
-`sklearn.feature_selection`, and — on AirPassengers/CO2 strict
+`sklearn.feature_selection`, RFE `ranking_`/`support_` vs
+`sklearn.feature_selection.RFE(LinearRegression(), step=1)`, and —
+on AirPassengers/CO2 strict
 train/test splits — forecasts vs statsmodels `ExponentialSmoothing`
 (heuristic initialisation; AR vs NumPy OLS/`AutoReg`, with loose
 comparisons against estimated-init smoothers and `ARIMA(p,0,0)`,
@@ -1235,9 +1246,11 @@ for future work: `docs/api-reference.md` §5.
   beyond the six documented periodic windows.
 - No univariate methods beyond
   pearson/spearman/f_regression/mutual_info, and no multivariate
-  selection beyond the `feature_selection_series` `k`/threshold
-  plumbing. Discrete-data MI exists only as that export's explicit
-  `mutual_info_mode` option, never as the default.
+  selection beyond the explicit `rfe_series` (recursive elimination
+  over an OLS base estimator) and the `feature_selection_series`
+  `k`/threshold plumbing; no forward/backward stepwise or
+  exhaustive-subset search. Discrete-data MI exists only as that
+  export's explicit `mutual_info_mode` option, never as the default.
   (Lead/calendar/scaled features and custom rolling-statistic sets
   exist only as the explicit §10.11 opt-ins, never in the defaults.)
 - No automatic period/order/model selection in the default
