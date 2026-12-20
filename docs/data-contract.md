@@ -432,7 +432,7 @@ the budget still caps the path that replaces it:
 | `vecm_fit_series` / `vecm_forecast_series` (§10.19) | data/lag layout `T * K * (k_ar_diff + 1)`; augmented QR `(3*K + d) * T * (q + 1)^2` with `q = k_ar_diff*K + out + n_exog` (two target blocks then the `K` short-run equations); moment products `T * (K^2 + K*(K+d) + (K+d)^2)`; eigen/normalisation `128 * (K+d)^3 + 4*r^3`; forecast recursion `steps * K * (out + n_exog + k_ar*K)` | 40,000,000 (`MAX_VECM_VISITS`); the aggregate QR term also 40,000,000 (`MAX_QR_WORK`); design 1,000,000 entries (`MAX_DESIGN_ENTRIES`); output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`); forecasts 1,000,000 points (`MAX_FORECAST_POINTS`) and prediction work 40,000,000 (`MAX_VAR_VISITS`) |
 | `ets_forecast_series` (§10.13) | `sum over candidates of starts * evaluations * n * 3` smoothing visits (level, trend, one ring-buffered seasonal slot) plus the winner's `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | 400,000,000 (`MAX_ETS_FIT_VISITS`) |
 | `unobserved_components_forecast_series` (§10.16) | `starts * evaluations_per_start * n * state_dim^3` dense Kalman covariance visits plus the winner's `2 * horizon * state_dim^3` forecast propagation | 400,000,000 (`MAX_UC_FIT_VISITS`); the core filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass |
-| `varmax_fit_series` / `varmax_forecast_series` (§10.20) | `starts * evaluations_per_start * per-evaluation work` with one evaluation = one multivariate filter pass `rows * (state_dim^3 + K*state_dim^2 + K^3)` + Lyapunov doubling `<= 256 * state_dim^3` + stationarity transform `<= 512 * state_dim^2`, plus the winner's numerical Hessian `2 * m^2` evaluations and the forecast propagation `steps * per-evaluation work` | 400,000,000 (`MAX_VARMAX_FIT_VISITS`); `starts = 3`, evaluations per start derived from the budget and clamped to `200..=1,200` (below 200 errors `TooMuchWork`); the multivariate filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass; output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) and forecasts 1,000,000 points (`MAX_FORECAST_POINTS`) |
+| `varmax_fit_series` / `varmax_forecast_series` (§10.20) | `starts * evaluations_per_start * per-evaluation work` with one evaluation = one multivariate filter pass `rows * (state_dim^3 + K*state_dim^2 + K^3)` + Lyapunov doubling `<= 256 * state_dim^3` + stationarity retraction `(1 + 8) * 200 * (p*K^2 + p*K + q*K^2 + q*K)` (power iterations of the AR and MA blocks), plus the two-step OLS start `K * (rows - p) * (d + e + p*K)^2` and `K * (rows - p - q) * (q*K)^2` for the MA regression, the quasi-Newton inverse-Hessian workspace `parameters^2`, the final stationarity check `200 * (p*K^2 + p*K)`, the winner's numerical Hessian `2 * parameters^2` likelihood evaluations (filter + Lyapunov, no retraction) and the forecast propagation `steps *` one likelihood evaluation | 400,000,000 (`MAX_VARMAX_FIT_VISITS`); `starts = 3`, evaluations per start derived from the budget and clamped to `200..=1,200` (below 200 errors `TooMuchWork`); the multivariate filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass; output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) and forecasts 1,000,000 points (`MAX_FORECAST_POINTS`) |
 | `arch_lm_test_series` (§10.17) | auxiliary-regression QR work `rows * parameters^2` with `rows = n - lags`, `parameters = lags + 1` | 40,000,000 (`MAX_QR_WORK`), plus 1,000,000 design entries (`MAX_DESIGN_ENTRIES`) |
 | `garch_volatility_series` (§10.17) | `(starts * evaluations_per_start + 16 + 1) * n` likelihood sample visits (the optimiser, arch's 16-candidate starting grid and the returned variance path) plus `horizon` forecast steps | 40,000,000 (`MAX_GARCH_FIT_VISITS`); `starts = 5`, evaluations per start derived from the budget and clamped to `100..=2,000` (below 100 errors `TooMuchWork`) |
 | `gjr_garch_volatility_series` (§10.17) | `(starts * evaluations_per_start + 64 + 1) * n` likelihood sample visits (the optimiser, arch's 64-candidate GJR starting grid and the returned variance path) plus `horizon` forecast steps | 40,000,000 (`MAX_GARCH_FIT_VISITS`, shared); `starts = 5`, evaluations per start derived from the budget and clamped to `100..=2,000` (below 100 errors `TooMuchWork`) |
@@ -4049,10 +4049,12 @@ The optimiser works on an unconstrained vector of the same length:
 - AR and MA blocks are mapped into the stationary region by a
   spectral-radius retraction. The companion spectral radius `rho` is
   estimated by power iteration (the geometric mean of the iterate norms
-  converges to the dominant eigenvalue modulus); when `rho > 1 - 1e-6`
-  every lag matrix is scaled by a common factor bisected to the
-  boundary `1 - 1e-6` and then verified by repeated halving. The MA
-  block uses the sign-flipped coefficients (`M_i = -phi_i`), so
+  converges to the dominant eigenvalue modulus). When `rho > 1 - 1e-6`
+  every lag matrix is scaled by the homogeneous factor
+  `(1 - 1e-6) / rho` (the spectral radius of `s A` is `s` times that of
+  `A`) and re-verified, halving the scale up to eight times; a block
+  still unverified is `NON_STATIONARY_SYSTEM`. The MA block uses the
+  sign-flipped coefficients (`M_i = -phi_i`), so
   `I + M_1 L + ... + M_q L^q` is invertible by construction. A fit whose
   AR polynomial lands on the boundary is `NON_STATIONARY_SYSTEM`
   instead of an unstable model.
@@ -4081,7 +4083,11 @@ before any fit.
 errors from the inverse observed information: the central-difference
 Hessian of the negative log-likelihood with respect to the reported
 parameters (the delta method is avoided by differentiating in the
-reported coordinates). statsmodels' default `bse` is the
+reported coordinates). A non-finite Hessian entry is replaced by zero
+off the diagonal and by the largest finite diagonal entry on it, and a
+singular or indefinite Hessian is inverted after clipping its
+eigenvalues to a positive floor - so a successful fit always reports
+finite standard errors. statsmodels' default `bse` is the
 outer-product-of-gradients estimator, so the two agree only within the
 documented tolerance. The criteria are statsmodels' `MLEResults`
 formulas with `m` parameters and `n = rows`: `AIC = -2 l + 2 m`,
@@ -4120,31 +4126,40 @@ emitted value is finite; nothing panics.
 *Work budget.* See §9: `MAX_VARMAX_FIT_VISITS` bounds
 `starts * evaluations_per_start * per-evaluation work` (one filter pass
 `rows * (state_dim^3 + k*state_dim^2 + k^3)`, the Lyapunov doubling
-solve and the stationarity transform) plus the winner's numerical
-Hessian (`2 * m^2` further evaluations) and the forecast propagation.
-The flat fit output is bounded by `MAX_MULTISERIES_ENTRIES` and the
-forecast points by `MAX_FORECAST_POINTS`.
+solve and the stationarity retraction
+`(1 + 8) * 200 * (p*k^2 + p*k + q*k^2 + q*k)`) plus the two-step OLS
+start (`k * (rows - p) * (d + e + p*k)^2` and the MA regression), the
+quasi-Newton inverse-Hessian workspace (`m^2`), the final stationarity
+check, the winner's numerical Hessian (`2 * m^2` likelihood
+evaluations; it differentiates in reported coordinates, so no
+retraction) and the forecast propagation. The flat fit output is
+bounded by `MAX_MULTISERIES_ENTRIES` and the forecast points by
+`MAX_FORECAST_POINTS`.
 
-*Verification.* Golden cases embed a seeded 2-series VARMA(1,1) sample
-(120 observations, correlated innovations) with two sinusoidal
-exogenous columns and cover VARMAX(1, 0), VARMAX(2, 0) with trend
-`"ct"` and exog, VARMAX(1, 1), two forecast cases (intervals at
-`alpha = 0.05`, one with a future exog path) and two error cases. The
-expected values are statsmodels `VARMAX(...).fit()` results
-(`params`, `bse`, `llf`, `aic`, `bic`, `hqic`) and
-`get_forecast(...).conf_int(alpha)` intervals, generated by
-`verification/generate_fixtures.py` and independently recomputed by
+*Verification.* Golden cases embed seeded samples with their own data:
+a 2-series VARMA(1,1) sample (120 observations, correlated
+innovations) with two sinusoidal exogenous columns, a 2-series
+VARMA(1,2) sample, a 3-series VAR(1) sample and a 2-series
+trend-plus-noise sample. They cover VARMAX(1, 0), VARMAX(2, 0) with
+trend `"ct"` and exog, VARMAX(1, 1), VARMAX(1, 2), VARMAX(1, 0) with
+`k = 3`, forecast cases for a constant trend (with and without exog)
+and a non-constant `"ct"` trend (all with intervals at `alpha = 0.05`),
+plus two error cases. The expected values are statsmodels
+`VARMAX(...).fit()` results (`params`, `bse`, `llf`, `aic`, `bic`,
+`hqic`) and `get_forecast(...).conf_int(alpha)` intervals, generated
+by `verification/generate_fixtures.py` and independently recomputed by
 `verification/test_golden_fixtures.py`. Per-case relative tolerances
 (measured maxima over all VARMAX comparisons in parentheses):
-parameters 1e-2..2e-1 (9.12e-2), standard errors 5e-1 (2.72e-1),
-log-likelihood/AIC/BIC/HQIC 1e-4 (6.06e-6), forecasts 1e-3 (2.01e-4)
-and interval half-widths 1e-3 (1.45e-5). The looser parameter and
-standard-error tolerances are documented optimiser/estimator
-differences: the ARMA likelihood can have several local optima
-(statsmodels itself warns about VARMA identification) and statsmodels
-reports OPG standard errors. `src/golden_tests.rs` asserts the same
-committed cases natively (the per-case relative tolerances apply in
-both the native and the WASM run).
+parameters 1e-2..3e-1 (2.39e-1), standard errors 5e-1 (3.36e-1),
+log-likelihood/AIC/BIC/HQIC 1e-4 (1.7e-5), forecasts 1e-3 and
+interval half-widths 1e-3..1e-2 (9.66e-3). The looser parameter,
+standard-error and interval tolerances are documented
+optimiser/estimator differences: the ARMA likelihood can have several
+local optima (statsmodels itself warns about VARMA identification),
+statsmodels reports OPG standard errors, and the interval variance is
+a quadratic form of the estimated covariance. `src/golden_tests.rs`
+asserts the same committed cases natively (the per-case relative
+tolerances apply in both the native and the WASM run).
 
 ## 11. Research note: deviations from pandas / statsmodels
 Checked against the pinned verification environment (pandas 3.1.2,

@@ -2361,4 +2361,28 @@ fn varmax_exports_report_documented_layouts_and_errors() {
         .as_string()
         .unwrap_or_else(|| panic!("error should be a message"));
     assert!(short.starts_with("[INSUFFICIENT_OBSERVATIONS] "), "{short}");
+    // A perfect linear fit leaves a singular starting covariance.
+    let singular = varmax_fit_series(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 1, &[], 0, 1, 0, "c")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        singular.starts_with("[SINGULAR_RESIDUAL_COVARIANCE] "),
+        "{singular}"
+    );
+    // An explosive series with no trend is rejected at the stationarity
+    // boundary with the documented code.
+    let mut explosive = vec![1.0_f64];
+    for _ in 0..60 {
+        let last = *explosive.last().unwrap();
+        explosive.push(last * 1.05 + 0.1);
+    }
+    let non_stationary = varmax_fit_series(&explosive, 1, &[], 0, 1, 0, "n")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        non_stationary.starts_with("[NON_STATIONARY_SYSTEM] "),
+        "{non_stationary}"
+    );
 }

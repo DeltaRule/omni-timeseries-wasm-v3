@@ -749,20 +749,20 @@
     {
       "error_cases": 2,
       "export": "varmax_fit_series",
-      "float_comparisons": 94,
-      "max_abs_error": 0.036041441363983115,
-      "max_rel_error": 0.271768028602916,
+      "float_comparisons": 172,
+      "max_abs_error": 0.08740260315281473,
+      "max_rel_error": 0.3357309749175844,
       "operation": "varmax_fit",
-      "success_cases": 3
+      "success_cases": 5
     },
     {
       "error_cases": 0,
       "export": "varmax_forecast_series",
-      "float_comparisons": 40,
-      "max_abs_error": 0.00005565673371643598,
-      "max_rel_error": 0.00020110152964140815,
+      "float_comparisons": 60,
+      "max_abs_error": 0.0115570738992119,
+      "max_rel_error": 0.009664164610059004,
       "operation": "varmax_forecast",
-      "success_cases": 2
+      "success_cases": 3
     },
     {
       "error_cases": 3,

@@ -14978,22 +14978,44 @@ fn varmax_rejects_a_singular_starting_covariance() {
 
 #[test]
 fn varmax_rejects_a_non_stationary_fit() {
-    // An explosive series drives the likelihood onto (or past) the
-    // stationarity boundary: the transform is exhausted and the call
-    // fails with a stable code instead of returning an unstable model
-    // or NaN.
+    // An explosive series with no deterministic trend drives the AR
+    // polynomial onto the stationarity boundary: the retraction is
+    // exhausted and the call fails with the documented
+    // NON_STATIONARY_SYSTEM instead of returning an unstable model or
+    // NaN.
     let mut endog = vec![1.0_f64];
     for _ in 0..60 {
         let last = *endog.last().unwrap();
         endog.push(last * 1.05 + 0.1);
     }
-    let error = compute_varmax_fit(&endog, 1, &[], 0, 1, 0, "c").unwrap_err();
-    assert!(
-        matches!(
-            error,
-            SeriesError::NonFiniteResult | SeriesError::NonStationarySystem
-        ),
-        "explosive series: {error}"
+    assert_eq!(
+        compute_varmax_fit(&endog, 1, &[], 0, 1, 0, "n").unwrap_err(),
+        SeriesError::NonStationarySystem
+    );
+}
+
+#[test]
+fn varmax_reports_finite_standard_errors_for_a_varma_1_2_fit() {
+    // Regression: the raw observed-information Hessian of a VARMAX(1, 2)
+    // fit can be singular or indefinite at the optimum (some perturbed
+    // points are not evaluable), which used to fail the whole export with
+    // NON_FINITE_RESULT after a successful MLE. The eigenvalue-clipped
+    // fallback must still report finite standard errors.
+    let endog = varmax_sample(60);
+    let output = compute_varmax_fit(&endog, 2, &[], 0, 1, 2, "c").unwrap();
+    assert!(output.iter().all(|value| value.is_finite()));
+}
+
+#[test]
+fn varmax_forecast_rejects_a_non_finite_interval() {
+    let endog = varmax_sample(40);
+    // alpha / 2 underflows to zero for the smallest subnormal alpha, so
+    // the normal quantile is not finite: the export errors with the
+    // stable code instead of returning NaN bounds.
+    assert_eq!(
+        compute_varmax_forecast(&endog, 2, &[], 0, 1, 0, "c", 2, &[], f64::from_bits(1))
+            .unwrap_err(),
+        SeriesError::NonFiniteResult
     );
 }
 

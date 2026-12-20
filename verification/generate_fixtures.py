@@ -2281,10 +2281,96 @@ def reference_varmax_forecast(
     }
 
 
+def varmax_varma12_data(n: int = 120) -> np.ndarray:
+    """Deterministic 2-series VARMA(1,2) sample for the ``q = 2`` case.
+
+    Seeded ``Generator(PCG64, seed=VARMAX_SEED + 2)``: a well-specified
+    VARMA(1,2) (a ``(1, 1)`` sample fitted as ``(1, 2)`` has a nearly
+    unidentified second MA lag and the two optimisers settle on
+    different local optima). statsmodels' VARMAX start parameters need
+    at least two series, so this stays multivariate.
+    """
+    rng = np.random.default_rng(VARMAX_SEED + 2)
+    a1 = np.array([[0.45, 0.1], [-0.15, 0.35]])
+    m1 = np.array([[0.35, 0.1], [-0.2, 0.25]])
+    m2 = np.array([[0.15, -0.1], [0.1, 0.2]])
+    intercept = np.array([0.3, -0.2])
+    chol = np.array([[0.6, 0.0], [0.2, 0.45]])
+    sigma = chol @ chol.T
+    eps = rng.multivariate_normal(np.zeros(2), sigma, size=n + 2)
+    y = np.zeros((n, 2))
+    for t in range(n):
+        prev = y[t - 1] if t > 0 else np.zeros(2)
+        prev_eps = eps[t + 1] if t > 0 else np.zeros(2)
+        prev_eps2 = eps[t] if t > 1 else np.zeros(2)
+        y[t] = intercept + a1 @ prev + m1 @ prev_eps + m2 @ prev_eps2 + eps[t + 2]
+    return y
+
+
+def varmax_trend_data(n: int = 120) -> np.ndarray:
+    """Deterministic 2-series trend-plus-noise sample.
+
+    Seeded ``Generator(PCG64, seed=VARMAX_SEED + 3)``: intercept
+    ``[5, -4]`` plus slope ``[0.5, -0.3]`` times ``t + 1`` and correlated
+    Gaussian noise. A pure deterministic trend keeps the fit well
+    identified, so the non-constant-trend forecast is a tight parity
+    target, and the level stays far from zero so the relative tolerance
+    stays meaningful.
+    """
+    rng = np.random.default_rng(VARMAX_SEED + 3)
+    intercept = np.array([5.0, -4.0])
+    slope = np.array([0.5, -0.3])
+    chol = np.array([[0.4, 0.0], [0.1, 0.35]])
+    sigma = chol @ chol.T
+    eps = rng.multivariate_normal(np.zeros(2), sigma, size=n)
+    return np.column_stack(
+        [
+            intercept[column] + slope[column] * np.arange(1, n + 1) + eps[:, column]
+            for column in range(2)
+        ]
+    )
+
+
+def varmax_three_series_data(n: int = 100) -> np.ndarray:
+    """Deterministic 3-series stationary VAR(1) sample.
+
+    Seeded ``Generator(PCG64, seed=VARMAX_SEED + 1)`` with
+    ``A1`` a stable 3 x 3 matrix, intercept ``[0.2, -0.4, 0.1]`` and
+    correlated innovations ``Sigma = L L'`` with a lower-triangular
+    ``L``. Exercises the ``k = 3`` state layout and the 6-entry
+    Cholesky block.
+    """
+    rng = np.random.default_rng(VARMAX_SEED + 1)
+    a1 = np.array(
+        [
+            [0.4, 0.1, -0.1],
+            [0.0, 0.3, 0.2],
+            [0.1, -0.2, 0.5],
+        ]
+    )
+    intercept = np.array([0.2, -0.4, 0.1])
+    chol = np.array(
+        [
+            [0.6, 0.0, 0.0],
+            [0.1, 0.5, 0.0],
+            [-0.2, 0.15, 0.4],
+        ]
+    )
+    sigma = chol @ chol.T
+    eps = rng.multivariate_normal(np.zeros(3), sigma, size=n)
+    y = np.zeros((n, 3))
+    for t in range(n):
+        prev = y[t - 1] if t > 0 else np.zeros(3)
+        y[t] = intercept + a1 @ prev + eps[t]
+    return y
+
+
 def varmax_cases() -> list[dict]:
-    """VARMAX(p, q) golden cases: VARMAX(1,0), VARMAX(2,0) with a trend and
-    exog, VARMAX(1,1) fits and two forecast cases (intervals included),
-    plus order/trend error cases.
+    """VARMAX(p, q) golden cases on the 2-series VARMA(1,1) sample and a
+    3-series VAR(1) sample: fits cover ``q = 0``, ``q = 1``, ``q = 2``,
+    ``k = 3``, a ``"ct"`` trend with exog; forecasts cover a constant
+    trend with and without exog and a non-constant ``"ct"`` trend
+    (intervals included), plus order/trend error cases.
 
     The data are embedded in each case (the fixture's own single-column
     axis is unrelated), exactly like the VAR/VECM cases. ``q = 0`` cases
@@ -2293,6 +2379,9 @@ def varmax_cases() -> list[dict]:
     those cases carry documented per-case relative tolerances.
     """
     y, exog = varmax_model_data()
+    y3 = varmax_three_series_data()
+    y12 = varmax_varma12_data()
+    y_ct = varmax_trend_data()
     flat = [float(v) for v in y.ravel()]
     flat_exog = [float(v) for v in exog.ravel()]
     steps = 5
@@ -2300,13 +2389,16 @@ def varmax_cases() -> list[dict]:
     future_exog = exog[-steps:]
     cases: list[dict] = []
     fit_specs = [
-        # (suffix, p, q, trend, exog?, parameter tolerance, criterion tolerance)
-        ("var1", 1, 0, "c", False, 1e-2, 1e-4),
-        ("var2_trend_exog", 2, 0, "ct", True, 0.2, 1e-4),
-        ("varma11", 1, 1, "c", False, 1e-3, 1e-4),
+        # (suffix, data, p, q, trend, exog?, parameter tolerance, criterion tolerance)
+        ("var1", y, 1, 0, "c", False, 1e-2, 1e-4),
+        ("var2_trend_exog", y, 2, 0, "ct", True, 0.2, 1e-4),
+        ("varma11", y, 1, 1, "c", False, 1e-3, 1e-4),
+        ("varma12", y12, 1, 2, "c", False, 0.3, 1e-4),
+        ("k3_var1", y3, 1, 0, "c", False, 0.2, 1e-4),
     ]
     for (
         suffix,
+        data,
         p,
         q,
         trend,
@@ -2318,27 +2410,29 @@ def varmax_cases() -> list[dict]:
         case = {
             "id": f"varmax_fit_{suffix}",
             "operation": "varmax_fit",
-            "endog_values": flat,
-            "n_series": 2,
+            "endog_values": [float(v) for v in data.ravel()],
+            "n_series": int(data.shape[1]),
             "ar_order": p,
             "ma_order": q,
             "trend": trend,
             "parameter_relative_tolerance": parameter_tolerance,
             "bse_relative_tolerance": 0.5,
             "criterion_relative_tolerance": criterion_tolerance,
-            "expected": reference_varmax_fit(y, exog_arg, p, q, trend),
+            "expected": reference_varmax_fit(data, exog_arg, p, q, trend),
         }
         if with_exog:
             case["exog_values"] = flat_exog
             case["n_exog"] = 2
         cases.append(case)
     forecast_specs = [
-        # (suffix, p, q, trend, exog?, forecast tolerance, interval tolerance)
-        ("var1", 1, 0, "c", False, 1e-3, 1e-3),
-        ("varma11_exog", 1, 1, "c", True, 1e-3, 1e-3),
+        # (suffix, data, p, q, trend, exog?, forecast tolerance, interval tolerance)
+        ("var1", y, 1, 0, "c", False, 1e-3, 1e-3),
+        ("varma11_exog", y, 1, 1, "c", True, 1e-3, 1e-3),
+        ("var1_ct", y_ct, 1, 0, "ct", False, 1e-3, 1e-2),
     ]
     for (
         suffix,
+        data,
         p,
         q,
         trend,
@@ -2350,8 +2444,8 @@ def varmax_cases() -> list[dict]:
         case = {
             "id": f"varmax_forecast_{suffix}",
             "operation": "varmax_forecast",
-            "endog_values": flat,
-            "n_series": 2,
+            "endog_values": [float(v) for v in data.ravel()],
+            "n_series": int(data.shape[1]),
             "ar_order": p,
             "ma_order": q,
             "trend": trend,
@@ -2360,7 +2454,7 @@ def varmax_cases() -> list[dict]:
             "forecast_relative_tolerance": forecast_tolerance,
             "interval_relative_tolerance": interval_tolerance,
             "expected": reference_varmax_forecast(
-                y,
+                data,
                 exog_arg,
                 p,
                 q,

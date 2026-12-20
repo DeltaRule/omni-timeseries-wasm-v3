@@ -491,6 +491,8 @@ def test_rust_tests_cover_the_named_edge_cases():
         "varmax_rejects_invalid_inputs_with_stable_codes",
         "varmax_rejects_a_singular_starting_covariance",
         "varmax_rejects_a_non_stationary_fit",
+        "varmax_reports_finite_standard_errors_for_a_varma_1_2_fit",
+        "varmax_forecast_rejects_a_non_finite_interval",
         "varmax_work_is_budgeted_before_the_fit",
         "varmax_error_messages_and_codes_are_stable",
         "varmax_exports_report_documented_layouts_and_errors",

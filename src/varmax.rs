@@ -71,7 +71,9 @@
 //! The AR and MA blocks are mapped into the stationary region by a
 //! spectral-radius retraction: the companion spectral radius `rho` is
 //! estimated by power iteration and, when `rho > 1 - 1e-6`, every lag
-//! matrix is scaled by `1 - 1e-6 / rho` (bisected, then verified), so the
+//! matrix is scaled by the homogeneous factor `(1 - 1e-6) / rho` and
+//! verified by repeated halving (a block still unverified is
+//! `NON_STATIONARY_SYSTEM`), so the
 //! fitted AR polynomial is stationary and the MA polynomial invertible
 //! by construction (the MA block is transformed with the sign flipped,
 //! `M_i = -phi_i`). The covariance block is parameterised by
@@ -98,7 +100,11 @@
 //! the numerical Hessian of the negative log-likelihood with respect to
 //! the reported parameters (central differences). statsmodels' default
 //! `bse` is the outer-product-of-gradients estimator, so the two agree
-//! only up to the documentated tolerance. The criteria are statsmodels'
+//! only up to the documented tolerance. When the observed-information
+//! Hessian cannot be inverted (a singular or indefinite numerical
+//! Hessian near the optimum) the eigenvalues are clipped to a positive
+//! floor before inversion, so a successful fit always reports finite
+//! standard errors. The criteria are statsmodels'
 //! `MLEResults` formulas `AIC = -2 l + 2 m`,
 //! `BIC = -2 l + m log n`, `HQIC = -2 l + 2 log(log n) m` with `n` rows
 //! and `m` fitted parameters (`df_model = m` under stationary
@@ -114,6 +120,7 @@
 //! `get_forecast(steps, exog=...).conf_int(alpha)`.
 
 use crate::error::SeriesError;
+use crate::johansen::symmetric_eigen;
 use crate::limits::{MAX_FORECAST_POINTS, MAX_MULTISERIES_ENTRIES, MAX_VARMAX_FIT_VISITS};
 use crate::special_functions::normal_ppf;
 use crate::statespace::{
@@ -141,6 +148,18 @@ const VARMAX_STARTS: usize = 3;
 
 /// Boundary of the stationary region enforced by the retraction.
 const VARMAX_MAX_RADIUS: f64 = 1.0 - 1e-6;
+
+/// Power iterations per companion spectral-radius estimate. Fixed (no
+/// convergence test) so the retraction's worst-case cost is a closed
+/// form charged against the work budget.
+const VARMAX_RADIUS_ITERATIONS: usize = 200;
+
+/// Verification halvings after the direct scale: the power-iteration
+/// radius is a lower bound of the true spectral radius, so the scale
+/// `boundary / estimate` can still lie outside the region. Eight
+/// halvings (a factor 256) cover the estimate error; a block still
+/// unverified is `NON_STATIONARY_SYSTEM` rather than an unstable model.
+const VARMAX_RADIUS_VERIFICATIONS: usize = 8;
 
 /// Relative finite-difference step of the optimiser gradient.
 const VARMAX_GRADIENT_STEP: f64 = 1e-6;
@@ -548,7 +567,7 @@ fn companion_radius(coefficients: &[f64], k: usize, order: usize) -> Result<f64,
     }
     let mut vector = vec![1.0 / count_as_f64(state_dim).sqrt(); state_dim];
     let mut next = vec![0.0_f64; state_dim];
-    let iterations = 200_usize;
+    let iterations = VARMAX_RADIUS_ITERATIONS;
     let average_from = iterations / 2;
     let mut log_sum = 0.0_f64;
     for iteration in 0..iterations {
@@ -595,9 +614,12 @@ fn companion_radius(coefficients: &[f64], k: usize, order: usize) -> Result<f64,
 /// A cheap sufficient condition (`sum_i ||A_i||_F < 1`, which forces every
 /// companion eigenvalue inside the unit circle) returns the input
 /// unchanged; otherwise the exact radius is estimated and, if it exceeds
-/// [`VARMAX_MAX_RADIUS`], a common scale is bisected and finally verified
-/// by repeated halving, so the returned block always has estimated radius
-/// at most the boundary.
+/// [`VARMAX_MAX_RADIUS`], the coefficients are scaled directly by
+/// `boundary / estimate` (the spectral radius is homogeneous) and finally
+/// verified by repeated halving, so the returned block always has
+/// estimated radius at most the boundary. A block that is still
+/// unverified after the fixed halving budget is
+/// [`SeriesError::NonStationarySystem`].
 fn constrain_coefficients(
     coefficients: &[f64],
     k: usize,
@@ -627,29 +649,23 @@ fn constrain_coefficients(
     if norm_sum <= VARMAX_MAX_RADIUS {
         return Ok(coefficients.to_vec());
     }
-    if companion_radius(coefficients, k, order)? <= VARMAX_MAX_RADIUS {
+    let radius = companion_radius(coefficients, k, order)?;
+    if radius <= VARMAX_MAX_RADIUS {
         return Ok(coefficients.to_vec());
     }
     let scaled =
         |scale: f64| -> Vec<f64> { coefficients.iter().map(|&value| value * scale).collect() };
-    let mut lower = 0.0_f64;
-    let mut upper = 1.0_f64;
-    for _ in 0..80 {
-        let middle = f64::midpoint(lower, upper);
-        if companion_radius(&scaled(middle), k, order)? > VARMAX_MAX_RADIUS {
-            upper = middle;
-        } else {
-            lower = middle;
-        }
-    }
-    let mut scale = lower;
-    for _ in 0..200 {
+    // The spectral radius is positively homogeneous, so the radius
+    // estimate of the scaled block is the scale times the estimate of
+    // the original: one direct scale replaces the former bisection.
+    let mut scale = VARMAX_MAX_RADIUS / radius;
+    for _ in 0..VARMAX_RADIUS_VERIFICATIONS {
         if companion_radius(&scaled(scale), k, order)? <= VARMAX_MAX_RADIUS {
-            break;
+            return Ok(scaled(scale));
         }
         scale *= 0.5;
     }
-    Ok(scaled(scale))
+    Err(SeriesError::NonStationarySystem)
 }
 
 /// Build the state-space matrices of one parameter set (without the
@@ -913,6 +929,10 @@ where
             slope += gradient[index] * direction[index];
         }
         if slope >= 0.0 || slope.is_nan() {
+            // A non-descent direction means the inverse Hessian is no
+            // longer positive definite: reset the whole matrix, not just
+            // its diagonal, and restart from steepest descent.
+            inverse_hessian.fill(0.0);
             for index in 0..n {
                 inverse_hessian[index * n + index] = 1.0;
             }
@@ -1240,10 +1260,48 @@ fn start_points(
     Ok(starts)
 }
 
-/// Per-evaluation work units charged against [`MAX_VARMAX_FIT_VISITS`]:
-/// one filter pass, the Lyapunov doubling solve and the stationarity
-/// transform.
-fn per_evaluation_work(layout: &VarmaxLayout) -> Result<u128, SeriesError> {
+/// Worst-case work of one companion spectral-radius estimate of an
+/// `order x k x k` block: [`VARMAX_RADIUS_ITERATIONS`] power iterations
+/// costing `order*k^2` products plus the `order*k` shift copy and norm.
+fn radius_estimate_work(k: usize, order: usize) -> Result<u128, SeriesError> {
+    if order == 0 {
+        return Ok(0);
+    }
+    let state = k
+        .checked_mul(order)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let products = order
+        .checked_mul(k)
+        .and_then(|value| value.checked_mul(k))
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let per_iteration = work(
+        products
+            .checked_add(state)
+            .ok_or(SeriesError::ArithmeticOverflow)?,
+    );
+    work(VARMAX_RADIUS_ITERATIONS)
+        .checked_mul(per_iteration)
+        .ok_or(SeriesError::ArithmeticOverflow)
+}
+
+/// Worst-case work of one stationarity retraction of an
+/// `order x k x k` coefficient block: the initial radius estimate and the
+/// verification halvings.
+fn retraction_work(k: usize, order: usize) -> Result<u128, SeriesError> {
+    let estimates = work(
+        1usize
+            .checked_add(VARMAX_RADIUS_VERIFICATIONS)
+            .ok_or(SeriesError::ArithmeticOverflow)?,
+    );
+    estimates
+        .checked_mul(radius_estimate_work(k, order)?)
+        .ok_or(SeriesError::ArithmeticOverflow)
+}
+
+/// Per-evaluation work units of one likelihood evaluation charged
+/// against [`MAX_VARMAX_FIT_VISITS`]: one filter pass plus the Lyapunov
+/// doubling solve (no stationarity retraction).
+fn likelihood_work(layout: &VarmaxLayout) -> Result<u128, SeriesError> {
     let observations = work(layout.shape.n_obs);
     let series = work(layout.shape.n_series);
     let state = work(layout.state_dim);
@@ -1269,21 +1327,80 @@ fn per_evaluation_work(layout: &VarmaxLayout) -> Result<u128, SeriesError> {
     let filter = observations
         .checked_mul(per_observation)
         .ok_or(SeriesError::ArithmeticOverflow)?;
-    // Doubling solve (at most 128 iterations of two m^3 products) plus
-    // the power-iteration stationarity checks.
+    // Doubling solve: at most 128 iterations of two m^3 products.
     let lyapunov = cube
         .checked_mul(256)
         .ok_or(SeriesError::ArithmeticOverflow)?;
-    let stationarity = square
-        .checked_mul(512)
-        .ok_or(SeriesError::ArithmeticOverflow)?;
     filter
         .checked_add(lyapunov)
-        .and_then(|value| value.checked_add(stationarity))
         .ok_or(SeriesError::ArithmeticOverflow)
 }
 
-/// Work reserved outside the optimiser for one call: the numerical
+/// Per-evaluation work units of one optimiser evaluation: a likelihood
+/// evaluation plus the AR and MA stationarity retractions.
+fn per_evaluation_work(layout: &VarmaxLayout) -> Result<u128, SeriesError> {
+    let stationarity = retraction_work(layout.shape.n_series, layout.shape.ar_order)?
+        .checked_add(retraction_work(
+            layout.shape.n_series,
+            layout.shape.ma_order,
+        )?)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    likelihood_work(layout)?
+        .checked_add(stationarity)
+        .ok_or(SeriesError::ArithmeticOverflow)
+}
+
+/// Work of the two-step OLS start: per-equation Householder QR of the
+/// shared `rows x regressors` design (`k * rows * regressors^2`, the
+/// same dominant term [`MAX_QR_WORK`] charges; the design entries are
+/// smaller than this whenever `regressors >= 1`, which holds because
+/// `p >= 1`) and of the no-intercept MA design on the residuals.
+fn start_work(layout: &VarmaxLayout) -> Result<u128, SeriesError> {
+    let k = layout.shape.n_series;
+    let n = layout.shape.n_obs;
+    let p = layout.shape.ar_order;
+    let q = layout.shape.ma_order;
+    let rows = n
+        .checked_sub(p)
+        .ok_or(SeriesError::InsufficientObservations {
+            observations: n,
+            parameters: p,
+        })?;
+    let lag_regressors = p.checked_mul(k).ok_or(SeriesError::ArithmeticOverflow)?;
+    let regressors = layout
+        .shape
+        .trend
+        .count()
+        .checked_add(layout.shape.n_exog)
+        .and_then(|value| value.checked_add(lag_regressors))
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let square = regressors
+        .checked_mul(regressors)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let mut total = work(k)
+        .checked_mul(work(rows))
+        .and_then(|value| value.checked_mul(work(square)))
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    if q > 0 && rows > q * k + 1 {
+        let ma_rows = rows - q;
+        let ma_regressors = q.checked_mul(k).ok_or(SeriesError::ArithmeticOverflow)?;
+        let ma_square = ma_regressors
+            .checked_mul(ma_regressors)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        let ma_work = work(k)
+            .checked_mul(work(ma_rows))
+            .and_then(|value| value.checked_mul(work(ma_square)))
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        total = total
+            .checked_add(ma_work)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+    }
+    Ok(total)
+}
+
+/// Work reserved outside the optimiser for one call: the two-step OLS
+/// start, the quasi-Newton inverse-Hessian workspace
+/// (`n_parameters^2`), the final stationarity check, the numerical
 /// observed-information Hessian (`2 m^2` likelihood evaluations, the
 /// fit export) and the forecast propagation.
 fn reserved_work(
@@ -1291,22 +1408,30 @@ fn reserved_work(
     horizon: usize,
     with_hessian: bool,
 ) -> Result<u128, SeriesError> {
-    let per_evaluation = per_evaluation_work(layout)?;
+    let likelihood = likelihood_work(layout)?;
     let parameters = work(layout.n_parameters);
     let hessian = if with_hessian {
         parameters
             .checked_mul(parameters)
-            .and_then(|value| value.checked_mul(4))
-            .and_then(|value| value.checked_mul(per_evaluation))
+            .and_then(|value| value.checked_mul(2))
+            .and_then(|value| value.checked_mul(likelihood))
             .ok_or(SeriesError::ArithmeticOverflow)?
     } else {
         0
     };
     let horizon_work = work(horizon)
-        .checked_mul(per_evaluation)
+        .checked_mul(likelihood)
         .ok_or(SeriesError::ArithmeticOverflow)?;
+    let start = start_work(layout)?;
+    let workspace = parameters
+        .checked_mul(parameters)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let final_stationarity = radius_estimate_work(layout.shape.n_series, layout.shape.ar_order)?;
     hessian
         .checked_add(horizon_work)
+        .and_then(|value| value.checked_add(start))
+        .and_then(|value| value.checked_add(workspace))
+        .and_then(|value| value.checked_add(final_stationarity))
         .ok_or(SeriesError::ArithmeticOverflow)
 }
 
@@ -1423,9 +1548,131 @@ fn check_stationarity(radius: f64) -> Result<(), SeriesError> {
     Ok(())
 }
 
+/// Numerical observed-information Hessian of the negative
+/// log-likelihood in the reported coordinates.
+///
+/// A non-finite Hessian entry (a perturbed point the filter cannot
+/// evaluate) is replaced by zero off the diagonal and by the largest
+/// finite diagonal entry on it, so the result is always a finite
+/// symmetric matrix with a positive diagonal.
+fn observed_information_hessian<F>(objective: &F, flat: &[f64], base: f64) -> Vec<f64>
+where
+    F: Fn(&[f64]) -> f64,
+{
+    let m = flat.len();
+    let mut hessian = vec![0.0_f64; m * m];
+    for row in 0..m {
+        let row_step = VARMAX_HESSIAN_STEP * flat[row].abs().max(1.0);
+        let mut plus = flat.to_vec();
+        plus[row] += row_step;
+        let mut minus = flat.to_vec();
+        minus[row] -= row_step;
+        let forward = objective(&plus);
+        let backward = objective(&minus);
+        hessian[row * m + row] = match (forward.is_finite(), backward.is_finite()) {
+            (true, true) => (forward - 2.0 * base + backward) / (row_step * row_step),
+            // One-sided curvature from the available slope.
+            (true, false) => (forward - base) / (row_step * row_step),
+            (false, true) => (base - backward) / (row_step * row_step),
+            (false, false) => f64::NAN,
+        };
+        for column in 0..row {
+            let column_step = VARMAX_HESSIAN_STEP * flat[column].abs().max(1.0);
+            let mut plus_plus = flat.to_vec();
+            plus_plus[row] += row_step;
+            plus_plus[column] += column_step;
+            let mut plus_minus = flat.to_vec();
+            plus_minus[row] += row_step;
+            plus_minus[column] -= column_step;
+            let mut minus_plus = flat.to_vec();
+            minus_plus[row] -= row_step;
+            minus_plus[column] += column_step;
+            let mut minus_minus = flat.to_vec();
+            minus_minus[row] -= row_step;
+            minus_minus[column] -= column_step;
+            let corners = [
+                objective(&plus_plus),
+                objective(&plus_minus),
+                objective(&minus_plus),
+                objective(&minus_minus),
+            ];
+            let value = if corners.iter().all(|value| value.is_finite()) {
+                (corners[0] - corners[1] - corners[2] + corners[3]) / (4.0 * row_step * column_step)
+            } else {
+                0.0
+            };
+            hessian[row * m + column] = value;
+            hessian[column * m + row] = value;
+        }
+    }
+    // Repair the non-finite / non-positive diagonal so the eigen fallback
+    // always has a finite symmetric matrix to work with.
+    let mut largest_diagonal = 0.0_f64;
+    for index in 0..m {
+        let value = hessian[index * m + index];
+        if value.is_finite() && value > largest_diagonal {
+            largest_diagonal = value;
+        }
+    }
+    if largest_diagonal <= 0.0 {
+        largest_diagonal = 1.0;
+    }
+    for index in 0..m {
+        let value = hessian[index * m + index];
+        if !(value.is_finite() && value > 0.0) {
+            hessian[index * m + index] = largest_diagonal;
+        }
+    }
+    hessian
+}
+
+/// Inverse of the observed information: the direct solve when every
+/// variance is finite and positive, otherwise the eigenvalue-clipped
+/// pseudo-inverse (a positive floor keeps every reciprocal finite and
+/// the result positive definite).
+fn inverse_observed_information(hessian: &[f64], m: usize) -> Result<Vec<f64>, SeriesError> {
+    let mut identity = vec![0.0_f64; m * m];
+    for index in 0..m {
+        identity[index * m + index] = 1.0;
+    }
+    let direct = solve_linear_system(hessian, &identity, m, m);
+    let usable = match &direct {
+        Ok(candidate) => (0..m).all(|index| {
+            let variance = candidate[index * m + index];
+            variance.is_finite() && variance > 0.0
+        }),
+        Err(_) => false,
+    };
+    if usable {
+        return direct;
+    }
+    let (values, vectors) = symmetric_eigen(hessian, m)?;
+    let largest = values
+        .iter()
+        .fold(0.0_f64, |acc, &value| acc.max(value.abs()));
+    let floor = if largest > 0.0 { largest * 1e-8 } else { 1e-12 };
+    let mut inverse = vec![0.0_f64; m * m];
+    for (index, &value) in values.iter().enumerate() {
+        let reciprocal = 1.0 / value.max(floor);
+        for row in 0..m {
+            for column in 0..m {
+                inverse[row * m + column] +=
+                    vectors[row * m + index] * reciprocal * vectors[column * m + index];
+            }
+        }
+    }
+    Ok(inverse)
+}
+
 /// Standard errors of the reported parameters: the square roots of the
 /// diagonal of the inverse observed information (central-difference
 /// Hessian of the negative log-likelihood in the reported coordinates).
+///
+/// A non-finite Hessian entry is repaired and a singular or indefinite
+/// Hessian is inverted after clipping its eigenvalues to a positive
+/// floor (see the two helpers), so a successful fit always reports
+/// finite standard errors even when the raw numerical Hessian is not
+/// invertible.
 fn standard_errors(
     layout: &VarmaxLayout,
     endog: &[f64],
@@ -1446,48 +1693,8 @@ fn standard_errors(
     if !base.is_finite() {
         return Err(SeriesError::NonFiniteResult);
     }
-    let mut hessian = vec![0.0_f64; m * m];
-    for row in 0..m {
-        let row_step = VARMAX_HESSIAN_STEP * flat[row].abs().max(1.0);
-        let mut plus = flat.to_vec();
-        plus[row] += row_step;
-        let mut minus = flat.to_vec();
-        minus[row] -= row_step;
-        let forward = objective(&plus);
-        let backward = objective(&minus);
-        if !(forward.is_finite() && backward.is_finite()) {
-            return Err(SeriesError::NonFiniteResult);
-        }
-        hessian[row * m + row] = (forward - 2.0 * base + backward) / (row_step * row_step);
-        for column in 0..row {
-            let column_step = VARMAX_HESSIAN_STEP * flat[column].abs().max(1.0);
-            let mut plus_plus = flat.to_vec();
-            plus_plus[row] += row_step;
-            plus_plus[column] += column_step;
-            let mut plus_minus = flat.to_vec();
-            plus_minus[row] += row_step;
-            plus_minus[column] -= column_step;
-            let mut minus_plus = flat.to_vec();
-            minus_plus[row] -= row_step;
-            minus_plus[column] += column_step;
-            let mut minus_minus = flat.to_vec();
-            minus_minus[row] -= row_step;
-            minus_minus[column] -= column_step;
-            let value = (objective(&plus_plus) - objective(&plus_minus) - objective(&minus_plus)
-                + objective(&minus_minus))
-                / (4.0 * row_step * column_step);
-            if !value.is_finite() {
-                return Err(SeriesError::NonFiniteResult);
-            }
-            hessian[row * m + column] = value;
-            hessian[column * m + row] = value;
-        }
-    }
-    let mut identity = vec![0.0_f64; m * m];
-    for index in 0..m {
-        identity[index * m + index] = 1.0;
-    }
-    let covariance = solve_linear_system(&hessian, &identity, m, m)?;
+    let hessian = observed_information_hessian(&objective, flat, base);
+    let covariance = inverse_observed_information(&hessian, m)?;
     let mut errors = vec![0.0_f64; m];
     for index in 0..m {
         let variance = covariance[index * m + index];
@@ -1600,13 +1807,28 @@ pub(crate) fn compute_varmax_forecast(
     match significance {
         None => Ok(forecasts),
         Some(alpha) => {
-            let quantile = normal_ppf(1.0 - alpha / 2.0);
+            // The symmetric lower-tail form stays accurate when
+            // `1 - alpha/2` rounds to 1 (which would make the direct
+            // upper-tail quantile NaN); parse_confint_alpha already
+            // guarantees 0 < alpha < 1.
+            let quantile = -normal_ppf(alpha / 2.0);
+            if !quantile.is_finite() {
+                return Err(SeriesError::NonFiniteResult);
+            }
             let mut lower = Vec::with_capacity(forecasts.len());
             let mut upper = Vec::with_capacity(forecasts.len());
             for (&forecast, &variance) in forecasts.iter().zip(&variances) {
+                if !(forecast.is_finite() && variance.is_finite() && variance >= 0.0) {
+                    return Err(SeriesError::NonFiniteResult);
+                }
                 let half = quantile * variance.sqrt();
-                lower.push(forecast - half);
-                upper.push(forecast + half);
+                let low = forecast - half;
+                let high = forecast + half;
+                if !(half.is_finite() && low.is_finite() && high.is_finite()) {
+                    return Err(SeriesError::NonFiniteResult);
+                }
+                lower.push(low);
+                upper.push(high);
             }
             let mut output = forecasts;
             output.extend(lower);
@@ -1834,5 +2056,22 @@ mod tests {
         }
         assert!(sigma[0] > 0.0);
         assert!(sigma[0] * sigma[3] - sigma[1] * sigma[2] > 0.0);
+    }
+
+    #[test]
+    fn inverse_observed_information_clips_indefinite_and_singular_hessians() {
+        // [[1, 2], [2, 1]] has eigenvalues 3 and -1: the direct inverse has
+        // a negative variance, so the eigenvalue-clipped fallback runs.
+        let indefinite = inverse_observed_information(&[1.0, 2.0, 2.0, 1.0], 2).unwrap();
+        assert!(indefinite.iter().all(|value| value.is_finite()));
+        assert!(indefinite[0] > 0.0 && indefinite[3] > 0.0);
+        // The singular all-ones matrix cannot be solved directly either.
+        let singular = inverse_observed_information(&[1.0, 1.0, 1.0, 1.0], 2).unwrap();
+        assert!(singular.iter().all(|value| value.is_finite()));
+        assert!(singular[0] > 0.0 && singular[3] > 0.0);
+        // A positive-definite matrix keeps the direct solve.
+        let regular = inverse_observed_information(&[2.0, 0.0, 0.0, 4.0], 2).unwrap();
+        assert!((regular[0] - 0.5).abs() < 1e-12);
+        assert!((regular[3] - 0.25).abs() < 1e-12);
     }
 }
