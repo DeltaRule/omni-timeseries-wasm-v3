@@ -84,4 +84,5 @@ filterwarnings = [
     "ignore:The test statistic is outside of the range of p-values available in the look-up table:statsmodels.tools.sm_exceptions.InterpolationWarning",
     "ignore:.*extrapolate_trend='freq'.*deprecated:FutureWarning",
     "ignore:Non-.* starting .* parameters found:statsmodels.tools.sm_exceptions.EstimationWarning",
+    "ignore:Estimation of VARMA:statsmodels.tools.sm_exceptions.EstimationWarning",
 ]

@@ -122,6 +122,8 @@ EXPECTED_EXPORTS = {
     "johansen_cointegration_series",
     "vecm_fit_series",
     "vecm_forecast_series",
+    "varmax_fit_series",
+    "varmax_forecast_series",
     "unobserved_components_forecast_series",
     "zivot_andrews_test_series",
 }
@@ -545,6 +547,19 @@ def test_parity_report_matches_fixtures_and_markdown():
             # recorded, so the strictest documented bound (6%) applies.
             assert max_rel_error is not None, f"{operation}: missing max_rel_error"
             assert max_rel_error <= 0.06, f"{operation}: per-case bound"
+        elif operation == "varmax_fit":
+            # VARMAX against statsmodels VARMAX: per-metric relative
+            # tolerances (parameters <= 0.3, standard errors <= 0.5,
+            # criteria <= 1e-4; contract §10.20). The recorded maximum is
+            # the standard-error comparison (OPG vs observed information).
+            assert max_rel_error is not None, f"{operation}: missing max_rel_error"
+            assert max_rel_error <= 0.5, f"{operation}: per-case bound"
+        elif operation == "varmax_forecast":
+            # VARMAX forecasts/intervals against statsmodels
+            # get_forecast: 1e-3 relative for forecasts and up to 1e-2 for
+            # interval half-widths (contract §10.20).
+            assert max_rel_error is not None, f"{operation}: missing max_rel_error"
+            assert max_rel_error <= 1e-2, f"{operation}: per-case bound"
         elif operation == "vecm_fit":
             # The fitted beta/det_coef_coint blocks contain structurally
             # zero entries (a normalised beta row is exactly the

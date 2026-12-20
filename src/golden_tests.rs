@@ -42,6 +42,7 @@ use crate::stats::*;
 use crate::uc::*;
 use crate::validation::*;
 use crate::var::*;
+use crate::varmax::*;
 use crate::vecm::*;
 
 const NATIVE_TOLERANCE: f64 = 1e-8;
@@ -1288,6 +1289,59 @@ fn run_error_case(fixture: &Fixture, case: &Value, context: &str) {
             .unwrap_err()
             .to_string()
         }
+        Some("varmax_fit") => {
+            let endog = required_f64_array(case, "endog_values", context);
+            let exog = case
+                .get("exog_values")
+                .map(|_| required_f64_array(case, "exog_values", context))
+                .unwrap_or_default();
+            let n_exog = case
+                .get("n_exog")
+                .map(|_| required_u32(case, "n_exog", context))
+                .unwrap_or(0);
+            compute_varmax_fit(
+                &endog,
+                required_u32(case, "n_series", context),
+                &exog,
+                n_exog,
+                required_u32(case, "ar_order", context),
+                required_u32(case, "ma_order", context),
+                required_str(case, "trend", context),
+            )
+            .map(|_| ())
+            .unwrap_err()
+            .to_string()
+        }
+        Some("varmax_forecast") => {
+            let endog = required_f64_array(case, "endog_values", context);
+            let exog = case
+                .get("exog_values")
+                .map(|_| required_f64_array(case, "exog_values", context))
+                .unwrap_or_default();
+            let n_exog = case
+                .get("n_exog")
+                .map(|_| required_u32(case, "n_exog", context))
+                .unwrap_or(0);
+            let exog_future = case
+                .get("exog_future")
+                .map(|_| required_f64_array(case, "exog_future", context))
+                .unwrap_or_default();
+            compute_varmax_forecast(
+                &endog,
+                required_u32(case, "n_series", context),
+                &exog,
+                n_exog,
+                required_u32(case, "ar_order", context),
+                required_u32(case, "ma_order", context),
+                required_str(case, "trend", context),
+                required_u32(case, "steps", context),
+                &exog_future,
+                optional_f64(case, "alpha", 0.0, context),
+            )
+            .map(|_| ())
+            .unwrap_err()
+            .to_string()
+        }
         other => panic!("{context}: error case for unsupported operation {other:?}"),
     };
     assert!(
@@ -1692,6 +1746,137 @@ fn assert_uc_result(result: &UcForecastResult, case: &Value, tolerance: f64, con
     assert!(
         result.parameters.iter().all(|value| value.is_finite()),
         "{context}: non-finite fitted parameter"
+    );
+}
+
+/// Compare one golden VARMAX output block: a per-case relative tolerance
+/// when the case states one, otherwise the global golden tolerance. A
+/// block explicitly marked inspection-only (`<key>: null`) is checked for
+/// the documented length and finiteness but not for parity.
+fn assert_varmax_block(
+    actual: &[f64],
+    expected: &[f64],
+    case: &Value,
+    key: &str,
+    tolerance: f64,
+    context: &str,
+) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: length {} != expected {}",
+        actual.len(),
+        expected.len()
+    );
+    match case.get(key) {
+        Some(Value::Null) => {
+            assert!(
+                actual.iter().all(|value| value.is_finite()),
+                "{context}: non-finite entry in an inspection-only block"
+            );
+        }
+        Some(value) => {
+            let relative = value
+                .as_f64()
+                .unwrap_or_else(|| panic!("{context}: {key} is not numeric"));
+            assert_close_rel_slice(actual, expected, relative, context);
+        }
+        None => assert_close_slice(actual, expected, tolerance, context),
+    }
+}
+
+/// Assert the flat `varmax_fit_series` layout
+/// `[params, bse, log_likelihood, aic, bic, hqic]` against a golden case.
+fn assert_varmax_fit(actual: &[f64], case: &Value, tolerance: f64, context: &str) {
+    let expected = case
+        .get("expected")
+        .unwrap_or_else(|| panic!("{context}: missing expected VARMAX fit"));
+    let expected_params = required_f64_array(expected, "params", context);
+    let parameters = expected_params.len();
+    assert_eq!(
+        actual.len(),
+        2 * parameters + 4,
+        "{context}: fitted output length"
+    );
+    assert_varmax_block(
+        &actual[..parameters],
+        &expected_params,
+        case,
+        "parameter_relative_tolerance",
+        tolerance,
+        &format!("{context} params"),
+    );
+    assert_varmax_block(
+        &actual[parameters..2 * parameters],
+        &required_f64_array(expected, "bse", context),
+        case,
+        "bse_relative_tolerance",
+        tolerance,
+        &format!("{context} bse"),
+    );
+    let criteria = [
+        required_f64_from(expected, "log_likelihood", context),
+        required_f64_from(expected, "aic", context),
+        required_f64_from(expected, "bic", context),
+        required_f64_from(expected, "hqic", context),
+    ];
+    assert_varmax_block(
+        &actual[2 * parameters..],
+        &criteria,
+        case,
+        "criterion_relative_tolerance",
+        tolerance,
+        &format!("{context} loglikelihood/aic/bic/hqic"),
+    );
+}
+
+/// Assert the flat `varmax_forecast_series` layout
+/// `[forecasts, lower, upper]` (alpha in `(0, 1)`) against a golden case.
+fn assert_varmax_forecast(actual: &[f64], case: &Value, tolerance: f64, context: &str) {
+    let expected = case
+        .get("expected")
+        .unwrap_or_else(|| panic!("{context}: missing expected VARMAX forecast"));
+    let expected_forecasts = required_f64_array(expected, "forecasts", context);
+    let points = expected_forecasts.len();
+    let alpha = optional_f64(case, "alpha", 0.0, context);
+    let expected_length = if alpha > 0.0 { 3 * points } else { points };
+    assert_eq!(
+        actual.len(),
+        expected_length,
+        "{context}: forecast output length"
+    );
+    assert_varmax_block(
+        &actual[..points],
+        &expected_forecasts,
+        case,
+        "forecast_relative_tolerance",
+        tolerance,
+        &format!("{context} forecasts"),
+    );
+    if alpha <= 0.0 {
+        return;
+    }
+    let expected_lower = required_f64_array(expected, "lower", context);
+    let expected_upper = required_f64_array(expected, "upper", context);
+    for step in 0..points {
+        assert!(
+            actual[points + step] <= actual[step] && actual[step] <= actual[2 * points + step],
+            "{context}: interval ordering at step {step}"
+        );
+    }
+    let actual_half: Vec<f64> = (0..points)
+        .map(|step| (actual[2 * points + step] - actual[points + step]) / 2.0)
+        .collect();
+    let expected_half: Vec<f64> = (0..points)
+        .map(|step| (expected_upper[step] - expected_lower[step]) / 2.0)
+        .collect();
+    assert_varmax_block(
+        &actual_half,
+        &expected_half,
+        case,
+        "interval_relative_tolerance",
+        tolerance,
+        &format!("{context} interval half-widths"),
     );
 }
 
@@ -3729,6 +3914,37 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 &context,
             );
         }
+        Some("varmax_fit") => {
+            let (endog, n_series, exog, n_exog) = case_var_inputs(case, &context);
+            let actual = compute_varmax_fit(
+                &endog,
+                n_series,
+                &exog,
+                n_exog,
+                required_u32(case, "ar_order", &context),
+                required_u32(case, "ma_order", &context),
+                required_str(case, "trend", &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: VARMAX fit failed: {error}"));
+            assert_varmax_fit(&actual, case, tolerance, &context);
+        }
+        Some("varmax_forecast") => {
+            let (endog, n_series, exog, n_exog) = case_var_inputs(case, &context);
+            let actual = compute_varmax_forecast(
+                &endog,
+                n_series,
+                &exog,
+                n_exog,
+                required_u32(case, "ar_order", &context),
+                required_u32(case, "ma_order", &context),
+                required_str(case, "trend", &context),
+                required_u32(case, "steps", &context),
+                &optional_f64_array(case, "exog_future", &context),
+                optional_f64(case, "alpha", 0.0, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: VARMAX forecast failed: {error}"));
+            assert_varmax_forecast(&actual, case, tolerance, &context);
+        }
         other => panic!("{context}: unsupported operation {other:?}"),
     }
 }
@@ -3906,6 +4122,8 @@ fn export_for_operation(operation: &str) -> &'static str {
         "johansen" => "johansen_cointegration_series",
         "vecm_fit" => "vecm_fit_series",
         "vecm_forecast" => "vecm_forecast_series",
+        "varmax_fit" => "varmax_fit_series",
+        "varmax_forecast" => "varmax_forecast_series",
         "forecast_ets" => "ets_forecast_series",
         "forecast_uc" => "unobserved_components_forecast_series",
         "forecast_seasonal_naive_options" => "seasonal_naive_forecast_options_series",

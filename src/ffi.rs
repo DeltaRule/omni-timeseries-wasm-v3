@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 88 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 90 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -61,6 +61,7 @@ use crate::validation::{compute_mean, parse_summary_mode, SummaryMode};
 use crate::var::{
     compute_var_fit, compute_var_forecast, compute_var_irf_fevd, compute_var_select_order,
 };
+use crate::varmax::{compute_varmax_fit, compute_varmax_forecast};
 use crate::vecm::{compute_vecm_fit, compute_vecm_forecast};
 /// Return the crate version (`CARGO_PKG_VERSION`).
 ///
@@ -3941,6 +3942,144 @@ pub fn vecm_forecast_series(
         deterministic,
         steps,
         exog_future,
+    )
+    .map_err(to_js_value)
+}
+
+/// Fit a stationary VARMAX(p, q) over a flat multi-column matrix by
+/// multivariate Kalman-filter maximum likelihood (contract §10.20;
+/// statsmodels `tsa.statespace.varmax.VARMAX(endog, exog, order=(p, q),
+/// trend=...).fit()` with the default unstructured error covariance,
+/// no measurement error, and stationarity/invertibility enforced).
+///
+/// JS inputs: `endog: Float64Array | number[]` is the flat row-major
+/// `rows x n_series` matrix (the `feature_selection_series` matrix
+/// convention, one row per observation), `n_series: number` its column
+/// count (`>= 1`), `exog: Float64Array | number[]` an optional flat
+/// row-major `rows x n_exog` matrix (`n_exog = 0` means no exogenous
+/// columns and `exog` must be empty), `ar_order: number` the AR order
+/// `p >= 1`, `ma_order: number` the MA order `q >= 0`, and `trend:
+/// string` the statsmodels `VARMAX` trend spelling (trimmed,
+/// case-sensitive): `""`/`"n"` none, `"c"` constant, `"t"` linear
+/// trend, `"ct"`/`"tc"` both (the trend row of observation `t` is
+/// `(t + 1)^power`, `trend_offset = 1`).
+///
+/// Returns a flat array:
+/// 1. `params`: `m = n_series*d + p*n_series^2 + q*n_series^2 +
+///    n_exog*n_series + n_series*(n_series+1)/2` entries in the
+///    statsmodels order `[trend, ar, ma, exog, chol]`:
+///    `trend` equation-major with the trend powers inner (constant
+///    before linear), `ar` and `ma` equation-major then lag then source
+///    series (`ar[j, i, l]` on `y_{t-i-1, l}` in equation `j`), `exog`
+///    equation-major then exogenous column, and `chol` the row-major
+///    lower triangle of the Cholesky factor `L` of the innovation
+///    covariance (`Sigma = L L'`, positive diagonal);
+/// 2. `bse`: `m` standard errors (square roots of the inverse observed
+///    information diagonal; statsmodels' default `bse` is the
+///    outer-product-of-gradients estimator);
+/// 3. `log_likelihood, aic, bic, hqic`: the Gaussian likelihood and
+///    `AIC = -2 l + 2 m`, `BIC = -2 l + m log n`,
+///    `HQIC = -2 l + 2 log(log n) m` over `n` rows.
+///
+/// Validation order: matrix shape (`n_series >= 1`, non-empty,
+/// `endog.len()` divisible by `n_series`), finite `endog` entries,
+/// `exog` shape/finiteness, the trend string, `p >= 1`
+/// (`INVALID_VARMAX_ORDER`), then observation sufficiency
+/// (`rows > max(p, 1) + q` and `rows * n_series > m`), then the output
+/// cap and the fit work budget. One fit is bounded by
+/// `MAX_VARMAX_FIT_VISITS` (400,000,000 units of multivariate Kalman
+/// work) checked before optimisation.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid matrix shape (`INVALID_VAR_SHAPE`), an empty matrix, a
+/// non-finite input, an invalid `exog` shape, an unknown trend
+/// (`UNKNOWN_TREND`), `p = 0` (`INVALID_VARMAX_ORDER`), insufficient
+/// observations, a singular starting residual covariance
+/// (`SINGULAR_RESIDUAL_COVARIANCE`), an exceeded work/output cap, a
+/// non-finite likelihood (`NON_FINITE_RESULT`), or an estimate on the
+/// stationarity boundary (`NON_STATIONARY_SYSTEM`). It never panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the export mirrors the ticket's flat VARMAX signature (matrix, exog matrix, orders, trend)"
+)]
+#[wasm_bindgen]
+pub fn varmax_fit_series(
+    endog: &[f64],
+    n_series: u32,
+    exog: &[f64],
+    n_exog: u32,
+    ar_order: u32,
+    ma_order: u32,
+    trend: &str,
+) -> Result<Vec<f64>, JsValue> {
+    compute_varmax_fit(endog, n_series, exog, n_exog, ar_order, ma_order, trend)
+        .map_err(to_js_value)
+}
+
+/// Multi-step forecasts of a stationary VARMAX(p, q) (contract §10.20;
+/// statsmodels `VARMAX(...).fit().get_forecast(steps, exog=...).conf_int()`).
+///
+/// JS inputs: as [`varmax_fit_series`] plus `steps: number` (`>= 1`),
+/// `exog_future: Float64Array | number[]`, the flat row-major
+/// `steps x n_exog` future exogenous matrix (one row per forecast step;
+/// required when `n_exog > 0` and must be empty otherwise), and
+/// `alpha: number` (`0` = no intervals; a finite `0 < alpha < 1`
+/// appends prediction intervals at level `1 - alpha`).
+///
+/// Returns `steps * n_series` forecasts, step-major (step `h` then
+/// series `0..n_series`), for steps `1..=steps` after the last observed
+/// row, propagated from the filtered state at the end of the sample with
+/// the caller's future exogenous path and the trend continued as
+/// `(n + h)^power`. When `0 < alpha < 1` the flat array is
+/// `[forecasts, lower, upper]` (`3 * steps * n_series` entries): each
+/// half-width is `z_{1-alpha/2} * sqrt(diag(Z P_h Z'))` from the exact
+/// Gaussian forecast-error covariance (no observation noise in this
+/// model).
+///
+/// Validation order: as [`varmax_fit_series`], then `steps >= 1`,
+/// `steps * n_series <= 1,000,000` forecast points, future-exog
+/// shape/finiteness, `alpha` (`0` or in `(0, 1)`), the interval output
+/// cap (`3 * steps * n_series <= 1,000,000` entries when intervals are
+/// requested), then the fit and forecast work budget.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
+/// every [`varmax_fit_series`] error, `steps = 0` (`INVALID_HORIZON`),
+/// an invalid future-exog shape (`INVALID_FUTURE_EXOG_SHAPE`), an
+/// invalid `alpha` (`INVALID_CONFINT_ALPHA`), an exceeded forecast or
+/// interval-output cap, or a non-finite forecast/interval. It never
+/// panics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the export mirrors the ticket's flat VARMAX forecast signature (the fit arguments plus the horizon, future exog path and interval level)"
+)]
+#[wasm_bindgen]
+pub fn varmax_forecast_series(
+    endog: &[f64],
+    n_series: u32,
+    exog: &[f64],
+    n_exog: u32,
+    ar_order: u32,
+    ma_order: u32,
+    trend: &str,
+    steps: u32,
+    exog_future: &[f64],
+    alpha: f64,
+) -> Result<Vec<f64>, JsValue> {
+    compute_varmax_forecast(
+        endog,
+        n_series,
+        exog,
+        n_exog,
+        ar_order,
+        ma_order,
+        trend,
+        steps,
+        exog_future,
+        alpha,
     )
     .map_err(to_js_value)
 }

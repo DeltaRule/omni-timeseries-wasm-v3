@@ -324,8 +324,8 @@ fn solve_upper(
     clippy::many_single_char_names,
     reason = "the Jacobi rotation uses the standard mathematical names (p, q, a_pq, c, s, t) from the textbook formulas; renaming them would obscure the algorithm"
 )]
-fn symmetric_eigen(matrix: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), SeriesError> {
-    let mut a = matrix.to_vec();
+pub(crate) fn symmetric_eigen(m: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), SeriesError> {
+    let mut a = m.to_vec();
     let mut vectors = vec![0.0_f64; n * n];
     for index in 0..n {
         vectors[index * n + index] = 1.0;

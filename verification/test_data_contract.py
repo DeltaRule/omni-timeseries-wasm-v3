@@ -260,6 +260,11 @@ def test_implementation_enforces_the_contract():
         "MAX_QR_WORK",
         "MAX_JOHANSEN_VISITS",
         "MAX_VECM_VISITS",
+        "MAX_VARMAX_FIT_VISITS",
+        "fn kalman_filter_multivariate(",
+        "fn solve_discrete_lyapunov(",
+        "struct VarmaxLayout",
+        "NonStationarySystem",
         "MAX_MUTUAL_INFO_PAIR_VISITS",
         "MAX_FORECAST_FIT_SAMPLE_VISITS",
         "fn checked_work(",
@@ -481,6 +486,18 @@ def test_rust_tests_cover_the_named_edge_cases():
         "vecm_rejects_invalid_inputs_with_stable_codes",
         "vecm_work_is_budgeted_before_allocating",
         "vecm_error_messages_and_codes_are_stable",
+        "varmax_fit_returns_the_documented_layout",
+        "varmax_forecast_returns_the_documented_layout",
+        "varmax_accepts_every_documented_trend_spelling",
+        "varmax_rejects_invalid_inputs_with_stable_codes",
+        "varmax_rejects_a_singular_starting_covariance",
+        "varmax_rejects_a_non_stationary_fit",
+        "varmax_fits_a_rank_deficient_two_step_start",
+        "varmax_reports_finite_standard_errors_for_a_varma_1_2_fit",
+        "varmax_forecast_rejects_a_non_finite_interval",
+        "varmax_work_is_budgeted_before_the_fit",
+        "varmax_error_messages_and_codes_are_stable",
+        "varmax_exports_report_documented_layouts_and_errors",
         "arch_and_garch_reject_degenerate_inputs",
         "scale_timing_report",
     ]:
@@ -658,6 +675,7 @@ def test_contract_defines_work_budgets_and_complexity_limits():
         "MAX_QR_WORK",
         "MAX_JOHANSEN_VISITS",
         "MAX_VECM_VISITS",
+        "MAX_VARMAX_FIT_VISITS",
         "MAX_MUTUAL_INFO_PAIR_VISITS",
         "MAX_FORECAST_FIT_SAMPLE_VISITS",
         "MAX_ETS_FIT_VISITS",
@@ -686,6 +704,7 @@ def test_contract_defines_work_budgets_and_complexity_limits():
             "MAX_MUTUAL_INFO_PAIR_VISITS",
             "MAX_FORECAST_FIT_SAMPLE_VISITS",
             "MAX_ETS_FIT_VISITS",
+            "MAX_VARMAX_FIT_VISITS",
             "MAX_STATESPACE_VISITS",
             "16,000,000",
             "40,000,000",
@@ -853,6 +872,36 @@ def test_contract_defines_arima_family_rules():
         "direct multi-step",
     ]:
         assert phrase in text, f"contract missing §10.13 phrase: {phrase!r}"
+
+
+def test_contract_defines_varmax_rules():
+    text = contract()
+    for phrase in [
+        "VARMAX: vector ARMA fitting and forecasting by Kalman-filter MLE",
+        "varmax_fit_series",
+        "varmax_forecast_series",
+        "VARMAX",
+        "ar_order",
+        "ma_order",
+        "A(t)",
+        "Sigma = L L'",
+        "spectral-radius retraction",
+        "evaluation pool",
+        "multi-modal",
+        "k = 3",
+        "bse",
+        "log_likelihood, aic, bic, hqic",
+        "UNKNOWN_TREND",
+        "INVALID_VARMAX_ORDER",
+        "NON_STATIONARY_SYSTEM",
+        "MAX_VARMAX_FIT_VISITS",
+        "INVALID_FUTURE_EXOG_SHAPE",
+        "INVALID_CONFINT_ALPHA",
+        '"tc"',
+        "MAX_MULTISERIES_ENTRIES",
+        "only one evaluable side",
+    ]:
+        assert phrase in text, f"contract missing §10.20 phrase: {phrase!r}"
 
 
 def test_contract_defines_volatility_rules():

@@ -2321,3 +2321,104 @@ fn var_exports_end_to_end_in_wasm() {
         .unwrap_or_else(|| panic!("error should be a message"));
     assert!(shape.starts_with("[INVALID_VAR_SHAPE] "), "{shape}");
 }
+
+#[wasm_bindgen_test]
+fn varmax_exports_report_documented_layouts_and_errors() {
+    // A small stationary 1-series sample keeps the wasm fit fast while
+    // exercising the multivariate Kalman MLE end to end.
+    let mut endog = Vec::new();
+    let mut state = 0.2_f64;
+    for t in 0..30 {
+        state = 0.5 * state + ((t * 7 % 11) as f64 - 5.0) / 10.0;
+        endog.push(state);
+    }
+    let fit = varmax_fit_series(&endog, 1, &[], 0, 1, 0, "c")
+        .unwrap_or_else(|err| panic!("VARMAX fit failed: {err:?}"));
+    // k = 1, d = 1, p = 1, q = 0, e = 0: m = 3 -> params + bse + 4.
+    assert_eq!(fit.len(), 2 * 3 + 4);
+    assert!(fit.iter().all(|value| value.is_finite()));
+    let forecast = varmax_forecast_series(&endog, 1, &[], 0, 1, 0, "c", 3, &[], 0.05)
+        .unwrap_or_else(|err| panic!("VARMAX forecast failed: {err:?}"));
+    assert_eq!(forecast.len(), 3 * 3);
+    assert!(forecast.iter().all(|value| value.is_finite()));
+    // Every documented trend spelling is accepted: ""/"n" none, "c"
+    // constant, "t" linear, "ct"/"tc" both.
+    for (spelling, terms) in [
+        ("", 0_usize),
+        ("n", 0),
+        ("c", 1),
+        ("t", 1),
+        ("ct", 2),
+        ("tc", 2),
+    ] {
+        let output = varmax_fit_series(&endog, 1, &[], 0, 1, 0, spelling)
+            .unwrap_or_else(|err| panic!("trend {spelling:?} rejected: {err:?}"));
+        // k = 1, p = 1, q = 0, e = 0: m = terms + 2.
+        assert_eq!(output.len(), 2 * (terms + 2) + 4, "trend {spelling:?}");
+        assert!(output.iter().all(|value| value.is_finite()));
+    }
+    // Rank-deficient two-step OLS start (6 points, VARMAX(3, 0)): the
+    // ridge fallback keeps the fit alive instead of SINGULAR_DESIGN.
+    let rank_deficient = varmax_fit_series(&[0.4, 1.1, 0.2, 1.5, 0.7, 2.0], 1, &[], 0, 3, 0, "c")
+        .unwrap_or_else(|err| panic!("rank-deficient VARMAX fit failed: {err:?}"));
+    assert!(rank_deficient.iter().all(|value| value.is_finite()));
+    let order = varmax_fit_series(&endog, 1, &[], 0, 0, 0, "c")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(order.starts_with("[INVALID_VARMAX_ORDER] "), "{order}");
+    let trend = varmax_fit_series(&endog, 1, &[], 0, 1, 0, "quadratic")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(trend.starts_with("[UNKNOWN_TREND] "), "{trend}");
+    let horizon = varmax_forecast_series(&endog, 1, &[], 0, 1, 0, "c", 0, &[], 0.0)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(horizon.starts_with("[INVALID_HORIZON] "), "{horizon}");
+    let short = varmax_fit_series(&[1.0], 1, &[], 0, 1, 0, "c")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(short.starts_with("[INSUFFICIENT_OBSERVATIONS] "), "{short}");
+    let empty = varmax_fit_series(&[], 1, &[], 0, 1, 0, "c")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(empty.starts_with("[EMPTY_INPUT] "), "{empty}");
+    // A distinct multi-row too-short case: 3 rows pass the state-order gate
+    // for VARMAX(2, 0) but not the scalar observation/parameter gate.
+    let too_short = varmax_fit_series(&endog[..3], 1, &[], 0, 2, 0, "c")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        too_short.starts_with("[INSUFFICIENT_OBSERVATIONS] "),
+        "{too_short}"
+    );
+    // A perfect linear fit leaves a singular starting covariance.
+    let singular = varmax_fit_series(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 1, &[], 0, 1, 0, "c")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        singular.starts_with("[SINGULAR_RESIDUAL_COVARIANCE] "),
+        "{singular}"
+    );
+    // An explosive series with no trend is rejected at the stationarity
+    // boundary with the documented code.
+    let mut explosive = vec![1.0_f64];
+    for _ in 0..60 {
+        let last = *explosive.last().unwrap();
+        explosive.push(last * 1.05 + 0.1);
+    }
+    let non_stationary = varmax_fit_series(&explosive, 1, &[], 0, 1, 0, "n")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(
+        non_stationary.starts_with("[NON_STATIONARY_SYSTEM] "),
+        "{non_stationary}"
+    );
+}

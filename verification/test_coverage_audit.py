@@ -519,9 +519,13 @@ def test_baseline_is_internally_consistent_and_matches_sources():
     # plus one more WASM-only wrapper (its error edges run only under
     # wasm-pack), and the §10.9 Zivot-Andrews export adds its
     # native-covered break loop plus the usual WASM-only wrapper and
-    # defensive pre-check guards; the global percentage is 96.66%.
-    # 96.5 still fails a wrapper-scale regression.
-    assert non_test["percent"] >= 96.5
+    # defensive pre-check guards; the §10.20 VARMAX module adds 1,303
+    # non-test lines at 96.55% (multivariate Kalman MLE with its
+    # defensive error edges, untaken trend spellings, the
+    # observed-information repairs and the wasm-only wrappers), and
+    # the global percentage is 96.43%. 96.3 still fails a
+    # wrapper-scale regression.
+    assert non_test["percent"] >= 96.3
 
 
 def test_report_triages_every_baseline_range():

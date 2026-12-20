@@ -16,6 +16,7 @@ use crate::stats::*;
 use crate::uc::*;
 use crate::validation::*;
 use crate::var::*;
+use crate::varmax::*;
 use crate::vecm::*;
 
 #[test]
@@ -14838,4 +14839,311 @@ fn vecm_error_messages_and_codes_are_stable() {
     assert!(deterministic
         .to_string()
         .contains("unknown deterministic terms"));
+}
+
+/// Deterministic stationary 2-series sample for the VARMAX tests: a
+/// stable VAR(1) with a fixed pseudo-noise sequence (no RNG dependency).
+fn varmax_sample(rows: usize) -> Vec<f64> {
+    let mut values = Vec::with_capacity(rows * 2);
+    let mut state = [0.3_f64, -0.2_f64];
+    for t in 0..rows {
+        let noise = [
+            (t * 7 % 11) as f64 / 5.0 - 1.0,
+            (t * 13 % 17) as f64 / 8.0 - 1.0,
+        ];
+        let next = [
+            0.5 * state[0] + 0.1 * state[1] + noise[0],
+            -0.2 * state[0] + 0.3 * state[1] + noise[1],
+        ];
+        values.push(next[0]);
+        values.push(next[1]);
+        state = next;
+    }
+    values
+}
+
+#[test]
+fn varmax_fit_returns_the_documented_layout() {
+    let endog = varmax_sample(60);
+    let output = compute_varmax_fit(&endog, 2, &[], 0, 1, 1, "c").unwrap();
+    // k = 2, d = 1, p = q = 1, e = 0: m = 2 + 4 + 4 + 3 = 13.
+    let parameters = 13;
+    assert_eq!(output.len(), 2 * parameters + 4);
+    assert!(output.iter().all(|value| value.is_finite()));
+    // The Cholesky diagonal of the covariance block is strictly positive.
+    let sigma = &output[10..13];
+    assert!(sigma[0] > 0.0 && sigma[2] > 0.0);
+    // The criteria are consistent with the returned likelihood.
+    let log_likelihood = output[2 * parameters];
+    let aic = output[2 * parameters + 1];
+    assert!((aic - (-2.0 * log_likelihood + 2.0 * parameters as f64)).abs() < 1e-8);
+}
+
+#[test]
+fn varmax_accepts_every_documented_trend_spelling() {
+    let endog = varmax_sample(40);
+    // (spelling, trend terms per equation): ""/"n" none, "c" constant,
+    // "t" linear, "ct"/"tc" both.
+    let spellings = [
+        ("", 0_usize),
+        ("n", 0),
+        ("c", 1),
+        ("t", 1),
+        ("ct", 2),
+        ("tc", 2),
+    ];
+    let mut outputs = Vec::new();
+    for (spelling, terms) in spellings {
+        // k = 2, p = 1, q = 0, e = 0: m = 2 * terms + 4 + 3.
+        let parameters = 2 * terms + 7;
+        let output = compute_varmax_fit(&endog, 2, &[], 0, 1, 0, spelling)
+            .unwrap_or_else(|error| panic!("trend {spelling:?} rejected: {error}"));
+        assert_eq!(output.len(), 2 * parameters + 4, "trend {spelling:?}");
+        assert!(output.iter().all(|value| value.is_finite()));
+        outputs.push((spelling, output));
+    }
+    // Aliases map to the same trend specification.
+    assert_eq!(outputs[0].1, outputs[1].1, "\"\" and \"n\"");
+    assert_eq!(outputs[4].1, outputs[5].1, "\"ct\" and \"tc\"");
+    // The trend block actually enters the parameter vector.
+    assert_ne!(outputs[1].1[..7], outputs[2].1[..7], "none vs constant");
+    assert_ne!(outputs[2].1[..9], outputs[3].1[..9], "constant vs linear");
+    assert_eq!(
+        compute_varmax_fit(&endog, 2, &[], 0, 1, 0, "quadratic").unwrap_err(),
+        SeriesError::UnknownTrend("quadratic".to_owned())
+    );
+}
+
+#[test]
+fn varmax_forecast_returns_the_documented_layout() {
+    let endog = varmax_sample(60);
+    let steps = 4;
+    let point = compute_varmax_forecast(&endog, 2, &[], 0, 1, 0, "c", steps, &[], 0.0).unwrap();
+    assert_eq!(point.len(), steps as usize * 2);
+    assert!(point.iter().all(|value| value.is_finite()));
+    let intervals =
+        compute_varmax_forecast(&endog, 2, &[], 0, 1, 0, "c", steps, &[], 0.05).unwrap();
+    assert_eq!(intervals.len(), 3 * steps as usize * 2);
+    for step in 0..steps as usize * 2 {
+        assert!(intervals[point.len() + step] <= intervals[step]);
+        assert!(intervals[step] <= intervals[2 * point.len() + step]);
+    }
+}
+
+#[test]
+fn varmax_rejects_invalid_inputs_with_stable_codes() {
+    let endog = varmax_sample(40);
+    assert_eq!(
+        compute_varmax_fit(&[], 2, &[], 0, 1, 0, "c").unwrap_err(),
+        SeriesError::EmptyInput
+    );
+    assert_eq!(
+        compute_varmax_fit(&endog, 0, &[], 0, 1, 0, "c").unwrap_err(),
+        SeriesError::InvalidVarShape {
+            entries: 80,
+            n_series: 0
+        }
+    );
+    assert_eq!(
+        compute_varmax_fit(&endog[..7], 2, &[], 0, 1, 0, "c").unwrap_err(),
+        SeriesError::InvalidVarShape {
+            entries: 7,
+            n_series: 2
+        }
+    );
+    // A single point (one row) has no residual degrees of freedom.
+    assert!(matches!(
+        compute_varmax_fit(&[1.0, 2.0], 2, &[], 0, 1, 0, "c").unwrap_err(),
+        SeriesError::InsufficientObservations { .. }
+    ));
+    // Too short for the state order and parameter count.
+    assert!(matches!(
+        compute_varmax_fit(&endog[..8], 2, &[], 0, 1, 0, "c").unwrap_err(),
+        SeriesError::InsufficientObservations { .. }
+    ));
+    assert_eq!(
+        compute_varmax_fit(&endog, 2, &[], 0, 0, 1, "c").unwrap_err(),
+        SeriesError::InvalidVarmaxOrder { p: 0, q: 1 }
+    );
+    assert_eq!(
+        compute_varmax_fit(&endog, 2, &[], 0, 1, 0, "quadratic").unwrap_err(),
+        SeriesError::UnknownTrend("quadratic".to_owned())
+    );
+    let mut non_finite = endog.clone();
+    non_finite[3] = f64::NAN;
+    assert_eq!(
+        compute_varmax_fit(&non_finite, 2, &[], 0, 1, 0, "c").unwrap_err(),
+        SeriesError::NonFiniteValue { index: 3 }
+    );
+    // Exogenous matrix shape.
+    assert_eq!(
+        compute_varmax_fit(&endog, 2, &[1.0], 1, 1, 0, "c").unwrap_err(),
+        SeriesError::InvalidExogShape {
+            entries: 1,
+            observations: 40,
+            n_exog: 1
+        }
+    );
+    // Forecast-only domains.
+    assert_eq!(
+        compute_varmax_forecast(&endog, 2, &[], 0, 1, 0, "c", 0, &[], 0.0).unwrap_err(),
+        SeriesError::InvalidHorizon { horizon: 0 }
+    );
+    assert!(matches!(
+        compute_varmax_forecast(&endog, 2, &[], 0, 1, 0, "c", 3, &[1.0], 0.0).unwrap_err(),
+        SeriesError::InvalidFutureExogShape { .. }
+    ));
+    assert_eq!(
+        compute_varmax_forecast(&endog, 2, &[], 0, 1, 0, "c", 3, &[], 1.5).unwrap_err(),
+        SeriesError::InvalidConfintAlpha { alpha: 1.5 }
+    );
+}
+
+#[test]
+fn varmax_fits_a_rank_deficient_two_step_start() {
+    // Regression: these shapes pass the documented observation gate but
+    // the two-step OLS design has fewer rows than regressors, which used
+    // to fail the whole call with an undocumented SINGULAR_DESIGN.
+    // 6 points, 1 series, VARMAX(3, 0): 3 OLS rows for 4 regressors.
+    let endog = [0.4, 1.1, 0.2, 1.5, 0.7, 2.0];
+    let output = compute_varmax_fit(&endog, 1, &[], 0, 3, 0, "c").unwrap();
+    assert!(output.iter().all(|value| value.is_finite()));
+    // A constant exogenous column duplicates the constant trend: the
+    // design is rank-deficient even with enough rows.
+    let sample = varmax_sample(40);
+    let constant_exog = vec![1.0_f64; 40];
+    let output = compute_varmax_fit(&sample, 2, &constant_exog, 1, 1, 0, "c").unwrap();
+    assert!(output.iter().all(|value| value.is_finite()));
+    // A small shape grid over short samples: every call is a value or a
+    // stable error, never SINGULAR_DESIGN from the start.
+    for &n_series in &[1_u32, 2] {
+        for &ar_order in &[1_u32, 2, 3] {
+            for &ma_order in &[0_u32, 1] {
+                for &rows in &[6_usize, 8, 12] {
+                    let endog: Vec<f64> = (0..rows * n_series as usize)
+                        .map(|index| ((index * 7 + 3) % 19) as f64 / 4.0 - 2.0)
+                        .collect();
+                    match compute_varmax_fit(&endog, n_series, &[], 0, ar_order, ma_order, "c") {
+                        Ok(output) => assert!(output.iter().all(|value| value.is_finite())),
+                        Err(error) => assert_ne!(
+                            error,
+                            SeriesError::SingularDesign,
+                            "n_series={n_series} p={ar_order} q={ma_order} rows={rows}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn varmax_rejects_a_singular_starting_covariance() {
+    // A perfect linear fit leaves zero residuals, so the starting
+    // innovation covariance is singular (statsmodels would return NaN
+    // standard errors or raise LinAlgError).
+    let endog = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    assert_eq!(
+        compute_varmax_fit(&endog, 1, &[], 0, 1, 0, "c").unwrap_err(),
+        SeriesError::SingularResidualCovariance
+    );
+}
+
+#[test]
+fn varmax_rejects_a_non_stationary_fit() {
+    // An explosive series with no deterministic trend drives the AR
+    // polynomial onto the stationarity boundary: the retraction is
+    // exhausted and the call fails with the documented
+    // NON_STATIONARY_SYSTEM instead of returning an unstable model or
+    // NaN.
+    let mut endog = vec![1.0_f64];
+    for _ in 0..60 {
+        let last = *endog.last().unwrap();
+        endog.push(last * 1.05 + 0.1);
+    }
+    assert_eq!(
+        compute_varmax_fit(&endog, 1, &[], 0, 1, 0, "n").unwrap_err(),
+        SeriesError::NonStationarySystem
+    );
+}
+
+#[test]
+fn varmax_reports_finite_standard_errors_for_a_varma_1_2_fit() {
+    // Regression: the raw observed-information Hessian of a VARMAX(1, 2)
+    // fit can be singular or indefinite at the optimum (some perturbed
+    // points are not evaluable), which used to fail the whole export with
+    // NON_FINITE_RESULT after a successful MLE. The eigenvalue-clipped
+    // fallback must still report finite standard errors.
+    let endog = varmax_sample(60);
+    let output = compute_varmax_fit(&endog, 2, &[], 0, 1, 2, "c").unwrap();
+    assert!(output.iter().all(|value| value.is_finite()));
+}
+
+#[test]
+fn varmax_forecast_rejects_a_non_finite_interval() {
+    let endog = varmax_sample(40);
+    // alpha / 2 underflows to zero for the smallest subnormal alpha, so
+    // the normal quantile is not finite: the export errors with the
+    // stable code instead of returning NaN bounds.
+    assert_eq!(
+        compute_varmax_forecast(&endog, 2, &[], 0, 1, 0, "c", 2, &[], f64::from_bits(1))
+            .unwrap_err(),
+        SeriesError::NonFiniteResult
+    );
+}
+
+#[test]
+fn varmax_forecast_caps_the_interval_output() {
+    let endog = varmax_sample(40);
+    // 2 series x 400,000 steps = 800,000 forecast points stay under the
+    // point cap, but the [forecasts, lower, upper] layout would be
+    // 2,400,000 entries: the interval request errors before any fit
+    // instead of returning an over-cap array.
+    assert_eq!(
+        compute_varmax_forecast(&endog, 2, &[], 0, 1, 0, "c", 400_000, &[], 0.05).unwrap_err(),
+        SeriesError::TooManyEntries {
+            count: 2_400_000,
+            limit: MAX_MULTISERIES_ENTRIES,
+        }
+    );
+}
+
+#[test]
+fn varmax_work_is_budgeted_before_the_fit() {
+    // 4000 rows x 12 series x VARMAX(8, 4): the filter's dense state work
+    // (state dimension 144) exceeds MAX_VARMAX_FIT_VISITS before any
+    // optimisation starts.
+    let rows = 4000;
+    let n_series = 12;
+    let endog: Vec<f64> = (0..rows * n_series)
+        .map(|index| (index * 7 % 97) as f64 / 10.0)
+        .collect();
+    assert!(matches!(
+        compute_varmax_fit(&endog, n_series as u32, &[], 0, 8, 4, "c").unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "varmax_fit_series",
+            ..
+        }
+    ));
+    assert!(matches!(
+        compute_varmax_forecast(&endog, n_series as u32, &[], 0, 8, 4, "c", 3, &[], 0.0)
+            .unwrap_err(),
+        SeriesError::TooMuchWork {
+            operation: "varmax_forecast_series",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn varmax_error_messages_and_codes_are_stable() {
+    let order = SeriesError::InvalidVarmaxOrder { p: 0, q: 2 };
+    assert_eq!(order.code(), "INVALID_VARMAX_ORDER");
+    assert!(order.to_string().contains("invalid VARMAX order"));
+    let trend = SeriesError::UnknownTrend("zz".to_owned());
+    assert_eq!(trend.code(), "UNKNOWN_TREND");
+    assert!(trend.to_string().contains("unknown trend"));
+    let boundary = SeriesError::NonStationarySystem;
+    assert_eq!(boundary.code(), "NON_STATIONARY_SYSTEM");
+    assert!(boundary.to_string().contains("not stationary"));
 }

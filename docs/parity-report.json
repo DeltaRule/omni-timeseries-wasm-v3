@@ -747,6 +747,24 @@
       "success_cases": 2
     },
     {
+      "error_cases": 2,
+      "export": "varmax_fit_series",
+      "float_comparisons": 248,
+      "max_abs_error": 0.07515566240257143,
+      "max_rel_error": 0.3480316997067632,
+      "operation": "varmax_fit",
+      "success_cases": 7
+    },
+    {
+      "error_cases": 0,
+      "export": "varmax_forecast_series",
+      "float_comparisons": 80,
+      "max_abs_error": 0.0115570738992119,
+      "max_rel_error": 0.009664164610059004,
+      "operation": "varmax_forecast",
+      "success_cases": 4
+    },
+    {
       "error_cases": 3,
       "export": "vecm_fit_series",
       "float_comparisons": 427,

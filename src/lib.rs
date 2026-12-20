@@ -240,11 +240,13 @@
 //! (explicit fit-on-train matrix scaling exists as the §10.11
 //! `scale_matrix_series` opt-in and the §10.12 internal
 //! preprocessing opt-ins),
-//! multivariate state-space/`VARMAX` fitting
-//! (researched follow-ons needing the multivariate Kalman surface,
-//! §10.13 decision note and §11; VAR(p), the VECM and the Johansen
+//! multivariate state-space/structural-VAR fitting
+//! (structural VARs remain researched follow-ons needing the
+//! multivariate Kalman surface, §10.13 decision note and §11; VAR(p),
+//! VARMAX(p, q), the VECM and the Johansen
 //! cointegration rank test ship as the explicit `var_*_series`,
-//! `vecm_*_series` (contract §10.19) and `johansen_cointegration_series`
+//! `varmax_*_series` (contract §10.20), `vecm_*_series` (contract §10.19)
+//! and `johansen_cointegration_series`
 //! (contract §10.18) exports, ETS selection ships as the explicit
 //! `ets_forecast_series`, unobserved-components fitting as the explicit
 //! `unobserved_components_forecast_series` (§10.16), and SARIMA, exog forecasting,
@@ -405,6 +407,7 @@ mod stats;
 mod uc;
 mod validation;
 mod var;
+mod varmax;
 mod vecm;
 
 pub use ffi::{
@@ -433,8 +436,9 @@ pub use ffi::{
     simple_exponential_smoothing_forecast_series, sort_series, spectrogram_series,
     stl_decompose_series, theta_forecast_series, unobserved_components_forecast_series,
     upsample_series, upsample_series_linear, var_fit_series, var_forecast_series,
-    var_irf_fevd_series, var_select_order_series, vecm_fit_series, vecm_forecast_series,
-    welch_psd_series, zivot_andrews_test_series, zoned_timestamp_to_epoch_ms,
+    var_irf_fevd_series, var_select_order_series, varmax_fit_series, varmax_forecast_series,
+    vecm_fit_series, vecm_forecast_series, welch_psd_series, zivot_andrews_test_series,
+    zoned_timestamp_to_epoch_ms,
 };
 
 #[cfg(test)]
