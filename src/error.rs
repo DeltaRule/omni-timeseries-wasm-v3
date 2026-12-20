@@ -475,6 +475,20 @@ pub(crate) enum SeriesError {
     /// fitted point was not finite/stationary, or the residual scale left
     /// no representable optimiser bounds (`garch_volatility_series`).
     GarchNonConvergence,
+    /// A VARMAX order pair was outside its documented domain
+    /// (`varmax_fit_series` / `varmax_forecast_series`; `p >= 1`,
+    /// `q >= 0`, contract §10.20).
+    InvalidVarmaxOrder { p: u32, q: u32 },
+    /// The VARMAX trend string was not one of the documented
+    /// statsmodels `VARMAX` spellings (`varmax_fit_series` /
+    /// `varmax_forecast_series`; contract §10.20).
+    UnknownTrend(String),
+    /// The VARMAX maximum-likelihood estimate lies on the stationarity
+    /// boundary, so the fitted autoregressive polynomial is not
+    /// stationary (`varmax_fit_series` / `varmax_forecast_series`; the
+    /// transform projects raw coefficients into the stationary region,
+    /// contract §10.20).
+    NonStationarySystem,
 }
 
 impl fmt::Display for SeriesError {
@@ -1233,6 +1247,22 @@ impl fmt::Display for SeriesError {
                  finite, stationary likelihood (try a longer or \
                  better-scaled series)"
             ),
+            Self::InvalidVarmaxOrder { p, q } => write!(
+                f,
+                "invalid VARMAX order (p, q) = ({p}, {q}): p must be at \
+                 least 1 and q is the moving-average order"
+            ),
+            Self::UnknownTrend(value) => write!(
+                f,
+                "unknown trend {value:?}: expected one of \"\", \"n\", \
+                 \"c\", \"t\", \"ct\""
+            ),
+            Self::NonStationarySystem => write!(
+                f,
+                "the estimated VARMAX system is not stationary: the \
+                 likelihood optimum lies on the stationarity boundary \
+                 (difference or detrend the series)"
+            ),
         }
     }
 }
@@ -1389,6 +1419,9 @@ impl SeriesError {
             Self::InvalidUcArOrder { .. } => "INVALID_UC_AR_ORDER",
             Self::NonPositiveVariance { .. } => "NON_POSITIVE_VARIANCE",
             Self::GarchNonConvergence => "GARCH_NON_CONVERGENCE",
+            Self::InvalidVarmaxOrder { .. } => "INVALID_VARMAX_ORDER",
+            Self::UnknownTrend(_) => "UNKNOWN_TREND",
+            Self::NonStationarySystem => "NON_STATIONARY_SYSTEM",
         }
     }
 

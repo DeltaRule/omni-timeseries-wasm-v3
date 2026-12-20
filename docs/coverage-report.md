@@ -116,6 +116,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.17 GJR-GARCH increment) | 15519 / 15994 | 97.03% | 475 |
 | Recorded baseline (§10.17 EGARCH increment) | 16002 / 16526 | 96.83% | 524 |
 | Recorded baseline (§10.9 Zivot-Andrews increment) | 16229 / 16790 | 96.66% | 561 |
+| Recorded baseline (§10.20 VARMAX increment) | 17687 / 18359 | 96.34% | 672 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -151,10 +152,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.17 GJR-GARCH increment) | 17742 / 19207 | 92.37% | 1465 |
 | Recorded baseline (§10.17 EGARCH increment) | 18271 / 19787 | 92.34% | 1516 |
 | Recorded baseline (§10.9 Zivot-Andrews increment) | 18525 / 20095 | 92.19% | 1570 |
+| Recorded baseline (§10.20 VARMAX increment) | 20398 / 22126 | 92.19% | 1728 |
 
-Whole production files at the current (§10.9 Zivot-Andrews increment)
-baseline: 17633 / 18243 lines
-(96.66%; whole-file regions 21210 / 22829, 92.91%). The earlier totals in the run tables above
+Whole production files at the current (§10.20 VARMAX increment)
+baseline: 19340 / 20061 lines
+(96.41%; whole-file regions 23413 / 25190, 92.95%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -1157,6 +1159,188 @@ Region edges of `finite_checked(...)?`, slice `get(...).ok_or(...)`, domain guar
   src/forecast.rs:3605:14-3605:15, src/forecast.rs:3664:80-3664:81
   src/forecast.rs:3672:14-3672:15, src/forecast.rs:3680:85-3680:86
   src/forecast.rs:3706:15-3706:16, src/forecast.rs:3708:88-3708:89
+
+### §10.20 VARMAX re-record (current baseline)
+
+The §10.20 VARMAX increment adds `src/varmax.rs`
+(1078 non-test lines, 1027 covered,
+95.27%; 1374 regions,
+1263 covered, 91.92%) and extends the
+multivariate Kalman core in `src/statespace.rs`. The overall non-test figures are now
+17687 / 18359 lines (96.34%, 672 uncovered) and
+20398 / 22126 regions (92.19%, 1728 uncovered);
+whole production files are 19340 / 20061 lines (96.41%) and
+23413 / 25190 regions (92.95%).
+The global line floor in `verification/test_coverage_audit.py` moves from 96.5 to 96.3
+accordingly: the new module sits at 95.27%, its remaining gaps being
+defensive error edges, untaken trend spellings, the q > 1 state shift and the wasm-only
+boundary wrappers, triaged below.
+
+#### Shifted spans in previously triaged modules
+
+Inserting `src/varmax.rs` shifts line numbers in `src/error.rs`,
+`src/ffi.rs` and `src/statespace.rs`. These spans are the same
+constructs earlier sections already triaged (the Zivot-Andrews error
+arms, the wasm-only `JsValue` wrapper lines, and the scalar filter's
+defensive `?` edges); only their line numbers moved. The two new
+`varmax_*` wrappers' wasm-only error edges (`src/ffi.rs` lines
+4008-4019 and 4058-4083) belong to the new boundary functions and run
+under `wasm-pack test --node`, exactly like every other wrapper.
+
+
+Lines (src/error.rs):
+
+- `src/error.rs:925-927` `src/error.rs:1367` `src/error.rs:1456-1458`
+
+Regions (src/error.rs):
+
+- `src/error.rs:925:46-925:52` `src/error.rs:926:17-926:18` `src/error.rs:927:53-927:57`
+- `src/error.rs:1367:43-1367:65` `src/error.rs:1456:1-1456:57` `src/error.rs:1457:5-1457:49`
+- `src/error.rs:1458:1-1458:2`
+
+Lines (src/ffi.rs):
+
+- `src/ffi.rs:831-840` `src/ffi.rs:4008-4019` `src/ffi.rs:4058-4083`
+
+Regions (src/ffi.rs):
+
+- `src/ffi.rs:104:78-104:79` `src/ffi.rs:105:64-105:65` `src/ffi.rs:157:86-157:87`
+- `src/ffi.rs:158:38-158:49` `src/ffi.rs:158:50-158:88` `src/ffi.rs:194:89-194:90`
+- `src/ffi.rs:195:38-195:49` `src/ffi.rs:195:50-195:88` `src/ffi.rs:265:26-265:27`
+- `src/ffi.rs:304:26-304:27` `src/ffi.rs:420:26-420:27` `src/ffi.rs:460:30-460:31`
+- `src/ffi.rs:666:26-666:27` `src/ffi.rs:719:30-719:31` `src/ffi.rs:778:30-778:31`
+- `src/ffi.rs:831:1-838:31` `src/ffi.rs:839:18-839:39` `src/ffi.rs:839:18-840:30`
+- `src/ffi.rs:839:40-839:53` `src/ffi.rs:839:55-839:61` `src/ffi.rs:839:63-839:70`
+- `src/ffi.rs:839:72-839:82` `src/ffi.rs:840:30-840:31` `src/ffi.rs:4008:1-4016:31`
+- `src/ffi.rs:4017:5-4017:23` `src/ffi.rs:4017:5-4018:30` `src/ffi.rs:4017:24-4017:29`
+- `src/ffi.rs:4017:31-4017:39` `src/ffi.rs:4017:41-4017:45` `src/ffi.rs:4017:47-4017:53`
+- `src/ffi.rs:4017:55-4017:63` `src/ffi.rs:4019:1-4019:2` `src/ffi.rs:4058:1-4069:31`
+- `src/ffi.rs:4070:5-4070:28` `src/ffi.rs:4070:5-4082:26` `src/ffi.rs:4071:9-4071:14`
+- `src/ffi.rs:4072:9-4072:17` `src/ffi.rs:4073:9-4073:13` `src/ffi.rs:4074:9-4074:15`
+- `src/ffi.rs:4075:9-4075:17` `src/ffi.rs:4076:9-4076:17` `src/ffi.rs:4077:9-4077:14`
+- `src/ffi.rs:4078:9-4078:14` `src/ffi.rs:4083:1-4083:2`
+
+Lines (src/statespace.rs):
+
+- `src/statespace.rs:691-694` `src/statespace.rs:709` `src/statespace.rs:720`
+- `src/statespace.rs:772` `src/statespace.rs:880` `src/statespace.rs:883-886`
+- `src/statespace.rs:890-893` `src/statespace.rs:897` `src/statespace.rs:976`
+- `src/statespace.rs:1045` `src/statespace.rs:1054` `src/statespace.rs:1084`
+- `src/statespace.rs:1153` `src/statespace.rs:1179` `src/statespace.rs:1197`
+- `src/statespace.rs:1221` `src/statespace.rs:1239` `src/statespace.rs:1251`
+- `src/statespace.rs:1284`
+
+Regions (src/statespace.rs):
+
+- `src/statespace.rs:691:13-694:15` `src/statespace.rs:696:80-696:81` `src/statespace.rs:697:80-697:81`
+- `src/statespace.rs:698:74-698:75` `src/statespace.rs:700:80-700:81` `src/statespace.rs:709:13-709:56`
+- `src/statespace.rs:720:13-720:53` `src/statespace.rs:772:17-772:57` `src/statespace.rs:812:6-812:7`
+- `src/statespace.rs:876:21-876:22` `src/statespace.rs:880:9-880:44` `src/statespace.rs:883:9-886:11`
+- `src/statespace.rs:884:22-884:40` `src/statespace.rs:890:20-891:24` `src/statespace.rs:892:36-892:53`
+- `src/statespace.rs:893:28-893:29` `src/statespace.rs:897:9-897:49` `src/statespace.rs:900:46-900:47`
+- `src/statespace.rs:976:17-976:57` `src/statespace.rs:1045:21-1045:61` `src/statespace.rs:1054:9-1054:49`
+- `src/statespace.rs:1084:9-1084:52` `src/statespace.rs:1086:59-1086:60` `src/statespace.rs:1153:17-1153:57`
+- `src/statespace.rs:1177:48-1177:49` `src/statespace.rs:1179:9-1179:52` `src/statespace.rs:1197:13-1197:53`
+- `src/statespace.rs:1221:5-1221:38` `src/statespace.rs:1237:48-1237:49` `src/statespace.rs:1239:9-1239:52`
+- `src/statespace.rs:1251:13-1251:52` `src/statespace.rs:1284:17-1284:57`
+
+#### New VARMAX spans
+
+The uncovered `src/varmax.rs` spans are all guards or untaken arms,
+none of which changes a finite result:
+
+- the `"t"`/`"n"` trend arms and the out-of-range `TrendSpec::term`
+  fallthrough (the golden cases use `"c"`/`"ct"`);
+- checked-arithmetic `?` edges (`.ok_or(ArithmeticOverflow)` on
+  counts of an in-memory shape: unreachable below 2^53 / on the 32-bit
+  wasm target they are the documented shape errors);
+- defensive `return Err(NonFiniteResult)` guards for malformed
+  internal inputs and non-finite intermediates (the boundary validates
+  first, and every returned value is finite-checked);
+- the bisection verification loop's extra halving, only taken when the
+  power-iteration radius estimate is insufficient;
+- the q > 1 moving-average state shift block (no golden case has
+  q > 1);
+- BFGS fallbacks (an empty start, a non-finite start, and the
+  reset-to-steepest-descent arm when the quasi-Newton direction is not
+  a descent direction);
+- the `TooManyEntries` / `TooManyForecasts` caps (not hit by the
+  golden cases);
+- the final `?` edges of the fit and forecast pipeline.
+
+
+Lines (`src/varmax.rs`):
+
+- `src/varmax.rs:186-189` `src/varmax.rs:194-197` `src/varmax.rs:220`
+- `src/varmax.rs:223-224` `src/varmax.rs:454` `src/varmax.rs:457`
+- `src/varmax.rs:477` `src/varmax.rs:499` `src/varmax.rs:520`
+- `src/varmax.rs:547` `src/varmax.rs:571` `src/varmax.rs:587`
+- `src/varmax.rs:614` `src/varmax.rs:617` `src/varmax.rs:649-650`
+- `src/varmax.rs:688-690` `src/varmax.rs:764` `src/varmax.rs:878`
+- `src/varmax.rs:883` `src/varmax.rs:916-917` `src/varmax.rs:919-922`
+- `src/varmax.rs:1021` `src/varmax.rs:1186` `src/varmax.rs:1404`
+- `src/varmax.rs:1442` `src/varmax.rs:1447` `src/varmax.rs:1459`
+- `src/varmax.rs:1480` `src/varmax.rs:1520-1523` `src/varmax.rs:1562-1565`
+- `src/varmax.rs:1588`
+
+Regions (`src/varmax.rs`):
+
+- `src/varmax.rs:186:25-189:15` `src/varmax.rs:194:20-197:15`
+- `src/varmax.rs:220:9-220:10` `src/varmax.rs:223:9-223:10`
+- `src/varmax.rs:224:9-224:12` `src/varmax.rs:308:44-308:45`
+- `src/varmax.rs:332:44-332:45` `src/varmax.rs:333:44-333:45`
+- `src/varmax.rs:346:48-346:49` `src/varmax.rs:349:48-349:49`
+- `src/varmax.rs:352:48-352:49` `src/varmax.rs:355:48-355:49`
+- `src/varmax.rs:358:48-358:49` `src/varmax.rs:361:48-361:49`
+- `src/varmax.rs:364:48-364:49` `src/varmax.rs:369:56-369:57`
+- `src/varmax.rs:371:48-371:49` `src/varmax.rs:378:48-378:49`
+- `src/varmax.rs:382:48-382:49` `src/varmax.rs:391:48-391:49`
+- `src/varmax.rs:454:9-454:52` `src/varmax.rs:457:9-457:49`
+- `src/varmax.rs:473:77-473:78` `src/varmax.rs:474:48-474:49`
+- `src/varmax.rs:477:9-477:52` `src/varmax.rs:499:9-499:49`
+- `src/varmax.rs:506:6-506:7` `src/varmax.rs:511:6-511:7`
+- `src/varmax.rs:520:17-520:57` `src/varmax.rs:545:48-545:49`
+- `src/varmax.rs:547:9-547:23` `src/varmax.rs:571:13-571:53`
+- `src/varmax.rs:587:9-587:49` `src/varmax.rs:612:48-612:49`
+- `src/varmax.rs:614:9-614:52` `src/varmax.rs:617:9-617:49`
+- `src/varmax.rs:630:48-630:49` `src/varmax.rs:639:55-639:56`
+- `src/varmax.rs:647:54-647:55` `src/varmax.rs:649:9-649:10`
+- `src/varmax.rs:650:9-650:21` `src/varmax.rs:666:76-666:77`
+- `src/varmax.rs:688:20-688:24` `src/varmax.rs:689:13-689:23`
+- `src/varmax.rs:689:13-690:20` `src/varmax.rs:689:24-689:58`
+- `src/varmax.rs:705:54-705:55` `src/varmax.rs:764:17-764:57`
+- `src/varmax.rs:796:70-796:71` `src/varmax.rs:807:73-807:74`
+- `src/varmax.rs:878:9-878:50` `src/varmax.rs:878:17-878:31`
+- `src/varmax.rs:883:9-883:30` `src/varmax.rs:916:26-916:30`
+- `src/varmax.rs:917:17-917:32` `src/varmax.rs:917:17-917:57`
+- `src/varmax.rs:919:13-919:24` `src/varmax.rs:920:26-920:30`
+- `src/varmax.rs:921:17-921:33` `src/varmax.rs:921:17-921:52`
+- `src/varmax.rs:922:17-922:22` `src/varmax.rs:922:17-922:59`
+- `src/varmax.rs:922:26-922:41` `src/varmax.rs:1021:17-1021:50`
+- `src/varmax.rs:1054:11-1054:12` `src/varmax.rs:1058:48-1058:49`
+- `src/varmax.rs:1088:85-1088:86` `src/varmax.rs:1141:98-1141:99`
+- `src/varmax.rs:1186:9-1186:49` `src/varmax.rs:1194:6-1194:7`
+- `src/varmax.rs:1200:73-1200:74` `src/varmax.rs:1227:86-1227:87`
+- `src/varmax.rs:1253:48-1253:49` `src/varmax.rs:1256:48-1256:49`
+- `src/varmax.rs:1260:48-1260:49` `src/varmax.rs:1265:56-1265:57`
+- `src/varmax.rs:1268:48-1268:49` `src/varmax.rs:1271:48-1271:49`
+- `src/varmax.rs:1276:48-1276:49` `src/varmax.rs:1279:48-1279:49`
+- `src/varmax.rs:1294:53-1294:54` `src/varmax.rs:1301:52-1301:53`
+- `src/varmax.rs:1307:48-1307:49` `src/varmax.rs:1320:53-1320:54`
+- `src/varmax.rs:1349:53-1349:54` `src/varmax.rs:1353:48-1353:49`
+- `src/varmax.rs:1357:52-1357:53` `src/varmax.rs:1396:63-1396:64`
+- `src/varmax.rs:1398:60-1398:61` `src/varmax.rs:1400:84-1400:85`
+- `src/varmax.rs:1401:56-1401:57` `src/varmax.rs:1402:64-1402:65`
+- `src/varmax.rs:1404:9-1404:49` `src/varmax.rs:1406:96-1406:97`
+- `src/varmax.rs:1407:31-1407:32` `src/varmax.rs:1442:18-1442:31`
+- `src/varmax.rs:1447:9-1447:49` `src/varmax.rs:1459:13-1459:53`
+- `src/varmax.rs:1480:17-1480:57` `src/varmax.rs:1490:68-1490:69`
+- `src/varmax.rs:1518:48-1518:49` `src/varmax.rs:1520:9-1523:11`
+- `src/varmax.rs:1553:98-1553:99` `src/varmax.rs:1557:38-1557:39`
+- `src/varmax.rs:1560:48-1560:49` `src/varmax.rs:1562:9-1565:11`
+- `src/varmax.rs:1563:22-1563:62` `src/varmax.rs:1564:20-1564:39`
+- `src/varmax.rs:1576:75-1576:76` `src/varmax.rs:1588:17-1588:57`
+- `src/varmax.rs:1599:6-1599:7`
 
 ## Re-recording the baseline
 

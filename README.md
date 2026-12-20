@@ -35,7 +35,11 @@ maximum-eigenvalue statistics and MacKinnon critical values
 (`johansen_cointegration_series`; contract §10.18), and the VECM
 exports (two-step reduced-rank fitting returning beta/alpha/Gamma/
 sigma_u and information criteria, plus level forecasts; contract
-§10.19), and the
+§10.19), and the VARMAX exports (multivariate Kalman-filter maximum
+likelihood of a stationary VARMAX(p, q) with a trend and exogenous
+regressors, returning parameters/standard errors/criteria, and
+step-major forecasts with an explicit future-exog path and optional
+prediction intervals; contract §10.20), and the
 calendar/frequency exports (deterministic frequency
 inference with an irregular-axis error, the regular-grid gate, ISO
 date-time parsing/formatting in explicit zones with DST rules for
@@ -229,6 +233,8 @@ the `rlib`.
 | `johansen_cointegration_series` | `fn(&[f64], u32, u32, i32) -> Result<Vec<f64>, JsValue>` | `(endog: Float64Array \| number[], n_series: number, k_ar_diff: number, det_order: number): Float64Array` — flat row-major multi-column matrix; `[eig (k), evec (k*k row-major), trace_stat (k), max_eig_stat (k), trace_crit (k*3), max_eig_crit (k*3)]`, statsmodels `coint_johansen` (§10.18) |
 | `vecm_fit_series` | `fn(&[f64], u32, &[f64], u32, u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(endog: Float64Array \| number[], n_series: number, exog: Float64Array \| number[], n_exog: number, k_ar_diff: number, coint_rank: number, deterministic: string): Float64Array` — flat row-major multi-column matrix; `[beta (k*r), det_coef_coint (d*r), alpha (k*r), gamma (k*k*p), det_coef (k*out), exog_coefs (k*e), sigma_u (k*k), aic, bic, hqic]`, statsmodels `VECM(...).fit()` (§10.19) |
 | `vecm_forecast_series` | `fn(&[f64], u32, &[f64], u32, u32, u32, &str, u32, &[f64]) -> Result<Vec<f64>, JsValue>` | `(endog, n_series, exog, n_exog, k_ar_diff: number, coint_rank: number, deterministic: string, steps: number, exog_future: Float64Array \| number[]): Float64Array` — `steps x n_series` level forecasts, step-major, statsmodels `VECM(...).fit().predict()` (§10.19) |
+| `varmax_fit_series` | `fn(&[f64], u32, &[f64], u32, u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(endog: Float64Array \| number[], n_series: number, exog: Float64Array \| number[], n_exog: number, ar_order: number, ma_order: number, trend: string): Float64Array` — flat row-major multi-column matrix; `[params (m), bse (m), log_likelihood, aic, bic, hqic]`, statsmodels `VARMAX(...).fit()` (§10.20) |
+| `varmax_forecast_series` | `fn(&[f64], u32, &[f64], u32, u32, u32, &str, u32, &[f64], f64) -> Result<Vec<f64>, JsValue>` | `(endog, n_series, exog, n_exog, ar_order: number, ma_order: number, trend: string, steps: number, exog_future: Float64Array \| number[], alpha: number): Float64Array` — `steps x n_series` forecasts, step-major; `alpha > 0` appends lower/upper intervals (§10.20) |
 | `seasonal_decompose_series` | `fn(&[i64], &[f64], u32, &str, bool, &str, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, model: string, two_sided: boolean, extrapolate_trend: string, zone: string): Float64Array` — `[seasonal (n), trend (m), resid (m)]` (defaults `true`/`"0"`, explicit period) |
 | `stl_decompose_series` | `fn(&[i64], &[f64], u32, u32, u32, u32, bool, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, seasonal: number, trend: number, low_pass: number, robust: boolean, inner_iter: number, outer_iter: number): Float64Array` — `[seasonal (n), trend (n), resid (n)]` (zero window/iteration sentinels = statsmodels defaults; §10.9) |
 | `mstl_decompose_series` | `fn(&[i64], &[f64], &[u32], &[u32], u32, u32, u32, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, periods: number[], seasonal: number[], trend: number, low_pass: number, iterate: number, inner_iter: number, outer_iter: number): Float64Array` — `[trend (n), seasonal_1 (n), ..., seasonal_k (n), resid (n)]` (zero sentinels = statsmodels MSTL defaults; §10.9) |
@@ -601,8 +607,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **830,922 bytes** (SHA-256
-`418623d786c4fc9671b60df0a230108e7e640b99a00e5c0a7fed1a859d9d7c11`; the
+`time_series_wasm_v3_bg.wasm` is **887,916 bytes** (SHA-256
+`9d5be4dca6f9d3b5324a3824540f0d365d37a30300a518c2c2e990e65628f863`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -647,8 +653,12 @@ diagnostics, plus the general incomplete-gamma in
 GARCH(1,1)/GJR-GARCH(1,1)/EGARCH(1,1) Gaussian likelihood recursions
 over the shared bounded optimiser), the state-space core
 (`src/statespace.rs`: diffuse Kalman filter with steady-state
-handling for the multivariate follow-ons, plus the bounded
-multi-start optimiser ETS selection and GARCH fit with) and ETS selection
+handling, the multivariate-observation filter and Lyapunov/linear
+solvers, plus the bounded multi-start optimiser ETS selection and
+GARCH fit with), the §10.20 VARMAX code (`src/varmax.rs`:
+stationary VARMA maximum likelihood over the multivariate Kalman
+core, the stationarity retraction, standard errors and interval
+forecasts) and ETS selection
 (`src/ets.rs`: the error/trend/seasonal grid, innovations
 likelihood, AIC/AICc/BIC and prediction intervals),
 its error messages, the stable `[CODE]` error-code prefixes
@@ -712,6 +722,7 @@ the export — split or downsample the series upstream and retry.
 | `var_*_series` (§10.15) | Householder QR `O(n_series * nobs * params^2)` per fit (order selection sums over `p = 1..=maxlags`); MA/orthogonalisation `O((periods * order + periods) * n_series^3)`; recursive forecasts `O(steps * n_series * (1 + n_exog + order * n_series))` | QR work `<= 40,000,000` (`MAX_QR_WORK`), MA/prediction work `<= 40,000,000` (`MAX_VAR_VISITS`), designs `<= 1,000,000` entries, outputs `<= 1,000,000` entries; all checked before the heavy computation |
 | `johansen_cointegration_series` (§10.18) | `2 * n_series` auxiliary QR factorisations `O(n_series * T * (k_ar_diff * n_series + d + 1)^2)` plus detrending, moment products and `O(n_series^3)` eigen/normalisation | work `<= 40,000,000` (`MAX_JOHANSEN_VISITS`), aggregate QR term also `<= 40,000,000` (`MAX_QR_WORK`), design `<= 1,000,000` entries, output `<= 1,000,000` entries; checked before allocating |
 | `vecm_fit_series` / `vecm_forecast_series` (§10.19) | `(3*K + d)` augmented QR factorisations `O(T * (k_ar_diff * K + out + n_exog + 1)^2)` plus layout, moment products, `O((K+d)^3)` eigen/normalisation and the forecast recursion | fit work `<= 40,000,000` (`MAX_VECM_VISITS`), aggregate QR term also `<= 40,000,000` (`MAX_QR_WORK`), design `<= 1,000,000` entries, output `<= 1,000,000` entries, forecast points `<= 1,000,000` and prediction work `<= 40,000,000` (`MAX_VAR_VISITS`); checked before allocating |
+| `varmax_fit_series` / `varmax_forecast_series` (§10.20) | `O(starts * evaluations * (n * (m^3 + k*m^2 + k^3) + m^4))` multivariate Kalman work (one filter pass plus the Lyapunov doubling solve per evaluation), plus `O(m^2)` further evaluations for the observed-information Hessian | visits `<= 400,000,000` (`MAX_VARMAX_FIT_VISITS`); `starts = 3`, evaluations per start `200..=1,200` (derived from the budget; below 200 errors); the multivariate filter core caps each pass at `n * (m^3 + k*m^2 + k^3) <= 400,000,000` (`MAX_STATESPACE_VISITS`) |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters/Theta fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 (Theta 26,666; options path: 11,428 / 5,000 / 3,333 per candidate, plus 301·n Box-Cox estimate visits when estimating `lambda`) |
 | ETS selection | `O(candidates * starts * evaluations * n)` smoothing visits plus `2 * horizon * d^3` interval propagation (two dense `d x d` matrix products per step) | visits `<= 400,000,000` (`MAX_ETS_FIT_VISITS`); the general Kalman core is capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) plus `observations * state_dim <= 4,000,000` stored state entries (`MAX_STATESPACE_STATE_ENTRIES`) |
@@ -867,7 +878,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **830,922 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **887,916 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -1040,7 +1051,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 88 exports — over 20,000 calls asserting `Ok` with
+all 90 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -1249,9 +1260,12 @@ for future work: `docs/api-reference.md` §5.
   (documented deterministic subset, reduced-rank estimator),
   unobserved-components fitting ships as the explicit
   §10.16 `unobserved_components_forecast_series` (structural menu,
-  exact diffuse Kalman MLE, prediction intervals), while VARMAX
-  remains a researched follow-on
-  (contract §11, `docs/api-reference.md` §5); MA/ARMA/ARIMA/SARIMA, exogenous regressors,
+  exact diffuse Kalman MLE, prediction intervals), VARMAX(p, q)
+  fitting/forecasting ships as the explicit §10.20
+  `varmax_fit_series`/`varmax_forecast_series` (multivariate
+  Kalman MLE, stationarity transform, Cholesky covariance,
+  optional exog path and prediction intervals; no structural VAR),
+  while MA/ARMA/ARIMA/SARIMA, exogenous regressors,
   prediction intervals, direct multi-step AR, and residual
   diagnostics exist only as the explicit §10.13 exports (the
   legacy AR export stays conditional-OLS AR(p)).

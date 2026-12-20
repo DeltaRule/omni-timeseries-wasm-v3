@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 88 exports.
+//! never-panic / finite-or-error contract across all 90 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -64,6 +64,7 @@ use crate::stats::*;
 use crate::uc::*;
 use crate::validation::*;
 use crate::var::*;
+use crate::varmax::*;
 use crate::vecm::*;
 
 /// Fixed seed for the sweep generator (non-zero, as xorshift
@@ -76,7 +77,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 85] = [
+const FALLIBLE_EXPORTS: [&str; 87] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -157,6 +158,8 @@ const FALLIBLE_EXPORTS: [&str; 85] = [
     "var_irf_fevd_series",
     "vecm_fit_series",
     "vecm_forecast_series",
+    "varmax_fit_series",
+    "varmax_forecast_series",
     "arch_lm_test_series",
     "garch_volatility_series",
     "gjr_garch_volatility_series",
@@ -1270,6 +1273,31 @@ trait SweepApi {
         deterministic: &str,
         steps: u32,
         exog_future: &[f64],
+    ) -> Result<Vec<f64>, String>;
+    fn varmax_fit_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        ar_order: u32,
+        ma_order: u32,
+        trend: &str,
+    ) -> Result<Vec<f64>, String>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sweep mirrors the export's flat VARMAX forecast signature (matrix, exog matrix, orders, trend, horizon, future exog path and interval level)"
+    )]
+    fn varmax_forecast_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        ar_order: u32,
+        ma_order: u32,
+        trend: &str,
+        steps: u32,
+        exog_future: &[f64],
+        alpha: f64,
     ) -> Result<Vec<f64>, String>;
 }
 
@@ -2703,6 +2731,50 @@ impl SweepApi for NativeSweep {
         )
         .map_err(|error| error.boundary_message())
     }
+
+    fn varmax_fit_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        ar_order: u32,
+        ma_order: u32,
+        trend: &str,
+    ) -> Result<Vec<f64>, String> {
+        compute_varmax_fit(endog, n_series, exog, n_exog, ar_order, ma_order, trend)
+            .map_err(|error| error.boundary_message())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sweep mirrors the export's flat VARMAX forecast signature (matrix, exog matrix, orders, trend, horizon, future exog path and interval level)"
+    )]
+    fn varmax_forecast_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        ar_order: u32,
+        ma_order: u32,
+        trend: &str,
+        steps: u32,
+        exog_future: &[f64],
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        compute_varmax_forecast(
+            endog,
+            n_series,
+            exog,
+            n_exog,
+            ar_order,
+            ma_order,
+            trend,
+            steps,
+            exog_future,
+            alpha,
+        )
+        .map_err(|error| error.boundary_message())
+    }
 }
 
 /// WASM API: the real exported functions. Never instantiated on
@@ -3932,6 +4004,50 @@ impl SweepApi for ExportedSweep {
             deterministic,
             steps,
             exog_future,
+        )
+        .map_err(js_error_to_string)
+    }
+
+    fn varmax_fit_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        ar_order: u32,
+        ma_order: u32,
+        trend: &str,
+    ) -> Result<Vec<f64>, String> {
+        super::varmax_fit_series(endog, n_series, exog, n_exog, ar_order, ma_order, trend)
+            .map_err(js_error_to_string)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sweep mirrors the export's flat VARMAX forecast signature (matrix, exog matrix, orders, trend, horizon, future exog path and interval level)"
+    )]
+    fn varmax_forecast_series(
+        endog: &[f64],
+        n_series: u32,
+        exog: &[f64],
+        n_exog: u32,
+        ar_order: u32,
+        ma_order: u32,
+        trend: &str,
+        steps: u32,
+        exog_future: &[f64],
+        alpha: f64,
+    ) -> Result<Vec<f64>, String> {
+        super::varmax_forecast_series(
+            endog,
+            n_series,
+            exog,
+            n_exog,
+            ar_order,
+            ma_order,
+            trend,
+            steps,
+            exog_future,
+            alpha,
         )
         .map_err(js_error_to_string)
     }
@@ -9765,6 +9881,106 @@ fn sweep_vecm<A: SweepApi>(rng: &mut XorShift64Star, pool: &[SeriesCase], covera
     }
 }
 
+/// VARMAX(p, q) fit/forecast sweep: short deterministic samples for
+/// in-domain fits (the multivariate Kalman MLE is the expensive part, so
+/// the sweep stays small) and the documented error shapes.
+fn sweep_varmax<A: SweepApi>(
+    _rng: &mut XorShift64Star,
+    _pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let trend_terms = |trend: &str| -> usize {
+        match trend {
+            "" | "n" => 0,
+            "c" | "t" => 1,
+            _ => 2,
+        }
+    };
+    let expected_fit = |n_series: u32, p: u32, q: u32, trend: &str| -> Option<u128> {
+        let k = usize::try_from(n_series).ok()?;
+        let p = usize::try_from(p).ok()?;
+        let q = usize::try_from(q).ok()?;
+        let parameters = k
+            .saturating_mul(trend_terms(trend))
+            .saturating_add(p.saturating_add(q).saturating_mul(k).saturating_mul(k))
+            .saturating_add(k.saturating_mul(k.saturating_add(1)) / 2);
+        Some(len128(parameters.saturating_mul(2).saturating_add(4)))
+    };
+    let check_fit =
+        |endog: &[f64], n_series: u32, p: u32, q: u32, trend: &str, coverage: &mut Coverage| {
+            let context =
+                format!("varmax_fit_series n_series={n_series} p={p} q={q} trend={trend:?}");
+            check_vec(
+                coverage,
+                "varmax_fit_series",
+                &context,
+                A::varmax_fit_series(endog, n_series, &[], 0, p, q, trend),
+                expected_fit(n_series, p, q, trend),
+            );
+        };
+    let check_forecast = |endog: &[f64],
+                          n_series: u32,
+                          p: u32,
+                          q: u32,
+                          trend: &str,
+                          steps: u32,
+                          alpha: f64,
+                          coverage: &mut Coverage| {
+        let context = format!(
+            "varmax_forecast_series n_series={n_series} p={p} q={q} \
+             trend={trend:?} steps={steps} alpha={alpha}"
+        );
+        let expected = usize::try_from(n_series).ok().and_then(|k| {
+            usize::try_from(steps).ok().map(|s| {
+                len128(
+                    k.saturating_mul(s)
+                        .saturating_mul(if alpha > 0.0 { 3 } else { 1 }),
+                )
+            })
+        });
+        check_vec(
+            coverage,
+            "varmax_forecast_series",
+            &context,
+            A::varmax_forecast_series(endog, n_series, &[], 0, p, q, trend, steps, &[], alpha),
+            expected,
+        );
+    };
+    // Short deterministic samples: enough rows for a p = 1, q = 1 fit.
+    let sample: Vec<f64> = (0..14)
+        .map(|t| 0.5 + (f64_of_usize(t) * 0.6).sin() + 0.1 * f64_of_usize(t))
+        .collect();
+    let sample_two: Vec<f64> = (0..28)
+        .map(|index| 0.3 + (f64_of_usize(index) * 0.4).sin() + 0.05 * f64_of_usize(index % 7))
+        .collect();
+    check_fit(&sample, 1, 1, 0, "c", coverage);
+    check_fit(&sample, 1, 1, 1, "c", coverage);
+    check_fit(&sample_two, 2, 1, 0, "c", coverage);
+    check_forecast(&sample, 1, 1, 0, "c", 2, 0.0, coverage);
+    check_forecast(&sample, 1, 1, 1, "c", 3, 0.05, coverage);
+    check_forecast(&sample_two, 2, 1, 0, "ct", 2, 0.1, coverage);
+    // Documented error shapes: zero series count, zero AR order, unknown
+    // trend, non-finite entries, empty and too-short matrices, plus the
+    // forecast-only horizon/alpha/future-exog domains.
+    check_fit(&sample, 0, 1, 0, "c", coverage);
+    check_fit(&sample, 1, 0, 0, "c", coverage);
+    check_fit(&sample, 1, 1, 0, "zz", coverage);
+    check_fit(&sample[..2], 1, 1, 0, "c", coverage);
+    check_fit(&[], 1, 1, 0, "c", coverage);
+    let mut non_finite = sample.clone();
+    non_finite[0] = f64::NAN;
+    check_fit(&non_finite, 1, 1, 0, "c", coverage);
+    check_forecast(&sample, 1, 1, 0, "c", 0, 0.0, coverage);
+    check_forecast(&sample, 1, 1, 0, "c", 2, 1.5, coverage);
+    check_vec(
+        coverage,
+        "varmax_forecast_series",
+        "varmax_forecast_series future exog shape",
+        A::varmax_forecast_series(&sample, 1, &[], 0, 1, 0, "c", 2, &[1.0], 0.0),
+        None,
+    );
+}
+
 /// Run the whole sweep against one boundary implementation and
 /// return its coverage ledger.
 fn run_boundary_sweep<A: SweepApi>() -> Coverage {
@@ -9850,6 +10066,8 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_johansen::<A>(&mut rng, &pool, &mut coverage);
     // Appended last for the same RNG-stability reason.
     sweep_vecm::<A>(&mut rng, &pool, &mut coverage);
+    // Appended last for the same RNG-stability reason.
+    sweep_varmax::<A>(&mut rng, &pool, &mut coverage);
     coverage
 }
 

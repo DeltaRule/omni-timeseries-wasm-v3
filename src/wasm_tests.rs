@@ -2321,3 +2321,44 @@ fn var_exports_end_to_end_in_wasm() {
         .unwrap_or_else(|| panic!("error should be a message"));
     assert!(shape.starts_with("[INVALID_VAR_SHAPE] "), "{shape}");
 }
+
+#[wasm_bindgen_test]
+fn varmax_exports_report_documented_layouts_and_errors() {
+    // A small stationary 1-series sample keeps the wasm fit fast while
+    // exercising the multivariate Kalman MLE end to end.
+    let mut endog = Vec::new();
+    let mut state = 0.2_f64;
+    for t in 0..30 {
+        state = 0.5 * state + ((t * 7 % 11) as f64 - 5.0) / 10.0;
+        endog.push(state);
+    }
+    let fit = varmax_fit_series(&endog, 1, &[], 0, 1, 0, "c")
+        .unwrap_or_else(|err| panic!("VARMAX fit failed: {err:?}"));
+    // k = 1, d = 1, p = 1, q = 0, e = 0: m = 3 -> params + bse + 4.
+    assert_eq!(fit.len(), 2 * 3 + 4);
+    assert!(fit.iter().all(|value| value.is_finite()));
+    let forecast = varmax_forecast_series(&endog, 1, &[], 0, 1, 0, "c", 3, &[], 0.05)
+        .unwrap_or_else(|err| panic!("VARMAX forecast failed: {err:?}"));
+    assert_eq!(forecast.len(), 3 * 3);
+    assert!(forecast.iter().all(|value| value.is_finite()));
+    let order = varmax_fit_series(&endog, 1, &[], 0, 0, 0, "c")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(order.starts_with("[INVALID_VARMAX_ORDER] "), "{order}");
+    let trend = varmax_fit_series(&endog, 1, &[], 0, 1, 0, "quadratic")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(trend.starts_with("[UNKNOWN_TREND] "), "{trend}");
+    let horizon = varmax_forecast_series(&endog, 1, &[], 0, 1, 0, "c", 0, &[], 0.0)
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(horizon.starts_with("[INVALID_HORIZON] "), "{horizon}");
+    let short = varmax_fit_series(&[1.0], 1, &[], 0, 1, 0, "c")
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_else(|| panic!("error should be a message"));
+    assert!(short.starts_with("[INSUFFICIENT_OBSERVATIONS] "), "{short}");
+}

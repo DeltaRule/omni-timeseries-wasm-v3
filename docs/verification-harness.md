@@ -665,7 +665,10 @@ deterministic (no sampling), so their `seed` is recorded as `null`.
   statsmodels `VECM(endog, exog, k_ar_diff, coint_rank,
   deterministic)` `fit`/`predict` for the §10.19 VECM cases (the
   criteria are derived from its `llf` and the documented reduced-rank
-  parameter count).
+  parameter count), and statsmodels `VARMAX(endog, exog, order=(p, q),
+  trend=...)` `fit`/`get_forecast` for the §10.20 VARMAX cases
+  (`params`, `bse`, `llf`, `aic`, `bic`, `hqic` and the forecast
+  intervals; the generator records the same reference).
 - Generator (features): explicit NumPy loops for the past-only lag
   matrix, rolling feature rows (direct centred slope/autocorrelation
   formulas) and lagged differences; `numpy.fft.rfft` raw power for

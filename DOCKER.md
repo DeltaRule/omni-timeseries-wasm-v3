@@ -176,8 +176,8 @@ count-window/EWMA rolling increment, the §10.6
 validation-precedence alignment, the missing-data increment,
 and for the explicit-import expansion that removed the
 non-test lib's wildcard imports — see `README.md` "Exported API"):
-`time_series_wasm_v3_bg.wasm` is **830,922 bytes** (SHA-256
-`418623d786c4fc9671b60df0a230108e7e640b99a00e5c0a7fed1a859d9d7c11`).
+`time_series_wasm_v3_bg.wasm` is **887,916 bytes** (SHA-256
+`9d5be4dca6f9d3b5324a3824540f0d365d37a30300a518c2c2e990e65628f863`).
 The local pre-push `release-artefact-check` hook
 (`python3 verification/check_release_artefact.py`) re-measures this
 record on every push: it builds the release `--target nodejs` and
@@ -203,7 +203,8 @@ Nelder-Mead optimiser, OLS AR(p)), the missing-data code
 (NaN-as-missing fills and interpolation kinds including the
 not-a-knot cubic spline), and the count-window/EWMA rolling code
 (observation-count trailing/centred/forward windows and EWMA
-mean/std) account for the latest increases.
+mean/std) and the §10.20 VARMAX multivariate Kalman MLE
+(`src/varmax.rs`) account for the latest increases.
 (The image-size table above predates the prediction exports and the
 browser-demo copy into `pkg/`; the shipped `.wasm` itself grows by
 ~70 KB for the prediction code and the demo adds only its four small

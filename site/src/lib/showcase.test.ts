@@ -111,6 +111,8 @@ const EXPECTED_EXPORTS = [
   "johansen_cointegration_series",
   "vecm_fit_series",
   "vecm_forecast_series",
+  "varmax_fit_series",
+  "varmax_forecast_series",
 ];
 
 function permissiveStub(n: number): TimeSeriesWasm {
@@ -214,6 +216,36 @@ function permissiveStub(n: number): TimeSeriesWasm {
       _det: unknown,
       steps: number,
     ) => fill(nSeries * steps),
+    varmax_fit_series: (
+      _e: unknown,
+      nSeries: number,
+      _x: unknown,
+      nExog: number,
+      arOrder: number,
+      maOrder: number,
+      trend: string,
+    ) => {
+      const trendTerms =
+        trend === "" || trend === "n" ? 0 : trend === "ct" || trend === "tc" ? 2 : 1;
+      const parameters =
+        nSeries * trendTerms +
+        (arOrder + maOrder) * nSeries * nSeries +
+        nSeries * nExog +
+        (nSeries * (nSeries + 1)) / 2;
+      return fill(2 * parameters + 4);
+    },
+    varmax_forecast_series: (
+      _e: unknown,
+      nSeries: number,
+      _x: unknown,
+      _nx: unknown,
+      _p: unknown,
+      _q: unknown,
+      _t: unknown,
+      steps: number,
+      _f: unknown,
+      alpha: number,
+    ) => fill((alpha > 0 ? 3 : 1) * nSeries * steps),
     seasonal_decompose_series: (_t: unknown, _v: unknown, period: number) => {
       const filter = period % 2 === 0 ? period + 1 : period;
       const count = Math.max(0, n - filter + 1);
@@ -1402,7 +1434,7 @@ describe("showcase inputs and timing", () => {
     runShowcase(ctx, {}, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([1, 1]);
     // Only differenced_series' input changed: it re-runs, the rest reuse
-    // their previous results instead of executing all 88 again.
+    // their previous results instead of executing all 90 again.
     runShowcase(ctx, { differenced_series: { lag: 2 } }, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([2, 1]);
   });

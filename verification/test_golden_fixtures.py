@@ -1883,6 +1883,113 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             )
             assert vecm_flat.size == expected.size, context
             assert_close_list_tol(vecm_flat, expected, context, STATSMODELS_TOLERANCE)
+    elif operation in ("varmax_fit", "varmax_forecast"):
+        # VARMAX cases embed their own flat row-major matrix. The golden
+        # values come from statsmodels VARMAX(...).fit(); refitting the
+        # pinned reference here independently checks the recorded
+        # parameter vector (with a positive Cholesky diagonal), its
+        # standard errors, the likelihood/criteria and the forecast
+        # intervals (lower/upper split out of conf_int).
+        from statsmodels.tsa.statespace.varmax import VARMAX
+
+        varmax_endog = np.asarray(case["endog_values"], dtype=float).reshape(
+            -1, case["n_series"]
+        )
+        varmax_n_exog = case.get("n_exog", 0)
+        varmax_exog = (
+            np.asarray(case["exog_values"], dtype=float).reshape(-1, varmax_n_exog)
+            if varmax_n_exog
+            else None
+        )
+        with warnings.catch_warnings():
+            # VARMA identification is a documented statsmodels caveat, not
+            # a failure of this check.
+            warnings.filterwarnings(
+                "ignore",
+                message="Estimation of VARMA",
+                category=EstimationWarning,
+            )
+            varmax_model = VARMAX(
+                varmax_endog,
+                exog=varmax_exog,
+                order=(case["ar_order"], case["ma_order"]),
+                trend=case["trend"],
+            )
+            varmax_result = varmax_model.fit(disp=False, maxiter=3000)
+        varmax_expected = case["expected"]
+        if operation == "varmax_fit":
+            varmax_k = varmax_endog.shape[1]
+            varmax_p = case["ar_order"]
+            varmax_q = case["ma_order"]
+            varmax_d = len(
+                {"": [], "n": [], "c": [0], "t": [1], "ct": [0, 1], "tc": [0, 1]}[
+                    case["trend"]
+                ]
+            )
+            varmax_params = np.array(varmax_result.params, dtype=float)
+            varmax_offset = (
+                varmax_k * varmax_d
+                + varmax_p * varmax_k * varmax_k
+                + varmax_q * varmax_k * varmax_k
+                + varmax_n_exog * varmax_k
+            )
+            for varmax_row in range(varmax_k):
+                varmax_base = varmax_offset + varmax_row * (varmax_row + 1) // 2
+                if varmax_params[varmax_base + varmax_row] < 0:
+                    varmax_params[varmax_base : varmax_base + varmax_row + 1] *= -1
+            assert_close_list_tol(
+                varmax_params,
+                np.asarray(varmax_expected["params"], dtype=float),
+                context,
+                STATSMODELS_TOLERANCE,
+            )
+            assert_close_list_tol(
+                np.asarray(varmax_result.bse, dtype=float),
+                np.asarray(varmax_expected["bse"], dtype=float),
+                context,
+                STATSMODELS_TOLERANCE,
+            )
+            for varmax_key, varmax_value in [
+                ("log_likelihood", varmax_result.llf),
+                ("aic", varmax_result.aic),
+                ("bic", varmax_result.bic),
+                ("hqic", varmax_result.hqic),
+            ]:
+                varmax_reference = float(varmax_expected[varmax_key])
+                assert abs(float(varmax_value) - varmax_reference) <= (
+                    STATSMODELS_TOLERANCE * max(1.0, abs(varmax_reference))
+                ), f"{context}: {varmax_key} {varmax_value} != {varmax_reference}"
+        else:
+            varmax_future = (
+                np.asarray(case["exog_future"], dtype=float).reshape(-1, varmax_n_exog)
+                if varmax_n_exog
+                else None
+            )
+            varmax_forecast = varmax_result.get_forecast(
+                case["steps"], exog=varmax_future
+            )
+            varmax_interval = np.asarray(
+                varmax_forecast.conf_int(case["alpha"]), dtype=float
+            )
+            varmax_k = varmax_endog.shape[1]
+            assert_close_list_tol(
+                np.asarray(varmax_forecast.predicted_mean).ravel(),
+                np.asarray(varmax_expected["forecasts"], dtype=float),
+                context,
+                STATSMODELS_TOLERANCE,
+            )
+            assert_close_list_tol(
+                varmax_interval[:, :varmax_k].ravel(),
+                np.asarray(varmax_expected["lower"], dtype=float),
+                context,
+                STATSMODELS_TOLERANCE,
+            )
+            assert_close_list_tol(
+                varmax_interval[:, varmax_k:].ravel(),
+                np.asarray(varmax_expected["upper"], dtype=float),
+                context,
+                STATSMODELS_TOLERANCE,
+            )
     elif operation.startswith("var_"):
         # Multi-column VAR cases embed their own flat row-major matrix;
         # statsmodels VAR is the independent reference for the fitted
@@ -4060,6 +4167,15 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
             "bartlett",
             "flattop",
         }, f"{context}: spectral window is within the documented set"
+    elif case["operation"] == "varmax_fit":
+        if "invalid VARMAX order" in case["expect_error"]:
+            assert case["ar_order"] == 0, f"{context}: order is within domain"
+        elif "unknown trend" in case["expect_error"]:
+            assert case["trend"] not in {"", "n", "c", "t", "ct", "tc"}, (
+                f"{context}: trend is within the documented set"
+            )
+        else:  # pragma: no cover
+            raise AssertionError(f"{context}: unexpected VARMAX error case")
     else:  # pragma: no cover
         raise AssertionError(f"{context}: error case for unknown operation")
 

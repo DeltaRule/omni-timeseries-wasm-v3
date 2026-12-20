@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 88), each executed against the currently loaded cleaned series
+// (all 90), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -481,6 +481,29 @@ function varInputs(
   const exog = Array.from({ length: n }, (_, t) => t / scale);
   const futureExog = Array.from({ length: futureSteps }, (_, h) => (n + h) / scale);
   return { endog, exog, futureExog };
+}
+
+/**
+ * VARMAX inputs: the two-series VAR matrix with a deterministic wiggle on
+ * the lagged column, so the matrix is not exactly collinear (`[value_t,
+ * value_{t-1}]` would make one equation a perfect fit and the innovation
+ * covariance singular).
+ */
+function varmaxInputs(
+  ctx: ShowcaseContext,
+  futureSteps = 3,
+): {
+  endog: number[];
+  exog: number[];
+  futureExog: number[];
+} {
+  const inputs = varInputs(ctx, futureSteps);
+  const rows = inputs.endog.length / 2;
+  for (let t = 0; t < rows; t += 1) {
+    inputs.endog[2 * t + 1] +=
+      0.05 * Math.sin(t / 3) * (1 + Math.abs(inputs.endog[2 * t + 1] as number));
+  }
+  return inputs;
 }
 
 function twoSeries(ctx: ShowcaseContext): {
@@ -2932,6 +2955,93 @@ export const SHOWCASE: ShowcaseEntry[] = [
           series(`${label} series 1 observed`, Array.from({ length: rows }, (_, i) => endog[i * 2 + 1] as number), extended, 0, true),
           series(`VECM ${steps}-step forecast series 0`, forecastSeries(0), extended, rows, true),
           series(`VECM ${steps}-step forecast series 1`, forecastSeries(1), extended, rows, true),
+        ],
+      };
+    },
+  },
+  {
+    name: "varmax_fit_series",
+    family: "Statistics & decomposition",
+    blurb:
+      "VARMAX(p, q) fit on a two-series matrix by multivariate Kalman-filter MLE: trend/AR/MA/exog/covariance parameters, standard errors, log-likelihood and AIC/BIC/HQIC.",
+    params: [
+      numberInput("arOrder", "AR order", 1, { min: 1 }),
+      numberInput("maOrder", "MA order", 1, { min: 0 }),
+      selectInput("trend", "Trend", "c", ["n", "c", "t", "ct"]),
+    ],
+    run: (ctx) => {
+      const { endog, exog } = varmaxInputs(ctx);
+      const arOrder = integerParam(ctx, "arOrder", 1);
+      const maOrder = integerParam(ctx, "maOrder", 1);
+      const trend = textParam(ctx, "trend");
+      const raw = ctx.wasm.varmax_fit_series(
+        endog,
+        2,
+        exog,
+        1,
+        arOrder,
+        maOrder,
+        trend,
+      );
+      const trendTerms = trend === "ct" ? 2 : trend === "n" ? 0 : 1;
+      // k = 2, one exogenous column: m = k*d + (p + q)*k^2 + k*e + k(k+1)/2.
+      const parameters = 2 * trendTerms + (arOrder + maOrder) * 4 + 2 + 3;
+      const offset = 2 * parameters;
+      return {
+        summary:
+          `VARMAX(${arOrder}, ${maOrder}) trend "${trend}": ` +
+          `loglik=${formatNumber(raw[offset] as number)}, ` +
+          `AIC=${formatNumber(raw[offset + 1] as number)}, ` +
+          `BIC=${formatNumber(raw[offset + 2] as number)}, ` +
+          `HQIC=${formatNumber(raw[offset + 3] as number)}`,
+      };
+    },
+  },
+  {
+    name: "varmax_forecast_series",
+    family: "Forecasts",
+    blurb:
+      "Multi-step VARMAX(p, q) forecasts with 95% prediction intervals on a two-series matrix (explicit trend and future exogenous path).",
+    params: [
+      numberInput("arOrder", "AR order", 1, { min: 1 }),
+      numberInput("maOrder", "MA order", 1, { min: 0 }),
+      selectInput("trend", "Trend", "c", ["n", "c", "t", "ct"]),
+      numberInput("steps", "Forecast steps", 3, { min: 1 }),
+    ],
+    run: (ctx) => {
+      const steps = integerParam(ctx, "steps", 3);
+      const inputs = varmaxInputs(ctx, steps);
+      const endog = inputs.endog;
+      const rows = endog.length / 2;
+      const raw = ctx.wasm.varmax_forecast_series(
+        endog,
+        2,
+        inputs.exog,
+        1,
+        integerParam(ctx, "arOrder", 1),
+        integerParam(ctx, "maOrder", 1),
+        textParam(ctx, "trend"),
+        steps,
+        inputs.futureExog,
+        0.05,
+      );
+      const extended = observationTimestamps(ctx, rows + steps);
+      const label = seriesLabel(ctx);
+      const points = 2 * steps;
+      const block = (base: number, index: number): number[] =>
+        Array.from({ length: steps }, (_, h) => raw[base + h * 2 + index] as number);
+      return {
+        summary:
+          `${steps}-step VARMAX forecast (series 0): ` +
+          block(0, 0)
+            .map((value) => formatNumber(value))
+            .join(", "),
+        series: [
+          series(`${label} series 0 observed`, Array.from({ length: rows }, (_, i) => endog[i * 2] as number), extended, 0),
+          series(`${label} series 1 observed`, Array.from({ length: rows }, (_, i) => endog[i * 2 + 1] as number), extended, 0, true),
+          series(`VARMAX ${steps}-step forecast series 0`, block(0, 0), extended, rows, true),
+          series(`VARMAX 95% interval lower series 0`, block(points, 0), extended, rows, true),
+          series(`VARMAX 95% interval upper series 0`, block(2 * points, 0), extended, rows, true),
         ],
       };
     },

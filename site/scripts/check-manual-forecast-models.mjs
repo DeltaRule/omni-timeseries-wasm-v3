@@ -59,6 +59,8 @@ export const NON_PICKER_FORECAST_EXPORTS = Object.freeze({
     "multivariate VAR forecast: the manual picker is single-series (VAR is showcased on the site instead)",
   vecm_forecast_series:
     "multivariate VECM level forecast: the manual picker is single-series (VECM is showcased on the site instead)",
+  varmax_forecast_series:
+    "multivariate VARMAX forecast with an exog path: the manual picker is single-series (VARMAX is showcased on the site instead)",
 });
 
 /** Whether a JS-visible export name is a forecast/model export. */

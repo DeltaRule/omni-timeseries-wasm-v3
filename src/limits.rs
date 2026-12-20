@@ -321,6 +321,20 @@ pub(crate) const MAX_VECM_VISITS: usize = 40_000_000;
 /// optimised fit.
 pub(crate) const MAX_GARCH_FIT_VISITS: usize = 40_000_000;
 
+/// Upper bound on multivariate Kalman-filter work by one
+/// `varmax_fit_series` / `varmax_forecast_series` call (§10.20): the
+/// deterministic multi-start quasi-Newton fit charges
+/// `starts * evaluations_per_start * per-evaluation work`, where one
+/// evaluation is one filter pass (`observations * (state_dim^3 +
+/// n_series * state_dim^2 + n_series^3)`), the stationary-covariance
+/// doubling solve and the stationarity transform, plus the winner's
+/// numerical observed-information Hessian (`2 * parameters^2` further
+/// evaluations) and the forecast propagation. The evaluation count per
+/// start is derived from this budget and clamped to the documented
+/// floor/ceiling, and the whole charge is checked (`TooMuchWork`)
+/// before any optimisation starts.
+pub(crate) const MAX_VARMAX_FIT_VISITS: usize = 400_000_000;
+
 /// Fixed neighbour count for the mutual-information estimator
 /// (scikit-learn `mutual_info_regression`'s default `n_neighbors`).
 pub(crate) const MI_N_NEIGHBORS: usize = 3;

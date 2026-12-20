@@ -636,3 +636,741 @@ fn logistic(x: f64) -> f64 {
 fn logit(parameter: f64) -> f64 {
     (parameter / (1.0 - parameter)).ln()
 }
+
+// ---------------------------------------------------------------------------
+// Multivariate observation models (the VARMAX core)
+// ---------------------------------------------------------------------------
+
+/// A linear Gaussian state-space model with a multivariate observation
+/// vector `y_t` (`k` series), the multivariate counterpart of
+/// [`StateSpaceModel`]:
+///
+/// ```text
+/// x_t = T x_{t-1} + c_t + R eta_t,   eta_t ~ N(0, Q)
+/// y_t = Z x_t + epsilon_t,           epsilon_t ~ N(0, H)
+/// ```
+///
+/// with `m = state_dim`, `T` (`m x m`), `Z` (`k x m`), `R` (`m x r`),
+/// `Q` (`r x r`) and `H` (`k x k`) row-major. `c_t` is the per-observation
+/// state intercept supplied to [`kalman_filter_multivariate`]; for the
+/// models in this crate only its first `k` entries are non-zero, so it is
+/// passed as an `n x k` matrix added to the observation block.
+///
+/// Unlike the scalar core there is no diffuse block: the multivariate
+/// models built here are stationary and start from a proper initial
+/// covariance (solved from the transition equation).
+#[derive(Debug, Clone)]
+pub(crate) struct MultivariateStateSpaceModel {
+    /// State dimension `m`.
+    pub(crate) state_dim: usize,
+    /// Observation dimension `k`.
+    pub(crate) obs_dim: usize,
+    /// Transition matrix `T` (`m x m`, row-major).
+    pub(crate) transition: Vec<f64>,
+    /// Observation matrix `Z` (`k x m`, row-major).
+    pub(crate) design: Vec<f64>,
+    /// State disturbance selection `R` (`m x r`, row-major).
+    pub(crate) state_disturbance: Vec<f64>,
+    /// State disturbance covariance `Q` (`r x r`, row-major).
+    pub(crate) state_variance: Vec<f64>,
+    /// Observation covariance `H` (`k x k`, row-major).
+    pub(crate) observation_variance: Vec<f64>,
+    /// Initial state mean `a_0` (`m`).
+    pub(crate) initial_state: Vec<f64>,
+    /// Initial state covariance `P_0` (`m x m`, row-major).
+    pub(crate) initial_covariance: Vec<f64>,
+}
+
+impl MultivariateStateSpaceModel {
+    /// Validate the matrix shapes and values once, before any filter
+    /// workspace is allocated.
+    fn validate(&self) -> Result<(), SeriesError> {
+        let m = self.state_dim;
+        let k = self.obs_dim;
+        if m == 0 || k == 0 {
+            return Err(SeriesError::InsufficientSamples {
+                required: 1,
+                actual: 0,
+            });
+        }
+        let m_squared = m.checked_mul(m).ok_or(SeriesError::ArithmeticOverflow)?;
+        let k_squared = k.checked_mul(k).ok_or(SeriesError::ArithmeticOverflow)?;
+        let k_m = k.checked_mul(m).ok_or(SeriesError::ArithmeticOverflow)?;
+        let r = self.state_disturbance.len().checked_div(m).unwrap_or(0);
+        let r_squared = r.checked_mul(r).ok_or(SeriesError::ArithmeticOverflow)?;
+        if self.transition.len() != m_squared
+            || self.design.len() != k_m
+            || !self.state_disturbance.len().is_multiple_of(m)
+            || self.state_variance.len() != r_squared
+            || self.observation_variance.len() != k_squared
+            || self.initial_state.len() != m
+            || self.initial_covariance.len() != m_squared
+        {
+            return Err(SeriesError::ArithmeticOverflow);
+        }
+        let finite = |slice: &[f64]| slice.iter().all(|value| value.is_finite());
+        if !finite(&self.transition)
+            || !finite(&self.design)
+            || !finite(&self.state_disturbance)
+            || !finite(&self.state_variance)
+            || !finite(&self.observation_variance)
+            || !finite(&self.initial_state)
+            || !finite(&self.initial_covariance)
+        {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of one multivariate Kalman filter pass.
+#[derive(Debug, Clone)]
+pub(crate) struct MultivariateKalmanOutcome {
+    /// Gaussian log-likelihood including the `k * log(2 pi)` constant.
+    pub(crate) log_likelihood: f64,
+    /// Filtered state mean after the last observation (`m`).
+    pub(crate) filtered_state: Vec<f64>,
+    /// Filtered state covariance after the last observation (`m x m`,
+    /// row-major, symmetric).
+    pub(crate) filtered_covariance: Vec<f64>,
+}
+
+/// `out = A B` for `rows x inner` times `inner x cols` row-major
+/// matrices. Shapes are the caller's responsibility (they come from
+/// validated model dimensions).
+fn matrix_product(
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    left: &[f64],
+    right: &[f64],
+    out: &mut [f64],
+) {
+    for row in 0..rows {
+        for column in 0..cols {
+            let mut total = 0.0_f64;
+            for index in 0..inner {
+                total += left[row * inner + index] * right[index * cols + column];
+            }
+            out[row * cols + column] = total;
+        }
+    }
+}
+
+/// Lower-triangular Cholesky factor of a symmetric positive definite
+/// matrix, or [`SeriesError::SingularResidualCovariance`] when a pivot
+/// is non-positive (the filter's observation covariance is singular).
+fn cholesky_lower(matrix: &[f64], size: usize) -> Result<Vec<f64>, SeriesError> {
+    let mut lower = vec![0.0_f64; size * size];
+    for row in 0..size {
+        for column in 0..=row {
+            let mut sum = matrix[row * size + column];
+            for inner in 0..column {
+                sum -= lower[row * size + inner] * lower[column * size + inner];
+            }
+            if !sum.is_finite() {
+                return Err(SeriesError::NonFiniteResult);
+            }
+            if row == column {
+                if sum <= 0.0 {
+                    return Err(SeriesError::SingularResidualCovariance);
+                }
+                lower[row * size + column] = sum.sqrt();
+            } else {
+                lower[row * size + column] = sum / lower[column * size + column];
+            }
+        }
+    }
+    Ok(lower)
+}
+
+/// Apply one multivariate filter pass's dense work and state footprint to
+/// the shared budgets before any workspace is allocated.
+///
+/// The dense term counts the `T P T'` products (`m^3` each), the
+/// `k x m` observation products and the `k x k` solves per observation;
+/// the memory term is the `m x m` covariance workspace (the filter keeps
+/// only the final filtered state and covariance, unlike the scalar core's
+/// stored predicted/filtered paths).
+pub(crate) fn check_multivariate_filter_budget(
+    observations: usize,
+    state_dim: usize,
+    obs_dim: usize,
+) -> Result<(), SeriesError> {
+    let observations = observations as u128;
+    let state = state_dim as u128;
+    let observed = obs_dim as u128;
+    let per_observation = state
+        .saturating_mul(state)
+        .saturating_mul(state)
+        .saturating_add(observed.saturating_mul(state).saturating_mul(state))
+        .saturating_add(observed.saturating_mul(observed).saturating_mul(observed));
+    checked_work(
+        "kalman_filter",
+        observations.saturating_mul(per_observation),
+        MAX_STATESPACE_VISITS,
+    )?;
+    checked_work(
+        "kalman_filter",
+        state.saturating_mul(state),
+        MAX_STATESPACE_STATE_ENTRIES,
+    )
+}
+
+/// Solve `L L' X = B` given the lower Cholesky factor `L` (`size x size`)
+/// and `B` (`size x columns`), both row-major, by forward/backward
+/// substitution. `L` is assumed non-singular (it came from
+/// [`cholesky_lower`]).
+fn cholesky_solve(lower: &[f64], rhs: &[f64], size: usize, columns: usize) -> Vec<f64> {
+    let mut solution = vec![0.0_f64; size * columns];
+    let mut intermediate = vec![0.0_f64; size];
+    for column in 0..columns {
+        for row in 0..size {
+            let mut total = rhs[row * columns + column];
+            for inner in 0..row {
+                total -= lower[row * size + inner] * intermediate[inner];
+            }
+            intermediate[row] = total / lower[row * size + row];
+        }
+        for row in (0..size).rev() {
+            let mut total = intermediate[row];
+            for inner in row + 1..size {
+                total -= lower[inner * size + row] * solution[inner * columns + column];
+            }
+            solution[row * columns + column] = total / lower[row * size + row];
+        }
+    }
+    solution
+}
+
+/// One observation count as `f64` (small in-memory dimensions).
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "observation and state dimensions are in-memory counts far below 2^53"
+)]
+const fn count_as_f64(value: usize) -> f64 {
+    value as f64
+}
+
+/// Run the multivariate Kalman filter over `observations` (`n x k`,
+/// row-major) with the per-observation state intercepts `state_intercepts`
+/// (`n x k`, added to the first `k` state entries when predicting `x_t`
+/// from `x_{t-1}`; the initial mean already carries the intercept of the
+/// first predicted observation, as statsmodels' stationary
+/// initialisation does).
+///
+/// Returns the Gaussian log-likelihood (including the `k log(2 pi)`
+/// constant) and the filtered state/covariance after the last
+/// observation. Every emitted value is finite-checked; a singular
+/// observation covariance is `SINGULAR_RESIDUAL_COVARIANCE` instead of a
+/// NaN likelihood.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive Kalman recursion: prediction, innovation, likelihood and update share the same per-step workspace"
+)]
+pub(crate) fn kalman_filter_multivariate(
+    model: &MultivariateStateSpaceModel,
+    observations: &[f64],
+    state_intercepts: &[f64],
+) -> Result<MultivariateKalmanOutcome, SeriesError> {
+    model.validate()?;
+    let k = model.obs_dim;
+    let m = model.state_dim;
+    if observations.is_empty() {
+        return Err(SeriesError::EmptyInput);
+    }
+    if !observations.len().is_multiple_of(k) || state_intercepts.len() != observations.len() {
+        return Err(SeriesError::InvalidVarShape {
+            entries: observations.len(),
+            n_series: u32::try_from(k).unwrap_or(u32::MAX),
+        });
+    }
+    if observations.iter().any(|value| !value.is_finite()) {
+        return Err(SeriesError::NonFiniteValue {
+            index: observations
+                .iter()
+                .position(|value| !value.is_finite())
+                .unwrap_or(0),
+        });
+    }
+    if state_intercepts.iter().any(|value| !value.is_finite()) {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    let n = observations.len() / k;
+    check_multivariate_filter_budget(n, m, k)?;
+
+    // R Q R' is constant across steps.
+    let r = model.state_disturbance.len().checked_div(m).unwrap_or(0);
+    let mut rq = vec![0.0_f64; m * r];
+    matrix_product(
+        m,
+        r,
+        r,
+        &model.state_disturbance,
+        &model.state_variance,
+        &mut rq,
+    );
+    let mut selection_transpose = vec![0.0_f64; r * m];
+    for row in 0..m {
+        for column in 0..r {
+            selection_transpose[column * m + row] = model.state_disturbance[row * r + column];
+        }
+    }
+    let mut state_variance = vec![0.0_f64; m * m];
+    matrix_product(m, r, m, &rq, &selection_transpose, &mut state_variance);
+
+    let mut state = model.initial_state.clone();
+    let mut covariance = model.initial_covariance.clone();
+    let mut log_likelihood = 0.0_f64;
+
+    let mut predicted_state = vec![0.0_f64; m];
+    let mut next_covariance = vec![0.0_f64; m * m];
+    let mut scratch = vec![0.0_f64; m * m];
+    let mut z_covariance = vec![0.0_f64; k * m];
+    let mut cov_z = vec![0.0_f64; m * k];
+    let mut design_transpose = vec![0.0_f64; m * k];
+    for row in 0..k {
+        for column in 0..m {
+            design_transpose[column * k + row] = model.design[row * m + column];
+        }
+    }
+    let mut observation_covariance = vec![0.0_f64; k * k];
+    let mut gain = vec![0.0_f64; m * k];
+    let mut residual = vec![0.0_f64; k];
+    let mut innovation = vec![0.0_f64; k];
+
+    for step in 0..n {
+        if step > 0 {
+            for row in 0..m {
+                let mut total = 0.0_f64;
+                for column in 0..m {
+                    total += model.transition[row * m + column] * state[column];
+                }
+                predicted_state[row] = total;
+            }
+            for row in 0..k {
+                predicted_state[row] += state_intercepts[step * k + row];
+            }
+            std::mem::swap(&mut state, &mut predicted_state);
+            // P = T P T' + R Q R'.
+            sandwich(
+                m,
+                &model.transition,
+                &covariance,
+                &mut next_covariance,
+                &mut scratch,
+            );
+            for (slot, &addition) in next_covariance.iter_mut().zip(&state_variance) {
+                *slot += addition;
+            }
+            std::mem::swap(&mut covariance, &mut next_covariance);
+        }
+        // Innovation v = y - Z a and its covariance F = Z P Z' + H.
+        for row in 0..k {
+            let mut total = 0.0_f64;
+            for column in 0..m {
+                total += model.design[row * m + column] * state[column];
+            }
+            residual[row] = observations[step * k + row] - total;
+            if !residual[row].is_finite() {
+                return Err(SeriesError::NonFiniteResult);
+            }
+        }
+        matrix_product(k, m, m, &model.design, &covariance, &mut z_covariance);
+        for row in 0..k {
+            for column in 0..m {
+                cov_z[column * k + row] = z_covariance[row * m + column];
+            }
+        }
+        matrix_product(
+            k,
+            m,
+            k,
+            &z_covariance,
+            &design_transpose,
+            &mut observation_covariance,
+        );
+        for (slot, &addition) in observation_covariance
+            .iter_mut()
+            .zip(&model.observation_variance)
+        {
+            *slot += addition;
+        }
+        let lower = cholesky_lower(&observation_covariance, k)?;
+        let mut log_determinant = 0.0_f64;
+        for index in 0..k {
+            log_determinant += 2.0 * lower[index * k + index].ln();
+        }
+        // v' F^-1 v = v . (F^-1 v).
+        let solved = cholesky_solve(&lower, &residual, k, 1);
+        let mut quadratic = 0.0_f64;
+        for row in 0..k {
+            innovation[row] = solved[row];
+            quadratic += residual[row] * solved[row];
+        }
+        log_likelihood += -0.5
+            * (count_as_f64(k) * (2.0 * std::f64::consts::PI).ln() + log_determinant + quadratic);
+        // Gain K = P Z' F^-1 = cov_z F^-1: solve F K' = Z P.
+        let solved_gain = cholesky_solve(&lower, &z_covariance, k, m);
+        for row in 0..m {
+            for column in 0..k {
+                gain[row * k + column] = solved_gain[column * m + row];
+            }
+        }
+        for row in 0..m {
+            let mut total = state[row];
+            for column in 0..k {
+                total += gain[row * k + column] * residual[column];
+            }
+            state[row] = total;
+        }
+        // P = P - K Z P = P - gain z_covariance.
+        for row in 0..m {
+            for column in 0..m {
+                let mut total = 0.0_f64;
+                for inner in 0..k {
+                    total += gain[row * k + inner] * z_covariance[inner * m + column];
+                }
+                next_covariance[row * m + column] = covariance[row * m + column] - total;
+            }
+        }
+        // Keep the covariance exactly symmetric against round-off drift.
+        for row in 0..m {
+            for column in 0..=row {
+                let average = f64::midpoint(
+                    next_covariance[row * m + column],
+                    next_covariance[column * m + row],
+                );
+                if !average.is_finite() {
+                    return Err(SeriesError::NonFiniteResult);
+                }
+                next_covariance[row * m + column] = average;
+                next_covariance[column * m + row] = average;
+            }
+        }
+        std::mem::swap(&mut covariance, &mut next_covariance);
+    }
+    if !log_likelihood.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    Ok(MultivariateKalmanOutcome {
+        log_likelihood,
+        filtered_state: state,
+        filtered_covariance: covariance,
+    })
+}
+
+/// Point forecasts and forecast-error variances of one multivariate
+/// model from the filtered state: `mean_h = Z T^h a + c_{n+h}` and
+/// `var_h = diag(Z P_h Z' + H)` with `P_h = T P_{h-1} T' + R Q R'`
+/// starting from the filtered `(a, P)`.
+///
+/// `future_intercepts` is the `horizon x k` state intercept of each future
+/// observation (trend and exogenous path). Returns `(means, variances)`,
+/// both `horizon x k` row-major, every entry finite-checked.
+pub(crate) fn forecast_multivariate(
+    model: &MultivariateStateSpaceModel,
+    filtered_state: &[f64],
+    filtered_covariance: &[f64],
+    future_intercepts: &[f64],
+    horizon: usize,
+) -> Result<(Vec<f64>, Vec<f64>), SeriesError> {
+    let k = model.obs_dim;
+    let m = model.state_dim;
+    if filtered_state.len() != m
+        || filtered_covariance.len() != m * m
+        || future_intercepts.len() != horizon * k
+    {
+        return Err(SeriesError::ArithmeticOverflow);
+    }
+    check_multivariate_filter_budget(horizon.max(1), m, k)?;
+    let r = model.state_disturbance.len().checked_div(m).unwrap_or(0);
+    let mut rq = vec![0.0_f64; m * r];
+    matrix_product(
+        m,
+        r,
+        r,
+        &model.state_disturbance,
+        &model.state_variance,
+        &mut rq,
+    );
+    let mut selection_transpose = vec![0.0_f64; r * m];
+    for row in 0..m {
+        for column in 0..r {
+            selection_transpose[column * m + row] = model.state_disturbance[row * r + column];
+        }
+    }
+    let mut state_variance = vec![0.0_f64; m * m];
+    matrix_product(m, r, m, &rq, &selection_transpose, &mut state_variance);
+    let mut state = filtered_state.to_vec();
+    let mut covariance = filtered_covariance.to_vec();
+    let mut next_state = vec![0.0_f64; m];
+    let mut next_covariance = vec![0.0_f64; m * m];
+    let mut scratch = vec![0.0_f64; m * m];
+    let mut z_covariance = vec![0.0_f64; k * m];
+    let mut cov_z = vec![0.0_f64; m * k];
+    let mut means = Vec::with_capacity(horizon * k);
+    let mut variances = Vec::with_capacity(horizon * k);
+    for step in 0..horizon {
+        for row in 0..m {
+            let mut total = 0.0_f64;
+            for column in 0..m {
+                total += model.transition[row * m + column] * state[column];
+            }
+            next_state[row] = total;
+        }
+        for row in 0..k {
+            next_state[row] += future_intercepts[step * k + row];
+        }
+        std::mem::swap(&mut state, &mut next_state);
+        sandwich(
+            m,
+            &model.transition,
+            &covariance,
+            &mut next_covariance,
+            &mut scratch,
+        );
+        for (slot, &addition) in next_covariance.iter_mut().zip(&state_variance) {
+            *slot += addition;
+        }
+        std::mem::swap(&mut covariance, &mut next_covariance);
+        matrix_product(k, m, m, &model.design, &covariance, &mut z_covariance);
+        for row in 0..k {
+            for column in 0..m {
+                cov_z[column * k + row] = z_covariance[row * m + column];
+            }
+        }
+        for row in 0..k {
+            let mut total = 0.0_f64;
+            for column in 0..m {
+                total += model.design[row * m + column] * state[column];
+            }
+            let mut variance = model.observation_variance[row * k + row];
+            for column in 0..m {
+                variance += model.design[row * m + column] * cov_z[column * k + row];
+            }
+            if !(total.is_finite() && variance.is_finite() && variance >= 0.0) {
+                return Err(SeriesError::NonFiniteResult);
+            }
+            means.push(total);
+            variances.push(variance);
+        }
+    }
+    Ok((means, variances))
+}
+
+/// Solve the discrete Lyapunov equation `P = T P T' + Q` for symmetric
+/// `P` by the doubling algorithm: starting `(A, P) = (T, Q)`, repeat
+/// `P <- P + A P A'`, `A <- A A` until `A` is numerically zero. Each
+/// iteration doubles the number of terms of
+/// `sum_{i>=0} T^i Q T'^i` it has accumulated, so a stable `T` converges
+/// in `O(log(1/(1-rho)))` iterations; an unstable `T` diverges and is
+/// reported as [`SeriesError::NonFiniteResult`] (the caller enforces
+/// stationarity, so this is the exact guard).
+pub(crate) fn solve_discrete_lyapunov(
+    transition: &[f64],
+    constant: &[f64],
+    dim: usize,
+) -> Result<Vec<f64>, SeriesError> {
+    let entries = dim
+        .checked_mul(dim)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    if transition.len() != entries || constant.len() != entries {
+        return Err(SeriesError::ArithmeticOverflow);
+    }
+    if transition
+        .iter()
+        .chain(constant)
+        .any(|value| !value.is_finite())
+    {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    let mut power = transition.to_vec();
+    let mut solution = constant.to_vec();
+    let mut product = vec![0.0_f64; entries];
+    let mut addition = vec![0.0_f64; entries];
+    for _ in 0..128 {
+        let scale = power
+            .iter()
+            .fold(0.0_f64, |current, &value| current.max(value.abs()));
+        if !scale.is_finite() {
+            return Err(SeriesError::NonFiniteResult);
+        }
+        if scale < STEADY_STATE_TOLERANCE {
+            return Ok(solution);
+        }
+        matrix_product(dim, dim, dim, &power, &solution, &mut product);
+        for row in 0..dim {
+            for column in 0..dim {
+                let mut total = 0.0_f64;
+                for inner in 0..dim {
+                    total += product[row * dim + inner] * power[column * dim + inner];
+                }
+                addition[row * dim + column] = total;
+            }
+        }
+        for (slot, &term) in solution.iter_mut().zip(&addition) {
+            *slot += term;
+            if !slot.is_finite() {
+                return Err(SeriesError::NonFiniteResult);
+            }
+        }
+        multiply(dim, &power, &power, &mut product);
+        power.clone_from_slice(&product);
+    }
+    Err(SeriesError::NonFiniteResult)
+}
+
+/// Solve the dense linear system `A X = B` by Gaussian elimination with
+/// partial pivoting. `A` is `size x size` and `B` is `size x columns`,
+/// both row-major; returns `X` (`size x columns`). A zero pivot column is
+/// [`SeriesError::SingularDesign`]; any non-finite intermediate value is
+/// [`SeriesError::NonFiniteResult`].
+pub(crate) fn solve_linear_system(
+    matrix: &[f64],
+    rhs: &[f64],
+    size: usize,
+    columns: usize,
+) -> Result<Vec<f64>, SeriesError> {
+    let entries = size
+        .checked_mul(size)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    if matrix.len() != entries || rhs.len() != size.checked_mul(columns).unwrap_or(0) {
+        return Err(SeriesError::ArithmeticOverflow);
+    }
+    let mut work_matrix = matrix.to_vec();
+    let mut work_rhs = rhs.to_vec();
+    for pivot in 0..size {
+        let mut best = pivot;
+        for row in pivot + 1..size {
+            if work_matrix[row * size + pivot].abs() > work_matrix[best * size + pivot].abs() {
+                best = row;
+            }
+        }
+        if work_matrix[best * size + pivot] == 0.0 {
+            return Err(SeriesError::SingularDesign);
+        }
+        if best != pivot {
+            for column in 0..size {
+                work_matrix.swap(pivot * size + column, best * size + column);
+            }
+            for column in 0..columns {
+                work_rhs.swap(pivot * columns + column, best * columns + column);
+            }
+        }
+        let pivot_value = work_matrix[pivot * size + pivot];
+        for row in pivot + 1..size {
+            let factor = work_matrix[row * size + pivot] / pivot_value;
+            if factor == 0.0 {
+                continue;
+            }
+            for column in pivot..size {
+                work_matrix[row * size + column] -= factor * work_matrix[pivot * size + column];
+            }
+            for column in 0..columns {
+                work_rhs[row * columns + column] -= factor * work_rhs[pivot * columns + column];
+            }
+        }
+    }
+    let mut solution = vec![0.0_f64; size * columns];
+    for row in (0..size).rev() {
+        for column in 0..columns {
+            let mut total = work_rhs[row * columns + column];
+            for inner in row + 1..size {
+                total -= work_matrix[row * size + inner] * solution[inner * columns + column];
+            }
+            let value = total / work_matrix[row * size + row];
+            if !value.is_finite() {
+                return Err(SeriesError::NonFiniteResult);
+            }
+            solution[row * columns + column] = value;
+        }
+    }
+    Ok(solution)
+}
+
+#[cfg(test)]
+mod multivariate_tests {
+    use super::*;
+
+    /// The multivariate filter must reduce exactly to the scalar core
+    /// for one observed series with no diffuse states.
+    #[test]
+    fn one_dimensional_case_matches_the_scalar_filter() {
+        let observations = [0.5, -0.2, 0.9, 0.1, -0.4, 0.3];
+        let transition = vec![0.6, 0.2, 1.0, 0.0];
+        let state_intercept = vec![0.0, 0.0];
+        let observation = vec![1.0, 0.0];
+        let selection = vec![1.0, 0.0];
+        let state_variance = vec![0.3];
+        let initial_covariance = vec![0.5, 0.0, 0.0, 0.2];
+        let scalar = StateSpaceModel {
+            state_dim: 2,
+            transition: transition.clone(),
+            state_intercept: state_intercept.clone(),
+            observation: observation.clone(),
+            observation_intercept: 0.0,
+            state_disturbance: selection.clone(),
+            state_variance: state_variance.clone(),
+            observation_variance: 1e-12,
+            initial_state: vec![0.0, 0.0],
+            initial_covariance: initial_covariance.clone(),
+            diffuse_states: 0,
+        };
+        let multivariate = MultivariateStateSpaceModel {
+            state_dim: 2,
+            obs_dim: 1,
+            transition,
+            design: observation,
+            state_disturbance: selection,
+            state_variance,
+            observation_variance: vec![1e-12],
+            initial_state: vec![0.0, 0.0],
+            initial_covariance,
+        };
+        let intercepts = [0.0_f64; 6];
+        let scalar_outcome = kalman_filter(&scalar, &observations).unwrap();
+        let multivariate_outcome =
+            kalman_filter_multivariate(&multivariate, &observations, &intercepts).unwrap();
+        // The scalar core applies its constant intercept from the start
+        // (its `state_intercept` is part of the transition), while the
+        // multivariate call receives the same constant per observation;
+        // both initialise from the stationary mean, so the likelihoods
+        // agree.
+        assert!(
+            (scalar_outcome.log_likelihood - multivariate_outcome.log_likelihood).abs() < 1e-10,
+            "{} vs {}",
+            scalar_outcome.log_likelihood,
+            multivariate_outcome.log_likelihood
+        );
+    }
+
+    #[test]
+    fn scalar_filter_one_state_hand_example() {
+        // y_t = x_t, x_t = 0.5 x_{t-1} + eta_t, Q = 0.25, P0 = 1, H = 0.
+        let model = StateSpaceModel {
+            state_dim: 1,
+            transition: vec![0.5],
+            state_intercept: vec![0.0],
+            observation: vec![1.0],
+            observation_intercept: 0.0,
+            state_disturbance: vec![1.0],
+            state_variance: vec![0.25],
+            observation_variance: 1e-12,
+            initial_state: vec![0.0],
+            initial_covariance: vec![1.0],
+            diffuse_states: 0,
+        };
+        let outcome = kalman_filter(&model, &[1.0, 0.5]).unwrap();
+        // Step 0: v = 1, F = 1, contribution -0.5 (log(2 pi) + 0 + 1).
+        // K = 1, P = 0; step 1: P = 0.25, a = 0.5, v = 0,
+        // contribution -0.5 (log(2 pi) + log 0.25 + 0).
+        let expected = -0.5 * ((2.0 * std::f64::consts::PI).ln() + 1.0)
+            - 0.5 * ((2.0 * std::f64::consts::PI).ln() + 0.25_f64.ln());
+        assert!(
+            (outcome.log_likelihood - expected).abs() < 1e-9,
+            "{} vs {expected}",
+            outcome.log_likelihood
+        );
+    }
+}

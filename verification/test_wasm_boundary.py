@@ -165,8 +165,11 @@ def test_exports_are_the_small_typed_flat_surface():
         "pub fn johansen_cointegration_series(",
         "pub fn vecm_fit_series(",
         "pub fn vecm_forecast_series(",
+        "pub fn varmax_fit_series(",
+        "pub fn varmax_forecast_series(",
         "coint_rank: u32",
         "deterministic: &str",
+        "trend: &str",
         "pub fn arch_lm_test_series(",
         "pub fn garch_volatility_series(",
         "pub fn gjr_garch_volatility_series(",
@@ -269,6 +272,8 @@ def test_exports_are_the_small_typed_flat_surface():
         "johansen_cointegration_series",
         "vecm_fit_series",
         "vecm_forecast_series",
+        "varmax_fit_series",
+        "varmax_forecast_series",
         "arch_lm_test_series",
         "garch_volatility_series",
         "gjr_garch_volatility_series",
@@ -280,7 +285,7 @@ def test_exports_are_the_small_typed_flat_surface():
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 88
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 90
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -428,7 +433,7 @@ def test_boundary_sweep_covers_every_export_deterministically():
     # The seeded boundary sweep (src/boundary_sweep_tests.rs) proves
     # the never-panic/finite-or-error contract at runtime; this
     # static guard keeps it wired into both test pipelines and
-    # covering all 82 exports so it cannot silently shrink away.
+    # covering every export so it cannot silently shrink away.
     assert SWEEP_RS.is_file(), "src/boundary_sweep_tests.rs is missing"
     sweep = SWEEP_RS.read_text()
     assert "mod boundary_sweep_tests;" in LIB_RS
@@ -518,6 +523,8 @@ def test_boundary_sweep_covers_every_export_deterministically():
         "var_irf_fevd_series",
         "vecm_fit_series",
         "vecm_forecast_series",
+        "varmax_fit_series",
+        "varmax_forecast_series",
         "zivot_andrews_test_series",
     ]:
         assert name in sweep, name
@@ -556,7 +563,7 @@ def test_every_series_error_variant_has_one_stable_documented_code():
     # The documented code table covers every variant exactly once, the
     # Rust match is exhaustive over the same set, and each code is the
     # variant's SCREAMING_SNAKE spelling (unique, never reused).
-    assert len(variants) == 135, variants
+    assert len(variants) == 138, variants
     assert set(codes) == set(variants), (
         set(variants) - set(codes),
         set(codes) - set(variants),

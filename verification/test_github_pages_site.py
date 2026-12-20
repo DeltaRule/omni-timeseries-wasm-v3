@@ -120,6 +120,8 @@ EXPECTED_EXPORTS = {
     "johansen_cointegration_series",
     "vecm_fit_series",
     "vecm_forecast_series",
+    "varmax_fit_series",
+    "varmax_forecast_series",
     "zivot_andrews_test_series",
 }
 

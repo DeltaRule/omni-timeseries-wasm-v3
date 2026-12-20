@@ -2165,6 +2165,243 @@ def vecm_cases() -> list[dict]:
     return cases
 
 
+VARMAX_SEED = 20261220
+
+#: Trend terms of each supported VARMAX trend string (powers of ``t + 1``).
+VARMAX_TREND_TERMS = {"": [], "n": [], "c": [0], "t": [1], "ct": [0, 1], "tc": [0, 1]}
+
+
+def varmax_model_data(n: int = 120) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic 2-series VARMA(1,1) sample plus a 2-column exog path.
+
+    Seeded ``Generator(PCG64, seed=VARMAX_SEED)``: a stationary
+    VARMA(1,1) with
+    ``A1 = [[0.5, -0.2], [0.1, 0.4]]``,
+    ``M1 = [[0.6, 0.2], [-0.3, 0.4]]``, intercept ``[0.5, -0.3]`` and
+    correlated innovations ``Sigma = L L'`` with
+    ``L = [[0.7, 0], [0.25, 0.55]]``. The exogenous path is a linear ramp
+    plus a cosine, so it is neither collinear with the trend nor with the
+    lags.
+    """
+    rng = np.random.default_rng(VARMAX_SEED)
+    a1 = np.array([[0.5, -0.2], [0.1, 0.4]])
+    m1 = np.array([[0.6, 0.2], [-0.3, 0.4]])
+    intercept = np.array([0.5, -0.3])
+    chol = np.array([[0.7, 0.0], [0.25, 0.55]])
+    sigma = chol @ chol.T
+    eps = rng.multivariate_normal(np.zeros(2), sigma, size=n)
+    y = np.zeros((n, 2))
+    for t in range(n):
+        prev = y[t - 1] if t > 0 else np.zeros(2)
+        prev_eps = eps[t - 1] if t > 0 else np.zeros(2)
+        y[t] = intercept + a1 @ prev + m1 @ prev_eps + eps[t]
+    exog = np.column_stack([np.sin(np.arange(n) / 7.0), np.cos(np.arange(n) / 9.0)])
+    return y, exog
+
+
+def _varmax_fit(y: np.ndarray, exog: np.ndarray | None, p: int, q: int, trend: str):
+    """statsmodels ``VARMAX(...).fit()`` with warnings suppressed."""
+    from statsmodels.tsa.statespace.varmax import VARMAX
+
+    with warnings.catch_warnings():
+        # VARMA identification is a documented statsmodels caveat.
+        warnings.filterwarnings(
+            "ignore",
+            message="Estimation of VARMA",
+            category=EstimationWarning,
+        )
+        model = VARMAX(y, exog=exog, order=(p, q), trend=trend)
+        return model.fit(disp=False, maxiter=3000)
+
+
+def _canonical_varmax_params(
+    params: np.ndarray, k: int, p: int, q: int, n_trend: int, n_exog: int
+) -> np.ndarray:
+    """statsmodels parameters with each Cholesky row sign-flipped so its
+    diagonal entry is positive (``L L'`` is unchanged, so the covariance
+    and every reported likelihood stay identical)."""
+    params = np.asarray(params, dtype=float).copy()
+    offset = k * n_trend + p * k * k + q * k * k + n_exog * k
+    for row in range(k):
+        base = offset + row * (row + 1) // 2
+        if params[base + row] < 0:
+            params[base : base + row + 1] *= -1
+    return params
+
+
+def reference_varmax_fit(
+    y: np.ndarray, exog: np.ndarray | None, p: int, q: int, trend: str
+) -> dict:
+    """``varmax_fit_series`` reference: statsmodels ``VARMAX.fit()``.
+
+    Returns the documented flat parameter vector (statsmodels order
+    ``[trend, ar, ma, exog, chol]`` with a positive Cholesky diagonal),
+    its standard errors, the log-likelihood and AIC/BIC/HQIC.
+    """
+    result = _varmax_fit(y, exog, p, q, trend)
+    k = y.shape[1]
+    n_trend = len(VARMAX_TREND_TERMS[trend])
+    n_exog = 0 if exog is None else exog.shape[1]
+    params = _canonical_varmax_params(result.params, k, p, q, n_trend, n_exog)
+    return {
+        "params": [float(v) for v in params],
+        "bse": [float(v) for v in result.bse],
+        "log_likelihood": float(result.llf),
+        "aic": float(result.aic),
+        "bic": float(result.bic),
+        "hqic": float(result.hqic),
+    }
+
+
+def reference_varmax_forecast(
+    y: np.ndarray,
+    exog: np.ndarray | None,
+    p: int,
+    q: int,
+    trend: str,
+    steps: int,
+    exog_future: np.ndarray | None,
+    alpha: float,
+) -> dict:
+    """``varmax_forecast_series`` reference: statsmodels
+    ``VARMAX.fit().get_forecast(steps, exog=...).conf_int(alpha)``.
+
+    ``conf_int`` returns one row per step with the lower bounds of all
+    series first, then the upper bounds; they are split into the
+    documented flat step-major ``lower``/``upper`` blocks.
+    """
+    result = _varmax_fit(y, exog, p, q, trend)
+    forecast = result.get_forecast(steps, exog=exog_future)
+    k = y.shape[1]
+    interval = np.asarray(forecast.conf_int(alpha), dtype=float)
+    return {
+        "forecasts": [float(v) for v in np.asarray(forecast.predicted_mean).ravel()],
+        "lower": [float(v) for v in interval[:, :k].ravel()],
+        "upper": [float(v) for v in interval[:, k:].ravel()],
+    }
+
+
+def varmax_cases() -> list[dict]:
+    """VARMAX(p, q) golden cases: VARMAX(1,0), VARMAX(2,0) with a trend and
+    exog, VARMAX(1,1) fits and two forecast cases (intervals included),
+    plus order/trend error cases.
+
+    The data are embedded in each case (the fixture's own single-column
+    axis is unrelated), exactly like the VAR/VECM cases. ``q = 0`` cases
+    are tight parity targets; ``q > 0`` VARMA likelihoods can have several
+    local optima (statsmodels itself warns about VARMA identification), so
+    those cases carry documented per-case relative tolerances.
+    """
+    y, exog = varmax_model_data()
+    flat = [float(v) for v in y.ravel()]
+    flat_exog = [float(v) for v in exog.ravel()]
+    steps = 5
+    alpha = 0.05
+    future_exog = exog[-steps:]
+    cases: list[dict] = []
+    fit_specs = [
+        # (suffix, p, q, trend, exog?, parameter tolerance, criterion tolerance)
+        ("var1", 1, 0, "c", False, 1e-2, 1e-4),
+        ("var2_trend_exog", 2, 0, "ct", True, 0.2, 1e-4),
+        ("varma11", 1, 1, "c", False, 1e-3, 1e-4),
+    ]
+    for (
+        suffix,
+        p,
+        q,
+        trend,
+        with_exog,
+        parameter_tolerance,
+        criterion_tolerance,
+    ) in fit_specs:
+        exog_arg = exog if with_exog else None
+        case = {
+            "id": f"varmax_fit_{suffix}",
+            "operation": "varmax_fit",
+            "endog_values": flat,
+            "n_series": 2,
+            "ar_order": p,
+            "ma_order": q,
+            "trend": trend,
+            "parameter_relative_tolerance": parameter_tolerance,
+            "bse_relative_tolerance": 0.5,
+            "criterion_relative_tolerance": criterion_tolerance,
+            "expected": reference_varmax_fit(y, exog_arg, p, q, trend),
+        }
+        if with_exog:
+            case["exog_values"] = flat_exog
+            case["n_exog"] = 2
+        cases.append(case)
+    forecast_specs = [
+        # (suffix, p, q, trend, exog?, forecast tolerance, interval tolerance)
+        ("var1", 1, 0, "c", False, 1e-3, 1e-3),
+        ("varma11_exog", 1, 1, "c", True, 1e-3, 1e-3),
+    ]
+    for (
+        suffix,
+        p,
+        q,
+        trend,
+        with_exog,
+        forecast_tolerance,
+        interval_tolerance,
+    ) in forecast_specs:
+        exog_arg = exog if with_exog else None
+        case = {
+            "id": f"varmax_forecast_{suffix}",
+            "operation": "varmax_forecast",
+            "endog_values": flat,
+            "n_series": 2,
+            "ar_order": p,
+            "ma_order": q,
+            "trend": trend,
+            "steps": steps,
+            "alpha": alpha,
+            "forecast_relative_tolerance": forecast_tolerance,
+            "interval_relative_tolerance": interval_tolerance,
+            "expected": reference_varmax_forecast(
+                y,
+                exog_arg,
+                p,
+                q,
+                trend,
+                steps,
+                future_exog if with_exog else None,
+                alpha,
+            ),
+        }
+        if with_exog:
+            case["exog_values"] = flat_exog
+            case["n_exog"] = 2
+            case["exog_future"] = [float(v) for v in future_exog.ravel()]
+        cases.append(case)
+    cases.append(
+        {
+            "id": "varmax_fit_order_zero_error",
+            "operation": "varmax_fit",
+            "endog_values": flat,
+            "n_series": 2,
+            "ar_order": 0,
+            "ma_order": 1,
+            "trend": "c",
+            "expect_error": "invalid VARMAX order",
+        }
+    )
+    cases.append(
+        {
+            "id": "varmax_fit_unknown_trend_error",
+            "operation": "varmax_fit",
+            "endog_values": flat,
+            "n_series": 2,
+            "ar_order": 1,
+            "ma_order": 0,
+            "trend": "quadratic",
+            "expect_error": "unknown trend",
+        }
+    )
+    return cases
+
+
 def reference_lag_features(values: np.ndarray, max_lag: int) -> list[float]:
     """Past-only lag matrix, flattened row-major.
 
@@ -7296,7 +7533,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
         + multi_feature_cases(values)
         + var_cases()
         + johansen_cases()
-        + vecm_cases(),
+        + vecm_cases()
+        + varmax_cases(),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]
