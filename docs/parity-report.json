@@ -750,8 +750,8 @@
       "error_cases": 2,
       "export": "varmax_fit_series",
       "float_comparisons": 172,
-      "max_abs_error": 0.08740260315281473,
-      "max_rel_error": 0.3357309749175844,
+      "max_abs_error": 0.08095750837093751,
+      "max_rel_error": 0.34747393025689016,
       "operation": "varmax_fit",
       "success_cases": 5
     },

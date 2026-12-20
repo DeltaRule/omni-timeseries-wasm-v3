@@ -119,6 +119,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.20 VARMAX increment) | 17687 / 18359 | 96.34% | 672 |
 | Recorded baseline (§10.20 VARMAX review re-record) | 17830 / 18500 | 96.38% | 670 |
 | Recorded baseline (§10.20 VARMAX rank-deficient-start re-record) | 17880 / 18546 | 96.41% | 666 |
+| Recorded baseline (§10.20 VARMAX certified-retraction re-record) | 17905 / 18573 | 96.40% | 668 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -157,10 +158,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.20 VARMAX increment) | 20398 / 22126 | 92.19% | 1728 |
 | Recorded baseline (§10.20 VARMAX review re-record) | 20540 / 22292 | 92.14% | 1752 |
 | Recorded baseline (§10.20 VARMAX rank-deficient-start re-record) | 20610 / 22359 | 92.18% | 1749 |
+| Recorded baseline (§10.20 VARMAX certified-retraction re-record) | 20630 / 22380 | 92.18% | 1750 |
 
 Whole production files at the current (§10.20 VARMAX
-rank-deficient-start re-record) baseline: 19544 / 20259 lines
-(96.47%; whole-file regions 23655 / 25453, 92.94%). The earlier totals in the run tables above
+certified-retraction re-record) baseline: 19584 / 20301 lines
+(96.47%; whole-file regions 23708 / 25507, 92.95%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -1164,7 +1166,7 @@ Region edges of `finite_checked(...)?`, slice `get(...).ok_or(...)`, domain guar
   src/forecast.rs:3672:14-3672:15, src/forecast.rs:3680:85-3680:86
   src/forecast.rs:3706:15-3706:16, src/forecast.rs:3708:88-3708:89
 
-### §10.20 VARMAX re-record (current baseline)
+### §10.20 VARMAX re-record
 
 The §10.20 VARMAX increment adds `src/varmax.rs`
 (1219 non-test lines, 1167 covered,
@@ -1262,9 +1264,9 @@ none of which changes a finite result:
 - defensive `return Err(NonFiniteResult)` guards for malformed
   internal inputs and non-finite intermediates (the boundary validates
   first, and every returned value is finite-checked);
-- the radius estimate's zero-norm/zero-radius early returns and the
-  retraction's unverified `NON_STATIONARY_SYSTEM` error (the
-  verification halving always succeeds in the covered cases);
+- the upper-bound radius's zero-norm/zero-radius early returns and the
+  retraction's unrefined `NON_STATIONARY_SYSTEM` error (the
+  boundary-targeted refinement always certifies in the covered cases);
 - BFGS fallbacks (an empty start, a non-finite start, and the
   reset-to-steepest-descent arm when the quasi-Newton direction is not
   a descent direction);
@@ -1343,19 +1345,35 @@ Regions (`src/varmax.rs`):
 - `src/varmax.rs:1771:20-1771:39` `src/varmax.rs:1783:75-1783:76` `src/varmax.rs:1795:17-1795:57`
 - `src/varmax.rs:1806:6-1806:7` `src/varmax.rs:1822:21-1822:61` `src/varmax.rs:1828:21-1828:61`
 
-### §10.20 VARMAX rank-deficient-start re-record (current baseline)
+### §10.20 VARMAX certified-retraction re-record (current baseline)
 
-The baseline was regenerated after the VARMAX two-step start gained its
-ridge fallback for rank-deficient OLS designs (and its regression tests).
-Line numbers shifted in `src/varmax.rs`; the categories are the same as the
+The baseline was regenerated after the VARMAX stationarity retraction was
+made rigorous: the companion spectral radius is certified by a Gelfand
+upper bound (repeated squaring of the companion matrix) in the documented
+equation-major block layout, and the fit-side boundary check uses the same
+certified bound instead of an uncertified power-iteration estimate. Line
+numbers shifted in `src/varmax.rs`; the categories are the same as the
 earlier VARMAX triage above: checked-arithmetic `?` edges, defensive
-`NonFiniteResult` guards, untaken trend arms, radius/retraction fallbacks,
-BFGS fallbacks, observed-information repairs, interval guards, output caps
-and pipeline `?` edges. The new fallback's ordinary path is covered by
-`varmax_fits_a_rank_deficient_two_step_start`; the remaining spans are the
-defensive edges that cannot fail on validated input.
+`NonFiniteResult` guards, untaken trend arms, retraction fallbacks, BFGS
+fallbacks, observed-information repairs, interval guards, output caps and
+pipeline `?` edges. The retraction's ordinary path is covered by
+`stationarity_retraction_keeps_the_companion_inside`; the remaining spans
+are defensive edges that cannot fail on validated input.
 
 Lines (`src/varmax.rs`):
+
+- `src/varmax.rs:234-237` `src/varmax.rs:260` `src/varmax.rs:263-264`
+- `src/varmax.rs:494` `src/varmax.rs:497` `src/varmax.rs:517`
+- `src/varmax.rs:539` `src/varmax.rs:560` `src/varmax.rs:599`
+- `src/varmax.rs:620` `src/varmax.rs:623` `src/varmax.rs:643`
+- `src/varmax.rs:657` `src/varmax.rs:686` `src/varmax.rs:689`
+- `src/varmax.rs:837` `src/varmax.rs:951` `src/varmax.rs:992-994`
+- `src/varmax.rs:996-999` `src/varmax.rs:1098` `src/varmax.rs:1123`
+- `src/varmax.rs:1158` `src/varmax.rs:1165-1166` `src/varmax.rs:1169`
+- `src/varmax.rs:1329` `src/varmax.rs:1671` `src/varmax.rs:1761`
+- `src/varmax.rs:1837` `src/varmax.rs:1845` `src/varmax.rs:1870-1873`
+- `src/varmax.rs:1912-1915` `src/varmax.rs:1938` `src/varmax.rs:1965`
+- `src/varmax.rs:1971`
 
 - `src/varmax.rs:222-225` `src/varmax.rs:248` `src/varmax.rs:251-252`
 - `src/varmax.rs:482` `src/varmax.rs:485` `src/varmax.rs:505`
@@ -1370,6 +1388,53 @@ Lines (`src/varmax.rs`):
 - `src/varmax.rs:1908` `src/varmax.rs:1914`
 
 Regions (`src/varmax.rs`):
+
+- `src/varmax.rs:234:20-237:15` `src/varmax.rs:260:9-260:10` `src/varmax.rs:263:9-263:10`
+- `src/varmax.rs:264:9-264:12` `src/varmax.rs:348:44-348:45` `src/varmax.rs:372:44-372:45`
+- `src/varmax.rs:373:44-373:45` `src/varmax.rs:386:48-386:49` `src/varmax.rs:389:48-389:49`
+- `src/varmax.rs:392:48-392:49` `src/varmax.rs:395:48-395:49` `src/varmax.rs:398:48-398:49`
+- `src/varmax.rs:401:48-401:49` `src/varmax.rs:404:48-404:49` `src/varmax.rs:409:56-409:57`
+- `src/varmax.rs:411:48-411:49` `src/varmax.rs:418:48-418:49` `src/varmax.rs:422:48-422:49`
+- `src/varmax.rs:431:48-431:49` `src/varmax.rs:494:9-494:52` `src/varmax.rs:497:9-497:49`
+- `src/varmax.rs:513:77-513:78` `src/varmax.rs:514:48-514:49` `src/varmax.rs:517:9-517:52`
+- `src/varmax.rs:539:9-539:49` `src/varmax.rs:560:17-560:57` `src/varmax.rs:597:48-597:49`
+- `src/varmax.rs:599:9-599:23` `src/varmax.rs:603:48-603:49` `src/varmax.rs:620:9-620:49`
+- `src/varmax.rs:623:9-623:23` `src/varmax.rs:643:13-643:53` `src/varmax.rs:657:9-657:49`
+- `src/varmax.rs:684:48-684:49` `src/varmax.rs:686:9-686:52` `src/varmax.rs:689:9-689:49`
+- `src/varmax.rs:714:62-714:63` `src/varmax.rs:739:76-739:77` `src/varmax.rs:778:54-778:55`
+- `src/varmax.rs:837:17-837:57` `src/varmax.rs:869:70-869:71` `src/varmax.rs:880:73-880:74`
+- `src/varmax.rs:951:9-951:50` `src/varmax.rs:951:17-951:31` `src/varmax.rs:992:13-992:38`
+- `src/varmax.rs:993:26-993:30` `src/varmax.rs:994:17-994:32` `src/varmax.rs:994:17-994:57`
+- `src/varmax.rs:996:13-996:24` `src/varmax.rs:997:26-997:30` `src/varmax.rs:998:17-998:33`
+- `src/varmax.rs:998:17-998:52` `src/varmax.rs:999:17-999:22` `src/varmax.rs:999:17-999:59`
+- `src/varmax.rs:999:26-999:41` `src/varmax.rs:1098:17-1098:50` `src/varmax.rs:1121:48-1121:49`
+- `src/varmax.rs:1123:9-1123:52` `src/varmax.rs:1127:48-1127:49` `src/varmax.rs:1158:17-1158:35`
+- `src/varmax.rs:1165:53-1165:82` `src/varmax.rs:1165:56-1165:60` `src/varmax.rs:1166:31-1166:41`
+- `src/varmax.rs:1169:23-1169:33` `src/varmax.rs:1202:11-1202:12` `src/varmax.rs:1206:48-1206:49`
+- `src/varmax.rs:1230:84-1230:85` `src/varmax.rs:1284:91-1284:92` `src/varmax.rs:1329:9-1329:49`
+- `src/varmax.rs:1343:73-1343:74` `src/varmax.rs:1396:48-1396:49` `src/varmax.rs:1399:48-1399:49`
+- `src/varmax.rs:1402:48-1402:49` `src/varmax.rs:1405:52-1405:53` `src/varmax.rs:1410:52-1410:53`
+- `src/varmax.rs:1425:52-1425:53` `src/varmax.rs:1428:49-1428:50` `src/varmax.rs:1442:48-1442:49`
+- `src/varmax.rs:1445:48-1445:49` `src/varmax.rs:1449:48-1449:49` `src/varmax.rs:1454:56-1454:57`
+- `src/varmax.rs:1457:48-1457:49` `src/varmax.rs:1460:48-1460:49` `src/varmax.rs:1464:48-1464:49`
+- `src/varmax.rs:1473:85-1473:86` `src/varmax.rs:1477:10-1477:11` `src/varmax.rs:1478:48-1478:49`
+- `src/varmax.rs:1479:28-1479:29` `src/varmax.rs:1491:48-1491:49` `src/varmax.rs:1494:48-1494:49`
+- `src/varmax.rs:1518:11-1518:12` `src/varmax.rs:1519:81-1519:82` `src/varmax.rs:1526:48-1526:49`
+- `src/varmax.rs:1528:64-1528:65` `src/varmax.rs:1529:48-1529:49` `src/varmax.rs:1532:84-1532:85`
+- `src/varmax.rs:1534:74-1534:75` `src/varmax.rs:1535:52-1535:53` `src/varmax.rs:1538:52-1538:53`
+- `src/varmax.rs:1553:45-1553:46` `src/varmax.rs:1560:52-1560:53` `src/varmax.rs:1566:48-1566:49`
+- `src/varmax.rs:1567:35-1567:36` `src/varmax.rs:1570:48-1570:49` `src/varmax.rs:1571:93-1571:94`
+- `src/varmax.rs:1587:53-1587:54` `src/varmax.rs:1616:53-1616:54` `src/varmax.rs:1620:48-1620:49`
+- `src/varmax.rs:1624:52-1624:53` `src/varmax.rs:1663:63-1663:64` `src/varmax.rs:1665:60-1665:61`
+- `src/varmax.rs:1667:84-1667:85` `src/varmax.rs:1668:56-1668:57` `src/varmax.rs:1669:64-1669:65`
+- `src/varmax.rs:1671:9-1671:49` `src/varmax.rs:1674:93-1674:94` `src/varmax.rs:1761:9-1761:31`
+- `src/varmax.rs:1792:56-1792:57` `src/varmax.rs:1796:60-1796:65` `src/varmax.rs:1837:9-1837:49`
+- `src/varmax.rs:1840:63-1840:64` `src/varmax.rs:1845:13-1845:53` `src/varmax.rs:1868:48-1868:49`
+- `src/varmax.rs:1870:9-1873:11` `src/varmax.rs:1877:62-1877:63` `src/varmax.rs:1903:98-1903:99`
+- `src/varmax.rs:1907:38-1907:39` `src/varmax.rs:1910:48-1910:49` `src/varmax.rs:1912:9-1915:11`
+- `src/varmax.rs:1913:22-1913:62` `src/varmax.rs:1914:20-1914:39` `src/varmax.rs:1926:75-1926:76`
+- `src/varmax.rs:1938:17-1938:57` `src/varmax.rs:1949:6-1949:7` `src/varmax.rs:1965:21-1965:61`
+- `src/varmax.rs:1971:21-1971:61`
 
 - `src/varmax.rs:222:20-225:15` `src/varmax.rs:248:9-248:10` `src/varmax.rs:251:9-251:10`
 - `src/varmax.rs:252:9-252:12` `src/varmax.rs:336:44-336:45` `src/varmax.rs:360:44-360:45`

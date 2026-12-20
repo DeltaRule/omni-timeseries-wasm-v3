@@ -607,8 +607,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **894,286 bytes** (SHA-256
-`35e5f1515e834e53bd2b04158a4a3025a492ddbbab7612c6f22e7e8e52c3a1c8`; the
+`time_series_wasm_v3_bg.wasm` is **894,207 bytes** (SHA-256
+`ad1b39b44a9d58cb2755333aaf5c40f749e4ce1629f0e72fd687baaa93a85b03`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -722,7 +722,7 @@ the export — split or downsample the series upstream and retry.
 | `var_*_series` (§10.15) | Householder QR `O(n_series * nobs * params^2)` per fit (order selection sums over `p = 1..=maxlags`); MA/orthogonalisation `O((periods * order + periods) * n_series^3)`; recursive forecasts `O(steps * n_series * (1 + n_exog + order * n_series))` | QR work `<= 40,000,000` (`MAX_QR_WORK`), MA/prediction work `<= 40,000,000` (`MAX_VAR_VISITS`), designs `<= 1,000,000` entries, outputs `<= 1,000,000` entries; all checked before the heavy computation |
 | `johansen_cointegration_series` (§10.18) | `2 * n_series` auxiliary QR factorisations `O(n_series * T * (k_ar_diff * n_series + d + 1)^2)` plus detrending, moment products and `O(n_series^3)` eigen/normalisation | work `<= 40,000,000` (`MAX_JOHANSEN_VISITS`), aggregate QR term also `<= 40,000,000` (`MAX_QR_WORK`), design `<= 1,000,000` entries, output `<= 1,000,000` entries; checked before allocating |
 | `vecm_fit_series` / `vecm_forecast_series` (§10.19) | `(3*K + d)` augmented QR factorisations `O(T * (k_ar_diff * K + out + n_exog + 1)^2)` plus layout, moment products, `O((K+d)^3)` eigen/normalisation and the forecast recursion | fit work `<= 40,000,000` (`MAX_VECM_VISITS`), aggregate QR term also `<= 40,000,000` (`MAX_QR_WORK`), design `<= 1,000,000` entries, output `<= 1,000,000` entries, forecast points `<= 1,000,000` and prediction work `<= 40,000,000` (`MAX_VAR_VISITS`); checked before allocating |
-| `varmax_fit_series` / `varmax_forecast_series` (§10.20) | `O(starts * evaluations * (n * (m^3 + k*m^2 + k^3) + m^4))` multivariate Kalman work (one filter pass plus the Lyapunov doubling solve per evaluation) plus the stationarity retraction `O((1 + 8) * 200 * (p*k^2 + p*k + q*k^2 + q*k))`, the two-step OLS start with its rank-deficient ridge retry `O(k * (rows * regressors^2 + regressors^3))`, the `O(parameters^2)` inverse-Hessian workspace and `O(parameters^2)` likelihood evaluations for the observed-information Hessian | visits `<= 400,000,000` (`MAX_VARMAX_FIT_VISITS`); `starts = 3`, evaluations per start `200..=1,200` (derived from the budget; below 200 errors); the multivariate filter core caps each pass at `n * (m^3 + k*m^2 + k^3) <= 400,000,000` (`MAX_STATESPACE_VISITS`) |
+| `varmax_fit_series` / `varmax_forecast_series` (§10.20) | `O(starts * evaluations * (n * (m^3 + k*m^2 + k^3) + m^4))` multivariate Kalman work (one filter pass plus the Lyapunov doubling solve per evaluation) plus the stationarity retraction `O((1 + 12) * (24 * ((p*k)^3 + (q*k)^3) + 26 * ((p*k)^2 + (q*k)^2)))` (certified Gelfand upper bounds by companion squaring), the two-step OLS start with its rank-deficient ridge retry `O(k * (rows * regressors^2 + regressors^3))`, the `O(parameters^2)` inverse-Hessian workspace and `O(parameters^2)` likelihood evaluations for the observed-information Hessian | visits `<= 400,000,000` (`MAX_VARMAX_FIT_VISITS`); `starts = 3`, evaluations per start `200..=1,200` (derived from the budget; below 200 errors); the multivariate filter core caps each pass at `n * (m^3 + k*m^2 + k^3) <= 400,000,000` (`MAX_STATESPACE_VISITS`) |
 | `feature_selection_series` (`mutual_info`) | `O(n_features * rows^2)` brute force | pair visits `<= 40,000,000` (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | SES/Holt/Holt-Winters/Theta fits | `O(starts * evaluations * n)` worst case, streaming SSE | visits `<= 40,000,000` (`MAX_FORECAST_FIT_SAMPLE_VISITS`); implied `n` ceilings 26,666 / 10,000 / 5,000 (Theta 26,666; options path: 11,428 / 5,000 / 3,333 per candidate, plus 301·n Box-Cox estimate visits when estimating `lambda`) |
 | ETS selection | `O(candidates * starts * evaluations * n)` smoothing visits plus `2 * horizon * d^3` interval propagation (two dense `d x d` matrix products per step) | visits `<= 400,000,000` (`MAX_ETS_FIT_VISITS`); the general Kalman core is capped at `observations * state_dim^3 <= 400,000,000` (`MAX_STATESPACE_VISITS`) plus `observations * state_dim <= 4,000,000` stored state entries (`MAX_STATESPACE_STATE_ENTRIES`) |
@@ -878,7 +878,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **894,286 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **894,207 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the

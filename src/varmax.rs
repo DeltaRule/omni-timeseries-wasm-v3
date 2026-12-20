@@ -69,18 +69,19 @@
 //!
 //! The optimiser works on an unconstrained vector of the same length.
 //! The AR and MA blocks are mapped into the stationary region by a
-//! spectral-radius retraction: the companion spectral radius `rho` is
-//! estimated by power iteration and, when `rho > 1 - 1e-6`, every lag
-//! matrix is scaled by the homogeneous factor `(1 - 1e-6) / rho` and
-//! verified by repeated halving (a block still unverified is
-//! `NON_STATIONARY_SYSTEM`), so the
-//! fitted AR polynomial is stationary and the MA polynomial invertible
-//! by construction (the MA block is transformed with the sign flipped,
-//! `M_i = -phi_i`). The covariance block is parameterised by
-//! `Sigma = L L'` with `L` lower triangular and `diag(L) = exp(raw)`,
-//! which is positive definite for every raw value. A fit whose AR
-//! polynomial lands on the retraction boundary is `NON_STATIONARY_SYSTEM`
-//! rather than an unstable model.
+//! spectral-radius retraction: a companion spectral-radius *upper*
+//! bound is computed from Gelfand's formula (repeated squaring of the
+//! companion matrix, so the bound is certified, never an underestimate)
+//! and, when it exceeds `1 - 1e-6`, every lag matrix is scaled down and
+//! re-certified with a boundary-targeted scale up to twelve times (a
+//! block still uncertified is `NON_STATIONARY_SYSTEM`), so the fitted AR
+//! polynomial is stationary and the MA polynomial invertible by
+//! construction (the MA block is
+//! transformed with the sign flipped, `M_i = -phi_i`). The covariance
+//! block is parameterised by `Sigma = L L'` with `L` lower triangular and
+//! `diag(L) = exp(raw)`, which is positive definite for every raw value.
+//! A fit whose AR polynomial lands on the retraction boundary is
+//! `NON_STATIONARY_SYSTEM` rather than an unstable model.
 //!
 //! # Likelihood, optimisation and output
 //!
@@ -153,17 +154,28 @@ const VARMAX_STARTS: usize = 3;
 /// Boundary of the stationary region enforced by the retraction.
 const VARMAX_MAX_RADIUS: f64 = 1.0 - 1e-6;
 
-/// Power iterations per companion spectral-radius estimate. Fixed (no
-/// convergence test) so the retraction's worst-case cost is a closed
-/// form charged against the work budget.
-const VARMAX_RADIUS_ITERATIONS: usize = 200;
+/// Companion-matrix squarings per certified spectral-radius *upper*
+/// bound (Gelfand's formula `rho = lim ||C^n||^(1/n)` with `n = 2^j`,
+/// evaluated from above). Fixed so the retraction's worst-case cost is a
+/// closed form charged against the work budget; with the bound
+/// converging from above, more squarings only tighten it.
+const VARMAX_RADIUS_SQUARINGS: usize = 24;
 
-/// Verification halvings after the direct scale: the power-iteration
-/// radius is a lower bound of the true spectral radius, so the scale
-/// `boundary / estimate` can still lie outside the region. Eight
-/// halvings (a factor 256) cover the estimate error; a block still
-/// unverified is `NON_STATIONARY_SYSTEM` rather than an unstable model.
-const VARMAX_RADIUS_VERIFICATIONS: usize = 8;
+/// Relative safety margin on the certified upper bound, covering the
+/// rounding error of the squaring sequence (far below it for the small
+/// state dimensions the work budget admits).
+const VARMAX_RADIUS_MARGIN: f64 = 1e-12;
+
+/// Radius the retraction targets: just inside the enforced boundary so
+/// the certified bound (which converges from above) can certify within
+/// the refinement budget while the fit still counts as boundary-pinned.
+const VARMAX_RADIUS_TARGET: f64 = VARMAX_MAX_RADIUS - 5e-10;
+
+/// Boundary-targeted scale refinements tried by the retraction before it
+/// reports `NON_STATIONARY_SYSTEM`. Each refinement is re-certified, so a
+/// returned block is always inside the stationary region; the cap bounds
+/// the work and covers every shape the budget admits.
+const VARMAX_RADIUS_REFINEMENTS: usize = 12;
 
 /// Relative finite-difference step of the optimiser gradient.
 const VARMAX_GRADIENT_STEP: f64 = 1e-6;
@@ -559,76 +571,105 @@ fn decode_unconstrained(
     })
 }
 
-/// Companion spectral radius of a VAR/MA coefficient block
-/// (`order x k x k`) estimated by power iteration.
+/// Frobenius norm of a dense row-major matrix.
+fn frobenius_norm(matrix: &[f64]) -> f64 {
+    matrix.iter().map(|value| value * value).sum::<f64>().sqrt()
+}
+
+/// Certified upper bound on the companion spectral radius of a VAR/MA
+/// coefficient block (`order x k x k`), from Gelfand's formula.
 ///
-/// The companion matrix has the coefficient blocks on its top row and
-/// identity shift blocks below. The geometric mean of the normalised
-/// iterate norms over the last iterations converges to the dominant
-/// eigenvalue modulus from below for any dominant eigenvalue (real or
-/// complex), which is the property the retraction needs.
-fn companion_radius(coefficients: &[f64], k: usize, order: usize) -> Result<f64, SeriesError> {
+/// With `C` the companion matrix and `n = 2^j`, `||C^n||^(1/n)` is an
+/// upper bound on `rho(C)` for every `n` and converges to it from above.
+/// The powers are formed by repeated squaring, renormalising after each
+/// product so nothing overflows, and the running bound is
+/// `E_{j+1} = E_j + log||M_j^2|| / 2^{j+1}` with `E_j` the log of the
+/// bound at `j` (`M_j = C^{2^j} / ||C^{2^j}||`). Unlike the power
+/// iteration this can never underestimate `rho`, which is what the
+/// retraction needs. A small relative margin covers rounding.
+fn companion_upper_radius(
+    coefficients: &[f64],
+    k: usize,
+    order: usize,
+) -> Result<f64, SeriesError> {
     let state_dim = k
         .checked_mul(order)
         .ok_or(SeriesError::ArithmeticOverflow)?;
     if state_dim == 0 {
         return Ok(0.0);
     }
-    let mut vector = vec![1.0 / count_as_f64(state_dim).sqrt(); state_dim];
-    let mut next = vec![0.0_f64; state_dim];
-    let iterations = VARMAX_RADIUS_ITERATIONS;
-    let average_from = iterations / 2;
-    let mut log_sum = 0.0_f64;
-    for iteration in 0..iterations {
-        for row in 0..k {
-            let mut total = 0.0_f64;
-            for lag in 0..order {
-                for column in 0..k {
-                    total += coefficients[(lag * k + row) * k + column] * vector[lag * k + column];
-                }
+    let square = state_dim
+        .checked_mul(state_dim)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let mut matrix = vec![0.0_f64; square];
+    for row in 0..k {
+        for lag in 0..order {
+            for source in 0..k {
+                matrix[row * state_dim + lag * k + source] =
+                    coefficients[(row * order + lag) * k + source];
             }
-            next[row] = total;
         }
-        next[k..state_dim].copy_from_slice(&vector[..(state_dim - k)]);
-        let mut squares = 0.0_f64;
-        for &value in &next {
-            squares += value * value;
+    }
+    for block in 1..order {
+        for row in 0..k {
+            matrix[(block * k + row) * state_dim + (block - 1) * k + row] = 1.0;
         }
-        let norm = squares.sqrt();
+    }
+    let mut norm = frobenius_norm(&matrix);
+    if !norm.is_finite() {
+        return Err(SeriesError::NonFiniteResult);
+    }
+    if norm == 0.0 {
+        return Ok(0.0);
+    }
+    for value in &mut matrix {
+        *value /= norm;
+    }
+    let mut log_bound = norm.ln();
+    let mut product = vec![0.0_f64; square];
+    let mut divisor = 2.0_f64;
+    for _ in 0..VARMAX_RADIUS_SQUARINGS {
+        for row in 0..state_dim {
+            for column in 0..state_dim {
+                let mut total = 0.0_f64;
+                for inner in 0..state_dim {
+                    total += matrix[row * state_dim + inner] * matrix[inner * state_dim + column];
+                }
+                product[row * state_dim + column] = total;
+            }
+        }
+        norm = frobenius_norm(&product);
         if !norm.is_finite() {
             return Err(SeriesError::NonFiniteResult);
         }
         if norm == 0.0 {
             return Ok(0.0);
         }
-        for value in &mut next {
+        log_bound += norm.ln() / divisor;
+        divisor *= 2.0;
+        for value in &mut product {
             *value /= norm;
         }
-        if iteration >= average_from {
-            log_sum += norm.ln();
-        }
-        std::mem::swap(&mut vector, &mut next);
+        std::mem::swap(&mut matrix, &mut product);
     }
-    let divisor = count_as_f64(iterations - average_from);
-    let radius = (log_sum / divisor).exp();
-    if !radius.is_finite() {
+    let bound = log_bound.exp();
+    if !bound.is_finite() {
         return Err(SeriesError::NonFiniteResult);
     }
-    Ok(radius)
+    Ok(bound * (1.0 + VARMAX_RADIUS_MARGIN))
 }
 
 /// Spectral-radius retraction of one coefficient block into the
 /// stationary region (see the module docs).
 ///
-/// A cheap sufficient condition (`sum_i ||A_i||_F < 1`, which forces every
-/// companion eigenvalue inside the unit circle) returns the input
-/// unchanged; otherwise the exact radius is estimated and, if it exceeds
-/// [`VARMAX_MAX_RADIUS`], the coefficients are scaled directly by
-/// `boundary / estimate` (the spectral radius is homogeneous) and finally
-/// verified by repeated halving, so the returned block always has
-/// estimated radius at most the boundary. A block that is still
-/// unverified after the fixed halving budget is
-/// [`SeriesError::NonStationarySystem`].
+/// A cheap sufficient condition (`sum_i ||A_i||_F * boundary^{-i} < 1`,
+/// which forces every companion eigenvalue inside the boundary) returns
+/// the input unchanged; otherwise a certified upper bound is computed and,
+/// while it exceeds [`VARMAX_MAX_RADIUS`], the scale is retargeted at the
+/// boundary and re-certified (at most [`VARMAX_RADIUS_REFINEMENTS`] times).
+/// Because the
+/// check is an upper bound, the returned block is provably stationary; a
+/// block still uncertified is [`SeriesError::NonStationarySystem`].
 fn constrain_coefficients(
     coefficients: &[f64],
     k: usize,
@@ -647,32 +688,39 @@ fn constrain_coefficients(
     if coefficients.iter().any(|value| !value.is_finite()) {
         return Err(SeriesError::NonFiniteResult);
     }
-    let mut norm_sum = 0.0_f64;
+    // For |lambda| >= boundary the eigenvector relation
+    // v = sum_i lambda^{-i} A_i v gives
+    // ||v|| <= sum_i boundary^{-i} ||A_i|| ||v||, so a weighted norm sum
+    // at most one certifies rho <= boundary with no matrix work.
+    let mut weighted_norm = 0.0_f64;
+    let mut weight = 1.0 / VARMAX_MAX_RADIUS;
     for lag in 0..order {
         let mut squares = 0.0_f64;
-        for value in &coefficients[lag * k * k..(lag + 1) * k * k] {
-            squares += value * value;
+        for row in 0..k {
+            for source in 0..k {
+                let value = coefficients[(row * order + lag) * k + source];
+                squares += value * value;
+            }
         }
-        norm_sum += squares.sqrt();
+        weighted_norm += squares.sqrt() * weight;
+        weight /= VARMAX_MAX_RADIUS;
     }
-    if norm_sum <= VARMAX_MAX_RADIUS {
+    if weighted_norm <= 1.0 {
         return Ok(coefficients.to_vec());
     }
-    let radius = companion_radius(coefficients, k, order)?;
-    if radius <= VARMAX_MAX_RADIUS {
-        return Ok(coefficients.to_vec());
-    }
-    let scaled =
-        |scale: f64| -> Vec<f64> { coefficients.iter().map(|&value| value * scale).collect() };
-    // The spectral radius is positively homogeneous, so the radius
-    // estimate of the scaled block is the scale times the estimate of
-    // the original: one direct scale replaces the former bisection.
-    let mut scale = VARMAX_MAX_RADIUS / radius;
-    for _ in 0..VARMAX_RADIUS_VERIFICATIONS {
-        if companion_radius(&scaled(scale), k, order)? <= VARMAX_MAX_RADIUS {
-            return Ok(scaled(scale));
+    let mut scale = 1.0_f64;
+    for _ in 0..=VARMAX_RADIUS_REFINEMENTS {
+        let scaled: Vec<f64> = coefficients.iter().map(|&value| value * scale).collect();
+        let bound = companion_upper_radius(&scaled, k, order)?;
+        if bound <= VARMAX_MAX_RADIUS {
+            return Ok(scaled);
         }
-        scale *= 0.5;
+        // The bound is continuous in the scale and tends to zero as the
+        // scale does, so the fixed point `scale *= target / bound` drives
+        // it towards the target: aiming just below the boundary keeps the
+        // retraction continuous there, unlike a coarse halving that would
+        // leave a likelihood cliff just outside the region.
+        scale *= VARMAX_RADIUS_TARGET / bound;
     }
     Err(SeriesError::NonStationarySystem)
 }
@@ -1335,41 +1383,49 @@ fn start_points(
     Ok(starts)
 }
 
-/// Worst-case work of one companion spectral-radius estimate of an
-/// `order x k x k` block: [`VARMAX_RADIUS_ITERATIONS`] power iterations
-/// costing `order*k^2` products plus the `order*k` shift copy and norm.
-fn radius_estimate_work(k: usize, order: usize) -> Result<u128, SeriesError> {
+/// Worst-case work of one certified companion spectral-radius upper
+/// bound of an `order x k x k` block: building the `m x m` companion and
+/// its initial norm, then [`VARMAX_RADIUS_SQUARINGS`] dense `m x m`
+/// products and Frobenius norms (`m = order*k`).
+fn radius_upper_work(k: usize, order: usize) -> Result<u128, SeriesError> {
     if order == 0 {
         return Ok(0);
     }
     let state = k
         .checked_mul(order)
         .ok_or(SeriesError::ArithmeticOverflow)?;
-    let products = order
-        .checked_mul(k)
-        .and_then(|value| value.checked_mul(k))
+    let square = state
+        .checked_mul(state)
         .ok_or(SeriesError::ArithmeticOverflow)?;
-    let per_iteration = work(
-        products
-            .checked_add(state)
+    let cube = square
+        .checked_mul(state)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let per_squaring = work(
+        cube.checked_add(square)
             .ok_or(SeriesError::ArithmeticOverflow)?,
     );
-    work(VARMAX_RADIUS_ITERATIONS)
-        .checked_mul(per_iteration)
+    let build_and_norm = work(
+        square
+            .checked_mul(2)
+            .ok_or(SeriesError::ArithmeticOverflow)?,
+    );
+    work(VARMAX_RADIUS_SQUARINGS)
+        .checked_mul(per_squaring)
+        .and_then(|value| value.checked_add(build_and_norm))
         .ok_or(SeriesError::ArithmeticOverflow)
 }
 
 /// Worst-case work of one stationarity retraction of an
-/// `order x k x k` coefficient block: the initial radius estimate and the
-/// verification halvings.
+/// `order x k x k` coefficient block: the initial certified bound and the
+/// [`VARMAX_RADIUS_REFINEMENTS`] re-certifications.
 fn retraction_work(k: usize, order: usize) -> Result<u128, SeriesError> {
-    let estimates = work(
+    let checks = work(
         1usize
-            .checked_add(VARMAX_RADIUS_VERIFICATIONS)
+            .checked_add(VARMAX_RADIUS_REFINEMENTS)
             .ok_or(SeriesError::ArithmeticOverflow)?,
     );
-    estimates
-        .checked_mul(radius_estimate_work(k, order)?)
+    checks
+        .checked_mul(radius_upper_work(k, order)?)
         .ok_or(SeriesError::ArithmeticOverflow)
 }
 
@@ -1512,7 +1568,7 @@ fn reserved_work(
     let workspace = parameters
         .checked_mul(parameters)
         .ok_or(SeriesError::ArithmeticOverflow)?;
-    let final_stationarity = radius_estimate_work(layout.shape.n_series, layout.shape.ar_order)?;
+    let final_stationarity = radius_upper_work(layout.shape.n_series, layout.shape.ar_order)?;
     hessian
         .checked_add(horizon_work)
         .and_then(|value| value.checked_add(start))
@@ -1614,7 +1670,8 @@ fn fit_model(
     if (evaluation.log_likelihood() - log_likelihood).abs() > 1e-6 * (1.0 + log_likelihood.abs()) {
         return Err(SeriesError::NonFiniteResult);
     }
-    let radius = companion_radius(&parameters.ar, layout.shape.n_series, layout.shape.ar_order)?;
+    let radius =
+        companion_upper_radius(&parameters.ar, layout.shape.n_series, layout.shape.ar_order)?;
     check_stationarity(radius)?;
     Ok(FittedVarmax {
         layout: *layout,
@@ -1623,9 +1680,9 @@ fn fit_model(
     })
 }
 
-/// Reject a fitted AR polynomial on the retraction boundary: a spectral
-/// radius at [`VARMAX_MAX_RADIUS`] means the likelihood optimum wants a
-/// non-stationary process and the reported model would be pinned to the
+/// Reject a fitted AR polynomial on the retraction boundary: a certified
+/// upper bound at [`VARMAX_MAX_RADIUS`] means the likelihood optimum wants
+/// a non-stationary process and the reported model would be pinned to the
 /// edge of the region rather than estimated.
 fn check_stationarity(radius: f64) -> Result<(), SeriesError> {
     if radius >= VARMAX_MAX_RADIUS - 1e-9 {
@@ -2102,14 +2159,45 @@ mod tests {
     fn stationarity_retraction_keeps_the_companion_inside() {
         // A clearly explosive VAR(2) block is projected into the region.
         let explosive = [1.4, 0.3, -0.2, 0.9, 0.5, -0.4, 0.2, 0.1];
+        assert!(
+            companion_upper_radius(&explosive, 2, 2).unwrap() > VARMAX_MAX_RADIUS,
+            "the input must be outside the region for the retraction to run"
+        );
         let constrained = constrain_coefficients(&explosive, 2, 2).unwrap();
-        let radius = companion_radius(&constrained, 2, 2).unwrap();
-        assert!(radius <= VARMAX_MAX_RADIUS + 1e-9, "radius {radius}");
+        // The certified upper bound (never an underestimate) is what the
+        // retraction guarantees.
+        let upper = companion_upper_radius(&constrained, 2, 2).unwrap();
+        assert!(upper <= VARMAX_MAX_RADIUS, "upper {upper}");
         // An already-stationary block is returned unchanged.
         let small = [0.2, 0.0, 0.0, 0.1];
         assert_eq!(constrain_coefficients(&small, 2, 1).unwrap(), small);
         // The empty block is empty.
         assert!(constrain_coefficients(&[], 2, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn companion_upper_radius_reads_the_equation_major_layout() {
+        // p = 2, k = 2 with A_1 = 0.5 I and A_2 = 0.3 I in the documented
+        // equation-major layout: each coordinate is the AR(2)
+        // lambda^2 - 0.5 lambda - 0.3, so rho = (0.5 + sqrt(1.45)) / 2.
+        let mut coefficients = [0.0_f64; 8];
+        // Index of (equation, lag, source) in the equation-major layout.
+        let at = |equation: usize, lag: usize, source: usize| (equation * 2 + lag) * 2 + source;
+        coefficients[at(0, 0, 0)] = 0.5;
+        coefficients[at(1, 0, 1)] = 0.5;
+        coefficients[at(0, 1, 0)] = 0.3;
+        coefficients[at(1, 1, 1)] = 0.3;
+        let expected = (0.5 + (0.25 + 1.2_f64).sqrt()) / 2.0;
+        let upper = companion_upper_radius(&coefficients, 2, 2).unwrap();
+        assert!(
+            upper >= expected && upper - expected < 1e-6,
+            "upper {upper}"
+        );
+        // Retracting an already-stationary block leaves it unchanged.
+        assert_eq!(
+            constrain_coefficients(&coefficients, 2, 2).unwrap(),
+            coefficients
+        );
     }
 
     #[test]
