@@ -120,6 +120,7 @@ EXPECTED_EXPORTS = {
     "johansen_cointegration_series",
     "vecm_fit_series",
     "vecm_forecast_series",
+    "zivot_andrews_series",
 }
 
 SHADCN_COMPONENTS = [

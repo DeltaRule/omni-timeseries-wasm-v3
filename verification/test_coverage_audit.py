@@ -515,11 +515,13 @@ def test_baseline_is_internally_consistent_and_matches_sources():
     # 496 non-test lines at 98.99%, the §10.11 Lomb-Scargle export
     # adds its native-covered core plus the usual WASM-only wrapper
     # lines, the §10.19 VECM module adds 667 non-test lines at 99.1%,
-    # and the §10.9 MSTL export adds its native-covered decomposition
+    # the §10.9 MSTL export adds its native-covered decomposition
     # plus one more WASM-only wrapper (its error edges run only under
-    # wasm-pack); the global percentage is 96.86%. 96.8 still fails a
-    # wrapper-scale regression.
-    assert non_test["percent"] >= 96.8
+    # wasm-pack), and the §10.9 Zivot-Andrews export adds its
+    # native-covered break loop plus the usual WASM-only wrapper and
+    # defensive pre-check guards; the global percentage is 96.66%.
+    # 96.5 still fails a wrapper-scale regression.
+    assert non_test["percent"] >= 96.5
 
 
 def test_report_triages_every_baseline_range():

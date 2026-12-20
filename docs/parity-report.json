@@ -774,6 +774,15 @@
       "success_cases": 8
     },
     {
+      "error_cases": 0,
+      "export": "zivot_andrews_series",
+      "float_comparisons": 155,
+      "max_abs_error": 2.21690044099887e-9,
+      "max_rel_error": 3.4901180514643816e-10,
+      "operation": "za",
+      "success_cases": 31
+    },
+    {
       "error_cases": 1,
       "export": "zoned_timestamp_to_epoch_ms",
       "float_comparisons": 0,

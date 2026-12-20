@@ -4,7 +4,7 @@
 //! tables/p-values/critical values.
 
 use crate::error::SeriesError;
-use crate::validation::{finite_checked, AdfRegression, PpRegression};
+use crate::validation::{finite_checked, AdfRegression, PpRegression, ZaRegression};
 
 /// Regularised upper incomplete gamma `Q(1/2, x) = erfc(sqrt(x))`, for
 /// `x >= 0` (series / continued-fraction expansions in the style of
@@ -465,6 +465,223 @@ pub(crate) fn mackinnon_critical_values(
         *slot = finite_checked(((c3 * inverse + c2) * inverse + c1) * inverse + c0)?;
     }
     Ok(values)
+}
+
+const ZA_TABLE_C: [(f64, f64); 48] = [
+    (0.001, -6.78442),
+    (0.1, -5.83192),
+    (0.2, -5.68139),
+    (0.3, -5.58461),
+    (0.4, -5.51308),
+    (0.5, -5.45043),
+    (0.6, -5.39924),
+    (0.7, -5.36023),
+    (0.8, -5.33219),
+    (0.9, -5.30294),
+    (1.0, -5.27644),
+    (2.5, -5.0334),
+    (5.0, -4.81067),
+    (7.5, -4.67636),
+    (10.0, -4.56618),
+    (12.5, -4.4813),
+    (15.0, -4.40507),
+    (17.5, -4.33947),
+    (20.0, -4.28155),
+    (22.5, -4.22683),
+    (25.0, -4.1783),
+    (27.5, -4.13101),
+    (30.0, -4.08586),
+    (32.5, -4.04455),
+    (35.0, -4.0038),
+    (37.5, -3.96144),
+    (40.0, -3.92078),
+    (42.5, -3.88178),
+    (45.0, -3.84503),
+    (47.5, -3.80549),
+    (50.0, -3.77031),
+    (52.5, -3.73209),
+    (55.0, -3.696),
+    (57.5, -3.65985),
+    (60.0, -3.62126),
+    (65.0, -3.5458),
+    (70.0, -3.46848),
+    (75.0, -3.38533),
+    (80.0, -3.29112),
+    (85.0, -3.17832),
+    (90.0, -3.04165),
+    (92.5, -2.95146),
+    (95.0, -2.83179),
+    (96.0, -2.76465),
+    (97.0, -2.68624),
+    (98.0, -2.57884),
+    (99.0, -2.40044),
+    (99.9, -1.88932),
+];
+
+const ZA_TABLE_T: [(f64, f64); 48] = [
+    (0.001, -83.9094),
+    (0.1, -13.8837),
+    (0.2, -9.13205),
+    (0.3, -6.32564),
+    (0.4, -5.60803),
+    (0.5, -5.38794),
+    (0.6, -5.26585),
+    (0.7, -5.18734),
+    (0.8, -5.12756),
+    (0.9, -5.07984),
+    (1.0, -5.03421),
+    (2.5, -4.65634),
+    (5.0, -4.4058),
+    (7.5, -4.25214),
+    (10.0, -4.13678),
+    (12.5, -4.03765),
+    (15.0, -3.95185),
+    (17.5, -3.87945),
+    (20.0, -3.81295),
+    (22.5, -3.75273),
+    (25.0, -3.69836),
+    (27.5, -3.64785),
+    (30.0, -3.59819),
+    (32.5, -3.55146),
+    (35.0, -3.50522),
+    (37.5, -3.45987),
+    (40.0, -3.41672),
+    (42.5, -3.37465),
+    (45.0, -3.33394),
+    (47.5, -3.29393),
+    (50.0, -3.25316),
+    (52.5, -3.21244),
+    (55.0, -3.17124),
+    (57.5, -3.13211),
+    (60.0, -3.09204),
+    (65.0, -3.01135),
+    (70.0, -2.92897),
+    (75.0, -2.83614),
+    (80.0, -2.73893),
+    (85.0, -2.6284),
+    (90.0, -2.49611),
+    (92.5, -2.41337),
+    (95.0, -2.3082),
+    (96.0, -2.25797),
+    (97.0, -2.19648),
+    (98.0, -2.1132),
+    (99.0, -1.99138),
+    (99.9, -1.67466),
+];
+
+const ZA_TABLE_CT: [(f64, f64); 48] = [
+    (0.001, -38.178),
+    (0.1, -6.43107),
+    (0.2, -6.07279),
+    (0.3, -5.95496),
+    (0.4, -5.86254),
+    (0.5, -5.77081),
+    (0.6, -5.72541),
+    (0.7, -5.68406),
+    (0.8, -5.65163),
+    (0.9, -5.60419),
+    (1.0, -5.57556),
+    (2.5, -5.29704),
+    (5.0, -5.07332),
+    (7.5, -4.93003),
+    (10.0, -4.82668),
+    (12.5, -4.73711),
+    (15.0, -4.6602),
+    (17.5, -4.5897),
+    (20.0, -4.52855),
+    (22.5, -4.471),
+    (25.0, -4.42011),
+    (27.5, -4.37387),
+    (30.0, -4.32705),
+    (32.5, -4.28126),
+    (35.0, -4.23793),
+    (37.5, -4.19822),
+    (40.0, -4.158),
+    (42.5, -4.11946),
+    (45.0, -4.08064),
+    (47.5, -4.04286),
+    (50.0, -4.00489),
+    (52.5, -3.96837),
+    (55.0, -3.932),
+    (57.5, -3.89496),
+    (60.0, -3.85577),
+    (65.0, -3.77795),
+    (70.0, -3.69794),
+    (75.0, -3.61852),
+    (80.0, -3.52485),
+    (85.0, -3.41665),
+    (90.0, -3.28527),
+    (92.5, -3.19724),
+    (95.0, -3.08769),
+    (96.0, -3.03088),
+    (97.0, -2.96091),
+    (98.0, -2.85581),
+    (99.0, -2.71015),
+    (99.9, -2.28767),
+];
+
+/// Zivot-Andrews (1992) simulated quantile table for one break
+/// surface, as published in statsmodels `ZivotAndrewsUnitRoot`:
+/// `(percentile, test statistic)` pairs, both ascending.
+pub(crate) const fn za_table(regression: ZaRegression) -> &'static [(f64, f64)] {
+    match regression {
+        ZaRegression::Constant => &ZA_TABLE_C,
+        ZaRegression::Trend => &ZA_TABLE_T,
+        ZaRegression::ConstantTrend => &ZA_TABLE_CT,
+    }
+}
+
+/// `numpy.interp` for an ascending knot axis, transcribed exactly:
+/// clamp below/above the knots, otherwise `slope * (x - x_lo) + y_lo`
+/// with `slope = (y_hi - y_lo) / (x_hi - x_lo)`. Both slices have the
+/// same non-zero length and `xs` is strictly ascending.
+fn linear_interp(x: f64, xs: &[f64], ys: &[f64]) -> f64 {
+    let last = xs.len() - 1;
+    if x <= xs[0] {
+        return ys[0];
+    }
+    if x >= xs[last] {
+        return ys[last];
+    }
+    let mut hi = 1;
+    while hi < last && xs[hi] < x {
+        hi += 1;
+    }
+    let lo = hi - 1;
+    let slope = (ys[hi] - ys[lo]) / (xs[hi] - xs[lo]);
+    slope * (x - xs[lo]) + ys[lo]
+}
+
+/// The table's two ascending columns, `(percentiles, statistics)`.
+fn za_columns(regression: ZaRegression) -> (Vec<f64>, Vec<f64>) {
+    let table = za_table(regression);
+    (
+        table.iter().map(|&(percent, _)| percent).collect(),
+        table.iter().map(|&(_, statistic)| statistic).collect(),
+    )
+}
+
+/// Zivot-Andrews interpolated p-value, exactly statsmodels
+/// `_za_crit`: `numpy.interp(statistic, statistics, percentiles) /
+/// 100`. The table is simulated, so the value is a piecewise-linear
+/// interpolation (clamped to the first/last percentile outside it),
+/// not an exact tail probability.
+pub(crate) fn za_p_value(statistic: f64, regression: ZaRegression) -> f64 {
+    let (percentiles, statistics) = za_columns(regression);
+    linear_interp(statistic, &statistics, &percentiles) / 100.0
+}
+
+/// Zivot-Andrews critical values at 1%, 5% and 10%, exactly
+/// statsmodels `_za_crit`: `numpy.interp([1, 5, 10], percentiles,
+/// statistics)` (the three percentiles are table knots, so these are
+/// the published simulated quantiles).
+pub(crate) fn za_critical_values(regression: ZaRegression) -> [f64; 3] {
+    let (percentiles, statistics) = za_columns(regression);
+    [
+        linear_interp(1.0, &percentiles, &statistics),
+        linear_interp(5.0, &percentiles, &statistics),
+        linear_interp(10.0, &percentiles, &statistics),
+    ]
 }
 
 /// `MacKinnon` ADF-t response-surface table for one Phillips-Perron

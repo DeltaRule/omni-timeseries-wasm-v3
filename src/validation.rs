@@ -458,6 +458,57 @@ pub(crate) fn parse_pp_lags_mode(mode: &str) -> Result<PpLagsMode, SeriesError> 
     }
 }
 
+/// Zivot-Andrews deterministic-break surface (`&str` at the boundary,
+/// statsmodels `zivot_andrews(regression=...)` values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZaRegression {
+    /// `"c"`: intercept break. The auxiliary regression also carries a
+    /// full linear trend column (statsmodels `basecols = 4`).
+    Constant,
+    /// `"t"`: trend break (statsmodels `basecols = 4`).
+    Trend,
+    /// `"ct"`: intercept and trend break (statsmodels `basecols = 5`).
+    ConstantTrend,
+}
+
+impl ZaRegression {
+    /// Number of deterministic columns appended after the lagged level
+    /// and lagged differences in the auxiliary regression: `"c"` and
+    /// `"t"` carry `[constant, trend]` plus one break term (3), `"ct"`
+    /// carries both break terms (4). With the level this is statsmodels'
+    /// `basecols` (4 or 5).
+    pub(crate) const fn deterministic_count(self) -> usize {
+        match self {
+            Self::Constant | Self::Trend => 3,
+            Self::ConstantTrend => 4,
+        }
+    }
+}
+
+/// Parse the Zivot-Andrews regression argument (trimmed,
+/// case-sensitive). statsmodels spells the three surfaces `"c"`,
+/// `"t"` and `"ct"`.
+pub(crate) fn parse_za_regression(regression: &str) -> Result<ZaRegression, SeriesError> {
+    match regression.trim() {
+        "c" => Ok(ZaRegression::Constant),
+        "t" => Ok(ZaRegression::Trend),
+        "ct" => Ok(ZaRegression::ConstantTrend),
+        other => Err(SeriesError::UnknownZaRegression(other.to_owned())),
+    }
+}
+
+/// Validate the Zivot-Andrews `trim` fraction: finite and inside
+/// statsmodels' accepted `[0, 1/3]` range (its code allows exactly
+/// `1/3` even though the error message mentions `[0, 1/3)`). The
+/// fraction of the series excluded at each end from the break search.
+pub(crate) fn parse_za_trim(trim: f64) -> Result<f64, SeriesError> {
+    if trim.is_finite() && (0.0..=1.0 / 3.0).contains(&trim) {
+        Ok(trim)
+    } else {
+        Err(SeriesError::InvalidZaTrim { trim })
+    }
+}
+
 /// Seasonal trend extrapolation (`&str` at the boundary, statsmodels
 /// `seasonal_decompose(extrapolate_trend=...)` values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

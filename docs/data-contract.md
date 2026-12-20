@@ -413,6 +413,7 @@ the budget still caps the path that replaces it:
 | `augmented_dickey_fuller_series` (QR, explicit mode) | `observations * parameters^2` | 40,000,000 (`MAX_QR_WORK`), plus the 1,000,000-entry design cap; autolag mode (§10.9) instead charges `sum over search candidates of rows_search * parameters_L^2` plus the largest final-fit product, capping the largest candidate/final design at the same entry cap |
 | `kpss_test_series` (§10.9) | automatic-lag scan `sum_{i=1..covlags} (n-i)` plus sigma-estimator visits `sum_{i=1..L} (n-i)`, each scan charged separately before its loop | 40,000,000 per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `phillips_perron_series` (§10.9) | automatic-bandwidth scan `sum_{i=0..n_init} (m-i)` plus Newey-West estimator visits `sum_{i=1..L} (m-i)` over the `m = n - 1` regression residuals, each scan charged separately before its loop | 40,000,000 per scan (`MAX_PP_PAIR_VISITS`) |
+| `zivot_andrews_series` (§10.9) | break-loop QR `candidates * rows * parameters^2` with `candidates = n - 2*floor(n*trim)`, `rows = n - used_lag - 1` and `parameters = used_lag + basecols` (`basecols` 4 for `"c"`/`"t"`, 5 for `"ct"`); the up-front ADF search charges its own `MAX_QR_WORK` separately | 200,000,000 (`MAX_ZA_WORK`), plus the 1,000,000-entry cap on one auxiliary design (`MAX_DESIGN_ENTRIES`) |
 | `granger_causality_series` (§10.9) | Householder-QR work `sum_{L=1..max_lag} (n-L) * ((2L+1)^2 + (L+1)^2)` over the joint and restricted designs of every lag | 40,000,000 (`MAX_QR_WORK`), plus 1,000,000 entries on the largest joint design (`MAX_DESIGN_ENTRIES`); both checked before any design is allocated |
 | `ar_forecast_series` (QR + prediction) | `observations * parameters^2 + (observations + horizon) * order` | 40,000,000 (`MAX_QR_WORK`), plus design-entry and forecast-point caps |
 | `feature_selection_series` with `"mutual_info"` | `n_features * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
@@ -1710,12 +1711,12 @@ the constant/short-series OLS error paths, lag-0 band shapes, and
 the normal-quantile values. All at the global 1e-8 native /
 1e-6 WASM tolerances.
 
-### 10.9 ADF autolag/exog, KPSS, Phillips-Perron, seasonal decomposition, STL and MSTL
+### 10.9 ADF autolag/exog, Zivot-Andrews, KPSS, Phillips-Perron, seasonal decomposition, STL and MSTL
 
 The §10.1 ADF and seasonal exports gain the options their
 references expose, plus one exogenous-regressor extension the
-reference does not expose, and the KPSS and Phillips-Perron exports
-join them. Every
+reference does not expose, and the Zivot-Andrews, KPSS and
+Phillips-Perron exports join them. Every
 new option's default value reproduces the pre-option behaviour
 byte-for-byte (explicit ADF lag; centred seasonal filter, explicit
 period, no extrapolation), so existing callers change only by
@@ -1871,6 +1872,53 @@ budgets, then computation). Lags/periods still count observations
     residual variance or standard error is `ZeroResidualVariance`;
     a negative `lam2` (rounding-degenerate) is `NonFiniteResult`.
     Pair visits are budgeted per §9.
+- **Zivot-Andrews** (`zivot_andrews_series(ts, values, max_lag,
+  regression, autolag, trim)`, flat `[statistic, p_value,
+  critical_1pct, critical_5pct, critical_10pct, used_lag,
+  break_index]`; statsmodels `zivot_andrews`): the unit-root null
+  against stationarity with one structural break (the break-under-
+  the-null false-non-rejection the plain ADF cannot handle).
+  - `regression` is the break surface (trimmed, case-sensitive):
+    `"c"` intercept break, `"t"` trend break, `"ct"` both. Each
+    auxiliary regression keeps statsmodels' deterministic columns
+    (every surface a constant; `"c"` also a full linear trend).
+  - Base lag: `autolag=""`/`"none"` (default) uses `max_lag`
+    verbatim, except `max_lag = 0`, which selects statsmodels'
+    no-search floor rule `int(12 * (n/100)^(1/4))` (truncated).
+    `"AIC"`/`"BIC"`/`"t-stat"` run the ADF search above on the
+    constant+trend model (`adfuller(x, maxlag, regression="ct",
+    autolag=...)`, so `max_lag = 0` selects the ceil inferred cap)
+    and reuse its selected lag for every break regression, exactly
+    statsmodels' single up-front selection (Baum's approximation,
+    not the original per-break search).
+  - `trim` (finite, `[0, 1/3]`; the reference default `0.15`)
+    excludes `floor(n * trim)` samples at each end, so candidate
+    periods are `floor(n*trim)+1 ..= n-floor(n*trim)`.
+  - For each candidate the auxiliary regression is the ADF design
+    (lagged level, lagged differences) plus the surface's break
+    terms over rows `t = used_lag+1 ..= n-1`: an intercept dummy
+    turning on at the candidate, a trend, and (`"t"`/`"ct"`) a
+    trend dummy (the `"t"` kink starts one row earlier, mirroring
+    statsmodels). The statistic is the smallest t-ratio on the
+    lagged level over candidates; ties keep the earliest period.
+    `break_index` is statsmodels' `bpidx` (minimising period minus
+    one), not the first post-break row.
+  - The p-value and 1/5/10% critical values are statsmodels'
+    piecewise-linear interpolation (`numpy.interp`) of the
+    Zivot-Andrews (1992) simulated quantile tables for the chosen
+    surface: the p-value is a table interpolation (not an exact
+    tail probability), the critical values are the published
+    quantiles at their knots.
+  - Errors instead of statsmodels' pseudo-inverse/NaN behaviour:
+    candidates whose break leaves no observation on one side are
+    skipped, and a call with no admissible candidate is
+    `NoAdmissibleBreak` (statsmodels rank-checks only its first
+    candidate); a rank-deficient design is `SingularDesign`, a
+    perfect fit `ZeroResidualVariance`, and a constant series
+    `ZeroVariance`; a non-finite or out-of-range `trim` is
+    `InvalidZaTrim`, an unknown surface `UnknownZaRegression`, and
+    an unknown autolag `UnknownAutolagMethod`. The up-front ADF
+    search keeps its own lag domain. Work is charged per §9.
 - **Seasonal options** (`seasonal_decompose_series(ts, values,
   period, model, two_sided, extrapolate_trend, zone)`):
   - `two_sided=true` (default) is the §10.1 centred filter;
@@ -2059,8 +2107,14 @@ windows/iterations vs statsmodels
 every seasonal component and remainder, all `n` indices), and
 bivariate Granger cases pairing AirPassengers and CO2 in both
 directions vs statsmodels `grangercausalitytests` (every lag's
-four statistics and p-values). Unit/WASM tests pin
-the inferred-cap formula, the exog shape/domain errors, KPSS
+four statistics and p-values); Zivot-Andrews `"c"`/`"t"`/`"ct"`
+under explicit and AIC/BIC/t-stat-selected lags plus a trim-0.2
+case vs statsmodels `zivot_andrews` (statistic, break index and
+lag selection exact, interpolated p-value, exact critical
+values). Unit/WASM tests pin
+the inferred-cap formula, the exog shape/domain errors, ZA's
+trim/surface/autolag domains, its no-admissible-break/singular/
+perfect-fit errors and table interpolation, KPSS
 lag-mode/domain/constant errors, the extrapolation edge lines,
 the irregular/unmappable/unknown-zone inference errors, the STL
 window/period domains (including too-short series and non-finite
@@ -3952,6 +4006,7 @@ contract cannot drift per call site.
 | ADF exog / MacKinnon handling | Optional flat `exog` (`n x n_exog`, row `t` on regression row `t`) appended after the deterministic regressors; MacKinnon p-values/critical values are the regression-only surfaces at the final sample size, unadjusted for exog/autolag (nominal with exog). | statsmodels 0.15 `adfuller` has no `exog` parameter (verified); where it exists in other libraries it is typically aligned to the regression sample, which shifts with the lag. | Exog is a documented extension beyond the pinned reference (§10.9), verified against an independent NumPy recomputation of the stated design; applying the no-exog MacKinnon surfaces unchanged mirrors statsmodels' own post-autolag handling and is labelled nominal rather than silently exact. |
 | KPSS p-values / degenerate inputs | Table-1 interpolation clamped to `[0.01, 0.10]` returns the boundary value as a finite output; constant/exactly-affine series and zero long-run-variance estimates error. | statsmodels `kpss` returns the same clamped boundary values but warns (`InterpolationWarning`), and returns NaN statistics for constant inputs. | The boundary clamp is statsmodels' value without its warning side-channel (a JS caller cannot branch on a Python warning); NaN statistics become catchable errors per §9. |
 | Phillips-Perron test | `phillips_perron_series` against pinned `arch` `PhillipsPerron`'s default Z-tau: constant/exactly-affine/degenerate inputs error (arch raises `InfeasibleTestException` or reports NaN), the Newey-West lag follows this contract's auto/legacy/explicit modes (arch defaults to Schwert), and only `trend` `"c"`/`"ct"` and Z-tau are exposed. | statsmodels 0.15 has no Phillips-Perron test (verified); `arch.unitroot.PhillipsPerron` implements Z-tau and Z-alpha for `"n"`/`"c"`/`"ct"`. | PP is verified against arch at the global tolerances; the unexposed variants are a deliberately smaller surface, not an unverified one. |
+| Zivot-Andrews break candidates | Only candidates whose break leaves at least one regression row on each side are evaluated; a window with none is `NO_ADMISSIBLE_BREAK`. Rank-deficient designs and perfect fits are typed errors (`SINGULAR_DESIGN`/`ZERO_RESIDUAL_VARIANCE`), and the selected break is the earliest on exact t-statistic ties. | statsmodels rank-checks only its first candidate (raising there) and otherwise relies on Python negative slicing for early breaks, `inv` for later ones, and can report NaN/inf t-values; `argmin` keeps the earliest tie. | A structural break has to be interior to be estimated; silently evaluating a different design (negative slicing) or pseudo-inverting would hand the caller a number for a model they did not request. |
 | Conditional heteroskedasticity (§10.17) | `arch_lm_test_series` reproduces statsmodels `het_arch` exactly (same default lag, auxiliary squared-lag regression, LM/F statistics) and errors instead of returning NaN; `garch_volatility_series` fits arch's constant-mean GARCH(1,1) Gaussian QMLE with `alpha + beta < 1` enforced by construction, arch's EWMA backcast, deterministic multi-start Nelder-Mead, and arch's four-parameter AIC/BIC; `gjr_garch_volatility_series` adds the GJR asymmetric term under arch's effective `alpha + gamma >= 0` constraint with the five-parameter AIC/BIC; `egarch_volatility_series` fits the log-variance EGARCH(1,1) with `0 <= beta < 1` enforced by construction, the same backcast and optimiser, and exact normal-expectation multi-step forecasts. | statsmodels `het_arch` returns NaN F statistics on degenerate designs; arch's default `rescale=True` reports the likelihood/criteria of the rescaled series (this contract always works on the input scale), its SLSQP can stop at an interior local optimum when the supremum is on the IGARCH boundary (or on EGARCH's `beta = 1` bound), and degenerate data yields NaN or an exception. | Parity is verified at the stated tolerances (ARCH-LM at the global golden tolerance; GARCH/GJR-GARCH/EGARCH parameters/likelihood 2%, variance path and forecasts 5%), with boundary optima documented rather than asserted, and every degenerate input mapped to a stable error. |
 | ADF singular/perfect fits | `SingularDesign` / `ZeroResidualVariance` errors (rank cut-off relative to each column's scale). | statsmodels OLS falls back to a pseudo-inverse (`pinv`) and reports a statistic for singular/perfect-fit designs. | A pseudo-inverse t-statistic for an unidentifiable regression is not a meaningful number to hand a JS caller; an error is. |
 | Seasonal decomposition edges | Without extrapolation, trend/resid omit the undefined edge indices (centred: `filter_len/2` start; one-sided §10.9: `filter_len-1` start); every output finite. With `extrapolate_trend`, edges are filled by statsmodels' least-squares lines (full-length trend/resid). | statsmodels `seasonal_decompose` reports NaN trend/resid at undefined edges (verified) and fills them only under `extrapolate_trend`. | Omitting undefined indices (with the documented start offset) preserves every defined statsmodels value exactly and invents none; filling is available only as the explicit §10.9 option, replicating statsmodels' segment fits (including its back-segment range). |
@@ -4034,6 +4089,7 @@ partial_autocorrelation_series(ts, vs, 1, "ywadjusted", 0); // [1, 0] (defaults,
 augmented_dickey_fuller_series(ts, vs, 0, "c", "", [], 0);   // throws: lag domain
 kpss_test_series(ts, vs, "c", "", 0);                         // [stat, p, lags, crit...] (§10.9)
 phillips_perron_series(ts, vs, "c", "", 0);                  // [stat, p, lags, crit...] (§10.9)
+zivot_andrews_series(ts, vs, 1, "c", "", 0.15);              // throws: no admissible break on 3 points (§10.9)
 seasonal_decompose_series(ts, vs, 2, "additive", true, "0", "UTC"); // throws: < 2 cycles
 stl_decompose_series(ts, vs, 2, 0, 0, 0, false, 0, 0);       // [seasonal(3), trend(3), resid(3)] (§10.9)
 mstl_decompose_series(ts, vs, [2], [], 0, 0, 0, 0, 0);        // throws: n <= 2 * max(period) (§10.9)

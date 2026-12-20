@@ -391,6 +391,16 @@ fn analytics_exports_end_to_end() {
         egarch[5] > 0.0 && egarch[5] < 1.0,
         "egarch persistence in (0, 1)"
     );
+    // Zivot-Andrews structural-break unit root: seven flat outputs
+    // (statistic, p, three critical values, lag, break index), a
+    // p-value in [0, 1], and integer lag/break positions.
+    let za = zivot_andrews_series(&hetero_timestamps, &heteroskedastic, 2, "c", "AIC", 0.15)
+        .unwrap_or_else(|err| panic!("za failed: {err:?}"));
+    assert_eq!(za.len(), 7);
+    assert!(za.iter().all(|v| v.is_finite()));
+    assert!(za[1] >= 0.0 && za[1] <= 1.0, "za p-value in [0, 1]");
+    assert_eq!(za[5], za[5].trunc(), "za lag is an integer");
+    assert_eq!(za[6], za[6].trunc(), "za break index is an integer");
     // Flat layout: [seasonal (16), trend (12), resid (12)].
     let seasonal_values = [
         12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0, 17.0,
@@ -518,6 +528,12 @@ fn analytics_errors_are_returned_not_panics() {
         phillips_perron_series(&timestamps, &values, "c", "fixed", 0).unwrap_err(),
         phillips_perron_series(&timestamps, &values, "c", "explicit", 10).unwrap_err(),
         phillips_perron_series(&timestamps, &constant, "c", "", 0).unwrap_err(),
+        // Zivot-Andrews: unknown surface/autolag, out-of-range trim, and
+        // an oversized lag.
+        zivot_andrews_series(&timestamps, &values, 1, "n", "", 0.15).unwrap_err(),
+        zivot_andrews_series(&timestamps, &values, 1, "c", "aic", 0.15).unwrap_err(),
+        zivot_andrews_series(&timestamps, &values, 1, "c", "", 0.5).unwrap_err(),
+        zivot_andrews_series(&timestamps, &values, 50, "c", "", 0.15).unwrap_err(),
         // ARCH-LM oversized lag and GARCH constant/horizon errors.
         arch_lm_test_series(&timestamps, &values, 10).unwrap_err(),
         garch_volatility_series(&timestamps, &constant, 1).unwrap_err(),

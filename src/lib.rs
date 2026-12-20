@@ -64,7 +64,8 @@
 //!   and every division is guarded against a zero divisor.
 //! * The analytics exports (descriptive statistics, rolling standard
 //!   deviation, autocorrelation/partial autocorrelation, the
-//!   Augmented Dickey-Fuller and Phillips-Perron tests, KPSS, ARCH-LM,
+//!   Augmented Dickey-Fuller, Zivot-Andrews and Phillips-Perron tests,
+//!   KPSS, ARCH-LM,
 //!   GARCH(1,1)/GJR-GARCH(1,1)/EGARCH(1,1) volatility
 //!   fitting/forecasting, seasonal decomposition, STL, and MSTL)
 //!   treat
@@ -232,9 +233,9 @@
 //! edge-line fill is a decomposition option, not new samples); no
 //! polynomial interpolation (no
 //! defensible stability bound — §10.6); no automatic
-//! period/order/model selection beyond the explicit ADF
-//! `autolag` search (§10.9) and the §10.12 forecast-options
-//! searches; no damped trend, value transforms, or
+//! period/order/model selection beyond the explicit ADF and
+//! Zivot-Andrews `autolag` searches (§10.9) and the §10.12
+//! forecast-options searches; no damped trend, value transforms, or
 //! scaling *inside* the legacy forecast/statistic exports
 //! (explicit fit-on-train matrix scaling exists as the §10.11
 //! `scale_matrix_series` opt-in and the §10.12 internal
@@ -433,7 +434,7 @@ pub use ffi::{
     stl_decompose_series, theta_forecast_series, unobserved_components_forecast_series,
     upsample_series, upsample_series_linear, var_fit_series, var_forecast_series,
     var_irf_fevd_series, var_select_order_series, vecm_fit_series, vecm_forecast_series,
-    welch_psd_series, zoned_timestamp_to_epoch_ms,
+    welch_psd_series, zivot_andrews_series, zoned_timestamp_to_epoch_ms,
 };
 
 #[cfg(test)]

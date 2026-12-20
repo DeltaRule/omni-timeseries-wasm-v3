@@ -146,6 +146,7 @@ masking any material drift; case/comparison counts are exact.
 | `vecm_fit` | `vecm_fit_series` | 14 | 3 | 427 | 6.217249e-14 | 1.001220e1 |
 | `vecm_forecast` | `vecm_forecast_series` | 4 | 0 | 60 | 2.309264e-14 | 3.588599e-15 |
 | `welch_psd` | `welch_psd_series` | 8 | 4 | 128 | 5.456968e-12 | 8.305015e-14 |
+| `za` | `zivot_andrews_series` | 31 | 0 | 155 | 2.216900e-9 | 3.490118e-10 |
 | `zoned_to_epoch_ms` | `zoned_timestamp_to_epoch_ms` | 1 | 1 | 0 | 0 | n/a |
 
 ## Regeneration

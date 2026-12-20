@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 87 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 88 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -53,7 +53,8 @@ use crate::stats::{
     compute_augmented_dickey_fuller_options, compute_autocorrelation, compute_descriptive_stats,
     compute_granger_causality, compute_kpss_test, compute_mstl_decomposition,
     compute_partial_autocorrelation, compute_phillips_perron, compute_rolling_std,
-    compute_seasonal_decomposition_options, compute_stl_decomposition, MstlOptions, StlOptions,
+    compute_seasonal_decomposition_options, compute_stl_decomposition, compute_zivot_andrews,
+    MstlOptions, StlOptions,
 };
 use crate::uc::compute_uc_forecast;
 use crate::validation::{compute_mean, parse_summary_mode, SummaryMode};
@@ -787,6 +788,73 @@ pub fn phillips_perron_series(
         result.critical_values[1],
         result.critical_values[2],
         result.critical_values[3],
+    ])
+}
+
+/// Zivot-Andrews structural-break unit-root test (statsmodels
+/// `zivot_andrews`, contract §10.9): the null is a unit root with a
+/// single structural break, against a stationary alternative with one
+/// break in the intercept, the trend, or both.
+///
+/// JS inputs: series as above, `max_lag: number` (observations; reused
+/// by the ADF lag-selection machinery: with `autolag` set it is the ADF
+/// search cap, `0` selecting the inferred cap; without a search it is
+/// the fixed base lag, `0` selecting statsmodels' `int(12 *
+/// (n/100)^(1/4))` rule), `regression: string` (trimmed, case-sensitive
+/// break surface: `"c"` intercept break, `"t"` trend break, `"ct"`
+/// both), `autolag: string` (trimmed, case-sensitive: `""`/`"none"` =
+/// no search; `"AIC"`/`"BIC"`/`"t-stat"` = the ADF search on the
+/// constant+trend model, exactly statsmodels' single up-front lag
+/// selection), and `trim: number` (finite, in `[0, 1/3]`; the fraction
+/// of the series excluded at each end from the break search, the
+/// statsmodels default 0.15).
+/// Returns the flat array `[statistic, p_value, critical_1pct,
+/// critical_5pct, critical_10pct, used_lag, break_index]`: the smallest
+/// unit-root t-statistic over the candidate breaks, its interpolated
+/// p-value, the 1/5/10% simulated critical values, the lag used in every
+/// break regression, and the selected break index in the series
+/// (statsmodels' `bpidx`). The p-value and critical values are
+/// piecewise-linear interpolations of the Zivot-Andrews (1992)
+/// simulated quantile tables, so the p-value is a table interpolation,
+/// not an exact tail probability.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for an
+/// invalid series (including non-finite values), an unknown regression
+/// or autolag method, a non-finite or out-of-range `trim`, a lag outside
+/// its domain, too few regression observations, no admissible break,
+/// a constant series, a singular or perfect-fit regression, an exceeded
+/// design/work budget, or a non-finite result. It never panics.
+#[wasm_bindgen]
+pub fn zivot_andrews_series(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    max_lag: u32,
+    regression: &str,
+    autolag: &str,
+    trim: f64,
+) -> Result<Vec<f64>, JsValue> {
+    let result = compute_zivot_andrews(timestamps_ms, values, max_lag, regression, autolag, trim)
+        .map_err(to_js_value)?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "lag and break index are slice-derived counts far below 2^53"
+    )]
+    let used_lag = result.used_lag as f64;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "lag and break index are slice-derived counts far below 2^53"
+    )]
+    let break_index = result.break_index as f64;
+    Ok(vec![
+        result.statistic,
+        result.p_value,
+        result.critical_1pct,
+        result.critical_5pct,
+        result.critical_10pct,
+        used_lag,
+        break_index,
     ])
 }
 

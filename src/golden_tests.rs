@@ -2149,6 +2149,61 @@ fn run_case(fixture: &Fixture, case: &Value, tolerance: f64) {
                 );
             }
         }
+        Some("za") => {
+            let expected = case
+                .get("expected")
+                .unwrap_or_else(|| panic!("{context}: missing expected Zivot-Andrews result"));
+            let actual = compute_zivot_andrews(
+                timestamps,
+                values,
+                required_u32(case, "maxlag", &context),
+                required_str(case, "regression", &context),
+                optional_str(case, "autolag", "", &context),
+                optional_f64(case, "trim", 0.15, &context),
+            )
+            .unwrap_or_else(|error| panic!("{context}: Zivot-Andrews failed: {error}"));
+            assert_eq!(
+                actual.used_lag as i64,
+                required_i64(expected, "used_lag", &context),
+                "{context}: ZA used_lag"
+            );
+            assert_eq!(
+                actual.break_index as i64,
+                required_i64(expected, "break_index", &context),
+                "{context}: ZA break_index"
+            );
+            for (actual_value, key) in
+                [(actual.statistic, "statistic"), (actual.p_value, "p_value")]
+            {
+                let expected_value = expected
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{context}: expected ZA {key} not numeric"));
+                assert_close(
+                    actual_value,
+                    expected_value,
+                    tolerance,
+                    &format!("{context} {key}"),
+                );
+            }
+            // Critical values are exact table knots: assert bit equality
+            // (still recording the comparison for the parity report).
+            for (actual_value, key) in [
+                (actual.critical_1pct, "critical_1pct"),
+                (actual.critical_5pct, "critical_5pct"),
+                (actual.critical_10pct, "critical_10pct"),
+            ] {
+                let expected_value = expected
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{context}: expected ZA {key} not numeric"));
+                parity_record(actual_value, expected_value);
+                assert_eq!(
+                    actual_value, expected_value,
+                    "{context}: ZA {key} must match statsmodels exactly"
+                );
+            }
+        }
         Some("arch_lm") => {
             let (case_timestamps, case_values) = case_series(fixture, case, &context);
             let expected = case
@@ -3823,6 +3878,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "stl" => "stl_decompose_series",
         "kpss" => "kpss_test_series",
         "pp" => "phillips_perron_series",
+        "za" => "zivot_andrews_series",
         "arch_lm" => "arch_lm_test_series",
         "mstl" => "mstl_decompose_series",
         "garch" => "garch_volatility_series",

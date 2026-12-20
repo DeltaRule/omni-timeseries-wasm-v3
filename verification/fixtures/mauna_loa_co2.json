@@ -17,7 +17,7 @@
     "licence": "Free public use with attribution/citation, per the NOAA GML data-use notice in the source file header",
     "retrieved_via": "direct download of the NOAA GML monthly file (programmatic)",
     "n_observations": 468,
-    "generated_on": "2026-12-19",
+    "generated_on": "2026-12-20",
     "generated_by": "verification/generate_fixtures.py",
     "sha256_csv": "b68550dff6638190f929a6026414a7d9ff725c7e1a1b9e96e3d79726ffd46141"
   },
@@ -2209,6 +2209,142 @@
         "critical_5pct": -3.419917475283429,
         "critical_2p5pct": -3.6613241165190473,
         "critical_1pct": -3.9782117581446697
+      }
+    },
+    {
+      "id": "za_c_aic",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "c",
+      "autolag": "AIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -10.614721175148485,
+        "p_value": 1e-05,
+        "critical_1pct": -5.27644,
+        "critical_5pct": -4.81067,
+        "critical_10pct": -4.56618,
+        "used_lag": 3,
+        "break_index": 75
+      }
+    },
+    {
+      "id": "za_t_aic",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "t",
+      "autolag": "AIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -13.170786002787828,
+        "p_value": 0.0011500350398729222,
+        "critical_1pct": -5.03421,
+        "critical_5pct": -4.4058,
+        "critical_10pct": -4.13678,
+        "used_lag": 3,
+        "break_index": 164
+      }
+    },
+    {
+      "id": "za_ct_aic",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "ct",
+      "autolag": "AIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -13.157267385363534,
+        "p_value": 0.0007902494694287007,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 3,
+        "break_index": 163
+      }
+    },
+    {
+      "id": "za_ct_bic",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "ct",
+      "autolag": "BIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -13.157267385363534,
+        "p_value": 0.0007902494694287007,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 3,
+        "break_index": 163
+      }
+    },
+    {
+      "id": "za_ct_tstat",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "ct",
+      "autolag": "t-stat",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -13.157267385363534,
+        "p_value": 0.0007902494694287007,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 3,
+        "break_index": 163
+      }
+    },
+    {
+      "id": "za_ct_explicit",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "ct",
+      "autolag": "",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -15.064878172159563,
+        "p_value": 0.000730762310231636,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 4,
+        "break_index": 164
+      }
+    },
+    {
+      "id": "za_ct_explicit_trim0.2",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "ct",
+      "autolag": "",
+      "trim": 0.2,
+      "expected": {
+        "statistic": -15.064878172159563,
+        "p_value": 0.000730762310231636,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 4,
+        "break_index": 164
+      }
+    },
+    {
+      "id": "za_c_inferred",
+      "operation": "za",
+      "maxlag": 0,
+      "regression": "c",
+      "autolag": "",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -3.4441266918669395,
+        "p_value": 0.7146442021245102,
+        "critical_1pct": -5.27644,
+        "critical_5pct": -4.81067,
+        "critical_10pct": -4.56618,
+        "used_lag": 17,
+        "break_index": 290
       }
     },
     {

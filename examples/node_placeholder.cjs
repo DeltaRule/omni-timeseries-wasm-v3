@@ -28,6 +28,7 @@ const {
   augmented_dickey_fuller_series,
   kpss_test_series,
   phillips_perron_series,
+  zivot_andrews_series,
   arch_lm_test_series,
   garch_volatility_series,
   gjr_garch_volatility_series,
@@ -349,6 +350,20 @@ assert.ok(pp.every(Number.isFinite), "pp outputs finite");
 assert.ok(pp[1] >= 0 && pp[1] <= 1, "pp p-value in [0, 1]");
 const ppExplicit = phillips_perron_series(tenTs, adfValues, "ct", "explicit", 2);
 assert.equal(ppExplicit[2], 2, "explicit mode reports the requested lag");
+// Zivot-Andrews structural-break unit root: [statistic, p_value, crit1,
+// crit5, crit10, used_lag, break_index]. Needs a longer, varying series
+// than the unit-root smoke above (the 10-point zig-zag leaves the
+// auxiliary design singular for every trimmed candidate).
+const zaValues = Array.from(
+  { length: 80 },
+  (_, t) => ((t * 13) % 23) - 11 + (t % 2 === 0 ? 3 : -4),
+);
+const zaTs = Array.from({ length: 80 }, (_, i) => BigInt(i * 1000));
+const za = zivot_andrews_series(zaTs, zaValues, 2, "c", "AIC", 0.15);
+console.log(`zivot_andrews_series(..., 2, "c", "AIC", 0.15) = ${za}`);
+assert.equal(za.length, 7);
+assert.ok(za.every(Number.isFinite), "za outputs finite");
+assert.ok(za[1] >= 0 && za[1] <= 1, "za p-value in [0, 1]");
 // ARCH-LM test: [lm, lm_p, f, f_p, lags].
 const archLm = arch_lm_test_series(tenTs, adfValues, 2);
 console.log(`arch_lm_test_series(..., 2) = ${archLm}`);
@@ -815,6 +830,10 @@ assert.throws(
 assert.throws(
   () => augmented_dickey_fuller_series(tenTs, tenVs, 0, "C", "", [], 0),
   /unknown regression/,
+);
+assert.throws(
+  () => zivot_andrews_series(tenTs, tenVs, 1, "c", "", 0.5),
+  /\[INVALID_ZA_TRIM\] invalid Zivot-Andrews trim/,
 );
 assert.throws(
   () => seasonal_decompose_series(tenTs, tenVs, 6, "additive", true, "0", "UTC"),
