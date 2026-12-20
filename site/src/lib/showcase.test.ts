@@ -1402,7 +1402,7 @@ describe("showcase inputs and timing", () => {
     runShowcase(ctx, {}, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([1, 1]);
     // Only differenced_series' input changed: it re-runs, the rest reuse
-    // their previous results instead of executing all 87 again.
+    // their previous results instead of executing all 88 again.
     runShowcase(ctx, { differenced_series: { lag: 2 } }, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([2, 1]);
   });
