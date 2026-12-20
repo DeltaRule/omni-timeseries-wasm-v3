@@ -382,6 +382,15 @@ fn analytics_exports_end_to_end() {
     assert_eq!(gjr.len(), 9 + 80 + 5);
     assert!(gjr.iter().all(|v| v.is_finite()));
     assert!(gjr[5] > 0.0 && gjr[5] < 1.0, "gjr persistence in (0, 1)");
+    // EGARCH(1,1): log-variance form with persistence beta.
+    let egarch = egarch_volatility_series(&hetero_timestamps, &heteroskedastic, 5)
+        .unwrap_or_else(|err| panic!("egarch failed: {err:?}"));
+    assert_eq!(egarch.len(), 9 + 80 + 5);
+    assert!(egarch.iter().all(|v| v.is_finite()));
+    assert!(
+        egarch[5] > 0.0 && egarch[5] < 1.0,
+        "egarch persistence in (0, 1)"
+    );
     // Flat layout: [seasonal (16), trend (12), resid (12)].
     let seasonal_values = [
         12.0, 15.0, 14.0, 18.0, 13.0, 16.0, 15.0, 19.0, 14.0, 17.0, 16.0, 20.0, 15.0, 18.0, 17.0,
@@ -515,6 +524,8 @@ fn analytics_errors_are_returned_not_panics() {
         garch_volatility_series(&timestamps, &values, 0).unwrap_err(),
         gjr_garch_volatility_series(&timestamps, &constant, 1).unwrap_err(),
         gjr_garch_volatility_series(&timestamps, &values, 0).unwrap_err(),
+        egarch_volatility_series(&timestamps, &constant, 1).unwrap_err(),
+        egarch_volatility_series(&timestamps, &values, 0).unwrap_err(),
         seasonal_decompose_series(&timestamps, &values, 6, "additive", true, "0", "UTC")
             .unwrap_err(),
         seasonal_decompose_series(&timestamps, &values, 2, "geometric", true, "0", "UTC")

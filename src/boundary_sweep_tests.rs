@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 85 exports.
+//! never-panic / finite-or-error contract across all 87 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -76,7 +76,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 83] = [
+const FALLIBLE_EXPORTS: [&str; 84] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -160,6 +160,7 @@ const FALLIBLE_EXPORTS: [&str; 83] = [
     "arch_lm_test_series",
     "garch_volatility_series",
     "gjr_garch_volatility_series",
+    "egarch_volatility_series",
 ];
 
 /// `i64` scalar parameters (windows, bounds, thresholds, steps) at
@@ -729,6 +730,11 @@ trait SweepApi {
         horizon: u32,
     ) -> Result<Vec<f64>, String>;
     fn gjr_garch_volatility_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn egarch_volatility_series(
         timestamps_ms: &[i64],
         values: &[f64],
         horizon: u32,
@@ -1576,6 +1582,29 @@ impl SweepApi for NativeSweep {
         horizon: u32,
     ) -> Result<Vec<f64>, String> {
         let result = compute_gjr_garch_volatility(timestamps_ms, values, horizon)
+            .map_err(|error| error.boundary_message())?;
+        let mut output = vec![
+            result.mu,
+            result.omega,
+            result.alpha,
+            result.gamma,
+            result.beta,
+            result.persistence,
+            result.log_likelihood,
+            result.aic,
+            result.bic,
+        ];
+        output.extend(result.conditional_variance);
+        output.extend(result.forecasts);
+        Ok(output)
+    }
+
+    fn egarch_volatility_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        let result = compute_egarch_volatility(timestamps_ms, values, horizon)
             .map_err(|error| error.boundary_message())?;
         let mut output = vec![
             result.mu,
@@ -2888,6 +2917,14 @@ impl SweepApi for ExportedSweep {
     ) -> Result<Vec<f64>, String> {
         super::gjr_garch_volatility_series(timestamps_ms, values, horizon)
             .map_err(js_error_to_string)
+    }
+
+    fn egarch_volatility_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        horizon: u32,
+    ) -> Result<Vec<f64>, String> {
+        super::egarch_volatility_series(timestamps_ms, values, horizon).map_err(js_error_to_string)
     }
 
     fn granger_causality_series(
@@ -5235,6 +5272,52 @@ fn sweep_gjr_garch<A: SweepApi>(
             export,
             &context,
             A::gjr_garch_volatility_series(&case.timestamps, &case.values, horizon),
+            None,
+        );
+        if let Some(values) = output {
+            assert!(values.len() >= 9, "{context}: flat layout header");
+            let persistence = values[5];
+            assert!(
+                (0.0..1.0).contains(&persistence),
+                "{context}: persistence must lie in [0, 1), got {persistence}"
+            );
+            for (index, &variance) in values[9..].iter().enumerate() {
+                assert!(
+                    variance.is_finite() && variance > 0.0,
+                    "{context}: variance[{index}] must be positive, got {variance}"
+                );
+            }
+            let expected = 9 + usize::try_from(horizon).unwrap_or(usize::MAX) + case.values.len();
+            if horizon <= 100 {
+                assert_eq!(values.len(), expected, "{context}: flat layout length");
+            }
+        }
+    };
+    for case in pool {
+        for &horizon in &[0_u32, 1, 5, u32::MAX] {
+            check(case, horizon, coverage);
+        }
+    }
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let horizon = pick_u32(rng, &[0, 1, 2, 5, 100, u32::MAX]);
+        check(&case, horizon, coverage);
+    }
+}
+
+fn sweep_egarch<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "egarch_volatility_series";
+    let check = |case: &SeriesCase, horizon: u32, coverage: &mut Coverage| {
+        let context = format!("{export} case={} horizon={horizon}", case.label);
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::egarch_volatility_series(&case.timestamps, &case.values, horizon),
             None,
         );
         if let Some(values) = output {
@@ -9602,6 +9685,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_arch_lm::<A>(&mut rng, &pool, &mut coverage);
     sweep_garch::<A>(&mut rng, &pool, &mut coverage);
     sweep_gjr_garch::<A>(&mut rng, &pool, &mut coverage);
+    sweep_egarch::<A>(&mut rng, &pool, &mut coverage);
     sweep_granger::<A>(&mut rng, &pool, &mut coverage);
     sweep_seasonal_decompose::<A>(&mut rng, &pool, &mut coverage);
     sweep_stl::<A>(&mut rng, &pool, &mut coverage);

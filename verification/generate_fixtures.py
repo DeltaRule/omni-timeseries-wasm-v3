@@ -814,6 +814,54 @@ def reference_gjr_garch(values: np.ndarray, horizon: int) -> dict:
     }
 
 
+# Deterministic seed and path count for arch's EGARCH simulation
+# forecasts: arch exposes EGARCH multi-step forecasts only by simulation
+# (its analytic forecast is one-step only), so the pinned seed makes the
+# recorded reference reproducible while the Rust exact expectation stays
+# well inside the contract's 5% forecast tolerance.
+EGARCH_SIMULATION_SEED = 20261219
+EGARCH_SIMULATIONS = 200_000
+
+
+def reference_egarch(values: np.ndarray, horizon: int) -> dict:
+    """Constant-mean EGARCH(1,1) fit and variance forecasts from arch.
+
+    ``rescale=False`` keeps every reported quantity on the input
+    scale; the model is
+    ``arch_model(y, mean="Constant", vol="EGARCH", p=1, o=1, q=1)``.
+    Persistence is ``beta``, arch's EGARCH stationarity expression
+    (its constraint is ``sum beta <= 1``). The horizon forecasts are
+    arch's seeded simulation mean because its analytic EGARCH forecast
+    only supports horizon 1.
+    """
+    fit = arch_model(
+        values, mean="Constant", vol="EGARCH", p=1, o=1, q=1, rescale=False
+    ).fit(disp="off")
+    rng = np.random.default_rng(EGARCH_SIMULATION_SEED)
+    forecasts = fit.forecast(
+        horizon=horizon,
+        method="simulation",
+        simulations=EGARCH_SIMULATIONS,
+        rng=rng.standard_normal,
+        reindex=False,
+    ).variance.values[0]
+    parameters = [float(value) for value in np.asarray(fit.params)]
+    variance = [float(value) ** 2 for value in np.asarray(fit.conditional_volatility)]
+    return {
+        "mu": parameters[0],
+        "omega": parameters[1],
+        "alpha": parameters[2],
+        "gamma": parameters[3],
+        "beta": parameters[4],
+        "persistence": parameters[4],
+        "loglikelihood": float(fit.loglikelihood),
+        "aic": float(fit.aic),
+        "bic": float(fit.bic),
+        "conditional_variance": variance,
+        "forecasts": [float(value) for value in forecasts],
+    }
+
+
 def reference_seasonal_decompose(values: np.ndarray, period: int, model: str) -> dict:
     """Classical decomposition, centred filter, edge indices omitted.
 
@@ -1174,6 +1222,49 @@ def gjr_garch_cases(
             "parameter_relative_tolerance": 0.02,
             "variance_relative_tolerance": 0.05,
             "expected": reference_gjr_garch(differenced, horizon),
+        }
+    ]
+
+
+def egarch_cases(
+    values: np.ndarray, horizon: int = 5, limit: int | None = None
+) -> list[dict]:
+    """EGARCH(1,1) case on the first differences of a fixture series.
+
+    Same self-contained layout and per-case tolerances as
+    :func:`garch_cases` (contract §10.17): the differenced series is
+    recorded in the case, 2% relative on parameters/persistence/
+    log-likelihood/criteria and 5% on the conditional-variance path and
+    forecasts. arch is the independent reference; its
+    ``p=1, o=1, q=1`` EGARCH is the log-variance model with the
+    symmetric ``alpha`` and asymmetric ``gamma`` innovation terms and
+    persistence ``beta``.
+
+    ``limit`` truncates the input before differencing (the sunspots
+    case uses the same 100-observation prefix as GARCH). Only series
+    whose arch fit is interior are used: on the AirPassengers difference
+    arch's EGARCH hits its ``beta = 1`` boundary (or a worse local
+    optimum), where this contract's enforced ``beta < 1`` fit is not a
+    stable parity target, so the EGARCH cases live on Mauna Loa CO2 and
+    Sunspots.
+    """
+    series = np.asarray(values, dtype=float)
+    if limit is not None:
+        series = series[: limit + 1]
+    differenced = np.diff(series)
+    return [
+        {
+            "id": "egarch_constant_diff",
+            "operation": "egarch",
+            "values": [float(v) for v in differenced],
+            "horizon": int(horizon),
+            "parameter_relative_tolerance": 0.02,
+            "variance_relative_tolerance": 0.05,
+            # arch only simulates EGARCH multi-step forecasts; the seed
+            # and path count make the recorded mean reproducible.
+            "simulation_seed": EGARCH_SIMULATION_SEED,
+            "simulations": EGARCH_SIMULATIONS,
+            "expected": reference_egarch(differenced, horizon),
         }
     ]
 
@@ -6689,6 +6780,19 @@ def error_cases(
             "values": [7.0] * int(len(timestamps_ms)),
             "expect_error": "zero variance",
         },
+        {
+            "id": "egarch_invalid_horizon_error",
+            "operation": "egarch",
+            "horizon": 0,
+            "expect_error": "invalid horizon",
+        },
+        {
+            "id": "egarch_constant_series_error",
+            "operation": "egarch",
+            "horizon": 1,
+            "values": [7.0] * int(len(timestamps_ms)),
+            "expect_error": "zero variance",
+        },
     ]
 
 
@@ -6977,7 +7081,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
             models=("ar",),
         )
         + forecast_error_cases(train_n=444, period=12)
-        + granger_cases(values, loaded["air_passengers"][1]),
+        + granger_cases(values, loaded["air_passengers"][1])
+        + egarch_cases(values),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]
@@ -7054,7 +7159,8 @@ def build_fixtures(output_dir: Path, *, accept_new_upstream_data: bool = False) 
         + ets_cases(values[:200], period=1, horizon=24, fixture_id="sunspots")
         + uc_cases(values[:200], seasonal_period=1, horizon=6, fixture_id="sunspots")
         + garch_cases(values, limit=100)
-        + gjr_garch_cases(values, limit=100),
+        + gjr_garch_cases(values, limit=100)
+        + egarch_cases(values, limit=100),
     }
     write_fixture(
         output_dir, dataset, ts, values, csv_bytes=csv_bytes_by_dataset[dataset["id"]]

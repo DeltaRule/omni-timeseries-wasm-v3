@@ -65,8 +65,8 @@
 //! * The analytics exports (descriptive statistics, rolling standard
 //!   deviation, autocorrelation/partial autocorrelation, the
 //!   Augmented Dickey-Fuller and Phillips-Perron tests, KPSS, ARCH-LM,
-//!   GARCH(1,1) volatility fitting/forecasting,
-//!   seasonal decomposition, STL, and MSTL)
+//!   GARCH(1,1)/GJR-GARCH(1,1)/EGARCH(1,1) volatility
+//!   fitting/forecasting, seasonal decomposition, STL, and MSTL)
 //!   treat
 //!   lags and seasonal periods as *observation counts* (the
 //!   statsmodels convention), never as millisecond durations: the
@@ -413,8 +413,8 @@ pub use ffi::{
     business_day_grid_series, calendar_features_series, calendar_sine_series, concat_series,
     count_gaps_over_ms, crate_version, deduplicate_series, descriptive_stats_series,
     differenced_series, dominant_fft_series, dominant_windowed_fft_series, downsample_series,
-    epoch_ms_to_iso_timestamp, ets_forecast_series, ewma_series, ewma_std_series,
-    feature_selection_series, forecast_backtest_series, garch_volatility_series,
+    egarch_volatility_series, epoch_ms_to_iso_timestamp, ets_forecast_series, ewma_series,
+    ewma_std_series, feature_selection_series, forecast_backtest_series, garch_volatility_series,
     gjr_garch_volatility_series, granger_causality_series, has_regular_grid_series,
     holt_forecast_options_series, holt_forecast_series, holt_winters_forecast_options_series,
     holt_winters_forecast_series, impute_series, infer_frequency_series, interpolate_series,

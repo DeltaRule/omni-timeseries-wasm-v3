@@ -1679,6 +1679,50 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
             context,
             STATSMODELS_TOLERANCE,
         )
+    elif operation == "egarch":
+        # Constant-mean EGARCH(1,1) from arch on the recorded series
+        # (rescale=False keeps likelihood/criteria on the input scale).
+        # arch's analytic EGARCH forecast is one-step only, so the
+        # multi-step reference is its seeded simulation mean, replayed
+        # with the seed/path count recorded in the case.
+        series = np.asarray(case["values"], dtype=float) if "values" in case else values
+        fit = arch_model(
+            series, mean="Constant", vol="EGARCH", p=1, o=1, q=1, rescale=False
+        ).fit(disp="off")
+        rng = np.random.default_rng(int(case["simulation_seed"]))
+        forecasts = fit.forecast(
+            horizon=case["horizon"],
+            method="simulation",
+            simulations=int(case["simulations"]),
+            rng=rng.standard_normal,
+            reindex=False,
+        ).variance.values[0]
+        expected = case["expected"]
+        parameters = [float(value) for value in np.asarray(fit.params)]
+        for key, actual in [
+            ("mu", parameters[0]),
+            ("omega", parameters[1]),
+            ("alpha", parameters[2]),
+            ("gamma", parameters[3]),
+            ("beta", parameters[4]),
+            ("persistence", parameters[4]),
+            ("loglikelihood", float(fit.loglikelihood)),
+            ("aic", float(fit.aic)),
+            ("bic", float(fit.bic)),
+        ]:
+            assert_close_tol(actual, expected[key], context, STATSMODELS_TOLERANCE)
+        assert_close_list_tol(
+            [float(value) ** 2 for value in np.asarray(fit.conditional_volatility)],
+            expected["conditional_variance"],
+            context,
+            STATSMODELS_TOLERANCE,
+        )
+        assert_close_list_tol(
+            [float(value) for value in forecasts],
+            expected["forecasts"],
+            context,
+            STATSMODELS_TOLERANCE,
+        )
     elif operation == "granger":
         # Both columns are recorded in the case (the candidate cause and
         # sometimes the target override the fixture series); recompute
@@ -3787,7 +3831,7 @@ def recompute_error_case(fixture: dict, case: dict, context: str) -> None:
     elif case["operation"] == "arch_lm":
         # Rust requires lags < n.
         assert case["lags"] >= len(timestamps), f"{context}: lag is within domain"
-    elif case["operation"] in ("garch", "gjr_garch"):
+    elif case["operation"] in ("garch", "gjr_garch", "egarch"):
         if "values" in case:
             assert len(set(case["values"])) == 1, (
                 f"{context}: overridden series is not constant"
@@ -4079,6 +4123,22 @@ def test_garch_cases_live_on_the_volatility_fixtures():
     assert sunspots_gjr["expected"]["alpha"] == pytest.approx(1.0)
     assert sunspots_gjr["expected"]["gamma"] == pytest.approx(-1.0)
     assert sunspots_gjr["expected"]["persistence"] < 1.0
+    # EGARCH is asserted only where arch's fit is interior: on Mauna
+    # Loa CO2 and a Sunspots prefix (the AirPassengers difference drives
+    # arch's beta to its upper bound 1 or to a worse local optimum,
+    # where the enforced beta < 1 fit is not a stable parity target).
+    for fixture_id in ("mauna_loa_co2", "sunspots"):
+        egarch = next(
+            case
+            for case in load_fixture(fixture_id)["cases"]
+            if case["operation"] == "egarch" and "expected" in case
+        )
+        assert 0.0 <= egarch["expected"]["beta"] < 0.9, fixture_id
+        assert egarch["expected"]["persistence"] == egarch["expected"]["beta"]
+        assert len(egarch["expected"]["forecasts"]) == egarch["horizon"]
+        assert all(
+            value > 0.0 for value in egarch["expected"]["conditional_variance"]
+        ), fixture_id
 
 
 def test_adf_recomputation_emits_no_warnings():

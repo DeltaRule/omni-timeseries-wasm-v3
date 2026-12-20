@@ -31,11 +31,12 @@ the Markdown table against the JSON.
   selection uses per-case `0.06` (forecasts), `0.01` (AIC/BIC) and
   `0.15` (simulated interval half-widths; exact-form intervals use
   `1e-4`) relative tolerances, with the selected code exact, for
-  the same optimiser reason (contract §10.13). GARCH(1,1) and
-  GJR-GARCH(1,1) use `0.02` (parameters/persistence/
-  log-likelihood/AIC/BIC) and `0.05` (conditional-variance path
-  and forecasts) relative tolerances against arch, also an
-  optimiser difference (contract §10.17).
+  the same optimiser reason (contract §10.13). GARCH(1,1),
+  GJR-GARCH(1,1) and EGARCH(1,1) use `0.02` (parameters/
+  persistence/log-likelihood/AIC/BIC) and `0.05`
+  (conditional-variance path and forecasts) relative
+  tolerances against arch, also an optimiser difference
+  (contract §10.17).
 - **Integer-exact rows.** Counts, gaps, timestamps, bucket/grid
   starts, rankings, and indices are compared exactly and record
   no float comparisons; `max_abs_error = 0` there is by
@@ -77,6 +78,7 @@ masking any material drift; case/comparison counts are exact.
 | `dominant_fft` | `dominant_fft_series` | 4 | 0 | 12 | 8.940697e-8 | 1.116779e-15 |
 | `dominant_windowed_fft` | `dominant_windowed_fft_series` | 8 | 0 | 40 | 7.450581e-9 | 1.786358e-15 |
 | `downsample` | `downsample_series` | 11 | 4 | 41 | 1.136868e-13 | 3.510121e-16 |
+| `egarch` | `egarch_volatility_series` | 2 | 8 | 595 | 2.755815e0 | 5.014702e-3 |
 | `epoch_to_iso` | `epoch_ms_to_iso_timestamp` | 1 | 0 | 0 | 0 | n/a |
 | `ewma` | `ewma_series` | 16 | 4 | 3776 | 2.273737e-13 | 8.299257e-16 |
 | `ewma_std` | `ewma_std_series` | 8 | 0 | 1888 | 1.216804e-13 | 5.326952e-14 |

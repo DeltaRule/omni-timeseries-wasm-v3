@@ -113,6 +113,11 @@ export interface TimeSeriesWasm {
     values: Values,
     horizon: number,
   ): Float64Array;
+  egarch_volatility_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    horizon: number,
+  ): Float64Array;
   granger_causality_series(
     timestampsMs: Timestamps,
     y: Values,

@@ -19,7 +19,7 @@ import {
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
-// The full export surface of src/ffi.rs (86 functions). The pre-commit
+// The full export surface of src/ffi.rs (87 functions). The pre-commit
 // site-wasm-coverage hook re-derives this set from the Rust source; this
 // list pins it from the site side.
 const EXPECTED_EXPORTS = [
@@ -42,6 +42,7 @@ const EXPECTED_EXPORTS = [
   "arch_lm_test_series",
   "garch_volatility_series",
   "gjr_garch_volatility_series",
+  "egarch_volatility_series",
   "granger_causality_series",
   "var_fit_series",
   "var_select_order_series",
@@ -141,6 +142,8 @@ function permissiveStub(n: number): TimeSeriesWasm {
     garch_volatility_series: (_t: unknown, _v: unknown, horizon: number) =>
       fill(8 + n + Math.max(0, horizon)),
     gjr_garch_volatility_series: (_t: unknown, _v: unknown, horizon: number) =>
+      fill(9 + n + Math.max(0, horizon)),
+    egarch_volatility_series: (_t: unknown, _v: unknown, horizon: number) =>
       fill(9 + n + Math.max(0, horizon)),
     granger_causality_series: (_t: unknown, _y: unknown, _x: unknown, maxLag: number) =>
       fill(9 * Math.max(0, maxLag)),
@@ -1397,7 +1400,7 @@ describe("showcase inputs and timing", () => {
     runShowcase(ctx, {}, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([1, 1]);
     // Only differenced_series' input changed: it re-runs, the rest reuse
-    // their previous results instead of executing all 86 again.
+    // their previous results instead of executing all 87 again.
     runShowcase(ctx, { differenced_series: { lag: 2 } }, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([2, 1]);
   });
@@ -1426,6 +1429,7 @@ describe("showcase inputs and timing", () => {
       ["arch_lm_test_series", { lags: 1.5 }],
       ["garch_volatility_series", { horizon: 1.5 }],
       ["gjr_garch_volatility_series", { horizon: 1.5 }],
+      ["egarch_volatility_series", { horizon: 1.5 }],
       ["residual_diagnostics_series", { maxLag: 1.5 }],
       ["residual_diagnostics_series", { modelDf: 1.5 }],
       ["sort_series", { sampleCount: 1.5 }],
@@ -1459,6 +1463,7 @@ describe("showcase inputs and timing", () => {
       ["arch_lm_test_series", { lags: MAX_U32 + 1 }, /"lags".*\[0, 4294967295\]/],
       ["garch_volatility_series", { horizon: MAX_U32 + 1 }, /"horizon".*\[1, 4294967295\]/],
       ["gjr_garch_volatility_series", { horizon: MAX_U32 + 1 }, /"horizon".*\[1, 4294967295\]/],
+      ["egarch_volatility_series", { horizon: MAX_U32 + 1 }, /"horizon".*\[1, 4294967295\]/],
       ["residual_diagnostics_series", { maxLag: MAX_U32 + 1 }, /"maxLag".*\[1, 4294967295\]/],
       ["residual_diagnostics_series", { modelDf: MAX_U32 + 1 }, /"modelDf".*\[0, 4294967295\]/],
       ["autocorrelation_series", { maxLag: MAX_U32 + 1 }, /"maxLag".*\[0, 4294967295\]/],

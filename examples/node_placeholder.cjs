@@ -31,6 +31,7 @@ const {
   arch_lm_test_series,
   garch_volatility_series,
   gjr_garch_volatility_series,
+  egarch_volatility_series,
   granger_causality_series,
   autocorrelation_series,
   count_gaps_over_ms,
@@ -369,6 +370,12 @@ console.log(`gjr_garch_volatility_series(..., 5) = ${gjrGarch}`);
 assert.equal(gjrGarch.length, 9 + adfValues.length + 5);
 assert.ok(gjrGarch.every(Number.isFinite), "gjr garch outputs finite");
 assert.ok(gjrGarch[5] >= 0 && gjrGarch[5] < 1, "gjr garch persistence in [0, 1)");
+// EGARCH(1,1): same flat header with log-variance persistence beta.
+const egarch = egarch_volatility_series(tenTs, adfValues, 5);
+console.log(`egarch_volatility_series(..., 5) = ${egarch}`);
+assert.equal(egarch.length, 9 + adfValues.length + 5);
+assert.ok(egarch.every(Number.isFinite), "egarch outputs finite");
+assert.ok(egarch[5] >= 0 && egarch[5] < 1, "egarch persistence in [0, 1)");
 // Granger causality: flat per-lag blocks of
 // [lag, ssr_f, ssr_f_p, ssr_chi2, ssr_chi2_p, lr, lr_p, params_f, params_f_p].
 const grangerX = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0, 5.0, 3.0];
