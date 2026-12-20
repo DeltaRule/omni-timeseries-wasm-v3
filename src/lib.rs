@@ -427,7 +427,7 @@ pub use ffi::{
     merge_series, mstl_decompose_series, multi_series_feature_selection_series,
     one_hot_encode_series, partial_autocorrelation_series, phillips_perron_series,
     placeholder_count_in_window, placeholder_mean, placeholder_summary,
-    resample_onto_inferred_grid_series, residual_diagnostics_series,
+    resample_onto_inferred_grid_series, residual_diagnostics_series, rfe_series,
     rolling_features_selected_series, rolling_features_series,
     rolling_features_window_selected_series, rolling_features_window_series, rolling_mean_series,
     rolling_mean_window_series, rolling_std_series, rolling_std_window_series, scale_matrix_series,

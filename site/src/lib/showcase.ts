@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 90), each executed against the currently loaded cleaned series
+// (all 91), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -2485,6 +2485,47 @@ export const SHOWCASE: ShowcaseEntry[] = [
             String(i + 1),
             `lag ${featureIndex + 1}`,
             formatNumber(scores[featureIndex] as number),
+          ]),
+        },
+      };
+    },
+  },
+
+  {
+    name: "rfe_series",
+    family: "Features",
+    blurb: "Recursive elimination of the lag columns by smallest OLS coefficient (scikit-learn RFE); the mask keeps the requested count.",
+    params: [
+      numberInput("maxLag", "Max lag (observations)", 12, { min: 1 }),
+      numberInput("keep", "Features to keep", 3, { min: 0 }),
+    ],
+    run: (ctx) => {
+      const maxLag = Math.min(
+        integerParam(ctx, "maxLag", 1),
+        featureMaxLagForLength(ctx.values.length, "pearson"),
+      );
+      const keep = integerParam(ctx, "keep", 0, maxLag);
+      const matrix = ctx.wasm.lag_features_series(ctx.timestamps, ctx.values, maxLag);
+      const raw = [
+        ...ctx.wasm.rfe_series(matrix, ctx.values.slice(maxLag), maxLag, keep),
+      ];
+      const ranking = raw.slice(0, maxLag);
+      const support = raw.slice(maxLag);
+      const kept = support.filter((flag) => flag === 1).length;
+      const elimination = ranking
+        .map((rank, feature) => ({ rank, feature }))
+        .sort((a, b) => b.rank - a.rank);
+      const firstEliminated = elimination.find((entry) => entry.rank > 1);
+      return {
+        summary:
+          `${kept} of ${maxLag} lag features kept` +
+          (firstEliminated ? `; first eliminated = lag ${firstEliminated.feature + 1}` : ""),
+        table: {
+          head: ["Rank", "Feature", "Kept"],
+          rows: elimination.slice(0, 5).map(({ rank, feature }) => [
+            formatNumber(rank, 0),
+            `lag ${feature + 1}`,
+            support[feature] === 1 ? "yes" : "no",
           ]),
         },
       };

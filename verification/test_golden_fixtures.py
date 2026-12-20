@@ -52,10 +52,12 @@ from scipy.signal import lombscargle as scipy_lombscargle
 from scipy.signal import spectrogram as scipy_spectrogram
 from scipy.signal import welch as scipy_welch
 from sklearn.feature_selection import (
+    RFE,
     SelectKBest,
     f_regression,
     mutual_info_regression,
 )
+from sklearn.linear_model import LinearRegression
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
 from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
@@ -130,6 +132,7 @@ REQUIRED_OPERATIONS = {
     "dominant_windowed_fft",
     "lomb_scargle",
     "feature_selection",
+    "rfe",
     "calendar_sine",
     "impute_series",
     "interpolate_series",
@@ -2501,6 +2504,23 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close_list(scores, expected["scores"], context)
         ranking = sorted(range(max_lag), key=lambda j: (-criterion[j], j))
         assert ranking == expected["ranking"], context
+    elif operation == "rfe":
+        expected = case["expected"]
+        max_lag = case["max_lag"]
+        matrix = np.column_stack(
+            [values[max_lag - lag : len(values) - lag] for lag in range(1, max_lag + 1)]
+        )
+        target = values[max_lag:]
+        selector = RFE(
+            LinearRegression(), n_features_to_select=int(case["k"]), step=1
+        ).fit(matrix, target)
+        assert [int(rank) for rank in selector.ranking_] == expected["ranking"], context
+        assert [int(flag) for flag in selector.support_] == expected["support"], context
+        # The recorded mask is exactly the rank-1 prefix, so a fixture can
+        # never claim support inconsistent with its ranking.
+        assert expected["support"] == [
+            1 if rank == 1 else 0 for rank in expected["ranking"]
+        ], context
     elif operation == "calendar_sine":
         expected_sine = calendar_sine_reference(
             timestamps, case["period"], case.get("zone", "UTC")

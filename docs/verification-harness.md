@@ -498,7 +498,10 @@ written exactly (integers plain, otherwise shortest round-trip repr).
   expected object `scores`/`ranking`), `multi_feature_selection`
   (with `method`/`target_index` and the stored aligned `series`
   entries; expected object `scores`/`ranking` over original column
-  indices), and `calendar_sine` (with `period`/`zone`; expected
+  indices), `rfe` (with `max_lag`/`k`; the same past-only lag matrix
+  and current-value target; expected object `ranking`/`support` from
+  scikit-learn `RFE(LinearRegression(), step=1)`), and
+  `calendar_sine` (with `period`/`zone`; expected
   flat `sin(π·f)` values — generator: pandas tz-aware boundaries,
   pytest recomputation: `zoneinfo`/`datetime` local dates), the missing-data operations
   `impute_series` (with `method`), `interpolate_series` (with

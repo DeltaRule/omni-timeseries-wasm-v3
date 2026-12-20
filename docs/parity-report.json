@@ -568,6 +568,15 @@
     },
     {
       "error_cases": 0,
+      "export": "rfe_series",
+      "float_comparisons": 0,
+      "max_abs_error": 0.0,
+      "max_rel_error": null,
+      "operation": "rfe",
+      "success_cases": 12
+    },
+    {
+      "error_cases": 0,
       "export": "rolling_features_series",
       "float_comparisons": 6608,
       "max_abs_error": 1.7053025658242404e-13,

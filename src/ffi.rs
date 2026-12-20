@@ -1,4 +1,4 @@
-//! The `#[wasm_bindgen]` boundary: 90 exported wrappers over flat
+//! The `#[wasm_bindgen]` boundary: 91 exported wrappers over flat
 //! JS-friendly inputs. Every fallible wrapper maps the internal
 //! `SeriesError` through `to_js_value`; no wrapper can panic.
 
@@ -20,8 +20,9 @@ use crate::features::{
     compute_differenced, compute_dominant_fft, compute_dominant_windowed_fft,
     compute_feature_selection_options, compute_lag_features, compute_lag_lead_features,
     compute_lomb_scargle, compute_multi_feature_selection, compute_one_hot_encode,
-    compute_rolling_features, compute_rolling_features_selected, compute_scale_matrix,
-    compute_spectrogram, compute_welch_psd,
+    compute_recursive_feature_elimination, compute_rolling_features,
+    compute_rolling_features_selected, compute_scale_matrix, compute_spectrogram,
+    compute_welch_psd,
 };
 use crate::forecast::{
     compute_ar_forecast, compute_ar_forecast_options, compute_forecast_backtest,
@@ -2101,6 +2102,70 @@ pub fn multi_series_feature_selection_series(
         )]
         let value = index as f64;
         output.push(value);
+    }
+    Ok(output)
+}
+
+/// Recursive feature elimination (RFE) with an OLS base estimator,
+/// matching scikit-learn's `RFE(estimator=LinearRegression(),
+/// step=1)`.
+///
+/// JS inputs: `features: Float64Array | number[]` with
+/// `rows * n_features` entries (flat row-major, `rows =
+/// target.length`), `target: Float64Array | number[]` (the aligned
+/// response), `n_features: number`, and `k?: number` (the requested
+/// feature count, optional).
+///
+/// Each iteration fits least squares of the target on an intercept
+/// plus the remaining features and eliminates one feature: the
+/// smallest absolute fitted coefficient (raw OLS `coef_` magnitude;
+/// `LinearRegression` does not standardise). Exact ties eliminate the
+/// lower feature index. Elimination repeats until `k` features remain
+/// (`k` is clamped to `0..=n_features`: `0` eliminates everything,
+/// `>= n_features` keeps everything). Without `k` it runs to one
+/// feature.
+///
+/// Returns `[ranking (n_features, as numbers)]`, scikit-learn's
+/// `ranking_` in feature order (`1` = kept, larger = eliminated
+/// earlier; without `k`, the complete order for
+/// `n_features_to_select = 1`: `n_features` = first eliminated, ...,
+/// `2` = last eliminated, `1` = survivor). When `k` is supplied the
+/// flat result appends the `0/1` support mask (`n_features`, feature
+/// order, `1` exactly for `ranking == 1`), i.e. `[ranking, support]`
+/// exactly scikit-learn's `ranking_`/`support_` for that count.
+///
+/// # Errors
+///
+/// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for a
+/// zero-feature or shape-mismatched matrix, an empty target,
+/// non-finite entries, fewer rows than the intercept-plus-features
+/// design needs (`rows <= n_features`), a constant column or target
+/// (`ZeroVariance`), a singular design, an over-cap matrix, or QR
+/// work over budget (`TooMuchWork`). It never panics.
+#[wasm_bindgen]
+pub fn rfe_series(
+    features: &[f64],
+    target: &[f64],
+    n_features: u32,
+    k: Option<u32>,
+) -> Result<Vec<f64>, JsValue> {
+    let elimination = compute_recursive_feature_elimination(features, target, n_features, k)
+        .map_err(to_js_value)?;
+    let mut output = Vec::with_capacity(
+        elimination.ranking.len() + elimination.support.as_ref().map_or(0, Vec::len),
+    );
+    for rank in elimination.ranking {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "rank of an in-memory feature set is far below 2^53, so f64 is exact here"
+        )]
+        let value = rank as f64;
+        output.push(value);
+    }
+    if let Some(support) = elimination.support {
+        for selected in support {
+            output.push(if selected { 1.0 } else { 0.0 });
+        }
     }
     Ok(output)
 }

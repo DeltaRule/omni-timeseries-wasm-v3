@@ -7009,6 +7009,150 @@ fn feature_selection_rejects_shape_method_and_constant_inputs() {
 }
 
 #[test]
+fn rfe_matches_sklearn_ranking_and_support_across_k() {
+    // 6 rows x 3 features; expected values are scikit-learn
+    // RFE(LinearRegression(), step=1).ranking_/support_ for each k.
+    let features = [
+        1.1, 6.2, 2.0, 2.0, 4.9, 5.0, 2.9, 4.1, 1.0, 4.2, 2.8, 6.0, 4.8, 2.1, 3.0, 6.1, 0.9, 4.0,
+    ];
+    let target = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let run = |k| compute_recursive_feature_elimination(&features, &target, 3, k).unwrap();
+    let k1 = run(Some(1));
+    assert_eq!(k1.ranking, vec![2, 1, 3]);
+    assert_eq!(k1.support, Some(vec![false, true, false]));
+    let k2 = run(Some(2));
+    assert_eq!(k2.ranking, vec![1, 1, 2]);
+    assert_eq!(k2.support, Some(vec![true, true, false]));
+    // k = n_features keeps everything; k > n_features clamps to it.
+    for k in [3, 4] {
+        let all = run(Some(k));
+        assert_eq!(all.ranking, vec![1, 1, 1]);
+        assert_eq!(all.support, Some(vec![true, true, true]));
+    }
+    // k = 0 (scikit-learn rejects it) is the documented extension:
+    // eliminate everything (one more round after k = 1), every rank
+    // > 1, support all zero.
+    let k0 = run(Some(0));
+    assert_eq!(k0.ranking, vec![3, 2, 4]);
+    assert_eq!(k0.support, Some(vec![false, false, false]));
+    // Without k the full elimination order is returned as the
+    // ranking for n_features_to_select = 1 (the k = 1 ranking), with
+    // no support mask.
+    let full = run(None);
+    assert_eq!(full.ranking, k1.ranking);
+    assert_eq!(full.support, None);
+}
+
+#[test]
+fn rfe_weakest_coefficient_ties_break_by_lower_index() {
+    // Stable ascending order: the first exact minimum wins.
+    assert_eq!(weakest_coefficient(&[1.0]), 0);
+    assert_eq!(weakest_coefficient(&[0.5, -0.5, 0.5]), 0);
+    assert_eq!(weakest_coefficient(&[1.0, 0.5, -0.5]), 1);
+    assert_eq!(weakest_coefficient(&[1.0, 0.5, 0.25]), 2);
+    // Magnitudes compare, signs do not.
+    assert_eq!(weakest_coefficient(&[-2.0, 1.0]), 1);
+}
+
+#[test]
+fn rfe_rejects_empty_shape_constant_and_too_few_rows() {
+    let target = [1.0, 2.0, 3.0, 4.0];
+    assert_eq!(
+        compute_recursive_feature_elimination(&[], &[], 1, None),
+        Err(SeriesError::EmptyInput)
+    );
+    assert_eq!(
+        compute_recursive_feature_elimination(&target, &target, 0, None),
+        Err(SeriesError::InvalidFeatureShape {
+            entries: 4,
+            rows: 4,
+            n_features: 0,
+        })
+    );
+    assert_eq!(
+        compute_recursive_feature_elimination(&[1.0; 5], &target[..2], 2, None),
+        Err(SeriesError::InvalidFeatureShape {
+            entries: 5,
+            rows: 2,
+            n_features: 2,
+        })
+    );
+    assert_eq!(
+        compute_recursive_feature_elimination(&[1.0, f64::NAN, 3.0, 4.0], &target, 1, None),
+        Err(SeriesError::NonFiniteValue { index: 1 })
+    );
+    assert_eq!(
+        compute_recursive_feature_elimination(&target, &[1.0, 2.0, f64::INFINITY, 4.0], 1, None),
+        Err(SeriesError::NonFiniteValue { index: 2 })
+    );
+    // The intercept plus every feature must fit in the rows (even
+    // rows == features leaves no residual degrees of freedom).
+    let rows_by_three = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+    for rows in [2_usize, 3] {
+        assert_eq!(
+            compute_recursive_feature_elimination(
+                &rows_by_three[..rows * 3],
+                &target[..rows],
+                3,
+                None
+            ),
+            Err(SeriesError::InsufficientObservations {
+                observations: rows,
+                parameters: 4,
+            })
+        );
+    }
+    // Constant column / constant target (sklearn would fit these;
+    // the contract errors instead, as in feature_selection_series).
+    assert_eq!(
+        compute_recursive_feature_elimination(&[3.0, 3.0, 3.0, 3.0], &target, 1, None),
+        Err(SeriesError::ZeroVariance)
+    );
+    assert_eq!(
+        compute_recursive_feature_elimination(&target, &[7.0, 7.0, 7.0, 7.0], 1, None),
+        Err(SeriesError::ZeroVariance)
+    );
+    // Duplicated columns are collinear with each other: singular.
+    assert_eq!(
+        compute_recursive_feature_elimination(
+            &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+            &[1.0, 3.0, 2.0, 5.0],
+            2,
+            None
+        ),
+        Err(SeriesError::SingularDesign)
+    );
+}
+
+#[test]
+fn rfe_rejects_qr_work_over_budget() {
+    // 12 features, 50,000 rows: the full elimination sweep charges
+    // rows * sum_{m=2..12} (m + 1)^2 = 50,000 * 814 > MAX_QR_WORK.
+    let rows = 50_000_usize;
+    let n_features = 12_usize;
+    let mut features = Vec::with_capacity(rows * n_features);
+    let mut target = Vec::with_capacity(rows);
+    for row in 0..rows {
+        #[allow(clippy::cast_precision_loss)]
+        let row_value = row as f64;
+        for column in 0..n_features {
+            #[allow(clippy::cast_precision_loss)]
+            let column_value = column as f64;
+            features.push(row_value.mul_add(0.001, column_value) % 7.0);
+        }
+        target.push(row_value % 5.0);
+    }
+    assert_eq!(
+        compute_recursive_feature_elimination(&features, &target, 12, None),
+        Err(SeriesError::TooMuchWork {
+            operation: "rfe_series",
+            work: 50_000 * 814,
+            limit: MAX_QR_WORK,
+        })
+    );
+}
+
+#[test]
 fn multi_feature_selection_ranks_other_entries_against_the_chosen_one() {
     // Ticket shape: columns [temperature, wind, humidity]. Against
     // temperature, humidity is a perfect negative correlate (|r| =

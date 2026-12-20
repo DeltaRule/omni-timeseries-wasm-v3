@@ -26270,6 +26270,108 @@
       }
     },
     {
+      "id": "rfe_k1",
+      "operation": "rfe",
+      "max_lag": 11,
+      "k": 1,
+      "expected": {
+        "ranking": [
+          1,
+          2,
+          4,
+          5,
+          6,
+          11,
+          8,
+          7,
+          3,
+          9,
+          10
+        ],
+        "support": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "id": "rfe_k5",
+      "operation": "rfe",
+      "max_lag": 11,
+      "k": 5,
+      "expected": {
+        "ranking": [
+          1,
+          1,
+          1,
+          1,
+          2,
+          7,
+          4,
+          3,
+          1,
+          5,
+          6
+        ],
+        "support": [
+          1,
+          1,
+          1,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "id": "rfe_k11",
+      "operation": "rfe",
+      "max_lag": 11,
+      "k": 11,
+      "expected": {
+        "ranking": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "support": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ]
+      }
+    },
+    {
       "id": "lomb_scargle_power",
       "operation": "lomb_scargle",
       "frequencies": [

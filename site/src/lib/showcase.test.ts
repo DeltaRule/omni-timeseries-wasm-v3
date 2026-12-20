@@ -19,7 +19,7 @@ import {
 } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
-// The full export surface of src/ffi.rs (90 functions). The pre-commit
+// The full export surface of src/ffi.rs (91 functions). The pre-commit
 // site-wasm-coverage hook re-derives this set from the Rust source; this
 // list pins it from the site side.
 const EXPECTED_EXPORTS = [
@@ -58,6 +58,7 @@ const EXPECTED_EXPORTS = [
   "dominant_fft_series",
   "feature_selection_series",
   "multi_series_feature_selection_series",
+  "rfe_series",
   "calendar_sine_series",
   "seasonal_naive_forecast_series",
   "simple_exponential_smoothing_forecast_series",
@@ -353,6 +354,15 @@ function permissiveStub(n: number): TimeSeriesWasm {
         ...Array.from({ length: nSeries }, (_, i) => i).filter(
           (i) => i !== targetIndex,
         ),
+      ]),
+    rfe_series: (_f: unknown, _t: unknown, nf: number, k?: number) =>
+      Float64Array.from([
+        ...Array.from({ length: nf }, (_, i) => i + 1),
+        ...(k === undefined
+          ? []
+          : Array.from({ length: nf }, (_, i) =>
+              i < Math.min(Math.max(k, 0), nf) ? 1 : 0,
+            )),
       ]),
     calendar_sine_series: () => fill(n, 0.5),
     seasonal_naive_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number) => forecast(h),
@@ -1434,7 +1444,7 @@ describe("showcase inputs and timing", () => {
     runShowcase(ctx, {}, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([1, 1]);
     // Only differenced_series' input changed: it re-runs, the rest reuse
-    // their previous results instead of executing all 90 again.
+    // their previous results instead of executing all 91 again.
     runShowcase(ctx, { differenced_series: { lag: 2 } }, cache);
     expect([differencedCalls, smoothedCalls]).toEqual([2, 1]);
   });

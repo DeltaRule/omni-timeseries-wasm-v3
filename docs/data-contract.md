@@ -418,6 +418,7 @@ the budget still caps the path that replaces it:
 | `ar_forecast_series` (QR + prediction) | `observations * parameters^2 + (observations + horizon) * order` | 40,000,000 (`MAX_QR_WORK`), plus design-entry and forecast-point caps |
 | `feature_selection_series` with `"mutual_info"` | `n_features * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
 | `multi_series_feature_selection_series` with `"mutual_info"` (§10.10) | `(n_series - 1) * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`, shared; the error names the multi-entry export) |
+| `rfe_series` (RFE, §10.2) | Householder-QR work `rows * Σ_{m} (m + 1)^2` over every fitted size `m = k+1..=n_features` (`k` = requested kept count, clamped; `1` when omitted) | 40,000,000 (`MAX_QR_WORK`), plus the 1,000,000-entry matrix cap (`MAX_FEATURE_ENTRIES`) |
 | SES/Holt/Holt-Winters fits | `starts * evaluations_per_start * n` worst-case objective visits | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
 | forecast-options smoother fits (§10.12) | expanded `starts * evaluations_per_start * n * candidates` visits, plus one `horizon` term for a Holt-Winters search's winner forecasts (per-candidate fits generate fitted values only; the explicit-period path is the `candidates = 1` case), plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
 | `seasonal_naive_forecast_options_series` (§10.12) | `candidates * n + horizon` visits (one pipeline/fit visit per observation per candidate, charged for the whole search before the loop, plus one visit per winner forecast step — horizon forecasts are generated only for the winning candidate, never per candidate; the explicit-period path is the `candidates = 1` case) plus 301·n Box-Cox estimate visits when estimating `lambda` | 40,000,000 (`MAX_FORECAST_FIT_SAMPLE_VISITS`) |
@@ -508,6 +509,7 @@ bench service (owner non-goal) and the audit is never a hook.
 | `ewma_std_series` | `(timestamps_ms, values, mode, parameter, adjust) => Float64Array` | one bias-corrected EWMA std per observation (§10.7) |
 | `dominant_fft_series` | `(timestamps_ms, values) => Float64Array` | `[period_samples, power, bin_index, frequency]` |
 | `feature_selection_series` | `(features, target, n_features, method, k?, threshold?, threshold_mode?, mutual_info_mode?) => Float64Array` | flat `[scores (n_features), ranking (n_features)]`, plus `support (n_features, 0/1)` when `k`/`threshold` is supplied, over the row-major matrix (§10.2) |
+| `rfe_series` | `(features, target, n_features, k?) => Float64Array` | flat `[ranking (n_features)]`, plus `support (n_features, 0/1)` when `k` is supplied; recursive OLS elimination matching scikit-learn `RFE(LinearRegression(), step=1)` (§10.2) |
 | `seasonal_naive_forecast_series` | `(timestamps_ms, values, period, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = period` (§10.3) |
 | `simple_exponential_smoothing_forecast_series` | `(timestamps_ms, values, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 1` (§10.3) |
 | `holt_forecast_series` | `(timestamps_ms, values, horizon) => Float64Array` | flat `[forecasts (horizon), mae, rmse, mape]`, fitted window from `t = 1` (§10.3) |
@@ -851,6 +853,36 @@ then independently in Rust and in the pytest recomputation.
   AirPassengers lag matrix and a discretised AirPassengers case are
   verified against SelectKBest and `mutual_info_regression`/
   `mutual_info_classif` respectively.
+- **Recursive feature elimination (RFE).** `rfe_series(features,
+  target, n_features, k?)` takes the same flat row-major
+  `rows × n_features` matrix and aligned target as
+  `feature_selection_series`, and recursively fits the OLS model
+  `target ~ [1, remaining features]` (Householder QR). Each iteration
+  eliminates exactly one feature (`step = 1`): the one with the
+  smallest absolute fitted coefficient. `LinearRegression` does not
+  standardise, so these are the raw `coef_` magnitudes scikit-learn
+  squares, not z-scores; exact coefficient-magnitude ties eliminate
+  the lower feature index (scikit-learn's stable ascending argsort).
+  `ranking` is scikit-learn's `ranking_`: `1` for kept features and
+  `2, 3, ...` for eliminated ones, larger meaning eliminated earlier
+  (every elimination round increments all already-eliminated
+  features). `k` is optional and clamped to `0..=n_features`: with
+  `k` supplied elimination stops at `k` (`0` eliminates everything,
+  `>= n_features` keeps everything) and the flat output is
+  `[ranking (n_features as f64), support (n_features, 0/1)]` with
+  support exactly `ranking == 1` (scikit-learn's `support_`); without
+  `k` it runs to one feature and returns `[ranking]` only, the
+  complete elimination order (`n_features` = first eliminated, ...,
+  `2` = last eliminated, `1` = survivor; scikit-learn's `ranking_`
+  for `n_features_to_select = 1`). Validation reuses the selection
+  rules: shape (`InvalidFeatureShape`; empty target `EmptyInput`),
+  finite entries, the `MAX_FEATURE_ENTRIES` matrix cap, at least
+  `n_features + 1` rows (`InsufficientObservations` for the
+  intercept-plus-features design; scikit-learn's SVD fit also accepts
+  an underdetermined matrix), constant column or target
+  (`ZeroVariance`), and the QR work budget (§2.6). A collinear design
+  is `SingularDesign`. The golden cases verify elimination order,
+  `ranking_` and `support_` against scikit-learn `RFE` exactly.
 
 ### 10.3 Prediction exports: fitted-window and leakage semantics
 
@@ -4245,6 +4277,7 @@ contract cannot drift per call site.
 | Selection constant/perfect cases | Constant column/target = `ZeroVariance` error for every method; perfect correlation under `f_regression` = `NonFiniteResult` error. | SciPy `pearsonr`/`spearmanr` return NaN for constant input (verified); scikit-learn `f_regression(force_finite=True)` (the default) returns `F=0` for constant and `F=f64::MAX` for perfect correlation. | The finite-or-error contract (§9) replaces both NaN sentinels and force-finite caps uniformly, as with descriptive moments and ACF; on every non-degenerate input the scores match the libraries exactly. |
 | MI jitter and duplicate radii | The `1e-10` jitter is reproduced exactly (legacy MT19937 polar Gaussian, seed 42, row-major then target draws) so jittered neighbour counts match scikit-learn; exact-duplicate joint points use the strict-`<` count definition (`n_x = 0` at radius 0). The optional discreteness modes follow scikit-learn's `discrete_mask` exactly (discrete sides are neither scaled nor jittered and consume no draws), use NumPy's reduction order for scaling on the continuous side (pairwise summation: `X[:, continuous_mask]` is an F-contiguous view, so every column reduces at unit stride, and the target is 1-D) so the Ross KD-tree radius boundaries agree, CD/DC are the Ross `_compute_mi_cd` estimator, and DD is `mutual_info_score`. | scikit-learn adds the same jitter from its `RandomState` and counts via KD-tree `nextafter(radius, 0)` queries (whose radius-0 edge is implementation-defined); its discrete modes are `mutual_info_regression(discrete_features=True)` / `mutual_info_classif`. | Matches scikit-learn to 1e-8 on the golden real series, where the jitter alone moves MI by ~1e-2 on quantised data; the strict-count definition only differs at exact triple-duplicate points, where the KD-tree edge has no stable mathematical meaning. The discrete modes are verified against scikit-learn on the AirPassengers lag matrix (classification and regression forms) within the global 1e-8 tolerance. |
 | Selection ranking ties | Criterion-descending, exact ties to the lower feature index (documented, deterministic); top-k is the ranking prefix, and the optional support mask is that prefix filtered by the threshold (threshold first, then `k`), so it is never a truncation inconsistent with the ranking. | scikit-learn `SelectKBest` picks top-k via `argpartition`, whose tie handling is unspecified (verified behaviour varies with k/ordering), ranks signed scores, and has no threshold option (a caller filters `scores_` afterwards). | A flat WASM ranking must be reproducible call-to-call; deterministic index tie-breaking is the only stable contract. For non-negative criteria (F/MI) it agrees with SelectKBest whenever there is no exact tie at the cut; for Pearson/Spearman it orders the absolute score where SelectKBest orders the signed score, so the two subsets can differ when a correlation crossing the cut is negative. `k > n_features` clamps exactly like SelectKBest's `[-k:]`, while `k = 0` is the explicit empty mask. |
+| Recursive feature elimination | OLS with intercept by Householder QR; the smallest absolute coefficient is eliminated per round, exact ties to the lower index; constant column/target and `rows <= n_features` error; `k` clamps to `0..=n_features` (`0` eliminates all) and an omitted `k` ranks the full order to one feature. | scikit-learn `RFE(LinearRegression(), step=1)` fits by SVD least squares (so an underdetermined matrix still "works"), rejects `k = 0`, warns and keeps all features for `k > n_features`, and fits constant inputs (zero coefficients). | The elimination definition and `ranking_`/`support_` are identical on every well-posed golden case (verified exactly); the contract's finite-or-error rule replaces the constant-input fit, and the row domain refuses the underdetermined pseudo-inverse fit that has no residual degrees of freedom. `k = 0`/`k > n` clamping follows the existing `feature_selection_series` option convention. |
 | Lag/lead selection (§10.11) | Lags and leads are separate explicit lists in one opt-in export; lead columns read after the row target and are labelled leakage-prone; the default lag matrix never contains them. Zero/current offsets are not selectable. | pandas `shift(-k)` frames happily mix leads into a feature matrix with no marking. | Future reads are legitimate only when labelled as such at the boundary; keeping them out of the default matrix makes the leak-free pairing the path of least resistance. |
 | Calendar features (§10.11) | Zone-local integer fields (Monday = 0 weekday, pandas spelling) plus cyclic sin/cos of the *integer* fields; timezone always explicit (§10.4 set). | pandas `.dt` accessors expose the same fields; typical recipes build fractional cyclic encodings from continuous time. | Integer-field cyclic encodings are the documented, reproducible definition here (no hidden fractional interpolation); fractional variants remain a caller-side composition from the raw fields. |
 | Scaling / one-hot fit semantics (§10.11) | Two-matrix calls: parameters/categories come only from the stated fit (training) matrix; parameters are not returned (re-pass the fit matrix); unseen one-hot categories error. Constant columns follow scikit-learn's scale-1 handling. | scikit-learn `fit`/`transform` objects persist parameters across calls and `OneHotEncoder(handle_unknown="ignore")` emits all-zero rows. | The flat stateless boundary cannot carry a fitted object; stating the fit slice per call is the leak-free contract, and an unseen-category error beats a silently empty encoding. |

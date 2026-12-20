@@ -6113,3 +6113,158 @@ src/statespace.rs:1080:59-1080:60 src/statespace.rs:1147:17-1147:57 src/statespa
 src/statespace.rs:1173:9-1173:52 src/statespace.rs:1191:13-1191:53 src/statespace.rs:1215:5-1215:38
 src/statespace.rs:1231:48-1231:49 src/statespace.rs:1233:9-1233:52 src/statespace.rs:1278:17-1278:57
 ```
+
+## RFE revision (recursive feature elimination, §10.2)
+
+Re-recorded after adding `rfe_series` (recursive feature elimination over an OLS base estimator, §10.2). Only `src/features.rs` (cutoff 2987 -> 3161) and `src/ffi.rs` (cutoff 4086 -> 4151) shifted; every other file's lists above are unchanged, and those lists remain the historical record for this revision's predecessor. Non-test lines 18,580 -> 18,688 (96.43% -> 96.34%; 663 -> 684 uncovered); non-test regions 22,377 -> 22,509 (92.18% -> 92.12%; 1,749 -> 1,774 uncovered). The new `compute_recursive_feature_elimination` and its wrapper are exercised natively by the RFE unit tests and the exact golden RFE cases; the remaining new uncovered lines and regions fall in the same categories as the existing selections: WASM-only wrapper plumbing (the native suite cannot run `#[wasm_bindgen]` wrappers) and defensive `?`/error edges on inputs the validation above them already rules out (shape, constant-column/target, row-domain and work-budget guards, singular designs and non-finite results).
+
+Complete current line list for the two touched files:
+
+- src/features.rs:212, src/features.rs:215, src/features.rs:224, src/features.rs:270, src/features.rs:766, src/features.rs:778, src/features.rs:1013, src/features.rs:1138, src/features.rs:1437, src/features.rs:1704, src/features.rs:1709, src/features.rs:2019, src/features.rs:2022, src/features.rs:2386, src/features.rs:2423, src/features.rs:2595, src/features.rs:3022
+- src/ffi.rs:832-841, src/ffi.rs:846, src/ffi.rs:851-861, src/ffi.rs:1230-1254, src/ffi.rs:1256-1259, src/ffi.rs:1261-1263, src/ffi.rs:1304-1313, src/ffi.rs:1315-1316, src/ffi.rs:1776-1797, src/ffi.rs:2146-2157, src/ffi.rs:2162-2163, src/ffi.rs:2165-2167, src/ffi.rs:2169-2171, src/ffi.rs:2361-2371, src/ffi.rs:2488-2499, src/ffi.rs:2543-2565, src/ffi.rs:3630-3643, src/ffi.rs:3675-3681, src/ffi.rs:3683-3686, src/ffi.rs:3688, src/ffi.rs:3693, src/ffi.rs:3695-3696, src/ffi.rs:3727-3738, src/ffi.rs:3774-3781, src/ffi.rs:3783-3787, src/ffi.rs:3844-3851, src/ffi.rs:3928-3948, src/ffi.rs:3989-4012, src/ffi.rs:4073-4084, src/ffi.rs:4125-4150
+
+Complete current region list for the two touched files:
+
+```text
+src/features.rs:97:52-97:53 src/features.rs:124:63-124:64 src/features.rs:161:71-161:72
+src/features.rs:212:9-212:30 src/features.rs:215:9-215:49 src/features.rs:222:49-222:50
+src/features.rs:224:9-224:49 src/features.rs:226:55-226:56 src/features.rs:227:66-227:67
+src/features.rs:249:48-249:49 src/features.rs:255:57-255:58 src/features.rs:270:9-270:23
+src/features.rs:272:63-272:64 src/features.rs:290:84-290:85 src/features.rs:295:91-295:92
+src/features.rs:372:94-372:95 src/features.rs:373:96-373:97 src/features.rs:396:94-396:95
+src/features.rs:400:96-400:97 src/features.rs:420:86-420:87 src/features.rs:425:91-425:92
+src/features.rs:530:75-530:76 src/features.rs:534:98-534:99 src/features.rs:548:57-548:58
+src/features.rs:556:57-556:58 src/features.rs:561:72-561:73 src/features.rs:564:75-564:76
+src/features.rs:565:80-565:81 src/features.rs:587:72-587:73 src/features.rs:604:52-604:53
+src/features.rs:605:86-605:87 src/features.rs:673:89-673:90 src/features.rs:717:57-717:58
+src/features.rs:718:64-718:65 src/features.rs:720:86-720:87 src/features.rs:764:93-764:94
+src/features.rs:766:26-766:27 src/features.rs:768:87-768:88 src/features.rs:771:97-771:98
+src/features.rs:774:82-774:83 src/features.rs:776:90-776:91 src/features.rs:778:25-778:65
+src/features.rs:780:84-780:85 src/features.rs:783:78-783:79 src/features.rs:784:48-784:51
+src/features.rs:805:52-805:53 src/features.rs:841:30-841:31 src/features.rs:843:89-843:90
+src/features.rs:905:47-905:48 src/features.rs:907:28-907:29 src/features.rs:908:89-908:90
+src/features.rs:934:60-934:61 src/features.rs:1013:9-1013:44 src/features.rs:1030:33-1030:34
+src/features.rs:1070:94-1070:95 src/features.rs:1071:96-1071:97 src/features.rs:1101:66-1101:67
+src/features.rs:1101:77-1101:78 src/features.rs:1108:59-1108:60 src/features.rs:1111:48-1111:49
+src/features.rs:1130:55-1130:56 src/features.rs:1130:57-1130:58 src/features.rs:1134:49-1134:50
+src/features.rs:1134:59-1134:60 src/features.rs:1138:9-1138:45 src/features.rs:1148:82-1148:83
+src/features.rs:1187:94-1187:95 src/features.rs:1189:74-1189:75 src/features.rs:1195:6-1195:7
+src/features.rs:1239:94-1239:95 src/features.rs:1248:48-1248:49 src/features.rs:1253:64-1253:65
+src/features.rs:1257:42-1257:43 src/features.rs:1262:52-1262:53 src/features.rs:1265:67-1265:68
+src/features.rs:1308:94-1308:95 src/features.rs:1323:79-1323:80 src/features.rs:1328:6-1328:7
+src/features.rs:1329:67-1329:68 src/features.rs:1332:94-1332:95 src/features.rs:1343:46-1343:47
+src/features.rs:1348:56-1348:57 src/features.rs:1397:76-1397:77 src/features.rs:1402:61-1402:62
+src/features.rs:1407:43-1407:44 src/features.rs:1415:51-1415:52 src/features.rs:1417:85-1417:86
+src/features.rs:1418:67-1418:68 src/features.rs:1435:85-1435:86 src/features.rs:1437:9-1437:46
+src/features.rs:1439:76-1439:77 src/features.rs:1440:69-1440:70 src/features.rs:1441:54-1441:55
+src/features.rs:1442:71-1442:72 src/features.rs:1460:38-1460:39 src/features.rs:1463:38-1463:39
+src/features.rs:1576:66-1576:67 src/features.rs:1677:53-1677:54 src/features.rs:1682:36-1682:37
+src/features.rs:1683:36-1683:37 src/features.rs:1697:36-1697:37 src/features.rs:1698:36-1698:37
+src/features.rs:1699:52-1699:53 src/features.rs:1704:13-1704:19 src/features.rs:1709:13-1709:19
+src/features.rs:1811:72-1811:73 src/features.rs:1861:48-1861:49 src/features.rs:1864:74-1864:75
+src/features.rs:1878:29-1878:30 src/features.rs:1879:29-1879:30 src/features.rs:1883:28-1883:29
+src/features.rs:1920:69-1920:70 src/features.rs:1927:80-1927:81 src/features.rs:1966:38-1966:39
+src/features.rs:1968:52-1968:53 src/features.rs:1972:89-1972:90 src/features.rs:1987:84-1987:85
+src/features.rs:1990:64-1990:65 src/features.rs:1991:54-1991:55 src/features.rs:1998:52-1998:53
+src/features.rs:2001:47-2001:48 src/features.rs:2019:9-2019:46 src/features.rs:2022:9-2022:49
+src/features.rs:2024:70-2024:71 src/features.rs:2174:25-2174:26 src/features.rs:2174:47-2174:48
+src/features.rs:2191:29-2191:30 src/features.rs:2191:51-2191:52 src/features.rs:2210:51-2210:52
+src/features.rs:2220:84-2220:85 src/features.rs:2222:76-2222:77 src/features.rs:2223:42-2223:43
+src/features.rs:2230:71-2230:72 src/features.rs:2243:60-2243:61 src/features.rs:2263:14-2263:15
+src/features.rs:2265:90-2265:91 src/features.rs:2266:75-2266:76 src/features.rs:2299:59-2299:60
+src/features.rs:2300:59-2300:60 src/features.rs:2328:48-2328:49 src/features.rs:2331:6-2331:7
+src/features.rs:2386:9-2386:44 src/features.rs:2393:66-2393:67 src/features.rs:2401:72-2401:73
+src/features.rs:2416:41-2416:42 src/features.rs:2423:52-2423:53 src/features.rs:2435:56-2435:57
+src/features.rs:2483:54-2483:55 src/features.rs:2518:79-2518:80 src/features.rs:2525:89-2525:90
+src/features.rs:2526:60-2526:61 src/features.rs:2551:71-2551:72 src/features.rs:2554:81-2554:82
+src/features.rs:2555:55-2555:56 src/features.rs:2570:48-2570:49 src/features.rs:2571:96-2571:97
+src/features.rs:2588:57-2588:58 src/features.rs:2589:57-2589:58 src/features.rs:2595:9-2595:23
+src/features.rs:2628:47-2628:50 src/features.rs:2768:89-2768:90 src/features.rs:2842:18-2842:19
+src/features.rs:2865:92-2865:93 src/features.rs:2988:89-2988:90 src/features.rs:2996:41-2996:42
+src/features.rs:3022:58-3022:59 src/features.rs:3113:87-3113:88 src/features.rs:3129:83-3129:84
+src/ffi.rs:105:78-105:79 src/ffi.rs:106:64-106:65 src/ffi.rs:158:86-158:87
+src/ffi.rs:159:38-159:49 src/ffi.rs:159:50-159:88 src/ffi.rs:195:89-195:90
+src/ffi.rs:196:38-196:49 src/ffi.rs:196:50-196:88 src/ffi.rs:266:26-266:27
+src/ffi.rs:305:26-305:27 src/ffi.rs:421:26-421:27 src/ffi.rs:461:30-461:31
+src/ffi.rs:667:26-667:27 src/ffi.rs:720:30-720:31 src/ffi.rs:779:30-779:31
+src/ffi.rs:832:1-839:31 src/ffi.rs:840:18-840:39 src/ffi.rs:840:18-841:30
+src/ffi.rs:840:40-840:53 src/ffi.rs:840:55-840:61 src/ffi.rs:840:63-840:70
+src/ffi.rs:840:72-840:82 src/ffi.rs:841:30-841:31 src/ffi.rs:846:20-846:42
+src/ffi.rs:851:23-851:48 src/ffi.rs:852:5-860:7 src/ffi.rs:852:8-852:12 src/ffi.rs:853:9-853:25
+src/ffi.rs:854:9-854:23 src/ffi.rs:855:9-855:29 src/ffi.rs:856:9-856:29 src/ffi.rs:857:9-857:30
+src/ffi.rs:861:1-861:2 src/ffi.rs:887:83-887:84 src/ffi.rs:931:95-931:96
+src/ffi.rs:979:90-979:91 src/ffi.rs:1029:96-1029:97 src/ffi.rs:1110:26-1110:27
+src/ffi.rs:1181:26-1181:27 src/ffi.rs:1230:1-1240:31 src/ffi.rs:1241:25-1241:51
+src/ffi.rs:1241:25-1254:26 src/ffi.rs:1242:9-1242:22 src/ffi.rs:1243:9-1243:15
+src/ffi.rs:1245:22-1245:38 src/ffi.rs:1246:23-1246:40 src/ffi.rs:1247:13-1247:18
+src/ffi.rs:1248:13-1248:21 src/ffi.rs:1249:13-1249:20 src/ffi.rs:1254:26-1254:27
+src/ffi.rs:1256:9-1256:27 src/ffi.rs:1256:9-1256:91 src/ffi.rs:1256:28-1256:53
+src/ffi.rs:1257:5-1257:40 src/ffi.rs:1258:22-1258:45 src/ffi.rs:1259:9-1259:33
+src/ffi.rs:1261:5-1261:40 src/ffi.rs:1262:5-1262:15 src/ffi.rs:1263:1-1263:2
+src/ffi.rs:1304:1-1309:31 src/ffi.rs:1310:19-1310:44 src/ffi.rs:1310:19-1310:95
+src/ffi.rs:1310:45-1310:58 src/ffi.rs:1310:60-1310:61 src/ffi.rs:1310:95-1310:96
+src/ffi.rs:1311:22-1311:40 src/ffi.rs:1311:22-1311:59 src/ffi.rs:1312:19-1312:27
+src/ffi.rs:1313:9-1313:37 src/ffi.rs:1315:5-1315:15 src/ffi.rs:1316:1-1316:2
+src/ffi.rs:1692:84-1692:85 src/ffi.rs:1776:1-1785:31 src/ffi.rs:1786:5-1786:25
+src/ffi.rs:1786:5-1796:26 src/ffi.rs:1787:9-1787:22 src/ffi.rs:1788:9-1788:15
+src/ffi.rs:1789:9-1789:20 src/ffi.rs:1790:9-1790:24 src/ffi.rs:1791:9-1791:22
+src/ffi.rs:1792:9-1792:23 src/ffi.rs:1797:1-1797:2 src/ffi.rs:1976:26-1976:27
+src/ffi.rs:2096:30-2096:31 src/ffi.rs:2146:1-2151:31 src/ffi.rs:2152:23-2152:60
+src/ffi.rs:2152:23-2153:30 src/ffi.rs:2152:61-2152:69 src/ffi.rs:2152:71-2152:77
+src/ffi.rs:2153:30-2153:31 src/ffi.rs:2154:22-2154:40 src/ffi.rs:2154:22-2156:6
+src/ffi.rs:2155:9-2155:34 src/ffi.rs:2155:37-2155:65 src/ffi.rs:2157:17-2157:36
+src/ffi.rs:2162:21-2162:32 src/ffi.rs:2163:9-2163:27 src/ffi.rs:2165:8-2165:47
+src/ffi.rs:2166:25-2166:32 src/ffi.rs:2167:13-2167:19 src/ffi.rs:2167:28-2167:36
+src/ffi.rs:2167:39-2167:42 src/ffi.rs:2167:52-2167:55 src/ffi.rs:2169:5-2169:6
+src/ffi.rs:2170:5-2170:15 src/ffi.rs:2171:1-2171:2 src/ffi.rs:2202:30-2202:31
+src/ffi.rs:2234:30-2234:31 src/ffi.rs:2263:92-2263:93 src/ffi.rs:2299:30-2299:31
+src/ffi.rs:2332:97-2332:98 src/ffi.rs:2361:1-2367:31 src/ffi.rs:2368:18-2368:40
+src/ffi.rs:2368:18-2369:30 src/ffi.rs:2368:41-2368:54 src/ffi.rs:2368:56-2368:62
+src/ffi.rs:2368:64-2368:70 src/ffi.rs:2369:30-2369:31 src/ffi.rs:2370:5-2370:27
+src/ffi.rs:2371:1-2371:2 src/ffi.rs:2488:1-2495:31 src/ffi.rs:2496:18-2496:38
+src/ffi.rs:2496:18-2497:30 src/ffi.rs:2496:39-2496:52 src/ffi.rs:2496:54-2496:60
+src/ffi.rs:2496:62-2496:68 src/ffi.rs:2496:70-2496:77 src/ffi.rs:2497:30-2497:31
+src/ffi.rs:2498:5-2498:27 src/ffi.rs:2499:1-2499:2 src/ffi.rs:2543:1-2552:31
+src/ffi.rs:2553:18-2553:37 src/ffi.rs:2553:18-2563:26 src/ffi.rs:2554:9-2554:22
+src/ffi.rs:2555:9-2555:15 src/ffi.rs:2556:9-2556:14 src/ffi.rs:2557:9-2557:24
+src/ffi.rs:2558:9-2558:14 src/ffi.rs:2559:9-2559:17 src/ffi.rs:2563:26-2563:27
+src/ffi.rs:2564:5-2564:27 src/ffi.rs:2565:1-2565:2 src/ffi.rs:2640:26-2640:27
+src/ffi.rs:2697:26-2697:27 src/ffi.rs:2761:26-2761:27 src/ffi.rs:2835:26-2835:27
+src/ffi.rs:2910:26-2910:27 src/ffi.rs:3366:26-3366:27 src/ffi.rs:3398:94-3398:95
+src/ffi.rs:3430:88-3430:89 src/ffi.rs:3459:96-3459:97 src/ffi.rs:3502:26-3502:27
+src/ffi.rs:3542:26-3542:27 src/ffi.rs:3583:26-3583:27 src/ffi.rs:3630:1-3636:31
+src/ffi.rs:3637:15-3637:30 src/ffi.rs:3637:15-3637:89 src/ffi.rs:3637:31-3637:36
+src/ffi.rs:3637:38-3637:46 src/ffi.rs:3637:48-3637:52 src/ffi.rs:3637:89-3637:90
+src/ffi.rs:3638:22-3638:32 src/ffi.rs:3639:5-3639:33 src/ffi.rs:3640:5-3640:31
+src/ffi.rs:3641:5-3641:11 src/ffi.rs:3641:5-3641:57 src/ffi.rs:3641:20-3641:27
+src/ffi.rs:3641:29-3641:36 src/ffi.rs:3642:5-3642:15 src/ffi.rs:3643:1-3643:2
+src/ffi.rs:3675:1-3681:31 src/ffi.rs:3683:9-3683:33 src/ffi.rs:3683:9-3683:94
+src/ffi.rs:3683:34-3683:39 src/ffi.rs:3683:41-3683:49 src/ffi.rs:3683:51-3683:55
+src/ffi.rs:3683:94-3683:95 src/ffi.rs:3684:22-3684:40 src/ffi.rs:3684:22-3684:74
+src/ffi.rs:3685:16-3685:35 src/ffi.rs:3686:9-3686:38 src/ffi.rs:3688:21-3688:39
+src/ffi.rs:3693:9-3693:37 src/ffi.rs:3695:5-3695:15 src/ffi.rs:3696:1-3696:2
+src/ffi.rs:3727:1-3735:31 src/ffi.rs:3736:5-3736:25 src/ffi.rs:3736:5-3737:30
+src/ffi.rs:3736:26-3736:31 src/ffi.rs:3736:33-3736:41 src/ffi.rs:3736:43-3736:47
+src/ffi.rs:3736:49-3736:55 src/ffi.rs:3736:57-3736:62 src/ffi.rs:3738:1-3738:2
+src/ffi.rs:3774:1-3781:31 src/ffi.rs:3783:9-3783:29 src/ffi.rs:3783:9-3783:97
+src/ffi.rs:3783:30-3783:35 src/ffi.rs:3783:37-3783:45 src/ffi.rs:3783:47-3783:51
+src/ffi.rs:3783:53-3783:59 src/ffi.rs:3783:97-3783:98 src/ffi.rs:3784:22-3784:31
+src/ffi.rs:3785:5-3785:29 src/ffi.rs:3786:5-3786:15 src/ffi.rs:3787:1-3787:2
+src/ffi.rs:3844:1-3849:31 src/ffi.rs:3850:5-3850:35 src/ffi.rs:3850:5-3850:95
+src/ffi.rs:3850:36-3850:41 src/ffi.rs:3850:43-3850:51 src/ffi.rs:3851:1-3851:2
+src/ffi.rs:3928:1-3936:31 src/ffi.rs:3937:15-3937:31 src/ffi.rs:3937:15-3946:26
+src/ffi.rs:3938:9-3938:14 src/ffi.rs:3939:9-3939:17 src/ffi.rs:3940:9-3940:13
+src/ffi.rs:3941:9-3941:15 src/ffi.rs:3942:9-3942:18 src/ffi.rs:3946:26-3946:27
+src/ffi.rs:3947:5-3947:24 src/ffi.rs:3948:1-3948:2 src/ffi.rs:3989:1-3999:31
+src/ffi.rs:4000:5-4000:26 src/ffi.rs:4000:5-4011:26 src/ffi.rs:4001:9-4001:14
+src/ffi.rs:4002:9-4002:17 src/ffi.rs:4003:9-4003:13 src/ffi.rs:4004:9-4004:15
+src/ffi.rs:4005:9-4005:18 src/ffi.rs:4006:9-4006:19 src/ffi.rs:4007:9-4007:22
+src/ffi.rs:4012:1-4012:2 src/ffi.rs:4073:1-4081:31 src/ffi.rs:4082:5-4082:23
+src/ffi.rs:4082:5-4083:30 src/ffi.rs:4082:24-4082:29 src/ffi.rs:4082:31-4082:39
+src/ffi.rs:4082:41-4082:45 src/ffi.rs:4082:47-4082:53 src/ffi.rs:4082:55-4082:63
+src/ffi.rs:4084:1-4084:2 src/ffi.rs:4125:1-4136:31 src/ffi.rs:4137:5-4137:28
+src/ffi.rs:4137:5-4149:26 src/ffi.rs:4138:9-4138:14 src/ffi.rs:4139:9-4139:17
+src/ffi.rs:4140:9-4140:13 src/ffi.rs:4141:9-4141:15 src/ffi.rs:4142:9-4142:17
+src/ffi.rs:4143:9-4143:17 src/ffi.rs:4144:9-4144:14 src/ffi.rs:4145:9-4145:14
+src/ffi.rs:4150:1-4150:2
+```

@@ -66,6 +66,7 @@ EXPECTED_EXPORTS = {
     "dominant_fft_series",
     "feature_selection_series",
     "multi_series_feature_selection_series",
+    "rfe_series",
     "calendar_sine_series",
     "seasonal_naive_forecast_series",
     "forecast_backtest_series",
@@ -140,6 +141,7 @@ INTEGER_ONLY_OPERATIONS = {
     "zoned_to_epoch_ms",
     "epoch_to_iso",
     "business_day_grid",
+    "rfe",
 }
 
 SMOOTHER_OPERATIONS = {

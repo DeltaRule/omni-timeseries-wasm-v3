@@ -1,19 +1,22 @@
 //! Feature extraction and selection: past-only lag features,
 //! differencing, time-windowed rolling features, the dominant FFT
-//! period (direct DFT / Bluestein), and univariate feature selection
+//! period (direct DFT / Bluestein), univariate feature selection
 //! (Pearson/Spearman/F scores and Kraskov mutual information with
-//! its MT19937 jitter replication).
+//! its MT19937 jitter replication), and recursive feature
+//! elimination over an OLS base estimator.
 
 use std::collections::{BTreeMap, HashSet};
 
 use crate::error::SeriesError;
 use crate::limits::{
     FFT_DIRECT_MAX_POINTS, MAX_FEATURE_ENTRIES, MAX_FFT_POINTS, MAX_LOMB_SCARGLE_VISITS,
-    MAX_MUTUAL_INFO_PAIR_VISITS, MAX_ROLLING_WINDOW_SAMPLES, MAX_SPECTRAL_VISITS, MI_N_NEIGHBORS,
-    MI_RANDOM_STATE_SEED,
+    MAX_MUTUAL_INFO_PAIR_VISITS, MAX_QR_WORK, MAX_ROLLING_WINDOW_SAMPLES, MAX_SPECTRAL_VISITS,
+    MI_N_NEIGHBORS, MI_RANDOM_STATE_SEED,
 };
 use crate::resampling::trailing_window_total_samples;
-use crate::stats::{centred_scaled_values, centred_scaled_with_scale, compute_population_moments};
+use crate::stats::{
+    centred_scaled_values, centred_scaled_with_scale, compute_population_moments, least_squares_qr,
+};
 use crate::validation::{
     checked_work, finite_checked, max_value, mean_from_sum, min_value, parse_mutual_info_mode,
     parse_rolling_feature_columns, parse_scaler_method, parse_selection_method,
@@ -2888,6 +2891,177 @@ fn compute_feature_selection_for(
         scores,
         ranking,
         support,
+    })
+}
+
+/// Recursive feature elimination result computed internally; never
+/// exposed as a struct. `ranking` is scikit-learn's `ranking_` in
+/// feature order (`1` = kept, larger = eliminated earlier: the first
+/// eliminated feature carries the largest rank), and `support` is the
+/// optional mask in feature order (`true` = kept), present exactly
+/// when the caller requested a feature count `k`. The flat export
+/// concatenates `[ranking(as f64), support?(0/1)]`.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RecursiveFeatureElimination {
+    pub(crate) ranking: Vec<usize>,
+    pub(crate) support: Option<Vec<bool>>,
+}
+
+/// Position of the smallest absolute coefficient, ties resolved to the
+/// earliest position (the lowest feature index in elimination order).
+/// This is scikit-learn's stable ascending argsort of the squared
+/// coefficients: the first minimum is eliminated.
+pub(crate) fn weakest_coefficient(coefficients: &[f64]) -> usize {
+    let mut weakest = 0_usize;
+    for (position, &coefficient) in coefficients.iter().enumerate().skip(1) {
+        if coefficient.abs() < coefficients[weakest].abs() {
+            weakest = position;
+        }
+    }
+    weakest
+}
+
+/// Whether one column of a flat row-major matrix is exactly constant.
+/// Callers guarantee `rows >= 1` and a shape-valid `column`.
+#[allow(
+    clippy::float_cmp,
+    reason = "exact equality defines a constant column: any differing entry is real variation, and an epsilon margin would hide it"
+)]
+fn column_is_constant(features: &[f64], rows: usize, ncols: usize, column: usize) -> bool {
+    let first = features[column];
+    (1..rows).all(|row| features[row * ncols + column] == first)
+}
+
+/// Recursive feature elimination (RFE) over an ordinary least-squares
+/// base estimator with an intercept, matching scikit-learn's
+/// `RFE(estimator=LinearRegression(), step=1)`:
+/// `features` is the flat row-major `rows x n_features` matrix,
+/// `target` the aligned response (`rows = target.len()`), and `k` the
+/// optional number of features to keep.
+///
+/// Each iteration fits OLS of the target on `[1, remaining features]`
+/// (Householder QR, [`least_squares_qr`]) and eliminates exactly one
+/// feature: the smallest absolute fitted coefficient (scikit-learn
+/// squares the coefficients, and `LinearRegression` does not
+/// standardise, so this is the raw `coef_` magnitude). Exact
+/// coefficient-magnitude ties eliminate the lower feature index, the
+/// stable-argsort order scikit-learn uses. Elimination repeats until
+/// `k` features remain (`k` clamped to `0..=n_features`: `k = 0`
+/// eliminates everything, `k >= n_features` keeps everything).
+///
+/// Without `k` the elimination runs to one feature and only the
+/// ranking is returned: it is scikit-learn's `ranking_` for
+/// `n_features_to_select = 1`, i.e. the complete elimination order
+/// (`n_features` = first eliminated, ..., `2` = last eliminated,
+/// `1` = survivor). With `k` the ranking is exactly scikit-learn's
+/// `ranking_` for that count (each elimination round increments every
+/// already-eliminated feature) and the support mask `ranking == 1` is
+/// appended.
+///
+/// Validation order: matrix shape (`n_features = 0` or a length that
+/// is not `rows x n_features` is `InvalidFeatureShape`; an empty
+/// target is `EmptyInput`), the `MAX_FEATURE_ENTRIES` matrix cap,
+/// finiteness, the row domain (`rows > n_features`, else
+/// `InsufficientObservations` for the `n_features + 1` parameters of
+/// the intercept-plus-features design), constant columns then a
+/// constant target (`ZeroVariance`), and the QR work budget
+/// (`rows * Σ (m + 1)^2` over fitted sizes `m`, `MAX_QR_WORK`,
+/// `TooMuchWork`). A singular reduced design during elimination is
+/// `SingularDesign`; every emitted value is finite.
+pub(crate) fn compute_recursive_feature_elimination(
+    features: &[f64],
+    target: &[f64],
+    n_features: u32,
+    k: Option<u32>,
+) -> Result<RecursiveFeatureElimination, SeriesError> {
+    if n_features == 0 {
+        return Err(SeriesError::InvalidFeatureShape {
+            entries: features.len(),
+            rows: target.len(),
+            n_features,
+        });
+    }
+    if target.is_empty() {
+        return Err(SeriesError::EmptyInput);
+    }
+    let rows = target.len();
+    let ncols = usize::try_from(n_features).map_err(|_| SeriesError::ArithmeticOverflow)?;
+    if features.len() as u128 != rows as u128 * ncols as u128 {
+        return Err(SeriesError::InvalidFeatureShape {
+            entries: features.len(),
+            rows,
+            n_features,
+        });
+    }
+    checked_feature_entries(rows, ncols)?;
+    validate_values(features)?;
+    validate_values(target)?;
+    // The first fit is on every feature plus the intercept, so the
+    // parameters of the largest design bound the row domain.
+    if rows <= ncols {
+        return Err(SeriesError::InsufficientObservations {
+            observations: rows,
+            parameters: ncols + 1,
+        });
+    }
+    for column in 0..ncols {
+        if column_is_constant(features, rows, ncols, column) {
+            return Err(SeriesError::ZeroVariance);
+        }
+    }
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality defines a constant target, as in the univariate selection's ZeroVariance rule"
+    )]
+    let target_is_constant = target.iter().all(|&value| value == target[0]);
+    if target_is_constant {
+        return Err(SeriesError::ZeroVariance);
+    }
+    let target_k = match k {
+        Some(value) => usize::try_from(value)
+            .map_err(|_| SeriesError::ArithmeticOverflow)?
+            .min(ncols),
+        None => 1,
+    };
+    // Each fit of `m` features costs the Householder sweep's
+    // `rows * (m + 1)^2`; charge every fitted size up front.
+    let mut total_work: u128 = 0;
+    for remaining in (target_k + 1)..=ncols {
+        let parameters = remaining as u128 + 1;
+        total_work += rows as u128 * parameters * parameters;
+    }
+    checked_work("rfe_series", total_work, MAX_QR_WORK)?;
+    let mut support = vec![true; ncols];
+    let mut ranking = vec![1_usize; ncols];
+    let mut remaining: Vec<usize> = (0..ncols).collect();
+    while remaining.len() > target_k {
+        let parameters = remaining.len() + 1;
+        let stride = parameters + 1;
+        let mut augmented = vec![0.0_f64; rows * stride];
+        for row in 0..rows {
+            let base = row * stride;
+            augmented[base] = 1.0;
+            for (position, &column) in remaining.iter().enumerate() {
+                augmented[base + 1 + position] = features[row * ncols + column];
+            }
+            augmented[base + parameters] = target[row];
+        }
+        let (coefficients, _, _) = least_squares_qr(&mut augmented, rows, parameters, false)?;
+        // Ties keep the earlier (lower-index) feature: `remaining` is
+        // ascending and `weakest_coefficient` keeps the first minimum.
+        // Entry 0 is the intercept.
+        let worst = weakest_coefficient(&coefficients[1..]);
+        let eliminated = remaining.remove(worst);
+        support[eliminated] = false;
+        for (index, selected) in support.iter().enumerate() {
+            if !selected {
+                ranking[index] += 1;
+            }
+        }
+    }
+    Ok(RecursiveFeatureElimination {
+        support: k.map(|_| support),
+        ranking,
     })
 }
 

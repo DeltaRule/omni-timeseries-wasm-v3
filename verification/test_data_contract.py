@@ -134,6 +134,7 @@ def test_implementation_enforces_the_contract():
         "fn compute_dominant_fft(",
         "fn compute_feature_selection(",
         "fn compute_multi_feature_selection(",
+        "fn compute_recursive_feature_elimination(",
         "fn compute_calendar_sine(",
         "fn parse_calendar_period(",
         "UnknownCalendarPeriod",
@@ -319,6 +320,11 @@ def test_rust_tests_cover_the_named_edge_cases():
         "multi_feature_selection_ranks_other_entries_against_the_chosen_one",
         "multi_feature_selection_with_calendar_sine_finds_date_relevance",
         "multi_feature_selection_rejects_bad_shape_target_method_and_constants",
+        "rfe_matches_sklearn_ranking_and_support_across_k",
+        "rfe_weakest_coefficient_ties_break_by_lower_index",
+        "rfe_rejects_empty_shape_constant_and_too_few_rows",
+        "rfe_rejects_qr_work_over_budget",
+        "rfe_export_end_to_end_in_wasm",
         "calendar_sine_matches_sin_pi_over_day_week_month_and_year",
         "calendar_sine_uses_zone_local_periods_across_dst",
         "calendar_sine_rejects_bad_period_zone_and_axis",
@@ -631,6 +637,11 @@ def test_contract_defines_feature_extraction_and_selection_rules():
         "SelectKBest",
         "MAX_FEATURE_ENTRIES",
         "InvalidFeatureShape",
+        "Recursive feature elimination",
+        "RFE",
+        "ranking_",
+        "support_",
+        "InsufficientObservations",
     ]:
         assert phrase in text, f"contract missing feature phrase: {phrase!r}"
 
