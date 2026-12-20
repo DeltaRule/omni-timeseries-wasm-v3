@@ -1255,7 +1255,7 @@ impl fmt::Display for SeriesError {
             Self::UnknownTrend(value) => write!(
                 f,
                 "unknown trend {value:?}: expected one of \"\", \"n\", \
-                 \"c\", \"t\", \"ct\""
+                 \"c\", \"t\", \"ct\", \"tc\""
             ),
             Self::NonStationarySystem => write!(
                 f,

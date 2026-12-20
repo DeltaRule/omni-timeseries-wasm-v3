@@ -121,6 +121,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.20 VARMAX rank-deficient-start re-record) | 17880 / 18546 | 96.41% | 666 |
 | Recorded baseline (§10.20 VARMAX certified-retraction re-record) | 17905 / 18573 | 96.40% | 668 |
 | Recorded baseline (§10.20 optimiser evaluation-pool re-record) | 17912 / 18575 | 96.43% | 663 |
+| Recorded baseline (§10.20 review-fix re-record) | 17917 / 18580 | 96.43% | 663 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -161,10 +162,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.20 VARMAX rank-deficient-start re-record) | 20610 / 22359 | 92.18% | 1749 |
 | Recorded baseline (§10.20 VARMAX certified-retraction re-record) | 20630 / 22380 | 92.18% | 1750 |
 | Recorded baseline (§10.20 optimiser evaluation-pool re-record) | 20635 / 22383 | 92.19% | 1748 |
+| Recorded baseline (§10.20 review-fix re-record) | 20628 / 22377 | 92.18% | 1749 |
 
-Whole production files at the current (§10.20 optimiser
-evaluation-pool re-record) baseline: 19593 / 20305 lines
-(96.49%; whole-file regions 23717 / 25514, 92.96%). The earlier totals in the run tables above
+Whole production files at the current (§10.20 review-fix
+re-record) baseline: 19614 / 20326 lines
+(96.5%; whole-file regions 23738 / 25536, 92.96%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -5947,4 +5949,167 @@ src/varmax.rs:1853:9-1853:49 src/varmax.rs:1856:63-1856:64 src/varmax.rs:1861:13
 src/varmax.rs:1893:62-1893:63 src/varmax.rs:1919:98-1919:99 src/varmax.rs:1923:38-1923:39 src/varmax.rs:1926:48-1926:49 src/varmax.rs:1928:9-1931:11
 src/varmax.rs:1929:22-1929:62 src/varmax.rs:1930:20-1930:39 src/varmax.rs:1942:75-1942:76 src/varmax.rs:1954:17-1954:57 src/varmax.rs:1965:6-1965:7
 src/varmax.rs:1981:21-1981:61 src/varmax.rs:1987:21-1987:61
+```
+
+### §10.20 review-fix re-record (current baseline)
+
+The §10.20 review fixes (treating a one-sided Hessian diagonal as non-finite instead of dividing by the squared step, capping the forecast interval layout at `MAX_MULTISERIES_ENTRIES`, documenting the `tc` alias and adding d = 0 golden cases) plus the removal of the dead `cov_z` transpose in the multivariate filter moved the recorded spans again. Totals: 17917 / 18580 non-test lines (96.43%), 20628 / 22377 non-test regions (92.18%); whole production files 19611 / 20323 lines (96.5%), 23734 / 25532 regions (92.96%). Every span below is the shifted line number of an already-triaged defensive edge or a guard whose error case is tested elsewhere; none is a new functional gap.
+
+Lines (`src/varmax.rs`):
+
+- `src/varmax.rs:276-277` `TrendSpec::term` fall-through after every included power (always 0.0); kept as the total match. (shifted from 275-276)
+- `src/varmax.rs:507` `decode_flat` length guard: callers pass the validated layout length. (shifted from 506-506)
+- `src/varmax.rs:510` `decode_flat` non-finite guard: the optimiser never returns non-finite parameters. (shifted from 509-509)
+- `src/varmax.rs:530` `cholesky_matrix` lower-triangle length guard (validated layout). (shifted from 529-529)
+- `src/varmax.rs:552` `decode_unconstrained` non-finite raw guard (BFGS keeps its points finite). (shifted from 551-551)
+- `src/varmax.rs:573` `decode_unconstrained` non-finite Cholesky guard (exp is finite for finite raw). (shifted from 572-572)
+- `src/varmax.rs:612` `companion_upper_radius` zero-order early return; the retraction skips order 0 first. (shifted from 611-611)
+- `src/varmax.rs:633` `companion_upper_radius` non-finite intermediate norm guard (overflow only). (shifted from 632-632)
+- `src/varmax.rs:636` `src/varmax.rs:639` `src/varmax.rs:668` (line unchanged)
+- `src/varmax.rs:656` `src/varmax.rs:686` `src/varmax.rs:689` (shifted from 657-657)
+- `src/varmax.rs:670` `constrain_coefficients` zero-order early return; callers skip order 0 first. (shifted from 669-669)
+- `src/varmax.rs:699` `constrain_coefficients` block-length guard (validated layout). (shifted from 698-698)
+- `src/varmax.rs:702` `constrain_coefficients` non-finite input guard (raw is finite by construction). (shifted from 701-701)
+- `src/varmax.rs:850` `observation_intercepts` non-finite guard (checked finite parameters and exog). (shifted from 849-849)
+- `src/varmax.rs:964` `bfgs` empty-input guard: a validated layout always has parameters and the pool is at least 200; retained as the allocation guard. (shifted from 963-963)
+- `src/varmax.rs:1005-1007` Non-descent direction reset of the inverse Hessian; the deterministic starts never produce a non-positive slope. (shifted from 1004-1006)
+- `src/varmax.rs:1009-1012` Steepest-descent restart paired with the reset above (same untaken branch). (shifted from 1008-1011)
+- `src/varmax.rs:1118` `src/varmax.rs:1281` `src/varmax.rs:1615` (shifted from 1121-1121)
+- `src/varmax.rs:1143` `start_least_squares` expected-length guard (callers build the exact slice). (shifted from 1142-1142)
+- `src/varmax.rs:1178` Relative ridge constant of the rank-deficient start fallback (exercised only through its caller test). (shifted from 1177-1177)
+- `src/varmax.rs:1185-1186` Ridge fallback on a still-singular normal equation: contributes zero coefficients. (shifted from 1184-1185)
+- `src/varmax.rs:1189` Propagation of a non-singular-design error from the ridge solve. (shifted from 1188-1188)
+- `src/varmax.rs:1349` `src/varmax.rs:1671` `src/varmax.rs:1761` (shifted from 1329-1329)
+- `src/varmax.rs:1688` `src/varmax.rs:1694` `src/varmax.rs:1702` (shifted from 1689-1689)
+- `src/varmax.rs:1781` All-non-positive Hessian diagonal fallback before the eigenvalue clip. (shifted from 1777-1777)
+- `src/varmax.rs:1858` Positive-variance guard of the standard errors (the clipped Hessian is positive definite). (shifted from 1861-1861)
+- `src/varmax.rs:1866` Positive-variance guard of the standard errors (the clipped Hessian is positive definite). (shifted from 1861-1861)
+- `src/varmax.rs:1891-1894` Fit-output entry cap; the work budget already bounds the layout for reachable shapes. (shifted from 1886-1889)
+- `src/varmax.rs:1933-1936` Forecast-point cap; the same defensive order as the other forecast exports. (shifted from 1928-1931)
+- `src/varmax.rs:1972` Forecast variance/mean non-finite guard (the filter returns finite values). (shifted from 1981-1981)
+- `src/varmax.rs:1999` Interval half-width/ bound non-finite guard (finite inputs, overflow only). (shifted from 1987-1987)
+- `src/varmax.rs:2005` Interval half-width/ bound non-finite guard (finite inputs, overflow only). (shifted from 1987-1987)
+
+Shifted spans in the other modules (`src/ffi.rs` moved +2 lines by the forecast-cap doc note, `src/statespace.rs` moved -6 by the `cov_z` removal; the earlier triage of each construct applies unchanged):
+
+- `src/ffi.rs:4060-4085` the forecast wrapper's WASM-only error edges (`JsValue` construction), shifted +2 by the cap doc note; the earlier triage applies unchanged.
+- `src/statespace.rs:975` `src/statespace.rs:1039` `src/statespace.rs:1078` `src/statespace.rs:1147` `src/statespace.rs:1173` `src/statespace.rs:1191` `src/statespace.rs:1215` `src/statespace.rs:1233` `src/statespace.rs:1278` shifted -6 by the dead `cov_z` removal; each is the same defensive edge triaged in an earlier section.
+
+Regions (`src/varmax.rs`; per-function spans deduplicated across
+instantiations, so each is the region-level edge of a construct
+triaged above):
+
+```
+src/varmax.rs:276:9-276:10 src/varmax.rs:277:9-277:12 src/varmax.rs:361:44-361:45 src/varmax.rs:385:44-385:45
+src/varmax.rs:386:44-386:45 src/varmax.rs:399:48-399:49 src/varmax.rs:402:48-402:49 src/varmax.rs:405:48-405:49
+src/varmax.rs:408:48-408:49 src/varmax.rs:411:48-411:49 src/varmax.rs:414:48-414:49 src/varmax.rs:417:48-417:49
+src/varmax.rs:422:56-422:57 src/varmax.rs:424:48-424:49 src/varmax.rs:431:48-431:49 src/varmax.rs:435:48-435:49
+src/varmax.rs:444:48-444:49 src/varmax.rs:507:9-507:52 src/varmax.rs:510:9-510:49 src/varmax.rs:526:77-526:78
+src/varmax.rs:527:48-527:49 src/varmax.rs:530:9-530:52 src/varmax.rs:552:9-552:49 src/varmax.rs:573:17-573:57
+src/varmax.rs:610:48-610:49 src/varmax.rs:612:9-612:23 src/varmax.rs:616:48-616:49 src/varmax.rs:633:9-633:49
+src/varmax.rs:636:9-636:23 src/varmax.rs:656:13-656:53 src/varmax.rs:670:9-670:49 src/varmax.rs:697:48-697:49
+src/varmax.rs:699:9-699:52 src/varmax.rs:702:9-702:49 src/varmax.rs:727:62-727:63 src/varmax.rs:752:76-752:77
+src/varmax.rs:791:54-791:55 src/varmax.rs:850:17-850:57 src/varmax.rs:882:70-882:71 src/varmax.rs:893:73-893:74
+src/varmax.rs:964:9-964:53 src/varmax.rs:964:17-964:31 src/varmax.rs:1005:13-1005:38 src/varmax.rs:1006:26-1006:30
+src/varmax.rs:1007:17-1007:32 src/varmax.rs:1007:17-1007:57 src/varmax.rs:1009:13-1009:24
+src/varmax.rs:1010:26-1010:30 src/varmax.rs:1011:17-1011:33 src/varmax.rs:1011:17-1011:52
+src/varmax.rs:1012:17-1012:22 src/varmax.rs:1012:17-1012:59 src/varmax.rs:1012:26-1012:41
+src/varmax.rs:1118:17-1118:50 src/varmax.rs:1141:48-1141:49 src/varmax.rs:1143:9-1143:52
+src/varmax.rs:1147:48-1147:49 src/varmax.rs:1178:17-1178:35 src/varmax.rs:1185:53-1185:82
+src/varmax.rs:1185:56-1185:60 src/varmax.rs:1186:31-1186:41 src/varmax.rs:1189:23-1189:33
+src/varmax.rs:1222:11-1222:12 src/varmax.rs:1226:48-1226:49 src/varmax.rs:1250:84-1250:85
+src/varmax.rs:1304:91-1304:92 src/varmax.rs:1349:9-1349:49 src/varmax.rs:1363:73-1363:74
+src/varmax.rs:1416:48-1416:49 src/varmax.rs:1419:48-1419:49 src/varmax.rs:1422:48-1422:49
+src/varmax.rs:1425:52-1425:53 src/varmax.rs:1430:52-1430:53 src/varmax.rs:1445:52-1445:53
+src/varmax.rs:1448:49-1448:50 src/varmax.rs:1462:48-1462:49 src/varmax.rs:1465:48-1465:49
+src/varmax.rs:1469:48-1469:49 src/varmax.rs:1474:56-1474:57 src/varmax.rs:1477:48-1477:49
+src/varmax.rs:1480:48-1480:49 src/varmax.rs:1484:48-1484:49 src/varmax.rs:1493:85-1493:86
+src/varmax.rs:1497:10-1497:11 src/varmax.rs:1498:48-1498:49 src/varmax.rs:1499:28-1499:29
+src/varmax.rs:1511:48-1511:49 src/varmax.rs:1514:48-1514:49 src/varmax.rs:1538:11-1538:12
+src/varmax.rs:1539:81-1539:82 src/varmax.rs:1546:48-1546:49 src/varmax.rs:1548:64-1548:65
+src/varmax.rs:1549:48-1549:49 src/varmax.rs:1552:84-1552:85 src/varmax.rs:1554:74-1554:75
+src/varmax.rs:1555:52-1555:53 src/varmax.rs:1558:52-1558:53 src/varmax.rs:1573:45-1573:46
+src/varmax.rs:1580:52-1580:53 src/varmax.rs:1586:48-1586:49 src/varmax.rs:1587:35-1587:36
+src/varmax.rs:1590:48-1590:49 src/varmax.rs:1591:93-1591:94 src/varmax.rs:1607:53-1607:54
+src/varmax.rs:1634:53-1634:54 src/varmax.rs:1637:48-1637:49 src/varmax.rs:1641:52-1641:53
+src/varmax.rs:1680:63-1680:64 src/varmax.rs:1682:60-1682:61 src/varmax.rs:1684:84-1684:85
+src/varmax.rs:1685:56-1685:57 src/varmax.rs:1686:64-1686:65 src/varmax.rs:1688:9-1688:49
+src/varmax.rs:1691:93-1691:94 src/varmax.rs:1781:9-1781:31 src/varmax.rs:1812:56-1812:57
+src/varmax.rs:1816:60-1816:65 src/varmax.rs:1858:9-1858:49 src/varmax.rs:1861:63-1861:64
+src/varmax.rs:1866:13-1866:53 src/varmax.rs:1889:48-1889:49 src/varmax.rs:1891:9-1894:11
+src/varmax.rs:1898:62-1898:63 src/varmax.rs:1924:98-1924:99 src/varmax.rs:1928:38-1928:39
+src/varmax.rs:1931:48-1931:49 src/varmax.rs:1933:9-1936:11 src/varmax.rs:1934:22-1934:62
+src/varmax.rs:1935:20-1935:39 src/varmax.rs:1945:52-1945:53 src/varmax.rs:1960:75-1960:76
+src/varmax.rs:1972:17-1972:57 src/varmax.rs:1983:6-1983:7 src/varmax.rs:1999:21-1999:61
+src/varmax.rs:2005:21-2005:61
+src/ffi.rs:104:78-104:79 src/ffi.rs:105:64-105:65 src/ffi.rs:157:86-157:87 src/ffi.rs:158:38-158:49
+src/ffi.rs:158:50-158:88 src/ffi.rs:194:89-194:90 src/ffi.rs:195:38-195:49 src/ffi.rs:195:50-195:88
+src/ffi.rs:265:26-265:27 src/ffi.rs:304:26-304:27 src/ffi.rs:420:26-420:27 src/ffi.rs:460:30-460:31
+src/ffi.rs:666:26-666:27 src/ffi.rs:719:30-719:31 src/ffi.rs:778:30-778:31 src/ffi.rs:831:1-838:31
+src/ffi.rs:839:18-839:39 src/ffi.rs:839:18-840:30 src/ffi.rs:839:40-839:53 src/ffi.rs:839:55-839:61
+src/ffi.rs:839:63-839:70 src/ffi.rs:839:72-839:82 src/ffi.rs:840:30-840:31 src/ffi.rs:845:20-845:42
+src/ffi.rs:850:23-850:48 src/ffi.rs:851:5-859:7 src/ffi.rs:851:8-851:12 src/ffi.rs:852:9-852:25
+src/ffi.rs:853:9-853:23 src/ffi.rs:854:9-854:29 src/ffi.rs:855:9-855:29 src/ffi.rs:856:9-856:30
+src/ffi.rs:860:1-860:2 src/ffi.rs:886:83-886:84 src/ffi.rs:930:95-930:96 src/ffi.rs:978:90-978:91
+src/ffi.rs:1028:96-1028:97 src/ffi.rs:1109:26-1109:27 src/ffi.rs:1180:26-1180:27 src/ffi.rs:1229:1-1239:31
+src/ffi.rs:1240:25-1240:51 src/ffi.rs:1240:25-1253:26 src/ffi.rs:1241:9-1241:22 src/ffi.rs:1242:9-1242:15
+src/ffi.rs:1244:22-1244:38 src/ffi.rs:1245:23-1245:40 src/ffi.rs:1246:13-1246:18 src/ffi.rs:1247:13-1247:21
+src/ffi.rs:1248:13-1248:20 src/ffi.rs:1253:26-1253:27 src/ffi.rs:1255:9-1255:27 src/ffi.rs:1255:9-1255:91
+src/ffi.rs:1255:28-1255:53 src/ffi.rs:1256:5-1256:40 src/ffi.rs:1257:22-1257:45 src/ffi.rs:1258:9-1258:33
+src/ffi.rs:1260:5-1260:40 src/ffi.rs:1261:5-1261:15 src/ffi.rs:1262:1-1262:2 src/ffi.rs:1303:1-1308:31
+src/ffi.rs:1309:19-1309:44 src/ffi.rs:1309:19-1309:95 src/ffi.rs:1309:45-1309:58 src/ffi.rs:1309:60-1309:61
+src/ffi.rs:1309:95-1309:96 src/ffi.rs:1310:22-1310:40 src/ffi.rs:1310:22-1310:59 src/ffi.rs:1311:19-1311:27
+src/ffi.rs:1312:9-1312:37 src/ffi.rs:1314:5-1314:15 src/ffi.rs:1315:1-1315:2 src/ffi.rs:1691:84-1691:85
+src/ffi.rs:1775:1-1784:31 src/ffi.rs:1785:5-1785:25 src/ffi.rs:1785:5-1795:26 src/ffi.rs:1786:9-1786:22
+src/ffi.rs:1787:9-1787:15 src/ffi.rs:1788:9-1788:20 src/ffi.rs:1789:9-1789:24 src/ffi.rs:1790:9-1790:22
+src/ffi.rs:1791:9-1791:23 src/ffi.rs:1796:1-1796:2 src/ffi.rs:1975:26-1975:27 src/ffi.rs:2095:30-2095:31
+src/ffi.rs:2137:30-2137:31 src/ffi.rs:2169:30-2169:31 src/ffi.rs:2198:92-2198:93 src/ffi.rs:2234:30-2234:31
+src/ffi.rs:2267:97-2267:98 src/ffi.rs:2296:1-2302:31 src/ffi.rs:2303:18-2303:40 src/ffi.rs:2303:18-2304:30
+src/ffi.rs:2303:41-2303:54 src/ffi.rs:2303:56-2303:62 src/ffi.rs:2303:64-2303:70 src/ffi.rs:2304:30-2304:31
+src/ffi.rs:2305:5-2305:27 src/ffi.rs:2306:1-2306:2 src/ffi.rs:2423:1-2430:31 src/ffi.rs:2431:18-2431:38
+src/ffi.rs:2431:18-2432:30 src/ffi.rs:2431:39-2431:52 src/ffi.rs:2431:54-2431:60 src/ffi.rs:2431:62-2431:68
+src/ffi.rs:2431:70-2431:77 src/ffi.rs:2432:30-2432:31 src/ffi.rs:2433:5-2433:27 src/ffi.rs:2434:1-2434:2
+src/ffi.rs:2478:1-2487:31 src/ffi.rs:2488:18-2488:37 src/ffi.rs:2488:18-2498:26 src/ffi.rs:2489:9-2489:22
+src/ffi.rs:2490:9-2490:15 src/ffi.rs:2491:9-2491:14 src/ffi.rs:2492:9-2492:24 src/ffi.rs:2493:9-2493:14
+src/ffi.rs:2494:9-2494:17 src/ffi.rs:2498:26-2498:27 src/ffi.rs:2499:5-2499:27 src/ffi.rs:2500:1-2500:2
+src/ffi.rs:2575:26-2575:27 src/ffi.rs:2632:26-2632:27 src/ffi.rs:2696:26-2696:27 src/ffi.rs:2770:26-2770:27
+src/ffi.rs:2845:26-2845:27 src/ffi.rs:3301:26-3301:27 src/ffi.rs:3333:94-3333:95 src/ffi.rs:3365:88-3365:89
+src/ffi.rs:3394:96-3394:97 src/ffi.rs:3437:26-3437:27 src/ffi.rs:3477:26-3477:27 src/ffi.rs:3518:26-3518:27
+src/ffi.rs:3565:1-3571:31 src/ffi.rs:3572:15-3572:30 src/ffi.rs:3572:15-3572:89 src/ffi.rs:3572:31-3572:36
+src/ffi.rs:3572:38-3572:46 src/ffi.rs:3572:48-3572:52 src/ffi.rs:3572:89-3572:90 src/ffi.rs:3573:22-3573:32
+src/ffi.rs:3574:5-3574:33 src/ffi.rs:3575:5-3575:31 src/ffi.rs:3576:5-3576:11 src/ffi.rs:3576:5-3576:57
+src/ffi.rs:3576:20-3576:27 src/ffi.rs:3576:29-3576:36 src/ffi.rs:3577:5-3577:15 src/ffi.rs:3578:1-3578:2
+src/ffi.rs:3610:1-3616:31 src/ffi.rs:3618:9-3618:33 src/ffi.rs:3618:9-3618:94 src/ffi.rs:3618:34-3618:39
+src/ffi.rs:3618:41-3618:49 src/ffi.rs:3618:51-3618:55 src/ffi.rs:3618:94-3618:95 src/ffi.rs:3619:22-3619:40
+src/ffi.rs:3619:22-3619:74 src/ffi.rs:3620:16-3620:35 src/ffi.rs:3621:9-3621:38 src/ffi.rs:3623:21-3623:39
+src/ffi.rs:3628:9-3628:37 src/ffi.rs:3630:5-3630:15 src/ffi.rs:3631:1-3631:2 src/ffi.rs:3662:1-3670:31
+src/ffi.rs:3671:5-3671:25 src/ffi.rs:3671:5-3672:30 src/ffi.rs:3671:26-3671:31 src/ffi.rs:3671:33-3671:41
+src/ffi.rs:3671:43-3671:47 src/ffi.rs:3671:49-3671:55 src/ffi.rs:3671:57-3671:62 src/ffi.rs:3673:1-3673:2
+src/ffi.rs:3709:1-3716:31 src/ffi.rs:3718:9-3718:29 src/ffi.rs:3718:9-3718:97 src/ffi.rs:3718:30-3718:35
+src/ffi.rs:3718:37-3718:45 src/ffi.rs:3718:47-3718:51 src/ffi.rs:3718:53-3718:59 src/ffi.rs:3718:97-3718:98
+src/ffi.rs:3719:22-3719:31 src/ffi.rs:3720:5-3720:29 src/ffi.rs:3721:5-3721:15 src/ffi.rs:3722:1-3722:2
+src/ffi.rs:3779:1-3784:31 src/ffi.rs:3785:5-3785:35 src/ffi.rs:3785:5-3785:95 src/ffi.rs:3785:36-3785:41
+src/ffi.rs:3785:43-3785:51 src/ffi.rs:3786:1-3786:2 src/ffi.rs:3863:1-3871:31 src/ffi.rs:3872:15-3872:31
+src/ffi.rs:3872:15-3881:26 src/ffi.rs:3873:9-3873:14 src/ffi.rs:3874:9-3874:17 src/ffi.rs:3875:9-3875:13
+src/ffi.rs:3876:9-3876:15 src/ffi.rs:3877:9-3877:18 src/ffi.rs:3881:26-3881:27 src/ffi.rs:3882:5-3882:24
+src/ffi.rs:3883:1-3883:2 src/ffi.rs:3924:1-3934:31 src/ffi.rs:3935:5-3935:26 src/ffi.rs:3935:5-3946:26
+src/ffi.rs:3936:9-3936:14 src/ffi.rs:3937:9-3937:17 src/ffi.rs:3938:9-3938:13 src/ffi.rs:3939:9-3939:15
+src/ffi.rs:3940:9-3940:18 src/ffi.rs:3941:9-3941:19 src/ffi.rs:3942:9-3942:22 src/ffi.rs:3947:1-3947:2
+src/ffi.rs:4008:1-4016:31 src/ffi.rs:4017:5-4017:23 src/ffi.rs:4017:5-4018:30 src/ffi.rs:4017:24-4017:29
+src/ffi.rs:4017:31-4017:39 src/ffi.rs:4017:41-4017:45 src/ffi.rs:4017:47-4017:53 src/ffi.rs:4017:55-4017:63
+src/ffi.rs:4019:1-4019:2 src/ffi.rs:4060:1-4071:31 src/ffi.rs:4072:5-4072:28 src/ffi.rs:4072:5-4084:26
+src/ffi.rs:4073:9-4073:14 src/ffi.rs:4074:9-4074:17 src/ffi.rs:4075:9-4075:13 src/ffi.rs:4076:9-4076:15
+src/ffi.rs:4077:9-4077:17 src/ffi.rs:4078:9-4078:17 src/ffi.rs:4079:9-4079:14 src/ffi.rs:4080:9-4080:14
+src/ffi.rs:4085:1-4085:2
+src/statespace.rs:218:80-218:81 src/statespace.rs:500:9-500:52 src/statespace.rs:547:13-547:53
+src/statespace.rs:691:13-694:15 src/statespace.rs:696:80-696:81 src/statespace.rs:697:80-697:81
+src/statespace.rs:698:74-698:75 src/statespace.rs:700:80-700:81 src/statespace.rs:709:13-709:56
+src/statespace.rs:720:13-720:53 src/statespace.rs:772:17-772:57 src/statespace.rs:812:6-812:7
+src/statespace.rs:876:21-876:22 src/statespace.rs:880:9-880:44 src/statespace.rs:883:9-886:11
+src/statespace.rs:884:22-884:40 src/statespace.rs:890:20-891:24 src/statespace.rs:892:36-892:53
+src/statespace.rs:893:28-893:29 src/statespace.rs:897:9-897:49 src/statespace.rs:900:46-900:47
+src/statespace.rs:975:17-975:57 src/statespace.rs:1039:21-1039:61 src/statespace.rs:1078:9-1078:52
+src/statespace.rs:1080:59-1080:60 src/statespace.rs:1147:17-1147:57 src/statespace.rs:1171:48-1171:49
+src/statespace.rs:1173:9-1173:52 src/statespace.rs:1191:13-1191:53 src/statespace.rs:1215:5-1215:38
+src/statespace.rs:1231:48-1231:49 src/statespace.rs:1233:9-1233:52 src/statespace.rs:1278:17-1278:57
 ```

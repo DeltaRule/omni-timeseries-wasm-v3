@@ -4040,16 +4040,18 @@ pub fn varmax_fit_series(
 ///
 /// Validation order: as [`varmax_fit_series`], then `steps >= 1`,
 /// `steps * n_series <= 1,000,000` forecast points, future-exog
-/// shape/finiteness, `alpha` (`0` or in `(0, 1)`), then the fit and
-/// forecast work budget.
+/// shape/finiteness, `alpha` (`0` or in `(0, 1)`), the interval output
+/// cap (`3 * steps * n_series <= 1,000,000` entries when intervals are
+/// requested), then the fit and forecast work budget.
 ///
 /// # Errors
 ///
 /// Returns `Err` (thrown in JS as a `[CODE] <message>` string) for
 /// every [`varmax_fit_series`] error, `steps = 0` (`INVALID_HORIZON`),
 /// an invalid future-exog shape (`INVALID_FUTURE_EXOG_SHAPE`), an
-/// invalid `alpha` (`INVALID_CONFINT_ALPHA`), an exceeded forecast cap,
-/// or a non-finite forecast/interval. It never panics.
+/// invalid `alpha` (`INVALID_CONFINT_ALPHA`), an exceeded forecast or
+/// interval-output cap, or a non-finite forecast/interval. It never
+/// panics.
 #[allow(
     clippy::too_many_arguments,
     reason = "the export mirrors the ticket's flat VARMAX forecast signature (the fit arguments plus the horizon, future exog path and interval level)"

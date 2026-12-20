@@ -927,7 +927,6 @@ pub(crate) fn kalman_filter_multivariate(
     let mut next_covariance = vec![0.0_f64; m * m];
     let mut scratch = vec![0.0_f64; m * m];
     let mut z_covariance = vec![0.0_f64; k * m];
-    let mut cov_z = vec![0.0_f64; m * k];
     let mut design_transpose = vec![0.0_f64; m * k];
     for row in 0..k {
         for column in 0..m {
@@ -977,11 +976,6 @@ pub(crate) fn kalman_filter_multivariate(
             }
         }
         matrix_product(k, m, m, &model.design, &covariance, &mut z_covariance);
-        for row in 0..k {
-            for column in 0..m {
-                cov_z[column * k + row] = z_covariance[row * m + column];
-            }
-        }
         matrix_product(
             k,
             m,

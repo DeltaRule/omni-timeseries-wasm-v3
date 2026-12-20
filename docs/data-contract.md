@@ -432,7 +432,7 @@ the budget still caps the path that replaces it:
 | `vecm_fit_series` / `vecm_forecast_series` (§10.19) | data/lag layout `T * K * (k_ar_diff + 1)`; augmented QR `(3*K + d) * T * (q + 1)^2` with `q = k_ar_diff*K + out + n_exog` (two target blocks then the `K` short-run equations); moment products `T * (K^2 + K*(K+d) + (K+d)^2)`; eigen/normalisation `128 * (K+d)^3 + 4*r^3`; forecast recursion `steps * K * (out + n_exog + k_ar*K)` | 40,000,000 (`MAX_VECM_VISITS`); the aggregate QR term also 40,000,000 (`MAX_QR_WORK`); design 1,000,000 entries (`MAX_DESIGN_ENTRIES`); output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`); forecasts 1,000,000 points (`MAX_FORECAST_POINTS`) and prediction work 40,000,000 (`MAX_VAR_VISITS`) |
 | `ets_forecast_series` (§10.13) | `sum over candidates of starts * evaluations * n * 3` smoothing visits (level, trend, one ring-buffered seasonal slot) plus the winner's `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | 400,000,000 (`MAX_ETS_FIT_VISITS`) |
 | `unobserved_components_forecast_series` (§10.16) | `starts * evaluations_per_start * n * state_dim^3` dense Kalman covariance visits plus the winner's `2 * horizon * state_dim^3` forecast propagation | 400,000,000 (`MAX_UC_FIT_VISITS`); the core filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass |
-| `varmax_fit_series` / `varmax_forecast_series` (§10.20) | `evaluation_pool * per-evaluation work` (one shared pool: the two-step start runs first) with one evaluation = one multivariate filter pass `rows * (state_dim^3 + K*state_dim^2 + K^3)` + Lyapunov doubling `<= 256 * state_dim^3` (85 squarings x 3 dense products) + stationarity retraction `(1 + 12) * (24 * ((p*K)^3 + (q*K)^3) + 26 * ((p*K)^2 + (q*K)^2))` (certified Gelfand upper bounds: 24 companion squarings per check, at most 13 checks per AR/MA block), plus the two-step OLS start with its rank-deficient ridge retry (`K * (2*rows*regressors^2 + regressors^3)` per design, `regressors = d + e + p*K` for the AR design and `q*K` for the MA regression on `rows - p - q` rows), the quasi-Newton inverse-Hessian workspace `parameters^2`, the final stationarity check `24 * (p*K)^3 + 26 * (p*K)^2`, the winner's numerical Hessian `2 * parameters^2` likelihood evaluations (filter + Lyapunov, no retraction) and the forecast propagation `steps *` one likelihood evaluation | 400,000,000 (`MAX_VARMAX_FIT_VISITS`); one evaluation pool derived from the budget and clamped to `200..=4,000` (below 200 errors `TooMuchWork`); the two-step start runs first and the zero-AR/MA and half-shrunk fallbacks only with the remaining `>= 100` evaluations; the multivariate filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass; output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) and forecasts 1,000,000 points (`MAX_FORECAST_POINTS`) |
+| `varmax_fit_series` / `varmax_forecast_series` (§10.20) | `evaluation_pool * per-evaluation work` (one shared pool: the two-step start runs first) with one evaluation = one multivariate filter pass `rows * (state_dim^3 + K*state_dim^2 + K^3)` + Lyapunov doubling `<= 256 * state_dim^3` (85 squarings x 3 dense products) + stationarity retraction `(1 + 12) * (24 * ((p*K)^3 + (q*K)^3) + 26 * ((p*K)^2 + (q*K)^2))` (certified Gelfand upper bounds: 24 companion squarings per check, at most 13 checks per AR/MA block), plus the two-step OLS start with its rank-deficient ridge retry (`K * (2*rows*regressors^2 + regressors^3)` per design, `regressors = d + e + p*K` for the AR design and `q*K` for the MA regression on `rows - p - q` rows), the quasi-Newton inverse-Hessian workspace `parameters^2`, the final stationarity check `24 * (p*K)^3 + 26 * (p*K)^2`, the winner's numerical Hessian `2 * parameters^2` likelihood evaluations (filter + Lyapunov, no retraction) and the forecast propagation `steps *` one likelihood evaluation | 400,000,000 (`MAX_VARMAX_FIT_VISITS`); one evaluation pool derived from the budget and clamped to `200..=4,000` (below 200 errors `TooMuchWork`); the two-step start runs first and the zero-AR/MA and half-shrunk fallbacks only with the remaining `>= 100` evaluations; the multivariate filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass; output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) and forecasts 1,000,000 points (`MAX_FORECAST_POINTS`), with intervals capped at 1,000,000 entries |
 | `arch_lm_test_series` (§10.17) | auxiliary-regression QR work `rows * parameters^2` with `rows = n - lags`, `parameters = lags + 1` | 40,000,000 (`MAX_QR_WORK`), plus 1,000,000 design entries (`MAX_DESIGN_ENTRIES`) |
 | `garch_volatility_series` (§10.17) | `(starts * evaluations_per_start + 16 + 1) * n` likelihood sample visits (the optimiser, arch's 16-candidate starting grid and the returned variance path) plus `horizon` forecast steps | 40,000,000 (`MAX_GARCH_FIT_VISITS`); `starts = 5`, evaluations per start derived from the budget and clamped to `100..=2,000` (below 100 errors `TooMuchWork`) |
 | `gjr_garch_volatility_series` (§10.17) | `(starts * evaluations_per_start + 64 + 1) * n` likelihood sample visits (the optimiser, arch's 64-candidate GJR starting grid and the returned variance path) plus `horizon` forecast steps | 40,000,000 (`MAX_GARCH_FIT_VISITS`, shared); `starts = 5`, evaluations per start derived from the budget and clamped to `100..=2,000` (below 100 errors `TooMuchWork`) |
@@ -3992,7 +3992,8 @@ timestamp axis), `exog` the optional `rows x n_exog` matrix
 >= 1` and `q = ma_order >= 0` (a documented narrowing: statsmodels
 also admits `p = 0`, this contract does not). `trend` is trimmed and
 case-sensitive: `""`/`"n"` none, `"c"` constant, `"t"` linear trend,
-`"ct"`/`"tc"` both; the trend row of observation `t` (zero-based) is
+`"ct"`/`"tc"` both (`""` and `"tc"` are crate aliases: statsmodels
+accepts `"n"` and `"ct"`); the trend row of observation `t` (zero-based) is
 `(t + 1)^power` for the included powers (statsmodels `trend_offset = 1`).
 Any other spelling is `UNKNOWN_TREND`.
 
@@ -4096,7 +4097,11 @@ objective wins (the first start on exact ties); no finite start is
 errors from the inverse observed information: the central-difference
 Hessian of the negative log-likelihood with respect to the reported
 parameters (the delta method is avoided by differentiating in the
-reported coordinates). A non-finite Hessian entry is replaced by zero
+reported coordinates). A diagonal with only one evaluable side is
+treated as non-finite rather than estimated from a first difference
+(which would measure the slope over the step, not the curvature, and
+could inflate the Hessian by orders of magnitude); a non-finite
+Hessian entry is replaced by zero
 off the diagonal and by the largest finite diagonal entry on it, and a
 singular or indefinite Hessian is inverted after clipping its
 eigenvalues to a positive floor - so a successful fit always reports
@@ -4117,14 +4122,18 @@ is `[forecasts, lower, upper]` (`3 * steps * k` entries), each
 half-width `z_{1-alpha/2} sqrt(diag(Z P_h Z'))` from the exact Gaussian
 forecast-error covariance (`H = 0`, statsmodels
 `get_forecast(steps, exog=...).conf_int(alpha)`). `steps * k <=
-1,000,000`.
+1,000,000`; with intervals the flat output (`3 * steps * k` entries)
+is also capped at `1,000,000` (`MAX_MULTISERIES_ENTRIES`), so an
+interval request needs `steps * k <= 333,333` (`TOO_MANY_ENTRIES`
+otherwise).
 
 *Validation order.* Matrix shape (`n_series >= 1`, non-empty,
 `endog.len()` divisible by `n_series`), finite `endog` entries, `exog`
 shape/finiteness, the trend string, `p >= 1`, observation sufficiency
 (`rows > max(p, 1) + q` and `rows * n_series > m`), then (forecast
 only) `steps >= 1`, the forecast-point cap, future-exog shape and
-`alpha`, then the output cap and the fit/forecast work budget.
+`alpha`, then the output cap (the fit output and the interval forecast
+layout) and the fit/forecast work budget.
 
 *Error codes.* The stable `[CODE] message` values of §3:
 `INVALID_VAR_SHAPE`, `EMPTY_INPUT`, `NON_FINITE_VALUE`,
@@ -4159,9 +4168,10 @@ a 2-series VARMA(1,1) sample (120 observations, correlated
 innovations) with two sinusoidal exogenous columns, a 2-series
 VARMA(1,2) sample, a 3-series VAR(1) sample, a 3-series VARMA(1,1)
 sample and a 2-series trend-plus-noise sample. They cover
-VARMAX(1, 0), VARMAX(2, 0) with trend `"ct"` and exog, VARMAX(1, 1),
+VARMAX(1, 0), VARMAX(1, 0) with trend `"n"` (the empty trend block),
+VARMAX(2, 0) with trend `"ct"` and exog, VARMAX(1, 1),
 VARMAX(1, 2), VARMAX(1, 0) and VARMAX(1, 1) with `k = 3`, forecast
-cases for a constant trend (with and without exog)
+cases for a constant trend (with and without exog), a no-trend case
 and a non-constant `"ct"` trend (all with intervals at `alpha = 0.05`),
 plus two error cases. The expected values are statsmodels
 `VARMAX(...).fit()` results (`params`, `bse`, `llf`, `aic`, `bic`,

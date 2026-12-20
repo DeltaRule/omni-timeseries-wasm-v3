@@ -897,6 +897,9 @@ def test_contract_defines_varmax_rules():
         "MAX_VARMAX_FIT_VISITS",
         "INVALID_FUTURE_EXOG_SHAPE",
         "INVALID_CONFINT_ALPHA",
+        '"tc"',
+        "MAX_MULTISERIES_ENTRIES",
+        "only one evaluable side",
     ]:
         assert phrase in text, f"contract missing §10.20 phrase: {phrase!r}"
 

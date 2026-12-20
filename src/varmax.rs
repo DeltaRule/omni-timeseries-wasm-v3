@@ -108,9 +108,10 @@
 //! `m = k*d + p*k*k + q*k*k + k*e + k*(k+1)/2`. The standard errors are
 //! the square roots of the diagonal of the inverse observed information:
 //! the numerical Hessian of the negative log-likelihood with respect to
-//! the reported parameters (central differences). statsmodels' default
-//! `bse` is the outer-product-of-gradients estimator, so the two agree
-//! only up to the documented tolerance. When the observed-information
+//! the reported parameters (central differences; a diagonal with only
+//! one evaluable side is treated as non-finite and repaired). statsmodels'
+//! default `bse` is the outer-product-of-gradients estimator, so the two
+//! agree only up to the documented tolerance. When the observed-information
 //! Hessian cannot be inverted (a singular or indefinite numerical
 //! Hessian near the optimum) the eigenvalues are clipped to a positive
 //! floor before inversion, so a successful fit always reports finite
@@ -1711,7 +1712,10 @@ fn check_stationarity(radius: f64) -> Result<(), SeriesError> {
 /// log-likelihood in the reported coordinates.
 ///
 /// A non-finite Hessian entry (a perturbed point the filter cannot
-/// evaluate) is replaced by zero off the diagonal and by the largest
+/// evaluate, including a diagonal with only one evaluable side - a
+/// first difference over the squared step would estimate the slope,
+/// not the curvature, and could inflate the Hessian by orders of
+/// magnitude) is replaced by zero off the diagonal and by the largest
 /// finite diagonal entry on it, so the result is always a finite
 /// symmetric matrix with a positive diagonal.
 fn observed_information_hessian<F>(objective: &F, flat: &[f64], base: f64) -> Vec<f64>
@@ -1730,10 +1734,10 @@ where
         let backward = objective(&minus);
         hessian[row * m + row] = match (forward.is_finite(), backward.is_finite()) {
             (true, true) => (forward - 2.0 * base + backward) / (row_step * row_step),
-            // One-sided curvature from the available slope.
-            (true, false) => (forward - base) / (row_step * row_step),
-            (false, true) => (base - backward) / (row_step * row_step),
-            (false, false) => f64::NAN,
+            // One-sided: no honest second difference without another
+            // evaluation (the far point may not be evaluable either), so
+            // the positive-diagonal repair below handles it.
+            (true, false) | (false, true) | (false, false) => f64::NAN,
         };
         for column in 0..row {
             let column_step = VARMAX_HESSIAN_STEP * flat[column].abs().max(1.0);
@@ -1824,8 +1828,9 @@ fn inverse_observed_information(hessian: &[f64], m: usize) -> Result<Vec<f64>, S
 }
 
 /// Standard errors of the reported parameters: the square roots of the
-/// diagonal of the inverse observed information (central-difference
-/// Hessian of the negative log-likelihood in the reported coordinates).
+/// diagonal of the inverse observed information (numerical Hessian of
+/// the negative log-likelihood in the reported coordinates, central
+/// differences).
 ///
 /// A non-finite Hessian entry is repaired and a singular or indefinite
 /// Hessian is inverted after clipping its eigenvalues to a positive
@@ -1932,6 +1937,19 @@ pub(crate) fn compute_varmax_forecast(
     }
     validate_future_exog(exog_future, steps, n_exog)?;
     let significance = parse_confint_alpha(alpha)?;
+    if significance.is_some() {
+        // The interval layout is [forecasts, lower, upper]: the point cap
+        // alone would let it return three times MAX_MULTISERIES_ENTRIES.
+        let output_entries = horizon_entries
+            .checked_mul(3)
+            .ok_or(SeriesError::ArithmeticOverflow)?;
+        if output_entries > MAX_MULTISERIES_ENTRIES {
+            return Err(SeriesError::TooManyEntries {
+                count: work(output_entries),
+                limit: MAX_MULTISERIES_ENTRIES,
+            });
+        }
+    }
     let fitted = fit_model(&layout, endog, exog, steps, false, "varmax_forecast_series")?;
     let k = layout.shape.n_series;
     let n = layout.shape.n_obs;
@@ -2246,6 +2264,39 @@ mod tests {
         }
         assert!(sigma[0] > 0.0);
         assert!(sigma[0] * sigma[3] - sigma[1] * sigma[2] > 0.0);
+    }
+
+    #[test]
+    fn one_sided_hessian_is_repaired_not_inflated() {
+        // f = 4 x0^2 + x1^2 above x1 = 0.4 and +inf below: at
+        // [0, 0.4] coordinate 1 has only a forward point. A first
+        // difference over h^2 would report f'/h ~ 8000 there and shrink
+        // the standard error by two orders of magnitude; the documented
+        // repair instead reuses the largest finite diagonal.
+        let objective = |point: &[f64]| {
+            if point[1] < 0.4 {
+                f64::INFINITY
+            } else {
+                4.0 * point[0] * point[0] + point[1] * point[1]
+            }
+        };
+        let hessian = observed_information_hessian(&objective, &[0.0, 0.4], 0.16);
+        assert!((hessian[0] - 8.0).abs() < 1e-6, "two-sided {}", hessian[0]);
+        assert!(
+            (hessian[3] - 8.0).abs() < 1e-6,
+            "one-sided diagonal {} must be repaired to the largest finite diagonal",
+            hessian[3]
+        );
+        assert_eq!(hessian[1], 0.0);
+        assert_eq!(hessian[2], 0.0);
+        // The resulting variance is the repair's, not the 1/h^2 blow-up:
+        // 1/8 rather than ~1/8000 (a 30x smaller standard error).
+        let covariance = inverse_observed_information(&hessian, 2).unwrap();
+        assert!(
+            (covariance[3] - 0.125).abs() < 1e-9,
+            "repaired variance {}",
+            covariance[3]
+        );
     }
 
     #[test]

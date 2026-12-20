@@ -2416,9 +2416,12 @@ def varmax_cases() -> list[dict]:
     """VARMAX(p, q) golden cases on the 2-series VARMA(1,1) sample and a
     3-series VAR(1) and VARMA(1,1) samples: fits cover ``q = 0``,
     ``q = 1``, ``q = 2``, ``k = 3`` with ``q = 0`` and ``q > 0``, a
-    ``"ct"`` trend with exog; forecasts cover a constant
-    trend with and without exog and a non-constant ``"ct"`` trend
-    (intervals included), plus order/trend error cases.
+    ``"ct"`` trend with exog and a no-trend (``d = 0``) case (the empty
+    trend block); forecasts cover a constant trend with and without
+    exog, a non-constant ``"ct"`` trend and a no-trend case (intervals
+    included), plus order/trend error cases. The exog intercept path is
+    covered by the ``"ct"``-with-exog fit and the ``q = 1`` exog
+    forecast.
 
     The data are embedded in each case (the fixture's own single-column
     axis is unrelated), exactly like the VAR/VECM cases. ``q = 0`` cases
@@ -2440,6 +2443,7 @@ def varmax_cases() -> list[dict]:
     fit_specs = [
         # (suffix, data, p, q, trend, exog?, parameter tolerance, criterion tolerance)
         ("var1", y, 1, 0, "c", False, 1e-2, 1e-4),
+        ("var1_no_trend", y, 1, 0, "n", False, 1e-2, 1e-4),
         ("var2_trend_exog", y, 2, 0, "ct", True, 0.2, 1e-4),
         ("varma11", y, 1, 1, "c", False, 1e-3, 1e-4),
         ("varma12", y12, 1, 2, "c", False, 0.3, 1e-4),
@@ -2477,6 +2481,7 @@ def varmax_cases() -> list[dict]:
     forecast_specs = [
         # (suffix, data, p, q, trend, exog?, forecast tolerance, interval tolerance)
         ("var1", y, 1, 0, "c", False, 1e-3, 1e-3),
+        ("var1_no_trend", y, 1, 0, "n", False, 1e-3, 1e-3),
         ("varma11_exog", y, 1, 1, "c", True, 1e-3, 1e-3),
         ("var1_ct", y_ct, 1, 0, "ct", False, 1e-3, 1e-2),
     ]

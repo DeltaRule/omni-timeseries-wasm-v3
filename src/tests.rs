@@ -15093,6 +15093,22 @@ fn varmax_forecast_rejects_a_non_finite_interval() {
 }
 
 #[test]
+fn varmax_forecast_caps_the_interval_output() {
+    let endog = varmax_sample(40);
+    // 2 series x 400,000 steps = 800,000 forecast points stay under the
+    // point cap, but the [forecasts, lower, upper] layout would be
+    // 2,400,000 entries: the interval request errors before any fit
+    // instead of returning an over-cap array.
+    assert_eq!(
+        compute_varmax_forecast(&endog, 2, &[], 0, 1, 0, "c", 400_000, &[], 0.05).unwrap_err(),
+        SeriesError::TooManyEntries {
+            count: 2_400_000,
+            limit: MAX_MULTISERIES_ENTRIES,
+        }
+    );
+}
+
+#[test]
 fn varmax_work_is_budgeted_before_the_fit() {
     // 4000 rows x 12 series x VARMAX(8, 4): the filter's dense state work
     // (state dimension 144) exceeds MAX_VARMAX_FIT_VISITS before any
