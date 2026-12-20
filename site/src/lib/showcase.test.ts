@@ -1193,6 +1193,23 @@ describe("showcase inputs and timing", () => {
     }
   });
 
+  it("dominant_fft_series reconciles its raw bin period with the axis cadence and pipeline period", () => {
+    const clean = sampleClean();
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(clean.values.length), clean),
+    );
+    const card = results.find((result) => result.name === "dominant_fft_series");
+    expect(card?.status).toBe("ok");
+    const labels = (card?.details ?? []).map((detail) => detail.label);
+    expect(labels).toContain("median sample interval");
+    expect(labels).toContain("period span (samples x interval)");
+    expect(labels).toContain("inferred frequency");
+    expect(labels).toContain("pipeline seasonal period (observations)");
+    expect(
+      card?.details?.find((detail) => detail.label === "inferred frequency")?.value,
+    ).toBe("MS");
+  });
+
   it("declares unique, well-formed inputs for every parameterised entry", () => {
     for (const entry of SHOWCASE) {
       const keys = (entry.params ?? []).map((spec) => spec.key);

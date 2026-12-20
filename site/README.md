@@ -130,7 +130,10 @@ datasets are gitignored build output; regenerate them with
   decomposition (chart and data table; period from the
   dominant FFT bin of the *detrended* series — linear, then quadratic,
   cubic and log retries when a trend bin still wins — so
-  trend-dominated series report their true season; constant and
+  trend-dominated series report their true season; on sub-daily axes the
+  daily cadence (24 observations for hourly data) is re-scored against
+  the FFT answer by a phase-mean BIC, so slow synoptic drift cannot
+  masquerade as a multi-day "season"; constant and
   exact-trend series report *no* detected period instead of an
   invented one, with the minimal fallback period labelled wherever an
   export requires one), down/upsampling

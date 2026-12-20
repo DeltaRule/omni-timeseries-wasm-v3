@@ -891,6 +891,120 @@ function mostFrequentPeriod(candidates: DominantFftCandidate[]): number | null {
   return best;
 }
 
+const DAY_MS = 86_400_000n;
+
+/**
+ * Fundamental seasonal period (in observations) of a sub-daily axis:
+ * one day divided by the median sample gap (24 for hourly data, 96 for
+ * 15-minute data). `null` when the axis is not sub-daily, when its
+ * spacing is not regular enough for a cadence to mean anything (fewer
+ * than 80% of gaps within 10% of the median), or when the series cannot
+ * hold two complete daily cycles.
+ *
+ * This is the cadence prior the FFT alone lacks: a weather series'
+ * periodogram is often won by slow synoptic variation (a period of
+ * several days), which would otherwise be clamped to an arbitrary large
+ * "season" instead of the physical daily cycle.
+ */
+export function subDailySeasonalPeriod(
+  timestamps: ArrayLike<bigint>,
+): number | null {
+  if (timestamps.length < 4) {
+    return null;
+  }
+  const gaps: bigint[] = [];
+  for (let i = 1; i < timestamps.length; i += 1) {
+    gaps.push((timestamps[i] as bigint) - (timestamps[i - 1] as bigint));
+  }
+  gaps.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const median = gaps[Math.floor(gaps.length / 2)] as bigint;
+  if (median <= 0n || median >= DAY_MS) {
+    return null;
+  }
+  const tolerance = Number(median) * 0.1;
+  const regular = gaps.filter(
+    (gap) => Math.abs(Number(gap) - Number(median)) <= tolerance,
+  ).length;
+  if (regular < 0.8 * gaps.length) {
+    return null;
+  }
+  const period = Math.round(Number(DAY_MS) / Number(median));
+  if (!Number.isFinite(period) || period < 2) {
+    return null;
+  }
+  return timestamps.length >= 2 * period ? period : null;
+}
+
+/**
+ * BIC of a phase-mean seasonal fit of `values` at `period` (one mean per
+ * phase, `period` parameters over `n` points). Lower is better; used to
+ * compare cadence-derived candidate periods without letting a long,
+ * over-fitting period win merely because it has more free parameters.
+ * `null` when the period cannot be fitted or the fit is exact.
+ */
+function phaseMeanBic(values: ArrayLike<number>, period: number): number | null {
+  const n = values.length;
+  if (period < 2 || period > Math.floor(n / 2)) {
+    return null;
+  }
+  const sums = new Float64Array(period);
+  const counts = new Uint32Array(period);
+  for (let i = 0; i < n; i += 1) {
+    const phase = i % period;
+    sums[phase] = (sums[phase] as number) + (values[i] as number);
+    counts[phase] = (counts[phase] as number) + 1;
+  }
+  let sse = 0;
+  for (let i = 0; i < n; i += 1) {
+    const phase = i % period;
+    const residual =
+      (values[i] as number) - (sums[phase] as number) / (counts[phase] as number);
+    sse += residual * residual;
+  }
+  if (!(sse > 0) || !Number.isFinite(sse)) {
+    return null;
+  }
+  return n * Math.log(sse / n) + period * Math.log(n);
+}
+
+/**
+ * Cadence-aware choice among seasonal periods for a sub-daily axis:
+ * the daily cycle, its weekly multiple (when the series fits two
+ * cycles) and the FFT candidate, scored by [`phaseMeanBic`] on the
+ * detrended residuals. Ties keep the earlier (shorter, more
+ * fundamental) candidate, and the FFT answer is kept when no candidate
+ * can be scored.
+ */
+export function selectSubDailyPeriod(
+  residuals: ArrayLike<number>,
+  dailyPeriod: number,
+  fftPeriod: number,
+): number {
+  const n = residuals.length;
+  const candidates: number[] = [];
+  const push = (candidate: number): void => {
+    if (
+      Number.isInteger(candidate) &&
+      candidate >= 2 &&
+      candidate <= Math.floor(n / 2) &&
+      !candidates.includes(candidate)
+    ) {
+      candidates.push(candidate);
+    }
+  };
+  push(dailyPeriod);
+  push(7 * dailyPeriod);
+  push(fftPeriod);
+  let best: { period: number; bic: number } | null = null;
+  for (const candidate of candidates) {
+    const bic = phaseMeanBic(residuals, candidate);
+    if (bic !== null && (best === null || bic < best.bic)) {
+      best = { period: candidate, bic };
+    }
+  }
+  return best?.period ?? fftPeriod;
+}
+
 /**
  * Estimate a seasonal period (in observations) from the dominant FFT
  * bin of the *detrended* series, clamped to a sane range and to what
@@ -916,6 +1030,14 @@ function mostFrequentPeriod(candidates: DominantFftCandidate[]): number | null {
  * genuine long period (e.g. 52 for weekly data, whose every detrend
  * agrees on 52) survive instead of being clamped to 24.
  *
+ * Sub-daily axes add a cadence prior (see `subDailySeasonalPeriod`):
+ * the periodogram of hourly weather, for instance, is won by
+ * multi-day synoptic variation, so the raw FFT answer is a long,
+ * meaningless "season". The daily cycle, its weekly multiple and the
+ * FFT answer are therefore re-scored by BIC of their phase-mean fits
+ * (`selectSubDailyPeriod`), which prefers the fundamental daily cycle
+ * unless a longer one explains substantially more.
+ *
  * Returns `null` — no seasonal period was detected — when fewer than
  * three samples are available, when a detrend explains the series
  * essentially exactly so no variation remains to measure (a constant,
@@ -935,6 +1057,7 @@ export function estimatePeriod(
   if (values.length < 3) {
     return null;
   }
+  const maxFeasible = Math.max(2, Math.floor(trainCount / 2));
   const linear = dominantFftCandidate(
     wasm,
     timestamps,
@@ -942,6 +1065,17 @@ export function estimatePeriod(
     values,
   );
   if (linear === null) {
+    // The FFT can be unavailable (work cap) while the cadence still
+    // names a real daily cycle: keep that prior when the detrended
+    // series has variation to explain, but never invent a period for a
+    // constant or exact-trend series.
+    const daily = subDailySeasonalPeriod(timestamps);
+    if (
+      daily !== null &&
+      hasDetectableVariation(detrendByIndex(values, 1), values)
+    ) {
+      return Math.min(daily, maxFeasible);
+    }
     return null;
   }
   let period = linear.period;
@@ -985,8 +1119,15 @@ export function estimatePeriod(
         ? accepted.period
         : (mostFrequentPeriod(candidates) ?? linear.period);
   }
+  const dailyPeriod = subDailySeasonalPeriod(timestamps);
+  if (dailyPeriod !== null) {
+    period = selectSubDailyPeriod(
+      detrendByIndex(values, 1),
+      dailyPeriod,
+      period,
+    );
+  }
   period = Math.max(2, Math.min(period, MAX_SEASONAL_PERIOD));
-  const maxFeasible = Math.max(2, Math.floor(trainCount / 2));
   return Math.min(period, maxFeasible);
 }
 

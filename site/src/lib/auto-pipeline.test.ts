@@ -310,6 +310,23 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
     expect(result.stages[3]?.status).toBe("ok");
   });
 
+  it("names failed forecast models in the prediction stage detail instead of hiding them", () => {
+    // Playwright regression: the step card said "of 10/12 models that ran"
+    // while the two failures were only visible in the table below it.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.ets_forecast_series = () => {
+      throw new Error("[TOO_MUCH_WORK] too much work for ets_forecast_series: 15965887804 work units requested, limit is 400000000");
+    };
+    stub.arima_forecast_series = () => {
+      throw new Error("[INSUFFICIENT_OBSERVATIONS] insufficient observations: 0 regression observations for 2 parameters");
+    };
+    const result = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    const detail = result.stages[3]?.detail ?? "";
+    expect(detail).toContain("failed: ets [TOO_MUCH_WORK], arima [INSUFFICIENT_OBSERVATIONS]");
+    expect(result.bestForecast).not.toBeNull();
+  });
+
   it("reports an all-missing column as a cleaning error and skips later stages", () => {
     const { wasm, calls } = stubWasm();
     const parsed = parseDroppedCsv("timestamp_ms,value\n0,NA\n86400000,\n172800000,NaN\n");

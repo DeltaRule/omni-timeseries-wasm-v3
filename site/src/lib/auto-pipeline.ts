@@ -708,6 +708,25 @@ function errorDetail(section: Section<unknown>): string {
   return section.status === "error" ? section.message : "";
 }
 
+/**
+ * One-line list of the forecast models that failed and their stable
+ * error codes (`model [CODE]`), for the prediction stage detail and the
+ * page's winner paragraph. The full message stays on the leaderboard
+ * row; this names every failure so a best-model summary never hides
+ * them.
+ */
+export function forecastFailureSummary(
+  candidates: readonly ForecastCandidate[],
+): string {
+  return candidates
+    .flatMap(({ model, outcome }) =>
+      outcome.status === "error"
+        ? [`${model} [${outcome.code ?? "ERROR"}]`]
+        : [],
+    )
+    .join(", ");
+}
+
 function skippedStages(after: AutoStageId, reason: string): AutoStage[] {
   const order: AutoStageId[] = ["clean", "analyse", "features", "forecast"];
   const labels: Record<AutoStageId, string> = {
@@ -827,6 +846,9 @@ export function runAutoPipeline(
   const firstForecastError = forecastCandidates.find(
     (c) => c.outcome.status === "error",
   );
+  const failureSummary = forecastFailureSummary(forecastCandidates);
+  const failedSuffix =
+    failureSummary !== "" ? `; failed: ${failureSummary}` : "";
   const forecastStage: AutoStage = {
     id: "forecast",
     label: "Prediction",
@@ -834,10 +856,10 @@ export function runAutoPipeline(
     detail:
       bestForecast !== null
         ? bestForecast.basis === "held-out"
-          ? `best ${bestForecast.outcome.label} — held-out RMSE ${formatStageNumber(bestForecast.score)} (selection score; of ${ranCount}/${forecastCandidates.length} models that ran)`
-          : `best ${bestForecast.outcome.label} — training RMSE ${formatStageNumber(bestForecast.score)} selected it because no model had a held-out score (not a held-out score; of ${ranCount}/${forecastCandidates.length} models that ran)`
+          ? `best ${bestForecast.outcome.label} — held-out RMSE ${formatStageNumber(bestForecast.score)} (selection score; ${ranCount}/${forecastCandidates.length} models ran${failedSuffix})`
+          : `best ${bestForecast.outcome.label} — training RMSE ${formatStageNumber(bestForecast.score)} selected it because no model had a held-out score (not a held-out score; ${ranCount}/${forecastCandidates.length} models ran${failedSuffix})`
         : firstForecastError?.outcome.status === "error"
-          ? errorDetail(firstForecastError.outcome)
+          ? `${errorDetail(firstForecastError.outcome)}${failedSuffix}`
           : "no forecast model ran with a usable score",
   };
 

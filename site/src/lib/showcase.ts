@@ -42,6 +42,7 @@ import {
   errorMessage,
   extractErrorCode,
   formatDateMs,
+  formatDurationMs,
   formatNumber,
   stridedIndices,
   timestampsNeedTimeLabels,
@@ -758,6 +759,24 @@ function parsePeriodCandidates(text: string): number[] {
     }
   }
   return candidates;
+}
+
+/**
+ * Run `call`, appending `hint` to a caught work-budget error. The
+ * stable `[TOO_MUCH_WORK]` prefix is preserved (the card's code badge
+ * and the auto stage summary read it), and the hint names the input
+ * that actually drives the cost instead of leaving a bare huge number.
+ */
+function withTooMuchWorkHint<T>(hint: string, call: () => T): T {
+  try {
+    return call();
+  } catch (error) {
+    const message = errorMessage(error);
+    if (extractErrorCode(message) === "TOO_MUCH_WORK") {
+      throw new Error(`${message} (${hint})`);
+    }
+    throw error;
+  }
 }
 
 function periodNote(ctx: ShowcaseContext): string {
@@ -2163,13 +2182,43 @@ export const SHOWCASE: ShowcaseEntry[] = [
     name: "dominant_fft_series",
     family: "Features",
     blurb: "Dominant non-DC periodogram bin (Bluestein FFT above 1024).",
-    run: (ctx) => ({
-      summary: "Largest raw periodogram power over non-DC bins.",
-      details: labelledDetails(
-        ["period (samples)", "power", "bin index", "frequency"],
-        [...ctx.wasm.dominant_fft_series(ctx.timestamps, ctx.values)],
-      ),
-    }),
+    run: (ctx) => {
+      const flat = [...ctx.wasm.dominant_fft_series(ctx.timestamps, ctx.values)];
+      const periodSamples = flat[0] as number;
+      // The export deliberately reports observation-order periods (no
+      // cadence is inferred), so the card states the axis's time unit
+      // and the pipeline's cadence-aware period next to it instead of
+      // pretending the raw bin is the seasonal period.
+      const periodSpan =
+        Number.isFinite(periodSamples) && ctx.medianGap > 0n
+          ? formatDurationMs(periodSamples * Number(ctx.medianGap))
+          : "unknown";
+      let frequency = "unavailable";
+      try {
+        frequency = tryZones((zone) =>
+          ctx.wasm.infer_frequency_series(ctx.timestamps, zone),
+        ).value;
+      } catch {
+        // Irregular / unmappable axis: leave the label unavailable.
+      }
+      return {
+        summary:
+          "Largest raw periodogram power over non-DC bins (period is in observation steps; the cadence-aware rows reconcile it with the pipeline's seasonal period).",
+        details: [
+          ...labelledDetails(
+            ["period (samples)", "power", "bin index", "frequency"],
+            flat,
+          ),
+          { label: "median sample interval", value: formatDurationMs(ctx.medianGap) },
+          { label: "period span (samples x interval)", value: periodSpan },
+          { label: "inferred frequency", value: frequency },
+          {
+            label: "pipeline seasonal period (observations)",
+            value: ctx.period === null ? "none detected" : String(ctx.period),
+          },
+        ],
+      };
+    },
   },
   {
     name: "lag_lead_features_series",
@@ -2308,12 +2357,33 @@ export const SHOWCASE: ShowcaseEntry[] = [
     run: (ctx) => {
       const window = textParam(ctx, "window");
       const normalised = booleanParam(ctx, "normalised");
-      return {
-        summary: `${window}-windowed dominant bin of the centred series${normalised ? " (normalised power)" : ""}.`,
-        details: labelledDetails(
-          ["period (samples)", "power", "bin index", "frequency", "phase (rad)", "normalised power"],
-          [...ctx.wasm.dominant_windowed_fft_series(ctx.timestamps, ctx.values, window, normalised)],
+      const flat = [
+        ...ctx.wasm.dominant_windowed_fft_series(
+          ctx.timestamps,
+          ctx.values,
+          window,
+          normalised,
         ),
+      ];
+      const periodSamples = flat[0] as number;
+      const periodSpan =
+        Number.isFinite(periodSamples) && ctx.medianGap > 0n
+          ? formatDurationMs(periodSamples * Number(ctx.medianGap))
+          : "unknown";
+      return {
+        summary: `${window}-windowed dominant bin of the centred series${normalised ? " (normalised power)" : ""} (period in observation steps; cadence-aware rows below).`,
+        details: [
+          ...labelledDetails(
+            ["period (samples)", "power", "bin index", "frequency", "phase (rad)", "normalised power"],
+            flat,
+          ),
+          { label: "median sample interval", value: formatDurationMs(ctx.medianGap) },
+          { label: "period span (samples x interval)", value: periodSpan },
+          {
+            label: "pipeline seasonal period (observations)",
+            value: ctx.period === null ? "none detected" : String(ctx.period),
+          },
+        ],
       };
     },
   },
@@ -3138,13 +3208,18 @@ export const SHOWCASE: ShowcaseEntry[] = [
     ],
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const flat = ctx.wasm.ets_forecast_series(
-        slice.trainTimestamps,
-        slice.trainValues,
-        periodArgs(ctx),
-        slice.horizon,
-        textParam(ctx, "criterion"),
-        numberParam(ctx, "alpha"),
+      const period = periodArgs(ctx);
+      const flat = withTooMuchWorkHint(
+        `ETS cost grows with the candidate grid and the interval state dimension; period ${period} with ${slice.trainValues.length} training samples exceeds the per-call budget, so reduce the period or the horizon`,
+        () =>
+          ctx.wasm.ets_forecast_series(
+            slice.trainTimestamps,
+            slice.trainValues,
+            period,
+            slice.horizon,
+            textParam(ctx, "criterion"),
+            numberParam(ctx, "alpha"),
+          ),
       );
       const horizon = slice.horizon;
       const labels = [
@@ -3206,15 +3281,20 @@ export const SHOWCASE: ShowcaseEntry[] = [
     ],
     run: (ctx) => {
       const slice = forecastSlice(ctx);
-      const flat = ctx.wasm.unobserved_components_forecast_series(
-        slice.trainTimestamps,
-        slice.trainValues,
-        textParam(ctx, "model"),
-        periodArgs(ctx),
-        booleanParam(ctx, "cycle"),
-        integerParam(ctx, "arOrder", 0, 3),
-        slice.horizon,
-        numberParam(ctx, "alpha"),
+      const period = periodArgs(ctx);
+      const flat = withTooMuchWorkHint(
+        `the structural seasonal state has period-1 states (period ${period} → ${Math.max(0, period - 1)}), so its dense covariance work grows with the cube of the period; reduce the period or the training fraction`,
+        () =>
+          ctx.wasm.unobserved_components_forecast_series(
+            slice.trainTimestamps,
+            slice.trainValues,
+            textParam(ctx, "model"),
+            period,
+            booleanParam(ctx, "cycle"),
+            integerParam(ctx, "arOrder", 0, 3),
+            slice.horizon,
+            numberParam(ctx, "alpha"),
+          ),
       );
       const horizon = slice.horizon;
       const forecasts = Array.from(flat.slice(0, horizon));

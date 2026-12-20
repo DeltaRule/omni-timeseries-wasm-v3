@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { beforeAll, describe, expect, it } from "vitest";
 
+import { forecastFailureSummary, runAutoPipeline } from "./auto-pipeline";
 import { parseDroppedCsv } from "./csv";
 import { formatDateMs, formatNumber } from "./format";
 import {
@@ -117,6 +118,82 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
       120_000,
     );
   }
+
+  it("hourly weather uses the 24-hour daily period for seasonal forecasts (real WASM)", () => {
+    // Playwright regression: the FFT's multi-day synoptic bin won, so
+    // Holt-Winters/ARIMA/ETS were handed a ~297 period, blowing budgets
+    // and producing degenerate forecasts.
+    const text = readFileSync(path.join(here, "fixtures/weather.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    expect(clean.values.length).toBe(744);
+    const bundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "holt-winters-additive",
+    });
+    expect(bundle.period).toBe(24);
+    expect(bundle.forecast.status).toBe("ok");
+    if (bundle.forecast.status === "ok") {
+      const outcome = bundle.forecast.value;
+      expect(outcome.testMetrics).not.toBeNull();
+      // Temperature is in °C: the wrong multi-day period produced 34-49.
+      expect(outcome.testMetrics?.rmse ?? Infinity).toBeLessThan(10);
+    }
+    for (const model of ["ets", "arima"] as const) {
+      const outcome = runForecastModel(
+        wasm,
+        model,
+        clean.timestamps,
+        clean.values,
+        24,
+      );
+      expect(outcome.forecasts.length, model).toBeGreaterThan(0);
+      expect(outcome.forecasts.every((value) => Number.isFinite(value)), model).toBe(true);
+    }
+    const cards = runShowcase(makeShowcaseContext(wasm, clean));
+    const card = (name: string) => cards.find((result) => result.name === name);
+    for (const name of [
+      "ets_forecast_series",
+      "holt_winters_forecast_series",
+      "arima_forecast_series",
+      "seasonal_decompose_series",
+    ]) {
+      expect(card(name)?.status, `${name}: ${card(name)?.summary ?? ""}`).toBe("ok");
+    }
+    // The structural seasonal state is too wide for the documented
+    // per-call budget at period 24: the card must show the typed
+    // diagnostic (with the period hint), never a crash or silent 0.
+    const structural = card("unobserved_components_forecast_series");
+    expect(structural?.status).toBe("error");
+    expect(structural?.code).toBe("TOO_MUCH_WORK");
+    expect(structural?.summary).toMatch(/period 24/);
+    expect(
+      card("dominant_fft_series")?.details?.find(
+        (detail) => detail.label === "pipeline seasonal period (observations)",
+      )?.value,
+    ).toBe("24");
+    // Auto mode: the two models that used to fail on the multi-day period
+    // (ETS work budget, ARIMA with 0 regression observations) now run,
+    // and whatever still fails is named in the prediction stage detail.
+    const auto = runAutoPipeline(wasm, clean);
+    expect(auto.period).toBe(24);
+    const outcomeOf = (model: string) =>
+      auto.forecastCandidates.find((candidate) => candidate.model === model)?.outcome;
+    expect(outcomeOf("ets")?.status).toBe("ok");
+    expect(outcomeOf("arima")?.status).toBe("ok");
+    const predictionDetail =
+      auto.stages.find((stage) => stage.id === "forecast")?.detail ?? "";
+    for (const candidate of auto.forecastCandidates) {
+      if (candidate.outcome.status === "error") {
+        expect(predictionDetail, candidate.model).toContain(candidate.model);
+      }
+    }
+    if (forecastFailureSummary(auto.forecastCandidates) !== "") {
+      expect(predictionDetail).toContain(forecastFailureSummary(auto.forecastCandidates));
+    }
+  }, 120_000);
 
   it("ACF/PACF showcase runners report lag 0 (not ok/NaN) at n=1 against real WASM", () => {
     // Regression: at n=1 maxLag=0, so lag-1 ACF/PACF do not exist; the

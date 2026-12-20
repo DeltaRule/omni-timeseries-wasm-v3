@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import { parseDroppedCsv } from "./csv";
@@ -33,7 +35,9 @@ import {
   runForecastModel,
   runMultiFeatureSelection,
   selectCleanColumn,
+  selectSubDailyPeriod,
   sesOneStepFitted,
+  subDailySeasonalPeriod,
 } from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -1621,6 +1625,219 @@ describe("trend-dominated seasonal period estimation", () => {
     const { wasm } = stubWasm();
     const ts = BigInt64Array.from([0n, 1000n]);
     expect(estimatePeriod(wasm, ts, Float64Array.from([1, 9]), 1)).toBeNull();
+  });
+});
+
+const HOUR_MS = 3_600_000n;
+
+/** Read `site/src/lib/fixtures/weather.csv` into aligned columns. */
+function weatherColumn(column: string): {
+  timestamps: BigInt64Array;
+  values: Float64Array;
+} {
+  const lines = readFileSync(
+    new URL("./fixtures/weather.csv", import.meta.url),
+    "utf8",
+  )
+    .trim()
+    .split(/\r?\n/);
+  const header = (lines[0] as string).split(",");
+  const timeIndex = header.indexOf("time");
+  const valueIndex = header.indexOf(column);
+  expect(timeIndex).toBeGreaterThanOrEqual(0);
+  expect(valueIndex).toBeGreaterThanOrEqual(0);
+  const timestamps: bigint[] = [];
+  const values: number[] = [];
+  for (const line of lines.slice(1)) {
+    const cells = line.split(",");
+    timestamps.push(BigInt(Date.parse(`${cells[timeIndex] as string}Z`)));
+    values.push(Number(cells[valueIndex]));
+  }
+  return {
+    timestamps: BigInt64Array.from(timestamps),
+    values: Float64Array.from(values),
+  };
+}
+
+/** Read the bundled monthly AirPassengers fixture (timestamp_ms,value). */
+function airPassengers(): {
+  timestamps: BigInt64Array;
+  values: Float64Array;
+} {
+  const lines = readFileSync(
+    new URL("../../../verification/fixtures/air_passengers.csv", import.meta.url),
+    "utf8",
+  )
+    .trim()
+    .split(/\r?\n/);
+  const timestamps: bigint[] = [];
+  const values: number[] = [];
+  for (const line of lines.slice(1)) {
+    const [timestamp, value] = line.split(",");
+    timestamps.push(BigInt(timestamp as string));
+    values.push(Number(value));
+  }
+  return {
+    timestamps: BigInt64Array.from(timestamps),
+    values: Float64Array.from(values),
+  };
+}
+
+describe("cadence-aware seasonal period estimation", () => {
+  it("identifies the 24-hour daily cycle on hourly weather data, not the multi-day FFT leak", () => {
+    // Playwright regression: hourly weather reported ~297 (the raw FFT's
+    // slow synoptic bin clamped to the training slice), so ETS/ARIMA/
+    // Holt-Winters were fed a 297-period season and blew their budgets
+    // or degenerated. The daily cadence is the physical fundamental.
+    for (const column of [
+      "temperature_2m",
+      "relative_humidity_2m",
+      "wind_speed_10m",
+    ]) {
+      const { timestamps, values } = weatherColumn(column);
+      expect(values.length, column).toBe(744);
+      expect(subDailySeasonalPeriod(timestamps), column).toBe(24);
+      const wasm = dftStubWasm([]);
+      const rawFftPeriod = (
+        wasm as unknown as {
+          dominant_fft_series: (ts: unknown, vals: unknown) => Float64Array;
+        }
+      ).dominant_fft_series(timestamps, values)[0] as number;
+      // The raw periodogram really does leak past the daily cycle: the
+      // regression only means something if the FFT answer differs.
+      expect(rawFftPeriod, column).toBeGreaterThan(24);
+      expect(
+        estimatePeriod(
+          wasm,
+          timestamps,
+          values,
+          forecastTrainCount(values.length),
+        ),
+        column,
+      ).toBe(24);
+    }
+  });
+
+  it("keeps AirPassengers' monthly period 12", () => {
+    const { timestamps, values } = airPassengers();
+    expect(values.length).toBe(144);
+    // Monthly spacing is not sub-daily, so the cadence prior is inert
+    // and the detrended FFT's 12 stands.
+    expect(subDailySeasonalPeriod(timestamps)).toBeNull();
+    expect(
+      estimatePeriod(
+        dftStubWasm([]),
+        timestamps,
+        values,
+        forecastTrainCount(values.length),
+      ),
+    ).toBe(12);
+  });
+
+  it("selectSubDailyPeriod keeps the fundamental daily cycle over a longer FFT leak", () => {
+    const n = 744;
+    const values = Float64Array.from(
+      Array.from(
+        { length: n },
+        (_, i) =>
+          10 +
+          0.02 * i +
+          3 * Math.sin((2 * Math.PI * i) / 24) +
+          8 * Math.sin((2 * Math.PI * i) / (24 * 12)),
+      ),
+    );
+    expect(selectSubDailyPeriod(detrendByIndex(values, 1), 24, 372)).toBe(24);
+  });
+
+  it("selectSubDailyPeriod keeps a genuine weekly cycle when it wins", () => {
+    const n = 744;
+    const values = Float64Array.from(
+      Array.from(
+        { length: n },
+        (_, i) =>
+          10 +
+          6 * Math.sin((2 * Math.PI * i) / (24 * 7)) +
+          0.5 * Math.sin((2 * Math.PI * i) / 24),
+      ),
+    );
+    expect(selectSubDailyPeriod(detrendByIndex(values, 1), 24, 31)).toBe(168);
+  });
+
+  it("keeps the daily cadence when the FFT export is unavailable", () => {
+    const { wasm } = stubWasm();
+    (wasm as unknown as Record<string, unknown>).dominant_fft_series = () => {
+      throw new Error("[TOO_MUCH_WORK] dominant FFT input cap exceeded");
+    };
+    const n = 240;
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: n }, (_, i) => BigInt(i) * HOUR_MS),
+    );
+    const values = Float64Array.from(
+      Array.from({ length: n }, (_, i) => 5 + 3 * Math.sin((2 * Math.PI * i) / 24)),
+    );
+    expect(
+      estimatePeriod(wasm, timestamps, values, forecastTrainCount(n)),
+    ).toBe(24);
+  });
+
+  it("does not apply the daily prior to an irregular sub-daily axis", () => {
+    const timestamps: bigint[] = [0n];
+    for (let i = 1; i < 100; i += 1) {
+      timestamps.push(
+        (timestamps[i - 1] as bigint) + (i % 3 === 0 ? 3n * HOUR_MS : HOUR_MS),
+      );
+    }
+    expect(subDailySeasonalPeriod(timestamps)).toBeNull();
+  });
+
+  it("feeds the daily period to Holt-Winters, ETS and ARIMA", () => {
+    const { timestamps, values } = weatherColumn("temperature_2m");
+    const period = estimatePeriod(
+      dftStubWasm([]),
+      timestamps,
+      values,
+      forecastTrainCount(values.length),
+    );
+    expect(period).toBe(24);
+    const { wasm, calls } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const seen: Record<string, number> = {};
+    stub.holt_winters_forecast_series = (
+      _ts: unknown,
+      _vals: unknown,
+      fedPeriod: number,
+      horizon: number,
+    ) => {
+      seen["holt-winters"] = fedPeriod;
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 1),
+        1,
+        2,
+        3,
+      ]);
+    };
+    stub.ets_forecast_series = (
+      _ts: unknown,
+      _vals: unknown,
+      fedPeriod: number,
+      horizon: number,
+    ) => {
+      seen.ets = fedPeriod;
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 1),
+        ...Array.from({ length: horizon }, () => 0),
+        ...Array.from({ length: horizon }, () => 2),
+        0,
+        1,
+        2,
+      ]);
+    };
+    runForecastModel(wasm, "holt-winters-additive", timestamps, values, period);
+    runForecastModel(wasm, "ets", timestamps, values, period);
+    runForecastModel(wasm, "arima", timestamps, values, period);
+    expect(seen["holt-winters"]).toBe(24);
+    expect(seen.ets).toBe(24);
+    expect(calls.some((call) => call.endsWith(",24"))).toBe(true);
   });
 });
 

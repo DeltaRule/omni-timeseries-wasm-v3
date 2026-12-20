@@ -48,6 +48,7 @@ import {
   AUTO_MUTUAL_INFO_MAX_SAMPLES,
   analysisBundleReuseFromAuto,
   buildPipelineSteps,
+  forecastFailureSummary,
   rankForecastCandidates,
   resolveHeadlineAdf,
   resolveHeadlineBestLag,
@@ -1912,6 +1913,9 @@ export default function App() {
                         {autoResult.bestForecast.basis === "held-out"
                           ? `held-out RMSE ${formatNumber(autoResult.bestForecast.score)} (selection score)`
                           : `training RMSE ${formatNumber(autoResult.bestForecast.score)} because no model had a held-out score (not a held-out score)`}
+                        {forecastFailureSummary(autoResult.forecastCandidates) !== ""
+                          ? `; ${autoResult.forecastCandidates.filter((candidate) => candidate.outcome.status === "error").length} model(s) failed: ${forecastFailureSummary(autoResult.forecastCandidates)} (full messages in the table below)`
+                          : ""}
                         ).
                       </p>
                     ) : null}
