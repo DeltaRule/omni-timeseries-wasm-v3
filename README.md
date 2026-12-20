@@ -348,8 +348,9 @@ Contract of the placeholder exports (the data-contract exports implement
   arch `PhillipsPerron` (Z-tau; the 1/5/10% MacKinnon critical values
   plus a 2.5% value from the p-value surface);
   `zivot_andrews_series` is the structural-break unit-root test
-  (statsmodels `zivot_andrews`): one up-front ADF lag selection, then a
-  trimmed break search over the intercept (`"c"`), trend (`"t"`) or
+  (statsmodels `zivot_andrews`): one up-front ADF lag selection
+  (`max_lag=0` = the inferred-cap sentinel, as in the ADF export), then
+  a trimmed break search over the intercept (`"c"`), trend (`"t"`) or
   both (`"ct"`) surfaces, returning the statistic, interpolated
   p-value, critical values, used lag and selected break index;
   `arch_lm_test_series`
@@ -600,8 +601,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **830,663 bytes** (SHA-256
-`5ebeb35072750dd3f76e43744cb770cfe02f05d8d9ecdb07bc41322ae869a1a0`; the
+`time_series_wasm_v3_bg.wasm` is **830,909 bytes** (SHA-256
+`7bbe4de64525ef9949b6fcb23fa0dc4cb1f38906b0623ecddfeb2eb775e98134`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -866,7 +867,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **830,663 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **830,909 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the

@@ -1632,12 +1632,12 @@ fn za_fit(
 /// The null is a unit root with one structural break. `max_lag` and
 /// `autolag` reuse the ADF lag-selection machinery: with an autolag
 /// method the base lag comes from `adfuller(x, maxlag, regression="ct",
-/// autolag=...)` (so `max_lag = 0` selects the inferred
-/// `ceil(12 * (n/100)^(1/4))` cap), and `""`/`"none"` skips the search
-/// (the caller's `max_lag`, or statsmodels' floor rule
-/// `int(12 * (n/100)^(1/4))` when `max_lag = 0`). `trim` (the
-/// statsmodels default 0.15) excludes that fraction of the series at
-/// each end from the break search.
+/// autolag=...)`, so `max_lag = 0` selects the inferred
+/// `ceil(12 * (n/100)^(1/4))` cap (the ADF export's flat-boundary
+/// sentinel; statsmodels' own `maxlag=0` searches only lag 0), and
+/// `""`/`"none"` skips the search (the caller's `max_lag`, or the
+/// statsmodels floor rule `int(12 * (n/100)^(1/4))` at 0). `trim` (the
+/// default 0.15) excludes that fraction at each end from the search.
 ///
 /// `regression` is the break surface: `"c"` intercept break, `"t"`
 /// trend break, `"ct"` both (each auxiliary regression keeps the
@@ -1760,9 +1760,9 @@ pub(crate) fn compute_zivot_andrews(
             ZaRegression::Constant | ZaRegression::ConstantTrend => Some(cutoff),
         }
     };
-    let first_transition = transition_for(start_period + 1).unwrap_or(0);
-    let last_transition = transition_for(end_period).unwrap_or(0);
-    if first_transition == 0 || last_transition >= rows {
+    let has_admissible = ((start_period + 1)..=end_period)
+        .any(|period| transition_for(period).is_some_and(|row| row > 0 && row < rows));
+    if !has_admissible {
         return Err(SeriesError::NoAdmissibleBreak {
             trim,
             observations: n,

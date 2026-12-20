@@ -1890,7 +1890,10 @@ budgets, then computation). Lags/periods still count observations
     autolag=...)`, so `max_lag = 0` selects the ceil inferred cap)
     and reuse its selected lag for every break regression, exactly
     statsmodels' single up-front selection (Baum's approximation,
-    not the original per-break search).
+    not the original per-break search). The flat boundary has no
+    `None`, so `max_lag = 0` is the documented inferred sentinel,
+    as in the ADF export: statsmodels' explicit `maxlag=0` would
+    search only lag 0.
   - `trim` (finite, `[0, 1/3]`; the reference default `0.15`)
     excludes `floor(n * trim)` samples at each end, so candidate
     periods are `floor(n*trim)+1 ..= n-floor(n*trim)`.

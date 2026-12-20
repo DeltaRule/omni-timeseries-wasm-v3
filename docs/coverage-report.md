@@ -4500,14 +4500,16 @@ The baseline was re-recorded after adding `egarch_volatility_series`. `src/ffi.r
 ### Zivot-Andrews increment (§10.9)
 
 Adding `zivot_andrews_series` shifted every line after its insertion
-points, so the baseline was regenerated in the same change. Non-test
-lines are 16226 / 16787 (96.66%, 561 uncovered; floor lowered from
-96.8 to 96.5) and non-test regions 18526 / 20096 (92.19%, 1570
-uncovered). The table rows below are the revision-specific entries the
-regeneration remapped: pre-existing constructs reappear at their new
-line numbers with their earlier triage unchanged, and the genuinely new
-uncovered spans are the Zivot-Andrews defensive guards and its
-WASM-only boundary wrapper.
+points, so the baseline was regenerated in the same change. This first
+run recorded 16226 / 16787 non-test lines (96.66%, 561 uncovered; the
+floor was lowered from 96.8 to 96.5) and 18526 / 20096 non-test regions
+(92.19%, 1570 uncovered); the rustfmt re-record below is the committed
+baseline (16229 / 16790 lines, 18525 / 20095 regions). The table rows
+below are the revision-specific entries the first regeneration
+remapped: pre-existing constructs reappear at their new line numbers
+with their earlier triage unchanged, and the genuinely new uncovered
+spans are the Zivot-Andrews defensive guards and its WASM-only boundary
+wrapper.
 
 New/changed uncovered lines:
 

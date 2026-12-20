@@ -798,16 +798,16 @@ pub fn phillips_perron_series(
 ///
 /// JS inputs: series as above, `max_lag: number` (observations; reused
 /// by the ADF lag-selection machinery: with `autolag` set it is the ADF
-/// search cap, `0` selecting the inferred cap; without a search it is
-/// the fixed base lag, `0` selecting statsmodels' `int(12 *
-/// (n/100)^(1/4))` rule), `regression: string` (trimmed, case-sensitive
-/// break surface: `"c"` intercept break, `"t"` trend break, `"ct"`
-/// both), `autolag: string` (trimmed, case-sensitive: `""`/`"none"` =
-/// no search; `"AIC"`/`"BIC"`/`"t-stat"` = the ADF search on the
-/// constant+trend model, exactly statsmodels' single up-front lag
-/// selection), and `trim: number` (finite, in `[0, 1/3]`; the fraction
-/// of the series excluded at each end from the break search, the
-/// statsmodels default 0.15).
+/// search cap, `0` the inferred-cap sentinel (the flat boundary has no
+/// `None`; statsmodels' explicit `maxlag=0` searches only lag 0);
+/// without a search it is the fixed base lag, `0` selecting
+/// statsmodels' `int(12 * (n/100)^(1/4))` rule), `regression: string`
+/// (trimmed, case-sensitive break surface: `"c"` intercept break, `"t"`
+/// trend break, `"ct"` both), `autolag: string` (trimmed,
+/// case-sensitive: `""`/`"none"` = no search; `"AIC"`/`"BIC"`/`"t-stat"`
+/// = the ADF search on the constant+trend model, exactly statsmodels'
+/// single up-front lag selection), and `trim: number` (finite, in
+/// `[0, 1/3]`; the fraction excluded at each end, default 0.15).
 /// Returns the flat array `[statistic, p_value, critical_1pct,
 /// critical_5pct, critical_10pct, used_lag, break_index]`: the smallest
 /// unit-root t-statistic over the candidate breaks, its interpolated

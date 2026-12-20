@@ -2100,6 +2100,78 @@ fn zivot_andrews_matches_statsmodels_surfaces_and_autolag() {
 }
 
 #[test]
+fn zivot_andrews_zero_max_lag_is_the_inferred_sentinel() {
+    // The flat boundary has no `None`, so `max_lag = 0` is the documented
+    // inferred-cap sentinel in autolag modes (shared with the ADF export).
+    // statsmodels' explicit `maxlag=0` would instead search only lag 0;
+    // this sentinel reproduces its `maxlag=None` default. The series is a
+    // seeded AR(1) path whose inferred-cap ADF search selects lag 2;
+    // expected values from statsmodels zivot_andrews(maxlag=None,
+    // regression="c", autolag="AIC") (its explicit maxlag=0 gives lag 0,
+    // statistic -4.217447192136749, break index 16).
+    let values: Vec<f64> = vec![
+        0.0, 0.628_133, 1.347_662, 1.447_189, 1.664_151, 0.845_587, -0.256_166, 0.426_649,
+        -1.719_514, -0.463_538, 0.204_337, -0.445_965, -0.123_48, -0.845_308, -1.524_953,
+        -0.112_41, 0.112_107, 2.057_232, 4.046_03, 3.515_73, 2.763_676, 3.628_296, 0.833_722,
+        -0.575_514, -0.537_701, 0.014_137, 0.176_801, 0.308_262, 1.023_49, 0.789_402, 1.191_369,
+        1.163_604, 0.317_419, -0.531_876, -1.315_72, -0.436_252, -0.422_15, 1.606_25, 1.362_502,
+        2.950_404, 1.072_019, 0.947_213, -0.473_596, -0.331_15, 0.794_179, 0.399_327, 0.247_95,
+        0.823_391, 2.731_22, 1.301_595, 0.155_791, -0.237_365, -0.019_128, -0.492_838, 0.213_783,
+        1.174_458, -0.103_753, 1.790_237, 0.119_349, 0.694_022,
+    ];
+    let timestamps: Vec<i64> = (0..values.len() as i64).map(|i| i * 1_000).collect();
+    let sentinel = compute_zivot_andrews(&timestamps, &values, 0, "c", "AIC", 0.15)
+        .unwrap_or_else(|error| panic!("ZA inferred-cap sentinel failed: {error}"));
+    assert_close(
+        sentinel.statistic,
+        -5.083_879_339_869_728,
+        1e-8,
+        "ZA sentinel statistic",
+    );
+    assert_close(
+        sentinel.p_value,
+        0.021_884_504_204_880_174,
+        1e-8,
+        "ZA sentinel p-value",
+    );
+    assert_eq!(sentinel.used_lag, 2, "ZA sentinel used lag");
+    assert_eq!(sentinel.break_index, 16, "ZA sentinel break index");
+    // The sentinel resolves to ceil(12 * (60/100)^(1/4)) = 11 here, so
+    // the explicit cap runs the same search and produces the same result.
+    let explicit = compute_zivot_andrews(&timestamps, &values, 11, "c", "AIC", 0.15)
+        .unwrap_or_else(|error| panic!("ZA explicit-cap search failed: {error}"));
+    assert_eq!(explicit, sentinel);
+}
+
+#[test]
+fn zivot_andrews_break_admissibility_checks_interior_candidates() {
+    // A candidate is admissible when its break term leaves at least one
+    // regression row on each side. The first/last trimmed candidate can
+    // be inadmissible while interior ones are fine: those windows must
+    // still run (an endpoint-only pre-check used to reject them whole).
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values = [1.0, 3.0, 2.0, 5.0, 4.0, 6.0, 5.5, 7.0, 6.5, 8.0];
+    // Default trim, lag 2: the first candidate is still too early for the
+    // break dummy to have a pre-break row.
+    let default_trim = compute_zivot_andrews(&timestamps, &values, 2, "c", "", 0.15)
+        .unwrap_or_else(|error| panic!("interior break should be admissible: {error}"));
+    assert!(default_trim.break_index < values.len() - 1);
+    // trim = 0 makes the first candidate's break dummy all ones and the
+    // last one's all zeros; both endpoints are inadmissible.
+    let constant = compute_zivot_andrews(&timestamps, &values, 2, "c", "", 0.0)
+        .unwrap_or_else(|error| panic!("trim=0 window should have interior breaks: {error}"));
+    assert!(constant.break_index < values.len() - 1);
+    // Trend-only: the first candidate's kink starts before the regression
+    // sample. Its first admissible kink row is then structurally collinear
+    // with the constant and trend, so it is the documented typed
+    // `SingularDesign` rather than a silent pseudo-inverse.
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 2, "t", "", 0.15),
+        Err(SeriesError::SingularDesign)
+    );
+}
+
+#[test]
 fn zivot_andrews_rejects_invalid_domains_and_windows() {
     let timestamps: Vec<i64> = (0..30).map(|i| i * 1_000).collect();
     let values: Vec<f64> = (0..30)
