@@ -3878,7 +3878,7 @@ fn export_for_operation(operation: &str) -> &'static str {
         "stl" => "stl_decompose_series",
         "kpss" => "kpss_test_series",
         "pp" => "phillips_perron_series",
-        "za" => "zivot_andrews_series",
+        "za" => "zivot_andrews_test_series",
         "arch_lm" => "arch_lm_test_series",
         "mstl" => "mstl_decompose_series",
         "garch" => "garch_volatility_series",

@@ -98,7 +98,7 @@ export interface TimeSeriesWasm {
     lagsMode: string,
     lags: number,
   ): Float64Array;
-  zivot_andrews_series(
+  zivot_andrews_test_series(
     timestampsMs: Timestamps,
     values: Values,
     maxLag: number,

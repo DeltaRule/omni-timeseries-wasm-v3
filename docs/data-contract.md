@@ -413,7 +413,7 @@ the budget still caps the path that replaces it:
 | `augmented_dickey_fuller_series` (QR, explicit mode) | `observations * parameters^2` | 40,000,000 (`MAX_QR_WORK`), plus the 1,000,000-entry design cap; autolag mode (§10.9) instead charges `sum over search candidates of rows_search * parameters_L^2` plus the largest final-fit product, capping the largest candidate/final design at the same entry cap |
 | `kpss_test_series` (§10.9) | automatic-lag scan `sum_{i=1..covlags} (n-i)` plus sigma-estimator visits `sum_{i=1..L} (n-i)`, each scan charged separately before its loop | 40,000,000 per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `phillips_perron_series` (§10.9) | automatic-bandwidth scan `sum_{i=0..n_init} (m-i)` plus Newey-West estimator visits `sum_{i=1..L} (m-i)` over the `m = n - 1` regression residuals, each scan charged separately before its loop | 40,000,000 per scan (`MAX_PP_PAIR_VISITS`) |
-| `zivot_andrews_series` (§10.9) | break-loop QR `candidates * rows * parameters^2` with `candidates = n - 2*floor(n*trim)`, `rows = n - used_lag - 1` and `parameters = used_lag + basecols` (`basecols` 4 for `"c"`/`"t"`, 5 for `"ct"`); the up-front ADF search charges its own `MAX_QR_WORK` separately | 200,000,000 (`MAX_ZA_WORK`), plus the 1,000,000-entry cap on one auxiliary design (`MAX_DESIGN_ENTRIES`) |
+| `zivot_andrews_test_series` (§10.9) | break-loop QR `candidates * rows * parameters^2` with `candidates = n - 2*floor(n*trim)`, `rows = n - used_lag - 1` and `parameters = used_lag + basecols` (`basecols` 4 for `"c"`/`"t"`, 5 for `"ct"`); the up-front ADF search charges its own `MAX_QR_WORK` separately | 200,000,000 (`MAX_ZA_WORK`), plus the 1,000,000-entry cap on one auxiliary design (`MAX_DESIGN_ENTRIES`) |
 | `granger_causality_series` (§10.9) | Householder-QR work `sum_{L=1..max_lag} (n-L) * ((2L+1)^2 + (L+1)^2)` over the joint and restricted designs of every lag | 40,000,000 (`MAX_QR_WORK`), plus 1,000,000 entries on the largest joint design (`MAX_DESIGN_ENTRIES`); both checked before any design is allocated |
 | `ar_forecast_series` (QR + prediction) | `observations * parameters^2 + (observations + horizon) * order` | 40,000,000 (`MAX_QR_WORK`), plus design-entry and forecast-point caps |
 | `feature_selection_series` with `"mutual_info"` | `n_features * rows^2` ordered pair visits | 40,000,000 (`MAX_MUTUAL_INFO_PAIR_VISITS`) |
@@ -1872,7 +1872,7 @@ budgets, then computation). Lags/periods still count observations
     residual variance or standard error is `ZeroResidualVariance`;
     a negative `lam2` (rounding-degenerate) is `NonFiniteResult`.
     Pair visits are budgeted per §9.
-- **Zivot-Andrews** (`zivot_andrews_series(ts, values, max_lag,
+- **Zivot-Andrews** (`zivot_andrews_test_series(ts, values, max_lag,
   regression, autolag, trim)`, flat `[statistic, p_value,
   critical_1pct, critical_5pct, critical_10pct, used_lag,
   break_index]`; statsmodels `zivot_andrews`): the unit-root null
@@ -4092,7 +4092,7 @@ partial_autocorrelation_series(ts, vs, 1, "ywadjusted", 0); // [1, 0] (defaults,
 augmented_dickey_fuller_series(ts, vs, 0, "c", "", [], 0);   // throws: lag domain
 kpss_test_series(ts, vs, "c", "", 0);                         // [stat, p, lags, crit...] (§10.9)
 phillips_perron_series(ts, vs, "c", "", 0);                  // [stat, p, lags, crit...] (§10.9)
-zivot_andrews_series(ts, vs, 1, "c", "", 0.15);              // throws: no admissible break on 3 points (§10.9)
+zivot_andrews_test_series(ts, vs, 1, "c", "", 0.15);        // throws: no admissible break on 3 points (§10.9)
 seasonal_decompose_series(ts, vs, 2, "additive", true, "0", "UTC"); // throws: < 2 cycles
 stl_decompose_series(ts, vs, 2, 0, 0, 0, false, 0, 0);       // [seasonal(3), trend(3), resid(3)] (§10.9)
 mstl_decompose_series(ts, vs, [2], [], 0, 0, 0, 0, 0);        // throws: n <= 2 * max(period) (§10.9)

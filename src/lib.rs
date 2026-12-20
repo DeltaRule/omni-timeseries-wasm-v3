@@ -434,7 +434,7 @@ pub use ffi::{
     stl_decompose_series, theta_forecast_series, unobserved_components_forecast_series,
     upsample_series, upsample_series_linear, var_fit_series, var_forecast_series,
     var_irf_fevd_series, var_select_order_series, vecm_fit_series, vecm_forecast_series,
-    welch_psd_series, zivot_andrews_series, zoned_timestamp_to_epoch_ms,
+    welch_psd_series, zivot_andrews_test_series, zoned_timestamp_to_epoch_ms,
 };
 
 #[cfg(test)]

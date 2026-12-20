@@ -827,7 +827,7 @@ pub fn phillips_perron_series(
 /// a constant series, a singular or perfect-fit regression, an exceeded
 /// design/work budget, or a non-finite result. It never panics.
 #[wasm_bindgen]
-pub fn zivot_andrews_series(
+pub fn zivot_andrews_test_series(
     timestamps_ms: &[i64],
     values: &[f64],
     max_lag: u32,

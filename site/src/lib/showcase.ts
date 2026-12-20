@@ -1699,7 +1699,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     },
   },
   {
-    name: "zivot_andrews_series",
+    name: "zivot_andrews_test_series",
     family: "Statistics & decomposition",
     blurb: "Zivot-Andrews structural-break unit-root test (null: unit root with one break), break surface and lag search selectable (statsmodels zivot_andrews).",
     params: [
@@ -1715,7 +1715,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
     ],
     run: (ctx) => {
       const raw = [
-        ...ctx.wasm.zivot_andrews_series(
+        ...ctx.wasm.zivot_andrews_test_series(
           ctx.timestamps,
           ctx.values,
           integerParam(ctx, "maxLag"),

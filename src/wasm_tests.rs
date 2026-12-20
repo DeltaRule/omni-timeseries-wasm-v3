@@ -394,7 +394,7 @@ fn analytics_exports_end_to_end() {
     // Zivot-Andrews structural-break unit root: seven flat outputs
     // (statistic, p, three critical values, lag, break index), a
     // p-value in [0, 1], and integer lag/break positions.
-    let za = zivot_andrews_series(&hetero_timestamps, &heteroskedastic, 2, "c", "AIC", 0.15)
+    let za = zivot_andrews_test_series(&hetero_timestamps, &heteroskedastic, 2, "c", "AIC", 0.15)
         .unwrap_or_else(|err| panic!("za failed: {err:?}"));
     assert_eq!(za.len(), 7);
     assert!(za.iter().all(|v| v.is_finite()));
@@ -530,10 +530,10 @@ fn analytics_errors_are_returned_not_panics() {
         phillips_perron_series(&timestamps, &constant, "c", "", 0).unwrap_err(),
         // Zivot-Andrews: unknown surface/autolag, out-of-range trim, and
         // an oversized lag.
-        zivot_andrews_series(&timestamps, &values, 1, "n", "", 0.15).unwrap_err(),
-        zivot_andrews_series(&timestamps, &values, 1, "c", "aic", 0.15).unwrap_err(),
-        zivot_andrews_series(&timestamps, &values, 1, "c", "", 0.5).unwrap_err(),
-        zivot_andrews_series(&timestamps, &values, 50, "c", "", 0.15).unwrap_err(),
+        zivot_andrews_test_series(&timestamps, &values, 1, "n", "", 0.15).unwrap_err(),
+        zivot_andrews_test_series(&timestamps, &values, 1, "c", "aic", 0.15).unwrap_err(),
+        zivot_andrews_test_series(&timestamps, &values, 1, "c", "", 0.5).unwrap_err(),
+        zivot_andrews_test_series(&timestamps, &values, 50, "c", "", 0.15).unwrap_err(),
         // ARCH-LM oversized lag and GARCH constant/horizon errors.
         arch_lm_test_series(&timestamps, &values, 10).unwrap_err(),
         garch_volatility_series(&timestamps, &constant, 1).unwrap_err(),

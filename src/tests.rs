@@ -2278,6 +2278,36 @@ fn zivot_andrews_rejects_invalid_domains_and_windows() {
 }
 
 #[test]
+fn zivot_andrews_rejects_break_loop_work_and_design_budgets() {
+    // n=3,000, lag 2, "c", trim 0.15: 2,100 candidates x 2,997 rows x
+    // 6 parameters^2 = 226,573,200 QR units > MAX_ZA_WORK. The design
+    // (2,997 x 6 = 17,982 entries) is small, so the work guard is the
+    // one that rejects, before any break design is allocated.
+    let n = 3_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 2, "c", "", 0.15),
+        Err(SeriesError::TooMuchWork {
+            operation: "zivot_andrews_test_series",
+            work: 226_573_200,
+            limit: MAX_ZA_WORK,
+        })
+    );
+    // n=3,000, lag 1,000, "c": 1,999 rows x 1,004 parameters =
+    // 2,006,996 design entries > MAX_DESIGN_ENTRIES. The entry cap is
+    // checked before the (much larger) work product, so this rejects
+    // with DesignTooLarge rather than TooMuchWork.
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 1_000, "c", "", 0.15),
+        Err(SeriesError::DesignTooLarge {
+            entries: 2_006_996,
+            limit: MAX_DESIGN_ENTRIES,
+        })
+    );
+}
+
+#[test]
 fn zivot_andrews_error_messages_and_codes_are_stable() {
     for (error, code) in [
         (

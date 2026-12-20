@@ -161,7 +161,7 @@ const FALLIBLE_EXPORTS: [&str; 85] = [
     "garch_volatility_series",
     "gjr_garch_volatility_series",
     "egarch_volatility_series",
-    "zivot_andrews_series",
+    "zivot_andrews_test_series",
 ];
 
 /// `i64` scalar parameters (windows, bounds, thresholds, steps) at
@@ -720,7 +720,7 @@ trait SweepApi {
         lags_mode: &str,
         lags: u32,
     ) -> Result<Vec<f64>, String>;
-    fn zivot_andrews_series(
+    fn zivot_andrews_test_series(
         timestamps_ms: &[i64],
         values: &[f64],
         max_lag: u32,
@@ -1547,7 +1547,7 @@ impl SweepApi for NativeSweep {
         ])
     }
 
-    fn zivot_andrews_series(
+    fn zivot_andrews_test_series(
         timestamps_ms: &[i64],
         values: &[f64],
         max_lag: u32,
@@ -2925,7 +2925,7 @@ impl SweepApi for ExportedSweep {
             .map_err(js_error_to_string)
     }
 
-    fn zivot_andrews_series(
+    fn zivot_andrews_test_series(
         timestamps_ms: &[i64],
         values: &[f64],
         max_lag: u32,
@@ -2933,7 +2933,7 @@ impl SweepApi for ExportedSweep {
         autolag: &str,
         trim: f64,
     ) -> Result<Vec<f64>, String> {
-        super::zivot_andrews_series(timestamps_ms, values, max_lag, regression, autolag, trim)
+        super::zivot_andrews_test_series(timestamps_ms, values, max_lag, regression, autolag, trim)
             .map_err(js_error_to_string)
     }
 
@@ -5224,7 +5224,7 @@ fn sweep_zivot_andrews<A: SweepApi>(
     pool: &[SeriesCase],
     coverage: &mut Coverage,
 ) {
-    let export = "zivot_andrews_series";
+    let export = "zivot_andrews_test_series";
     let check = |case: &SeriesCase,
                  max_lag: u32,
                  regression: &str,
@@ -5240,7 +5240,7 @@ fn sweep_zivot_andrews<A: SweepApi>(
             coverage,
             export,
             &context,
-            A::zivot_andrews_series(
+            A::zivot_andrews_test_series(
                 &case.timestamps,
                 &case.values,
                 max_lag,

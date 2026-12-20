@@ -275,7 +275,7 @@ def test_exports_are_the_small_typed_flat_surface():
         "egarch_volatility_series",
         "mstl_decompose_series",
         "unobserved_components_forecast_series",
-        "zivot_andrews_series",
+        "zivot_andrews_test_series",
     ]
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
@@ -413,7 +413,7 @@ def test_js_example_calls_exports_end_to_end():
         "johansen_cointegration_series",
         "vecm_fit_series",
         "vecm_forecast_series",
-        "zivot_andrews_series",
+        "zivot_andrews_test_series",
     ]:
         assert name in script, name
     # i64 epoch-ms values must cross the JS boundary as bigint.
@@ -518,7 +518,7 @@ def test_boundary_sweep_covers_every_export_deterministically():
         "var_irf_fevd_series",
         "vecm_fit_series",
         "vecm_forecast_series",
-        "zivot_andrews_series",
+        "zivot_andrews_test_series",
     ]:
         assert name in sweep, name
     # Adversarial corners the sweep must keep generating.

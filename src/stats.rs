@@ -1783,7 +1783,7 @@ pub(crate) fn compute_zivot_andrews(
     }
     let candidates = (end_period - start_period) as u128;
     checked_work(
-        "zivot_andrews_series",
+        "zivot_andrews_test_series",
         candidates * rows as u128 * parameters as u128 * parameters as u128,
         MAX_ZA_WORK,
     )?;

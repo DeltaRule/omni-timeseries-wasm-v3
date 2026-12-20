@@ -276,13 +276,13 @@ pub(crate) enum SeriesError {
     /// (`phillips_perron_series`).
     UnknownPpLagsMode(String),
     /// Zivot-Andrews regression `&str` was not recognised
-    /// (`zivot_andrews_series`).
+    /// (`zivot_andrews_test_series`).
     UnknownZaRegression(String),
     /// Zivot-Andrews `trim` fraction was non-finite or outside
-    /// statsmodels' accepted `[0, 1/3]` range (`zivot_andrews_series`).
+    /// statsmodels' accepted `[0, 1/3]` range (`zivot_andrews_test_series`).
     InvalidZaTrim { trim: f64 },
     /// No candidate break leaves observations on both sides of the break
-    /// inside the auxiliary regression sample (`zivot_andrews_series`).
+    /// inside the auxiliary regression sample (`zivot_andrews_test_series`).
     NoAdmissibleBreak { trim: f64, observations: usize },
     /// Seasonal `extrapolate_trend` argument was not recognised
     /// (`seasonal_decompose_series`).

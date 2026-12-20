@@ -28,7 +28,7 @@ const {
   augmented_dickey_fuller_series,
   kpss_test_series,
   phillips_perron_series,
-  zivot_andrews_series,
+  zivot_andrews_test_series,
   arch_lm_test_series,
   garch_volatility_series,
   gjr_garch_volatility_series,
@@ -359,8 +359,8 @@ const zaValues = Array.from(
   (_, t) => ((t * 13) % 23) - 11 + (t % 2 === 0 ? 3 : -4),
 );
 const zaTs = Array.from({ length: 80 }, (_, i) => BigInt(i * 1000));
-const za = zivot_andrews_series(zaTs, zaValues, 2, "c", "AIC", 0.15);
-console.log(`zivot_andrews_series(..., 2, "c", "AIC", 0.15) = ${za}`);
+const za = zivot_andrews_test_series(zaTs, zaValues, 2, "c", "AIC", 0.15);
+console.log(`zivot_andrews_test_series(..., 2, "c", "AIC", 0.15) = ${za}`);
 assert.equal(za.length, 7);
 assert.ok(za.every(Number.isFinite), "za outputs finite");
 assert.ok(za[1] >= 0 && za[1] <= 1, "za p-value in [0, 1]");
@@ -832,7 +832,7 @@ assert.throws(
   /unknown regression/,
 );
 assert.throws(
-  () => zivot_andrews_series(tenTs, tenVs, 1, "c", "", 0.5),
+  () => zivot_andrews_test_series(tenTs, tenVs, 1, "c", "", 0.5),
   /\[INVALID_ZA_TRIM\] invalid Zivot-Andrews trim/,
 );
 assert.throws(
