@@ -607,7 +607,7 @@ fallible operations return `Result` at the boundary instead of aborting.
 
 ### Release artefact size
 
-Measured 2026-12-19 with the pinned toolchain (Rust 1.100.1,
+Measured 2026-12-20 with the pinned toolchain (Rust 1.100.1,
 wasm-pack 0.15.1, `wasm-bindgen 0.2.130`):
 
 ```sh
@@ -615,8 +615,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **893,965 bytes** (SHA-256
-`8e2dc3c2500ec46a027eb8fb69461cbfcda80ba77ed542abf6cf617c07775b68`; the
+`time_series_wasm_v3_bg.wasm` is **897,876 bytes** (SHA-256
+`80f3eb028f22f8666fc34c64c80e35ce20cffaafeda7183c65cb95f628ca2b7d`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -625,8 +625,8 @@ bytes; the increase to the current figure is the analytics code
 Phillips-Perron correction with the MacKinnon tables, seasonal
 decomposition), the feature code (lag/rolling
 matrices, direct DFT + Bluestein FFT, Pearson/Spearman/F scores, the
-Kraskov MI estimator with its MT19937 jitter replication and the
-discrete MI modes), the
+Kraskov MI estimator with its MT19937 jitter replication, the
+discrete MI modes, and recursive feature elimination), the
 work-budget checks, the prediction
 code (seasonal-naive, the exponential-smoothing recursions with the
 Nelder-Mead optimiser, and the OLS AR(p) recursions),
@@ -887,7 +887,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **893,965 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **897,876 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
