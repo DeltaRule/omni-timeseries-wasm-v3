@@ -1933,10 +1933,21 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
                 + varmax_q * varmax_k * varmax_k
                 + varmax_n_exog * varmax_k
             )
-            for varmax_row in range(varmax_k):
-                varmax_base = varmax_offset + varmax_row * (varmax_row + 1) // 2
-                if varmax_params[varmax_base + varmax_row] < 0:
-                    varmax_params[varmax_base : varmax_base + varmax_row + 1] *= -1
+            for varmax_column in range(varmax_k):
+                varmax_diagonal = (
+                    varmax_offset
+                    + varmax_column * (varmax_column + 1) // 2
+                    + varmax_column
+                )
+                if varmax_params[varmax_diagonal] < 0:
+                    # Sigma = L L' is invariant under L -> L D (column
+                    # flips), not under row flips.
+                    for varmax_row in range(varmax_column, varmax_k):
+                        varmax_params[
+                            varmax_offset
+                            + varmax_row * (varmax_row + 1) // 2
+                            + varmax_column
+                        ] *= -1
             assert_close_list_tol(
                 varmax_params,
                 np.asarray(varmax_expected["params"], dtype=float),

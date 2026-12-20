@@ -432,7 +432,7 @@ the budget still caps the path that replaces it:
 | `vecm_fit_series` / `vecm_forecast_series` (§10.19) | data/lag layout `T * K * (k_ar_diff + 1)`; augmented QR `(3*K + d) * T * (q + 1)^2` with `q = k_ar_diff*K + out + n_exog` (two target blocks then the `K` short-run equations); moment products `T * (K^2 + K*(K+d) + (K+d)^2)`; eigen/normalisation `128 * (K+d)^3 + 4*r^3`; forecast recursion `steps * K * (out + n_exog + k_ar*K)` | 40,000,000 (`MAX_VECM_VISITS`); the aggregate QR term also 40,000,000 (`MAX_QR_WORK`); design 1,000,000 entries (`MAX_DESIGN_ENTRIES`); output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`); forecasts 1,000,000 points (`MAX_FORECAST_POINTS`) and prediction work 40,000,000 (`MAX_VAR_VISITS`) |
 | `ets_forecast_series` (§10.13) | `sum over candidates of starts * evaluations * n * 3` smoothing visits (level, trend, one ring-buffered seasonal slot) plus the winner's `2 * horizon * filter_dimension^3` interval propagation (two dense `d x d` matrix products per step) | 400,000,000 (`MAX_ETS_FIT_VISITS`) |
 | `unobserved_components_forecast_series` (§10.16) | `starts * evaluations_per_start * n * state_dim^3` dense Kalman covariance visits plus the winner's `2 * horizon * state_dim^3` forecast propagation | 400,000,000 (`MAX_UC_FIT_VISITS`); the core filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass |
-| `varmax_fit_series` / `varmax_forecast_series` (§10.20) | `starts * evaluations_per_start * per-evaluation work` with one evaluation = one multivariate filter pass `rows * (state_dim^3 + K*state_dim^2 + K^3)` + Lyapunov doubling `<= 256 * state_dim^3` + stationarity retraction `(1 + 8) * 200 * (p*K^2 + p*K + q*K^2 + q*K)` (power iterations of the AR and MA blocks), plus the two-step OLS start `K * (rows - p) * (d + e + p*K)^2` and `K * (rows - p - q) * (q*K)^2` for the MA regression, the quasi-Newton inverse-Hessian workspace `parameters^2`, the final stationarity check `200 * (p*K^2 + p*K)`, the winner's numerical Hessian `2 * parameters^2` likelihood evaluations (filter + Lyapunov, no retraction) and the forecast propagation `steps *` one likelihood evaluation | 400,000,000 (`MAX_VARMAX_FIT_VISITS`); `starts = 3`, evaluations per start derived from the budget and clamped to `200..=1,200` (below 200 errors `TooMuchWork`); the multivariate filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass; output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) and forecasts 1,000,000 points (`MAX_FORECAST_POINTS`) |
+| `varmax_fit_series` / `varmax_forecast_series` (§10.20) | `starts * evaluations_per_start * per-evaluation work` with one evaluation = one multivariate filter pass `rows * (state_dim^3 + K*state_dim^2 + K^3)` + Lyapunov doubling `<= 256 * state_dim^3` + stationarity retraction `(1 + 8) * 200 * (p*K^2 + p*K + q*K^2 + q*K)` (power iterations of the AR and MA blocks), plus the two-step OLS start with its rank-deficient ridge retry (`K * (2*rows*regressors^2 + regressors^3)` per design, `regressors = d + e + p*K` for the AR design and `q*K` for the MA regression on `rows - p - q` rows), the quasi-Newton inverse-Hessian workspace `parameters^2`, the final stationarity check `200 * (p*K^2 + p*K)`, the winner's numerical Hessian `2 * parameters^2` likelihood evaluations (filter + Lyapunov, no retraction) and the forecast propagation `steps *` one likelihood evaluation | 400,000,000 (`MAX_VARMAX_FIT_VISITS`); `starts = 3`, evaluations per start derived from the budget and clamped to `200..=1,200` (below 200 errors `TooMuchWork`); the multivariate filter also enforces `MAX_STATESPACE_VISITS` / `MAX_STATESPACE_STATE_ENTRIES` per pass; output 1,000,000 entries (`MAX_MULTISERIES_ENTRIES`) and forecasts 1,000,000 points (`MAX_FORECAST_POINTS`) |
 | `arch_lm_test_series` (§10.17) | auxiliary-regression QR work `rows * parameters^2` with `rows = n - lags`, `parameters = lags + 1` | 40,000,000 (`MAX_QR_WORK`), plus 1,000,000 design entries (`MAX_DESIGN_ENTRIES`) |
 | `garch_volatility_series` (§10.17) | `(starts * evaluations_per_start + 16 + 1) * n` likelihood sample visits (the optimiser, arch's 16-candidate starting grid and the returned variance path) plus `horizon` forecast steps | 40,000,000 (`MAX_GARCH_FIT_VISITS`); `starts = 5`, evaluations per start derived from the budget and clamped to `100..=2,000` (below 100 errors `TooMuchWork`) |
 | `gjr_garch_volatility_series` (§10.17) | `(starts * evaluations_per_start + 64 + 1) * n` likelihood sample visits (the optimiser, arch's 64-candidate GJR starting grid and the returned variance path) plus `horizon` forecast steps | 40,000,000 (`MAX_GARCH_FIT_VISITS`, shared); `starts = 5`, evaluations per start derived from the budget and clamped to `100..=2,000` (below 100 errors `TooMuchWork`) |
@@ -4067,8 +4067,13 @@ unconstrained vector from the §10.15-style two-step start (OLS of the
 endogenous matrix on `[trend, exog, lags]`, then a no-intercept VAR(q)
 on its residuals and the Cholesky factor of their covariance), plus a
 zero-AR/MA start and a half-shrunk start sharing the trend, exogenous
-and covariance values. The best finite objective wins (the first start
-on exact ties); no finite start is `NON_FINITE_RESULT`. The evaluation
+and covariance values. A rank-deficient OLS design (fewer rows than
+regressors or collinear columns) is solved by a ridge-regularised
+normal-equation fallback (`X'X + lambda I`, `lambda` relative to the
+mean diagonal), the deterministic analogue of statsmodels'
+pseudo-inverse, instead of failing the start with `SINGULAR_DESIGN`.
+The best finite objective wins (the first start on exact ties); no
+finite start is `NON_FINITE_RESULT`. The evaluation
 cap per start is derived from `MAX_VARMAX_FIT_VISITS` and clamped to
 `200..=1,200`; a shape whose share falls below 200 is `TOO_MUCH_WORK`
 before any fit.
@@ -4128,7 +4133,9 @@ emitted value is finite; nothing panics.
 `rows * (state_dim^3 + k*state_dim^2 + k^3)`, the Lyapunov doubling
 solve and the stationarity retraction
 `(1 + 8) * 200 * (p*k^2 + p*k + q*k^2 + q*k)`) plus the two-step OLS
-start (`k * (rows - p) * (d + e + p*k)^2` and the MA regression), the
+start (with its rank-deficient ridge retry: `k * (2 * rows *
+regressors^2 + regressors^3)` per design, `regressors = d + e + p*k`
+for the AR design and `q*k` for the MA regression), the
 quasi-Newton inverse-Hessian workspace (`m^2`), the final stationarity
 check, the winner's numerical Hessian (`2 * m^2` likelihood
 evaluations; it differentiates in reported coordinates, so no
@@ -4150,7 +4157,7 @@ plus two error cases. The expected values are statsmodels
 by `verification/generate_fixtures.py` and independently recomputed by
 `verification/test_golden_fixtures.py`. Per-case relative tolerances
 (measured maxima over all VARMAX comparisons in parentheses):
-parameters 1e-2..3e-1 (2.39e-1), standard errors 5e-1 (3.36e-1),
+parameters 1e-3..3e-1 (2.39e-1), standard errors 5e-1 (3.36e-1),
 log-likelihood/AIC/BIC/HQIC 1e-4 (1.7e-5), forecasts 1e-3 and
 interval half-widths 1e-3..1e-2 (9.66e-3). The looser parameter,
 standard-error and interval tolerances are documented

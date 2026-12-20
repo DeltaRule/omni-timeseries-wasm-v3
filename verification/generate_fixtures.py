@@ -2217,15 +2217,20 @@ def _varmax_fit(y: np.ndarray, exog: np.ndarray | None, p: int, q: int, trend: s
 def _canonical_varmax_params(
     params: np.ndarray, k: int, p: int, q: int, n_trend: int, n_exog: int
 ) -> np.ndarray:
-    """statsmodels parameters with each Cholesky row sign-flipped so its
-    diagonal entry is positive (``L L'`` is unchanged, so the covariance
-    and every reported likelihood stay identical)."""
+    """statsmodels parameters with each Cholesky *column* sign-flipped so
+    its diagonal entry is positive.
+
+    The sign symmetry of ``Sigma = L L'`` is ``L -> L D`` with ``D`` a
+    diagonal sign matrix, i.e. flipping whole columns (including the
+    diagonal), which leaves ``Sigma`` - and every reported likelihood -
+    unchanged. Flipping rows would change ``Sigma`` instead."""
     params = np.asarray(params, dtype=float).copy()
     offset = k * n_trend + p * k * k + q * k * k + n_exog * k
-    for row in range(k):
-        base = offset + row * (row + 1) // 2
-        if params[base + row] < 0:
-            params[base : base + row + 1] *= -1
+    for column in range(k):
+        diagonal = offset + column * (column + 1) // 2 + column
+        if params[diagonal] < 0:
+            for row in range(column, k):
+                params[offset + row * (row + 1) // 2 + column] *= -1
     return params
 
 

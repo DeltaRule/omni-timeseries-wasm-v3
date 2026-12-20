@@ -14965,6 +14965,44 @@ fn varmax_rejects_invalid_inputs_with_stable_codes() {
 }
 
 #[test]
+fn varmax_fits_a_rank_deficient_two_step_start() {
+    // Regression: these shapes pass the documented observation gate but
+    // the two-step OLS design has fewer rows than regressors, which used
+    // to fail the whole call with an undocumented SINGULAR_DESIGN.
+    // 6 points, 1 series, VARMAX(3, 0): 3 OLS rows for 4 regressors.
+    let endog = [0.4, 1.1, 0.2, 1.5, 0.7, 2.0];
+    let output = compute_varmax_fit(&endog, 1, &[], 0, 3, 0, "c").unwrap();
+    assert!(output.iter().all(|value| value.is_finite()));
+    // A constant exogenous column duplicates the constant trend: the
+    // design is rank-deficient even with enough rows.
+    let sample = varmax_sample(40);
+    let constant_exog = vec![1.0_f64; 40];
+    let output = compute_varmax_fit(&sample, 2, &constant_exog, 1, 1, 0, "c").unwrap();
+    assert!(output.iter().all(|value| value.is_finite()));
+    // A small shape grid over short samples: every call is a value or a
+    // stable error, never SINGULAR_DESIGN from the start.
+    for &n_series in &[1_u32, 2] {
+        for &ar_order in &[1_u32, 2, 3] {
+            for &ma_order in &[0_u32, 1] {
+                for &rows in &[6_usize, 8, 12] {
+                    let endog: Vec<f64> = (0..rows * n_series as usize)
+                        .map(|index| ((index * 7 + 3) % 19) as f64 / 4.0 - 2.0)
+                        .collect();
+                    match compute_varmax_fit(&endog, n_series, &[], 0, ar_order, ma_order, "c") {
+                        Ok(output) => assert!(output.iter().all(|value| value.is_finite())),
+                        Err(error) => assert_ne!(
+                            error,
+                            SeriesError::SingularDesign,
+                            "n_series={n_series} p={ar_order} q={ma_order} rows={rows}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn varmax_rejects_a_singular_starting_covariance() {
     // A perfect linear fit leaves zero residuals, so the starting
     // innovation covariance is singular (statsmodels would return NaN

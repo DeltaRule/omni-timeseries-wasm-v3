@@ -9956,6 +9956,9 @@ fn sweep_varmax<A: SweepApi>(
     check_fit(&sample, 1, 1, 0, "c", coverage);
     check_fit(&sample, 1, 1, 1, "c", coverage);
     check_fit(&sample_two, 2, 1, 0, "c", coverage);
+    // Rank-deficient two-step OLS (3 rows for 4 regressors): the ridge
+    // fallback must keep the fit alive instead of SINGULAR_DESIGN.
+    check_fit(&[0.4, 1.1, 0.2, 1.5, 0.7, 2.0], 1, 3, 0, "c", coverage);
     check_forecast(&sample, 1, 1, 0, "c", 2, 0.0, coverage);
     check_forecast(&sample, 1, 1, 1, "c", 3, 0.05, coverage);
     check_forecast(&sample_two, 2, 1, 0, "ct", 2, 0.1, coverage);

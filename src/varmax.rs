@@ -89,9 +89,13 @@
 //! the two-step start of statsmodels `start_params` (OLS trend/exog/VAR,
 //! then a VAR on the residuals for the MA block and the Cholesky factor
 //! of the residual covariance), plus a zero-AR/MA start and a shrunk
-//! start. The best finite objective wins (the first start on exact
-//! ties); no finite start is `NON_FINITE_RESULT`. Work is bounded by
-//! [`MAX_VARMAX_FIT_VISITS`] before optimisation starts.
+//! start. A rank-deficient OLS design (fewer rows than regressors or
+//! collinear columns) is solved by a ridge-regularised normal-equation
+//! fallback, the deterministic analogue of statsmodels' pseudo-inverse,
+//! instead of failing the start. The best finite objective wins (the
+//! first start on exact ties); no finite start is `NON_FINITE_RESULT`.
+//! Work is bounded by [`MAX_VARMAX_FIT_VISITS`] before optimisation
+//! starts.
 //!
 //! `varmax_fit_series` returns
 //! `[params (m), bse (m), log_likelihood, aic, bic, hqic]` with
@@ -166,6 +170,11 @@ const VARMAX_GRADIENT_STEP: f64 = 1e-6;
 
 /// Relative finite-difference step of the observed-information Hessian.
 const VARMAX_HESSIAN_STEP: f64 = 1e-4;
+
+/// Relative ridge of the two-step start's rank-deficient least-squares
+/// fallback (`X'X + lambda I`, `lambda` this times the mean diagonal of
+/// `X'X`), the deterministic analogue of statsmodels' pseudo-inverse.
+const VARMAX_START_RIDGE: f64 = 1e-8;
 
 /// Convert a `u32` count to the host `usize`, erroring instead of
 /// truncating on a narrower host.
@@ -1042,6 +1051,77 @@ fn optimise(
     }
 }
 
+/// Least squares of one two-step-start equation, falling back to a
+/// ridge-regularised normal-equation solve when the plain Householder QR
+/// reports a singular design (fewer rows than regressors or collinear
+/// columns).
+///
+/// statsmodels pseudo-inverts a singular design; here the ridge
+/// `X'X + lambda I` with `lambda` relative to the mean diagonal is
+/// positive definite, so the start stays deterministic and finite
+/// instead of failing the whole call with `SINGULAR_DESIGN`. A
+/// numerically impossible singular ridge solve contributes zero
+/// coefficients (the residual covariance still seeds the optimiser).
+fn start_least_squares(
+    design: &[f64],
+    target: &[f64],
+    rows: usize,
+    regressors: usize,
+) -> Result<Vec<f64>, SeriesError> {
+    let expected = rows
+        .checked_mul(regressors)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    if design.len() != expected || target.len() != rows {
+        return Err(SeriesError::ArithmeticOverflow);
+    }
+    let stride = regressors
+        .checked_add(1)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let mut augmented = vec![0.0_f64; rows * stride];
+    for row in 0..rows {
+        augmented[row * stride..row * stride + regressors]
+            .copy_from_slice(&design[row * regressors..(row + 1) * regressors]);
+        augmented[row * stride + regressors] = target[row];
+    }
+    match least_squares_qr(&mut augmented, rows, regressors, false) {
+        Ok((beta, _, _)) => Ok(beta),
+        Err(SeriesError::SingularDesign) => {
+            let mut gram = vec![0.0_f64; regressors * regressors];
+            let mut rhs = vec![0.0_f64; regressors];
+            for row in 0..rows {
+                for left in 0..regressors {
+                    let value = design[row * regressors + left];
+                    rhs[left] += value * target[row];
+                    for right in 0..=left {
+                        gram[left * regressors + right] += value * design[row * regressors + right];
+                    }
+                }
+            }
+            let mut trace = 0.0_f64;
+            for left in 0..regressors {
+                for right in 0..left {
+                    gram[right * regressors + left] = gram[left * regressors + right];
+                }
+                trace += gram[left * regressors + left].abs();
+            }
+            let ridge = if trace > 0.0 {
+                trace * VARMAX_START_RIDGE / count_as_f64(regressors)
+            } else {
+                VARMAX_START_RIDGE
+            };
+            for index in 0..regressors {
+                gram[index * regressors + index] += ridge;
+            }
+            match solve_linear_system(&gram, &rhs, regressors, 1) {
+                Ok(solution) => Ok(solution),
+                Err(SeriesError::SingularDesign) => Ok(vec![0.0_f64; regressors]),
+                Err(other) => Err(other),
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
 /// The two-step OLS start of statsmodels `VARMAX.start_params` in the
 /// reported layout: trend/exogenous/lag coefficients by equation-wise OLS,
 /// the residual covariance, and a VAR(q) on the residuals for the MA
@@ -1096,16 +1176,10 @@ fn two_step_start(
             target[row * k + series] = endog[t * k + series];
         }
     }
-    let stride = regressors + 1;
     let mut coefficients = vec![0.0_f64; regressors * k];
-    let mut augmented = vec![0.0_f64; rows * stride];
     for equation in 0..k {
-        for row in 0..rows {
-            augmented[row * stride..row * stride + regressors]
-                .copy_from_slice(&design[row * regressors..(row + 1) * regressors]);
-            augmented[row * stride + regressors] = target[row * k + equation];
-        }
-        let (beta, _, _) = least_squares_qr(&mut augmented, rows, regressors, false)?;
+        let equation_target: Vec<f64> = (0..rows).map(|row| target[row * k + equation]).collect();
+        let beta = start_least_squares(&design, &equation_target, rows, regressors)?;
         for regressor in 0..regressors {
             coefficients[regressor * k + equation] = beta[regressor];
         }
@@ -1145,20 +1219,21 @@ fn two_step_start(
     if q > 0 && rows > q * k + 1 {
         let ma_rows = rows - q;
         let ma_regressors = q * k;
-        let ma_stride = ma_regressors + 1;
-        let mut ma_augmented = vec![0.0_f64; ma_rows * ma_stride];
-        for equation in 0..k {
-            for row in 0..ma_rows {
-                let t = q + row;
-                for lag in 0..q {
-                    for series in 0..k {
-                        ma_augmented[row * ma_stride + lag * k + series] =
-                            residuals[(t - 1 - lag) * k + series];
-                    }
+        let mut ma_design = vec![0.0_f64; ma_rows * ma_regressors];
+        for row in 0..ma_rows {
+            let t = q + row;
+            for lag in 0..q {
+                for series in 0..k {
+                    ma_design[row * ma_regressors + lag * k + series] =
+                        residuals[(t - 1 - lag) * k + series];
                 }
-                ma_augmented[row * ma_stride + ma_regressors] = residuals[t * k + equation];
             }
-            let (beta, _, _) = least_squares_qr(&mut ma_augmented, ma_rows, ma_regressors, false)?;
+        }
+        for equation in 0..k {
+            let ma_target: Vec<f64> = (0..ma_rows)
+                .map(|row| residuals[(q + row) * k + equation])
+                .collect();
+            let beta = start_least_squares(&ma_design, &ma_target, ma_rows, ma_regressors)?;
             for lag in 0..q {
                 for series in 0..k {
                     ma[(equation * q + lag) * k + series] = beta[lag * k + series];
@@ -1350,11 +1425,30 @@ fn per_evaluation_work(layout: &VarmaxLayout) -> Result<u128, SeriesError> {
         .ok_or(SeriesError::ArithmeticOverflow)
 }
 
+/// Worst-case work of one two-step-start least-squares equation: the
+/// plain Householder QR (`rows * regressors^2`) plus, on a singular
+/// design, the ridge normal equations (forming `X'X`: `rows *
+/// regressors^2`, the dense solve: `regressors^3`).
+fn least_squares_start_work(rows: usize, regressors: usize) -> Result<u128, SeriesError> {
+    let square = regressors
+        .checked_mul(regressors)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let cube = square
+        .checked_mul(regressors)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    work(rows)
+        .checked_mul(2)
+        .and_then(|value| value.checked_mul(work(square)))
+        .and_then(|value| value.checked_add(work(cube)))
+        .ok_or(SeriesError::ArithmeticOverflow)
+}
+
 /// Work of the two-step OLS start: per-equation Householder QR of the
 /// shared `rows x regressors` design (`k * rows * regressors^2`, the
-/// same dominant term [`MAX_QR_WORK`] charges; the design entries are
-/// smaller than this whenever `regressors >= 1`, which holds because
-/// `p >= 1`) and of the no-intercept MA design on the residuals.
+/// same dominant term [`MAX_QR_WORK`] charges) plus the worst-case
+/// ridge fallback on a rank-deficient design
+/// ([`least_squares_start_work`]), and the no-intercept MA design on
+/// the residuals.
 fn start_work(layout: &VarmaxLayout) -> Result<u128, SeriesError> {
     let k = layout.shape.n_series;
     let n = layout.shape.n_obs;
@@ -1374,22 +1468,14 @@ fn start_work(layout: &VarmaxLayout) -> Result<u128, SeriesError> {
         .checked_add(layout.shape.n_exog)
         .and_then(|value| value.checked_add(lag_regressors))
         .ok_or(SeriesError::ArithmeticOverflow)?;
-    let square = regressors
-        .checked_mul(regressors)
-        .ok_or(SeriesError::ArithmeticOverflow)?;
     let mut total = work(k)
-        .checked_mul(work(rows))
-        .and_then(|value| value.checked_mul(work(square)))
+        .checked_mul(least_squares_start_work(rows, regressors)?)
         .ok_or(SeriesError::ArithmeticOverflow)?;
     if q > 0 && rows > q * k + 1 {
         let ma_rows = rows - q;
         let ma_regressors = q.checked_mul(k).ok_or(SeriesError::ArithmeticOverflow)?;
-        let ma_square = ma_regressors
-            .checked_mul(ma_regressors)
-            .ok_or(SeriesError::ArithmeticOverflow)?;
         let ma_work = work(k)
-            .checked_mul(work(ma_rows))
-            .and_then(|value| value.checked_mul(work(ma_square)))
+            .checked_mul(least_squares_start_work(ma_rows, ma_regressors)?)
             .ok_or(SeriesError::ArithmeticOverflow)?;
         total = total
             .checked_add(ma_work)

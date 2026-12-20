@@ -2341,6 +2341,11 @@ fn varmax_exports_report_documented_layouts_and_errors() {
         .unwrap_or_else(|err| panic!("VARMAX forecast failed: {err:?}"));
     assert_eq!(forecast.len(), 3 * 3);
     assert!(forecast.iter().all(|value| value.is_finite()));
+    // Rank-deficient two-step OLS start (6 points, VARMAX(3, 0)): the
+    // ridge fallback keeps the fit alive instead of SINGULAR_DESIGN.
+    let rank_deficient = varmax_fit_series(&[0.4, 1.1, 0.2, 1.5, 0.7, 2.0], 1, &[], 0, 3, 0, "c")
+        .unwrap_or_else(|err| panic!("rank-deficient VARMAX fit failed: {err:?}"));
+    assert!(rank_deficient.iter().all(|value| value.is_finite()));
     let order = varmax_fit_series(&endog, 1, &[], 0, 0, 0, "c")
         .unwrap_err()
         .as_string()
