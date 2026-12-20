@@ -120,6 +120,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.20 VARMAX review re-record) | 17830 / 18500 | 96.38% | 670 |
 | Recorded baseline (§10.20 VARMAX rank-deficient-start re-record) | 17880 / 18546 | 96.41% | 666 |
 | Recorded baseline (§10.20 VARMAX certified-retraction re-record) | 17905 / 18573 | 96.40% | 668 |
+| Recorded baseline (§10.20 optimiser evaluation-pool re-record) | 17912 / 18575 | 96.43% | 663 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -159,10 +160,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.20 VARMAX review re-record) | 20540 / 22292 | 92.14% | 1752 |
 | Recorded baseline (§10.20 VARMAX rank-deficient-start re-record) | 20610 / 22359 | 92.18% | 1749 |
 | Recorded baseline (§10.20 VARMAX certified-retraction re-record) | 20630 / 22380 | 92.18% | 1750 |
+| Recorded baseline (§10.20 optimiser evaluation-pool re-record) | 20635 / 22383 | 92.19% | 1748 |
 
-Whole production files at the current (§10.20 VARMAX
-certified-retraction re-record) baseline: 19584 / 20301 lines
-(96.47%; whole-file regions 23708 / 25507, 92.95%). The earlier totals in the run tables above
+Whole production files at the current (§10.20 optimiser
+evaluation-pool re-record) baseline: 19593 / 20305 lines
+(96.49%; whole-file regions 23717 / 25514, 92.96%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -5868,3 +5870,81 @@ construct as in the section above, remapped by that shift.
 | src/stats.rs:3834:61-3834:62 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
 | src/stats.rs:3836:49-3836:50 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
 | src/stats.rs:3840:65-3840:66 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+
+
+### §10.20 optimiser evaluation-pool re-record
+
+The evaluation pool is no longer split evenly between the three
+VARMAX starts: the two-step start consumes it first and the fallbacks
+only run with what it leaves. The audit was re-recorded after that
+change (the coverage run is deterministic; only `src/limits.rs` and
+`src/varmax.rs` line data changed). Totals: 17912 / 18575 non-test lines
+(96.43%), 20635 / 22383 non-test regions (92.19%). Every span below is
+either an already-triaged defensive edge at its shifted line number or
+the two guards introduced by the pool change; per the audit's policy
+these are kept for allocation/overflow safety even when unreachable.
+
+Lines (`src/varmax.rs`):
+
+- `src/varmax.rs:275-276` `TrendSpec::term` fall-through after every included power (always 0.0); kept as the total match.
+- `src/varmax.rs:506` `decode_flat` length guard: callers pass the validated layout length.
+- `src/varmax.rs:509` `decode_flat` non-finite guard: the optimiser never returns non-finite parameters.
+- `src/varmax.rs:529` `cholesky_matrix` lower-triangle length guard (validated layout).
+- `src/varmax.rs:551` `decode_unconstrained` non-finite raw guard (BFGS keeps its points finite).
+- `src/varmax.rs:572` `decode_unconstrained` non-finite Cholesky guard (exp is finite for finite raw).
+- `src/varmax.rs:611` `companion_upper_radius` zero-order early return; the retraction skips order 0 first.
+- `src/varmax.rs:632` `companion_upper_radius` non-finite intermediate norm guard (overflow only).
+- `src/varmax.rs:635` `companion_upper_radius` zero matrix early return (all-zero block).
+- `src/varmax.rs:655` `companion_upper_radius` non-finite bound guard (overflow only).
+- `src/varmax.rs:669` `constrain_coefficients` zero-order early return; callers skip order 0 first.
+- `src/varmax.rs:698` `constrain_coefficients` block-length guard (validated layout).
+- `src/varmax.rs:701` `constrain_coefficients` non-finite input guard (raw is finite by construction).
+- `src/varmax.rs:849` `observation_intercepts` non-finite guard (checked finite parameters and exog).
+- `src/varmax.rs:963` `bfgs` empty-input guard: a validated layout always has parameters and the pool is at least 200; retained as the allocation guard.
+- `src/varmax.rs:1004-1006` Non-descent direction reset of the inverse Hessian; the deterministic starts never produce a non-positive slope.
+- `src/varmax.rs:1008-1011` Steepest-descent restart paired with the reset above (same untaken branch).
+- `src/varmax.rs:1142` `start_least_squares` expected-length guard (callers build the exact slice).
+- `src/varmax.rs:1177` Relative ridge constant of the rank-deficient start fallback (exercised only through its caller test).
+- `src/varmax.rs:1184-1185` Ridge fallback on a still-singular normal equation: contributes zero coefficients.
+- `src/varmax.rs:1188` Propagation of a non-singular-design error from the ridge solve.
+- `src/varmax.rs:1687` `fit_model` consistency guard between the optimiser value and the re-evaluated optimum.
+- `src/varmax.rs:1777` All-non-positive Hessian diagonal fallback before the eigenvalue clip.
+- `src/varmax.rs:1861` Positive-variance guard of the standard errors (the clipped Hessian is positive definite).
+- `src/varmax.rs:1886-1889` Fit-output entry cap; the work budget already bounds the layout for reachable shapes.
+- `src/varmax.rs:1928-1931` Forecast-point cap; the same defensive order as the other forecast exports.
+- `src/varmax.rs:1954` Future-intercept non-finite guard (finite exog and parameters).
+- `src/varmax.rs:1981` Forecast variance/mean non-finite guard (the filter returns finite values).
+- `src/varmax.rs:1987` Interval half-width/ bound non-finite guard (finite inputs, overflow only).
+
+Regions (`src/varmax.rs`; per-function spans deduplicated across
+instantiations, so each is the region-level edge of a construct
+triaged above):
+
+```
+src/varmax.rs:275:9-275:10 src/varmax.rs:276:9-276:12 src/varmax.rs:384:44-384:45 src/varmax.rs:385:44-385:45 src/varmax.rs:407:48-407:49
+src/varmax.rs:413:48-413:49 src/varmax.rs:416:48-416:49 src/varmax.rs:421:56-421:57 src/varmax.rs:423:48-423:49 src/varmax.rs:430:48-430:49
+src/varmax.rs:434:48-434:49 src/varmax.rs:443:48-443:49 src/varmax.rs:506:9-506:52 src/varmax.rs:509:9-509:49 src/varmax.rs:525:77-525:78
+src/varmax.rs:526:48-526:49 src/varmax.rs:529:9-529:52 src/varmax.rs:551:9-551:49 src/varmax.rs:572:17-572:57 src/varmax.rs:609:48-609:49
+src/varmax.rs:611:9-611:23 src/varmax.rs:615:48-615:49 src/varmax.rs:632:9-632:49 src/varmax.rs:635:9-635:23 src/varmax.rs:655:13-655:53
+src/varmax.rs:669:9-669:49 src/varmax.rs:696:48-696:49 src/varmax.rs:698:9-698:52 src/varmax.rs:701:9-701:49 src/varmax.rs:726:62-726:63
+src/varmax.rs:751:76-751:77 src/varmax.rs:790:54-790:55 src/varmax.rs:849:17-849:57 src/varmax.rs:881:70-881:71 src/varmax.rs:892:73-892:74
+src/varmax.rs:963:9-963:53 src/varmax.rs:963:17-963:31 src/varmax.rs:1004:13-1004:38 src/varmax.rs:1005:26-1005:30 src/varmax.rs:1006:17-1006:32
+src/varmax.rs:1006:17-1006:57 src/varmax.rs:1008:13-1008:24 src/varmax.rs:1009:26-1009:30 src/varmax.rs:1010:17-1010:33 src/varmax.rs:1010:17-1010:52
+src/varmax.rs:1011:17-1011:22 src/varmax.rs:1011:17-1011:59 src/varmax.rs:1011:26-1011:41 src/varmax.rs:1117:17-1117:50 src/varmax.rs:1140:48-1140:49
+src/varmax.rs:1142:9-1142:52 src/varmax.rs:1146:48-1146:49 src/varmax.rs:1177:17-1177:35 src/varmax.rs:1184:53-1184:82 src/varmax.rs:1184:56-1184:60
+src/varmax.rs:1185:31-1185:41 src/varmax.rs:1188:23-1188:33 src/varmax.rs:1221:11-1221:12 src/varmax.rs:1225:48-1225:49 src/varmax.rs:1249:84-1249:85
+src/varmax.rs:1303:91-1303:92 src/varmax.rs:1348:9-1348:49 src/varmax.rs:1362:73-1362:74 src/varmax.rs:1415:48-1415:49 src/varmax.rs:1418:48-1418:49
+src/varmax.rs:1421:48-1421:49 src/varmax.rs:1424:52-1424:53 src/varmax.rs:1429:52-1429:53 src/varmax.rs:1444:52-1444:53 src/varmax.rs:1447:49-1447:50
+src/varmax.rs:1461:48-1461:49 src/varmax.rs:1468:48-1468:49 src/varmax.rs:1473:56-1473:57 src/varmax.rs:1476:48-1476:49 src/varmax.rs:1479:48-1479:49
+src/varmax.rs:1483:48-1483:49 src/varmax.rs:1492:85-1492:86 src/varmax.rs:1496:10-1496:11 src/varmax.rs:1497:48-1497:49 src/varmax.rs:1498:28-1498:29
+src/varmax.rs:1513:48-1513:49 src/varmax.rs:1537:11-1537:12 src/varmax.rs:1538:81-1538:82 src/varmax.rs:1545:48-1545:49 src/varmax.rs:1547:64-1547:65
+src/varmax.rs:1548:48-1548:49 src/varmax.rs:1551:84-1551:85 src/varmax.rs:1553:74-1553:75 src/varmax.rs:1554:52-1554:53 src/varmax.rs:1557:52-1557:53
+src/varmax.rs:1572:45-1572:46 src/varmax.rs:1579:52-1579:53 src/varmax.rs:1585:48-1585:49 src/varmax.rs:1586:35-1586:36 src/varmax.rs:1589:48-1589:49
+src/varmax.rs:1590:93-1590:94 src/varmax.rs:1606:53-1606:54 src/varmax.rs:1633:53-1633:54 src/varmax.rs:1636:48-1636:49 src/varmax.rs:1640:52-1640:53
+src/varmax.rs:1679:63-1679:64 src/varmax.rs:1681:60-1681:61 src/varmax.rs:1683:84-1683:85 src/varmax.rs:1684:56-1684:57 src/varmax.rs:1685:64-1685:65
+src/varmax.rs:1687:9-1687:49 src/varmax.rs:1690:93-1690:94 src/varmax.rs:1777:9-1777:31 src/varmax.rs:1808:56-1808:57 src/varmax.rs:1812:60-1812:65
+src/varmax.rs:1853:9-1853:49 src/varmax.rs:1856:63-1856:64 src/varmax.rs:1861:13-1861:53 src/varmax.rs:1884:48-1884:49 src/varmax.rs:1886:9-1889:11
+src/varmax.rs:1893:62-1893:63 src/varmax.rs:1919:98-1919:99 src/varmax.rs:1923:38-1923:39 src/varmax.rs:1926:48-1926:49 src/varmax.rs:1928:9-1931:11
+src/varmax.rs:1929:22-1929:62 src/varmax.rs:1930:20-1930:39 src/varmax.rs:1942:75-1942:76 src/varmax.rs:1954:17-1954:57 src/varmax.rs:1965:6-1965:7
+src/varmax.rs:1981:21-1981:61 src/varmax.rs:1987:21-1987:61
+```

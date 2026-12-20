@@ -143,7 +143,7 @@ masking any material drift; case/comparison counts are exact.
 | `var_forecast` | `var_forecast_series` | 2 | 0 | 20 | 4.440892e-15 | 2.261122e-15 |
 | `var_irf_fevd` | `var_irf_fevd_series` | 2 | 0 | 72 | 1.984524e-15 | 3.257968e-14 |
 | `var_select_order` | `var_select_order_series` | 2 | 0 | 36 | 7.216450e-16 | 5.871743e-14 |
-| `varmax_fit` | `varmax_fit_series` | 5 | 2 | 172 | 8.095751e-2 | 3.474739e-1 |
+| `varmax_fit` | `varmax_fit_series` | 6 | 2 | 230 | 7.515566e-2 | 3.480317e-1 |
 | `varmax_forecast` | `varmax_forecast_series` | 3 | 0 | 60 | 1.155707e-2 | 9.664165e-3 |
 | `vecm_fit` | `vecm_fit_series` | 14 | 3 | 427 | 6.217249e-14 | 1.001220e1 |
 | `vecm_forecast` | `vecm_forecast_series` | 4 | 0 | 60 | 2.309264e-14 | 3.588599e-15 |

@@ -2341,6 +2341,22 @@ fn varmax_exports_report_documented_layouts_and_errors() {
         .unwrap_or_else(|err| panic!("VARMAX forecast failed: {err:?}"));
     assert_eq!(forecast.len(), 3 * 3);
     assert!(forecast.iter().all(|value| value.is_finite()));
+    // Every documented trend spelling is accepted: ""/"n" none, "c"
+    // constant, "t" linear, "ct"/"tc" both.
+    for (spelling, terms) in [
+        ("", 0_usize),
+        ("n", 0),
+        ("c", 1),
+        ("t", 1),
+        ("ct", 2),
+        ("tc", 2),
+    ] {
+        let output = varmax_fit_series(&endog, 1, &[], 0, 1, 0, spelling)
+            .unwrap_or_else(|err| panic!("trend {spelling:?} rejected: {err:?}"));
+        // k = 1, p = 1, q = 0, e = 0: m = terms + 2.
+        assert_eq!(output.len(), 2 * (terms + 2) + 4, "trend {spelling:?}");
+        assert!(output.iter().all(|value| value.is_finite()));
+    }
     // Rank-deficient two-step OLS start (6 points, VARMAX(3, 0)): the
     // ridge fallback keeps the fit alive instead of SINGULAR_DESIGN.
     let rank_deficient = varmax_fit_series(&[0.4, 1.1, 0.2, 1.5, 0.7, 2.0], 1, &[], 0, 3, 0, "c")

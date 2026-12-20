@@ -14880,6 +14880,41 @@ fn varmax_fit_returns_the_documented_layout() {
 }
 
 #[test]
+fn varmax_accepts_every_documented_trend_spelling() {
+    let endog = varmax_sample(40);
+    // (spelling, trend terms per equation): ""/"n" none, "c" constant,
+    // "t" linear, "ct"/"tc" both.
+    let spellings = [
+        ("", 0_usize),
+        ("n", 0),
+        ("c", 1),
+        ("t", 1),
+        ("ct", 2),
+        ("tc", 2),
+    ];
+    let mut outputs = Vec::new();
+    for (spelling, terms) in spellings {
+        // k = 2, p = 1, q = 0, e = 0: m = 2 * terms + 4 + 3.
+        let parameters = 2 * terms + 7;
+        let output = compute_varmax_fit(&endog, 2, &[], 0, 1, 0, spelling)
+            .unwrap_or_else(|error| panic!("trend {spelling:?} rejected: {error}"));
+        assert_eq!(output.len(), 2 * parameters + 4, "trend {spelling:?}");
+        assert!(output.iter().all(|value| value.is_finite()));
+        outputs.push((spelling, output));
+    }
+    // Aliases map to the same trend specification.
+    assert_eq!(outputs[0].1, outputs[1].1, "\"\" and \"n\"");
+    assert_eq!(outputs[4].1, outputs[5].1, "\"ct\" and \"tc\"");
+    // The trend block actually enters the parameter vector.
+    assert_ne!(outputs[1].1[..7], outputs[2].1[..7], "none vs constant");
+    assert_ne!(outputs[2].1[..9], outputs[3].1[..9], "constant vs linear");
+    assert_eq!(
+        compute_varmax_fit(&endog, 2, &[], 0, 1, 0, "quadratic").unwrap_err(),
+        SeriesError::UnknownTrend("quadratic".to_owned())
+    );
+}
+
+#[test]
 fn varmax_forecast_returns_the_documented_layout() {
     let endog = varmax_sample(60);
     let steps = 4;

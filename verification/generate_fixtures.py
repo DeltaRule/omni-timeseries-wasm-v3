@@ -2370,10 +2370,53 @@ def varmax_three_series_data(n: int = 100) -> np.ndarray:
     return y
 
 
+def varmax_three_series_varma11_data(n: int = 150) -> np.ndarray:
+    """Deterministic 3-series stationary VARMA(1, 1) sample.
+
+    Seeded ``Generator(PCG64, seed=VARMAX_SEED + 4)`` with a stable
+    ``A1``, an invertible ``M1``, intercept ``[0.2, -0.3, 0.1]`` and
+    correlated innovations ``Sigma = L L'``. This is the ``k = 3``,
+    ``q > 0`` parity case: the multivariate state layout, the 6-entry
+    Cholesky block and the MA block are all exercised together.
+    """
+    rng = np.random.default_rng(VARMAX_SEED + 4)
+    a1 = np.array(
+        [
+            [0.4, 0.1, -0.1],
+            [0.0, 0.3, 0.2],
+            [0.1, -0.2, 0.45],
+        ]
+    )
+    m1 = np.array(
+        [
+            [0.3, 0.1, 0.0],
+            [-0.1, 0.25, 0.1],
+            [0.05, -0.15, 0.2],
+        ]
+    )
+    intercept = np.array([0.2, -0.3, 0.1])
+    chol = np.array(
+        [
+            [0.6, 0.0, 0.0],
+            [0.1, 0.5, 0.0],
+            [-0.2, 0.15, 0.4],
+        ]
+    )
+    sigma = chol @ chol.T
+    eps = rng.multivariate_normal(np.zeros(3), sigma, size=n + 1)
+    y = np.zeros((n, 3))
+    for t in range(n):
+        prev = y[t - 1] if t > 0 else np.zeros(3)
+        prev_eps = eps[t] if t > 0 else np.zeros(3)
+        y[t] = intercept + a1 @ prev + m1 @ prev_eps + eps[t + 1]
+    return y
+
+
 def varmax_cases() -> list[dict]:
     """VARMAX(p, q) golden cases on the 2-series VARMA(1,1) sample and a
-    3-series VAR(1) sample: fits cover ``q = 0``, ``q = 1``, ``q = 2``,
-    ``k = 3``, a ``"ct"`` trend with exog; forecasts cover a constant
+    3-series VAR(1) and VARMA(1,1) samples: fits cover ``q = 0``,
+    ``q = 1``, ``q = 2``, ``k = 3`` with ``q = 0`` and ``q > 0``, a
+    ``"ct"`` trend with exog; forecasts cover a constant
     trend with and without exog and a non-constant ``"ct"`` trend
     (intervals included), plus order/trend error cases.
 
@@ -2385,6 +2428,7 @@ def varmax_cases() -> list[dict]:
     """
     y, exog = varmax_model_data()
     y3 = varmax_three_series_data()
+    y3v = varmax_three_series_varma11_data()
     y12 = varmax_varma12_data()
     y_ct = varmax_trend_data()
     flat = [float(v) for v in y.ravel()]
@@ -2400,6 +2444,7 @@ def varmax_cases() -> list[dict]:
         ("varma11", y, 1, 1, "c", False, 1e-3, 1e-4),
         ("varma12", y12, 1, 2, "c", False, 0.3, 1e-4),
         ("k3_var1", y3, 1, 0, "c", False, 0.2, 1e-4),
+        ("k3_varma11", y3v, 1, 1, "c", False, 0.1, 1e-4),
     ]
     for (
         suffix,

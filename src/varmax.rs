@@ -93,10 +93,15 @@
 //! start. A rank-deficient OLS design (fewer rows than regressors or
 //! collinear columns) is solved by a ridge-regularised normal-equation
 //! fallback, the deterministic analogue of statsmodels' pseudo-inverse,
-//! instead of failing the start. The best finite objective wins (the
-//! first start on exact ties); no finite start is `NON_FINITE_RESULT`.
-//! Work is bounded by [`MAX_VARMAX_FIT_VISITS`] before optimisation
-//! starts.
+//! instead of failing the start. The evaluation pool
+//! ([`MAX_VARMAX_FIT_VISITS`]) is spent on the two-step start first: the
+//! fallbacks only run when that search stops before exhausting the pool,
+//! because the VARMA likelihood is multi-modal and splitting the pool
+//! evenly between starts was measured to converge worse than
+//! concentrating it on the statsmodels start. The best finite objective
+//! wins (the first start on exact ties); no finite start is
+//! `NON_FINITE_RESULT`. Work is bounded by [`MAX_VARMAX_FIT_VISITS`]
+//! before optimisation starts.
 //!
 //! `varmax_fit_series` returns
 //! `[params (m), bse (m), log_likelihood, aic, bic, hqic]` with
@@ -139,17 +144,24 @@ use crate::validation::{
 use crate::var::cholesky_lower;
 
 /// Maximum BFGS iterations per start.
-const VARMAX_MAX_ITERATIONS: usize = 400;
+const VARMAX_MAX_ITERATIONS: usize = 4000;
 
-/// Maximum objective evaluations per start (the budget may lower it).
-const VARMAX_MAX_EVALS_PER_START: usize = 1_200;
+/// Maximum objective evaluations the budget pool can hold (the budget
+/// may lower it).
+const VARMAX_MAX_EVALS: usize = 4_000;
 
-/// Minimum evaluations per start: below it the deterministic search is
+/// Minimum evaluations in the pool: below it the deterministic search is
 /// too short to be meaningful, so the call errors `TOO_MUCH_WORK`.
-const VARMAX_MIN_EVALS_PER_START: usize = 200;
+const VARMAX_MIN_EVALS: usize = 200;
 
-/// Number of deterministic optimiser starts.
+/// Number of deterministic optimiser starts (the two-step start first,
+/// then the fallbacks).
 const VARMAX_STARTS: usize = 3;
+
+/// Minimum evaluations left in the pool for a fallback start: a shorter
+/// run cannot take even a few quasi-Newton steps, so the remaining work
+/// is left unused instead.
+const VARMAX_MIN_RESTART_EVALS: usize = 100;
 
 /// Boundary of the stationary region enforced by the retraction.
 const VARMAX_MAX_RADIUS: f64 = 1.0 - 1e-6;
@@ -942,18 +954,18 @@ where
     clippy::too_many_lines,
     reason = "one cohesive quasi-Newton loop: gradient, direction, backtracking line search and the BFGS update share the same workspace"
 )]
-fn bfgs<F>(objective: &F, start: &[f64], max_evaluations: usize) -> (Vec<f64>, f64)
+fn bfgs<F>(objective: &F, start: &[f64], max_evaluations: usize) -> (Vec<f64>, f64, usize)
 where
     F: Fn(&[f64]) -> f64,
 {
     let n = start.len();
     if n == 0 || max_evaluations == 0 {
-        return (start.to_vec(), objective(start));
+        return (start.to_vec(), objective(start), 1);
     }
     let mut point = start.to_vec();
     let mut value = objective(&point);
     if !value.is_finite() {
-        return (point, value);
+        return (point, value, 1);
     }
     let mut evaluations = 1_usize;
     let mut inverse_hessian = vec![0.0_f64; n * n];
@@ -1073,7 +1085,7 @@ where
         value = candidate_value;
         gradient = candidate_gradient;
     }
-    (point, value)
+    (point, value, evaluations)
 }
 
 /// Multi-start BFGS over the unconstrained parameterisation; returns the
@@ -1087,8 +1099,15 @@ fn optimise(
 ) -> Result<(Vec<f64>, f64), SeriesError> {
     let objective = |raw: &[f64]| objective(layout, endog, exog, raw);
     let mut best: Option<(Vec<f64>, f64)> = None;
-    for start in starts {
-        let (raw, value) = bfgs(&objective, start, evaluations);
+    let mut remaining = evaluations;
+    for (index, start) in starts.iter().enumerate() {
+        // The first start gets the whole pool; a fallback only runs when
+        // the previous starts left enough for a meaningful search.
+        if index > 0 && remaining < VARMAX_MIN_RESTART_EVALS {
+            break;
+        }
+        let (raw, value, used) = bfgs(&objective, start, remaining);
+        remaining = remaining.saturating_sub(used);
         if value.is_finite() && best.as_ref().is_none_or(|(_, current)| value < *current) {
             best = Some((raw, value));
         }
@@ -1577,25 +1596,23 @@ fn reserved_work(
         .ok_or(SeriesError::ArithmeticOverflow)
 }
 
-/// Maximum evaluations per start the work budget allows after the
-/// reserved (Hessian/forecast) work.
-fn evaluations_per_start(
+/// Evaluation pool the work budget allows after the reserved
+/// (Hessian/forecast) work: shared by the starts, the first one first.
+fn evaluation_pool(
     layout: &VarmaxLayout,
     reserve: u128,
     operation: &'static str,
 ) -> Result<usize, SeriesError> {
     let per_evaluation = per_evaluation_work(layout)?;
-    let starts = work(VARMAX_STARTS);
     let available = work(MAX_VARMAX_FIT_VISITS)
         .saturating_sub(reserve)
-        .checked_div(starts.saturating_mul(per_evaluation))
+        .checked_div(per_evaluation)
         .unwrap_or(0);
-    let evaluations = available.min(VARMAX_MAX_EVALS_PER_START as u128);
-    if evaluations < VARMAX_MIN_EVALS_PER_START as u128 {
+    let evaluations = available.min(VARMAX_MAX_EVALS as u128);
+    if evaluations < VARMAX_MIN_EVALS as u128 {
         return Err(SeriesError::TooMuchWork {
             operation,
-            work: starts
-                .saturating_mul(VARMAX_MIN_EVALS_PER_START as u128)
+            work: work(VARMAX_MIN_EVALS)
                 .saturating_mul(per_evaluation)
                 .saturating_add(reserve),
             limit: MAX_VARMAX_FIT_VISITS,
@@ -1604,9 +1621,9 @@ fn evaluations_per_start(
     usize::try_from(evaluations).map_err(|_| SeriesError::ArithmeticOverflow)
 }
 
-/// Charge the full worst-case fit (all starts at their evaluation cap)
-/// plus the reserved work against the budget (a safety net: the
-/// evaluation count was already derived from the same budget).
+/// Charge the full worst-case fit (the whole evaluation pool) plus the
+/// reserved work against the budget (a safety net: the evaluation count
+/// was already derived from the same budget).
 fn check_fit_work(
     layout: &VarmaxLayout,
     evaluations: usize,
@@ -1614,9 +1631,8 @@ fn check_fit_work(
     operation: &'static str,
 ) -> Result<(), SeriesError> {
     let per_evaluation = per_evaluation_work(layout)?;
-    let fit = work(VARMAX_STARTS)
-        .checked_mul(work(evaluations))
-        .and_then(|value| value.checked_mul(per_evaluation))
+    let fit = work(evaluations)
+        .checked_mul(per_evaluation)
         .ok_or(SeriesError::ArithmeticOverflow)?;
     checked_work(
         operation,
@@ -1661,7 +1677,7 @@ fn fit_model(
     operation: &'static str,
 ) -> Result<FittedVarmax, SeriesError> {
     let reserve = reserved_work(layout, horizon, with_hessian)?;
-    let evaluations = evaluations_per_start(layout, reserve, operation)?;
+    let evaluations = evaluation_pool(layout, reserve, operation)?;
     check_fit_work(layout, evaluations, reserve, operation)?;
     let starts = start_points(layout, endog, exog)?;
     let (raw, log_likelihood) = optimise(layout, endog, exog, &starts, evaluations)?;

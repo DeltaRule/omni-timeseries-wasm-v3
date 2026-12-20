@@ -749,11 +749,11 @@
     {
       "error_cases": 2,
       "export": "varmax_fit_series",
-      "float_comparisons": 172,
-      "max_abs_error": 0.08095750837093751,
-      "max_rel_error": 0.34747393025689016,
+      "float_comparisons": 230,
+      "max_abs_error": 0.07515566240257143,
+      "max_rel_error": 0.3480316997067632,
       "operation": "varmax_fit",
-      "success_cases": 5
+      "success_cases": 6
     },
     {
       "error_cases": 0,

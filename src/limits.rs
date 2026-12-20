@@ -323,16 +323,18 @@ pub(crate) const MAX_GARCH_FIT_VISITS: usize = 40_000_000;
 
 /// Upper bound on multivariate Kalman-filter work by one
 /// `varmax_fit_series` / `varmax_forecast_series` call (§10.20): the
-/// multi-start quasi-Newton fit charges `starts * evaluations *
-/// per-evaluation work` (one filter pass `observations * (state_dim^3 +
-/// n_series*state_dim^2 + n_series^3)`, the Lyapunov doubling solve and
-/// the AR/MA stationarity retraction `(1 + 8) * 200 * (order*k^2 +
-/// order*k)` power-iteration steps), plus the two-step OLS start, the
-/// `parameters^2` workspace, the final stationarity check, the `2 *
-/// parameters^2` observed-information likelihood evaluations and the
-/// forecast propagation. The evaluation count per start is derived from
-/// this budget and clamped to the documented floor/ceiling, and the
-/// whole charge is checked (`TooMuchWork`) before optimisation starts.
+/// multi-start quasi-Newton fit charges `evaluation_pool *
+/// per-evaluation work` (one shared evaluation pool: the two-step start
+/// runs first and may consume all of it; one filter pass
+/// `observations * (state_dim^3 + n_series*state_dim^2 + n_series^3)`,
+/// the Lyapunov doubling solve and the AR/MA stationarity retraction -
+/// at most 13 certified Gelfand checks of 24 companion squarings each),
+/// plus the two-step OLS start, the `parameters^2` workspace, the final
+/// stationarity check, the `2 * parameters^2` observed-information
+/// likelihood evaluations and the forecast propagation. The evaluation
+/// pool is derived from this budget and clamped to the documented
+/// floor/ceiling, and the whole charge is checked (`TooMuchWork`)
+/// before optimisation starts.
 pub(crate) const MAX_VARMAX_FIT_VISITS: usize = 400_000_000;
 
 /// Fixed neighbour count for the mutual-information estimator
