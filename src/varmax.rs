@@ -63,9 +63,9 @@
 //!   in equation `j`, `ma` is laid out identically, and `exog[j, c]` is
 //!   the coefficient of exogenous column `c` in equation `j`;
 //! * `chol` holds the row-major lower triangle of the Cholesky factor
-//!   `L` of `Sigma = L L'` (diagonal entries first of their row),
-//!   statsmodels' `sqrt.var.*`/`sqrt.cov.*` layout but with a strictly
-//!   positive diagonal.
+//!   `L` of `Sigma = L L'` (row-major, so each row's diagonal entry is
+//!   its last), statsmodels' `sqrt.var.*`/`sqrt.cov.*` layout but with
+//!   a strictly positive diagonal.
 //!
 //! The optimiser works on an unconstrained vector of the same length.
 //! The AR and MA blocks are mapped into the stationary region by a
@@ -1477,7 +1477,7 @@ fn likelihood_work(layout: &VarmaxLayout) -> Result<u128, SeriesError> {
     let filter = observations
         .checked_mul(per_observation)
         .ok_or(SeriesError::ArithmeticOverflow)?;
-    // Doubling solve: at most 128 iterations of two m^3 products.
+    // Doubling solve: 85 iterations x 3 products (A*P, (A*P)*A', A*A) <= 256 m^3.
     let lyapunov = cube
         .checked_mul(256)
         .ok_or(SeriesError::ArithmeticOverflow)?;

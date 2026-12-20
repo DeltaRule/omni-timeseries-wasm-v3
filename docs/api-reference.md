@@ -1158,5 +1158,4 @@ inside their 2%/5% per-case allowances with a measured maximum of
 5.01e-3 relative (see §3), and the VARMAX cases are compared against
 statsmodels `VARMAX` at the per-metric relative tolerances of §10.20
 (parameters `<= 0.3`, standard errors `<= 0.5`, criteria `<= 1e-4`,
-forecast `<= 1e-3`, interval half-widths `<= 1e-2`; measured maxima in contract §10.20). The WASM build runs the same golden cases at `1e-6`
-under Node (`wasm-pack test --node`).
+forecast `<= 1e-3`, interval half-widths `<= 1e-2`; measured maxima in contract §10.20). The WASM build runs the same golden cases under Node (`wasm-pack test --node`): cases without a per-case tolerance use the WASM global `1e-6`, while the per-case rows (including the VARMAX tolerances above) apply unchanged.

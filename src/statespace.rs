@@ -1189,7 +1189,7 @@ pub(crate) fn solve_discrete_lyapunov(
     let mut solution = constant.to_vec();
     let mut product = vec![0.0_f64; entries];
     let mut addition = vec![0.0_f64; entries];
-    for _ in 0..128 {
+    for _ in 0..85 {
         let scale = power
             .iter()
             .fold(0.0_f64, |current, &value| current.max(value.abs()));
