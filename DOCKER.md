@@ -177,7 +177,7 @@ validation-precedence alignment, the missing-data increment,
 and for the explicit-import expansion that removed the
 non-test lib's wildcard imports — see `README.md` "Exported API"):
 `time_series_wasm_v3_bg.wasm` is **894,180 bytes** (SHA-256
-`9f220eab423929540ba552da7e57caac993a0a16a3c22248834b9318e81938f9`).
+`4c70f58839bb429c73980a7c541d5703bc526ddf0bd527e646c9e094ad0cfab0`).
 The local pre-push `release-artefact-check` hook
 (`python3 verification/check_release_artefact.py`) re-measures this
 record on every push: it builds the release `--target nodejs` and
