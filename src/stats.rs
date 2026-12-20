@@ -10,20 +10,22 @@ use crate::features::{
 use crate::limits::{
     MAX_AUTOCORRELATION_PAIR_VISITS, MAX_DESIGN_ENTRIES, MAX_FFT_POINTS, MAX_KPSS_PAIR_VISITS,
     MAX_PACF_LEVINSON_VISITS, MAX_PP_PAIR_VISITS, MAX_QR_WORK, MAX_ROLLING_WINDOW_SAMPLES,
-    MAX_SEASONAL_FILTER_VISITS, MAX_STL_VISITS,
+    MAX_SEASONAL_FILTER_VISITS, MAX_STL_VISITS, MAX_ZA_WORK,
 };
 use crate::resampling::trailing_window_total_samples;
 use crate::special_functions::{
     chi2_sf, f_sf, mackinnon_critical_values, mackinnon_p_value, mackinnon_tables, normal_ppf,
     pp_mackinnon_critical_2p5, pp_mackinnon_critical_values, pp_mackinnon_p_value,
+    za_critical_values, za_p_value,
 };
 use crate::validation::{
     checked_work, finite_checked, finite_sum, max_value, mean_from_sum, min_value,
     parse_adf_autolag, parse_adf_regression, parse_confint_alpha, parse_extrapolate_trend,
     parse_kpss_lags_mode, parse_kpss_regression, parse_pacf_method, parse_pp_lags_mode,
-    parse_pp_regression, parse_seasonal_model, validate_exog_matrix, validate_series,
-    validate_values, AdfAutolag, AdfRegression, ExtrapolateTrend, KpssLagsMode, KpssRegression,
-    PacfMethod, PpLagsMode, PpRegression, SeasonalModel,
+    parse_pp_regression, parse_seasonal_model, parse_za_regression, parse_za_trim,
+    validate_exog_matrix, validate_series, validate_values, AdfAutolag, AdfRegression,
+    ExtrapolateTrend, KpssLagsMode, KpssRegression, PacfMethod, PpLagsMode, PpRegression,
+    SeasonalModel, ZaRegression,
 };
 
 /// Descriptive statistics computed internally; never exposed as a struct.
@@ -1509,6 +1511,314 @@ fn adf_result_from_fit(
         critical_10pct: critical_ten_pct,
         observations: fit.observations,
         used_lag,
+    })
+}
+
+/// Zivot-Andrews structural-break unit-root test result, computed
+/// internally; never exposed as a struct.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ZivotAndrewsResult {
+    pub(crate) statistic: f64,
+    pub(crate) p_value: f64,
+    pub(crate) critical_1pct: f64,
+    pub(crate) critical_5pct: f64,
+    pub(crate) critical_10pct: f64,
+    /// Lag used in every break regression (statsmodels `baselag`).
+    pub(crate) used_lag: usize,
+    /// Selected break index in the input series (statsmodels `bpidx`,
+    /// the minimising candidate period minus one).
+    pub(crate) break_index: usize,
+}
+
+/// One Zivot-Andrews auxiliary-regression fit at a candidate break
+/// period, sharing [`AdfFit`] and [`least_squares_qr`] with the ADF
+/// test: rows `t = start_t..n` (`start_t = used_lag + 1`), columns the
+/// lagged level, the lagged differences, then the surface's
+/// deterministic block.
+///
+/// The break dummy turns on at row `break_period - start_t` for
+/// `"c"`/`"ct"` (the `"ct"` trend dummy starts at the same row), while
+/// the trend-only `"t"` surface's trend dummy starts one row earlier,
+/// mirroring statsmodels `_update_regression_exog`. The trend columns
+/// span the same affine space as statsmodels' normalised ones, which
+/// leaves the level t-ratio unchanged. Only interior candidates are
+/// passed here (see the caller), so the dummy always has observations
+/// on both sides.
+fn za_fit(
+    values: &[f64],
+    lag: usize,
+    regression: ZaRegression,
+    start_t: usize,
+    break_period: usize,
+) -> Result<AdfFit, SeriesError> {
+    let n = values.len();
+    let observations = n
+        .checked_sub(start_t)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let parameters = lag + 1 + regression.deterministic_count();
+    let stride = parameters + 1;
+    let mut augmented = vec![0.0_f64; observations * stride];
+    let cutoff = break_period - start_t;
+    for (row_index, t) in (start_t..n).enumerate() {
+        let base = row_index * stride;
+        let mut check_entry = |slot: usize, value: f64| -> Result<(), SeriesError> {
+            augmented[base + slot] = finite_checked(value)?;
+            Ok(())
+        };
+        check_entry(0, values[t - 1])?;
+        for j in 1..=lag {
+            check_entry(j, values[t - j] - values[t - j - 1])?;
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "series index is a slice-derived count far below 2^53"
+        )]
+        let t_f = t as f64;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "break period is a slice-derived count far below 2^53"
+        )]
+        let break_f = break_period as f64;
+        let mut column = lag + 1;
+        check_entry(column, 1.0)?;
+        column += 1;
+        match regression {
+            ZaRegression::Constant => {
+                check_entry(column, if row_index >= cutoff { 1.0 } else { 0.0 })?;
+                column += 1;
+                check_entry(column, t_f)?;
+            }
+            ZaRegression::Trend => {
+                check_entry(column, t_f)?;
+                column += 1;
+                let trend_dummy = if row_index + 1 >= cutoff {
+                    t_f - break_f + 2.0
+                } else {
+                    0.0
+                };
+                check_entry(column, trend_dummy)?;
+            }
+            ZaRegression::ConstantTrend => {
+                check_entry(column, if row_index >= cutoff { 1.0 } else { 0.0 })?;
+                column += 1;
+                check_entry(column, t_f)?;
+                column += 1;
+                let trend_dummy = if row_index >= cutoff {
+                    t_f - break_f + 1.0
+                } else {
+                    0.0
+                };
+                check_entry(column, trend_dummy)?;
+            }
+        }
+        check_entry(parameters, values[t] - values[t - 1])?;
+    }
+    let (beta, ssr, xtx_inv_diag) =
+        least_squares_qr(&mut augmented, observations, parameters, true)?;
+    Ok(AdfFit {
+        beta,
+        ssr,
+        xtx_inv_diag,
+        observations,
+        parameters,
+    })
+}
+
+/// Zivot-Andrews structural-break unit-root test (statsmodels
+/// `zivot_andrews`): sequential ADF regressions over trimmed candidate
+/// break points for the three surfaces, selecting the break that
+/// minimises the unit-root t-statistic.
+///
+/// The null is a unit root with one structural break. `max_lag` and
+/// `autolag` reuse the ADF lag-selection machinery: with an autolag
+/// method the base lag comes from `adfuller(x, maxlag, regression="ct",
+/// autolag=...)`, so `max_lag = 0` selects the inferred
+/// `ceil(12 * (n/100)^(1/4))` cap (the ADF export's flat-boundary
+/// sentinel; statsmodels' own `maxlag=0` searches only lag 0), and
+/// `""`/`"none"` skips the search (the caller's `max_lag`, or the
+/// statsmodels floor rule `int(12 * (n/100)^(1/4))` at 0). `trim` (the
+/// default 0.15) excludes that fraction at each end from the search.
+///
+/// `regression` is the break surface: `"c"` intercept break, `"t"`
+/// trend break, `"ct"` both (each auxiliary regression keeps the
+/// deterministic columns statsmodels uses, including the full trend in
+/// `"c"`). The returned break index is statsmodels' `bpidx`
+/// (minimising period minus one); ties keep the earliest period.
+///
+/// Deviations from statsmodels, all typed errors instead of `NumPy`'s
+/// silent fallbacks: candidates whose break leaves no observation on
+/// one side of the auxiliary regression are skipped, and a call with no
+/// admissible candidate is `NoAdmissibleBreak` (statsmodels rank-checks
+/// only its first candidate and otherwise relies on negative Python
+/// slicing); rank-deficient designs are `SingularDesign` (statsmodels
+/// pseudo-inverts) and perfect fits `ZeroResidualVariance`.
+///
+/// Work: the break loop's `candidates * rows * parameters^2` QR work is
+/// charged against `MAX_ZA_WORK` (separately from the up-front ADF
+/// search, which charges its own `MAX_QR_WORK`) and the largest design
+/// against `MAX_DESIGN_ENTRIES`, both before any auxiliary design is
+/// allocated.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one cohesive Zivot-Andrews pipeline (validation, base-lag resolution, candidate admissibility, break loop over the shared QR fit, table interpolation); splitting it would thread the loop state through helpers for no reuse"
+)]
+pub(crate) fn compute_zivot_andrews(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    max_lag: u32,
+    regression: &str,
+    autolag: &str,
+    trim: f64,
+) -> Result<ZivotAndrewsResult, SeriesError> {
+    validate_series(timestamps_ms, values)?;
+    let regression = parse_za_regression(regression)?;
+    let autolag_kind = parse_adf_autolag(autolag)?;
+    let trim = parse_za_trim(trim)?;
+    let n = values.len();
+    // Base lag: statsmodels runs one up-front ADF regression on the
+    // constant+trend model and reuses its lag for every break period.
+    let used_lag = match autolag_kind {
+        AdfAutolag::None => {
+            #[allow(
+                clippy::float_cmp,
+                reason = "exact equality: a series is constant iff min and max are the identical value"
+            )]
+            if min_value(values)? == max_value(values)? {
+                return Err(SeriesError::ZeroVariance);
+            }
+            if max_lag == 0 {
+                // statsmodels' no-autolag fallback: int(12 * (n/100)^(1/4))
+                // (truncated, not the ceil rule of the autolag path).
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "n is a slice-derived count far below 2^53, so its f64 image is exact"
+                )]
+                let inferred = 12.0 * (n as f64 / 100.0).powf(0.25);
+                if !inferred.is_finite() || inferred > 9.0e18 {
+                    return Err(SeriesError::ArithmeticOverflow);
+                }
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "inferred is finite, >= 0 and <= 9e18 after the check above"
+                )]
+                let inferred = inferred as usize;
+                inferred
+            } else {
+                usize::try_from(max_lag).map_err(|_| SeriesError::ArithmeticOverflow)?
+            }
+        }
+        AdfAutolag::Aic | AdfAutolag::Bic | AdfAutolag::TStat => {
+            // The ADF export revalidates the series and applies its own
+            // lag domain, design-entry and QR-work budgets.
+            compute_augmented_dickey_fuller_options(
+                timestamps_ms,
+                values,
+                max_lag,
+                "ct",
+                autolag,
+                &[],
+                0,
+            )?
+            .used_lag
+        }
+    };
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "n is far below 2^53 and trim is validated to [0, 1/3], so n * trim is a small non-negative count"
+    )]
+    let trim_count = (n as f64 * trim) as usize;
+    let start_period = trim_count;
+    let end_period = n - trim_count;
+    if start_period + 1 > end_period {
+        return Err(SeriesError::NoAdmissibleBreak {
+            trim,
+            observations: n,
+        });
+    }
+    let start_t = used_lag
+        .checked_add(1)
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    let rows = n.saturating_sub(start_t);
+    let parameters = start_t
+        .checked_add(regression.deterministic_count())
+        .ok_or(SeriesError::ArithmeticOverflow)?;
+    if rows == 0 {
+        return Err(SeriesError::InsufficientObservations {
+            observations: 0,
+            parameters,
+        });
+    }
+    // Row where the break term starts (the trend dummy starts one row
+    // earlier on the trend-only surface), non-decreasing in the period.
+    let transition_for = |break_period: usize| -> Option<usize> {
+        let cutoff = break_period.saturating_sub(start_t);
+        match regression {
+            ZaRegression::Trend => cutoff.checked_sub(1),
+            ZaRegression::Constant | ZaRegression::ConstantTrend => Some(cutoff),
+        }
+    };
+    let has_admissible = ((start_period + 1)..=end_period)
+        .any(|period| transition_for(period).is_some_and(|row| row > 0 && row < rows));
+    if !has_admissible {
+        return Err(SeriesError::NoAdmissibleBreak {
+            trim,
+            observations: n,
+        });
+    }
+    if rows <= parameters {
+        return Err(SeriesError::InsufficientObservations {
+            observations: rows,
+            parameters,
+        });
+    }
+    let entries = rows as u128 * parameters as u128;
+    if entries > MAX_DESIGN_ENTRIES as u128 {
+        return Err(SeriesError::DesignTooLarge {
+            entries,
+            limit: MAX_DESIGN_ENTRIES,
+        });
+    }
+    let candidates = (end_period - start_period) as u128;
+    checked_work(
+        "zivot_andrews_test_series",
+        candidates * rows as u128 * parameters as u128 * parameters as u128,
+        MAX_ZA_WORK,
+    )?;
+    let mut best: Option<(f64, usize)> = None;
+    for break_period in (start_period + 1)..=end_period {
+        let Some(transition) = transition_for(break_period) else {
+            continue;
+        };
+        if transition == 0 || transition >= rows {
+            continue;
+        }
+        let fit = za_fit(values, used_lag, regression, start_t, break_period)?;
+        let statistic = adf_statistic(&fit)?;
+        match best {
+            // Strict improvement only: ties keep the earliest period.
+            Some((best_statistic, _)) if best_statistic <= statistic => {}
+            _ => best = Some((statistic, break_period - 1)),
+        }
+    }
+    let Some((best_statistic, best_break_index)) = best else {
+        return Err(SeriesError::NoAdmissibleBreak {
+            trim,
+            observations: n,
+        });
+    };
+    let p_value = finite_checked(za_p_value(best_statistic, regression))?;
+    let [critical_one_pct, critical_five_pct, critical_ten_pct] = za_critical_values(regression);
+    Ok(ZivotAndrewsResult {
+        statistic: best_statistic,
+        p_value,
+        critical_1pct: critical_one_pct,
+        critical_5pct: critical_five_pct,
+        critical_10pct: critical_ten_pct,
+        used_lag,
+        break_index: best_break_index,
     })
 }
 

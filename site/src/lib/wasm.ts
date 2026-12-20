@@ -98,6 +98,14 @@ export interface TimeSeriesWasm {
     lagsMode: string,
     lags: number,
   ): Float64Array;
+  zivot_andrews_test_series(
+    timestampsMs: Timestamps,
+    values: Values,
+    maxLag: number,
+    regression: string,
+    autolag: string,
+    trim: number,
+  ): Float64Array;
   arch_lm_test_series(
     timestampsMs: Timestamps,
     values: Values,

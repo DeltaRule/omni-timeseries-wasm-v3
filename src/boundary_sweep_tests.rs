@@ -1,5 +1,5 @@
 //! Deterministic property-style boundary sweep for the
-//! never-panic / finite-or-error contract across all 87 exports.
+//! never-panic / finite-or-error contract across all 88 exports.
 //!
 //! The crate's headline promise is that every fallible export returns
 //! `Ok` with documented-shape finite output or a catchable `Err` —
@@ -76,7 +76,7 @@ const SWEEP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEEDED_ITERATIONS: usize = 40;
 
 /// Every fallible export, by name, for the coverage ledger.
-const FALLIBLE_EXPORTS: [&str; 84] = [
+const FALLIBLE_EXPORTS: [&str; 85] = [
     "placeholder_summary",
     "placeholder_mean",
     "placeholder_count_in_window",
@@ -161,6 +161,7 @@ const FALLIBLE_EXPORTS: [&str; 84] = [
     "garch_volatility_series",
     "gjr_garch_volatility_series",
     "egarch_volatility_series",
+    "zivot_andrews_test_series",
 ];
 
 /// `i64` scalar parameters (windows, bounds, thresholds, steps) at
@@ -718,6 +719,14 @@ trait SweepApi {
         regression: &str,
         lags_mode: &str,
         lags: u32,
+    ) -> Result<Vec<f64>, String>;
+    fn zivot_andrews_test_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+        regression: &str,
+        autolag: &str,
+        trim: f64,
     ) -> Result<Vec<f64>, String>;
     fn arch_lm_test_series(
         timestamps_ms: &[i64],
@@ -1535,6 +1544,28 @@ impl SweepApi for NativeSweep {
             result.critical_values[1],
             result.critical_values[2],
             result.critical_values[3],
+        ])
+    }
+
+    fn zivot_andrews_test_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+        regression: &str,
+        autolag: &str,
+        trim: f64,
+    ) -> Result<Vec<f64>, String> {
+        let result =
+            compute_zivot_andrews(timestamps_ms, values, max_lag, regression, autolag, trim)
+                .map_err(|error| error.boundary_message())?;
+        Ok(vec![
+            result.statistic,
+            result.p_value,
+            result.critical_1pct,
+            result.critical_5pct,
+            result.critical_10pct,
+            result.used_lag as f64,
+            result.break_index as f64,
         ])
     }
 
@@ -2891,6 +2922,18 @@ impl SweepApi for ExportedSweep {
         lags: u32,
     ) -> Result<Vec<f64>, String> {
         super::phillips_perron_series(timestamps_ms, values, regression, lags_mode, lags)
+            .map_err(js_error_to_string)
+    }
+
+    fn zivot_andrews_test_series(
+        timestamps_ms: &[i64],
+        values: &[f64],
+        max_lag: u32,
+        regression: &str,
+        autolag: &str,
+        trim: f64,
+    ) -> Result<Vec<f64>, String> {
+        super::zivot_andrews_test_series(timestamps_ms, values, max_lag, regression, autolag, trim)
             .map_err(js_error_to_string)
     }
 
@@ -5173,6 +5216,71 @@ fn sweep_phillips_perron<A: SweepApi>(
         let mode = pick_str(rng, &["", "auto", "legacy", "explicit", "fixed"]);
         let lags = pick_u32(rng, &[0, 1, 3, u32::MAX]);
         check(&case, regression, mode, lags, coverage);
+    }
+}
+
+fn sweep_zivot_andrews<A: SweepApi>(
+    rng: &mut XorShift64Star,
+    pool: &[SeriesCase],
+    coverage: &mut Coverage,
+) {
+    let export = "zivot_andrews_test_series";
+    let check = |case: &SeriesCase,
+                 max_lag: u32,
+                 regression: &str,
+                 autolag: &str,
+                 trim: f64,
+                 coverage: &mut Coverage| {
+        let context = format!(
+            "{export} case={} max_lag={max_lag} regression={regression:?} \
+             autolag={autolag:?} trim={trim}",
+            case.label
+        );
+        let output = check_vec(
+            coverage,
+            export,
+            &context,
+            A::zivot_andrews_test_series(
+                &case.timestamps,
+                &case.values,
+                max_lag,
+                regression,
+                autolag,
+                trim,
+            ),
+            Some(7),
+        );
+        if let Some(values) = output {
+            let p_value = values.get(1).copied().unwrap_or(f64::NAN);
+            assert!(
+                (0.0..=1.0).contains(&p_value),
+                "{context}: ZA p-value must lie in [0, 1], got {p_value}"
+            );
+            let lag = values.get(5).copied().unwrap_or(f64::NAN);
+            let break_index = values.get(6).copied().unwrap_or(f64::NAN);
+            assert_eq!(lag, lag.trunc(), "{context}: ZA lag must be an integer");
+            assert_eq!(
+                break_index,
+                break_index.trunc(),
+                "{context}: ZA break index must be an integer"
+            );
+        }
+    };
+    for case in pool {
+        for &max_lag in &u32_param_pool(case.values.len()) {
+            for &regression in &["c", "t", "ct"] {
+                check(case, max_lag, regression, "", 0.15, coverage);
+            }
+        }
+    }
+    let trims = [0.15, 0.0, 1.0 / 3.0, -0.1, 0.5, f64::NAN];
+    for _ in 0..SEEDED_ITERATIONS {
+        let case = seeded_case(rng, pool);
+        let max_lag = pick_u32(rng, &u32_param_pool(case.values.len()));
+        let regression = pick_str(rng, &["c", "t", "ct", "n", "bogus"]);
+        let autolag = pick_str(rng, &["", "AIC", "BIC", "t-stat", "aic", "bogus"]);
+        let trim = *rng.pick(&trims);
+        check(&case, max_lag, regression, autolag, trim, coverage);
     }
 }
 
@@ -9682,6 +9790,7 @@ fn run_boundary_sweep<A: SweepApi>() -> Coverage {
     sweep_augmented_dickey_fuller::<A>(&mut rng, &pool, &mut coverage);
     sweep_kpss_test::<A>(&mut rng, &pool, &mut coverage);
     sweep_phillips_perron::<A>(&mut rng, &pool, &mut coverage);
+    sweep_zivot_andrews::<A>(&mut rng, &pool, &mut coverage);
     sweep_arch_lm::<A>(&mut rng, &pool, &mut coverage);
     sweep_garch::<A>(&mut rng, &pool, &mut coverage);
     sweep_gjr_garch::<A>(&mut rng, &pool, &mut coverage);

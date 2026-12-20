@@ -17,7 +17,7 @@
     "licence": "This data is public domain.",
     "retrieved_via": "statsmodels==0.15.0 datasets.sunspots.load_pandas() (bundled with the package; offline)",
     "n_observations": 309,
-    "generated_on": "2026-12-19",
+    "generated_on": "2026-12-20",
     "generated_by": "verification/generate_fixtures.py",
     "sha256_csv": "b60ba9560ea2cf1706d7a2d27bbb707fe1abd5e6b408524658730e6f60ff548d"
   },
@@ -1618,6 +1618,142 @@
         "critical_5pct": -3.4248450044397116,
         "critical_2p5pct": -3.6613241165190473,
         "critical_1pct": -3.9884698899069866
+      }
+    },
+    {
+      "id": "za_c_aic",
+      "operation": "za",
+      "maxlag": 2,
+      "regression": "c",
+      "autolag": "AIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -12.795740401750061,
+        "p_value": 1e-05,
+        "critical_1pct": -5.27644,
+        "critical_5pct": -4.81067,
+        "critical_10pct": -4.56618,
+        "used_lag": 2,
+        "break_index": 94
+      }
+    },
+    {
+      "id": "za_t_aic",
+      "operation": "za",
+      "maxlag": 2,
+      "regression": "t",
+      "autolag": "AIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -12.189653612174492,
+        "p_value": 0.0013565175018836631,
+        "critical_1pct": -5.03421,
+        "critical_5pct": -4.4058,
+        "critical_10pct": -4.13678,
+        "used_lag": 2,
+        "break_index": 207
+      }
+    },
+    {
+      "id": "za_ct_aic",
+      "operation": "za",
+      "maxlag": 2,
+      "regression": "ct",
+      "autolag": "AIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -13.026802014813686,
+        "p_value": 0.0007943179168925768,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 2,
+        "break_index": 94
+      }
+    },
+    {
+      "id": "za_ct_bic",
+      "operation": "za",
+      "maxlag": 2,
+      "regression": "ct",
+      "autolag": "BIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -13.026802014813686,
+        "p_value": 0.0007943179168925768,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 2,
+        "break_index": 94
+      }
+    },
+    {
+      "id": "za_ct_tstat",
+      "operation": "za",
+      "maxlag": 2,
+      "regression": "ct",
+      "autolag": "t-stat",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -13.026802014813686,
+        "p_value": 0.0007943179168925768,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 2,
+        "break_index": 94
+      }
+    },
+    {
+      "id": "za_ct_explicit",
+      "operation": "za",
+      "maxlag": 2,
+      "regression": "ct",
+      "autolag": "",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -13.026802014813686,
+        "p_value": 0.0007943179168925768,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 2,
+        "break_index": 94
+      }
+    },
+    {
+      "id": "za_ct_explicit_trim0.2",
+      "operation": "za",
+      "maxlag": 2,
+      "regression": "ct",
+      "autolag": "",
+      "trim": 0.2,
+      "expected": {
+        "statistic": -13.026802014813686,
+        "p_value": 0.0007943179168925768,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 2,
+        "break_index": 94
+      }
+    },
+    {
+      "id": "za_c_inferred",
+      "operation": "za",
+      "maxlag": 0,
+      "regression": "c",
+      "autolag": "",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -4.23697292620744,
+        "p_value": 0.22036598766107432,
+        "critical_1pct": -5.27644,
+        "critical_5pct": -4.81067,
+        "critical_10pct": -4.56618,
+        "used_lag": 15,
+        "break_index": 94
       }
     },
     {

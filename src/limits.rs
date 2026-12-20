@@ -153,6 +153,17 @@ pub(crate) const MAX_STL_VISITS: usize = 400_000_000;
 /// forecast prediction loops, `(observations + horizon) * order`.
 pub(crate) const MAX_QR_WORK: usize = 40_000_000;
 
+/// Upper bound on least-squares work units (`candidates * rows *
+/// params^2`) for the break loop of one `zivot_andrews_test_series` call.
+/// The test is inherently a sequence of O(n) ADF-sized QR fits (one per
+/// trimmed candidate break), so the single-fit [`MAX_QR_WORK`] would
+/// reject ordinary series: this budget admits a few hundred full-length
+/// fits while still bounding the synchronous WASM call. The up-front
+/// ADF lag search charges its own [`MAX_QR_WORK`] separately, and each
+/// auxiliary design is capped by [`MAX_DESIGN_ENTRIES`]. Checked
+/// (`TooMuchWork`) before any break design is allocated.
+pub(crate) const MAX_ZA_WORK: usize = 200_000_000;
+
 /// Upper bound on autocovariance pair visits by one `kpss_test_series`
 /// call: the Hobijn et al. automatic-lag scan
 /// (`sum_{i=1..covlags} (n-i)` visits, `covlags = int(n^(2/9))`) plus

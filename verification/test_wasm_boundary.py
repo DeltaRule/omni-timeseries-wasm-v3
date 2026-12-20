@@ -275,11 +275,12 @@ def test_exports_are_the_small_typed_flat_surface():
         "egarch_volatility_series",
         "mstl_decompose_series",
         "unobserved_components_forecast_series",
+        "zivot_andrews_test_series",
     ]
     for name in fallible:
         assert re.search(rf"pub fn {name}\b[^;]*?-> Result<", PRODUCTION_RS, re.S), name
     # Anchored attribute lines only (the crate doc mentions the attribute).
-    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 87
+    assert len(re.findall(r"(?m)^#\[wasm_bindgen\]$", production_code())) == 88
 
 
 def test_internal_types_stay_private_and_boundary_never_panics():
@@ -412,6 +413,7 @@ def test_js_example_calls_exports_end_to_end():
         "johansen_cointegration_series",
         "vecm_fit_series",
         "vecm_forecast_series",
+        "zivot_andrews_test_series",
     ]:
         assert name in script, name
     # i64 epoch-ms values must cross the JS boundary as bigint.
@@ -516,6 +518,7 @@ def test_boundary_sweep_covers_every_export_deterministically():
         "var_irf_fevd_series",
         "vecm_fit_series",
         "vecm_forecast_series",
+        "zivot_andrews_test_series",
     ]:
         assert name in sweep, name
     # Adversarial corners the sweep must keep generating.
@@ -553,7 +556,7 @@ def test_every_series_error_variant_has_one_stable_documented_code():
     # The documented code table covers every variant exactly once, the
     # Rust match is exhaustive over the same set, and each code is the
     # variant's SCREAMING_SNAKE spelling (unique, never reused).
-    assert len(variants) == 132, variants
+    assert len(variants) == 135, variants
     assert set(codes) == set(variants), (
         set(variants) - set(codes),
         set(codes) - set(variants),

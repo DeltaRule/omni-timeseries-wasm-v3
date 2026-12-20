@@ -123,6 +123,7 @@ EXPECTED_EXPORTS = {
     "vecm_fit_series",
     "vecm_forecast_series",
     "unobserved_components_forecast_series",
+    "zivot_andrews_test_series",
 }
 
 # Golden operations whose results are integers compared exactly; they

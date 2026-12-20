@@ -112,6 +112,7 @@ from statsmodels.tsa.stattools import acf as sm_acf
 from statsmodels.tsa.stattools import adfuller, grangercausalitytests
 from statsmodels.tsa.stattools import kpss as sm_kpss
 from statsmodels.tsa.stattools import pacf as sm_pacf
+from statsmodels.tsa.stattools import zivot_andrews as sm_zivot_andrews
 
 SEED = 42
 # Seed for the deterministic missingness injected into the §10.6
@@ -732,6 +733,38 @@ def reference_phillips_perron(
         "critical_5pct": float(tau.critical_values["5%"]),
         "critical_2p5pct": _pp_critical_2p5(observations, regression),
         "critical_1pct": float(tau.critical_values["1%"]),
+    }
+
+
+def reference_zivot_andrews(
+    values: np.ndarray,
+    maxlag: int,
+    regression: str,
+    autolag: str,
+    trim: float = 0.15,
+) -> dict:
+    """Zivot-Andrews statistic/p-value/critical values/lag/break via statsmodels.
+
+    ``autolag=""`` is statsmodels' ``autolag=None`` (no search); the
+    three search spellings reuse statsmodels' own up-front ADF
+    selection on the constant+trend model. ``trim`` is the fraction
+    excluded at each end of the break search.
+    """
+    statistic, p_value, critical, baselag, bpidx = sm_zivot_andrews(
+        values,
+        trim=trim,
+        maxlag=maxlag,
+        regression=regression,
+        autolag=autolag or None,
+    )
+    return {
+        "statistic": float(statistic),
+        "p_value": float(p_value),
+        "critical_1pct": float(critical["1%"]),
+        "critical_5pct": float(critical["5%"]),
+        "critical_10pct": float(critical["10%"]),
+        "used_lag": int(baselag),
+        "break_index": int(bpidx),
     }
 
 
@@ -5919,19 +5952,67 @@ def analytic_cases(
             "lags": 3,
             "expected": reference_phillips_perron(values, "ct", "explicit", 3),
         },
-        {
-            "id": "arch_lm_default",
-            "operation": "arch_lm",
-            "lags": 0,
-            "expected": reference_arch_lm(values, 0),
-        },
-        {
-            "id": "arch_lm_explicit",
-            "operation": "arch_lm",
-            "lags": 3,
-            "expected": reference_arch_lm(values, 3),
-        },
     ]
+    # Zivot-Andrews structural-break unit-root test: a single up-front
+    # lag selection (always the constant+trend ADF model, as in
+    # statsmodels) then one break regression per trimmed candidate.
+    # ``za_maxlag`` keeps every candidate's break interior on short
+    # fixtures (statsmodels rank-checks only its first candidate);
+    # trim 0.15 is the reference default, 0.2 pins an explicit trim.
+    za_maxlag = min(adf_maxlag, max(0, int(len(values) * 0.15) - 2))
+    za_specs = [
+        ("c", "AIC", za_maxlag, 0.15),
+        ("t", "AIC", za_maxlag, 0.15),
+        ("ct", "AIC", za_maxlag, 0.15),
+        ("ct", "BIC", za_maxlag, 0.15),
+        ("ct", "t-stat", za_maxlag, 0.15),
+        ("ct", "", za_maxlag, 0.15),
+        ("ct", "", za_maxlag, 0.2),
+    ]
+    # The no-autolag inferred-lag case uses statsmodels' floor rule
+    # int(12 * (n/100)^(1/4)); keep it only where that lag leaves the
+    # first candidate interior (short fixtures would hit statsmodels'
+    # negative-slice quirk).
+    if int(len(values) * 0.15) - int(12 * (len(values) / 100) ** 0.25) >= 2:
+        za_specs.append(("c", "", 0, 0.15))
+    for regression, autolag, maxlag, trim in za_specs:
+        mode = (
+            autolag.replace("-", "").lower()
+            if autolag
+            else ("inferred" if maxlag == 0 else "explicit")
+        )
+        case_id = f"za_{regression}_{mode}"
+        if trim != 0.15:
+            case_id += f"_trim{trim:g}"
+        cases.append(
+            {
+                "id": case_id,
+                "operation": "za",
+                "maxlag": int(maxlag),
+                "regression": regression,
+                "autolag": autolag,
+                "trim": float(trim),
+                "expected": reference_zivot_andrews(
+                    values, maxlag, regression, autolag, trim
+                ),
+            }
+        )
+    cases.extend(
+        [
+            {
+                "id": "arch_lm_default",
+                "operation": "arch_lm",
+                "lags": 0,
+                "expected": reference_arch_lm(values, 0),
+            },
+            {
+                "id": "arch_lm_explicit",
+                "operation": "arch_lm",
+                "lags": 3,
+                "expected": reference_arch_lm(values, 3),
+            },
+        ]
+    )
     if len(values) >= 20:
         # ARCH effects on the residuals of a bundled series: AR(1) OLS
         # residuals recorded explicitly in the case (like Granger's

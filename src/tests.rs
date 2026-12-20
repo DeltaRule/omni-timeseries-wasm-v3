@@ -1998,6 +1998,341 @@ fn adf_exog_matches_documented_design_and_rejects_bad_shapes() {
 }
 
 #[test]
+fn zivot_andrews_matches_statsmodels_surfaces_and_autolag() {
+    // Expected values from statsmodels zivot_andrews(...) on this
+    // literal series (the ADF test series): explicit lags on all three
+    // break surfaces plus the BIC-selected lag on "ct".
+    let values: Vec<f64> = vec![
+        3.1, 3.4, 3.2, 3.9, 4.2, 4.0, 4.6, 4.4, 5.1, 5.0, 5.6, 5.4, 6.0, 5.8, 6.1, 6.4, 6.2, 6.9,
+        7.1, 6.8, 7.4, 7.2, 7.8, 8.0, 7.7, 8.3, 8.1, 8.6, 8.4, 9.0,
+    ];
+    let timestamps: Vec<i64> = (0..values.len() as i64).map(|i| i * 1_000).collect();
+    // (regression, autolag, max_lag, statistic, p_value, critical,
+    //  used_lag, break_index)
+    type ZaCase = (
+        &'static str,
+        &'static str,
+        u32,
+        f64,
+        f64,
+        [f64; 3],
+        usize,
+        usize,
+    );
+    let cases: [ZaCase; 4] = [
+        (
+            "c",
+            "",
+            2,
+            -3.537_232_764_018_652_3,
+            0.655_540_116_387_317_4,
+            [-5.276_44, -4.810_67, -4.566_18],
+            2,
+            7,
+        ),
+        (
+            "t",
+            "",
+            1,
+            -6.054_024_699_751_12,
+            0.003_378_499_881_898_078,
+            [-5.034_21, -4.405_8, -4.136_78],
+            1,
+            13,
+        ),
+        (
+            "ct",
+            "",
+            2,
+            -4.065_888_563_855_877,
+            0.459_761_405_600_928_43,
+            [-5.575_56, -5.073_32, -4.826_68],
+            2,
+            9,
+        ),
+        (
+            "ct",
+            "BIC",
+            4,
+            -10.850_620_111_755_704,
+            0.000_862_180_229_375_308_2,
+            [-5.575_56, -5.073_32, -4.826_68],
+            0,
+            9,
+        ),
+    ];
+    for (regression, autolag, max_lag, statistic, p_value, critical, used_lag, break_index) in cases
+    {
+        let result =
+            compute_zivot_andrews(&timestamps, &values, max_lag, regression, autolag, 0.15)
+                .unwrap_or_else(|error| panic!("ZA {regression}/{autolag} failed: {error}"));
+        let context = format!("za {regression}/{autolag}/{max_lag}");
+        assert_close(result.statistic, statistic, 1e-8, &context);
+        assert_close(result.p_value, p_value, 1e-8, &context);
+        assert_eq!(result.critical_1pct, critical[0], "{context}: crit 1%");
+        assert_eq!(result.critical_5pct, critical[1], "{context}: crit 5%");
+        assert_eq!(result.critical_10pct, critical[2], "{context}: crit 10%");
+        assert_eq!(result.used_lag, used_lag, "{context}: used lag");
+        assert_eq!(result.break_index, break_index, "{context}: break index");
+    }
+    // Table interpolation: the percentile column clamps at both ends,
+    // and the 1/5/10% critical values are exact table knots.
+    assert_close(
+        za_p_value(-100.0, ZaRegression::Constant),
+        0.000_01,
+        1e-15,
+        "za p-value low clamp",
+    );
+    assert_close(
+        za_p_value(0.0, ZaRegression::Constant),
+        0.999,
+        1e-12,
+        "za p-value high clamp",
+    );
+    assert_eq!(
+        za_critical_values(ZaRegression::Constant),
+        [-5.276_44, -4.810_67, -4.566_18]
+    );
+    assert_eq!(
+        za_critical_values(ZaRegression::ConstantTrend),
+        [-5.575_56, -5.073_32, -4.826_68]
+    );
+}
+
+#[test]
+fn zivot_andrews_zero_max_lag_is_the_inferred_sentinel() {
+    // The flat boundary has no `None`, so `max_lag = 0` is the documented
+    // inferred-cap sentinel in autolag modes (shared with the ADF export).
+    // statsmodels' explicit `maxlag=0` would instead search only lag 0;
+    // this sentinel reproduces its `maxlag=None` default. The series is a
+    // seeded AR(1) path whose inferred-cap ADF search selects lag 2;
+    // expected values from statsmodels zivot_andrews(maxlag=None,
+    // regression="c", autolag="AIC") (its explicit maxlag=0 gives lag 0,
+    // statistic -4.217447192136749, break index 16).
+    let values: Vec<f64> = vec![
+        0.0, 0.628_133, 1.347_662, 1.447_189, 1.664_151, 0.845_587, -0.256_166, 0.426_649,
+        -1.719_514, -0.463_538, 0.204_337, -0.445_965, -0.123_48, -0.845_308, -1.524_953,
+        -0.112_41, 0.112_107, 2.057_232, 4.046_03, 3.515_73, 2.763_676, 3.628_296, 0.833_722,
+        -0.575_514, -0.537_701, 0.014_137, 0.176_801, 0.308_262, 1.023_49, 0.789_402, 1.191_369,
+        1.163_604, 0.317_419, -0.531_876, -1.315_72, -0.436_252, -0.422_15, 1.606_25, 1.362_502,
+        2.950_404, 1.072_019, 0.947_213, -0.473_596, -0.331_15, 0.794_179, 0.399_327, 0.247_95,
+        0.823_391, 2.731_22, 1.301_595, 0.155_791, -0.237_365, -0.019_128, -0.492_838, 0.213_783,
+        1.174_458, -0.103_753, 1.790_237, 0.119_349, 0.694_022,
+    ];
+    let timestamps: Vec<i64> = (0..values.len() as i64).map(|i| i * 1_000).collect();
+    let sentinel = compute_zivot_andrews(&timestamps, &values, 0, "c", "AIC", 0.15)
+        .unwrap_or_else(|error| panic!("ZA inferred-cap sentinel failed: {error}"));
+    assert_close(
+        sentinel.statistic,
+        -5.083_879_339_869_728,
+        1e-8,
+        "ZA sentinel statistic",
+    );
+    assert_close(
+        sentinel.p_value,
+        0.021_884_504_204_880_174,
+        1e-8,
+        "ZA sentinel p-value",
+    );
+    assert_eq!(sentinel.used_lag, 2, "ZA sentinel used lag");
+    assert_eq!(sentinel.break_index, 16, "ZA sentinel break index");
+    // The sentinel resolves to ceil(12 * (60/100)^(1/4)) = 11 here, so
+    // the explicit cap runs the same search and produces the same result.
+    let explicit = compute_zivot_andrews(&timestamps, &values, 11, "c", "AIC", 0.15)
+        .unwrap_or_else(|error| panic!("ZA explicit-cap search failed: {error}"));
+    assert_eq!(explicit, sentinel);
+}
+
+#[test]
+fn zivot_andrews_break_admissibility_checks_interior_candidates() {
+    // A candidate is admissible when its break term leaves at least one
+    // regression row on each side. The first/last trimmed candidate can
+    // be inadmissible while interior ones are fine: those windows must
+    // still run (an endpoint-only pre-check used to reject them whole).
+    let timestamps: Vec<i64> = (0..10).map(|i| i * 1_000).collect();
+    let values = [1.0, 3.0, 2.0, 5.0, 4.0, 6.0, 5.5, 7.0, 6.5, 8.0];
+    // Default trim, lag 2: the first candidate is still too early for the
+    // break dummy to have a pre-break row.
+    let default_trim = compute_zivot_andrews(&timestamps, &values, 2, "c", "", 0.15)
+        .unwrap_or_else(|error| panic!("interior break should be admissible: {error}"));
+    assert!(default_trim.break_index < values.len() - 1);
+    // trim = 0 makes the first candidate's break dummy all ones and the
+    // last one's all zeros; both endpoints are inadmissible.
+    let constant = compute_zivot_andrews(&timestamps, &values, 2, "c", "", 0.0)
+        .unwrap_or_else(|error| panic!("trim=0 window should have interior breaks: {error}"));
+    assert!(constant.break_index < values.len() - 1);
+    // Trend-only: the first candidate's kink starts before the regression
+    // sample. Its first admissible kink row is then structurally collinear
+    // with the constant and trend, so it is the documented typed
+    // `SingularDesign` rather than a silent pseudo-inverse.
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 2, "t", "", 0.15),
+        Err(SeriesError::SingularDesign)
+    );
+}
+
+#[test]
+fn zivot_andrews_rejects_invalid_domains_and_windows() {
+    let timestamps: Vec<i64> = (0..30).map(|i| i * 1_000).collect();
+    let values: Vec<f64> = (0..30)
+        .map(|i| (i as f64 * 0.7).sin() + 0.1 * i as f64)
+        .collect();
+    // Trim must be finite and in [0, 1/3] (statsmodels' accepted range).
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 2, "c", "", -0.1),
+        Err(SeriesError::InvalidZaTrim { trim: -0.1 })
+    );
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 2, "c", "", 0.5),
+        Err(SeriesError::InvalidZaTrim { trim: 0.5 })
+    );
+    assert!(matches!(
+        compute_zivot_andrews(&timestamps, &values, 2, "c", "", f64::NAN),
+        Err(SeriesError::InvalidZaTrim { .. })
+    ));
+    assert!(matches!(
+        compute_zivot_andrews(&timestamps, &values, 2, "c", "", f64::INFINITY),
+        Err(SeriesError::InvalidZaTrim { .. })
+    ));
+    // Break surface and autolag spellings are trimmed but
+    // case-sensitive.
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 2, "C", "", 0.15),
+        Err(SeriesError::UnknownZaRegression("C".to_owned()))
+    );
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 2, "n", "", 0.15),
+        Err(SeriesError::UnknownZaRegression("n".to_owned()))
+    );
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 2, "c", "aic", 0.15),
+        Err(SeriesError::UnknownAutolagMethod("aic".to_owned()))
+    );
+    // A non-finite series value is the shared series error.
+    let mut bad = values.clone();
+    bad[3] = f64::NAN;
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &bad, 2, "c", "", 0.15),
+        Err(SeriesError::NonFiniteValue { index: 3 })
+    );
+    // An oversized explicit lag leaves no regression rows.
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 29, "c", "", 0.15),
+        Err(SeriesError::InsufficientObservations {
+            observations: 0,
+            parameters: 33,
+        })
+    );
+    // No candidate leaves an observation before the break: the window has
+    // no admissible break instead of a rank-deficient regression.
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 25, "c", "", 0.15),
+        Err(SeriesError::NoAdmissibleBreak {
+            trim: 0.15,
+            observations: 30,
+        })
+    );
+    // An admissible break can still leave too few rows for the parameters:
+    // n=7, trim=1/3 -> candidates 3..=5, lag 1 -> 5 rows for 5 parameters.
+    let short_ts: Vec<i64> = (0..7).map(|i| i * 1_000).collect();
+    let short_values = [1.0, 3.0, 2.0, 5.0, 4.0, 6.0, 5.5];
+    assert_eq!(
+        compute_zivot_andrews(&short_ts, &short_values, 1, "c", "", 1.0 / 3.0),
+        Err(SeriesError::InsufficientObservations {
+            observations: 5,
+            parameters: 5,
+        })
+    );
+    // The up-front ADF search keeps its own lag domain: n=30 under "ct"
+    // allows at most 30/2 - 2 - 1 = 12.
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 14, "ct", "AIC", 0.15),
+        Err(SeriesError::LagTooLarge {
+            max_lag: 14,
+            max_allowed: 12,
+        })
+    );
+    // Constant and perfectly affine series are typed errors, never NaN.
+    let constant = [4.0_f64; 30];
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &constant, 2, "c", "", 0.15),
+        Err(SeriesError::ZeroVariance)
+    );
+    // An exactly affine series makes level and trend collinear.
+    let linear: Vec<f64> = (1..=30).map(f64::from).collect();
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &linear, 2, "ct", "", 0.15),
+        Err(SeriesError::SingularDesign)
+    );
+    // An exact AR(2) path is fitted perfectly by level + one lag:
+    // Delta y_t = -0.2 * y_{t-1} - 0.3 * Delta y_{t-1} when
+    // y_t = 0.5 * y_{t-1} + 0.3 * y_{t-2}.
+    let mut ar2 = vec![1.0_f64, 2.0];
+    for index in 2..30 {
+        ar2.push(0.5 * ar2[index - 1] + 0.3 * ar2[index - 2]);
+    }
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &ar2, 1, "c", "", 0.15),
+        Err(SeriesError::ZeroResidualVariance)
+    );
+}
+
+#[test]
+fn zivot_andrews_rejects_break_loop_work_and_design_budgets() {
+    // n=3,000, lag 2, "c", trim 0.15: 2,100 candidates x 2,997 rows x
+    // 6 parameters^2 = 226,573,200 QR units > MAX_ZA_WORK. The design
+    // (2,997 x 6 = 17,982 entries) is small, so the work guard is the
+    // one that rejects, before any break design is allocated.
+    let n = 3_000_usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+    let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 2, "c", "", 0.15),
+        Err(SeriesError::TooMuchWork {
+            operation: "zivot_andrews_test_series",
+            work: 226_573_200,
+            limit: MAX_ZA_WORK,
+        })
+    );
+    // n=3,000, lag 1,000, "c": 1,999 rows x 1,004 parameters =
+    // 2,006,996 design entries > MAX_DESIGN_ENTRIES. The entry cap is
+    // checked before the (much larger) work product, so this rejects
+    // with DesignTooLarge rather than TooMuchWork.
+    assert_eq!(
+        compute_zivot_andrews(&timestamps, &values, 1_000, "c", "", 0.15),
+        Err(SeriesError::DesignTooLarge {
+            entries: 2_006_996,
+            limit: MAX_DESIGN_ENTRIES,
+        })
+    );
+}
+
+#[test]
+fn zivot_andrews_error_messages_and_codes_are_stable() {
+    for (error, code) in [
+        (
+            SeriesError::UnknownZaRegression("n".to_owned()),
+            "UNKNOWN_ZA_REGRESSION",
+        ),
+        (
+            SeriesError::InvalidZaTrim { trim: f64::NAN },
+            "INVALID_ZA_TRIM",
+        ),
+        (
+            SeriesError::NoAdmissibleBreak {
+                trim: 0.15,
+                observations: 30,
+            },
+            "NO_ADMISSIBLE_BREAK",
+        ),
+    ] {
+        assert_eq!(error.code(), code);
+        assert!(error.boundary_message().starts_with(&format!("[{code}] ")));
+        assert!(!error.to_string().is_empty());
+    }
+}
+
+#[test]
 fn kpss_matches_statsmodels_level_trend_and_lag_modes() {
     // Expected values from statsmodels kpss(...) on this series.
     let values: Vec<f64> = vec![

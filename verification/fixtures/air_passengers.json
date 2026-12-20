@@ -17,7 +17,7 @@
     "licence": "Rdatasets redistribution of R datasets::AirPassengers (Rdatasets repository licence GPL-3; Rdatasets records the underlying R data as believed free to redistribute)",
     "retrieved_via": "statsmodels==0.15.0 datasets.get_rdataset('AirPassengers', 'datasets')",
     "n_observations": 144,
-    "generated_on": "2026-12-19",
+    "generated_on": "2026-12-20",
     "generated_by": "verification/generate_fixtures.py",
     "sha256_csv": "2065b059540aa317aa7199b315605542ca017e053f9d6336e84715153887df4d"
   },
@@ -1725,6 +1725,142 @@
         "critical_5pct": -3.4417022189639788,
         "critical_2p5pct": -3.6613241165190473,
         "critical_1pct": -4.023701875817957
+      }
+    },
+    {
+      "id": "za_c_aic",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "c",
+      "autolag": "AIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -7.364514512818587,
+        "p_value": 1e-05,
+        "critical_1pct": -5.27644,
+        "critical_5pct": -4.81067,
+        "critical_10pct": -4.56618,
+        "used_lag": 3,
+        "break_index": 55
+      }
+    },
+    {
+      "id": "za_t_aic",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "t",
+      "autolag": "AIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -7.617495932378297,
+        "p_value": 0.002539676692864443,
+        "critical_1pct": -5.03421,
+        "critical_5pct": -4.4058,
+        "critical_10pct": -4.13678,
+        "used_lag": 3,
+        "break_index": 64
+      }
+    },
+    {
+      "id": "za_ct_aic",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "ct",
+      "autolag": "AIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -7.698604090331463,
+        "p_value": 0.0009604730678075597,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 3,
+        "break_index": 76
+      }
+    },
+    {
+      "id": "za_ct_bic",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "ct",
+      "autolag": "BIC",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -8.089414861908113,
+        "p_value": 0.0009482859787296274,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 1,
+        "break_index": 55
+      }
+    },
+    {
+      "id": "za_ct_tstat",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "ct",
+      "autolag": "t-stat",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -7.698604090331463,
+        "p_value": 0.0009604730678075597,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 3,
+        "break_index": 76
+      }
+    },
+    {
+      "id": "za_ct_explicit",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "ct",
+      "autolag": "",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -6.84626341998902,
+        "p_value": 0.00098705255954547,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 4,
+        "break_index": 76
+      }
+    },
+    {
+      "id": "za_ct_explicit_trim0.2",
+      "operation": "za",
+      "maxlag": 4,
+      "regression": "ct",
+      "autolag": "",
+      "trim": 0.2,
+      "expected": {
+        "statistic": -6.84626341998902,
+        "p_value": 0.00098705255954547,
+        "critical_1pct": -5.57556,
+        "critical_5pct": -5.07332,
+        "critical_10pct": -4.82668,
+        "used_lag": 4,
+        "break_index": 76
+      }
+    },
+    {
+      "id": "za_c_inferred",
+      "operation": "za",
+      "maxlag": 0,
+      "regression": "c",
+      "autolag": "",
+      "trim": 0.15,
+      "expected": {
+        "statistic": -3.650840386395977,
+        "p_value": 0.5808367540839745,
+        "critical_1pct": -5.27644,
+        "critical_5pct": -4.81067,
+        "critical_10pct": -4.56618,
+        "used_lag": 13,
+        "break_index": 51
       }
     },
     {

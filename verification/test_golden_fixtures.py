@@ -78,6 +78,7 @@ from statsmodels.tsa.stattools import acf as sm_acf
 from statsmodels.tsa.stattools import adfuller, grangercausalitytests
 from statsmodels.tsa.stattools import kpss as sm_kpss
 from statsmodels.tsa.stattools import pacf as sm_pacf
+from statsmodels.tsa.stattools import zivot_andrews as sm_zivot_andrews
 from statsmodels.tsa.tsatools import freq_to_period
 from statsmodels.tsa.vector_ar.vecm import VECM, coint_johansen
 
@@ -106,6 +107,7 @@ REQUIRED_OPERATIONS = {
     "adf",
     "kpss",
     "pp",
+    "za",
     "arch_lm",
     "seasonal_decompose",
     "lag_features",
@@ -1590,6 +1592,28 @@ def recompute_case(fixture_id: str, fixture: dict, case: dict) -> None:
         assert_close(
             crossing, expected["critical_2p5pct"], f"{context} critical_2p5pct"
         )
+    elif operation == "za":
+        # Zivot-Andrews structural-break unit root via statsmodels
+        # zivot_andrews: one up-front ADF lag selection (constant+trend
+        # model) then a break regression per trimmed candidate.
+        expected = case["expected"]
+        statistic, p_value, critical, baselag, bpidx = sm_zivot_andrews(
+            values,
+            trim=case.get("trim", 0.15),
+            maxlag=case["maxlag"],
+            regression=case["regression"],
+            autolag=case.get("autolag") or None,
+        )
+        assert int(baselag) == expected["used_lag"], context
+        assert int(bpidx) == expected["break_index"], context
+        assert_close(float(statistic), expected["statistic"], context)
+        assert_close(float(p_value), expected["p_value"], context)
+        for key, label in (
+            ("1%", "critical_1pct"),
+            ("5%", "critical_5pct"),
+            ("10%", "critical_10pct"),
+        ):
+            assert_close(float(critical[key]), expected[label], f"{context} {label}")
     elif operation == "arch_lm":
         # Engle's ARCH-LM via statsmodels het_arch (the reference the
         # contract names); the case may carry an explicit residual series.

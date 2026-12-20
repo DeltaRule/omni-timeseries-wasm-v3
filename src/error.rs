@@ -275,6 +275,15 @@ pub(crate) enum SeriesError {
     /// Phillips-Perron truncation-lag mode `&str` was not recognised
     /// (`phillips_perron_series`).
     UnknownPpLagsMode(String),
+    /// Zivot-Andrews regression `&str` was not recognised
+    /// (`zivot_andrews_test_series`).
+    UnknownZaRegression(String),
+    /// Zivot-Andrews `trim` fraction was non-finite or outside
+    /// statsmodels' accepted `[0, 1/3]` range (`zivot_andrews_test_series`).
+    InvalidZaTrim { trim: f64 },
+    /// No candidate break leaves observations on both sides of the break
+    /// inside the auxiliary regression sample (`zivot_andrews_test_series`).
+    NoAdmissibleBreak { trim: f64, observations: usize },
     /// Seasonal `extrapolate_trend` argument was not recognised
     /// (`seasonal_decompose_series`).
     UnknownExtrapolateTrend(String),
@@ -904,6 +913,23 @@ impl fmt::Display for SeriesError {
                 "unknown Phillips-Perron lags mode {mode:?}: expected \"auto\" \
                  (or \"\" for the default), \"legacy\" or \"explicit\""
             ),
+            Self::UnknownZaRegression(regression) => write!(
+                f,
+                "unknown Zivot-Andrews regression {regression:?}: expected \"c\" \
+                 (intercept break), \"t\" (trend break) or \"ct\" (both)"
+            ),
+            Self::InvalidZaTrim { trim } => write!(
+                f,
+                "invalid Zivot-Andrews trim {trim}: trim must be finite and in \
+                 [0, 1/3] (the fraction of the series excluded at each end from \
+                 the break search)"
+            ),
+            Self::NoAdmissibleBreak { trim, observations } => write!(
+                f,
+                "no admissible break: trim {trim} over {observations} observations \
+                 leaves no candidate break with observations on both sides of the \
+                 auxiliary regression"
+            ),
             Self::UnknownExtrapolateTrend(value) => write!(
                 f,
                 "unknown extrapolate_trend {value:?}: expected \"0\" (or \"\" \
@@ -1309,6 +1335,9 @@ impl SeriesError {
             Self::UnknownKpssLagsMode(_) => "UNKNOWN_KPSS_LAGS_MODE",
             Self::UnknownPpRegression(_) => "UNKNOWN_PP_REGRESSION",
             Self::UnknownPpLagsMode(_) => "UNKNOWN_PP_LAGS_MODE",
+            Self::UnknownZaRegression(_) => "UNKNOWN_ZA_REGRESSION",
+            Self::InvalidZaTrim { .. } => "INVALID_ZA_TRIM",
+            Self::NoAdmissibleBreak { .. } => "NO_ADMISSIBLE_BREAK",
             Self::UnknownExtrapolateTrend(_) => "UNKNOWN_EXTRAPOLATE_TREND",
             Self::FrequencyPeriodUnknown { .. } => "FREQUENCY_PERIOD_UNKNOWN",
             Self::UnknownCalendarPeriod(_) => "UNKNOWN_CALENDAR_PERIOD",

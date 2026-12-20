@@ -216,6 +216,7 @@ the `rlib`.
 | `augmented_dickey_fuller_series` | `fn(&[i64], &[f64], u32, &str, &str, &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, regression: string, autolag: string, exog: Float64Array \| number[], n_exog: number): Float64Array` — `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct, used_lag]` (defaults `""`/`[]`/`0` = explicit lag, no exog) |
 | `kpss_test_series` | `fn(&[i64], &[f64], &str, &str, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, regression: string, nlags_mode: string, nlags: number): Float64Array` — `[statistic, p_value, lags, critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]` |
 | `phillips_perron_series` | `fn(&[i64], &[f64], &str, &str, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, regression: string, lags_mode: string, lags: number): Float64Array` — `[statistic, p_value, lags, critical_10pct, critical_5pct, critical_2p5pct, critical_1pct]` |
+| `zivot_andrews_test_series` | `fn(&[i64], &[f64], u32, &str, &str, f64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, max_lag: number, regression: string, autolag: string, trim: number): Float64Array` — `[statistic, p_value, critical_1pct, critical_5pct, critical_10pct, used_lag, break_index]` (break surface `"c"`/`"t"`/`"ct"`; `trim` in `[0, 1/3]`, reference default `0.15`; §10.9) |
 | `arch_lm_test_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, lags: number): Float64Array` — `[lm_statistic, lm_p_value, f_statistic, f_p_value, lags]` (`lags = 0` = statsmodels default `min(10, n // 5)`; §10.17) |
 | `garch_volatility_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[mu, omega, alpha, beta, persistence, log_likelihood, aic, bic, sigma2 (n), variance_forecasts (horizon)]` (§10.17) |
 | `gjr_garch_volatility_series` | `fn(&[i64], &[f64], u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, horizon: number): Float64Array` — `[mu, omega, alpha, gamma, beta, persistence, log_likelihood, aic, bic, sigma2 (n), variance_forecasts (horizon)]` (§10.17) |
@@ -345,7 +346,14 @@ Contract of the placeholder exports (the data-contract exports implement
   (`"c"`/`"ct"`, auto/legacy/explicit Newey-West lags) is the
   unit-root test with a long-run-variance correction, verified against
   arch `PhillipsPerron` (Z-tau; the 1/5/10% MacKinnon critical values
-  plus a 2.5% value from the p-value surface); `arch_lm_test_series`
+  plus a 2.5% value from the p-value surface);
+  `zivot_andrews_test_series` is the structural-break unit-root test
+  (statsmodels `zivot_andrews`): one up-front ADF lag selection
+  (`max_lag=0` = the inferred-cap sentinel, as in the ADF export), then
+  a trimmed break search over the intercept (`"c"`), trend (`"t"`) or
+  both (`"ct"`) surfaces, returning the statistic, interpolated
+  p-value, critical values, used lag and selected break index;
+  `arch_lm_test_series`
   is Engle's ARCH-LM test on the squared series (statsmodels
   `het_arch`), `garch_volatility_series` fits a constant-mean
   GARCH(1,1) by Gaussian QMLE and returns the conditional-variance
@@ -593,8 +601,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **821,622 bytes** (SHA-256
-`54c941edba77d8cb1f7b72d9943ee125d5ada9f3bab0def69e97136111ce757a`; the
+`time_series_wasm_v3_bg.wasm` is **830,922 bytes** (SHA-256
+`418623d786c4fc9671b60df0a230108e7e640b99a00e5c0a7fed1a859d9d7c11`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -695,6 +703,7 @@ the export — split or downsample the series upstream and retry.
 | `augmented_dickey_fuller_series` / `ar_forecast_series` | Householder QR `O(rows * params^2)` (+ AR prediction `O((rows + horizon) * order)`; ADF autolag sums the QR product over search candidates plus the final fit) | work `<= 40,000,000` (`MAX_QR_WORK`), on top of the design-entry cap |
 | `kpss_test_series` | `O(n * (covlags + lags))` autocovariance pair visits (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_KPSS_PAIR_VISITS`) |
 | `phillips_perron_series` | `O(n * (n_init + lags))` autocovariance pair visits over the `n - 1` regression residuals (each scan charged separately) | visits `<= 40,000,000` per scan (`MAX_PP_PAIR_VISITS`) |
+| `zivot_andrews_test_series` (§10.9) | Householder QR `O(candidates * rows * params^2)` over the trimmed break candidates (one ADF-sized fit each; the up-front ADF search charges its own budget) | work `<= 200,000,000` (`MAX_ZA_WORK`) and design entries `<= 1,000,000` (`MAX_DESIGN_ENTRIES`), checked before any break design is allocated |
 | `arch_lm_test_series` (§10.17) | Householder QR `O(rows * parameters^2)` with `rows = n - lags`, `parameters = lags + 1` | work `<= 40,000,000` (`MAX_QR_WORK`) and design entries `<= 1,000,000` (`MAX_DESIGN_ENTRIES`) |
 | `garch_volatility_series` (§10.17) | `O((starts * evaluations + 16 + 1) * n)` likelihood sample visits (optimiser, starting grid and final path) plus `horizon` forecast steps | visits `<= 40,000,000` (`MAX_GARCH_FIT_VISITS`); `starts = 5`, evaluations per start `100..=2,000` (derived from the budget; below 100 errors) |
 | `gjr_garch_volatility_series` (§10.17) | `O((starts * evaluations + 64 + 1) * n)` likelihood sample visits (optimiser, GJR starting grid and final path) plus `horizon` forecast steps | visits `<= 40,000,000` (`MAX_GARCH_FIT_VISITS`, shared); `starts = 5`, evaluations per start `100..=2,000` (derived from the budget; below 100 errors) |
@@ -858,7 +867,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **821,622 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **830,922 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
@@ -1031,7 +1040,7 @@ sweep of adversarial shapes and parameters (lengths 0/1/2 and
 boundaries, duplicate/unsorted timestamps, NaN/±inf/`-0.0`/`±1e308`/
 constant values, lag/period/order/horizon at `0`/`1`/`n-1`/`n`/
 `u32::MAX`, window/step/bounds at `i64::MIN`/`i64::MAX`) through
-all 87 exports — over 20,000 calls asserting `Ok` with
+all 88 exports — over 20,000 calls asserting `Ok` with
 documented-shape finite outputs or a catchable `Err`, never a
 panic — plus a coverage ledger requiring both outcomes per
 fallible export:
@@ -1207,8 +1216,8 @@ for future work: `docs/api-reference.md` §5.
   default Z-tau and `"c"`/`"ct"` trends exposed (no Z-alpha, no
   `"n"`); the other library options are fixed
   to documented values except where exposed explicitly (§§10.8–
-  10.9: moments/ACF/PACF variants, ADF autolag/exog, KPSS,
-  PP lag modes, one-sided/extrapolated/inferred-period seasonal
+  10.9: moments/ACF/PACF variants, ADF autolag/exog, Zivot-Andrews,
+  KPSS, PP lag modes, one-sided/extrapolated/inferred-period seasonal
   decomposition; §10.11: spectral windows/scaling, rolling-column
   subsets).
   Spectrally there is no `nfft` padding/detrend menu and no window

@@ -1,5 +1,5 @@
 // The function showcase: one live runner per exported WASM function
-// (all 87), each executed against the currently loaded cleaned series
+// (all 88), each executed against the currently loaded cleaned series
 // when the page renders. The pre-commit `site-wasm-coverage` hook
 // (site/scripts/check-wasm-coverage.mjs) parses src/ffi.rs, extracts
 // the `name: "<export>"` entries below, and verifies every export both
@@ -1693,6 +1693,41 @@ export const SHOWCASE: ShowcaseEntry[] = [
         summary: `Unit-root test, lags ${raw[2]} (null: unit root).`,
         details: labelledDetails(
           ["statistic", "p-value", "lags", "critical 10%", "critical 5%", "critical 2.5%", "critical 1%"],
+          raw,
+        ),
+      };
+    },
+  },
+  {
+    name: "zivot_andrews_test_series",
+    family: "Statistics & decomposition",
+    blurb: "Zivot-Andrews structural-break unit-root test (null: unit root with one break), break surface and lag search selectable (statsmodels zivot_andrews).",
+    params: [
+      numberInput("maxLag", "Max lag (0 = inferred)", 1, { min: 0 }),
+      selectInput("regression", "Break surface", "c", ["c", "t", "ct"]),
+      selectInput("autolag", "Autolag", "AIC", ["", "AIC", "BIC", "t-stat"]),
+      numberInput("trim", "Trim fraction", 0.15, {
+        min: 0,
+        max: 1 / 3,
+        step: 0.05,
+        help: "Fraction of the series excluded at each end from the break search",
+      }),
+    ],
+    run: (ctx) => {
+      const raw = [
+        ...ctx.wasm.zivot_andrews_test_series(
+          ctx.timestamps,
+          ctx.values,
+          integerParam(ctx, "maxLag"),
+          textParam(ctx, "regression"),
+          textParam(ctx, "autolag"),
+          fractionParam(ctx, "trim", 0, 1 / 3),
+        ),
+      ];
+      return {
+        summary: `Unit-root test with break at index ${raw[6]}, lag ${raw[5]} (null: unit root).`,
+        details: labelledDetails(
+          ["statistic", "p-value", "critical 1%", "critical 5%", "critical 10%", "used lag", "break index"],
           raw,
         ),
       };

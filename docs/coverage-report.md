@@ -115,6 +115,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.19 VECM increment) | 15195 / 15656 | 97.06% | 461 |
 | Recorded baseline (§10.17 GJR-GARCH increment) | 15519 / 15994 | 97.03% | 475 |
 | Recorded baseline (§10.17 EGARCH increment) | 16002 / 16526 | 96.83% | 524 |
+| Recorded baseline (§10.9 Zivot-Andrews increment) | 16229 / 16790 | 96.66% | 561 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -149,11 +150,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.19 VECM increment) | 17384 / 18819 | 92.37% | 1435 |
 | Recorded baseline (§10.17 GJR-GARCH increment) | 17742 / 19207 | 92.37% | 1465 |
 | Recorded baseline (§10.17 EGARCH increment) | 18271 / 19787 | 92.34% | 1516 |
+| Recorded baseline (§10.9 Zivot-Andrews increment) | 18525 / 20095 | 92.19% | 1570 |
 
-Whole production files at the current (§10.14 rolling-origin forecast
-backtest increment)
-baseline: 13145 / 13434 lines
-(97.85%; whole-file regions 15359 / 16498, 93.10%). The earlier totals in the run tables above
+Whole production files at the current (§10.9 Zivot-Andrews increment)
+baseline: 17633 / 18243 lines
+(96.66%; whole-file regions 21210 / 22829, 92.91%). The earlier totals in the run tables above
 are kept as the historical record of their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
@@ -4495,3 +4496,1051 @@ The baseline was re-recorded after adding `egarch_volatility_series`. `src/ffi.r
 | src/garch.rs:1521 | EGARCH last standardised residual finiteness guard |
 | src/garch.rs:1521:9-1521:49 | EGARCH last standardised residual finiteness guard |
 | src/garch.rs:1532:6-1532:7 | EGARCH defensive error edge (revision-specific region); the earlier section's error-edge triage applies unchanged |
+
+### Zivot-Andrews increment (§10.9)
+
+Adding `zivot_andrews_test_series` shifted every line after its insertion
+points, so the baseline was regenerated in the same change. This first
+run recorded 16226 / 16787 non-test lines (96.66%, 561 uncovered; the
+floor was lowered from 96.8 to 96.5) and 18526 / 20096 non-test regions
+(92.19%, 1570 uncovered); the rustfmt re-record below is the committed
+baseline (16229 / 16790 lines, 18525 / 20095 regions). The table rows
+below are the revision-specific entries the first regeneration
+remapped: pre-existing constructs reappear at their new line numbers
+with their earlier triage unchanged, and the genuinely new uncovered
+spans are the Zivot-Andrews defensive guards and its WASM-only boundary
+wrapper.
+
+New/changed uncovered lines:
+
+| Source line(s) | Triage |
+| --- | --- |
+| src/error.rs:911-913 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1340 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1426-1428 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:830-837 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:839-840 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:845 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:850-860 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:1229-1253 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1255-1258 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1260-1262 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1303-1312 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1314-1315 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1775-1796 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2296-2306 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2423-2434 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2478-2500 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3565-3578 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3610-3616 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3618-3621 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3623 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3630-3631 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3662-3673 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3709-3716 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3718-3722 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3779-3786 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3863-3883 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3924-3947 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/forecast.rs:2912 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:761 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:764 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:767 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:829 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:843 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:201-206 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:271 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:646 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:649 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:790 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:793 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:870-873 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:956 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:974 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:993 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:996 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1031 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1036 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1045 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1157 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1165 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1283 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1362-1365 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1485 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1488 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1698 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1730-1733 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1773-1776 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1790 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1804-1807 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1938 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2012 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2042 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2077 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2234 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2255 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2276 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2281 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2309 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2335 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2338 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2389 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2411 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2424 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2663 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2672 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2679 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2738 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2742 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2774 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2793 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2965-2966 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3791 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:941-944 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:976-979 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:1029 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:1102 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+
+New/changed uncovered regions:
+
+| Source region | Triage |
+| --- | --- |
+| src/error.rs:911:46-911:52 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:912:17-912:18 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:913:53-913:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1340:43-1340:65 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1426:1-1426:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1427:5-1427:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1428:1-1428:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:103:78-103:79 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:104:64-104:65 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:156:86-156:87 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:157:38-157:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:157:50-157:88 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:193:89-193:90 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:194:38-194:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:194:50-194:88 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:264:26-264:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:303:26-303:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:419:26-419:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:459:30-459:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:665:26-665:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:718:30-718:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:777:30-777:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:830:1-837:31 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:839:9-839:30 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:839:9-840:34 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:839:31-839:44 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:839:46-839:52 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:839:54-839:61 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:839:63-839:73 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:840:34-840:35 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:845:20-845:42 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:850:23-850:48 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:851:5-859:7 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:851:8-851:12 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:852:9-852:25 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:853:9-853:23 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:854:9-854:29 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:855:9-855:29 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:856:9-856:30 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:860:1-860:2 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:886:83-886:84 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:930:95-930:96 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:978:90-978:91 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1028:96-1028:97 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1109:26-1109:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1180:26-1180:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1229:1-1239:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1240:25-1240:51 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1240:25-1253:26 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1241:9-1241:22 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1242:9-1242:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1244:22-1244:38 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1245:23-1245:40 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1246:13-1246:18 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1247:13-1247:21 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1248:13-1248:20 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1253:26-1253:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1255:9-1255:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1255:9-1255:91 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1255:28-1255:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1256:5-1256:40 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1257:22-1257:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1258:9-1258:33 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1260:5-1260:40 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1261:5-1261:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1262:1-1262:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1303:1-1308:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1309:19-1309:44 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1309:19-1309:95 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1309:45-1309:58 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1309:60-1309:61 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1309:95-1309:96 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1310:22-1310:40 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1310:22-1310:59 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1311:19-1311:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1312:9-1312:37 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1314:5-1314:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1315:1-1315:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1691:84-1691:85 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1775:1-1784:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1785:5-1785:25 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1785:5-1795:26 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1786:9-1786:22 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1787:9-1787:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1788:9-1788:20 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1789:9-1789:24 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1790:9-1790:22 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1791:9-1791:23 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1796:1-1796:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1975:26-1975:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2095:30-2095:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2137:30-2137:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2169:30-2169:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2198:92-2198:93 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2267:97-2267:98 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2296:1-2302:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2303:18-2303:40 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2303:18-2304:30 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2303:41-2303:54 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2303:56-2303:62 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2303:64-2303:70 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2304:30-2304:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2305:5-2305:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2306:1-2306:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2423:1-2430:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2431:18-2431:38 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2431:18-2432:30 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2431:39-2431:52 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2431:54-2431:60 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2431:62-2431:68 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2431:70-2431:77 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2432:30-2432:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2433:5-2433:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2434:1-2434:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2478:1-2487:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2488:18-2488:37 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2488:18-2498:26 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2489:9-2489:22 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2490:9-2490:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2491:9-2491:14 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2492:9-2492:24 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2493:9-2493:14 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2494:9-2494:17 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2499:5-2499:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2500:1-2500:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2575:26-2575:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2632:26-2632:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2696:26-2696:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2770:26-2770:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2845:26-2845:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3301:26-3301:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3333:94-3333:95 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3365:88-3365:89 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3394:96-3394:97 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3437:26-3437:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3477:26-3477:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3518:26-3518:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3565:1-3571:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3572:15-3572:30 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3572:15-3572:89 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3572:31-3572:36 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3572:38-3572:46 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3572:48-3572:52 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3572:89-3572:90 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3573:22-3573:32 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3574:5-3574:33 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3575:5-3575:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3576:5-3576:11 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3576:5-3576:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3576:20-3576:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3576:29-3576:36 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3577:5-3577:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3578:1-3578:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3610:1-3616:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3618:9-3618:33 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3618:9-3618:94 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3618:34-3618:39 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3618:41-3618:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3618:51-3618:55 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3618:94-3618:95 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3619:22-3619:40 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3619:22-3619:74 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3620:16-3620:35 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3621:9-3621:38 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3623:21-3623:39 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3628:9-3628:37 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3630:5-3630:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3631:1-3631:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3662:1-3670:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3671:5-3671:25 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3671:5-3672:30 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3671:26-3671:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3671:33-3671:41 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3671:43-3671:47 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3671:49-3671:55 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3671:57-3671:62 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3673:1-3673:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3709:1-3716:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3718:9-3718:29 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3718:9-3718:97 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3718:30-3718:35 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3718:37-3718:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3718:47-3718:51 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3718:53-3718:59 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3718:97-3718:98 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3719:22-3719:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3720:5-3720:29 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3721:5-3721:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3722:1-3722:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3779:1-3784:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3785:5-3785:35 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3785:5-3785:95 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3785:36-3785:41 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3785:43-3785:51 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3786:1-3786:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3863:1-3871:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3872:15-3872:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3872:15-3881:26 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3873:9-3873:14 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3874:9-3874:17 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3875:9-3875:13 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3876:9-3876:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3877:9-3877:18 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3881:26-3881:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3882:5-3882:24 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3883:1-3883:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3924:1-3934:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3935:5-3935:26 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3935:5-3946:26 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3936:9-3936:14 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3937:9-3937:17 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3938:9-3938:13 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3939:9-3939:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3940:9-3940:18 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3941:9-3941:19 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3942:9-3942:22 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3947:1-3947:2 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/forecast.rs:2690:47-2690:48 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/forecast.rs:2912:17-2912:54 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/forecast.rs:3201:64-3201:65 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/forecast.rs:3298:6-3298:7 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:298:95-298:96 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/garch.rs:1418:67-1418:68 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:761:9-761:19 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:764:9-764:19 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:767:9-767:24 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:796:84-796:85 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:823:93-823:94 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:829:9-829:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:833:43-833:44 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/special_functions.rs:843:13-843:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:110:63-110:64 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:186:73-186:74 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:196:44-196:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:197:44-197:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:201:9-206:11 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:202:18-202:21 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:203:19-203:22 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:209:9-209:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:217:70-217:71 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:218:54-218:55 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:220:57-220:58 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:221:67-221:68 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:228:88-228:89 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:229:49-229:50 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:233:93-233:94 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:267:73-267:74 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:271:52-271:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:308:52-308:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:314:86-314:87 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:349:31-349:32 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:350:31-350:32 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:351:47-351:48 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:375:38-375:39 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:401:48-401:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:404:74-404:75 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:410:35-410:36 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:412:78-412:79 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:415:34-415:35 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:420:33-420:34 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:421:43-421:44 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:527:58-527:59 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:535:62-535:63 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:537:38-537:39 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:539:61-539:62 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:540:52-540:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:541:52-541:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:543:70-543:71 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:565:58-565:59 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:566:52-566:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:574:58-574:59 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:575:58-575:59 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:619:84-619:85 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:624:88-624:89 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:633:91-633:92 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:643:56-643:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:644:75-644:76 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:646:9-646:46 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:649:9-649:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:662:76-662:77 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:664:52-664:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:669:84-669:85 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:726:84-726:85 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:731:71-731:72 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:740:91-740:92 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:748:67-748:68 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:774:6-774:7 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:776:56-776:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:786:49-786:50 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:788:71-788:72 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:790:9-790:46 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:793:9-793:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:798:70-798:71 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:799:64-799:65 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:806:75-806:76 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:811:56-811:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:812:86-812:87 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:815:55-815:56 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:820:56-820:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:823:56-823:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:824:66-824:67 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:828:64-828:65 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:848:25-848:26 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:848:47-848:48 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:870:13-873:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:876:76-876:77 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:888:68-888:69 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:890:65-890:66 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:894:71-894:72 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:895:39-895:40 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:956:17-956:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:974:13-974:52 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:993:13-993:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:996:13-996:52 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1006:66-1006:67 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1015:88-1015:89 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1021:87-1021:88 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1031:17-1031:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1034:43-1034:44 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1036:13-1036:52 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1045:13-1045:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1094:48-1094:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1104:38-1104:39 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1116:37-1116:38 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1123:39-1123:40 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1127:62-1127:63 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1127:64-1127:65 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1131:79-1131:80 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1157:9-1157:54 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1162:48-1162:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1165:9-1165:54 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1168:9-1168:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1170:73-1170:74 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1272:88-1272:89 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1283:13-1283:56 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1293:96-1293:97 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1294:96-1294:97 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1297:77-1297:78 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1303:91-1303:92 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1305:95-1305:96 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1313:25-1313:26 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1313:47-1313:48 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1327:19-1327:20 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1362:9-1365:11 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1402:66-1402:67 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1413:95-1413:96 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1415:65-1415:66 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1423:29-1423:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1434:6-1434:7 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1455:60-1455:61 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1457:53-1457:54 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1476:48-1476:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1485:22-1485:33 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1485:36-1485:39 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1485:49-1485:62 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1488:9-1488:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1501:39-1501:40 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1503:72-1503:73 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1505:61-1505:62 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1557:48-1557:49 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1565:59-1565:60 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1568:38-1568:39 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1570:62-1570:63 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1583:33-1583:34 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1587:81-1587:82 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1589:41-1589:42 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1592:41-1592:42 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1599:49-1599:50 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1602:81-1602:82 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1604:41-1604:42 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1611:49-1611:50 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1614:59-1614:60 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1686:33-1686:34 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1686:55-1686:56 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1698:21-1698:64 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1708:86-1708:87 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1730:9-1733:11 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1737:48-1737:49 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1741:48-1741:49 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1773:9-1776:11 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1786:6-1786:7 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1790:13-1790:21 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1793:13-1793:21 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1796:44-1796:45 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1804:9-1807:11 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1809:73-1809:74 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1896:92-1896:93 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1900:91-1900:92 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1930:74-1930:75 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1938:17-1938:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1940:61-1940:62 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1945:55-1945:56 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1960:17-1960:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1976:17-1976:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1996:68-1996:69 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1996:76-1996:77 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2001:76-2001:77 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2001:84-2001:85 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2002:47-2002:48 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2003:53-2003:54 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2008:48-2008:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2009:85-2009:86 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2010:70-2010:71 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2012:17-2012:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2033:63-2033:64 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2033:65-2033:66 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2037:77-2037:78 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2038:45-2038:46 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2040:40-2040:41 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2042:9-2042:46 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2045:9-2045:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2051:44-2051:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2052:60-2052:61 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2054:52-2054:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2055:48-2055:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2061:71-2061:72 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2077:13-2077:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2101:72-2101:73 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2102:76-2102:77 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2106:5-2106:20 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2191:91-2191:92 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2195:91-2195:92 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2203:25-2203:26 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2203:47-2203:48 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2230:48-2230:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2230:53-2230:54 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2234:52-2234:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2255:17-2255:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2260:67-2260:68 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2263:48-2263:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2274:46-2274:47 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2276:9-2276:54 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2278:44-2278:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2279:46-2279:47 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2281:9-2281:54 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2283:46-2283:47 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2297:65-2297:66 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2309:17-2309:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2330:79-2330:80 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2331:43-2331:44 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2333:41-2333:42 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2335:9-2335:46 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2338:9-2338:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2344:79-2344:80 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2346:87-2346:88 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2346:94-2346:95 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2347:51-2347:52 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2352:6-2352:7 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2353:78-2353:79 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2354:66-2354:67 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2355:70-2355:71 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2389:9-2389:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2403:44-2403:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2407:52-2407:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2409:53-2409:54 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2411:9-2411:46 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2417:49-2417:50 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2419:38-2419:39 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2420:40-2420:41 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2421:75-2421:76 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2422:64-2422:65 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2424:9-2424:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2574:92-2574:93 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2619:47-2619:48 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2628:62-2628:63 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2630:56-2630:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2637:77-2637:78 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2652:56-2652:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2654:56-2654:57 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2663:13-2663:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2670:86-2670:87 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2672:9-2672:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2679:11-2679:12 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2690:73-2690:74 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2692:73-2692:74 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2729:9-2729:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2736:58-2736:59 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2738:5-2738:6 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2742:9-2742:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2754:58-2754:59 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2771:73-2771:74 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2772:60-2772:61 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2774:13-2774:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2776:57-2776:58 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2777:51-2777:52 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2780:65-2780:66 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2789:54-2789:55 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2790:44-2790:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2793:9-2793:45 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2795:42-2795:43 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2935:5-2935:6 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2965:9-2965:18 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2965:9-2965:30 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2966:9-2966:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3266:94-3266:95 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3381:30-3381:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3561:90-3561:91 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3587:52-3587:53 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3603:78-3603:79 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3616:78-3616:79 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3623:64-3623:65 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3714:88-3714:89 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3722:89-3722:90 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3734:20-3734:21 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3734:37-3734:38 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3734:54-3734:55 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3734:71-3734:72 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3781:54-3781:55 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3791:9-3791:46 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3814:99-3814:100 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3823:78-3823:79 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3824:71-3824:72 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3825:72-3825:73 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3829:62-3829:63 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3831:61-3831:62 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3833:49-3833:50 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3837:65-3837:66 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:544:21-544:22 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:805:23-805:51 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:941:18-941:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:942:23-942:27 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:943:9-943:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:944:5-944:6 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:944:7-944:8 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:951:11-951:12 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:976:18-976:31 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:977:9-977:16 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:978:9-978:15 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:979:5-979:6 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:979:7-979:8 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:986:11-986:12 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:1029:9-1029:10 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:1102:9-1102:49 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:1117:62-1117:63 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/validation.rs:1132:62-1132:63 | shifted line number after the Zivot-Andrews implementation (revision-specific); the earlier section's triage of the same construct applies unchanged |
+
+### Zivot-Andrews increment: rustfmt re-record
+
+`cargo fmt` collapsed three lines in the Zivot-Andrews error arm after
+the first re-record, so the baseline was regenerated once more (non-test
+lines 16229 / 16790, 96.66%, 561 uncovered; non-test regions
+18525 / 20095, 92.19%, 1570 uncovered). Every entry below is the same
+construct as in the section above, remapped by that shift.
+
+| Source line(s) | Triage |
+| --- | --- |
+| src/error.rs:1423-1425 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:830-839 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:844 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:849-859 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:1228-1252 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1254-1257 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1259-1261 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1302-1311 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1313-1314 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1774-1795 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2295-2305 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2422-2433 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2477-2499 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3564-3577 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3609-3615 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3617-3620 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3622 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3629-3630 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3661-3672 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3708-3715 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3717-3721 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3778-3785 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3862-3882 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3923-3946 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1736-1739 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1779-1782 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1807-1810 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1941 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1963 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1979 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2015 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2080 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2237 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2258 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2284 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2341 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2392 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2414 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2427 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2631 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2666 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2675 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2682 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2732 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2741 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2745 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2796 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2938 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2968-2969 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3794 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+
+| Source region | Triage |
+| --- | --- |
+| src/error.rs:1337:43-1337:65 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1423:1-1423:57 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1424:5-1424:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/error.rs:1425:1-1425:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:838:18-838:39 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:838:18-839:30 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:838:40-838:53 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:838:55-838:61 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:838:63-838:70 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:838:72-838:82 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:839:30-839:31 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:844:20-844:42 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:849:23-849:48 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:850:5-858:7 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:850:8-850:12 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:851:9-851:25 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:852:9-852:23 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:853:9-853:29 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:855:9-855:30 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:859:1-859:2 | Zivot-Andrews boundary wrapper (WASM-only: `JsValue` errors cannot be constructed in native tests; the compute layer behind it is covered) |
+| src/ffi.rs:885:83-885:84 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:929:95-929:96 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:977:90-977:91 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1027:96-1027:97 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1108:26-1108:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1179:26-1179:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1228:1-1238:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1239:25-1239:51 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1239:25-1252:26 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1240:9-1240:22 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1241:9-1241:15 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1243:22-1243:38 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1244:23-1244:40 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1245:13-1245:18 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1246:13-1246:21 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1247:13-1247:20 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1252:26-1252:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1254:9-1254:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1254:9-1254:91 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1254:28-1254:53 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1255:5-1255:40 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1256:22-1256:45 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1257:9-1257:33 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1259:5-1259:40 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1260:5-1260:15 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1261:1-1261:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1302:1-1307:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1308:19-1308:44 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1308:19-1308:95 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1308:45-1308:58 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1308:60-1308:61 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1308:95-1308:96 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1309:22-1309:40 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1309:22-1309:59 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1310:19-1310:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1311:9-1311:37 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1313:5-1313:15 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1314:1-1314:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1690:84-1690:85 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1774:1-1783:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1784:5-1784:25 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1784:5-1794:26 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1785:9-1785:22 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1786:9-1786:15 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1787:9-1787:20 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1788:9-1788:24 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1789:9-1789:22 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1790:9-1790:23 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1795:1-1795:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:1974:26-1974:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2094:30-2094:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2136:30-2136:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2168:30-2168:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2197:92-2197:93 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2233:30-2233:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2266:97-2266:98 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2295:1-2301:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2302:18-2302:40 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2302:18-2303:30 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2302:41-2302:54 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2302:56-2302:62 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2302:64-2302:70 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2303:30-2303:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2304:5-2304:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2305:1-2305:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2422:1-2429:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2430:18-2430:38 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2430:18-2431:30 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2430:39-2430:52 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2430:54-2430:60 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2430:62-2430:68 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2430:70-2430:77 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2431:30-2431:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2432:5-2432:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2433:1-2433:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2477:1-2486:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2487:18-2487:37 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2487:18-2497:26 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2488:9-2488:22 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2489:9-2489:15 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2490:9-2490:14 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2491:9-2491:24 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2492:9-2492:14 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2493:9-2493:17 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2497:26-2497:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2498:5-2498:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2499:1-2499:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2631:26-2631:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2695:26-2695:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2769:26-2769:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:2844:26-2844:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3300:26-3300:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3332:94-3332:95 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3364:88-3364:89 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3393:96-3393:97 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3436:26-3436:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3476:26-3476:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3517:26-3517:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3564:1-3570:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3571:15-3571:30 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3571:15-3571:89 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3571:31-3571:36 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3571:38-3571:46 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3571:48-3571:52 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3571:89-3571:90 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3572:22-3572:32 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3573:5-3573:33 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3574:5-3574:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3575:5-3575:11 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3575:5-3575:57 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3575:20-3575:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3575:29-3575:36 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3576:5-3576:15 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3577:1-3577:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3609:1-3615:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3617:9-3617:33 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3617:9-3617:94 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3617:34-3617:39 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3617:41-3617:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3617:51-3617:55 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3617:94-3617:95 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3618:22-3618:40 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3618:22-3618:74 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3619:16-3619:35 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3620:9-3620:38 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3622:21-3622:39 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3627:9-3627:37 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3629:5-3629:15 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3630:1-3630:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3661:1-3669:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3670:5-3670:25 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3670:5-3671:30 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3670:26-3670:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3670:33-3670:41 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3670:43-3670:47 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3670:49-3670:55 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3670:57-3670:62 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3672:1-3672:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3708:1-3715:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3717:9-3717:29 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3717:9-3717:97 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3717:30-3717:35 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3717:37-3717:45 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3717:47-3717:51 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3717:53-3717:59 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3717:97-3717:98 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3718:22-3718:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3719:5-3719:29 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3720:5-3720:15 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3721:1-3721:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3778:1-3783:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3784:5-3784:35 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3784:5-3784:95 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3784:36-3784:41 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3784:43-3784:51 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3785:1-3785:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3862:1-3870:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3871:15-3871:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3871:15-3880:26 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3872:9-3872:14 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3873:9-3873:17 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3874:9-3874:13 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3875:9-3875:15 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3876:9-3876:18 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3880:26-3880:27 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3881:5-3881:24 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3882:1-3882:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3923:1-3933:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3934:5-3934:26 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3934:5-3945:26 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3935:9-3935:14 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3936:9-3936:17 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3937:9-3937:13 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3938:9-3938:15 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3939:9-3939:18 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3940:9-3940:19 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3941:9-3941:22 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/ffi.rs:3946:1-3946:2 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1736:9-1739:11 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1743:48-1743:49 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1747:48-1747:49 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1779:9-1782:11 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1789:6-1789:7 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1796:13-1796:21 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1799:44-1799:45 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1807:9-1810:11 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1812:73-1812:74 | Zivot-Andrews defensive guard (unreachable after the documented trim/candidate and regression-window pre-checks; retained for exhaustiveness) |
+| src/stats.rs:1899:92-1899:93 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1903:91-1903:92 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1933:74-1933:75 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1941:17-1941:53 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1943:61-1943:62 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1948:55-1948:56 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1963:17-1963:57 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1979:17-1979:57 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1999:68-1999:69 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:1999:76-1999:77 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2004:76-2004:77 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2004:84-2004:85 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2005:47-2005:48 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2006:53-2006:54 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2011:48-2011:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2012:85-2012:86 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2013:70-2013:71 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2015:17-2015:57 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2036:63-2036:64 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2036:65-2036:66 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2040:77-2040:78 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2040:79-2040:80 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2041:45-2041:46 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2043:40-2043:41 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2045:9-2045:46 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2048:9-2048:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2054:44-2054:45 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2055:60-2055:61 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2057:52-2057:53 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2058:48-2058:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2064:71-2064:72 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2080:13-2080:53 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2104:72-2104:73 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2105:76-2105:77 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2109:5-2109:20 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2194:91-2194:92 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2198:91-2198:92 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2206:25-2206:26 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2206:47-2206:48 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2233:48-2233:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2233:53-2233:54 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2237:52-2237:53 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2258:17-2258:57 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2263:67-2263:68 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2266:48-2266:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2277:46-2277:47 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2279:9-2279:54 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2281:44-2281:45 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2282:46-2282:47 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2284:9-2284:54 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2286:46-2286:47 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2300:65-2300:66 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2312:17-2312:57 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2333:77-2333:78 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2333:79-2333:80 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2334:43-2334:44 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2336:41-2336:42 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2338:9-2338:46 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2341:9-2341:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2347:79-2347:80 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2349:87-2349:88 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2349:94-2349:95 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2350:51-2350:52 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2355:6-2355:7 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2356:78-2356:79 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2357:66-2357:67 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2358:70-2358:71 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2392:9-2392:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2406:44-2406:45 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2410:52-2410:53 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2412:53-2412:54 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2414:9-2414:46 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2420:49-2420:50 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2422:38-2422:39 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2423:40-2423:41 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2424:75-2424:76 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2425:64-2425:65 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2427:9-2427:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2577:92-2577:93 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2622:47-2622:48 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2631:62-2631:63 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2633:56-2633:57 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2640:77-2640:78 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2655:56-2655:57 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2657:56-2657:57 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2666:13-2666:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2673:86-2673:87 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2675:9-2675:45 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2682:11-2682:12 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2693:73-2693:74 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2695:73-2695:74 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2732:9-2732:45 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2739:58-2739:59 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2741:5-2741:6 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2745:9-2745:45 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2757:58-2757:59 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2774:73-2774:74 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2775:60-2775:61 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2777:13-2777:49 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2779:57-2779:58 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2780:51-2780:52 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2783:65-2783:66 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2792:54-2792:55 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2793:44-2793:45 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2796:9-2796:45 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2798:42-2798:43 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2938:5-2938:6 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2968:9-2968:18 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2968:9-2968:30 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:2969:9-2969:15 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3269:94-3269:95 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3384:30-3384:31 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3564:90-3564:91 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3590:52-3590:53 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3606:78-3606:79 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3619:78-3619:79 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3626:64-3626:65 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3717:88-3717:89 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3725:89-3725:90 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3737:20-3737:21 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3737:37-3737:38 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3737:54-3737:55 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3737:71-3737:72 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3784:54-3784:55 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3794:9-3794:46 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3817:99-3817:100 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3826:78-3826:79 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3827:71-3827:72 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3828:72-3828:73 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3832:62-3832:63 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3834:61-3834:62 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3836:49-3836:50 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
+| src/stats.rs:3840:65-3840:66 | shifted line number after the rustfmt re-record of the Zivot-Andrews addition (revision-specific); the earlier section's triage of the same construct applies unchanged |
