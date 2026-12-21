@@ -476,10 +476,71 @@ function hasVariation(values: ArrayLike<number>): boolean {
 }
 
 /**
+ * Whether `candidate` is an exact affine copy of `values`
+ * (`candidate[t] ≈ a + b·values[t]` for every t), constant columns
+ * included (b = 0) and non-finite entries treated as unusable. Such a
+ * column is collinear with the loaded series once the design has an
+ * intercept, so it cannot serve as an independent second regressor: VAR's
+ * residual covariance and Granger's joint design stay singular however
+ * the data varies. The tolerance is relative to the column's magnitude so
+ * a scaled copy with floating-point rounding is still recognised.
+ */
+function isAffineCopyOf(
+  values: ArrayLike<number>,
+  candidate: ArrayLike<number>,
+): boolean {
+  const n = values.length;
+  if (candidate.length !== n) {
+    return true;
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (!Number.isFinite(candidate[i] as number)) {
+      return true;
+    }
+  }
+  // Two points with distinct primary values determine the affine map.
+  let second = -1;
+  for (let i = 1; i < n; i += 1) {
+    if (values[i] !== values[0]) {
+      second = i;
+      break;
+    }
+  }
+  if (second < 0) {
+    // Constant primary column: only a constant candidate is collinear.
+    return !hasVariation(candidate);
+  }
+  const x0 = values[0] as number;
+  const slope =
+    ((candidate[second] as number) - (candidate[0] as number)) /
+    ((values[second] as number) - x0);
+  const intercept = (candidate[0] as number) - slope * x0;
+  let scale = 1;
+  for (let i = 0; i < n; i += 1) {
+    scale = Math.max(scale, Math.abs(candidate[i] as number));
+  }
+  const tolerance = 1e-9 * scale;
+  for (let i = 0; i < n; i += 1) {
+    if (
+      Math.abs(
+        (candidate[i] as number) - (intercept + slope * (values[i] as number)),
+      ) > tolerance
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Two aligned companion series for the bivariate runners: the loaded
- * series and, when the CSV has another numeric column of the same
- * length, that genuine second variable (weather's humidity for
- * temperature). Otherwise the companion is the one-step-lagged copy
+ * series and the first extra CSV column that can act as an independent
+ * second variable (weather's humidity for temperature) — same length,
+ * varying, and not an affine copy of the loaded series (a constant or
+ * scaled copy is collinear with it once the design has an intercept).
+ * Scanning every extra column matters because the file's first extra
+ * column is often a duplicate or constant one that would hide a later
+ * usable variable. Otherwise the companion is the one-step-lagged copy
  * with a small deterministic wiggle.
  *
  * The exact lag copy alone is a perfect regressor of itself: in a VAR
@@ -498,10 +559,13 @@ function companionSeries(ctx: ShowcaseContext): {
 } {
   const n = ctx.values.length;
   const first = Array.from(ctx.values);
-  const extra = ctx.clean.extraColumns[0];
-  // A constant second column would be collinear with the intercept,
-  // reintroducing the singular design the companion exists to avoid.
-  if (extra && extra.values.length === n && hasVariation(extra.values)) {
+  const extra = ctx.clean.extraColumns.find(
+    (column) =>
+      column.values.length === n &&
+      hasVariation(column.values) &&
+      !isAffineCopyOf(ctx.values, column.values),
+  );
+  if (extra) {
     return {
       first,
       second: Array.from(extra.values),
@@ -2195,7 +2259,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
   {
     name: "granger_causality_series",
     family: "Statistics & decomposition",
-    blurb: "Lag-wise Granger causality of a one-step-lagged copy on the series: F, chi-square, LR and Wald p-values (statsmodels grangercausalitytests).",
+    blurb: "Lag-wise Granger causality on two series (the loaded column and the first usable extra CSV column, else a wiggled one-step lag companion): F, chi-square, LR and Wald p-values per lag (statsmodels grangercausalitytests).",
     params: [
       numberInput("maxLag", "Max lag (observations)", 4, { min: 1 }),
     ],
