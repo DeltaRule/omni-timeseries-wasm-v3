@@ -54,9 +54,12 @@ export interface AutoStage {
    * `"skipped"` when an earlier stage failed so this stage never
    * ran (currently only after a cleaning failure) — distinct from
    * `"error"` (ran and failed) so the stepper never presents a
-   * never-attempted stage as merely pending.
+   * never-attempted stage as merely pending. `"warning"` means the
+   * stage produced a usable result but part of its work failed (e.g.
+   * some forecast models errored while a best model was still picked):
+   * it must never render as a plain Done.
    */
-  status: "ok" | "error" | "skipped";
+  status: "ok" | "warning" | "error" | "skipped";
   /** One-line, human-readable outcome for the stepper. */
   detail: string;
 }
@@ -535,9 +538,11 @@ export interface PipelineStep {
    * because an input (dataset, WASM, cleaned series) is missing.
    * `"skipped"` is a cleaning failure's downstream steps: they
    * never ran and never will for this dataset, so reporting them
-   * as pending forever was wrong.
+   * as pending forever was wrong. `"warning"` is a partially
+   * successful step (a usable result plus failed sub-work) and is
+   * rendered as needing attention, never as Done.
    */
-  status: "done" | "error" | "skipped" | "not-started";
+  status: "done" | "warning" | "error" | "skipped" | "not-started";
   detail: string;
 }
 
@@ -727,6 +732,31 @@ export function forecastFailureSummary(
     .join(", ");
 }
 
+/**
+ * One-line, actionable explanation for a failed forecast model's stable
+ * error code. The full WASM message is always shown too; the hint says
+ * what to change, so `[INSUFFICIENT_OBSERVATIONS]` is not just jargon on
+ * the card. Unknown codes get no hint rather than a guessed one.
+ */
+export function forecastFailureHint(code: string | null): string | null {
+  switch (code) {
+    case "INSUFFICIENT_OBSERVATIONS":
+      return "not enough observations for this model's order after differencing; try a lower order or a simpler model";
+    case "TOO_MUCH_WORK":
+      return "this model exceeded its deterministic work budget on this series; shorten or downsample it, or reduce the order/period";
+    case "NON_POSITIVE_VALUE":
+      return "multiplicative seasonality needs strictly positive values";
+    case "ZERO_VARIANCE":
+      return "the series has no variation for this model to fit";
+    case "INVALID_PERIOD":
+      return "the seasonal period is not valid for this model and series length";
+    case "INSUFFICIENT_SAMPLES":
+      return "the series is too short for this model's training window";
+    default:
+      return null;
+  }
+}
+
 function skippedStages(after: AutoStageId, reason: string): AutoStage[] {
   const order: AutoStageId[] = ["clean", "analyse", "features", "forecast"];
   const labels: Record<AutoStageId, string> = {
@@ -843,6 +873,7 @@ export function runAutoPipeline(
   }));
   const bestForecast = pickBestForecast(forecastCandidates);
   const ranCount = forecastCandidates.filter((c) => c.outcome.status === "ok").length;
+  const failedCount = forecastCandidates.length - ranCount;
   const firstForecastError = forecastCandidates.find(
     (c) => c.outcome.status === "error",
   );
@@ -852,7 +883,11 @@ export function runAutoPipeline(
   const forecastStage: AutoStage = {
     id: "forecast",
     label: "Prediction",
-    status: bestForecast !== null ? "ok" : "error",
+    // A usable winner with some models failed is a partial success:
+    // "warning", never plain "ok"/Done, so the stepper and the card
+    // agree that this step needs attention (the manual mode precedent).
+    status:
+      bestForecast !== null ? (failedCount > 0 ? "warning" : "ok") : "error",
     detail:
       bestForecast !== null
         ? bestForecast.basis === "held-out"

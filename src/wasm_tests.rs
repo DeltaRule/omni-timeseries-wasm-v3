@@ -1869,6 +1869,16 @@ fn forecast_backtest_export_end_to_end_in_wasm() {
             .as_string()
             .unwrap_or_else(|| panic!("error should be a message"));
     assert!(zero_step.starts_with("[INVALID_FOLD_STEP] "), "{zero_step}");
+    // A zero scored actual leaves MAPE unavailable (NaN) but still
+    // returns every fold plus finite MAE/RMSE - never a whole-run error.
+    let mut zero_values = values.clone();
+    zero_values[18] = 0.0;
+    let zero =
+        forecast_backtest_series(&timestamps, &zero_values, "ar", 2, "expanding", 16, 4, 0, 1)
+            .unwrap_or_else(|err| panic!("zero-actual backtest failed: {err:?}"));
+    assert_eq!(zero.len(), 2 * 5 + 3);
+    assert!(zero[..zero.len() - 1].iter().all(|value| value.is_finite()));
+    assert!(zero[zero.len() - 1].is_nan());
 }
 
 #[wasm_bindgen_test]

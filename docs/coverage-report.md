@@ -52,10 +52,10 @@ per-function regions the LCOV record does not.
   `src/forecast.rs`, `src/garch.rs`, `src/limits.rs`, `src/missing.rs`, `src/multiseries.rs`, `src/resampling.rs`, `src/rolling.rs`,
   `src/special_functions.rs`, `src/statespace.rs`, `src/stats.rs`, `src/uc.rs`, `src/validation.rs`).
   Within a file, non-test lines are those before its first
-  `#[cfg(test)]` module declaration (`src/lib.rs` is the only
-  production file that still declares test modules, at its recorded
-  `non_test_cutoff_line`); production modules without such a
-  declaration count in full. Uncovered ranges are recorded
+  `#[cfg(test)]` module declaration (each file's recorded
+  `non_test_cutoff_line`, or one past its last line when it declares
+  none); production modules without such a declaration count in full.
+  Uncovered ranges are recorded
   per source file (`files.<source>.uncovered_ranges_non_test`);
   line numbers are revision-specific. Test-only source files
   (`src/tests.rs`, `src/wasm_tests.rs`, `src/boundary_sweep_tests.rs`,
@@ -122,6 +122,7 @@ per-function regions the LCOV record does not.
 | Recorded baseline (§10.20 VARMAX certified-retraction re-record) | 17905 / 18573 | 96.40% | 668 |
 | Recorded baseline (§10.20 optimiser evaluation-pool re-record) | 17912 / 18575 | 96.43% | 663 |
 | Recorded baseline (§10.20 review-fix re-record) | 17917 / 18580 | 96.43% | 663 |
+| Recorded baseline (§10.14 zero-actual MAPE re-record) | 18005 / 18690 | 96.33% | 685 |
 
 Region coverage (schema 3; no region number existed before):
 
@@ -163,11 +164,13 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.20 VARMAX certified-retraction re-record) | 20630 / 22380 | 92.18% | 1750 |
 | Recorded baseline (§10.20 optimiser evaluation-pool re-record) | 20635 / 22383 | 92.19% | 1748 |
 | Recorded baseline (§10.20 review-fix re-record) | 20628 / 22377 | 92.18% | 1749 |
+| Recorded baseline (§10.14 zero-actual MAPE re-record) | 20748 / 22511 | 92.17% | 1763 |
 
-Whole production files at the current (§10.20 review-fix
-re-record) baseline: 19614 / 20326 lines
-(96.5%; whole-file regions 23738 / 25536, 92.96%). The earlier totals in the run tables above
-are kept as the historical record of their changes.
+Whole production files at the current (§10.14 zero-actual MAPE
+re-record) baseline: 19702 / 20436 lines
+(96.41%; whole-file regions 23858 / 25670, 92.94%). The earlier
+totals in the run tables above are kept as the historical record of
+their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
 37 lines relative to the single-file baseline purely because
@@ -6267,4 +6270,280 @@ src/ffi.rs:4137:5-4149:26 src/ffi.rs:4138:9-4138:14 src/ffi.rs:4139:9-4139:17
 src/ffi.rs:4140:9-4140:13 src/ffi.rs:4141:9-4141:15 src/ffi.rs:4142:9-4142:17
 src/ffi.rs:4143:9-4143:17 src/ffi.rs:4144:9-4144:14 src/ffi.rs:4145:9-4145:14
 src/ffi.rs:4150:1-4150:2
+```
+
+### §10.14 zero-actual MAPE re-record (current baseline)
+
+`forecast_backtest_series` no longer errors when a scored actual is zero:
+MAE/RMSE still score and only the MAPE aggregate becomes the unavailable
+marker `NaN` (the site renders it as "unavailable" and offers sMAPE from
+the fold blocks). The baseline was regenerated in the same change,
+compared with the RFE revision baseline recorded on main (§10.2):
+non-test lines 18,688 -> 18,690 (96.34% -> 96.33%; 684 -> 685
+uncovered) and non-test regions 22,509 -> 22,511 (92.12% -> 92.17%;
+1,774 -> 1,763 uncovered). `src/forecast.rs` (cutoff 3,729 -> 3,741)
+shifted by the longer `backtest_metrics` documentation and the removed
+`ZeroActualValue` return edge; the new zero-actual test covers the
+replacement MAPE-unavailable path, so its uncovered region count falls
+(221 -> 210) even as the total grows by two. `src/ffi.rs` shifted by one
+line in the export documentation (cutoff 4,151 -> 4,152). Every earlier
+line and region in those files reappears at its shifted home with the
+same triage reason; the remaining uncovered spans are the same
+categories as before: WASM-only wrapper plumbing and defensive
+`?`/error edges on inputs the validation above them already rules out.
+
+Shifted uncovered line ranges (each is the same previously triaged
+construct at its new line home; the earlier per-line reason applies
+unchanged):
+
+```text
+src/ffi.rs:2489-2500
+src/ffi.rs:2544-2566
+src/ffi.rs:3631-3644
+src/ffi.rs:3676-3682
+src/ffi.rs:3684-3687
+src/ffi.rs:3696-3697
+src/ffi.rs:3728-3739
+src/ffi.rs:3775-3782
+src/ffi.rs:3784-3788
+src/ffi.rs:3845-3852
+src/ffi.rs:3929-3949
+src/ffi.rs:3990-4013
+src/ffi.rs:4074-4085
+src/ffi.rs:4126-4151
+src/forecast.rs:2273
+src/forecast.rs:2567
+src/forecast.rs:2593
+src/forecast.rs:2606
+src/forecast.rs:2783
+src/forecast.rs:2835-2838
+src/forecast.rs:2850
+src/forecast.rs:2886
+src/forecast.rs:2924
+src/forecast.rs:3028
+src/forecast.rs:3054
+src/forecast.rs:3193
+src/forecast.rs:3642
+src/forecast.rs:3667-3670
+```
+
+Shifted uncovered regions (same constructs, same triage):
+
+```text
+src/ffi.rs:2489:1-2496:31
+src/ffi.rs:2497:18-2497:38
+src/ffi.rs:2497:18-2498:30
+src/ffi.rs:2497:39-2497:52
+src/ffi.rs:2497:54-2497:60
+src/ffi.rs:2497:62-2497:68
+src/ffi.rs:2497:70-2497:77
+src/ffi.rs:2498:30-2498:31
+src/ffi.rs:2544:1-2553:31
+src/ffi.rs:2554:18-2554:37
+src/ffi.rs:2554:18-2564:26
+src/ffi.rs:2555:9-2555:22
+src/ffi.rs:2556:9-2556:15
+src/ffi.rs:2557:9-2557:14
+src/ffi.rs:2558:9-2558:24
+src/ffi.rs:2559:9-2559:14
+src/ffi.rs:2560:9-2560:17
+src/ffi.rs:2564:26-2564:27
+src/ffi.rs:2565:5-2565:27
+src/ffi.rs:2566:1-2566:2
+src/ffi.rs:2641:26-2641:27
+src/ffi.rs:2698:26-2698:27
+src/ffi.rs:2762:26-2762:27
+src/ffi.rs:2836:26-2836:27
+src/ffi.rs:2911:26-2911:27
+src/ffi.rs:3367:26-3367:27
+src/ffi.rs:3399:94-3399:95
+src/ffi.rs:3431:88-3431:89
+src/ffi.rs:3460:96-3460:97
+src/ffi.rs:3503:26-3503:27
+src/ffi.rs:3543:26-3543:27
+src/ffi.rs:3584:26-3584:27
+src/ffi.rs:3631:1-3637:31
+src/ffi.rs:3638:15-3638:30
+src/ffi.rs:3638:15-3638:89
+src/ffi.rs:3638:31-3638:36
+src/ffi.rs:3638:38-3638:46
+src/ffi.rs:3638:48-3638:52
+src/ffi.rs:3638:89-3638:90
+src/ffi.rs:3639:22-3639:32
+src/ffi.rs:3640:5-3640:33
+src/ffi.rs:3641:5-3641:31
+src/ffi.rs:3642:5-3642:11
+src/ffi.rs:3642:5-3642:57
+src/ffi.rs:3642:20-3642:27
+src/ffi.rs:3642:29-3642:36
+src/ffi.rs:3643:5-3643:15
+src/ffi.rs:3644:1-3644:2
+src/ffi.rs:3676:1-3682:31
+src/ffi.rs:3684:9-3684:33
+src/ffi.rs:3684:9-3684:94
+src/ffi.rs:3684:34-3684:39
+src/ffi.rs:3684:41-3684:49
+src/ffi.rs:3684:51-3684:55
+src/ffi.rs:3684:94-3684:95
+src/ffi.rs:3685:22-3685:40
+src/ffi.rs:3685:22-3685:74
+src/ffi.rs:3686:16-3686:35
+src/ffi.rs:3687:9-3687:38
+src/ffi.rs:3689:21-3689:39
+src/ffi.rs:3694:9-3694:37
+src/ffi.rs:3696:5-3696:15
+src/ffi.rs:3697:1-3697:2
+src/ffi.rs:3728:1-3736:31
+src/ffi.rs:3737:5-3737:25
+src/ffi.rs:3737:5-3738:30
+src/ffi.rs:3737:26-3737:31
+src/ffi.rs:3737:33-3737:41
+src/ffi.rs:3737:43-3737:47
+src/ffi.rs:3737:49-3737:55
+src/ffi.rs:3737:57-3737:62
+src/ffi.rs:3739:1-3739:2
+src/ffi.rs:3775:1-3782:31
+src/ffi.rs:3784:9-3784:29
+src/ffi.rs:3784:9-3784:97
+src/ffi.rs:3784:30-3784:35
+src/ffi.rs:3784:37-3784:45
+src/ffi.rs:3784:47-3784:51
+src/ffi.rs:3784:53-3784:59
+src/ffi.rs:3784:97-3784:98
+src/ffi.rs:3785:22-3785:31
+src/ffi.rs:3786:5-3786:29
+src/ffi.rs:3787:5-3787:15
+src/ffi.rs:3788:1-3788:2
+src/ffi.rs:3845:1-3850:31
+src/ffi.rs:3851:5-3851:35
+src/ffi.rs:3851:5-3851:95
+src/ffi.rs:3851:36-3851:41
+src/ffi.rs:3851:43-3851:51
+src/ffi.rs:3852:1-3852:2
+src/ffi.rs:3929:1-3937:31
+src/ffi.rs:3938:15-3938:31
+src/ffi.rs:3938:15-3947:26
+src/ffi.rs:3939:9-3939:14
+src/ffi.rs:3940:9-3940:17
+src/ffi.rs:3941:9-3941:13
+src/ffi.rs:3942:9-3942:15
+src/ffi.rs:3943:9-3943:18
+src/ffi.rs:3947:26-3947:27
+src/ffi.rs:3948:5-3948:24
+src/ffi.rs:3949:1-3949:2
+src/ffi.rs:3990:1-4000:31
+src/ffi.rs:4001:5-4001:26
+src/ffi.rs:4001:5-4012:26
+src/ffi.rs:4002:9-4002:14
+src/ffi.rs:4003:9-4003:17
+src/ffi.rs:4004:9-4004:13
+src/ffi.rs:4005:9-4005:15
+src/ffi.rs:4006:9-4006:18
+src/ffi.rs:4007:9-4007:19
+src/ffi.rs:4008:9-4008:22
+src/ffi.rs:4013:1-4013:2
+src/ffi.rs:4074:1-4082:31
+src/ffi.rs:4083:5-4083:23
+src/ffi.rs:4083:5-4084:30
+src/ffi.rs:4083:24-4083:29
+src/ffi.rs:4083:31-4083:39
+src/ffi.rs:4083:41-4083:45
+src/ffi.rs:4083:47-4083:53
+src/ffi.rs:4083:55-4083:63
+src/ffi.rs:4126:1-4137:31
+src/ffi.rs:4138:5-4138:28
+src/ffi.rs:4138:5-4150:26
+src/ffi.rs:4139:9-4139:14
+src/ffi.rs:4140:9-4140:17
+src/ffi.rs:4141:9-4141:13
+src/ffi.rs:4142:9-4142:15
+src/ffi.rs:4144:9-4144:17
+src/ffi.rs:4146:9-4146:14
+src/ffi.rs:4151:1-4151:2
+src/forecast.rs:2273:9-2273:44
+src/forecast.rs:2278:54-2278:55
+src/forecast.rs:2280:56-2280:57
+src/forecast.rs:2284:92-2284:93
+src/forecast.rs:2284:94-2284:95
+src/forecast.rs:2292:46-2292:47
+src/forecast.rs:2293:55-2293:56
+src/forecast.rs:2295:51-2295:52
+src/forecast.rs:2330:84-2330:85
+src/forecast.rs:2331:88-2331:89
+src/forecast.rs:2332:92-2332:93
+src/forecast.rs:2333:90-2333:91
+src/forecast.rs:2365:52-2365:53
+src/forecast.rs:2377:90-2377:91
+src/forecast.rs:2380:52-2380:53
+src/forecast.rs:2381:89-2381:90
+src/forecast.rs:2384:52-2384:53
+src/forecast.rs:2385:81-2385:82
+src/forecast.rs:2386:75-2386:76
+src/forecast.rs:2399:46-2399:47
+src/forecast.rs:2404:68-2404:69
+src/forecast.rs:2550:23-2550:47
+src/forecast.rs:2555:19-2555:43
+src/forecast.rs:2562:13-2562:37
+src/forecast.rs:2567:9-2567:33
+src/forecast.rs:2580:63-2580:64
+src/forecast.rs:2593:13-2593:53
+src/forecast.rs:2606:9-2606:49
+src/forecast.rs:2666:52-2666:53
+src/forecast.rs:2706:47-2706:48
+src/forecast.rs:2754:65-2754:66
+src/forecast.rs:2759:56-2759:57
+src/forecast.rs:2760:54-2760:55
+src/forecast.rs:2763:91-2763:92
+src/forecast.rs:2764:60-2764:61
+src/forecast.rs:2783:52-2783:53
+src/forecast.rs:2788:91-2788:92
+src/forecast.rs:2789:56-2789:57
+src/forecast.rs:2801:60-2801:61
+src/forecast.rs:2802:54-2802:55
+src/forecast.rs:2812:70-2812:71
+src/forecast.rs:2835:9-2838:11
+src/forecast.rs:2841:40-2841:41
+src/forecast.rs:2845:55-2845:56
+src/forecast.rs:2847:70-2847:71
+src/forecast.rs:2850:9-2850:45
+src/forecast.rs:2852:56-2852:57
+src/forecast.rs:2872:42-2872:43
+src/forecast.rs:2874:9-2874:44
+src/forecast.rs:2886:13-2886:14
+src/forecast.rs:2889:55-2889:56
+src/forecast.rs:2891:44-2891:45
+src/forecast.rs:2893:53-2893:54
+src/forecast.rs:2906:44-2906:45
+src/forecast.rs:2910:70-2910:71
+src/forecast.rs:2912:77-2912:78
+src/forecast.rs:2917:46-2917:47
+src/forecast.rs:2920:59-2920:60
+src/forecast.rs:2921:59-2921:60
+src/forecast.rs:2922:52-2922:53
+src/forecast.rs:2924:17-2924:54
+src/forecast.rs:2950:86-2950:87
+src/forecast.rs:2966:85-2966:86
+src/forecast.rs:2970:48-2970:49
+src/forecast.rs:2975:70-2975:71
+src/forecast.rs:3028:36-3028:40
+src/forecast.rs:3054:36-3054:46
+src/forecast.rs:3087:84-3087:85
+src/forecast.rs:3126:95-3126:96
+src/forecast.rs:3183:96-3183:97
+src/forecast.rs:3193:13-3193:61
+src/forecast.rs:3234:67-3234:68
+src/forecast.rs:3254:57-3254:58
+src/forecast.rs:3302:6-3302:7
+src/forecast.rs:3362:6-3362:7
+src/forecast.rs:3433:96-3433:97
+src/forecast.rs:3463:64-3463:65
+src/forecast.rs:3508:87-3508:88
+src/forecast.rs:3519:6-3519:7
+src/forecast.rs:3609:72-3609:73
+src/forecast.rs:3642:62-3642:63
+src/forecast.rs:3667:21-3670:23
+src/forecast.rs:3675:80-3675:81
+src/forecast.rs:3717:15-3717:16
+src/forecast.rs:3719:88-3719:89
+src/forecast.rs:3730:76-3730:77
 ```

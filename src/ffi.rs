@@ -2404,7 +2404,9 @@ pub fn theta_forecast_series(
 /// fold block per origin: `[origin, one_step_forecast, one_step_error,
 /// h_step_forecast, h_step_error]`; errors are `actual - forecast` and
 /// the aggregates are over the pooled one-step and h-step pairs (MAPE
-/// in percent, a zero actual is `ZERO_ACTUAL_VALUE`). Each fold trains
+/// in percent; when a scored actual is zero MAPE is undefined and that
+/// slot is `NaN`, while MAE/RMSE still score - a zero-safe alternative
+/// such as sMAPE can be derived from the fold blocks). Each fold trains
 /// only on samples strictly before its origin (no leakage). Python
 /// reference: each model's §10.3 statsmodels/OLS reference refit per
 /// training slice.
@@ -2417,8 +2419,7 @@ pub fn theta_forecast_series(
 /// (`INVALID_FOLD_STEP`), a too-short series for one complete fold
 /// (`INSUFFICIENT_SAMPLES`), a model parameter/sample domain
 /// error (period, order, positivity), over-budget work
-/// (`TOO_MUCH_WORK`), a zero actual in the scored window
-/// (`ZERO_ACTUAL_VALUE`), or a non-finite result. It never panics.
+/// (`TOO_MUCH_WORK`), or a non-finite fold result. It never panics.
 #[allow(
     clippy::too_many_arguments,
     reason = "wasm-bindgen boundary signature: each of the nine flat JS inputs is documented in the export contract (README Exported API table); grouping them would change the generated .d.ts"

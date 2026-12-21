@@ -4,12 +4,16 @@ import { describe, expect, it } from "vitest";
 import {
   CalendarCandidateTable,
   CalendarSineToggle,
+  DiagnosticNote,
+  DiagnosticNotes,
   PipelineStepsList,
   SectionCard,
   buildForecastChartSeries,
+  forecastFlatnessDiagnostic,
   forecastFlatnessNote,
   lagRangeLabel,
   lagSectionLabel,
+  predictionFailureSummary,
   resultsPlaceholderMessage,
   toChartSeries,
 } from "./App";
@@ -98,6 +102,30 @@ describe("PipelineStepsList (App auto/manual stepper rendering)", () => {
     // Exactly two skipped steps (analyse + feature selection):
     // each contributes its status text plus its detail prefix.
     expect(markup.split("Skipped")).toHaveLength(5);
+  });
+
+  it("renders a partial step as needs-attention, never as Done", () => {
+    // Playwright regression: a usable best model plus failed models was
+    // rendered as plain Done in auto mode.
+    const markup = renderToStaticMarkup(
+      <PipelineStepsList
+        steps={[
+          { label: "1 · Upload one CSV", status: "done", detail: "data.csv · 20 rows" },
+          { label: "2 · NaN removal & cleaning", status: "done", detail: "20 cleaned samples" },
+          { label: "3 · Analyse", status: "done", detail: "20 samples; ADF ok" },
+          { label: "4 · Feature selection", status: "done", detail: "best lag 1" },
+          {
+            label: "5 · Prediction",
+            status: "warning",
+            detail: "best SES; 11/12 models ran; failed: ets [TOO_MUCH_WORK]",
+          },
+        ]}
+      />,
+    );
+    expect(markup).toContain("Partial — needs attention, see below");
+    expect(markup).toContain("ets [TOO_MUCH_WORK]");
+    // Five steps, but only the four fully successful ones say Done.
+    expect(markup.match(/>Done</g)).toHaveLength(4);
   });
 });
 
@@ -349,15 +377,91 @@ describe("buildForecastChartSeries (main chart forecast segments)", () => {
     expect(series[0]?.data[series[0].data.length - 1]?.index).toBe(4);
   });
 
-  it("explains a constant forecast path instead of leaving a flat line silent", () => {
+  it("explains a constant forecast path with its severity, never leaving a flat line silent", () => {
     expect(
       forecastFlatnessNote(outcomeOf({ forecasts: [1, 2, 3], trainCount: 4 })),
     ).toBeNull();
-    expect(
-      forecastFlatnessNote(outcomeOf({ model: "ses", forecasts: [5, 5], trainCount: 4 })),
-    ).toContain("by definition");
-    expect(
-      forecastFlatnessNote(outcomeOf({ model: "arima", forecasts: [5, 5], trainCount: 4 })),
-    ).toContain("constant on this data");
+    const ses = forecastFlatnessNote(
+      outcomeOf({ model: "ses", forecasts: [5, 5], trainCount: 4 }),
+    );
+    expect(ses).toContain("by definition");
+    expect(ses).toMatch(/^Note: /);
+    const arima = forecastFlatnessNote(
+      outcomeOf({ model: "arima", forecasts: [5, 5], trainCount: 4 }),
+    );
+    expect(arima).toContain("constant on this data");
+    // A degenerate ARIMA is a warning, not an informational note.
+    expect(arima).toMatch(/^Warning: /);
+    // A constant training slice explains the same flat path even when
+    // the held-out tail passed in is not constant.
+    const constantTrainingSlice = forecastFlatnessNote(
+      outcomeOf({ model: "arima", forecasts: [5, 5], trainCount: 4 }),
+      [7, 7, 7, 7, 100, 200],
+    );
+    expect(constantTrainingSlice).toContain("input series is constant");
+    expect(constantTrainingSlice).toMatch(/^Note: /);
+  });
+
+  it("renders severity in text and styling, so a warning never looks informational", () => {
+    const warning = forecastFlatnessDiagnostic(
+      outcomeOf({ model: "arima", forecasts: [5, 5], trainCount: 4 }),
+    );
+    if (!warning) {
+      throw new Error("expected a flat-ARIMA warning diagnostic");
+    }
+    expect(warning.severity).toBe("warning");
+    const warningMarkup = renderToStaticMarkup(
+      <DiagnosticNote diagnostic={warning} />,
+    );
+    expect(warningMarkup).toContain("Warning:");
+    expect(warningMarkup).toContain("text-destructive");
+
+    const info = forecastFlatnessDiagnostic(
+      outcomeOf({ model: "ses", forecasts: [5, 5], trainCount: 4 }),
+    );
+    if (!info) {
+      throw new Error("expected an SES informational diagnostic");
+    }
+    expect(info.severity).toBe("info");
+    const infoMarkup = renderToStaticMarkup(<DiagnosticNote diagnostic={info} />);
+    expect(infoMarkup).toContain("Note:");
+    expect(infoMarkup).not.toContain("text-destructive");
+  });
+
+  it("separates adjacent diagnostics so they never read as one run-on note", () => {
+    const markup = renderToStaticMarkup(
+      <DiagnosticNotes
+        notes={[
+          {
+            severity: "info",
+            code: "SES_CONSTANT_BY_DESIGN",
+            message: "First note.",
+          },
+          {
+            severity: "warning",
+            code: "CONSTANT_ARIMA",
+            message: "Second note.",
+          },
+        ]}
+      />,
+    );
+    const text = markup.replace(/<[^>]*>/g, "");
+    expect(text).toBe("Note: First note. Warning: Second note.");
+  });
+
+  it("never promises a best model when every forecast model failed", () => {
+    const partial = predictionFailureSummary(2, 12, true);
+    expect(partial.title).toContain("partial");
+    expect(partial.title).toContain("2 of 12");
+    expect(partial.detail).toContain("best model below");
+
+    // Playwright regression: with zero successful models the card still
+    // said "partial" and pointed at a best model that does not exist.
+    const total = predictionFailureSummary(12, 12, false);
+    expect(total.title).toContain("failed");
+    expect(total.title).toContain("all 12");
+    expect(total.title).not.toContain("Partial");
+    expect(total.detail).not.toContain("best model below");
+    expect(total.detail).toContain("Needs attention");
   });
 });

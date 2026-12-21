@@ -472,6 +472,68 @@ fn check_vec(
     }
 }
 
+/// Backtest variant of [`check_vec`]: fold blocks and the MAE/RMSE
+/// aggregates must be finite, but the final MAPE slot may be the
+/// documented unavailable marker `NaN` (a zero scored actual makes
+/// MAPE undefined). A NaN MAPE is accepted only when some fold's
+/// recovered actual (`forecast + error`) really is zero, so the
+/// sentinel can never hide an unrelated non-finite result.
+fn check_backtest_vec(
+    coverage: &mut Coverage,
+    export: &'static str,
+    context: &str,
+    result: Result<Vec<f64>, String>,
+) -> Option<Vec<f64>> {
+    match result {
+        Ok(values) => {
+            coverage.record(export, true);
+            assert!(
+                values.len() >= 5 + 3,
+                "{context}: at least one fold block plus aggregates"
+            );
+            assert_eq!(
+                (values.len() - 3) % 5,
+                0,
+                "{context}: flat layout is fold blocks followed by 3 aggregates"
+            );
+            let (folds, aggregates) = values.split_at(values.len() - 3);
+            assert!(
+                folds.iter().all(|value| value.is_finite()),
+                "{context}: a fold entry is not finite: {folds:?}"
+            );
+            assert!(
+                aggregates[0].is_finite() && aggregates[1].is_finite(),
+                "{context}: MAE/RMSE must stay finite: {aggregates:?}"
+            );
+            if aggregates[2].is_nan() {
+                let has_zero_actual = folds
+                    .as_chunks::<5>()
+                    .0
+                    .iter()
+                    .any(|fold| (fold[1] + fold[2] == 0.0) || (fold[3] + fold[4] == 0.0));
+                assert!(
+                    has_zero_actual,
+                    "{context}: MAPE is NaN but no scored actual is zero"
+                );
+            } else {
+                assert!(
+                    aggregates[2].is_finite(),
+                    "{context}: MAPE must be finite or the unavailable marker NaN"
+                );
+            }
+            Some(values)
+        }
+        Err(error) => {
+            coverage.record(export, false);
+            assert!(
+                !error.is_empty(),
+                "{context}: {export} returned an empty error message"
+            );
+            None
+        }
+    }
+}
+
 fn check_f64(
     coverage: &mut Coverage,
     export: &'static str,
@@ -7632,7 +7694,7 @@ fn sweep_backtest<A: SweepApi>(
              initial_train={initial_train} step={step} period={period} order={order}",
             case.label
         );
-        let output = check_vec(
+        let output = check_backtest_vec(
             coverage,
             export,
             &context,
@@ -7647,18 +7709,8 @@ fn sweep_backtest<A: SweepApi>(
                 period,
                 order,
             ),
-            None,
         );
         if let Some(values) = output {
-            assert!(
-                values.len() >= 5 + 3,
-                "{context}: at least one fold block plus aggregates"
-            );
-            assert_eq!(
-                (values.len() - 3) % 5,
-                0,
-                "{context}: flat layout is fold blocks followed by 3 aggregates"
-            );
             let folds = (values.len() - 3) / 5;
             let mut previous = -1.0_f64;
             for fold in 0..folds {
@@ -7672,12 +7724,6 @@ fn sweep_backtest<A: SweepApi>(
                     origin >= f64::from(initial_train)
                         && origin + f64::from(horizon) <= case.values.len() as f64,
                     "{context}: fold {fold} test block must fit inside the series"
-                );
-            }
-            for aggregate in &values[values.len() - 3..] {
-                assert!(
-                    aggregate.is_finite(),
-                    "{context}: aggregate {aggregate} is not finite"
                 );
             }
         }

@@ -6,6 +6,7 @@ import {
   autoFeatureMethodsForLength,
   buildPipelineSteps,
   consensusRanking,
+  forecastFailureHint,
   pickBestForecast,
   rankForecastCandidates,
   resolveHeadlineAdf,
@@ -17,6 +18,7 @@ import {
 } from "./auto-pipeline";
 import { parseDroppedCsv } from "./csv";
 import {
+  FORECAST_MODEL_EXPORTS,
   FORECAST_MODEL_KEYS,
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
@@ -295,7 +297,7 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
     expect(result.stages[3]?.detail).toMatch(/best Simple exponential smoothing/);
   });
 
-  it("tolerates a model that cannot run (multiplicative on non-positive values)", () => {
+  it("marks prediction as partial, not Done, when a model cannot run (multiplicative on non-positive values)", () => {
     const { wasm, calls } = stubWasm();
     const stub = wasm as unknown as Record<string, unknown>;
     stub.holt_winters_forecast_series = (
@@ -318,7 +320,29 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
       expect(mult.outcome.code).toBe("NON_POSITIVE_VALUE");
     }
     expect(result.bestForecast?.outcome.model).toBe("ses");
-    expect(result.stages[3]?.status).toBe("ok");
+    // Playwright regression: the step said plain "Done" while one model
+    // had failed. A usable winner plus a failure is a partial success.
+    expect(result.stages[3]?.status).toBe("warning");
+    expect(result.stages[3]?.detail).toContain(
+      "holt-winters-multiplicative [NON_POSITIVE_VALUE]",
+    );
+  });
+
+  it("marks prediction as failed, not partial, when every model fails", () => {
+    // Playwright regression: with zero successful models the card still
+    // said "Prediction is partial" and promised a best model.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    for (const exportName of Object.values(FORECAST_MODEL_EXPORTS)) {
+      stub[exportName] = () => {
+        throw new Error("[ZERO_VARIANCE] the series has no variation");
+      };
+    }
+    const result = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    expect(result.bestForecast).toBeNull();
+    expect(result.stages[3]?.status).toBe("error");
+    expect(result.stages[3]?.detail).toContain("ZERO_VARIANCE");
+    expect(result.stages[3]?.detail).not.toMatch(/models ran/);
   });
 
   it("names failed forecast models in the prediction stage detail instead of hiding them", () => {
@@ -336,6 +360,12 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
     const detail = result.stages[3]?.detail ?? "";
     expect(detail).toContain("failed: ets [TOO_MUCH_WORK], arima [INSUFFICIENT_OBSERVATIONS]");
     expect(result.bestForecast).not.toBeNull();
+    // The card pairs each full message with an actionable hint.
+    expect(forecastFailureHint("INSUFFICIENT_OBSERVATIONS")).toContain(
+      "lower order",
+    );
+    expect(forecastFailureHint("TOO_MUCH_WORK")).toContain("work budget");
+    expect(forecastFailureHint("SOMETHING_NEW")).toBeNull();
   });
 
   it("reports an all-missing column as a cleaning error and skips later stages", () => {
@@ -877,6 +907,31 @@ describe("buildPipelineSteps faithfulness", () => {
     ]);
     expect(steps[2]).toMatchObject({ status: "error", detail: "ADF: [X] boom" });
     expect(steps[3]?.status).toBe("done");
+  });
+
+  it("a partially failed auto prediction renders as warning, never plain done", () => {
+    // Playwright regression: the prediction step said "Done" while ETS
+    // and Holt-Winters multiplicative had failed; manual mode said
+    // "Needs attention" for the same shape.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.ets_forecast_series = () => {
+      throw new Error("[TOO_MUCH_WORK] too much work for ets_forecast_series");
+    };
+    const auto = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    const steps = buildPipelineSteps({
+      parsed: parsedStub,
+      datasetLabel: "custom CSV",
+      cleanError: null,
+      activeClean: auto.clean,
+      mode: "auto",
+      autoResult: auto,
+      bundle: null,
+      manualMethod: "pearson",
+    });
+    expect(steps[4]?.status).toBe("warning");
+    expect(steps[4]?.detail).toContain("ets [TOO_MUCH_WORK]");
+    expect(steps[4]?.detail).toContain("models ran");
   });
 
   it("manual analyse step needs descriptive AND ADF, naming the failure", () => {
