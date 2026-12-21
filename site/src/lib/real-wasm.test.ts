@@ -15,6 +15,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { forecastFailureSummary, runAutoPipeline } from "./auto-pipeline";
 import { parseDroppedCsv } from "./csv";
 import { formatDateMs, formatNumber } from "./format";
+import { selectMultivariateFeatures } from "./multivariate";
 import {
   FORECAST_MODEL_KEYS,
   cleanColumnOptions,
@@ -1263,6 +1264,85 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
       );
     }
   }, 120_000);
+
+  it("multivariate auto path uses humidity/date features and future exogenous rows on hourly weather (real WASM)", () => {
+    // The full no-code path against the real exports: weather.csv has
+    // time + temperature (target) + humidity/wind (external). Date features
+    // are generated from the axis, relevance decides which features enter
+    // the models, and every exogenous method must stay inside its WASM
+    // work budget on 744 hourly rows (a 149-step held-out tail + horizon).
+    const text = readFileSync(path.join(here, "fixtures/weather.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    expect(clean.values.length).toBe(744);
+    expect(clean.extraColumns.map((column) => column.name)).toEqual([
+      "relative_humidity_2m",
+      "wind_speed_10m",
+    ]);
+
+    const selection = selectMultivariateFeatures(wasm, clean, {
+      maxFeatures: 6,
+      minAbsScore: 0.1,
+    });
+    const selectedNames = selection.selected.map((entry) => entry.name);
+    // Acceptance: humidity is auto-selected for the temperature target,
+    // alongside at least one date feature.
+    expect(selectedNames).toContain("relative_humidity_2m");
+    expect(
+      selection.selected.some((entry) => entry.kind === "calendar"),
+    ).toBe(true);
+
+    // Without future rows the exogenous models are blocked and explained
+    // on the end-to-end auto result (not just the multivariate helper).
+    const blockedAuto = runAutoPipeline(wasm, clean);
+    const blocked = blockedAuto.multivariate;
+    if (blocked === null) {
+      throw new Error("auto pipeline did not produce a multivariate result");
+    }
+    expect(blocked.stage.status).toBe("blocked");
+    expect(blocked.models).toEqual([]);
+    expect(blocked.future.reason ?? "").toContain("Future values are required");
+    for (const column of blocked.future.missingColumns) {
+      expect(blocked.future.reason ?? "").toContain(column);
+    }
+
+    // Future external values: reuse the fixture's first horizon-many
+    // humidity/wind readings on timestamps continuing the hourly axis.
+    const horizon = futureForecastHorizon(clean.values.length);
+    const step =
+      (clean.timestamps[1] as bigint) - (clean.timestamps[0] as bigint);
+    const last = clean.timestamps[clean.timestamps.length - 1] as bigint;
+    const humidity = clean.extraColumns[0]?.values ?? new Float64Array(0);
+    const wind = clean.extraColumns[1]?.values ?? new Float64Array(0);
+    const futureLines = ["timestamp_ms,relative_humidity_2m,wind_speed_10m"];
+    for (let i = 0; i < horizon; i += 1) {
+      futureLines.push(
+        `${last + BigInt(i + 1) * step},${humidity[i] as number},${wind[i] as number}`,
+      );
+    }
+    const futureRows = parseDroppedCsv(futureLines.join("\n"));
+    const auto = runAutoPipeline(wasm, clean, { futureRows });
+    const result = auto.multivariate;
+    if (result === null) {
+      throw new Error("auto pipeline did not produce a multivariate result");
+    }
+    expect(result.future.ready).toBe(true);
+    expect(result.future.external.map((entry) => entry.name)).toEqual(
+      blocked.future.missingColumns,
+    );
+    expect(result.stage.status, result.stage.detail).toBe("ok");
+    const ok = result.models.filter((entry) => entry.outcome.status === "ok");
+    // Multiple methods overlaid on one graph, not just one exogenous path.
+    expect(ok.length).toBeGreaterThanOrEqual(2);
+    expect(result.overlay.length).toBeGreaterThanOrEqual(3);
+    expect(result.best).not.toBeNull();
+    if (result.best?.outcome.status === "ok") {
+      expect(result.best.outcome.value.testMetrics).not.toBeNull();
+      expect(result.best.outcome.value.futureForecasts).toHaveLength(horizon);
+    }
+  }, 180_000);
 
   it("seasonal-decomposition trend starts at the export's real offset (real WASM)", () => {
     const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
