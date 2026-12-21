@@ -1096,6 +1096,99 @@ describe("small-dataset parameter helpers", () => {
     ).toBe(false);
   });
 
+  it("runAnalysisBundle hands the selected exog context, horizon and interval request to AR-exog", () => {
+    const { wasm } = stubWasm();
+    const seen: {
+      exog: number;
+      nExog: number;
+      future: number;
+      alpha: number;
+    }[] = [];
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.ar_exog_forecast_series = (
+      _ts: unknown,
+      _vals: unknown,
+      _order: number,
+      horizon: number,
+      exog: readonly number[],
+      nExog: number,
+      futureExog: readonly number[],
+      alpha: number,
+    ) => {
+      seen.push({
+        exog: exog.length,
+        nExog,
+        future: futureExog.length,
+        alpha,
+      });
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 1),
+        1,
+        2,
+        3,
+      ]);
+    };
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 60 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from(Array.from({ length: 60 }, (_, i) => 10 + (i % 7)));
+    const csvText = [
+      "timestamp_ms,value",
+      ...Array.from(timestamps, (ts, i) => `${ts},${values[i]}`),
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csvText));
+    const n = clean.values.length;
+    const trainCount = forecastTrainCount(n);
+    const testLength = n - trainCount;
+    const horizon = 9;
+    const nExog = 2;
+    const exog = Float64Array.from({ length: n * nExog }, (_, i) => (i % 5) - 2);
+    const futureExog = Float64Array.from(
+      { length: horizon * nExog },
+      (_, i) => (i % 3) - 1,
+    );
+    const bundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "ar-exog",
+      horizon,
+      exogContext: { exog, futureExog, nExog },
+      intervals: true,
+    });
+    expect(bundle.forecast.status).toBe("ok");
+    // Two fits: the held-out origin (test + horizon steps) and the
+    // full-series refit (exactly the horizon).
+    expect(seen.length).toBe(2);
+    expect(seen.every((call) => call.nExog === nExog)).toBe(true);
+    expect(seen.map((call) => call.future).sort((a, b) => a - b)).toEqual(
+      [horizon * nExog, (testLength + horizon) * nExog].sort((a, b) => a - b),
+    );
+    expect(seen.every((call) => call.exog % nExog === 0)).toBe(true);
+    // Intervals were really requested from the export.
+    expect(seen.every((call) => call.alpha === 0.05)).toBe(true);
+  });
+
+  it("runAnalysisBundle reports a blocked exogenous model instead of silently fitting it univariate", () => {
+    const { wasm } = stubWasm();
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: 60 }, (_, i) => BigInt(i * 86400000)),
+    );
+    const values = Float64Array.from(Array.from({ length: 60 }, (_, i) => 10 + (i % 7)));
+    const csvText = [
+      "timestamp_ms,value",
+      ...Array.from(timestamps, (ts, i) => `${ts},${values[i]}`),
+    ].join("\n");
+    const clean = cleanSeries(wasm, parseDroppedCsv(csvText));
+    const bundle = runAnalysisBundle(wasm, clean, {
+      method: "pearson",
+      model: "ar-exog",
+      exogBlockedReason: "Future values are required for exogenous column(s): humidity.",
+    });
+    expect(bundle.forecast.status).toBe("error");
+    if (bundle.forecast.status === "error") {
+      expect(bundle.forecast.message).toContain("humidity");
+    }
+  });
+
   it("runForecastModel shrinks the AR order on a small training slice", () => {
     const { wasm, calls } = stubWasm();
     const timestamps = BigInt64Array.from(

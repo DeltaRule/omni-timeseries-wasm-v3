@@ -23,6 +23,7 @@ import {
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
   adfLagForLength,
+  forecastTrainCount,
   mutualInfoPairVisits,
   runAnalysisBundle,
   type AnalysisBundle,
@@ -39,6 +40,7 @@ import type { TimeSeriesWasm } from "./wasm";
 // rankings differ per method so the consensus is non-trivial.
 function stubWasm() {
   const calls: string[] = [];
+  const forecastHorizons: number[] = [];
   const sortValues = (ts: readonly bigint[], vals: readonly number[]) => {
     const order = vals
       .map((_, i) => i)
@@ -59,8 +61,15 @@ function stubWasm() {
       [...groups.values()].map((g) => g.reduce((a, b) => a + b, 0) / g.length),
     );
   };
-  const forecast = (horizon: number, fill: number) =>
-    Float64Array.from([...Array.from({ length: horizon }, () => fill), 1, 2, 3]);
+  const forecast = (horizon: number, fill: number) => {
+    forecastHorizons.push(horizon);
+    return Float64Array.from([
+      ...Array.from({ length: horizon }, () => fill),
+      1,
+      2,
+      3,
+    ]);
+  };
   // 0-based feature indices (lag-1) in best-first order, per method.
   const orders: Record<string, number[]> = {
     pearson: [1, 0, 2, 3],
@@ -300,7 +309,7 @@ function stubWasm() {
       ]);
     },
   };
-  return { wasm: wasm as unknown as TimeSeriesWasm, calls };
+  return { wasm: wasm as unknown as TimeSeriesWasm, calls, forecastHorizons };
 }
 
 function csvWithHole(): string {
@@ -351,6 +360,20 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
     expect(fillAt).toBeGreaterThanOrEqual(0);
     expect(featureAt).toBeGreaterThan(fillAt);
     expect(forecastAt).toBeGreaterThan(featureAt);
+  });
+
+  it("passes the configured forecast horizon to every model (auto prediction)", () => {
+    const { wasm, forecastHorizons } = stubWasm();
+    const result = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()), 0, {
+      horizon: 12,
+    });
+    const n = result.clean?.values.length ?? 0;
+    const testLength = n - forecastTrainCount(n);
+    expect(forecastHorizons.length).toBeGreaterThan(0);
+    // Held-out fit asks for the whole held-out tail plus the horizon…
+    expect(forecastHorizons).toContain(testLength + 12);
+    // …and the beyond-the-end refit asks for exactly the horizon.
+    expect(forecastHorizons).toContain(12);
   });
 
   it("picks the consensus lag and the best held-out model automatically", () => {
@@ -514,6 +537,28 @@ describe("multivariate stage in auto mode", () => {
     // calendar features are generated in the same zone as the rest of
     // the page (App passes detectCalendarZone here).
     expect(result.multivariate?.selection.zone).toBe("America/New_York");
+  });
+
+  it("threads the horizon into the multivariate future plan", () => {
+    const { wasm } = stubWasm();
+    const result = runAutoPipelineFromParsed(
+      wasm,
+      parseDroppedCsv(multiColumnCsv()),
+      0,
+      {
+        horizon: 5,
+        futureRows: parseDroppedCsv(multiColumnFutureCsv()),
+        multivariate: {
+          models: ["ar-exog"],
+          maxFeatures: 2,
+          minAbsScore: 0.5,
+          maxFeatureCorrelation: 1.1,
+        },
+      },
+    );
+    expect(result.multivariate?.future.horizon).toBe(5);
+    expect(result.multivariate?.future.timestampsProvided).toBe(true);
+    expect(result.multivariate?.future.ready).toBe(true);
   });
 
   it("runs the exogenous model once future rows are supplied", () => {

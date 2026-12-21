@@ -147,6 +147,20 @@ datasets are gitignored build output; regenerate them with
   automatically. Cleaning counts are retained on the result, every
   method is overlaid on one graph with held-out metrics and per-model
   diagnostics, and the existing univariate models are untouched.
+- **Manual forecast lab (Analyse & Predict → Manual).** The target
+  column comes from the existing value-column selector; exogenous
+  features are checkboxes over the ranked other CSV columns and
+  calendar/date sines, with a manual override list (use the
+  relevance-selected ones or clear them all) and a toggle for the
+  derived date sines. A shared horizon input drives both auto and manual
+  prediction (empty keeps the automatic default). Every selected method
+  is fitted on the same split and drawn on one overlay graph with
+  legend toggles, plus 95% interval bounds where the export provides
+  them; the card also shows relevance scores, cleaning counts,
+  per-model metrics, blocked-exogenous reasons, constant/flat-path
+  diagnostics and an explanation whenever MAPE is unavailable. Future
+  values stay required for every selected external column, and a
+  blocked exogenous model is never silently fitted as a univariate one.
 - **Analyse, feature-select, predict, score.** Descriptive stats and
   the ADF test (largest lag valid for the sample size, up to 4, with
   a smaller labelled lag when that design is singular),

@@ -14,6 +14,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import { forecastFailureSummary, runAutoPipeline } from "./auto-pipeline";
 import { parseDroppedCsv } from "./csv";
+import { runForecastLab } from "./forecast-lab";
 import { formatDateMs, formatNumber } from "./format";
 import {
   runMultivariatePipeline,
@@ -23,6 +24,7 @@ import {
   FORECAST_MODEL_KEYS,
   cleanColumnOptions,
   cleanSeries,
+  extrapolatedFutureTimestamps,
   forecastTrainCount,
   futureForecastHorizon,
   runAdfTest,
@@ -225,6 +227,119 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     expect(forecastStage?.status).toBe(
       failedForecasts.length > 0 ? "warning" : "ok",
     );
+  }, 120_000);
+
+  it("requests and unpacks prediction intervals from the real AR-exog/ARIMA exports", () => {
+    const text = readFileSync(path.join(here, "fixtures/weather.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    const n = clean.values.length;
+    const horizon = 6;
+    const exog = Float64Array.from({ length: n }, (_, i) => Math.sin((2 * Math.PI * i) / 24));
+    const futureExog = Float64Array.from(
+      { length: horizon },
+      (_, i) => Math.sin((2 * Math.PI * (n + i)) / 24),
+    );
+    for (const model of ["ar-exog", "arima"] as const) {
+      const outcome = runForecastModel(
+        wasm,
+        model,
+        clean.timestamps,
+        clean.values,
+        24,
+        { exog, futureExog, nExog: 1 },
+        { futureSteps: horizon, intervals: true },
+      );
+      expect(outcome.lower, model).not.toBeNull();
+      expect(outcome.upper, model).not.toBeNull();
+      expect(outcome.lower, model).toHaveLength(outcome.horizon);
+      expect(outcome.upper, model).toHaveLength(outcome.horizon);
+      expect(outcome.futureLower, model).toHaveLength(horizon);
+      expect(outcome.futureUpper, model).toHaveLength(horizon);
+      for (const [lower, point, upper] of outcome.forecasts.map((point, i) => [
+        (outcome.lower as number[])[i] as number,
+        point,
+        (outcome.upper as number[])[i] as number,
+      ])) {
+        expect(Number.isFinite(lower), model).toBe(true);
+        expect(Number.isFinite(upper), model).toBe(true);
+        expect(lower, model).toBeLessThanOrEqual(upper);
+        expect(point, model).toBeGreaterThanOrEqual(lower);
+        expect(point, model).toBeLessThanOrEqual(upper);
+      }
+    }
+  }, 120_000);
+
+  it("manual forecast lab uses selected exogenous columns on the real weather example", () => {
+    // The ticket's concrete no-code example: target temperature, exogenous
+    // humidity + wind, a chosen horizon with future rows supplied, and
+    // several methods overlaid on one graph.
+    const text = readFileSync(path.join(here, "fixtures/weather.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    const horizon = 12;
+    const futureTimestamps = extrapolatedFutureTimestamps(
+      [...clean.timestamps],
+      horizon,
+    );
+    const lastHumidity = clean.extraColumns.find((c) => c.name === "relative_humidity_2m")?.values;
+    const lastWind = clean.extraColumns.find((c) => c.name === "wind_speed_10m")?.values;
+    expect(lastHumidity).toBeDefined();
+    expect(lastWind).toBeDefined();
+    const futureRows = {
+      timestamps: futureTimestamps,
+      columnNames: ["relative_humidity_2m", "wind_speed_10m"],
+      columns: [
+        Float64Array.from(futureTimestamps, (_, i) =>
+          lastHumidity?.[(lastHumidity.length - horizon + i) % lastHumidity.length] ?? 60,
+        ),
+        Float64Array.from(futureTimestamps, (_, i) =>
+          lastWind?.[(lastWind.length - horizon + i) % lastWind.length] ?? 5,
+        ),
+      ],
+      ignoredColumns: [],
+      rowCount: horizon,
+    };
+    const options = {
+      models: ["ar-exog", "arima", "ar-direct"] as const,
+      horizon,
+      period: 24,
+      intervals: true,
+    };
+    const plain = runForecastLab(wasm, clean, {
+      ...options,
+      selectedFeatureNames: [],
+    });
+    const withExog = runForecastLab(wasm, clean, {
+      ...options,
+      selectedFeatureNames: ["relative_humidity_2m", "wind_speed_10m"],
+      futureRows,
+    });
+    expect(withExog.future.ready, withExog.future.reason ?? "").toBe(true);
+    expect(withExog.exogNames).toEqual([
+      "relative_humidity_2m",
+      "wind_speed_10m",
+    ]);
+    expect(withExog.exogContext?.nExog).toBe(2);
+    const arExog = withExog.models.find((entry) => entry.model === "ar-exog");
+    const plainArExog = plain.models.find((entry) => entry.model === "ar-exog");
+    expect(arExog?.outcome.status).toBe("ok");
+    expect(plainArExog?.outcome.status).toBe("ok");
+    if (arExog?.outcome.status === "ok" && plainArExog?.outcome.status === "ok") {
+      expect(arExog.outcome.value.testMetrics?.rmse).not.toBe(
+        plainArExog.outcome.value.testMetrics?.rmse,
+      );
+      expect(arExog.outcome.value.futureForecasts).toHaveLength(horizon);
+      expect(arExog.outcome.value.lower).not.toBeNull();
+    }
+    expect(withExog.overlay.length).toBeGreaterThan(2);
+    expect(
+      withExog.overlay.some((series) => series.name.includes("lower 95%")),
+    ).toBe(true);
   }, 120_000);
 
   it("backtest survives zero-crossing temperatures (real WASM)", () => {
