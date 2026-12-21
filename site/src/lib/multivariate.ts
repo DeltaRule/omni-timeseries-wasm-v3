@@ -925,8 +925,15 @@ export function runMultivariatePipeline(
   clean: CleanSeries,
   options: MultivariatePipelineOptions = {},
 ): MultivariatePipelineResult {
-  const selection = selectMultivariateFeatures(wasm, clean, options);
-  const zone = options.sineZone ?? selection.zone;
+  // One zone for every date-derived feature: the relevance ranking, the
+  // training matrix and the future rows must all see the same local
+  // calendar. `sineZone` is the selection-level spelling and wins when
+  // both are given; `zone` is the FutureExogOptions spelling callers use.
+  const zone = options.sineZone ?? options.zone ?? "UTC";
+  const selection = selectMultivariateFeatures(wasm, clean, {
+    ...options,
+    sineZone: zone,
+  });
   const horizon = options.horizon ?? futureForecastHorizon(clean.timestamps.length);
   let future: FutureExogPlan;
   try {

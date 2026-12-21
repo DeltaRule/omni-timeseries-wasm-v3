@@ -15,7 +15,10 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { forecastFailureSummary, runAutoPipeline } from "./auto-pipeline";
 import { parseDroppedCsv } from "./csv";
 import { formatDateMs, formatNumber } from "./format";
-import { selectMultivariateFeatures } from "./multivariate";
+import {
+  runMultivariatePipeline,
+  selectMultivariateFeatures,
+} from "./multivariate";
 import {
   FORECAST_MODEL_KEYS,
   cleanColumnOptions,
@@ -1343,6 +1346,40 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
       expect(result.best.outcome.value.futureForecasts).toHaveLength(horizon);
     }
   }, 180_000);
+
+  it("multivariate pipeline uses the requested zone for date features (real WASM)", () => {
+    // Regression: runMultivariatePipeline used to ignore
+    // FutureExogOptions.zone, so America/New_York produced exactly the
+    // UTC day sine. Every calendar feature must match the zone's export.
+    const text = readFileSync(path.join(here, "fixtures/weather.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    const zone = "America/New_York";
+    const result = runMultivariatePipeline(wasm, clean, {
+      zone,
+      selectedFeatureNames: ["date (day sine)"],
+      models: ["ar-exog"],
+    });
+    expect(result.selection.zone).toBe(zone);
+    const day = result.future.calendar.find((entry) => entry.period === "day");
+    if (day === undefined) {
+      throw new Error("the day sine was not generated for the future rows");
+    }
+    const expected = wasm.calendar_sine_series(
+      result.future.futureTimestamps,
+      "day",
+      zone,
+    );
+    const utc = wasm.calendar_sine_series(
+      result.future.futureTimestamps,
+      "day",
+      "UTC",
+    );
+    expect([...day.values]).toEqual([...expected]);
+    expect([...expected]).not.toEqual([...utc]);
+  }, 120_000);
 
   it("seasonal-decomposition trend starts at the export's real offset (real WASM)", () => {
     const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");

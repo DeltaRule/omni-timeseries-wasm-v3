@@ -135,8 +135,12 @@ function stubWasm(options: { failArima?: boolean } = {}): {
 } {
   const calls: string[] = [];
   const exogCalls: ExogCall[] = [];
-  const calendar = (timestamps: readonly bigint[], period: string): Float64Array => {
-    calls.push(`calendar_sine_series:${period}`);
+  const calendar = (
+    timestamps: readonly bigint[],
+    period: string,
+    zone = "UTC",
+  ): Float64Array => {
+    calls.push(`calendar_sine_series:${period}:${zone}`);
     const periodMs: Record<string, number> = {
       day: Number(HOUR_MS) * 24,
       week: Number(HOUR_MS) * 24 * 7,
@@ -147,8 +151,15 @@ function stubWasm(options: { failArima?: boolean } = {}): {
     if (span === undefined) {
       throw new Error(`[INVALID_PERIOD] unknown period ${period}`);
     }
+    // A fixed local offset per zone: a non-UTC request must produce
+    // different values, so a pipeline that ignores the zone is visible.
+    const zoneOffsetMs: Record<string, number> = {
+      UTC: 0,
+      "America/New_York": -5 * Number(HOUR_MS),
+    };
+    const offset = zoneOffsetMs[zone] ?? 0;
     return Float64Array.from(timestamps, (timestamp) =>
-      Math.sin((2 * Math.PI * Number(timestamp)) / span),
+      Math.sin((2 * Math.PI * (Number(timestamp) + offset)) / span),
     );
   };
   const flatExog = (
@@ -740,6 +751,34 @@ describe("multivariate pipeline orchestration", () => {
     if (best.outcome.status === "ok") {
       expect(best.outcome.value.futureForecasts).toHaveLength(5);
     }
+  });
+
+  it("threads the requested zone into selection, training and future date features", () => {
+    const { wasm, calls } = stubWasm();
+    const clean = cleanFrom(hourlyParsed());
+    const base = {
+      futureRows: parseDroppedCsv(futureRowsCsv(96, 20)),
+      selectedFeatureNames: ["date (day sine)", "relative_humidity_2m"],
+    };
+    const ny = runMultivariatePipeline(wasm, clean, {
+      ...base,
+      zone: "America/New_York",
+    });
+    expect(ny.selection.zone).toBe("America/New_York");
+    const calendarCalls = calls.filter((call) =>
+      call.startsWith("calendar_sine_series:"),
+    );
+    expect(calendarCalls.length).toBeGreaterThan(0);
+    // Every calendar feature (ranking, training matrix, future rows)
+    // used the requested zone, never the UTC default.
+    expect(
+      calendarCalls.every((call) => call.endsWith(":America/New_York")),
+    ).toBe(true);
+    const utc = runMultivariatePipeline(wasm, clean, { ...base, zone: "UTC" });
+    expect(ny.future.calendar.length).toBeGreaterThan(0);
+    expect([...ny.future.calendar[0]!.values]).not.toEqual([
+      ...utc.future.calendar[0]!.values,
+    ]);
   });
 
   it("marks a partially failed model set as warning, never plain ok", () => {
