@@ -5,6 +5,7 @@ import {
   CalendarCandidateTable,
   CalendarSineToggle,
   DiagnosticNote,
+  DiagnosticNotes,
   PipelineStepsList,
   SectionCard,
   buildForecastChartSeries,
@@ -12,6 +13,7 @@ import {
   forecastFlatnessNote,
   lagRangeLabel,
   lagSectionLabel,
+  predictionFailureSummary,
   resultsPlaceholderMessage,
   toChartSeries,
 } from "./App";
@@ -424,5 +426,42 @@ describe("buildForecastChartSeries (main chart forecast segments)", () => {
     const infoMarkup = renderToStaticMarkup(<DiagnosticNote diagnostic={info} />);
     expect(infoMarkup).toContain("Note:");
     expect(infoMarkup).not.toContain("text-destructive");
+  });
+
+  it("separates adjacent diagnostics so they never read as one run-on note", () => {
+    const markup = renderToStaticMarkup(
+      <DiagnosticNotes
+        notes={[
+          {
+            severity: "info",
+            code: "SES_CONSTANT_BY_DESIGN",
+            message: "First note.",
+          },
+          {
+            severity: "warning",
+            code: "CONSTANT_ARIMA",
+            message: "Second note.",
+          },
+        ]}
+      />,
+    );
+    const text = markup.replace(/<[^>]*>/g, "");
+    expect(text).toBe("Note: First note. Warning: Second note.");
+  });
+
+  it("never promises a best model when every forecast model failed", () => {
+    const partial = predictionFailureSummary(2, 12, true);
+    expect(partial.title).toContain("partial");
+    expect(partial.title).toContain("2 of 12");
+    expect(partial.detail).toContain("best model below");
+
+    // Playwright regression: with zero successful models the card still
+    // said "partial" and pointed at a best model that does not exist.
+    const total = predictionFailureSummary(12, 12, false);
+    expect(total.title).toContain("failed");
+    expect(total.title).toContain("all 12");
+    expect(total.title).not.toContain("Partial");
+    expect(total.detail).not.toContain("best model below");
+    expect(total.detail).toContain("Needs attention");
   });
 });

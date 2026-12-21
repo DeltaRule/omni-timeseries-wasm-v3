@@ -166,10 +166,11 @@ Region coverage (schema 3; no region number existed before):
 | Recorded baseline (§10.20 review-fix re-record) | 20628 / 22377 | 92.18% | 1749 |
 | Recorded baseline (§10.14 zero-actual MAPE re-record) | 20748 / 22511 | 92.17% | 1763 |
 
-Whole production files at the current (§10.20 review-fix
-re-record) baseline: 19614 / 20326 lines
-(96.5%; whole-file regions 23738 / 25536, 92.96%). The earlier totals in the run tables above
-are kept as the historical record of their changes.
+Whole production files at the current (§10.14 zero-actual MAPE
+re-record) baseline: 19702 / 20436 lines
+(96.41%; whole-file regions 23858 / 25670, 92.94%). The earlier
+totals in the run tables above are kept as the historical record of
+their changes.
 Two consecutive audit runs produced identical counts and ranges
 (deterministic suite, no timing input). The non-test total grew by
 37 lines relative to the single-file baseline purely because
@@ -6276,17 +6277,20 @@ src/ffi.rs:4150:1-4150:2
 `forecast_backtest_series` no longer errors when a scored actual is zero:
 MAE/RMSE still score and only the MAPE aggregate becomes the unavailable
 marker `NaN` (the site renders it as "unavailable" and offers sMAPE from
-the fold blocks). The baseline was regenerated in the same change:
-non-test lines 18,580 -> 18,690 (96.43% -> 96.33%; 663 -> 685
-uncovered) and non-test regions 22,377 -> 22,511 (92.18% -> 92.17%;
-1,749 -> 1,763 uncovered). `src/forecast.rs` (cutoff 3,729 -> 3,741)
+the fold blocks). The baseline was regenerated in the same change,
+compared with the RFE revision baseline recorded on main (§10.2):
+non-test lines 18,688 -> 18,690 (96.34% -> 96.33%; 684 -> 685
+uncovered) and non-test regions 22,509 -> 22,511 (92.12% -> 92.17%;
+1,774 -> 1,763 uncovered). `src/forecast.rs` (cutoff 3,729 -> 3,741)
 shifted by the longer `backtest_metrics` documentation and the removed
-`ZeroActualValue` return edge; `src/ffi.rs` shifted by one line in the
-export documentation (cutoff 4,151 -> 4,152). Every earlier line and
-region in those files reappears at its shifted home with the same
-triage reason; the only new uncovered spans are the same categories as
-before: WASM-only wrapper plumbing and defensive `?`/error edges on
-inputs the validation above them already rules out.
+`ZeroActualValue` return edge; the new zero-actual test covers the
+replacement MAPE-unavailable path, so its uncovered region count falls
+(221 -> 210) even as the total grows by two. `src/ffi.rs` shifted by one
+line in the export documentation (cutoff 4,151 -> 4,152). Every earlier
+line and region in those files reappears at its shifted home with the
+same triage reason; the remaining uncovered spans are the same
+categories as before: WASM-only wrapper plumbing and defensive
+`?`/error edges on inputs the validation above them already rules out.
 
 Shifted uncovered line ranges (each is the same previously triaged
 construct at its new line home; the earlier per-line reason applies

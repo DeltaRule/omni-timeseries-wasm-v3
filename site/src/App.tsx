@@ -308,6 +308,50 @@ export function DiagnosticNote({ diagnostic }: { diagnostic: ForecastDiagnostic 
 }
 
 /**
+ * Render several diagnostics inline with a separating space, so two
+ * adjacent notes never read as one run-on sentence. Exported for the
+ * App tests in App.chart.test.tsx.
+ */
+export function DiagnosticNotes({ notes }: { notes: ForecastDiagnostic[] }) {
+  return (
+    <>
+      {notes.map((note, index) => (
+        <span key={note.code}>
+          {index > 0 ? " " : null}
+          <DiagnosticNote diagnostic={note} />
+        </span>
+      ))}
+    </>
+  );
+}
+
+/**
+ * Title and closing sentence for the prediction card's failure alert.
+ * Some models failing while a winner exists is a partial success, but
+ * when every model fails there is no best model to promise: the card
+ * must say so and call the step a failure ("Needs attention"), never
+ * "Partial" with a phantom winner. Exported for the App tests in
+ * App.chart.test.tsx.
+ */
+export function predictionFailureSummary(
+  failed: number,
+  total: number,
+  hasBest: boolean,
+): { title: string; detail: string } {
+  return hasBest
+    ? {
+        title: `Prediction is partial: ${failed} of ${total} models failed`,
+        detail:
+          "The best model below was picked from the models that ran; this step is marked “Partial”, never “Done”.",
+      }
+    : {
+        title: `Prediction failed: all ${total} models failed`,
+        detail:
+          "No model produced a forecast, so there is no best model; this step is marked “Needs attention”, never “Done”.",
+      };
+}
+
+/**
  * The flat-path diagnostic for one outcome, or null when the path
  * varies. Exported so the rendering can style by severity while the
  * string helper below stays convenient for one-line notes.
@@ -1045,6 +1089,17 @@ export default function App() {
     }
     return runAutoPipeline(wasm, activeClean);
   }, [wasm, activeClean, mode]);
+
+  const predictionFailure =
+    autoResult === null
+      ? null
+      : predictionFailureSummary(
+          autoResult.forecastCandidates.filter(
+            (candidate) => candidate.outcome.status === "error",
+          ).length,
+          autoResult.forecastCandidates.length,
+          autoResult.bestForecast !== null,
+        );
 
   const bundle = useMemo(() => {
     if (!wasm || !activeClean) {
@@ -1973,18 +2028,13 @@ export default function App() {
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-4">
-                    {autoResult.forecastCandidates.some(
+                    {predictionFailure !== null &&
+                    autoResult.forecastCandidates.some(
                       (candidate) => candidate.outcome.status === "error",
                     ) ? (
                       <Alert>
                         <AlertTriangle className="h-4 w-4" aria-hidden />
-                        <AlertTitle>
-                          Prediction is partial:{" "}
-                          {autoResult.forecastCandidates.filter(
-                            (candidate) => candidate.outcome.status === "error",
-                          ).length}{" "}
-                          of {autoResult.forecastCandidates.length} models failed
-                        </AlertTitle>
+                        <AlertTitle>{predictionFailure.title}</AlertTitle>
                         <AlertDescription>
                           <ul className="list-disc space-y-1 pl-4">
                             {autoResult.forecastCandidates
@@ -2011,11 +2061,7 @@ export default function App() {
                                 </li>
                               ))}
                           </ul>
-                          <p className="mt-2">
-                            The best model below was picked from the models
-                            that ran; this step is marked “Partial”, never
-                            “Done”.
-                          </p>
+                          <p className="mt-2">{predictionFailure.detail}</p>
                         </AlertDescription>
                       </Alert>
                     ) : null}
@@ -2131,9 +2177,7 @@ export default function App() {
                         return (
                           <p key={model}>
                             <strong>{outcome.value.label}</strong>:{" "}
-                            {notes.map((note) => (
-                              <DiagnosticNote key={note.code} diagnostic={note} />
-                            ))}
+                            <DiagnosticNotes notes={notes} />
                           </p>
                         );
                       })}

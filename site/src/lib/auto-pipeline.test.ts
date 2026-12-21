@@ -18,6 +18,7 @@ import {
 } from "./auto-pipeline";
 import { parseDroppedCsv } from "./csv";
 import {
+  FORECAST_MODEL_EXPORTS,
   FORECAST_MODEL_KEYS,
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
@@ -325,6 +326,23 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
     expect(result.stages[3]?.detail).toContain(
       "holt-winters-multiplicative [NON_POSITIVE_VALUE]",
     );
+  });
+
+  it("marks prediction as failed, not partial, when every model fails", () => {
+    // Playwright regression: with zero successful models the card still
+    // said "Prediction is partial" and promised a best model.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    for (const exportName of Object.values(FORECAST_MODEL_EXPORTS)) {
+      stub[exportName] = () => {
+        throw new Error("[ZERO_VARIANCE] the series has no variation");
+      };
+    }
+    const result = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    expect(result.bestForecast).toBeNull();
+    expect(result.stages[3]?.status).toBe("error");
+    expect(result.stages[3]?.detail).toContain("ZERO_VARIANCE");
+    expect(result.stages[3]?.detail).not.toMatch(/models ran/);
   });
 
   it("names failed forecast models in the prediction stage detail instead of hiding them", () => {
