@@ -155,6 +155,56 @@ function stubWasm() {
       });
       return Float64Array.from([...scores, ...ranking]);
     },
+    calendar_sine_series: (ts: readonly bigint[], period: string) => {
+      calls.push(`calendar_sine_series:${period}`);
+      const spans: Record<string, number> = {
+        day: 86_400_000,
+        week: 7 * 86_400_000,
+        month: 30 * 86_400_000,
+        year: 365 * 86_400_000,
+      };
+      const span = spans[period];
+      if (span === undefined) throw new Error(`[INVALID_PERIOD] unknown period ${period}`);
+      return Float64Array.from(ts, (timestamp) =>
+        Math.sin((2 * Math.PI * Number(timestamp)) / span),
+      );
+    },
+    multi_series_feature_selection_series: (
+      flat: readonly number[],
+      nSeries: number,
+      targetIndex: number,
+      method: string,
+    ) => {
+      calls.push(`multi_series_feature_selection_series:${nSeries}:${targetIndex}:${method}`);
+      const rows = flat.length / nSeries;
+      const column = (c: number): number[] =>
+        Array.from({ length: rows }, (_, r) => flat[r * nSeries + c] as number);
+      const target = column(targetIndex);
+      const candidates = Array.from({ length: nSeries }, (_, i) => i).filter(
+        (i) => i !== targetIndex,
+      );
+      const scores = candidates.map((i) => {
+        const other = column(i);
+        const meanTarget = target.reduce((a, b) => a + b, 0) / rows;
+        const meanOther = other.reduce((a, b) => a + b, 0) / rows;
+        let cov = 0;
+        let varTarget = 0;
+        let varOther = 0;
+        for (let r = 0; r < rows; r += 1) {
+          const dt = (target[r] as number) - meanTarget;
+          const dO = (other[r] as number) - meanOther;
+          cov += dt * dO;
+          varTarget += dt * dt;
+          varOther += dO * dO;
+        }
+        return cov / Math.sqrt(varTarget * varOther);
+      });
+      const ranking = candidates
+        .map((index, position) => ({ index, score: scores[position] as number }))
+        .sort((a, b) => b.score - a.score || a.index - b.index)
+        .map((entry) => entry.index);
+      return Float64Array.from([...scores, ...ranking]);
+    },
     seasonal_naive_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number) => {
       calls.push("seasonal_naive_forecast_series");
       return forecast(h, 42);
@@ -260,6 +310,28 @@ function csvWithHole(): string {
     "timestamp_ms,value",
     ...rows.map((i) => `${i * 86400000},${i === 10 ? "" : 100 + i + (i % 4) * 2}`),
   ].join("\n");
+}
+
+const MULTI_HOUR_MS = 3_600_000n;
+
+function multiColumnCsv(): string {
+  const lines = ["timestamp_ms,temperature_2m,relative_humidity_2m,wind_speed_10m"];
+  for (let i = 0; i < 40; i += 1) {
+    const cycle = Math.sin((2 * Math.PI * i) / 24);
+    const temperature = 15 + 10 * cycle;
+    lines.push(
+      `${BigInt(i) * MULTI_HOUR_MS},${temperature},${80 - 2 * temperature},${5 + 3 * Math.cos((2 * Math.PI * i) / 24)}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function multiColumnFutureCsv(): string {
+  const lines = ["timestamp_ms,relative_humidity_2m,wind_speed_10m"];
+  for (let i = 0; i < 8; i += 1) {
+    lines.push(`${BigInt(40 + i) * MULTI_HOUR_MS},50,5`);
+  }
+  return lines.join("\n");
 }
 
 describe("auto pipeline stage order (NaN removal -> features -> prediction)", () => {
@@ -386,6 +458,92 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
     expect(result.stages[1]?.detail).toMatch(/skipped — cleaning failed/);
     expect(calls.some((c) => c.startsWith("feature_selection_series"))).toBe(false);
     expect(calls.some((c) => c.includes("_forecast_series"))).toBe(false);
+  });
+});
+
+describe("multivariate stage in auto mode", () => {
+  it("selects relevant external/date features on a multi-column CSV and explains missing future exog", () => {
+    const { wasm } = stubWasm();
+    const result = runAutoPipelineFromParsed(
+      wasm,
+      parseDroppedCsv(multiColumnCsv()),
+      0,
+      { multivariate: { maxFeatureCorrelation: 1.1 } },
+    );
+    // The existing four stages and every forecast model are preserved.
+    expect(result.stages.map((stage) => stage.id)).toEqual([
+      "clean",
+      "analyse",
+      "features",
+      "forecast",
+    ]);
+    expect(result.forecastCandidates).toHaveLength(FORECAST_MODEL_KEYS.length);
+    expect(result.multivariate).not.toBeNull();
+    const multi = result.multivariate;
+    if (multi === null) {
+      return;
+    }
+    expect(multi.selection.selected.length).toBeGreaterThan(0);
+    expect(
+      multi.selection.selected.some((feature) => feature.kind === "calendar"),
+    ).toBe(true);
+    // A run cannot proceed without future external values: the stage is
+    // blocked and says why, instead of silently running univariate.
+    expect(multi.stage.status).toBe("blocked");
+    expect(multi.future.reason).toContain("Future values are required");
+    expect(multi.models).toEqual([]);
+    // Cleaning counts are retained and surfaced.
+    expect(multi.cleaning.rawRows).toBe(40);
+    expect(multi.cleaning.cleanedSamples).toBe(40);
+  });
+
+  it("threads the zone option into the multivariate stage", () => {
+    const { wasm } = stubWasm();
+    const result = runAutoPipelineFromParsed(
+      wasm,
+      parseDroppedCsv(multiColumnCsv()),
+      0,
+      {
+        multivariate: {
+          zone: "America/New_York",
+          maxFeatureCorrelation: 1.1,
+        },
+      },
+    );
+    // The multivariate selection reports the requested zone, so its
+    // calendar features are generated in the same zone as the rest of
+    // the page (App passes detectCalendarZone here).
+    expect(result.multivariate?.selection.zone).toBe("America/New_York");
+  });
+
+  it("runs the exogenous model once future rows are supplied", () => {
+    const { wasm } = stubWasm();
+    const result = runAutoPipelineFromParsed(
+      wasm,
+      parseDroppedCsv(multiColumnCsv()),
+      0,
+      {
+        futureRows: parseDroppedCsv(multiColumnFutureCsv()),
+        multivariate: {
+          models: ["ar-exog"],
+          maxFeatures: 2,
+          minAbsScore: 0.5,
+          maxFeatureCorrelation: 1.1,
+        },
+      },
+    );
+    const multi = result.multivariate;
+    expect(multi).not.toBeNull();
+    if (multi === null) {
+      return;
+    }
+    expect(multi.future.ready).toBe(true);
+    expect(multi.future.external.length).toBeGreaterThan(0);
+    expect(multi.stage.status).toBe("ok");
+    expect(multi.models).toHaveLength(1);
+    expect(multi.models[0]?.outcome.status).toBe("ok");
+    // Observed held-out + the one exogenous method on the same graph.
+    expect(multi.overlay.length).toBe(2);
   });
 });
 

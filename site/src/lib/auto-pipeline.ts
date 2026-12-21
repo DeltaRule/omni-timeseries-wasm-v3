@@ -22,6 +22,11 @@
 import type { ParsedCsv } from "./csv";
 import { errorMessage, formatInt } from "./format";
 import {
+  runMultivariatePipeline,
+  type MultivariatePipelineOptions,
+  type MultivariatePipelineResult,
+} from "./multivariate";
+import {
   FALLBACK_SEASONAL_PERIOD,
   FORECAST_MODEL_KEYS,
   MAX_FEATURE_LAG,
@@ -129,6 +134,26 @@ export interface AutoPipelineResult {
    * therefore label the same failed ADF with the same lag.
    */
   adfLag: number | null;
+  /**
+   * Multivariate path for multi-column CSVs: relevance-selected
+   * external/date features, future-exogenous requirement, and exogenous
+   * model overlay. Null for a single-column series (nothing external to
+   * use) or when cleaning failed.
+   */
+  multivariate: MultivariatePipelineResult | null;
+}
+
+/** Optional inputs for the auto pipeline beyond the cleaned series. */
+export interface RunAutoPipelineOptions {
+  /**
+   * Parsed future rows (timestamp + exogenous columns named as in the
+   * upload) used for the beyond-the-end exogenous segment. Without them
+   * the exogenous models are blocked with an explanation, never run on
+   * invented future values.
+   */
+  futureRows?: ParsedCsv | null;
+  /** Overrides for the multivariate stage (selection method/threshold/zone, horizon, model subset). */
+  multivariate?: Omit<MultivariatePipelineOptions, "futureRows" | "period">;
 }
 
 export interface ForecastCandidate {
@@ -785,6 +810,7 @@ function skippedStages(after: AutoStageId, reason: string): AutoStage[] {
 export function runAutoPipeline(
   wasm: TimeSeriesWasm,
   clean: CleanSeries,
+  options: RunAutoPipelineOptions = {},
 ): AutoPipelineResult {
   const { timestamps, values } = clean;
   const trainCount = forecastTrainCount(values.length);
@@ -898,6 +924,20 @@ export function runAutoPipeline(
           : "no forecast model ran with a usable score",
   };
 
+  // --- Multivariate path (multi-column CSVs only) -------------------
+  // External features are the other CSV columns; date features come from
+  // the calendar sines. The stage is independent of the univariate one:
+  // its failure/block never removes the existing models or exports, and
+  // its cleaning counts are carried through unchanged.
+  const multivariate =
+    clean.extraColumns.length > 0
+      ? runMultivariatePipeline(wasm, clean, {
+          ...options.multivariate,
+          futureRows: options.futureRows ?? null,
+          period,
+        })
+      : null;
+
   return {
     clean,
     period,
@@ -921,6 +961,7 @@ export function runAutoPipeline(
     descriptive,
     adf,
     adfLag,
+    multivariate,
   };
 }
 
@@ -940,6 +981,7 @@ export function runAutoPipelineFromParsed(
   wasm: TimeSeriesWasm,
   parsed: ParsedCsv,
   columnIndex = 0,
+  options: RunAutoPipelineOptions = {},
 ): AutoPipelineResult {
   let clean: CleanSeries;
   try {
@@ -967,7 +1009,8 @@ export function runAutoPipelineFromParsed(
       descriptive: { status: "error", message, code: null },
       adf: { status: "error", message, code: null },
       adfLag: null,
+      multivariate: null,
     };
   }
-  return runAutoPipeline(wasm, clean);
+  return runAutoPipeline(wasm, clean, options);
 }

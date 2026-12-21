@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 
 import { LabelledBarChart, SeriesLineChart } from "@/components/Charts";
+import { MultivariateAutoCard } from "@/components/MultivariateAutoCard";
 import { ShowcaseCard } from "@/components/ShowcaseCard";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -60,6 +61,15 @@ import {
 } from "@/lib/auto-pipeline";
 import { parseDroppedCsv, type ParsedCsv } from "@/lib/csv";
 import {
+  EMPTY_FUTURE_ROWS,
+  applyFutureRows,
+  clearFutureRows,
+  editFutureRows,
+  futureRowsApplied,
+  resetFutureRows,
+  type FutureRowsState,
+} from "@/lib/future-rows";
+import {
   ADF_LABELS,
   DESCRIPTIVE_LABELS,
   FALLBACK_SEASONAL_PERIOD,
@@ -68,6 +78,7 @@ import {
   MAX_FEATURE_LAG,
   attempt,
   cleanSeries,
+  detectCalendarZone,
   extrapolatedFutureTimestamps,
   forecastDiagnostics,
   runAnalysisBundle,
@@ -90,6 +101,7 @@ import {
   type ShowcaseRunCache,
 } from "@/lib/showcase";
 import {
+  errorMessage,
   formatDateMs,
   formatDurationMs,
   formatInt,
@@ -734,6 +746,13 @@ export default function App() {
   // multiple-entries feature selection below; on by default so a
   // single-column CSV can still be tested for date relevance.
   const [includeCalendarSines, setIncludeCalendarSines] = useState(true);
+  // Future-rows CSV (timestamp + exogenous columns named as in the upload)
+  // feeding the multivariate beyond-the-end segment. `draft` is the text
+  // being edited; `applied` is what the pipeline actually uses, so typing
+  // never re-runs every model on each keystroke. The pure transitions live
+  // in lib/future-rows.ts and are unit-tested there.
+  const [futureRows, setFutureRows] =
+    useState<FutureRowsState>(EMPTY_FUTURE_ROWS);
   const [familyFilter, setFamilyFilter] = useState<string>("all");
   // Per-function input overrides for the showcase tab, keyed by export
   // name then parameter key. Changing one re-runs the showcase with the
@@ -871,6 +890,7 @@ export default function App() {
         setParsed(next);
         setDroppedLabel(file.name);
         setDatasetKey("custom");
+        setFutureRows(resetFutureRows());
         fileRequestTracker.finish(requestToken);
       } catch (error) {
         if (isStale()) {
@@ -1021,6 +1041,7 @@ export default function App() {
           setParsed(next);
           setParseError(null);
           setDroppedLabel(null);
+          setFutureRows(resetFutureRows());
           fileRequestTracker.finish(requestToken);
         } catch (error) {
           if (!isStale()) {
@@ -1075,6 +1096,43 @@ export default function App() {
     }
   }, [clean, effectiveColumnIndex]);
 
+  // Future-rows CSV for the multivariate beyond-the-end segment. Parsed
+  // with the same rules as the upload (ISO timestamps through WASM); an
+  // invalid text keeps its error and is simply not handed to the pipeline,
+  // which then reports the required future columns as missing.
+  const futureRowsOutcome = useMemo(() => {
+    if (!wasm || futureRows.applied.trim() === "") {
+      return { parsed: null as ParsedCsv | null, error: null as string | null };
+    }
+    try {
+      return {
+        parsed: parseDroppedCsv(futureRows.applied, {
+          isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+        }),
+        error: null,
+      };
+    } catch (error) {
+      return { parsed: null, error: errorMessage(error) };
+    }
+  }, [wasm, futureRows.applied]);
+
+  // Calendar zone shared by the multivariate auto stage and (later) the
+  // bundle's calendar sections. The auto stage runs before the bundle, so
+  // it cannot read bundle.regularGridZone; detectCalendarZone applies the
+  // same trialled-zone rule (regular grid first, then inferred frequency,
+  // else UTC) so both agree instead of the auto stage silently using UTC.
+  const calendarZone = useMemo(() => {
+    if (
+      !wasm ||
+      !activeClean ||
+      mode !== "auto" ||
+      activeClean.extraColumns.length === 0
+    ) {
+      return "UTC";
+    }
+    return detectCalendarZone(wasm, activeClean.timestamps);
+  }, [wasm, activeClean, mode]);
+
   // Auto mode: `activeClean` already went through NaN removal &
   // cleaning (cleanSeries above), then the auto pipeline analyses,
   // feature-selects (every auto method, consensus) and predicts
@@ -1087,8 +1145,11 @@ export default function App() {
     if (!wasm || !activeClean || mode !== "auto") {
       return null;
     }
-    return runAutoPipeline(wasm, activeClean);
-  }, [wasm, activeClean, mode]);
+    return runAutoPipeline(wasm, activeClean, {
+      futureRows: futureRowsOutcome.parsed,
+      multivariate: { zone: calendarZone },
+    });
+  }, [wasm, activeClean, mode, futureRowsOutcome.parsed, calendarZone]);
 
   const predictionFailure =
     autoResult === null
@@ -1477,7 +1538,7 @@ export default function App() {
             </div>
             <p className="text-xs text-muted-foreground">
               {mode === "auto"
-                ? "Auto mode (default): upload one CSV and everything runs in order — NaN removal & cleaning first, then feature selection (all auto methods, consensus winner), then prediction (all models, best by held-out RMSE when held-out scores exist). The method/model selectors below are disabled; switch to Manual to choose them yourself."
+                ? "Auto mode (default): upload one CSV and everything runs in order — NaN removal & cleaning first, then feature selection (all auto methods, consensus winner), then prediction (all models, best by held-out RMSE when held-out scores exist). On multi-column CSVs it also ranks the other columns and the date sines, uses the relevant ones as exogenous features, and shows a multivariate section: without future rows for the selected external columns the exogenous models are blocked with the reason (never silently dropped). The method/model selectors below are disabled; switch to Manual to choose them yourself."
                 : "Manual mode: the feature-selection method and forecast model selectors below apply, exactly as before. Auto mode runs the same exports in the same order without asking you to pick."}
             </p>
           </div>
@@ -2184,6 +2245,22 @@ export default function App() {
                     </div>
                   </CardContent>
                 </Card>
+                {autoResult.multivariate !== null ? (
+                  <MultivariateAutoCard
+                    result={autoResult.multivariate}
+                    futureRowsText={futureRows.draft}
+                    onFutureRowsTextChange={(text) =>
+                      setFutureRows((state) => editFutureRows(state, text))
+                    }
+                    onApplyFutureRows={() =>
+                      setFutureRows((state) => applyFutureRows(state))
+                    }
+                    onClearFutureRows={() => setFutureRows(clearFutureRows())}
+                    futureRowsApplied={futureRowsApplied(futureRows)}
+                    futureRowsError={futureRowsOutcome.error}
+                    values={activeClean?.values}
+                  />
+                ) : null}
               </div>
             ) : (
               <>

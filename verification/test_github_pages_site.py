@@ -1620,7 +1620,7 @@ def test_auto_mode_runs_nan_removal_then_features_then_prediction():
 
     app = (SITE / "src" / "App.tsx").read_text()
     for marker in [
-        "runAutoPipeline(wasm, activeClean)",
+        "runAutoPipeline(wasm, activeClean",
         "Auto — do everything for me",
         "Automatic pipeline — one CSV, complete analysis",
         "Feature selection — auto consensus",
@@ -1666,6 +1666,40 @@ def test_auto_mode_runs_nan_removal_then_features_then_prediction():
     real_wasm = (SITE / "src" / "lib" / "real-wasm.test.ts").read_text()
     assert "runAutoPipelineFromParsed" in real_wasm
     assert "rankForecastCandidates" in real_wasm
+
+    # Multivariate auto path (external + internal features): relevance
+    # selection, a hard future-exog requirement with an explanation, an
+    # overlay of every method, and the same path exercised on the hourly
+    # weather fixture against the real WASM package.
+    multivariate = (SITE / "src" / "lib" / "multivariate.ts").read_text()
+    for marker in [
+        "export function selectMultivariateFeatures(",
+        "export function planFutureExog(",
+        "export function buildTrainingExog(",
+        "export function buildFutureExog(",
+        "export function runMultivariateModels(",
+        "export function runMultivariatePipeline(",
+        "Future values are required for exogenous column(s)",
+        "never silently dropped",
+        'arima: "ARIMAX (ARIMA with exogenous features)"',
+        "varx:",
+    ]:
+        assert marker in multivariate, marker
+    assert "runMultivariatePipeline(wasm, clean" in auto
+    assert "futureRows: options.futureRows ?? null" in auto
+    assert "MultivariateAutoCard" in app
+    assert "onApplyFutureRows" in app
+    multivariate_test = (SITE / "src" / "lib" / "multivariate.test.ts").read_text()
+    for marker in [
+        "blocks external features without future rows",
+        "is ready with future rows carrying every selected external column",
+        "hourly weather performance / work budget",
+        "744-row hourly weather run bounded",
+        "drops a near-duplicate candidate",
+    ]:
+        assert marker in multivariate_test, marker
+    assert "multivariate stage in auto mode" in auto_test
+    assert "multivariate auto path" in real_wasm
 
 
 def test_results_placeholder_distinguishes_loading_failed_and_ready():

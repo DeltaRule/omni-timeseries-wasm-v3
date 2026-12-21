@@ -516,7 +516,13 @@ export function isConstantForecast(forecasts: readonly number[]): boolean {
 }
 
 export interface ForecastOutcome {
-  model: ForecastModelKey;
+  /**
+   * The method that produced this outcome: a picker model key, or
+   * "varx" for the multivariate VAR-with-exogenous-regressors path,
+   * which uses the VAR exports rather than a single-series forecast
+   * export and is not part of the manual picker.
+   */
+  model: ForecastModelKey | "varx";
   label: string;
   /**
    * Held-out forecasts from the training-slice fit: step `i` predicts
@@ -1809,6 +1815,30 @@ function forecastModelLabel(
 }
 
 /**
+ * Exogenous regressors for a forecast model call, aligned to the
+ * series it is fitted on.
+ *
+ * `exog` is the flat row-major `n x nExog` training matrix (one row per
+ * observed sample, same convention as the WASM ARIMA/AR-exog exports),
+ * and `futureExog` is the flat row-major `futureSteps x nExog` matrix
+ * beyond the last observed sample. `runForecastModel` slices both for
+ * the held-out fit (training rows, then the observed held-out rows as
+ * its future exog) and for the full-series refit (all rows, then the
+ * supplied future rows), so one context serves both fits.
+ *
+ * External features come from the CSV columns; calendar features are
+ * generated from the timestamps (including future ones) with
+ * `calendar_sine_series`. Future external values are required whenever
+ * `nExog > 0` for the beyond-the-end segment: there is no silent
+ * fallback to a univariate model.
+ */
+export interface ForecastExogContext {
+  exog: Float64Array;
+  futureExog: Float64Array;
+  nExog: number;
+}
+
+/**
  * Fit one forecast model on the training slice, score it on the
  * *whole* held-out tail, and extend the prediction past the end of
  * the series.
@@ -1859,6 +1889,16 @@ export function runForecastModel(
   timestamps: BigInt64Array,
   values: Float64Array,
   period: number | null,
+  exogContext?: ForecastExogContext,
+  forecastOptions?: {
+    /**
+     * Beyond-the-end steps drawn by the future refit. Defaults to
+     * `futureForecastHorizon(values.length)`; the multivariate pipeline
+     * passes its configured horizon so the exogenous rows it supplies
+     * and the steps requested stay aligned.
+     */
+    futureSteps?: number;
+  },
 ): ForecastOutcome {
   const trainCount = forecastTrainCount(values.length);
   const testLength = values.length - trainCount;
@@ -1867,14 +1907,54 @@ export function runForecastModel(
       `dataset has ${values.length} samples; the 80/20 time split needs at least 5 (got train ${trainCount}, test ${testLength})`,
     );
   }
+  // Exogenous regressors: the context holds every observed row plus the
+  // beyond-the-end rows, so a fit on `m` rows with horizon `h` uses rows
+  // 0..m as its training exog and rows m..m+h as its future exog. That
+  // is exactly the held-out fit (m = trainCount, h = test + future) and
+  // the full refit (m = n, h = future), without the caller having to
+  // slice twice. nExog = 0 keeps the univariate call shape unchanged.
+  const nExog = exogContext?.nExog ?? 0;
+  const combinedExog =
+    exogContext !== undefined && nExog > 0
+      ? Float64Array.from([...exogContext.exog, ...exogContext.futureExog])
+      : new Float64Array(0);
+  const exogRows = (startRow: number, rowCount: number): Float64Array => {
+    if (nExog === 0) {
+      return new Float64Array(0);
+    }
+    const begin = startRow * nExog;
+    const end = begin + rowCount * nExog;
+    if (end > combinedExog.length) {
+      throw new Error(
+        `exogenous regressors are misaligned: need rows ${startRow}..${startRow + rowCount - 1} ` +
+          `(${rowCount} x ${nExog}) but only ${combinedExog.length / nExog} rows are available`,
+      );
+    }
+    return combinedExog.slice(begin, end);
+  };
   // Exports that require a period argument still get the labelled
   // plumbing fallback; the seasonal decision below never does.
   const seasonalPeriod = period ?? FALLBACK_SEASONAL_PERIOD;
   const horizon = testLength;
-  const futureSteps = futureForecastHorizon(values.length);
+  const configuredFutureSteps = forecastOptions?.futureSteps;
+  if (
+    configuredFutureSteps !== undefined &&
+    (!Number.isFinite(configuredFutureSteps) ||
+      !Number.isInteger(configuredFutureSteps) ||
+      configuredFutureSteps < 1)
+  ) {
+    throw new Error(
+      `future forecast steps must be a positive integer (got ${String(configuredFutureSteps)})`,
+    );
+  }
+  const futureSteps = configuredFutureSteps ?? futureForecastHorizon(values.length);
   const trainTimestamps = timestamps.slice(0, trainCount);
   const trainValues = values.slice(0, trainCount);
   let fittedOrder: number | null = null;
+  // Set when ARIMA runs with exogenous regressors and therefore uses the
+  // non-seasonal ARIMAX form even though a seasonal period was detected
+  // (labelled on the outcome; see the ARIMA case).
+  let arimaNonseasonalWithExog = false;
   const needsArOrder =
     model === "ar" || model === "ar-exog" || model === "ar-direct";
   // ETS and unobserved components return no shared training metrics:
@@ -1908,6 +1988,9 @@ export function runForecastModel(
     arMaxOrder: number,
     recordOrder: boolean,
   ) => (vals: Float64Array): Float64Array => {
+    const fitRows = fitTimestamps.length;
+    const fitExog = exogRows(0, fitRows);
+    const fitFutureExog = exogRows(fitRows, fitHorizon);
     switch (model) {
       case "holt-winters-additive":
         return wasm.holt_winters_forecast_series(fitTimestamps, vals, seasonalPeriod, fitHorizon, "additive");
@@ -1965,22 +2048,31 @@ export function runForecastModel(
         // is the detected period (0 when none): with no seasonal terms it is
         // unused, and passing the plumbing fallback here would blur which
         // period was actually believed.
+        // With exogenous regressors the seasonal airline form is both
+        // redundant (the exog calendar terms already carry the season) and
+        // numerically fragile on long sub-daily series: its state-space
+        // sums overflowed to [NON_FINITE_RESULT] on the 744-row hourly
+        // weather fixture. Use the non-seasonal ARIMAX(1,1,1) form whenever
+        // exog is present, and label that choice on the outcome; the
+        // univariate case keeps the seasonal form exactly as before.
+        const seasonalForFit = arimaSeasonal && nExog === 0;
+        arimaNonseasonalWithExog = arimaSeasonal && nExog > 0;
         return wasm.arima_forecast_series(
           fitTimestamps,
           vals,
-          arimaSeasonal ? 0 : 1,
+          seasonalForFit ? 0 : 1,
           1,
           1,
           0,
-          arimaSeasonal ? 1 : 0,
-          arimaSeasonal ? 1 : 0,
+          seasonalForFit ? 1 : 0,
+          seasonalForFit ? 1 : 0,
           period ?? 0,
           fitHorizon,
           "",
           0,
-          new Float64Array(0),
-          new Float64Array(0),
-          0,
+          fitExog,
+          fitFutureExog,
+          nExog,
           0,
         );
       }
@@ -1991,9 +2083,9 @@ export function runForecastModel(
             vals,
             order,
             fitHorizon,
-            new Float64Array(0),
-            0,
-            new Float64Array(0),
+            fitExog,
+            nExog,
+            fitFutureExog,
             0,
           ),
         );
@@ -2009,9 +2101,9 @@ export function runForecastModel(
             vals,
             order,
             fitHorizon,
-            new Float64Array(0),
-            0,
-            new Float64Array(0),
+            fitExog,
+            nExog,
+            fitFutureExog,
             0,
           ),
         );
@@ -2113,7 +2205,10 @@ export function runForecastModel(
 
   return {
     model,
-    label: forecastModelLabel(model, fittedOrder),
+    label:
+      arimaNonseasonalWithExog && model === "arima"
+        ? `${forecastModelLabel(model, fittedOrder)} (non-seasonal ARIMAX: exogenous features carry the seasonality)`
+        : forecastModelLabel(model, fittedOrder),
     forecasts,
     futureForecasts,
     futureRefitOnAllSamples,
@@ -2367,10 +2462,21 @@ export function runMultiFeatureSelection(
   wasm: TimeSeriesWasm,
   clean: CleanSeries,
   method: string,
-  options?: { includeCalendarSines?: boolean; sineZone?: string },
+  options?: {
+    includeCalendarSines?: boolean;
+    sineZone?: string;
+    /**
+     * Repeat the ranking with every value column as target
+     * (`bestPerTarget`, see the doc comment). Defaults to true; auto
+     * mode passes false to keep a wide CSV's work bounded to the one
+     * ranking it actually uses.
+     */
+    bestPerTarget?: boolean;
+  },
 ): MultiFeatureSelection {
   const includeCalendarSines = options?.includeCalendarSines ?? true;
   const sineZone = options?.sineZone ?? "UTC";
+  const includeBestPerTarget = options?.bestPerTarget ?? true;
   const columns = cleanColumnOptions(clean);
   const targetColumnIndex = clean.selectedColumnIndex;
   const target = columns[targetColumnIndex];
@@ -2473,6 +2579,9 @@ export function runMultiFeatureSelection(
   if (methodName === "mutual_info") {
     bestPerTargetNote =
       "Best entry per column is skipped for mutual_info (it would repeat the full pair-visit work per target); the ranking above covers the selected target.";
+  } else if (!includeBestPerTarget) {
+    bestPerTargetNote =
+      "Best entry per column is skipped in this run (the auto pipeline only needs the selected target's ranking).";
   } else {
     columns.forEach((column, columnIndex) => {
       const base = {
@@ -2637,6 +2746,31 @@ export function hasRegularGridInAnyZone(
     return { value: false, zone: firstFalseZone };
   }
   throw firstError instanceof Error ? firstError : new Error(String(firstError));
+}
+
+/**
+ * The calendar zone the page uses for date-derived features: the zone the
+ * axis is regular in when one is found, else the zone `infer_frequency`
+ * succeeded in, else UTC. Mirrors the bundle's
+ * `regularGridZone ?? frequencyZone ?? "UTC"` so the multivariate auto
+ * stage (which runs before the bundle) and the rest of the page agree on
+ * one calendar. Both probes are attempted because they answer different
+ * questions (grid regularity vs frequency) and either can be the first to
+ * succeed; a probe that fails in every zone contributes nothing.
+ */
+export function detectCalendarZone(
+  wasm: TimeSeriesWasm,
+  timestamps: BigInt64Array,
+): string {
+  const grid = attempt(() => hasRegularGridInAnyZone(wasm, timestamps));
+  const frequency = attempt(() =>
+    tryZones((zone) => wasm.infer_frequency_series(timestamps, zone)),
+  );
+  return (
+    (grid.status === "ok" ? grid.value.zone : null) ??
+    (frequency.status === "ok" ? frequency.value.zone : null) ??
+    "UTC"
+  );
 }
 
 // --- Full analysis bundle ------------------------------------------------

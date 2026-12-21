@@ -131,6 +131,22 @@ datasets are gitignored build output; regenerate them with
   no detected period (the fallback 2 is plumbing only) uses
   ARIMA(1,1,1), so its multi-step path varies with the data. Manual
   mode keeps the method/model selectors for users who want to pick.
+- **Multivariate auto path (external + internal features).** On a
+  multi-column CSV, auto mode additionally ranks the other CSV columns
+  and the calendar/date sines against the chosen target
+  (`multi_series_feature_selection_series`), auto-selects the most
+  relevant ones (|score| threshold, capped count; a manual override list
+  is supported by `src/lib/multivariate.ts`), and trains every
+  exogenous method (AR with exog, ARIMAX, direct multi-step AR and
+  VARX with a BIC-selected order) with both the external features and
+  the models' own internal AR/MA/seasonal terms. Future external values
+  are **required**: without a pasted/uploaded future-rows CSV (timestamp
+  + the selected columns, named exactly as in the upload) the exogenous
+  models are blocked with the reason shown, never silently dropped;
+  date-derived features for the future timestamps are generated
+  automatically. Cleaning counts are retained on the result, every
+  method is overlaid on one graph with held-out metrics and per-model
+  diagnostics, and the existing univariate models are untouched.
 - **Analyse, feature-select, predict, score.** Descriptive stats and
   the ADF test (largest lag valid for the sample size, up to 4, with
   a smaller labelled lag when that design is singular),
