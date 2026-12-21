@@ -4,8 +4,10 @@ import { describe, expect, it } from "vitest";
 import {
   CalendarCandidateTable,
   CalendarSineToggle,
+  ComputeProgressPanel,
   DiagnosticNote,
   DiagnosticNotes,
+  LargeFileGuidance,
   PipelineStepsList,
   SectionCard,
   buildForecastChartSeries,
@@ -17,7 +19,9 @@ import {
   resultsPlaceholderMessage,
   toChartSeries,
 } from "./App";
+import { assessLargeFile } from "./lib/large-file";
 import { formatDateMs, timestampsNeedTimeLabels } from "./lib/format";
+import type { ParsedCsv } from "./lib/csv";
 import type { ForecastOutcome } from "./lib/pipeline";
 
 describe("lag range labels (App ACF/PACF descriptions)", () => {
@@ -463,5 +467,86 @@ describe("buildForecastChartSeries (main chart forecast segments)", () => {
     expect(total.title).not.toContain("Partial");
     expect(total.detail).not.toContain("best model below");
     expect(total.detail).toContain("Needs attention");
+  });
+});
+
+describe("ComputeProgressPanel (worker progress/cancel UI)", () => {
+  it("renders a real progressbar, the current export and a Cancel button while running", () => {
+    const markup = renderToStaticMarkup(
+      <ComputeProgressPanel
+        label="Analysis"
+        state={{
+          status: "running",
+          progress: { fraction: 0.42, phase: "auto-forecast", detail: "Fitted ar" },
+          error: null,
+        }}
+        onCancel={() => {}}
+      />,
+    );
+    expect(markup).toContain('role="progressbar"');
+    expect(markup).toContain('aria-valuenow="42"');
+    expect(markup).toContain("Fitted ar");
+    expect(markup).toContain("Cancel");
+  });
+
+  it("renders nothing when idle or done", () => {
+    for (const status of ["idle", "done"] as const) {
+      expect(
+        renderToStaticMarkup(
+          <ComputeProgressPanel
+            label="Analysis"
+            state={{ status, progress: null, error: null }}
+          />,
+        ),
+      ).toBe("");
+    }
+  });
+
+  it("offers a retry after cancellation and shows the failure text", () => {
+    const cancelled = renderToStaticMarkup(
+      <ComputeProgressPanel
+        label="Analysis"
+        state={{ status: "cancelled", progress: null, error: null }}
+        onRetry={() => {}}
+      />,
+    );
+    expect(cancelled).toContain("Analysis cancelled");
+    expect(cancelled).toContain("Run again");
+
+    const failed = renderToStaticMarkup(
+      <ComputeProgressPanel
+        label="Function showcase"
+        state={{ status: "error", progress: null, error: "[TOO_MUCH_WORK] budget" }}
+      />,
+    );
+    expect(failed).toContain("Function showcase failed");
+    expect(failed).toContain("[TOO_MUCH_WORK] budget");
+  });
+});
+
+describe("LargeFileGuidance", () => {
+  it("renders the plain-language warnings for a large CSV", () => {
+    const assessment = assessLargeFile({
+      rowCount: 50_000,
+      columnNames: ["value"],
+    } as ParsedCsv);
+    const markup = renderToStaticMarkup(
+      <LargeFileGuidance assessment={assessment} />,
+    );
+    expect(markup).toContain("Large file");
+    expect(markup).toContain("Charts plot");
+    expect(markup).toContain("mutual_info");
+    expect(markup).toContain("nothing is uploaded");
+  });
+
+  it("renders nothing for a small CSV", () => {
+    const assessment = assessLargeFile({
+      rowCount: 100,
+      columnNames: ["value"],
+    } as ParsedCsv);
+    expect(
+      renderToStaticMarkup(<LargeFileGuidance assessment={assessment} />),
+    ).toBe("");
+    expect(renderToStaticMarkup(<LargeFileGuidance assessment={null} />)).toBe("");
   });
 });

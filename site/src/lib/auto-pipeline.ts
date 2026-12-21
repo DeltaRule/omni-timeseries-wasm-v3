@@ -20,6 +20,10 @@
 // export. Feature selection and prediction therefore only ever see
 // the cleaned, finite, strictly-increasing series.
 import type { ParsedCsv } from "./csv";
+import {
+  ComputeCancelledError,
+  type CancelCheck,
+} from "./compute-progress";
 import { errorMessage, formatInt } from "./format";
 import {
   runMultivariatePipeline,
@@ -154,6 +158,21 @@ export interface RunAutoPipelineOptions {
   futureRows?: ParsedCsv | null;
   /** Overrides for the multivariate stage (selection method/threshold/zone, horizon, model subset). */
   multivariate?: Omit<MultivariatePipelineOptions, "futureRows" | "period">;
+  /**
+   * Optional progress hook for the worker runtime: called at stage and
+   * per-method/per-model boundaries with a fraction in [0, 1].
+   */
+  onProgress?: (progress: AutoPipelineProgress) => void;
+  /** Optional cooperative cancellation check, called at the same boundaries. */
+  shouldCancel?: CancelCheck;
+}
+
+/** One progress checkpoint inside the auto pipeline. */
+export interface AutoPipelineProgress {
+  stage: AutoStageId;
+  /** Completion of the auto pipeline in [0, 1]. */
+  fraction: number;
+  detail: string;
 }
 
 export interface ForecastCandidate {
@@ -556,11 +575,10 @@ export function resolveHeadlineAdf(
 export interface PipelineStep {
   label: string;
   /**
-   * `"not-started"` replaces the old `"waiting"`: every later step
-   * runs *synchronously* in the same render once its inputs exist,
-   * so there is no background progress to wait for — a step is
-   * either already done/error/skipped, or it has not started
-   * because an input (dataset, WASM, cleaned series) is missing.
+   * `"not-started"` means no result exists yet for this step (an input is
+   * missing, or the worker job has not reached it). The in-progress state
+   * is rendered separately by the progress panel, which names the export
+   * currently running and offers cancellation.
    * `"skipped"` is a cleaning failure's downstream steps: they
    * never ran and never will for this dataset, so reporting them
    * as pending forever was wrong. `"warning"` is a partially
@@ -597,10 +615,9 @@ export interface PipelineStepsInput {
  * the old derivation returned `"waiting"` whenever there was no
  * cleaned series, so after a cleaning failure (where `activeClean`
  * is null by construction) later steps claimed to be pending
- * forever. And because the pipeline is synchronous, a step whose
- * inputs exist but whose stage/bundle is absent has simply not
- * started; the details say so instead of promising background
- * progress ("Waiting for …") that cannot happen.
+ * forever. And because a step with inputs but no result is simply not
+ * started yet, the details say so without promising a background state
+ * that the stepper cannot represent.
  */
 export function buildPipelineSteps(input: PipelineStepsInput): PipelineStep[] {
   const { parsed, datasetLabel, cleanError, activeClean, mode, autoResult, bundle } =
@@ -649,7 +666,7 @@ export function buildPipelineSteps(input: PipelineStepsInput): PipelineStep[] {
         label,
         status: "not-started",
         detail:
-          "Not started — automatic analysis has not run for this cleaned series (it runs synchronously, so there is no background progress to wait for).",
+          "Not started — automatic analysis has not run for this cleaned series yet.",
       };
     }
     return manualOk === null
@@ -657,7 +674,7 @@ export function buildPipelineSteps(input: PipelineStepsInput): PipelineStep[] {
           label,
           status: "not-started",
           detail:
-            "Not started — analysis has not run for this cleaned series (it runs synchronously, so there is no background progress to wait for).",
+            "Not started — analysis has not run for this cleaned series yet.",
         }
       : {
           label,
@@ -690,7 +707,7 @@ export function buildPipelineSteps(input: PipelineStepsInput): PipelineStep[] {
       status: parsed ? "done" : "not-started",
       detail: parsed
         ? `${datasetLabel} · ${formatInt(parsed.rowCount)} rows · value column(s): ${parsed.columnNames.join(", ")}`
-        : "Not started — drop or choose a CSV above (timestamp column + value column(s)); every later step then runs synchronously in one pass.",
+        : "Not started — drop or choose a CSV above (timestamp column + value column(s)); every later step then runs in the compute worker.",
     },
     {
       label: "2 · NaN removal & cleaning",
@@ -699,7 +716,7 @@ export function buildPipelineSteps(input: PipelineStepsInput): PipelineStep[] {
         cleanError ??
         (activeClean
           ? cleanStageDetail(activeClean)
-          : "Not started — runs first, synchronously, before any analysis once a CSV is parsed and WASM is ready: sort, de-duplicate, fill missing samples explicitly."),
+          : "Not started — runs first, in the compute worker, once a CSV is parsed and WASM is ready: sort, de-duplicate, fill missing samples explicitly."),
     },
     stageStep("3 · Analyse", "analyse", analyse.ok, analyse.detail),
     stageStep(
@@ -813,15 +830,29 @@ export function runAutoPipeline(
   options: RunAutoPipelineOptions = {},
 ): AutoPipelineResult {
   const { timestamps, values } = clean;
+  const report = (stage: AutoStageId, fraction: number, detail: string): void => {
+    options.onProgress?.({ stage, fraction, detail });
+    if (options.shouldCancel?.()) {
+      throw new ComputeCancelledError();
+    }
+  };
+  report("analyse", 0, "Estimating the seasonal period");
   const trainCount = forecastTrainCount(values.length);
   const period = estimatePeriod(wasm, timestamps, values, trainCount);
+  report(
+    "analyse",
+    0.08,
+    period !== null ? `Seasonal period ≈ ${period}` : "No seasonal period detected",
+  );
 
   // --- Analyse -------------------------------------------------------
   // Faithful to *both* sub-steps: descriptive stats ok alone does not
   // make the stage "ok" when ADF failed (or vice versa); the detail
   // names every failing sub-step with its caught message.
   const descriptive = attempt(() => [...wasm.descriptive_stats_series(timestamps, values, 0, false)]);
+  report("analyse", 0.12, "Descriptive statistics computed");
   const adfAttempt = attempt(() => runAdfTest(wasm, timestamps, values));
+  report("analyse", 0.16, "ADF test finished");
   const adf: Section<number[]> =
     adfAttempt.status === "ok"
       ? { status: "ok", value: adfAttempt.value.values }
@@ -862,9 +893,20 @@ export function runAutoPipeline(
 
   // --- Feature selection (before prediction, per the ticket order) ---
   const featureMethodsAttempted = autoFeatureMethodsForLength(values.length);
-  const featureRankings = featureMethodsAttempted.map((method) =>
-    attempt(() => runFeatureRanking(wasm, timestamps, values, method)),
+  report(
+    "features",
+    0.18,
+    `Ranking lag features with ${featureMethodsAttempted.length} method(s)`,
   );
+  const featureRankings = featureMethodsAttempted.map((method, index) => {
+    const section = attempt(() => runFeatureRanking(wasm, timestamps, values, method));
+    report(
+      "features",
+      0.18 + (0.24 * (index + 1)) / featureMethodsAttempted.length,
+      `Ranked features with ${method}`,
+    );
+    return section;
+  });
   const okRankings = featureRankings.flatMap((s) => (s.status === "ok" ? [s.value] : []));
   const consensus = consensusRanking(okRankings);
   const bestLag = consensus[0] ?? null;
@@ -893,10 +935,24 @@ export function runAutoPipeline(
   };
 
   // --- Prediction: every model, best by held-out RMSE ----------------
-  const forecastCandidates: ForecastCandidate[] = FORECAST_MODEL_KEYS.map((model) => ({
-    model,
-    outcome: attempt(() => runForecastModel(wasm, model, timestamps, values, period)),
-  }));
+  report(
+    "forecast",
+    0.44,
+    `Fitting ${FORECAST_MODEL_KEYS.length} forecast model(s)`,
+  );
+  const forecastCandidates: ForecastCandidate[] = FORECAST_MODEL_KEYS.map(
+    (model, index) => {
+      const outcome = attempt(() =>
+        runForecastModel(wasm, model, timestamps, values, period),
+      );
+      report(
+        "forecast",
+        0.44 + (0.46 * (index + 1)) / FORECAST_MODEL_KEYS.length,
+        `Fitted ${model}`,
+      );
+      return { model, outcome };
+    },
+  );
   const bestForecast = pickBestForecast(forecastCandidates);
   const ranCount = forecastCandidates.filter((c) => c.outcome.status === "ok").length;
   const failedCount = forecastCandidates.length - ranCount;
@@ -929,6 +985,7 @@ export function runAutoPipeline(
   // the calendar sines. The stage is independent of the univariate one:
   // its failure/block never removes the existing models or exports, and
   // its cleaning counts are carried through unchanged.
+  report("forecast", 0.91, "Running the multivariate stage");
   const multivariate =
     clean.extraColumns.length > 0
       ? runMultivariatePipeline(wasm, clean, {
@@ -937,6 +994,7 @@ export function runAutoPipeline(
           period,
         })
       : null;
+  report("forecast", 1, "Auto pipeline complete");
 
   return {
     clean,

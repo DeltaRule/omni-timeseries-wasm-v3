@@ -1196,7 +1196,7 @@ describe("buildPipelineSteps faithfulness", () => {
     expect(enriched[2]?.detail).toContain("no finite observed sample");
   });
 
-  it("a cleaned series with no stage/bundle yet is not-started, synchronously worded", () => {
+  it("a cleaned series with no stage/bundle yet is not-started, without promising background work", () => {
     for (const mode of ["auto", "manual"] as const) {
       const steps = buildPipelineSteps({
         parsed: parsedStub,
@@ -1212,6 +1212,7 @@ describe("buildPipelineSteps faithfulness", () => {
         expect(step.status, `${mode} ${step.label}`).toBe("not-started");
         expect(step.detail, `${mode} ${step.label}`).toContain("Not started");
         expect(step.detail, `${mode} ${step.label}`).not.toMatch(/waiting/i);
+        expect(step.detail, `${mode} ${step.label}`).not.toMatch(/synchronous/i);
       }
     }
   });
