@@ -154,6 +154,12 @@ export interface RunAutoPipelineOptions {
   futureRows?: ParsedCsv | null;
   /** Overrides for the multivariate stage (selection method/threshold/zone, horizon, model subset). */
   multivariate?: Omit<MultivariatePipelineOptions, "futureRows" | "period">;
+  /**
+   * Beyond-the-end forecast horizon shared by the univariate models and
+   * the multivariate stage. Omitted keeps each model's
+   * `futureForecastHorizon(n)` default.
+   */
+  horizon?: number;
 }
 
 export interface ForecastCandidate {
@@ -893,9 +899,15 @@ export function runAutoPipeline(
   };
 
   // --- Prediction: every model, best by held-out RMSE ----------------
+  // One call site so the horizon option (and the empty exog context the
+  // univariate auto stage uses) is applied uniformly to every model.
+  const runCandidateForecast = (model: ForecastModelKey): ForecastOutcome =>
+    runForecastModel(wasm, model, timestamps, values, period, undefined, {
+      futureSteps: options.horizon,
+    });
   const forecastCandidates: ForecastCandidate[] = FORECAST_MODEL_KEYS.map((model) => ({
     model,
-    outcome: attempt(() => runForecastModel(wasm, model, timestamps, values, period)),
+    outcome: attempt(() => runCandidateForecast(model)),
   }));
   const bestForecast = pickBestForecast(forecastCandidates);
   const ranCount = forecastCandidates.filter((c) => c.outcome.status === "ok").length;
@@ -933,6 +945,7 @@ export function runAutoPipeline(
     clean.extraColumns.length > 0
       ? runMultivariatePipeline(wasm, clean, {
           ...options.multivariate,
+          horizon: options.multivariate?.horizon ?? options.horizon,
           futureRows: options.futureRows ?? null,
           period,
         })

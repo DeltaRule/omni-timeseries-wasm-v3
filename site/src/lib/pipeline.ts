@@ -17,6 +17,14 @@ export type Section<T> =
   | { status: "ok"; value: T }
   | { status: "error"; message: string; code: string | null };
 
+/**
+ * Stable code/message prefix for an exogenous forecast blocked because
+ * future values of the selected features are unavailable. Lives here (the
+ * `Section` boundary) so both the bundle and the forecast lab report the
+ * same machine-readable code instead of a bare reason with `code: null`.
+ */
+export const FUTURE_EXOG_REQUIRED = "FUTURE_EXOG_REQUIRED";
+
 export function attempt<T>(run: () => T): Section<T> {
   try {
     return { status: "ok", value: run() };
@@ -402,6 +410,22 @@ export const FORECAST_MODEL_KEYS = [
 ] as const;
 export type ForecastModelKey = (typeof FORECAST_MODEL_KEYS)[number];
 
+/**
+ * Manual-picker models whose WASM export accepts exogenous regressors.
+ * The page may only pass an exog context to these (the others ignore it),
+ * and only these are blocked when exogenous features are selected but
+ * their future values are unavailable.
+ */
+export const EXOGENOUS_FORECAST_MODELS: readonly ForecastModelKey[] = [
+  "arima",
+  "ar-exog",
+  "ar-direct",
+];
+
+export function isExogenousForecastModel(model: ForecastModelKey): boolean {
+  return EXOGENOUS_FORECAST_MODELS.includes(model);
+}
+
 export const FORECAST_MODEL_LABELS: Record<ForecastModelKey, string> = {
   "holt-winters-additive": "Holt-Winters additive (seasonal)",
   "holt-winters-multiplicative": "Holt-Winters multiplicative (seasonal)",
@@ -587,6 +611,18 @@ export interface ForecastOutcome {
   /** Held-out horizon: number of tail samples scored (`n - trainCount`). */
   horizon: number;
   trainCount: number;
+  /**
+   * Prediction-interval bounds for the held-out segment, aligned
+   * step-for-step with `forecasts`. Present only when intervals were
+   * requested (`runForecastModel`'s `intervals` option) and the export
+   * returned them (ARIMA/AR-exog/AR-direct with `alpha > 0`, ETS and
+   * unobserved components always); null otherwise.
+   */
+  lower?: number[] | null;
+  upper?: number[] | null;
+  /** Prediction-interval bounds for `futureForecasts` (same rules). */
+  futureLower?: number[] | null;
+  futureUpper?: number[] | null;
   /** AR order actually fitted (after any singular-design fallback), else null. */
   order: number | null;
   /**
@@ -1898,6 +1934,13 @@ export function runForecastModel(
      * and the steps requested stay aligned.
      */
     futureSteps?: number;
+    /**
+     * Request prediction intervals (`alpha = 0.05` on the exports that
+     * take an alpha, and the interval block of the exports that always
+     * return one). Defaults to false to keep every existing call's flat
+     * layout unchanged.
+     */
+    intervals?: boolean;
   },
 ): ForecastOutcome {
   const trainCount = forecastTrainCount(values.length);
@@ -1982,6 +2025,9 @@ export function runForecastModel(
   // the training slice and shared by the held-out fit and future refit.
   const holtSeasonal =
     period !== null && period >= 2 && trainCount >= 2 * period;
+  // 0 keeps the historical flat layout for the exports that take an
+  // interval significance; the overlay path opts in to 95% bounds.
+  const intervalAlpha = forecastOptions?.intervals ? 0.05 : 0;
   const makeFit = (
     fitTimestamps: BigInt64Array,
     fitHorizon: number,
@@ -2073,7 +2119,7 @@ export function runForecastModel(
           fitExog,
           fitFutureExog,
           nExog,
-          0,
+          intervalAlpha,
         );
       }
       case "ar-exog": {
@@ -2086,7 +2132,7 @@ export function runForecastModel(
             fitExog,
             nExog,
             fitFutureExog,
-            0,
+            intervalAlpha,
           ),
         );
         if (recordOrder) {
@@ -2104,7 +2150,7 @@ export function runForecastModel(
             fitExog,
             nExog,
             fitFutureExog,
-            0,
+            intervalAlpha,
           ),
         );
         if (recordOrder) {
@@ -2133,6 +2179,8 @@ export function runForecastModel(
     steps: number,
   ): {
     forecasts: number[];
+    lower: number[] | null;
+    upper: number[] | null;
     mae: number | null;
     rmse: number | null;
     mape: number | null;
@@ -2145,8 +2193,13 @@ export function runForecastModel(
           `forecast export returned ${all.length} values for horizon ${steps}`,
         );
       }
+      // ETS/UC always append lower/upper after the forecasts
+      // ([forecasts, lower, upper, criteria...]); keep them only when
+      // the caller asked for intervals.
       return {
         forecasts: all.slice(0, steps),
+        lower: forecastOptions?.intervals ? all.slice(steps, 2 * steps) : null,
+        upper: forecastOptions?.intervals ? all.slice(2 * steps, 3 * steps) : null,
         mae: null,
         rmse: null,
         mape: null,
@@ -2165,6 +2218,8 @@ export function runForecastModel(
     );
     return {
       forecasts: flat.forecasts,
+      lower: flat.lower,
+      upper: flat.upper,
       mae: flat.mae,
       rmse: flat.rmse,
       mape: flat.mape,
@@ -2198,6 +2253,20 @@ export function runForecastModel(
   const futureForecasts =
     fullRefit.status === "ok" ? fullRefit.value.forecasts : trainOriginFuture;
   const futureRefitOnAllSamples = fullRefit.status === "ok";
+  // Intervals follow the same held-out/future split as the point paths:
+  // the training-origin call produced both blocks, the full refit only
+  // the future one (falling back to the training-origin tail when it
+  // failed, exactly like futureForecasts).
+  const lower = flat.lower === null ? null : flat.lower.slice(0, horizon);
+  const upper = flat.upper === null ? null : flat.upper.slice(0, horizon);
+  const refitLower =
+    fullRefit.status === "ok" ? (fullRefit.value.lower ?? null) : null;
+  const refitUpper =
+    fullRefit.status === "ok" ? (fullRefit.value.upper ?? null) : null;
+  const futureLower =
+    refitLower ?? (flat.lower === null ? null : flat.lower.slice(horizon));
+  const futureUpper =
+    refitUpper ?? (flat.upper === null ? null : flat.upper.slice(horizon));
   const trainMetrics =
     flat.mae === null || flat.rmse === null
       ? null
@@ -2212,6 +2281,10 @@ export function runForecastModel(
     forecasts,
     futureForecasts,
     futureRefitOnAllSamples,
+    lower,
+    upper,
+    futureLower,
+    futureUpper,
     sesFitted:
       model === "ses" ? sesOneStepFitted([...trainValues]) : null,
     trainMetrics,
@@ -2931,7 +3004,25 @@ export interface AnalysisBundleReuse {
 export function runAnalysisBundle(
   wasm: TimeSeriesWasm,
   clean: CleanSeries,
-  options: { method: string; model: ForecastModelKey },
+  options: {
+    method: string;
+    model: ForecastModelKey;
+    /**
+     * Beyond-the-end steps for the manual forecast. Defaults to
+     * `futureForecastHorizon(n)` exactly as before.
+     */
+    horizon?: number;
+    /** Exogenous regressors for models that accept them (see ForecastExogContext). */
+    exogContext?: ForecastExogContext;
+    /** Request prediction intervals on the manual forecast. */
+    intervals?: boolean;
+    /**
+     * Set when exogenous features are selected but their future values
+     * are unavailable: an exogenous model then reports this reason
+     * instead of silently running as a univariate fit.
+     */
+    exogBlockedReason?: string | null;
+  },
   reuse?: AnalysisBundleReuse,
 ): AnalysisBundle {
   const { timestamps, values } = clean;
@@ -3112,8 +3203,24 @@ export function runAnalysisBundle(
       attempt(() => runFeatureRanking(wasm, timestamps, values, options.method)),
     forecast:
       reuse?.forecast ??
-      attempt(() =>
-        runForecastModel(wasm, options.model, timestamps, values, period),
-      ),
+      attempt(() => {
+        if (
+          options.exogBlockedReason != null &&
+          isExogenousForecastModel(options.model)
+        ) {
+          throw new Error(
+            `[${FUTURE_EXOG_REQUIRED}] ${options.exogBlockedReason}`,
+          );
+        }
+        return runForecastModel(
+          wasm,
+          options.model,
+          timestamps,
+          values,
+          period,
+          options.exogContext,
+          { futureSteps: options.horizon, intervals: options.intervals },
+        );
+      }),
   };
 }

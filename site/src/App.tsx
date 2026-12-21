@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 
 import { LabelledBarChart, SeriesLineChart } from "@/components/Charts";
+import { ForecastLabCard } from "@/components/ForecastLabCard";
+import { HorizonControl } from "@/components/HorizonControl";
 import { MultivariateAutoCard } from "@/components/MultivariateAutoCard";
 import { ShowcaseCard } from "@/components/ShowcaseCard";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -61,6 +63,13 @@ import {
 } from "@/lib/auto-pipeline";
 import { parseDroppedCsv, type ParsedCsv } from "@/lib/csv";
 import {
+  parseHorizonInput,
+  prepareExogContext,
+  runForecastLab,
+  toggleFeatureSelection,
+  toggleOverlayModel,
+} from "@/lib/forecast-lab";
+import {
   EMPTY_FUTURE_ROWS,
   applyFutureRows,
   clearFutureRows,
@@ -76,11 +85,13 @@ import {
   FORECAST_MODEL_KEYS,
   FORECAST_MODEL_LABELS,
   MAX_FEATURE_LAG,
+  MAX_FUTURE_FORECAST_STEPS,
   attempt,
   cleanSeries,
   detectCalendarZone,
   extrapolatedFutureTimestamps,
   forecastDiagnostics,
+  futureForecastHorizon,
   runAnalysisBundle,
   runMultiFeatureSelection,
   selectCleanColumn,
@@ -739,6 +750,20 @@ export default function App() {
   // exposes the method/model selectors as before.
   const [mode, setMode] = useState<"auto" | "manual">("auto");
   const [method, setMethod] = useState<string>("pearson");
+  // Beyond-the-end horizon shared by auto and manual prediction. Empty
+  // means automatic (futureForecastHorizon(n)); a typed value is parsed
+  // and validated before it reaches any model.
+  const [horizonText, setHorizonText] = useState("");
+  // Manual forecast lab: explicit exog override (null = relevance
+  // selection, [] = none) and the extra models drawn on the overlay
+  // graph. It starts empty so the existing manual picker behaves exactly
+  // as before until the user opts features in.
+  const [manualExogNames, setManualExogNames] = useState<string[] | null>([]);
+  const [labModels, setLabModels] = useState<ForecastModelKey[]>([
+    "ar",
+    "ar-exog",
+    "arima",
+  ]);
   // Value column to analyse for multi-column CSVs (null = first column).
   const [selectedColumnIndex, setSelectedColumnIndex] = useState<number | null>(null);
   const [model, setModel] = useState<ForecastModelKey>("holt-winters-additive");
@@ -891,6 +916,7 @@ export default function App() {
         setDroppedLabel(file.name);
         setDatasetKey("custom");
         setFutureRows(resetFutureRows());
+        setManualExogNames([]);
         fileRequestTracker.finish(requestToken);
       } catch (error) {
         if (isStale()) {
@@ -1042,6 +1068,7 @@ export default function App() {
           setParseError(null);
           setDroppedLabel(null);
           setFutureRows(resetFutureRows());
+          setManualExogNames([]);
           fileRequestTracker.finish(requestToken);
         } catch (error) {
           if (!isStale()) {
@@ -1116,22 +1143,58 @@ export default function App() {
     }
   }, [wasm, futureRows.applied]);
 
-  // Calendar zone shared by the multivariate auto stage and (later) the
-  // bundle's calendar sections. The auto stage runs before the bundle, so
-  // it cannot read bundle.regularGridZone; detectCalendarZone applies the
-  // same trialled-zone rule (regular grid first, then inferred frequency,
-  // else UTC) so both agree instead of the auto stage silently using UTC.
+  // Horizon control shared by auto and manual prediction: empty keeps
+  // the per-model automatic default, a typed value is validated first
+  // so an invalid number is explained instead of silently ignored.
+  const horizonInput = useMemo(
+    () => parseHorizonInput(horizonText, MAX_FUTURE_FORECAST_STEPS),
+    [horizonText],
+  );
+  const forecastHorizon = horizonInput.horizon ?? undefined;
+
+  // One calendar zone for every date-derived feature on the page: the
+  // manual exogenous ranking/matrices, the auto multivariate stage and the
+  // forecast lab all run before (or independently of) the bundle, so they
+  // cannot read bundle.regularGridZone. detectCalendarZone applies the same
+  // trialled-zone rule (regular grid first, then inferred frequency, else
+  // UTC), so every stage sees one calendar instead of some silently using
+  // UTC on a DST axis.
   const calendarZone = useMemo(() => {
-    if (
-      !wasm ||
-      !activeClean ||
-      mode !== "auto" ||
-      activeClean.extraColumns.length === 0
-    ) {
+    if (!wasm || !activeClean) {
       return "UTC";
     }
     return detectCalendarZone(wasm, activeClean.timestamps);
-  }, [wasm, activeClean, mode]);
+  }, [wasm, activeClean]);
+
+  // Manual exogenous preparation: rank the other CSV columns and the
+  // date sines against the target, honour the user's override list, and
+  // build the training/future matrices only when every required future
+  // value exists. The bundle and the forecast lab both consume it, so an
+  // exog model either really uses the selected features or reports why
+  // it cannot run.
+  const manualExog = useMemo(() => {
+    if (!wasm || !activeClean || mode !== "manual") {
+      return null;
+    }
+    return prepareExogContext(wasm, activeClean, {
+      method,
+      zone: calendarZone,
+      includeCalendarSines,
+      selectedFeatureNames: manualExogNames ?? undefined,
+      futureRows: futureRowsOutcome.parsed,
+      horizon: forecastHorizon,
+    });
+  }, [
+    wasm,
+    activeClean,
+    mode,
+    method,
+    calendarZone,
+    includeCalendarSines,
+    manualExogNames,
+    futureRowsOutcome.parsed,
+    forecastHorizon,
+  ]);
 
   // Auto mode: `activeClean` already went through NaN removal &
   // cleaning (cleanSeries above), then the auto pipeline analyses,
@@ -1147,9 +1210,10 @@ export default function App() {
     }
     return runAutoPipeline(wasm, activeClean, {
       futureRows: futureRowsOutcome.parsed,
+      horizon: forecastHorizon,
       multivariate: { zone: calendarZone },
     });
-  }, [wasm, activeClean, mode, futureRowsOutcome.parsed, calendarZone]);
+  }, [wasm, activeClean, mode, futureRowsOutcome.parsed, calendarZone, forecastHorizon]);
 
   const predictionFailure =
     autoResult === null
@@ -1169,7 +1233,14 @@ export default function App() {
     return runAnalysisBundle(
       wasm,
       activeClean,
-      { method, model },
+      {
+        method,
+        model,
+        horizon: forecastHorizon,
+        exogContext: manualExog?.context ?? undefined,
+        exogBlockedReason: manualExog?.blockedReason ?? null,
+        intervals: mode === "manual",
+      },
       mode === "auto" && autoResult !== null
         ? analysisBundleReuseFromAuto(
             autoResult,
@@ -1179,14 +1250,60 @@ export default function App() {
           )
         : undefined,
     );
-  }, [wasm, activeClean, method, model, mode, autoResult]);
+  }, [
+    wasm,
+    activeClean,
+    method,
+    model,
+    mode,
+    autoResult,
+    forecastHorizon,
+    manualExog,
+  ]);
+
+  // Manual forecast lab: every toggled model fitted on the same split,
+  // with the same exogenous context and horizon, drawn on one graph.
+  // The headline bundle forecast is reused for the primary model so it is
+  // never fitted twice in one render.
+  const forecastLab = useMemo(() => {
+    if (!wasm || !activeClean || mode !== "manual") {
+      return null;
+    }
+    const models = [...new Set<ForecastModelKey>([model, ...labModels])];
+    return runForecastLab(wasm, activeClean, {
+      models,
+      selectedFeatureNames: manualExogNames ?? undefined,
+      horizon: forecastHorizon,
+      futureRows: futureRowsOutcome.parsed,
+      period: bundle?.period ?? null,
+      zone: calendarZone,
+      method,
+      includeCalendarSines,
+      intervals: true,
+      reuse:
+        bundle?.forecast !== undefined ? { [model]: bundle.forecast } : undefined,
+    });
+  }, [
+    wasm,
+    activeClean,
+    mode,
+    model,
+    labModels,
+    manualExogNames,
+    forecastHorizon,
+    futureRowsOutcome.parsed,
+    bundle,
+    method,
+    includeCalendarSines,
+    calendarZone,
+  ]);
 
   // Multiple-entries feature selection: every other column (plus
   // the calendar sines, when toggled on) ranked against the
   // selected main column. Auto mode uses Pearson (its method
   // selector is reserved for the lag consensus); manual mode uses
-  // the selected method. The sine zone is the zone the axis
-  // proved regular in when the bundle found one, else UTC.
+  // the selected method. The sine zone is the page's single detected
+  // calendar zone, so this card and the lab agree on each date feature.
   const multiMethod = mode === "auto" ? "pearson" : method;
   const multiSelection = useMemo(() => {
     if (!wasm || !activeClean) {
@@ -1195,10 +1312,10 @@ export default function App() {
     return attempt(() =>
       runMultiFeatureSelection(wasm, activeClean, multiMethod, {
         includeCalendarSines,
-        sineZone: bundle?.regularGridZone ?? bundle?.frequencyZone ?? "UTC",
+        sineZone: calendarZone,
       }),
     );
-  }, [wasm, activeClean, multiMethod, includeCalendarSines, bundle]);
+  }, [wasm, activeClean, multiMethod, includeCalendarSines, calendarZone]);
 
   // The base context is expensive to build (period estimation runs WASM
   // FFTs and the median gap sorts every timestamp), so memoise it on the
@@ -1646,6 +1763,19 @@ export default function App() {
               </Select>
             </div>
           </div>
+
+          <HorizonControl
+            value={horizonText}
+            onChange={setHorizonText}
+            parsed={horizonInput}
+            max={MAX_FUTURE_FORECAST_STEPS}
+            automaticSteps={
+              activeClean
+                ? futureForecastHorizon(activeClean.values.length)
+                : null
+            }
+            mode={mode}
+          />
 
           {parseError ? (
             <Alert variant="destructive">
@@ -2264,6 +2394,46 @@ export default function App() {
               </div>
             ) : (
               <>
+            {forecastLab ? (
+              <div className="grid gap-6 lg:grid-cols-2">
+                <ForecastLabCard
+                  result={forecastLab}
+                  selectedFeatureNames={manualExogNames}
+                  onToggleFeature={(name) =>
+                    setManualExogNames((current) =>
+                      toggleFeatureSelection(
+                        current,
+                        name,
+                        forecastLab.selection.selected.map(
+                          (feature) => feature.name,
+                        ),
+                      ),
+                    )
+                  }
+                  onUseRelevantFeatures={() => setManualExogNames(null)}
+                  onClearFeatures={() => setManualExogNames([])}
+                  selectedModels={[...new Set<ForecastModelKey>([model, ...labModels])]}
+                  primaryModel={model}
+                  onToggleModel={(key) =>
+                    setLabModels((previous) => toggleOverlayModel(previous, key))
+                  }
+                  includeCalendarSines={includeCalendarSines}
+                  onToggleCalendarSines={() =>
+                    setIncludeCalendarSines((on) => !on)
+                  }
+                  futureRowsText={futureRows.draft}
+                  onFutureRowsTextChange={(text) =>
+                    setFutureRows((state) => editFutureRows(state, text))
+                  }
+                  onApplyFutureRows={() =>
+                    setFutureRows((state) => applyFutureRows(state))
+                  }
+                  onClearFutureRows={() => setFutureRows(clearFutureRows())}
+                  futureRowsApplied={futureRowsApplied(futureRows)}
+                  futureRowsError={futureRowsOutcome.error}
+                />
+              </div>
+            ) : null}
             <div className="grid gap-6 lg:grid-cols-2">
               <SectionCard
                 title={`Feature selection — ${method}`}

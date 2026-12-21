@@ -519,6 +519,48 @@ export function planFutureExog(
   };
 }
 
+/**
+ * `planFutureExog` with the failure captured as a blocked plan: calendar
+ * generation can throw (e.g. an unsupported zone for the export), and a
+ * UI path must show the reason instead of crashing the page. The fallback
+ * keeps the requested horizon and extrapolated timestamps so the card can
+ * still explain what was needed.
+ */
+export function planFutureExogSafely(
+  wasm: TimeSeriesWasm,
+  clean: CleanSeries,
+  selected: readonly ExogFeature[],
+  futureRows: ParsedCsv | null | undefined,
+  options: FutureExogOptions = {},
+): FutureExogPlan {
+  const horizon = options.horizon ?? futureForecastHorizon(clean.timestamps.length);
+  try {
+    return planFutureExog(wasm, clean, selected, futureRows, {
+      ...options,
+      horizon,
+    });
+  } catch (error) {
+    const message = errorMessage(error);
+    return {
+      horizon,
+      futureTimestamps: extrapolatedFutureTimestamps(
+        [...clean.timestamps],
+        horizon,
+      ),
+      timestampsProvided: false,
+      external: [],
+      calendar: [],
+      missingColumns: selected
+        .filter((feature) => feature.kind === "column")
+        .map((feature) => feature.name),
+      rowProblems: [message],
+      ready: false,
+      reason: `future feature generation failed: ${message}`,
+      note: null,
+    };
+  }
+}
+
 // --- Exogenous matrices ------------------------------------------------
 
 export interface ExogMatrix {
@@ -946,33 +988,16 @@ export function runMultivariatePipeline(
     ...options,
     sineZone: zone,
   });
-  const horizon = options.horizon ?? futureForecastHorizon(clean.timestamps.length);
-  let future: FutureExogPlan;
-  try {
-    future = planFutureExog(wasm, clean, selection.selected, options.futureRows, {
-      horizon: options.horizon,
-      zone,
-    });
-  } catch (error) {
-    // Future feature generation itself failed (e.g. an unsupported zone for
-    // the calendar export): report it as a blocked plan with the reason,
-    // never crash the surrounding auto pipeline.
-    const message = errorMessage(error);
-    future = {
-      horizon,
-      futureTimestamps: extrapolatedFutureTimestamps([...clean.timestamps], horizon),
-      timestampsProvided: false,
-      external: [],
-      calendar: [],
-      missingColumns: selection.selected
-        .filter((feature) => feature.kind === "column")
-        .map((feature) => feature.name),
-      rowProblems: [message],
-      ready: false,
-      reason: `future feature generation failed: ${message}`,
-      note: null,
-    };
-  }
+  // Future feature generation can fail (e.g. an unsupported zone for the
+  // calendar export): report it as a blocked plan with the reason, never
+  // crash the surrounding auto pipeline.
+  const future = planFutureExogSafely(
+    wasm,
+    clean,
+    selection.selected,
+    options.futureRows,
+    { horizon: options.horizon, zone },
+  );
   const requestedModels = options.models ?? MULTIVARIATE_MODEL_KEYS;
   const hasFeatures = selection.selected.length > 0;
   let models: MultivariateModelOutcome[] = [];
