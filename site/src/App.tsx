@@ -48,6 +48,7 @@ import {
   AUTO_MUTUAL_INFO_MAX_SAMPLES,
   analysisBundleReuseFromAuto,
   buildPipelineSteps,
+  forecastFailureSummary,
   rankForecastCandidates,
   resolveHeadlineAdf,
   resolveHeadlineBestLag,
@@ -1529,7 +1530,7 @@ export default function App() {
                 ) : null}
                 <Badge variant="secondary">
                   {bundle.period !== null
-                    ? `seasonal period ≈ ${bundle.period} (dominant FFT of the detrended series)`
+                    ? `seasonal period ≈ ${bundle.period} (cadence-aware selection: detrended FFT, re-scored against the daily cycle on sub-daily data)`
                     : `no seasonal period detected (constant/trend-only series; fallback period ${FALLBACK_SEASONAL_PERIOD} used only where an export requires one)`}
                 </Badge>
                 {activeClean.missingFilledBy ? (
@@ -1912,6 +1913,9 @@ export default function App() {
                         {autoResult.bestForecast.basis === "held-out"
                           ? `held-out RMSE ${formatNumber(autoResult.bestForecast.score)} (selection score)`
                           : `training RMSE ${formatNumber(autoResult.bestForecast.score)} because no model had a held-out score (not a held-out score)`}
+                        {forecastFailureSummary(autoResult.forecastCandidates) !== ""
+                          ? `; ${autoResult.forecastCandidates.filter((candidate) => candidate.outcome.status === "error").length} model(s) failed: ${forecastFailureSummary(autoResult.forecastCandidates)} (full messages in the table below)`
+                          : ""}
                         ).
                       </p>
                     ) : null}

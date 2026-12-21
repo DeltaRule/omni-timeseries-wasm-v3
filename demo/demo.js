@@ -107,9 +107,20 @@ export const FORECAST_MODELS = {
       ),
   },
   holt: {
-    label: "Holt linear trend",
+    label: "Holt linear trend (damped, deseasonalised)",
     run: (wasm, timestamps, values, horizon) =>
-      wasm.holt_forecast_series(timestamps, values, horizon),
+      wasm.holt_forecast_options_series(
+        timestamps,
+        values,
+        horizon,
+        true,
+        "",
+        0,
+        "",
+        false,
+        true,
+        PERIOD_MONTHS,
+      ),
   },
   theta: {
     label: "Theta method (period 12, deseasonalised)",

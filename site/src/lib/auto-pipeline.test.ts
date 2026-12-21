@@ -161,8 +161,19 @@ function stubWasm() {
       calls.push("simple_exponential_smoothing_forecast_series");
       return forecast(h, 120);
     },
-    holt_forecast_series: (_t: unknown, _v: unknown, h: number) => {
-      calls.push("holt_forecast_series");
+    holt_forecast_options_series: (
+      _t: unknown,
+      _v: unknown,
+      h: number,
+      _damped: boolean,
+      _transform: string,
+      _lambda: number,
+      _scale: string,
+      _detrend: boolean,
+      _deseasonalise: boolean,
+      _period: number,
+    ) => {
+      calls.push("holt_forecast_options_series");
       return forecast(h, 60);
     },
     holt_winters_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number, model: string) => {
@@ -308,6 +319,23 @@ describe("auto pipeline stage order (NaN removal -> features -> prediction)", ()
     }
     expect(result.bestForecast?.outcome.model).toBe("ses");
     expect(result.stages[3]?.status).toBe("ok");
+  });
+
+  it("names failed forecast models in the prediction stage detail instead of hiding them", () => {
+    // Playwright regression: the step card said "of 10/12 models that ran"
+    // while the two failures were only visible in the table below it.
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    stub.ets_forecast_series = () => {
+      throw new Error("[TOO_MUCH_WORK] too much work for ets_forecast_series: 15965887804 work units requested, limit is 400000000");
+    };
+    stub.arima_forecast_series = () => {
+      throw new Error("[INSUFFICIENT_OBSERVATIONS] insufficient observations: 0 regression observations for 2 parameters");
+    };
+    const result = runAutoPipelineFromParsed(wasm, parseDroppedCsv(csvWithHole()));
+    const detail = result.stages[3]?.detail ?? "";
+    expect(detail).toContain("failed: ets [TOO_MUCH_WORK], arima [INSUFFICIENT_OBSERVATIONS]");
+    expect(result.bestForecast).not.toBeNull();
   });
 
   it("reports an all-missing column as a cleaning error and skips later stages", () => {

@@ -296,12 +296,26 @@ function stubWasm() {
       1,
       1,
     ],
-    holt_forecast_series: (t, v, horizon) => [
-      ...Array.from({ length: horizon }, () => 70),
-      1,
-      1,
-      1,
-    ],
+    holt_forecast_options_series: (
+      t,
+      v,
+      horizon,
+      dampedTrend,
+      transform,
+      boxcoxLambda,
+      scale,
+      detrend,
+      deseasonalise,
+      period,
+    ) => {
+      assert.equal(dampedTrend, true);
+      assert.equal(transform, "");
+      assert.equal(scale, "");
+      assert.equal(detrend, false);
+      assert.equal(deseasonalise, true);
+      assert.equal(period, 12);
+      return [...Array.from({ length: horizon }, () => 70), 1, 1, 1];
+    },
     theta_forecast_series: (t, v, period, horizon, deseasonalize) => {
       assert.equal(period, 12);
       assert.equal(deseasonalize, true);

@@ -574,6 +574,92 @@ describe("showcase registry", () => {
     expect(holt?.series?.[0]?.name).toContain("ppm");
   });
 
+  it("forecastChartSeries uses an explicit timestamp grid for aggregated inputs", () => {
+    const clean = sampleClean(24);
+    const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
+    const grid = Array.from({ length: 26 }, (_, i) => BigInt(i) * 7_200_000n);
+    const chart = forecastChartSeries(ctx, "UC", {
+      trainValues: clean.values.slice(0, 20),
+      horizon: 6,
+      forecasts: [1, 2, 3, 4, 5, 6],
+      timestamps: grid,
+    });
+    expect(chart[0]?.data[19]?.label).toBe(formatDateMs(grid[19] as bigint, true));
+    expect(chart[1]?.data[0]?.label).toBe(formatDateMs(grid[20] as bigint, true));
+    expect(() =>
+      forecastChartSeries(ctx, "UC", {
+        trainValues: clean.values.slice(0, 20),
+        horizon: 6,
+        forecasts: [1, 2, 3, 4, 5, 6],
+        timestamps: grid.slice(0, 10),
+      }),
+    ).toThrow(/timestamp grid has 10 entries for 26 points/);
+  });
+
+  it("aggregates the unobserved-components input instead of failing its work budget", () => {
+    // Real-WASM regression: at the inferred daily period 24 on hourly
+    // data the dense Kalman covariance busts MAX_UC_FIT_VISITS on the
+    // raw grid. The card aggregates by the smallest divisor of the
+    // period that fits, keeps the daily cycle (24 -> 12) and says so.
+    const n = 240;
+    const clean: CleanSeries = {
+      ...sampleClean(n),
+      timestamps: BigInt64Array.from(
+        Array.from({ length: n }, (_, i) => BigInt(i) * 3_600_000n),
+      ),
+      values: Float64Array.from(
+        Array.from(
+          { length: n },
+          (_, i) => 10 + 3 * Math.sin((2 * Math.PI * i) / 24),
+        ),
+      ),
+    };
+    const stub = permissiveStub(n) as unknown as Record<string, unknown>;
+    stub.dominant_fft_series = () => Float64Array.from([24, 10, 1, 1 / 24]);
+    const seenPeriods: number[] = [];
+    stub.unobserved_components_forecast_series = (
+      _t: unknown,
+      _v: unknown,
+      _m: string,
+      period: number,
+      _c: boolean,
+      _o: number,
+      horizon: number,
+    ) => {
+      seenPeriods.push(period);
+      if (period > 12) {
+        throw new Error(
+          "[TOO_MUCH_WORK] too much work for unobserved_components_forecast_series: 100 work units requested, limit is 10",
+        );
+      }
+      const fill = (len: number, value: number) =>
+        Float64Array.from({ length: len }, () => value);
+      return Float64Array.from([
+        ...fill(horizon, 5),
+        ...fill(horizon, 4),
+        ...fill(horizon, 6),
+        10,
+        12,
+        14,
+        1,
+        2,
+      ]);
+    };
+    const results = runShowcase(
+      makeShowcaseContext(
+        stub as unknown as TimeSeriesWasm,
+        clean,
+      ),
+    );
+    const card = results.find(
+      (result) => result.name === "unobserved_components_forecast_series",
+    );
+    expect(card?.status, card?.summary).toBe("ok");
+    expect(seenPeriods).toEqual([24, 12]);
+    expect(card?.summary).toContain("aggregated every 2 samples by mean");
+    expect(card?.summary).toContain("seasonal period 24 → 12");
+  });
+
   it("forecastChartSeries validates its layout and extrapolates future labels", () => {
     const clean = sampleClean(24);
     const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
@@ -1191,6 +1277,23 @@ describe("showcase inputs and timing", () => {
       expect(Number.isFinite(result.durationMs), result.name).toBe(true);
       expect(result.durationMs, result.name).toBeGreaterThanOrEqual(0);
     }
+  });
+
+  it("dominant_fft_series reconciles its raw bin period with the axis cadence and pipeline period", () => {
+    const clean = sampleClean();
+    const results = runShowcase(
+      makeShowcaseContext(permissiveStub(clean.values.length), clean),
+    );
+    const card = results.find((result) => result.name === "dominant_fft_series");
+    expect(card?.status).toBe("ok");
+    const labels = (card?.details ?? []).map((detail) => detail.label);
+    expect(labels).toContain("median sample interval");
+    expect(labels).toContain("period span (samples x interval)");
+    expect(labels).toContain("inferred frequency");
+    expect(labels).toContain("pipeline seasonal period (observations)");
+    expect(
+      card?.details?.find((detail) => detail.label === "inferred frequency")?.value,
+    ).toBe("MS");
   });
 
   it("declares unique, well-formed inputs for every parameterised entry", () => {

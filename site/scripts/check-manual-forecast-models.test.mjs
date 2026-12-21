@@ -386,7 +386,7 @@ test("the real repository is fully covered", () => {
     [
       "ar_forecast_options_series",
       "forecast_backtest_series",
-      "holt_forecast_options_series",
+      "holt_forecast_series",
       "holt_winters_forecast_options_series",
       "seasonal_naive_forecast_options_series",
       "simple_exponential_smoothing_forecast_options_series",
