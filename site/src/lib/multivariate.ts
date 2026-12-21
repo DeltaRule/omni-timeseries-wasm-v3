@@ -18,7 +18,7 @@
 // generated for the future timestamps automatically, exactly like the
 // observed ones.
 import type { ParsedCsv } from "./csv";
-import { errorMessage, formatDateMs } from "./format";
+import { errorMessage, formatDateMs, formatDurationMs } from "./format";
 import {
   attempt,
   cleanColumnOptions,
@@ -366,11 +366,25 @@ export function planFutureExog(
   const stepMs = step > 0n ? step : 1n;
   const rowProblems: string[] = [];
   const notes: string[] = [];
+  const externalFeatures = selected.filter(
+    (feature) => feature.kind === "column",
+  );
 
   let futureTimestamps: bigint[] = [];
   let timestampsProvided = false;
-  if (futureRows !== null && futureRows !== undefined && futureRows.timestamps.length > 0) {
-    const rows = futureRows.timestamps;
+  const suppliedFutureRows =
+    futureRows !== null &&
+    futureRows !== undefined &&
+    futureRows.timestamps.length > 0;
+  if (suppliedFutureRows && externalFeatures.length === 0) {
+    // Date-derived features are generated from the time axis, so a stale
+    // or invalid pasted CSV must not block a calendar-only run.
+    notes.push(
+      "supplied future rows ignored: no external CSV feature is selected, so date-derived features are generated from the time axis",
+    );
+  }
+  if (suppliedFutureRows && externalFeatures.length > 0) {
+    const rows = (futureRows as ParsedCsv).timestamps;
     const increasing = rows.every(
       (timestamp, i) => i === 0 || timestamp > (rows[i - 1] as bigint),
     );
@@ -397,10 +411,21 @@ export function planFutureExog(
           `${rows.length} future row(s) supplied; the first ${horizon} (the horizon) are used`,
         );
       }
-      const expectedFirst = lastObserved + stepMs;
-      if ((rows[0] as bigint) !== expectedFirst) {
-        notes.push(
-          `future rows start at ${formatDateMs(rows[0] as bigint)}, expected ${formatDateMs(expectedFirst)} at the observed median gap`,
+      // Every supplied row (up to the horizon) must sit on the observed
+      // grid: values are paired with forecast steps by row index, so a
+      // different cadence or a missing step would silently shift them.
+      const used = Math.min(rows.length, horizon);
+      const mismatched: number[] = [];
+      for (let i = 0; i < used; i += 1) {
+        const expected = lastObserved + BigInt(i + 1) * stepMs;
+        if ((rows[i] as bigint) !== expected) {
+          mismatched.push(i);
+        }
+      }
+      if (mismatched.length > 0) {
+        const first = mismatched[0] as number;
+        rowProblems.push(
+          `future row ${first + 1} is ${formatDateMs(rows[first] as bigint)}, expected ${formatDateMs(lastObserved + BigInt(first + 1) * stepMs)} at the observed median gap of ${formatDurationMs(stepMs)}; ${mismatched.length} of ${used} supplied future row(s) do not match the observed timestamp grid (one row per step, no gaps)`,
         );
       }
     }
@@ -411,10 +436,7 @@ export function planFutureExog(
 
   const external: FutureExogColumn[] = [];
   const missingColumns: string[] = [];
-  for (const feature of selected) {
-    if (feature.kind !== "column") {
-      continue;
-    }
+  for (const feature of externalFeatures) {
     const values =
       futureRows === null || futureRows === undefined
         ? null

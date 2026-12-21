@@ -1,8 +1,11 @@
 // Multivariate auto-pipeline card: selected external/date features,
-// cleaning counts, the future-exogenous requirement (with a paste box for
-// future rows) and the per-method overlay + metrics. Kept out of App.tsx
-// so the page renders one self-contained section and the card is
-// unit-testable by SSR markup like the other exported App components.
+// cleaning counts, the future-exogenous requirement (with a paste box and
+// CSV upload for future rows) and the per-method overlay + metrics. Kept
+// out of App.tsx so the page renders one self-contained section and the
+// card is unit-testable by SSR markup like the other exported App
+// components.
+import { useRef, useState } from "react";
+
 import { SeriesLineChart } from "@/components/Charts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +17,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   Table,
@@ -73,6 +77,8 @@ export interface MultivariateAutoCardProps {
    * re-runs every forecast model on each keystroke.
    */
   onApplyFutureRows: () => void;
+  /** Clears both the draft and the applied future rows. */
+  onClearFutureRows: () => void;
   /** Whether the draft is already the text the result was computed from. */
   futureRowsApplied: boolean;
   /** Parse error of the applied future rows (kept visible, never swallowed). */
@@ -86,10 +92,15 @@ export function MultivariateAutoCard({
   futureRowsText,
   onFutureRowsTextChange,
   onApplyFutureRows,
+  onClearFutureRows,
   futureRowsApplied,
   futureRowsError,
   values,
 }: MultivariateAutoCardProps) {
+  const futureRowsFileRef = useRef<HTMLInputElement>(null);
+  const [futureRowsFileError, setFutureRowsFileError] = useState<string | null>(
+    null,
+  );
   const {
     selection,
     future,
@@ -200,6 +211,18 @@ export function MultivariateAutoCard({
                 .join("; ")}
             </p>
           ) : null}
+          {selection.redundant.length > 0 ? (
+            <p className="text-xs text-muted-foreground">
+              Dropped as near-duplicates:{" "}
+              {selection.redundant
+                .map(
+                  (entry) =>
+                    `${entry.name} duplicates ${entry.withName} (r = ${formatNumber(entry.correlation, 3)})`,
+                )
+                .join("; ")}
+              .
+            </p>
+          ) : null}
           {selection.selected.length > 0 ? (
             <p className="text-xs text-muted-foreground">
               Selected:{" "}
@@ -211,71 +234,20 @@ export function MultivariateAutoCard({
           ) : null}
         </div>
 
-        {!future.ready ? (
-          <div className="space-y-3">
+        <div className="space-y-3">
+          {!future.ready ? (
             <Alert>
               <AlertTitle>Future exogenous values required</AlertTitle>
               <AlertDescription className="break-words">
                 {future.reason}
               </AlertDescription>
             </Alert>
-            {template !== "" || futureRowsText !== "" || futureRowsApplied ? (
-              <div className="space-y-2">
-                <Label htmlFor="future-rows">
-                  Future rows CSV (paste or append rows; header example:{" "}
-                  <code>{template}</code>)
-                </Label>
-                <textarea
-                  id="future-rows"
-                  className="min-h-24 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  placeholder={`${template}\n2024-02-01T00:00,<real value>,<real value>`}
-                  value={futureRowsText}
-                  onChange={(event) => onFutureRowsTextChange(event.target.value)}
-                  spellCheck={false}
-                />
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={onApplyFutureRows}
-                    disabled={futureRowsApplied}
-                  >
-                    Use future rows
-                  </Button>
-                  <span className="text-xs text-muted-foreground">
-                    {futureRowsApplied
-                      ? "The pipeline is using this text."
-                      : "Rows are applied on click, so typing does not re-run every model."}
-                  </span>
-                </div>
-                {futureRowsError ? (
-                  <p className="text-xs text-destructive break-words">
-                    Future rows could not be parsed: {futureRowsError}
-                  </p>
-                ) : (
-                  <p className="text-xs text-muted-foreground">
-                    Values must be real future values for the horizon ({future.horizon}{" "}
-                    step(s)); date-derived features are generated from the future
-                    timestamps automatically.
-                  </p>
-                )}
-              </div>
-            ) : null}
-            {future.rowProblems.length > 0 ? (
-              <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
-                {future.rowProblems.map((problem) => (
-                  <li key={problem} className="break-words">
-                    {problem}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-          </div>
-        ) : (
-          <div className="space-y-2">
+          ) : (
             <p className="text-sm text-muted-foreground">
               Future exogenous values ready: {future.horizon} step(s){" "}
-              {future.timestampsProvided ? "from the supplied rows" : "on extrapolated timestamps"}
+              {future.timestampsProvided
+                ? "from the supplied rows"
+                : "on extrapolated timestamps"}
               {future.calendar.length > 0
                 ? `, date features generated for ${future.calendar
                     .map((entry) => entry.period)
@@ -283,11 +255,110 @@ export function MultivariateAutoCard({
                 : ""}
               .
             </p>
-            {future.note ? (
-              <p className="text-xs text-muted-foreground">{future.note}</p>
-            ) : null}
-          </div>
-        )}
+          )}
+          {future.note ? (
+            <p className="text-xs text-muted-foreground">{future.note}</p>
+          ) : null}
+          {template !== "" || futureRowsText !== "" || futureRowsApplied ? (
+            <div className="space-y-2">
+              <Label htmlFor="future-rows">
+                Future rows CSV (paste, append or upload rows; header example:{" "}
+                <code>{template}</code>)
+              </Label>
+              <textarea
+                id="future-rows"
+                className="min-h-24 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                placeholder={`${template}\n2024-02-01T00:00,<real value>,<real value>`}
+                value={futureRowsText}
+                onChange={(event) => onFutureRowsTextChange(event.target.value)}
+                spellCheck={false}
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={onApplyFutureRows}
+                  disabled={futureRowsApplied}
+                >
+                  Use future rows
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={onClearFutureRows}
+                  disabled={futureRowsText === "" && !futureRowsApplied}
+                >
+                  Clear future rows
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => futureRowsFileRef.current?.click()}
+                >
+                  Upload future rows CSV
+                </Button>
+                <Input
+                  ref={futureRowsFileRef}
+                  type="file"
+                  accept=".csv,text/csv"
+                  className="hidden"
+                  aria-label="Upload future rows CSV"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (file) {
+                      void file
+                        .text()
+                        .then((text) => {
+                          setFutureRowsFileError(null);
+                          onFutureRowsTextChange(text);
+                        })
+                        .catch((error: unknown) => {
+                          setFutureRowsFileError(
+                            error instanceof Error
+                              ? error.message
+                              : String(error),
+                          );
+                        });
+                    }
+                  }}
+                />
+                <span className="text-xs text-muted-foreground">
+                  {futureRowsApplied
+                    ? "The pipeline is using this text; edit it and apply again, or clear it."
+                    : "Rows are applied on click, so typing does not re-run every model."}
+                </span>
+              </div>
+              {futureRowsFileError ? (
+                <p className="text-xs text-destructive break-words">
+                  Future rows file could not be read: {futureRowsFileError}
+                </p>
+              ) : null}
+              {futureRowsError ? (
+                <p className="text-xs text-destructive break-words">
+                  Future rows could not be parsed: {futureRowsError}
+                </p>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Values must be real future values for the horizon ({future.horizon}{" "}
+                  step(s)); date-derived features are generated from the future
+                  timestamps automatically.
+                </p>
+              )}
+            </div>
+          ) : null}
+          {future.rowProblems.length > 0 ? (
+            <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
+              {future.rowProblems.map((problem) => (
+                <li key={problem} className="break-words">
+                  {problem}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
 
         {okModels.length > 0 ? (
           <div className="space-y-2">

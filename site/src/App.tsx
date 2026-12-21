@@ -2226,6 +2226,10 @@ export default function App() {
                     onApplyFutureRows={() =>
                       setAppliedFutureRowsText(futureRowsText)
                     }
+                    onClearFutureRows={() => {
+                      setFutureRowsText("");
+                      setAppliedFutureRowsText("");
+                    }}
                     futureRowsApplied={
                       futureRowsText === appliedFutureRowsText &&
                       appliedFutureRowsText !== ""

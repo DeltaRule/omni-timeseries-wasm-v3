@@ -152,6 +152,7 @@ describe("MultivariateAutoCard", () => {
         futureRowsText=""
         onFutureRowsTextChange={() => {}}
         onApplyFutureRows={() => {}}
+        onClearFutureRows={() => {}}
         futureRowsApplied={false}
         futureRowsError={null}
       />,
@@ -175,6 +176,7 @@ describe("MultivariateAutoCard", () => {
         futureRowsText="not a csv"
         onFutureRowsTextChange={() => {}}
         onApplyFutureRows={() => {}}
+        onClearFutureRows={() => {}}
         futureRowsApplied
         futureRowsError="CSV line 1: timestamp is neither decimal nor ISO"
       />,
@@ -221,6 +223,7 @@ describe("MultivariateAutoCard", () => {
         futureRowsText=""
         onFutureRowsTextChange={() => {}}
         onApplyFutureRows={() => {}}
+        onClearFutureRows={() => {}}
         futureRowsApplied={false}
         futureRowsError={null}
       />,
@@ -229,8 +232,59 @@ describe("MultivariateAutoCard", () => {
     expect(markup).toContain("AR(2) with exogenous features");
     expect(markup).toContain("Future exogenous values ready");
     expect(markup).toContain("★ best");
+    // The editor stays available after the plan is ready, not only while
+    // it is blocked, so rows can still be edited or cleared.
+    expect(markup).toContain("<textarea");
+    expect(markup).toContain("Clear future rows");
+    expect(markup).toContain("Upload future rows CSV");
     // Recharts renders its responsive container in the SSR markup.
     expect(markup).toContain("recharts-responsive-container");
+  });
+
+  it("keeps the future-rows editor and clear control after rows are applied", () => {
+    const markup = renderToStaticMarkup(
+      <MultivariateAutoCard
+        result={result()}
+        futureRowsText="time,wind_speed_10m,relative_humidity_2m"
+        onFutureRowsTextChange={() => {}}
+        onApplyFutureRows={() => {}}
+        onClearFutureRows={() => {}}
+        futureRowsApplied
+        futureRowsError={null}
+      />,
+    );
+    expect(markup).toContain("<textarea");
+    expect(markup).toContain("The pipeline is using this text");
+    expect(markup).toContain("Clear future rows");
+    expect(markup).toContain("Upload future rows CSV");
+  });
+
+  it("explains near-duplicate features dropped from the selection", () => {
+    const markup = renderToStaticMarkup(
+      <MultivariateAutoCard
+        result={result({
+          selection: {
+            ...selection,
+            redundant: [
+              {
+                name: "relative_humidity_2m",
+                withName: "date (day sine)",
+                correlation: -0.99,
+              },
+            ],
+          },
+        })}
+        futureRowsText=""
+        onFutureRowsTextChange={() => {}}
+        onApplyFutureRows={() => {}}
+        onClearFutureRows={() => {}}
+        futureRowsApplied={false}
+        futureRowsError={null}
+      />,
+    );
+    expect(markup).toContain("Dropped as near-duplicates");
+    expect(markup).toContain("relative_humidity_2m duplicates date (day sine)");
+    expect(markup).toContain("-0.990");
   });
 });
 

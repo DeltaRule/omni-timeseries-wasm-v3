@@ -472,6 +472,25 @@ describe("future exogenous planning", () => {
     expect(plan.reason).toBeNull();
   });
 
+  it("ignores supplied future rows for a calendar-only selection", () => {
+    const { wasm } = stubWasm();
+    const clean = cleanFrom(hourlyParsed());
+    const selection = selectMultivariateFeatures(wasm, clean);
+    const calendarOnly = selection.selected.filter(
+      (entry) => entry.kind === "calendar",
+    );
+    // Stale rows (starting before the end) would block if they were
+    // validated, but there is no external column to pair them with.
+    const stale = parseDroppedCsv(futureRowsCsv(50, 5));
+    const plan = planFutureExog(wasm, clean, calendarOnly, stale);
+    expect(plan.ready).toBe(true);
+    expect(plan.reason).toBeNull();
+    expect(plan.timestampsProvided).toBe(false);
+    expect(plan.rowProblems).toEqual([]);
+    expect(plan.note).toContain("ignored");
+    expect(plan.futureTimestamps).toHaveLength(plan.horizon);
+  });
+
   it("reports a missing column, a NaN cell, bad order and too few rows", () => {
     const { wasm } = stubWasm();
     const clean = cleanFrom(hourlyParsed());
@@ -507,6 +526,48 @@ describe("future exogenous planning", () => {
     const manyPlan = planFutureExog(wasm, clean, selected, tooMany);
     expect(manyPlan.ready).toBe(true);
     expect(manyPlan.note).toContain("the first 20");
+  });
+
+  it("blocks future rows that do not sit on the observed timestamp grid", () => {
+    const { wasm } = stubWasm();
+    const clean = cleanFrom(hourlyParsed());
+    const selected = [featureByName(clean, "relative_humidity_2m")];
+    // Correct start, then one hour is skipped: values would shift by a row.
+    const hour = Number(HOUR_MS);
+    const lines = ["timestamp_ms,relative_humidity_2m"];
+    for (let i = 0; i < 20; i += 1) {
+      lines.push(`${(96 + i + (i >= 2 ? 1 : 0)) * hour},50`);
+    }
+    const plan = planFutureExog(
+      wasm,
+      clean,
+      selected,
+      parseDroppedCsv(lines.join("\n")),
+    );
+    expect(plan.ready).toBe(false);
+    expect(plan.rowProblems.join(" ")).toContain("future row 3");
+    expect(plan.rowProblems.join(" ")).toContain("expected");
+    expect(plan.rowProblems.join(" ")).toContain(
+      "do not match the observed timestamp grid",
+    );
+  });
+
+  it("blocks duplicate or descending future timestamps", () => {
+    const { wasm } = stubWasm();
+    const clean = cleanFrom(hourlyParsed());
+    const selected = [featureByName(clean, "relative_humidity_2m")];
+    const lines = futureRowsCsv(96, 20).split("\n");
+    const second = lines[2] as string;
+    lines[2] = lines[3] as string;
+    lines[3] = second;
+    const plan = planFutureExog(
+      wasm,
+      clean,
+      selected,
+      parseDroppedCsv(lines.join("\n")),
+    );
+    expect(plan.ready).toBe(false);
+    expect(plan.rowProblems.join(" ")).toContain("not strictly increasing");
   });
 });
 
