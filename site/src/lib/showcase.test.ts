@@ -493,6 +493,72 @@ describe("showcase registry", () => {
     }
   });
 
+  it("bivariate runners pair the loaded series with a real second CSV column", () => {
+    // Playwright regression: the VAR family was fed [value_t,
+    // value_{t-1}], so one VAR equation fitted perfectly (singular
+    // residual covariance) and Granger's candidate lags were exactly
+    // the target's own lags (singular design). A genuine second column
+    // must be used when the CSV has one.
+    const n = 40;
+    const clean = sampleClean(n);
+    const extra = Float64Array.from({ length: n }, (_, i) => Math.cos(i / 4) * 2);
+    const multi: CleanSeries = {
+      ...clean,
+      extraColumns: [{ name: "humidity", values: extra }],
+      columnNames: ["temperature", "humidity"],
+    };
+    const base = permissiveStub(n);
+    let varEndog: number[] = [];
+    let grangerCause: number[] = [];
+    const recording: TimeSeriesWasm = {
+      ...base,
+      var_fit_series: (...args) => {
+        varEndog = [...args[0]];
+        return base.var_fit_series(...args);
+      },
+      granger_causality_series: (...args) => {
+        grangerCause = [...args[2]];
+        return base.granger_causality_series(...args);
+      },
+    };
+    const results = runShowcase(makeShowcaseContext(recording, multi));
+    for (const name of ["var_fit_series", "granger_causality_series"]) {
+      expect(results.find((result) => result.name === name)?.status, name).toBe(
+        "ok",
+      );
+    }
+    expect(varEndog.filter((_, index) => index % 2 === 0)).toEqual([
+      ...clean.values,
+    ]);
+    expect(varEndog.filter((_, index) => index % 2 === 1)).toEqual([...extra]);
+    expect(grangerCause).toEqual([...extra]);
+  });
+
+  it("bivariate runners never fall back to an exact lag copy", () => {
+    // With one column the companion must still differ from the exact
+    // lag copy: that copy is a perfect regressor of itself.
+    const n = 40;
+    const clean = sampleClean(n);
+    const base = permissiveStub(n);
+    let second: number[] = [];
+    const recording: TimeSeriesWasm = {
+      ...base,
+      var_fit_series: (...args) => {
+        second = [...args[0]].filter((_, index) => index % 2 === 1);
+        return base.var_fit_series(...args);
+      },
+    };
+    const results = runShowcase(makeShowcaseContext(recording, clean));
+    expect(
+      results.find((result) => result.name === "var_fit_series")?.status,
+    ).toBe("ok");
+    const lagCopy = Array.from(clean.values, (value, t) =>
+      t === 0 ? value : (clean.values[t - 1] as number),
+    );
+    expect(second).toHaveLength(lagCopy.length);
+    expect(second).not.toEqual(lagCopy);
+  });
+
   it("graphs every forecast-model card, leaving the non-trajectory ones unchanged", () => {
     const clean = sampleClean();
     const results = runShowcase(
