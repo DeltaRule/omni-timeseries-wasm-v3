@@ -286,8 +286,10 @@ export function MultivariateAutoCard({
                   type="button"
                   size="sm"
                   variant="outline"
-                  onClick={onClearFutureRows}
-                  disabled={futureRowsText === "" && !futureRowsApplied}
+                  onClick={() => {
+                    setFutureRowsFileError(null);
+                    onClearFutureRows();
+                  }}
                 >
                   Clear future rows
                 </Button>
