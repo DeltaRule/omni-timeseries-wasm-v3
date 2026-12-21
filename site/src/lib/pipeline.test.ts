@@ -6,6 +6,7 @@ import { parseDroppedCsv } from "./csv";
 import {
   FORECAST_MODEL_EXPORTS,
   FORECAST_MODEL_KEYS,
+  FUTURE_EXOG_REQUIRED,
   FALLBACK_SEASONAL_PERIOD,
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
@@ -1185,6 +1186,10 @@ describe("small-dataset parameter helpers", () => {
     });
     expect(bundle.forecast.status).toBe("error");
     if (bundle.forecast.status === "error") {
+      // The lab reuses this outcome, so the code must survive the boundary
+      // instead of a bare reason rendering as a generic [ERROR]/no label.
+      expect(bundle.forecast.code).toBe(FUTURE_EXOG_REQUIRED);
+      expect(bundle.forecast.message).toContain(`[${FUTURE_EXOG_REQUIRED}]`);
       expect(bundle.forecast.message).toContain("humidity");
     }
   });

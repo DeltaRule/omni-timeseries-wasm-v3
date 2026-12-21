@@ -295,6 +295,92 @@ describe("runForecastLab (manual Analyse & Predict controls)", () => {
         expect(point.index).toBeGreaterThanOrEqual(result.models[0]?.outcome.status === "ok" ? result.models[0].outcome.value.trainCount : 0);
       }
     }
+    // Each model's point/lower/upper series carry exactly the same index
+    // sequence (trainCount..n-1, then n..n+horizon-1) and the interval really
+    // brackets the point at every index: a mis-sliced interval block would
+    // still pass a "starts at trainCount" check.
+    for (const entry of result.models) {
+      if (entry.outcome.status !== "ok") {
+        continue;
+      }
+      const value = entry.outcome.value;
+      const point = result.overlay.find((series) => series.name === value.label);
+      expect(point, value.label).toBeDefined();
+      if (!point) {
+        continue;
+      }
+      const expectedIndices = [
+        ...value.forecasts.map((_, i) => value.trainCount + i),
+        ...value.futureForecasts.map(
+          (_, i) => value.trainCount + value.forecasts.length + i,
+        ),
+      ];
+      expect(point.data.map((p) => p.index)).toEqual(expectedIndices);
+      if (value.lower && value.upper) {
+        const lower = result.overlay.find(
+          (series) => series.name === `${value.label} lower 95%`,
+        );
+        const upper = result.overlay.find(
+          (series) => series.name === `${value.label} upper 95%`,
+        );
+        expect(lower?.data.map((p) => p.index)).toEqual(expectedIndices);
+        expect(upper?.data.map((p) => p.index)).toEqual(expectedIndices);
+        expectedIndices.forEach((_, i) => {
+          expect(lower?.data[i]?.value).toBeLessThanOrEqual(
+            point.data[i]?.value as number,
+          );
+          expect(point.data[i]?.value).toBeLessThanOrEqual(
+            upper?.data[i]?.value as number,
+          );
+        });
+      }
+    }
+  });
+
+  it("reports an all-blocked exogenous run as blocked, not a generic error", () => {
+    const { wasm } = stubWasm();
+    const result = runForecastLab(wasm, cleanSeries(), {
+      models: ["ar-exog"],
+      selectedFeatureNames: ["humidity"],
+    });
+    expect(result.models).toHaveLength(1);
+    expect(result.models[0]?.outcome.status).toBe("error");
+    expect(result.stage.status).toBe("blocked");
+    expect(result.stage.detail).toContain("exogenous models blocked");
+  });
+
+  it("keeps a non-blocking all-model failure as an error", () => {
+    const { wasm } = stubWasm();
+    const result = runForecastLab(wasm, cleanSeries(), {
+      models: ["theta"],
+      selectedFeatureNames: [],
+    });
+    expect(result.stage.status).toBe("error");
+  });
+
+  it("threads one calendar zone through ranking, training and future date features", () => {
+    const { wasm } = stubWasm();
+    const zones: string[] = [];
+    (wasm as unknown as Record<string, unknown>).calendar_sine_series = (
+      timestamps: readonly bigint[],
+      _period: string,
+      zone: string,
+    ) => {
+      zones.push(zone);
+      return Float64Array.from(timestamps, (timestamp) =>
+        Math.sin((2 * Math.PI * Number(timestamp)) / (24 * Number(HOUR_MS))),
+      );
+    };
+    const result = runForecastLab(wasm, cleanSeries(), {
+      models: ["ar-exog"],
+      selectedFeatureNames: ["date (day sine)"],
+      zone: "America/New_York",
+    });
+    expect(result.selection.zone).toBe("America/New_York");
+    expect(result.exogNames).toContain("date (day sine)");
+    expect(zones.length).toBeGreaterThan(0);
+    // Ranking, the training matrix and the future rows all used the one zone.
+    expect(zones.every((zone) => zone === "America/New_York")).toBe(true);
   });
 
   it("explains an unavailable MAPE instead of a bare dash", () => {

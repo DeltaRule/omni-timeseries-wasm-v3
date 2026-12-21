@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import {
+import App, {
   CalendarCandidateTable,
   CalendarSineToggle,
   DiagnosticNote,
@@ -463,5 +463,19 @@ describe("buildForecastChartSeries (main chart forecast segments)", () => {
     expect(total.title).not.toContain("Partial");
     expect(total.detail).not.toContain("best model below");
     expect(total.detail).toContain("Needs attention");
+  });
+});
+
+describe("App horizon control (SSR)", () => {
+  it("renders the shared horizon control with its accessible description", () => {
+    // The horizon input is wired into the top-level page; SSR renders it
+    // without WASM (effects do not run on the server).
+    const markup = renderToStaticMarkup(<App />);
+    expect(markup).toContain("Forecast horizon (steps beyond the series)");
+    expect(markup).toContain('id="forecast-horizon"');
+    expect(markup).toContain('aria-describedby="forecast-horizon-help"');
+    expect(markup).toContain('aria-invalid="false"');
+    expect(markup).toContain("Horizon in effect");
+    expect(markup).toContain("Capped at 500 steps");
   });
 });

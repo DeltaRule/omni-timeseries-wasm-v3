@@ -14,6 +14,7 @@ import {
 
 import { LabelledBarChart, SeriesLineChart } from "@/components/Charts";
 import { ForecastLabCard } from "@/components/ForecastLabCard";
+import { HorizonControl } from "@/components/HorizonControl";
 import { MultivariateAutoCard } from "@/components/MultivariateAutoCard";
 import { ShowcaseCard } from "@/components/ShowcaseCard";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -63,6 +64,7 @@ import {
 import { parseDroppedCsv, type ParsedCsv } from "@/lib/csv";
 import {
   parseHorizonInput,
+  prepareExogContext,
   runForecastLab,
   toggleFeatureSelection,
   toggleOverlayModel,
@@ -95,19 +97,10 @@ import {
   selectCleanColumn,
   type CalendarCandidateStatus,
   type ForecastDiagnostic,
-  type ForecastExogContext,
   type ForecastModelKey,
   type ForecastOutcome,
   type Section,
 } from "@/lib/pipeline";
-import {
-  buildFutureExog,
-  buildTrainingExog,
-  planFutureExogSafely,
-  selectMultivariateFeatures,
-  type FutureExogPlan,
-  type MultivariateSelection,
-} from "@/lib/multivariate";
 import {
   SHOWCASE_FAMILIES,
   isDefaultShowcaseValue,
@@ -1159,6 +1152,20 @@ export default function App() {
   );
   const forecastHorizon = horizonInput.horizon ?? undefined;
 
+  // One calendar zone for every date-derived feature on the page: the
+  // manual exogenous ranking/matrices, the auto multivariate stage and the
+  // forecast lab all run before (or independently of) the bundle, so they
+  // cannot read bundle.regularGridZone. detectCalendarZone applies the same
+  // trialled-zone rule (regular grid first, then inferred frequency, else
+  // UTC), so every stage sees one calendar instead of some silently using
+  // UTC on a DST axis.
+  const calendarZone = useMemo(() => {
+    if (!wasm || !activeClean) {
+      return "UTC";
+    }
+    return detectCalendarZone(wasm, activeClean.timestamps);
+  }, [wasm, activeClean]);
+
   // Manual exogenous preparation: rank the other CSV columns and the
   // date sines against the target, honour the user's override list, and
   // build the training/future matrices only when every required future
@@ -1169,76 +1176,25 @@ export default function App() {
     if (!wasm || !activeClean || mode !== "manual") {
       return null;
     }
-    const selection: MultivariateSelection = selectMultivariateFeatures(
-      wasm,
-      activeClean,
-      {
-        method,
-        sineZone: "UTC",
-        includeCalendarSines,
-        selectedFeatureNames: manualExogNames ?? undefined,
-      },
-    );
-    const future: FutureExogPlan = planFutureExogSafely(
-      wasm,
-      activeClean,
-      selection.selected,
-      futureRowsOutcome.parsed,
-      { horizon: forecastHorizon, zone: "UTC" },
-    );
-    let context: ForecastExogContext | null = null;
-    let blocked: string | null = null;
-    if (selection.selected.length > 0) {
-      if (future.ready) {
-        try {
-          const training = buildTrainingExog(
-            wasm,
-            activeClean,
-            selection.selected,
-            "UTC",
-          );
-          const beyond = buildFutureExog(selection.selected, future);
-          context = {
-            exog: training.matrix,
-            futureExog: beyond.matrix,
-            nExog: training.nExog,
-          };
-        } catch (error) {
-          blocked = errorMessage(error);
-        }
-      } else {
-        blocked =
-          future.reason ?? "future exogenous values are incomplete";
-      }
-    }
-    return { selection, future, context, blocked };
+    return prepareExogContext(wasm, activeClean, {
+      method,
+      zone: calendarZone,
+      includeCalendarSines,
+      selectedFeatureNames: manualExogNames ?? undefined,
+      futureRows: futureRowsOutcome.parsed,
+      horizon: forecastHorizon,
+    });
   }, [
     wasm,
     activeClean,
     mode,
     method,
+    calendarZone,
     includeCalendarSines,
     manualExogNames,
     futureRowsOutcome.parsed,
     forecastHorizon,
   ]);
-
-  // Calendar zone shared by the multivariate auto stage and (later) the
-  // bundle's calendar sections. The auto stage runs before the bundle, so
-  // it cannot read bundle.regularGridZone; detectCalendarZone applies the
-  // same trialled-zone rule (regular grid first, then inferred frequency,
-  // else UTC) so both agree instead of the auto stage silently using UTC.
-  const calendarZone = useMemo(() => {
-    if (
-      !wasm ||
-      !activeClean ||
-      mode !== "auto" ||
-      activeClean.extraColumns.length === 0
-    ) {
-      return "UTC";
-    }
-    return detectCalendarZone(wasm, activeClean.timestamps);
-  }, [wasm, activeClean, mode]);
 
   // Auto mode: `activeClean` already went through NaN removal &
   // cleaning (cleanSeries above), then the auto pipeline analyses,
@@ -1282,7 +1238,7 @@ export default function App() {
         model,
         horizon: forecastHorizon,
         exogContext: manualExog?.context ?? undefined,
-        exogBlockedReason: manualExog?.blocked ?? null,
+        exogBlockedReason: manualExog?.blockedReason ?? null,
         intervals: mode === "manual",
       },
       mode === "auto" && autoResult !== null
@@ -1320,7 +1276,7 @@ export default function App() {
       horizon: forecastHorizon,
       futureRows: futureRowsOutcome.parsed,
       period: bundle?.period ?? null,
-      zone: "UTC",
+      zone: calendarZone,
       method,
       includeCalendarSines,
       intervals: true,
@@ -1339,14 +1295,15 @@ export default function App() {
     bundle,
     method,
     includeCalendarSines,
+    calendarZone,
   ]);
 
   // Multiple-entries feature selection: every other column (plus
   // the calendar sines, when toggled on) ranked against the
   // selected main column. Auto mode uses Pearson (its method
   // selector is reserved for the lag consensus); manual mode uses
-  // the selected method. The sine zone is the zone the axis
-  // proved regular in when the bundle found one, else UTC.
+  // the selected method. The sine zone is the page's single detected
+  // calendar zone, so this card and the lab agree on each date feature.
   const multiMethod = mode === "auto" ? "pearson" : method;
   const multiSelection = useMemo(() => {
     if (!wasm || !activeClean) {
@@ -1355,10 +1312,10 @@ export default function App() {
     return attempt(() =>
       runMultiFeatureSelection(wasm, activeClean, multiMethod, {
         includeCalendarSines,
-        sineZone: bundle?.regularGridZone ?? bundle?.frequencyZone ?? "UTC",
+        sineZone: calendarZone,
       }),
     );
-  }, [wasm, activeClean, multiMethod, includeCalendarSines, bundle]);
+  }, [wasm, activeClean, multiMethod, includeCalendarSines, calendarZone]);
 
   // The base context is expensive to build (period estimation runs WASM
   // FFTs and the median gap sorts every timestamp), so memoise it on the
@@ -1807,52 +1764,18 @@ export default function App() {
             </div>
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="min-w-0 space-y-2">
-              <Label htmlFor="forecast-horizon">Forecast horizon (steps beyond the series)</Label>
-              <Input
-                id="forecast-horizon"
-                type="number"
-                inputMode="numeric"
-                min={1}
-                max={MAX_FUTURE_FORECAST_STEPS}
-                step={1}
-                placeholder="automatic (about 20% of the series)"
-                value={horizonText}
-                onChange={(event) => setHorizonText(event.target.value)}
-                aria-invalid={horizonInput.error !== null}
-                aria-describedby="forecast-horizon-help"
-              />
-              <p
-                id="forecast-horizon-help"
-                className={
-                  horizonInput.error !== null
-                    ? "text-xs text-destructive"
-                    : "text-xs text-muted-foreground"
-                }
-              >
-                {horizonInput.error ??
-                  `Applies to auto and manual prediction (held-out scoring is unchanged; this is the future segment). Capped at ${MAX_FUTURE_FORECAST_STEPS} steps; leave empty for the automatic default.`}
-              </p>
-            </div>
-            <div className="min-w-0 space-y-2">
-              <Label>Horizon in effect</Label>
-              <p className="text-sm text-muted-foreground">
-                {forecastHorizon !== undefined
-                  ? `${forecastHorizon} step(s)`
-                  : activeClean
-                    ? `automatic (${futureForecastHorizon(activeClean.values.length)} step(s) for this series)`
-                    : "automatic"}
-              </p>
-              {mode === "manual" ? (
-                <p className="text-xs text-muted-foreground">
-                  Manual mode also needs future values for every selected
-                  exogenous column over this horizon; date-derived features are
-                  generated from the future timestamps.
-                </p>
-              ) : null}
-            </div>
-          </div>
+          <HorizonControl
+            value={horizonText}
+            onChange={setHorizonText}
+            parsed={horizonInput}
+            max={MAX_FUTURE_FORECAST_STEPS}
+            automaticSteps={
+              activeClean
+                ? futureForecastHorizon(activeClean.values.length)
+                : null
+            }
+            mode={mode}
+          />
 
           {parseError ? (
             <Alert variant="destructive">

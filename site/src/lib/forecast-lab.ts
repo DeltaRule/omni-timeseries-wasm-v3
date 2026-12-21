@@ -23,6 +23,7 @@ import {
 } from "./multivariate";
 import {
   FORECAST_MODEL_LABELS,
+  FUTURE_EXOG_REQUIRED,
   attempt,
   forecastDiagnostics,
   forecastTrainCount,
@@ -39,8 +40,10 @@ import {
 import type { ChartSeries } from "./showcase";
 import type { TimeSeriesWasm } from "./wasm";
 
-/** Stable code/message prefix for an exog model blocked on future values. */
-export const FUTURE_EXOG_REQUIRED = "FUTURE_EXOG_REQUIRED";
+// Re-exported for the UI/tests that already import it from this module; the
+// constant itself lives in pipeline.ts so a blocked bundle forecast carries
+// the same code without an import cycle.
+export { FUTURE_EXOG_REQUIRED };
 
 export interface HorizonInput {
   /** Parsed horizon, or null for "automatic" (empty input). */
@@ -99,6 +102,77 @@ export function toggleOverlayModel(
   return current.includes(key)
     ? current.filter((entry) => entry !== key)
     : [...current, key];
+}
+
+export interface ExogContextOptions {
+  method?: string;
+  /** Calendar zone shared by ranking, training and future date features. */
+  zone?: string;
+  includeCalendarSines?: boolean;
+  /** Manual override: undefined = relevance selection, [] = none. */
+  selectedFeatureNames?: string[];
+  /** Parsed future rows (timestamp + external columns named as in the upload). */
+  futureRows?: ParsedCsv | null;
+  /** Beyond-the-end horizon (default `futureForecastHorizon(n)`). */
+  horizon?: number;
+}
+
+export interface ExogContextPreparation {
+  selection: MultivariateSelection;
+  future: FutureExogPlan;
+  /** Training/future matrices, null when nothing is selected or they are incomplete. */
+  context: ForecastExogContext | null;
+  /** Why the matrices could not be built although features are selected. */
+  blockedReason: string | null;
+}
+
+/**
+ * One preparation path for the manual bundle and the forecast lab: rank the
+ * external columns and date sines against the target, plan/validate the
+ * future rows, and build the training/future matrices only when every
+ * required future value exists. `zone` is threaded through all three steps so
+ * a DST axis is ranked, fitted and extended in the same calendar.
+ */
+export function prepareExogContext(
+  wasm: TimeSeriesWasm,
+  clean: CleanSeries,
+  options: ExogContextOptions = {},
+): ExogContextPreparation {
+  const zone = options.zone ?? "UTC";
+  const horizon = options.horizon ?? futureForecastHorizon(clean.timestamps.length);
+  const selection = selectMultivariateFeatures(wasm, clean, {
+    method: options.method,
+    sineZone: zone,
+    includeCalendarSines: options.includeCalendarSines,
+    selectedFeatureNames: options.selectedFeatureNames,
+  });
+  const future = planFutureExogSafely(
+    wasm,
+    clean,
+    selection.selected,
+    options.futureRows,
+    { horizon, zone },
+  );
+  let context: ForecastExogContext | null = null;
+  let blockedReason: string | null = null;
+  if (selection.selected.length > 0) {
+    if (future.ready) {
+      try {
+        const training = buildTrainingExog(wasm, clean, selection.selected, zone);
+        const beyond = buildFutureExog(selection.selected, future);
+        context = {
+          exog: training.matrix,
+          futureExog: beyond.matrix,
+          nExog: training.nExog,
+        };
+      } catch (error) {
+        blockedReason = errorMessage(error);
+      }
+    } else {
+      blockedReason = future.reason ?? "future exogenous values are incomplete";
+    }
+  }
+  return { selection, future, context, blockedReason };
 }
 
 export interface ForecastLabOptions {
@@ -281,40 +355,19 @@ export function runForecastLab(
     );
   }
   const zone = options.zone ?? "UTC";
-  const selection = selectMultivariateFeatures(wasm, clean, {
+  const {
+    selection,
+    future,
+    context: exogContext,
+    blockedReason: exogBlockedReason,
+  } = prepareExogContext(wasm, clean, {
     method: options.method,
-    sineZone: zone,
+    zone,
     includeCalendarSines: options.includeCalendarSines,
     selectedFeatureNames: options.selectedFeatureNames,
+    futureRows: options.futureRows,
+    horizon,
   });
-  const future = planFutureExogSafely(
-    wasm,
-    clean,
-    selection.selected,
-    options.futureRows,
-    { horizon, zone },
-  );
-
-  let exogContext: ForecastExogContext | null = null;
-  let exogBlockedReason: string | null = null;
-  if (selection.selected.length > 0) {
-    if (future.ready) {
-      try {
-        const training = buildTrainingExog(wasm, clean, selection.selected, zone);
-        const beyond = buildFutureExog(selection.selected, future);
-        exogContext = {
-          exog: training.matrix,
-          futureExog: beyond.matrix,
-          nExog: training.nExog,
-        };
-      } catch (error) {
-        exogBlockedReason = errorMessage(error);
-      }
-    } else {
-      exogBlockedReason =
-        future.reason ?? "future exogenous values are incomplete";
-    }
-  }
 
   const requested = [...new Set(options.models)];
   const models: ForecastLabModelEntry[] = requested.map((model) => {
@@ -329,7 +382,10 @@ export function runForecastLab(
         outcome: reused,
         blockedReason:
           reused.status === "error" && reused.code === FUTURE_EXOG_REQUIRED
-            ? reused.message
+            ? reused.message.replace(
+                new RegExp(`^\\[${FUTURE_EXOG_REQUIRED}\\]\\s*`),
+                "",
+              )
             : null,
       };
     }
@@ -422,13 +478,15 @@ export function runForecastLab(
           .join(", ")}`
       : "");
   const status: ForecastLabResult["stage"]["status"] =
-    models.length === 0 || ok.length === 0
+    models.length === 0
       ? "error"
       : exogIsBlocked
         ? "blocked"
-        : failed.length > 0
-          ? "warning"
-          : "ok";
+        : ok.length === 0
+          ? "error"
+          : failed.length > 0
+            ? "warning"
+            : "ok";
 
   return {
     horizon,

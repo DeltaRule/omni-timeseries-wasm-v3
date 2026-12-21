@@ -152,7 +152,9 @@ datasets are gitignored build output; regenerate them with
   features are checkboxes over the ranked other CSV columns and
   calendar/date sines, with a manual override list (use the
   relevance-selected ones or clear them all) and a toggle for the
-  derived date sines. A shared horizon input drives both auto and manual
+  derived date sines (lag/rolling feature engineering stays in Auto
+  mode, not duplicated in the manual lab). A shared horizon input drives
+  both auto and manual
   prediction (empty keeps the automatic default). Every selected method
   is fitted on the same split and drawn on one overlay graph with
   legend toggles, plus 95% interval bounds where the export provides

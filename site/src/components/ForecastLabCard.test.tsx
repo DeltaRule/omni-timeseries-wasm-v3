@@ -153,7 +153,7 @@ describe("ForecastLabCard (manual exog/horizon/overlay/diagnostics UI)", () => {
     expect(markup).toContain("100 rows → 96 cleaned samples");
     expect(markup).toContain("3 missing value(s) filled by interpolate_series");
     expect(markup).toContain("1 duplicate timestamp(s) collapsed");
-    expect(markup).toContain("Exogenous features");
+    expect(markup).toContain("Feature candidates (external CSV columns + derived date sines)");
     expect(markup).toContain("humidity");
     expect(markup).toContain("date day sine");
     expect(markup).toContain('id="exog-humidity"');

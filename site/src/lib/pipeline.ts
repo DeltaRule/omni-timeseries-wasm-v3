@@ -17,6 +17,14 @@ export type Section<T> =
   | { status: "ok"; value: T }
   | { status: "error"; message: string; code: string | null };
 
+/**
+ * Stable code/message prefix for an exogenous forecast blocked because
+ * future values of the selected features are unavailable. Lives here (the
+ * `Section` boundary) so both the bundle and the forecast lab report the
+ * same machine-readable code instead of a bare reason with `code: null`.
+ */
+export const FUTURE_EXOG_REQUIRED = "FUTURE_EXOG_REQUIRED";
+
 export function attempt<T>(run: () => T): Section<T> {
   try {
     return { status: "ok", value: run() };
@@ -3200,7 +3208,9 @@ export function runAnalysisBundle(
           options.exogBlockedReason != null &&
           isExogenousForecastModel(options.model)
         ) {
-          throw new Error(options.exogBlockedReason);
+          throw new Error(
+            `[${FUTURE_EXOG_REQUIRED}] ${options.exogBlockedReason}`,
+          );
         }
         return runForecastModel(
           wasm,
