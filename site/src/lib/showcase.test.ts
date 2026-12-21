@@ -745,6 +745,12 @@ describe("showcase registry", () => {
     expect(
       backtestSummaryText(summary, { model: "ar", horizon: 1 }),
     ).not.toContain("constant path");
+    // horizon 3: equal endpoints do not prove a constant path (the
+    // intermediate step is not in the flat result), so it must not be
+    // asserted as one.
+    const longHorizon = backtestSummaryText(summary, { model: "ar", horizon: 3 });
+    expect(longHorizon).not.toContain("constant path");
+    expect(longHorizon).toContain("whole path is not proven flat");
     expect(() => summarizeBacktest([1, 2, 3])).toThrow(/fold blocks/);
   });
 

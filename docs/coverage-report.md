@@ -52,10 +52,10 @@ per-function regions the LCOV record does not.
   `src/forecast.rs`, `src/garch.rs`, `src/limits.rs`, `src/missing.rs`, `src/multiseries.rs`, `src/resampling.rs`, `src/rolling.rs`,
   `src/special_functions.rs`, `src/statespace.rs`, `src/stats.rs`, `src/uc.rs`, `src/validation.rs`).
   Within a file, non-test lines are those before its first
-  `#[cfg(test)]` module declaration (`src/lib.rs` is the only
-  production file that still declares test modules, at its recorded
-  `non_test_cutoff_line`); production modules without such a
-  declaration count in full. Uncovered ranges are recorded
+  `#[cfg(test)]` module declaration (each file's recorded
+  `non_test_cutoff_line`, or one past its last line when it declares
+  none); production modules without such a declaration count in full.
+  Uncovered ranges are recorded
   per source file (`files.<source>.uncovered_ranges_non_test`);
   line numbers are revision-specific. Test-only source files
   (`src/tests.rs`, `src/wasm_tests.rs`, `src/boundary_sweep_tests.rs`,
@@ -6279,8 +6279,8 @@ marker `NaN` (the site renders it as "unavailable" and offers sMAPE from
 the fold blocks). The baseline was regenerated in the same change:
 non-test lines 18,580 -> 18,690 (96.43% -> 96.33%; 663 -> 685
 uncovered) and non-test regions 22,377 -> 22,511 (92.18% -> 92.17%;
-1,749 -> 1,763 uncovered). `src/forecast.rs` (cutoff unchanged) shifted
-by the longer `backtest_metrics` documentation and the removed
+1,749 -> 1,763 uncovered). `src/forecast.rs` (cutoff 3,729 -> 3,741)
+shifted by the longer `backtest_metrics` documentation and the removed
 `ZeroActualValue` return edge; `src/ffi.rs` shifted by one line in the
 export documentation (cutoff 4,151 -> 4,152). Every earlier line and
 region in those files reappears at its shifted home with the same

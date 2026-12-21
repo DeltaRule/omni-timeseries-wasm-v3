@@ -629,8 +629,11 @@ export interface ForecastDiagnostic {
  * - a missing held-out score and a training-origin future extension are
  *   surfaced rather than silently rendered as "—" / an unlabelled tail.
  *
- * `values` is the training slice when the caller has it; it only
- * distinguishes a constant input from a degenerate model output.
+ * `values` is the series the model was trained on; the full series is
+ * fine because only its first `outcome.trainCount` samples (the actual
+ * training slice) are inspected. That distinction matters: a constant
+ * *training* slice explains a flat forecast, while a varying training
+ * slice with a flat ARIMA path is a degenerate fit.
  */
 export function forecastDiagnostics(
   outcome: ForecastOutcome,
@@ -638,8 +641,12 @@ export function forecastDiagnostics(
 ): ForecastDiagnostic[] {
   const diagnostics: ForecastDiagnostic[] = [];
   if (isConstantForecast(outcome.forecasts)) {
+    const trainingValues =
+      options.values === undefined
+        ? undefined
+        : Array.from(options.values).slice(0, Math.max(0, outcome.trainCount));
     const constantInput =
-      options.values !== undefined && isConstantSeries(options.values);
+      trainingValues !== undefined && isConstantSeries(trainingValues);
     if (outcome.model === "ses") {
       diagnostics.push({
         severity: "info",

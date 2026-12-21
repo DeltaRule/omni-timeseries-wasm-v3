@@ -2025,6 +2025,19 @@ describe("forecast helpers", () => {
     expect(constantInput.map((entry) => entry.code)).not.toContain(
       "CONSTANT_ARIMA",
     );
+    // Only the first `trainCount` samples are the training slice: a
+    // constant training slice with a varying held-out tail explains the
+    // flat path and must not be reported as a degenerate ARIMA.
+    const constantTrainingSlice = forecastDiagnostics(
+      outcome({ model: "arima", label: "ARIMA", forecasts: [5, 5, 5], trainCount: 4 }),
+      { values: Float64Array.from([7, 7, 7, 7, 100, 200]) },
+    );
+    expect(constantTrainingSlice.map((entry) => entry.code)).toContain(
+      "CONSTANT_INPUT",
+    );
+    expect(constantTrainingSlice.map((entry) => entry.code)).not.toContain(
+      "CONSTANT_ARIMA",
+    );
     // Unavailable MAPE is named, with zero-safe alternatives.
     const mape = forecastDiagnostics(
       outcome({ testMetrics: { mae: 1, rmse: 1, mape: null, smape: 2 } }),

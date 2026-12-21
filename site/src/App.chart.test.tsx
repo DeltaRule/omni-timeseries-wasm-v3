@@ -4,9 +4,11 @@ import { describe, expect, it } from "vitest";
 import {
   CalendarCandidateTable,
   CalendarSineToggle,
+  DiagnosticNote,
   PipelineStepsList,
   SectionCard,
   buildForecastChartSeries,
+  forecastFlatnessDiagnostic,
   forecastFlatnessNote,
   lagRangeLabel,
   lagSectionLabel,
@@ -373,15 +375,54 @@ describe("buildForecastChartSeries (main chart forecast segments)", () => {
     expect(series[0]?.data[series[0].data.length - 1]?.index).toBe(4);
   });
 
-  it("explains a constant forecast path instead of leaving a flat line silent", () => {
+  it("explains a constant forecast path with its severity, never leaving a flat line silent", () => {
     expect(
       forecastFlatnessNote(outcomeOf({ forecasts: [1, 2, 3], trainCount: 4 })),
     ).toBeNull();
-    expect(
-      forecastFlatnessNote(outcomeOf({ model: "ses", forecasts: [5, 5], trainCount: 4 })),
-    ).toContain("by definition");
-    expect(
-      forecastFlatnessNote(outcomeOf({ model: "arima", forecasts: [5, 5], trainCount: 4 })),
-    ).toContain("constant on this data");
+    const ses = forecastFlatnessNote(
+      outcomeOf({ model: "ses", forecasts: [5, 5], trainCount: 4 }),
+    );
+    expect(ses).toContain("by definition");
+    expect(ses).toMatch(/^Note: /);
+    const arima = forecastFlatnessNote(
+      outcomeOf({ model: "arima", forecasts: [5, 5], trainCount: 4 }),
+    );
+    expect(arima).toContain("constant on this data");
+    // A degenerate ARIMA is a warning, not an informational note.
+    expect(arima).toMatch(/^Warning: /);
+    // A constant training slice explains the same flat path even when
+    // the held-out tail passed in is not constant.
+    const constantTrainingSlice = forecastFlatnessNote(
+      outcomeOf({ model: "arima", forecasts: [5, 5], trainCount: 4 }),
+      [7, 7, 7, 7, 100, 200],
+    );
+    expect(constantTrainingSlice).toContain("input series is constant");
+    expect(constantTrainingSlice).toMatch(/^Note: /);
+  });
+
+  it("renders severity in text and styling, so a warning never looks informational", () => {
+    const warning = forecastFlatnessDiagnostic(
+      outcomeOf({ model: "arima", forecasts: [5, 5], trainCount: 4 }),
+    );
+    if (!warning) {
+      throw new Error("expected a flat-ARIMA warning diagnostic");
+    }
+    expect(warning.severity).toBe("warning");
+    const warningMarkup = renderToStaticMarkup(
+      <DiagnosticNote diagnostic={warning} />,
+    );
+    expect(warningMarkup).toContain("Warning:");
+    expect(warningMarkup).toContain("text-destructive");
+
+    const info = forecastFlatnessDiagnostic(
+      outcomeOf({ model: "ses", forecasts: [5, 5], trainCount: 4 }),
+    );
+    if (!info) {
+      throw new Error("expected an SES informational diagnostic");
+    }
+    expect(info.severity).toBe("info");
+    const infoMarkup = renderToStaticMarkup(<DiagnosticNote diagnostic={info} />);
+    expect(infoMarkup).toContain("Note:");
+    expect(infoMarkup).not.toContain("text-destructive");
   });
 });

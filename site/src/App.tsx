@@ -281,17 +281,41 @@ export function buildForecastChartSeries(
 }
 
 /**
- * One-line explanation when the selected model's held-out forecast is a
- * constant path, so a flat line is never silent. SES is flat by
- * definition (every step is the final level); a constant input explains
- * any model's flat path; any other model is stated as data-dependent,
- * and a flat ARIMA path is explicitly called degenerate rather than
- * by-design. Exported for the chart tests in App.chart.test.tsx.
+ * Render a diagnostic's severity as text (never colour alone):
+ * warnings are prefixed "Warning" and informational notes "Note".
+ * Exported for the App tests in App.chart.test.tsx.
  */
-export function forecastFlatnessNote(
+export function diagnosticText(diagnostic: ForecastDiagnostic): string {
+  return `${diagnostic.severity === "warning" ? "Warning" : "Note"}: ${diagnostic.message}`;
+}
+
+/**
+ * Render one diagnostic with its severity visible: the text always
+ * carries the "Warning"/"Note" prefix, and warnings additionally use
+ * the destructive colour (never colour alone). Exported for the App
+ * tests in App.chart.test.tsx.
+ */
+export function DiagnosticNote({ diagnostic }: { diagnostic: ForecastDiagnostic }) {
+  return (
+    <span
+      className={
+        diagnostic.severity === "warning" ? "text-destructive" : undefined
+      }
+    >
+      {diagnosticText(diagnostic)}
+    </span>
+  );
+}
+
+/**
+ * The flat-path diagnostic for one outcome, or null when the path
+ * varies. Exported so the rendering can style by severity while the
+ * string helper below stays convenient for one-line notes.
+ */
+export function forecastFlatnessDiagnostic(
   outcome: ForecastOutcome,
   values?: ArrayLike<number>,
-): string | null {
+): ForecastDiagnostic | null {
   const flatCodes = new Set<ForecastDiagnostic["code"]>([
     "SES_CONSTANT_BY_DESIGN",
     "CONSTANT_INPUT",
@@ -299,10 +323,27 @@ export function forecastFlatnessNote(
     "CONSTANT_FORECAST",
   ]);
   return (
-    forecastDiagnostics(outcome, { values }).find((diagnostic) =>
-      flatCodes.has(diagnostic.code),
-    )?.message ?? null
+    forecastDiagnostics(outcome, { values }).find((entry) =>
+      flatCodes.has(entry.code),
+    ) ?? null
   );
+}
+
+/**
+ * One-line explanation when the selected model's held-out forecast is a
+ * constant path, so a flat line is never silent. SES is flat by
+ * definition (every step is the final level); a constant input explains
+ * any model's flat path; any other model is stated as data-dependent,
+ * and a flat ARIMA path is explicitly called degenerate rather than
+ * by-design. The severity is part of the returned text. Exported for
+ * the chart tests in App.chart.test.tsx.
+ */
+export function forecastFlatnessNote(
+  outcome: ForecastOutcome,
+  values?: ArrayLike<number>,
+): string | null {
+  const diagnostic = forecastFlatnessDiagnostic(outcome, values);
+  return diagnostic ? diagnosticText(diagnostic) : null;
 }
 
 /**
@@ -1137,6 +1178,9 @@ export default function App() {
     bundle?.forecast ?? null,
   );
   const headlineOutcome = headlineForecast.outcome;
+  const headlineFlatness = headlineOutcome
+    ? forecastFlatnessDiagnostic(headlineOutcome, activeClean?.values)
+    : null;
   const autoBestLag = mode === "auto" ? (autoResult?.bestLag ?? null) : null;
   const headlineBestLag = resolveHeadlineBestLag(
     mode,
@@ -1692,9 +1736,9 @@ export default function App() {
               </CardHeader>
               <CardContent>
                 <SeriesLineChart seriesList={mainChartSeries} />
-                {headlineOutcome && forecastFlatnessNote(headlineOutcome, activeClean?.values) ? (
+                {headlineFlatness ? (
                   <p className="mt-2 text-xs text-muted-foreground">
-                    {forecastFlatnessNote(headlineOutcome, activeClean?.values)}
+                    <DiagnosticNote diagnostic={headlineFlatness} />
                   </p>
                 ) : null}
               </CardContent>
@@ -2087,7 +2131,9 @@ export default function App() {
                         return (
                           <p key={model}>
                             <strong>{outcome.value.label}</strong>:{" "}
-                            {notes.map((note) => note.message).join(" ")}
+                            {notes.map((note) => (
+                              <DiagnosticNote key={note.code} diagnostic={note} />
+                            ))}
                           </p>
                         );
                       })}

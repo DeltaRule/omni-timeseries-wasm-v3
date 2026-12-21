@@ -1026,8 +1026,14 @@ export interface BacktestSummary {
   mape: number | null;
   /** Zero-safe alternative `100 · mean(2|e| / (|actual| + |forecast|))`. */
   smape: number;
-  /** Folds whose one-step and h-step forecasts are identical. */
-  constantFolds: number;
+  /**
+   * Folds whose one-step and h-step forecasts are identical. With
+   * horizon 2 those are the whole path, so equality means a constant
+   * path; for horizon > 2 only the endpoints are visible in the flat
+   * result and intermediate steps are unknown, so this is endpoint
+   * agreement, not proof of a constant path.
+   */
+  matchingEndpointFolds: number;
 }
 
 /**
@@ -1039,9 +1045,10 @@ export interface BacktestSummary {
  * is undefined there); it is reported as `null` here so the UI can say
  * "unavailable" instead of rendering `NaN`, while MAE/RMSE and the
  * zero-safe sMAPE (computed from each fold's recovered actual
- * `forecast + error`) stay available. `constantFolds` counts folds whose
- * one-step and h-step forecasts coincide, so a flat path is diagnosed
- * rather than silently drawn.
+ * `forecast + error`) stay available. `matchingEndpointFolds` counts
+ * folds whose one-step and h-step forecasts coincide: the whole path for
+ * horizon 2, but only the endpoints for a longer horizon, so a flat path
+ * is diagnosed rather than silently drawn without overclaiming.
  */
 export function summarizeBacktest(raw: readonly number[]): BacktestSummary {
   if (raw.length < 3 + 5 || (raw.length - 3) % 5 !== 0) {
@@ -1053,7 +1060,7 @@ export function summarizeBacktest(raw: readonly number[]): BacktestSummary {
   const aggregate = raw.length - 3;
   const origins: number[] = [];
   let symmetric = 0;
-  let constantFolds = 0;
+  let matchingEndpointFolds = 0;
   for (let fold = 0; fold < folds; fold += 1) {
     const base = fold * 5;
     origins.push(raw[base] as number);
@@ -1062,7 +1069,7 @@ export function summarizeBacktest(raw: readonly number[]): BacktestSummary {
     const hStepForecast = raw[base + 3] as number;
     const hStepError = raw[base + 4] as number;
     if (oneStepForecast === hStepForecast) {
-      constantFolds += 1;
+      matchingEndpointFolds += 1;
     }
     for (const [forecast, error] of [
       [oneStepForecast, oneStepError],
@@ -1084,15 +1091,18 @@ export function summarizeBacktest(raw: readonly number[]): BacktestSummary {
     rmse: raw[aggregate + 1] as number,
     mape: Number.isNaN(wasmMape) ? null : wasmMape,
     smape: (100 * symmetric) / scored,
-    constantFolds,
+    matchingEndpointFolds,
   };
 }
 
 /**
  * One-line backtest summary: MAPE is labelled unavailable (never `NaN`)
  * when a zero actual makes it undefined, sMAPE is always offered as the
- * zero-safe alternative, and a flat forecast path is named with the
- * model's reason (SES is flat by definition, any other model is flagged).
+ * zero-safe alternative, and matching forecast endpoints are named with
+ * the model's reason. Endpoint equality is only called a constant path
+ * for horizon 2 (where the endpoints are the whole path); for a longer
+ * horizon the intermediate steps are not in the flat result, so the
+ * summary says so instead of overclaiming.
  */
 export function backtestSummaryText(
   summary: BacktestSummary,
@@ -1102,16 +1112,20 @@ export function backtestSummaryText(
     summary.mape === null
       ? "MAPE=unavailable (zero actual in scored window)"
       : `MAPE=${formatNumber(summary.mape)}%`;
-  const horizonVaries = (options.horizon ?? 0) > 1;
-  const flatness = !horizonVaries
-    ? ""
-    : summary.constantFolds === summary.folds
-      ? options.model === "ses"
-        ? "; every fold's one-step and h-step forecast coincide (SES repeats its final level by definition)"
-        : "; every fold's one-step and h-step forecast coincide (a constant path, not a varying forecast)"
-      : summary.constantFolds > 0
-        ? `; ${summary.constantFolds}/${summary.folds} folds have identical one-step and h-step forecasts`
-        : "";
+  const horizon = options.horizon ?? 0;
+  const endpointMatches = summary.matchingEndpointFolds === summary.folds;
+  const flatness =
+    horizon <= 1
+      ? ""
+      : endpointMatches
+        ? options.model === "ses"
+          ? "; every fold's one-step and h-step forecast coincide (SES repeats its final level by definition)"
+          : horizon === 2
+            ? "; every fold's one-step and h-step forecast coincide (a constant path, not a varying forecast)"
+            : "; every fold's one-step and h-step forecast coincide (endpoints only: with horizon > 2 the intermediate steps are not reported, so the whole path is not proven flat)"
+        : summary.matchingEndpointFolds > 0
+          ? `; ${summary.matchingEndpointFolds}/${summary.folds} folds have identical one-step and h-step forecasts`
+          : "";
   return (
     `${summary.folds} fold(s) at origins [${summary.origins.join(", ")}]; ` +
     `MAE=${formatNumber(summary.mae)}, RMSE=${formatNumber(summary.rmse)}, ` +
