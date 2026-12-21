@@ -99,6 +99,30 @@ describe("PipelineStepsList (App auto/manual stepper rendering)", () => {
     // each contributes its status text plus its detail prefix.
     expect(markup.split("Skipped")).toHaveLength(5);
   });
+
+  it("renders a partial step as needs-attention, never as Done", () => {
+    // Playwright regression: a usable best model plus failed models was
+    // rendered as plain Done in auto mode.
+    const markup = renderToStaticMarkup(
+      <PipelineStepsList
+        steps={[
+          { label: "1 · Upload one CSV", status: "done", detail: "data.csv · 20 rows" },
+          { label: "2 · NaN removal & cleaning", status: "done", detail: "20 cleaned samples" },
+          { label: "3 · Analyse", status: "done", detail: "20 samples; ADF ok" },
+          { label: "4 · Feature selection", status: "done", detail: "best lag 1" },
+          {
+            label: "5 · Prediction",
+            status: "warning",
+            detail: "best SES; 11/12 models ran; failed: ets [TOO_MUCH_WORK]",
+          },
+        ]}
+      />,
+    );
+    expect(markup).toContain("Partial — needs attention, see below");
+    expect(markup).toContain("ets [TOO_MUCH_WORK]");
+    // Five steps, but only the four fully successful ones say Done.
+    expect(markup.match(/>Done</g)).toHaveLength(4);
+  });
 });
 
 describe("SectionCard controls (App multiple-entries sine toggle)", () => {

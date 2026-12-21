@@ -2262,21 +2262,27 @@ fn backtest_fit(
 }
 
 /// Aggregate MAE/RMSE/MAPE over the pooled per-fold `(actual, forecast,
-/// original series index)` entries. A zero actual errors
-/// (`ZeroActualValue`) instead of producing an infinite MAPE term.
+/// original series index)` entries. MAE and RMSE are well defined for
+/// every actual, so they always score. MAPE divides by the actual and is
+/// therefore *unavailable* when any scored actual is zero: that slot is
+/// `NaN` (the documented unavailable marker) instead of failing the
+/// whole run - callers still get the per-fold blocks and MAE/RMSE, and
+/// can compute a zero-safe alternative such as sMAPE from them.
 fn backtest_metrics(scored: &[(f64, f64, usize)]) -> Result<(f64, f64, f64), SeriesError> {
     if scored.is_empty() {
         return Err(SeriesError::EmptyInput);
     }
     let (mut abs_sum, mut sq_sum, mut mape_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
-    for &(actual, forecast, index) in scored {
-        if actual == 0.0 {
-            return Err(SeriesError::ZeroActualValue { index });
-        }
+    let mut mape_defined = true;
+    for &(actual, forecast, _index) in scored {
         let error = finite_checked(actual - forecast)?;
         abs_sum = finite_checked(abs_sum + error.abs())?;
         sq_sum = finite_checked(sq_sum + error * error)?;
-        mape_sum = finite_checked(mape_sum + finite_checked(error.abs() / actual.abs())?)?;
+        if actual == 0.0 {
+            mape_defined = false;
+        } else {
+            mape_sum = finite_checked(mape_sum + finite_checked(error.abs() / actual.abs())?)?;
+        }
     }
     #[allow(
         clippy::cast_precision_loss,
@@ -2285,7 +2291,11 @@ fn backtest_metrics(scored: &[(f64, f64, usize)]) -> Result<(f64, f64, f64), Ser
     let count = scored.len() as f64;
     let mae = finite_checked(abs_sum / count)?;
     let rmse = finite_checked((sq_sum / count).sqrt())?;
-    let mean_abs_pct_error = finite_checked(100.0 * (mape_sum / count))?;
+    let mean_abs_pct_error = if mape_defined {
+        finite_checked(100.0 * (mape_sum / count))?
+    } else {
+        f64::NAN
+    };
     Ok((mae, rmse, mean_abs_pct_error))
 }
 
@@ -2294,7 +2304,9 @@ fn backtest_metrics(scored: &[(f64, f64, usize)]) -> Result<(f64, f64, f64), Ser
 /// one-step and h-step targets. The flat layout is
 /// `[fold blocks..., mae, rmse, mape]` with each fold block
 /// `[origin, one_step_forecast, one_step_error, h_step_forecast,
-/// h_step_error]` (errors are `actual - forecast`).
+/// h_step_error]` (errors are `actual - forecast`). MAE/RMSE always
+/// score; MAPE is `NaN` when a scored actual is zero (it is undefined
+/// there), never a whole-run error.
 #[allow(
     clippy::too_many_arguments,
     reason = "boundary signature mirrored from ffi::forecast_backtest_series; every argument is a documented JS input"

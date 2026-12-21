@@ -176,8 +176,8 @@ count-window/EWMA rolling increment, the §10.6
 validation-precedence alignment, the missing-data increment,
 and for the explicit-import expansion that removed the
 non-test lib's wildcard imports — see `README.md` "Exported API"):
-`time_series_wasm_v3_bg.wasm` is **897,876 bytes** (SHA-256
-`80f3eb028f22f8666fc34c64c80e35ce20cffaafeda7183c65cb95f628ca2b7d`).
+`time_series_wasm_v3_bg.wasm` is **897,857 bytes** (SHA-256
+`4366d53fc9cde6eb3ba0b8764d959d704f4e3fa8f38c83bc3a66c496989e2fbe`).
 The local pre-push `release-artefact-check` hook
 (`python3 verification/check_release_artefact.py`) re-measures this
 record on every push: it builds the release `--target nodejs` and

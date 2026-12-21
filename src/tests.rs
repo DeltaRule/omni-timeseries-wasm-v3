@@ -8047,15 +8047,48 @@ fn backtest_never_reads_post_origin_samples() {
 }
 
 #[test]
-fn backtest_rejects_zero_actual_in_the_scored_window() {
+fn backtest_reports_unavailable_mape_for_zero_actuals_instead_of_failing() {
+    // Regression (Playwright on the zero-crossing weather series): a
+    // zero held-out actual made the whole backtest error, discarding
+    // every fold. MAE/RMSE are defined there, so they must still score;
+    // only the MAPE slot becomes the documented unavailable marker NaN.
     let timestamps: Vec<i64> = (0..30).map(|i| i * 1_000).collect();
     let mut values: Vec<f64> = (0..30).map(|t| 10.0 + t as f64).collect();
     // The first fold's origin (16) is a scored one-step target.
     values[16] = 0.0;
-    assert_eq!(
-        compute_forecast_backtest(&timestamps, &values, "ar", 2, "expanding", 12, 6, 0, 1),
-        Err(SeriesError::ZeroActualValue { index: 16 })
+    let output =
+        compute_forecast_backtest(&timestamps, &values, "ar", 2, "expanding", 12, 6, 0, 1).unwrap();
+    let folds = (output.len() - BACKTEST_AGGREGATE_COUNT) / BACKTEST_FOLD_STRIDE;
+    assert_eq!(folds, 3);
+    let (mae, rmse, mape) = (
+        output[output.len() - 3],
+        output[output.len() - 2],
+        output[output.len() - 1],
     );
+    let mut abs_sum = 0.0;
+    let mut sq_sum = 0.0;
+    for fold in 0..folds {
+        let base = fold * BACKTEST_FOLD_STRIDE;
+        let one_step_error = output[base + 2];
+        let h_step_error = output[base + 4];
+        abs_sum += one_step_error.abs() + h_step_error.abs();
+        sq_sum += one_step_error * one_step_error + h_step_error * h_step_error;
+    }
+    let count = (2 * folds) as f64;
+    assert_close(mae, abs_sum / count, 1e-12, "mae with a zero actual");
+    assert_close(
+        rmse,
+        (sq_sum / count).sqrt(),
+        1e-12,
+        "rmse with a zero actual",
+    );
+    assert!(mape.is_nan(), "MAPE must be unavailable (NaN), got {mape}");
+
+    // Without a zero actual the MAPE aggregate is unchanged: a full score.
+    values[16] = 1.0;
+    let scored =
+        compute_forecast_backtest(&timestamps, &values, "ar", 2, "expanding", 12, 6, 0, 1).unwrap();
+    assert!(scored[scored.len() - 1].is_finite());
 }
 
 #[test]

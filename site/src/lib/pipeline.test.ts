@@ -24,10 +24,13 @@ import {
   exclusiveEndAfterMs,
   extrapolatedFutureTimestamps,
   featureMaxLagForLength,
+  forecastDiagnostics,
   forecastTrainCount,
   futureForecastHorizon,
   MAX_FUTURE_FORECAST_STEPS,
   gridStartTimestamps,
+  isConstantForecast,
+  isConstantSeries,
   medianGapMs,
   mutualInfoPairVisits,
   runAdfTest,
@@ -39,6 +42,7 @@ import {
   selectSubDailyPeriod,
   sesOneStepFitted,
   subDailySeasonalPeriod,
+  type ForecastOutcome,
 } from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -1947,17 +1951,97 @@ describe("bucketStartTimestamps", () => {
 });
 
 describe("forecast helpers", () => {
-  it("computeMetrics matches hand-computed MAE/RMSE/MAPE", () => {
+  it("computeMetrics matches hand-computed MAE/RMSE/MAPE/sMAPE", () => {
     const metrics = computeMetrics([100, 200], [110, 190]);
     expect(metrics.mae).toBe(10);
     expect(metrics.rmse).toBe(10);
     expect(metrics.mape).toBeCloseTo(7.5, 10);
-    // Zero actual: MAPE is undefined (null) but MAE/RMSE still score —
-    // a zero-containing series must not lose its whole held-out score.
+    expect(metrics.smape).toBeCloseTo(7.326007326, 9);
+    // Zero actual: MAPE is undefined (null) but MAE/RMSE/sMAPE still
+    // score — a zero-containing series must not lose its whole held-out
+    // score.
     const withZero = computeMetrics([0, 100], [50, 110]);
     expect(withZero.mae).toBe(30);
     expect(withZero.rmse).toBeCloseTo(Math.sqrt(1300), 10);
     expect(withZero.mape).toBeNull();
+    expect(withZero.smape).toBeCloseTo(104.761904762, 9);
+    // Both sides zero is a zero error, not a division by zero.
+    expect(computeMetrics([0], [0]).smape).toBe(0);
+  });
+
+  it("classifies constant paths without conflating them with a one-point series", () => {
+    expect(isConstantSeries([5, 5, 5])).toBe(true);
+    expect(isConstantSeries([5, 6, 5])).toBe(false);
+    expect(isConstantSeries([])).toBe(false);
+    expect(isConstantForecast([5, 5, 5])).toBe(true);
+    // A single step is trivially equal to itself but is not a flat path.
+    expect(isConstantForecast([5])).toBe(false);
+  });
+
+  it("diagnoses SES-by-design, degenerate ARIMA, MAPE and fallback cases", () => {
+    const outcome = (
+      overrides: Partial<ForecastOutcome> = {},
+    ): ForecastOutcome => ({
+      model: "ar",
+      label: "AR(1) by OLS",
+      forecasts: [1, 2, 3],
+      futureForecasts: [4],
+      futureRefitOnAllSamples: true,
+      sesFitted: null,
+      trainMetrics: { mae: 1, rmse: 1, mape: 1 },
+      testMetrics: { mae: 1, rmse: 1, mape: 1, smape: 1 },
+      horizon: 3,
+      trainCount: 6,
+      order: 1,
+      zeroActualShift: null,
+      ...overrides,
+    });
+    // SES's flat multi-step level is by design, never a warning.
+    const ses = forecastDiagnostics(
+      outcome({ model: "ses", label: "SES", forecasts: [5, 5, 5] }),
+    );
+    expect(ses.map((entry) => entry.code)).toContain("SES_CONSTANT_BY_DESIGN");
+    expect(ses.find((entry) => entry.code === "SES_CONSTANT_BY_DESIGN")?.severity).toBe(
+      "info",
+    );
+    // A flat ARIMA on varying input is a degenerate fit: warning.
+    const arima = forecastDiagnostics(
+      outcome({ model: "arima", label: "ARIMA", forecasts: [5, 5, 5] }),
+      { values: Float64Array.from([1, 4, 2, 8]) },
+    );
+    expect(arima.map((entry) => entry.code)).toContain("CONSTANT_ARIMA");
+    expect(arima.find((entry) => entry.code === "CONSTANT_ARIMA")?.severity).toBe(
+      "warning",
+    );
+    expect(arima.find((entry) => entry.code === "CONSTANT_ARIMA")?.message).toContain(
+      "degenerate",
+    );
+    // The same flat ARIMA on constant input is explained, not alarmed.
+    const constantInput = forecastDiagnostics(
+      outcome({ model: "arima", label: "ARIMA", forecasts: [5, 5, 5] }),
+      { values: Float64Array.from([7, 7, 7]) },
+    );
+    expect(constantInput.map((entry) => entry.code)).toContain("CONSTANT_INPUT");
+    expect(constantInput.map((entry) => entry.code)).not.toContain(
+      "CONSTANT_ARIMA",
+    );
+    // Unavailable MAPE is named, with zero-safe alternatives.
+    const mape = forecastDiagnostics(
+      outcome({ testMetrics: { mae: 1, rmse: 1, mape: null, smape: 2 } }),
+    );
+    expect(mape.find((entry) => entry.code === "MAPE_UNAVAILABLE")?.message).toContain(
+      "sMAPE",
+    );
+    // A missing held-out score and a training-origin future are surfaced.
+    const degraded = forecastDiagnostics(
+      outcome({ testMetrics: null, futureRefitOnAllSamples: false }),
+    );
+    expect(degraded.map((entry) => entry.code)).toEqual(
+      expect.arrayContaining(["NO_HELD_OUT_SCORE", "FUTURE_REFIT_FALLBACK"]),
+    );
+    expect(degraded.find((entry) => entry.code === "NO_HELD_OUT_SCORE")?.severity).toBe(
+      "warning",
+    );
   });
 
   it("callForecastWithZeroActualShift reads metrics from the end past interval blocks and trailing values", () => {

@@ -113,7 +113,15 @@ datasets are gitignored build output; regenerate them with
   one (training RMSEs are never ranked against held-out ones; a
   training-only pick is labelled as such, and a held-out winner's
   score is labelled a *selection* score in the UI, since the winner
-  was chosen on that slice). For simple exponential smoothing the
+  was chosen on that slice). A prediction stage that still produces
+  a winner while some models failed is marked **Partial** (needs
+  attention), never Done: the stepper names every failed model with
+  its stable `[CODE]` and the prediction card lists each full error
+  message. Flat paths are diagnosed per model instead of left silent
+  (SES's final level is constant by definition; a flat ARIMA on
+  non-constant input is flagged as a degenerate fit, not excused as
+  by-design; a constant input explains any model's flat path). For
+  simple exponential smoothing the
   chart also draws the one-step fitted (smoothed-level) path over the
   training slice: SES multi-step forecasts are a constant final level
   by definition, so that flat tail is correct SES behaviour rather
@@ -150,7 +158,11 @@ datasets are gitignored build output; regenerate them with
   visible whether each ranked or was excluded, and a
   best-correlate-per-column table); and a forecast model selector (every
   forecast model in `FORECAST_MODEL_KEYS`) fitted on an 80% time split only, scored with held-out
-  MAE/RMSE/MAPE next to the WASM training metrics. Every number is
+  MAE/RMSE/MAPE/sMAPE next to the WASM training metrics. MAPE renders as
+  “—” with an explanation when a zero actual makes it undefined, and
+  sMAPE is shown as the zero-safe alternative; the rolling-origin
+  backtest likewise reports MAE/RMSE and marks MAPE unavailable (`NaN`)
+  instead of failing the whole run on zero-crossing data. Every number is
   computed in the browser by the WASM module; one section failing
   (e.g. `IRREGULAR_FREQUENCY` on an irregular axis) shows its caught
   `[CODE]` error instead of breaking the page.

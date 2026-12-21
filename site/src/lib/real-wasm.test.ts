@@ -28,7 +28,12 @@ import {
   runForecastModel,
   selectCleanColumn,
 } from "./pipeline";
-import { makeShowcaseContext, runShowcase } from "./showcase";
+import {
+  backtestSummaryText,
+  makeShowcaseContext,
+  runShowcase,
+  summarizeBacktest,
+} from "./showcase";
 import type { CleanSeries } from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -207,6 +212,54 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     if (forecastFailureSummary(auto.forecastCandidates) !== "") {
       expect(predictionDetail).toContain(forecastFailureSummary(auto.forecastCandidates));
     }
+    // A usable winner plus any failed model is a partial step: the
+    // stepper must not say plain Done (Playwright regression).
+    const failedForecasts = auto.forecastCandidates.filter(
+      (candidate) => candidate.outcome.status === "error",
+    );
+    const forecastStage = auto.stages.find((stage) => stage.id === "forecast");
+    expect(forecastStage?.status).toBe(
+      failedForecasts.length > 0 ? "warning" : "ok",
+    );
+  }, 120_000);
+
+  it("backtest survives zero-crossing temperatures (real WASM)", () => {
+    // Playwright regression: a zero held-out temperature made the whole
+    // forecast_backtest_series call fail with [ZERO_ACTUAL_VALUE],
+    // discarding every fold. MAE/RMSE must still score, MAPE is NaN.
+    const text = readFileSync(path.join(here, "fixtures/weather.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    // Index 125 of the fixture is exactly 0.0 °C; this slice keeps it
+    // inside the scored window of an origin-5 fold (horizon 1, step 1).
+    const timestamps = clean.timestamps.slice(120, 140);
+    const values = clean.values.slice(120, 140);
+    expect([...values]).toContain(0);
+    const raw = wasm.forecast_backtest_series(
+      timestamps,
+      values,
+      "ar",
+      1,
+      "expanding",
+      5,
+      1,
+      0,
+      1,
+    );
+    expect(raw[raw.length - 1]).toBeNaN();
+    expect(Number.isFinite(raw[raw.length - 2])).toBe(true);
+    expect(Number.isFinite(raw[raw.length - 3])).toBe(true);
+    const summary = summarizeBacktest([...raw]);
+    expect(summary.mape).toBeNull();
+    expect(Number.isFinite(summary.smape)).toBe(true);
+    const summaryText = backtestSummaryText(summary, {
+      model: "ar",
+      horizon: 1,
+    });
+    expect(summaryText).toContain("MAPE=unavailable (zero actual in scored window)");
+    expect(summaryText).toContain("sMAPE=");
   }, 120_000);
 
   it("ACF/PACF showcase runners report lag 0 (not ok/NaN) at n=1 against real WASM", () => {

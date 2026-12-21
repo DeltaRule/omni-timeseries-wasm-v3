@@ -48,6 +48,7 @@ import {
   AUTO_MUTUAL_INFO_MAX_SAMPLES,
   analysisBundleReuseFromAuto,
   buildPipelineSteps,
+  forecastFailureHint,
   forecastFailureSummary,
   rankForecastCandidates,
   resolveHeadlineAdf,
@@ -68,17 +69,18 @@ import {
   attempt,
   cleanSeries,
   extrapolatedFutureTimestamps,
+  forecastDiagnostics,
   runAnalysisBundle,
   runMultiFeatureSelection,
   selectCleanColumn,
   type CalendarCandidateStatus,
+  type ForecastDiagnostic,
   type ForecastModelKey,
   type ForecastOutcome,
   type Section,
 } from "@/lib/pipeline";
 import {
   SHOWCASE_FAMILIES,
-  isConstantForecast,
   isDefaultShowcaseValue,
   makeShowcaseContext,
   runShowcase,
@@ -281,17 +283,26 @@ export function buildForecastChartSeries(
 /**
  * One-line explanation when the selected model's held-out forecast is a
  * constant path, so a flat line is never silent. SES is flat by
- * definition (every step is the final level); any other model is flat
- * for this particular data, which is stated rather than hidden.
- * Exported for the chart tests in App.chart.test.tsx.
+ * definition (every step is the final level); a constant input explains
+ * any model's flat path; any other model is stated as data-dependent,
+ * and a flat ARIMA path is explicitly called degenerate rather than
+ * by-design. Exported for the chart tests in App.chart.test.tsx.
  */
-export function forecastFlatnessNote(outcome: ForecastOutcome): string | null {
-  if (!isConstantForecast(outcome.forecasts)) {
-    return null;
-  }
-  return outcome.model === "ses"
-    ? "Multi-step SES forecasts are the constant final level by definition; the chart also draws the varying one-step fitted path."
-    : "The selected model's multi-step forecast is constant on this data (a flat path, not a hidden error).";
+export function forecastFlatnessNote(
+  outcome: ForecastOutcome,
+  values?: ArrayLike<number>,
+): string | null {
+  const flatCodes = new Set<ForecastDiagnostic["code"]>([
+    "SES_CONSTANT_BY_DESIGN",
+    "CONSTANT_INPUT",
+    "CONSTANT_ARIMA",
+    "CONSTANT_FORECAST",
+  ]);
+  return (
+    forecastDiagnostics(outcome, { values }).find((diagnostic) =>
+      flatCodes.has(diagnostic.code),
+    )?.message ?? null
+  );
 }
 
 /**
@@ -433,9 +444,27 @@ export function CalendarCandidateTable({
   );
 }
 
-/** Metric cell: a null MAPE (zero actual — undefined) renders as an em dash. */
+/** Metric cell: a null/undefined MAPE (zero actual) renders as an em dash. */
 function fmtMetric(value: number | null | undefined): string {
   return value === null || value === undefined ? "—" : formatNumber(value);
+}
+
+/**
+ * Diagnostics worth listing per candidate in the auto leaderboard:
+ * flat-path classification, unavailable MAPE and a missing held-out
+ * score. The future-extension note is shown on the winner instead (it
+ * would repeat on every candidate).
+ */
+function candidateDiagnostics(
+  outcome: ForecastOutcome,
+  values?: ArrayLike<number>,
+): ForecastDiagnostic[] {
+  return forecastDiagnostics(outcome, { values }).filter(
+    (diagnostic) =>
+      diagnostic.code !== "FUTURE_REFIT_FALLBACK" &&
+      diagnostic.code !== "MAPE_UNAVAILABLE" &&
+      diagnostic.code !== "TRAIN_MAPE_UNAVAILABLE",
+  );
 }
 
 /** Label/value data table rendered under a bar chart (exact values, no hover needed). */
@@ -539,8 +568,8 @@ function KeyValueTable({
 /**
  * Five-step pipeline stepper (upload -> NaN removal -> analyse ->
  * feature selection -> prediction). Pure presentation of the steps
- * `buildPipelineSteps` derives: status is always text (Done / Needs
- * attention / Skipped / Not started), never colour alone. There is
+ * `buildPipelineSteps` derives: status is always text (Done / Partial /
+ * Needs attention / Skipped / Not started), never colour alone. There is
  * deliberately no "Waiting"/in-progress state: the pipeline runs
  * synchronously in one pass, so a step with no result yet has not
  * started (an input is missing) — it is not running in the
@@ -557,6 +586,8 @@ export function PipelineStepsList({ steps }: { steps: PipelineStep[] }) {
               <Check className="h-4 w-4 shrink-0" aria-hidden />
             ) : step.status === "error" ? (
               <X className="h-4 w-4 shrink-0" aria-hidden />
+            ) : step.status === "warning" ? (
+              <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
             ) : step.status === "skipped" ? (
               <Minus className="h-4 w-4 shrink-0" aria-hidden />
             ) : (
@@ -569,9 +600,11 @@ export function PipelineStepsList({ steps }: { steps: PipelineStep[] }) {
               ? "Done"
               : step.status === "error"
                 ? "Needs attention — see below"
-                : step.status === "skipped"
-                  ? "Skipped"
-                  : "Not started"}
+                : step.status === "warning"
+                  ? "Partial — needs attention, see below"
+                  : step.status === "skipped"
+                    ? "Skipped"
+                    : "Not started"}
           </p>
           <p className="mt-1 break-words text-xs text-muted-foreground">
             {step.detail}
@@ -1481,7 +1514,7 @@ export default function App() {
           </CardTitle>
           <CardDescription>
             {mode === "auto"
-              ? "Auto mode runs every step in this order with no further choices: NaN removal & cleaning first, then analysis, feature selection, and finally prediction with the best model picked for you. Upload above: once the CSV is parsed and WASM is ready, all steps run synchronously in one pass and each card immediately shows Done, Needs attention, Skipped, or Not started — there is no background progress to watch."
+              ? "Auto mode runs every step in this order with no further choices: NaN removal & cleaning first, then analysis, feature selection, and finally prediction with the best model picked for you. Upload above: once the CSV is parsed and WASM is ready, all steps run synchronously in one pass and each card immediately shows Done, Partial (needs attention), Needs attention, Skipped, or Not started — there is no background progress to watch."
               : "Manual mode: the same steps, but you pick the feature-selection method and forecast model. They also run synchronously in one pass once a cleaned series exists. Switch to Auto to let the page pick the consensus lag and best model itself."}
           </CardDescription>
         </CardHeader>
@@ -1592,7 +1625,11 @@ export default function App() {
                   {headlineForecast.heldOutMetrics
                     ? headlineForecast.heldOutMetrics.mape !== null
                       ? `held-out MAPE ${formatNumber(headlineForecast.heldOutMetrics.mape)}%`
-                      : "held-out MAPE unavailable (zero actual in held-out slice)"
+                      : `held-out MAPE unavailable (zero actual in held-out slice)${
+                          headlineForecast.heldOutMetrics.smape !== undefined
+                            ? `; held-out sMAPE ${formatNumber(headlineForecast.heldOutMetrics.smape)}%`
+                            : ""
+                        }`
                     : isAutoTrainingSelection && headlineOutcome?.trainMetrics
                       ? headlineOutcome.trainMetrics.mape !== null
                         ? `training MAPE ${formatNumber(headlineOutcome.trainMetrics.mape)}% — no held-out score was available for any model`
@@ -1655,9 +1692,9 @@ export default function App() {
               </CardHeader>
               <CardContent>
                 <SeriesLineChart seriesList={mainChartSeries} />
-                {headlineOutcome && forecastFlatnessNote(headlineOutcome) ? (
+                {headlineOutcome && forecastFlatnessNote(headlineOutcome, activeClean?.values) ? (
                   <p className="mt-2 text-xs text-muted-foreground">
-                    {forecastFlatnessNote(headlineOutcome)}
+                    {forecastFlatnessNote(headlineOutcome, activeClean?.values)}
                   </p>
                 ) : null}
               </CardContent>
@@ -1892,6 +1929,52 @@ export default function App() {
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-4">
+                    {autoResult.forecastCandidates.some(
+                      (candidate) => candidate.outcome.status === "error",
+                    ) ? (
+                      <Alert>
+                        <AlertTriangle className="h-4 w-4" aria-hidden />
+                        <AlertTitle>
+                          Prediction is partial:{" "}
+                          {autoResult.forecastCandidates.filter(
+                            (candidate) => candidate.outcome.status === "error",
+                          ).length}{" "}
+                          of {autoResult.forecastCandidates.length} models failed
+                        </AlertTitle>
+                        <AlertDescription>
+                          <ul className="list-disc space-y-1 pl-4">
+                            {autoResult.forecastCandidates
+                              .filter(
+                                (candidate) =>
+                                  candidate.outcome.status === "error",
+                              )
+                              .map(({ model, outcome }) => (
+                                <li key={model}>
+                                  <strong>{FORECAST_MODEL_LABELS[model]}</strong>:{" "}
+                                  {outcome.status === "error" ? (
+                                    <>
+                                      <span className="break-words">
+                                        {outcome.message}
+                                      </span>
+                                      {forecastFailureHint(outcome.code) ? (
+                                        <span className="mt-1 block text-xs">
+                                          Hint:{" "}
+                                          {forecastFailureHint(outcome.code)}
+                                        </span>
+                                      ) : null}
+                                    </>
+                                  ) : null}
+                                </li>
+                              ))}
+                          </ul>
+                          <p className="mt-2">
+                            The best model below was picked from the models
+                            that ran; this step is marked “Partial”, never
+                            “Done”.
+                          </p>
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
                     {autoResult.bestForecast ? (
                       <p className="text-sm text-muted-foreground">
                         Best:{" "}
@@ -1926,6 +2009,7 @@ export default function App() {
                           <TableHead className="text-right">Held-out MAE</TableHead>
                           <TableHead className="text-right">Held-out RMSE</TableHead>
                           <TableHead className="text-right">Held-out MAPE (%)</TableHead>
+                          <TableHead className="text-right">Held-out sMAPE (%)</TableHead>
                           <TableHead className="text-right">Training RMSE</TableHead>
                         </TableRow>
                       </TableHeader>
@@ -1961,11 +2045,14 @@ export default function App() {
                                     {fmtMetric(candidate.outcome.value.testMetrics?.mape)}
                                   </TableCell>
                                   <TableCell className="text-right font-mono">
+                                    {fmtMetric(candidate.outcome.value.testMetrics?.smape)}
+                                  </TableCell>
+                                  <TableCell className="text-right font-mono">
                                     {fmtMetric(candidate.outcome.value.trainMetrics?.rmse)}
                                   </TableCell>
                                 </>
                               ) : (
-                                <TableCell colSpan={4} className="break-words text-xs">
+                                <TableCell colSpan={5} className="break-words text-xs">
                                   {candidate.outcome.message}
                                 </TableCell>
                               )}
@@ -1973,6 +2060,38 @@ export default function App() {
                           ))}
                       </TableBody>
                     </Table>
+                    {autoResult.forecastCandidates.some(
+                      (candidate) =>
+                        candidate.outcome.status === "ok" &&
+                        candidate.outcome.value.testMetrics?.mape === null,
+                    ) ? (
+                      <p className="text-xs text-muted-foreground">
+                        MAPE is unavailable (“—”) for a model whose held-out
+                        slice contains a zero actual, because MAPE divides by
+                        the actual. MAE, RMSE and the zero-safe sMAPE column
+                        remain valid for comparing those rows.
+                      </p>
+                    ) : null}
+                    <div className="space-y-1 text-xs text-muted-foreground">
+                      {autoResult.forecastCandidates.map(({ model, outcome }) => {
+                        if (outcome.status !== "ok") {
+                          return null;
+                        }
+                        const notes = candidateDiagnostics(
+                          outcome.value,
+                          activeClean?.values,
+                        );
+                        if (notes.length === 0) {
+                          return null;
+                        }
+                        return (
+                          <p key={model}>
+                            <strong>{outcome.value.label}</strong>:{" "}
+                            {notes.map((note) => note.message).join(" ")}
+                          </p>
+                        );
+                      })}
+                    </div>
                   </CardContent>
                 </Card>
               </div>
@@ -2063,6 +2182,7 @@ export default function App() {
                             ["MAE", value.trainMetrics?.mae, value.testMetrics?.mae],
                             ["RMSE", value.trainMetrics?.rmse, value.testMetrics?.rmse],
                             ["MAPE (%)", value.trainMetrics?.mape, value.testMetrics?.mape],
+                            ["sMAPE (%)", undefined, value.testMetrics?.smape],
                           ] as const
                         ).map(([label, train, test]) => (
                           <TableRow key={label}>
@@ -2075,6 +2195,14 @@ export default function App() {
                         ))}
                       </TableBody>
                     </Table>
+                    {value.trainMetrics?.mape === null ||
+                    value.testMetrics?.mape === null ? (
+                      <p className="text-xs text-muted-foreground">
+                        MAPE “—” is unavailable because a zero actual makes it
+                        undefined (it divides by the actual); MAE, RMSE and the
+                        zero-safe sMAPE remain valid.
+                      </p>
+                    ) : null}
                   </div>
                 )}
               </SectionCard>

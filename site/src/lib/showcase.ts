@@ -26,6 +26,7 @@ import {
   forecastTrainCount,
   gridStartTimestamps,
   hasRegularGridInAnyZone,
+  isConstantForecast,
   medianGapMs,
   runAdfTest,
   sesOneStepFitted,
@@ -37,7 +38,7 @@ import {
 // Re-exported so existing imports from "./showcase" keep working; the
 // implementation lives in pipeline.ts (shared with the analysis
 // bundle's calendar sections, avoiding an import cycle).
-export { tryZones };
+export { isConstantForecast, tryZones };
 import {
   errorMessage,
   extractErrorCode,
@@ -1001,13 +1002,6 @@ function unobservedComponentsWithinBudget(
   );
 }
 
-/** Whether every forecast step is the same value (a flat path). */
-export function isConstantForecast(forecasts: readonly number[]): boolean {
-  return (
-    forecasts.length > 1 && forecasts.every((value) => value === forecasts[0])
-  );
-}
-
 /**
  * Explicit note for a legitimately flat forecast, so a constant line is
  * never silently presented as if it varied. `reason` names why the model
@@ -1020,6 +1014,109 @@ export function constantForecastNote(
   return isConstantForecast(forecasts)
     ? `multi-step forecast is constant (${reason})`
     : null;
+}
+
+/** Aggregates read from a `forecast_backtest_series` flat result. */
+export interface BacktestSummary {
+  folds: number;
+  origins: number[];
+  mae: number;
+  rmse: number;
+  /** Null when a zero scored actual made the WASM MAPE aggregate NaN. */
+  mape: number | null;
+  /** Zero-safe alternative `100 · mean(2|e| / (|actual| + |forecast|))`. */
+  smape: number;
+  /** Folds whose one-step and h-step forecasts are identical. */
+  constantFolds: number;
+}
+
+/**
+ * Unpack a `forecast_backtest_series` flat result
+ * (`[origin, one-step forecast/error, h-step forecast/error]` blocks +
+ * `mae, rmse, mape`).
+ *
+ * The WASM MAPE aggregate is `NaN` when any scored actual is zero (MAPE
+ * is undefined there); it is reported as `null` here so the UI can say
+ * "unavailable" instead of rendering `NaN`, while MAE/RMSE and the
+ * zero-safe sMAPE (computed from each fold's recovered actual
+ * `forecast + error`) stay available. `constantFolds` counts folds whose
+ * one-step and h-step forecasts coincide, so a flat path is diagnosed
+ * rather than silently drawn.
+ */
+export function summarizeBacktest(raw: readonly number[]): BacktestSummary {
+  if (raw.length < 3 + 5 || (raw.length - 3) % 5 !== 0) {
+    throw new Error(
+      `forecast_backtest_series returned ${raw.length} values: expected fold blocks plus 3 aggregates`,
+    );
+  }
+  const folds = (raw.length - 3) / 5;
+  const aggregate = raw.length - 3;
+  const origins: number[] = [];
+  let symmetric = 0;
+  let constantFolds = 0;
+  for (let fold = 0; fold < folds; fold += 1) {
+    const base = fold * 5;
+    origins.push(raw[base] as number);
+    const oneStepForecast = raw[base + 1] as number;
+    const oneStepError = raw[base + 2] as number;
+    const hStepForecast = raw[base + 3] as number;
+    const hStepError = raw[base + 4] as number;
+    if (oneStepForecast === hStepForecast) {
+      constantFolds += 1;
+    }
+    for (const [forecast, error] of [
+      [oneStepForecast, oneStepError],
+      [hStepForecast, hStepError],
+    ] as const) {
+      const actual = forecast + error;
+      const denominator = Math.abs(actual) + Math.abs(forecast);
+      if (denominator !== 0) {
+        symmetric += (2 * Math.abs(error)) / denominator;
+      }
+    }
+  }
+  const scored = 2 * folds;
+  const wasmMape = raw[aggregate + 2] as number;
+  return {
+    folds,
+    origins,
+    mae: raw[aggregate] as number,
+    rmse: raw[aggregate + 1] as number,
+    mape: Number.isNaN(wasmMape) ? null : wasmMape,
+    smape: (100 * symmetric) / scored,
+    constantFolds,
+  };
+}
+
+/**
+ * One-line backtest summary: MAPE is labelled unavailable (never `NaN`)
+ * when a zero actual makes it undefined, sMAPE is always offered as the
+ * zero-safe alternative, and a flat forecast path is named with the
+ * model's reason (SES is flat by definition, any other model is flagged).
+ */
+export function backtestSummaryText(
+  summary: BacktestSummary,
+  options: { model?: string; horizon?: number } = {},
+): string {
+  const mapeText =
+    summary.mape === null
+      ? "MAPE=unavailable (zero actual in scored window)"
+      : `MAPE=${formatNumber(summary.mape)}%`;
+  const horizonVaries = (options.horizon ?? 0) > 1;
+  const flatness = !horizonVaries
+    ? ""
+    : summary.constantFolds === summary.folds
+      ? options.model === "ses"
+        ? "; every fold's one-step and h-step forecast coincide (SES repeats its final level by definition)"
+        : "; every fold's one-step and h-step forecast coincide (a constant path, not a varying forecast)"
+      : summary.constantFolds > 0
+        ? `; ${summary.constantFolds}/${summary.folds} folds have identical one-step and h-step forecasts`
+        : "";
+  return (
+    `${summary.folds} fold(s) at origins [${summary.origins.join(", ")}]; ` +
+    `MAE=${formatNumber(summary.mae)}, RMSE=${formatNumber(summary.rmse)}, ` +
+    `${mapeText}, sMAPE=${formatNumber(summary.smape)}%${flatness}`
+  );
 }
 
 export interface ForecastChartInput {
@@ -2954,29 +3051,24 @@ export const SHOWCASE: ShowcaseEntry[] = [
       numberInput("order", "AR order", 1, { min: 1 }),
     ],
     run: (ctx) => {
+      const horizon = integerParam(ctx, "horizon", 2);
+      const model = textParam(ctx, "model");
       const raw = ctx.wasm.forecast_backtest_series(
         ctx.timestamps,
         ctx.values,
-        textParam(ctx, "model"),
-        integerParam(ctx, "horizon", 2),
+        model,
+        horizon,
         textParam(ctx, "mode"),
         integerParam(ctx, "initialTrain", 4),
         integerParam(ctx, "step", 4),
         periodArgs(ctx),
         integerParam(ctx, "order", 1),
       );
-      const folds = Math.max(0, Math.floor((raw.length - 3) / 5));
-      const origins: number[] = [];
-      for (let fold = 0; fold < folds; fold += 1) {
-        origins.push(raw[fold * 5] as number);
-      }
-      const aggregate = raw.length >= 3 ? raw.length - 3 : 0;
       return {
-        summary:
-          `${folds} fold(s) at origins [${origins.join(", ")}]; ` +
-          `MAE=${formatNumber(raw[aggregate] as number)}, ` +
-          `RMSE=${formatNumber(raw[aggregate + 1] as number)}, ` +
-          `MAPE=${formatNumber(raw[aggregate + 2] as number)}%`,
+        summary: backtestSummaryText(summarizeBacktest([...raw]), {
+          model,
+          horizon,
+        }),
       };
     },
   },

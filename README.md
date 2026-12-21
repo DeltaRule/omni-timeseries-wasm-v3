@@ -267,7 +267,7 @@ the `rlib`.
 | `holt_winters_forecast_series` | `fn(&[i64], &[f64], u32, u32, &str) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, model: string): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `ar_forecast_series` | `fn(&[i64], &[f64], u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, order: number, horizon: number): Float64Array` — `[forecasts, mae, rmse, mape]` |
 | `theta_forecast_series` | `fn(&[i64], &[f64], u32, u32, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, deseasonalize: boolean): Float64Array` — `[forecasts, mae, rmse, mape]` (§10.3) |
-| `forecast_backtest_series` | `fn(&[i64], &[f64], &str, u32, &str, u32, u32, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, model: string, horizon: number, mode: string, initial_train: number, step: number, period: number, order: number): Float64Array` — rolling-origin refits: `[origin, one-step forecast/error, h-step forecast/error] per fold + mae, rmse, mape` (§10.14) |
+| `forecast_backtest_series` | `fn(&[i64], &[f64], &str, u32, &str, u32, u32, u32, u32) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, model: string, horizon: number, mode: string, initial_train: number, step: number, period: number, order: number): Float64Array` — rolling-origin refits: `[origin, one-step forecast/error, h-step forecast/error] per fold + mae, rmse, mape`; MAPE is `NaN` (unavailable) when a scored actual is zero (§10.14) |
 | `ets_forecast_series` | `fn(&[i64], &[f64], u32, u32, &str, f64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, criterion: string, alpha: number): Float64Array` — `[forecasts, lower, upper, selected_code, aic, bic]` (§10.13) |
 | `unobserved_components_forecast_series` | `fn(&[i64], &[f64], &str, u32, bool, u32, u32, f64) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, model: string, seasonalPeriod: number, cycle: boolean, arOrder: number, horizon: number, alpha: number): Float64Array` — `[forecasts, lower, upper, loglik, aic, bic, parameters…]` over the structural model menu (§10.16) |
 | `seasonal_naive_forecast_options_series` | `fn(&[i64], &[f64], u32, u32, &str, &[u32], &str, f64, &str, bool, bool) -> Result<Vec<f64>, JsValue>` | `(timestamps_ms, values, period: number, horizon: number, criterion: string, periodCandidates: number[], transform: string, boxcoxLambda: number, scale: string, detrend: boolean, deseasonalise: boolean): Float64Array` — `[forecasts, mae, rmse, mape, selected_period]` (§10.12) |
@@ -615,8 +615,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **897,876 bytes** (SHA-256
-`80f3eb028f22f8666fc34c64c80e35ce20cffaafeda7183c65cb95f628ca2b7d`; the
+`time_series_wasm_v3_bg.wasm` is **897,857 bytes** (SHA-256
+`4366d53fc9cde6eb3ba0b8764d959d704f4e3fa8f38c83bc3a66c496989e2fbe`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -887,7 +887,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **897,876 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **897,857 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the

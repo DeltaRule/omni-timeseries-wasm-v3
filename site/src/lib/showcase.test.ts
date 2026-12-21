@@ -5,6 +5,7 @@ import { formatDateMs } from "./format";
 import {
   MAX_U32,
   SHOWCASE,
+  backtestSummaryText,
   constantForecastNote,
   forecastChartSeries,
   intervalPercent,
@@ -13,6 +14,7 @@ import {
   resolvedIntervalAlpha,
   runShowcase,
   summarizeArray,
+  summarizeBacktest,
   tryZones,
   type ShowcaseParamValue,
   type ShowcaseRunCache,
@@ -718,6 +720,32 @@ describe("showcase registry", () => {
     expect(resolvedIntervalAlpha(0, 0.1)).toBe(0.1);
     expect(resolvedIntervalAlpha(0.2)).toBe(0.2);
     expect(resolvedIntervalAlpha(undefined)).toBeUndefined();
+  });
+
+  it("summarizes the backtest with sMAPE and an explicit unavailable MAPE", () => {
+    // One fold: origin 10, one-step actual 0 (forecast 5, error -5),
+    // h-step actual 0 (forecast 5, error -5), then mae/rmse/mape.
+    const raw = [10, 5, -5, 5, -5, 5, 5, Number.NaN];
+    const summary = summarizeBacktest(raw);
+    expect(summary.folds).toBe(1);
+    expect(summary.origins).toEqual([10]);
+    expect(summary.mae).toBe(5);
+    expect(summary.rmse).toBe(5);
+    expect(summary.mape).toBeNull();
+    // Each pair: 2*5 / (0 + 5) = 2; mean 2 -> 200%.
+    expect(summary.smape).toBeCloseTo(200, 10);
+    const text = backtestSummaryText(summary, { model: "ses", horizon: 2 });
+    expect(text).toContain("MAPE=unavailable (zero actual in scored window)");
+    expect(text).toContain("sMAPE=200.000%");
+    expect(text).toContain("by definition");
+    // A non-SES constant path is flagged instead of being called by design.
+    const arimaText = backtestSummaryText(summary, { model: "ar", horizon: 2 });
+    expect(arimaText).toContain("constant path, not a varying forecast");
+    // horizon 1 has one-step == h-step by definition: no flatness claim.
+    expect(
+      backtestSummaryText(summary, { model: "ar", horizon: 1 }),
+    ).not.toContain("constant path");
+    expect(() => summarizeBacktest([1, 2, 3])).toThrow(/fold blocks/);
   });
 
   it("names the interval level ETS and unobserved components actually used", () => {

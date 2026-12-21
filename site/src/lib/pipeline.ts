@@ -443,17 +443,21 @@ export const FORECAST_MODEL_EXPORTS: Record<ForecastModelKey, string> = {
 };
 
 /**
- * MAE/RMSE/MAPE (%) of forecasts vs actuals (held-out scoring in page).
+ * MAE/RMSE/MAPE (%)/sMAPE (%) of forecasts vs actuals (held-out scoring
+ * in page).
  *
  * MAE/RMSE are well defined for zero actuals; only MAPE divides by the
  * actual. A zero actual therefore yields `mape: null` (MAPE undefined
  * at that index) instead of discarding the whole score — bundled
  * zero-containing series (sunspots) still get an MAE/RMSE score.
+ * `smape` is the zero-safe scale-free alternative:
+ * `100 · mean(2|e| / (|actual| + |forecast|))`, with a term of 0 when
+ * both sides are zero (the error is zero there, so the limit is 0).
  */
 export function computeMetrics(
   actual: readonly number[],
   forecast: readonly number[],
-): { mae: number; rmse: number; mape: number | null } {
+): { mae: number; rmse: number; mape: number | null; smape: number } {
   if (actual.length !== forecast.length || actual.length === 0) {
     throw new Error(
       `cannot score ${forecast.length} forecasts against ${actual.length} actuals`,
@@ -462,6 +466,7 @@ export function computeMetrics(
   let absolute = 0;
   let squared = 0;
   let percentage = 0;
+  let symmetricPercentage = 0;
   let mapeDefined = true;
   for (let i = 0; i < actual.length; i += 1) {
     const a = actual[i] as number;
@@ -477,13 +482,37 @@ export function computeMetrics(
     } else {
       percentage += Math.abs(error / a);
     }
+    const symmetricDenominator = Math.abs(a) + Math.abs(f);
+    if (symmetricDenominator !== 0) {
+      symmetricPercentage += (2 * Math.abs(error)) / symmetricDenominator;
+    }
   }
   const n = actual.length;
   return {
     mae: absolute / n,
     rmse: Math.sqrt(squared / n),
     mape: mapeDefined ? (100 * percentage) / n : null,
+    smape: (100 * symmetricPercentage) / n,
   };
+}
+
+/** Whether every entry is the same value (an empty series is not constant). */
+export function isConstantSeries(values: ArrayLike<number>): boolean {
+  if (values.length === 0) {
+    return false;
+  }
+  const first = values[0] as number;
+  for (let i = 1; i < values.length; i += 1) {
+    if (values[i] !== first) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Whether every forecast step is the same value (a flat path). */
+export function isConstantForecast(forecasts: readonly number[]): boolean {
+  return forecasts.length > 1 && isConstantSeries(forecasts);
 }
 
 export interface ForecastOutcome {
@@ -538,7 +567,17 @@ export interface ForecastOutcome {
    * criteria instead).
    */
   trainMetrics: { mae: number; rmse: number; mape: number | null } | null;
-  testMetrics: { mae: number; rmse: number; mape: number | null } | null;
+  /**
+   * Held-out metrics computed on this page. `mape` is null when a
+   * held-out actual is zero; `smape` is the zero-safe alternative
+   * (present whenever the held-out slice was scored).
+   */
+  testMetrics: {
+    mae: number;
+    rmse: number;
+    mape: number | null;
+    smape?: number;
+  } | null;
   /** Held-out horizon: number of tail samples scored (`n - trainCount`). */
   horizon: number;
   trainCount: number;
@@ -553,6 +592,116 @@ export interface ForecastOutcome {
    * positive values.
    */
   zeroActualShift: number | null;
+}
+
+/**
+ * A user-facing forecast diagnostic. `severity` is `"warning"` for a
+ * path that needs attention (a degenerate constant ARIMA path, no
+ * held-out score) and `"info"` for an expected limitation that must
+ * still be stated (SES's by-design constant multi-step level, an
+ * unavailable MAPE, a training-origin future extension).
+ */
+export interface ForecastDiagnostic {
+  severity: "info" | "warning";
+  code:
+    | "SES_CONSTANT_BY_DESIGN"
+    | "CONSTANT_INPUT"
+    | "CONSTANT_ARIMA"
+    | "CONSTANT_FORECAST"
+    | "NO_HELD_OUT_SCORE"
+    | "MAPE_UNAVAILABLE"
+    | "TRAIN_MAPE_UNAVAILABLE"
+    | "FUTURE_REFIT_FALLBACK";
+  message: string;
+}
+
+/**
+ * Explain the non-obvious parts of one model's outcome instead of leaving
+ * them to a bare "—" or a flat line:
+ *
+ * - a constant multi-step path is classified: SES's final level is
+ *   constant *by definition* (its varying one-step fitted path is the
+ *   model's real output), a constant input explains a flat path for any
+ *   model, and a flat ARIMA path on non-constant input is a warning (a
+ *   degenerate fit, not a by-design level);
+ * - an unavailable MAPE is named as such (zero actual) with the
+ *   zero-safe alternatives (MAE/RMSE/sMAPE) that remain valid;
+ * - a missing held-out score and a training-origin future extension are
+ *   surfaced rather than silently rendered as "—" / an unlabelled tail.
+ *
+ * `values` is the training slice when the caller has it; it only
+ * distinguishes a constant input from a degenerate model output.
+ */
+export function forecastDiagnostics(
+  outcome: ForecastOutcome,
+  options: { values?: ArrayLike<number> } = {},
+): ForecastDiagnostic[] {
+  const diagnostics: ForecastDiagnostic[] = [];
+  if (isConstantForecast(outcome.forecasts)) {
+    const constantInput =
+      options.values !== undefined && isConstantSeries(options.values);
+    if (outcome.model === "ses") {
+      diagnostics.push({
+        severity: "info",
+        code: "SES_CONSTANT_BY_DESIGN",
+        message:
+          "Multi-step SES forecasts are the constant final level by definition; the one-step fitted path is the part of SES that varies.",
+      });
+    } else if (constantInput) {
+      diagnostics.push({
+        severity: "info",
+        code: "CONSTANT_INPUT",
+        message:
+          "The input series is constant, so the multi-step forecast is constant too (expected, not a degenerate fit).",
+      });
+    } else if (outcome.model === "arima") {
+      diagnostics.push({
+        severity: "warning",
+        code: "CONSTANT_ARIMA",
+        message:
+          "ARIMA's multi-step forecast is constant on this data (a degenerate flat path, not SES's by-design level output): check that enough observations remain after differencing and that the chosen order/seasonal form is identified.",
+      });
+    } else {
+      diagnostics.push({
+        severity: "info",
+        code: "CONSTANT_FORECAST",
+        message:
+          "The multi-step forecast is constant on this data (a flat path, not a hidden error).",
+      });
+    }
+  }
+  if (outcome.testMetrics === null) {
+    diagnostics.push({
+      severity: "warning",
+      code: "NO_HELD_OUT_SCORE",
+      message:
+        "Held-out score unavailable: the held-out slice could not be scored, so this model ranks on training metrics only.",
+    });
+  } else if (outcome.testMetrics.mape === null) {
+    diagnostics.push({
+      severity: "info",
+      code: "MAPE_UNAVAILABLE",
+      message:
+        "Held-out MAPE is unavailable because a held-out actual is zero (MAPE divides by it); MAE, RMSE and sMAPE remain valid.",
+    });
+  }
+  if (outcome.trainMetrics !== null && outcome.trainMetrics.mape === null) {
+    diagnostics.push({
+      severity: "info",
+      code: "TRAIN_MAPE_UNAVAILABLE",
+      message:
+        "Training MAPE is unavailable because a training actual is zero; training MAE/RMSE are unaffected.",
+    });
+  }
+  if (!outcome.futureRefitOnAllSamples) {
+    diagnostics.push({
+      severity: "info",
+      code: "FUTURE_REFIT_FALLBACK",
+      message:
+        "The beyond-the-end segment is the training-origin extension: the full-series refit could not run on all samples.",
+    });
+  }
+  return diagnostics;
 }
 
 /** One flat WASM forecast result, unpacked (forecasts already un-shifted). */
