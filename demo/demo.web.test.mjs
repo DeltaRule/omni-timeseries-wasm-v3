@@ -133,7 +133,7 @@ const STUB_READY = stubWasmSource([
   "function flat(horizon, value) { return [...new Array(horizon).fill(value), 1, 2, 3]; }",
   "export function seasonal_naive_forecast_series(t, v, period, horizon) { return flat(horizon, 42); }",
   "export function simple_exponential_smoothing_forecast_series(t, v, horizon) { return flat(horizon, 80); }",
-  "export function holt_forecast_series(t, v, horizon) { return flat(horizon, 70); }",
+  "export function holt_forecast_options_series(t, v, horizon, damped, transform, lambda, scale, detrend, deseasonalise, period) { return flat(horizon, 70); }",
   "export function holt_winters_forecast_series(t, v, period, horizon, model) { return flat(horizon, 100); }",
   "export function ar_forecast_series(t, v, order, horizon) { return flat(horizon, 90); }",
 ]);

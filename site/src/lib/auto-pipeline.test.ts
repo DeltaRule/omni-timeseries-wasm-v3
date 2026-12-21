@@ -161,8 +161,19 @@ function stubWasm() {
       calls.push("simple_exponential_smoothing_forecast_series");
       return forecast(h, 120);
     },
-    holt_forecast_series: (_t: unknown, _v: unknown, h: number) => {
-      calls.push("holt_forecast_series");
+    holt_forecast_options_series: (
+      _t: unknown,
+      _v: unknown,
+      h: number,
+      _damped: boolean,
+      _transform: string,
+      _lambda: number,
+      _scale: string,
+      _detrend: boolean,
+      _deseasonalise: boolean,
+      _period: number,
+    ) => {
+      calls.push("holt_forecast_options_series");
       return forecast(h, 60);
     },
     holt_winters_forecast_series: (_t: unknown, _v: unknown, _p: number, h: number, model: string) => {

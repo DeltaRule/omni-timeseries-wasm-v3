@@ -1530,7 +1530,7 @@ export default function App() {
                 ) : null}
                 <Badge variant="secondary">
                   {bundle.period !== null
-                    ? `seasonal period ≈ ${bundle.period} (dominant FFT of the detrended series)`
+                    ? `seasonal period ≈ ${bundle.period} (cadence-aware selection: detrended FFT, re-scored against the daily cycle on sub-daily data)`
                     : `no seasonal period detected (constant/trend-only series; fallback period ${FALLBACK_SEASONAL_PERIOD} used only where an export requires one)`}
                 </Badge>
                 {activeClean.missingFilledBy ? (

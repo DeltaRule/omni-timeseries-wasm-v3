@@ -49,8 +49,8 @@ export const NON_PICKER_FORECAST_EXPORTS = Object.freeze({
     "options variant of the seasonal-naive model already in the picker (period search / preprocessing)",
   simple_exponential_smoothing_forecast_options_series:
     "options variant of the SES model already in the picker (preprocessing)",
-  holt_forecast_options_series:
-    "options variant of the Holt model already in the picker (damped trend / preprocessing)",
+  holt_forecast_series:
+    "legacy undamped Holt without preprocessing: the manual picker uses holt_forecast_options_series (damped trend + seasonal adjustment)",
   holt_winters_forecast_options_series:
     "options variant of the Holt-Winters models already in the picker (period search / damped trend / preprocessing)",
   ar_forecast_options_series:

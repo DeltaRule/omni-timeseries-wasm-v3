@@ -408,7 +408,7 @@ export const FORECAST_MODEL_LABELS: Record<ForecastModelKey, string> = {
   "seasonal-naive": "Seasonal naive",
   ar: "AR(p) by OLS",
   ses: "Simple exponential smoothing",
-  holt: "Holt linear trend",
+  holt: "Holt linear trend (damped, seasonally adjusted)",
   theta: "Theta method (seasonal)",
   ets: "ETS (auto-selected)",
   arima: "ARIMA/SARIMA (airline on seasonal, ARIMA(1,1,1) else)",
@@ -433,7 +433,7 @@ export const FORECAST_MODEL_EXPORTS: Record<ForecastModelKey, string> = {
   "seasonal-naive": "seasonal_naive_forecast_series",
   ar: "ar_forecast_series",
   ses: "simple_exponential_smoothing_forecast_series",
-  holt: "holt_forecast_series",
+  holt: "holt_forecast_options_series",
   theta: "theta_forecast_series",
   ets: "ets_forecast_series",
   arima: "arima_forecast_series",
@@ -851,6 +851,10 @@ function dominantFftCandidate(
  * Hard ceiling for an estimated seasonal period (observations): a
  * daily yearly cycle. Periods above this are clamped, as is anything
  * the training slice cannot fit two cycles of (`trainCount / 2`).
+ * The cadence-aware sub-daily selection never considers a candidate
+ * above the ceiling, so a weekly sub-daily cycle is either chosen at
+ * its true length or not at all -- never silently truncated into a
+ * non-harmonic of the daily cycle.
  */
 export const MAX_SEASONAL_PERIOD = 366;
 
@@ -940,7 +944,11 @@ export function subDailySeasonalPeriod(
  * phase, `period` parameters over `n` points). Lower is better; used to
  * compare cadence-derived candidate periods without letting a long,
  * over-fitting period win merely because it has more free parameters.
- * `null` when the period cannot be fitted or the fit is exact.
+ * An exact fit (`SSE = 0`) is the strongest possible evidence for a
+ * period and scores `-Infinity` (mirroring the Rust
+ * `information_criterion`), never `null`: dropping it would make a
+ * perfectly weekly pattern lose to the shorter daily cycle.
+ * `null` only when the period cannot be fitted or the SSE is non-finite.
  */
 function phaseMeanBic(values: ArrayLike<number>, period: number): number | null {
   const n = values.length;
@@ -961,8 +969,11 @@ function phaseMeanBic(values: ArrayLike<number>, period: number): number | null 
       (values[i] as number) - (sums[phase] as number) / (counts[phase] as number);
     sse += residual * residual;
   }
-  if (!(sse > 0) || !Number.isFinite(sse)) {
+  if (!Number.isFinite(sse)) {
     return null;
+  }
+  if (sse === 0) {
+    return Number.NEGATIVE_INFINITY;
   }
   return n * Math.log(sse / n) + period * Math.log(n);
 }
@@ -972,21 +983,29 @@ function phaseMeanBic(values: ArrayLike<number>, period: number): number | null 
  * the daily cycle, its weekly multiple (when the series fits two
  * cycles) and the FFT candidate, scored by [`phaseMeanBic`] on the
  * detrended residuals. Ties keep the earlier (shorter, more
- * fundamental) candidate, and the FFT answer is kept when no candidate
- * can be scored.
+ * fundamental) candidate, and the FFT answer is kept (clamped to
+ * `maxPeriod`) when no candidate can be scored.
+ *
+ * `maxPeriod` is the effective ceiling for the caller (`min` of
+ * [`MAX_SEASONAL_PERIOD`] and `trainCount / 2`). Candidates above it
+ * are not considered at all: a weekly cycle of 672 on 15-minute data
+ * must lose as 672, not win and then be truncated to 366 -- a
+ * non-harmonic of the 96-step day.
  */
 export function selectSubDailyPeriod(
   residuals: ArrayLike<number>,
   dailyPeriod: number,
   fftPeriod: number,
+  maxPeriod = MAX_SEASONAL_PERIOD,
 ): number {
   const n = residuals.length;
+  const ceiling = Math.max(2, Math.min(maxPeriod, Math.floor(n / 2)));
   const candidates: number[] = [];
   const push = (candidate: number): void => {
     if (
       Number.isInteger(candidate) &&
       candidate >= 2 &&
-      candidate <= Math.floor(n / 2) &&
+      candidate <= ceiling &&
       !candidates.includes(candidate)
     ) {
       candidates.push(candidate);
@@ -1002,13 +1021,15 @@ export function selectSubDailyPeriod(
       best = { period: candidate, bic };
     }
   }
-  return best?.period ?? fftPeriod;
+  return best?.period ?? Math.max(2, Math.min(fftPeriod, ceiling));
 }
 
 /**
  * Estimate a seasonal period (in observations) from the dominant FFT
  * bin of the *detrended* series, clamped to a sane range and to what
- * the training slice can fit.
+ * the training slice can fit. On sub-daily axes the FFT answer is
+ * re-scored against the daily cadence (see below), so the result is
+ * not necessarily the dominant FFT bin.
  *
  * Detrending is load-bearing: the raw FFT of a trend-dominated series
  * (e.g. the bundled AirPassengers / Mauna Loa monthly fixtures, whose
@@ -1074,7 +1095,7 @@ export function estimatePeriod(
       daily !== null &&
       hasDetectableVariation(detrendByIndex(values, 1), values)
     ) {
-      return Math.min(daily, maxFeasible);
+      return Math.min(daily, MAX_SEASONAL_PERIOD, maxFeasible);
     }
     return null;
   }
@@ -1125,6 +1146,7 @@ export function estimatePeriod(
       detrendByIndex(values, 1),
       dailyPeriod,
       period,
+      Math.min(MAX_SEASONAL_PERIOD, maxFeasible),
     );
   }
   period = Math.max(2, Math.min(period, MAX_SEASONAL_PERIOD));
@@ -1717,6 +1739,13 @@ export function runForecastModel(
   // specifications when the series sat near the threshold.
   const arimaSeasonal =
     period !== null && period >= 2 && trainCount > 2 * period + 4;
+  // Holt has no seasonal state of its own. Damping bounds the trend
+  // extrapolation, and deseasonalising at the detected period (when the
+  // training slice can hold two cycles) keeps a seasonal series from
+  // turning into a steep monotone forecast. Both decisions are made from
+  // the training slice and shared by the held-out fit and future refit.
+  const holtSeasonal =
+    period !== null && period >= 2 && trainCount >= 2 * period;
   const makeFit = (
     fitTimestamps: BigInt64Array,
     fitHorizon: number,
@@ -1746,7 +1775,23 @@ export function runForecastModel(
       case "ses":
         return wasm.simple_exponential_smoothing_forecast_series(fitTimestamps, vals, fitHorizon);
       case "holt":
-        return wasm.holt_forecast_series(fitTimestamps, vals, fitHorizon);
+        // The damped/preprocessed variant, not the legacy undamped export:
+        // an undamped trend on a seasonal series diverges over the held-out
+        // horizon (weather reached -43 °C with held-out RMSE ~27). When a
+        // period was detected the pipeline re-adds the seasonal component
+        // to the forecasts, so the model stays valid for that period.
+        return wasm.holt_forecast_options_series(
+          fitTimestamps,
+          vals,
+          fitHorizon,
+          true,
+          "",
+          0,
+          "",
+          false,
+          holtSeasonal,
+          holtSeasonal ? (period as number) : 0,
+        );
       case "theta":
         return wasm.theta_forecast_series(fitTimestamps, vals, seasonalPeriod, fitHorizon, true);
       case "ets":

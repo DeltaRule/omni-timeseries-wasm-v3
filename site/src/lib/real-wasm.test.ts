@@ -152,6 +152,19 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
       expect(outcome.forecasts.length, model).toBeGreaterThan(0);
       expect(outcome.forecasts.every((value) => Number.isFinite(value)), model).toBe(true);
     }
+    // Holt has no seasonal state; without deseasonalising at the inferred
+    // period its undamped trend ran away (held-out RMSE ~27, forecasts
+    // reaching -43 °C). The picker now uses the damped, seasonally
+    // adjusted options export.
+    const holt = runForecastModel(wasm, "holt", clean.timestamps, clean.values, 24);
+    expect(holt.testMetrics).not.toBeNull();
+    expect(holt.testMetrics?.rmse ?? Infinity).toBeLessThan(10);
+    const observedMin = Math.min(...clean.values);
+    const observedMax = Math.max(...clean.values);
+    for (const value of [...holt.forecasts, ...holt.futureForecasts]) {
+      expect(value).toBeGreaterThan(observedMin - 20);
+      expect(value).toBeLessThan(observedMax + 20);
+    }
     const cards = runShowcase(makeShowcaseContext(wasm, clean));
     const card = (name: string) => cards.find((result) => result.name === name);
     for (const name of [
@@ -162,13 +175,14 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     ]) {
       expect(card(name)?.status, `${name}: ${card(name)?.summary ?? ""}`).toBe("ok");
     }
-    // The structural seasonal state is too wide for the documented
-    // per-call budget at period 24: the card must show the typed
-    // diagnostic (with the period hint), never a crash or silent 0.
+    // The structural seasonal state at period 24 is too wide for the
+    // documented per-call budget on the raw hourly grid; the card must
+    // aggregate (surfaced in the summary) rather than fail or silently
+    // drop the seasonal term.
     const structural = card("unobserved_components_forecast_series");
-    expect(structural?.status).toBe("error");
-    expect(structural?.code).toBe("TOO_MUCH_WORK");
-    expect(structural?.summary).toMatch(/period 24/);
+    expect(structural?.status, structural?.summary).toBe("ok");
+    expect(structural?.summary).toMatch(/aggregated every \d+ samples by mean/);
+    expect(structural?.summary).toMatch(/seasonal period 24 → \d+/);
     expect(
       card("dominant_fft_series")?.details?.find(
         (detail) => detail.label === "pipeline seasonal period (observations)",

@@ -71,7 +71,7 @@ REQUIRED_EXPORTS = [
     # Prediction.
     "seasonal_naive_forecast_series",
     "simple_exponential_smoothing_forecast_series",
-    "holt_forecast_series",
+    "holt_forecast_options_series",
     "holt_winters_forecast_series",
     "ar_forecast_series",
     # Artefact identity.

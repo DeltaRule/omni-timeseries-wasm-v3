@@ -896,6 +896,111 @@ export function resolvedIntervalAlpha(
   return alpha === 0 ? fallback : alpha;
 }
 
+/** Mean of consecutive complete groups of `stride` values. */
+function aggregateMean(values: ArrayLike<number>, stride: number): Float64Array {
+  const count = Math.floor(values.length / stride);
+  const out = new Float64Array(count);
+  for (let group = 0; group < count; group += 1) {
+    let sum = 0;
+    for (let offset = 0; offset < stride; offset += 1) {
+      sum += values[group * stride + offset] as number;
+    }
+    out[group] = sum / stride;
+  }
+  return out;
+}
+
+interface BudgetedUcForecast {
+  flat: Float64Array;
+  trainValues: Float64Array;
+  horizon: number;
+  /** Seasonal period actually passed after aggregation. */
+  period: number;
+  /** Observations averaged per step (1 = the raw series). */
+  stride: number;
+  /** Aggregated training timestamps plus the forecast steps. */
+  timestamps: bigint[];
+}
+
+/**
+ * UnobservedComponents with an automatically aggregated input when the
+ * structural state is too wide for the documented per-call work budget.
+ *
+ * The dense Kalman covariance costs `n * m^3` visits per evaluation, so
+ * at a daily period of 24 on hourly data the minimum evaluation count
+ * alone exceeds the budget however the training fraction is reduced (a
+ * 24-state covariance leaves room for only a few dozen points). Mean
+ * aggregation keeps the daily cycle (`period / stride`) while shrinking
+ * both `n` and `m`; the smallest stride that fits is used and its effect
+ * is reported in the card, never applied silently. Strides are divisors
+ * of the period, so the aggregated period is exact rather than a
+ * truncated non-harmonic.
+ */
+function unobservedComponentsWithinBudget(
+  ctx: ShowcaseContext,
+  slice: {
+    trainTimestamps: BigInt64Array;
+    trainValues: Float64Array;
+    horizon: number;
+  },
+  options: {
+    model: string;
+    period: number;
+    cycle: boolean;
+    arOrder: number;
+    alpha: number;
+  },
+): BudgetedUcForecast {
+  const gap = ctx.medianGap > 0n ? ctx.medianGap : 1n;
+  let lastError: unknown = null;
+  for (let stride = 1; stride <= options.period; stride += 1) {
+    if (options.period % stride !== 0) {
+      continue;
+    }
+    const period = options.period / stride;
+    if (period < 2) {
+      continue;
+    }
+    const trainValues =
+      stride === 1 ? slice.trainValues : aggregateMean(slice.trainValues, stride);
+    if (trainValues.length < 10 || trainValues.length < 2 * period) {
+      continue;
+    }
+    const horizon = Math.max(1, Math.ceil(slice.horizon / stride));
+    const starts: bigint[] = [];
+    for (let index = 0; index < trainValues.length; index += 1) {
+      starts.push(slice.trainTimestamps[index * stride] as bigint);
+    }
+    const trainTimestamps = BigInt64Array.from(starts);
+    const timestamps: bigint[] = [...starts];
+    const lastTimestamp = starts[starts.length - 1] as bigint;
+    for (let step = 1; step <= horizon; step += 1) {
+      timestamps.push(lastTimestamp + BigInt(step * stride) * gap);
+    }
+    try {
+      const flat = ctx.wasm.unobserved_components_forecast_series(
+        trainTimestamps,
+        trainValues,
+        options.model,
+        period,
+        options.cycle,
+        options.arOrder,
+        horizon,
+        options.alpha,
+      );
+      return { flat, trainValues, horizon, period, stride, timestamps };
+    } catch (error) {
+      if (extractErrorCode(errorMessage(error)) !== "TOO_MUCH_WORK") {
+        throw error;
+      }
+      lastError = error;
+    }
+  }
+  throw new Error(
+    `${errorMessage(lastError)} (the structural seasonal state is too wide even after aggregating the training series; reduce the model's cycle/AR components or the training fraction, not the detected daily period)`,
+  );
+}
+
 /** Whether every forecast step is the same value (a flat path). */
 export function isConstantForecast(forecasts: readonly number[]): boolean {
   return (
@@ -928,6 +1033,13 @@ export interface ForecastChartInput {
   /** Optional varying fitted path over the training slice. */
   fitted?: readonly number[] | null;
   fittedName?: string;
+  /**
+   * Time grid of the training slice plus the forecast steps, when the
+   * model did not run on the raw observation grid (e.g. the aggregated
+   * UnobservedComponents input). Defaults to the context's timestamps
+   * extended by its median gap.
+   */
+  timestamps?: readonly bigint[];
 }
 
 /**
@@ -950,7 +1062,18 @@ export function forecastChartSeries(
     );
   }
   const trainCount = input.trainValues.length;
-  const extended = observationTimestamps(ctx, trainCount + horizon);
+  if (
+    input.timestamps !== undefined &&
+    input.timestamps.length < trainCount + horizon
+  ) {
+    throw new Error(
+      `${modelLabel} timestamp grid has ${input.timestamps.length} entries for ${trainCount + horizon} points`,
+    );
+  }
+  const extended =
+    input.timestamps !== undefined
+      ? [...input.timestamps]
+      : observationTimestamps(ctx, trainCount + horizon);
   const label = seriesLabel(ctx);
   const horizonText = `${horizon}-step`;
   const seriesList: ChartSeries[] = [
@@ -3210,7 +3333,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
       const slice = forecastSlice(ctx);
       const period = periodArgs(ctx);
       const flat = withTooMuchWorkHint(
-        `ETS cost grows with the candidate grid and the interval state dimension; period ${period} with ${slice.trainValues.length} training samples exceeds the per-call budget, so reduce the period or the horizon`,
+        `ETS cost grows with the candidate grid and the interval state dimension; period ${period} with ${slice.trainValues.length} training samples exceeds the per-call budget, so reduce the training fraction or the horizon`,
         () =>
           ctx.wasm.ets_forecast_series(
             slice.trainTimestamps,
@@ -3282,21 +3405,15 @@ export const SHOWCASE: ShowcaseEntry[] = [
     run: (ctx) => {
       const slice = forecastSlice(ctx);
       const period = periodArgs(ctx);
-      const flat = withTooMuchWorkHint(
-        `the structural seasonal state has period-1 states (period ${period} → ${Math.max(0, period - 1)}), so its dense covariance work grows with the cube of the period; reduce the period or the training fraction`,
-        () =>
-          ctx.wasm.unobserved_components_forecast_series(
-            slice.trainTimestamps,
-            slice.trainValues,
-            textParam(ctx, "model"),
-            period,
-            booleanParam(ctx, "cycle"),
-            integerParam(ctx, "arOrder", 0, 3),
-            slice.horizon,
-            numberParam(ctx, "alpha"),
-          ),
-      );
-      const horizon = slice.horizon;
+      const budgeted = unobservedComponentsWithinBudget(ctx, slice, {
+        model: textParam(ctx, "model"),
+        period,
+        cycle: booleanParam(ctx, "cycle"),
+        arOrder: integerParam(ctx, "arOrder", 0, 3),
+        alpha: numberParam(ctx, "alpha"),
+      });
+      const horizon = budgeted.horizon;
+      const flat = budgeted.flat;
       const forecasts = Array.from(flat.slice(0, horizon));
       const lower = Array.from(flat.slice(horizon, 2 * horizon));
       const upper = Array.from(flat.slice(2 * horizon, 3 * horizon));
@@ -3304,6 +3421,10 @@ export const SHOWCASE: ShowcaseEntry[] = [
       // The export reads 0 as its 0.05 default; the label must name the
       // level the bounds were actually computed at.
       const intervalAlpha = resolvedIntervalAlpha(numberParam(ctx, "alpha"));
+      const aggregation =
+        budgeted.stride === 1
+          ? `; seasonal period ${budgeted.period} on the raw grid`
+          : `; aggregated every ${budgeted.stride} samples by mean (${budgeted.trainValues.length} training points, seasonal period ${period} → ${budgeted.period}) to stay within the work budget`;
       return {
         summary:
           `logL=${formatNumber(flat[3 * horizon] as number)}, ` +
@@ -3317,14 +3438,16 @@ export const SHOWCASE: ShowcaseEntry[] = [
             ),
           )}` +
           `; ${flat.length - (3 * horizon + 3)} fitted parameters` +
+          aggregation +
           (flatNote ? `; ${flatNote}` : ""),
         series: forecastChartSeries(ctx, "Unobserved components", {
-          trainValues: slice.trainValues,
+          trainValues: budgeted.trainValues,
           horizon,
           forecasts,
           lower,
           upper,
           intervalAlpha,
+          timestamps: budgeted.timestamps,
         }),
       };
     },

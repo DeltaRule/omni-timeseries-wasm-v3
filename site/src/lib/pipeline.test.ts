@@ -9,6 +9,7 @@ import {
   FALLBACK_SEASONAL_PERIOD,
   MAX_FEATURE_LAG,
   MAX_MUTUAL_INFO_PAIR_VISITS,
+  MAX_SEASONAL_PERIOD,
   adfLagForLength,
   adfMaxLagForLength,
   arForecastWithFallback,
@@ -266,8 +267,19 @@ function stubWasm() {
       calls.push("simple_exponential_smoothing_forecast_series");
       return forecast(horizon, 80);
     },
-    holt_forecast_series: (_ts: unknown, _vals: unknown, horizon: number) => {
-      calls.push("holt_forecast_series");
+    holt_forecast_options_series: (
+      _ts: unknown,
+      _vals: unknown,
+      horizon: number,
+      _damped: boolean,
+      _transform: string,
+      _lambda: number,
+      _scale: string,
+      _detrend: boolean,
+      _deseasonalise: boolean,
+      _period: number,
+    ) => {
+      calls.push("holt_forecast_options_series");
       return forecast(horizon, 70);
     },
     holt_winters_forecast_series: (
@@ -1763,6 +1775,56 @@ describe("cadence-aware seasonal period estimation", () => {
     expect(selectSubDailyPeriod(detrendByIndex(values, 1), 24, 31)).toBe(168);
   });
 
+  it("selectSubDailyPeriod ranks an exact phase-mean fit first instead of dropping it", () => {
+    // Regression: an exact fit (SSE 0) returned null, so with n=336 and a
+    // perfectly weekly pattern the shorter daily candidate won over 168.
+    const values = Float64Array.from(
+      Array.from({ length: 336 }, (_, i) => i % 168),
+    );
+    expect(selectSubDailyPeriod(values, 24, 300)).toBe(168);
+  });
+
+  it("selectSubDailyPeriod never truncates a cadence candidate above the ceiling", () => {
+    // 15-minute cadence: daily 96, weekly 672. MAX_SEASONAL_PERIOD is
+    // 366, so the weekly candidate must not win and then be clamped to
+    // 366 -- a non-harmonic of the 96-step day.
+    const values = Float64Array.from(
+      Array.from({ length: 15 * 96 * 4 }, (_, i) => i % 672),
+    );
+    const residuals = detrendByIndex(values, 1);
+    const selected = selectSubDailyPeriod(residuals, 96, 300);
+    expect(selected).not.toBe(366);
+    expect(selected).not.toBe(672);
+    expect([96, 300]).toContain(selected);
+    // With a ceiling that admits the weekly cycle, it wins at its true
+    // length (the fit is exact).
+    expect(selectSubDailyPeriod(residuals, 96, 300, 672)).toBe(672);
+  });
+
+  it("clamps the FFT-unavailable cadence fallback to MAX_SEASONAL_PERIOD", () => {
+    // One-minute samples: the daily cadence is 1440 observations, above
+    // the documented 366 hard ceiling. The fallback used to return
+    // trainCount/2 (1152) instead of clamping like every other path.
+    const { wasm } = stubWasm();
+    (wasm as unknown as Record<string, unknown>).dominant_fft_series = () => {
+      throw new Error("[TOO_MUCH_WORK] dominant FFT input cap exceeded");
+    };
+    const n = 3000;
+    const timestamps = BigInt64Array.from(
+      Array.from({ length: n }, (_, i) => BigInt(i) * 60_000n),
+    );
+    const values = Float64Array.from(
+      Array.from(
+        { length: n },
+        (_, i) => 5 + 3 * Math.sin((2 * Math.PI * i) / 1440),
+      ),
+    );
+    expect(subDailySeasonalPeriod(timestamps)).toBe(1440);
+    expect(
+      estimatePeriod(wasm, timestamps, values, forecastTrainCount(n)),
+    ).toBe(MAX_SEASONAL_PERIOD);
+  });
+
   it("keeps the daily cadence when the FFT export is unavailable", () => {
     const { wasm } = stubWasm();
     (wasm as unknown as Record<string, unknown>).dominant_fft_series = () => {
@@ -1790,7 +1852,7 @@ describe("cadence-aware seasonal period estimation", () => {
     expect(subDailySeasonalPeriod(timestamps)).toBeNull();
   });
 
-  it("feeds the daily period to Holt-Winters, ETS and ARIMA", () => {
+  it("feeds the daily period to Holt, Holt-Winters, ETS and ARIMA", () => {
     const { timestamps, values } = weatherColumn("temperature_2m");
     const period = estimatePeriod(
       dftStubWasm([]),
@@ -1802,6 +1864,28 @@ describe("cadence-aware seasonal period estimation", () => {
     const { wasm, calls } = stubWasm();
     const stub = wasm as unknown as Record<string, unknown>;
     const seen: Record<string, number> = {};
+    stub.holt_forecast_options_series = (
+      _ts: unknown,
+      _vals: unknown,
+      horizon: number,
+      damped: boolean,
+      _transform: string,
+      _lambda: number,
+      _scale: string,
+      _detrend: boolean,
+      deseasonalise: boolean,
+      fedPeriod: number,
+    ) => {
+      seen.holt = fedPeriod;
+      seen.holtDamped = damped ? 1 : 0;
+      seen.holtDeseasonalise = deseasonalise ? 1 : 0;
+      return Float64Array.from([
+        ...Array.from({ length: horizon }, () => 1),
+        1,
+        2,
+        3,
+      ]);
+    };
     stub.holt_winters_forecast_series = (
       _ts: unknown,
       _vals: unknown,
@@ -1832,9 +1916,13 @@ describe("cadence-aware seasonal period estimation", () => {
         2,
       ]);
     };
+    runForecastModel(wasm, "holt", timestamps, values, period);
     runForecastModel(wasm, "holt-winters-additive", timestamps, values, period);
     runForecastModel(wasm, "ets", timestamps, values, period);
     runForecastModel(wasm, "arima", timestamps, values, period);
+    expect(seen.holt).toBe(24);
+    expect(seen.holtDamped).toBe(1);
+    expect(seen.holtDeseasonalise).toBe(1);
     expect(seen["holt-winters"]).toBe(24);
     expect(seen.ets).toBe(24);
     expect(calls.some((call) => call.endsWith(",24"))).toBe(true);
@@ -2111,8 +2199,11 @@ describe("forecast helpers", () => {
       vals: readonly number[],
       horizon: number,
     ) => rejectZeros(vals, horizon, 80);
-    stub.holt_forecast_series = (_t: unknown, vals: readonly number[], horizon: number) =>
-      rejectZeros(vals, horizon, 70);
+    stub.holt_forecast_options_series = (
+      _t: unknown,
+      vals: readonly number[],
+      horizon: number,
+    ) => rejectZeros(vals, horizon, 70);
     stub.holt_winters_forecast_series = (
       _t: unknown,
       vals: readonly number[],
