@@ -728,6 +728,23 @@ describe("showcase registry", () => {
     expect(card?.summary).toContain("seasonal period 24 → 12");
   });
 
+  it("explains an unobserved-components input that no aggregation can fit", () => {
+    // Eight samples: every divisor stride of the detected period leaves
+    // fewer than the 10 training points the structural state needs, so
+    // there is no WASM error to quote - the card must still say why it
+    // could not run instead of printing "null".
+    const clean = sampleClean(8);
+    const results = runShowcase(makeShowcaseContext(permissiveStub(8), clean));
+    const card = results.find(
+      (result) => result.name === "unobserved_components_forecast_series",
+    );
+    expect(card?.status).toBe("error");
+    expect(card?.summary).toContain(
+      "no divisor stride of the period leaves enough training points",
+    );
+    expect(card?.summary).not.toMatch(/^null/);
+  });
+
   it("forecastChartSeries validates its layout and extrapolates future labels", () => {
     const clean = sampleClean(24);
     const ctx = makeShowcaseContext(permissiveStub(clean.values.length), clean);
