@@ -16,6 +16,7 @@ import {
 } from "./multivariate";
 import {
   cleanColumnOptions,
+  forecastDiagnostics,
   selectCleanColumn,
   type CleanSeries,
 } from "./pipeline";
@@ -128,13 +129,14 @@ interface ExogCall {
 }
 
 /** Stub WASM implementing the exports the multivariate pipeline calls. */
-function stubWasm(options: { failArima?: boolean } = {}): {
+function stubWasm(options: { failArima?: boolean; failVarRefit?: boolean } = {}): {
   wasm: TimeSeriesWasm;
   calls: string[];
   exogCalls: ExogCall[];
 } {
   const calls: string[] = [];
   const exogCalls: ExogCall[] = [];
+  let varForecastCalls = 0;
   const calendar = (
     timestamps: readonly bigint[],
     period: string,
@@ -325,6 +327,12 @@ function stubWasm(options: { failArima?: boolean } = {}): {
       exogFuture: readonly number[],
     ) => {
       calls.push(`var_forecast_series:${order}:${steps}`);
+      varForecastCalls += 1;
+      // The second call is the full-series refit; the first is the
+      // held-out fit whose tail is the documented fallback.
+      if (options.failVarRefit && varForecastCalls > 1) {
+        throw new Error("[TOO_MUCH_WORK] var refit exceeded its work budget");
+      }
       const rows = endog.length / nSeries;
       if (exog.length !== rows * nExog) {
         throw new Error("[INVALID_VAR_SHAPE] training exog shape");
@@ -563,6 +571,25 @@ describe("future exogenous planning", () => {
     );
   });
 
+  it("ignores an invalid extra row beyond the horizon", () => {
+    const { wasm } = stubWasm();
+    const clean = cleanFrom(hourlyParsed());
+    const selected = [featureByName(clean, "relative_humidity_2m")];
+    const lines = futureRowsCsv(96, 21).split("\n");
+    // Row 21 is beyond the 20-step horizon: duplicate row 20's timestamp.
+    // Only the first `horizon` rows are used, so this must not block.
+    lines[21] = lines[20] as string;
+    const plan = planFutureExog(
+      wasm,
+      clean,
+      selected,
+      parseDroppedCsv(lines.join("\n")),
+    );
+    expect(plan.ready).toBe(true);
+    expect(plan.rowProblems).toEqual([]);
+    expect(plan.note).toContain("the first 20");
+  });
+
   it("blocks duplicate or descending future timestamps", () => {
     const { wasm } = stubWasm();
     const clean = cleanFrom(hourlyParsed());
@@ -640,6 +667,12 @@ describe("exogenous forecast methods", () => {
     expect(
       models.every((entry) => entry.outcome.status === "ok"),
     ).toBe(true);
+    const varx = models.find((entry) => entry.model === "varx");
+    expect(
+      varx?.outcome.status === "ok"
+        ? varx.outcome.value.futureRefitOnAllSamples
+        : null,
+    ).toBe(true);
     // Every AR-shaped method got two fits (held-out, then full refit) and
     // both were shape-validated inside the stub.
     for (const name of ["ar-exog", "arima", "ar-direct"]) {
@@ -668,6 +701,37 @@ describe("exogenous forecast methods", () => {
         (entry) => entry.outcome.status === "ok",
       ),
     ).toBe(true);
+  });
+
+  it("falls back to the training-origin VAR tail when the full-series refit fails", () => {
+    const { wasm } = stubWasm({ failVarRefit: true });
+    const clean = cleanFrom(hourlyParsed());
+    const selection = selectMultivariateFeatures(wasm, clean, {
+      maxFeatures: 2,
+      minAbsScore: 0.9,
+      maxFeatureCorrelation: 1.1,
+    });
+    const plan = planFutureExog(
+      wasm,
+      clean,
+      selection.selected,
+      parseDroppedCsv(futureRowsCsv(96, 20)),
+    );
+    const models = runMultivariateModels(wasm, clean, selection.selected, plan, {
+      period: 24,
+    });
+    const varx = models.find((entry) => entry.model === "varx");
+    expect(varx?.outcome.status).toBe("ok");
+    if (varx?.outcome.status !== "ok") {
+      throw new Error("expected VARX to fall back, not fail");
+    }
+    // The held-out call's beyond-the-end tail is used, and the contract
+    // flag (and its diagnostic) say it is not a full-series refit.
+    expect(varx.outcome.value.futureRefitOnAllSamples).toBe(false);
+    expect(varx.outcome.value.futureForecasts).toHaveLength(plan.horizon);
+    expect(
+      forecastDiagnostics(varx.outcome.value).map((entry) => entry.code),
+    ).toContain("FUTURE_REFIT_FALLBACK");
   });
 
   it("overlays every successful method on the same held-out + future window", () => {

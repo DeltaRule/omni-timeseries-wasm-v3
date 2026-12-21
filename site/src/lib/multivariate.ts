@@ -385,9 +385,15 @@ export function planFutureExog(
   }
   if (suppliedFutureRows && externalFeatures.length > 0) {
     const rows = (futureRows as ParsedCsv).timestamps;
-    const increasing = rows.every(
-      (timestamp, i) => i === 0 || timestamp > (rows[i - 1] as bigint),
-    );
+    // Only the first `horizon` rows feed the forecast (extra rows are
+    // reported as ignored below), so validate exactly those: a typo in
+    // an unused trailing row must not block an otherwise valid run.
+    const used = Math.min(rows.length, horizon);
+    const increasing = rows
+      .slice(0, used)
+      .every(
+        (timestamp, i) => i === 0 || timestamp > (rows[i - 1] as bigint),
+      );
     const afterEnd = (rows[0] as bigint) > lastObserved;
     if (!increasing) {
       rowProblems.push(
@@ -414,7 +420,6 @@ export function planFutureExog(
       // Every supplied row (up to the horizon) must sit on the observed
       // grid: values are paired with forecast steps by row index, so a
       // different cadence or a missing step would silently shift them.
-      const used = Math.min(rows.length, horizon);
       const mismatched: number[] = [];
       for (let i = 0; i < used; i += 1) {
         const expected = lastObserved + BigInt(i + 1) * stepMs;
@@ -723,20 +728,27 @@ function runVarxModel(
       `var_forecast_series returned ${holdOutFlat.length} values for ${holdOutSteps} steps`,
     );
   }
-  const allFlat = wasm.var_forecast_series(
-    values,
-    1,
-    rowsFor(0, values.length),
-    nExog,
-    order,
-    horizon,
-    rowsFor(values.length, horizon),
+  const allRefit = attempt(() =>
+    wasm.var_forecast_series(
+      values,
+      1,
+      rowsFor(0, values.length),
+      nExog,
+      order,
+      horizon,
+      rowsFor(values.length, horizon),
+    ),
   );
-  if (allFlat.length !== horizon) {
-    throw new Error(
-      `var_forecast_series returned ${allFlat.length} values for ${horizon} future steps`,
-    );
-  }
+  // Like runForecastModel: a failed (or malformed) full-series refit
+  // falls back to the training-origin tail the held-out call already
+  // produced, and `futureRefitOnAllSamples` says which one the user got.
+  const refitForecasts =
+    allRefit.status === "ok" && allRefit.value.length === horizon
+      ? [...allRefit.value]
+      : null;
+  const futureForecasts =
+    refitForecasts ??
+    [...holdOutFlat].slice(testLength, testLength + horizon);
   const forecasts = [...holdOutFlat].slice(0, testLength);
   const testValues = [...values.slice(trainCount)];
   // Like runForecastModel: a non-finite path leaves the score null
@@ -746,8 +758,8 @@ function runVarxModel(
     model: "varx",
     label: `VARX(${order}) with ${nExog} exogenous feature(s)`,
     forecasts,
-    futureForecasts: [...allFlat],
-    futureRefitOnAllSamples: true,
+    futureForecasts,
+    futureRefitOnAllSamples: refitForecasts !== null,
     sesFitted: null,
     trainMetrics: null,
     testMetrics: metrics.status === "ok" ? metrics.value : null,

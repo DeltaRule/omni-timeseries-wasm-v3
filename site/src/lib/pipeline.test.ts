@@ -20,6 +20,7 @@ import {
   cleanSeries,
   computeMetrics,
   detrendByIndex,
+  detectCalendarZone,
   estimatePeriod,
   exclusiveEndAfterMs,
   extrapolatedFutureTimestamps,
@@ -2407,6 +2408,34 @@ describe("forecast helpers", () => {
     expect(bundle.regularGridZone).toBe("America/New_York");
     expect(bundle.inferredGridResample.status).toBe("ok");
     expect(bundle.inferredGridZone).toBe("America/New_York");
+  });
+
+  it("detectCalendarZone mirrors the bundle's regularGridZone ?? frequencyZone ?? UTC", () => {
+    const { wasm } = stubWasm();
+    const stub = wasm as unknown as Record<string, unknown>;
+    const timestamps = BigInt64Array.from([0n, 1000n, 2000n]);
+    stub.has_regular_grid_series = (_t: unknown, zone: string) =>
+      zone === "America/New_York";
+    stub.infer_frequency_series = (_t: unknown, zone: string) => {
+      if (zone === "UTC") throw new Error("[IRREGULAR_FREQUENCY]");
+      return "H";
+    };
+    // The regular-grid zone wins, exactly like bundle.regularGridZone.
+    expect(detectCalendarZone(wasm, timestamps)).toBe("America/New_York");
+    // A grid that is regular nowhere still reports its first zone (UTC),
+    // which the bundle's `regularGridZone ?? frequencyZone` also prefers.
+    stub.has_regular_grid_series = () => false;
+    expect(detectCalendarZone(wasm, timestamps)).toBe("UTC");
+    // If the grid probe fails in every zone, the frequency zone is used.
+    stub.has_regular_grid_series = () => {
+      throw new Error("grid unavailable");
+    };
+    expect(detectCalendarZone(wasm, timestamps)).toBe("America/New_York");
+    // Both probes failing falls back to UTC, never to a later trial zone.
+    stub.infer_frequency_series = () => {
+      throw new Error("[IRREGULAR_FREQUENCY]");
+    };
+    expect(detectCalendarZone(wasm, timestamps)).toBe("UTC");
   });
 
   it("futureForecastHorizon extends past the end (20% of n, at least 1, capped)", () => {

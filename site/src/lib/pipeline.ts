@@ -2748,6 +2748,31 @@ export function hasRegularGridInAnyZone(
   throw firstError instanceof Error ? firstError : new Error(String(firstError));
 }
 
+/**
+ * The calendar zone the page uses for date-derived features: the zone the
+ * axis is regular in when one is found, else the zone `infer_frequency`
+ * succeeded in, else UTC. Mirrors the bundle's
+ * `regularGridZone ?? frequencyZone ?? "UTC"` so the multivariate auto
+ * stage (which runs before the bundle) and the rest of the page agree on
+ * one calendar. Both probes are attempted because they answer different
+ * questions (grid regularity vs frequency) and either can be the first to
+ * succeed; a probe that fails in every zone contributes nothing.
+ */
+export function detectCalendarZone(
+  wasm: TimeSeriesWasm,
+  timestamps: BigInt64Array,
+): string {
+  const grid = attempt(() => hasRegularGridInAnyZone(wasm, timestamps));
+  const frequency = attempt(() =>
+    tryZones((zone) => wasm.infer_frequency_series(timestamps, zone)),
+  );
+  return (
+    (grid.status === "ok" ? grid.value.zone : null) ??
+    (frequency.status === "ok" ? frequency.value.zone : null) ??
+    "UTC"
+  );
+}
+
 // --- Full analysis bundle ------------------------------------------------
 
 export interface AnalysisBundle {

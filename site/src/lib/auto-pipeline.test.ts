@@ -497,6 +497,25 @@ describe("multivariate stage in auto mode", () => {
     expect(multi.cleaning.cleanedSamples).toBe(40);
   });
 
+  it("threads the zone option into the multivariate stage", () => {
+    const { wasm } = stubWasm();
+    const result = runAutoPipelineFromParsed(
+      wasm,
+      parseDroppedCsv(multiColumnCsv()),
+      0,
+      {
+        multivariate: {
+          zone: "America/New_York",
+          maxFeatureCorrelation: 1.1,
+        },
+      },
+    );
+    // The multivariate selection reports the requested zone, so its
+    // calendar features are generated in the same zone as the rest of
+    // the page (App passes detectCalendarZone here).
+    expect(result.multivariate?.selection.zone).toBe("America/New_York");
+  });
+
   it("runs the exogenous model once future rows are supplied", () => {
     const { wasm } = stubWasm();
     const result = runAutoPipelineFromParsed(
