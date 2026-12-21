@@ -53,6 +53,57 @@ const fixtureCsvs = hasRealWasm
       .sort()
   : [];
 
+/** Every bundled showcase dataset, including the site-local weather CSV. */
+const showcaseDatasets = hasRealWasm
+  ? [
+      { name: "weather.csv", file: path.join(here, "fixtures/weather.csv") },
+      ...fixtureCsvs.map((name) => ({
+        name,
+        file: path.join(fixturesDir, name),
+      })),
+    ]
+  : [];
+
+/**
+ * Showcase cards allowed to fail on a bundled fixture, mapped to the
+ * stable code each must fail with (null for a JS-side explanation with
+ * no WASM error code). All other fixtures must run all 91 default cards
+ * successfully: the multivariate defaults in particular used to feed the
+ * VAR family an exact lag copy of the target, which made one equation
+ * fit perfectly (SINGULAR_RESIDUAL_COVARIANCE) and Granger's candidate
+ * collinear with the target's own lags (SINGULAR_DESIGN).
+ */
+const SHOWCASE_ERROR_ALLOWLIST: Record<
+  string,
+  Record<string, string | null>
+> = {
+  // Eight observations: below the GARCH/ETS sample minimum, too short for
+  // the forecast regressions, a one-hot category only seen in the scored
+  // matrix, and a structural seasonal state that no stride can fit.
+  "calendar_dst_business_day.csv": {
+    garch_volatility_series: "INSUFFICIENT_SAMPLES",
+    gjr_garch_volatility_series: "INSUFFICIENT_SAMPLES",
+    egarch_volatility_series: "INSUFFICIENT_SAMPLES",
+    one_hot_encode_series: "UNKNOWN_CATEGORY",
+    rfe_series: "INSUFFICIENT_OBSERVATIONS",
+    var_select_order_series: "INSUFFICIENT_OBSERVATIONS",
+    ets_forecast_series: "INSUFFICIENT_SAMPLES",
+    unobserved_components_forecast_series: null,
+    arima_forecast_series: "INSUFFICIENT_OBSERVATIONS",
+    ar_exog_forecast_series: "INSUFFICIENT_OBSERVATIONS",
+    ar_direct_forecast_series: "INSUFFICIENT_OBSERVATIONS",
+    residual_diagnostics_series: "LAG_TOO_LARGE",
+  },
+  // Regular-grid inference needs a single spacing; this fixture is
+  // deliberately irregular, and RFE has more parameters than rows.
+  "synthetic_seeded.csv": {
+    rfe_series: "INSUFFICIENT_OBSERVATIONS",
+    infer_frequency_series: "IRREGULAR_FREQUENCY",
+    resample_onto_inferred_grid_series: "IRREGULAR_FREQUENCY",
+    align_series_onto_inferred_grid: "IRREGULAR_FREQUENCY",
+  },
+};
+
 describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
   let wasm: TimeSeriesWasm;
 
@@ -70,11 +121,11 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     expect(wasm.crate_version().length).toBeGreaterThan(0);
   });
 
-  for (const csvName of fixtureCsvs) {
+  for (const dataset of showcaseDatasets) {
     it(
-      `cleanSeries + runAnalysisBundle + showcase are graceful on ${csvName}`,
+      `cleanSeries + runAnalysisBundle + default showcase on ${dataset.name}`,
       () => {
-        const text = readFileSync(path.join(fixturesDir, csvName), "utf8");
+        const text = readFileSync(dataset.file, "utf8");
         const parsed = parseDroppedCsv(text, {
           isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
         });
@@ -123,6 +174,14 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
             expect(result.summary, result.name).not.toContain("undefined");
           }
         }
+        // Default inputs must succeed everywhere except the documented
+        // inherently-inapplicable cards of the tiny/irregular fixtures.
+        const errors = Object.fromEntries(
+          results
+            .filter((result) => result.status === "error")
+            .map((result) => [result.name, result.code]),
+        );
+        expect(errors).toEqual(SHOWCASE_ERROR_ALLOWLIST[dataset.name] ?? {});
       },
       120_000,
     );

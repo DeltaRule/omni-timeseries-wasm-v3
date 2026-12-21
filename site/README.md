@@ -187,7 +187,12 @@ datasets are gitignored build output; regenerate them with
   current dataset and renders its result, chart and/or table. A
   function that cannot run on this dataset is still executed and
   shows its caught `[CODE]` error card: unsupported on this input
-  never means hidden or disabled. Every forecast-model card graphs the
+  never means hidden or disabled. Bivariate runners (VAR/VECM/
+  Johansen/Granger) pair the loaded column with the first usable extra
+  numeric CSV column (skipping constant or affine copies of the loaded
+  series), and fall back to a non-degenerate companion otherwise, so a
+  valid multi-column file never hits a singular design from an exact
+  lag copy. Every forecast-model card graphs the
   observed/training history, the forecast trajectory (labelled with its
   horizon and the loaded column's units) and the prediction-interval
   bounds when the export returns them; a forecast that is constant by

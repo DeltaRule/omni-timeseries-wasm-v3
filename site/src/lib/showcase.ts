@@ -461,10 +461,134 @@ function labelledDetails(
   }));
 }
 
-/** Two-series VAR inputs: the loaded series plus its one-step lagged
- * copy (a leading-indicator second equation), and a normalised time
- * exog path with `futureSteps` continuation rows (one per forecast
- * step, matching the `steps x n_exog` future-exog contract). */
+/** Whether `values` holds at least two distinct entries. */
+function hasVariation(values: ArrayLike<number>): boolean {
+  if (values.length === 0) {
+    return false;
+  }
+  const first = values[0] as number;
+  for (let index = 1; index < values.length; index += 1) {
+    if (values[index] !== first) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether `candidate` is an exact affine copy of `values`
+ * (`candidate[t] ≈ a + b·values[t]` for every t), constant columns
+ * included (b = 0) and non-finite entries treated as unusable. Such a
+ * column is collinear with the loaded series once the design has an
+ * intercept, so it cannot serve as an independent second regressor: VAR's
+ * residual covariance and Granger's joint design stay singular however
+ * the data varies. The tolerance is relative to the column's magnitude so
+ * a scaled copy with floating-point rounding is still recognised.
+ */
+function isAffineCopyOf(
+  values: ArrayLike<number>,
+  candidate: ArrayLike<number>,
+): boolean {
+  const n = values.length;
+  if (candidate.length !== n) {
+    return true;
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (!Number.isFinite(candidate[i] as number)) {
+      return true;
+    }
+  }
+  // Two points with distinct primary values determine the affine map.
+  let second = -1;
+  for (let i = 1; i < n; i += 1) {
+    if (values[i] !== values[0]) {
+      second = i;
+      break;
+    }
+  }
+  if (second < 0) {
+    // Constant primary column: only a constant candidate is collinear.
+    return !hasVariation(candidate);
+  }
+  const x0 = values[0] as number;
+  const slope =
+    ((candidate[second] as number) - (candidate[0] as number)) /
+    ((values[second] as number) - x0);
+  const intercept = (candidate[0] as number) - slope * x0;
+  let scale = 1;
+  for (let i = 0; i < n; i += 1) {
+    scale = Math.max(scale, Math.abs(candidate[i] as number));
+  }
+  const tolerance = 1e-9 * scale;
+  for (let i = 0; i < n; i += 1) {
+    if (
+      Math.abs(
+        (candidate[i] as number) - (intercept + slope * (values[i] as number)),
+      ) > tolerance
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Two aligned companion series for the bivariate runners: the loaded
+ * series and the first extra CSV column that can act as an independent
+ * second variable (weather's humidity for temperature) — same length,
+ * varying, and not an affine copy of the loaded series (a constant or
+ * scaled copy is collinear with it once the design has an intercept).
+ * Scanning every extra column matters because the file's first extra
+ * column is often a duplicate or constant one that would hide a later
+ * usable variable. Otherwise the companion is the one-step-lagged copy
+ * with a small deterministic wiggle.
+ *
+ * The exact lag copy alone is a perfect regressor of itself: in a VAR
+ * one equation then fits perfectly, so the residual covariance is
+ * singular (order selection, Johansen and VECM all report
+ * SINGULAR_RESIDUAL_COVARIANCE), and in Granger the candidate's lags
+ * are exactly the target's own lags (SINGULAR_DESIGN). That is an
+ * artefact of the input mapping, not a property of the data, so the
+ * default inputs must avoid it.
+ */
+function companionSeries(ctx: ShowcaseContext): {
+  first: number[];
+  second: number[];
+  /** Human label for the second series, used in card summaries. */
+  label: string;
+} {
+  const n = ctx.values.length;
+  const first = Array.from(ctx.values);
+  const extra = ctx.clean.extraColumns.find(
+    (column) =>
+      column.values.length === n &&
+      hasVariation(column.values) &&
+      !isAffineCopyOf(ctx.values, column.values),
+  );
+  if (extra) {
+    return {
+      first,
+      second: Array.from(extra.values),
+      label: extra.name,
+    };
+  }
+  const second = first.map((value, t) =>
+    t === 0
+      ? value
+      : (first[t - 1] as number) +
+        0.05 * Math.sin(t / 3) * (1 + Math.abs(first[t - 1] as number)),
+  );
+  return {
+    first,
+    second,
+    label: "one-step lagged companion",
+  };
+}
+
+/** Two-series VAR inputs: two aligned companion series (a real second
+ * CSV column when available), and a normalised time exog path with
+ * `futureSteps` continuation rows (one per forecast step, matching the
+ * `steps x n_exog` future-exog contract). */
 function varInputs(
   ctx: ShowcaseContext,
   futureSteps = 3,
@@ -474,10 +598,11 @@ function varInputs(
   futureExog: number[];
 } {
   const n = ctx.values.length;
+  const companion = companionSeries(ctx);
   const endog: number[] = [];
   for (let t = 0; t < n; t += 1) {
-    endog.push(ctx.values[t] as number);
-    endog.push(t === 0 ? (ctx.values[0] as number) : (ctx.values[t - 1] as number));
+    endog.push(companion.first[t] as number);
+    endog.push(companion.second[t] as number);
   }
   const scale = Math.max(1, n);
   const exog = Array.from({ length: n }, (_, t) => t / scale);
@@ -486,10 +611,8 @@ function varInputs(
 }
 
 /**
- * VARMAX inputs: the two-series VAR matrix with a deterministic wiggle on
- * the lagged column, so the matrix is not exactly collinear (`[value_t,
- * value_{t-1}]` would make one equation a perfect fit and the innovation
- * covariance singular).
+ * VARMAX inputs: the same two-series VAR matrix as `varInputs` (which
+ * already keeps the columns from being exactly collinear).
  */
 function varmaxInputs(
   ctx: ShowcaseContext,
@@ -499,13 +622,7 @@ function varmaxInputs(
   exog: number[];
   futureExog: number[];
 } {
-  const inputs = varInputs(ctx, futureSteps);
-  const rows = inputs.endog.length / 2;
-  for (let t = 0; t < rows; t += 1) {
-    inputs.endog[2 * t + 1] +=
-      0.05 * Math.sin(t / 3) * (1 + Math.abs(inputs.endog[2 * t + 1] as number));
-  }
-  return inputs;
+  return varInputs(ctx, futureSteps);
 }
 
 function twoSeries(ctx: ShowcaseContext): {
@@ -998,7 +1115,11 @@ function unobservedComponentsWithinBudget(
     }
   }
   throw new Error(
-    `${errorMessage(lastError)} (the structural seasonal state is too wide even after aggregating the training series; reduce the model's cycle/AR components or the training fraction, not the detected daily period)`,
+    `${
+      lastError === null
+        ? "no divisor stride of the period leaves enough training points for the structural seasonal state"
+        : errorMessage(lastError)
+    } (the structural seasonal state is too wide even after aggregating the training series; reduce the model's cycle/AR components or the training fraction, not the detected daily period)`,
   );
 }
 
@@ -2138,7 +2259,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
   {
     name: "granger_causality_series",
     family: "Statistics & decomposition",
-    blurb: "Lag-wise Granger causality of a one-step-lagged copy on the series: F, chi-square, LR and Wald p-values (statsmodels grangercausalitytests).",
+    blurb: "Lag-wise Granger causality on two series (the loaded column and the first usable extra CSV column, else a wiggled one-step lag companion): F, chi-square, LR and Wald p-values per lag (statsmodels grangercausalitytests).",
     params: [
       numberInput("maxLag", "Max lag (observations)", 4, { min: 1 }),
     ],
@@ -2152,16 +2273,17 @@ export const SHOWCASE: ShowcaseEntry[] = [
         );
       }
       const maxLag = Math.min(integerParam(ctx, "maxLag", 1), domainMax);
-      // Candidate cause: the series one step behind (a leading-indicator
-      // style copy), so the demo has a bivariate input from one column.
-      const x = Float64Array.from(ctx.values, (_, t) =>
-        t === 0 ? ctx.values[0] : ctx.values[t - 1],
-      );
+      // Candidate cause: a genuinely distinct companion series (the
+      // first extra CSV column when present, else the wiggled lagged
+      // copy). An exact lag copy of the target would make the
+      // candidate's lags collinear with the target's own lags, so the
+      // joint design is singular no matter what the data says.
+      const companion = companionSeries(ctx);
       const raw = [
         ...ctx.wasm.granger_causality_series(
           ctx.timestamps,
-          ctx.values,
-          x,
+          Float64Array.from(companion.first),
+          Float64Array.from(companion.second),
           maxLag,
         ),
       ];
@@ -2185,7 +2307,7 @@ export const SHOWCASE: ShowcaseEntry[] = [
         });
       }
       return {
-        summary: `Smallest p-value ${formatNumber(best)} at lag ${bestLag} (null: the candidate does not Granger-cause the series).`,
+        summary: `Smallest p-value ${formatNumber(best)} at lag ${bestLag} (null: ${companion.label} does not Granger-cause the series).`,
         details,
       };
     },

@@ -493,6 +493,137 @@ describe("showcase registry", () => {
     }
   });
 
+  it("bivariate runners pair the loaded series with a real second CSV column", () => {
+    // Playwright regression: the VAR family was fed [value_t,
+    // value_{t-1}], so one VAR equation fitted perfectly (singular
+    // residual covariance) and Granger's candidate lags were exactly
+    // the target's own lags (singular design). A genuine second column
+    // must be used when the CSV has one.
+    const n = 40;
+    const clean = sampleClean(n);
+    const extra = Float64Array.from({ length: n }, (_, i) => Math.cos(i / 4) * 2);
+    const multi: CleanSeries = {
+      ...clean,
+      extraColumns: [{ name: "humidity", values: extra }],
+      columnNames: ["temperature", "humidity"],
+    };
+    const base = permissiveStub(n);
+    let varEndog: number[] = [];
+    let grangerCause: number[] = [];
+    const recording: TimeSeriesWasm = {
+      ...base,
+      var_fit_series: (...args) => {
+        varEndog = [...args[0]];
+        return base.var_fit_series(...args);
+      },
+      granger_causality_series: (...args) => {
+        grangerCause = [...args[2]];
+        return base.granger_causality_series(...args);
+      },
+    };
+    const results = runShowcase(makeShowcaseContext(recording, multi));
+    for (const name of ["var_fit_series", "granger_causality_series"]) {
+      expect(results.find((result) => result.name === name)?.status, name).toBe(
+        "ok",
+      );
+    }
+    expect(varEndog.filter((_, index) => index % 2 === 0)).toEqual([
+      ...clean.values,
+    ]);
+    expect(varEndog.filter((_, index) => index % 2 === 1)).toEqual([...extra]);
+    expect(grangerCause).toEqual([...extra]);
+  });
+
+  it("skips constant and affine-copy extra columns when choosing the companion", () => {
+    // Review regression: only the first extra column was inspected, so a
+    // constant (or scaled copy) first column hid a later genuine variable
+    // and reintroduced the singular design the companion avoids.
+    const n = 40;
+    const clean = sampleClean(n);
+    const constant = Float64Array.from({ length: n }, () => 7);
+    const affine = Float64Array.from(clean.values, (value) => 3 * value - 11);
+    const genuine = Float64Array.from({ length: n }, (_, i) => Math.sin(i / 3) * 5);
+    const multi: CleanSeries = {
+      ...clean,
+      extraColumns: [
+        { name: "constant", values: constant },
+        { name: "scaled", values: affine },
+        { name: "humidity", values: genuine },
+      ],
+      columnNames: ["temperature", "constant", "scaled", "humidity"],
+    };
+    const base = permissiveStub(n);
+    let varSecond: number[] = [];
+    let grangerCause: number[] = [];
+    const recording: TimeSeriesWasm = {
+      ...base,
+      var_fit_series: (...args) => {
+        varSecond = [...args[0]].filter((_, index) => index % 2 === 1);
+        return base.var_fit_series(...args);
+      },
+      granger_causality_series: (...args) => {
+        grangerCause = [...args[2]];
+        return base.granger_causality_series(...args);
+      },
+    };
+    const results = runShowcase(makeShowcaseContext(recording, multi));
+    for (const name of ["var_fit_series", "granger_causality_series"]) {
+      expect(results.find((result) => result.name === name)?.status, name).toBe(
+        "ok",
+      );
+    }
+    expect(varSecond).toEqual([...genuine]);
+    expect(grangerCause).toEqual([...genuine]);
+
+    // When every extra column is unusable, fall back to the wiggled
+    // lagged companion: never an affine copy of the loaded series.
+    const unusable: CleanSeries = {
+      ...clean,
+      extraColumns: [
+        { name: "constant", values: constant },
+        { name: "scaled", values: affine },
+      ],
+      columnNames: ["temperature", "constant", "scaled"],
+    };
+    let fallbackSecond: number[] = [];
+    const fallbackRecording: TimeSeriesWasm = {
+      ...base,
+      var_fit_series: (...args) => {
+        fallbackSecond = [...args[0]].filter((_, index) => index % 2 === 1);
+        return base.var_fit_series(...args);
+      },
+    };
+    runShowcase(makeShowcaseContext(fallbackRecording, unusable));
+    expect(fallbackSecond).toHaveLength(n);
+    expect(fallbackSecond).not.toEqual([...constant]);
+    expect(fallbackSecond).not.toEqual([...affine]);
+  });
+
+  it("bivariate runners never fall back to an exact lag copy", () => {
+    // With one column the companion must still differ from the exact
+    // lag copy: that copy is a perfect regressor of itself.
+    const n = 40;
+    const clean = sampleClean(n);
+    const base = permissiveStub(n);
+    let second: number[] = [];
+    const recording: TimeSeriesWasm = {
+      ...base,
+      var_fit_series: (...args) => {
+        second = [...args[0]].filter((_, index) => index % 2 === 1);
+        return base.var_fit_series(...args);
+      },
+    };
+    const results = runShowcase(makeShowcaseContext(recording, clean));
+    expect(
+      results.find((result) => result.name === "var_fit_series")?.status,
+    ).toBe("ok");
+    const lagCopy = Array.from(clean.values, (value, t) =>
+      t === 0 ? value : (clean.values[t - 1] as number),
+    );
+    expect(second).toHaveLength(lagCopy.length);
+    expect(second).not.toEqual(lagCopy);
+  });
+
   it("graphs every forecast-model card, leaving the non-trajectory ones unchanged", () => {
     const clean = sampleClean();
     const results = runShowcase(
@@ -660,6 +791,23 @@ describe("showcase registry", () => {
     expect(seenPeriods).toEqual([24, 12]);
     expect(card?.summary).toContain("aggregated every 2 samples by mean");
     expect(card?.summary).toContain("seasonal period 24 → 12");
+  });
+
+  it("explains an unobserved-components input that no aggregation can fit", () => {
+    // Eight samples: every divisor stride of the detected period leaves
+    // fewer than the 10 training points the structural state needs, so
+    // there is no WASM error to quote - the card must still say why it
+    // could not run instead of printing "null".
+    const clean = sampleClean(8);
+    const results = runShowcase(makeShowcaseContext(permissiveStub(8), clean));
+    const card = results.find(
+      (result) => result.name === "unobserved_components_forecast_series",
+    );
+    expect(card?.status).toBe("error");
+    expect(card?.summary).toContain(
+      "no divisor stride of the period leaves enough training points",
+    );
+    expect(card?.summary).not.toMatch(/^null/);
   });
 
   it("forecastChartSeries validates its layout and extrapolates future labels", () => {
