@@ -38,6 +38,9 @@ import {
   runShowcase,
   summarizeBacktest,
 } from "./showcase";
+import { runAnalysisJob } from "./runtime/analysis-job";
+import type { OperationContext } from "./runtime/protocol";
+import type { ComputeProgress } from "./compute-progress";
 import type { CleanSeries } from "./pipeline";
 import type { TimeSeriesWasm } from "./wasm";
 
@@ -1473,5 +1476,44 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     const full = extrapolated?.series?.[0]?.data ?? [];
     expect(full).toHaveLength(clean.values.length);
     expect(full[0]?.label).toBe(formatDateMs(clean.timestamps[0] as bigint));
+  }, 120_000);
+
+  it("worker analysis job reports progress and is cloneable + deterministic (real WASM)", () => {
+    const text = readFileSync(path.join(fixturesDir, "air_passengers.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const payload = {
+      parsed,
+      columnIndex: 0,
+      mode: "auto" as const,
+      method: "pearson",
+      model: "holt-winters-additive" as const,
+      futureRows: null,
+      includeCalendarSines: true,
+    };
+    const progress: ComputeProgress[] = [];
+    const context: OperationContext = {
+      report: (event) => progress.push(event),
+      shouldCancel: () => false,
+    };
+    const first = runAnalysisJob(payload, context, wasm);
+    expect(progress.at(-1)?.fraction).toBe(1);
+    for (let index = 1; index < progress.length; index += 1) {
+      expect(progress[index]?.fraction).toBeGreaterThanOrEqual(
+        progress[index - 1]?.fraction ?? 0,
+      );
+    }
+    expect(first.autoResult).not.toBeNull();
+    expect(first.bundle.descriptive.status).toBe("ok");
+    // The result really crosses postMessage unchanged, and a rerun of the
+    // same input gives the same numbers (determinism across reloads).
+    expect(structuredClone(first)).toEqual(first);
+    const second = runAnalysisJob(
+      payload,
+      { report: () => {}, shouldCancel: () => false },
+      wasm,
+    );
+    expect(second).toEqual(first);
   }, 120_000);
 });

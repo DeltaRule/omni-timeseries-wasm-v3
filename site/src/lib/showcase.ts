@@ -34,6 +34,7 @@ import {
   type CleanSeries,
   type WasmForecastFlat,
 } from "./pipeline";
+import { ComputeCancelledError } from "./compute-progress";
 
 // Re-exported so existing imports from "./showcase" keep working; the
 // implementation lives in pipeline.ts (shared with the analysis
@@ -4419,20 +4420,38 @@ export type ShowcaseRunCache = Map<
 >;
 
 /**
+ * Optional hooks for running the showcase inside the worker runtime:
+ * progress after every entry and a cooperative cancellation check
+ * before each one (a synchronous WASM runner cannot be interrupted
+ * mid-call; the pool terminates a stuck worker instead).
+ */
+export interface ShowcaseRunHooks {
+  onProgress?: (progress: { completed: number; total: number; name: string }) => void;
+  shouldCancel?: () => boolean;
+}
+
+/**
  * Run every showcase entry, converting throws into error results and
  * timing each runner (success or caught error) so the UI can show how
  * long each function took. `overrides` supplies per-function input
  * values; omitted inputs keep their declared defaults. `cache`, when
  * given, returns the previous result for an entry whose resolved input
  * values did not change (and records the new ones), so editing one
- * function's inputs re-runs only that function.
+ * function's inputs re-runs only that function. `hooks` reports progress
+ * and checks for cancellation between entries.
  */
 export function runShowcase(
   ctx: ShowcaseContext,
   overrides: ShowcaseParamOverrides = {},
   cache?: ShowcaseRunCache,
+  hooks: ShowcaseRunHooks = {},
 ): ShowcaseResult[] {
-  return SHOWCASE.map((entry) => {
+  const results: ShowcaseResult[] = [];
+  for (const [index, entry] of SHOWCASE.entries()) {
+    if (hooks.shouldCancel?.()) {
+      throw new ComputeCancelledError();
+    }
+    hooks.onProgress?.({ completed: index, total: SHOWCASE.length, name: entry.name });
     const params = resolveShowcaseParams(entry, overrides[entry.name]);
     const paramStates = (entry.params ?? []).map((spec) => ({
       spec,
@@ -4443,7 +4462,9 @@ export function runShowcase(
     );
     const cached = cache?.get(entry.name);
     if (cached && cached.key === cacheKey) {
-      return cached.result;
+      results.push(cached.result);
+      hooks.onProgress?.({ completed: index + 1, total: SHOWCASE.length, name: entry.name });
+      continue;
     }
     const started = nowMs();
     let result: ShowcaseResult;
@@ -4476,8 +4497,10 @@ export function runShowcase(
       };
     }
     cache?.set(entry.name, { key: cacheKey, result });
-    return result;
-  });
+    results.push(result);
+    hooks.onProgress?.({ completed: index + 1, total: SHOWCASE.length, name: entry.name });
+  }
+  return results;
 }
 
 /** Build the context the showcase runners execute against. */

@@ -82,7 +82,8 @@ export interface ParsedCsv {
 
 export type IsoParser = (text: string) => bigint;
 
-const MAX_ROWS = 1_000_000;
+/** Hard row cap of the drop-in CSV parser (larger files must be split). */
+export const MAX_CSV_ROWS = 1_000_000;
 const DECIMAL_INTEGER_RE = /^[+-]?\d+$/;
 const DECIMAL_NUMBER_RE =
   /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
@@ -923,9 +924,9 @@ export function parseDroppedCsv(
     headerless ? `value${position + 1}` : columnNameAt(index),
   );
 
-  if (dataRows.length > MAX_ROWS) {
+  if (dataRows.length > MAX_CSV_ROWS) {
     throw new Error(
-      `CSV has more than ${MAX_ROWS} data rows; split or downsample the file first`,
+      `CSV has ${dataRows.length.toLocaleString("en-GB")} data rows, more than the ${MAX_CSV_ROWS.toLocaleString("en-GB")}-row limit; split or downsample the file first`,
     );
   }
 

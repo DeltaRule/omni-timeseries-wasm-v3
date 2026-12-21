@@ -681,6 +681,30 @@ export function createLoadOnce<T>(load: () => Promise<T>): () => Promise<T> {
 }
 
 /**
+ * Load the wasm-pack web package from explicit URLs. Shared by the page
+ * (relative to document.baseURI) and the compute worker (URLs handed over
+ * by the page), so both resolve assets the same sub-path-safe way.
+ */
+export async function loadWasmAt(
+  wasmBytesUrl: string,
+  glueUrl: string,
+): Promise<LoadedWasm> {
+  const wasmBytesResponse = await fetch(wasmBytesUrl);
+  if (!wasmBytesResponse.ok) {
+    throw new Error(
+      `failed to load ${wasmBytesUrl}: HTTP ${wasmBytesResponse.status} ` +
+        `(run site/build.sh first — it builds the WASM package into site/public/wasm)`,
+    );
+  }
+  const wasmBytes = await wasmBytesResponse.arrayBuffer();
+  const glue: { default: (args: { module_or_path: ArrayBuffer }) => Promise<unknown> } =
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await import(/* @vite-ignore */ glueUrl);
+  await glue.default({ module_or_path: wasmBytes });
+  return { wasm: glue as unknown as TimeSeriesWasm, wasmBytes };
+}
+
+/**
  * Load the wasm-pack web package sitting next to the built page
  * (`./wasm/time_series_wasm_v3.js` + `./wasm/time_series_wasm_v3_bg.wasm`,
  * produced by site/build.sh). Relative paths keep the page working from a
@@ -689,21 +713,8 @@ export function createLoadOnce<T>(load: () => Promise<T>): () => Promise<T> {
  * size/SHA-256, exactly like the demo/ page does.
  */
 export async function loadWasm(): Promise<LoadedWasm> {
-  const wasmBytesResponse = await fetch("./wasm/time_series_wasm_v3_bg.wasm");
-  if (!wasmBytesResponse.ok) {
-    throw new Error(
-      `failed to load ./wasm/time_series_wasm_v3_bg.wasm: HTTP ${wasmBytesResponse.status} ` +
-        `(run site/build.sh first — it builds the WASM package into site/public/wasm)`,
-    );
-  }
-  const wasmBytes = await wasmBytesResponse.arrayBuffer();
-  // Dynamic import of a public-dir asset: resolve it against the page
-  // URL (not the bundled chunk URL) and keep Vite/Rollup from trying to
-  // bundle or statically resolve a gitignored build artifact.
-  const glueUrl = new URL("./wasm/time_series_wasm_v3.js", document.baseURI).href;
-  const glue: { default: (args: { module_or_path: ArrayBuffer }) => Promise<unknown> } =
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await import(/* @vite-ignore */ glueUrl);
-  await glue.default({ module_or_path: wasmBytes });
-  return { wasm: glue as unknown as TimeSeriesWasm, wasmBytes };
+  return loadWasmAt(
+    new URL("./wasm/time_series_wasm_v3_bg.wasm", document.baseURI).href,
+    new URL("./wasm/time_series_wasm_v3.js", document.baseURI).href,
+  );
 }

@@ -41,31 +41,41 @@ python3 -m http.server 8000 --directory site/dist   # serve the hostable directo
 site/scripts/prepare-data.mjs` (clears stale generated files, then
 copies every existing `verification/fixtures/*.csv` into
 `site/public/data/` with a generated `datasets.json` manifest, plus
-the root `LICENSE`/`NOTICE`), `node
+the root `LICENSE`/`NOTICE`), `node site/scripts/generate-icons.mjs`
+(the PWA icon set, generated as build output), `node
 site/scripts/check-wasm-coverage.mjs`, `node
 site/scripts/check-manual-forecast-models.mjs`, the Node-stdlib script
 tests (`node --test site/scripts/check-wasm-coverage.test.mjs
 site/scripts/check-manual-forecast-models.test.mjs
-site/scripts/prepare-data.test.mjs` — Vitest only covers `site/src/**`),
-`npm ci` on every build (pinned by `site/package-lock.json`;
-unconditional, so a stale `node_modules/` from an older lockfile can
-never satisfy a build), the real-WASM smoke suite
-(`src/lib/real-wasm.test.ts`: pipeline + showcase against the just
-built package over every bundled fixture), the site unit tests
-(`npm test`, Vitest), the TypeScript type-check, and the Vite
-production build into `site/dist/`.
+site/scripts/prepare-data.test.mjs site/scripts/pwa-sw.test.mjs
+site/scripts/pwa-plugin.test.mjs site/scripts/check-dist-pwa.test.mjs
+site/scripts/generate-icons.test.mjs` — Vitest only covers
+`site/src/**`), `npm ci` on every build (pinned by
+`site/package-lock.json`; unconditional, so a stale `node_modules/`
+from an older lockfile can never satisfy a build), `npm run lint`
+(`node --check` over the plain-JS build assets), the real-WASM smoke
+suite (`src/lib/real-wasm.test.ts`: pipeline + showcase against the
+just built package over every bundled fixture), the site unit tests
+(`npm test`, Vitest), the TypeScript type-check, the Vite production
+build into `site/dist/`, and finally `node
+site/scripts/check-dist-pwa.mjs site/dist` (the offline/PWA end-to-end
+check: every shipped asset is precached and really served with the
+network down).
 
 For development, after one `./site/build.sh` (which builds the WASM
 package the page loads from `public/wasm/`):
 
 ```sh
-npm --prefix site run dev        # prepare-data hook runs first, then Vite dev server
-npm --prefix site test           # Vitest unit tests (CSV parser, pipeline, showcase)
+npm --prefix site run dev        # prepare-data + icons hooks run first, then Vite dev server
+npm --prefix site test           # Vitest unit tests (CSV parser, pipeline, showcase, runtime)
 npm --prefix site run typecheck  # tsc --noEmit
+npm --prefix site run lint       # node --check over the plain-JS build assets
+npm --prefix site run check:pwa  # offline/PWA check of an existing site/dist/
 node site/scripts/check-wasm-coverage.mjs   # every WASM export showcased + called?
 node site/scripts/check-manual-forecast-models.mjs  # every forecast model pickable (site + demo)?
 node --test site/scripts/check-wasm-coverage.test.mjs
 node --test site/scripts/check-manual-forecast-models.test.mjs
+node --test site/scripts/pwa-sw.test.mjs site/scripts/pwa-plugin.test.mjs site/scripts/check-dist-pwa.test.mjs
 ```
 
 `site/dist/`, `site/node_modules/`, `site/public/wasm/` and the copied
@@ -214,6 +224,48 @@ datasets are gitignored build output; regenerate them with
 - **Graphs.** Recharts throughout: the series/rolling/forecast chart,
   ACF/PACF and feature-score bars, seasonal and resampling charts,
   and a chart on most showcase cards.
+
+## Offline PWA, worker compute and large files
+
+- **Installable, offline PWA.** `index.html` links the web manifest
+  (`public/manifest.webmanifest`) and the build emits `sw.js` from
+  `site/pwa/service-worker.js` via `scripts/pwa-plugin.mjs`. The worker
+  precaches the complete build output (hashed JS/CSS chunks, the WASM
+  glue + binary, datasets, icons, manifest, licence files) and serves it
+  cache-first afterwards; navigations are network-first with the cached
+  `index.html` as the offline fallback. `src/pwa/register.ts` registers
+  it in production only, with sub-path-safe URLs and the update flow
+  (new version installs beside the old cache, asks it to skip waiting,
+  reloads once on `controllerchange`).
+- **Versioned caches that update cleanly.** The cache name embeds a
+  SHA-256 content hash of every precached file, computed by the plugin.
+  An unchanged build keeps its cache (deterministic), a changed build
+  gets a new one, and activate deletes every older version.
+- **Worker compute with progress and cancellation.**
+  `src/lib/runtime/` hosts a small Worker pool (`pool.ts`), its message
+  protocol (`protocol.ts`), the operation registry (`operations.ts`) and
+  the two jobs the page runs off the main thread: the analysis
+  (`analysis-job.ts`: cleaning, auto mode, the analysis bundle,
+  multi-entry feature selection) and the 91-function showcase
+  (`showcase-job.ts`). Progress crosses `postMessage` at stage / method /
+  model / function boundaries; cancelling a running task terminates that
+  worker (a synchronous WASM call cannot be interrupted) and respawns a
+  fresh one, so the UI never freezes. Without `Worker` support the same
+  queue runs inline (unit tests, exotic embeds).
+- **Adaptive budgets and large-file guidance.** `src/lib/large-file.ts`
+  turns the real pipeline constants into plain-language guidance: browser
+  memory estimate, chart downsampling (`900` plotted points, all samples
+  still analysed), the auto mutual-info sample ceiling, the shrunk manual
+  lag width and the 1,000,000-row CSV cap. Very large files are told how
+  to split, and the parser's row-limit error names the actual count.
+- **Determinism.** No job result contains wall-clock timing; the unit and
+  real-WASM tests pin repeated runs to identical results, and the PWA
+  version is stable across identical builds.
+- **Tests.** `src/lib/runtime/*.test.ts` cover the protocol, pool
+  queueing/cancellation/respawn/inline fallback and the jobs'
+  progress/cancellation/cloneability; `scripts/pwa-sw.test.mjs` runs the
+  real service-worker source in a sandbox for offline loading and clean
+  updates; `scripts/check-dist-pwa.test.mjs` pins the post-build checker.
 
 ## Pre-commit gates for the site
 

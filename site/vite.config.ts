@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
 
+import { pwaPlugin } from "./scripts/pwa-plugin.mjs";
+
 const siteRoot = path.dirname(fileURLToPath(import.meta.url));
 
 // GitHub Pages-ready build: a relative `base` keeps every asset resolvable
@@ -13,7 +15,7 @@ const siteRoot = path.dirname(fileURLToPath(import.meta.url));
 // site/build.sh); .github/workflows/pages.yml deploys it to Pages.
 export default defineConfig({
   base: "./",
-  plugins: [react()],
+  plugins: [react(), pwaPlugin()],
   resolve: {
     alias: {
       "@": path.resolve(siteRoot, "src"),

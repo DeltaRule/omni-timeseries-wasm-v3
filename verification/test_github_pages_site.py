@@ -1226,10 +1226,18 @@ def test_latest_review_fixes_dash_jsx_stale_data_dead_bundle_columns_tables_year
     # (6) Multi-column CSVs: an explicit value-column selector
     # threads the chosen column through bundle + showcase.
     app = (SITE / "src" / "App.tsx").read_text()
+    analysis_job = (SITE / "src" / "lib" / "runtime" / "analysis-job.ts").read_text()
+    showcase_job = (SITE / "src" / "lib" / "runtime" / "showcase-job.ts").read_text()
     assert "Value column to analyse" in app
-    assert "selectCleanColumn" in app
-    assert re.search(r"runAnalysisBundle\(\s*wasm,\s*activeClean,", app)
-    assert re.search(r"makeShowcaseContext\(\s*wasm,\s*activeClean", app)
+    # The compute moved into the worker job: it still selects the chosen
+    # value column and threads it through the bundle and the showcase.
+    assert "selectCleanColumn" in analysis_job
+    assert re.search(
+        r"selectCleanColumn\(\s*clean,\s*payload\.columnIndex", analysis_job
+    )
+    assert re.search(r"runAnalysisBundle\(\s*wasm,\s*activeClean,", analysis_job)
+    assert re.search(r"makeShowcaseContext\(\s*wasm,\s*payload\.clean", showcase_job)
+    assert re.search(r"clean:\s*activeClean", app)
     assert "columnNames" in pipeline and "selectedColumnIndex" in pipeline
     # (7) ACF/PACF/seasonal/downsampled charts have data tables.
     for marker in ["LabelledValuesTable", "SeriesDataTable"]:
@@ -1619,6 +1627,10 @@ def test_auto_mode_runs_nan_removal_then_features_then_prediction():
     assert 'skippedStages("clean", "cleaning failed")' in auto
 
     app = (SITE / "src" / "App.tsx").read_text()
+    analysis_job = (SITE / "src" / "lib" / "runtime" / "analysis-job.ts").read_text()
+    # The auto pipeline call and bundle reuse now live in the worker job;
+    # the UI markers below stay in App.tsx.
+    wiring = app + "\n" + analysis_job
     for marker in [
         "runAutoPipeline(wasm, activeClean",
         "Auto — do everything for me",
@@ -1636,7 +1648,7 @@ def test_auto_mode_runs_nan_removal_then_features_then_prediction():
         "rankForecastCandidates(autoResult.forecastCandidates)",
         "analysisBundleReuseFromAuto(",
     ]:
-        assert marker in app, marker
+        assert marker in wiring, marker
     # Headline auto metrics never fall back to the manual model: the
     # old cross-mode ?? chains are gone.
     for fallback in [
