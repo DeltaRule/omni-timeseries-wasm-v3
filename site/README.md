@@ -258,9 +258,11 @@ datasets are gitignored build output; regenerate them with
   still analysed), the auto mutual-info sample ceiling, the shrunk manual
   lag width and the 1,000,000-row CSV cap. Very large files are told how
   to split, and the parser's row-limit error names the actual count.
-- **Determinism.** No job result contains wall-clock timing; the unit and
-  real-WASM tests pin repeated runs to identical results, and the PWA
-  version is stable across identical builds.
+- **Determinism.** The analysis job's result contains no wall-clock
+  timing; the unit and real-WASM tests pin repeated runs to identical
+  results, and the PWA version is stable across identical builds. The
+  function showcase does report each card's wall-clock duration, but that
+  is display-only: every computed value it returns is deterministic.
 - **Tests.** `src/lib/runtime/*.test.ts` cover the protocol, pool
   queueing/cancellation/respawn/inline fallback and the jobs'
   progress/cancellation/cloneability; `scripts/pwa-sw.test.mjs` runs the

@@ -79,6 +79,13 @@ export function registerServiceWorker(options: PwaRegistrationOptions = {}): () 
   let disposed = false;
   let reloading = false;
   let updatePending = false;
+  // Every listener added below is tracked so the cleanup function can
+  // detach it (the container, the registration and each discovered worker).
+  const detachListeners: (() => void)[] = [];
+  const listen = (target: EventTarget, type: string, listener: EventListener) => {
+    target.addEventListener(type, listener);
+    detachListeners.push(() => target.removeEventListener(type, listener));
+  };
   const report = (state: PwaState) => {
     if (!disposed) {
       emit(state);
@@ -93,7 +100,7 @@ export function registerServiceWorker(options: PwaRegistrationOptions = {}): () 
     report({ status: "updated" });
     reload();
   };
-  container.addEventListener("controllerchange", onControllerChange);
+  listen(container, "controllerchange", onControllerChange);
 
   // Ask a waiting update to activate now. The reload happens once on
   // controllerchange, so a page never runs a mix of old JS with new
@@ -104,11 +111,13 @@ export function registerServiceWorker(options: PwaRegistrationOptions = {}): () 
     worker.postMessage({ type: "SKIP_WAITING" });
   };
 
+  const trackedWorkers = new WeakSet<object>();
   const trackInstalling = (worker: ServiceWorker | null) => {
-    if (!worker) {
+    if (!worker || trackedWorkers.has(worker)) {
       return;
     }
-    worker.addEventListener("statechange", () => {
+    trackedWorkers.add(worker);
+    listen(worker, "statechange", () => {
       if (worker.state !== "installed") {
         return;
       }
@@ -135,7 +144,7 @@ export function registerServiceWorker(options: PwaRegistrationOptions = {}): () 
         requestSkipWaiting(registration.waiting);
       }
       trackInstalling(registration.installing);
-      registration.addEventListener("updatefound", () => {
+      listen(registration, "updatefound", () => {
         trackInstalling(registration.installing);
       });
     })
@@ -148,6 +157,8 @@ export function registerServiceWorker(options: PwaRegistrationOptions = {}): () 
 
   return () => {
     disposed = true;
-    container.removeEventListener("controllerchange", onControllerChange);
+    for (const detach of detachListeners.splice(0)) {
+      detach();
+    }
   };
 }

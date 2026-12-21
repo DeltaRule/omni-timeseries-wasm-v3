@@ -178,7 +178,16 @@ export class TaskPool {
   }
 
   private spawnSlot(): Slot | null {
-    const worker = this.createWorker?.() ?? null;
+    // A Worker constructor can throw (CSP, an unsupported URL, a
+    // hostile embed); treat that exactly like "no Worker available" so
+    // the documented inline fallback still applies instead of leaving
+    // the task queued behind a rejected promise.
+    let worker: WorkerLike | null = null;
+    try {
+      worker = this.createWorker?.() ?? null;
+    } catch {
+      worker = null;
+    }
     if (!worker) {
       return null;
     }

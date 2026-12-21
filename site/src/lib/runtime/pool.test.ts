@@ -228,6 +228,22 @@ describe("TaskPool inline fallback", () => {
     expect(progress).toEqual([{ fraction: 0.5, phase: "inline", detail: "half" }]);
   });
 
+  it("falls back to inline work when the Worker constructor throws", async () => {
+    // Regression: a throwing createWorker escaped the Promise executor,
+    // leaving the task queued (and possibly run twice later).
+    const inline = vi.fn(() => "inline result");
+    const pool = new TaskPool({
+      createWorker: () => {
+        throw new Error("Worker blocked by CSP");
+      },
+      runInline: inline,
+    });
+    await expect(pool.run("analysis", null)).resolves.toBe("inline result");
+    await expect(pool.run("analysis", null)).resolves.toBe("inline result");
+    expect(inline).toHaveBeenCalledTimes(2);
+    expect(pool.mode).toBe("inline");
+  });
+
   it("checks the abort signal cooperatively between inline steps", async () => {
     const controller = new AbortController();
     let sawCancel = false;

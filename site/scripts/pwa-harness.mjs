@@ -40,7 +40,9 @@ class MemoryCache {
   }
 
   async match(request) {
-    return this.entries.get(toKey(request, this.scope));
+    // Like CacheStorage, every match returns a fresh Response: callers
+    // may read its body without consuming the stored entry.
+    return this.entries.get(toKey(request, this.scope))?.clone();
   }
 }
 
@@ -69,7 +71,7 @@ export function createCacheStorage(scope) {
       for (const cache of [...caches.values()].reverse()) {
         const found = await cache.match(request);
         if (found) {
-          return found;
+          return found.clone();
         }
       }
       return undefined;

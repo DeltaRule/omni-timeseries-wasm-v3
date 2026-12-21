@@ -96,6 +96,20 @@ test("offline: precached assets and navigation fallback load with the network do
   assert.equal(missing.type, "error");
 });
 
+test("offline: matching a cached asset twice returns fresh readable responses", async () => {
+  const harness = createServiceWorkerHarness({ source: workerFor(BASE_FILES), files: BASE_FILES });
+  await harness.install();
+  await harness.activate();
+
+  harness.setOffline(true);
+  const first = await harness.fetch("assets/app.js");
+  assert.equal(await first.text(), "console.log('v1')");
+  // A real CacheStorage hands out a fresh Response per match; reading the
+  // first body must not consume the stored entry ("body already used").
+  const second = await harness.fetch("assets/app.js");
+  assert.equal(await second.text(), "console.log('v1')");
+});
+
 test("offline: a runtime-cached asset survives after being fetched once", async () => {
   const files = { ...BASE_FILES, "runtime.json": '{"later":true}' };
   const precache = entriesFor(BASE_FILES);

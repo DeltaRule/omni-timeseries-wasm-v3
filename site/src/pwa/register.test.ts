@@ -24,6 +24,17 @@ class FakeWorker {
     this.listeners.set(type, list);
   }
 
+  removeEventListener(type: string, listener: Listener) {
+    this.listeners.set(
+      type,
+      (this.listeners.get(type) ?? []).filter((entry) => entry !== listener),
+    );
+  }
+
+  listenerCount(type: string) {
+    return (this.listeners.get(type) ?? []).length;
+  }
+
   setState(state: string) {
     this.state = state;
     for (const listener of this.listeners.get("statechange") ?? []) {
@@ -43,6 +54,17 @@ class FakeRegistration {
     const list = this.listeners.get(type) ?? [];
     list.push(listener);
     this.listeners.set(type, list);
+  }
+
+  removeEventListener(type: string, listener: Listener) {
+    this.listeners.set(
+      type,
+      (this.listeners.get(type) ?? []).filter((entry) => entry !== listener),
+    );
+  }
+
+  listenerCount(type: string) {
+    return (this.listeners.get(type) ?? []).length;
   }
 
   emit(type: string) {
@@ -227,5 +249,35 @@ describe("registerServiceWorker", () => {
     cleanup();
     container.emit("controllerchange");
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("cleanup detaches the registration and worker listeners too", async () => {
+    const container = new FakeContainer();
+    container.controller = new FakeWorker();
+    const worker = new FakeWorker();
+    container.registration.installing = worker;
+    const cleanup = registerServiceWorker({
+      container: asContainer(container),
+      documentUrl: "https://example.com/",
+      reload: vi.fn(),
+    });
+    await flush();
+    expect(worker.listenerCount("statechange")).toBe(1);
+    expect(container.registration.listenerCount("updatefound")).toBe(1);
+
+    // A worker discovered through updatefound is tracked as well.
+    const discovered = new FakeWorker();
+    container.registration.installing = discovered;
+    container.registration.emit("updatefound");
+    expect(discovered.listenerCount("statechange")).toBe(1);
+
+    cleanup();
+    expect(worker.listenerCount("statechange")).toBe(0);
+    expect(discovered.listenerCount("statechange")).toBe(0);
+    expect(container.registration.listenerCount("updatefound")).toBe(0);
+
+    // Detached listeners really are inert.
+    worker.setState("installed");
+    expect(worker.messages).toEqual([]);
   });
 });

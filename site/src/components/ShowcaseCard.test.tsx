@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { ShowcaseCard } from "./ShowcaseCard";
+import { applyShowcaseOverrides } from "../lib/showcase-session";
 import type { ShowcaseResult } from "../lib/showcase";
 
 function result(overrides: Partial<ShowcaseResult> = {}): ShowcaseResult {
@@ -62,6 +63,26 @@ describe("ShowcaseCard timing and inputs", () => {
     expect(markup).toContain("1 changed");
     expect(markup).toContain('value="4"');
     expect(markup).toContain("Reset inputs");
+  });
+
+  it("keeps the typed value visible on the previous card while a re-run is pending", () => {
+    // Regression: an edit cleared all results, unmounting the card (and
+    // the focused input) after the first keystroke. The pending override
+    // is overlaid on the last computed result instead.
+    const [pending] = applyShowcaseOverrides([result()], {
+      differenced_series: { lag: "12" },
+    });
+    const markup = renderToStaticMarkup(
+      <ShowcaseCard
+        result={pending}
+        onParamChange={() => {}}
+        onParamReset={() => {}}
+      />,
+    );
+    expect(markup).toContain('value="12"');
+    expect(markup).toContain("1 changed");
+    // The last completed summary is still shown until the worker answers.
+    expect(markup).toContain("differences (lag 1): n=3");
   });
 
   it("treats the typed string form of a default as unchanged", () => {
