@@ -1,0 +1,13 @@
+timestamp,series_id,value
+0,alpha,1
+1000,alpha,2
+2000,alpha,4
+3000,alpha,7
+4000,alpha,11
+5000,alpha,16
+0,beta,10
+1000,beta,9
+2000,beta,12
+3000,beta,8
+4000,beta,15
+5000,beta,14
