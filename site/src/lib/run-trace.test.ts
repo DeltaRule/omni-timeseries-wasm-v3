@@ -376,6 +376,52 @@ describe("buildRunTrace", () => {
     expect(byId("auto-multivariate-ar-exog")?.error).toContain("not enough exog rows");
   });
 
+  it("reports the mean-rank denominator separately from methods that ranked the lag", () => {
+    const groups = buildRunTrace(
+      makeInput({
+        autoResult: makeAutoResult({
+          featureRankings: [
+            ok({
+              method: "pearson",
+              maxLag: 2,
+              rows: [
+                { rank: 1, feature: "lag 1", lag: 1, score: 0.9 },
+                { rank: 2, feature: "lag 2", lag: 2, score: 0.4 },
+              ],
+              targetName: "value",
+            }),
+            ok({
+              method: "spearman",
+              maxLag: 2,
+              rows: [
+                { rank: 1, feature: "lag 1", lag: 1, score: 0.8 },
+                { rank: 2, feature: "lag 2", lag: 2, score: 0.3 },
+              ],
+              targetName: "value",
+            }),
+          ],
+          bestLag: {
+            rank: 1,
+            lag: 2,
+            feature: "lag 2",
+            meanRank: 2.5,
+            methodsIncluding: 1,
+          },
+        }),
+      }),
+    );
+    const consensus = group(groups, "auto")?.entries.find(
+      (entry) => entry.id === "auto-consensus",
+    );
+    // meanRank is the rank sum (with missing-method penalties) over every
+    // successful ranking, so the line must not claim it spans only the one
+    // method that ranked this lag.
+    expect(consensus?.output).toContain("mean rank 2.50");
+    expect(consensus?.output).toContain("over 2 method(s)");
+    expect(consensus?.output).toContain("ranked by 1");
+    expect(consensus?.output).not.toContain("across 1 method(s)");
+  });
+
   it("says the auto pipeline did not run in manual mode", () => {
     const auto = group(buildRunTrace(makeInput({ mode: "manual" })), "auto")
       ?.entries ?? [];

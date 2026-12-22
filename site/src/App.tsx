@@ -1753,6 +1753,124 @@ export default function App() {
     showcaseResults,
   });
 
+  // Hosting reference, shared by the Hosting tab and the pre-analysis view so
+  // a tutorial action can open it before the Tabs block exists.
+  const hostingContent = (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Globe className="h-5 w-5" aria-hidden /> Hosted on GitHub Pages
+          by the Pages workflow
+        </CardTitle>
+        <CardDescription>
+          <code>site/build.sh</code> builds everything into{" "}
+          <code>site/dist/</code>: the Vite bundle, the{" "}
+          <code>wasm-pack --target web</code> package under{" "}
+          <code>wasm/</code>, the existing fixture datasets under{" "}
+          <code>data/</code>, a <code>.nojekyll</code> marker and the
+          licence files. Vite is configured with a relative base (
+          <code>base: "./"</code>), so <code>dist/</code> works from a
+          repository sub-path and from a domain root. The sole GitHub
+          Actions workflow (<code>.github/workflows/pages.yml</code>)
+          builds <code>site/dist/</code> and deploys it to GitHub Pages
+          on every push to <code>main</code> (or manually via{" "}
+          <code>workflow_dispatch</code>). The deploy is gated by the
+          site tests <code>site/build.sh</code> runs (script tests,
+          real-WASM smoke, Vitest, type-check); the full Rust/Python
+          checks still run locally via pre-commit.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4 text-sm">
+        <div>
+          <p className="font-medium">Build and preview locally</p>
+          <pre className="mt-2 overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs">
+            {`./site/build.sh\npython3 -m http.server 8000 --directory site/dist\n# open http://localhost:8000/`}
+          </pre>
+        </div>
+        <Separator />
+        <div>
+          <p className="font-medium">How hosting works</p>
+          <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted-foreground">
+            <li>
+              One-time: in the repository&apos;s{" "}
+              <strong>Settings → Pages</strong>, set the source to{" "}
+              <strong>GitHub Actions</strong>.
+            </li>
+            <li>
+              Every push to <code>main</code> runs{" "}
+              <code>.github/workflows/pages.yml</code>: it installs the
+              pinned Rust toolchain + <code>wasm-pack</code> and Node,
+              runs <code>./site/build.sh</code> to produce{" "}
+              <code>site/dist/</code>, uploads it with{" "}
+              <code>upload-pages-artifact</code> and deploys it with{" "}
+              <code>deploy-pages</code>. You can also start it manually
+              from the Actions tab (<code>workflow_dispatch</code>).
+            </li>
+            <li>
+              Project-site Pages (<code>owner.github.io/repo/</code>)
+              needs no change: all asset paths are relative.
+            </li>
+          </ol>
+        </div>
+        <Separator />
+        <div>
+          <p className="font-medium">Installable offline PWA</p>
+          <p className="mt-2 text-muted-foreground">
+            The build ships <code>manifest.webmanifest</code> and a
+            service worker (<code>sw.js</code>) that precaches this exact
+            version: every hashed JS/CSS chunk, <code>index.html</code>,
+            the WASM glue and binary, the fixture datasets and the
+            icons. The cache name is a content hash, so an unchanged
+            build keeps its cache and a new deploy installs beside the
+            old one, then activates and deletes it. After the first
+            load the app is installable from the browser and every
+            analysis runs offline; all URLs are relative, so this works
+            unchanged on a GitHub Pages project sub-path.
+          </p>
+        </div>
+        <Separator />
+        <div>
+          <p className="font-medium">Artefact loaded by this page</p>
+          <KeyValueTable
+            rows={[
+              {
+                label: "crate_version",
+                value: crateVersion ?? "—",
+              },
+              {
+                label: "WASM module",
+                value: "wasm/time_series_wasm_v3_bg.wasm",
+              },
+              {
+                label: "WASM size (measured here)",
+                value: artefact
+                  ? `${formatInt(artefact.size)} bytes`
+                  : "loading…",
+              },
+              {
+                label: "WASM SHA-256 (measured here)",
+                value: artefact?.sha ?? "loading…",
+              },
+              {
+                label: "Hostable directory",
+                value: "site/dist/ (deployed to GitHub Pages by .github/workflows/pages.yml)",
+              },
+            ]}
+          />
+        </div>
+        <p className="text-muted-foreground">
+          Bundled datasets are the existing verification fixtures
+          (AirPassengers, Mauna Loa CO₂, sunspots, the seeded synthetic
+          series and the generated DST business-day series) plus the
+          multi-column hourly weather example (Open-Meteo, CC BY 4.0);
+          their sources and licences are in the repository{" "}
+          <code>NOTICE</code> file, copied into <code>dist/</code> by
+          the build.
+        </p>
+      </CardContent>
+    </Card>
+  );
+
   const page = (
     <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
       <header className="space-y-3 pb-6">
@@ -3142,121 +3260,11 @@ export default function App() {
           </TabsContent>
 
           <TabsContent value="hosting" className="space-y-4 pt-4">
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2">
-                  <Globe className="h-5 w-5" aria-hidden /> Hosted on GitHub Pages
-                  by the Pages workflow
-                </CardTitle>
-                <CardDescription>
-                  <code>site/build.sh</code> builds everything into{" "}
-                  <code>site/dist/</code>: the Vite bundle, the{" "}
-                  <code>wasm-pack --target web</code> package under{" "}
-                  <code>wasm/</code>, the existing fixture datasets under{" "}
-                  <code>data/</code>, a <code>.nojekyll</code> marker and the
-                  licence files. Vite is configured with a relative base (
-                  <code>base: "./"</code>), so <code>dist/</code> works from a
-                  repository sub-path and from a domain root. The sole GitHub
-                  Actions workflow (<code>.github/workflows/pages.yml</code>)
-                  builds <code>site/dist/</code> and deploys it to GitHub Pages
-                  on every push to <code>main</code> (or manually via{" "}
-                  <code>workflow_dispatch</code>). The deploy is gated by the
-                  site tests <code>site/build.sh</code> runs (script tests,
-                  real-WASM smoke, Vitest, type-check); the full Rust/Python
-                  checks still run locally via pre-commit.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4 text-sm">
-                <div>
-                  <p className="font-medium">Build and preview locally</p>
-                  <pre className="mt-2 overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs">
-                    {`./site/build.sh\npython3 -m http.server 8000 --directory site/dist\n# open http://localhost:8000/`}
-                  </pre>
-                </div>
-                <Separator />
-                <div>
-                  <p className="font-medium">How hosting works</p>
-                  <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted-foreground">
-                    <li>
-                      One-time: in the repository&apos;s{" "}
-                      <strong>Settings → Pages</strong>, set the source to{" "}
-                      <strong>GitHub Actions</strong>.
-                    </li>
-                    <li>
-                      Every push to <code>main</code> runs{" "}
-                      <code>.github/workflows/pages.yml</code>: it installs the
-                      pinned Rust toolchain + <code>wasm-pack</code> and Node,
-                      runs <code>./site/build.sh</code> to produce{" "}
-                      <code>site/dist/</code>, uploads it with{" "}
-                      <code>upload-pages-artifact</code> and deploys it with{" "}
-                      <code>deploy-pages</code>. You can also start it manually
-                      from the Actions tab (<code>workflow_dispatch</code>).
-                    </li>
-                    <li>
-                      Project-site Pages (<code>owner.github.io/repo/</code>)
-                      needs no change: all asset paths are relative.
-                    </li>
-                  </ol>
-                </div>
-                <Separator />
-                <div>
-                  <p className="font-medium">Installable offline PWA</p>
-                  <p className="mt-2 text-muted-foreground">
-                    The build ships <code>manifest.webmanifest</code> and a
-                    service worker (<code>sw.js</code>) that precaches this exact
-                    version: every hashed JS/CSS chunk, <code>index.html</code>,
-                    the WASM glue and binary, the fixture datasets and the
-                    icons. The cache name is a content hash, so an unchanged
-                    build keeps its cache and a new deploy installs beside the
-                    old one, then activates and deletes it. After the first
-                    load the app is installable from the browser and every
-                    analysis runs offline; all URLs are relative, so this works
-                    unchanged on a GitHub Pages project sub-path.
-                  </p>
-                </div>
-                <Separator />
-                <div>
-                  <p className="font-medium">Artefact loaded by this page</p>
-                  <KeyValueTable
-                    rows={[
-                      {
-                        label: "crate_version",
-                        value: crateVersion ?? "—",
-                      },
-                      {
-                        label: "WASM module",
-                        value: "wasm/time_series_wasm_v3_bg.wasm",
-                      },
-                      {
-                        label: "WASM size (measured here)",
-                        value: artefact
-                          ? `${formatInt(artefact.size)} bytes`
-                          : "loading…",
-                      },
-                      {
-                        label: "WASM SHA-256 (measured here)",
-                        value: artefact?.sha ?? "loading…",
-                      },
-                      {
-                        label: "Hostable directory",
-                        value: "site/dist/ (deployed to GitHub Pages by .github/workflows/pages.yml)",
-                      },
-                    ]}
-                  />
-                </div>
-                <p className="text-muted-foreground">
-                  Bundled datasets are the existing verification fixtures
-                  (AirPassengers, Mauna Loa CO₂, sunspots, the seeded synthetic
-                  series and the generated DST business-day series) plus the
-                  multi-column hourly weather example (Open-Meteo, CC BY 4.0);
-                  their sources and licences are in the repository{" "}
-                  <code>NOTICE</code> file, copied into <code>dist/</code> by
-                  the build.
-                </p>
-              </CardContent>
-            </Card>
+            {hostingContent}
           </TabsContent>
         </Tabs>
+      ) : activeTab === "hosting" ? (
+        hostingContent
       ) : (
         <Card>
           <CardContent className="pt-6 text-sm text-muted-foreground">

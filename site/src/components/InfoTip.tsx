@@ -46,12 +46,13 @@ export function InfoTip({
       >
         i
       </button>
-      <span
-        id={tooltipId}
-        role="tooltip"
-        className="pointer-events-none absolute left-0 top-full z-30 mt-1 hidden w-72 max-w-[80vw] rounded-md border bg-popover p-3 text-left text-xs font-normal leading-relaxed text-popover-foreground shadow-md group-focus-within:block group-hover:block"
-      >
-        {children ?? entry?.summary ?? "No documentation entry for this option yet."}
+      {/* The popover is a plain container: role="tooltip" is only the
+          non-interactive text (APG: tooltips never receive focus), while
+          the docs action beside it stays a real, focusable control. */}
+      <span className="pointer-events-none absolute left-0 top-full z-30 mt-1 hidden w-72 max-w-[80vw] rounded-md border bg-popover p-3 text-left text-xs font-normal leading-relaxed text-popover-foreground shadow-md group-focus-within:block group-hover:block">
+        <span id={tooltipId} role="tooltip" className="block">
+          {children ?? entry?.summary ?? "No documentation entry for this option yet."}
+        </span>
         {entry ? (
           help ? (
             <button

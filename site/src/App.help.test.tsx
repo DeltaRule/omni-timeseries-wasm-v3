@@ -124,6 +124,22 @@ describe("App bundled selection from the help centre", () => {
     );
   });
 
+  it("opens the Hosting reference from a tutorial before any analysis has run", () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "Guided tutorials" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Configure, share and use it offline",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open the hosting tab" }));
+    // The Hosting tab used to live only inside the Tabs block gated on a
+    // cleaned series, so this action silently did nothing before a run.
+    expect(
+      screen.getByText(/Hosted on GitHub Pages by the Pages workflow/),
+    ).toBeTruthy();
+  });
+
   it("renders the run trace with the caught worker error when analysis fails", async () => {
     render(<App />);
     await waitFor(() =>

@@ -21,14 +21,27 @@ export interface ApiReferenceRow {
 /**
  * Flatten the inline markdown used in the reference tables (code spans,
  * emphasis, links) to the plain text the docs details pane renders.
+ * Code spans are protected first and restored last: a `*` or `__` inside
+ * one is a literal operator (`starts * evals * n`), never emphasis.
  */
 export function plainInlineMarkdown(text: string): string {
-  return text
+  const codeSpans: string[] = [];
+  const protectedText = text.replace(/`([^`]*)`/g, (_match, code: string) => {
+    codeSpans.push(code);
+    return `\u0000${codeSpans.length - 1}\u0000`;
+  });
+  return protectedText
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/`([^`]*)`/g, "$1")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1");
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\u0000(\d+)\u0000/g, (_match, index: string) => codeSpans[Number(index)] ?? "");
+}
+
+function apiReferenceCells(line: string): string[] {
+  return line
+    .split(/(?<!\\)\|/)
+    .map((cell) => cell.replaceAll("\\|", "|").trim());
 }
 
 /**
@@ -36,8 +49,14 @@ export function plainInlineMarkdown(text: string): string {
  * The markdown is bundled into the offline site, so every export's
  * argument, return-shape and error notes are readable with no network.
  * Escaped pipes (\|) inside cells are unescaped, inline markdown is
- * flattened to plain text and the first row for an export wins (the
- * tables are grouped by family and never repeat one).
+ * flattened to plain text and the first row for an export wins (tables
+ * are grouped by family; if a name ever repeats, the first row is kept).
+ *
+ * Only tables whose columns are Export/Inputs/Output describe a
+ * signature. §2.6's complexity table also starts its rows with an
+ * export name but its columns are cost and work budgets, and it
+ * precedes several export definitions (§2.10 onwards), so accepting it
+ * would document those exports with their budget row instead.
  */
 export function parseApiReferenceRows(
   markdown: string,
@@ -49,13 +68,26 @@ export function parseApiReferenceRows(
   const end = markdown.indexOf("\n## 3.");
   const section =
     start >= 0 ? markdown.slice(start, end > start ? end : undefined) : markdown;
-  for (const line of section.split("\n")) {
-    if (!line.startsWith("| `")) {
+  const lines = section.split("\n");
+  let signatureTable = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    if (!line.startsWith("|")) {
+      signatureTable = false;
       continue;
     }
-    const cells = line
-      .split(/(?<!\\)\|/)
-      .map((cell) => cell.replaceAll("\\|", "|").trim());
+    // A header row is the line directly above the | --- | separator.
+    const next = lines[index + 1] ?? "";
+    if (next.startsWith("|") && /^[\s|:-]+$/.test(next) && next.includes("-")) {
+      signatureTable = /inputs?$/i.test(apiReferenceCells(line)[2] ?? "");
+      continue;
+    }
+    // Separator and data rows share the table's columns; only parse data
+    // rows of a signature table.
+    if (!signatureTable || /^[\s|:-]+$/.test(line)) {
+      continue;
+    }
+    const cells = apiReferenceCells(line);
     const name = /^`([a-z_][a-z0-9_]*)(?:\([^`]*\))?`/.exec(cells[1] ?? "")?.[1];
     if (!name || rows.has(name)) {
       continue;
@@ -351,9 +383,9 @@ const CONCEPT_ENTRIES: DocEntry[] = [
     title: "Consensus ranking",
     category: "concept",
     summary:
-      "Average the per-method ranks of each lag; the lowest mean rank wins.",
+      "Average the per-method ranks of each lag, penalising lags a method did not rank; the lowest mean rank wins.",
     body:
-      "Each method ranks features best-first. For every feature the consensus is the mean of its ranks across the methods that ranked it, and the feature with the lowest mean rank wins. This is why scores on different scales are never compared: only ordinal ranks are averaged.",
+      "Each method ranks features best-first. For every lag the consensus adds its rank from each successful method that ranked it, and for each successful method that did not (a shrunk matrix or a failed method) a penalty of that method's ranked-feature count + 1; the mean divides by all successful rankings, not only those that included the lag. The lowest mean rank wins, ties break to the smaller lag, and the winner's methods-including count reports how many rankings actually contained it. This is why scores on different scales are never compared: only ordinal ranks are averaged.",
     terms: ["mean rank", "auto winner", "best lag"],
   },
   {

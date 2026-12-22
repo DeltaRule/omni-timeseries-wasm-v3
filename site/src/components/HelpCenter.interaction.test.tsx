@@ -130,6 +130,21 @@ describe("DocsBrowser interactions", () => {
     }
   });
 
+  it("owns the results listbox so Enter opens the active option", () => {
+    render(<DocsBrowser />);
+    const input = screen.getByRole("searchbox", { name: "Search docs" });
+    fireEvent.change(input, { target: { value: "adf" } });
+    expect(input.getAttribute("aria-owns")).toBe("docs-results");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    const active = activeDescendant(input);
+    const activeTitle = active?.querySelector("span")?.textContent;
+    expect(activeTitle).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(document.getElementById("docs-entry-title")?.textContent).toBe(
+      activeTitle,
+    );
+  });
+
   it("opens and focuses a requested entry", () => {
     render(<DocsBrowser focusRequest={{ id: "concept-adf", nonce: 1 }} />);
     const input = screen.getByRole("searchbox", { name: "Search docs" }) as HTMLInputElement;
@@ -160,6 +175,24 @@ describe("InfoTip interactions", () => {
       screen.getByRole("button", { name: "Open docs: Bundled dataset selector" }),
     );
     expect(openDoc).toHaveBeenCalledWith("ui-dataset-select");
+  });
+
+  it("keeps role=tooltip text-only: the docs action is a sibling control", () => {
+    const controller: HelpController = { openDoc: () => {} };
+    render(
+      <HelpProvider value={controller}>
+        <InfoTip controlId="dataset-select" />
+      </HelpProvider>,
+    );
+    const tooltip = screen.getByRole("tooltip");
+    // APG: tooltip content never receives focus, so no interactive
+    // descendants (the docs button lives outside the tooltip element).
+    expect(within(tooltip).queryByRole("button")).toBeNull();
+    expect(within(tooltip).queryByRole("link")).toBeNull();
+    expect(tooltip.textContent).toContain("Loads one of the verified fixture datasets");
+    expect(
+      screen.getByRole("button", { name: "Open docs: Bundled dataset selector" }),
+    ).toBeTruthy();
   });
 });
 

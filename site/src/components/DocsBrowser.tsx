@@ -237,6 +237,9 @@ export function DocsBrowser({
           placeholder="e.g. rolling mean, ADF, MAPE, export name…"
           aria-describedby="docs-search-help"
           aria-controls="docs-results"
+          // aria-activedescendant only works for an option the input owns;
+          // aria-controls alone does not establish that relationship.
+          aria-owns={results.length > 0 ? "docs-results" : undefined}
           aria-activedescendant={
             results[highlighted]
               ? `docs-result-${results[highlighted].entry.id}`

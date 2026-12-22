@@ -86,10 +86,27 @@ describe("docs registry", () => {
     expect(
       plainInlineMarkdown("`bigint` ms · **strictly greater** · [guide](x.md)"),
     ).toBe("bigint ms · strictly greater · guide");
+    // Emphasis markers inside code spans are literal operators, not markup.
+    expect(
+      plainInlineMarkdown("`starts * evals * n` and `a__b__c` plus *italics*"),
+    ).toBe("starts * evals * n and a__b__c plus italics");
+    // Emphasis may wrap a code span without breaking either.
+    expect(plainInlineMarkdown("**bold `x * y` more**")).toBe("bold x * y more");
     const rows = parseApiReferenceRows(
       [
         "## 2. Exported functions",
+        "### 2.1 Signatures",
+        "| Export | Inputs | Output | Notes |",
+        "| --- | --- | --- | --- |",
         "| `demo_export(ts)` | series + `window_ms` | `number` | **never** NaN |",
+        "### 2.2 Complexity",
+        "| Export(s) | Complexity | Limit (constant) | Notes |",
+        "| --- | --- | --- | --- |",
+        "| `demo_export` / `later_export` | `O(n * w)` | `n <= 10` | cost row, not a signature |",
+        "### 2.3 Later signature",
+        "| Export | Inputs | Output | Notes |",
+        "| --- | --- | --- | --- |",
+        "| `later_export(ts, mode)` | series + `mode` | `number` | the real row |",
         "## 3. Python reference",
         "| `demo_export` | `scipy` |",
       ].join("\n"),
@@ -99,12 +116,50 @@ describe("docs registry", () => {
       output: "number",
       notes: "never NaN",
     });
+    // §2.6 precedes some export definitions; its cost row must not win.
+    expect(rows.get("later_export")).toEqual({
+      inputs: "series + mode",
+      output: "number",
+      notes: "the real row",
+    });
+    // The real bundled reference: these exports are defined after §2.6's
+    // complexity table, which also names them, so each must show its
+    // signature row rather than the cost/budget row.
+    expect(API_REFERENCE_ROWS.get("ewma_series")?.inputs).toContain("mode");
+    expect(API_REFERENCE_ROWS.get("ewma_series")?.inputs).not.toContain(
+      "recurrence",
+    );
+    expect(
+      API_REFERENCE_ROWS.get("rolling_mean_window_series")?.inputs,
+    ).toContain("min_periods");
+    expect(API_REFERENCE_ROWS.get("ewma_std_series")?.inputs).toContain(
+      "as above",
+    );
+    expect(API_REFERENCE_ROWS.get("welch_psd_series")?.inputs).toContain(
+      "nperseg",
+    );
+    expect(API_REFERENCE_ROWS.get("lomb_scargle_series")?.inputs).toContain(
+      "frequencies",
+    );
+    for (const name of [
+      "johansen_cointegration_series",
+      "vecm_fit_series",
+      "varmax_fit_series",
+    ]) {
+      expect(API_REFERENCE_ROWS.get(name)?.inputs, name).toContain("endog");
+    }
+    expect(API_REFERENCE_ROWS.get("merge_series")?.inputs).toContain(
+      "join_mode",
+    );
     // Every export entry's inlined reference notes are plain text: the
     // details pane does not render markdown.
     for (const { name } of SHOWCASE) {
       const body = docEntryForExport(name)?.body ?? "";
       expect(body, name).not.toContain("`");
-      expect(body, name).not.toContain("**");
+      // `**` is not asserted absent: inside a protected code span it is a
+      // literal power operator (e.g. `resid**2` in the ARCH-LM notes), and
+      // plainInlineMarkdown's own test covers emphasis flattening.
+      expect(body, name).not.toContain("](");
     }
   });
 

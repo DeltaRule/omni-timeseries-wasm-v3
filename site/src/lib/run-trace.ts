@@ -280,13 +280,19 @@ export function autoTraceEntries(autoResult: AutoPipelineResult): TraceEntry[] {
       error: section?.status === "error" ? section.message : undefined,
     });
   });
+  // meanRank divides the rank sum (penalties included) by every successful
+  // ranking, so report that denominator and the methods that ranked the lag
+  // separately instead of implying methodsIncluding is the divisor.
+  const successfulRankings = autoResult.featureRankings.filter(
+    (section) => section.status === "ok",
+  ).length;
   entries.push(
     autoResult.bestLag
       ? {
           id: "auto-consensus",
           label: "Consensus lag winner",
           status: "done",
-          output: `lag ${autoResult.bestLag.lag} · mean rank ${autoResult.bestLag.meanRank.toFixed(2)} across ${autoResult.bestLag.methodsIncluding} method(s)`,
+          output: `lag ${autoResult.bestLag.lag} · mean rank ${autoResult.bestLag.meanRank.toFixed(2)} over ${successfulRankings} method(s) · ranked by ${autoResult.bestLag.methodsIncluding}`,
         }
       : {
           id: "auto-consensus",
