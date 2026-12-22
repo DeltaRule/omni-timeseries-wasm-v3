@@ -60,6 +60,27 @@ test('the session cache reuses outputs across runs with stable versions', async 
   assert.ok(second.cache.hits >= 1, JSON.stringify(second.cache));
 });
 
+test('the session cache hits on reruns of workflows that start from input nodes', async () => {
+  const engine = createEngine({ backend: 'inline' });
+  const workflow = multiSeriesWorkflow();
+  const first = await engine.run(workflow, { raw0: MULTI_SERIES_CSV });
+  const second = await engine.run(workflow, { raw0: MULTI_SERIES_CSV });
+  assert.equal(first.status, 'ok', JSON.stringify(first.errors));
+  assert.equal(second.status, 'ok', JSON.stringify(second.errors));
+  assert.equal(first.cache.hits, 0);
+  assert.ok(second.cache.hits >= 1, JSON.stringify(second.cache));
+  assert.equal(canonicalJson(first.outputs), canonicalJson(second.outputs));
+  // The input really changed: every downstream cache key changes too.
+  // Cache stats are cumulative for the engine session, so compare the
+  // delta rather than the absolute count.
+  const hitsBefore = second.cache.hits;
+  const changed = MULTI_SERIES_CSV.replace('0,alpha,1', '0,alpha,99');
+  const third = await engine.run(workflow, { raw0: changed });
+  assert.equal(third.status, 'ok');
+  assert.equal(third.cache.hits, hitsBefore, JSON.stringify(third.cache));
+  assert.notEqual(canonicalJson(third.outputs), canonicalJson(first.outputs));
+});
+
 test('custom nodes registered programmatically run through the engine', async () => {
   registerNode(
     {

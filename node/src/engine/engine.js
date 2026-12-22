@@ -10,7 +10,7 @@
 //   never by wall-clock time.
 
 import '../nodes/builtin.js';
-import { canonicalClone } from '../json.js';
+import { canonicalClone, canonicalJson } from '../json.js';
 import { loadWorkflow, topologicalOrder } from '../schema.js';
 import { effectiveParams, getExecutor, getNodeManifest } from '../registry.js';
 import { SessionCache, VersionStore, cacheKey, inputPortRef, OutputVersion } from './cache.js';
@@ -49,6 +49,10 @@ export class Engine {
     this.signal = settings.signal;
     this.cache = new SessionCache();
     this.versions = new VersionStore();
+    // Content fingerprint of each input-node port from the previous run.
+    // Inputs are re-read every run, but their output version only moves
+    // when the content changes, so downstream cache keys stay stable.
+    this.inputFingerprints = new Map();
     this.logs = [];
     this.onLog = typeof settings.onLog === 'function' ? settings.onLog : undefined;
   }
@@ -65,10 +69,34 @@ export class Engine {
     return entry;
   }
 
+  // Input nodes run on every invocation (they own the run's input
+  // values), but a rerun with identical input content must not bump
+  // their output version: downstream cache keys include that version.
+  outputVersionFor(manifest, node, port, value) {
+    if (manifest.category !== 'Input') return this.versions.next(node.id, port);
+    const key = `${node.id}\u0000${port}`;
+    let fingerprint;
+    try {
+      fingerprint = canonicalJson(value);
+    } catch {
+      // A custom input node may emit a non-JSON value; fall back to a
+      // fresh version rather than failing the run.
+      return this.versions.next(node.id, port);
+    }
+    if (this.inputFingerprints.get(key) === fingerprint) {
+      const current = this.versions.peek(node.id, port) ?? new OutputVersion(1n);
+      this.versions.observe(node.id, port, current);
+      return current;
+    }
+    this.inputFingerprints.set(key, fingerprint);
+    return this.versions.next(node.id, port);
+  }
+
   /** Drop session cache, versions and logs (a reload). */
   clearSession() {
     this.cache = new SessionCache();
     this.versions = new VersionStore();
+    this.inputFingerprints = new Map();
     this.logs = [];
   }
 
@@ -92,14 +120,10 @@ export class Engine {
     const timings = [];
     const sinks = [];
     const order = topologicalOrder(workflow);
-    const workerSettings = {
-      timezone: this.settings.timezone,
-      seed: this.settings.seed,
-      max_workers: this.settings.max_workers,
-      debounce_ms: this.settings.debounce_ms,
-      preview_max_points: this.settings.preview_max_points,
-      work_budget: this.settings.work_budget,
-    };
+    // Worker context is a complete NodeExecutionContext: the full
+    // workflow document plus every cloneable engine setting (callbacks,
+    // clocks and abort signals stay on the host side).
+    const workerSettings = publicSettings(this.settings);
     let status = 'ok';
     try {
       for (const nodeId of order) {
@@ -168,11 +192,12 @@ export class Engine {
           if (useWorker) {
             this.log('debug', 'worker_dispatch', { nodeId: node.id, nodeType: node.kind });
             result = await pool.run({
-              node: { id: node.id, kind: node.kind },
+              node,
               nodeType: node.kind,
               version: typeVersion,
               params,
               inputs: nodeInputs,
+              workflow,
               rawInput: workflow.raw_input,
               inputValues: {},
               settings: workerSettings,
@@ -210,7 +235,7 @@ export class Engine {
         outputVersions[node.id] = {};
         const cachedVersions = {};
         for (const port of Object.keys(result)) {
-          const version = this.versions.next(node.id, port);
+          const version = this.outputVersionFor(manifest, node, port, result[port]);
           outputVersions[node.id][port] = version.toString();
           cachedVersions[port] = version.toString();
           portTypes[`${node.id}:${port}`] = manifest.outputs.find((item) => item.name === port)?.type;

@@ -45,6 +45,7 @@ export { PORT_TYPES, portTypeAccepts, isTabular } from './ports.js';
 export {
   normalizeDatasetPayload,
   normalizeSeriesSet,
+  validateSeriesList,
   parseDatasetText,
   parseDelimitedRecords,
   parseDelimitedDataset,

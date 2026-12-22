@@ -82,7 +82,9 @@ export function datasetToDelimited(dataset, delimiter = ',') {
 }
 
 function seriesToTable(seriesSet) {
-  return datasetToTable({ metadata: {}, series: seriesSet.series ?? [] });
+  // A TimeSeriesSet carries no dataset metadata, so do not invent an
+  // `# omni-metadata: {}` header for it.
+  return { ...datasetToTable({ metadata: {}, series: seriesSet.series ?? [] }), metadata: null };
 }
 
 /** Convert a Forecast payload to a table. */
@@ -143,8 +145,16 @@ export function payloadToTable(payload) {
   if (payload.kind === 'Dataset' || (Array.isArray(payload.series) && payload.metadata !== undefined)) {
     return datasetToTable(payload);
   }
-  if (payload.kind === 'TimeSeriesSet' || Array.isArray(payload.series)) {
-    if (payload.series?.length > 0 && payload.series[0].values !== undefined) return seriesToTable(payload);
+  // An empty series array is still a valid (empty) long table: the
+  // header-only CSV is the honest rendering, not a `key,value` dump of
+  // the payload's own fields.
+  if (
+    Array.isArray(payload.series) &&
+    payload.series.every(
+      (item) => item && Array.isArray(item.timestamps_ms) && Array.isArray(item.values),
+    )
+  ) {
+    return seriesToTable(payload);
   }
   if (payload.kind === 'Forecast') return forecastToTable(payload);
   if (payload.kind === 'Metrics') return metricsToTable(payload);

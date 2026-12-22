@@ -228,7 +228,8 @@ export type NodeExecutor = (
   context: NodeExecutionContext,
 ) => Record<string, unknown> | Promise<Record<string, unknown>>;
 
-export interface Engine {
+export class Engine {
+  constructor(settings?: Partial<EngineSettings>);
   settings: EngineSettings;
   logs: LogEntry[];
   run(
@@ -255,7 +256,7 @@ export function validateWorkflow(workflow: unknown): ValidationResult;
 export function migrateWorkflow(input: unknown): WorkflowV1;
 export function listNodes(filter?: { category?: string; search?: string }): NodeManifest[];
 export function getNodeManifest(id: string, version?: number): NodeManifest | undefined;
-export function registerNode(manifest: NodeManifest, executor: NodeExecutor): void;
+export function registerNode(manifest: NodeManifest, executor: NodeExecutor): NodeManifest;
 export function registerExecutor(name: string, version: number, executor: NodeExecutor): void;
 export function getExecutor(name: string, version: number): NodeExecutor | undefined;
 export function isBuiltinNode(name: string, version?: number): boolean;
@@ -273,6 +274,11 @@ export function getRegistry(): {
 export function loadWorkflow(input: unknown): WorkflowV1;
 export function parseWorkflowV1(value: unknown): WorkflowV1;
 export function validateWorkflowGraph(workflow: WorkflowV1): WorkflowV1;
+export function validateConnection(
+  workflow: WorkflowV1,
+  from: PortRef,
+  to: PortRef,
+): { input: PortSpec; output: PortSpec };
 export function topologicalOrder(workflow: WorkflowV1): string[];
 export function workflowToJson(workflow: WorkflowV1): JsonValue;
 export function workflowToJsonText(workflow: WorkflowV1): string;
@@ -294,6 +300,7 @@ export function isTabular(type: PortType): boolean;
 
 export function normalizeDatasetPayload(value: unknown, path?: string): DatasetPayload;
 export function normalizeSeriesSet(value: unknown, path?: string): { series: SeriesPayload[] };
+export function validateSeriesList(series: SeriesPayload[], path?: string): SeriesPayload[];
 export function parseDatasetText(text: string, options?: { mediaType?: string; delimiter?: string }): DatasetPayload;
 export interface DelimitedCell {
   value: string;

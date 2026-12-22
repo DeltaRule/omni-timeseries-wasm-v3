@@ -9,6 +9,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,6 +41,37 @@ function normalizePorts(ports) {
   }));
 }
 
+function normalizeRun(result) {
+  const files = {};
+  for (const item of result.ports) {
+    for (const format of ['csv', 'tsv', 'json']) {
+      files[`${item.nodeId}:${item.port}.${format}`] = serializePayload(item.value, format);
+    }
+  }
+  return {
+    outputs: JSON.parse(canonicalJson(result.outputs)),
+    ports: normalizePorts(result.ports),
+    files,
+  };
+}
+
+// Execute the browser entry point in a Node-free browser realm (see
+// browser-host-runner.mjs) and return the same normalised shape.
+function runBrowserHost() {
+  const child = spawnSync(
+    process.execPath,
+    [
+      '--experimental-vm-modules',
+      path.join(HERE, '..', 'scripts', 'browser-host-runner.mjs'),
+      path.join(FIXTURE_DIR, 'multi-series.workflow.json'),
+      path.join(FIXTURE_DIR, 'multi-series.csv'),
+    ],
+    { encoding: 'utf8' },
+  );
+  assert.equal(child.status, 0, child.stderr);
+  return JSON.parse(child.stdout);
+}
+
 test('transport parity: multi-series fixture is byte-identical inline vs worker_threads', async () => {
   const workflow = loadFixtureWorkflow();
   const inputs = { raw0: readFixture('multi-series.csv').toString('utf8') };
@@ -59,6 +91,17 @@ test('transport parity: multi-series fixture is byte-identical inline vs worker_
   // Byte-for-byte after canonical normalization (same JSON bytes).
   assert.equal(canonicalJson(inline.outputs), canonicalJson(threaded.outputs));
   assert.equal(canonicalJson(normalizePorts(inline.ports)), canonicalJson(normalizePorts(threaded.ports)));
+});
+
+test('browser-host parity: the browser realm (no Node globals) matches worker_threads byte-for-byte', async () => {
+  const browser = runBrowserHost();
+  const threaded = await runWorkflow(
+    loadFixtureWorkflow(),
+    { raw0: readFixture('multi-series.csv').toString('utf8') },
+    { seed: 42, timezone: 'UTC', backend: 'worker_threads' },
+  );
+  assert.equal(threaded.status, 'ok', JSON.stringify(threaded.errors));
+  assert.deepEqual(browser, normalizeRun(threaded));
 });
 
 test('transport parity: every tabular port serializes byte-identically across formats', async () => {

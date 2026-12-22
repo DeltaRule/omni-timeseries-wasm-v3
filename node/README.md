@@ -8,10 +8,21 @@ Worker adapter). Only the transport differs, so identical workflow JSON
 and fixtures produce byte-identical outputs after canonical
 normalisation.
 
-The package tests call this **transport parity**: the "browser" side is
-the shared core's inline backend, compared against Node's
-`worker_threads` transport. Real browser/WASM execution is covered by
-the Rust web build's harness in `site/`.
+The package tests cover two parity layers:
+
+* **browser-host parity**: `test/browser-host-runner.mjs` executes the
+  browser entry point in an isolated JS realm that only has web-platform
+  globals (`TextEncoder`, `TextDecoder`, `structuredClone`, timers) and
+  no `process`, `Buffer`, `require` or filesystem access; it also asserts
+  that the Node-only `worker_threads` backend is rejected there. Its
+  canonical outputs are compared byte-for-byte with the Node
+  `worker_threads` run.
+* **transport parity**: the same shared core with the inline backend
+  versus the Node `worker_threads` adapter, including CSV/TSV/JSON
+  serialisation of every port.
+
+The Rust web build's harness in `site/` covers the WASM compute surface;
+the workflow engine itself is this shared JavaScript core.
 
 ## Install
 
@@ -19,7 +30,7 @@ the Rust web build's harness in `site/`.
 cd node
 npm install          # no runtime dependencies
 npm test             # node --test
-npm run typecheck    # tsc when installed, JS syntax checks otherwise
+npm run typecheck    # always checks the .d.ts against runtime exports; full tsc when installed
 npm link             # makes the omni-timeseries-workflow CLI available
 ```
 
@@ -40,7 +51,13 @@ omni-timeseries-workflow nodes list [--category <name>] [--search <text>] [--jso
   everything else as JSON. `all` writes CSV, TSV and JSON.
 * Output layout is `<out>/<nodeId>/<portId>.csv|tsv|json`. With
   `--port node:port` (or a unique port name) it is
-  `<out>/<portId>.<ext>`. `--out` defaults to `omni-out`.
+  `<out>/<portId>.<ext>`. `--out` defaults to `omni-out`. A node id or
+  port name that is exactly `.` or `..` is written as `%2E`/`%2E%2E`,
+  and every resolved path is checked to stay inside `--out`.
+* `watch` validates the workflow before installing watchers, so a
+  missing or invalid file exits with its documented code instead of
+  waiting forever; a later broken intermediate edit is reported and
+  watching continues.
 * `--json` emits one JSON log object per line on stdout; without it,
   human-readable progress goes to stderr.
 * Exit codes: `0` success, `1` validation/schema error, `2` runtime
@@ -102,8 +119,10 @@ Run `omni-timeseries-workflow nodes list` for the full catalogue.
 ## Determinism
 
 Ids are content-derived FNV-1a 64 hashes with length-prefixed parts;
-seeds derive from the workflow seed and a label path; cache keys follow
-the documented formula
+workflow seeds are u64 values (including values above 2^53; JavaScript
+numbers are binary64, so very large seeds round to the nearest
+representable value, and seed derivation masks to 64 bits); cache keys
+follow the documented formula
 `sha256(engineVersion:nodeType@version:canonicalParams:sortedUpstreamRefs)`.
 Canonical JSON sorts object keys by Unicode scalar value, so browser and
 Node outputs compare byte-for-byte.

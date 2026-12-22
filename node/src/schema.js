@@ -57,17 +57,25 @@ function optionalInteger(map, key, fallback, path) {
   return value;
 }
 
+const U64_MAX = 0xffffffffffffffffn;
+
 function optionalSeed(map, key, path) {
   if (map[key] === undefined) return DEFAULT_SEED;
   const value = map[key];
+  // A workflow seed is a u64, not a JS safe integer: values above 2^53
+  // are accepted (a JSON number is already rounded by JSON.parse; a
+  // bigint keeps the exact value until it is stored as a number).
   if (typeof value === 'bigint') {
-    if (value < 0n || value > 0xffffffffffffffffn) {
+    if (value < 0n || value > U64_MAX) {
       throw invalid(`${path}.${key}`, 'expected an unsigned 64-bit integer');
     }
     return Number(value);
   }
-  if (!Number.isSafeInteger(value) || value < 0) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
     throw invalid(`${path}.${key}`, 'expected an unsigned integer');
+  }
+  if (BigInt(value) > U64_MAX) {
+    throw invalid(`${path}.${key}`, 'expected an unsigned 64-bit integer');
   }
   return value;
 }
@@ -362,7 +370,12 @@ function findPort(manifest, direction, port) {
 
 /** Validate one connection, without requiring the edge to exist yet. */
 export function validateConnection(workflow, from, to) {
-  const nodes = nodeMap(workflow);
+  return validateConnectionIn(nodeMap(workflow), from, to);
+}
+
+// Shared by the public single-connection check and graph validation:
+// the graph path builds the node map once instead of once per edge.
+function validateConnectionIn(nodes, from, to) {
   const fromNode = nodes.get(from.node);
   if (!fromNode) throw new WorkflowError(ERROR_CODES.DANGLING_EDGE, `unknown source node ${from.node}`, { nodeId: from.node });
   const toNode = nodes.get(to.node);
@@ -430,7 +443,7 @@ export function validateWorkflowGraph(workflow) {
       throw new WorkflowError(ERROR_CODES.DUPLICATE_EDGE_ID, `duplicate edge id ${edge.id}`, { id: edge.id });
     }
     edgeIds.add(edge.id);
-    validateConnection(workflow, edge.from, edge.to);
+    validateConnectionIn(nodes, edge.from, edge.to);
     const connection = `${edge.from.node}:${edge.from.port}->${edge.to.node}:${edge.to.port}`;
     if (connections.has(connection)) {
       throw new WorkflowError(ERROR_CODES.DUPLICATE_EDGE, `duplicate edge ${connection}`, { edge: connection });
@@ -482,24 +495,36 @@ export function topologicalOrder(workflow) {
     indegree.set(edge.to.node, indegree.get(edge.to.node) + 1);
     outgoing.get(edge.from.node).push(edge.to.node);
   }
+  // `ready` stays sorted by document position: a binary-search insert
+  // keeps the whole order O((nodes + edges) log nodes) instead of
+  // re-sorting on every newly-unblocked node.
   const ready = workflow.nodes
     .filter((node) => indegree.get(node.id) === 0)
-    .map((node) => node.id)
-    .sort((left, right) => index.get(left) - index.get(right));
+    .map((node) => node.id);
+  const insertReady = (id) => {
+    const position = index.get(id);
+    let low = 0;
+    let high = ready.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (index.get(ready[middle]) < position) low = middle + 1;
+      else high = middle;
+    }
+    ready.splice(low, 0, id);
+  };
   const order = [];
+  const done = new Set();
   while (ready.length > 0) {
     const id = ready.shift();
     order.push(id);
+    done.add(id);
     for (const next of outgoing.get(id)) {
       indegree.set(next, indegree.get(next) - 1);
-      if (indegree.get(next) === 0) {
-        ready.push(next);
-        ready.sort((left, right) => index.get(left) - index.get(right));
-      }
+      if (indegree.get(next) === 0) insertReady(next);
     }
   }
   if (order.length !== workflow.nodes.length) {
-    const remaining = workflow.nodes.filter((node) => !order.includes(node.id)).map((node) => node.id);
+    const remaining = workflow.nodes.filter((node) => !done.has(node.id)).map((node) => node.id);
     throw new WorkflowError(ERROR_CODES.CYCLE_DETECTED, `workflow contains a cycle through ${remaining.join(' -> ')}`, {
       path: remaining,
     });

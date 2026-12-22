@@ -64,6 +64,18 @@ test('missing and newer schema versions are rejected with the documented code', 
   }
 });
 
+test('u64 seeds above 2^53 are accepted, out-of-range seeds are rejected', () => {
+  const aboveSafe = 2 ** 63;
+  assert.equal(migrateWorkflow({ ...constantWorkflow(), seed: aboveSafe }).seed, aboveSafe);
+  assert.equal(migrateWorkflow({ ...constantWorkflow(), seed: 2n ** 63n }).seed, aboveSafe);
+  for (const seed of [-1, 2 ** 64, 1.5]) {
+    assert.throws(
+      () => migrateWorkflow({ ...constantWorkflow(), seed }),
+      (error) => error.code === 'INVALID_SCHEMA',
+    );
+  }
+});
+
 test('unknown fields are rejected rather than silently dropped', () => {
   assert.throws(
     () => migrateWorkflow({ ...constantWorkflow(), extra: true }),

@@ -11,7 +11,7 @@ import {
   labelsOfSeriesKey,
   parseDelimitedRecords,
 } from '../src/dataset.js';
-import { datasetToDelimited, tableToDelimited } from '../src/adapters.js';
+import { datasetToDelimited, tableToDelimited, serializePayload } from '../src/adapters.js';
 
 test('wide CSV becomes one series per value column', () => {
   const dataset = parseDelimitedDataset('timestamp,a,b\n0,1,10\n1000,2,20\n');
@@ -54,6 +54,38 @@ test('JSON dataset payloads normalise and validate the time axis', () => {
   assert.throws(
     () => normalizeDatasetPayload({ series: [{ timestamps_ms: [0], values: [Number.NaN] }] }),
     (error) => error.code === 'INVALID_TABLE',
+  );
+});
+
+test('normalisation rejects unsorted or duplicate timestamps and empty or duplicate keys', () => {
+  const rejects = (value, pattern) =>
+    assert.throws(
+      () => normalizeDatasetPayload(value),
+      (error) => error.code === 'INVALID_TABLE' && pattern.test(error.message),
+    );
+  // Point arrays go through the same time-axis check as object series.
+  rejects([[1000, 1], [0, 2]], /strictly increasing/);
+  rejects({ series: [{ timestamps_ms: [0, 0], values: [1, 2] }] }, /strictly increasing/);
+  rejects({ series: [{ key: '', timestamps_ms: [0], values: [1] }] }, /non-empty/);
+  rejects(
+    {
+      series: [
+        { key: 'same', timestamps_ms: [0], values: [1] },
+        { key: 'same', timestamps_ms: [0], values: [2] },
+      ],
+    },
+    /duplicate series key/,
+  );
+  // Long CSV rows for one series must arrive in time order too.
+  rejects('timestamp,series_id,value\n1000,a,1\n0,a,2\n', /strictly increasing/);
+});
+
+test('all-null columns are Utf8 and an empty TimeSeriesSet is a header-only table', () => {
+  const table = tableFromColumns([{ name: 'empty', values: [null, null] }]);
+  assert.equal(table.columns[0].type, 'Utf8');
+  assert.equal(
+    serializePayload({ kind: 'TimeSeriesSet', series: [] }, 'csv'),
+    'timestamp,series_id,value\n',
   );
 });
 

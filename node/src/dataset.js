@@ -122,6 +122,44 @@ function pick(object, names) {
   return undefined;
 }
 
+/**
+ * Validate a normalised series list: non-empty unique keys, equal-length
+ * arrays, strictly increasing integer timestamps and finite values.
+ */
+export function validateSeriesList(series, path = '$.series') {
+  if (!Array.isArray(series)) throw invalid(path, 'series must be an array');
+  const seen = new Set();
+  series.forEach((item, index) => {
+    const at = `${path}[${index}]`;
+    if (!isPlainObject(item)) throw invalid(at, 'series entries must be objects');
+    if (typeof item.key !== 'string' || item.key === '') {
+      throw invalid(at, 'series key must be a non-empty string');
+    }
+    if (seen.has(item.key)) throw invalid(at, `duplicate series key ${item.key}`);
+    seen.add(item.key);
+    if (!Array.isArray(item.timestamps_ms) || !Array.isArray(item.values)) {
+      throw invalid(at, 'series needs timestamps_ms and values arrays');
+    }
+    if (item.timestamps_ms.length !== item.values.length) {
+      throw invalid(at, 'timestamps and values must have equal length');
+    }
+    for (let point = 0; point < item.timestamps_ms.length; point += 1) {
+      const time = item.timestamps_ms[point];
+      if (!Number.isInteger(time)) {
+        throw invalid(`${at}.timestamps_ms[${point}]`, 'expected an integer epoch-ms timestamp');
+      }
+      if (point > 0 && time <= item.timestamps_ms[point - 1]) {
+        throw invalid(at, 'timestamps must be strictly increasing');
+      }
+      const value = item.values[point];
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw invalid(`${at}.values[${point}]`, 'expected a finite number');
+      }
+    }
+  });
+  return series;
+}
+
 function normalizeOneSeries(entry, index, path) {
   if (Array.isArray(entry)) {
     const timestamps = [];
@@ -150,6 +188,7 @@ function normalizeOneSeries(entry, index, path) {
         : index === 0
           ? 'series'
           : `series_${index}`;
+  if (key === '') throw invalid(path, 'series key must be a non-empty string');
   const rawTimestamps = pick(entry, ['timestamps_ms', 'timestamps', 'time', 'timestamp', 'x']);
   const rawValues = pick(entry, ['values', 'value', 'y']);
   if (!Array.isArray(rawTimestamps) || !Array.isArray(rawValues)) {
@@ -189,22 +228,29 @@ export function normalizeDatasetPayload(value, path = '$') {
           (item.timestamp !== undefined || item.timestamp_ms !== undefined) &&
           item.series_id === undefined),
     );
-    if (pointList) return { metadata: {}, series: [normalizeOneSeries(value, 0, path)] };
+    if (pointList) {
+      const series = validateSeriesList([normalizeOneSeries(value, 0, path)], path);
+      return { metadata: {}, series };
+    }
     return tableToDataset(tableFromRows(value));
   }
   if (!isPlainObject(value)) throw invalid(path, 'expected an object, array or text dataset');
   if (Array.isArray(value.series)) {
+    if (value.metadata !== undefined && value.metadata !== null && !isPlainObject(value.metadata)) {
+      throw invalid(`${path}.metadata`, 'expected an object');
+    }
     const metadata = isPlainObject(value.metadata) ? value.metadata : {};
     const series = value.series
       .map((entry, index) => normalizeOneSeries(entry, index, `${path}.series[${index}]`))
       .sort((left, right) => compareScalars(left.key, right.key));
-    return { metadata, series };
+    return { metadata, series: validateSeriesList(series, `${path}.series`) };
   }
   if (Array.isArray(value.columns)) {
     return tableToDataset(value);
   }
   if (value.timestamps_ms !== undefined || value.timestamps !== undefined || value.values !== undefined) {
-    return { metadata: {}, series: [normalizeOneSeries(value, 0, path)] };
+    const series = validateSeriesList([normalizeOneSeries(value, 0, path)], path);
+    return { metadata: {}, series };
   }
   if (Array.isArray(value.rows)) {
     return tableToDataset(tableFromRows(value.rows));
@@ -342,7 +388,7 @@ export function parseDelimitedDataset(text, delimiter = ',') {
       const group = groups.get(key);
       series.push({ key, timestamps_ms: group.timestamps, values: group.values });
     }
-    return { metadata, series };
+    return { metadata, series: validateSeriesList(series, '$.series') };
   }
   const valueColumns = header
     .map((name, column) => ({ name, column }))
@@ -359,7 +405,7 @@ export function parseDelimitedDataset(text, delimiter = ',') {
     const key = valueColumns.length === 1 && name === 'value' ? 'series' : name;
     series.push({ key, timestamps_ms: timestamps, values });
   }
-  return { metadata, series };
+  return { metadata, series: validateSeriesList(series, '$.series') };
 }
 
 /** Parse delimited or JSON dataset text. */
@@ -386,6 +432,9 @@ export function parseDatasetText(text, options = {}) {
 /** Infer the columnar type of a list of JS values. */
 export function inferColumnType(values) {
   const present = values.filter((value) => value !== null && value !== undefined);
+  // An empty `every` is vacuously true, so an all-null column would
+  // otherwise be typed Boolean; with no evidence Utf8 is the honest type.
+  if (present.length === 0) return 'Utf8';
   if (present.every((value) => typeof value === 'boolean')) return 'Boolean';
   if (present.every((value) => typeof value === 'number' && Number.isInteger(value))) return 'Int64';
   if (present.every((value) => typeof value === 'number')) return 'Float64';
@@ -508,7 +557,7 @@ export function tableToDataset(table) {
       const group = groups.get(key);
       series.push({ key, timestamps_ms: group.timestamps, values: group.values });
     }
-    return { metadata, series };
+    return { metadata, series: validateSeriesList(series, '$.series') };
   }
   const valueColumns = table.columns.filter((column, index) => index !== timestampIndex);
   for (const column of valueColumns) {
@@ -526,7 +575,7 @@ export function tableToDataset(table) {
       values,
     });
   }
-  return { metadata, series };
+  return { metadata, series: validateSeriesList(series, '$.series') };
 }
 
 /** Convert a table to an array of JSON row objects. */

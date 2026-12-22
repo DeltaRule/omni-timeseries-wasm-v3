@@ -180,8 +180,15 @@ function exitCodeForCliCode(code) {
 function selectPorts(result, selector) {
   if (!selector) return result.ports;
   let selected;
+  // Node ids may contain ':' while port names may not, so the last colon
+  // is the separator.
   if (selector.includes(':')) {
-    const [nodeId, port] = selector.split(':', 2);
+    const split = selector.lastIndexOf(':');
+    const nodeId = selector.slice(0, split);
+    const port = selector.slice(split + 1);
+    if (nodeId === '' || port === '') {
+      throw usageError('--port expects <nodeId>:<portId> or a port/node id');
+    }
     selected = result.ports.filter((item) => item.nodeId === nodeId && item.port === port);
   } else {
     const byPort = result.ports.filter((item) => item.port === selector);
@@ -201,6 +208,27 @@ function selectPorts(result, selector) {
 }
 
 const OUTPUT_FORMATS = ['auto', 'csv', 'tsv', 'json', 'all'];
+
+// Output path segments come from workflow ids and port names, which
+// allow dots: a node literally named "." or ".." must never escape
+// --out. Every other documented id character is path-safe.
+function safeSegment(value) {
+  const text = String(value);
+  if (text === '.') return '%2E';
+  if (text === '..') return '%2E%2E';
+  return text;
+}
+
+function outputPath(outDir, ...segments) {
+  const file = path.join(outDir, ...segments.map(safeSegment));
+  const relative = path.relative(outDir, file);
+  if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new WorkflowError(ERROR_CODES.OUTPUT_WRITE_ERROR, `refusing to write outside ${outDir}: ${file}`, {
+      path: file,
+    });
+  }
+  return file;
+}
 
 function validateFormat(flags) {
   const requested = flags.format ?? 'auto';
@@ -226,9 +254,8 @@ function writeOutputs(result, flags) {
           : [requested];
     for (const format of formats) {
       const extension = formatExtension(format);
-      const file = selector
-        ? path.join(outDir, `${item.port}.${extension}`)
-        : path.join(outDir, item.nodeId, `${item.port}.${extension}`);
+      const portFile = `${safeSegment(item.port)}.${extension}`;
+      const file = selector ? outputPath(outDir, portFile) : outputPath(outDir, item.nodeId, portFile);
       try {
         mkdirSync(path.dirname(file), { recursive: true });
         writeFileSync(file, serializePayload(item.value, format), 'utf8');
@@ -242,7 +269,7 @@ function writeOutputs(result, flags) {
   }
   if (!selector) {
     for (const sink of result.sinks) {
-      const file = path.join(outDir, sink.nodeId, 'value.json');
+      const file = outputPath(outDir, sink.nodeId, 'value.json');
       try {
         mkdirSync(path.dirname(file), { recursive: true });
         writeFileSync(file, `${canonicalJson(sink.value)}\n`, 'utf8');
@@ -344,8 +371,45 @@ function commandNodes(flags, io) {
   return 0;
 }
 
+// Map a watch run's exit status back onto a documented error code so an
+// initial failure stops the watch with the same status as a one-shot run.
+function watchFailure(exitCode) {
+  const code =
+    exitCode === 3
+      ? ERROR_CODES.OUTPUT_WRITE_ERROR
+      : exitCode === 2
+        ? ERROR_CODES.NODE_EXECUTION_FAILED
+        : ERROR_CODES.WORKFLOW_INVALID;
+  const error = new WorkflowError(code, `initial watch run exited with code ${exitCode}`);
+  error.reported = true;
+  return error;
+}
+
 async function commandWatch(flags, io) {
   const logger = makeLogger(flags, io);
+  const debounce = flags.debounce === undefined ? undefined : Number(flags.debounce);
+  if (debounce !== undefined && (!Number.isInteger(debounce) || debounce < 0)) {
+    logger.error(usageError('--debounce must be a non-negative integer'));
+    return 1;
+  }
+  // Preflight the workflow before installing watchers: a missing or
+  // invalid file must exit with its documented status, never leave the
+  // command waiting forever for a run that cannot succeed.
+  try {
+    if (flags.workflow === '-') throw usageError('watch needs a workflow file, not stdin');
+    const workflow = readFileOrThrow(flags.workflow, 'workflow');
+    const validation = validateWorkflow(workflow);
+    if (!validation.valid) {
+      for (const entry of validation.errors) {
+        logger.error({ code: entry.code, message: `${entry.path}: ${entry.message}` });
+      }
+      return 1;
+    }
+  } catch (error) {
+    const wrapped = asWorkflowError(error, ERROR_CODES.WORKFLOW_INVALID);
+    logger.error({ code: cliCodeFor(wrapped.code), message: wrapped.message });
+    return wrapped.exitCode ?? 1;
+  }
   // Tests inject an AbortSignal; the real CLI stops on SIGINT/SIGTERM.
   const controller = io.signal ? null : new AbortController();
   const signal = io.signal ?? controller.signal;
@@ -354,27 +418,35 @@ async function commandWatch(flags, io) {
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
   }
-  const debounce = flags.debounce === undefined ? undefined : Number(flags.debounce);
-  if (debounce !== undefined && (!Number.isInteger(debounce) || debounce < 0)) {
-    logger.error(usageError('--debounce must be a non-negative integer'));
-    return 1;
-  }
   try {
     const files = [flags.workflow, ...flags.input.map((spec) => spec.slice(spec.indexOf('=') + 1))];
     await watchWorkflow({
       files,
       debounceMs: debounce ?? 300,
       signal,
-      run: async () => {
+      run: async (reason) => {
+        let outcome;
         try {
-          await executeRun(flags, logger, { onLog: (entry) => logger.log(entry) });
+          outcome = await executeRun(flags, logger, { onLog: (entry) => logger.log(entry) });
         } catch (error) {
+          // A later change may be a half-written file: report it and keep
+          // watching. The initial run has already been preflighted, so a
+          // failure there is fatal.
+          if (reason === 'initial') throw error;
           const wrapped = asWorkflowError(error);
           logger.error({ code: cliCodeFor(wrapped.code ?? ERROR_CODES.WORKFLOW_INVALID), message: wrapped.message });
+          return;
         }
+        if (reason === 'initial' && outcome.exitCode !== 0) throw watchFailure(outcome.exitCode);
       },
     });
     return 0;
+  } catch (error) {
+    const wrapped = asWorkflowError(error, ERROR_CODES.WORKFLOW_INVALID);
+    if (!wrapped.reported) {
+      logger.error({ code: cliCodeFor(wrapped.code), message: wrapped.message });
+    }
+    return wrapped.exitCode ?? 1;
   } finally {
     if (controller) {
       process.removeListener('SIGINT', stop);
@@ -383,11 +455,28 @@ async function commandWatch(flags, io) {
   }
 }
 
+// A consumer that stops reading (`... | head`) closes the pipe: writing
+// then raises EPIPE. That is a normal end of output, not a crash.
+function guardStream(stream) {
+  return {
+    write(chunk) {
+      try {
+        return stream.write(chunk);
+      } catch (error) {
+        if (error?.code === 'EPIPE') return false;
+        throw error;
+      }
+    },
+  };
+}
+
 /**
  * Run the CLI and return its exit code. `io` defaults to the process
  * streams; tests pass in-memory streams.
  */
-export async function main(argv, io = { stdout: process.stdout, stderr: process.stderr }) {
+export async function main(argv, io = {}) {
+  io = { stdout: process.stdout, stderr: process.stderr, ...io };
+  io = { ...io, stdout: guardStream(io.stdout), stderr: guardStream(io.stderr) };
   if (argv[0] === '--help' || argv[0] === '-h') {
     io.stdout.write(`${usage()}\n`);
     return 0;

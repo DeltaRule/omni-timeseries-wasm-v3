@@ -9,14 +9,18 @@ parentPort.on('message', async (job) => {
   try {
     const executor = BUILTIN_EXECUTORS[job.nodeType];
     if (!executor) throw new Error(`no worker executor for ${job.nodeType}`);
+    // The worker context is the same NodeExecutionContext the inline
+    // adapter builds: the full workflow document and engine settings,
+    // not a partial stub. Output sinks never run in a worker (the
+    // engine keeps Output-category nodes in-process), so `sink` is
+    // absent rather than a silently-discarding no-op.
     const context = {
       node: job.node,
       params: job.params ?? {},
       inputs: job.inputs ?? {},
       inputValues: job.inputValues ?? {},
-      workflow: { raw_input: job.rawInput ?? null },
+      workflow: job.workflow ?? { raw_input: job.rawInput ?? null },
       settings: job.settings ?? {},
-      sink: () => {},
     };
     const outputs = (await executor(context)) ?? {};
     parentPort.postMessage({ id: job.id, ok: true, outputs });

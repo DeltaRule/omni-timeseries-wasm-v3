@@ -200,6 +200,164 @@ test('usage errors inside run keep CLI_USAGE_ERROR and exit 1', async () => {
   assert.equal(jsonLines(badInput.stdout).at(-1).code, 'CLI_USAGE_ERROR');
 });
 
+test('--settings is loaded and invalid or missing settings report their codes', async () => {
+  const { dir, workflow, input } = setup();
+  const settings = writeFile(
+    path.join(dir, 'settings.json'),
+    JSON.stringify({ backend: 'inline', max_workers: 1 }),
+  );
+  const ok = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${input}`,
+    '--out',
+    path.join(dir, 'settings-out'),
+    '--settings',
+    settings,
+    '--json',
+  ]);
+  assert.equal(ok.status, 0, ok.stderr);
+
+  const broken = writeFile(path.join(dir, 'broken.json'), '{');
+  const badJson = await spawnCli(['run', '--workflow', workflow, '--settings', broken, '--json']);
+  assert.equal(badJson.status, 1);
+  assert.equal(jsonLines(badJson.stdout).at(-1).code, 'CLI_USAGE_ERROR');
+
+  const missing = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--settings',
+    path.join(dir, 'absent.json'),
+    '--json',
+  ]);
+  assert.equal(missing.status, 3);
+  assert.equal(jsonLines(missing.stdout).at(-1).code, 'INPUT_NOT_FOUND');
+});
+
+test('--format csv/tsv/json and a bare --port name select the documented files', async () => {
+  const { dir, workflow, input } = setup();
+  for (const format of ['csv', 'tsv', 'json']) {
+    const out = path.join(dir, `format-${format}`);
+    const result = await spawnCli([
+      'run',
+      '--workflow',
+      workflow,
+      '--input',
+      `raw0=${input}`,
+      '--out',
+      out,
+      '--port',
+      'n5:table',
+      '--format',
+      format,
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(readdirSync(out), [`table.${format}`]);
+  }
+  const selected = path.join(dir, 'bare-port');
+  const bare = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${input}`,
+    '--out',
+    selected,
+    '--port',
+    'summary',
+  ]);
+  assert.equal(bare.status, 0, bare.stderr);
+  assert.deepEqual(readdirSync(selected), ['summary.json']);
+});
+
+test('--out defaults to omni-out in the working directory and --workflow - reads stdin', async () => {
+  const { dir, workflow, input } = setup();
+  const defaults = await spawnCli(['run', '--workflow', workflow, '--input', `raw0=${input}`], {
+    cwd: dir,
+  });
+  assert.equal(defaults.status, 0, defaults.stderr);
+  assert.ok(existsSync(path.join(dir, 'omni-out', 'n1', 'series.csv')));
+
+  const out = path.join(dir, 'stdin-workflow');
+  const piped = await spawnCli(
+    ['run', '--workflow', '-', '--input', `raw0=${input}`, '--out', out, '--port', 'n5:table'],
+    { stdin: readFileSync(workflow) },
+  );
+  assert.equal(piped.status, 0, piped.stderr);
+  assert.ok(existsSync(path.join(out, 'table.csv')));
+});
+
+test('--help, human validate output and an empty nodes search behave', async () => {
+  const help = await spawnCli(['--help']);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /omni-timeseries-workflow <command>/);
+
+  const commandHelp = await spawnCli(['run', '--help']);
+  assert.equal(commandHelp.status, 0);
+  assert.match(commandHelp.stdout, /Commands:/);
+
+  const { workflow } = setup();
+  const human = await spawnCli(['validate', '--workflow', workflow]);
+  assert.equal(human.status, 0);
+  assert.equal(human.stdout.trim(), 'workflow is valid');
+
+  const empty = await spawnCli(['nodes', 'list', '--search', 'definitely-no-such-node']);
+  assert.equal(empty.status, 0);
+  assert.equal(empty.stdout.trim(), 'no nodes matched');
+});
+
+test('output paths cannot escape --out through a dot-dot node id', async () => {
+  const dir = tempDir();
+  const out = path.join(dir, 'out');
+  const workflow = writeFile(
+    path.join(dir, 'workflow.json'),
+    JSON.stringify({
+      ...multiSeriesWorkflow(),
+      id: 'wf_paths',
+      nodes: [{ id: '..', kind: 'meta.constant', params: { value: 1 }, position: null }],
+      edges: [],
+      outputs: [],
+    }),
+  );
+  const result = await spawnCli(['run', '--workflow', workflow, '--out', out, '--json']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(existsSync(path.join(out, '%2E%2E', 'value.json')));
+  assert.equal(existsSync(path.join(dir, 'value.json')), false);
+});
+
+test('a closed stdout is not a crash', async () => {
+  const io = memoryIo();
+  io.stdout = {
+    write() {
+      const error = new Error('broken pipe');
+      error.code = 'EPIPE';
+      throw error;
+    },
+  };
+  assert.equal(await main(['nodes', 'list'], io), 0);
+});
+
+test('watch fails fast for missing or invalid workflows', async () => {
+  const dir = tempDir();
+  const missing = memoryIo();
+  assert.equal(await main(['watch', '--workflow', path.join(dir, 'absent.json'), '--json'], missing), 3);
+  assert.match(missing.stdoutText, /INPUT_NOT_FOUND/);
+
+  const invalidFile = writeFile(path.join(dir, 'invalid.json'), '{');
+  const invalid = memoryIo();
+  assert.equal(await main(['watch', '--workflow', invalidFile, '--json'], invalid), 1);
+
+  const badDebounce = memoryIo();
+  assert.equal(
+    await main(['watch', '--workflow', invalidFile, '--debounce', 'nope', '--json'], badDebounce),
+    1,
+  );
+  assert.match(badDebounce.stdoutText, /CLI_USAGE_ERROR/);
+});
+
 test('watch reruns after a debounced workflow change', { timeout: 15000 }, async () => {
   const { dir, workflow, input } = setup();
   const out = path.join(dir, 'watch-out');
