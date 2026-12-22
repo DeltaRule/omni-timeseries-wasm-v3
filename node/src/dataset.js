@@ -1,0 +1,476 @@
+// Typed multi-series dataset payloads, wide/long table bridges, and the
+// text parsers shared by the browser and Node engines.
+//
+// A dataset is `{ metadata, series: [{ key, timestamps_ms, values }] }`.
+// Series are kept in ascending key order; rows inside a series keep
+// their input order and must already be strictly increasing in time.
+// Null samples are represented as gaps (a shorter timestamps/values
+// pair), never as NaN sentinels.
+
+import { canonicalJson, canonicalJsonPretty, isPlainObject, compareScalars } from './json.js';
+import { ERROR_CODES, WorkflowError } from './errors.js';
+
+function invalid(path, message) {
+  return new WorkflowError(ERROR_CODES.INVALID_TABLE, `${path}: ${message}`, { path });
+}
+
+/** Canonical `label=value|...` series key (sorted by label name). */
+export function canonicalSeriesKey(labels) {
+  if (typeof labels === 'string') {
+    // A bare id with no `=` is shorthand for one label named `id`.
+    return labels.includes('=') ? labels : `id=${labels}`;
+  }
+  if (!isPlainObject(labels)) return '';
+  return Object.keys(labels)
+    .sort(compareScalars)
+    .map((name) => `${name}=${labels[name]}`)
+    .join('|');
+}
+
+function labelsFromKey(key) {
+  const labels = {};
+  if (!key) return labels;
+  for (const chunk of String(key).split('|')) {
+    const index = chunk.indexOf('=');
+    if (index > 0) labels[chunk.slice(0, index)] = chunk.slice(index + 1);
+    else if (chunk.length > 0) labels.id = chunk;
+  }
+  return labels;
+}
+
+function timestampOf(value, path) {
+  const number = typeof value === 'bigint' ? Number(value) : value;
+  if (typeof number !== 'number' || !Number.isFinite(number) || !Number.isInteger(number)) {
+    throw invalid(path, `expected an integer epoch-ms timestamp, found ${String(value)}`);
+  }
+  return number;
+}
+
+function valueOf(value, path) {
+  const number = typeof value === 'bigint' ? Number(value) : value;
+  if (typeof number !== 'number' || !Number.isFinite(number)) {
+    throw invalid(path, `expected a finite number, found ${String(value)}`);
+  }
+  return number;
+}
+
+function pick(object, names) {
+  for (const name of names) {
+    if (object[name] !== undefined) return object[name];
+  }
+  return undefined;
+}
+
+function normalizeOneSeries(entry, index, path) {
+  if (Array.isArray(entry)) {
+    const timestamps = [];
+    const values = [];
+    entry.forEach((point, pointIndex) => {
+      if (Array.isArray(point) && point.length >= 2) {
+        timestamps.push(timestampOf(point[0], `${path}[${pointIndex}][0]`));
+        values.push(valueOf(point[1], `${path}[${pointIndex}][1]`));
+      } else if (isPlainObject(point)) {
+        timestamps.push(
+          timestampOf(pick(point, ['timestamp', 'timestamp_ms', 'time', 'x']), `${path}[${pointIndex}]`),
+        );
+        values.push(valueOf(pick(point, ['value', 'y']), `${path}[${pointIndex}]`));
+      } else {
+        throw invalid(`${path}[${pointIndex}]`, 'expected [timestamp, value] or {timestamp, value}');
+      }
+    });
+    return { key: index === 0 ? 'series' : `series_${index}`, timestamps_ms: timestamps, values };
+  }
+  if (!isPlainObject(entry)) throw invalid(path, 'series entries must be objects or arrays');
+  const key =
+    typeof entry.key === 'string'
+      ? entry.key
+      : entry.labels !== undefined
+        ? canonicalSeriesKey(entry.labels)
+        : index === 0
+          ? 'series'
+          : `series_${index}`;
+  const rawTimestamps = pick(entry, ['timestamps_ms', 'timestamps', 'time', 'timestamp', 'x']);
+  const rawValues = pick(entry, ['values', 'value', 'y']);
+  if (!Array.isArray(rawTimestamps) || !Array.isArray(rawValues)) {
+    if (Array.isArray(entry.points)) {
+      return normalizeOneSeries(entry.points, index, path);
+    }
+    throw invalid(path, 'series needs timestamps and values arrays');
+  }
+  if (rawTimestamps.length !== rawValues.length) {
+    throw invalid(path, 'timestamps and values must have equal length');
+  }
+  const timestamps = rawTimestamps.map((value, at) => timestampOf(value, `${path}.timestamps_ms[${at}]`));
+  const values = rawValues.map((value, at) => valueOf(value, `${path}.values[${at}]`));
+  for (let at = 1; at < timestamps.length; at += 1) {
+    if (timestamps[at] <= timestamps[at - 1]) {
+      throw invalid(path, 'timestamps must be strictly increasing');
+    }
+  }
+  return { key, timestamps_ms: timestamps, values };
+}
+
+/** Normalise any accepted dataset payload into `{metadata, series}`. */
+export function normalizeDatasetPayload(value, path = '$') {
+  if (value === undefined || value === null) {
+    return { metadata: {}, series: [] };
+  }
+  if (typeof value === 'string' || value instanceof Uint8Array) {
+    const text = typeof value === 'string' ? value : new TextDecoder().decode(value);
+    return parseDatasetText(text);
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return { metadata: {}, series: [] };
+    const pointList = value.every(
+      (item) =>
+        Array.isArray(item) ||
+        (isPlainObject(item) &&
+          (item.timestamp !== undefined || item.timestamp_ms !== undefined) &&
+          item.series_id === undefined),
+    );
+    if (pointList) return { metadata: {}, series: [normalizeOneSeries(value, 0, path)] };
+    return tableToDataset(tableFromRows(value));
+  }
+  if (!isPlainObject(value)) throw invalid(path, 'expected an object, array or text dataset');
+  if (Array.isArray(value.series)) {
+    const metadata = isPlainObject(value.metadata) ? value.metadata : {};
+    const series = value.series
+      .map((entry, index) => normalizeOneSeries(entry, index, `${path}.series[${index}]`))
+      .sort((left, right) => compareScalars(left.key, right.key));
+    return { metadata, series };
+  }
+  if (Array.isArray(value.columns)) {
+    return tableToDataset(value);
+  }
+  if (value.timestamps_ms !== undefined || value.timestamps !== undefined || value.values !== undefined) {
+    return { metadata: {}, series: [normalizeOneSeries(value, 0, path)] };
+  }
+  if (Array.isArray(value.rows)) {
+    return tableToDataset(tableFromRows(value.rows));
+  }
+  throw invalid(path, 'unrecognised dataset payload shape');
+}
+
+/** Normalise a time-series-set payload (one or more series). */
+export function normalizeSeriesSet(value, path = '$') {
+  const dataset = normalizeDatasetPayload(value, path);
+  return { series: dataset.series };
+}
+
+function inferCell(text, quoted) {
+  if (!quoted && text === '') return null;
+  if (quoted && text === '') return '';
+  const trimmed = text.trim();
+  if (trimmed === 'NaN') return Number.NaN;
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  if (trimmed !== '' && /^[+-]?\d+$/.test(trimmed)) return Number(trimmed);
+  if (trimmed !== '' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+    return Number(trimmed);
+  }
+  return text;
+}
+
+/** Parse delimited text into records of `{value, quoted}` cells. */
+export function parseDelimitedRecords(text, delimiter = ',') {
+  const records = [];
+  let record = [];
+  let field = '';
+  let quoted = false;
+  let wasQuoted = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quoted) {
+      if (char === '"') {
+        if (text[index + 1] === '"') {
+          field += '"';
+          index += 1;
+        } else {
+          quoted = false;
+        }
+      } else {
+        field += char;
+      }
+      continue;
+    }
+    if (char === '"' && field === '') {
+      quoted = true;
+      wasQuoted = true;
+    } else if (char === delimiter) {
+      record.push({ value: field, quoted: wasQuoted });
+      field = '';
+      wasQuoted = false;
+    } else if (char === '\n' || char === '\r') {
+      if (char === '\r' && text[index + 1] === '\n') index += 1;
+      record.push({ value: field, quoted: wasQuoted });
+      records.push(record);
+      record = [];
+      field = '';
+      wasQuoted = false;
+    } else {
+      field += char;
+    }
+  }
+  if (field !== '' || record.length > 0 || wasQuoted) {
+    record.push({ value: field, quoted: wasQuoted });
+    records.push(record);
+  }
+  return records;
+}
+
+function isBlankRecord(record) {
+  return record.length === 1 && record[0].value === '' && !record[0].quoted;
+}
+
+/** Parse CSV/TSV text into a dataset (wide or long layout). */
+export function parseDelimitedDataset(text, delimiter = ',') {
+  let source = text;
+  if (source.charCodeAt(0) === 0xfeff) source = source.slice(1);
+  const records = parseDelimitedRecords(source, delimiter).filter((record) => !isBlankRecord(record));
+  let metadata = {};
+  let index = 0;
+  while (index < records.length) {
+    const first = records[index][0];
+    if (!first.quoted && first.value.startsWith('#')) {
+      const match = first.value.match(/^#\s*omni-metadata:\s*(.*)$/);
+      if (match) {
+        try {
+          metadata = JSON.parse(match[1]);
+        } catch (error) {
+          throw invalid('$', `invalid omni-metadata JSON: ${error.message}`);
+        }
+      }
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  if (index >= records.length) return { metadata, series: [] };
+  const header = records[index].map((cell) => cell.value);
+  index += 1;
+  const rows = records.slice(index).map((record) => record.map((cell) => inferCell(cell.value, cell.quoted)));
+  const lower = header.map((name) => name.toLowerCase());
+  const timestampIndex = lower.indexOf('timestamp');
+  if (timestampIndex < 0) throw invalid('$', 'delimited input needs a timestamp column');
+  const seriesIndex = lower.indexOf('series_id');
+  const valueIndex = lower.indexOf('value');
+  const series = [];
+  if (seriesIndex >= 0 && valueIndex >= 0) {
+    const groups = new Map();
+    rows.forEach((row, rowIndex) => {
+      const timestamp = row[timestampIndex];
+      const key = row[seriesIndex];
+      const raw = row[valueIndex];
+      if (raw === null) return;
+      if (typeof key !== 'string') throw invalid(`$.rows[${rowIndex}]`, 'series_id must be a string');
+      const time = timestampOf(timestamp, `$.rows[${rowIndex}].timestamp`);
+      const value = valueOf(raw, `$.rows[${rowIndex}].value`);
+      if (!groups.has(key)) groups.set(key, { timestamps: [], values: [] });
+      groups.get(key).timestamps.push(time);
+      groups.get(key).values.push(value);
+    });
+    for (const key of [...groups.keys()].sort(compareScalars)) {
+      const group = groups.get(key);
+      series.push({ key, timestamps_ms: group.timestamps, values: group.values });
+    }
+    return { metadata, series };
+  }
+  const valueColumns = header
+    .map((name, column) => ({ name, column }))
+    .filter(({ column }) => column !== timestampIndex);
+  for (const { name, column } of valueColumns) {
+    const timestamps = [];
+    const values = [];
+    rows.forEach((row, rowIndex) => {
+      const raw = row[column];
+      if (raw === null || raw === '') return;
+      timestamps.push(timestampOf(row[timestampIndex], `$.rows[${rowIndex}].timestamp`));
+      values.push(valueOf(raw, `$.rows[${rowIndex}].${name}`));
+    });
+    const key = valueColumns.length === 1 && name === 'value' ? 'series' : name;
+    series.push({ key, timestamps_ms: timestamps, values });
+  }
+  return { metadata, series };
+}
+
+/** Parse delimited or JSON dataset text. */
+export function parseDatasetText(text, options = {}) {
+  const mediaType = options.mediaType ?? 'text/csv';
+  const trimmed = text.trimStart();
+  if (mediaType.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (error) {
+      throw invalid('$', `invalid JSON dataset: ${error.message}`);
+    }
+    return normalizeDatasetPayload(parsed);
+  }
+  const delimiter = mediaType.includes('tab') || mediaType.includes('tsv') || options.delimiter === '\t' ? '\t' : ',';
+  return parseDelimitedDataset(text, delimiter);
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+/** Infer the columnar type of a list of JS values. */
+export function inferColumnType(values) {
+  const present = values.filter((value) => value !== null && value !== undefined);
+  if (present.every((value) => typeof value === 'boolean')) return 'Boolean';
+  if (present.every((value) => typeof value === 'number' && Number.isInteger(value))) return 'Int64';
+  if (present.every((value) => typeof value === 'number')) return 'Float64';
+  return 'Utf8';
+}
+
+/** Build a table from named columns, validating equal lengths. */
+export function tableFromColumns(columns, metadata = {}) {
+  const normalised = columns.map((column, index) => {
+    if (!isPlainObject(column) || typeof column.name !== 'string' || column.name === '') {
+      throw invalid(`$.columns[${index}]`, 'column needs a non-empty name');
+    }
+    if (!Array.isArray(column.values)) throw invalid(`$.columns[${index}]`, 'column needs values');
+    return {
+      name: column.name,
+      type: column.type ?? inferColumnType(column.values),
+      values: column.values,
+    };
+  });
+  const names = new Set();
+  for (const column of normalised) {
+    if (names.has(column.name)) throw invalid('$.columns', `duplicate column ${column.name}`);
+    names.add(column.name);
+  }
+  const rowCount = normalised.length === 0 ? 0 : normalised[0].values.length;
+  for (const column of normalised) {
+    if (column.values.length !== rowCount) {
+      throw invalid('$.columns', `column ${column.name} has a different length`);
+    }
+  }
+  return { metadata, columns: normalised, row_count: rowCount };
+}
+
+/** Build a table from an array of row objects. */
+export function tableFromRows(rows) {
+  if (!Array.isArray(rows)) throw invalid('$', 'rows must be an array');
+  const names = [];
+  const seen = new Set();
+  for (const row of rows) {
+    if (!isPlainObject(row)) throw invalid('$', 'each row must be an object');
+    for (const name of Object.keys(row)) {
+      if (!seen.has(name)) {
+        seen.add(name);
+        names.push(name);
+      }
+    }
+  }
+  const columns = names.map((name) => ({
+    name,
+    values: rows.map((row) => (row[name] === undefined ? null : row[name])),
+  }));
+  return tableFromColumns(columns);
+}
+
+/** Rows of a table as plain objects. */
+export function tableRows(table) {
+  const rows = [];
+  for (let index = 0; index < table.row_count; index += 1) {
+    const row = {};
+    for (const column of table.columns) row[column.name] = column.values[index];
+    rows.push(row);
+  }
+  return rows;
+}
+
+/** Convert a dataset to the long table layout. */
+export function datasetToTable(dataset) {
+  const timestamps = [];
+  const seriesIds = [];
+  const values = [];
+  for (const series of dataset.series) {
+    for (let index = 0; index < series.timestamps_ms.length; index += 1) {
+      timestamps.push(series.timestamps_ms[index]);
+      seriesIds.push(series.key);
+      values.push(series.values[index]);
+    }
+  }
+  return {
+    metadata: dataset.metadata ?? {},
+    columns: [
+      { name: 'timestamp', type: 'Int64', values: timestamps },
+      { name: 'series_id', type: 'Utf8', values: seriesIds },
+      { name: 'value', type: 'Float64', values },
+    ],
+    row_count: timestamps.length,
+  };
+}
+
+/** Convert a table (wide or long) back to a dataset. */
+export function tableToDataset(table) {
+  if (!isPlainObject(table) || !Array.isArray(table.columns)) {
+    throw invalid('$', 'expected a table with columns');
+  }
+  const names = table.columns.map((column) => column.name.toLowerCase());
+  const timestampIndex = names.indexOf('timestamp');
+  if (timestampIndex < 0) throw invalid('$', 'table needs a timestamp column');
+  const timestampColumn = table.columns[timestampIndex];
+  const seriesIndex = names.indexOf('series_id');
+  const valueIndex = names.indexOf('value');
+  const metadata = isPlainObject(table.metadata) ? table.metadata : {};
+  const series = [];
+  if (seriesIndex >= 0 && valueIndex >= 0) {
+    const groups = new Map();
+    const seriesColumn = table.columns[seriesIndex];
+    const valueColumn = table.columns[valueIndex];
+    for (let row = 0; row < timestampColumn.values.length; row += 1) {
+      const raw = valueColumn.values[row];
+      if (raw === null) continue;
+      const key = String(seriesColumn.values[row]);
+      if (!groups.has(key)) groups.set(key, { timestamps: [], values: [] });
+      groups.get(key).timestamps.push(timestampOf(timestampColumn.values[row], `$.rows[${row}]`));
+      groups.get(key).values.push(valueOf(raw, `$.rows[${row}].value`));
+    }
+    for (const key of [...groups.keys()].sort(compareScalars)) {
+      const group = groups.get(key);
+      series.push({ key, timestamps_ms: group.timestamps, values: group.values });
+    }
+    return { metadata, series };
+  }
+  const valueColumns = table.columns.filter((column, index) => index !== timestampIndex);
+  for (const column of valueColumns) {
+    const timestamps = [];
+    const values = [];
+    for (let row = 0; row < timestampColumn.values.length; row += 1) {
+      const raw = column.values[row];
+      if (raw === null || raw === '') continue;
+      timestamps.push(timestampOf(timestampColumn.values[row], `$.rows[${row}]`));
+      values.push(valueOf(raw, `$.rows[${row}].${column.name}`));
+    }
+    series.push({
+      key: valueColumns.length === 1 && column.name === 'value' ? 'series' : column.name,
+      timestamps_ms: timestamps,
+      values,
+    });
+  }
+  return { metadata, series };
+}
+
+/** Convert a table to an array of JSON row objects. */
+export function tableToJsonRows(table) {
+  return tableRows(table);
+}
+
+/** Pretty canonical JSON for a dataset payload. */
+export function datasetToJson(dataset) {
+  return canonicalJsonPretty(dataset);
+}
+
+/** Compact canonical JSON for any payload. */
+export function payloadToCanonicalJson(payload) {
+  return canonicalJson(payload);
+}
+
+/** Export the label parser for nodes that build keys. */
+export function labelsOfSeriesKey(key) {
+  return labelsFromKey(key);
+}

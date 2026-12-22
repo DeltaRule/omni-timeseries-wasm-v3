@@ -1,0 +1,458 @@
+// Node manifest and registry: the single source of truth for every node
+// type a workflow may use. Curated semantic nodes are declared here;
+// programmatic custom nodes are added through registerNode().
+
+import { canonicalClone } from './json.js';
+import { validateId, validatePortName } from './ids.js';
+import { isPortType } from './ports.js';
+import { ERROR_CODES, WorkflowError } from './errors.js';
+
+export const NODE_CATEGORIES = Object.freeze([
+  'Input',
+  'Clean',
+  'Transform',
+  'Feature',
+  'Model',
+  'Forecast',
+  'Evaluation',
+  'Output',
+  'RawWasm',
+  'Meta',
+  'Custom',
+]);
+
+function port(name, type, description, optional = false) {
+  return { name, type, optional, description };
+}
+
+function param(name, type, required, defaultValue, description) {
+  return { name, type, required, default: defaultValue, description };
+}
+
+const unbounded = { kind: 'Unbounded' };
+const crateLimits = {
+  kind: 'CrateLimits',
+  notes: "bounded by the crate's documented MAX_* work budgets",
+};
+const computeCancellation = {
+  kind: 'Supported',
+  check_interval: 'cooperatively between documented work units',
+};
+const noCancellation = (reason) => ({ kind: 'Unsupported', reason });
+
+function curated(name, category, description, inputs, outputs, params, workBudget, cancellation) {
+  return {
+    name,
+    version: 1,
+    category,
+    description,
+    inputs,
+    outputs,
+    params,
+    work_budget: workBudget,
+    cancellation,
+    docs_link: 'docs/workflow-foundation.md',
+    source: { kind: 'Curated' },
+  };
+}
+
+/** The curated semantic node catalogue (mirrors the Rust registry). */
+export const BUILTIN_MANIFESTS = Object.freeze([
+  curated(
+    'input.timeseries',
+    'Input',
+    "Raw input: one time series from the workflow's raw input reference.",
+    [],
+    [port('series', 'TimeSeriesSet', 'Loaded time series')],
+    [],
+    unbounded,
+    noCancellation('input loading is a single bounded read'),
+  ),
+  curated(
+    'input.dataset',
+    'Input',
+    "Raw input: a partitioned multi-series dataset.",
+    [],
+    [port('dataset', 'Dataset', 'Loaded dataset')],
+    [],
+    unbounded,
+    noCancellation('input loading is a single bounded read'),
+  ),
+  curated(
+    'input.raw',
+    'Input',
+    'Raw input: an opaque JSON document from the raw input reference.',
+    [],
+    [port('raw', 'JSON', 'Raw JSON document')],
+    [param('reference', 'String', true, undefined, 'Raw input id declared by the workflow')],
+    unbounded,
+    noCancellation('input loading is a single bounded read'),
+  ),
+  curated(
+    'transform.difference',
+    'Transform',
+    'Difference a series `order` times.',
+    [port('series', 'TimeSeriesSet', 'Input series')],
+    [port('series', 'TimeSeriesSet', 'Differenced series')],
+    [param('order', 'Integer', true, 1, 'Differencing order (>= 1)')],
+    crateLimits,
+    computeCancellation,
+  ),
+  curated(
+    'transform.rolling_mean',
+    'Transform',
+    'Trailing time-window rolling mean.',
+    [port('series', 'TimeSeriesSet', 'Input series')],
+    [port('series', 'TimeSeriesSet', 'Rolling mean')],
+    [
+      param('window_ms', 'Integer', true, undefined, 'Trailing window width in milliseconds'),
+      param('min_periods', 'Integer', false, 1, 'Minimum observations per window'),
+    ],
+    crateLimits,
+    computeCancellation,
+  ),
+  curated(
+    'transform.sort',
+    'Transform',
+    'Stable sort of a series by timestamp.',
+    [port('series', 'TimeSeriesSet', 'Input series')],
+    [port('series', 'TimeSeriesSet', 'Sorted series')],
+    [
+      param('direction', 'Enum(ascending|descending)', false, 'ascending', 'Sort direction'),
+    ],
+    unbounded,
+    computeCancellation,
+  ),
+  curated(
+    'model.ar',
+    'Model',
+    'Fit an autoregressive model.',
+    [port('series', 'TimeSeriesSet', 'Training series')],
+    [port('model', 'JSON', 'Fitted model descriptor')],
+    [param('order', 'Integer', true, undefined, 'AR order (>= 1)')],
+    crateLimits,
+    computeCancellation,
+  ),
+  curated(
+    'forecast.ar',
+    'Forecast',
+    'Forecast with an AR model, returning the forecast and its metrics.',
+    [
+      port('series', 'TimeSeriesSet', 'History to condition on'),
+      port('model', 'JSON', 'Fitted model; refit when absent', true),
+    ],
+    [
+      port('forecast', 'Forecast', 'Point forecasts and intervals'),
+      port('metrics', 'Metrics', 'Training/backtest metrics'),
+    ],
+    [param('horizon', 'Integer', true, undefined, 'Forecast horizon in observations (>= 1)')],
+    crateLimits,
+    computeCancellation,
+  ),
+  curated(
+    'evaluate.mae',
+    'Evaluation',
+    'Mean absolute error of a forecast.',
+    [port('forecast', 'Forecast', 'Forecast to score')],
+    [port('metrics', 'Metrics', 'MAE and related metrics')],
+    [],
+    unbounded,
+    computeCancellation,
+  ),
+  curated(
+    'metrics.summary',
+    'Evaluation',
+    'Render a metrics record as a JSON summary.',
+    [port('metrics', 'Metrics', 'Metrics to summarise')],
+    [port('summary', 'JSON', 'JSON summary')],
+    [],
+    unbounded,
+    computeCancellation,
+  ),
+  curated(
+    'convert.dataset_to_table',
+    'Transform',
+    'Explicitly widen a dataset to a table (no implicit coercion at ports).',
+    [port('dataset', 'Dataset', 'Input dataset')],
+    [port('table', 'Table', 'Wide table')],
+    [],
+    unbounded,
+    computeCancellation,
+  ),
+  curated(
+    'convert.timeseries_to_table',
+    'Transform',
+    'Explicitly widen a time series to a table.',
+    [port('series', 'TimeSeriesSet', 'Input series')],
+    [port('table', 'Table', 'Two-column table')],
+    [],
+    unbounded,
+    computeCancellation,
+  ),
+  curated(
+    'convert.table_to_json',
+    'Transform',
+    'Explicitly encode a table as JSON.',
+    [port('table', 'Table', 'Input table')],
+    [port('json', 'JSON', 'JSON rows')],
+    [],
+    unbounded,
+    computeCancellation,
+  ),
+  curated(
+    'output.table',
+    'Output',
+    'Terminal output: a table.',
+    [port('table', 'Table', 'Table to display')],
+    [],
+    [],
+    unbounded,
+    noCancellation('terminal sinks do not compute'),
+  ),
+  curated(
+    'output.dataset',
+    'Output',
+    'Terminal output: a dataset.',
+    [port('dataset', 'Dataset', 'Dataset to display')],
+    [],
+    [],
+    unbounded,
+    noCancellation('terminal sinks do not compute'),
+  ),
+  curated(
+    'output.download',
+    'Output',
+    'Terminal output: a JSON document offered for download.',
+    [port('json', 'JSON', 'Document to download')],
+    [],
+    [param('filename', 'String', true, undefined, 'Suggested download filename')],
+    unbounded,
+    noCancellation('terminal sinks do not compute'),
+  ),
+  curated(
+    'meta.constant',
+    'Meta',
+    'Emit a constant JSON value.',
+    [],
+    [port('value', 'JSON', 'The constant')],
+    [param('value', 'JSON', true, undefined, 'Any finite JSON value')],
+    unbounded,
+    noCancellation('constant emission does not compute'),
+  ),
+  curated(
+    'meta.series_key',
+    'Meta',
+    'Build a canonical composite series key from label pairs.',
+    [],
+    [port('key', 'String', 'Canonical key text')],
+    [param('labels', 'JSON', true, undefined, 'Object of label -> value strings')],
+    unbounded,
+    noCancellation('key formatting is linear and bounded'),
+  ),
+]);
+
+function failManifest(name, message) {
+  return new WorkflowError(ERROR_CODES.INVALID_NODE_MANIFEST, `node manifest ${name}: ${message}`, { name });
+}
+
+function failCustom(name, message) {
+  return new WorkflowError(ERROR_CODES.CUSTOM_NODE_INVALID, `custom node ${name}: ${message}`, { name });
+}
+
+function validateParamValue(manifestName, spec, value) {
+  const fail = (message) =>
+    new WorkflowError(ERROR_CODES.INVALID_PARAM, `${manifestName}.${spec.name}: ${message}`, {
+      param: spec.name,
+    });
+  switch (spec.type) {
+    case 'Number':
+      if (typeof value !== 'number' || !Number.isFinite(value)) throw fail('expected a finite number');
+      return;
+    case 'Integer':
+      if (!Number.isInteger(value)) throw fail('expected an integer');
+      return;
+    case 'String':
+      if (typeof value !== 'string') throw fail('expected a string');
+      return;
+    case 'Boolean':
+      if (typeof value !== 'boolean') throw fail('expected a boolean');
+      return;
+    case 'JSON':
+      return;
+    default: {
+      const match = /^Enum\((.*)\)$/.exec(spec.type);
+      if (!match) throw fail(`unknown parameter type ${spec.type}`);
+      const options = match[1].split('|');
+      if (!options.includes(value)) throw fail(`expected one of ${options.join(', ')}`);
+    }
+  }
+}
+
+/** Validate a manifest structurally. */
+export function validateManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object') throw failManifest(String(manifest), 'expected an object');
+  const name = String(manifest.name ?? '');
+  const reason = validateId(name);
+  if (reason) throw failManifest(name, reason);
+  if (!Number.isInteger(manifest.version ?? 1) || (manifest.version ?? 1) < 1) {
+    throw failManifest(name, 'version must be a positive integer');
+  }
+  if (!NODE_CATEGORIES.includes(manifest.category)) {
+    throw failManifest(name, `unknown category ${manifest.category}`);
+  }
+  if (typeof manifest.description !== 'string' || manifest.description.trim() === '') {
+    throw failManifest(name, 'description must not be empty');
+  }
+  if (typeof manifest.docs_link !== 'string' || manifest.docs_link.trim() === '') {
+    throw failManifest(name, 'docs_link must not be empty');
+  }
+  for (const [direction, ports] of [
+    ['input', manifest.inputs ?? []],
+    ['output', manifest.outputs ?? []],
+  ]) {
+    if (!Array.isArray(ports)) throw failManifest(name, `${direction}s must be an array`);
+    const seen = new Set();
+    for (const item of ports) {
+      const portReason = validatePortName(item?.name);
+      if (portReason) throw failManifest(name, `${direction} port ${item?.name}: ${portReason}`);
+      if (!isPortType(item.type)) throw failManifest(name, `${direction} port ${item.name}: unknown type ${item.type}`);
+      if (seen.has(item.name)) throw failManifest(name, `duplicate ${direction} port ${item.name}`);
+      seen.add(item.name);
+    }
+  }
+  const params = manifest.params ?? [];
+  if (!Array.isArray(params)) throw failManifest(name, 'params must be an array');
+  const paramNames = new Set();
+  for (const item of params) {
+    if (typeof item?.name !== 'string' || item.name === '') throw failManifest(name, 'parameter names must not be empty');
+    if (paramNames.has(item.name)) throw failManifest(name, `duplicate parameter ${item.name}`);
+    paramNames.add(item.name);
+    if (item.default !== undefined && item.default !== null) {
+      validateParamValue(name, item, item.default);
+    }
+  }
+  return manifest;
+}
+
+/** Merge defaults with provided parameters, validating each value. */
+export function effectiveParams(manifest, provided = {}, nodeId = '?') {
+  const effective = {};
+  for (const spec of manifest.params ?? []) {
+    if (spec.default !== undefined) effective[spec.name] = canonicalClone(spec.default);
+  }
+  for (const [name, value] of Object.entries(provided)) {
+    const spec = (manifest.params ?? []).find((item) => item.name === name);
+    if (!spec) {
+      throw new WorkflowError(ERROR_CODES.UNKNOWN_PARAM, `node ${nodeId} has no parameter ${name}`, {
+        nodeId,
+        param: name,
+      });
+    }
+    validateParamValue(manifest.name, spec, value);
+    effective[name] = value;
+  }
+  for (const spec of manifest.params ?? []) {
+    if (spec.required && !(spec.name in effective)) {
+      throw new WorkflowError(ERROR_CODES.MISSING_PARAM, `node ${nodeId} is missing required parameter ${spec.name}`, {
+        nodeId,
+        param: spec.name,
+      });
+    }
+  }
+  return effective;
+}
+
+const manifests = new Map(); // name -> Map(version -> manifest)
+const executors = new Map(); // `${name}@${version}` -> executor
+
+for (const manifest of BUILTIN_MANIFESTS) {
+  const version = manifest.version ?? 1;
+  if (!manifests.has(manifest.name)) manifests.set(manifest.name, new Map());
+  manifests.get(manifest.name).set(version, manifest);
+}
+
+/**
+ * Register a node type and its executor.
+ *
+ * The manifest is validated first; an invalid manifest or a non-function
+ * executor throws CUSTOM_NODE_INVALID. Re-registering the same
+ * name+version replaces the custom entry (useful for tests), while a
+ * built-in name+version is immutable.
+ */
+export function registerNode(manifest, executor) {
+  if (typeof executor !== 'function') {
+    throw failCustom(manifest?.name ?? '?', 'executor must be a function');
+  }
+  try {
+    validateManifest(manifest);
+  } catch (error) {
+    throw new WorkflowError(ERROR_CODES.CUSTOM_NODE_INVALID, error.message, {
+      name: manifest?.name,
+      cause: error.code,
+    });
+  }
+  const version = manifest.version ?? 1;
+  const existing = manifests.get(manifest.name)?.get(version);
+  if (existing && existing.source?.kind === 'Curated') {
+    throw failCustom(manifest.name, `built-in node ${manifest.name}@${version} cannot be replaced`);
+  }
+  const stored = canonicalClone({ ...manifest, version, source: { kind: 'Custom' } });
+  if (!manifests.has(manifest.name)) manifests.set(manifest.name, new Map());
+  manifests.get(manifest.name).set(version, stored);
+  executors.set(`${manifest.name}@${version}`, executor);
+  return stored;
+}
+
+/** Register an executor for an already-declared node (internal use). */
+export function registerExecutor(name, version, executor) {
+  executors.set(`${name}@${version}`, executor);
+}
+
+/** Look up an executor. */
+export function getExecutor(name, version) {
+  return executors.get(`${name}@${version}`);
+}
+
+/** Whether a node type is implemented in the shared core. */
+export function isBuiltinNode(name, version = 1) {
+  const manifest = getNodeManifest(name, version);
+  return manifest !== undefined && manifest.source?.kind === 'Curated' && executors.has(`${name}@${version}`);
+}
+
+/** All manifests, name-sorted, optionally filtered. */
+export function listNodes(filter = {}) {
+  const result = [];
+  for (const versions of manifests.values()) {
+    for (const manifest of versions.values()) result.push(manifest);
+  }
+  const category = filter.category?.toLowerCase();
+  const search = filter.search?.toLowerCase();
+  return result
+    .filter((manifest) => (category ? manifest.category.toLowerCase() === category : true))
+    .filter((manifest) =>
+      search
+        ? `${manifest.name} ${manifest.description} ${manifest.category}`.toLowerCase().includes(search)
+        : true,
+    )
+    .sort((left, right) =>
+      left.name === right.name ? left.version - right.version : left.name < right.name ? -1 : 1,
+    );
+}
+
+/** One manifest by name; the highest version when `version` is omitted. */
+export function getNodeManifest(id, version) {
+  const versions = manifests.get(id);
+  if (!versions) return undefined;
+  if (version !== undefined) return versions.get(version);
+  const highest = Math.max(...versions.keys());
+  return versions.get(highest);
+}
+
+/** The registry facade (a manifest collection today). */
+export function getRegistry() {
+  return {
+    list: listNodes,
+    get: getNodeManifest,
+    manifests,
+  };
+}

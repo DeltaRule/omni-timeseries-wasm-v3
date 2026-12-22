@@ -1,0 +1,187 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, readdirSync, appendFileSync } from 'node:fs';
+import path from 'node:path';
+import {
+  tempDir,
+  writeFile,
+  spawnCli,
+  multiSeriesWorkflow,
+  MULTI_SERIES_CSV,
+} from './helpers.js';
+import { main } from '../src/cli.js';
+
+function memoryIo(signal) {
+  const io = {
+    stdoutText: '',
+    stderrText: '',
+    signal,
+    stdout: { write: (chunk) => { io.stdoutText += chunk; } },
+    stderr: { write: (chunk) => { io.stderrText += chunk; } },
+  };
+  return io;
+}
+
+async function waitUntil(predicate, timeoutMs = 8000) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('timed out waiting for condition');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+function jsonLines(text) {
+  return text
+    .split('\n')
+    .filter((line) => line.trim().startsWith('{'))
+    .map((line) => JSON.parse(line));
+}
+
+function setup() {
+  const dir = tempDir();
+  const workflow = writeFile(path.join(dir, 'workflow.json'), JSON.stringify(multiSeriesWorkflow()));
+  const input = writeFile(path.join(dir, 'data.csv'), MULTI_SERIES_CSV);
+  return { dir, workflow, input };
+}
+
+test('run writes the documented output layout and JSON log lines', async () => {
+  const { dir, workflow, input } = setup();
+  const out = path.join(dir, 'out');
+  const result = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${input}`,
+    '--out',
+    out,
+    '--json',
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+  const logs = jsonLines(result.stdout);
+  assert.ok(logs.some((entry) => entry.event === 'node_start' && entry.nodeType === 'input.timeseries'));
+  assert.ok(logs.some((entry) => entry.event === 'run_complete' && entry.status === 'ok'));
+  for (const port of ['n1/series.csv', 'n5/table.csv', 'n6/table.csv', 'n7/summary.json']) {
+    assert.ok(existsSync(path.join(out, port)), `${port} was not written`);
+  }
+});
+
+test('--port selects one port and --format all writes every format', async () => {
+  const { dir, workflow, input } = setup();
+  const out = path.join(dir, 'selected');
+  const result = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${input}`,
+    '--out',
+    out,
+    '--port',
+    'n6:table',
+    '--format',
+    'all',
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(readdirSync(out).sort(), ['table.csv', 'table.json', 'table.tsv']);
+  assert.match(readFileSync(path.join(out, 'table.tsv'), 'utf8'), /\t/);
+});
+
+test('--input name=- reads the dataset from stdin', async () => {
+  const { dir, workflow } = setup();
+  const out = path.join(dir, 'stdin-out');
+  const result = await spawnCli(
+    ['run', '--workflow', workflow, '--input', 'raw0=-', '--out', out, '--port', 'n5:table', '--json'],
+    { stdin: MULTI_SERIES_CSV },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(existsSync(path.join(out, 'table.csv')));
+});
+
+test('validate reports schema errors with exit code 1', async () => {
+  const dir = tempDir();
+  const good = writeFile(path.join(dir, 'good.json'), JSON.stringify(multiSeriesWorkflow()));
+  const ok = await spawnCli(['validate', '--workflow', good, '--json']);
+  assert.equal(ok.status, 0);
+  assert.deepEqual(JSON.parse(ok.stdout), { valid: true, errors: [] });
+
+  const broken = multiSeriesWorkflow();
+  broken.nodes[0].kind = 'does.not.exist';
+  const bad = writeFile(path.join(dir, 'bad.json'), JSON.stringify(broken));
+  const failed = await spawnCli(['validate', '--workflow', bad, '--json']);
+  assert.equal(failed.status, 1);
+  const report = JSON.parse(failed.stdout);
+  assert.equal(report.valid, false);
+  assert.equal(report.errors[0].code, 'UNKNOWN_NODE_TYPE');
+});
+
+test('nodes list supports --category, --search and --json', async () => {
+  const all = await spawnCli(['nodes', 'list', '--json']);
+  assert.equal(all.status, 0);
+  assert.equal(JSON.parse(all.stdout).length, 18);
+  const filtered = await spawnCli(['nodes', 'list', '--category', 'Transform', '--search', 'rolling', '--json']);
+  assert.deepEqual(
+    JSON.parse(filtered.stdout).map((item) => item.name),
+    ['transform.rolling_mean'],
+  );
+  const human = await spawnCli(['nodes', 'list', '--search', 'autoregressive']);
+  assert.equal(human.status, 0);
+  assert.match(human.stdout, /model\.ar/);
+});
+
+test('exit codes: usage 1, missing input 3, missing input file 3', async () => {
+  const usage = await spawnCli(['run', '--nope', 'x']);
+  assert.equal(usage.status, 1);
+  assert.match(usage.stderr, /CLI_USAGE_ERROR/);
+
+  const { workflow } = setup();
+  const missing = await spawnCli(['run', '--workflow', workflow, '--json']);
+  assert.equal(missing.status, 3);
+  const lines = jsonLines(missing.stdout);
+  assert.equal(lines.at(-1).code, 'INPUT_NOT_FOUND');
+
+  const missingFile = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    'raw0=/definitely/not/here.csv',
+    '--json',
+  ]);
+  assert.equal(missingFile.status, 3);
+});
+
+test('a runtime node failure exits 2', async () => {
+  const dir = tempDir();
+  const workflow = writeFile(
+    path.join(dir, 'workflow.json'),
+    JSON.stringify({
+      ...multiSeriesWorkflow(),
+      nodes: [{ id: 'n0', kind: 'transform.difference', params: { order: 1 }, position: null }],
+      edges: [],
+      outputs: [],
+    }),
+  );
+  const result = await spawnCli(['run', '--workflow', workflow, '--json']);
+  assert.equal(result.status, 2);
+  const logs = jsonLines(result.stdout);
+  assert.ok(logs.some((entry) => entry.code === 'NODE_EXECUTION_FAILED'));
+});
+
+test('watch reruns after a debounced workflow change', { timeout: 15000 }, async () => {
+  const { dir, workflow, input } = setup();
+  const out = path.join(dir, 'watch-out');
+  const controller = new AbortController();
+  const io = memoryIo(controller.signal);
+  const runComplete = () => (io.stdoutText.match(/"event":"run_complete"/g) ?? []).length;
+  const pending = main(
+    ['watch', '--workflow', workflow, '--input', `raw0=${input}`, '--out', out, '--debounce', '50', '--json'],
+    io,
+  );
+  await waitUntil(() => runComplete() >= 1);
+  appendFileSync(workflow, '\n');
+  await waitUntil(() => runComplete() >= 2);
+  controller.abort();
+  assert.equal(await pending, 0);
+  assert.ok(existsSync(path.join(out, 'n1', 'series.csv')));
+});

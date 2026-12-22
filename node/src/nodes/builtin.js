@@ -1,0 +1,424 @@
+// Executors for the curated semantic nodes. Every executor is a pure
+// function of its context: no wall clock, no ambient entropy and no
+// platform API, so the same code runs in a browser worker and in a Node
+// worker_thread.
+
+import { canonicalSeriesKey, datasetToTable, normalizeDatasetPayload, tableToJsonRows } from '../dataset.js';
+import { ERROR_CODES, WorkflowError } from '../errors.js';
+import { registerExecutor } from '../registry.js';
+
+function nodeFailed(context, message, details = {}) {
+  return new WorkflowError(ERROR_CODES.NODE_FAILED, `${context.node.kind}: ${message}`, {
+    nodeId: context.node.id,
+    nodeType: context.node.kind,
+    ...details,
+  });
+}
+
+function seriesOf(value) {
+  if (!value || !Array.isArray(value.series)) throw new Error('expected a series or dataset payload');
+  return value.series;
+}
+
+function withSeries(value, series) {
+  if (value?.kind === 'Dataset') return { ...value, series };
+  return { kind: 'TimeSeriesSet', series };
+}
+
+function numberParam(params, name, fallback) {
+  const value = params[name] ?? fallback;
+  if (!Number.isInteger(value)) throw new Error(`parameter ${name} must be an integer`);
+  return value;
+}
+
+function checkSeries(series, context) {
+  for (const item of series) {
+    if (!Array.isArray(item.timestamps_ms) || !Array.isArray(item.values)) {
+      throw nodeFailed(context, 'series payload needs timestamps_ms and values arrays');
+    }
+    if (item.timestamps_ms.length !== item.values.length) {
+      throw nodeFailed(context, 'timestamps and values must have equal length');
+    }
+    for (let index = 1; index < item.timestamps_ms.length; index += 1) {
+      if (item.timestamps_ms[index] <= item.timestamps_ms[index - 1]) {
+        throw nodeFailed(context, `series ${item.key} is not strictly increasing in time`);
+      }
+    }
+  }
+}
+
+function resolveInput(context, reference) {
+  const inputs = context.inputValues ?? {};
+  const raw = context.workflow.raw_input;
+  const candidates = [];
+  if (reference !== undefined) candidates.push(String(reference));
+  if (raw) {
+    candidates.push(raw.id, raw.name);
+    if (raw.path) candidates.push(raw.path);
+  }
+  candidates.push(context.node.id);
+  for (const candidate of candidates) {
+    if (candidate !== undefined && Object.prototype.hasOwnProperty.call(inputs, candidate)) {
+      return inputs[candidate];
+    }
+  }
+  const keys = Object.keys(inputs);
+  if (keys.length === 1) return inputs[keys[0]];
+  throw new WorkflowError(
+    ERROR_CODES.INPUT_NOT_FOUND,
+    `no input value for node ${context.node.id} (looked for ${candidates.join(', ') || 'any input'})`,
+    { nodeId: context.node.id },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Inputs
+// ---------------------------------------------------------------------------
+
+function inputTimeseries(context) {
+  const source = resolveInput(context);
+  const dataset = normalizeDatasetPayload(source, `inputs.${context.node.id}`);
+  if (dataset.series.length === 0) throw nodeFailed(context, 'input contains no series');
+  return { series: { kind: 'TimeSeriesSet', series: dataset.series } };
+}
+
+function inputDataset(context) {
+  const source = resolveInput(context);
+  const dataset = normalizeDatasetPayload(source, `inputs.${context.node.id}`);
+  return { dataset: { kind: 'Dataset', ...dataset } };
+}
+
+function inputRaw(context) {
+  const source = resolveInput(context, context.params.reference);
+  if (typeof source === 'string' || source instanceof Uint8Array) {
+    const text = typeof source === 'string' ? source : new TextDecoder().decode(source);
+    try {
+      return { raw: JSON.parse(text) };
+    } catch (error) {
+      throw nodeFailed(context, `raw input is not JSON: ${error.message}`);
+    }
+  }
+  return { raw: source };
+}
+
+// ---------------------------------------------------------------------------
+// Transforms
+// ---------------------------------------------------------------------------
+
+function difference(context) {
+  const order = numberParam(context.params, 'order', 1);
+  if (order < 1) throw nodeFailed(context, 'order must be >= 1');
+  const input = context.inputs.series;
+  const series = seriesOf(input);
+  checkSeries(series, context);
+  const output = series.map((item) => {
+    let timestamps = item.timestamps_ms.slice();
+    let values = item.values.slice();
+    for (let step = 0; step < order; step += 1) {
+      timestamps = timestamps.slice(1);
+      values = values.slice(1).map((value, index) => value - values[index]);
+    }
+    return { key: item.key, timestamps_ms: timestamps, values };
+  });
+  return { series: withSeries(input, output) };
+}
+
+function rollingMean(context) {
+  const windowMs = numberParam(context.params, 'window_ms', undefined);
+  const minPeriods = numberParam(context.params, 'min_periods', 1);
+  if (!Number.isInteger(windowMs) || windowMs <= 0) throw nodeFailed(context, 'window_ms must be > 0');
+  if (minPeriods < 1) throw nodeFailed(context, 'min_periods must be >= 1');
+  const input = context.inputs.series;
+  const series = seriesOf(input);
+  checkSeries(series, context);
+  const output = series.map((item) => {
+    const timestamps = [];
+    const values = [];
+    let start = 0;
+    let sum = 0;
+    for (let end = 0; end < item.timestamps_ms.length; end += 1) {
+      const time = item.timestamps_ms[end];
+      sum += item.values[end];
+      while (item.timestamps_ms[start] <= time - windowMs) {
+        sum -= item.values[start];
+        start += 1;
+      }
+      const count = end - start + 1;
+      if (count >= minPeriods) {
+        timestamps.push(time);
+        values.push(sum / count);
+      }
+    }
+    return { key: item.key, timestamps_ms: timestamps, values };
+  });
+  return { series: withSeries(input, output) };
+}
+
+function sortSeries(context) {
+  const direction = context.params.direction ?? 'ascending';
+  if (direction !== 'ascending' && direction !== 'descending') {
+    throw nodeFailed(context, `unknown sort direction ${direction}`);
+  }
+  const input = context.inputs.series;
+  const series = seriesOf(input);
+  const output = series.map((item) => {
+    const pairs = item.timestamps_ms.map((time, index) => [time, item.values[index]]);
+    pairs.sort((left, right) => left[0] - right[0]);
+    if (direction === 'descending') pairs.reverse();
+    return {
+      key: item.key,
+      timestamps_ms: pairs.map((pair) => pair[0]),
+      values: pairs.map((pair) => pair[1]),
+    };
+  });
+  return { series: withSeries(input, output) };
+}
+
+// ---------------------------------------------------------------------------
+// Models and forecasts
+// ---------------------------------------------------------------------------
+
+function solveLinearSystem(matrix, vector) {
+  const size = vector.length;
+  const a = matrix.map((row) => row.slice());
+  const b = vector.slice();
+  for (let column = 0; column < size; column += 1) {
+    let pivot = column;
+    for (let row = column + 1; row < size; row += 1) {
+      if (Math.abs(a[row][column]) > Math.abs(a[pivot][column])) pivot = row;
+    }
+    if (Math.abs(a[pivot][column]) < 1e-12) throw new Error('singular design matrix');
+    [a[column], a[pivot]] = [a[pivot], a[column]];
+    [b[column], b[pivot]] = [b[pivot], b[column]];
+    for (let row = column + 1; row < size; row += 1) {
+      const factor = a[row][column] / a[column][column];
+      for (let k = column; k < size; k += 1) a[row][k] -= factor * a[column][k];
+      b[row] -= factor * b[column];
+    }
+  }
+  const solution = new Array(size).fill(0);
+  for (let row = size - 1; row >= 0; row -= 1) {
+    let sum = b[row];
+    for (let column = row + 1; column < size; column += 1) sum -= a[row][column] * solution[column];
+    solution[row] = sum / a[row][row];
+  }
+  return solution;
+}
+
+function fitAr(values, order) {
+  if (values.length <= order) throw new Error(`need more than ${order} observations to fit AR(${order})`);
+  const rows = [];
+  const targets = [];
+  for (let index = order; index < values.length; index += 1) {
+    const row = [1];
+    for (let lag = 1; lag <= order; lag += 1) row.push(values[index - lag]);
+    rows.push(row);
+    targets.push(values[index]);
+  }
+  const width = order + 1;
+  const xtx = Array.from({ length: width }, () => new Array(width).fill(0));
+  const xty = new Array(width).fill(0);
+  for (let row = 0; row < rows.length; row += 1) {
+    for (let left = 0; left < width; left += 1) {
+      xty[left] += rows[row][left] * targets[row];
+      for (let right = 0; right < width; right += 1) {
+        xtx[left][right] += rows[row][left] * rows[row][right];
+      }
+    }
+  }
+  const solution = solveLinearSystem(xtx, xty);
+  const intercept = solution[0];
+  const coefficients = solution.slice(1);
+  const fitted = [];
+  const residuals = [];
+  for (let row = 0; row < rows.length; row += 1) {
+    const prediction = rows[row].reduce((sum, value, index) => sum + value * solution[index], 0);
+    fitted.push(prediction);
+    residuals.push(targets[row] - prediction);
+  }
+  return { order, intercept, coefficients, fitted, residuals, targets };
+}
+
+function metricsOf(actual, predicted) {
+  let absolute = 0;
+  let squared = 0;
+  let percentage = 0;
+  let percentageCount = 0;
+  for (let index = 0; index < actual.length; index += 1) {
+    const error = actual[index] - predicted[index];
+    absolute += Math.abs(error);
+    squared += error * error;
+    if (actual[index] !== 0) {
+      percentage += Math.abs(error / actual[index]);
+      percentageCount += 1;
+    }
+  }
+  const count = actual.length;
+  return {
+    kind: 'Metrics',
+    count,
+    mae: count === 0 ? 0 : absolute / count,
+    rmse: count === 0 ? 0 : Math.sqrt(squared / count),
+    mape: percentageCount === 0 ? 0 : (percentage / percentageCount) * 100,
+  };
+}
+
+function modelAr(context) {
+  const order = numberParam(context.params, 'order', undefined);
+  if (order < 1) throw nodeFailed(context, 'order must be >= 1');
+  const series = seriesOf(context.inputs.series);
+  if (series.length === 0) throw nodeFailed(context, 'no series');
+  const fitted = [];
+  for (const item of series) {
+    try {
+      const model = fitAr(item.values, order);
+      fitted.push({
+        key: item.key,
+        order,
+        intercept: model.intercept,
+        coefficients: model.coefficients,
+        residual_variance:
+          model.residuals.length === 0
+            ? 0
+            : model.residuals.reduce((sum, value) => sum + value * value, 0) / model.residuals.length,
+        metrics: metricsOf(model.targets, model.fitted),
+      });
+    } catch (error) {
+      throw nodeFailed(context, `series ${item.key}: ${error.message}`);
+    }
+  }
+  return { model: { kind: 'Model', model: 'ar', series: fitted } };
+}
+
+function forecastAr(context) {
+  const horizon = numberParam(context.params, 'horizon', undefined);
+  if (horizon < 1) throw nodeFailed(context, 'horizon must be >= 1');
+  const series = seriesOf(context.inputs.series);
+  const provided = context.inputs.model;
+  const models = new Map((provided?.series ?? []).map((item) => [item.key, item]));
+  const forecasts = [];
+  const metrics = [];
+  for (const item of series) {
+    let model = models.get(item.key);
+    if (!model) {
+      try {
+        const fit = fitAr(item.values, 1);
+        model = {
+          key: item.key,
+          order: fit.order,
+          intercept: fit.intercept,
+          coefficients: fit.coefficients,
+          metrics: metricsOf(fit.targets, fit.fitted),
+        };
+      } catch (error) {
+        throw nodeFailed(context, `series ${item.key}: ${error.message}`);
+      }
+    }
+    const history = item.values.slice();
+    const values = [];
+    const lastTime = item.timestamps_ms[item.timestamps_ms.length - 1];
+    const step =
+      item.timestamps_ms.length > 1 ? item.timestamps_ms[1] - item.timestamps_ms[0] : 1;
+    for (let index = 0; index < horizon; index += 1) {
+      let prediction = model.intercept;
+      for (let lag = 0; lag < model.coefficients.length; lag += 1) {
+        prediction += model.coefficients[lag] * history[history.length - 1 - lag];
+      }
+      history.push(prediction);
+      values.push(prediction);
+    }
+    const residualVariance = model.residual_variance ?? 0;
+    const width = 1.96 * Math.sqrt(residualVariance * (1 + 1 / Math.max(1, item.values.length)));
+    forecasts.push({
+      key: item.key,
+      timestamps_ms: values.map((_, index) => lastTime + step * (index + 1)),
+      values,
+      lower: values.map((value) => value - width),
+      upper: values.map((value) => value + width),
+    });
+    metrics.push(model.metrics ?? { kind: 'Metrics', mae: 0, rmse: 0, mape: 0, count: 0 });
+  }
+  return {
+    forecast: {
+      kind: 'Forecast',
+      horizon,
+      series: forecasts,
+      metrics: { kind: 'Metrics', series: metrics },
+    },
+    metrics: { kind: 'Metrics', series: metrics },
+  };
+}
+
+function evaluateMae(context) {
+  const forecast = context.inputs.forecast;
+  const metrics = forecast?.metrics?.series ?? [];
+  if (metrics.length === 0) throw nodeFailed(context, 'forecast has no metrics');
+  const mae = metrics.reduce((sum, item) => sum + item.mae, 0) / metrics.length;
+  return { metrics: { kind: 'Metrics', mae, series: metrics } };
+}
+
+function metricsSummary(context) {
+  return { summary: structuredClone(context.inputs.metrics) };
+}
+
+// ---------------------------------------------------------------------------
+// Conversions and outputs
+// ---------------------------------------------------------------------------
+
+function datasetToTableNode(context) {
+  return { table: { kind: 'Table', ...datasetToTable(context.inputs.dataset) } };
+}
+
+function timeseriesToTable(context) {
+  const series = seriesOf(context.inputs.series);
+  return { table: { kind: 'Table', ...datasetToTable({ metadata: {}, series }) } };
+}
+
+function tableToJson(context) {
+  return { json: tableToJsonRows(context.inputs.table) };
+}
+
+function sink(context, port) {
+  context.sink?.(context.inputs[port]);
+  return {};
+}
+
+function constant(context) {
+  return { value: structuredClone(context.params.value) };
+}
+
+function seriesKey(context) {
+  const labels = context.params.labels;
+  if (labels === null || typeof labels !== 'object' || Array.isArray(labels)) {
+    throw nodeFailed(context, 'labels must be an object');
+  }
+  return { key: canonicalSeriesKey(labels) };
+}
+
+const EXECUTORS = {
+  'input.timeseries': inputTimeseries,
+  'input.dataset': inputDataset,
+  'input.raw': inputRaw,
+  'transform.difference': difference,
+  'transform.rolling_mean': rollingMean,
+  'transform.sort': sortSeries,
+  'model.ar': modelAr,
+  'forecast.ar': forecastAr,
+  'evaluate.mae': evaluateMae,
+  'metrics.summary': metricsSummary,
+  'convert.dataset_to_table': datasetToTableNode,
+  'convert.timeseries_to_table': timeseriesToTable,
+  'convert.table_to_json': tableToJson,
+  'output.table': (context) => sink(context, 'table'),
+  'output.dataset': (context) => sink(context, 'dataset'),
+  'output.download': (context) => sink(context, 'json'),
+  'meta.constant': constant,
+  'meta.series_key': seriesKey,
+};
+
+for (const [name, executor] of Object.entries(EXECUTORS)) {
+  registerExecutor(name, 1, executor);
+}
+
+/** The built-in executor map (used by the worker entry point). */
+export const BUILTIN_EXECUTORS = EXECUTORS;

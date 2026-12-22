@@ -1,0 +1,286 @@
+// Graph engine: deterministic topological scheduling over node executors
+// and a pluggable worker adapter. The shared core is platform-neutral;
+// worker_threads is only chosen in Node.
+//
+// Determinism rules:
+// * nodes run in deterministic topological order (document order on ties);
+// * ids, seeds, cache keys and output versions are pure functions of the
+//   workflow and its inputs;
+// * inputs are cached per session by the documented cache-key formula,
+//   never by wall-clock time.
+
+import '../nodes/builtin.js';
+import { canonicalClone } from '../json.js';
+import { loadWorkflow, topologicalOrder } from '../schema.js';
+import { effectiveParams, getExecutor, getNodeManifest } from '../registry.js';
+import { SessionCache, VersionStore, cacheKey, inputPortRef, OutputVersion } from './cache.js';
+import { normalizeSettings } from './settings.js';
+
+export const ENGINE_VERSION = '0.1.0';
+
+function nodeWorkerBackendAvailable() {
+  return typeof process !== 'undefined' && Boolean(process.versions?.node);
+}
+
+function chooseBackend(settings) {
+  if (settings.backend === 'inline') return 'inline';
+  if (settings.backend === 'worker_threads') {
+    if (!nodeWorkerBackendAvailable()) throw new Error('worker_threads backend is only available in Node.js');
+    return 'worker_threads';
+  }
+  return nodeWorkerBackendAvailable() ? 'worker_threads' : 'inline';
+}
+
+function publicSettings(settings) {
+  const { clock, signal, onLog, ...rest } = settings;
+  return rest;
+}
+
+function versionFromText(text) {
+  const match = /^v(\d+)$/.exec(String(text));
+  return new OutputVersion(match ? BigInt(match[1]) : 0n);
+}
+
+/** The engine instance returned by createEngine(). */
+export class Engine {
+  constructor(settings = {}) {
+    this.settings = normalizeSettings(settings);
+    this.clock = typeof settings.clock === 'function' ? settings.clock : () => Date.now();
+    this.signal = settings.signal;
+    this.cache = new SessionCache();
+    this.versions = new VersionStore();
+    this.logs = [];
+    this.onLog = typeof settings.onLog === 'function' ? settings.onLog : undefined;
+  }
+
+  log(level, event, fields = {}) {
+    const entry = {
+      timestamp: new Date(this.clock()).toISOString(),
+      level,
+      event,
+      ...fields,
+    };
+    this.logs.push(entry);
+    this.onLog?.(entry);
+    return entry;
+  }
+
+  /** Drop session cache, versions and logs (a reload). */
+  clearSession() {
+    this.cache = new SessionCache();
+    this.versions = new VersionStore();
+    this.logs = [];
+  }
+
+  async run(workflowInput, inputs = {}) {
+    const workflow = loadWorkflow(workflowInput);
+    const backend = chooseBackend(this.settings);
+    this.log('info', 'run_start', { workflowId: workflow.id, workflowName: workflow.name, backend });
+    let pool = null;
+    if (backend === 'worker_threads') {
+      // Dynamic import keeps node:worker_threads out of the browser
+      // bundle: the shared core itself has no Node dependency.
+      const { NodeWorkerPool } = await import('./worker-pool.js');
+      pool = new NodeWorkerPool({ size: this.settings.max_workers });
+    }
+    const incoming = new Map(workflow.nodes.map((node) => [node.id, []]));
+    for (const edge of workflow.edges) incoming.get(edge.to.node).push(edge);
+    const outputs = {};
+    const outputVersions = {};
+    const portTypes = {};
+    const errors = [];
+    const timings = [];
+    const sinks = [];
+    const order = topologicalOrder(workflow);
+    const workerSettings = {
+      timezone: this.settings.timezone,
+      seed: this.settings.seed,
+      max_workers: this.settings.max_workers,
+      debounce_ms: this.settings.debounce_ms,
+      preview_max_points: this.settings.preview_max_points,
+      work_budget: this.settings.work_budget,
+    };
+    let status = 'ok';
+    try {
+      for (const nodeId of order) {
+        if (this.signal?.aborted) {
+          const error = { code: 'WORKER_CANCELLED', nodeId, message: 'run cancelled' };
+          errors.push(error);
+          status = 'error';
+          this.log('warn', 'node_cancelled', { nodeId });
+          break;
+        }
+        const node = workflow.nodes.find((item) => item.id === nodeId);
+        const manifest = getNodeManifest(node.kind);
+        const params = effectiveParams(manifest, node.params, node.id);
+        const nodeInputs = {};
+        const refs = [];
+        for (const edge of incoming.get(nodeId)) {
+          const upstream = outputs[edge.from.node]?.[edge.from.port];
+          if (upstream === undefined) {
+            throw new Error(`upstream ${edge.from.node}:${edge.from.port} produced no value for ${nodeId}:${edge.to.port}`);
+          }
+          nodeInputs[edge.to.port] = upstream;
+          const version = this.versions.peek(edge.from.node, edge.from.port) ?? new OutputVersion(0n);
+          refs.push(inputPortRef(edge.from.node, edge.from.port, version.toString()));
+        }
+        for (const port of manifest.inputs) {
+          if (!port.optional && !(port.name in nodeInputs)) {
+            throw new Error(`node ${node.id} is missing required input ${port.name}`);
+          }
+        }
+        const typeVersion = manifest.version ?? 1;
+        const key = cacheKey(ENGINE_VERSION, node.kind, typeVersion, params, refs);
+        const cacheable = manifest.category !== 'Input';
+        const cached = cacheable ? this.cache.lookup(key) : undefined;
+        if (cached) {
+          outputs[node.id] = cached.outputs;
+          outputVersions[node.id] = {};
+          for (const [port, text] of Object.entries(cached.outputVersions)) {
+            const version = this.versions.observe(node.id, port, versionFromText(text));
+            outputVersions[node.id][port] = version.toString();
+            portTypes[`${node.id}:${port}`] = manifest.outputs.find((item) => item.name === port)?.type;
+          }
+          this.log('debug', 'cache_hit', { nodeId: node.id, nodeType: node.kind, cacheKey: key });
+          continue;
+        }
+        const executor = getExecutor(node.kind, typeVersion);
+        if (!executor) {
+          throw new Error(`no executor registered for ${node.kind}@${typeVersion}`);
+        }
+        const started = this.clock();
+        this.log('info', 'node_start', { nodeId: node.id, nodeType: node.kind });
+        const context = {
+          node,
+          params,
+          inputs: nodeInputs,
+          inputValues: inputs,
+          workflow,
+          settings: this.settings,
+          sink: (value) => sinks.push({ nodeId: node.id, nodeType: node.kind, value }),
+        };
+        let result;
+        try {
+          const useWorker = pool !== null && manifest.source?.kind === 'Curated' && !['Input', 'Output'].includes(manifest.category);
+          if (useWorker) {
+            this.log('debug', 'worker_dispatch', { nodeId: node.id, nodeType: node.kind });
+            result = await pool.run({
+              node: { id: node.id, kind: node.kind },
+              nodeType: node.kind,
+              version: typeVersion,
+              params,
+              inputs: nodeInputs,
+              rawInput: workflow.raw_input,
+              inputValues: {},
+              settings: workerSettings,
+            });
+          } else {
+            result = await executor(context);
+          }
+        } catch (error) {
+          const code = error?.code === 'WORKER_FAILED' ? 'WORKER_FAILED' : error?.code ?? 'NODE_FAILED';
+          const message = error?.message ?? String(error);
+          errors.push({ code, nodeId: node.id, nodeType: node.kind, message, details: error?.details });
+          this.log('error', 'node_error', { nodeId: node.id, nodeType: node.kind, code, message });
+          timings.push({
+            nodeId: node.id,
+            nodeType: node.kind,
+            startedAtMs: started,
+            finishedAtMs: this.clock(),
+            durationMs: Math.max(0, this.clock() - started),
+            status: 'error',
+          });
+          status = 'error';
+          break;
+        }
+        const finished = this.clock();
+        result = result ?? {};
+        for (const port of Object.keys(result)) {
+          if (!manifest.outputs.some((item) => item.name === port)) {
+            errors.push({ code: 'NODE_FAILED', nodeId: node.id, nodeType: node.kind, message: `executor produced unknown output port ${port}` });
+            status = 'error';
+            break;
+          }
+        }
+        if (status === 'error') break;
+        outputs[node.id] = result;
+        outputVersions[node.id] = {};
+        const cachedVersions = {};
+        for (const port of Object.keys(result)) {
+          const version = this.versions.next(node.id, port);
+          outputVersions[node.id][port] = version.toString();
+          cachedVersions[port] = version.toString();
+          portTypes[`${node.id}:${port}`] = manifest.outputs.find((item) => item.name === port)?.type;
+        }
+        if (cacheable) {
+          this.cache.store({
+            cacheKey: key,
+            nodeId: node.id,
+            nodeType: node.kind,
+            typeVersion,
+            outputs: canonicalClone(result),
+            outputVersions: cachedVersions,
+          });
+        }
+        timings.push({
+          nodeId: node.id,
+          nodeType: node.kind,
+          startedAtMs: started,
+          finishedAtMs: finished,
+          durationMs: Math.max(0, finished - started),
+          status: 'ok',
+        });
+        this.log('info', 'node_complete', { nodeId: node.id, nodeType: node.kind });
+      }
+    } catch (error) {
+      const code = error?.code ?? 'NODE_FAILED';
+      errors.push({ code, message: error?.message ?? String(error), details: error?.details });
+      this.log('error', 'run_error', { code, message: error?.message ?? String(error) });
+      status = 'error';
+    } finally {
+      if (pool) await pool.close();
+    }
+    const ports = [];
+    for (const [nodeId, nodeOutputs] of Object.entries(outputs)) {
+      for (const [port, value] of Object.entries(nodeOutputs)) {
+        ports.push({
+          nodeId,
+          port,
+          value,
+          version: outputVersions[nodeId]?.[port] ?? 'v1',
+          type: portTypes[`${nodeId}:${port}`],
+        });
+      }
+    }
+    const result = {
+      status,
+      workflow: { id: workflow.id, name: workflow.name, schema_version: workflow.schema_version },
+      outputs,
+      outputVersions,
+      ports,
+      sinks,
+      logs: this.logs.slice(),
+      timings,
+      errors,
+      cache: this.cache.stats(),
+      backend,
+      settings: publicSettings(this.settings),
+    };
+    this.log(status === 'ok' ? 'info' : 'error', 'run_complete', {
+      status,
+      outputs: ports.length,
+      errors: errors.length,
+    });
+    return result;
+  }
+}
+
+/** Create an engine with partial settings. */
+export function createEngine(settings = {}) {
+  return new Engine(settings);
+}
+
+/** Convenience: create an engine and run one workflow. */
+export async function runWorkflow(workflow, inputs = {}, settings = {}) {
+  return createEngine(settings).run(workflow, inputs);
+}

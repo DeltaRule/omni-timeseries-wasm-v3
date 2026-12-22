@@ -1,0 +1,391 @@
+// omni-timeseries-workflow CLI.
+//
+// Commands: run, watch, validate, nodes list.
+// Exit codes: 0 success, 1 validation/schema error, 2 runtime execution
+// error, 3 I/O or environment error.
+
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { createEngine } from './engine/engine.js';
+import { listNodes, NODE_CATEGORIES } from './registry.js';
+import { validateWorkflow } from './schema.js';
+import { isTabularPayload, serializePayload, formatExtension } from './adapters.js';
+import { isTabular } from './ports.js';
+import { canonicalJson } from './json.js';
+import { ERROR_CODES, WorkflowError, asWorkflowError } from './errors.js';
+import { watchWorkflow } from './watch.js';
+
+const RUN_FLAGS = ['workflow', 'input', 'out', 'port', 'format', 'settings', 'json', 'help'];
+const WATCH_FLAGS = ['workflow', 'input', 'out', 'debounce', 'port', 'format', 'settings', 'json', 'help'];
+const VALIDATE_FLAGS = ['workflow', 'json', 'help'];
+const NODES_FLAGS = ['category', 'search', 'json', 'help'];
+const BOOLEAN_FLAGS = new Set(['json', 'help']);
+
+function usage() {
+  return [
+    'omni-timeseries-workflow <command> [options]',
+    '',
+    'Commands:',
+    '  run      --workflow <file> [--input name=path ...] [--out <dir>] [--port <id>]',
+    '           [--format csv|tsv|json|all] [--settings <file>] [--json]',
+    '  watch    --workflow <file> [--input name=path ...] [--out <dir>] [--debounce <ms>]',
+    '  validate --workflow <file> [--json]',
+    '  nodes list [--category <name>] [--search <text>] [--json]',
+    '',
+    'Exit codes: 0 success, 1 validation/schema error, 2 runtime error, 3 I/O error.',
+  ].join('\n');
+}
+
+function usageError(message) {
+  return new WorkflowError(ERROR_CODES.CLI_USAGE_ERROR, message);
+}
+
+function parseArgv(argv) {
+  if (argv.length === 0) throw usageError('missing command');
+  let command = argv[0];
+  let rest = argv.slice(1);
+  if (command === 'nodes') {
+    if (rest[0] !== 'list') throw usageError('expected `nodes list`');
+    command = 'nodes list';
+    rest = rest.slice(1);
+  }
+  if (!['run', 'watch', 'validate', 'nodes list'].includes(command)) {
+    throw usageError(`unknown command ${command}`);
+  }
+  const allowed =
+    command === 'run'
+      ? RUN_FLAGS
+      : command === 'watch'
+        ? WATCH_FLAGS
+        : command === 'validate'
+          ? VALIDATE_FLAGS
+          : NODES_FLAGS;
+  const flags = { input: [] };
+  for (let index = 0; index < rest.length; index += 1) {
+    const arg = rest[index];
+    if (!arg.startsWith('--')) throw usageError(`unexpected argument ${arg}`);
+    const name = arg.slice(2);
+    if (!allowed.includes(name)) throw usageError(`unknown option --${name} for ${command}`);
+    if (BOOLEAN_FLAGS.has(name)) {
+      flags[name] = true;
+      continue;
+    }
+    const value = rest[index + 1];
+    if (value === undefined || value.startsWith('--')) throw usageError(`--${name} needs a value`);
+    index += 1;
+    if (name === 'input') flags.input.push(value);
+    else flags[name] = value;
+  }
+  return { command, flags };
+}
+
+function makeLogger(flags, io) {
+  const json = flags.json === true;
+  return {
+    json,
+    log(entry) {
+      if (json) io.stdout.write(`${JSON.stringify(entry)}\n`);
+      else {
+        const detail = entry.nodeId ? ` ${entry.nodeId} (${entry.nodeType ?? '?'})` : '';
+        io.stderr.write(`[${entry.level}] ${entry.event}${detail}${entry.message ? `: ${entry.message}` : ''}\n`);
+      }
+    },
+    result(value) {
+      if (json) io.stdout.write(`${JSON.stringify(value)}\n`);
+      else io.stdout.write(`${value.event ?? 'result'}\n`);
+    },
+    error(error) {
+      const entry = {
+        timestamp: new Date().toISOString(),
+        level: 'error',
+        event: 'error',
+        code: error.code ?? ERROR_CODES.NODE_EXECUTION_FAILED,
+        message: error.message ?? String(error),
+      };
+      if (json) io.stdout.write(`${JSON.stringify(entry)}\n`);
+      else io.stderr.write(`[error] ${entry.code}: ${entry.message}\n`);
+    },
+  };
+}
+
+function readFileOrThrow(file, what) {
+  try {
+    // `-` is the conventional stdin spelling for piped workflows,
+    // settings and --input values.
+    return file === '-' ? readFileSync(0) : readFileSync(file);
+  } catch (error) {
+    throw new WorkflowError(ERROR_CODES.INPUT_NOT_FOUND, `cannot read ${what} ${file}: ${error.message}`, {
+      path: file,
+    });
+  }
+}
+
+function parseInputs(specs) {
+  const inputs = {};
+  for (const spec of specs) {
+    const index = spec.indexOf('=');
+    if (index <= 0) throw usageError(`--input expects name=path, got ${spec}`);
+    const name = spec.slice(0, index);
+    const file = spec.slice(index + 1);
+    if (file === '') throw usageError(`--input ${name}= needs a path`);
+    inputs[name] = readFileOrThrow(file, 'input');
+  }
+  return inputs;
+}
+
+function readSettings(file) {
+  if (!file) return {};
+  const text = readFileOrThrow(file, 'settings').toString('utf8');
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    throw new WorkflowError(ERROR_CODES.CLI_USAGE_ERROR, `invalid settings JSON ${file}: ${error.message}`);
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new WorkflowError(ERROR_CODES.CLI_USAGE_ERROR, `settings ${file} must be a JSON object`);
+  }
+  return value;
+}
+
+function cliCodeFor(code) {
+  if (code === 'WORKER_FAILED' || code === 'WORKER_CRASHED' || code === 'WORKER_CANCELLED') return ERROR_CODES.WORKER_FAILED;
+  if (code === 'NODE_FAILED' || code === 'NODE_EXECUTION_FAILED') return ERROR_CODES.NODE_EXECUTION_FAILED;
+  if (code === 'INVALID_TABLE' || code === 'CSV_ERROR' || code === 'JSON_SYNTAX') return ERROR_CODES.INPUT_PARSE_ERROR;
+  if (code === 'INPUT_NOT_FOUND' || code === 'OUTPUT_WRITE_ERROR') return code;
+  return ERROR_CODES.WORKFLOW_INVALID;
+}
+
+function exitCodeForCliCode(code) {
+  if (code === 'INPUT_NOT_FOUND' || code === 'OUTPUT_WRITE_ERROR') return 3;
+  if (code === 'WORKFLOW_INVALID' || code === 'INPUT_PARSE_ERROR' || code === 'CLI_USAGE_ERROR' || code === 'CUSTOM_NODE_INVALID') return 1;
+  return 2;
+}
+
+function selectPorts(result, selector) {
+  if (!selector) return result.ports;
+  let selected;
+  if (selector.includes(':')) {
+    const [nodeId, port] = selector.split(':', 2);
+    selected = result.ports.filter((item) => item.nodeId === nodeId && item.port === port);
+  } else {
+    const byPort = result.ports.filter((item) => item.port === selector);
+    const byNode = result.ports.filter((item) => item.nodeId === selector);
+    selected = byPort.length > 0 ? byPort : byNode;
+  }
+  if (selected.length === 0) {
+    throw new WorkflowError(ERROR_CODES.CLI_USAGE_ERROR, `--port ${selector} matched no output port`);
+  }
+  if (selected.length > 1) {
+    throw new WorkflowError(
+      ERROR_CODES.CLI_USAGE_ERROR,
+      `--port ${selector} matched ${selected.length} ports; use --port <nodeId>:<portId>`,
+    );
+  }
+  return selected;
+}
+
+function writeOutputs(result, flags) {
+  const outDir = path.resolve(flags.out ?? 'omni-out');
+  const selector = flags.port;
+  const requested = flags.format ?? 'auto';
+  if (!['auto', 'csv', 'tsv', 'json', 'all'].includes(requested)) {
+    throw usageError(`--format must be csv, tsv, json or all (got ${requested})`);
+  }
+  const written = [];
+  for (const item of selectPorts(result, selector)) {
+    const formats =
+      requested === 'all'
+        ? ['csv', 'tsv', 'json']
+        : requested === 'auto'
+          ? (item.type ? isTabular(item.type) : isTabularPayload(item.value))
+            ? ['csv']
+            : ['json']
+          : [requested];
+    for (const format of formats) {
+      const extension = formatExtension(format);
+      const file = selector
+        ? path.join(outDir, `${item.port}.${extension}`)
+        : path.join(outDir, item.nodeId, `${item.port}.${extension}`);
+      try {
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(file, serializePayload(item.value, format), 'utf8');
+      } catch (error) {
+        throw new WorkflowError(ERROR_CODES.OUTPUT_WRITE_ERROR, `cannot write ${file}: ${error.message}`, {
+          path: file,
+        });
+      }
+      written.push({ nodeId: item.nodeId, port: item.port, format, file });
+    }
+  }
+  if (!selector) {
+    for (const sink of result.sinks) {
+      const file = path.join(outDir, sink.nodeId, 'value.json');
+      try {
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(file, `${canonicalJson(sink.value)}\n`, 'utf8');
+      } catch (error) {
+        throw new WorkflowError(ERROR_CODES.OUTPUT_WRITE_ERROR, `cannot write ${file}: ${error.message}`, {
+          path: file,
+        });
+      }
+      written.push({ nodeId: sink.nodeId, port: 'value', format: 'json', file });
+    }
+  }
+  return written;
+}
+
+async function executeRun(flags, logger, options = {}) {
+  const workflow = readFileOrThrow(flags.workflow, 'workflow');
+  const inputs = parseInputs(flags.input);
+  const settings = { ...readSettings(flags.settings), onLog: options.onLog };
+  if (options.backend) settings.backend = options.backend;
+  const engine = createEngine(settings);
+  const result = await engine.run(workflow, inputs);
+  if (result.status !== 'ok') {
+    let exitCode = 0;
+    for (const entry of result.errors) {
+      const code = cliCodeFor(entry.code);
+      // 3 (I/O) dominates 2 (runtime), which dominates 1 (validation).
+      exitCode = Math.max(exitCode, exitCodeForCliCode(code));
+      logger.error({ code, message: entry.message, nodeId: entry.nodeId });
+    }
+    return { result, written: [], exitCode: exitCode || 2 };
+  }
+  const written = writeOutputs(result, flags);
+  logger.result({
+    timestamp: new Date().toISOString(),
+    level: 'info',
+    event: 'run_result',
+    status: result.status,
+    outputs: written.map((item) => ({
+      nodeId: item.nodeId,
+      port: item.port,
+      format: item.format,
+      file: item.file,
+    })),
+    cache: result.cache,
+  });
+  return { result, written, exitCode: 0 };
+}
+
+async function commandRun(flags, io) {
+  const logger = makeLogger(flags, io);
+  try {
+    const { result, written, exitCode } = await executeRun(flags, logger, {
+      onLog: (entry) => logger.log(entry),
+    });
+    if (exitCode !== 0) return exitCode;
+    if (!logger.json) {
+      for (const file of written) io.stdout.write(`${file.file}\n`);
+    }
+    return result.status === 'ok' ? 0 : 2;
+  } catch (error) {
+    const wrapped = asWorkflowError(error, ERROR_CODES.WORKFLOW_INVALID);
+    logger.error({ code: cliCodeFor(wrapped.code), message: wrapped.message });
+    return wrapped.exitCode ?? 1;
+  }
+}
+
+async function commandValidate(flags, io) {
+  const logger = makeLogger(flags, io);
+  try {
+    const workflow = readFileOrThrow(flags.workflow, 'workflow');
+    const result = validateWorkflow(workflow);
+    const report = { valid: result.valid, errors: result.errors };
+    if (flags.json) io.stdout.write(`${JSON.stringify(report)}\n`);
+    else if (result.valid) io.stdout.write('workflow is valid\n');
+    else for (const entry of result.errors) io.stderr.write(`${entry.code} at ${entry.path}: ${entry.message}\n`);
+    return result.valid ? 0 : 1;
+  } catch (error) {
+    const wrapped = asWorkflowError(error, ERROR_CODES.WORKFLOW_INVALID);
+    logger.error({ code: cliCodeFor(wrapped.code), message: wrapped.message });
+    return wrapped.exitCode ?? 1;
+  }
+}
+
+function commandNodes(flags, io) {
+  const manifests = listNodes({ category: flags.category, search: flags.search });
+  if (flags.json) {
+    io.stdout.write(`${JSON.stringify(manifests)}\n`);
+    return 0;
+  }
+  if (manifests.length === 0) {
+    io.stdout.write('no nodes matched\n');
+    return 0;
+  }
+  for (const manifest of manifests) {
+    io.stdout.write(`${manifest.name}\t${manifest.category}\tv${manifest.version}\t${manifest.description}\n`);
+  }
+  return 0;
+}
+
+async function commandWatch(flags, io) {
+  const logger = makeLogger(flags, io);
+  // Tests inject an AbortSignal; the real CLI stops on SIGINT/SIGTERM.
+  const controller = io.signal ? null : new AbortController();
+  const signal = io.signal ?? controller.signal;
+  const stop = () => controller?.abort();
+  if (controller) {
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+  }
+  const debounce = flags.debounce === undefined ? undefined : Number(flags.debounce);
+  if (debounce !== undefined && (!Number.isInteger(debounce) || debounce < 0)) {
+    logger.error(usageError('--debounce must be a non-negative integer'));
+    return 1;
+  }
+  try {
+    const files = [flags.workflow, ...flags.input.map((spec) => spec.slice(spec.indexOf('=') + 1))];
+    await watchWorkflow({
+      files,
+      debounceMs: debounce ?? 300,
+      signal,
+      run: async () => {
+        try {
+          await executeRun(flags, logger, { onLog: (entry) => logger.log(entry) });
+        } catch (error) {
+          const wrapped = asWorkflowError(error);
+          logger.error({ code: cliCodeFor(wrapped.code ?? ERROR_CODES.WORKFLOW_INVALID), message: wrapped.message });
+        }
+      },
+    });
+    return 0;
+  } finally {
+    if (controller) {
+      process.removeListener('SIGINT', stop);
+      process.removeListener('SIGTERM', stop);
+    }
+  }
+}
+
+/**
+ * Run the CLI and return its exit code. `io` defaults to the process
+ * streams; tests pass in-memory streams.
+ */
+export async function main(argv, io = { stdout: process.stdout, stderr: process.stderr }) {
+  if (argv[0] === '--help' || argv[0] === '-h') {
+    io.stdout.write(`${usage()}\n`);
+    return 0;
+  }
+  let parsed;
+  try {
+    parsed = parseArgv(argv);
+  } catch (error) {
+    const json = argv.includes('--json');
+    const logger = makeLogger({ json }, io);
+    logger.error(error);
+    return error.exitCode ?? 1;
+  }
+  const { command, flags } = parsed;
+  if (flags.help) {
+    io.stdout.write(`${usage()}\n`);
+    return 0;
+  }
+  if (command === 'run') return commandRun(flags, io);
+  if (command === 'watch') return commandWatch(flags, io);
+  if (command === 'validate') return commandValidate(flags, io);
+  return commandNodes(flags, io);
+}
+
+export { usage, parseArgv, NODE_CATEGORIES };

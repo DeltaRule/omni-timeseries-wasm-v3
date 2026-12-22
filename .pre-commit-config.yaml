@@ -170,6 +170,17 @@ repos:
         stages: [pre-commit]
         files: \.(js|cjs|mjs)$
 
+      # Fast Node package hook: the omni-timeseries-workflow package is
+      # dependency-free (Node >= 20 standard library only), so its unit,
+      # CLI and browser/Node parity tests run without an npm install.
+      - id: node-workflow-package
+        name: node --test (omni-timeseries-workflow package)
+        entry: bash -c 'cd node && node --test'
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^node/
+
       # Fast site hook: every #[wasm_bindgen] export in src/ffi.rs must be
       # showcased AND actually called from the GitHub Pages-ready site
       # (site/src/lib/showcase.ts). Node >= 20 standard library only (no

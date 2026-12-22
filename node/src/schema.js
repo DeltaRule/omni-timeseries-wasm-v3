@@ -1,0 +1,540 @@
+// Workflow JSON schema v1: strict parsing, migration and graph
+// validation. The field names and defaults mirror the Rust foundation
+// (src/workflow/schema.rs) so a workflow document is portable between
+// the browser engine, the Node engine and the Rust package.
+
+// ---------------------------------------------------------------------------
+// Pure JSON-value helpers
+// ---------------------------------------------------------------------------
+
+import { canonicalJson, canonicalJsonPretty, compareScalars, isPlainObject, parseJsonText } from './json.js';
+import { DEFAULT_SEED, validateId, validatePortName } from './ids.js';
+import { portTypeAccepts } from './ports.js';
+import { getRegistry, getNodeManifest, effectiveParams } from './registry.js';
+import { ERROR_CODES, WorkflowError } from './errors.js';
+
+export const SCHEMA_VERSION = 1;
+export const MAX_WORKFLOW_NODES = 10_000;
+export const MAX_WORKFLOW_EDGES = 100_000;
+
+function invalid(path, message) {
+  return new WorkflowError(ERROR_CODES.INVALID_SCHEMA, `${path}: ${message}`, { path });
+}
+
+function requireObject(value, path) {
+  if (!isPlainObject(value)) throw invalid(path, 'expected object');
+  return value;
+}
+
+function rejectUnknown(map, allowed, path) {
+  for (const key of Object.keys(map)) {
+    if (!allowed.includes(key)) throw invalid(`${path}.${key}`, 'unknown field');
+  }
+}
+
+function requiredString(map, key, path) {
+  if (!(key in map)) throw invalid(`${path}.${key}`, 'missing required field');
+  if (typeof map[key] !== 'string') throw invalid(`${path}.${key}`, 'expected string');
+  return map[key];
+}
+
+function optionalString(map, key, path) {
+  if (map[key] === undefined || map[key] === null) return null;
+  if (typeof map[key] !== 'string') throw invalid(`${path}.${key}`, 'expected string or null');
+  return map[key];
+}
+
+function requiredArray(map, key, path) {
+  if (!(key in map)) throw invalid(`${path}.${key}`, 'missing required field');
+  if (!Array.isArray(map[key])) throw invalid(`${path}.${key}`, 'expected array');
+  return map[key];
+}
+
+function optionalInteger(map, key, fallback, path) {
+  if (map[key] === undefined) return fallback;
+  const value = map[key];
+  if (!Number.isInteger(value)) throw invalid(`${path}.${key}`, 'expected an integer');
+  return value;
+}
+
+function optionalSeed(map, key, path) {
+  if (map[key] === undefined) return DEFAULT_SEED;
+  const value = map[key];
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > 0xffffffffffffffffn) {
+      throw invalid(`${path}.${key}`, 'expected an unsigned 64-bit integer');
+    }
+    return Number(value);
+  }
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw invalid(`${path}.${key}`, 'expected an unsigned integer');
+  }
+  return value;
+}
+
+function checkId(id, path) {
+  const reason = validateId(id);
+  if (reason) throw new WorkflowError(ERROR_CODES.INVALID_ID, `${path}: ${reason}`, { path, id });
+  return id;
+}
+
+function checkPortName(name, path) {
+  const reason = validatePortName(name);
+  if (reason) {
+    throw new WorkflowError(ERROR_CODES.INVALID_PORT_NAME, `${path}: ${reason}`, { path, name });
+  }
+  return name;
+}
+
+// ---------------------------------------------------------------------------
+// Workflow v1 parsing
+// ---------------------------------------------------------------------------
+
+function parsePosition(value, path) {
+  if (value === null || value === undefined) return null;
+  const map = requireObject(value, path);
+  rejectUnknown(map, ['x', 'y'], path);
+  const x = map.x;
+  const y = map.y;
+  if (typeof x !== 'number' || !Number.isFinite(x)) throw invalid(`${path}.x`, 'expected a number');
+  if (typeof y !== 'number' || !Number.isFinite(y)) throw invalid(`${path}.y`, 'expected a number');
+  return { x, y };
+}
+
+function parseNode(value, path) {
+  const map = requireObject(value, path);
+  rejectUnknown(map, ['id', 'kind', 'params', 'position'], path);
+  const id = checkId(requiredString(map, 'id', path), `${path}.id`);
+  const kind = requiredString(map, 'kind', path);
+  if (kind.trim() === '') throw invalid(`${path}.kind`, 'must not be empty');
+  let params = {};
+  if (map.params !== undefined && map.params !== null) {
+    if (!isPlainObject(map.params)) throw invalid(`${path}.params`, 'expected object');
+    params = map.params;
+  }
+  return { id, kind, params, position: parsePosition(map.position, `${path}.position`) };
+}
+
+function parsePortRef(value, path) {
+  const map = requireObject(value, path);
+  rejectUnknown(map, ['node', 'port'], path);
+  const node = checkId(requiredString(map, 'node', path), `${path}.node`);
+  const port = checkPortName(requiredString(map, 'port', path), `${path}.port`);
+  return { node, port };
+}
+
+function parseEdge(value, path) {
+  const map = requireObject(value, path);
+  rejectUnknown(map, ['id', 'from', 'to'], path);
+  const id = checkId(requiredString(map, 'id', path), `${path}.id`);
+  if (map.from === undefined) throw invalid(`${path}.from`, 'missing required field');
+  if (map.to === undefined) throw invalid(`${path}.to`, 'missing required field');
+  return { id, from: parsePortRef(map.from, `${path}.from`), to: parsePortRef(map.to, `${path}.to`) };
+}
+
+function parseOutput(value, path) {
+  const map = requireObject(value, path);
+  rejectUnknown(map, ['name', 'node', 'port'], path);
+  const name = requiredString(map, 'name', path);
+  const node = checkId(requiredString(map, 'node', path), `${path}.node`);
+  const port = checkPortName(requiredString(map, 'port', path), `${path}.port`);
+  return { name, node, port };
+}
+
+function parseRawInput(value, path) {
+  if (value === null || value === undefined) return null;
+  const map = requireObject(value, path);
+  rejectUnknown(map, ['id', 'name', 'media_type', 'path', 'sha256'], path);
+  const id = checkId(requiredString(map, 'id', path), `${path}.id`);
+  const name = requiredString(map, 'name', path);
+  const mediaType = requiredString(map, 'media_type', path);
+  const filePath = optionalString(map, 'path', path);
+  const sha256 = optionalString(map, 'sha256', path);
+  if (name.trim() === '') throw invalid(`${path}.name`, 'must not be empty');
+  if (mediaType.trim() === '' || !mediaType.includes('/')) {
+    throw invalid(`${path}.media_type`, 'must be a media type such as text/csv');
+  }
+  if (filePath !== null && filePath.trim() === '') throw invalid(`${path}.path`, 'must not be empty when set');
+  if (sha256 !== null && !/^[0-9a-f]{64}$/.test(sha256)) {
+    throw invalid(`${path}.sha256`, 'must be 64 lowercase hexadecimal characters');
+  }
+  return { id, name, media_type: mediaType, path: filePath, sha256 };
+}
+
+function parseMetadata(value, path) {
+  if (value === null || value === undefined) return {};
+  const map = requireObject(value, path);
+  const metadata = {};
+  for (const key of Object.keys(map).sort(compareScalars)) {
+    if (key === '') throw invalid(path, 'metadata keys must not be empty');
+    if (typeof map[key] !== 'string') throw invalid(`${path}.${key}`, 'expected string');
+    metadata[key] = map[key];
+  }
+  return metadata;
+}
+
+/** Parse a v1 workflow object without graph validation. */
+export function parseWorkflowV1(value) {
+  const map = requireObject(value, '$');
+  rejectUnknown(
+    map,
+    ['schema_version', 'id', 'name', 'seed', 'created_at_ms', 'nodes', 'edges', 'outputs', 'raw_input', 'metadata'],
+    '$',
+  );
+  const version = map.schema_version;
+  if (!Number.isInteger(version)) throw invalid('$.schema_version', 'expected an integer');
+  if (version !== SCHEMA_VERSION) {
+    throw new WorkflowError(
+      ERROR_CODES.UNSUPPORTED_SCHEMA_VERSION,
+      `unsupported schema_version ${version}; this build supports ${SCHEMA_VERSION}`,
+      { found: version, supported: SCHEMA_VERSION },
+    );
+  }
+  const id = checkId(requiredString(map, 'id', '$'), '$.id');
+  const name = requiredString(map, 'name', '$');
+  if (name.trim() === '') throw invalid('$.name', 'must not be empty');
+  const nodes = requiredArray(map, 'nodes', '$');
+  if (nodes.length > MAX_WORKFLOW_NODES) throw invalid('$.nodes', `exceeds the ${MAX_WORKFLOW_NODES}-node cap`);
+  const edges = requiredArray(map, 'edges', '$');
+  if (edges.length > MAX_WORKFLOW_EDGES) throw invalid('$.edges', `exceeds the ${MAX_WORKFLOW_EDGES}-edge cap`);
+  let outputs = [];
+  if (map.outputs !== undefined && map.outputs !== null) {
+    if (!Array.isArray(map.outputs)) throw invalid('$.outputs', 'expected array');
+    outputs = map.outputs.map((item, index) => parseOutput(item, `$.outputs[${index}]`));
+  }
+  return {
+    schema_version: SCHEMA_VERSION,
+    id,
+    name,
+    seed: optionalSeed(map, 'seed', '$'),
+    created_at_ms: optionalInteger(map, 'created_at_ms', 0, '$'),
+    nodes: nodes.map((node, index) => parseNode(node, `$.nodes[${index}]`)),
+    edges: edges.map((edge, index) => parseEdge(edge, `$.edges[${index}]`)),
+    outputs,
+    raw_input: parseRawInput(map.raw_input, '$.raw_input'),
+    metadata: parseMetadata(map.metadata, '$.metadata'),
+  };
+}
+
+/** Canonical JSON value of a parsed workflow (every field present). */
+export function workflowToJson(workflow) {
+  return {
+    schema_version: SCHEMA_VERSION,
+    id: workflow.id,
+    name: workflow.name,
+    seed: workflow.seed,
+    created_at_ms: workflow.created_at_ms,
+    nodes: workflow.nodes.map((node) => ({
+      id: node.id,
+      kind: node.kind,
+      params: node.params,
+      position: node.position,
+    })),
+    edges: workflow.edges.map((edge) => ({ id: edge.id, from: edge.from, to: edge.to })),
+    outputs: workflow.outputs.map((output) => ({ name: output.name, node: output.node, port: output.port })),
+    raw_input: workflow.raw_input,
+    metadata: workflow.metadata,
+  };
+}
+
+/** Canonical compact workflow JSON. */
+export function workflowToJsonText(workflow) {
+  return canonicalJson(workflowToJson(workflow));
+}
+
+/** Canonical pretty workflow JSON (trailing newline). */
+export function workflowToJsonPretty(workflow) {
+  return canonicalJsonPretty(workflowToJson(workflow));
+}
+
+// ---------------------------------------------------------------------------
+// Migration
+// ---------------------------------------------------------------------------
+
+function migrateV0ToV1(input) {
+  const value = structuredClone(input);
+  if (!isPlainObject(value)) throw invalid('$', 'expected object');
+  value.schema_version = SCHEMA_VERSION;
+  if (value.seed === undefined) value.seed = 0;
+  if (value.created_at_ms === undefined) value.created_at_ms = 0;
+  if (value.outputs === undefined) value.outputs = [];
+  if (value.metadata === undefined) value.metadata = {};
+  if (value.input !== undefined) {
+    if (value.raw_input !== undefined) {
+      throw invalid('$', 'legacy v0 has both input and raw_input; refusing to guess which wins');
+    }
+    value.raw_input = value.input;
+    delete value.input;
+  }
+  if (value.raw_input === undefined) value.raw_input = null;
+  if (value.nodes !== undefined) {
+    if (!Array.isArray(value.nodes)) throw invalid('$.nodes', 'expected array');
+    value.nodes.forEach((node, index) => {
+      if (!isPlainObject(node)) throw invalid(`$.nodes[${index}]`, 'expected object');
+      if (node.type !== undefined) {
+        if (node.kind !== undefined) throw invalid(`$.nodes[${index}]`, 'legacy v0 node has both type and kind');
+        node.kind = node.type;
+        delete node.type;
+      }
+      if (node.params === undefined) node.params = {};
+      if (node.position === undefined) node.position = null;
+    });
+  }
+  if (value.edges !== undefined) {
+    if (!Array.isArray(value.edges)) throw invalid('$.edges', 'expected array');
+    value.edges.forEach((edge, index) => {
+      if (!isPlainObject(edge)) throw invalid(`$.edges[${index}]`, 'expected object');
+      const flat = ['from_node', 'from_port', 'to_node', 'to_port'].some((key) => edge[key] !== undefined);
+      if (!flat) return;
+      if (edge.from !== undefined || edge.to !== undefined) {
+        throw invalid(`$.edges[${index}]`, 'legacy v0 edge mixes flat and nested endpoint fields');
+      }
+      const endpoint = (node, port, direction) => {
+        if (node === undefined) throw invalid(`$.edges[${index}]`, `legacy endpoint missing ${direction} node`);
+        if (port === undefined) throw invalid(`$.edges[${index}]`, `legacy endpoint missing ${direction} port`);
+        return { node, port };
+      };
+      edge.from = endpoint(edge.from_node, edge.from_port, 'from');
+      edge.to = endpoint(edge.to_node, edge.to_port, 'to');
+      delete edge.from_node;
+      delete edge.from_port;
+      delete edge.to_node;
+      delete edge.to_port;
+    });
+  }
+  return value;
+}
+
+/** Parse a workflow from text/Buffer/object and migrate it to v1. */
+export function migrateWorkflow(input) {
+  let value = input;
+  if (typeof value === 'string') {
+    value = parseJsonText(value);
+  } else if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
+    value = parseJsonText(value.toString('utf8'));
+  } else if (value instanceof Uint8Array) {
+    value = parseJsonText(new TextDecoder().decode(value));
+  }
+  const map = requireObject(value, '$');
+  const version = map.schema_version;
+  if (version === undefined) {
+    throw new WorkflowError(
+      ERROR_CODES.UNSUPPORTED_SCHEMA_VERSION,
+      `missing schema_version; this build supports ${SCHEMA_VERSION}`,
+      { found: null, supported: SCHEMA_VERSION },
+    );
+  }
+  if (!Number.isInteger(version)) throw invalid('$.schema_version', 'expected an integer');
+  if (version === SCHEMA_VERSION) return parseWorkflowV1(value);
+  if (version < 0 || version > SCHEMA_VERSION) {
+    throw new WorkflowError(
+      ERROR_CODES.UNSUPPORTED_SCHEMA_VERSION,
+      `unsupported schema_version ${version}; this build supports ${SCHEMA_VERSION}`,
+      { found: version, supported: SCHEMA_VERSION },
+    );
+  }
+  if (version === 0) return parseWorkflowV1(migrateV0ToV1(value));
+  throw new WorkflowError(ERROR_CODES.UNSUPPORTED_MIGRATION, `no migration from ${version} to ${SCHEMA_VERSION}`);
+}
+
+// ---------------------------------------------------------------------------
+// Graph validation
+// ---------------------------------------------------------------------------
+
+function nodeMap(workflow) {
+  const map = new Map();
+  workflow.nodes.forEach((node, index) => {
+    if (map.has(node.id)) {
+      throw new WorkflowError(ERROR_CODES.DUPLICATE_NODE_ID, `duplicate node id ${node.id}`, {
+        path: `$.nodes[${index}].id`,
+        id: node.id,
+      });
+    }
+    map.set(node.id, node);
+  });
+  return map;
+}
+
+function findPort(manifest, direction, port) {
+  const ports = direction === 'input' ? manifest.inputs : manifest.outputs;
+  return ports.find((item) => item.name === port);
+}
+
+/** Validate one connection, without requiring the edge to exist yet. */
+export function validateConnection(workflow, from, to) {
+  const nodes = nodeMap(workflow);
+  const fromNode = nodes.get(from.node);
+  if (!fromNode) throw new WorkflowError(ERROR_CODES.DANGLING_EDGE, `unknown source node ${from.node}`, { nodeId: from.node });
+  const toNode = nodes.get(to.node);
+  if (!toNode) throw new WorkflowError(ERROR_CODES.DANGLING_EDGE, `unknown target node ${to.node}`, { nodeId: to.node });
+  const fromManifest = getNodeManifest(fromNode.kind);
+  if (!fromManifest) throw new WorkflowError(ERROR_CODES.UNKNOWN_NODE_TYPE, `unknown node type ${fromNode.kind}`);
+  const toManifest = getNodeManifest(toNode.kind);
+  if (!toManifest) throw new WorkflowError(ERROR_CODES.UNKNOWN_NODE_TYPE, `unknown node type ${toNode.kind}`);
+  const output = findPort(fromManifest, 'output', from.port);
+  if (!output) {
+    throw new WorkflowError(ERROR_CODES.UNKNOWN_PORT, `node ${from.node} has no output port ${from.port}`, {
+      nodeId: from.node,
+      port: from.port,
+      direction: 'output',
+    });
+  }
+  const input = findPort(toManifest, 'input', to.port);
+  if (!input) {
+    throw new WorkflowError(ERROR_CODES.UNKNOWN_PORT, `node ${to.node} has no input port ${to.port}`, {
+      nodeId: to.node,
+      port: to.port,
+      direction: 'input',
+    });
+  }
+  if (!portTypeAccepts(input.type, output.type)) {
+    throw new WorkflowError(
+      ERROR_CODES.PORT_TYPE_MISMATCH,
+      `cannot connect ${output.type} output ${from.node}:${from.port} to ${input.type} input ${to.node}:${to.port}`,
+      { from: `${from.node}:${from.port}`, to: `${to.node}:${to.port}` },
+    );
+  }
+  return { input, output };
+}
+
+/** Validate the workflow against the current node registry. */
+export function validateWorkflowGraph(workflow) {
+  if (workflow.schema_version !== SCHEMA_VERSION) {
+    throw new WorkflowError(ERROR_CODES.UNSUPPORTED_SCHEMA_VERSION, `unsupported schema_version ${workflow.schema_version}`);
+  }
+  checkId(workflow.id, '$.id');
+  if (String(workflow.name).trim() === '') throw invalid('$.name', 'must not be empty');
+  if (workflow.nodes.length > MAX_WORKFLOW_NODES) throw invalid('$.nodes', 'exceeds the node cap');
+  if (workflow.edges.length > MAX_WORKFLOW_EDGES) throw invalid('$.edges', 'exceeds the edge cap');
+  for (const [key, value] of Object.entries(workflow.metadata ?? {})) {
+    if (key === '') throw invalid('$.metadata', 'keys must not be empty');
+    if (String(value).includes('\u0000')) throw invalid(`$.metadata.${key}`, 'metadata values must not contain NUL');
+  }
+  if (workflow.raw_input) parseRawInput(workflow.raw_input, '$.raw_input');
+  const nodes = nodeMap(workflow);
+  for (const node of workflow.nodes) {
+    const manifest = getNodeManifest(node.kind);
+    if (!manifest) {
+      throw new WorkflowError(ERROR_CODES.UNKNOWN_NODE_TYPE, `unknown node type ${node.kind}`, {
+        nodeId: node.id,
+        kind: node.kind,
+      });
+    }
+    effectiveParams(manifest, node.params, node.id);
+  }
+  const edgeIds = new Set();
+  const connections = new Set();
+  const occupiedInputs = new Map();
+  for (const edge of workflow.edges) {
+    if (edgeIds.has(edge.id)) {
+      throw new WorkflowError(ERROR_CODES.DUPLICATE_EDGE_ID, `duplicate edge id ${edge.id}`, { id: edge.id });
+    }
+    edgeIds.add(edge.id);
+    validateConnection(workflow, edge.from, edge.to);
+    const connection = `${edge.from.node}:${edge.from.port}->${edge.to.node}:${edge.to.port}`;
+    if (connections.has(connection)) {
+      throw new WorkflowError(ERROR_CODES.DUPLICATE_EDGE, `duplicate edge ${connection}`, { edge: connection });
+    }
+    connections.add(connection);
+    const inputKey = `${edge.to.node}:${edge.to.port}`;
+    if (occupiedInputs.has(inputKey)) {
+      throw new WorkflowError(ERROR_CODES.DUPLICATE_EDGE, `input ${inputKey} has more than one incoming edge`, {
+        edge: connection,
+      });
+    }
+    occupiedInputs.set(inputKey, edge.id);
+  }
+  const outputNames = new Set();
+  for (const output of workflow.outputs) {
+    if (String(output.name).trim() === '') throw invalid('$.outputs[].name', 'must not be empty');
+    if (outputNames.has(output.name)) throw invalid('$.outputs[].name', `duplicate output name ${output.name}`);
+    outputNames.add(output.name);
+    const node = nodes.get(output.node);
+    if (!node) {
+      throw new WorkflowError(ERROR_CODES.DANGLING_EDGE, `output ${output.name} references unknown node ${output.node}`);
+    }
+    const manifest = getNodeManifest(node.kind);
+    if (!manifest) throw new WorkflowError(ERROR_CODES.UNKNOWN_NODE_TYPE, `unknown node type ${node.kind}`);
+    if (!findPort(manifest, 'output', output.port)) {
+      throw new WorkflowError(ERROR_CODES.UNKNOWN_PORT, `node ${node.id} has no output port ${output.port}`, {
+        nodeId: node.id,
+        port: output.port,
+        direction: 'output',
+      });
+    }
+  }
+  topologicalOrder(workflow);
+  return workflow;
+}
+
+/** Deterministic topological order (nodes in document order on ties). */
+export function topologicalOrder(workflow) {
+  const index = new Map(workflow.nodes.map((node, position) => [node.id, position]));
+  const indegree = new Map(workflow.nodes.map((node) => [node.id, 0]));
+  const outgoing = new Map(workflow.nodes.map((node) => [node.id, []]));
+  for (const edge of workflow.edges) {
+    if (!index.has(edge.from.node)) {
+      throw new WorkflowError(ERROR_CODES.DANGLING_EDGE, `dangling edge source ${edge.from.node}`);
+    }
+    if (!index.has(edge.to.node)) {
+      throw new WorkflowError(ERROR_CODES.DANGLING_EDGE, `dangling edge target ${edge.to.node}`);
+    }
+    indegree.set(edge.to.node, indegree.get(edge.to.node) + 1);
+    outgoing.get(edge.from.node).push(edge.to.node);
+  }
+  const ready = workflow.nodes
+    .filter((node) => indegree.get(node.id) === 0)
+    .map((node) => node.id)
+    .sort((left, right) => index.get(left) - index.get(right));
+  const order = [];
+  while (ready.length > 0) {
+    const id = ready.shift();
+    order.push(id);
+    for (const next of outgoing.get(id)) {
+      indegree.set(next, indegree.get(next) - 1);
+      if (indegree.get(next) === 0) {
+        ready.push(next);
+        ready.sort((left, right) => index.get(left) - index.get(right));
+      }
+    }
+  }
+  if (order.length !== workflow.nodes.length) {
+    const remaining = workflow.nodes.filter((node) => !order.includes(node.id)).map((node) => node.id);
+    throw new WorkflowError(ERROR_CODES.CYCLE_DETECTED, `workflow contains a cycle through ${remaining.join(' -> ')}`, {
+      path: remaining,
+    });
+  }
+  return order;
+}
+
+function validationEntry(error) {
+  return {
+    code: error.code ?? ERROR_CODES.WORKFLOW_INVALID,
+    path: error.path ?? error.details?.path ?? '$',
+    message: error.message ?? String(error),
+  };
+}
+
+/**
+ * Validate any workflow-shaped value without throwing.
+ *
+ * @returns {{valid:boolean, errors:Array<{code:string,path:string,message:string}>, workflow?:object}}
+ */
+export function validateWorkflow(workflow) {
+  try {
+    const parsed = migrateWorkflow(workflow);
+    validateWorkflowGraph(parsed);
+    return { valid: true, errors: [], workflow: parsed };
+  } catch (error) {
+    return { valid: false, errors: [validationEntry(error)], workflow: undefined };
+  }
+}
+
+/** Parse, migrate and validate, throwing on the first error. */
+export function loadWorkflow(input) {
+  const workflow = migrateWorkflow(input);
+  validateWorkflowGraph(workflow);
+  return workflow;
+}
+
+export { getRegistry };

@@ -1,0 +1,35 @@
+{
+  "name": "omni-timeseries-workflow",
+  "version": "0.1.0",
+  "description": "Deterministic time-series workflow engine for the browser and Node.js, with the omni-timeseries-workflow CLI.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.js",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.js",
+      "default": "./src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "omni-timeseries-workflow": "./bin/omni-timeseries-workflow.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "types",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "typecheck": "node scripts/typecheck.mjs",
+    "lint": "node scripts/typecheck.mjs",
+    "cli": "node bin/omni-timeseries-workflow.js"
+  }
+}
