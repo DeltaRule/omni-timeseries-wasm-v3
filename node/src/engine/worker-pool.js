@@ -1,6 +1,9 @@
 // worker_threads adapter: a small FIFO pool that runs one job per
 // worker and respawns a worker after a crash. The shared core never
 // imports node:worker_threads; only this adapter does.
+//
+// Job ids are deterministic (`job_000001`), never clock-derived: the same
+// workflow produces the same ids on every run.
 
 import { Worker } from 'node:worker_threads';
 
@@ -15,6 +18,12 @@ class PoolWorker {
   }
 }
 
+function cancelledError(id) {
+  const error = new Error(`worker job ${id} was cancelled`);
+  error.code = 'WORKER_CANCELLED';
+  return error;
+}
+
 /** A worker_threads-backed executor pool. */
 export class NodeWorkerPool {
   constructor(options = {}) {
@@ -23,19 +32,31 @@ export class NodeWorkerPool {
     this.workers = [];
     this.queue = [];
     this.closed = false;
+    this.nextJob = 0;
     this.spawns = 0;
     this.terminations = 0;
     this.completed = 0;
     this.failed = 0;
   }
 
-  /** Queue a job and resolve with the worker's outputs. */
+  /**
+   * Queue a job. Returns its deterministic id, a promise for its outputs
+   * and a cancel() that terminates a running worker (or drops a queued
+   * job) exactly like the shared engine's pool.cancel.
+   */
   run(job) {
-    if (this.closed) return Promise.reject(new Error('worker pool is closed'));
-    return new Promise((resolve, reject) => {
-      this.queue.push({ job, resolve, reject });
-      this.pump();
+    if (this.closed) {
+      return { id: null, promise: Promise.reject(new Error('worker pool is closed')), cancel: () => false };
+    }
+    this.nextJob += 1;
+    const id = `job_${String(this.nextJob).padStart(6, '0')}`;
+    let task;
+    const promise = new Promise((resolve, reject) => {
+      task = { id, job, resolve, reject, timer: null };
     });
+    this.queue.push(task);
+    this.pump();
+    return { id, promise, cancel: () => this.cancel(id) };
   }
 
   spawn() {
@@ -67,17 +88,16 @@ export class NodeWorkerPool {
       const task = this.queue.shift();
       worker.idle = false;
       worker.current = task;
-      task.jobId = `${this.spawns}-${this.completed}-${this.failed}-${Date.now()}`;
       task.timer = setTimeout(() => {
         this.onFailure(worker, new Error(`worker job timed out after ${this.timeoutMs} ms`));
       }, this.timeoutMs);
-      worker.worker.postMessage({ id: task.jobId, ...task.job });
+      worker.worker.postMessage({ id: task.id, ...task.job });
     }
   }
 
   onMessage(worker, message) {
     const task = worker.current;
-    if (!task || message?.id !== task.jobId) return;
+    if (!task || message?.id !== task.id) return;
     clearTimeout(task.timer);
     worker.current = null;
     worker.idle = true;
@@ -109,6 +129,28 @@ export class NodeWorkerPool {
     this.terminations += 1;
     worker.worker.terminate().catch(() => {});
     this.pump();
+  }
+
+  /** Cancel one queued or running job, terminating its worker. */
+  cancel(id) {
+    const queued = this.queue.findIndex((task) => task.id === id);
+    if (queued >= 0) {
+      const [task] = this.queue.splice(queued, 1);
+      task.reject(cancelledError(id));
+      this.pump();
+      return true;
+    }
+    const worker = this.workers.find((entry) => entry.current?.id === id);
+    if (!worker) return false;
+    const task = worker.current;
+    worker.current = null;
+    clearTimeout(task.timer);
+    this.workers.splice(this.workers.indexOf(worker), 1);
+    this.terminations += 1;
+    worker.worker.terminate().catch(() => {});
+    task.reject(cancelledError(id));
+    this.pump();
+    return true;
   }
 
   /** Terminate every worker and reject queued jobs. */

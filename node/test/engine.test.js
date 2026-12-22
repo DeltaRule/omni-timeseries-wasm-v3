@@ -144,7 +144,7 @@ test('engine settings are validated', () => {
   assert.equal(createEngine({ seed: 2n ** 63n }).settings.seed, 2n ** 63n);
 });
 
-test('node seeds are derived deterministically from the workflow seed', async () => {
+test('node seeds are derived deterministically from the engine master seed', async () => {
   const seen = new Map();
   registerNode(
     {
@@ -166,13 +166,16 @@ test('node seeds are derived deterministically from the workflow seed', async ()
   );
   const workflow = baseWorkflow({
     id: 'wf_seeds',
-    seed: 123,
+    // The workflow document's recorded seed does not drive execution:
+    // the engine settings are the master seed, exactly like the shared
+    // Rust engine.
+    seed: 999,
     nodes: [
       { id: 'a', kind: 'test.seed_probe', params: { tag: 'a' }, position: null },
       { id: 'b', kind: 'test.seed_probe', params: { tag: 'b' }, position: null },
     ],
   });
-  const result = await runWorkflow(workflow, {}, { backend: 'inline' });
+  const result = await runWorkflow(workflow, {}, { backend: 'inline', seed: 123 });
   assert.equal(result.status, 'ok', JSON.stringify(result.errors));
   assert.equal(typeof seen.get('a'), 'bigint');
   assert.notEqual(seen.get('a'), seen.get('b'));
@@ -224,4 +227,268 @@ test('a refit forecast has non-zero-width intervals', async () => {
       assert.ok(series.upper[index] > value, `${series.key}[${index}] upper`);
     });
   }
+});
+
+test('max_workers bounds concurrent node execution', async () => {
+  let active = 0;
+  let peak = 0;
+  registerNode(
+    {
+      name: 'test.concurrency_probe',
+      version: 1,
+      category: 'Custom',
+      description: 'Track concurrent executions',
+      inputs: [],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'node id' }],
+      params: [],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Supported', check_interval: 'between awaits' },
+      docs_link: 'test',
+    },
+    async (context) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      active -= 1;
+      return { value: context.node.id };
+    },
+  );
+  const workflow = baseWorkflow({
+    id: 'wf_concurrency',
+    nodes: ['a', 'b', 'c'].map((id) => ({ id, kind: 'test.concurrency_probe', params: {}, position: null })),
+  });
+  const serial = await runWorkflow(workflow, {}, { backend: 'inline', max_workers: 1 });
+  assert.equal(serial.status, 'ok', JSON.stringify(serial.errors));
+  assert.equal(peak, 1);
+  peak = 0;
+  const parallel = await runWorkflow(workflow, {}, { backend: 'inline', max_workers: 2 });
+  assert.equal(parallel.status, 'ok', JSON.stringify(parallel.errors));
+  assert.equal(peak, 2);
+});
+
+test('work_budget and explicit manifest limits are enforced', async () => {
+  registerNode(
+    {
+      name: 'test.budget_probe',
+      version: 1,
+      category: 'Custom',
+      description: 'Charge five work units',
+      inputs: [],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'constant' }],
+      params: [],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    (context) => {
+      context.chargeWork(5);
+      return { value: 1 };
+    },
+  );
+  const workflow = baseWorkflow({
+    id: 'wf_budget',
+    nodes: [{ id: 'a', kind: 'test.budget_probe', params: {}, position: null }],
+  });
+  const within = await runWorkflow(workflow, {}, { backend: 'inline', work_budget: 10 });
+  assert.equal(within.status, 'ok', JSON.stringify(within.errors));
+  const over = await runWorkflow(workflow, {}, { backend: 'inline', work_budget: 2 });
+  assert.equal(over.status, 'error');
+  assert.equal(over.errors[0].code, 'NODE_EXECUTION_FAILED');
+  assert.match(over.errors[0].message, /work budget/);
+
+  // A node's own explicit budget is tighter than the global one.
+  registerNode(
+    {
+      name: 'test.budget_explicit',
+      version: 1,
+      category: 'Custom',
+      description: 'Explicit budget',
+      inputs: [],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'constant' }],
+      params: [],
+      work_budget: { kind: 'Explicit', operation: 'probe', limit: 3 },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    (context) => {
+      context.chargeWork(5);
+      return { value: 1 };
+    },
+  );
+  const explicit = await runWorkflow(
+    baseWorkflow({
+      id: 'wf_budget_explicit',
+      nodes: [{ id: 'a', kind: 'test.budget_explicit', params: {}, position: null }],
+    }),
+    {},
+    { backend: 'inline', work_budget: 100 },
+  );
+  assert.equal(explicit.status, 'error');
+  assert.match(explicit.errors[0].message, /limit 3/);
+});
+
+test('aborting the run cancels a node while it is executing', async () => {
+  let startedResolve;
+  const started = new Promise((resolve) => {
+    startedResolve = resolve;
+  });
+  registerNode(
+    {
+      name: 'test.cancel_probe',
+      version: 1,
+      category: 'Custom',
+      description: 'Wait until cancelled',
+      inputs: [],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'cancelled' }],
+      params: [],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Supported', check_interval: 'on abort' },
+      docs_link: 'test',
+    },
+    (context) =>
+      new Promise((resolve) => {
+        startedResolve();
+        context.signal.addEventListener('abort', () => resolve({ value: 'cancelled' }), { once: true });
+      }),
+  );
+  const controller = new AbortController();
+  const running = runWorkflow(
+    baseWorkflow({
+      id: 'wf_cancel',
+      nodes: [{ id: 'a', kind: 'test.cancel_probe', params: {}, position: null }],
+    }),
+    {},
+    { backend: 'inline', signal: controller.signal },
+  );
+  await started;
+  controller.abort();
+  const result = await running;
+  assert.equal(result.status, 'error');
+  assert.equal(result.errors[0].code, 'WORKER_FAILED');
+  assert.match(result.errors[0].message, /cancelled/);
+});
+
+test('the session cache never serves one node another node\'s output', async () => {
+  registerNode(
+    {
+      name: 'test.seeded_value',
+      version: 1,
+      category: 'Custom',
+      description: 'Emit the derived node seed',
+      inputs: [],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'seed' }],
+      params: [{ name: 'tag', type: 'String', required: true, default: 'x', description: 'cache tag' }],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    (context) => ({ value: context.seed.toString() }),
+  );
+  const workflow = baseWorkflow({
+    id: 'wf_cache_nodes',
+    nodes: [
+      { id: 'a', kind: 'test.seeded_value', params: { tag: 'same' }, position: null },
+      { id: 'b', kind: 'test.seeded_value', params: { tag: 'same' }, position: null },
+    ],
+  });
+  const engine = createEngine({ backend: 'inline', seed: 7 });
+  const first = await engine.run(workflow);
+  const second = await engine.run(workflow);
+  assert.equal(first.status, 'ok', JSON.stringify(first.errors));
+  assert.equal(second.status, 'ok', JSON.stringify(second.errors));
+  // Same type + params + no inputs means the same cache key, but the seeds
+  // (and therefore outputs) differ per node.
+  assert.notEqual(first.outputs.a.value, first.outputs.b.value);
+  assert.equal(second.outputs.a.value, first.outputs.a.value);
+  assert.equal(second.outputs.b.value, first.outputs.b.value);
+  assert.ok(second.cache.hits >= 2, JSON.stringify(second.cache));
+});
+
+test('adopted cache outputs are cloned, not shared', async () => {  registerNode(
+    {
+      name: 'test.mutable_object',
+      version: 1,
+      category: 'Custom',
+      description: 'Emit a mutable object',
+      inputs: [],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'object' }],
+      params: [],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    () => ({ value: { count: 0 } }),
+  );
+  const engine = createEngine({ backend: 'inline' });
+  const workflow = baseWorkflow({
+    id: 'wf_cache_clone',
+    nodes: [{ id: 'a', kind: 'test.mutable_object', params: {}, position: null }],
+  });
+  const first = await engine.run(workflow);
+  const second = await engine.run(workflow);
+  assert.equal(first.status, 'ok');
+  assert.equal(second.status, 'ok');
+  assert.ok(second.cache.hits >= 1);
+  // Mutating an adopted output must not mutate the session cache.
+  second.outputs.a.value.count = 99;
+  const third = await engine.run(workflow);
+  assert.equal(third.outputs.a.value.count, 0);
+});
+
+test('the worker pool uses deterministic job ids and cancels queued jobs', async () => {
+  const { NodeWorkerPool } = await import('../src/engine/worker-pool.js');
+  const pool = new NodeWorkerPool({ size: 1 });
+  const job = (nodeId) => ({
+    node: { id: nodeId, kind: 'meta.constant', params: { value: 1 }, position: null },
+    nodeType: 'meta.constant',
+    version: 1,
+    params: { value: 1 },
+    inputs: {},
+    workflow: { raw_input: null },
+    inputValues: {},
+    settings: {},
+    seed: 1n,
+  });
+  try {
+    const first = pool.run(job('a'));
+    const second = pool.run(job('b'));
+    assert.equal(first.id, 'job_000001');
+    assert.equal(second.id, 'job_000002');
+    // The single worker is busy with `first`, so `second` is still queued.
+    assert.equal(second.cancel(), true);
+    await assert.rejects(second.promise, /cancelled/);
+    const outputs = await first.promise;
+    assert.deepEqual(outputs, { value: 1 });
+  } finally {
+    await pool.close();
+  }
+});
+
+test('executor results are checked against the manifest ports', async () => {
+  const manifest = {
+    name: 'test.bad_outputs',
+    version: 1,
+    category: 'Custom',
+    description: 'Return the wrong ports',
+    inputs: [],
+    outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'declared' }],
+    params: [{ name: 'mode', type: 'String', required: true, default: 'unknown', description: 'failure mode' }],
+    work_budget: { kind: 'Unbounded' },
+    cancellation: { kind: 'Unsupported', reason: 'trivial' },
+    docs_link: 'test',
+  };
+  registerNode(manifest, (context) =>
+    context.params.mode === 'unknown' ? { other: 1 } : {},
+  );
+  const workflow = (mode) =>
+    baseWorkflow({
+      id: `wf_bad_outputs_${mode}`,
+      nodes: [{ id: 'a', kind: 'test.bad_outputs', params: { mode }, position: null }],
+    });
+  const unknown = await runWorkflow(workflow('unknown'), {}, { backend: 'inline' });
+  assert.equal(unknown.status, 'error');
+  assert.match(unknown.errors[0].message, /unknown output port other/);
+  const missing = await runWorkflow(workflow('missing'), {}, { backend: 'inline' });
+  assert.equal(missing.status, 'error');
+  assert.match(missing.errors[0].message, /missing output ports: value/);
 });

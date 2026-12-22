@@ -103,6 +103,40 @@ test('JSON parameter values and defaults are validated', () => {
   );
 });
 
+test('registerNode rejects malformed manifest shapes', () => {
+  const base = {
+    name: 'test.shape',
+    version: 1,
+    category: 'Custom',
+    description: 'Shape probe',
+    inputs: [{ name: 'value', type: 'JSON', optional: false, description: 'in' }],
+    outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'out' }],
+    params: [],
+    work_budget: { kind: 'Unbounded' },
+    cancellation: { kind: 'Unsupported', reason: 'trivial' },
+    docs_link: 'test',
+  };
+  const invalid = [
+    { ...base, unexpected: true },
+    { ...base, version: 0 },
+    { ...base, inputs: [{ name: 'value', type: 'JSON', optional: 'no', description: 'in' }] },
+    { ...base, outputs: [{ name: 'value', type: 'JSON', optional: false }] },
+    { ...base, params: [{ name: 'x', type: 'Magic', required: false, description: 'x' }] },
+    { ...base, params: [{ name: 'x', type: 'JSON', required: 'yes', description: 'x' }] },
+    { ...base, work_budget: { kind: 'Sometimes' } },
+    { ...base, work_budget: { kind: 'Explicit', operation: 'op', limit: 0 } },
+    { ...base, cancellation: { kind: 'Supported' } },
+    { ...base, cancellation: { kind: 'Unsupported', reason: '' } },
+  ];
+  for (const manifest of invalid) {
+    assert.throws(
+      () => registerNode(manifest, () => ({ value: 1 })),
+      (error) => error.code === 'CUSTOM_NODE_INVALID',
+      JSON.stringify(manifest),
+    );
+  }
+});
+
 test('registerNode accepts a required param whose default is undefined', () => {
   const manifest = {
     name: 'test.required_param',

@@ -301,6 +301,41 @@ test('--settings keeps u64 seeds exact instead of rounding through JSON.parse', 
   assert.equal(result.status, 0, result.stderr);
 });
 
+test('--settings work_budget is enforced with exit code 2', async () => {
+  const { dir, workflow, input } = setup();
+  const tight = writeFile(path.join(dir, 'budget-tight.json'), JSON.stringify({ backend: 'inline', work_budget: 1 }));
+  const failed = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${input}`,
+    '--out',
+    path.join(dir, 'budget-out'),
+    '--settings',
+    tight,
+    '--json',
+  ]);
+  assert.equal(failed.status, 2, failed.stderr);
+  assert.equal(jsonLines(failed.stdout).at(-1).code, 'NODE_EXECUTION_FAILED');
+
+  const loose = writeFile(path.join(dir, 'budget-loose.json'), JSON.stringify({ backend: 'inline', work_budget: 100 }));
+  const ok = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${input}`,
+    '--out',
+    path.join(dir, 'budget-ok-out'),
+    '--settings',
+    loose,
+    '--port',
+    'n5:table',
+  ]);
+  assert.equal(ok.status, 0, ok.stderr);
+});
+
 test('--format csv/tsv/json and a bare --port name select the documented files', async () => {
   const { dir, workflow, input } = setup();
   for (const format of ['csv', 'tsv', 'json']) {

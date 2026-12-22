@@ -79,15 +79,25 @@ export class SessionCache {
     this.misses = 0;
   }
 
-  lookup(key) {
-    const entry = this.entries.get(key);
+  // Cache entries are scoped to the node that produced them. The public
+  // cache-key formula does not include a node id, so two different nodes
+  // can legitimately compute the same key; serving one node's output to
+  // the other would be wrong whenever the executor depends on the node
+  // identity (the node seed does exactly that).
+  static entryKey(nodeId, cacheKey) {
+    return nodeId === undefined ? cacheKey : `${nodeId}\u0000${cacheKey}`;
+  }
+
+  lookup(key, nodeId) {
+    const entryKey = SessionCache.entryKey(nodeId, key);
+    const entry = this.entries.get(entryKey);
     if (entry === undefined) {
       this.misses += 1;
       return undefined;
     }
-    if (entry.cacheKey !== key) {
-      this.entries.delete(key);
-      throw new Error(`cache entry stored under ${key} declares key ${entry.cacheKey}`);
+    if (entry.cacheKey !== key || (nodeId !== undefined && entry.nodeId !== nodeId)) {
+      this.entries.delete(entryKey);
+      throw new Error(`cache entry stored under ${entryKey} declares key ${entry.cacheKey}`);
     }
     this.hits += 1;
     return entry;
@@ -95,13 +105,21 @@ export class SessionCache {
 
   store(entry) {
     if (!entry.cacheKey) throw new Error('cache key must not be empty');
-    this.entries.set(entry.cacheKey, entry);
+    if (!entry.nodeId) throw new Error('cache entry needs a node id');
+    this.entries.set(SessionCache.entryKey(entry.nodeId, entry.cacheKey), entry);
   }
 
-  invalidate(key) {
-    const entry = this.entries.get(key);
-    this.entries.delete(key);
+  invalidate(key, nodeId) {
+    const entryKey = SessionCache.entryKey(nodeId, key);
+    const entry = this.entries.get(entryKey);
+    this.entries.delete(entryKey);
     return entry;
+  }
+
+  invalidateNode(nodeId) {
+    for (const [key, entry] of [...this.entries]) {
+      if (entry.nodeId === nodeId) this.entries.delete(key);
+    }
   }
 
   clear() {

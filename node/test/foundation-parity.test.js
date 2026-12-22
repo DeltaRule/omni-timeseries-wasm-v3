@@ -173,3 +173,52 @@ test('malformed delimited input is rejected by both layers', () => {
     assert.equal(wasmCode, 'CSV_ERROR', text);
   }
 });
+
+test('workflow positions canonicalise as foundation f64 coordinates', () => {
+  const workflow = {
+    schema_version: 1,
+    id: 'wf_position',
+    name: 'position',
+    seed: 0,
+    created_at_ms: 0,
+    nodes: [
+      {
+        id: 'n0',
+        kind: 'meta.constant',
+        params: { value: 1 },
+        position: { x: 10, y: -4 },
+      },
+    ],
+    edges: [],
+    outputs: [],
+    raw_input: null,
+    metadata: {},
+  };
+  const js = validateWorkflow(workflow);
+  assert.equal(js.valid, true, JSON.stringify(js.errors));
+  const text = canonicalJson(js.workflow);
+  // The foundation stores coordinates as f64, so integers gain a `.0`.
+  assert.match(text, /"position":\{"x":10\.0,"y":-4\.0\}/);
+  assert.equal(text, core.validateWorkflowText(canonicalJson(workflow)));
+});
+
+test('the WASM table facade rejects lossy column values instead of nulling them', () => {
+  const invalid = [
+    '{"metadata":null,"columns":[{"name":"x","type":"Int64","values":[1,"nope",null]}],"row_count":3}',
+    '{"metadata":null,"columns":[{"name":"x","type":"Float64","values":[18446744073709551615]}],"row_count":1}',
+  ];
+  for (const text of invalid) {
+    assert.throws(
+      () => core.tableToCsvText(text),
+      (error) => error.code === 'INVALID_TABLE',
+      text,
+    );
+  }
+  // Valid values survive: float, null and NaN stay distinct.
+  assert.equal(
+    core.tableToCsvText(
+      '{"metadata":null,"columns":[{"name":"x","type":"Float64","values":[1.5,null,"NaN"]}],"row_count":3}',
+    ),
+    'x\n1.5\n\nNaN\n',
+  );
+});

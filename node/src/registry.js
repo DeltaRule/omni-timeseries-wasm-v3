@@ -259,6 +259,14 @@ function failCustom(name, message) {
   return new WorkflowError(ERROR_CODES.CUSTOM_NODE_INVALID, `custom node ${name}: ${message}`, { name });
 }
 
+function isParamType(type) {
+  if (['Number', 'Integer', 'String', 'Boolean', 'JSON'].includes(type)) return true;
+  const match = /^Enum\((.*)\)$/.exec(type);
+  if (!match) return false;
+  const options = match[1].split('|');
+  return options.length > 0 && options.every((option) => option !== '') && new Set(options).size === options.length;
+}
+
 function validateParamValue(manifestName, spec, value) {
   const fail = (message) =>
     new WorkflowError(ERROR_CODES.INVALID_PARAM, `${manifestName}.${spec.name}: ${message}`, {
@@ -266,9 +274,14 @@ function validateParamValue(manifestName, spec, value) {
     });
   switch (spec.type) {
     case 'Number':
+      if (typeof value === 'bigint') return;
       if (typeof value !== 'number' || !Number.isFinite(value)) throw fail('expected a finite number');
       return;
     case 'Integer':
+      if (typeof value === 'bigint') {
+        if (value < -(2n ** 63n) || value > 2n ** 63n - 1n) throw fail('expected a signed 64-bit integer');
+        return;
+      }
       if (!Number.isInteger(value)) throw fail('expected an integer');
       return;
     case 'String':
@@ -298,10 +311,31 @@ function validateParamValue(manifestName, spec, value) {
 
 /** Validate a manifest structurally. */
 export function validateManifest(manifest) {
-  if (!manifest || typeof manifest !== 'object') throw failManifest(String(manifest), 'expected an object');
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw failManifest(String(manifest), 'expected an object');
+  }
   const name = String(manifest.name ?? '');
   const reason = validateId(name);
   if (reason) throw failManifest(name, reason);
+  for (const key of Object.keys(manifest)) {
+    if (
+      ![
+        'name',
+        'version',
+        'category',
+        'description',
+        'inputs',
+        'outputs',
+        'params',
+        'work_budget',
+        'cancellation',
+        'docs_link',
+        'source',
+      ].includes(key)
+    ) {
+      throw failManifest(name, `unknown field ${key}`);
+    }
+  }
   if (!Number.isInteger(manifest.version ?? 1) || (manifest.version ?? 1) < 1) {
     throw failManifest(name, 'version must be a positive integer');
   }
@@ -314,29 +348,96 @@ export function validateManifest(manifest) {
   if (typeof manifest.docs_link !== 'string' || manifest.docs_link.trim() === '') {
     throw failManifest(name, 'docs_link must not be empty');
   }
-  for (const [direction, ports] of [
-    ['input', manifest.inputs ?? []],
-    ['output', manifest.outputs ?? []],
-  ]) {
-    if (!Array.isArray(ports)) throw failManifest(name, `${direction}s must be an array`);
+  for (const direction of ['inputs', 'outputs']) {
+    if (!Array.isArray(manifest[direction])) throw failManifest(name, `${direction} must be an array`);
     const seen = new Set();
-    for (const item of ports) {
-      const portReason = validatePortName(item?.name);
-      if (portReason) throw failManifest(name, `${direction} port ${item?.name}: ${portReason}`);
+    for (const item of manifest[direction]) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw failManifest(name, `${direction} entries must be objects`);
+      }
+      const portReason = validatePortName(item.name);
+      if (portReason) throw failManifest(name, `${direction} port ${item.name}: ${portReason}`);
       if (!isPortType(item.type)) throw failManifest(name, `${direction} port ${item.name}: unknown type ${item.type}`);
+      if (typeof item.optional !== 'boolean') {
+        throw failManifest(name, `${direction} port ${item.name}: optional must be a boolean`);
+      }
+      if (typeof item.description !== 'string') {
+        throw failManifest(name, `${direction} port ${item.name}: description must be a string`);
+      }
       if (seen.has(item.name)) throw failManifest(name, `duplicate ${direction} port ${item.name}`);
       seen.add(item.name);
     }
   }
-  const params = manifest.params ?? [];
-  if (!Array.isArray(params)) throw failManifest(name, 'params must be an array');
+  if (!Array.isArray(manifest.params)) throw failManifest(name, 'params must be an array');
   const paramNames = new Set();
-  for (const item of params) {
-    if (typeof item?.name !== 'string' || item.name === '') throw failManifest(name, 'parameter names must not be empty');
+  for (const item of manifest.params) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw failManifest(name, 'parameter entries must be objects');
+    }
+    if (typeof item.name !== 'string' || item.name.trim() === '') {
+      throw failManifest(name, 'parameter names must not be empty');
+    }
     if (paramNames.has(item.name)) throw failManifest(name, `duplicate parameter ${item.name}`);
     paramNames.add(item.name);
-    if (item.default !== undefined && item.default !== null) {
-      validateParamValue(name, item, item.default);
+    if (typeof item.type !== 'string' || item.type.trim() === '') {
+      throw failManifest(name, `parameter ${item.name}: type must not be empty`);
+    }
+    if (!isParamType(item.type)) {
+      throw failManifest(name, `parameter ${item.name}: unknown type ${item.type}`);
+    }
+    if (typeof item.required !== 'boolean') {
+      throw failManifest(name, `parameter ${item.name}: required must be a boolean`);
+    }
+    if (typeof item.description !== 'string') {
+      throw failManifest(name, `parameter ${item.name}: description must be a string`);
+    }
+    if (item.default !== undefined) validateParamValue(name, item, item.default);
+  }
+  const budget = manifest.work_budget;
+  if (!budget || typeof budget !== 'object' || Array.isArray(budget)) {
+    throw failManifest(name, 'work_budget must be an object');
+  }
+  if (budget.kind === 'Unbounded') {
+    // no extra fields
+  } else if (budget.kind === 'CrateLimits') {
+    if (typeof budget.notes !== 'string' || budget.notes.trim() === '') {
+      throw failManifest(name, 'CrateLimits work_budget needs notes');
+    }
+  } else if (budget.kind === 'Explicit') {
+    if (typeof budget.operation !== 'string' || budget.operation.trim() === '') {
+      throw failManifest(name, 'Explicit work_budget needs an operation');
+    }
+    if (!Number.isInteger(budget.limit) || budget.limit < 1) {
+      throw failManifest(name, 'Explicit work_budget needs a positive integer limit');
+    }
+  } else {
+    throw failManifest(name, `unknown work_budget kind ${budget.kind}`);
+  }
+  const cancellation = manifest.cancellation;
+  if (!cancellation || typeof cancellation !== 'object' || Array.isArray(cancellation)) {
+    throw failManifest(name, 'cancellation must be an object');
+  }
+  if (cancellation.kind === 'Supported') {
+    if (typeof cancellation.check_interval !== 'string' || cancellation.check_interval.trim() === '') {
+      throw failManifest(name, 'Supported cancellation needs a check_interval');
+    }
+  } else if (cancellation.kind === 'Unsupported') {
+    if (typeof cancellation.reason !== 'string' || cancellation.reason.trim() === '') {
+      throw failManifest(name, 'Unsupported cancellation needs a reason');
+    }
+  } else {
+    throw failManifest(name, `unknown cancellation kind ${cancellation.kind}`);
+  }
+  if (manifest.source !== undefined) {
+    const source = manifest.source;
+    if (!source || typeof source !== 'object' || Array.isArray(source)) {
+      throw failManifest(name, 'source must be an object');
+    }
+    if (!['Curated', 'RawWasm', 'Custom'].includes(source.kind)) {
+      throw failManifest(name, `unknown source kind ${source.kind}`);
+    }
+    if (source.kind === 'RawWasm' && (typeof source.export !== 'string' || source.export === '')) {
+      throw failManifest(name, 'RawWasm source needs an export name');
     }
   }
   return manifest;

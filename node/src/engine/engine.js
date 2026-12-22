@@ -3,11 +3,18 @@
 // worker_threads is only chosen in Node.
 //
 // Determinism rules:
-// * nodes run in deterministic topological order (document order on ties);
+// * nodes are dispatched in deterministic topological order (node id on
+//   ties), and independent nodes may run concurrently up to
+//   `settings.max_workers`;
 // * ids, seeds, cache keys and output versions are pure functions of the
 //   workflow and its inputs;
+// * node seeds derive from `settings.seed` exactly like the shared Rust
+//   engine (`Seed::new(settings.seed).derive([id, kind, typeVersion])`);
 // * inputs are cached per session by the documented cache-key formula,
-//   never by wall-clock time.
+//   never by wall-clock time, and a cache entry is only served back to
+//   the node that produced it;
+// * work budgets are deterministic abstract units (`1` per node plus one
+//   per 1000 input samples, plus anything an executor charges).
 
 import '../nodes/builtin.js';
 import { canonicalClone, canonicalJson } from '../json.js';
@@ -83,6 +90,79 @@ function versionFromText(text) {
   return new OutputVersion(match ? BigInt(match[1]) : 0n);
 }
 
+function codedError(code, message, nodeId) {
+  const error = new Error(message);
+  error.code = code;
+  if (nodeId !== undefined) error.nodeId = nodeId;
+  return error;
+}
+
+// Deterministic abstract work estimate for one node's inputs: one unit
+// per node plus one per 1000 samples/cells. It is computed host-side so
+// worker jobs and inline jobs are charged identically.
+function valueWork(value) {
+  if (value === null || typeof value !== 'object') return 1;
+  if (Array.isArray(value.series)) {
+    let points = 0;
+    for (const series of value.series) {
+      points += Array.isArray(series?.timestamps_ms)
+        ? series.timestamps_ms.length
+        : Array.isArray(series?.values)
+          ? series.values.length
+          : 0;
+    }
+    return 1 + Math.ceil(points / 1000);
+  }
+  if (Array.isArray(value.columns)) {
+    let cells = 0;
+    for (const column of value.columns) cells += Array.isArray(column?.values) ? column.values.length : 0;
+    return 1 + Math.ceil(cells / 1000);
+  }
+  return 1;
+}
+
+function estimateWork(inputs) {
+  let units = 1;
+  for (const value of Object.values(inputs ?? {})) units += valueWork(value);
+  return units;
+}
+
+// A node's own manifest budget and the global engine budget both apply;
+// the tighter one wins (the shared engine's resolve_budget contract).
+function resolveBudget(manifest, settings) {
+  const nodeBudget = manifest.work_budget?.kind === 'Explicit' ? manifest.work_budget.limit : null;
+  const globalBudget = settings.work_budget === undefined ? null : settings.work_budget;
+  if (nodeBudget !== null && globalBudget !== null) return Math.min(nodeBudget, globalBudget);
+  return nodeBudget ?? globalBudget;
+}
+
+// Race one promise against an AbortSignal. `onAbort` performs the
+// backend-specific cancellation (terminating a worker, for example).
+function raceAbort(promise, signal, onAbort, nodeId) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    onAbort?.();
+    return Promise.reject(codedError('WORKER_CANCELLED', `node ${nodeId} was cancelled`, nodeId));
+  }
+  return new Promise((resolve, reject) => {
+    const listener = () => {
+      onAbort?.();
+      reject(codedError('WORKER_CANCELLED', `node ${nodeId} was cancelled`, nodeId));
+    };
+    signal.addEventListener('abort', listener, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', listener);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', listener);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** The engine instance returned by createEngine(). */
 export class Engine {
   constructor(settings = {}) {
@@ -97,6 +177,7 @@ export class Engine {
     this.inputFingerprints = new Map();
     this.logs = [];
     this.onLog = typeof settings.onLog === 'function' ? settings.onLog : undefined;
+    this.seedFingerprint = undefined;
   }
 
   log(level, event, fields = {}) {
@@ -150,7 +231,7 @@ export class Engine {
     this.logs = [];
     // Cache keys do not include the seed (ticket 2's exact formula), so
     // a different master seed must not reuse a previous run's outputs.
-    const seedFingerprint = String(workflow.seed);
+    const seedFingerprint = String(this.settings.seed);
     if (this.seedFingerprint !== undefined && this.seedFingerprint !== seedFingerprint) {
       this.cache.clear();
     }
@@ -163,8 +244,17 @@ export class Engine {
       const { NodeWorkerPool } = await import('./worker-pool.js');
       pool = new NodeWorkerPool({ size: this.settings.max_workers });
     }
+    const nodeById = new Map(workflow.nodes.map((node) => [node.id, node]));
+    const order = topologicalOrder(workflow);
+    const orderIndex = new Map(order.map((id, index) => [id, index]));
     const incoming = new Map(workflow.nodes.map((node) => [node.id, []]));
-    for (const edge of workflow.edges) incoming.get(edge.to.node).push(edge);
+    const dependencies = new Map(workflow.nodes.map((node) => [node.id, new Set()]));
+    const dependents = new Map(workflow.nodes.map((node) => [node.id, new Set()]));
+    for (const edge of workflow.edges) {
+      incoming.get(edge.to.node).push(edge);
+      dependencies.get(edge.to.node).add(edge.from.node);
+      dependents.get(edge.from.node).add(edge.to.node);
+    }
     // Id-keyed maps are null-prototype: ids such as `__proto__` are
     // legal in the schema and must stay ordinary keys.
     const outputs = Object.create(null);
@@ -173,123 +263,293 @@ export class Engine {
     const errors = [];
     const timings = [];
     const sinks = [];
-    const order = topologicalOrder(workflow);
+    const remaining = new Map([...dependencies].map(([id, deps]) => [id, deps.size]));
+    const ready = [];
+    const insertReady = (id) => {
+      const index = orderIndex.get(id) ?? Number.MAX_SAFE_INTEGER;
+      let low = 0;
+      let high = ready.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if ((orderIndex.get(ready[middle]) ?? Number.MAX_SAFE_INTEGER) < index) low = middle + 1;
+        else high = middle;
+      }
+      ready.splice(low, 0, id);
+    };
+    for (const id of order) if (remaining.get(id) === 0) insertReady(id);
+    const done = new Set();
+    const unusable = new Set();
+    const running = new Map();
     // Worker context is a complete NodeExecutionContext: the full
     // workflow document plus every cloneable engine setting (callbacks,
     // clocks and abort signals stay on the host side).
     const workerSettings = publicSettings(this.settings);
+    const maxConcurrent = Math.max(1, this.settings.max_workers);
     let status = 'ok';
+    let aborted = false;
+
+    // Settle one node and release its dependents. `usable` is false for a
+    // failed node and for every node blocked by an upstream failure.
+    const settle = (nodeId, usable) => {
+      const queue = [{ id: nodeId, usable }];
+      while (queue.length > 0) {
+        const { id, usable: isUsable } = queue.shift();
+        if (done.has(id)) continue;
+        done.add(id);
+        if (!isUsable) unusable.add(id);
+        for (const dependent of dependents.get(id) ?? []) {
+          if (done.has(dependent)) continue;
+          remaining.set(dependent, remaining.get(dependent) - 1);
+          if (remaining.get(dependent) !== 0) continue;
+          const blocked = [...dependencies.get(dependent)].some((upstream) => unusable.has(upstream));
+          if (blocked) {
+            this.log('warn', 'node_blocked', { nodeId: dependent, upstream: id });
+            queue.push({ id: dependent, usable: false });
+          } else {
+            insertReady(dependent);
+          }
+        }
+      }
+    };
+
+    const isCacheable = (manifest) => manifest.category !== 'Input' && manifest.category !== 'Output';
+
+    const executeNode = async ({ node, manifest, params, nodeInputs, refs, key, typeVersion, nodeSeed }) => {
+      const started = this.clock();
+      this.log('info', 'node_start', { nodeId: node.id, nodeType: node.kind });
+      const budget = resolveBudget(manifest, this.settings);
+      let workUsed = 0;
+      const chargeWork = (units) => {
+        if (!Number.isFinite(units) || units < 0) {
+          throw codedError('NODE_FAILED', `node ${node.id} charged invalid work units ${units}`, node.id);
+        }
+        workUsed += units;
+        if (budget !== null && workUsed > budget) {
+          throw codedError(
+            'BUDGET_EXCEEDED',
+            `node ${node.id} exceeded its work budget: ${workUsed} units used, limit ${budget}`,
+            node.id,
+          );
+        }
+      };
+      chargeWork(estimateWork(nodeInputs));
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      if (this.signal) {
+        if (this.signal.aborted) controller.abort();
+        else this.signal.addEventListener('abort', onAbort, { once: true });
+      }
+      const context = {
+        node,
+        params,
+        inputs: nodeInputs,
+        inputValues: inputs,
+        workflow,
+        settings: this.settings,
+        seed: nodeSeed,
+        signal: controller.signal,
+        chargeWork,
+        workUsed: () => workUsed,
+        sink: (value) => sinks.push({ nodeId: node.id, nodeType: node.kind, value }),
+      };
+      try {
+        const useWorker =
+          pool !== null && manifest.source?.kind === 'Curated' && !['Input', 'Output'].includes(manifest.category);
+        if (useWorker) {
+          this.log('debug', 'worker_dispatch', { nodeId: node.id, nodeType: node.kind });
+          const job = pool.run({
+            node,
+            nodeType: node.kind,
+            version: typeVersion,
+            params,
+            inputs: nodeInputs,
+            workflow,
+            rawInput: workflow.raw_input,
+            inputValues: inputs,
+            settings: workerSettings,
+            seed: nodeSeed,
+          });
+          return await raceAbort(job.promise, controller.signal, () => job.cancel(), node.id);
+        }
+        return await raceAbort(
+          Promise.resolve().then(() => getExecutor(node.kind, typeVersion)(context)),
+          controller.signal,
+          undefined,
+          node.id,
+        );
+      } finally {
+        this.signal?.removeEventListener?.('abort', onAbort);
+        const finished = this.clock();
+        timings.push({
+          nodeId: node.id,
+          nodeType: node.kind,
+          startedAtMs: started,
+          finishedAtMs: finished,
+          durationMs: Math.max(0, finished - started),
+          workUnits: workUsed,
+        });
+      }
+    };
+
     try {
-      for (const nodeId of order) {
-        if (this.signal?.aborted) {
-          const error = { code: publicErrorCode('WORKER_CANCELLED'), nodeId, message: 'run cancelled' };
-          errors.push(error);
+      for (;;) {
+        if (this.signal?.aborted && !aborted) {
+          aborted = true;
           status = 'error';
-          this.log('warn', 'node_cancelled', { nodeId });
-          break;
+          this.log('warn', 'run_cancelled', {});
         }
-        const node = workflow.nodes.find((item) => item.id === nodeId);
-        const manifest = getNodeManifest(node.kind);
-        const params = effectiveParams(manifest, node.params, node.id);
-        const nodeInputs = Object.create(null);
-        const refs = [];
-        for (const edge of incoming.get(nodeId)) {
-          const upstream = outputs[edge.from.node]?.[edge.from.port];
-          if (upstream === undefined) {
-            throw new Error(`upstream ${edge.from.node}:${edge.from.port} produced no value for ${nodeId}:${edge.to.port}`);
+        while (!aborted && ready.length > 0 && running.size < maxConcurrent) {
+          const nodeId = ready.shift();
+          if (done.has(nodeId)) continue;
+          const node = nodeById.get(nodeId);
+          const manifest = getNodeManifest(node.kind);
+          const params = effectiveParams(manifest, node.params, node.id);
+          const nodeInputs = Object.create(null);
+          const refs = [];
+          let missing = false;
+          for (const edge of incoming.get(nodeId)) {
+            const upstream = outputs[edge.from.node]?.[edge.from.port];
+            if (upstream === undefined) {
+              missing = true;
+              errors.push({
+                code: 'NODE_EXECUTION_FAILED',
+                nodeId,
+                nodeType: node.kind,
+                message: `upstream ${edge.from.node}:${edge.from.port} produced no value for ${nodeId}:${edge.to.port}`,
+              });
+              break;
+            }
+            nodeInputs[edge.to.port] = upstream;
+            const version = this.versions.peek(edge.from.node, edge.from.port) ?? new OutputVersion(0n);
+            refs.push(inputPortRef(edge.from.node, edge.from.port, version.toString()));
           }
-          nodeInputs[edge.to.port] = upstream;
-          const version = this.versions.peek(edge.from.node, edge.from.port) ?? new OutputVersion(0n);
-          refs.push(inputPortRef(edge.from.node, edge.from.port, version.toString()));
+          if (missing) {
+            status = 'error';
+            this.log('error', 'node_error', { nodeId, nodeType: node.kind, code: 'NODE_EXECUTION_FAILED' });
+            settle(nodeId, false);
+            continue;
+          }
+          for (const port of manifest.inputs) {
+            if (!port.optional && !(port.name in nodeInputs)) {
+              errors.push({
+                code: 'NODE_EXECUTION_FAILED',
+                nodeId,
+                nodeType: node.kind,
+                message: `node ${node.id} is missing required input ${port.name}`,
+              });
+              status = 'error';
+              settle(nodeId, false);
+              missing = true;
+              break;
+            }
+          }
+          if (missing) continue;
+          const typeVersion = manifest.version ?? 1;
+          // Deterministic node seed from the master engine seed and the
+          // documented label path [node id, node type, type version].
+          const nodeSeed = deriveSeed(this.settings.seed, [node.id, node.kind, String(typeVersion)]);
+          const key = cacheKey(ENGINE_VERSION, node.kind, typeVersion, params, refs);
+          let cached = isCacheable(manifest) ? this.cache.lookup(key, node.id) : undefined;
+          if (
+            cached &&
+            Object.keys(cached.outputs).some(
+              (port) => !manifest.outputs.some((item) => item.name === port),
+            )
+          ) {
+            // The manifest changed since the entry was written (for
+            // example a custom node was re-registered): the entry no
+            // longer describes this node's ports, so drop it and run.
+            this.cache.invalidate(key, node.id);
+            cached = undefined;
+          }
+          if (cached) {
+            // Adoption clones the stored values: one node mutating its
+            // inputs must never mutate the session cache or another
+            // node's outputs.
+            outputs[node.id] = canonicalClone(cached.outputs);
+            outputVersions[node.id] = {};
+            for (const [port, text] of Object.entries(cached.outputVersions)) {
+              const version = this.versions.observe(node.id, port, versionFromText(text));
+              outputVersions[node.id][port] = version.toString();
+              portTypes[`${node.id}:${port}`] = manifest.outputs.find((item) => item.name === port)?.type;
+            }
+            this.log('debug', 'cache_hit', { nodeId: node.id, nodeType: node.kind, cacheKey: key });
+            settle(node.id, true);
+            continue;
+          }
+          if (!getExecutor(node.kind, typeVersion)) {
+            errors.push({
+              code: 'NODE_EXECUTION_FAILED',
+              nodeId,
+              nodeType: node.kind,
+              message: `no executor registered for ${node.kind}@${typeVersion}`,
+            });
+            status = 'error';
+            settle(node.id, false);
+            continue;
+          }
+          const task = executeNode({ node, manifest, params, nodeInputs, refs, key, typeVersion, nodeSeed })
+            .then((result) => ({ nodeId, ok: true, result, key }))
+            .catch((error) => ({ nodeId, ok: false, error }));
+          running.set(nodeId, task);
         }
-        for (const port of manifest.inputs) {
-          if (!port.optional && !(port.name in nodeInputs)) {
-            throw new Error(`node ${node.id} is missing required input ${port.name}`);
-          }
-        }
-        const typeVersion = manifest.version ?? 1;
-        // Deterministic node seed from the workflow seed and the
-        // documented label path [node id, node type, type version].
-        const nodeSeed = deriveSeed(workflow.seed, [node.id, node.kind, String(typeVersion)]);
-        const key = cacheKey(ENGINE_VERSION, node.kind, typeVersion, params, refs);
-        // Inputs are never cached (they own the run's input values) and
-        // Outputs are side-effecting sinks: a cache hit would skip the
-        // executor and silently drop sink() on a second run.
-        const cacheable = manifest.category !== 'Input' && manifest.category !== 'Output';
-        const cached = cacheable ? this.cache.lookup(key) : undefined;
-        if (cached) {
-          outputs[node.id] = cached.outputs;
-          outputVersions[node.id] = {};
-          for (const [port, text] of Object.entries(cached.outputVersions)) {
-            const version = this.versions.observe(node.id, port, versionFromText(text));
-            outputVersions[node.id][port] = version.toString();
-            portTypes[`${node.id}:${port}`] = manifest.outputs.find((item) => item.name === port)?.type;
-          }
-          this.log('debug', 'cache_hit', { nodeId: node.id, nodeType: node.kind, cacheKey: key });
+        if (running.size === 0) {
+          if (aborted || ready.length === 0) break;
           continue;
         }
-        const executor = getExecutor(node.kind, typeVersion);
-        if (!executor) {
-          throw new Error(`no executor registered for ${node.kind}@${typeVersion}`);
-        }
-        const started = this.clock();
-        this.log('info', 'node_start', { nodeId: node.id, nodeType: node.kind });
-        const context = {
-          node,
-          params,
-          inputs: nodeInputs,
-          inputValues: inputs,
-          workflow,
-          settings: this.settings,
-          seed: nodeSeed,
-          sink: (value) => sinks.push({ nodeId: node.id, nodeType: node.kind, value }),
-        };
-        let result;
-        try {
-          const useWorker = pool !== null && manifest.source?.kind === 'Curated' && !['Input', 'Output'].includes(manifest.category);
-          if (useWorker) {
-            this.log('debug', 'worker_dispatch', { nodeId: node.id, nodeType: node.kind });
-            result = await pool.run({
-              node,
-              nodeType: node.kind,
-              version: typeVersion,
-              params,
-              inputs: nodeInputs,
-              workflow,
-              rawInput: workflow.raw_input,
-              inputValues: inputs,
-              settings: workerSettings,
-              seed: nodeSeed,
-            });
-          } else {
-            result = await executor(context);
-          }
-        } catch (error) {
+        const settled = await Promise.race(running.values());
+        running.delete(settled.nodeId);
+        const node = nodeById.get(settled.nodeId);
+        const manifest = getNodeManifest(node.kind);
+        if (!settled.ok) {
+          const error = settled.error;
           const code = publicErrorCode(error?.code);
           const message = error?.message ?? String(error);
           errors.push({ code, nodeId: node.id, nodeType: node.kind, message, details: error?.details });
           this.log('error', 'node_error', { nodeId: node.id, nodeType: node.kind, code, message });
-          timings.push({
+          status = 'error';
+          settle(node.id, false);
+          continue;
+        }
+        const result = settled.result ?? {};
+        let invalidPort = null;
+        for (const port of Object.keys(result)) {
+          if (!manifest.outputs.some((item) => item.name === port)) invalidPort = port;
+        }
+        if (invalidPort !== null) {
+          errors.push({
+            code: 'NODE_EXECUTION_FAILED',
             nodeId: node.id,
             nodeType: node.kind,
-            startedAtMs: started,
-            finishedAtMs: this.clock(),
-            durationMs: Math.max(0, this.clock() - started),
-            status: 'error',
+            message: `executor produced unknown output port ${invalidPort}`,
           });
           status = 'error';
-          break;
+          this.log('error', 'node_error', {
+            nodeId: node.id,
+            nodeType: node.kind,
+            code: 'NODE_EXECUTION_FAILED',
+            message: `executor produced unknown output port ${invalidPort}`,
+          });
+          settle(node.id, false);
+          continue;
         }
-        const finished = this.clock();
-        result = result ?? {};
-        for (const port of Object.keys(result)) {
-          if (!manifest.outputs.some((item) => item.name === port)) {
-            errors.push({ code: 'NODE_EXECUTION_FAILED', nodeId: node.id, nodeType: node.kind, message: `executor produced unknown output port ${port}` });
-            status = 'error';
-            break;
-          }
+        const missingOutputs = manifest.outputs
+          .filter((port) => !port.optional && !(port.name === 'error' && port.type === 'Error'))
+          .filter((port) => !(port.name in result))
+          .map((port) => port.name);
+        if (missingOutputs.length > 0) {
+          const message = `executor is missing output ports: ${missingOutputs.join(', ')}`;
+          errors.push({ code: 'NODE_EXECUTION_FAILED', nodeId: node.id, nodeType: node.kind, message });
+          status = 'error';
+          this.log('error', 'node_error', {
+            nodeId: node.id,
+            nodeType: node.kind,
+            code: 'NODE_EXECUTION_FAILED',
+            message,
+          });
+          settle(node.id, false);
+          continue;
         }
-        if (status === 'error') break;
         outputs[node.id] = result;
         outputVersions[node.id] = {};
         const cachedVersions = {};
@@ -299,45 +559,48 @@ export class Engine {
           cachedVersions[port] = version.toString();
           portTypes[`${node.id}:${port}`] = manifest.outputs.find((item) => item.name === port)?.type;
         }
-        if (cacheable) {
+        const key = settled.key;
+        if (isCacheable(manifest)) {
           this.cache.store({
             cacheKey: key,
             nodeId: node.id,
             nodeType: node.kind,
-            typeVersion,
+            typeVersion: manifest.version ?? 1,
             outputs: canonicalClone(result),
             outputVersions: cachedVersions,
           });
         }
-        timings.push({
-          nodeId: node.id,
-          nodeType: node.kind,
-          startedAtMs: started,
-          finishedAtMs: finished,
-          durationMs: Math.max(0, finished - started),
-          status: 'ok',
-        });
         this.log('info', 'node_complete', { nodeId: node.id, nodeType: node.kind });
+        settle(node.id, true);
       }
-    } catch (error) {
-      const code = publicErrorCode(error?.code);
-      errors.push({ code, message: error?.message ?? String(error), details: error?.details });
-      this.log('error', 'run_error', { code, message: error?.message ?? String(error) });
-      status = 'error';
     } finally {
       if (pool) await pool.close();
     }
     const ports = [];
-    for (const [nodeId, nodeOutputs] of Object.entries(outputs)) {
-      for (const [port, value] of Object.entries(nodeOutputs)) {
+    for (const nodeId of order) {
+      const nodeOutputs = outputs[nodeId];
+      if (!nodeOutputs) continue;
+      const manifest = getNodeManifest(nodeById.get(nodeId).kind);
+      const declared = (manifest?.outputs ?? []).map((item) => item.name);
+      const names = [
+        ...declared.filter((port) => Object.prototype.hasOwnProperty.call(nodeOutputs, port)),
+        ...Object.keys(nodeOutputs).filter((port) => !declared.includes(port)),
+      ];
+      for (const port of names) {
         ports.push({
           nodeId,
           port,
-          value,
+          value: nodeOutputs[port],
           version: outputVersions[nodeId]?.[port] ?? 'v1',
           type: portTypes[`${nodeId}:${port}`],
         });
       }
+    }
+    sinks.sort((left, right) => (orderIndex.get(left.nodeId) ?? 0) - (orderIndex.get(right.nodeId) ?? 0));
+    timings.sort((left, right) => (orderIndex.get(left.nodeId) ?? 0) - (orderIndex.get(right.nodeId) ?? 0));
+    errors.sort((left, right) => (orderIndex.get(left.nodeId) ?? 0) - (orderIndex.get(right.nodeId) ?? 0));
+    if (aborted && errors.length === 0) {
+      errors.push({ code: 'WORKER_FAILED', message: 'run cancelled' });
     }
     this.log(status === 'ok' ? 'info' : 'error', 'run_complete', {
       status,

@@ -7,11 +7,12 @@
 // Pure JSON-value helpers
 // ---------------------------------------------------------------------------
 
-import { canonicalJson, canonicalJsonPretty, compareScalars, isPlainObject, parseJsonText } from './json.js';
+import { canonicalJson, canonicalJsonPretty, compareScalars, isPlainObject, NUMBER_SPELLING, parseJsonText } from './json.js';
 import { DEFAULT_SEED, validateId, validatePortName } from './ids.js';
 import { portTypeAccepts } from './ports.js';
 import { getRegistry, getNodeManifest, effectiveParams } from './registry.js';
 import { ERROR_CODES, WorkflowError } from './errors.js';
+import * as core from './wasm/core.js';
 
 export const SCHEMA_VERSION = 1;
 export const MAX_WORKFLOW_NODES = 10_000;
@@ -107,11 +108,30 @@ function parsePosition(value, path) {
   if (value === null || value === undefined) return null;
   const map = requireObject(value, path);
   rejectUnknown(map, ['x', 'y'], path);
-  const x = map.x;
-  const y = map.y;
-  if (typeof x !== 'number' || !Number.isFinite(x)) throw invalid(`${path}.x`, 'expected a number');
-  if (typeof y !== 'number' || !Number.isFinite(y)) throw invalid(`${path}.y`, 'expected a number');
-  return { x, y };
+  const coordinate = (raw, at) => {
+    // The foundation stores coordinates as f64; a JSON integer outside the
+    // safe range arrives as bigint and converts exactly like Rust's as_f64.
+    if (typeof raw === 'bigint') return Number(raw);
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) throw invalid(at, 'expected a number');
+    return raw;
+  };
+  const x = coordinate(map.x, `${path}.x`);
+  const y = coordinate(map.y, `${path}.y`);
+  if (!Number.isFinite(x)) throw invalid(`${path}.x`, 'expected a finite number');
+  if (!Number.isFinite(y)) throw invalid(`${path}.y`, 'expected a finite number');
+  // The foundation stores coordinates as f64, so its canonical writer
+  // always emits a float (`1.0`, not `1`). Record that spelling on the
+  // parsed position so canonical JSON matches the shared core exactly.
+  const position = { x, y };
+  Object.defineProperty(position, NUMBER_SPELLING, {
+    value: new Map([
+      ['x', 'float'],
+      ['y', 'float'],
+    ]),
+    enumerable: false,
+    configurable: true,
+  });
+  return position;
 }
 
 function parseNode(value, path) {
@@ -320,6 +340,25 @@ function migrateV0ToV1(input) {
 
 /** Parse a workflow from text/Buffer/object and migrate it to v1. */
 export function migrateWorkflow(input) {
+  // The shared foundation owns the workflow document contract: parse,
+  // validate field shapes and migrate v0 through the same Rust code the
+  // browser/Rust packages use. Custom node kinds are only checked later
+  // by the JS registry-aware graph validation.
+  if (typeof WebAssembly === 'object') {
+    if (input === undefined || input === null) {
+      throw new WorkflowError(
+        ERROR_CODES.INVALID_SCHEMA,
+        '$: expected object',
+        { path: '$' },
+      );
+    }
+    let text;
+    if (typeof input === 'string') text = input;
+    else if (typeof Buffer !== 'undefined' && Buffer.isBuffer(input)) text = input.toString('utf8');
+    else if (input instanceof Uint8Array) text = new TextDecoder().decode(input);
+    else text = canonicalJson(stripUndefined(input));
+    return parseWorkflowV1(parseJsonText(core.migrateWorkflowText(text)));
+  }
   let value = input;
   if (typeof value === 'string') {
     value = parseJsonText(value);
@@ -348,6 +387,21 @@ export function migrateWorkflow(input) {
   }
   if (version === 0) return parseWorkflowV1(migrateV0ToV1(value));
   throw new WorkflowError(ERROR_CODES.UNSUPPORTED_MIGRATION, `no migration from ${version} to ${SCHEMA_VERSION}`);
+}
+
+// A JS value may carry `key: undefined` (a legacy migration shape or a
+// caller spreading optional fields); JSON has no undefined, so drop it
+// before handing the document to the foundation.
+function stripUndefined(value) {
+  if (Array.isArray(value)) return value.map(stripUndefined);
+  if (isPlainObject(value)) {
+    const output = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (item !== undefined) output[key] = stripUndefined(item);
+    }
+    return output;
+  }
+  return value;
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +536,16 @@ export function validateWorkflowGraph(workflow) {
     }
   }
   topologicalOrder(workflow);
+  // For workflows made only of curated nodes the shared foundation can
+  // validate the document too. JS validation stays authoritative for
+  // registry-aware checks and custom node types, but a disagreement here
+  // means the two schema implementations drifted.
+  if (
+    typeof WebAssembly === 'object' &&
+    workflow.nodes.every((node) => getNodeManifest(node.kind)?.source?.kind === 'Curated')
+  ) {
+    core.validateWorkflowText(canonicalJson(workflow));
+  }
   return workflow;
 }
 

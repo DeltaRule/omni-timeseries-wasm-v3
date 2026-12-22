@@ -12,6 +12,10 @@
 // digits (the same bytes the Rust foundation writes for u64/i64).
 
 import { ERROR_CODES, WorkflowError } from './errors.js';
+import {
+  canonicalJsonPrettyText as coreCanonicalJsonPrettyText,
+  canonicalJsonText as coreCanonicalJsonText,
+} from './wasm/core.js';
 
 export const MAX_JSON_DEPTH = 128;
 
@@ -246,7 +250,10 @@ function integerText(value) {
   if (value < I64_MIN_NUMBER || value >= U64_MAX_EXCLUSIVE_NUMBER) {
     return formatRustFloat(value);
   }
-  return String(value);
+  // String() is shortest-round-trip, which is lossy for integers above
+  // 2^53 (it prints 9223372036854776000 for 2^63). BigInt() recovers the
+  // exact integer value of the f64.
+  return Number.isSafeInteger(value) ? String(value) : BigInt(value).toString();
 }
 
 function numberText(value, kind) {
@@ -358,12 +365,21 @@ function writePretty(value, out, indent, kind) {
   out.push(pad, '}');
 }
 
+// The shared Rust foundation is the authority for canonical JSON bytes:
+// the local writer produces the spelling-preserving text (bigint digits,
+// recorded float spellings), and the foundation re-canonicalises it. The
+// local writer stays as the fallback for runtimes without WebAssembly.
+function coreCanonical(text, pretty) {
+  if (typeof WebAssembly !== 'object') return text;
+  return pretty ? coreCanonicalJsonPrettyText(text) : coreCanonicalJsonText(text);
+}
+
 /** Canonical compact JSON text (no trailing newline). */
 export function canonicalJson(value) {
   assertJsonValue(value);
   const out = [];
   writeCompact(value, out);
-  return out.join('');
+  return coreCanonical(out.join(''), false);
 }
 
 /** Canonical pretty JSON text (two-space indent, trailing newline). */
@@ -371,7 +387,7 @@ export function canonicalJsonPretty(value) {
   assertJsonValue(value);
   const out = [];
   writePretty(value, out, 0);
-  return `${out.join('')}\n`;
+  return coreCanonical(`${out.join('')}\n`, true);
 }
 
 /** Deep clone through canonical JSON, normalising key order. */
@@ -389,8 +405,19 @@ export function canonicalClone(value) {
  * no non-finite numbers, no lone surrogates, no trailing characters and
  * a 128-level nesting cap. Integer literals outside the IEEE-754 safe
  * range are returned as bigint so u64 seeds stay exact.
+ *
+ * The shared Rust foundation parses and canonicalises the document
+ * first, so syntax, depth, range and duplicate-key rejection are the
+ * core's decisions; the local parser then rebuilds the value (with its
+ * float-spelling annotations) from the canonical text.
  */
 export function parseJsonText(text, path = '$') {
+  const source = String(text);
+  if (typeof WebAssembly !== 'object') return parseJsonTextLocal(source, path);
+  return parseJsonTextLocal(coreCanonicalJsonText(source), path);
+}
+
+function parseJsonTextLocal(text, path = '$') {
   const source = String(text);
   let index = 0;
   const fail = (message) => {

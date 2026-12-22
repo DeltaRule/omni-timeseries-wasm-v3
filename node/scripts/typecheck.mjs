@@ -79,11 +79,14 @@ if (process.exitCode) process.exit(process.exitCode);
 
 const localTsc = path.join(ROOT, 'node_modules', '.bin', 'tsc');
 const tsc = existsSync(localTsc) ? localTsc : spawnSync('sh', ['-c', 'command -v tsc'], { encoding: 'utf8' }).stdout.trim();
-if (tsc) {
-  const result = spawnSync(tsc, ['--noEmit', '--project', path.join(ROOT, 'tsconfig.json')], {
-    cwd: ROOT,
-    stdio: 'inherit',
-  });
-  process.exit(result.status ?? 1);
+if (!tsc) {
+  console.error(
+    'TypeScript is required for `npm run typecheck`: run `npm install` in node/ (the declarations cannot be typechecked without tsc).',
+  );
+  process.exit(1);
 }
-console.log('TypeScript is not installed; JavaScript syntax checks passed instead.');
+const result = spawnSync(tsc, ['--noEmit', '--project', path.join(ROOT, 'tsconfig.json')], {
+  cwd: ROOT,
+  stdio: 'inherit',
+});
+process.exit(result.status ?? 1);

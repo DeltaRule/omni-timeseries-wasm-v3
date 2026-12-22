@@ -339,6 +339,55 @@ fn value_as_array<'a>(value: &'a JsonValue, path: &str) -> Result<&'a [JsonValue
     })
 }
 
+fn table_value_error(path: &str, message: String) -> WorkflowError {
+    WorkflowError::InvalidTable {
+        format: "table",
+        message: format!("{path}: {message}"),
+    }
+}
+
+fn int64_column_value(item: &JsonValue, path: &str) -> Result<Option<i64>, WorkflowError> {
+    match item {
+        JsonValue::Null => Ok(None),
+        other => other.as_i64().map(Some).ok_or_else(|| {
+            table_value_error(
+                path,
+                format!(
+                    "expected an exact Int64 integer or null, found {}",
+                    other.kind()
+                ),
+            )
+        }),
+    }
+}
+
+fn float64_column_value(item: &JsonValue, path: &str) -> Result<Option<f64>, WorkflowError> {
+    match item {
+        JsonValue::Null => Ok(None),
+        JsonValue::String(text) if text == "NaN" => Ok(Some(f64::NAN)),
+        other => {
+            let value = other.as_f64().ok_or_else(|| {
+                table_value_error(
+                    path,
+                    format!("expected a number, \"NaN\" or null, found {}", other.kind()),
+                )
+            })?;
+            // Integers above 2^53 do not round-trip through f64: reject
+            // them instead of silently storing a different number.
+            let round_trip = JsonValue::from(value);
+            if (other.as_i64().is_some() && round_trip.as_i64() != other.as_i64())
+                || (other.as_u64().is_some() && round_trip.as_u64() != other.as_u64())
+            {
+                return Err(table_value_error(
+                    path,
+                    format!("integer {other:?} is not exactly representable as Float64"),
+                ));
+            }
+            Ok(Some(value))
+        }
+    }
+}
+
 fn table_from_json(value: &JsonValue) -> Result<ColumnarTable, WorkflowError> {
     let map = value
         .as_object()
@@ -387,32 +436,15 @@ fn table_from_json(value: &JsonValue) -> Result<ColumnarTable, WorkflowError> {
             ColumnType::Int64 => ColumnData::I64(
                 values
                     .iter()
-                    .map(JsonValue::as_i64)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|item| item.map(Some).unwrap_or(None))
-                    .collect(),
+                    .map(|item| int64_column_value(item, &format!("$.columns[{index}].values")))
+                    .collect::<Result<Vec<_>, _>>()?,
             ),
-            ColumnType::Float64 => {
-                ColumnData::F64(
-                    values
-                        .iter()
-                        .map(|item| match item {
-                            JsonValue::Null => Ok(None),
-                            JsonValue::String(text) if text == "NaN" => Ok(Some(f64::NAN)),
-                            other => other.as_f64().map(Some).ok_or_else(|| {
-                                WorkflowError::InvalidTable {
-                                    format: "table",
-                                    message: format!(
-                                        "expected a number, \"NaN\" or null, found {}",
-                                        other.kind()
-                                    ),
-                                }
-                            }),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                )
-            }
+            ColumnType::Float64 => ColumnData::F64(
+                values
+                    .iter()
+                    .map(|item| float64_column_value(item, &format!("$.columns[{index}].values")))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
             ColumnType::Boolean => ColumnData::Bool(
                 values
                     .iter()

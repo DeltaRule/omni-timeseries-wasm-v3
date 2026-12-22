@@ -186,6 +186,8 @@ export interface EngineSettings {
   theme: 'system' | 'light' | 'dark';
   reduce_motion: boolean;
   backend: 'auto' | 'inline' | 'worker_threads';
+  /** Optional cancellation signal for a run. */
+  signal?: AbortSignal;
 }
 
 export interface LogEntry {
@@ -201,7 +203,9 @@ export interface NodeTiming {
   startedAtMs: number;
   finishedAtMs: number;
   durationMs: number;
-  status: 'ok' | 'error';
+  status?: 'ok' | 'error';
+  /** Abstract work units charged during the execution. */
+  workUnits?: number;
 }
 
 export interface RunError {
@@ -254,8 +258,14 @@ export interface NodeExecutionContext {
   inputValues: Record<string, string | Uint8Array | DatasetPayload>;
   workflow: WorkflowV1;
   settings: EngineSettings;
-  /** Deterministic u64 seed derived from the workflow seed and node identity. */
+  /** Deterministic u64 seed derived from the engine master seed and node identity. */
   seed: bigint;
+  /** Aborts when the run is cancelled. */
+  signal?: AbortSignal;
+  /** Charge abstract work units against the node's resolved work budget. */
+  chargeWork?: (units: number) => void;
+  /** Work units charged so far. */
+  workUsed?: () => number;
   sink?: (value: unknown) => void;
 }
 

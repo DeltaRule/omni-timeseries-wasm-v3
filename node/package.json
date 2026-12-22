@@ -27,10 +27,12 @@
     "README.md"
   ],
   "devDependencies": {
+    "playwright": "^1.66.1",
     "typescript": "^7.1.2"
   },
   "scripts": {
     "test": "node --test",
+    "test:browser": "node --test test/parity.test.js",
     "typecheck": "node scripts/typecheck.mjs",
     "lint": "node scripts/typecheck.mjs",
     "build:wasm": "node scripts/build-wasm-core.mjs",

@@ -17,14 +17,19 @@ The package tests cover four parity layers:
   dataset JSON, series ordering, CSV/TSV/JSON bytes and malformed-input
   rejection against the JavaScript facade. The embedded artifact's
   SHA-256 is pinned in `src/wasm/core-bytes.js`.
-* **browser-host parity**: `scripts/browser-host-runner.mjs` executes
-  the browser entry point (including the same WASM foundation) in an
-  isolated JS realm that only has web-platform globals (`TextEncoder`,
-  `TextDecoder`, `WebAssembly`, `atob`, `structuredClone`, timers) and
-  no `process`, `Buffer`, `require` or filesystem access; it also
-  asserts that the Node-only `worker_threads` backend is rejected there.
-  Its canonical outputs are compared byte-for-byte with the Node
-  `worker_threads` run.
+* **browser-globals realm parity**: `scripts/browser-host-runner.mjs`
+  executes the browser entry point (including the same WASM foundation)
+  in an isolated JS realm that only has web-platform globals
+  (`TextEncoder`, `TextDecoder`, `WebAssembly`, `atob`,
+  `structuredClone`, timers, `AbortController`) and no `process`,
+  `Buffer`, `require` or filesystem access; it also asserts that the
+  Node-only `worker_threads` backend is rejected there. Its canonical
+  outputs are compared byte-for-byte with the Node `worker_threads` run.
+* **real browser parity** (optional): `scripts/browser-playwright-runner.mjs`
+  serves the package over a local HTTP origin and runs the same fixture in
+  Chromium through Playwright. It is skipped unless the `playwright`
+  devDependency and its Chromium binary are installed
+  (`npx playwright install chromium`); the realm test above always runs.
 * **transport parity**: the same shared core with the inline backend
   versus the Node `worker_threads` adapter, including CSV/TSV/JSON
   serialisation of every port.
@@ -33,11 +38,10 @@ The package tests cover four parity layers:
   replayed against this package, plus pinned SHA-256 and cache-key
   vectors.
 
-A browser binary is not part of this repository (and `site/` does not
-expose the workflow engine), so the browser-globals realm is the
-browser-side harness here; it runs the same WASM foundation a browser
-would. This is recorded as an explicit deviation in "Known divergences"
-below.
+The browser-globals realm is not a browser process: it runs the same WASM
+foundation with browser-provided globals only. The real Chromium test is
+the browser-process check when a browser is available; `site/` does not
+expose the workflow engine.
 
 ## Install
 
@@ -45,11 +49,12 @@ below.
 cd node
 npm install          # no runtime dependencies
 npm test             # node --test
-npm run typecheck    # always checks the .d.ts against runtime exports; full tsc when installed
+npm run typecheck    # checks .d.ts against runtime exports, then runs tsc (requires npm install)
 npm link             # makes the omni-timeseries-workflow CLI available
 ```
 
-Node.js 22+ is the supported runtime (`engines` in package.json).
+Node.js 22+ is the supported runtime (`engines` in package.json); the
+suite and typecheck pass on Node 22.
 
 ## CLI
 
@@ -137,16 +142,27 @@ Run `omni-timeseries-workflow nodes list` for the full catalogue.
 ## Determinism
 
 Ids are content-derived FNV-1a 64 hashes with length-prefixed parts.
-Workflow seeds are u64 values and stay exact: values up to
+Seeds are u64 values and stay exact: values up to
 `Number.MAX_SAFE_INTEGER` are plain numbers, larger ones are carried as
 `bigint` (the strict JSON parser returns a bigint for an exact integer
-literal), each node gets the documented derived seed
-`deriveSeed(workflow.seed, [node.id, node.kind, String(typeVersion)])`,
-and seed derivation masks to 64 bits. Cache keys follow the documented
-formula
+literal). `EngineSettings.seed` is the master seed, exactly like the
+shared Rust engine: each node gets
+`deriveSeed(settings.seed, [node.id, node.kind, String(typeVersion)])`,
+and seed derivation masks to 64 bits. The workflow document's recorded
+`seed` field is preserved but does not override the engine settings.
+Cache keys follow the documented formula
 `sha256(engineVersion:nodeType@version:canonicalParams:sortedUpstreamRefs)`.
-Canonical JSON sorts object keys by Unicode scalar value, so browser and
-Node outputs compare byte-for-byte.
+Entries are scoped to the node that produced them and cloned on adoption,
+so two nodes that compute the same key can never receive each other's
+output. Canonical JSON sorts object keys by Unicode scalar value, so
+browser and Node outputs compare byte-for-byte.
+
+`max_workers` bounds concurrently executing nodes (and the
+`worker_threads` pool size); `work_budget` caps abstract work units per
+node (`1` per node plus one per 1000 input samples, plus anything a custom
+executor charges through `context.chargeWork`). An `AbortSignal` in the
+engine settings cancels running nodes, terminating worker threads and
+rejecting the in-flight execution.
 
 ## Known divergences
 
@@ -165,10 +181,11 @@ Recorded so parity claims stay honest:
   adapters, keys); the reactive scheduler, worker transport and the
   curated node executors live in this package. Browser and Node runs use
   the same code for them.
-* **Browser harness.** A browser binary is not part of this repository.
-  The browser side is the same WASM foundation plus engine in a
-  browser-globals realm (no Node globals), not a real browser process;
-  `site/` does not expose the workflow engine.
+* **Browser harness.** A browser binary is not part of this repository or
+  of the default test run. The always-on browser side is the same WASM
+  foundation plus engine in a browser-globals realm (no Node globals);
+  the real Chromium parity test runs when Playwright and its browser are
+  installed. `site/` does not expose the workflow engine.
 
 ## Rebuilding the shared WASM core
 

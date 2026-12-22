@@ -36,6 +36,8 @@ const context = vm.createContext({
   atob,
   setTimeout,
   clearTimeout,
+  AbortController,
+  AbortSignal,
 });
 // structuredClone must create objects in *this* realm: callers check
 // plain-object prototypes, which a host-realm clone would fail.
