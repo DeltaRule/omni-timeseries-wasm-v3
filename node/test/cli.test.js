@@ -457,6 +457,18 @@ test('watch fails fast for missing or invalid workflows', async () => {
   assert.match(badDebounce.stdoutText, /CLI_USAGE_ERROR/);
 });
 
+test('watch rejects stdin inputs and settings because reruns would see EOF', async () => {
+  const { workflow } = setup();
+  const stdinInput = memoryIo();
+  assert.equal(await main(['watch', '--workflow', workflow, '--input', 'raw0=-', '--json'], stdinInput), 1);
+  assert.match(stdinInput.stdoutText, /CLI_USAGE_ERROR/);
+  assert.match(stdinInput.stdoutText, /stdin/);
+
+  const stdinSettings = memoryIo();
+  assert.equal(await main(['watch', '--workflow', workflow, '--settings', '-', '--json'], stdinSettings), 1);
+  assert.match(stdinSettings.stdoutText, /CLI_USAGE_ERROR/);
+});
+
 test('watch returns the documented exit code when the initial run fails', { timeout: 15000 }, async () => {
   const { dir, workflow } = setup();
   // A missing input file is an I/O failure (3), not an endless watch.

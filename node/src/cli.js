@@ -403,6 +403,16 @@ async function commandWatch(flags, io) {
   let configuredDebounce;
   try {
     if (flags.workflow === '-') throw usageError('watch needs a workflow file, not stdin');
+    // Every rerun re-reads inputs and settings. A `-` path would consume
+    // stdin on the first run and then see EOF, so reject it up front
+    // instead of misbehaving on the second run.
+    for (const spec of flags.input) {
+      const index = spec.indexOf('=');
+      if (index > 0 && spec.slice(index + 1) === '-') {
+        throw usageError('watch cannot read --input from stdin; give a file path');
+      }
+    }
+    if (flags.settings === '-') throw usageError('watch needs a settings file, not stdin');
     const workflow = readFileOrThrow(flags.workflow, 'workflow');
     const validation = validateWorkflow(workflow);
     if (!validation.valid) {
