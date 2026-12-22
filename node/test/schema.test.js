@@ -32,6 +32,14 @@ test('v1 workflows parse, validate and round-trip canonically', () => {
   assert.deepEqual(validateWorkflow(text), { valid: true, errors: [], workflow });
 });
 
+test('the foundation golden workflow JSON round-trips byte-for-byte', () => {
+  // src/workflow/schema.rs::GOLDEN_WORKFLOW_JSON
+  const golden =
+    '{"created_at_ms":1700000000000,"edges":[{"from":{"node":"n_input","port":"series"},"id":"e0","to":{"node":"n_diff","port":"series"}},{"from":{"node":"n_diff","port":"series"},"id":"e1","to":{"node":"n_out","port":"table"}}],"id":"wf_example","metadata":{"author":"engine"},"name":"example","nodes":[{"id":"n_input","kind":"input.timeseries","params":{},"position":null},{"id":"n_diff","kind":"transform.difference","params":{"order":1},"position":null},{"id":"n_out","kind":"output.table","params":{},"position":null}],"outputs":[{"name":"result","node":"n_diff","port":"series"}],"raw_input":{"id":"raw0","media_type":"text/csv","name":"sales.csv","path":"inputs/sales.csv","sha256":"abababababababababababababababababababababababababababababababab"},"schema_version":1,"seed":42}';
+  const workflow = migrateWorkflow(golden);
+  assert.equal(workflowToJsonText(workflow), golden);
+});
+
 test('legacy v0 documents migrate without dropping fields', () => {
   const v0 = {
     schema_version: 0,
@@ -64,10 +72,16 @@ test('missing and newer schema versions are rejected with the documented code', 
   }
 });
 
-test('u64 seeds above 2^53 are accepted, out-of-range seeds are rejected', () => {
+test('u64 seeds above 2^53 stay exact as bigint, out-of-range seeds are rejected', () => {
   const aboveSafe = 2 ** 63;
-  assert.equal(migrateWorkflow({ ...constantWorkflow(), seed: aboveSafe }).seed, aboveSafe);
-  assert.equal(migrateWorkflow({ ...constantWorkflow(), seed: 2n ** 63n }).seed, aboveSafe);
+  assert.equal(migrateWorkflow({ ...constantWorkflow(), seed: aboveSafe }).seed, 2n ** 63n);
+  assert.equal(migrateWorkflow({ ...constantWorkflow(), seed: 2n ** 63n }).seed, 2n ** 63n);
+  // u64::MAX survives a canonical text round-trip without rounding.
+  const max = migrateWorkflow({ ...constantWorkflow(), seed: 2n ** 64n - 1n });
+  assert.equal(max.seed, 2n ** 64n - 1n);
+  const text = workflowToJsonText(max);
+  assert.match(text, /"seed":18446744073709551615/);
+  assert.equal(migrateWorkflow(text).seed, 2n ** 64n - 1n);
   for (const seed of [-1, 2 ** 64, 1.5]) {
     assert.throws(
       () => migrateWorkflow({ ...constantWorkflow(), seed }),

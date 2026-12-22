@@ -7,6 +7,7 @@ import {
   datasetToTable,
   tableToDataset,
   tableFromColumns,
+  tableRows,
   canonicalSeriesKey,
   labelsOfSeriesKey,
   parseDelimitedRecords,
@@ -18,6 +19,11 @@ test('wide CSV becomes one series per value column', () => {
   assert.deepEqual(dataset.series.map((item) => item.key), ['a', 'b']);
   assert.deepEqual(dataset.series[0].values, [1, 2]);
   assert.deepEqual(dataset.series[1].timestamps_ms, [0, 1000]);
+  // Series are stored in ascending key order, not header order.
+  assert.deepEqual(
+    parseDelimitedDataset('timestamp,b,a\n0,10,1\n').series.map((item) => item.key),
+    ['a', 'b'],
+  );
 });
 
 test('long CSV groups by series_id and honours metadata', () => {
@@ -183,4 +189,48 @@ test('datasets with numeric-looking series keys round-trip through the long adap
 test('JSON text is detected independently of the media type', () => {
   const dataset = parseDatasetText('{"series":[{"timestamps_ms":[0],"values":[1]}]}');
   assert.equal(dataset.series[0].values[0], 1);
+});
+
+test('TSV input is read with a media type or by sniffing the header', () => {
+  const tsv = 'timestamp\tseries_id\tvalue\n0\ta\t1\n1000\ta\t2\n0\tb\t3\n';
+  const expected = [
+    { key: 'a', timestamps_ms: [0, 1000], values: [1, 2] },
+    { key: 'b', timestamps_ms: [0], values: [3] },
+  ];
+  assert.deepEqual(parseDelimitedDataset(tsv, '\t').series, expected);
+  // No media type (a plain --input path): the tab header is enough.
+  assert.deepEqual(parseDatasetText(tsv).series, expected);
+  assert.deepEqual(parseDatasetText(tsv, { mediaType: 'text/tab-separated-values' }).series, expected);
+  // A TSV written by the long adapter round-trips, metadata included.
+  const written = serializePayload(
+    { kind: 'Dataset', metadata: { source: 'tsv' }, ...parseDatasetText(tsv) },
+    'tsv',
+  );
+  assert.deepEqual(parseDatasetText(written).series, expected);
+});
+
+test('Table payloads without row_count keep every row', () => {
+  const table = tableFromColumns([
+    { name: 'timestamp', values: [0, 1000] },
+    { name: 'value', values: [1, 2] },
+  ]);
+  delete table.row_count;
+  assert.equal(tableRows(table).length, 2);
+  assert.match(tableToDelimited(table), /^0,1$/m);
+  assert.match(tableToDelimited(table), /^1000,2$/m);
+  assert.match(serializePayload(table, 'csv'), /^1000,2$/m);
+});
+
+test('Forecast CSV output keeps the interval columns', () => {
+  const forecast = {
+    kind: 'Forecast',
+    horizon: 2,
+    series: [
+      { key: 'a', timestamps_ms: [1000, 2000], values: [3, 4], lower: [2, 3], upper: [4, 5] },
+    ],
+  };
+  const csv = serializePayload(forecast, 'csv');
+  assert.match(csv, /^timestamp,series_id,value,lower,upper$/m);
+  assert.match(csv, /^1000,a,3,2,4$/m);
+  assert.match(csv, /^2000,a,4,3,5$/m);
 });

@@ -21,6 +21,7 @@ parentPort.on('message', async (job) => {
       inputValues: job.inputValues ?? {},
       workflow: job.workflow ?? { raw_input: job.rawInput ?? null },
       settings: job.settings ?? {},
+      seed: job.seed,
     };
     const outputs = (await executor(context)) ?? {};
     parentPort.postMessage({ id: job.id, ok: true, outputs });

@@ -98,6 +98,44 @@ test('--input name=- reads the dataset from stdin', async () => {
   assert.ok(existsSync(path.join(out, 'table.csv')));
 });
 
+test('--input reads TSV written by --format tsv', async () => {
+  const { dir, workflow, input } = setup();
+  const tsvOut = path.join(dir, 'tsv-out');
+  const first = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${input}`,
+    '--out',
+    tsvOut,
+    '--port',
+    'n1:series',
+    '--format',
+    'tsv',
+  ]);
+  assert.equal(first.status, 0, first.stderr);
+  const tsv = path.join(tsvOut, 'series.tsv');
+  assert.ok(existsSync(tsv));
+
+  const out = path.join(dir, 'tsv-in');
+  const second = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${tsv}`,
+    '--out',
+    out,
+    '--port',
+    'n1:series',
+    '--format',
+    'csv',
+  ]);
+  assert.equal(second.status, 0, second.stderr);
+  assert.ok(existsSync(path.join(out, 'series.csv')));
+});
+
 test('validate reports schema errors with exit code 1', async () => {
   const dir = tempDir();
   const good = writeFile(path.join(dir, 'good.json'), JSON.stringify(multiSeriesWorkflow()));
@@ -356,6 +394,31 @@ test('watch fails fast for missing or invalid workflows', async () => {
     1,
   );
   assert.match(badDebounce.stdoutText, /CLI_USAGE_ERROR/);
+});
+
+test('watch returns the documented exit code when the initial run fails', { timeout: 15000 }, async () => {
+  const { dir, workflow } = setup();
+  // A missing input file is an I/O failure (3), not an endless watch.
+  const missingInput = memoryIo();
+  assert.equal(
+    await main(['watch', '--workflow', workflow, '--input', 'raw0=/definitely/not/here.csv', '--json'], missingInput),
+    3,
+  );
+  assert.match(missingInput.stdoutText, /INPUT_NOT_FOUND/);
+
+  // A node that fails at runtime is a runtime failure (2).
+  const runtimeWorkflow = writeFile(
+    path.join(dir, 'runtime.json'),
+    JSON.stringify({
+      ...multiSeriesWorkflow(),
+      nodes: [{ id: 'n0', kind: 'transform.difference', params: { order: 1 }, position: null }],
+      edges: [],
+      outputs: [],
+    }),
+  );
+  const runtime = memoryIo();
+  assert.equal(await main(['watch', '--workflow', runtimeWorkflow, '--json'], runtime), 2);
+  assert.match(runtime.stdoutText, /NODE_EXECUTION_FAILED/);
 });
 
 test('watch reruns after a debounced workflow change', { timeout: 15000 }, async () => {

@@ -128,7 +128,9 @@ function readFileOrThrow(file, what) {
 }
 
 function parseInputs(specs) {
-  const inputs = {};
+  // Input names are user-controlled (`--input __proto__=...`): a
+  // null-prototype map keeps every name an ordinary key.
+  const inputs = Object.create(null);
   for (const spec of specs) {
     const index = spec.indexOf('=');
     if (index <= 0) throw usageError(`--input expects name=path, got ${spec}`);

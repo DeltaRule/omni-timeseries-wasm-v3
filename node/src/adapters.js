@@ -53,6 +53,14 @@ function formatCell(value) {
   return String(value);
 }
 
+// `row_count` is optional in the published TablePayload type (the Rust
+// foundation always records it). Deriving it from the columns keeps a
+// hand-built table from silently serializing as a header-only file.
+function rowCountOf(table) {
+  if (Number.isInteger(table.row_count) && table.row_count >= 0) return table.row_count;
+  return table.columns.reduce((max, column) => Math.max(max, column.values.length), 0);
+}
+
 /** Serialise a table to CSV/TSV text. */
 export function tableToDelimited(table, delimiter = ',', options = {}) {
   const lines = [];
@@ -60,7 +68,8 @@ export function tableToDelimited(table, delimiter = ',', options = {}) {
     lines.push(`# omni-metadata: ${canonicalJson(table.metadata)}`);
   }
   lines.push(table.columns.map((column) => quote(column.name, delimiter)).join(delimiter));
-  for (let row = 0; row < table.row_count; row += 1) {
+  const rowCount = rowCountOf(table);
+  for (let row = 0; row < rowCount; row += 1) {
     lines.push(
       table.columns
         .map((column) => {
@@ -145,6 +154,11 @@ export function payloadToTable(payload) {
   if (payload.kind === 'Dataset' || (Array.isArray(payload.series) && payload.metadata !== undefined)) {
     return datasetToTable(payload);
   }
+  // Check the typed payloads before the generic series shape: a
+  // Forecast's series also have timestamps_ms/values, but its table must
+  // carry the lower/upper intervals, not just the point values.
+  if (payload.kind === 'Forecast') return forecastToTable(payload);
+  if (payload.kind === 'Metrics') return metricsToTable(payload);
   // An empty series array is still a valid (empty) long table: the
   // header-only CSV is the honest rendering, not a `key,value` dump of
   // the payload's own fields.
@@ -156,8 +170,6 @@ export function payloadToTable(payload) {
   ) {
     return seriesToTable(payload);
   }
-  if (payload.kind === 'Forecast') return forecastToTable(payload);
-  if (payload.kind === 'Metrics') return metricsToTable(payload);
   if (Array.isArray(payload) && payload.every((row) => isPlainObject(row))) {
     const names = [...new Set(payload.flatMap((row) => Object.keys(row)))];
     return tableFromColumns(names.map((name) => ({ name, values: payload.map((row) => row[name] ?? null) })));

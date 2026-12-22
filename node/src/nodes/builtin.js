@@ -75,16 +75,23 @@ function resolveInput(context, reference) {
 // Inputs
 // ---------------------------------------------------------------------------
 
+// The raw-input reference records the media type; a tab-separated file
+// must not be decoded as CSV just because it arrived as bytes.
+function datasetOptions(context) {
+  const mediaType = context.workflow?.raw_input?.media_type;
+  return typeof mediaType === 'string' ? { mediaType } : {};
+}
+
 function inputTimeseries(context) {
   const source = resolveInput(context);
-  const dataset = normalizeDatasetPayload(source, `inputs.${context.node.id}`);
+  const dataset = normalizeDatasetPayload(source, `inputs.${context.node.id}`, datasetOptions(context));
   if (dataset.series.length === 0) throw nodeFailed(context, 'input contains no series');
   return { series: { kind: 'TimeSeriesSet', series: dataset.series } };
 }
 
 function inputDataset(context) {
   const source = resolveInput(context);
-  const dataset = normalizeDatasetPayload(source, `inputs.${context.node.id}`);
+  const dataset = normalizeDatasetPayload(source, `inputs.${context.node.id}`, datasetOptions(context));
   return { dataset: { kind: 'Dataset', ...dataset } };
 }
 
@@ -308,6 +315,13 @@ function forecastAr(context) {
           order: fit.order,
           intercept: fit.intercept,
           coefficients: fit.coefficients,
+          // The interval width reads this: without it a refit forecast
+          // would report lower == upper == point.
+          residual_variance:
+            fit.residuals.length === 0
+              ? 0
+              : fit.residuals.reduce((sum, value) => sum + value * value, 0) /
+                fit.residuals.length,
           metrics: metricsOf(fit.targets, fit.fitted),
         };
       } catch (error) {
@@ -327,7 +341,28 @@ function forecastAr(context) {
       history.push(prediction);
       values.push(prediction);
     }
-    const residualVariance = model.residual_variance ?? 0;
+    let residualVariance =
+      typeof model.residual_variance === 'number' && Number.isFinite(model.residual_variance)
+        ? model.residual_variance
+        : null;
+    if (residualVariance === null) {
+      // A hand-supplied model descriptor may omit the variance: estimate
+      // it from one-step residuals over the history instead of claiming
+      // a zero-width interval.
+      const coefficients = model.coefficients ?? [];
+      let squared = 0;
+      let count = 0;
+      for (let index = coefficients.length; index < item.values.length; index += 1) {
+        let prediction = model.intercept ?? 0;
+        for (let lag = 0; lag < coefficients.length; lag += 1) {
+          prediction += coefficients[lag] * item.values[index - 1 - lag];
+        }
+        const error = item.values[index] - prediction;
+        squared += error * error;
+        count += 1;
+      }
+      residualVariance = count === 0 ? 0 : squared / count;
+    }
     const width = 1.96 * Math.sqrt(residualVariance * (1 + 1 / Math.max(1, item.values.length)));
     forecasts.push({
       key: item.key,

@@ -2,7 +2,7 @@
 // type a workflow may use. Curated semantic nodes are declared here;
 // programmatic custom nodes are added through registerNode().
 
-import { canonicalClone } from './json.js';
+import { assertJsonValue, canonicalClone } from './json.js';
 import { validateId, validatePortName } from './ids.js';
 import { isPortType } from './ports.js';
 import { ERROR_CODES, WorkflowError } from './errors.js';
@@ -278,6 +278,14 @@ function validateParamValue(manifestName, spec, value) {
       if (typeof value !== 'boolean') throw fail('expected a boolean');
       return;
     case 'JSON':
+      // JSON params are an exact contract too: non-finite numbers,
+      // undefined, functions and cycles have no canonical form and
+      // would fail later when the cache key is written.
+      try {
+        assertJsonValue(value);
+      } catch (error) {
+        throw fail(error.message);
+      }
       return;
     default: {
       const match = /^Enum\((.*)\)$/.exec(spec.type);
@@ -412,7 +420,13 @@ export function registerNode(manifest, executor) {
   if (existing && existing.source?.kind === 'Curated') {
     throw failCustom(manifest.name, `built-in node ${manifest.name}@${version} cannot be replaced`);
   }
-  const stored = canonicalClone(stripUndefined({ ...manifest, version, source: { kind: 'Custom' } }));
+  let stored;
+  try {
+    stored = canonicalClone(stripUndefined({ ...manifest, version, source: { kind: 'Custom' } }));
+  } catch (error) {
+    // A bad JSON default is a custom-node problem, not a raw JSON_TYPE.
+    throw failCustom(manifest.name, error.message);
+  }
   if (!manifests.has(manifest.name)) manifests.set(manifest.name, new Map());
   manifests.get(manifest.name).set(version, stored);
   executors.set(`${manifest.name}@${version}`, executor);

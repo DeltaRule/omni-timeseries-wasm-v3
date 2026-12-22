@@ -107,8 +107,9 @@ export interface WorkflowV1 {
   schema_version: 1;
   id: string;
   name: string;
-  seed: number;
-  created_at_ms: number;
+  /** u64 master seed; a bigint when it is outside the IEEE-754 safe range. */
+  seed: number | bigint;
+  created_at_ms: number | bigint;
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
   outputs: WorkflowOutput[];
@@ -145,7 +146,7 @@ export interface TablePayload {
 
 export interface EngineSettings {
   timezone: string;
-  seed: number;
+  seed: number | bigint;
   max_workers: number;
   debounce_ms: number;
   preview_max_points: number;
@@ -221,6 +222,8 @@ export interface NodeExecutionContext {
   inputValues: Record<string, string | Uint8Array | DatasetPayload>;
   workflow: WorkflowV1;
   settings: EngineSettings;
+  /** Deterministic u64 seed derived from the workflow seed and node identity. */
+  seed: bigint;
   sink?: (value: unknown) => void;
 }
 

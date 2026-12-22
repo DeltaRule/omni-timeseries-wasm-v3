@@ -81,7 +81,16 @@ export async function watchWorkflow(options) {
     }
   }
 
-  await execute('initial');
+  try {
+    await execute('initial');
+  } catch (error) {
+    // A failed initial run must not leave fs watchers keeping the
+    // process alive: close them before surfacing the error.
+    closed = true;
+    clearTimeout(timer);
+    for (const watcher of watchers) watcher.close();
+    throw error;
+  }
   if (runs >= maxRuns) {
     for (const watcher of watchers) watcher.close();
     return { runs };

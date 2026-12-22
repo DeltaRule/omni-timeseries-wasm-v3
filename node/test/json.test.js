@@ -30,12 +30,15 @@ test('canonicalClone normalises key order', () => {
 });
 
 test('non-JSON values are rejected with JSON_TYPE', () => {
-  for (const value of [Number.NaN, Number.POSITIVE_INFINITY, undefined, () => {}, 1n]) {
+  for (const value of [Number.NaN, Number.POSITIVE_INFINITY, undefined, () => {}]) {
     assert.throws(
       () => canonicalJson(value),
       (error) => error instanceof WorkflowError && error.code === 'JSON_TYPE',
     );
   }
+  // bigint is the exact-integer extension used for u64 seeds.
+  assert.equal(canonicalJson(1n), '1');
+  assert.equal(canonicalJson({ seed: 2n ** 64n - 1n }), '{"seed":18446744073709551615}');
   const cyclic = {};
   cyclic.self = cyclic;
   assert.throws(() => canonicalJson(cyclic), /cycle/);
@@ -46,4 +49,67 @@ test('invalid JSON text reports JSON_SYNTAX', () => {
     () => parseJsonText('{'),
     (error) => error instanceof WorkflowError && error.code === 'JSON_SYNTAX',
   );
+});
+
+test('strict parser matches the foundation accept/reject vectors', () => {
+  // Accepted spellings from the Rust foundation tests.
+  assert.equal(parseJsonText('18446744073709551615'), 2n ** 64n - 1n);
+  assert.equal(parseJsonText('1.5e2'), 150);
+  assert.equal(parseJsonText(String.raw`"a\n\u00e9\ud83d\ude00"`), 'a\né😀');
+  // Rejected spellings from the same test.
+  for (const text of [
+    '',
+    '[',
+    '{"a":}',
+    '01',
+    '1.',
+    '1e',
+    '"unterminated',
+    String.raw`"\x"`,
+    String.raw`"\ud800"`,
+    String.raw`"\udc00"`,
+    String.raw`"\ud800\u0041"`,
+    'tru',
+    'null null',
+    '{"a":1,}',
+    '[1,]',
+    '"\u0001"',
+    '1e400',
+    // One past u64::MAX / i64::MIN: the foundation rejects instead of
+    // rounding to a nearby double.
+    '18446744073709551616',
+    '-9223372036854775809',
+  ]) {
+    assert.throws(
+      () => parseJsonText(text),
+      (error) => error instanceof WorkflowError && error.code === 'JSON_SYNTAX',
+      `accepted invalid JSON ${JSON.stringify(text)}`,
+    );
+  }
+  assert.throws(
+    () => parseJsonText('{"a":1,"a":2}'),
+    (error) => error.code === 'JSON_SYNTAX' && /duplicate object key/.test(error.message),
+  );
+});
+
+test('JSON nesting is capped at 128 levels', () => {
+  const depth = (count) => `${'['.repeat(count)}0${']'.repeat(count)}`;
+  assert.deepEqual(parseJsonText(depth(128)), JSON.parse(depth(128)));
+  assert.throws(
+    () => parseJsonText(depth(129)),
+    (error) => error instanceof WorkflowError && error.code === 'JSON_DEPTH_EXCEEDED',
+  );
+});
+
+test('canonical number spelling normalises JS-only exponent and negative zero', () => {
+  assert.equal(canonicalJson({ value: 1e21 }), '{"value":1e21}');
+  assert.equal(canonicalJson({ value: 1.2e30 }), '{"value":1.2e30}');
+  assert.equal(canonicalJson({ value: -0 }), '{"value":-0.0}');
+  assert.equal(canonicalJson({ value: -0.5 }), '{"value":-0.5}');
+});
+
+test('foundation golden pretty output matches the Rust writer', () => {
+  // src/workflow/json.rs::pretty_output_is_golden
+  const value = parseJsonText('{"b":[1,2],"a":null}');
+  assert.equal(canonicalJsonPretty(value), '{\n  "a": null,\n  "b": [\n    1,\n    2\n  ]\n}\n');
 });

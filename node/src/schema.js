@@ -50,34 +50,39 @@ function requiredArray(map, key, path) {
   return map[key];
 }
 
-function optionalInteger(map, key, fallback, path) {
-  if (map[key] === undefined) return fallback;
-  const value = map[key];
-  if (!Number.isInteger(value)) throw invalid(`${path}.${key}`, 'expected an integer');
-  return value;
+const I64_MIN = -(2n ** 63n);
+const I64_MAX = 2n ** 63n - 1n;
+const U64_MAX = 0xffffffffffffffffn;
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+
+// A JSON number is an IEEE-754 double, so exact integers outside the
+// safe range are carried as bigint (the strict parser produces one from
+// an exact JSON literal). Safe values stay plain numbers for ergonomics.
+function exactInteger(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number' && Number.isInteger(value)) return BigInt(value);
+  return null;
 }
 
-const U64_MAX = 0xffffffffffffffffn;
+function optionalInteger(map, key, fallback, path) {
+  if (map[key] === undefined) return fallback;
+  const exact = exactInteger(map[key]);
+  if (exact === null || exact < I64_MIN || exact > I64_MAX) {
+    throw invalid(`${path}.${key}`, 'expected a signed 64-bit integer');
+  }
+  return exact >= -MAX_SAFE && exact <= MAX_SAFE ? Number(exact) : exact;
+}
 
 function optionalSeed(map, key, path) {
   if (map[key] === undefined) return DEFAULT_SEED;
-  const value = map[key];
-  // A workflow seed is a u64, not a JS safe integer: values above 2^53
-  // are accepted (a JSON number is already rounded by JSON.parse; a
-  // bigint keeps the exact value until it is stored as a number).
-  if (typeof value === 'bigint') {
-    if (value < 0n || value > U64_MAX) {
-      throw invalid(`${path}.${key}`, 'expected an unsigned 64-bit integer');
-    }
-    return Number(value);
-  }
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+  const exact = exactInteger(map[key]);
+  if (exact === null || exact < 0n) {
     throw invalid(`${path}.${key}`, 'expected an unsigned integer');
   }
-  if (BigInt(value) > U64_MAX) {
+  if (exact > U64_MAX) {
     throw invalid(`${path}.${key}`, 'expected an unsigned 64-bit integer');
   }
-  return value;
+  return exact <= MAX_SAFE ? Number(exact) : exact;
 }
 
 function checkId(id, path) {

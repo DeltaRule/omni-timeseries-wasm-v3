@@ -34,7 +34,14 @@ export function normalizeSettings(settings = {}) {
   return merged;
 }
 
-/** Reject settings the engine cannot honour. */
+const U64_MAX = 0xffffffffffffffffn;
+
+export function isU64(value) {
+  if (typeof value === 'bigint') return value >= 0n && value <= U64_MAX;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && BigInt(value) <= U64_MAX;
+}
+
+/** Reject settings the engine cannot honour (every documented field is checked). */
 export function validateSettings(settings) {
   const fail = (message) => {
     throw new Error(`engine settings: ${message}`);
@@ -42,14 +49,28 @@ export function validateSettings(settings) {
   if (typeof settings.timezone !== 'string' || settings.timezone.trim() === '') {
     fail('timezone must not be empty');
   }
+  if (!isU64(settings.seed)) {
+    fail('seed must be an unsigned 64-bit integer');
+  }
   if (!Number.isInteger(settings.max_workers) || settings.max_workers < 1) {
     fail('max_workers must be at least 1');
+  }
+  if (!Number.isInteger(settings.debounce_ms) || settings.debounce_ms < 0) {
+    fail('debounce_ms must be a non-negative integer');
   }
   if (!Number.isInteger(settings.preview_max_points) || settings.preview_max_points < 1) {
     fail('preview_max_points must be at least 1');
   }
-  if (settings.work_budget !== null && settings.work_budget !== undefined && settings.work_budget <= 0) {
-    fail('work_budget must be positive when set');
+  if (settings.work_budget !== null && settings.work_budget !== undefined) {
+    if (!Number.isInteger(settings.work_budget) || settings.work_budget <= 0) {
+      fail('work_budget must be a positive integer when set');
+    }
+  }
+  if (!['system', 'light', 'dark'].includes(settings.theme)) {
+    fail(`unknown theme ${settings.theme}`);
+  }
+  if (typeof settings.reduce_motion !== 'boolean') {
+    fail('reduce_motion must be a boolean');
   }
   if (!['auto', 'inline', 'worker_threads'].includes(settings.backend)) {
     fail(`unknown backend ${settings.backend}`);

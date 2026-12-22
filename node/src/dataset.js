@@ -211,13 +211,13 @@ function normalizeOneSeries(entry, index, path) {
 }
 
 /** Normalise any accepted dataset payload into `{metadata, series}`. */
-export function normalizeDatasetPayload(value, path = '$') {
+export function normalizeDatasetPayload(value, path = '$', options = {}) {
   if (value === undefined || value === null) {
     return { metadata: {}, series: [] };
   }
   if (typeof value === 'string' || value instanceof Uint8Array) {
     const text = typeof value === 'string' ? value : new TextDecoder().decode(value);
-    return parseDatasetText(text);
+    return parseDatasetText(text, options);
   }
   if (Array.isArray(value)) {
     if (value.length === 0) return { metadata: {}, series: [] };
@@ -405,14 +405,26 @@ export function parseDelimitedDataset(text, delimiter = ',') {
     const key = valueColumns.length === 1 && name === 'value' ? 'series' : name;
     series.push({ key, timestamps_ms: timestamps, values });
   }
+  series.sort((left, right) => compareScalars(left.key, right.key));
   return { metadata, series: validateSeriesList(series, '$.series') };
+}
+
+// A TSV file has no media type when it arrives through a plain --input
+// path, so sniff the header: a tab-separated first data line with no
+// comma is TSV. JSON text is detected before this runs.
+function sniffDelimiter(text) {
+  for (const line of String(text).split(/\r?\n/)) {
+    if (line.trim() === '' || line.startsWith('#')) continue;
+    return line.includes('\t') && !line.includes(',') ? '\t' : ',';
+  }
+  return ',';
 }
 
 /** Parse delimited or JSON dataset text. */
 export function parseDatasetText(text, options = {}) {
-  const mediaType = options.mediaType ?? 'text/csv';
+  const mediaType = options.mediaType;
   const trimmed = text.trimStart();
-  if (mediaType.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+  if (mediaType?.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
     let parsed;
     try {
       parsed = JSON.parse(text);
@@ -421,7 +433,9 @@ export function parseDatasetText(text, options = {}) {
     }
     return normalizeDatasetPayload(parsed);
   }
-  const delimiter = mediaType.includes('tab') || mediaType.includes('tsv') || options.delimiter === '\t' ? '\t' : ',';
+  const delimiter =
+    options.delimiter ??
+    (mediaType?.includes('tab') || mediaType?.includes('tsv') ? '\t' : sniffDelimiter(text));
   return parseDelimitedDataset(text, delimiter);
 }
 
@@ -489,10 +503,14 @@ export function tableFromRows(rows) {
   return tableFromColumns(columns);
 }
 
-/** Rows of a table as plain objects. */
+/** Rows of a table as plain objects (row_count is optional in payloads). */
 export function tableRows(table) {
+  const rowCount =
+    Number.isInteger(table.row_count) && table.row_count >= 0
+      ? table.row_count
+      : table.columns.reduce((max, column) => Math.max(max, column.values.length), 0);
   const rows = [];
-  for (let index = 0; index < table.row_count; index += 1) {
+  for (let index = 0; index < rowCount; index += 1) {
     const row = {};
     for (const column of table.columns) row[column.name] = column.values[index];
     rows.push(row);
@@ -575,6 +593,7 @@ export function tableToDataset(table) {
       values,
     });
   }
+  series.sort((left, right) => compareScalars(left.key, right.key));
   return { metadata, series: validateSeriesList(series, '$.series') };
 }
 

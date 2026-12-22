@@ -7,6 +7,7 @@ import {
   canonicalJson,
   serializePayload,
   registerNode,
+  deriveSeed,
 } from '../src/index.js';
 import { baseWorkflow, multiSeriesWorkflow, MULTI_SERIES_CSV } from './helpers.js';
 
@@ -124,6 +125,103 @@ test('engine settings are validated', () => {
   assert.throws(() => createEngine({ max_workers: 0 }), /max_workers/);
   assert.throws(() => createEngine({ preview_max_points: 0 }), /preview_max_points/);
   assert.throws(() => createEngine({ backend: 'magic' }), /backend/);
+  for (const settings of [
+    { seed: -1 },
+    { seed: 1.5 },
+    { seed: 2n ** 64n },
+    { debounce_ms: -5 },
+    { debounce_ms: 1.5 },
+    { theme: 'magenta' },
+    { reduce_motion: 'yes' },
+    { work_budget: 'lots' },
+    { work_budget: 0 },
+    { timezone: ' ' },
+  ]) {
+    assert.throws(() => createEngine(settings), /engine settings/, String(settings));
+  }
   // camelCase aliases are accepted for JS callers.
   assert.equal(createEngine({ maxWorkers: 3 }).settings.max_workers, 3);
+  assert.equal(createEngine({ seed: 2n ** 63n }).settings.seed, 2n ** 63n);
+});
+
+test('node seeds are derived deterministically from the workflow seed', async () => {
+  const seen = new Map();
+  registerNode(
+    {
+      name: 'test.seed_probe',
+      version: 1,
+      category: 'Custom',
+      description: 'Record the derived node seed',
+      inputs: [],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'seed text' }],
+      params: [{ name: 'tag', type: 'String', required: true, default: 'x', description: 'cache tag' }],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    (context) => {
+      seen.set(context.node.id, context.seed);
+      return { value: context.seed.toString() };
+    },
+  );
+  const workflow = baseWorkflow({
+    id: 'wf_seeds',
+    seed: 123,
+    nodes: [
+      { id: 'a', kind: 'test.seed_probe', params: { tag: 'a' }, position: null },
+      { id: 'b', kind: 'test.seed_probe', params: { tag: 'b' }, position: null },
+    ],
+  });
+  const result = await runWorkflow(workflow, {}, { backend: 'inline' });
+  assert.equal(result.status, 'ok', JSON.stringify(result.errors));
+  assert.equal(typeof seen.get('a'), 'bigint');
+  assert.notEqual(seen.get('a'), seen.get('b'));
+  assert.equal(seen.get('a'), deriveSeed(123, ['a', 'test.seed_probe', '1']));
+  assert.equal(seen.get('b'), deriveSeed(123, ['b', 'test.seed_probe', '1']));
+});
+
+test('ids such as __proto__ stay ordinary output keys', async () => {
+  const workflow = baseWorkflow({
+    id: 'wf_proto',
+    nodes: [{ id: '__proto__', kind: 'meta.constant', params: { value: 7 }, position: null }],
+  });
+  const result = await runWorkflow(workflow, {}, { backend: 'inline' });
+  assert.equal(result.status, 'ok', JSON.stringify(result.errors));
+  assert.equal(result.outputs['__proto__'].value, 7);
+  assert.equal(result.ports.length, 1);
+});
+
+test('RunResult.logs are per run and include run_complete', async () => {
+  const engine = createEngine({ backend: 'inline' });
+  const workflow = baseWorkflow({
+    id: 'wf_logs',
+    nodes: [{ id: 'c0', kind: 'meta.constant', params: { value: 1 }, position: null }],
+  });
+  const first = await engine.run(workflow);
+  const second = await engine.run(workflow);
+  assert.equal(first.logs.filter((entry) => entry.event === 'run_start').length, 1);
+  assert.equal(second.logs.filter((entry) => entry.event === 'run_start').length, 1);
+  assert.equal(first.logs.at(-1).event, 'run_complete');
+  assert.equal(second.logs.at(-1).event, 'run_complete');
+});
+
+test('a refit forecast has non-zero-width intervals', async () => {
+  const workflow = baseWorkflow({
+    id: 'wf_refit',
+    nodes: [
+      { id: 'n0', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'n1', kind: 'forecast.ar', params: { horizon: 3 }, position: null },
+    ],
+    edges: [{ id: 'e0', from: { node: 'n0', port: 'series' }, to: { node: 'n1', port: 'series' } }],
+  });
+  const result = await runWorkflow(workflow, { raw0: MULTI_SERIES_CSV }, { backend: 'inline' });
+  assert.equal(result.status, 'ok', JSON.stringify(result.errors));
+  const forecast = result.outputs.n1.forecast;
+  assert.ok(forecast.series.length > 0);
+  for (const series of forecast.series) {
+    series.values.forEach((value, index) => {
+      assert.ok(series.lower[index] < value, `${series.key}[${index}] lower`);
+      assert.ok(series.upper[index] > value, `${series.key}[${index}] upper`);
+    });
+  }
 });

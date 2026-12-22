@@ -13,6 +13,7 @@ import '../nodes/builtin.js';
 import { canonicalClone, canonicalJson } from '../json.js';
 import { loadWorkflow, topologicalOrder } from '../schema.js';
 import { effectiveParams, getExecutor, getNodeManifest } from '../registry.js';
+import { deriveSeed } from '../ids.js';
 import { SessionCache, VersionStore, cacheKey, inputPortRef, OutputVersion } from './cache.js';
 import { normalizeSettings } from './settings.js';
 
@@ -97,12 +98,22 @@ export class Engine {
     this.cache = new SessionCache();
     this.versions = new VersionStore();
     this.inputFingerprints = new Map();
+    this.seedFingerprint = undefined;
     this.logs = [];
   }
 
   async run(workflowInput, inputs = {}) {
     const workflow = loadWorkflow(workflowInput);
     const backend = chooseBackend(this.settings);
+    // Logs are per run: RunResult.logs must not accumulate across runs.
+    this.logs = [];
+    // Cache keys do not include the seed (ticket 2's exact formula), so
+    // a different master seed must not reuse a previous run's outputs.
+    const seedFingerprint = String(workflow.seed);
+    if (this.seedFingerprint !== undefined && this.seedFingerprint !== seedFingerprint) {
+      this.cache.clear();
+    }
+    this.seedFingerprint = seedFingerprint;
     this.log('info', 'run_start', { workflowId: workflow.id, workflowName: workflow.name, backend });
     let pool = null;
     if (backend === 'worker_threads') {
@@ -113,9 +124,11 @@ export class Engine {
     }
     const incoming = new Map(workflow.nodes.map((node) => [node.id, []]));
     for (const edge of workflow.edges) incoming.get(edge.to.node).push(edge);
-    const outputs = {};
-    const outputVersions = {};
-    const portTypes = {};
+    // Id-keyed maps are null-prototype: ids such as `__proto__` are
+    // legal in the schema and must stay ordinary keys.
+    const outputs = Object.create(null);
+    const outputVersions = Object.create(null);
+    const portTypes = Object.create(null);
     const errors = [];
     const timings = [];
     const sinks = [];
@@ -137,7 +150,7 @@ export class Engine {
         const node = workflow.nodes.find((item) => item.id === nodeId);
         const manifest = getNodeManifest(node.kind);
         const params = effectiveParams(manifest, node.params, node.id);
-        const nodeInputs = {};
+        const nodeInputs = Object.create(null);
         const refs = [];
         for (const edge of incoming.get(nodeId)) {
           const upstream = outputs[edge.from.node]?.[edge.from.port];
@@ -154,6 +167,9 @@ export class Engine {
           }
         }
         const typeVersion = manifest.version ?? 1;
+        // Deterministic node seed from the workflow seed and the
+        // documented label path [node id, node type, type version].
+        const nodeSeed = deriveSeed(workflow.seed, [node.id, node.kind, String(typeVersion)]);
         const key = cacheKey(ENGINE_VERSION, node.kind, typeVersion, params, refs);
         // Inputs are never cached (they own the run's input values) and
         // Outputs are side-effecting sinks: a cache hit would skip the
@@ -184,6 +200,7 @@ export class Engine {
           inputValues: inputs,
           workflow,
           settings: this.settings,
+          seed: nodeSeed,
           sink: (value) => sinks.push({ nodeId: node.id, nodeType: node.kind, value }),
         };
         let result;
@@ -199,8 +216,9 @@ export class Engine {
               inputs: nodeInputs,
               workflow,
               rawInput: workflow.raw_input,
-              inputValues: {},
+              inputValues: inputs,
               settings: workerSettings,
+              seed: nodeSeed,
             });
           } else {
             result = await executor(context);
@@ -280,13 +298,19 @@ export class Engine {
         });
       }
     }
-    const result = {
+    this.log(status === 'ok' ? 'info' : 'error', 'run_complete', {
+      status,
+      outputs: ports.length,
+      errors: errors.length,
+    });
+    return {
       status,
       workflow: { id: workflow.id, name: workflow.name, schema_version: workflow.schema_version },
       outputs,
       outputVersions,
       ports,
       sinks,
+      // Includes run_complete, and only this run's entries.
       logs: this.logs.slice(),
       timings,
       errors,
@@ -294,12 +318,6 @@ export class Engine {
       backend,
       settings: publicSettings(this.settings),
     };
-    this.log(status === 'ok' ? 'info' : 'error', 'run_complete', {
-      status,
-      outputs: ports.length,
-      errors: errors.length,
-    });
-    return result;
   }
 }
 

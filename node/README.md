@@ -8,7 +8,7 @@ Worker adapter). Only the transport differs, so identical workflow JSON
 and fixtures produce byte-identical outputs after canonical
 normalisation.
 
-The package tests cover two parity layers:
+The package tests cover three parity layers:
 
 * **browser-host parity**: `test/browser-host-runner.mjs` executes the
   browser entry point in an isolated JS realm that only has web-platform
@@ -20,9 +20,16 @@ The package tests cover two parity layers:
 * **transport parity**: the same shared core with the inline backend
   versus the Node `worker_threads` adapter, including CSV/TSV/JSON
   serialisation of every port.
+* **foundation golden vectors**: the Rust foundation's committed golden
+  workflow JSON, pretty JSON and strict-parser accept/reject vectors are
+  replayed against this package, plus pinned SHA-256 and cache-key
+  vectors.
 
-The Rust web build's harness in `site/` covers the WASM compute surface;
-the workflow engine itself is this shared JavaScript core.
+A real browser binary is not part of this repository and `site/` does
+not expose the workflow engine, so the browser-host realm is the
+browser-side harness here; the foundation golden vectors cover the
+shared schema/JSON contract. This is recorded as an explicit deviation
+in "Known divergences" below.
 
 ## Install
 
@@ -118,11 +125,39 @@ Run `omni-timeseries-workflow nodes list` for the full catalogue.
 
 ## Determinism
 
-Ids are content-derived FNV-1a 64 hashes with length-prefixed parts;
-workflow seeds are u64 values (including values above 2^53; JavaScript
-numbers are binary64, so very large seeds round to the nearest
-representable value, and seed derivation masks to 64 bits); cache keys
-follow the documented formula
+Ids are content-derived FNV-1a 64 hashes with length-prefixed parts.
+Workflow seeds are u64 values and stay exact: values up to
+`Number.MAX_SAFE_INTEGER` are plain numbers, larger ones are carried as
+`bigint` (the strict JSON parser returns a bigint for an exact integer
+literal), each node gets the documented derived seed
+`deriveSeed(workflow.seed, [node.id, node.kind, String(typeVersion)])`,
+and seed derivation masks to 64 bits. Cache keys follow the documented
+formula
 `sha256(engineVersion:nodeType@version:canonicalParams:sortedUpstreamRefs)`.
 Canonical JSON sorts object keys by Unicode scalar value, so browser and
 Node outputs compare byte-for-byte.
+
+## Known divergences
+
+These are deliberate scope limits of the JavaScript port, recorded so
+parity claims stay honest:
+
+* **Number spelling.** JavaScript numbers are binary64 and do not
+  remember whether a JSON literal was written as an integer or a float
+  (`1` versus `1.0`), and JS uses different exponent thresholds than the
+  Rust writer. The canonical writer normalises `e+21` to `e21` and keeps
+  `-0` as `-0.0`, but cache keys for parameters containing such floats
+  can differ from the Rust foundation. Browser and Node runs of this
+  package still agree byte-for-byte because they share the writer.
+* **Dataset payload.** The JS payload is the simplified
+  `{ metadata, series: [{ key, timestamps_ms, values }] }` shape:
+  metadata is an open object rather than the foundation's closed
+  `DatasetMetadata` schema, per-series metadata/validity buffers are not
+  modelled, null samples are represented as gaps (NaN is rejected), and
+  series must be strictly time-ordered at normalisation. The foundation
+  preserves unsorted input and gates order-dependent operations later;
+  this package validates at the boundary instead.
+* **Browser harness.** As described above, the browser side is the same
+  shared JS core in a browser-globals realm, not a browser binary or the
+  Rust/WASM workflow engine (the repository has no workflow engine on the
+  WASM surface). Foundation golden vectors supplement it.

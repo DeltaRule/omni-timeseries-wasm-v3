@@ -66,6 +66,43 @@ test('registerNode validates manifests and executors', () => {
   );
 });
 
+test('JSON parameter values and defaults are validated', () => {
+  const manifest = {
+    name: 'test.json_param',
+    version: 1,
+    category: 'Custom',
+    description: 'Carry one JSON value',
+    inputs: [],
+    outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'out' }],
+    params: [{ name: 'value', type: 'JSON', required: true, default: undefined, description: 'json' }],
+    work_budget: { kind: 'Unbounded' },
+    cancellation: { kind: 'Unsupported', reason: 'trivial' },
+    docs_link: 'test',
+  };
+  const stored = registerNode(manifest, (context) => ({ value: context.params.value }));
+  assert.deepEqual(effectiveParams(stored, { value: { a: [1, true] } }, 'n1'), {
+    value: { a: [1, true] },
+  });
+  for (const value of [Infinity, undefined, () => {}]) {
+    assert.throws(
+      () => effectiveParams(stored, { value }, 'n1'),
+      (error) => error.code === 'INVALID_PARAM',
+    );
+  }
+  assert.throws(
+    () =>
+      registerNode(
+        {
+          ...manifest,
+          name: 'test.bad_json_default',
+          params: [{ name: 'value', type: 'JSON', required: true, default: Infinity, description: 'bad' }],
+        },
+        () => ({}),
+      ),
+    (error) => error.code === 'CUSTOM_NODE_INVALID',
+  );
+});
+
 test('registerNode accepts a required param whose default is undefined', () => {
   const manifest = {
     name: 'test.required_param',

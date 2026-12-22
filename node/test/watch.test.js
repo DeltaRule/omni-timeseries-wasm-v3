@@ -22,6 +22,21 @@ test('watchWorkflow runs initially and after a debounced change', { timeout: 100
   assert.deepEqual(reasons, ['initial', 'change']);
 });
 
+test('watchWorkflow closes its watchers when the initial run throws', { timeout: 10000 }, async () => {
+  const dir = tempDir();
+  const workflow = writeFile(path.join(dir, 'workflow.json'), JSON.stringify(multiSeriesWorkflow()));
+  await assert.rejects(
+    watchWorkflow({
+      files: [workflow],
+      debounceMs: 10,
+      run: async (reason) => {
+        if (reason === 'initial') throw new Error('initial boom');
+      },
+    }),
+    /initial boom/,
+  );
+});
+
 test('watchWorkflow stops when the signal aborts', { timeout: 10000 }, async () => {
   const dir = tempDir();
   const workflow = writeFile(path.join(dir, 'workflow.json'), JSON.stringify(multiSeriesWorkflow()));
