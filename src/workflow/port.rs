@@ -11,6 +11,10 @@
 //!   a tabular value with a time axis);
 //! * `Json` accepts `Metrics` (a metrics record is a JSON document).
 //!
+//! `Error` is exact-match only: it carries the structured failure
+//! payload of a node's optional `error` output port (see
+//! `docs/workflow-engine.md`), never an implicit conversion target.
+//!
 //! Everything else connects only to its own type. A caller that needs
 //! e.g. a `Number` from a `TimeSeriesSet` must insert an explicit
 //! extraction node, which keeps the edit-time error honest.
@@ -38,12 +42,15 @@ pub(crate) enum PortType {
     Metrics,
     /// A boolean flag.
     Boolean,
+    /// A structured error payload, emitted by a node's optional `error`
+    /// output port so a branch can handle failure explicitly.
+    Error,
 }
 
 impl PortType {
     /// Every port type, in declaration order. Used by the registry and
     /// by the exhaustive compatibility-matrix test.
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Table,
         Self::Dataset,
         Self::TimeSeriesSet,
@@ -53,6 +60,7 @@ impl PortType {
         Self::Forecast,
         Self::Metrics,
         Self::Boolean,
+        Self::Error,
     ];
 
     /// Canonical wire name (exact, case-sensitive).
@@ -67,6 +75,7 @@ impl PortType {
             Self::Forecast => "Forecast",
             Self::Metrics => "Metrics",
             Self::Boolean => "Boolean",
+            Self::Error => "Error",
         }
     }
 
@@ -172,8 +181,18 @@ mod tests {
             PortType::Json,
             PortType::Metrics,
             PortType::Boolean,
+            PortType::Error,
         ] {
             assert!(!port.is_tabular(), "{}", port.name());
+        }
+    }
+
+    #[test]
+    fn error_port_is_exact_match_only() {
+        for other in PortType::ALL {
+            let expected = other == PortType::Error;
+            assert_eq!(PortType::Error.accepts(other), expected);
+            assert_eq!(other.accepts(PortType::Error), expected);
         }
     }
 }

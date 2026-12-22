@@ -168,7 +168,7 @@ ignoring it and returning a complete-looking order.
 ## 4. Port types and compatibility
 
 The port types are `Table`, `Dataset`, `TimeSeriesSet`, `Number`,
-`String`, `JSON`, `Forecast`, `Metrics`, and `Boolean`.
+`String`, `JSON`, `Forecast`, `Metrics`, `Boolean`, and `Error`.
 
 There is no `Any` type and no implicit numeric or string coercion.
 Compatibility is the directed relation `input.accepts(output)`:
@@ -184,13 +184,16 @@ Compatibility is the directed relation `input.accepts(output)`:
 | `Forecast` | `Forecast` |
 | `Metrics` | `Metrics` |
 | `Boolean` | `Boolean` |
+| `Error` | `Error` |
 
 The non-identity entries are representational widenings: the source
 value already *is* a valid value of the target type (a time series, a
 dataset, and a forecast all carry tabular rows; a metrics record is a
-JSON document). Everything else must match exactly; a conversion is an
-explicit node (`convert.dataset_to_table`, ...), which is what keeps the
-edit-time error honest:
+JSON document). `Error` is exact-match only: it is the structured
+failure payload emitted by a node's optional `error` output port (see
+`docs/workflow-engine.md`). Everything else must match exactly; a
+conversion is an explicit node (`convert.dataset_to_table`, ...), which
+is what keeps the edit-time error honest:
 
 ```
 PORT_TYPE_MISMATCH: cannot connect n_raw:output (Number) to
@@ -508,12 +511,12 @@ Every `WorkflowError` variant has one stable code, never reused. Groups:
 
 ## 10. Verification
 
-The workflow foundation is covered by 88 native unit/contract tests:
+The workflow foundation is covered by 89 native unit/contract tests:
 
 * JSON: strict parsing, escape/surrogate handling, depth cap, canonical
   key order, pretty golden, integer/float spelling, non-finite and
   out-of-range number rejection, saturation-free accessors.
-* Ports: the complete 9x9 compatibility matrix, no implicit coercion,
+* Ports: the complete 10x10 compatibility matrix, no implicit coercion,
   tabular classification.
 * Ids: deterministic and length-prefixed hashing, syntax/length limits,
   seed derivation.
