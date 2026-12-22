@@ -105,6 +105,26 @@ impl VersionStore {
             .map(OutputVersion)
     }
 
+    /// Adopt an externally produced version for `node:port` when it is
+    /// ahead of the counter, returning the effective version. The
+    /// counter never moves backwards, so later versions stay
+    /// monotonic.
+    pub(crate) fn observe(
+        &mut self,
+        node_id: &str,
+        port_id: &str,
+        version: OutputVersion,
+    ) -> OutputVersion {
+        let counter = self
+            .counters
+            .entry((node_id.to_owned(), port_id.to_owned()))
+            .or_insert(0);
+        if version.get() > *counter {
+            *counter = version.get();
+        }
+        OutputVersion(*counter)
+    }
+
     /// Number of tracked node/port pairs.
     pub(crate) fn len(&self) -> usize {
         self.counters.len()
@@ -221,16 +241,16 @@ impl SessionCache {
             self.hits = self.hits.saturating_add(1);
             return Ok(self.entries.get(key));
         }
-        if self.entries.contains_key(key) {
-            let declared = self
-                .entries
-                .get(key)
-                .map(|entry| entry.cache_key.clone())
-                .unwrap_or_default();
-            self.entries.remove(key);
+        if let Some(corrupt) = self.entries.remove(key) {
+            // Removing the entry must also release its byte accounting,
+            // or a corrupt entry leaks retained bytes forever.
+            self.total_bytes = self.total_bytes.saturating_sub(corrupt.size_bytes);
             return Err(EngineError::new(
                 EngineErrorCode::CacheInvalid,
-                format!("cache entry stored under {key} declares key {declared}"),
+                format!(
+                    "cache entry stored under {key} declares key {}",
+                    corrupt.cache_key
+                ),
             ));
         }
         self.misses = self.misses.saturating_add(1);

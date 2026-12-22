@@ -103,7 +103,8 @@ there is no separate Run action.
   nodes are cheap, `CrateLimits`/`Explicit` nodes are debounced. Callers
   can override any node through `EngineOptions::policies`.
 * **Live/Pause** (`EngineMode`) is global. Pause prevents new jobs while
-  running jobs finish; nodes that would run become `queued` (amber).
+  running jobs finish; nodes that would run become `queued` (amber), and
+  jobs already queued in the worker pool are held instead of started.
   Resume dispatches them, including debounces whose deadline passed
   while paused.
 * **Cancel** (`cancel_node`) cancels a pending debounce or in-flight job,
@@ -119,10 +120,11 @@ there is no separate Run action.
 Changing a parameter (`set_param`, validated against the manifest)
 cancels the node's pending/in-flight work and performs a downstream BFS:
 every descendant becomes `stale` (or `ready` when it was
-`error`/`blocked`), its error is cleared, pending debounces are
-superseded, and in-flight descendant jobs are cancelled. The next
-evaluation recomputes exactly the affected subgraph; unaffected nodes
-keep their outputs and run counts.
+`error`/`blocked`, or when a cancelled `queued` job left it with no
+outputs), its error is cleared, pending debounces are superseded, and
+in-flight descendant jobs are cancelled. The next evaluation recomputes
+exactly the affected subgraph; unaffected nodes keep their outputs and
+run counts.
 
 ### 5.2 Branch isolation and the `error` port
 
@@ -151,8 +153,12 @@ key. `outputVersionId` is the `v<n>` form.
 The cache is **session-only and in memory**. A reload constructs a new
 `SessionCache` and `VersionStore`, so no output is ever reused across a
 reload. A lookup of an entry whose stored key disagrees with the map key
-is a `CACHE_INVALID` error, never a silent hit. Cache hits adopt the
-stored outputs *and their versions*, which keeps downstream keys stable.
+is a `CACHE_INVALID` error, never a silent hit; the corrupt entry is
+removed and its byte accounting released. Cache hits adopt the stored
+outputs and their versions only while those are still ahead of the
+adopting node's own counter (which keeps downstream keys stable);
+otherwise the next version is minted, so `outputVersionId` never goes
+backwards. A failed run invalidates the entry for its cache key.
 
 ## 7. Worker pool
 
@@ -194,6 +200,8 @@ twice.
 * At most `max_workers` workers, spawned lazily and addressed
   deterministically.
 * FIFO dispatch; at most one in-flight job per node.
+* **Global Pause** holds jobs already queued in the pool (running jobs
+  finish); **Resume** starts them again.
 * **Cancellation** terminates the worker and immediately respawns a
   replacement. Nothing relies on an in-process abort.
 * **Memory recycling**: after `recycle_after_jobs` completed jobs a
@@ -245,11 +253,14 @@ The engine is covered by native unit tests for:
 * the exact edge-colour truth table and its priority;
 * node-state round-trips;
 * debounce latest-wins coalescing;
-* Pause/Resume;
+* Pause/Resume, including jobs already queued in the worker pool;
 * per-node cancel and force rerun, including late events not
   clobbering a newer job;
-* dirty propagation and descendant-only recomputation;
-* session cache reuse, corruption rejection, and reload clearing;
+* dirty propagation and descendant-only recomputation, including
+  reviving a queued descendant whose job was cancelled;
+* session cache reuse, corruption rejection with byte accounting,
+  explicit invalidation, failure invalidation, version monotonicity
+  across cache adoption, and reload clearing;
 * a deterministic property test comparing incremental against full
   recomputation on generated DAGs;
 * deterministic dispatch order and seed derivation;

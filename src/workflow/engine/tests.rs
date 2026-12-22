@@ -888,6 +888,75 @@ fn dirty_propagation_recomputes_descendants_only() {
 }
 
 #[test]
+fn dirty_propagation_revives_a_queued_descendant() {
+    // One worker: after the source succeeds, `b` runs and `c` waits in
+    // the pool queue. Changing the source dirties both; `c`'s queued job
+    // is cancelled, so it must not stay stranded in `queued`.
+    let mut workflow = Workflow::new("wf_queued_dirty", "queued dirty");
+    add_node(
+        &mut workflow,
+        "source",
+        "test.source",
+        &[("value", JsonValue::from(1_i64))],
+    );
+    add_node(
+        &mut workflow,
+        "b",
+        "test.add",
+        &[("delta", JsonValue::from(1_i64))],
+    );
+    add_node(
+        &mut workflow,
+        "c",
+        "test.add",
+        &[("delta", JsonValue::from(2_i64))],
+    );
+    connect(&mut workflow, "e0", "source", "out", "b", "in");
+    connect(&mut workflow, "e1", "source", "out", "c", "in");
+    let settings = EngineSettings {
+        max_workers: 1,
+        ..EngineSettings::default()
+    };
+    let mut engine = GraphEngine::new(
+        workflow,
+        test_registry(),
+        settings,
+        &EngineOptions::default(),
+        ScriptedBackend::new(),
+        0,
+    )
+    .expect("valid graph");
+    let source_job = engine.jobs().keys().next().cloned().expect("source job");
+    engine.complete_job(
+        &source_job,
+        BTreeMap::from([("out".to_owned(), JsonValue::from(1_i64))]),
+        1,
+        5,
+    );
+    assert_eq!(engine.node_state("c"), Some(NodeExecutionState::Queued));
+    assert!(engine.node("c").expect("runtime").queued_job.is_some());
+
+    engine
+        .set_param("source", "value", JsonValue::from(2_i64), 10)
+        .expect("valid param");
+    let queued = engine.node("c").expect("runtime");
+    assert!(
+        !(queued.state == NodeExecutionState::Queued
+            && !queued.has_job()
+            && queued.pending_deadline_ms.is_none()),
+        "a queued descendant with no job must not stay stuck"
+    );
+    assert_eq!(engine.node_state("c"), Some(NodeExecutionState::Ready));
+
+    drive(&mut engine);
+    assert_eq!(
+        engine.output_value("c", "out"),
+        Some(&JsonValue::from(4_i64)),
+        "c must run again with the new upstream value"
+    );
+}
+
+#[test]
 fn session_cache_reuses_outputs_and_reload_clears_them() {
     let mut workflow = Workflow::new("wf_cache", "cache");
     add_node(
@@ -916,21 +985,31 @@ fn session_cache_reuses_outputs_and_reload_clears_them() {
     drive(&mut engine);
     let source_runs = run_counts(&engine)["source"];
     let leaf_runs = run_counts(&engine)["leaf"];
-    let source_version = engine.output_version("source", "out").expect("version");
 
     // Revert to the original parameter value: the old cache key is hit
-    // and nothing reruns.
+    // and nothing reruns. Adoption re-mints versions, so they must move
+    // forward rather than jump back to the stored ones.
     engine
         .set_param("source", "value", JsonValue::from(7_i64), 10)
         .expect("valid");
     drive(&mut engine);
+    let source_version_after_run = engine.output_version("source", "out").expect("version");
+    assert_eq!(run_counts(&engine)["leaf"], leaf_runs + 1);
     engine
         .set_param("source", "value", JsonValue::from(2_i64), 20)
         .expect("valid");
     drive(&mut engine);
     assert_eq!(run_counts(&engine)["source"], source_runs + 1);
-    assert_eq!(run_counts(&engine)["leaf"], leaf_runs + 1);
-    assert_eq!(engine.output_version("source", "out"), Some(source_version));
+    // The adopted version cannot go back to the stored one, so the
+    // downstream key changes and the leaf recomputes once more.
+    assert_eq!(run_counts(&engine)["leaf"], leaf_runs + 2);
+    let adopted = engine.output_version("source", "out").expect("version");
+    assert!(
+        adopted > source_version_after_run,
+        "cache adoption must not rewind an output version: {adopted} <= {source_version_after_run}"
+    );
+    assert_eq!(engine.versions().peek("source", "out"), Some(adopted));
+    assert!(engine.node("source").expect("runtime").cache_hits >= 1);
 
     // A reload is a fresh session: no cache entries and a rerun.
     let mut reloaded = GraphEngine::new(
@@ -946,6 +1025,143 @@ fn session_cache_reuses_outputs_and_reload_clears_them() {
     drive(&mut reloaded);
     assert_eq!(run_counts(&reloaded)["source"], 1);
     assert_eq!(reloaded.cache().hits(), 0);
+}
+
+#[test]
+fn cache_adoption_keeps_output_versions_monotonic() {
+    // `a` and `b` are identical consumers, so they share a cache key.
+    // Adoption must mint versions from the adopting node's own counters,
+    // never reuse the producing node's (possibly older) versions.
+    let mut workflow = Workflow::new("wf_adopt", "adopt");
+    add_node(
+        &mut workflow,
+        "source",
+        "test.source",
+        &[("value", JsonValue::from(1_i64))],
+    );
+    for id in ["a", "b"] {
+        add_node(
+            &mut workflow,
+            id,
+            "test.add",
+            &[("delta", JsonValue::from(1_i64))],
+        );
+        connect(&mut workflow, &format!("e_{id}"), "source", "out", id, "in");
+    }
+    let mut engine = GraphEngine::new(
+        workflow,
+        test_registry(),
+        EngineSettings::default(),
+        &EngineOptions::default(),
+        ScriptedBackend::new(),
+        0,
+    )
+    .expect("valid graph");
+    drive(&mut engine);
+    let a_before = engine.output_version("a", "out").expect("a version");
+    let b_before = engine.output_version("b", "out").expect("b version");
+
+    // Rerun both consumers so their per-node counters advance.
+    engine
+        .set_param("source", "value", JsonValue::from(9_i64), 10)
+        .expect("valid param");
+    drive(&mut engine);
+    let a_after = engine.output_version("a", "out").expect("a version");
+    let b_after = engine.output_version("b", "out").expect("b version");
+    assert!(a_after > a_before);
+    assert!(b_after > b_before);
+
+    // Revert: the original entries are adopted. Every node's versions
+    // must keep increasing instead of jumping back to the stored ones.
+    engine
+        .set_param("source", "value", JsonValue::from(1_i64), 20)
+        .expect("valid param");
+    drive(&mut engine);
+    let a_adopted = engine.output_version("a", "out").expect("a version");
+    let b_adopted = engine.output_version("b", "out").expect("b version");
+    assert!(
+        a_adopted > a_after,
+        "a adopted a stale version: {a_adopted} <= {a_after}"
+    );
+    assert!(
+        b_adopted > b_after,
+        "b adopted a stale version: {b_adopted} <= {b_after}"
+    );
+    assert_eq!(engine.versions().peek("a", "out"), Some(a_adopted));
+    assert_eq!(engine.versions().peek("b", "out"), Some(b_adopted));
+}
+
+#[test]
+fn cache_invalidation_releases_entries_and_bytes() {
+    let mut cache = SessionCache::new();
+    let entry_a = CacheEntry::new(
+        "ka".to_owned(),
+        "a".to_owned(),
+        BTreeMap::from([("out".to_owned(), JsonValue::from(1_i64))]),
+        BTreeMap::from([("out".to_owned(), OutputVersion::new(1))]),
+    )
+    .expect("entry");
+    let size_a = entry_a.size_bytes;
+    cache.insert(entry_a);
+    cache.insert(
+        CacheEntry::new(
+            "kb".to_owned(),
+            "b".to_owned(),
+            BTreeMap::from([("out".to_owned(), JsonValue::from(2_i64))]),
+            BTreeMap::from([("out".to_owned(), OutputVersion::new(1))]),
+        )
+        .expect("entry"),
+    );
+    let total = cache.total_bytes();
+    assert_eq!(cache.len(), 2);
+    let removed = cache.invalidate("ka").expect("entry");
+    assert_eq!(removed.size_bytes, size_a);
+    assert_eq!(cache.total_bytes(), total - size_a);
+    cache.invalidate_node("b");
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.total_bytes(), 0);
+    assert!(cache.invalidate("ka").is_none());
+}
+
+#[test]
+fn failed_job_invalidates_its_cache_entry() {
+    let mut workflow = Workflow::new("wf_invalidate", "invalidate");
+    add_node(
+        &mut workflow,
+        "source",
+        "test.source",
+        &[("value", JsonValue::from(1_i64))],
+    );
+    let mut engine = GraphEngine::new(
+        workflow,
+        test_registry(),
+        EngineSettings::default(),
+        &EngineOptions::default(),
+        ScriptedBackend::new(),
+        0,
+    )
+    .expect("valid graph");
+    let job = engine.jobs().keys().next().cloned().expect("job");
+    engine.complete_job(
+        &job,
+        BTreeMap::from([("out".to_owned(), JsonValue::from(1_i64))]),
+        1,
+        1,
+    );
+    assert_eq!(engine.cache().len(), 1);
+    engine.force_rerun("source", 2);
+    let job = engine.jobs().keys().next().cloned().expect("job");
+    engine.fail_job(
+        &job,
+        EngineError::new(EngineErrorCode::NodeFailed, "boom"),
+        3,
+    );
+    assert_eq!(
+        engine.cache().len(),
+        0,
+        "a failed run must invalidate the entry it was producing"
+    );
+    assert_eq!(engine.cache().total_bytes(), 0);
 }
 
 #[test]
@@ -1258,6 +1474,18 @@ fn version_store_is_monotonic_per_node_and_port() {
     assert_eq!(versions.next("n1", "other"), OutputVersion::new(1));
     assert_eq!(versions.next("n2", "out"), OutputVersion::new(1));
     assert_eq!(versions.peek("n1", "out"), Some(second));
+    // Observing an adopted version moves the counter forward, never
+    // backwards.
+    assert_eq!(
+        versions.observe("n1", "out", OutputVersion::new(5)),
+        OutputVersion::new(5)
+    );
+    assert_eq!(versions.next("n1", "out"), OutputVersion::new(6));
+    assert_eq!(
+        versions.observe("n1", "out", OutputVersion::new(2)),
+        OutputVersion::new(6)
+    );
+    assert_eq!(versions.next("n1", "out"), OutputVersion::new(7));
 }
 
 #[test]
@@ -1272,6 +1500,7 @@ fn session_cache_reports_corruption_instead_of_a_silent_hit() {
     .expect("entry");
     cache.insert(entry);
     assert!(cache.lookup("key").expect("hit").is_some());
+    assert!(cache.total_bytes() > 0);
     // Corrupt the stored key: lookup must reject, not return the entry.
     if let Some(entry) = cache.stored_entry_mut("key") {
         entry.cache_key = "other".to_owned();
@@ -1279,6 +1508,11 @@ fn session_cache_reports_corruption_instead_of_a_silent_hit() {
     let error = cache.lookup("key").expect_err("corrupt entry");
     assert_eq!(error.code, EngineErrorCode::CacheInvalid);
     assert_eq!(cache.len(), 0);
+    assert_eq!(
+        cache.total_bytes(),
+        0,
+        "removing a corrupt entry must release its byte accounting"
+    );
 }
 
 #[test]
@@ -1556,6 +1790,49 @@ fn worker_queue_is_fifo_and_one_job_per_node() {
     assert_eq!(pool.running_count(), 1);
     assert!(pool.active_job_for("n2").is_some());
     assert_eq!(pool.stats().completed, 1);
+}
+
+#[test]
+fn pause_stops_pool_queued_jobs_until_resume() {
+    let mut pool = WorkerPool::new(ScriptedBackend::new(), pool_config(1)).expect("pool");
+    assert_eq!(
+        pool.submit(sample_job("job_1", "n1", None))
+            .expect("submit"),
+        JobStatus::Running
+    );
+    assert_eq!(
+        pool.submit(sample_job("job_2", "n2", None))
+            .expect("submit"),
+        JobStatus::Queued
+    );
+    pool.set_paused(true);
+    assert!(pool.is_paused());
+    // Finishing the running job frees the only slot, but Pause must keep
+    // the already-queued job from starting.
+    let handle = pool.backend().last_handle().expect("handle");
+    pool.backend_mut().push(
+        handle,
+        WorkerMessage::Result {
+            job_id: "job_1".to_owned(),
+            outputs: BTreeMap::new(),
+            duration_ms: 1,
+            warnings: Vec::new(),
+            output_version_id: String::new(),
+        },
+    );
+    pool.poll();
+    assert_eq!(pool.running_count(), 0, "pause must hold queued jobs");
+    assert_eq!(pool.queued_count(), 1);
+    assert_eq!(pool.stats().completed, 1);
+
+    pool.set_paused(false);
+    assert_eq!(pool.running_count(), 1, "resume starts the held job");
+    assert_eq!(pool.queued_count(), 0);
+    let events = pool.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        PoolEvent::Started { job_id, .. } if job_id == "job_2"
+    )));
 }
 
 #[test]

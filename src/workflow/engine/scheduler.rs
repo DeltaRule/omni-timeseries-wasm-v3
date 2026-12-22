@@ -604,12 +604,14 @@ impl<B: WorkerBackend> GraphEngine<B> {
     /// Enter Pause: no new jobs start; queued nodes stay amber.
     pub(crate) fn pause(&mut self) {
         self.mode = EngineMode::Paused;
+        self.pool.set_paused(true);
         self.evaluate(self.now_ms);
     }
 
     /// Resume: process the nodes that became dirty while paused.
     pub(crate) fn resume(&mut self) {
         self.mode = EngineMode::Live;
+        self.pool.set_paused(false);
         for node in self.nodes.values_mut() {
             if node.state == NodeExecutionState::Queued
                 && !node.has_job()
@@ -620,6 +622,9 @@ impl<B: WorkerBackend> GraphEngine<B> {
         }
         let now = self.now_ms;
         self.tick(now);
+        // Apply the `started` events of jobs the pool had kept queued
+        // while paused.
+        self.pump(now);
     }
 
     /// Set one node parameter, validate it, and recompute the node plus
@@ -808,6 +813,7 @@ impl<B: WorkerBackend> GraphEngine<B> {
         let waiting = !self.all_inputs_available(node_id);
         let upstream_failed = self.upstream_failed(node_id);
         let fresh = self.is_fresh(node_id);
+        let live = self.mode == EngineMode::Live;
         let Some(node) = self.nodes.get_mut(node_id) else {
             return;
         };
@@ -829,6 +835,17 @@ impl<B: WorkerBackend> GraphEngine<B> {
             NodeExecutionState::Stale if fresh => {
                 node.state = NodeExecutionState::Ready;
                 node.stale = false;
+            }
+            NodeExecutionState::Queued if live => {
+                // With no pool job and no pending debounce, a queued
+                // state is a leftover (for example after dirty
+                // propagation cancelled the job); revive it.
+                node.state = if node.outputs.is_empty() {
+                    NodeExecutionState::Ready
+                } else {
+                    NodeExecutionState::Stale
+                };
+                node.stale = !node.outputs.is_empty();
             }
             NodeExecutionState::Blocked if !waiting => {
                 node.state = NodeExecutionState::Ready;
@@ -1035,11 +1052,29 @@ impl<B: WorkerBackend> GraphEngine<B> {
     }
 
     fn adopt_cache(&mut self, node_id: &str, entry: CacheEntry, input_snapshot: Vec<InputPortRef>) {
+        // The entry's versions belong to whichever node produced it.
+        // Adopt one only while it is still ahead of this node's own
+        // counter (which keeps downstream keys stable); otherwise mint
+        // the next version so `outputVersionId` never goes backwards.
+        let output_versions: BTreeMap<String, OutputVersion> = entry
+            .outputs
+            .keys()
+            .map(|port| {
+                let current = self.versions.peek(node_id, port);
+                let version = match entry.output_versions.get(port) {
+                    Some(stored) if current.is_none_or(|current| *stored > current) => {
+                        self.versions.observe(node_id, port, *stored)
+                    }
+                    _ => self.versions.next(node_id, port),
+                };
+                (port.clone(), version)
+            })
+            .collect();
         let Some(node) = self.nodes.get_mut(node_id) else {
             return;
         };
         node.outputs = entry.outputs;
-        node.output_versions = entry.output_versions;
+        node.output_versions = output_versions;
         node.input_snapshot = input_snapshot;
         node.state = NodeExecutionState::Success;
         node.stale = false;
@@ -1388,8 +1423,16 @@ impl<B: WorkerBackend> GraphEngine<B> {
                 node.stale = true;
                 node.error = None;
                 node.state = match node.state {
-                    NodeExecutionState::Success | NodeExecutionState::Running => {
-                        NodeExecutionState::Stale
+                    NodeExecutionState::Success
+                    | NodeExecutionState::Running
+                    | NodeExecutionState::Queued => {
+                        // Cancelling a queued job must not leave the
+                        // node stuck in `queued` with nothing in flight.
+                        if node.outputs.is_empty() {
+                            NodeExecutionState::Ready
+                        } else {
+                            NodeExecutionState::Stale
+                        }
                     }
                     NodeExecutionState::Error | NodeExecutionState::Blocked => {
                         NodeExecutionState::Ready

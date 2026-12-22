@@ -406,6 +406,8 @@ pub(crate) struct WorkerPool<B: WorkerBackend> {
     events: Vec<PoolEvent>,
     stats: PoolStats,
     next_generation: u64,
+    /// Global Pause: when set, queued jobs are not started.
+    paused: bool,
 }
 
 impl<B: WorkerBackend> WorkerPool<B> {
@@ -427,6 +429,7 @@ impl<B: WorkerBackend> WorkerPool<B> {
             events: Vec::new(),
             stats: PoolStats::default(),
             next_generation: 0,
+            paused: false,
         })
     }
 
@@ -458,6 +461,20 @@ impl<B: WorkerBackend> WorkerPool<B> {
     /// Jobs waiting for a worker.
     pub(crate) fn queued_count(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Whether the pool is paused.
+    pub(crate) const fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Pause or resume starting queued jobs. Running jobs are untouched;
+    /// queued ones stay queued until resumed.
+    pub(crate) fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if !paused {
+            self.try_start();
+        }
     }
 
     /// Whether `node_id` has an in-flight (queued or running) job.
@@ -530,6 +547,11 @@ impl<B: WorkerBackend> WorkerPool<B> {
     }
 
     fn try_start(&mut self) {
+        if self.paused {
+            // Global Pause: jobs already queued in the pool must not
+            // start; they wait for Resume.
+            return;
+        }
         while !self.queue.is_empty() {
             let Some(slot_index) = self.idle_slot() else {
                 break;

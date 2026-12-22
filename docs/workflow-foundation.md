@@ -511,7 +511,7 @@ Every `WorkflowError` variant has one stable code, never reused. Groups:
 
 ## 10. Verification
 
-The workflow foundation is covered by 88 native unit/contract tests:
+The workflow foundation is covered by 89 native unit/contract tests:
 
 * JSON: strict parsing, escape/surrogate handling, depth cap, canonical
   key order, pretty golden, integer/float spelling, non-finite and
