@@ -65,3 +65,25 @@ test('registerNode validates manifests and executors', () => {
     (error) => error.code === 'CUSTOM_NODE_INVALID',
   );
 });
+
+test('registerNode accepts a required param whose default is undefined', () => {
+  const manifest = {
+    name: 'test.required_param',
+    version: 1,
+    category: 'Custom',
+    description: 'Required param without a JSON default',
+    inputs: [],
+    outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'out' }],
+    params: [{ name: 'factor', type: 'Number', required: true, default: undefined, description: 'factor' }],
+    work_budget: { kind: 'Unbounded' },
+    cancellation: { kind: 'Unsupported', reason: 'trivial' },
+    docs_link: 'test',
+    source: { kind: 'Custom' },
+  };
+  const stored = registerNode(manifest, (context) => ({ value: context.params.factor }));
+  const param = stored.params.find((item) => item.name === 'factor');
+  assert.equal(param.default, undefined);
+  assert.equal(Object.hasOwn(param, 'default'), false);
+  assert.throws(() => effectiveParams(stored, {}, 'n1'), (error) => error.code === 'MISSING_PARAM');
+  assert.equal(effectiveParams(stored, { factor: 2 }, 'n1').factor, 2);
+});

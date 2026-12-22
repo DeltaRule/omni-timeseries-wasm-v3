@@ -131,7 +131,10 @@ export class Engine {
         }
         const typeVersion = manifest.version ?? 1;
         const key = cacheKey(ENGINE_VERSION, node.kind, typeVersion, params, refs);
-        const cacheable = manifest.category !== 'Input';
+        // Inputs are never cached (they own the run's input values) and
+        // Outputs are side-effecting sinks: a cache hit would skip the
+        // executor and silently drop sink() on a second run.
+        const cacheable = manifest.category !== 'Input' && manifest.category !== 'Output';
         const cached = cacheable ? this.cache.lookup(key) : undefined;
         if (cached) {
           outputs[node.id] = cached.outputs;

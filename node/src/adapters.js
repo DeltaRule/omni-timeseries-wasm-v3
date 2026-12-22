@@ -13,9 +13,10 @@ import {
 } from './dataset.js';
 import { canonicalJson, canonicalJsonPretty, isPlainObject } from './json.js';
 
-function quote(text, delimiter) {
+function quote(text, delimiter, force = false) {
   const value = String(text);
   if (
+    force ||
     value.includes(delimiter) ||
     value.includes('"') ||
     value.includes('\n') ||
@@ -25,6 +26,20 @@ function quote(text, delimiter) {
     return `"${value.replaceAll('"', '""')}"`;
   }
   return value;
+}
+
+// Mirrors the parser's unquoted inference: an empty field is null and
+// numeric/boolean/NaN-looking text becomes a non-string. Such strings are
+// force-quoted so CSV/TSV output reads back as the same string.
+function needsStringQuote(text) {
+  if (text === '') return true;
+  const trimmed = text.trim();
+  if (trimmed === '') return false;
+  if (trimmed === 'NaN' || trimmed === 'true' || trimmed === 'false') return true;
+  return (
+    /^[+-]?\d+$/.test(trimmed) ||
+    /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)
+  );
 }
 
 function formatCell(value) {
@@ -50,7 +65,9 @@ export function tableToDelimited(table, delimiter = ',', options = {}) {
       table.columns
         .map((column) => {
           const value = column.values[row];
-          return value === null || value === undefined ? '' : quote(formatCell(value), delimiter);
+          if (value === null || value === undefined) return '';
+          const text = formatCell(value);
+          return quote(text, delimiter, typeof value === 'string' && needsStringQuote(text));
         })
         .join(delimiter),
     );

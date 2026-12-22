@@ -184,6 +184,7 @@ export interface OutputPortValue {
   port: string;
   value: unknown;
   version: string;
+  type?: PortType;
 }
 
 export interface RunResult {
@@ -294,6 +295,12 @@ export function isTabular(type: PortType): boolean;
 export function normalizeDatasetPayload(value: unknown, path?: string): DatasetPayload;
 export function normalizeSeriesSet(value: unknown, path?: string): { series: SeriesPayload[] };
 export function parseDatasetText(text: string, options?: { mediaType?: string; delimiter?: string }): DatasetPayload;
+export interface DelimitedCell {
+  value: string;
+  quoted: boolean;
+}
+export function parseDelimitedRecords(text: string, delimiter?: string): DelimitedCell[][];
+export function parseDelimitedDataset(text: string, delimiter?: string): DatasetPayload;
 export function datasetToTable(dataset: DatasetPayload): TablePayload;
 export function tableToDataset(table: TablePayload): DatasetPayload;
 export function tableFromColumns(columns: TableColumn[], metadata?: Record<string, unknown>): TablePayload;

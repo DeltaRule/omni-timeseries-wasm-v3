@@ -47,6 +47,7 @@ export {
   normalizeSeriesSet,
   parseDatasetText,
   parseDelimitedRecords,
+  parseDelimitedDataset,
   datasetToTable,
   tableToDataset,
   tableFromColumns,

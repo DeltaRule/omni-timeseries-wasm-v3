@@ -371,6 +371,22 @@ for (const manifest of BUILTIN_MANIFESTS) {
   manifests.get(manifest.name).set(version, manifest);
 }
 
+// A manifest is a JSON document, but `default: undefined` is how a
+// required parameter with no default is spelled in JS (the built-in
+// param() helper produces exactly that shape). Undefined properties are
+// semantically absent, so drop them before canonical JSON rejects them.
+function stripUndefined(value) {
+  if (Array.isArray(value)) return value.map(stripUndefined);
+  if (value !== null && typeof value === 'object') {
+    const output = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (item !== undefined) output[key] = stripUndefined(item);
+    }
+    return output;
+  }
+  return value;
+}
+
 /**
  * Register a node type and its executor.
  *
@@ -396,7 +412,7 @@ export function registerNode(manifest, executor) {
   if (existing && existing.source?.kind === 'Curated') {
     throw failCustom(manifest.name, `built-in node ${manifest.name}@${version} cannot be replaced`);
   }
-  const stored = canonicalClone({ ...manifest, version, source: { kind: 'Custom' } });
+  const stored = canonicalClone(stripUndefined({ ...manifest, version, source: { kind: 'Custom' } }));
   if (!manifests.has(manifest.name)) manifests.set(manifest.name, new Map());
   manifests.get(manifest.name).set(version, stored);
   executors.set(`${manifest.name}@${version}`, executor);

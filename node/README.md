@@ -8,6 +8,11 @@ Worker adapter). Only the transport differs, so identical workflow JSON
 and fixtures produce byte-identical outputs after canonical
 normalisation.
 
+The package tests call this **transport parity**: the "browser" side is
+the shared core's inline backend, compared against Node's
+`worker_threads` transport. Real browser/WASM execution is covered by
+the Rust web build's harness in `site/`.
+
 ## Install
 
 ```sh

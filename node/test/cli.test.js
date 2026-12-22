@@ -168,6 +168,38 @@ test('a runtime node failure exits 2', async () => {
   assert.ok(logs.some((entry) => entry.code === 'NODE_EXECUTION_FAILED'));
 });
 
+test('--workflow is required and reported as a usage error', async () => {
+  for (const command of ['run', 'validate', 'watch']) {
+    const result = await spawnCli([command, '--json']);
+    assert.equal(result.status, 1, `${command} should exit 1`);
+    const lines = jsonLines(result.stdout);
+    assert.equal(lines.at(-1).code, 'CLI_USAGE_ERROR', `${command} should report CLI_USAGE_ERROR`);
+  }
+});
+
+test('usage errors inside run keep CLI_USAGE_ERROR and exit 1', async () => {
+  const { dir, workflow, input } = setup();
+  const badFormat = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${input}`,
+    '--out',
+    path.join(dir, 'never'),
+    '--format',
+    'xml',
+    '--json',
+  ]);
+  assert.equal(badFormat.status, 1);
+  assert.equal(jsonLines(badFormat.stdout).at(-1).code, 'CLI_USAGE_ERROR');
+  assert.equal(existsSync(path.join(dir, 'never')), false);
+
+  const badInput = await spawnCli(['run', '--workflow', workflow, '--input', 'broken', '--json']);
+  assert.equal(badInput.status, 1);
+  assert.equal(jsonLines(badInput.stdout).at(-1).code, 'CLI_USAGE_ERROR');
+});
+
 test('watch reruns after a debounced workflow change', { timeout: 15000 }, async () => {
   const { dir, workflow, input } = setup();
   const out = path.join(dir, 'watch-out');

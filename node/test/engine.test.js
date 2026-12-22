@@ -14,7 +14,7 @@ function outputsByPort(result) {
   return result.ports.map((item) => ({ nodeId: item.nodeId, port: item.port, value: item.value }));
 }
 
-test('browser (inline) and Node (worker_threads) produce byte-identical outputs', async () => {
+test('transport parity: inline shared core and worker_threads produce byte-identical outputs', async () => {
   const workflow = multiSeriesWorkflow();
   const inputs = { raw0: MULTI_SERIES_CSV };
   const inline = await createBrowserEngine().run(workflow, inputs);
@@ -53,7 +53,11 @@ test('the session cache reuses outputs across runs with stable versions', async 
   assert.equal(first.status, 'ok');
   assert.equal(second.status, 'ok');
   assert.equal(canonicalJson(first.outputs), canonicalJson(second.outputs));
-  assert.ok(second.cache.hits >= 2, JSON.stringify(second.cache));
+  // Output nodes are side-effecting and must run on every invocation:
+  // the second run still sees the sink even though meta.constant was cached.
+  assert.equal(first.sinks.length, 1);
+  assert.equal(second.sinks.length, 1);
+  assert.ok(second.cache.hits >= 1, JSON.stringify(second.cache));
 });
 
 test('custom nodes registered programmatically run through the engine', async () => {

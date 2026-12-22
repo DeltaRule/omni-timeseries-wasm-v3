@@ -171,8 +171,9 @@ repos:
         files: \.(js|cjs|mjs)$
 
       # Fast Node package hook: the omni-timeseries-workflow package is
-      # dependency-free (Node >= 20 standard library only), so its unit,
-      # CLI and browser/Node parity tests run without an npm install.
+      # dependency-free (Node >= 22 standard library only, matching
+      # node/package.json engines), so its unit, CLI and transport parity
+      # tests run without an npm install.
       - id: node-workflow-package
         name: node --test (omni-timeseries-workflow package)
         entry: bash -c 'cd node && node --test'

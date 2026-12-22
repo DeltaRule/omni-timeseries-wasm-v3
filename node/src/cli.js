@@ -76,6 +76,13 @@ function parseArgv(argv) {
     if (name === 'input') flags.input.push(value);
     else flags[name] = value;
   }
+  // --workflow is required by every command that reads one. Checking it
+  // here keeps an omitted flag a usage error (exit 1) instead of letting
+  // readFileSync(undefined) surface as an I/O error, and keeps `watch`
+  // from waiting forever on a run that can never succeed.
+  if (['run', 'watch', 'validate'].includes(command) && flags.workflow === undefined && !flags.help) {
+    throw usageError(`${command} requires --workflow <file>`);
+  }
   return { command, flags };
 }
 
@@ -152,7 +159,15 @@ function cliCodeFor(code) {
   if (code === 'WORKER_FAILED' || code === 'WORKER_CRASHED' || code === 'WORKER_CANCELLED') return ERROR_CODES.WORKER_FAILED;
   if (code === 'NODE_FAILED' || code === 'NODE_EXECUTION_FAILED') return ERROR_CODES.NODE_EXECUTION_FAILED;
   if (code === 'INVALID_TABLE' || code === 'CSV_ERROR' || code === 'JSON_SYNTAX') return ERROR_CODES.INPUT_PARSE_ERROR;
-  if (code === 'INPUT_NOT_FOUND' || code === 'OUTPUT_WRITE_ERROR') return code;
+  // Preserve the documented CLI codes: a usage error is not a workflow error.
+  if (
+    code === 'INPUT_NOT_FOUND' ||
+    code === 'OUTPUT_WRITE_ERROR' ||
+    code === 'CLI_USAGE_ERROR' ||
+    code === 'CUSTOM_NODE_INVALID'
+  ) {
+    return code;
+  }
   return ERROR_CODES.WORKFLOW_INVALID;
 }
 
@@ -185,13 +200,20 @@ function selectPorts(result, selector) {
   return selected;
 }
 
+const OUTPUT_FORMATS = ['auto', 'csv', 'tsv', 'json', 'all'];
+
+function validateFormat(flags) {
+  const requested = flags.format ?? 'auto';
+  if (!OUTPUT_FORMATS.includes(requested)) {
+    throw usageError(`--format must be csv, tsv, json or all (got ${requested})`);
+  }
+  return requested;
+}
+
 function writeOutputs(result, flags) {
   const outDir = path.resolve(flags.out ?? 'omni-out');
   const selector = flags.port;
-  const requested = flags.format ?? 'auto';
-  if (!['auto', 'csv', 'tsv', 'json', 'all'].includes(requested)) {
-    throw usageError(`--format must be csv, tsv, json or all (got ${requested})`);
-  }
+  const requested = validateFormat(flags);
   const written = [];
   for (const item of selectPorts(result, selector)) {
     const formats =
@@ -236,6 +258,8 @@ function writeOutputs(result, flags) {
 }
 
 async function executeRun(flags, logger, options = {}) {
+  // Reject a bad --format before spending a run on it.
+  validateFormat(flags);
   const workflow = readFileOrThrow(flags.workflow, 'workflow');
   const inputs = parseInputs(flags.input);
   const settings = { ...readSettings(flags.settings), onLog: options.onLog };

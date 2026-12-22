@@ -6,7 +6,10 @@ import {
   parseDelimitedDataset,
   datasetToTable,
   tableToDataset,
+  tableFromColumns,
   canonicalSeriesKey,
+  labelsOfSeriesKey,
+  parseDelimitedRecords,
 } from '../src/dataset.js';
 import { datasetToDelimited, tableToDelimited } from '../src/adapters.js';
 
@@ -82,10 +85,67 @@ test('table bridges preserve rows and long layout', () => {
   assert.match(csv, /^# omni-metadata: \{\}\ntimestamp,series_id,value\n/);
 });
 
-test('canonical series keys sort labels and accept bare ids', () => {
+test('canonical series keys sort labels, escape separators and accept bare ids', () => {
   assert.equal(canonicalSeriesKey({ b: '2', a: '1' }), 'a=1|b=2');
-  assert.equal(canonicalSeriesKey('alpha'), 'id=alpha');
+  assert.equal(canonicalSeriesKey('alpha'), 'series=alpha');
   assert.equal(canonicalSeriesKey('a=1|b=2'), 'a=1|b=2');
+  // '%', '|', '=' and bytes outside [A-Za-z0-9_.~-] are %XX-encoded.
+  assert.equal(canonicalSeriesKey({ a: 'x|y=100%', b: 'é' }), 'a=x%7Cy%3D100%25|b=%C3%A9');
+  assert.equal(canonicalSeriesKey({ emoji: '😀' }), 'emoji=%F0%9F%98%80');
+  assert.deepEqual(labelsOfSeriesKey(canonicalSeriesKey({ a: 'x|y=100%', b: 'é' })), {
+    a: 'x|y=100%',
+    b: 'é',
+  });
+  assert.deepEqual(labelsOfSeriesKey(canonicalSeriesKey({ emoji: '😀' })), { emoji: '😀' });
+  assert.deepEqual(labelsOfSeriesKey(canonicalSeriesKey('alpha')), { series: 'alpha' });
+});
+
+test('long CSV keeps numeric-looking series_id text and rejects empty keys', () => {
+  const dataset = parseDelimitedDataset('timestamp,series_id,value\n0,123,1\n1000,001,2\n');
+  assert.deepEqual(dataset.series.map((item) => item.key), ['001', '123']);
+  assert.deepEqual(dataset.series[0].values, [2]);
+  assert.throws(
+    () => parseDelimitedDataset('timestamp,series_id,value\n0,,1\n'),
+    (error) => error.code === 'INVALID_TABLE' && /series_id/.test(error.message),
+  );
+});
+
+test('quoted cells stay strings but dataset columns still coerce numbers', () => {
+  const dataset = parseDelimitedDataset('timestamp,series_id,value\n"0","a","1.5"\n');
+  assert.deepEqual(dataset.series, [{ key: 'a', timestamps_ms: [0], values: [1.5] }]);
+});
+
+test('delimited writer force-quotes strings that would re-infer differently', () => {
+  const table = tableFromColumns([
+    { name: 'timestamp', values: [0, 1, 2, 3, 4] },
+    { name: 'text', values: ['123', 'true', 'NaN', '', 'plain'] },
+  ]);
+  const text = tableToDelimited(table, ',');
+  assert.match(text, /"123"/);
+  assert.match(text, /"true"/);
+  assert.match(text, /"NaN"/);
+  assert.match(text, /""/);
+  assert.match(text, /plain/);
+  const records = parseDelimitedRecords(text);
+  assert.deepEqual(
+    records.slice(2).map((record) => record[1]),
+    [
+      { value: '123', quoted: true },
+      { value: 'true', quoted: true },
+      { value: 'NaN', quoted: true },
+      { value: '', quoted: true },
+      { value: 'plain', quoted: false },
+    ],
+  );
+});
+
+test('datasets with numeric-looking series keys round-trip through the long adapter', () => {
+  const original = normalizeDatasetPayload([
+    { timestamp: 0, series_id: '123', value: 1 },
+    { timestamp: 1000, series_id: '001', value: 2 },
+  ]);
+  const parsed = parseDelimitedDataset(datasetToDelimited(original));
+  assert.deepEqual(parsed.series, original.series);
 });
 
 test('JSON text is detected independently of the media type', () => {

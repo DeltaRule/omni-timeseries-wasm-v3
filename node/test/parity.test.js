@@ -1,3 +1,12 @@
+// Transport parity for the shared core.
+//
+// The "browser" side here is createBrowserEngine(), i.e. the shared core
+// with the inline backend: this package has no browser runtime of its own,
+// and a real browser/WASM harness lives with the Rust web build (site/).
+// What these tests pin down is that only the transport differs -- inline
+// execution versus Node's worker_threads -- while every node's outputs are
+// byte-identical after canonical normalization.
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -31,41 +40,41 @@ function normalizePorts(ports) {
   }));
 }
 
-test('parity: same multi-series fixture produces byte-identical outputs in browser and Node', async () => {
+test('transport parity: multi-series fixture is byte-identical inline vs worker_threads', async () => {
   const workflow = loadFixtureWorkflow();
   const inputs = { raw0: readFixture('multi-series.csv').toString('utf8') };
 
-  const browser = await createBrowserEngine({ seed: 42, timezone: 'UTC' }).run(workflow, inputs);
-  const node = await runWorkflow(workflow, inputs, {
+  const inline = await createBrowserEngine({ seed: 42, timezone: 'UTC' }).run(workflow, inputs);
+  const threaded = await runWorkflow(workflow, inputs, {
     seed: 42,
     timezone: 'UTC',
     backend: 'worker_threads',
   });
 
-  assert.equal(browser.status, 'ok', JSON.stringify(browser.errors));
-  assert.equal(node.status, 'ok', JSON.stringify(node.errors));
-  assert.equal(browser.backend, 'inline');
-  assert.equal(node.backend, 'worker_threads');
+  assert.equal(inline.status, 'ok', JSON.stringify(inline.errors));
+  assert.equal(threaded.status, 'ok', JSON.stringify(threaded.errors));
+  assert.equal(inline.backend, 'inline');
+  assert.equal(threaded.backend, 'worker_threads');
 
   // Byte-for-byte after canonical normalization (same JSON bytes).
-  assert.equal(canonicalJson(browser.outputs), canonicalJson(node.outputs));
-  assert.equal(canonicalJson(normalizePorts(browser.ports)), canonicalJson(normalizePorts(node.ports)));
+  assert.equal(canonicalJson(inline.outputs), canonicalJson(threaded.outputs));
+  assert.equal(canonicalJson(normalizePorts(inline.ports)), canonicalJson(normalizePorts(threaded.ports)));
 });
 
-test('parity: every tabular port serializes byte-identically across formats', async () => {
+test('transport parity: every tabular port serializes byte-identically across formats', async () => {
   const workflow = loadFixtureWorkflow();
   const inputs = { raw0: readFixture('multi-series.csv') };
 
-  const browser = await createBrowserEngine().run(workflow, inputs);
-  const node = await runWorkflow(workflow, inputs, { backend: 'worker_threads' });
+  const inline = await createBrowserEngine().run(workflow, inputs);
+  const threaded = await runWorkflow(workflow, inputs, { backend: 'worker_threads' });
 
-  assert.equal(browser.status, 'ok');
-  assert.equal(node.status, 'ok');
+  assert.equal(inline.status, 'ok');
+  assert.equal(threaded.status, 'ok');
 
   for (const format of ['csv', 'tsv', 'json']) {
-    for (const left of browser.ports) {
-      const right = node.ports.find((item) => item.nodeId === left.nodeId && item.port === left.port);
-      assert.ok(right, `missing port ${left.nodeId}:${left.port} in node result`);
+    for (const left of inline.ports) {
+      const right = threaded.ports.find((item) => item.nodeId === left.nodeId && item.port === left.port);
+      assert.ok(right, `missing port ${left.nodeId}:${left.port} in worker result`);
       const leftBytes = serializePayload(left.value, format);
       const rightBytes = serializePayload(right.value, format);
       assert.equal(
@@ -77,7 +86,7 @@ test('parity: every tabular port serializes byte-identically across formats', as
   }
 });
 
-test('parity: deterministic re-run in Node is byte-identical', async () => {
+test('transport parity: deterministic re-run in Node is byte-identical', async () => {
   const workflow = loadFixtureWorkflow();
   const inputs = { raw0: readFixture('multi-series.csv').toString('utf8') };
   const a = await runWorkflow(workflow, inputs, { backend: 'worker_threads', seed: 42 });

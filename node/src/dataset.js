@@ -14,17 +14,61 @@ function invalid(path, message) {
   return new WorkflowError(ERROR_CODES.INVALID_TABLE, `${path}: ${message}`, { path });
 }
 
+// The shared Rust contract (docs/workflow-foundation.md §6.2): label
+// names and values keep only [A-Za-z0-9_.~-] and percent-encode every
+// other UTF-8 byte as uppercase %XX, so `|` and `=` inside a label cannot
+// break parsing. A bare id with no `=` means `series=<id>`.
+
+function percentEncode(text) {
+  let output = '';
+  for (const byte of new TextEncoder().encode(String(text))) {
+    const char = String.fromCharCode(byte);
+    if (/[A-Za-z0-9_.~-]/.test(char)) output += char;
+    else output += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  return output;
+}
+
+function percentDecode(text) {
+  const source = String(text);
+  const bytes = [];
+  for (let index = 0; index < source.length; ) {
+    const pair = source.slice(index + 1, index + 3);
+    if (source[index] === '%' && /^[0-9A-Fa-f]{2}$/.test(pair)) {
+      bytes.push(Number.parseInt(pair, 16));
+      index += 3;
+      continue;
+    }
+    // Decode whole code points so surrogate pairs stay one character.
+    const char = String.fromCodePoint(source.codePointAt(index));
+    bytes.push(...new TextEncoder().encode(char));
+    index += char.length;
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+function formatSeriesKey(pairs) {
+  return pairs
+    .slice()
+    .sort((left, right) => compareScalars(left[0], right[0]))
+    .map(([name, value]) => `${percentEncode(name)}=${percentEncode(value)}`)
+    .join('|');
+}
+
 /** Canonical `label=value|...` series key (sorted by label name). */
 export function canonicalSeriesKey(labels) {
   if (typeof labels === 'string') {
-    // A bare id with no `=` is shorthand for one label named `id`.
-    return labels.includes('=') ? labels : `id=${labels}`;
+    if (labels === '') return '';
+    const pairs = labels.split('|').map((chunk) => {
+      const index = chunk.indexOf('=');
+      return index > 0
+        ? [percentDecode(chunk.slice(0, index)), percentDecode(chunk.slice(index + 1))]
+        : ['series', percentDecode(chunk)];
+    });
+    return formatSeriesKey(pairs);
   }
   if (!isPlainObject(labels)) return '';
-  return Object.keys(labels)
-    .sort(compareScalars)
-    .map((name) => `${name}=${labels[name]}`)
-    .join('|');
+  return formatSeriesKey(Object.entries(labels).map(([name, value]) => [name, String(value)]));
 }
 
 function labelsFromKey(key) {
@@ -32,14 +76,31 @@ function labelsFromKey(key) {
   if (!key) return labels;
   for (const chunk of String(key).split('|')) {
     const index = chunk.indexOf('=');
-    if (index > 0) labels[chunk.slice(0, index)] = chunk.slice(index + 1);
-    else if (chunk.length > 0) labels.id = chunk;
+    if (index > 0) {
+      labels[percentDecode(chunk.slice(0, index))] = percentDecode(chunk.slice(index + 1));
+    } else if (chunk.length > 0) {
+      labels.series = percentDecode(chunk);
+    }
   }
   return labels;
 }
 
+// Quoted delimited cells stay text (so strings round-trip); numeric
+// text is coerced here, where the payload demands a number.
+function numericOf(value) {
+  if (typeof value === 'bigint') return Number(value);
+  if (typeof value === 'string') {
+    // Only decimal text, matching the CSV inference (Number() alone
+    // would also accept hex, binary and Infinity spellings).
+    const trimmed = value.trim();
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) return Number.NaN;
+    return Number(trimmed);
+  }
+  return value;
+}
+
 function timestampOf(value, path) {
-  const number = typeof value === 'bigint' ? Number(value) : value;
+  const number = numericOf(value);
   if (typeof number !== 'number' || !Number.isFinite(number) || !Number.isInteger(number)) {
     throw invalid(path, `expected an integer epoch-ms timestamp, found ${String(value)}`);
   }
@@ -47,7 +108,7 @@ function timestampOf(value, path) {
 }
 
 function valueOf(value, path) {
-  const number = typeof value === 'bigint' ? Number(value) : value;
+  const number = numericOf(value);
   if (typeof number !== 'number' || !Number.isFinite(number)) {
     throw invalid(path, `expected a finite number, found ${String(value)}`);
   }
@@ -158,8 +219,12 @@ export function normalizeSeriesSet(value, path = '$') {
 }
 
 function inferCell(text, quoted) {
-  if (!quoted && text === '') return null;
-  if (quoted && text === '') return '';
+  // A quoted field is text, whatever it looks like: that is what makes
+  // the writer's force-quoted strings round-trip ("123" stays "123",
+  // "" stays "", "true" stays "true"). Unquoted fields keep the
+  // documented numeric/boolean inference; an unquoted empty field is null.
+  if (quoted) return text;
+  if (text === '') return null;
   const trimmed = text.trim();
   if (trimmed === 'NaN') return Number.NaN;
   if (trimmed === 'true') return true;
@@ -248,7 +313,8 @@ export function parseDelimitedDataset(text, delimiter = ',') {
   if (index >= records.length) return { metadata, series: [] };
   const header = records[index].map((cell) => cell.value);
   index += 1;
-  const rows = records.slice(index).map((record) => record.map((cell) => inferCell(cell.value, cell.quoted)));
+  const dataRecords = records.slice(index);
+  const rows = dataRecords.map((record) => record.map((cell) => inferCell(cell.value, cell.quoted)));
   const lower = header.map((name) => name.toLowerCase());
   const timestampIndex = lower.indexOf('timestamp');
   if (timestampIndex < 0) throw invalid('$', 'delimited input needs a timestamp column');
@@ -259,10 +325,13 @@ export function parseDelimitedDataset(text, delimiter = ',') {
     const groups = new Map();
     rows.forEach((row, rowIndex) => {
       const timestamp = row[timestampIndex];
-      const key = row[seriesIndex];
+      // series_id is a Utf8 column from the header: use the raw field
+      // text so a numeric-looking key such as `123` or `001` keeps its
+      // exact digits instead of being re-inferred as a number.
+      const key = dataRecords[rowIndex][seriesIndex].value;
+      if (key === '') throw invalid(`$.rows[${rowIndex}]`, 'series_id must be a non-empty string');
       const raw = row[valueIndex];
       if (raw === null) return;
-      if (typeof key !== 'string') throw invalid(`$.rows[${rowIndex}]`, 'series_id must be a string');
       const time = timestampOf(timestamp, `$.rows[${rowIndex}].timestamp`);
       const value = valueOf(raw, `$.rows[${rowIndex}].value`);
       if (!groups.has(key)) groups.set(key, { timestamps: [], values: [] });
@@ -425,7 +494,12 @@ export function tableToDataset(table) {
     for (let row = 0; row < timestampColumn.values.length; row += 1) {
       const raw = valueColumn.values[row];
       if (raw === null) continue;
-      const key = String(seriesColumn.values[row]);
+      // series_id is Utf8: coerce scalars, but never invent a key.
+      const rawKey = seriesColumn.values[row];
+      if (rawKey === null || rawKey === undefined || rawKey === '') {
+        throw invalid(`$.rows[${row}]`, 'series_id must be a non-empty string');
+      }
+      const key = String(rawKey);
       if (!groups.has(key)) groups.set(key, { timestamps: [], values: [] });
       groups.get(key).timestamps.push(timestampOf(timestampColumn.values[row], `$.rows[${row}]`));
       groups.get(key).values.push(valueOf(raw, `$.rows[${row}].value`));
