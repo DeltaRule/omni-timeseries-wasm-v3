@@ -24,6 +24,11 @@ export default defineConfig({
   server: {
     host: "127.0.0.1",
     port: 5173,
+    fs: {
+      // docs/api-reference.md is imported ?raw so the offline docs inline
+      // each export's inputs/output/notes; it lives at the repository root.
+      allow: [path.resolve(siteRoot, "..")],
+    },
   },
   preview: {
     host: "127.0.0.1",

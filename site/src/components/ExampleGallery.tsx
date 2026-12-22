@@ -122,7 +122,7 @@ export function ExampleGallery({
                       aria-pressed={selected}
                       onClick={() => onSelectDataset(example.id)}
                     >
-                      {selected ? "Loaded" : "Load example"}
+                      {selected ? "Reload example" : "Load example"}
                     </Button>
                     <code className="text-xs text-muted-foreground">
                       {example.id}

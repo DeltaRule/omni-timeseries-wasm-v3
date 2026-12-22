@@ -101,7 +101,17 @@ function DocDetails({ entry }: { entry: DocEntry | null }) {
           <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
             {entry.references.map((reference) => (
               <li key={`${entry.id}-${reference.label}`}>
-                <strong>{reference.label}</strong> — {reference.citation}
+                <strong>{reference.label}</strong>{" "}
+                {reference.href ? (
+                  <a
+                    href={reference.href}
+                    className="underline underline-offset-2"
+                  >
+                    {reference.citation}
+                  </a>
+                ) : (
+                  <>— {reference.citation}</>
+                )}
               </li>
             ))}
           </ul>
@@ -130,6 +140,21 @@ export function DocsBrowser({
     [query, category],
   );
 
+  // Keep the keyboard cursor inside the current result list: a category or
+  // query change can shrink it below the old index, and with no results
+  // ArrowDown must not produce index -1.
+  useEffect(() => {
+    setHighlighted((current) =>
+      Math.max(0, Math.min(current, results.length - 1)),
+    );
+  }, [results.length]);
+
+  const changeCategory = (next: DocCategory | "all") => {
+    setCategory(next);
+    setHighlighted(0);
+    setSelectedId(null);
+  };
+
   useEffect(() => {
     if (!focusRequest) {
       return;
@@ -154,6 +179,9 @@ export function DocsBrowser({
   const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "ArrowDown") {
       event.preventDefault();
+      if (results.length === 0) {
+        return;
+      }
       setHighlighted((current) => Math.min(current + 1, results.length - 1));
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
@@ -213,7 +241,7 @@ export function DocsBrowser({
           Arrow keys move, Enter opens, Escape clears.
         </p>
       </div>
-      <CategoryFilter category={category} onChange={setCategory} />
+      <CategoryFilter category={category} onChange={changeCategory} />
       <p role="status" aria-live="polite" className="text-sm font-medium">
         {results.length} matching entr{results.length === 1 ? "y" : "ies"}
         {query ? ` for “${query}”` : ""}

@@ -1797,7 +1797,7 @@ def test_help_center_documents_every_export_and_major_control_offline():
     app = (SITE / "src" / "App.tsx").read_text()
     for marker in [
         "<HelpCenter",
-        "<RunTracePanel groups={runTraceGroups} />",
+        "<RunTracePanel groups={runTraceGroups}",
         'id="advanced-settings"',
         "buildRunTrace({",
     ]:

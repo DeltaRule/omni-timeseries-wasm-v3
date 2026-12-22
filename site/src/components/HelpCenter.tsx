@@ -3,6 +3,8 @@
 // in App via help-context, so contextual InfoTip links anywhere on the page
 // can open a specific doc entry; app-changing tutorial actions (mode, dataset,
 // tab) are forwarded to the page.
+import { useState } from "react";
+
 import { DocsBrowser } from "@/components/DocsBrowser";
 import { ExampleGallery } from "@/components/ExampleGallery";
 import { TutorialPanel } from "@/components/TutorialPanel";
@@ -19,7 +21,7 @@ import {
   type DocsFocusRequest,
   type HelpView,
 } from "@/components/help-context";
-import type { TutorialAction } from "@/lib/tutorials";
+import type { TutorialAction, TutorialId } from "@/lib/tutorials";
 
 const HELP_VIEWS: { id: HelpView; label: string }[] = [
   { id: "tutorials", label: "Guided tutorials" },
@@ -49,6 +51,25 @@ export function HelpCenter({
   className?: string;
 }) {
   const help = useHelp();
+  // Kept here (not inside the conditionally-rendered TutorialPanel) so
+  // switching to Docs or Examples and back never loses the chosen tutorial
+  // or the steps already marked Done.
+  const [tutorialId, setTutorialId] = useState<TutorialId>("auto");
+  const [completedSteps, setCompletedSteps] = useState<Set<string>>(
+    () => new Set(),
+  );
+
+  const toggleTutorialStep = (key: string) => {
+    setCompletedSteps((previous) => {
+      const next = new Set(previous);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  };
 
   const handleTutorialAction = (action: TutorialAction) => {
     if (action.kind === "open-docs") {
@@ -90,7 +111,13 @@ export function HelpCenter({
           ))}
         </div>
         {view === "tutorials" ? (
-          <TutorialPanel onAction={handleTutorialAction} />
+          <TutorialPanel
+            onAction={handleTutorialAction}
+            tutorialId={tutorialId}
+            onTutorialChange={setTutorialId}
+            completed={completedSteps}
+            onToggleStep={toggleTutorialStep}
+          />
         ) : null}
         {view === "docs" ? <DocsBrowser focusRequest={docsFocus} /> : null}
         {view === "examples" ? (

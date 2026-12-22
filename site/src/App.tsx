@@ -131,6 +131,7 @@ import {
   hasFileDrag,
   type LatestRequestTracker,
 } from "@/lib/dropzone";
+import { planBundledSelection } from "@/lib/bundled-selection";
 import { createLoadOnce, loadWasm, type LoadedWasm, type TimeSeriesWasm } from "@/lib/wasm";
 import { buildRunTrace } from "@/lib/run-trace";
 import type { TutorialAction } from "@/lib/tutorials";
@@ -171,6 +172,7 @@ const SHOWCASE_PARAM_DEBOUNCE_MS = 250;
 const FALLBACK_DATASETS: DatasetMeta[] = [
   { id: "air_passengers", file: "air_passengers.csv", title: "AirPassengers (monthly, 1949–1960)", units: "thousand passengers per month" },
   { id: "mauna_loa_co2", file: "mauna_loa_co2.csv", title: "Mauna Loa CO2 (monthly, 1959–1997)", units: "ppm" },
+  { id: "weather_hourly", file: "weather_hourly.csv", title: "Hourly weather (multi-column)", units: "°C, relative humidity %, wind km/h" },
   { id: "sunspots", file: "sunspots.csv", title: "Sunspots (yearly, 1700–2008)", units: "sunspots per year" },
   { id: "synthetic_seeded", file: "synthetic_seeded.csv", title: "Seeded synthetic irregular series", units: "arbitrary units" },
   { id: "calendar_dst_business_day", file: "calendar_dst_business_day.csv", title: "Generated NY business days (Mar 2024, DST)", units: "index points (generated)" },
@@ -926,6 +928,9 @@ export default function App() {
   // Value column to analyse for multi-column CSVs (null = first column).
   const [selectedColumnIndex, setSelectedColumnIndex] = useState<number | null>(null);
   const [model, setModel] = useState<ForecastModelKey>("holt-winters-additive");
+  // Progressive disclosure: the method/model selectors live in a
+  // controlled <details> so a tutorial can open it for you.
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   // Calendar-sine candidates (day/week/month/year) in the
   // multiple-entries feature selection below; on by default so a
   // single-column CSV can still be tested for date relevance.
@@ -967,16 +972,29 @@ export default function App() {
     datasetKey: string;
   } | null>(null);
   const bundledLoadTokenRef = useRef<number | null>(null);
+  // Re-runs the bundled loader when the already-selected dataset is chosen
+  // again: setDatasetKey would otherwise bail out and leave the begun
+  // request token unconsumed (see lib/bundled-selection.ts).
+  const [bundledReloadNonce, setBundledReloadNonce] = useState(0);
 
   // Programmatic bundled-dataset selection for the example gallery and
   // tutorials. The dataset <Select> keeps its own copy of this token dance
   // inline (it is the user-request path the ordering tests pin); this helper
   // is the same behaviour for one-click loads.
   function chooseBundledDataset(value: string) {
-    const token = fileRequestTracker.begin();
-    pendingBundledSelectionRef.current = { token, datasetKey: value };
-    setDatasetKey(value);
+    const plan = planBundledSelection(fileRequestTracker, datasetKey, value);
+    pendingBundledSelectionRef.current = {
+      token: plan.token,
+      datasetKey: plan.datasetKey,
+    };
     setParseError(null);
+    if (plan.reload) {
+      // Same dataset: force the loader effect to consume the new token so
+      // the load really restarts (retry after failure, reload, fresh view).
+      setBundledReloadNonce((nonce) => nonce + 1);
+      return;
+    }
+    setDatasetKey(value);
   }
 
   // Tutorial actions that change app state. "open-docs" is handled by the
@@ -991,6 +1009,9 @@ export default function App() {
         break;
       case "open-tab":
         setActiveTab(action.tab);
+        break;
+      case "open-advanced":
+        setAdvancedOpen(action.open);
         break;
       case "open-docs":
         helpController.openDoc(action.docId);
@@ -1273,7 +1294,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [datasetKey, datasets, wasm, fileRequestTracker]);
+  }, [datasetKey, datasets, wasm, fileRequestTracker, bundledReloadNonce]);
 
   // Future-rows CSV for the multivariate beyond-the-end segment. Parsed
   // with the same rules as the upload (ISO timestamps through WASM); an
@@ -1720,10 +1741,13 @@ export default function App() {
     model,
     includeCalendarSines,
     futureRowsApplied: futureRowsApplied(futureRows),
+    futureRowsError: futureRowsOutcome.error,
     steps: pipelineSteps,
     analysisStatus: analysisState.status,
     analysisError: analysisState.error,
     bundle,
+    autoResult,
+    multiSelection,
     showcaseStatus: showcaseState.status,
     showcaseError: showcaseState.error,
     showcaseResults,
@@ -1748,10 +1772,10 @@ export default function App() {
           <strong>feature selection</strong> → <strong>prediction</strong> (best
           model picked automatically), all locally by the Rust/WASM exports in
           this repository — no server round-trip. Bundled datasets are the
-          existing verified fixtures, every one of the crate&apos;s WASM
-          functions is showcased live below, and every graph is drawn with
-          Recharts. This directory (<code>site/</code>, built to{" "}
-          <code>site/dist/</code>) is hosted on GitHub Pages by the{" "}
+          existing verified fixtures plus a multi-column weather example, every
+          one of the crate&apos;s WASM functions is showcased live below, and
+          every graph is drawn with Recharts. This directory (<code>site/</code>,
+          built to <code>site/dist/</code>) is hosted on GitHub Pages by the{" "}
           <code>.github/workflows/pages.yml</code> workflow.
         </p>
         <p role="status" aria-live="polite" className="text-sm font-medium">
@@ -1909,7 +1933,7 @@ export default function App() {
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="min-w-0 space-y-2">
               <div className="flex items-center gap-1.5">
-                <Label htmlFor="dataset-select">Bundled dataset (existing fixtures)</Label>
+                <Label htmlFor="dataset-select">Bundled dataset or example</Label>
                 <InfoTip controlId="dataset-select" />
               </div>
               <Select
@@ -1989,7 +2013,12 @@ export default function App() {
               </span>
               <InfoTip controlId="advanced-settings" />
             </div>
-            <details id="advanced-settings" className="rounded-md border p-3">
+            <details
+              id="advanced-settings"
+              open={advancedOpen}
+              onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
+              className="rounded-md border p-3"
+            >
               <summary className="cursor-pointer select-none text-sm font-medium">
                 Show the feature-selection method and forecast-model selectors
               </summary>
@@ -2088,6 +2117,12 @@ export default function App() {
           )}
         </CardContent>
       </Card>
+
+      {/* Always visible, including when the worker failed or was
+          cancelled: the trace is the honest record of what did run and
+          which [CODE] error stopped it. buildRunTrace accepts null
+          parsed/clean/bundle inputs. */}
+      <RunTracePanel groups={runTraceGroups} className="mb-6 space-y-3" />
 
       <HelpCenter
         view={helpView}
@@ -2251,8 +2286,6 @@ export default function App() {
                 </CardContent>
               </Card>
             </div>
-
-            <RunTracePanel groups={runTraceGroups} />
 
             <Card>
               <CardHeader className="pb-3">
@@ -3214,7 +3247,8 @@ export default function App() {
                 <p className="text-muted-foreground">
                   Bundled datasets are the existing verification fixtures
                   (AirPassengers, Mauna Loa CO₂, sunspots, the seeded synthetic
-                  series and the generated DST business-day series); their
+                  series and the generated DST business-day series) plus the
+                  multi-column hourly weather example; their
                   sources and licences are in the repository <code>NOTICE</code>{" "}
                   file, copied into <code>dist/</code> by the build.
                 </p>

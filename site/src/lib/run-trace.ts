@@ -3,8 +3,14 @@
 // already has (parsed CSV, cleaned series, pipeline steps, analysis bundle,
 // showcase results), so it cannot claim a step ran that the stepper shows as
 // skipped or not started.
-import type { PipelineStep } from "./auto-pipeline";
-import type { AnalysisBundle, CleanSeries, Section } from "./pipeline";
+import type { AutoPipelineResult, PipelineStep } from "./auto-pipeline";
+import type {
+  AnalysisBundle,
+  CleanSeries,
+  ForecastOutcome,
+  MultiFeatureSelection,
+  Section,
+} from "./pipeline";
 import type { ShowcaseResult } from "./showcase";
 
 export type TraceStatus =
@@ -47,10 +53,16 @@ export interface RunTraceInput {
   model: string;
   includeCalendarSines: boolean;
   futureRowsApplied: boolean;
+  /** Parse error of the future-rows text; the pipeline then received none. */
+  futureRowsError?: string | null;
   steps: PipelineStep[];
   analysisStatus: "idle" | "running" | "done" | "cancelled" | "error";
   analysisError: string | null;
   bundle: AnalysisBundle | null;
+  /** Auto-mode pipeline detail (stages, methods, candidates, multivariate). */
+  autoResult?: AutoPipelineResult | null;
+  /** Multiple-entries ranking against the target column. */
+  multiSelection?: Section<MultiFeatureSelection> | null;
   showcaseStatus: "idle" | "running" | "done" | "cancelled" | "error";
   showcaseError: string | null;
   showcaseResults: ShowcaseResult[];
@@ -177,6 +189,163 @@ const ANALYSIS_STATUS: Readonly<
   error: "error",
 };
 
+function forecastMetricSuffix(outcome: ForecastOutcome): string {
+  const rmse = outcome.testMetrics?.rmse;
+  return rmse !== undefined && Number.isFinite(rmse)
+    ? ` · held-out RMSE ${rmse.toFixed(3)}`
+    : "";
+}
+
+/**
+ * Everything the Auto pipeline did beyond the five stepper steps: each stage,
+ * every feature method attempted (ok or failed), every forecast candidate,
+ * the consensus/winner picks and the multivariate selection + exogenous
+ * models. Built only from the recorded auto result, so a failed method or
+ * model is named with its caught [CODE] error instead of being omitted.
+ */
+export function autoTraceEntries(autoResult: AutoPipelineResult): TraceEntry[] {
+  const entries: TraceEntry[] = [];
+  for (const stage of autoResult.stages) {
+    entries.push({
+      id: `auto-stage-${stage.id}`,
+      label: `Auto stage: ${stage.label}`,
+      status: stage.status === "ok" ? "done" : stage.status,
+      output: stage.detail,
+      error: stage.status === "error" ? stage.detail : undefined,
+    });
+  }
+  autoResult.featureMethodsAttempted.forEach((method, index) => {
+    const section = autoResult.featureRankings[index];
+    const ranking = section?.status === "ok" ? section.value : null;
+    entries.push({
+      id: `auto-method-${method}`,
+      label: `Feature method: ${method}`,
+      status:
+        section === undefined
+          ? "not-started"
+          : ranking
+            ? "done"
+            : "error",
+      input: "lag matrix against the target",
+      output: ranking ? `${ranking.rows.length} ranked feature(s)` : undefined,
+      error: section?.status === "error" ? section.message : undefined,
+    });
+  });
+  entries.push(
+    autoResult.bestLag
+      ? {
+          id: "auto-consensus",
+          label: "Consensus lag winner",
+          status: "done",
+          output: `lag ${autoResult.bestLag.lag} · mean rank ${autoResult.bestLag.meanRank.toFixed(2)} across ${autoResult.bestLag.methodsIncluding} method(s)`,
+        }
+      : {
+          id: "auto-consensus",
+          label: "Consensus lag winner",
+          status: "not-started",
+          output: "No method produced a ranking.",
+        },
+  );
+  for (const candidate of autoResult.forecastCandidates) {
+    entries.push({
+      id: `auto-forecast-${candidate.model}`,
+      label: `Forecast candidate: ${candidate.model}`,
+      status: candidate.outcome.status === "ok" ? "done" : "error",
+      output:
+        candidate.outcome.status === "ok"
+          ? `${candidate.outcome.value.label}${forecastMetricSuffix(candidate.outcome.value)}`
+          : undefined,
+      error:
+        candidate.outcome.status === "error"
+          ? candidate.outcome.message
+          : undefined,
+    });
+  }
+  if (autoResult.bestForecast) {
+    entries.push({
+      id: "auto-forecast-winner",
+      label: "Auto forecast winner",
+      status: "done",
+      output: `${autoResult.bestForecast.outcome.label} · ${autoResult.bestForecast.basis} RMSE ${autoResult.bestForecast.score.toFixed(3)}`,
+    });
+  }
+  const multivariate = autoResult.multivariate;
+  if (multivariate) {
+    entries.push({
+      id: "auto-multivariate-stage",
+      label: "Multivariate stage",
+      status:
+        multivariate.stage.status === "ok"
+          ? "done"
+          : multivariate.stage.status === "error"
+            ? "error"
+            : "warning",
+      input: `${multivariate.selection.ranked.length} candidate feature(s)`,
+      output: multivariate.stage.detail,
+      error:
+        multivariate.stage.status === "error"
+          ? multivariate.stage.detail
+          : undefined,
+    });
+    entries.push({
+      id: "auto-multivariate-selection",
+      label: "Multivariate feature selection",
+      status: "done",
+      output: `${multivariate.selection.selected.length} selected · target ${multivariate.selection.targetName} · |score| ≥ ${multivariate.selection.minAbsScore}`,
+    });
+    entries.push({
+      id: "auto-multivariate-future",
+      label: "Future exogenous plan",
+      status: multivariate.future.ready ? "done" : "warning",
+      output: multivariate.future.ready
+        ? `${multivariate.future.horizon} step(s) ready`
+        : `Blocked: ${multivariate.future.reason ?? "future exogenous values required"}`,
+    });
+    for (const model of multivariate.models) {
+      entries.push({
+        id: `auto-multivariate-${model.model}`,
+        label: `Exogenous model: ${model.label}`,
+        status: model.outcome.status === "ok" ? "done" : "error",
+        output:
+          model.outcome.status === "ok"
+            ? `${model.outcome.value.label}${forecastMetricSuffix(model.outcome.value)}`
+            : undefined,
+        error:
+          model.outcome.status === "error" ? model.outcome.message : undefined,
+      });
+    }
+    if (multivariate.best) {
+      entries.push({
+        id: "auto-multivariate-best",
+        label: "Best exogenous model",
+        status: "done",
+        output: multivariate.best.label,
+      });
+    }
+  }
+  return entries;
+}
+
+function multiSelectionEntry(
+  section: Section<MultiFeatureSelection>,
+): TraceEntry {
+  return section.status === "ok"
+    ? {
+        id: "export-multi-selection",
+        label: "multi_series_feature_selection_series (multiple entries)",
+        status: "done",
+        input: "other value columns + calendar sines against the target",
+        output: `${section.value.rows.length} candidate(s) ranked against ${section.value.targetName} · method ${section.value.method}`,
+      }
+    : {
+        id: "export-multi-selection",
+        label: "multi_series_feature_selection_series (multiple entries)",
+        status: "error",
+        input: "other value columns + calendar sines against the target",
+        error: section.message,
+      };
+}
+
 const SHOWCASE_STATUS: Readonly<
   Record<RunTraceInput["showcaseStatus"], TraceStatus>
 > = {
@@ -233,12 +402,31 @@ export function buildRunTrace(input: RunTraceInput): TraceGroup[] {
     {
       id: "input-settings",
       label: "Settings",
-      status: "done",
+      status: input.futureRowsError ? "warning" : "done",
       output: [
         input.mode === "auto" ? "Auto mode" : `Manual mode · ${input.method} · ${input.model}`,
         `calendar sines ${input.includeCalendarSines ? "on" : "off"}`,
-        `future rows ${input.futureRowsApplied ? "applied" : "not applied"}`,
+        input.futureRowsError
+          ? `future rows not applied (parse error: ${input.futureRowsError})`
+          : input.futureRowsApplied
+            ? "future rows applied"
+            : "future rows not applied",
       ].join(" · "),
+    },
+    {
+      id: "input-future-rows",
+      label: "Future rows",
+      status: input.futureRowsError
+        ? "error"
+        : input.futureRowsApplied
+          ? "done"
+          : "not-started",
+      output: input.futureRowsError
+        ? "Not applied: the pipeline received no future rows."
+        : input.futureRowsApplied
+          ? "Applied to the pipeline for the beyond-the-end segment."
+          : "No future rows applied.",
+      error: input.futureRowsError ?? undefined,
     },
   ];
 
@@ -249,6 +437,20 @@ export function buildRunTrace(input: RunTraceInput): TraceGroup[] {
     output: step.detail,
     error: step.status === "error" ? step.detail : undefined,
   }));
+
+  const auto: TraceEntry[] = input.autoResult
+    ? autoTraceEntries(input.autoResult)
+    : [
+        {
+          id: "auto-not-run",
+          label: "Auto pipeline",
+          status: input.mode === "auto" ? "not-started" : "skipped",
+          output:
+            input.mode === "auto"
+              ? "No auto result was recorded for this run."
+              : "Manual mode: the auto pipeline did not run.",
+        },
+      ];
 
   const analysis: TraceEntry[] = [
     {
@@ -269,6 +471,9 @@ export function buildRunTrace(input: RunTraceInput): TraceGroup[] {
       error: input.analysisError ?? undefined,
     },
     ...(input.bundle ? bundleTraceEntries(input.bundle) : []),
+    ...(input.multiSelection
+      ? [multiSelectionEntry(input.multiSelection)]
+      : []),
   ];
 
   const showcase: TraceEntry[] = [
@@ -312,6 +517,13 @@ export function buildRunTrace(input: RunTraceInput): TraceGroup[] {
       title: "Pipeline steps",
       description: "The five-step order, faithful to the active mode.",
       entries: pipeline,
+    },
+    {
+      id: "auto",
+      title: "Auto pipeline",
+      description:
+        "Stages, every feature method and forecast candidate, and the multivariate path.",
+      entries: auto,
     },
     {
       id: "analysis",

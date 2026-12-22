@@ -98,7 +98,7 @@ export function RunTracePanel({
       </p>
       <details className="rounded-md border p-3">
         <summary className="cursor-pointer select-none text-sm font-medium">
-          Show inputs, pipeline steps, WASM exports and errors
+          Show inputs, pipeline steps, auto work, WASM exports and errors
         </summary>
         <div className="mt-3 space-y-4">
           {groups.map((group) => (

@@ -13,6 +13,7 @@ import { buildRunTrace } from "@/lib/run-trace";
 const DATASET_IDS = [
   "air_passengers",
   "mauna_loa_co2",
+  "weather_hourly",
   "sunspots",
   "synthetic_seeded",
   "calendar_dst_business_day",
@@ -179,9 +180,10 @@ describe("ExampleGallery", () => {
     expect(markup).toContain("AirPassengers");
     expect(markup).toContain("Mauna Loa CO₂");
     expect(markup).toContain("Sunspots");
+    expect(markup).toContain("Hourly weather (multi-column)");
     expect(markup).toContain("Seeded synthetic irregular series");
     expect(markup).toContain("Generated NY business days (DST)");
-    expect(markup).toContain("Loaded");
+    expect(markup).toContain("Reload example");
     expect(markup).toContain("Load example");
     expect(markup).toContain("Weather &amp; climate");
     expect(markup).toContain('aria-pressed="true"');
@@ -225,7 +227,7 @@ describe("RunTracePanel", () => {
     expect(markup).toContain("Needs attention");
     expect(markup).toContain("[NO_DATA] boom");
     expect(markup).toContain("AirPassengers");
-    expect(markup).toContain("Show inputs, pipeline steps, WASM exports and errors");
+    expect(markup).toContain("Show inputs, pipeline steps, auto work, WASM exports and errors");
   });
 });
 

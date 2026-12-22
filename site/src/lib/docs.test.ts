@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  API_REFERENCE_ROWS,
   DOC_CATEGORY_LABELS,
   DOC_CATEGORY_ORDER,
   DOC_ENTRIES,
@@ -30,11 +31,17 @@ describe("docs registry", () => {
       expect(entry?.category).toBe("export");
       expect(entry?.summary.length, name).toBeGreaterThan(0);
       expect(entry?.id).toBe(`export-${name}`);
-      // Every export names at least the repository's own API reference.
+      // Every export points at the API reference bundled with the site.
       expect(entry?.references?.length, name).toBeGreaterThan(0);
       expect(entry?.references?.[0]?.citation, name).toContain(
-        "docs/api-reference.md",
+        "api-reference.md",
       );
+      expect(entry?.references?.[0]?.href, name).toBe("./api-reference.md");
+      // The per-export inputs/output/error notes are inlined from the
+      // same document, so they are readable offline without opening it.
+      expect(API_REFERENCE_ROWS.has(name), name).toBe(true);
+      expect(entry?.body, name).toContain("Inputs:");
+      expect(entry?.body, name).toContain("Returns:");
     }
   });
 

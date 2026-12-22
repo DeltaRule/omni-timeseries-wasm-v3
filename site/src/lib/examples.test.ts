@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -12,6 +14,7 @@ import { tutorialById } from "./tutorials";
 const FIXTURE_IDS = [
   "air_passengers",
   "mauna_loa_co2",
+  "weather_hourly",
   "sunspots",
   "synthetic_seeded",
   "calendar_dst_business_day",
@@ -43,6 +46,21 @@ describe("example dataset gallery", () => {
         expect(tutorialById(example.tutorialId), example.id).toBeDefined();
       }
     }
+  });
+
+  it("bundles a multi-column example for the Manual/exog walkthrough", () => {
+    // The exogenous path needs more than one numeric column; the hourly
+    // weather example is that dataset and the manual tutorial loads it.
+    const weather = exampleById("weather_hourly");
+    expect(weather?.tutorialId).toBe("manual-exog");
+    const header = readFileSync(
+      new URL("./fixtures/weather.csv", import.meta.url),
+      "utf8",
+    )
+      .split("\n")[0]
+      .split(",");
+    expect(header.length).toBeGreaterThan(2);
+    expect(header).toContain("temperature_2m");
   });
 
   it("covers the airline, weather, irregular and calendar shapes", () => {

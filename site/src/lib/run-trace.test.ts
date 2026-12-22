@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type { PipelineStep } from "./auto-pipeline";
-import type { AnalysisBundle, CleanSeries, Section } from "./pipeline";
+import type { AutoPipelineResult, PipelineStep } from "./auto-pipeline";
+import type {
+  AnalysisBundle,
+  CleanSeries,
+  MultiFeatureSelection,
+  Section,
+} from "./pipeline";
+import type { MultivariatePipelineResult } from "./multivariate";
 import type { ShowcaseResult } from "./showcase";
 import {
   buildRunTrace,
@@ -95,6 +101,105 @@ const STEPS: PipelineStep[] = [
   { label: "5 · Prediction", status: "skipped", detail: "Skipped" },
 ];
 
+function makeMultivariate(
+  overrides: Partial<MultivariatePipelineResult> = {},
+): MultivariatePipelineResult {
+  return {
+    targetName: "temperature",
+    selection: {
+      method: "pearson",
+      targetName: "temperature",
+      zone: "UTC",
+      maxFeatures: 6,
+      minAbsScore: 0.1,
+      ranked: [],
+      selected: [],
+      redundant: [],
+      excluded: [],
+      note: null,
+    },
+    cleaning: {
+      rawRows: 4,
+      cleanedSamples: 3,
+      missingCount: 1,
+      missingFilledBy: "interpolate_series(linear)",
+      duplicatesCollapsed: 0,
+      notes: [],
+    },
+    future: {
+      horizon: 3,
+      futureTimestamps: [],
+      timestampsProvided: false,
+      external: [],
+      calendar: [],
+      missingColumns: ["humidity"],
+      rowProblems: [],
+      ready: false,
+      reason: "future values for humidity are required",
+      note: null,
+    },
+    exogNames: [],
+    models: [],
+    best: null,
+    overlay: [],
+    stage: { status: "blocked", detail: "Blocked on future rows" },
+    ...overrides,
+  };
+}
+
+function makeAutoResult(
+  overrides: Partial<AutoPipelineResult> = {},
+): AutoPipelineResult {
+  return {
+    clean: CLEAN,
+    period: 2,
+    stages: [
+      { id: "clean", label: "Clean", status: "ok", detail: "3 samples" },
+      { id: "analyse", label: "Analyse", status: "warning", detail: "ADF failed" },
+      { id: "features", label: "Features", status: "ok", detail: "lag 1" },
+      { id: "forecast", label: "Forecast", status: "error", detail: "[NO_DATA] no model" },
+    ],
+    featureMethodsAttempted: ["pearson", "mutual_info"],
+    featureRankings: [
+      ok({
+        method: "pearson",
+        maxLag: 1,
+        rows: [{ rank: 1, feature: "lag 1", lag: 1, score: 0.9 }],
+        targetName: "value",
+      }),
+      err("[INSUFFICIENT_DATA] mutual information needs more samples"),
+    ],
+    consensus: [],
+    bestLag: {
+      rank: 1,
+      lag: 1,
+      feature: "lag 1",
+      meanRank: 1.5,
+      methodsIncluding: 1,
+    },
+    forecastCandidates: [
+      {
+        model: "holt",
+        outcome: ok({ label: "Holt linear" } as never),
+      },
+      {
+        model: "arima",
+        outcome: err("[NO_DATA] ARIMA needs more samples"),
+      },
+    ],
+    bestForecast: {
+      outcome: { label: "Holt linear" } as never,
+      basis: "held-out",
+      score: 1.25,
+    },
+    descriptive: ok([3, 6, 1, 3, 2, 0.8, 0, -1.5]),
+    adf: err("[NO_DATA] ADF needs more samples"),
+    adfLag: 1,
+    multivariate: null,
+    ...overrides,
+  };
+}
+
 function makeInput(overrides: Partial<RunTraceInput> = {}): RunTraceInput {
   return {
     datasetLabel: "AirPassengers",
@@ -128,6 +233,7 @@ describe("buildRunTrace", () => {
     expect(groups.map((entry) => entry.id)).toEqual([
       "inputs",
       "pipeline",
+      "auto",
       "analysis",
       "showcase",
     ]);
@@ -215,6 +321,114 @@ describe("buildRunTrace", () => {
     );
     expect(group(groups, "analysis")?.entries[0]?.error).toBe("[INTERNAL] boom");
     expect(group(groups, "showcase")?.entries[0]?.error).toBe("worker crashed");
+  });
+
+  it("keeps the failing analysis and its error in the trace when no bundle exists", () => {
+    // The page renders this panel on failures too; a null bundle must not
+    // drop the worker error from the record.
+    const groups = buildRunTrace(
+      makeInput({
+        bundle: null,
+        analysisStatus: "error",
+        analysisError: "[ALL_MISSING] no finite observed sample",
+        multiSelection: null,
+      }),
+    );
+    const analysis = group(groups, "analysis")?.entries ?? [];
+    expect(analysis[0]?.status).toBe("error");
+    expect(analysis[0]?.error).toBe("[ALL_MISSING] no finite observed sample");
+  });
+
+  it("records auto stages, methods, candidates and the multivariate path", () => {
+    const groups = buildRunTrace(
+      makeInput({
+        autoResult: makeAutoResult({
+          multivariate: makeMultivariate({
+            models: [
+              {
+                model: "ar-exog",
+                label: "AR(p) with exogenous features",
+                outcome: err("[NO_DATA] not enough exog rows"),
+              },
+            ],
+            best: null,
+          }),
+        }),
+      }),
+    );
+    const auto = group(groups, "auto")?.entries ?? [];
+    const byId = (id: string) => auto.find((entry) => entry.id === id);
+    expect(byId("auto-stage-clean")?.status).toBe("done");
+    expect(byId("auto-stage-analyse")?.status).toBe("warning");
+    expect(byId("auto-stage-forecast")?.status).toBe("error");
+    expect(byId("auto-stage-forecast")?.error).toBe("[NO_DATA] no model");
+    expect(byId("auto-method-pearson")?.status).toBe("done");
+    expect(byId("auto-method-mutual_info")?.status).toBe("error");
+    expect(byId("auto-method-mutual_info")?.error).toContain("INSUFFICIENT_DATA");
+    expect(byId("auto-consensus")?.output).toContain("lag 1");
+    expect(byId("auto-forecast-arima")?.status).toBe("error");
+    expect(byId("auto-forecast-arima")?.error).toBe("[NO_DATA] ARIMA needs more samples");
+    expect(byId("auto-forecast-winner")?.output).toContain("held-out RMSE 1.250");
+    expect(byId("auto-multivariate-stage")?.status).toBe("warning");
+    expect(byId("auto-multivariate-future")?.status).toBe("warning");
+    expect(byId("auto-multivariate-future")?.output).toContain("humidity");
+    expect(byId("auto-multivariate-ar-exog")?.status).toBe("error");
+    expect(byId("auto-multivariate-ar-exog")?.error).toContain("not enough exog rows");
+  });
+
+  it("says the auto pipeline did not run in manual mode", () => {
+    const auto = group(buildRunTrace(makeInput({ mode: "manual" })), "auto")
+      ?.entries ?? [];
+    expect(auto).toHaveLength(1);
+    expect(auto[0]?.status).toBe("skipped");
+    expect(auto[0]?.output).toContain("Manual mode");
+  });
+
+  it("records the multiple-entries selection and its error", () => {
+    const selection: MultiFeatureSelection = {
+      method: "pearson",
+      targetName: "value",
+      targetColumnIndex: 0,
+      zone: "UTC",
+      rows: [],
+      excluded: [],
+      calendarCandidates: [],
+      bestPerTarget: [],
+      bestPerTargetNote: null,
+    };
+    const okGroups = buildRunTrace(
+      makeInput({ multiSelection: ok(selection) }),
+    );
+    const okEntry = group(okGroups, "analysis")?.entries.find(
+      (entry) => entry.id === "export-multi-selection",
+    );
+    expect(okEntry?.status).toBe("done");
+    expect(okEntry?.output).toContain("value");
+    const errGroups = buildRunTrace(
+      makeInput({ multiSelection: err("[NO_DATA] constant target") }),
+    );
+    const errEntry = group(errGroups, "analysis")?.entries.find(
+      (entry) => entry.id === "export-multi-selection",
+    );
+    expect(errEntry?.status).toBe("error");
+    expect(errEntry?.error).toContain("constant target");
+  });
+
+  it("never claims future rows were applied when their parse failed", () => {
+    const groups = buildRunTrace(
+      makeInput({
+        futureRowsApplied: true,
+        futureRowsError: "row 2 has 1 field, expected 3",
+      }),
+    );
+    const inputs = group(groups, "inputs")?.entries ?? [];
+    const settings = inputs.find((entry) => entry.id === "input-settings");
+    expect(settings?.status).toBe("warning");
+    expect(settings?.output).toContain("future rows not applied");
+    expect(settings?.output).not.toContain("future rows applied");
+    const futureRows = inputs.find((entry) => entry.id === "input-future-rows");
+    expect(futureRows?.status).toBe("error");
+    expect(futureRows?.error).toContain("expected 3");
   });
 
   it("counts statuses across every group", () => {

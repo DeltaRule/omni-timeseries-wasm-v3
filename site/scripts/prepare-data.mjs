@@ -25,6 +25,24 @@ const REPO_ROOT = path.resolve(SITE_ROOT, "..");
 const FIXTURES_DIR = path.join(REPO_ROOT, "verification", "fixtures");
 const DATA_DIR = path.join(SITE_ROOT, "public", "data");
 
+/**
+ * Extra examples that are not verification fixtures. The hourly weather
+ * series is the site's own multi-column test fixture (used by the pipeline
+ * and real-WASM suites); bundling it gives the gallery one example with
+ * several numeric columns so the exogenous/multivariate path can be tried
+ * end-to-end. Its provenance is the repository fixture itself, never
+ * hand-copied data.
+ */
+const SITE_EXAMPLES = [
+  {
+    id: "weather_hourly",
+    file: "weather_hourly.csv",
+    title: "Hourly weather (multi-column)",
+    units: "°C, relative humidity %, wind km/h",
+    source: path.join("src", "lib", "fixtures", "weather.csv"),
+  },
+];
+
 export function collectDatasets(fixturesDir = FIXTURES_DIR) {
   const datasets = [];
   for (const name of readdirSync(fixturesDir).sort()) {
@@ -86,6 +104,21 @@ export function prepareData(siteRoot = SITE_ROOT, repoRoot = REPO_ROOT) {
       path.join(dataDir, dataset.file),
     );
   }
+  // Site-local examples (not verification fixtures): copied only when the
+  // source exists, so the Node tests can run against a minimal fake repo.
+  for (const example of SITE_EXAMPLES) {
+    const source = path.join(siteRoot, example.source);
+    if (!existsSync(source)) {
+      continue;
+    }
+    copyFileSync(source, path.join(dataDir, example.file));
+    datasets.push({
+      id: example.id,
+      file: example.file,
+      title: example.title,
+      units: example.units,
+    });
+  }
   writeFileSync(
     path.join(dataDir, "datasets.json"),
     `${JSON.stringify(datasets, null, 2)}\n`,
@@ -93,6 +126,14 @@ export function prepareData(siteRoot = SITE_ROOT, repoRoot = REPO_ROOT) {
   );
   for (const name of ["LICENSE", "NOTICE"]) {
     copyFileSync(path.join(repoRoot, name), path.join(publicDir, name));
+  }
+  const apiReference = path.join(repoRoot, "docs", "api-reference.md");
+  if (existsSync(apiReference)) {
+    copyFileSync(apiReference, path.join(publicDir, "api-reference.md"));
+  }
+  const parityReport = path.join(repoRoot, "docs", "parity-report.md");
+  if (existsSync(parityReport)) {
+    copyFileSync(parityReport, path.join(publicDir, "parity-report.md"));
   }
   return datasets;
 }

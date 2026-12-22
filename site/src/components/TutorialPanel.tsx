@@ -25,6 +25,8 @@ export function tutorialActionLabel(action: TutorialAction): string {
     }
     case "open-tab":
       return `Open the ${action.tab} tab`;
+    case "open-advanced":
+      return action.open ? "Open advanced settings" : "Close advanced settings";
     case "open-docs":
       return `Read docs: ${docEntryById(action.docId)?.title ?? action.docId}`;
   }
@@ -32,13 +34,41 @@ export function tutorialActionLabel(action: TutorialAction): string {
 
 export function TutorialPanel({
   onAction,
+  tutorialId: tutorialIdProp,
+  onTutorialChange,
+  completed: completedProp,
+  onToggleStep,
   className,
 }: {
   onAction: (action: TutorialAction) => void;
+  /** Controlled tutorial selection (HelpCenter keeps it alive across views). */
+  tutorialId?: TutorialId;
+  onTutorialChange?: (id: TutorialId) => void;
+  /** Controlled completed-step keys (`tutorialId:stepId`). */
+  completed?: ReadonlySet<string>;
+  onToggleStep?: (key: string) => void;
   className?: string;
 }) {
-  const [tutorialId, setTutorialId] = useState<TutorialId>("auto");
-  const [completed, setCompleted] = useState<Set<string>>(new Set());
+  const [internalTutorialId, setInternalTutorialId] =
+    useState<TutorialId>("auto");
+  const [internalCompleted, setInternalCompleted] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const tutorialId = tutorialIdProp ?? internalTutorialId;
+  const completed = completedProp ?? internalCompleted;
+  const selectTutorial = onTutorialChange ?? setInternalTutorialId;
+  const toggleStep =
+    onToggleStep ??
+    ((key: string) =>
+      setInternalCompleted((previous) => {
+        const next = new Set(previous);
+        if (next.has(key)) {
+          next.delete(key);
+        } else {
+          next.add(key);
+        }
+        return next;
+      }));
 
   const tutorial = useMemo(
     () => TUTORIALS.find((entry) => entry.id === tutorialId) ?? TUTORIALS[0],
@@ -50,18 +80,6 @@ export function TutorialPanel({
   const doneCount = tutorial.steps.filter((step) =>
     completed.has(`${tutorial.id}:${step.id}`),
   ).length;
-  const toggleStep = (stepId: string) => {
-    const key = `${tutorial.id}:${stepId}`;
-    setCompleted((previous) => {
-      const next = new Set(previous);
-      if (next.has(key)) {
-        next.delete(key);
-      } else {
-        next.add(key);
-      }
-      return next;
-    });
-  };
 
   return (
     <section
@@ -87,7 +105,7 @@ export function TutorialPanel({
             size="sm"
             variant={entry.id === tutorial.id ? "default" : "outline"}
             aria-pressed={entry.id === tutorial.id}
-            onClick={() => setTutorialId(entry.id)}
+            onClick={() => selectTutorial(entry.id)}
           >
             {entry.title}
           </Button>
@@ -124,7 +142,7 @@ export function TutorialPanel({
                   <input
                     type="checkbox"
                     checked={done}
-                    onChange={() => toggleStep(step.id)}
+                    onChange={() => toggleStep(key)}
                   />
                   Done
                 </label>

@@ -991,7 +991,9 @@ the existing verified fixtures (AirPassengers, Mauna Loa CO₂,
 sunspots, the seeded synthetic series, the generated DST
 business-day series), copied from `verification/fixtures/` at build
 time by `site/scripts/prepare-data.mjs` (never duplicated by hand;
-licences in `NOTICE`). The **All WASM functions** tab runs one live
+licences in `NOTICE`), plus a multi-column hourly weather example from
+the site's own test fixture so the exogenous/multivariate path is
+reachable in-app. The **All WASM functions** tab runs one live
 runner per export against the current dataset
 (`site/src/lib/showcase.ts`), error cards included. Forecast-model
 cards graph the training history and the forecast trajectory (with

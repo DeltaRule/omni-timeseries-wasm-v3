@@ -94,12 +94,15 @@ def test_pre_push_hooks_run_the_wrapper_per_stack():
         assert "stages: [pre-push]" in block, hook_id
 
 
-def test_committed_allowlist_is_valid_and_empty_after_remediation():
+def test_committed_allowlist_is_valid_and_only_holds_reasoned_entries():
     # The findings the audit was introduced with were remediated by
-    # bumping the pin (see the README record), not allowlisted: the
-    # committed allowlist is deliberately empty. Adding an entry
-    # later must be a conscious, reasoned change to this file too.
-    assert audit.load_allowlist(ALLOWLIST_PATH) == {"cargo": [], "pip": []}
+    # bumping the pin (see the README record), not allowlisted. A later
+    # entry must be a conscious, reasoned change to the allowlist file:
+    # today the only one is the still-unfixed Pillow advisory.
+    allowlist = audit.load_allowlist(ALLOWLIST_PATH)
+    assert allowlist["cargo"] == []
+    assert [entry["id"] for entry in allowlist["pip"]] == ["CVE-2026-137940"]
+    assert all(entry["reason"].strip() for entry in allowlist["pip"])
     assert 'serde_json = "=1.0.157"' in CARGO_TOML
     for advisory_id in ("RUSTSEC-2026-0649", "RUSTSEC-2026-0650", "RUSTSEC-2026-0659"):
         assert advisory_id in README, advisory_id

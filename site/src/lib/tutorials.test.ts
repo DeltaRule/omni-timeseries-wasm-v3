@@ -24,6 +24,7 @@ function isAction(value: unknown): value is TutorialAction {
     kind === "set-mode" ||
     kind === "load-dataset" ||
     kind === "open-tab" ||
+    kind === "open-advanced" ||
     kind === "open-docs"
   );
 }
@@ -102,6 +103,7 @@ describe("guided tutorials", () => {
       "ui-feature-method",
       "ui-forecast-model",
       "ui-future-rows",
+      "ui-advanced-settings",
     ]) {
       expect(docIds, id).toContain(id);
     }
@@ -109,6 +111,22 @@ describe("guided tutorials", () => {
       manual?.steps.some(
         (step) =>
           step.action?.kind === "set-mode" && step.action.mode === "manual",
+      ),
+    ).toBe(true);
+    // The walkthrough loads the bundled multi-column example (the exogenous
+    // path needs several numeric columns) and opens the advanced panel that
+    // holds the method/model selectors.
+    expect(
+      manual?.steps.some(
+        (step) =>
+          step.action?.kind === "load-dataset" &&
+          step.action.datasetId === "weather_hourly",
+      ),
+    ).toBe(true);
+    expect(
+      manual?.steps.some(
+        (step) =>
+          step.action?.kind === "open-advanced" && step.action.open === true,
       ),
     ).toBe(true);
   });

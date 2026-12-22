@@ -19,6 +19,7 @@ export type TutorialAction =
   | { kind: "set-mode"; mode: "auto" | "manual" }
   | { kind: "load-dataset"; datasetId: string }
   | { kind: "open-tab"; tab: "analyse" | "showcase" | "hosting" }
+  | { kind: "open-advanced"; open: boolean }
   | { kind: "open-docs"; docId: string };
 
 export interface TutorialStep {
@@ -123,19 +124,49 @@ export const TUTORIALS: Tutorial[] = [
     steps: [
       {
         id: "manual-load",
-        title: "Load a dataset",
+        title: "Load a multi-column example",
         body:
-          "Start with AirPassengers for the univariate path. For the exogenous part you need a multi-column CSV: timestamp plus the target column plus at least one other numeric column.",
-        docIds: ["ui-dataset-select", "concept-fixture"],
-        action: { kind: "load-dataset", datasetId: "air_passengers" },
+          "Load the hourly weather example: a timestamp plus temperature, humidity and wind columns. A multi-column CSV is required for the exogenous path (the other bundled examples have a single value column).",
+        docIds: ["ui-dataset-select", "ui-example-gallery", "concept-fixture"],
+        action: { kind: "load-dataset", datasetId: "weather_hourly" },
+      },
+      {
+        id: "manual-auto-pass",
+        title: "Keep Auto for the multivariate pass",
+        body:
+          "Auto mode runs the multivariate stage: it ranks the other columns and calendar sines against your target, then tries the exogenous models. The Multivariate card in the Analyse tab shows what was selected and why some models are blocked.",
+        docIds: ["ui-analysis-mode", "concept-exogenous", "ui-value-column"],
+        action: { kind: "open-tab", tab: "analyse" },
+      },
+      {
+        id: "manual-future",
+        title: "Supply future exogenous values",
+        body:
+          "When the Multivariate card lists missing external columns, the exogenous models need those values for the future horizon. The card's header template names the timestamp and every required column exactly as in the upload; paste or upload rows and press “Use future rows”. Rows apply on click, so typing does not re-run every model, and without them the models stay blocked with the reason shown. If only calendar sines were selected, the date features are generated automatically and nothing needs pasting.",
+        docIds: ["ui-future-rows", "concept-future-rows", "concept-exogenous"],
+      },
+      {
+        id: "manual-multi",
+        title: "Read the multiple-entries ranking",
+        body:
+          "Every other entry is ranked against your target, with calendar sine candidates (day/week/month/year) in the same table. Constant candidates are excluded with the reason named, and the per-period table keeps every period visible.",
+        docIds: ["ui-calendar-sines"],
       },
       {
         id: "manual-mode",
         title: "Switch to Manual mode",
         body:
-          "Manual stops auto mode from overriding your choices: the method and model selectors below become active, and the headline cards show the model you picked.",
+          "Manual stops the auto pipeline from running: the method and model selectors below become active, and the headline cards show the model you picked instead of auto's winner.",
         docIds: ["ui-analysis-mode", "start-auto-vs-manual"],
         action: { kind: "set-mode", mode: "manual" },
+      },
+      {
+        id: "manual-advanced",
+        title: "Open advanced settings",
+        body:
+          "The method and model selectors are hidden behind progressive disclosure so the first screen stays simple. Open the panel: opening it changes no default.",
+        docIds: ["ui-advanced-settings", "ui-feature-method", "ui-forecast-model"],
+        action: { kind: "open-advanced", open: true },
       },
       {
         id: "manual-method",
@@ -148,7 +179,7 @@ export const TUTORIALS: Tutorial[] = [
         id: "manual-model",
         title: "Pick a forecast model",
         body:
-          "Every option maps to a real WASM export. Try Holt–Winters on AirPassengers, then switch to ARIMA and compare the held-out MAE/RMSE on the same slice.",
+          "Every option maps to a real WASM export. Try Holt–Winters on the weather series, then switch to ARIMA and compare the held-out MAE/RMSE on the same slice.",
         docIds: ["ui-forecast-model", "concept-held-out"],
       },
       {
@@ -159,26 +190,19 @@ export const TUTORIALS: Tutorial[] = [
         docIds: ["ui-value-column", "concept-exogenous"],
       },
       {
-        id: "manual-multi",
-        title: "Read the multiple-entries ranking",
-        body:
-          "Every other entry is ranked against your target, with calendar sine candidates (day/week/month/year) in the same table. Constant candidates are excluded with the reason named, and the per-period table keeps every period visible.",
-        docIds: ["ui-calendar-sines"],
-        action: { kind: "open-tab", tab: "analyse" },
-      },
-      {
-        id: "manual-future",
-        title: "Supply future exogenous values",
-        body:
-          "The exogenous models need the external columns for the future horizon. Paste or upload a future-rows CSV whose header names the timestamp and those columns exactly as in the upload; rows apply on click, so typing does not re-run every model. Without it the models are blocked with the reason shown, never silently dropped.",
-        docIds: ["ui-future-rows", "concept-future-rows", "concept-exogenous"],
-      },
-      {
         id: "manual-compare",
         title: "Compare the leaderboard honestly",
         body:
           "Held-out and training RMSE are never ranked in one pool. If you selected the model by looking at the held-out score, that score is a selection score, not an unbiased estimate; pick another model to score it on a slice it was not selected on.",
         docIds: ["concept-held-out", "concept-mape-smape"],
+      },
+      {
+        id: "manual-back",
+        title: "Return to Auto to see the exogenous models run",
+        body:
+          "With valid future rows applied, switch back to Auto: the multivariate card now reports each exogenous method's held-out score (or its [CODE] error) instead of blocking them.",
+        docIds: ["ui-analysis-mode", "concept-exogenous"],
+        action: { kind: "set-mode", mode: "auto" },
       },
     ],
   },
@@ -218,8 +242,8 @@ export const TUTORIALS: Tutorial[] = [
         id: "chain-method-model",
         title: "Choose method and model",
         body:
-          "Manual mode makes both selectors active. The method decides how lag features are ranked; the model decides which forecast export is fitted and scored.",
-        docIds: ["ui-feature-method", "ui-forecast-model"],
+          "Manual mode makes both selectors active, and the advanced-settings panel is where they live. The method decides how lag features are ranked; the model decides which forecast export is fitted and scored.",
+        docIds: ["ui-advanced-settings", "ui-feature-method", "ui-forecast-model"],
         action: { kind: "set-mode", mode: "manual" },
       },
       {
@@ -233,7 +257,7 @@ export const TUTORIALS: Tutorial[] = [
         id: "chain-future",
         title: "Add future rows",
         body:
-          "Future values unlock the exogenous models beyond the end of the data. The header template tells you exactly which columns are required, and a parse error stays visible instead of being swallowed.",
+          "Future values unlock the exogenous models beyond the end of the data. The editor lives on the Multivariate card, which Auto mode shows for multi-column CSVs (load the hourly weather example from the gallery to see it); the header template tells you exactly which columns are required, and a parse error stays visible instead of being swallowed.",
         docIds: ["ui-future-rows", "concept-future-rows"],
       },
       {
@@ -250,6 +274,7 @@ export const TUTORIALS: Tutorial[] = [
         body:
           "Progressive disclosure keeps the first screen simple: advanced options are collapsed, and opening them never changes a default. Search the docs for any control id to find its explanation instantly.",
         docIds: ["ui-advanced-settings", "ui-docs-search"],
+        action: { kind: "open-advanced", open: true },
       },
     ],
   },

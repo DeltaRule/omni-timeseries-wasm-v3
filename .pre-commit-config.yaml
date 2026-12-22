@@ -219,7 +219,7 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-commit]
-        files: ^(site/|src/|verification/fixtures/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
+        files: ^(site/|src/|verification/fixtures/|docs/(api-reference|parity-report)\.md|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
 
       # --- Slow hooks: pre-push only, never on commit -----------------
       # WASM test under Node (needs node + wasm-pack; see rust-wasm

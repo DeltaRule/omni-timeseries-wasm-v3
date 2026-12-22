@@ -23,4 +23,6 @@ site/public/data/*.csv
 site/public/data/datasets.json
 site/public/LICENSE
 site/public/NOTICE
+site/public/api-reference.md
+site/public/parity-report.md
 site/public/icons/

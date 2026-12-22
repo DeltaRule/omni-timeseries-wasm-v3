@@ -6,7 +6,69 @@
 // entries are derived from the live showcase registry, so a new WASM
 // export cannot ship without a searchable doc entry (the same registry is
 // enforced by the site-wasm-coverage gate).
+import apiReferenceMarkdown from "../../../docs/api-reference.md?raw";
+
 import { SHOWCASE, type ShowcaseEntry } from "./showcase";
+
+/** One row of the per-export tables in docs/api-reference.md. */
+export interface ApiReferenceRow {
+  inputs: string;
+  output: string;
+  notes: string;
+}
+
+/**
+ * Parse the per-export rows of docs/api-reference.md (sections 2.x).
+ * The markdown is bundled into the offline site, so every export's
+ * argument, return-shape and error notes are readable with no network.
+ * Escaped pipes (\|) inside cells are unescaped; the first row for an
+ * export wins (the tables are grouped by family and never repeat one).
+ */
+export function parseApiReferenceRows(
+  markdown: string,
+): Map<string, ApiReferenceRow> {
+  const rows = new Map<string, ApiReferenceRow>();
+  // Only the exported-functions section: later tables also name exports but
+  // their columns are Python references/tolerances, not inputs/outputs.
+  const start = markdown.indexOf("## 2. Exported functions");
+  const end = markdown.indexOf("\n## 3.");
+  const section =
+    start >= 0 ? markdown.slice(start, end > start ? end : undefined) : markdown;
+  for (const line of section.split("\n")) {
+    if (!line.startsWith("| `")) {
+      continue;
+    }
+    const cells = line
+      .split(/(?<!\\)\|/)
+      .map((cell) => cell.replaceAll("\\|", "|").trim());
+    const name = /^`([a-z_][a-z0-9_]*)(?:\([^`]*\))?`/.exec(cells[1] ?? "")?.[1];
+    if (!name || rows.has(name)) {
+      continue;
+    }
+    rows.set(name, {
+      inputs: cells[2] ?? "",
+      output: cells[3] ?? "",
+      notes: cells[4] ?? "",
+    });
+  }
+  return rows;
+}
+
+export const API_REFERENCE_ROWS = parseApiReferenceRows(apiReferenceMarkdown);
+
+/** Concise inputs/output/notes line for one export, or empty if absent. */
+export function apiReferenceSummary(exportName: string): string {
+  const row = API_REFERENCE_ROWS.get(exportName);
+  if (!row) {
+    return "";
+  }
+  const parts = [
+    row.inputs ? `Inputs: ${row.inputs}.` : "",
+    row.output ? `Returns: ${row.output}.` : "",
+    row.notes ? `Notes: ${row.notes}.` : "",
+  ];
+  return parts.filter(Boolean).join(" ");
+}
 
 /** Documentation kinds, in the order the browser lists them. */
 export type DocCategory =
@@ -35,10 +97,12 @@ export const DOC_CATEGORY_LABELS: Readonly<Record<DocCategory, string>> = {
   reference: "References",
 };
 
-/** One citation. Kept as plain text so it reads offline, with no link to fetch. */
+/** One citation. Plain text by default so it reads offline; `href` only
+ * ever points at a file bundled with the site (never the network). */
 export interface DocReference {
   label: string;
   citation: string;
+  href?: string;
 }
 
 export interface DocEntry {
@@ -339,13 +403,13 @@ const CONCEPT_ENTRIES: DocEntry[] = [
   },
   {
     id: "concept-fixture",
-    title: "Bundled fixture datasets",
+    title: "Bundled example datasets",
     category: "concept",
     summary:
-      "The verified series copied from verification/fixtures at build time, never hand-duplicated.",
+      "The verified series copied from verification/fixtures at build time, plus the multi-column weather example, never hand-duplicated.",
     body:
-      "AirPassengers, Mauna Loa CO₂, sunspots, a seeded synthetic irregular series and a generated New York business-day series. Each has a manifest with its source and licence (see NOTICE). They are the same data the Rust golden tests use, so the page and the crate agree by construction.",
-    terms: ["datasets", "examples", "fixtures"],
+      "AirPassengers, Mauna Loa CO₂, sunspots, a seeded synthetic irregular series and a generated New York business-day series come from verification/fixtures with their source and licence manifests (see NOTICE). The hourly weather example (temperature, humidity, wind) is the site's own multi-column test fixture, bundled so the exogenous/multivariate path can be tried end-to-end. The fixture series are the same data the Rust golden tests use, so the page and the crate agree by construction.",
+    terms: ["datasets", "examples", "fixtures", "multi-column"],
   },
   {
     id: "concept-pwa",
@@ -374,7 +438,7 @@ const UI_ENTRIES: DocEntry[] = [
     summary:
       "Auto runs the whole pipeline and picks the winner; Manual enables the method and model selectors.",
     body:
-      "Auto is the default. Manual disables nothing about the pipeline itself; it simply stops overriding your feature-selection method and forecast model. The mode also decides which headline results are shown: auto's pick in auto mode, your model in manual mode, never one substituted for the other.",
+      "Auto is the default. Manual stops the auto pipeline from running: it uses your feature-selection method and forecast model instead of ranking every method and model itself, and the auto-only multivariate stage does not run. The mode also decides which headline results are shown: auto's pick in auto mode, your model in manual mode, never one substituted for the other.",
     terms: ["auto", "manual", "mode"],
   },
   {
@@ -494,7 +558,7 @@ const UI_ENTRIES: DocEntry[] = [
     summary:
       "An inspectable log of inputs, pipeline steps, WASM exports and errors for the current run.",
     body:
-      "The trace groups the dataset and settings you supplied, each pipeline step with its output, each analysis export with ok/error, and the showcase functions with their durations. It is built from the same state the page renders, so it can never claim a step ran that the stepper shows as skipped.",
+      "The trace is always visible, including when the worker fails or is cancelled, and groups the dataset and settings you supplied, each pipeline step with its output, the auto pipeline's stages/methods/candidates/multivariate models, the multiple-entries ranking, each analysis export with ok/error, and the showcase functions with their durations. It is built from the same state the page renders, so it can never claim a step ran that the stepper shows as skipped. A future-rows parse error is reported as not applied, because the pipeline received none.",
     terms: ["log", "trace", "debug", "what ran"],
   },
   {
@@ -505,7 +569,7 @@ const UI_ENTRIES: DocEntry[] = [
     summary:
       "Described example datasets with one-click load: airline, weather, irregular, calendar.",
     body:
-      "Each example names the series, what makes it interesting and what to try first. One click loads it through the same bundled-dataset path as the selector, so it runs end-to-end with the full analysis. They are the verified fixtures, not hand-copied data.",
+      "Each example names the series, what makes it interesting and what to try first. One click loads it through the same bundled-dataset path as the selector, so it runs end-to-end with the full analysis. Most are the verified fixtures; the hourly weather example is the site's multi-column test fixture, and none is hand-copied data.",
     terms: ["examples", "gallery", "datasets"],
   },
   {
@@ -525,9 +589,9 @@ const UI_ENTRIES: DocEntry[] = [
     category: "ui",
     controlId: "advanced-settings",
     summary:
-      "Less-used options stay collapsed until you ask for them, with the same docs as everything else.",
+      "The less-used feature-selection method and forecast-model selectors stay collapsed until you open them.",
     body:
-      "Progressive disclosure keeps the first screen beginner-friendly: method/model selectors, calendar candidates, future rows and per-function inputs are available but not demanded. Opening an advanced section never changes a default on its own.",
+      "Progressive disclosure keeps the first screen beginner-friendly: the method and model selectors live in a collapsed panel and are only enabled in Manual mode. Opening the panel never changes a default on its own, and a tutorial can open it for you. Calendar candidates, future rows and per-function inputs are separate controls documented in their own entries.",
     terms: ["progressive disclosure", "advanced", "collapse"],
   },
   {
@@ -955,6 +1019,7 @@ function exportEntry(entry: ShowcaseEntry): DocEntry {
     body: [
       `Family: ${entry.family}.`,
       paramLines.length > 0 ? `Inputs: ${paramLines.join(" ")}` : "",
+      apiReferenceSummary(entry.name),
       override?.body ?? "",
     ]
       .filter(Boolean)
@@ -963,8 +1028,9 @@ function exportEntry(entry: ShowcaseEntry): DocEntry {
     terms: [entry.name.replaceAll("_", " "), entry.family],
     references: [
       {
-        label: "This repository's API reference",
-        citation: `docs/api-reference.md documents ${entry.name}'s arguments, return shape, error codes and Python reference offline in the repository.`,
+        label: "Bundled API reference",
+        citation: `api-reference.md (shipped with this offline site) documents ${entry.name}'s arguments, return shape, error codes and Python reference.`,
+        href: "./api-reference.md",
       },
       ...(override?.references ?? []),
       ...(FAMILY_REFERENCES[entry.family] ?? []),
@@ -1012,9 +1078,15 @@ const REFERENCE_ENTRIES: DocEntry[] = [
     summary:
       "SciPy, statsmodels and scikit-learn are the numerical references the parity report compares against.",
     body:
-      "The Rust implementation is compared against Python reference implementations in verification/ and the results are recorded in docs/parity-report.md with per-operation tolerances. A deviation is documented, never silently accepted. These are implementation references: the deployed page needs none of them at runtime.",
+      "The Rust implementation is compared against Python reference implementations in verification/ and the results are recorded in the parity report shipped with this offline site (parity-report.md) with per-operation tolerances. A deviation is documented, never silently accepted. These are implementation references: the deployed page needs none of them at runtime.",
     terms: ["SciPy", "statsmodels", "scikit-learn", "pandas", "parity"],
     references: [
+      {
+        label: "Bundled parity report",
+        citation:
+          "parity-report.md (shipped with this offline site) lists the measured per-operation errors against these libraries.",
+        href: "./parity-report.md",
+      },
       {
         label: "SciPy",
         citation: "Virtanen, P. et al. (2020). SciPy 1.0: fundamental algorithms for scientific computing in Python. Nature Methods, 17, 261–272.",

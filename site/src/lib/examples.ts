@@ -69,6 +69,20 @@ export const EXAMPLE_DATASETS: ExampleDataset[] = [
     tutorialId: "auto",
   },
   {
+    id: "weather_hourly",
+    title: "Hourly weather (multi-column)",
+    category: "weather",
+    description:
+      "Hourly temperature, relative humidity and wind speed for a full year: several numeric columns on one timestamp axis.",
+    highlights: [
+      "Multi-column: value-column selector, exogenous ranking and the multivariate models",
+      "Use it for the Manual/exog tutorial",
+      "744 hourly samples, no missing values",
+    ],
+    difficulty: "intermediate",
+    tutorialId: "manual-exog",
+  },
+  {
     id: "sunspots",
     title: "Sunspots",
     category: "weather",

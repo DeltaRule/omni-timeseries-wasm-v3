@@ -23,6 +23,7 @@ import {
   FORECAST_MODEL_KEYS,
   cleanColumnOptions,
   cleanSeries,
+  extrapolatedFutureTimestamps,
   forecastTrainCount,
   futureForecastHorizon,
   runAdfTest,
@@ -286,6 +287,64 @@ describe.skipIf(!hasRealWasm)("real WASM pipeline (built package)", () => {
     const forecastStage = auto.stages.find((stage) => stage.id === "forecast");
     expect(forecastStage?.status).toBe(
       failedForecasts.length > 0 ? "warning" : "ok",
+    );
+  }, 120_000);
+
+  it("multi-column weather supports the Manual/exog walkthrough (real WASM)", () => {
+    // The manual/exog tutorial loads this bundled example and then supplies
+    // future rows: the multivariate card must exist, select at least one CSV
+    // column as exogenous, block the models until future values arrive, and
+    // run them once the rows match the requested template on the grid.
+    const text = readFileSync(path.join(here, "fixtures/weather.csv"), "utf8");
+    const parsed = parseDroppedCsv(text, {
+      isoToEpochMs: (s) => wasm.iso_timestamp_to_epoch_ms(s),
+    });
+    const clean = cleanSeries(wasm, parsed);
+    const auto = runAutoPipeline(wasm, clean);
+    expect(auto.multivariate).not.toBeNull();
+    const multivariate = auto.multivariate;
+    if (multivariate === null) {
+      return;
+    }
+    expect(multivariate.selection.targetName).toBe("temperature_2m");
+    const external = multivariate.selection.selected.filter(
+      (feature) => feature.kind === "column",
+    );
+    expect(external.length).toBeGreaterThan(0);
+    expect(multivariate.future.ready).toBe(false);
+    expect(multivariate.future.reason).toContain("future");
+
+    const horizon = futureForecastHorizon(clean.values.length);
+    const futureTimestamps = extrapolatedFutureTimestamps(
+      [...clean.timestamps],
+      horizon,
+    );
+    const columns = cleanColumnOptions(clean);
+    const lastValue = (name: string) => {
+      const column = columns.find((entry) => entry.name === name);
+      expect(column, name).toBeDefined();
+      return column?.values[column.values.length - 1] ?? 0;
+    };
+    const futureText = [
+      `timestamp_ms,${external.map((feature) => feature.name).join(",")}`,
+      ...futureTimestamps.map(
+        (timestamp) =>
+          `${timestamp},${external.map((feature) => lastValue(feature.name)).join(",")}`,
+      ),
+    ].join("\n");
+    const withFutureRows = runAutoPipeline(wasm, clean, {
+      futureRows: parseDroppedCsv(futureText),
+    });
+    const unblocked = withFutureRows.multivariate;
+    expect(unblocked).not.toBeNull();
+    if (unblocked === null) {
+      return;
+    }
+    expect(unblocked.future.ready).toBe(true);
+    expect(unblocked.future.missingColumns).toEqual([]);
+    expect(unblocked.models.length).toBeGreaterThan(0);
+    expect(unblocked.models.some((entry) => entry.outcome.status === "ok")).toBe(
+      true,
     );
   }, 120_000);
 
