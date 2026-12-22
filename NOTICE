@@ -11,10 +11,11 @@ the `license` field in Cargo.toml.
 
 That crate licence does NOT licence the third-party datasets listed
 below. Those datasets are redistributed with this project (as golden
-verification fixtures, and for AirPassengers also in the browser demo
-package) under their own source and licence terms, recorded verbatim
-from the per-dataset fixture manifests in
-`verification/fixtures/<id>.json`. When redistributing the built
+verification fixtures, in the browser site's example gallery, and for
+AirPassengers also in the browser demo package) under their own source
+and licence terms, recorded verbatim from the per-dataset fixture
+manifests in `verification/fixtures/<id>.json` (the site-only weather
+example from `site/src/lib/fixtures/README.md`). When redistributing the built
 `pkg/` package or the Docker runtime image's `/app/pkg` contents,
 retain both LICENSE and this NOTICE file alongside the `.wasm` so
 downstream recipients receive the crate licence and these dataset
@@ -119,3 +120,22 @@ Bundled datasets
    Licence: Generated for this project; no external data
    Retrieved via: calendar_dst_business_day fixture definition in the generator (pandas CustomBusinessDay/BDay, offline)
    CSV SHA-256: afbefa91b2e1664cc86bf9feb92764cb1bb497176e227e3f65f7fb7794a5fdf5
+
+6. weather_hourly
+
+   Title: Hourly weather, January 2024 (multi-column site example)
+   Bundled as: site/src/lib/fixtures/weather.csv and, for the browser
+      site's example gallery, site/public/data/weather_hourly.csv
+      (copied by site/scripts/prepare-data.mjs at build time)
+   Data: 744 hourly rows (2024-01-01T00:00/2024-01-31T23:00 UTC) of
+      2 m temperature (°C), relative humidity (%) and 10 m wind speed
+      (km/h) at 52.52°N, 13.41°E. One month, not a full year.
+   Source name: Open-Meteo historical weather API (archive endpoint,
+      ERA5-based reanalysis)
+   Source URL: https://open-meteo.com/
+   Citation: Open-Meteo.com (2026), Historical Weather API. Retrieved
+      2026-12-20 for 52.52°N, 13.41°E.
+   Licence: CC BY 4.0
+      (https://creativecommons.org/licenses/by/4.0/)
+   Retrieved via: Open-Meteo archive API request (programmatic)
+   CSV SHA-256: ca25bb56b7a4bd7c290a45624235fabecea2fa216325d37d2fdb5464d894e87d

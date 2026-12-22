@@ -52,9 +52,14 @@ export interface RunTraceInput {
   method: string;
   model: string;
   includeCalendarSines: boolean;
-  futureRowsApplied: boolean;
-  /** Parse error of the future-rows text; the pipeline then received none. */
-  futureRowsError?: string | null;
+  /**
+   * The future-rows text the analysis job was last run with. This is the
+   * applied text, not the editor draft: editing after Apply does not change
+   * what the pipeline used.
+   */
+  futureRowsAppliedText: string;
+  /** Parse error of that applied text; the pipeline then received none. */
+  futureRowsParseError?: string | null;
   steps: PipelineStep[];
   analysisStatus: "idle" | "running" | "done" | "cancelled" | "error";
   analysisError: string | null;
@@ -75,6 +80,50 @@ export interface TraceCounts {
   errors: number;
   skipped: number;
   pending: number;
+}
+
+export type FutureRowsTraceStatus = "none" | "applied" | "invalid" | "unused";
+
+export interface FutureRowsTrace {
+  status: FutureRowsTraceStatus;
+  detail: string;
+  error?: string;
+}
+
+/**
+ * What the trace may say about future rows. The editor's Apply button uses
+ * draft === applied (`futureRowsApplied`), but the trace describes the
+ * applied text the analysis job actually ran with: editing the draft
+ * afterwards does not unapply it. A parse error means the pipeline received
+ * none, and Manual mode never runs the multivariate stage that consumes them.
+ */
+export function futureRowsTrace(
+  appliedText: string,
+  mode: "auto" | "manual",
+  parseError?: string | null,
+): FutureRowsTrace {
+  if (appliedText.trim() === "") {
+    return { status: "none", detail: "No future rows applied." };
+  }
+  if (parseError) {
+    return {
+      status: "invalid",
+      detail:
+        "Not applied: the future-rows text did not parse, so the pipeline received none.",
+      error: parseError,
+    };
+  }
+  if (mode === "manual") {
+    return {
+      status: "unused",
+      detail:
+        "Parsed, but unused: Manual mode does not run the multivariate stage that consumes future rows.",
+    };
+  }
+  return {
+    status: "applied",
+    detail: "Applied to the pipeline for the beyond-the-end segment.",
+  };
 }
 
 /** Short, type-aware rendering of a section value (never a giant dump). */
@@ -362,6 +411,19 @@ const SHOWCASE_STATUS: Readonly<
  * other than their worker status still explain why.
  */
 export function buildRunTrace(input: RunTraceInput): TraceGroup[] {
+  const futureRows = futureRowsTrace(
+    input.futureRowsAppliedText,
+    input.mode,
+    input.futureRowsParseError,
+  );
+  const futureRowsStatus: TraceStatus =
+    futureRows.status === "applied"
+      ? "done"
+      : futureRows.status === "invalid"
+        ? "error"
+        : futureRows.status === "unused"
+          ? "skipped"
+          : "not-started";
   const inputs: TraceEntry[] = [
     input.parsed
       ? {
@@ -402,31 +464,19 @@ export function buildRunTrace(input: RunTraceInput): TraceGroup[] {
     {
       id: "input-settings",
       label: "Settings",
-      status: input.futureRowsError ? "warning" : "done",
+      status: futureRows.status === "invalid" ? "warning" : "done",
       output: [
         input.mode === "auto" ? "Auto mode" : `Manual mode · ${input.method} · ${input.model}`,
         `calendar sines ${input.includeCalendarSines ? "on" : "off"}`,
-        input.futureRowsError
-          ? `future rows not applied (parse error: ${input.futureRowsError})`
-          : input.futureRowsApplied
-            ? "future rows applied"
-            : "future rows not applied",
+        futureRows.detail,
       ].join(" · "),
     },
     {
       id: "input-future-rows",
       label: "Future rows",
-      status: input.futureRowsError
-        ? "error"
-        : input.futureRowsApplied
-          ? "done"
-          : "not-started",
-      output: input.futureRowsError
-        ? "Not applied: the pipeline received no future rows."
-        : input.futureRowsApplied
-          ? "Applied to the pipeline for the beyond-the-end segment."
-          : "No future rows applied.",
-      error: input.futureRowsError ?? undefined,
+      status: futureRowsStatus,
+      output: futureRows.detail,
+      error: futureRows.error,
     },
   ];
 

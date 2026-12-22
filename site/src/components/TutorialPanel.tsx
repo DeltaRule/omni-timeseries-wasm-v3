@@ -80,6 +80,11 @@ export function TutorialPanel({
   const doneCount = tutorial.steps.filter((step) =>
     completed.has(`${tutorial.id}:${step.id}`),
   ).length;
+  // Only the first incomplete step is the current one; marking every
+  // not-done step aria-current would report many "current" steps.
+  const currentStepId = tutorial.steps.find(
+    (step) => !completed.has(`${tutorial.id}:${step.id}`),
+  )?.id;
 
   return (
     <section
@@ -131,7 +136,7 @@ export function TutorialPanel({
           return (
             <li
               key={step.id}
-              aria-current={done ? undefined : "step"}
+              aria-current={step.id === currentStepId ? "step" : undefined}
               className="space-y-2 rounded-md border p-3"
             >
               <div className="flex flex-wrap items-start justify-between gap-2">
@@ -142,6 +147,7 @@ export function TutorialPanel({
                   <input
                     type="checkbox"
                     checked={done}
+                    aria-label={`Mark step ${index + 1} done: ${step.title}`}
                     onChange={() => toggleStep(key)}
                   />
                   Done

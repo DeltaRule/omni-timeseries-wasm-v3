@@ -120,6 +120,7 @@ export function ExampleGallery({
                       size="sm"
                       variant={selected ? "secondary" : "default"}
                       aria-pressed={selected}
+                      aria-label={`${selected ? "Reload" : "Load"} example: ${example.title}`}
                       onClick={() => onSelectDataset(example.id)}
                     >
                       {selected ? "Reload example" : "Load example"}

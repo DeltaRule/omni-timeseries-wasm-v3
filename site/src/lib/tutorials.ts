@@ -232,19 +232,27 @@ export const TUTORIALS: Tutorial[] = [
         action: { kind: "open-tab", tab: "analyse" },
       },
       {
-        id: "chain-column",
-        title: "Pick the target column",
+        id: "chain-advanced",
+        title: "Reveal advanced settings only when needed",
         body:
-          "On multi-column data the chosen column is the target; the rest become candidate exogenous entries. Changing it re-runs the chain against the new target.",
-        docIds: ["ui-value-column"],
+          "Progressive disclosure keeps the first screen simple: the method and model selectors are collapsed, and opening them never changes a default. Open the panel now so the next step's selectors are visible.",
+        docIds: ["ui-advanced-settings"],
+        action: { kind: "open-advanced", open: true },
       },
       {
         id: "chain-method-model",
         title: "Choose method and model",
         body:
-          "Manual mode makes both selectors active, and the advanced-settings panel is where they live. The method decides how lag features are ranked; the model decides which forecast export is fitted and scored.",
-        docIds: ["ui-advanced-settings", "ui-feature-method", "ui-forecast-model"],
+          "Manual mode makes both selectors active. The method decides how lag features are ranked; the model decides which forecast export is fitted and scored. Compare them on the same held-out slice before trusting a winner.",
+        docIds: ["ui-feature-method", "ui-forecast-model", "concept-held-out"],
         action: { kind: "set-mode", mode: "manual" },
+      },
+      {
+        id: "chain-column",
+        title: "Pick the target column",
+        body:
+          "On multi-column data the chosen column is the target; the rest become candidate exogenous entries. Changing it re-runs the chain against the new target.",
+        docIds: ["ui-value-column"],
       },
       {
         id: "chain-calendar",
@@ -254,10 +262,26 @@ export const TUTORIALS: Tutorial[] = [
         docIds: ["ui-calendar-sines"],
       },
       {
+        id: "chain-future-example",
+        title: "Load a multi-column example for future rows",
+        body:
+          "The future-rows editor lives on the Multivariate card, which needs several numeric columns. Load the hourly weather example: it is the bundled multi-column series (the other examples have a single value column).",
+        docIds: ["ui-example-gallery", "concept-exogenous"],
+        action: { kind: "load-dataset", datasetId: "weather_hourly" },
+      },
+      {
+        id: "chain-future-auto",
+        title: "Switch back to Auto to see the Multivariate card",
+        body:
+          "The multivariate stage runs in Auto mode, so the card (and its future-rows editor) appears once Auto is selected again. Manual mode still works, but it does not run that stage.",
+        docIds: ["ui-analysis-mode", "concept-exogenous"],
+        action: { kind: "set-mode", mode: "auto" },
+      },
+      {
         id: "chain-future",
         title: "Add future rows",
         body:
-          "Future values unlock the exogenous models beyond the end of the data. The editor lives on the Multivariate card, which Auto mode shows for multi-column CSVs (load the hourly weather example from the gallery to see it); the header template tells you exactly which columns are required, and a parse error stays visible instead of being swallowed.",
+          "Future values unlock the exogenous models beyond the end of the data. On the Multivariate card's future-rows editor, the header template tells you exactly which timestamp and external columns are required (copy their names from the upload); paste or upload rows and press “Use future rows”. Rows apply on click so typing does not re-run every model, and a parse error stays visible instead of being swallowed.",
         docIds: ["ui-future-rows", "concept-future-rows"],
       },
       {
@@ -269,12 +293,12 @@ export const TUTORIALS: Tutorial[] = [
         action: { kind: "open-tab", tab: "showcase" },
       },
       {
-        id: "chain-advanced",
-        title: "Reveal advanced settings only when needed",
+        id: "chain-search",
+        title: "Find any option again",
         body:
-          "Progressive disclosure keeps the first screen simple: advanced options are collapsed, and opening them never changes a default. Search the docs for any control id to find its explanation instantly.",
-        docIds: ["ui-advanced-settings", "ui-docs-search"],
-        action: { kind: "open-advanced", open: true },
+          "Search the docs for any control id, export name or concept: results are ranked, keyboard-navigable and bundled for offline use. This is the same registry the tooltips open.",
+        docIds: ["ui-docs-search"],
+        action: { kind: "open-docs", docId: "ui-docs-search" },
       },
     ],
   },

@@ -131,6 +131,41 @@ describe("guided tutorials", () => {
     ).toBe(true);
   });
 
+  it("opens advanced settings before asking for the hidden method/model selectors", () => {
+    const chain = tutorialById("chain-builder");
+    const steps = chain?.steps ?? [];
+    const openedAdvanced = steps.findIndex(
+      (step) => step.action?.kind === "open-advanced" && step.action.open,
+    );
+    const usesSelectors = steps.findIndex(
+      (step) =>
+        step.docIds.includes("ui-feature-method") ||
+        step.docIds.includes("ui-forecast-model"),
+    );
+    expect(openedAdvanced).toBeGreaterThanOrEqual(0);
+    expect(usesSelectors).toBeGreaterThan(openedAdvanced);
+  });
+
+  it("makes the chain future-rows step reachable: multi-column data, then Auto", () => {
+    const chain = tutorialById("chain-builder");
+    const steps = chain?.steps ?? [];
+    const future = steps.findIndex((step) => step.id === "chain-future");
+    const weather = steps.findIndex(
+      (step) =>
+        step.action?.kind === "load-dataset" &&
+        step.action.datasetId === "weather_hourly",
+    );
+    const auto = steps.findIndex(
+      (step) =>
+        step.action?.kind === "set-mode" && step.action.mode === "auto",
+    );
+    expect(weather).toBeGreaterThanOrEqual(0);
+    // Auto must be restored after the weather load (the earlier steps may
+    // have switched to Manual) and before the future-rows step.
+    expect(auto).toBeGreaterThan(weather);
+    expect(future).toBeGreaterThan(auto);
+  });
+
   it("returns undefined for an unknown tutorial id", () => {
     // @ts-expect-error -- deliberately invalid id
     expect(tutorialById("nope")).toBeUndefined();

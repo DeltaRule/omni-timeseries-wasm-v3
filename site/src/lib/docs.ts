@@ -8,6 +8,7 @@
 // enforced by the site-wasm-coverage gate).
 import apiReferenceMarkdown from "../../../docs/api-reference.md?raw";
 
+import { FORECAST_MODEL_KEYS, FORECAST_MODEL_LABELS } from "./pipeline";
 import { SHOWCASE, type ShowcaseEntry } from "./showcase";
 
 /** One row of the per-export tables in docs/api-reference.md. */
@@ -18,11 +19,25 @@ export interface ApiReferenceRow {
 }
 
 /**
+ * Flatten the inline markdown used in the reference tables (code spans,
+ * emphasis, links) to the plain text the docs details pane renders.
+ */
+export function plainInlineMarkdown(text: string): string {
+  return text
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1");
+}
+
+/**
  * Parse the per-export rows of docs/api-reference.md (sections 2.x).
  * The markdown is bundled into the offline site, so every export's
  * argument, return-shape and error notes are readable with no network.
- * Escaped pipes (\|) inside cells are unescaped; the first row for an
- * export wins (the tables are grouped by family and never repeat one).
+ * Escaped pipes (\|) inside cells are unescaped, inline markdown is
+ * flattened to plain text and the first row for an export wins (the
+ * tables are grouped by family and never repeat one).
  */
 export function parseApiReferenceRows(
   markdown: string,
@@ -46,9 +61,9 @@ export function parseApiReferenceRows(
       continue;
     }
     rows.set(name, {
-      inputs: cells[2] ?? "",
-      output: cells[3] ?? "",
-      notes: cells[4] ?? "",
+      inputs: plainInlineMarkdown(cells[2] ?? ""),
+      output: plainInlineMarkdown(cells[3] ?? ""),
+      notes: plainInlineMarkdown(cells[4] ?? ""),
     });
   }
   return rows;
@@ -482,7 +497,7 @@ const UI_ENTRIES: DocEntry[] = [
     summary:
       "The manual-mode model scored on the held-out tail; Auto ignores it and fits every model.",
     body:
-      "Every key maps to a real WASM export (the site-manual-forecast-models gate enforces it). Seasonal naive, SES, Holt, Holt–Winters, AR, Theta, ETS, ARIMA and unobserved components are all available. In Auto mode the selector is disabled because every model runs anyway.",
+      `Every key maps to a real WASM export (the site-manual-forecast-models gate enforces it). The ${FORECAST_MODEL_KEYS.length} models are ${FORECAST_MODEL_KEYS.map((key) => `“${FORECAST_MODEL_LABELS[key]}”`).join(", ")}. In Auto mode the selector is disabled because every model runs anyway.`,
     terms: ["model", "ARIMA", "ETS", "Theta", "Holt-Winters"],
   },
   {
@@ -523,7 +538,7 @@ const UI_ENTRIES: DocEntry[] = [
     category: "ui",
     controlId: "showcase-inputs",
     summary:
-      "Every argument of an export is editable on its card; changing one re-runs just that function.",
+      "Every tunable argument the showcase exposes is editable on its card; changing one re-runs just that function.",
     body:
       "Values start at the defaults the page always used and are merged per function. Stale keys are ignored. Both per-card resets and the global reset restore the defaults. Inputs are labelled with help text where the range is not obvious.",
     terms: ["parameters", "defaults", "reset"],

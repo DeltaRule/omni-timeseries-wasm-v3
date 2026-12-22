@@ -31,6 +31,7 @@ const PRECACHE_URLS = __PWA_PRECACHE__;
 const INDEX_URL = "./index.html";
 
 const scope = self.registration.scope;
+const scopePath = new URL(scope).pathname;
 const resolve = (path) => new URL(path, scope).href;
 
 self.addEventListener("install", (event) => {
@@ -74,15 +75,31 @@ self.addEventListener("fetch", (event) => {
   if (request.mode === "navigate") {
     event.respondWith(
       (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        // A navigation to an asset the build already precached (for example
+        // the bundled api-reference.md) is served as itself, offline
+        // included, and never replaces the app shell.
+        const cached = await cache.match(request);
+        if (cached) {
+          return cached;
+        }
         try {
           const response = await fetch(request);
           if (response.ok) {
-            const cache = await caches.open(CACHE_NAME);
-            await cache.put(resolve(INDEX_URL), response.clone());
+            // Only the app shell may be stored under index.html: caching
+            // every navigation response there would overwrite the shell with
+            // whatever page was opened last and break the next offline load.
+            const url = new URL(request.url);
+            const isShell =
+              url.pathname === scopePath ||
+              url.pathname === `${scopePath}index.html`;
+            await cache.put(
+              isShell ? resolve(INDEX_URL) : request,
+              response.clone(),
+            );
           }
           return response;
         } catch {
-          const cache = await caches.open(CACHE_NAME);
           return (
             (await cache.match(resolve(INDEX_URL))) ||
             (await cache.match(resolve("./"))) ||

@@ -11,8 +11,11 @@ import {
   docEntryForControl,
   docEntryForExport,
   normalizeDocText,
+  parseApiReferenceRows,
+  plainInlineMarkdown,
   searchDocs,
 } from "./docs";
+import { FORECAST_MODEL_KEYS, FORECAST_MODEL_LABELS } from "./pipeline";
 import { SHOWCASE } from "./showcase";
 
 describe("docs registry", () => {
@@ -77,6 +80,45 @@ describe("docs registry", () => {
   it("looks entries up by id", () => {
     expect(docEntryById("concept-cleaned-series")?.title).toBe("Cleaned series");
     expect(docEntryById("no-such-entry")).toBeUndefined();
+  });
+
+  it("renders API-reference markdown as plain text", () => {
+    expect(
+      plainInlineMarkdown("`bigint` ms · **strictly greater** · [guide](x.md)"),
+    ).toBe("bigint ms · strictly greater · guide");
+    const rows = parseApiReferenceRows(
+      [
+        "## 2. Exported functions",
+        "| `demo_export(ts)` | series + `window_ms` | `number` | **never** NaN |",
+        "## 3. Python reference",
+        "| `demo_export` | `scipy` |",
+      ].join("\n"),
+    );
+    expect(rows.get("demo_export")).toEqual({
+      inputs: "series + window_ms",
+      output: "number",
+      notes: "never NaN",
+    });
+    // Every export entry's inlined reference notes are plain text: the
+    // details pane does not render markdown.
+    for (const { name } of SHOWCASE) {
+      const body = docEntryForExport(name)?.body ?? "";
+      expect(body, name).not.toContain("`");
+      expect(body, name).not.toContain("**");
+    }
+  });
+
+  it("lists every forecast model in the model doc entry", () => {
+    const body = docEntryForControl("model-select")?.body ?? "";
+    for (const key of FORECAST_MODEL_KEYS) {
+      expect(body, key).toContain(FORECAST_MODEL_LABELS[key]);
+    }
+  });
+
+  it("does not claim every export argument is editable", () => {
+    const entry = docEntryForControl("showcase-inputs");
+    expect(entry?.summary).toContain("tunable argument");
+    expect(entry?.summary).not.toContain("Every argument");
   });
 });
 

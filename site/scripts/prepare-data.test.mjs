@@ -1,12 +1,14 @@
 // Node-stdlib tests for prepare-data (no npm install needed):
 // node --test site/scripts/prepare-data.test.mjs
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { prepareData, removeStaleDatasets } from "./prepare-data.mjs";
+import { SITE_EXAMPLES, collectDatasets, prepareData, removeStaleDatasets } from "./prepare-data.mjs";
 
 function fakeRepo(t) {
   const root = mkdtempSync(path.join(tmpdir(), "prepare-data-test-"));
@@ -104,4 +106,29 @@ test("prepareData bundles the multi-column site example and the API reference", 
     ).map((d) => d.id),
     ["alpha", "weather_hourly"],
   );
+});
+
+test("every dataset shipped in datasets.json has an attribution in NOTICE", () => {
+  const siteRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+  const repoRoot = path.resolve(siteRoot, "..");
+  const ids = [
+    ...collectDatasets(path.join(repoRoot, "verification", "fixtures")).map(
+      (dataset) => dataset.id,
+    ),
+    ...SITE_EXAMPLES.map((example) => example.id),
+  ];
+  const notice = readFileSync(path.join(repoRoot, "NOTICE"), "utf8");
+  for (const id of ids) {
+    // Each bundled dataset is a numbered NOTICE entry ("6. weather_hourly")
+    // with source, citation, licence and SHA-256: a new dataset cannot ship
+    // without attribution.
+    assert.match(notice, new RegExp(`^\\d+\\. ${id}$`, "m"), id);
+  }
+  // The weather example's SHA ties the Open-Meteo attribution to the exact
+  // CSV the gallery ships.
+  const weather = readFileSync(
+    path.join(siteRoot, "src", "lib", "fixtures", "weather.csv"),
+  );
+  const sha = createHash("sha256").update(weather).digest("hex");
+  assert.ok(notice.includes(sha), sha);
 });

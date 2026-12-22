@@ -44,8 +44,11 @@ export function resetFutureRows(): FutureRowsState {
 }
 
 /**
- * True when the editor text is exactly what the pipeline is using. An empty
- * text is never "applied": there is nothing to parse or use.
+ * True when the editor text is exactly what the pipeline is using: the Apply
+ * button's predicate. An empty text is never "applied". This describes the
+ * editor only; the run trace describes the applied text the job ran with
+ * (see futureRowsTrace in run-trace.ts), which editing the draft must not
+ * change.
  */
 export function futureRowsApplied(state: FutureRowsState): boolean {
   return state.applied !== "" && state.draft === state.applied;

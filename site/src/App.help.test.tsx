@@ -93,7 +93,7 @@ describe("App bundled selection from the help centre", () => {
     // Example gallery: AirPassengers is already selected, so its button
     // reads "Reload example" and must fetch the file again.
     fireEvent.click(screen.getByRole("button", { name: "Example datasets" }));
-    fireEvent.click(screen.getByRole("button", { name: "Reload example" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Reload example: AirPassengers$/ }));
     await waitFor(() =>
       expect(fetchCount("air_passengers.csv")).toBe(airBaseline + 1),
     );
@@ -103,7 +103,7 @@ describe("App bundled selection from the help centre", () => {
     const maunaHeading = screen.getByRole("heading", { name: "Mauna Loa CO₂" });
     const maunaArticle = maunaHeading.closest("article") as HTMLElement;
     fireEvent.click(
-      within(maunaArticle).getByRole("button", { name: "Load example" }),
+      within(maunaArticle).getByRole("button", { name: /^Load example: / }),
     );
     await waitFor(() =>
       expect(fetchCount("mauna_loa_co2.csv")).toBe(maunaBefore + 1),

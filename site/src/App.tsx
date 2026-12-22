@@ -1740,8 +1740,8 @@ export default function App() {
     method,
     model,
     includeCalendarSines,
-    futureRowsApplied: futureRowsApplied(futureRows),
-    futureRowsError: futureRowsOutcome.error,
+    futureRowsAppliedText: futureRows.applied,
+    futureRowsParseError: futureRowsOutcome.error,
     steps: pipelineSteps,
     analysisStatus: analysisState.status,
     analysisError: analysisState.error,
@@ -3248,9 +3248,10 @@ export default function App() {
                   Bundled datasets are the existing verification fixtures
                   (AirPassengers, Mauna Loa CO₂, sunspots, the seeded synthetic
                   series and the generated DST business-day series) plus the
-                  multi-column hourly weather example; their
-                  sources and licences are in the repository <code>NOTICE</code>{" "}
-                  file, copied into <code>dist/</code> by the build.
+                  multi-column hourly weather example (Open-Meteo, CC BY 4.0);
+                  their sources and licences are in the repository{" "}
+                  <code>NOTICE</code> file, copied into <code>dist/</code> by
+                  the build.
                 </p>
               </CardContent>
             </Card>

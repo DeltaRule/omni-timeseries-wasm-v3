@@ -134,6 +134,7 @@ export function DocsBrowser({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [highlighted, setHighlighted] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const resultsRef = useRef<HTMLUListElement>(null);
 
   const results = useMemo(
     () => searchDocs(query, { category }),
@@ -148,6 +149,16 @@ export function DocsBrowser({
       Math.max(0, Math.min(current, results.length - 1)),
     );
   }, [results.length]);
+
+  // Arrow-key navigation only moves the logical cursor; in the fixed-height
+  // scroll container the highlighted option can be out of view. Keep it
+  // visible so the aria-activedescendant and the visual highlight agree.
+  useEffect(() => {
+    const active = resultsRef.current?.querySelector<HTMLElement>(
+      '[data-active="true"]',
+    );
+    active?.scrollIntoView?.({ block: "nearest" });
+  }, [highlighted, results]);
 
   const changeCategory = (next: DocCategory | "all") => {
     setCategory(next);
@@ -194,6 +205,7 @@ export function DocsBrowser({
       }
     } else if (event.key === "Escape") {
       setQuery("");
+      setSelectedId(null);
       setHighlighted(0);
     }
   };
@@ -232,6 +244,7 @@ export function DocsBrowser({
           }
           onChange={(event) => {
             setQuery(event.target.value);
+            setSelectedId(null);
             setHighlighted(0);
           }}
           onKeyDown={onSearchKeyDown}
@@ -257,6 +270,7 @@ export function DocsBrowser({
           </p>
         ) : (
           <ul
+            ref={resultsRef}
             id="docs-results"
             role="listbox"
             aria-label="Documentation results"
@@ -270,6 +284,7 @@ export function DocsBrowser({
                   id={`docs-result-${result.entry.id}`}
                   role="option"
                   aria-selected={selectedOption}
+                  data-active={index === highlighted ? "true" : undefined}
                   tabIndex={-1}
                   onClick={() => {
                     setSelectedId(result.entry.id);

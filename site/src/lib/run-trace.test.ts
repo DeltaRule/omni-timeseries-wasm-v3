@@ -211,7 +211,7 @@ function makeInput(overrides: Partial<RunTraceInput> = {}): RunTraceInput {
     method: "pearson",
     model: "holt-winters-additive",
     includeCalendarSines: true,
-    futureRowsApplied: false,
+    futureRowsAppliedText: "",
     steps: STEPS,
     analysisStatus: "done",
     analysisError: null,
@@ -417,18 +417,47 @@ describe("buildRunTrace", () => {
   it("never claims future rows were applied when their parse failed", () => {
     const groups = buildRunTrace(
       makeInput({
-        futureRowsApplied: true,
-        futureRowsError: "row 2 has 1 field, expected 3",
+        futureRowsAppliedText: "2024-01-01T00:00,1,2",
+        futureRowsParseError: "row 2 has 1 field, expected 3",
       }),
     );
     const inputs = group(groups, "inputs")?.entries ?? [];
     const settings = inputs.find((entry) => entry.id === "input-settings");
     expect(settings?.status).toBe("warning");
-    expect(settings?.output).toContain("future rows not applied");
-    expect(settings?.output).not.toContain("future rows applied");
+    expect(settings?.output).toContain("Not applied");
+    expect(settings?.output).not.toContain("Applied to the pipeline");
     const futureRows = inputs.find((entry) => entry.id === "input-future-rows");
     expect(futureRows?.status).toBe("error");
     expect(futureRows?.error).toContain("expected 3");
+  });
+
+  it("reports the applied future rows even after the draft is edited", () => {
+    // The editor may hold a different draft, but the job ran with the
+    // applied text: the trace must describe that, not "nothing applied".
+    const groups = buildRunTrace(
+      makeInput({ futureRowsAppliedText: "2024-01-01T00:00,1,2" }),
+    );
+    const inputs = group(groups, "inputs")?.entries ?? [];
+    const futureRows = inputs.find((entry) => entry.id === "input-future-rows");
+    expect(futureRows?.status).toBe("done");
+    expect(futureRows?.output).toContain("Applied to the pipeline");
+    expect(
+      inputs.find((entry) => entry.id === "input-settings")?.output,
+    ).toContain("Applied to the pipeline");
+  });
+
+  it("marks future rows unused in Manual mode", () => {
+    const groups = buildRunTrace(
+      makeInput({
+        mode: "manual",
+        futureRowsAppliedText: "2024-01-01T00:00,1,2",
+      }),
+    );
+    const inputs = group(groups, "inputs")?.entries ?? [];
+    const futureRows = inputs.find((entry) => entry.id === "input-future-rows");
+    expect(futureRows?.status).toBe("skipped");
+    expect(futureRows?.output).toContain("unused");
+    expect(futureRows?.output).not.toContain("Applied to the pipeline");
   });
 
   it("counts statuses across every group", () => {

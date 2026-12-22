@@ -73,7 +73,7 @@ export const EXAMPLE_DATASETS: ExampleDataset[] = [
     title: "Hourly weather (multi-column)",
     category: "weather",
     description:
-      "Hourly temperature, relative humidity and wind speed for a full year: several numeric columns on one timestamp axis.",
+      "Hourly temperature, relative humidity and wind speed for January 2024 (one month): several numeric columns on one timestamp axis.",
     highlights: [
       "Multi-column: value-column selector, exogenous ranking and the multivariate models",
       "Use it for the Manual/exog tutorial",

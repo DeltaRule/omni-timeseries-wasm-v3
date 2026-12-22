@@ -80,6 +80,56 @@ describe("DocsBrowser interactions", () => {
     expect(screen.getByText(/Nothing matches/)).toBeTruthy();
   });
 
+  it("drops a stale selection when the query changes or is cleared", () => {
+    render(<DocsBrowser />);
+    const input = screen.getByRole("searchbox", { name: "Search docs" });
+    fireEvent.change(input, { target: { value: "series" } });
+    const options = screen.getAllByRole("option");
+    expect(options.length).toBeGreaterThan(1);
+    fireEvent.click(options[1] as HTMLElement);
+    expect(options[1]?.getAttribute("aria-selected")).toBe("true");
+
+    // Typing resets the selection together with the keyboard cursor, so the
+    // details pane and aria-selected never lag behind the active option.
+    fireEvent.change(input, { target: { value: "series s" } });
+    const afterTyping = screen.getAllByRole("option");
+    expect(afterTyping[0]?.getAttribute("aria-selected")).toBe("true");
+    expect(
+      afterTyping.filter((option) => option.getAttribute("aria-selected") === "true"),
+    ).toHaveLength(1);
+
+    // Escape clears the query and the selection too.
+    fireEvent.click(screen.getAllByRole("option")[2] as HTMLElement);
+    fireEvent.keyDown(input, { key: "Escape" });
+    const afterEscape = screen.getAllByRole("option");
+    expect(afterEscape[0]?.getAttribute("aria-selected")).toBe("true");
+    expect(
+      afterEscape.filter((option) => option.getAttribute("aria-selected") === "true"),
+    ).toHaveLength(1);
+  });
+
+  it("scrolls the active option into view as the cursor moves", () => {
+    const scrolled: string[] = [];
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function scrollIntoView(this: Element) {
+      scrolled.push(this.id);
+    };
+    try {
+      render(<DocsBrowser />);
+      const input = screen.getByRole("searchbox", { name: "Search docs" });
+      for (let i = 0; i < 3; i += 1) {
+        fireEvent.keyDown(input, { key: "ArrowDown" });
+      }
+      expect(scrolled.at(-1)).toBe(input.getAttribute("aria-activedescendant"));
+    } finally {
+      if (original) {
+        Element.prototype.scrollIntoView = original;
+      } else {
+        delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+      }
+    }
+  });
+
   it("opens and focuses a requested entry", () => {
     render(<DocsBrowser focusRequest={{ id: "concept-adf", nonce: 1 }} />);
     const input = screen.getByRole("searchbox", { name: "Search docs" }) as HTMLInputElement;
@@ -126,7 +176,7 @@ describe("ExampleGallery interactions", () => {
     // The selected example stays actionable: it reloads instead of
     // silently doing nothing (or superseding an in-flight load).
     expect(
-      screen.getByRole("button", { name: "Reload example" }),
+      screen.getByRole("button", { name: /^Reload example: AirPassengers$/ }),
     ).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Weather & climate" }));
     expect(screen.queryByRole("heading", { name: "AirPassengers" })).toBeNull();
@@ -137,7 +187,7 @@ describe("ExampleGallery interactions", () => {
     expect(article).not.toBeNull();
     fireEvent.click(
       within(article as HTMLElement).getByRole("button", {
-        name: "Load example",
+        name: /^Load example: Hourly weather \(multi-column\)$/,
       }),
     );
     expect(onSelectDataset).toHaveBeenCalledWith("weather_hourly");
@@ -161,6 +211,24 @@ describe("TutorialPanel interactions", () => {
       kind: "open-docs",
       docId: "ui-dataset-select",
     });
+  });
+
+  it("marks only the first incomplete step current and names every checkbox", () => {
+    render(<TutorialPanel onAction={() => {}} />);
+    const items = () => screen.getAllByRole("listitem");
+    const current = () =>
+      items().filter((item) => item.getAttribute("aria-current") === "step");
+    expect(current()).toHaveLength(1);
+    expect(current()[0]).toBe(items()[0]);
+    expect(
+      screen.getByRole("checkbox", {
+        name: "Mark step 1 done: Load an example dataset",
+      }),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getAllByRole("checkbox")[0] as HTMLElement);
+    expect(current()).toHaveLength(1);
+    expect(current()[0]).toBe(items()[1]);
   });
 });
 

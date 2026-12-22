@@ -33,7 +33,7 @@ const DATA_DIR = path.join(SITE_ROOT, "public", "data");
  * end-to-end. Its provenance is the repository fixture itself, never
  * hand-copied data.
  */
-const SITE_EXAMPLES = [
+export const SITE_EXAMPLES = [
   {
     id: "weather_hourly",
     file: "weather_hourly.csv",

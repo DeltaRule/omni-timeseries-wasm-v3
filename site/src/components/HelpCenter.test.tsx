@@ -41,7 +41,7 @@ function traceGroups() {
     method: "pearson",
     model: "holt-winters-additive",
     includeCalendarSines: true,
-    futureRowsApplied: false,
+    futureRowsAppliedText: "",
     steps: [
       { label: "1 · Upload one CSV", status: "done", detail: "144 rows" },
       { label: "2 · NaN removal & cleaning", status: "error", detail: "[NO_DATA] boom" },

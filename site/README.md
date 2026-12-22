@@ -223,9 +223,9 @@ datasets are gitignored build output; regenerate them with
   seeded synthetic series, the generated DST business-day series)
   copied from `verification/fixtures/` at build time — never
   duplicated by hand — plus the site's multi-column hourly weather
-  example (temperature, humidity, wind) so the exogenous/multivariate
-  path can be tried end-to-end. Their licences are in the root
-  `NOTICE`.
+  example (temperature, humidity, wind; Open-Meteo, CC BY 4.0) so the
+  exogenous/multivariate path can be tried end-to-end. Their sources
+  and licences are in the root `NOTICE`.
 - **In-app help, offline docs and guided tutorials.** The Help & docs
   card is always available and needs no external documentation: a
   searchable docs browser (`src/lib/docs.ts` + `src/components/DocsBrowser.tsx`)
