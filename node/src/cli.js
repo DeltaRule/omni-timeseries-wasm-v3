@@ -186,9 +186,14 @@ function exitCodeForCliCode(code) {
 function selectPorts(result, selector) {
   if (!selector) return result.ports;
   let selected;
-  // Node ids may contain ':' while port names may not, so the last colon
-  // is the separator.
-  if (selector.includes(':')) {
+  // Exact names win over the node:port split: node ids may contain ':'.
+  const byPort = result.ports.filter((item) => item.port === selector);
+  const byNode = result.ports.filter((item) => item.nodeId === selector);
+  if (byPort.length > 0) {
+    selected = byPort;
+  } else if (byNode.length > 0) {
+    selected = byNode;
+  } else if (selector.includes(':')) {
     const split = selector.lastIndexOf(':');
     const nodeId = selector.slice(0, split);
     const port = selector.slice(split + 1);
@@ -197,9 +202,7 @@ function selectPorts(result, selector) {
     }
     selected = result.ports.filter((item) => item.nodeId === nodeId && item.port === port);
   } else {
-    const byPort = result.ports.filter((item) => item.port === selector);
-    const byNode = result.ports.filter((item) => item.nodeId === selector);
-    selected = byPort.length > 0 ? byPort : byNode;
+    selected = [];
   }
   if (selected.length === 0) {
     throw new WorkflowError(ERROR_CODES.CLI_USAGE_ERROR, `--port ${selector} matched no output port`);

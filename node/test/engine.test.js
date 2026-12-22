@@ -370,6 +370,122 @@ test('aborting the run cancels a node while it is executing', async () => {
   assert.match(result.errors[0].message, /cancelled/);
 });
 
+test('an already-aborted signal does not leave an unhandled rejection', async () => {
+  registerNode(
+    {
+      name: 'test.reject_after_abort',
+      version: 1,
+      category: 'Custom',
+      description: 'Reject after the run was aborted',
+      inputs: [],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'never produced' }],
+      params: [],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Supported', check_interval: 'on abort' },
+      docs_link: 'test',
+    },
+    async (context) => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      throw new Error(`executor failed after abort (aborted=${context.signal.aborted})`);
+    },
+  );
+  const cases = [
+    { backend: 'inline', kind: 'test.reject_after_abort', params: {} },
+    // A curated node exercises the worker_threads cancellation path.
+    { backend: 'worker_threads', kind: 'meta.constant', params: { value: 1 } },
+  ];
+  for (const { backend, kind, params } of cases) {
+    const rejections = [];
+    const onUnhandled = (reason) => rejections.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const controller = new AbortController();
+      const result = await runWorkflow(
+        baseWorkflow({
+          id: `wf_aborted_${backend}`,
+          nodes: [{ id: 'a', kind, params, position: null }],
+        }),
+        {},
+        {
+          backend,
+          signal: controller.signal,
+          // Abort while node_start is logged: by the time the node's promise
+          // is raced the signal is already aborted.
+          onLog: (entry) => {
+            if (entry.event === 'node_start') controller.abort();
+          },
+        },
+      );
+      assert.equal(result.status, 'error');
+      assert.equal(result.errors[0].code, 'WORKER_FAILED');
+      // Give a late executor/cancellation rejection time to surface.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.deepEqual(rejections, [], `${backend} leaked an unhandled rejection`);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }
+});
+
+test('a model forecast over a series with no finite samples fails clearly', async () => {
+  registerNode(
+    {
+      name: 'test.nan_series',
+      version: 1,
+      category: 'Custom',
+      description: 'Emit a series whose only samples are NaN',
+      inputs: [],
+      outputs: [{ name: 'series', type: 'TimeSeriesSet', optional: false, description: 'nan series' }],
+      params: [],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    () => ({
+      series: {
+        kind: 'TimeSeriesSet',
+        series: [{ metadata: { key: [['id', 'empty']] }, timestamps_ms: [0, 1000], values: ['NaN', 'NaN'] }],
+      },
+    }),
+  );
+  registerNode(
+    {
+      name: 'test.supplied_model',
+      version: 1,
+      category: 'Custom',
+      description: 'Emit a hand-written AR model descriptor',
+      inputs: [],
+      outputs: [{ name: 'model', type: 'JSON', optional: false, description: 'model' }],
+      params: [],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    () => ({
+      model: {
+        kind: 'Model',
+        model: 'ar',
+        series: [{ key: 'id=empty', intercept: 0, coefficients: [0.5], residual_variance: 1 }],
+      },
+    }),
+  );
+  const workflow = baseWorkflow({
+    id: 'wf_empty_forecast',
+    nodes: [
+      { id: 's0', kind: 'test.nan_series', params: {}, position: null },
+      { id: 'm0', kind: 'test.supplied_model', params: {}, position: null },
+      { id: 'f0', kind: 'forecast.ar', params: { horizon: 2 }, position: null },
+    ],
+    edges: [
+      { id: 'e0', from: { node: 's0', port: 'series' }, to: { node: 'f0', port: 'series' } },
+      { id: 'e1', from: { node: 'm0', port: 'model' }, to: { node: 'f0', port: 'model' } },
+    ],
+  });
+  const result = await runWorkflow(workflow, {}, { backend: 'inline' });
+  assert.equal(result.status, 'error');
+  assert.match(result.errors[0].message, /no finite samples/);
+});
+
 test('the session cache never serves one node another node\'s output', async () => {
   registerNode(
     {

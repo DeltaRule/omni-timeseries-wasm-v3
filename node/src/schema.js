@@ -604,7 +604,7 @@ export function topologicalOrder(workflow) {
   if (order.length !== workflow.nodes.length) {
     const remaining = workflow.nodes.filter((node) => !done.has(node.id)).map((node) => node.id);
     throw new WorkflowError(ERROR_CODES.CYCLE_DETECTED, `workflow contains a cycle through ${remaining.join(' -> ')}`, {
-      path: remaining,
+      path: remaining.join(' -> '),
     });
   }
   return order;

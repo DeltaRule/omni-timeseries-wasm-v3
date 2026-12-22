@@ -126,6 +126,10 @@ test('graph validation reports unknown nodes, bad ports, duplicates and cycles',
     ],
   });
   assert.equal(validateWorkflow(cycle).errors[0].code, 'CYCLE_DETECTED');
+  // ValidationError.path is declared as a string: the cycle is reported in
+  // the same `a -> b` form as the message.
+  assert.equal(typeof validateWorkflow(cycle).errors[0].path, 'string');
+  assert.match(validateWorkflow(cycle).errors[0].path, /d0 -> d1/);
 });
 
 test('invalid parameters are rejected at validation time', () => {

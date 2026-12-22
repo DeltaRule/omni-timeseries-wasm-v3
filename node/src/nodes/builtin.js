@@ -164,7 +164,13 @@ function inputRaw(context) {
     try {
       return { raw: parseJsonText(text) };
     } catch (error) {
-      throw nodeFailed(context, `raw input is not JSON: ${error.message}`);
+      // A malformed input document is an input problem (exit 1), not a node
+      // execution failure (exit 2), and must match the other input nodes.
+      throw new WorkflowError(
+        ERROR_CODES.INPUT_PARSE_ERROR,
+        `raw input is not JSON: ${error.message}`,
+        { nodeId: context.node.id },
+      );
     }
   }
   return { raw: source };
@@ -408,6 +414,16 @@ function forecastAr(context) {
       }
     }
     const history = samples.values.slice();
+    const coefficients = model.coefficients ?? [];
+    if (history.length === 0) {
+      throw nodeFailed(context, `series ${key}: no finite samples to forecast`);
+    }
+    if (history.length < coefficients.length) {
+      throw nodeFailed(
+        context,
+        `series ${key}: need at least ${coefficients.length} finite samples for AR(${coefficients.length}), got ${history.length}`,
+      );
+    }
     const values = [];
     const lastTime = samples.timestamps[samples.timestamps.length - 1];
     const step =
@@ -416,8 +432,8 @@ function forecastAr(context) {
         : 1;
     for (let index = 0; index < horizon; index += 1) {
       let prediction = model.intercept;
-      for (let lag = 0; lag < model.coefficients.length; lag += 1) {
-        prediction += model.coefficients[lag] * history[history.length - 1 - lag];
+      for (let lag = 0; lag < coefficients.length; lag += 1) {
+        prediction += coefficients[lag] * history[history.length - 1 - lag];
       }
       history.push(prediction);
       values.push(prediction);
@@ -430,7 +446,6 @@ function forecastAr(context) {
       // A hand-supplied model descriptor may omit the variance: estimate
       // it from one-step residuals over the history instead of claiming
       // a zero-width interval.
-      const coefficients = model.coefficients ?? [];
       let squared = 0;
       let count = 0;
       for (let index = coefficients.length; index < samples.values.length; index += 1) {

@@ -167,6 +167,11 @@ function resolveBudget(manifest, settings) {
 function raceAbort(promise, signal, onAbort, nodeId) {
   if (!signal) return promise;
   if (signal.aborted) {
+    // The cancelled work may still reject later (a terminated worker job, or
+    // an inline executor that fails after noticing the abort). Consume that
+    // rejection before cancelling: the failure is reported through the
+    // returned promise, and an unhandled one would take the process down.
+    promise.catch(() => {});
     onAbort?.();
     return Promise.reject(codedError('WORKER_CANCELLED', `node ${nodeId} was cancelled`, nodeId));
   }

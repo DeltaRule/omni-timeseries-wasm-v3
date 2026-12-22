@@ -557,6 +557,66 @@ test('a malformed --input file reports INPUT_PARSE_ERROR with exit code 1', asyn
   );
 });
 
+test('a malformed raw JSON input also exits 1 with INPUT_PARSE_ERROR', async () => {
+  const dir = tempDir();
+  const workflow = writeFile(
+    path.join(dir, 'raw.json'),
+    JSON.stringify({
+      ...multiSeriesWorkflow(),
+      id: 'wf_raw_bad',
+      nodes: [{ id: 'r0', kind: 'input.raw', params: { reference: 'raw0' }, position: null }],
+      edges: [],
+      outputs: [],
+    }),
+  );
+  const broken = writeFile(path.join(dir, 'broken.json'), '{not json');
+  const result = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${broken}`,
+    '--json',
+  ]);
+  assert.equal(result.status, 1, result.stderr);
+  assert.ok(
+    jsonLines(result.stdout).some((entry) => entry.code === 'INPUT_PARSE_ERROR'),
+    result.stdout,
+  );
+});
+
+test('--port prefers an exact node id containing a colon over the node:port split', async () => {
+  const dir = tempDir();
+  const workflow = writeFile(
+    path.join(dir, 'colon.json'),
+    JSON.stringify({
+      ...multiSeriesWorkflow(),
+      id: 'wf_colon',
+      nodes: [{ id: 'a:b', kind: 'meta.constant', params: { value: 7 }, position: null }],
+      edges: [],
+      outputs: [],
+    }),
+  );
+  const exact = path.join(dir, 'exact');
+  const byId = await spawnCli(['run', '--workflow', workflow, '--out', exact, '--port', 'a:b', '--json']);
+  assert.equal(byId.status, 0, byId.stderr);
+  assert.deepEqual(readdirSync(exact), ['value.json']);
+  // The explicit node:port form still works for the same node.
+  const split = path.join(dir, 'split');
+  const bySelector = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--out',
+    split,
+    '--port',
+    'a:b:value',
+    '--json',
+  ]);
+  assert.equal(bySelector.status, 0, bySelector.stderr);
+  assert.deepEqual(readdirSync(split), ['value.json']);
+});
+
 test('output sink values are written to <out>/<nodeId>/value.json', async () => {
   const dir = tempDir();
   const workflow = writeFile(
