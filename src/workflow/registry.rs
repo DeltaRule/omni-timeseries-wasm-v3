@@ -1,0 +1,1033 @@
+//! Node manifest and registry: the single source of truth for every
+//! node type a workflow may use.
+//!
+//! Two populations share one manifest shape:
+//!
+//! * **curated semantic nodes** ([`NodeSource::Curated`]) are declared
+//!   here by hand: stable dotted names (`input.timeseries`,
+//!   `forecast.ar`, ...), categories, typed ports, parameter schemas,
+//!   work budgets, cancellation support, and documentation links;
+//! * **raw WASM export nodes** ([`NodeSource::RawWasm`]) are generated
+//!   by `build.rs` from the actual `#[wasm_bindgen]` signatures in
+//!   `src/ffi.rs` (see the `RAW_NODE_SPECS` table it writes). Their
+//!   ports are the Rust parameter/return types, so a new export appears
+//!   automatically and can never drift from its signature.
+//!
+//! The registry rejects duplicate names and malformed manifests, and
+//! parameter validation is part of the same contract:
+//! [`NodeManifest::effective_params`] applies defaults, rejects unknown
+//! parameters, and requires every required one.
+
+use super::error::WorkflowError;
+use super::id::validate_port_name;
+use super::json::JsonValue;
+use super::port::PortType;
+
+/// A raw port emitted by `build.rs`.
+pub(crate) struct RawPortSpec {
+    pub(crate) name: &'static str,
+    pub(crate) port_type: &'static str,
+    pub(crate) optional: bool,
+}
+
+/// A raw WASM export node emitted by `build.rs`.
+pub(crate) struct RawNodeSpec {
+    pub(crate) name: &'static str,
+    pub(crate) description: &'static str,
+    pub(crate) inputs: &'static [RawPortSpec],
+    pub(crate) outputs: &'static [RawPortSpec],
+}
+
+include!(concat!(env!("OUT_DIR"), "/raw_nodes.rs"));
+
+/// Broad grouping used by a future node browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum NodeCategory {
+    /// Data ingestion.
+    Input,
+    /// Cleaning and validation.
+    Clean,
+    /// Shape/format transforms.
+    Transform,
+    /// Feature engineering.
+    Feature,
+    /// Model fitting.
+    Model,
+    /// Forecasting.
+    Forecast,
+    /// Evaluation and metrics.
+    Evaluation,
+    /// Terminal sinks.
+    Output,
+    /// Auto-generated raw WASM exports.
+    RawWasm,
+    /// Non-compute/meta nodes.
+    Meta,
+}
+
+impl NodeCategory {
+    /// Canonical wire name.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Input => "Input",
+            Self::Clean => "Clean",
+            Self::Transform => "Transform",
+            Self::Feature => "Feature",
+            Self::Model => "Model",
+            Self::Forecast => "Forecast",
+            Self::Evaluation => "Evaluation",
+            Self::Output => "Output",
+            Self::RawWasm => "RawWasm",
+            Self::Meta => "Meta",
+        }
+    }
+
+    /// Parse a canonical wire name.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Input,
+            Self::Clean,
+            Self::Transform,
+            Self::Feature,
+            Self::Model,
+            Self::Forecast,
+            Self::Evaluation,
+            Self::Output,
+            Self::RawWasm,
+            Self::Meta,
+        ]
+        .into_iter()
+        .find(|category| category.name() == name)
+    }
+}
+
+/// One typed port on a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PortSpec {
+    /// Port name, unique across the node's inputs and outputs.
+    pub(crate) name: String,
+    /// Strict port type.
+    pub(crate) ty: PortType,
+    /// Whether an edge may omit this input.
+    pub(crate) optional: bool,
+    /// Human description.
+    pub(crate) description: String,
+}
+
+/// Parameter value kinds accepted by a manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParamType {
+    /// Any finite JSON number.
+    Number,
+    /// An integral JSON number that fits `i64`.
+    Integer,
+    /// A JSON string.
+    String,
+    /// A JSON boolean.
+    Boolean,
+    /// Any finite JSON value.
+    Json,
+    /// One of a closed set of strings.
+    Enum(Vec<String>),
+}
+
+impl ParamType {
+    /// Canonical wire name (`Enum` renders as `Enum(a|b)`).
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Number => "Number".to_owned(),
+            Self::Integer => "Integer".to_owned(),
+            Self::String => "String".to_owned(),
+            Self::Boolean => "Boolean".to_owned(),
+            Self::Json => "JSON".to_owned(),
+            Self::Enum(options) => format!("Enum({})", options.join("|")),
+        }
+    }
+}
+
+/// One declared node parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ParamSpec {
+    /// Parameter name (unique per node).
+    pub(crate) name: String,
+    /// Accepted value kind.
+    pub(crate) ty: ParamType,
+    /// Whether the workflow must provide it (a default still counts as
+    /// satisfying it).
+    pub(crate) required: bool,
+    /// Default applied when absent.
+    pub(crate) default: Option<JsonValue>,
+    /// Human description.
+    pub(crate) description: String,
+}
+
+impl ParamSpec {
+    /// Validate one provided value against this declaration.
+    pub(crate) fn validate(&self, node_id: &str, value: &JsonValue) -> Result<(), WorkflowError> {
+        let fail = |message: String| WorkflowError::InvalidParam {
+            node_id: node_id.to_owned(),
+            param: self.name.clone(),
+            message,
+        };
+        match &self.ty {
+            ParamType::Number => match value {
+                JsonValue::Number(_) => value.ensure_finite().map_err(|_| {
+                    fail("expected a finite number, found a non-finite one".to_owned())
+                }),
+                other => Err(fail(format!("expected a number, found {}", other.kind()))),
+            },
+            ParamType::Integer => match value.as_i64() {
+                Some(_) => Ok(()),
+                None => Err(fail(format!("expected an integer, found {}", value.kind()))),
+            },
+            ParamType::String => match value {
+                JsonValue::String(_) => Ok(()),
+                other => Err(fail(format!("expected a string, found {}", other.kind()))),
+            },
+            ParamType::Boolean => match value {
+                JsonValue::Bool(_) => Ok(()),
+                other => Err(fail(format!("expected a boolean, found {}", other.kind()))),
+            },
+            ParamType::Json => value
+                .ensure_finite()
+                .map_err(|_| fail("JSON parameters must be finite".to_owned())),
+            ParamType::Enum(options) => match value.as_str() {
+                Some(text) if options.iter().any(|option| option == text) => Ok(()),
+                Some(text) => Err(fail(format!("expected one of {options:?}, found {text:?}"))),
+                None => Err(fail(format!(
+                    "expected one of {options:?}, found {}",
+                    value.kind()
+                ))),
+            },
+        }
+    }
+}
+
+/// Deterministic work budget declared by a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkBudget {
+    /// Linear in the input size; no separate budget.
+    Unbounded,
+    /// Bounded by the crate's documented `MAX_*` work budgets.
+    CrateLimits { notes: String },
+    /// An explicit operation budget.
+    Explicit { operation: String, limit: u64 },
+}
+
+/// Whether a running node can observe cancellation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CancellationSupport {
+    /// Cooperative cancellation with a documented check interval.
+    Supported { check_interval: String },
+    /// Cannot be cancelled; the reason is part of the contract.
+    Unsupported { reason: String },
+}
+
+/// Where a manifest came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NodeSource {
+    /// Hand-declared semantic node.
+    Curated,
+    /// Generated from a `#[wasm_bindgen]` export.
+    RawWasm { export: String },
+}
+
+/// Everything the browser/Node engine needs to know about one node
+/// type.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NodeManifest {
+    /// Unique node type name (`input.timeseries`, or the export name for
+    /// raw nodes).
+    pub(crate) name: String,
+    /// Browser grouping.
+    pub(crate) category: NodeCategory,
+    /// Human description.
+    pub(crate) description: String,
+    /// Input ports in declaration order.
+    pub(crate) inputs: Vec<PortSpec>,
+    /// Output ports in declaration order.
+    pub(crate) outputs: Vec<PortSpec>,
+    /// Parameter schema in declaration order.
+    pub(crate) params: Vec<ParamSpec>,
+    /// Deterministic work budget.
+    pub(crate) work_budget: WorkBudget,
+    /// Cancellation contract.
+    pub(crate) cancellation: CancellationSupport,
+    /// Documentation link (repo-relative path or URL).
+    pub(crate) docs_link: String,
+    /// Provenance.
+    pub(crate) source: NodeSource,
+}
+
+impl NodeManifest {
+    /// Look up an input port.
+    pub(crate) fn input(&self, name: &str) -> Option<&PortSpec> {
+        self.inputs.iter().find(|port| port.name == name)
+    }
+
+    /// Look up an output port.
+    pub(crate) fn output(&self, name: &str) -> Option<&PortSpec> {
+        self.outputs.iter().find(|port| port.name == name)
+    }
+
+    /// Look up a parameter declaration.
+    pub(crate) fn param(&self, name: &str) -> Option<&ParamSpec> {
+        self.params.iter().find(|param| param.name == name)
+    }
+
+    /// Structural validation of the manifest itself.
+    pub(crate) fn validate(&self) -> Result<(), WorkflowError> {
+        let fail = |message: String| WorkflowError::InvalidNodeManifest {
+            name: self.name.clone(),
+            message,
+        };
+        super::id::validate_id(&self.name).map_err(|error| fail(error.to_string()))?;
+        if self.description.trim().is_empty() {
+            return Err(fail("description must not be empty".to_owned()));
+        }
+        if self.docs_link.trim().is_empty() {
+            return Err(fail("docs_link must not be empty".to_owned()));
+        }
+        // The same name may appear once as an input and once as an output
+        // (a stream threaded through a node, e.g. `series` -> `series`);
+        // an edge reference is always qualified by direction.
+        for (direction, ports) in [("input", &self.inputs), ("output", &self.outputs)] {
+            let mut port_names = std::collections::BTreeSet::new();
+            for port in ports {
+                validate_port_name(&port.name).map_err(|error| fail(error.to_string()))?;
+                if !port_names.insert(port.name.clone()) {
+                    return Err(fail(format!(
+                        "duplicate {direction} port name {:?}",
+                        port.name
+                    )));
+                }
+            }
+        }
+        let mut param_names = std::collections::BTreeSet::new();
+        for param in &self.params {
+            if param.name.trim().is_empty() {
+                return Err(fail("parameter names must not be empty".to_owned()));
+            }
+            if !param_names.insert(param.name.clone()) {
+                return Err(fail(format!("duplicate parameter {:?}", param.name)));
+            }
+            if let Some(default) = &param.default {
+                param.validate(&self.name, default)?;
+            }
+        }
+        match &self.source {
+            NodeSource::RawWasm { export } if export.is_empty() => {
+                Err(fail("raw WASM source needs an export name".to_owned()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Merge defaults with the workflow-provided parameters, validating
+    /// each value and requiring every required parameter.
+    pub(crate) fn effective_params(
+        &self,
+        node_id: &str,
+        provided: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> Result<std::collections::BTreeMap<String, JsonValue>, WorkflowError> {
+        let mut effective = std::collections::BTreeMap::new();
+        for param in &self.params {
+            if let Some(default) = &param.default {
+                effective.insert(param.name.clone(), default.clone());
+            }
+        }
+        for (name, value) in provided {
+            let Some(param) = self.param(name) else {
+                return Err(WorkflowError::UnknownParam {
+                    node_id: node_id.to_owned(),
+                    param: name.clone(),
+                });
+            };
+            param.validate(node_id, value)?;
+            effective.insert(name.clone(), value.clone());
+        }
+        for param in &self.params {
+            if param.required && !effective.contains_key(&param.name) {
+                return Err(WorkflowError::MissingParam {
+                    node_id: node_id.to_owned(),
+                    param: param.name.clone(),
+                });
+            }
+        }
+        Ok(effective)
+    }
+}
+
+/// A validated, name-sorted collection of manifests.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NodeRegistry {
+    manifests: Vec<NodeManifest>,
+}
+
+impl NodeRegistry {
+    /// Validate and construct; rejects duplicate and malformed
+    /// manifests, then sorts by name for deterministic iteration.
+    pub(crate) fn new(mut manifests: Vec<NodeManifest>) -> Result<Self, WorkflowError> {
+        for manifest in &manifests {
+            manifest.validate()?;
+        }
+        manifests.sort_by(|left, right| left.name.cmp(&right.name));
+        for pair in manifests.windows(2) {
+            if pair[0].name == pair[1].name {
+                return Err(WorkflowError::DuplicateNodeManifest {
+                    name: pair[0].name.clone(),
+                });
+            }
+        }
+        Ok(Self { manifests })
+    }
+
+    /// The standard registry: curated semantic nodes plus every raw WASM
+    /// export generated from `src/ffi.rs`.
+    pub(crate) fn standard() -> Result<Self, WorkflowError> {
+        let mut manifests = curated_nodes();
+        for spec in RAW_NODE_SPECS {
+            manifests.push(raw_manifest(spec)?);
+        }
+        Self::new(manifests)
+    }
+
+    /// Look up one manifest.
+    pub(crate) fn get(&self, name: &str) -> Option<&NodeManifest> {
+        self.manifests
+            .binary_search_by(|manifest| manifest.name.as_str().cmp(name))
+            .ok()
+            .and_then(|index| self.manifests.get(index))
+    }
+
+    /// Every manifest in name order.
+    pub(crate) fn all(&self) -> &[NodeManifest] {
+        &self.manifests
+    }
+
+    /// Curated manifests only.
+    pub(crate) fn curated(&self) -> impl Iterator<Item = &NodeManifest> {
+        self.manifests
+            .iter()
+            .filter(|manifest| manifest.source == NodeSource::Curated)
+    }
+
+    /// Raw WASM manifests only.
+    pub(crate) fn raw_wasm(&self) -> impl Iterator<Item = &NodeManifest> {
+        self.manifests
+            .iter()
+            .filter(|manifest| matches!(manifest.source, NodeSource::RawWasm { .. }))
+    }
+
+    /// Number of registered nodes.
+    pub(crate) const fn len(&self) -> usize {
+        self.manifests.len()
+    }
+}
+
+fn raw_manifest(spec: &RawNodeSpec) -> Result<NodeManifest, WorkflowError> {
+    let fail = |message: String| WorkflowError::InvalidNodeManifest {
+        name: spec.name.to_owned(),
+        message,
+    };
+    let convert = |ports: &[RawPortSpec], direction: &str| {
+        ports
+            .iter()
+            .map(|port| {
+                let ty = PortType::from_name(port.port_type).ok_or_else(|| {
+                    fail(format!(
+                        "generated {direction} port {:?} has unknown type {:?}",
+                        port.name, port.port_type
+                    ))
+                })?;
+                Ok(PortSpec {
+                    name: port.name.to_owned(),
+                    ty,
+                    optional: port.optional,
+                    description: format!(
+                        "{direction} port generated from the WASM signature parameter {:?}",
+                        port.name
+                    ),
+                })
+            })
+            .collect::<Result<Vec<_>, WorkflowError>>()
+    };
+    let description = if spec.description.trim().is_empty() {
+        format!("Raw WASM export {}.", spec.name)
+    } else {
+        spec.description.to_owned()
+    };
+    Ok(NodeManifest {
+        name: spec.name.to_owned(),
+        category: NodeCategory::RawWasm,
+        description,
+        inputs: convert(spec.inputs, "input")?,
+        outputs: convert(spec.outputs, "output")?,
+        params: Vec::new(),
+        work_budget: WorkBudget::CrateLimits {
+            notes: "bounded by input size and the crate's documented MAX_* work budgets; \
+                    see docs/api-reference.md"
+                .to_owned(),
+        },
+        cancellation: CancellationSupport::Unsupported {
+            reason: "WASM exports are synchronous: a call runs to completion, so bound the \
+                     input instead of relying on mid-flight cancellation"
+                .to_owned(),
+        },
+        docs_link: "docs/api-reference.md".to_owned(),
+        source: NodeSource::RawWasm {
+            export: spec.name.to_owned(),
+        },
+    })
+}
+
+fn port(name: &str, ty: PortType, description: &str) -> PortSpec {
+    PortSpec {
+        name: name.to_owned(),
+        ty,
+        optional: false,
+        description: description.to_owned(),
+    }
+}
+
+fn optional_port(name: &str, ty: PortType, description: &str) -> PortSpec {
+    PortSpec {
+        optional: true,
+        ..port(name, ty, description)
+    }
+}
+
+fn param(
+    name: &str,
+    ty: ParamType,
+    required: bool,
+    default: Option<JsonValue>,
+    description: &str,
+) -> ParamSpec {
+    ParamSpec {
+        name: name.to_owned(),
+        ty,
+        required,
+        default,
+        description: description.to_owned(),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a manifest has exactly these eight declarative fields; a builder struct would hide the registry contract"
+)]
+fn curated(
+    name: &str,
+    category: NodeCategory,
+    description: &str,
+    inputs: Vec<PortSpec>,
+    outputs: Vec<PortSpec>,
+    params: Vec<ParamSpec>,
+    work_budget: WorkBudget,
+    cancellation: CancellationSupport,
+) -> NodeManifest {
+    NodeManifest {
+        name: name.to_owned(),
+        category,
+        description: description.to_owned(),
+        inputs,
+        outputs,
+        params,
+        work_budget,
+        cancellation,
+        docs_link: "docs/workflow-foundation.md".to_owned(),
+        source: NodeSource::Curated,
+    }
+}
+
+fn compute_cancellation() -> CancellationSupport {
+    CancellationSupport::Supported {
+        check_interval: "cooperatively between documented work units".to_owned(),
+    }
+}
+
+fn crate_limits() -> WorkBudget {
+    WorkBudget::CrateLimits {
+        notes: "bounded by the crate's documented MAX_* work budgets".to_owned(),
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one declarative catalogue of curated node manifests; splitting it would hide the registry contract"
+)]
+fn curated_nodes() -> Vec<NodeManifest> {
+    use NodeCategory::{Forecast, Input, Model, Output, Transform};
+    use PortType::{
+        Dataset, Forecast as ForecastType, Json, Metrics, String, Table, TimeSeriesSet,
+    };
+    vec![
+        curated(
+            "input.timeseries",
+            Input,
+            "Raw input: one time series from the workflow's raw input reference.",
+            Vec::new(),
+            vec![port("series", TimeSeriesSet, "Loaded time series")],
+            Vec::new(),
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported {
+                reason: "input loading is a single bounded read".to_owned(),
+            },
+        ),
+        curated(
+            "input.dataset",
+            Input,
+            "Raw input: a partitioned multi-series dataset.",
+            Vec::new(),
+            vec![port("dataset", Dataset, "Loaded dataset")],
+            Vec::new(),
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported {
+                reason: "input loading is a single bounded read".to_owned(),
+            },
+        ),
+        curated(
+            "input.raw",
+            Input,
+            "Raw input: an opaque JSON document from the raw input reference.",
+            Vec::new(),
+            vec![port("raw", Json, "Raw JSON document")],
+            vec![param(
+                "reference",
+                ParamType::String,
+                true,
+                None,
+                "Raw input id declared by the workflow",
+            )],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported {
+                reason: "input loading is a single bounded read".to_owned(),
+            },
+        ),
+        curated(
+            "transform.difference",
+            Transform,
+            "Difference a series `order` times.",
+            vec![port("series", TimeSeriesSet, "Input series")],
+            vec![port("series", TimeSeriesSet, "Differenced series")],
+            vec![param(
+                "order",
+                ParamType::Integer,
+                true,
+                Some(JsonValue::from(1_i64)),
+                "Differencing order (>= 1)",
+            )],
+            crate_limits(),
+            compute_cancellation(),
+        ),
+        curated(
+            "transform.rolling_mean",
+            Transform,
+            "Trailing time-window rolling mean.",
+            vec![port("series", TimeSeriesSet, "Input series")],
+            vec![port("series", TimeSeriesSet, "Rolling mean")],
+            vec![
+                param(
+                    "window_ms",
+                    ParamType::Integer,
+                    true,
+                    None,
+                    "Trailing window width in milliseconds",
+                ),
+                param(
+                    "min_periods",
+                    ParamType::Integer,
+                    false,
+                    Some(JsonValue::from(1_i64)),
+                    "Minimum observations per window",
+                ),
+            ],
+            crate_limits(),
+            compute_cancellation(),
+        ),
+        curated(
+            "transform.sort",
+            Transform,
+            "Stable sort of a series by timestamp.",
+            vec![port("series", TimeSeriesSet, "Input series")],
+            vec![port("series", TimeSeriesSet, "Sorted series")],
+            vec![param(
+                "direction",
+                ParamType::Enum(vec!["ascending".to_owned(), "descending".to_owned()]),
+                false,
+                Some(JsonValue::from("ascending")),
+                "Sort direction",
+            )],
+            WorkBudget::Unbounded,
+            compute_cancellation(),
+        ),
+        curated(
+            "model.ar",
+            Model,
+            "Fit an autoregressive model.",
+            vec![port("series", TimeSeriesSet, "Training series")],
+            vec![port("model", Json, "Fitted model descriptor")],
+            vec![param(
+                "order",
+                ParamType::Integer,
+                true,
+                None,
+                "AR order (>= 1)",
+            )],
+            crate_limits(),
+            compute_cancellation(),
+        ),
+        curated(
+            "forecast.ar",
+            Forecast,
+            "Forecast with an AR model, returning the forecast and its metrics.",
+            vec![
+                port("series", TimeSeriesSet, "History to condition on"),
+                optional_port("model", Json, "Fitted model; refit when absent"),
+            ],
+            vec![
+                port("forecast", ForecastType, "Point forecasts and intervals"),
+                port("metrics", Metrics, "Training/backtest metrics"),
+            ],
+            vec![param(
+                "horizon",
+                ParamType::Integer,
+                true,
+                None,
+                "Forecast horizon in observations (>= 1)",
+            )],
+            crate_limits(),
+            compute_cancellation(),
+        ),
+        curated(
+            "evaluate.mae",
+            NodeCategory::Evaluation,
+            "Mean absolute error of a forecast.",
+            vec![port("forecast", ForecastType, "Forecast to score")],
+            vec![port("metrics", Metrics, "MAE and related metrics")],
+            Vec::new(),
+            WorkBudget::Unbounded,
+            compute_cancellation(),
+        ),
+        curated(
+            "metrics.summary",
+            NodeCategory::Evaluation,
+            "Render a metrics record as a JSON summary.",
+            vec![port("metrics", Metrics, "Metrics to summarise")],
+            vec![port("summary", Json, "JSON summary")],
+            Vec::new(),
+            WorkBudget::Unbounded,
+            compute_cancellation(),
+        ),
+        curated(
+            "convert.dataset_to_table",
+            Transform,
+            "Explicitly widen a dataset to a table (no implicit coercion at ports).",
+            vec![port("dataset", Dataset, "Input dataset")],
+            vec![port("table", Table, "Wide table")],
+            Vec::new(),
+            WorkBudget::Unbounded,
+            compute_cancellation(),
+        ),
+        curated(
+            "convert.timeseries_to_table",
+            Transform,
+            "Explicitly widen a time series to a table.",
+            vec![port("series", TimeSeriesSet, "Input series")],
+            vec![port("table", Table, "Two-column table")],
+            Vec::new(),
+            WorkBudget::Unbounded,
+            compute_cancellation(),
+        ),
+        curated(
+            "convert.table_to_json",
+            Transform,
+            "Explicitly encode a table as JSON.",
+            vec![port("table", Table, "Input table")],
+            vec![port("json", Json, "JSON rows")],
+            Vec::new(),
+            WorkBudget::Unbounded,
+            compute_cancellation(),
+        ),
+        curated(
+            "output.table",
+            Output,
+            "Terminal output: a table.",
+            vec![port("table", Table, "Table to display")],
+            Vec::new(),
+            Vec::new(),
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported {
+                reason: "terminal sinks do not compute".to_owned(),
+            },
+        ),
+        curated(
+            "output.dataset",
+            Output,
+            "Terminal output: a dataset.",
+            vec![port("dataset", Dataset, "Dataset to display")],
+            Vec::new(),
+            Vec::new(),
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported {
+                reason: "terminal sinks do not compute".to_owned(),
+            },
+        ),
+        curated(
+            "output.download",
+            Output,
+            "Terminal output: a JSON document offered for download.",
+            vec![port("json", Json, "Document to download")],
+            Vec::new(),
+            vec![param(
+                "filename",
+                ParamType::String,
+                true,
+                None,
+                "Suggested download filename",
+            )],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported {
+                reason: "terminal sinks do not compute".to_owned(),
+            },
+        ),
+        curated(
+            "meta.constant",
+            NodeCategory::Meta,
+            "Emit a constant JSON value.",
+            Vec::new(),
+            vec![port("value", Json, "The constant")],
+            vec![param(
+                "value",
+                ParamType::Json,
+                true,
+                None,
+                "Any finite JSON value",
+            )],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported {
+                reason: "constant emission does not compute".to_owned(),
+            },
+        ),
+        curated(
+            "meta.series_key",
+            NodeCategory::Meta,
+            "Build a canonical composite series key from label pairs.",
+            Vec::new(),
+            vec![port("key", String, "Canonical key text")],
+            vec![param(
+                "labels",
+                ParamType::Json,
+                true,
+                None,
+                "Object of label -> value strings",
+            )],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported {
+                reason: "key formatting is linear and bounded".to_owned(),
+            },
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{NodeCategory, NodeRegistry, NodeSource, ParamType, PortType, WorkBudget};
+    use crate::workflow::error::WorkflowError;
+    use crate::workflow::json::JsonValue;
+
+    fn registry() -> NodeRegistry {
+        NodeRegistry::standard().expect("the standard registry is valid")
+    }
+
+    #[test]
+    fn standard_registry_has_curated_and_generated_nodes() {
+        let registry = registry();
+        assert!(registry.len() > 20);
+        for name in [
+            "input.timeseries",
+            "input.dataset",
+            "transform.difference",
+            "forecast.ar",
+            "output.table",
+            "metrics.summary",
+        ] {
+            let manifest = registry
+                .get(name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(manifest.source, NodeSource::Curated);
+            assert!(!manifest.docs_link.is_empty());
+        }
+        assert!(registry.curated().count() >= 15);
+        assert!(registry.raw_wasm().count() >= 90);
+        assert!(registry
+            .raw_wasm()
+            .all(|manifest| manifest.category == NodeCategory::RawWasm));
+    }
+
+    #[test]
+    fn raw_nodes_match_the_wasm_exports_exactly() {
+        let source = include_str!("../ffi.rs");
+        let export_count = source.matches("\n#[wasm_bindgen]\n").count();
+        let registry = registry();
+        assert_eq!(registry.raw_wasm().count(), export_count);
+        for manifest in registry.raw_wasm() {
+            let NodeSource::RawWasm { export } = &manifest.source else {
+                panic!("raw_wasm() returned a curated manifest");
+            };
+            assert_eq!(manifest.name, *export);
+            assert!(
+                source.contains(&format!("pub fn {export}(")),
+                "generated node {export} has no matching export"
+            );
+            assert!(
+                !manifest.description.trim().is_empty(),
+                "generated node {export} lost its doc description"
+            );
+            assert_eq!(manifest.docs_link, "docs/api-reference.md");
+        }
+        // A multi-line `#[allow(...)]` between the doc block and the
+        // export must not hide the description.
+        assert_eq!(
+            registry
+                .get("placeholder_mean")
+                .expect("raw export")
+                .description,
+            "Placeholder mean of an owned flat `Vec<f64>` (`Float64Array` / `number[]` in JS), \
+             demonstrating the owned-input shape at the boundary."
+        );
+    }
+
+    #[test]
+    fn raw_ports_are_derived_from_the_signature() {
+        let registry = registry();
+        let summary = registry.get("placeholder_summary").expect("raw export");
+        let inputs: Vec<(&str, PortType)> = summary
+            .inputs
+            .iter()
+            .map(|port| (port.name.as_str(), port.ty))
+            .collect();
+        assert_eq!(
+            inputs,
+            vec![
+                ("timestamps_ms", PortType::TimeSeriesSet),
+                ("values", PortType::TimeSeriesSet),
+                ("options", PortType::String),
+            ]
+        );
+        assert_eq!(summary.outputs.len(), 1);
+        assert_eq!(summary.outputs[0].ty, PortType::String);
+
+        let gaps = registry.get("largest_gap_ms").expect("raw export");
+        assert_eq!(gaps.inputs[0].ty, PortType::TimeSeriesSet);
+        assert_eq!(gaps.outputs[0].ty, PortType::Number);
+
+        let selection = registry
+            .get("feature_selection_series")
+            .expect("raw export");
+        let optional: Vec<&str> = selection
+            .inputs
+            .iter()
+            .filter(|port| port.optional)
+            .map(|port| port.name.as_str())
+            .collect();
+        assert_eq!(
+            optional,
+            vec!["k", "threshold", "threshold_mode", "mutual_info_mode"]
+        );
+        assert!(selection.params.is_empty(), "raw params come from ports");
+        assert!(matches!(
+            selection.work_budget,
+            WorkBudget::CrateLimits { .. }
+        ));
+    }
+
+    #[test]
+    fn effective_params_applies_defaults_and_validates() {
+        let registry = registry();
+        let manifest = registry.get("transform.rolling_mean").expect("curated");
+        let mut provided = BTreeMap::new();
+        assert!(matches!(
+            manifest.effective_params("n1", &provided),
+            Err(WorkflowError::MissingParam { .. })
+        ));
+        provided.insert("window_ms".to_owned(), JsonValue::from(1_000_i64));
+        let effective = manifest.effective_params("n1", &provided).expect("valid");
+        assert_eq!(
+            effective.get("window_ms"),
+            Some(&JsonValue::from(1_000_i64))
+        );
+        assert_eq!(effective.get("min_periods"), Some(&JsonValue::from(1_i64)));
+
+        provided.insert("bogus".to_owned(), JsonValue::Null);
+        let error = manifest
+            .effective_params("n1", &provided)
+            .expect_err("unknown");
+        assert!(matches!(error, WorkflowError::UnknownParam { .. }));
+        assert!(error.to_string().contains("n1"));
+
+        provided.remove("bogus");
+        provided.insert("window_ms".to_owned(), JsonValue::from("wide"));
+        assert!(matches!(
+            manifest.effective_params("n1", &provided),
+            Err(WorkflowError::InvalidParam { .. })
+        ));
+
+        let sort = registry.get("transform.sort").expect("curated");
+        let mut params = BTreeMap::new();
+        params.insert("direction".to_owned(), JsonValue::from("sideways"));
+        assert!(matches!(
+            sort.effective_params("n2", &params),
+            Err(WorkflowError::InvalidParam { .. })
+        ));
+        params.insert("direction".to_owned(), JsonValue::from("descending"));
+        sort.effective_params("n2", &params).expect("valid enum");
+    }
+
+    #[test]
+    fn duplicate_and_malformed_manifests_are_rejected() {
+        let registry = registry();
+        let manifest = registry.get("input.timeseries").expect("curated").clone();
+        let error = NodeRegistry::new(vec![manifest.clone(), manifest.clone()])
+            .expect_err("duplicate names");
+        assert!(matches!(error, WorkflowError::DuplicateNodeManifest { .. }));
+
+        let mut malformed = manifest;
+        malformed.outputs[0].name = String::new();
+        assert!(matches!(
+            NodeRegistry::new(vec![malformed]),
+            Err(WorkflowError::InvalidNodeManifest { .. })
+        ));
+    }
+
+    #[test]
+    fn categories_round_trip() {
+        for category in [
+            NodeCategory::Input,
+            NodeCategory::Clean,
+            NodeCategory::Transform,
+            NodeCategory::Feature,
+            NodeCategory::Model,
+            NodeCategory::Forecast,
+            NodeCategory::Evaluation,
+            NodeCategory::Output,
+            NodeCategory::RawWasm,
+            NodeCategory::Meta,
+        ] {
+            assert_eq!(NodeCategory::from_name(category.name()), Some(category));
+        }
+        assert_eq!(NodeCategory::from_name("unknown"), None);
+    }
+
+    #[test]
+    fn param_types_render_their_contract() {
+        assert_eq!(ParamType::Integer.name(), "Integer");
+        assert_eq!(
+            ParamType::Enum(vec!["a".to_owned(), "b".to_owned()]).name(),
+            "Enum(a|b)"
+        );
+    }
+}

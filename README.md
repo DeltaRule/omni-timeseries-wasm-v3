@@ -164,6 +164,7 @@ what the page exercises.
 | --- | --- |
 | [`docs/api-reference.md`](docs/api-reference.md) | Full exported API reference (shapes/units/window & gap rules per export), per-function Python reference + tolerance table, real-data sources/licences, unsupported features, known deviations |
 | [`docs/data-contract.md`](docs/data-contract.md) | Normative data contract: axis, windows, gap/duplicate policy, resampling/rolling rules, per-export semantics (§10), deviations research note (§11) |
+| [`docs/workflow-foundation.md`](docs/workflow-foundation.md) | Workflow foundation: schema v1 and migrations, strict port types and compatibility matrix, node manifest/registry (curated + generated raw WASM nodes), multi-series dataset model, columnar codec and transferable buffers, CSV/TSV/JSON adapters |
 | [`docs/parity-report.md`](docs/parity-report.md) (+ `.json`) | **Generated** parity report: max abs/rel error per function over the golden fixtures, with regeneration command |
 | [`docs/coverage-report.md`](docs/coverage-report.md) (+ `coverage-baseline.json`) | Rust line- and region-coverage audit of the production `src/*.rs` modules: recorded baseline (schema 3), manual command, and triage of every uncovered non-test line and region |
 | [`docs/python-coverage-report.md`](docs/python-coverage-report.md) (+ `python-coverage-baseline.json`) | Python line- and branch-coverage audit of the seven verification gate scripts (including the Docker `verify` smoke check, the JavaScript coverage audit script and the audit script itself): recorded baseline (schema 2), manual command, and triage of every uncovered line and partial branch |
@@ -607,7 +608,7 @@ fallible operations return `Result` at the boundary instead of aborting.
 
 ### Release artefact size
 
-Measured 2026-12-20 with the pinned toolchain (Rust 1.100.1,
+Measured 2026-12-22 with the pinned toolchain (Rust 1.100.1,
 wasm-pack 0.15.1, `wasm-bindgen 0.2.130`):
 
 ```sh
@@ -615,8 +616,8 @@ wasm-pack build --release --locked --target web   # and --target nodejs
 ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
-`time_series_wasm_v3_bg.wasm` is **897,857 bytes** (SHA-256
-`4366d53fc9cde6eb3ba0b8764d959d704f4e3fa8f38c83bc3a66c496989e2fbe`; the
+`time_series_wasm_v3_bg.wasm` is **897,534 bytes** (SHA-256
+`a20d574acb26b3092c720634a10775afefce8ff088f8aafadc590762179bed2b`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
@@ -887,7 +888,7 @@ locally in WASM:
   them to the loader, and displays the measured size and SHA-256 (via
   SubtleCrypto where the origin allows it, with a fallback label) next
   to `crate_version()` — compare the recorded release figure above
-  (`time_series_wasm_v3_bg.wasm` is **897,857 bytes**).
+  (`time_series_wasm_v3_bg.wasm` is **897,534 bytes**).
 
 With JavaScript disabled the page still explains the demo and points at
 this README/`examples/node_placeholder.cjs`. Timestamps cross the
