@@ -16,7 +16,9 @@
 //!   wide/long conversion, preview sampling, and the columnar table;
 //! * [`codec`]: the columnar binary transport format and transferable
 //!   buffer split;
-//! * [`adapters`]: CSV/TSV/JSON I/O for datasets.
+//! * [`adapters`]: CSV/TSV/JSON I/O for datasets;
+//! * [`engine`]: the graph runtime: hybrid reactive scheduling, worker
+//!   pool, cancellation, edge states, session cache, and per-node logs.
 //!
 //! # Determinism conventions
 //!
@@ -43,6 +45,7 @@
 pub(crate) mod adapters;
 pub(crate) mod codec;
 pub(crate) mod dataset;
+pub(crate) mod engine;
 pub(crate) mod error;
 pub(crate) mod id;
 pub(crate) mod json;
