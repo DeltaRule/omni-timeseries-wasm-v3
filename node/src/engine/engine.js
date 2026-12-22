@@ -1,6 +1,6 @@
-// Graph engine: deterministic topological scheduling over node executors
-// and a pluggable worker adapter. The shared core is platform-neutral;
-// worker_threads is only chosen in Node.
+// Graph engine: deterministic topological scheduling over node executors.
+// The shared core is platform-neutral: Node may use the worker_threads
+// adapter, every other runtime runs the same executors inline.
 //
 // Determinism rules:
 // * nodes are dispatched in deterministic topological order (node id on
@@ -19,7 +19,7 @@
 import '../nodes/builtin.js';
 import { canonicalClone, canonicalJson } from '../json.js';
 import { loadWorkflow, topologicalOrder } from '../schema.js';
-import { effectiveParams, getExecutor, getNodeManifest } from '../registry.js';
+import { effectiveParams, getExecutor, getNodeManifest, isCuratedExecutor } from '../registry.js';
 import { deriveSeed } from '../ids.js';
 import { SessionCache, VersionStore, cacheKey, inputPortRef, OutputVersion } from './cache.js';
 import { normalizeSettings } from './settings.js';
@@ -79,8 +79,34 @@ const PASSTHROUGH_CODES = new Set([
   'WORKER_FAILED',
 ]);
 
+// Foundation codes raised while decoding an --input value (CSV/TSV/JSON
+// text, a dataset payload or a table). They are input problems (exit 1),
+// not node execution failures (exit 2).
+const INPUT_PARSE_CODES = new Set([
+  'JSON_SYNTAX',
+  'JSON_DEPTH_EXCEEDED',
+  'JSON_NON_FINITE_NUMBER',
+  'JSON_TYPE',
+  'CSV_ERROR',
+  'INVALID_TABLE',
+  'INVALID_SERIES_KEY',
+  'DUPLICATE_SERIES_KEY',
+  'METADATA_COLLISION',
+  'DUPLICATE_COLUMN',
+  'MISSING_COLUMN',
+  'COLUMN_TYPE_MISMATCH',
+  'COLUMN_LENGTH_MISMATCH',
+  'ROW_COUNT_MISMATCH',
+  'NON_FINITE_VALUE',
+  'UNSORTED_TIMESTAMPS',
+  'DUPLICATE_TIMESTAMP',
+  'DUPLICATE_SAMPLE',
+  'NULL_BITMAP_LENGTH_MISMATCH',
+]);
+
 function publicErrorCode(code) {
   if (code === 'WORKER_CRASHED' || code === 'WORKER_CANCELLED') return 'WORKER_FAILED';
+  if (code !== undefined && INPUT_PARSE_CODES.has(code)) return 'INPUT_PARSE_ERROR';
   if (code !== undefined && PASSTHROUGH_CODES.has(code)) return code;
   return 'NODE_EXECUTION_FAILED';
 }
@@ -353,8 +379,14 @@ export class Engine {
         sink: (value) => sinks.push({ nodeId: node.id, nodeType: node.kind, value }),
       };
       try {
+        // A registerExecutor override cannot cross a worker boundary (the
+        // worker has its own module instance), so overridden nodes run
+        // in-process exactly like custom nodes.
         const useWorker =
-          pool !== null && manifest.source?.kind === 'Curated' && !['Input', 'Output'].includes(manifest.category);
+          pool !== null &&
+          manifest.source?.kind === 'Curated' &&
+          isCuratedExecutor(node.kind, typeVersion) &&
+          !['Input', 'Output'].includes(manifest.category);
         if (useWorker) {
           this.log('debug', 'worker_dispatch', { nodeId: node.id, nodeType: node.kind });
           const job = pool.run({
@@ -449,18 +481,32 @@ export class Engine {
           // documented label path [node id, node type, type version].
           const nodeSeed = deriveSeed(this.settings.seed, [node.id, node.kind, String(typeVersion)]);
           const key = cacheKey(ENGINE_VERSION, node.kind, typeVersion, params, refs);
+          // The cache key formula does not include the node's implementation:
+          // a re-registered executor (registerNode/registerExecutor) must not
+          // be served the previous implementation's output.
+          const executor = getExecutor(node.kind, typeVersion);
           let cached = isCacheable(manifest) ? this.cache.lookup(key, node.id) : undefined;
-          if (
-            cached &&
-            Object.keys(cached.outputs).some(
+          if (cached) {
+            // Adopting an older version would report a version number that
+            // no longer identifies this node's content (the counter moved
+            // on when the node last executed), and downstream cache keys
+            // built from it could replay a different run's outputs.
+            const staleVersion = Object.entries(cached.outputVersions ?? {}).some(([port, text]) => {
+              const current = this.versions.peek(node.id, port);
+              return current !== undefined && versionFromText(text).get() < current.get();
+            });
+            const missingCachedPort = manifest.outputs
+              .filter((port) => !port.optional && !(port.name === 'error' && port.type === 'Error'))
+              .some((port) => !(port.name in cached.outputs));
+            const extraCachedPort = Object.keys(cached.outputs).some(
               (port) => !manifest.outputs.some((item) => item.name === port),
-            )
-          ) {
-            // The manifest changed since the entry was written (for
-            // example a custom node was re-registered): the entry no
-            // longer describes this node's ports, so drop it and run.
-            this.cache.invalidate(key, node.id);
-            cached = undefined;
+            );
+            if (cached.executor !== executor || staleVersion || missingCachedPort || extraCachedPort) {
+              // The manifest, executor or version history changed since the
+              // entry was written: drop it and run instead of replaying it.
+              this.cache.invalidate(key, node.id);
+              cached = undefined;
+            }
           }
           if (cached) {
             // Adoption clones the stored values: one node mutating its
@@ -477,7 +523,7 @@ export class Engine {
             settle(node.id, true);
             continue;
           }
-          if (!getExecutor(node.kind, typeVersion)) {
+          if (!executor) {
             errors.push({
               code: 'NODE_EXECUTION_FAILED',
               nodeId,
@@ -550,6 +596,25 @@ export class Engine {
           settle(node.id, false);
           continue;
         }
+        // An executor result must be JSON: undefined, functions, cycles or
+        // non-finite numbers would otherwise reject the whole run from the
+        // cache write. Report them as this node's failure instead.
+        let cacheableOutputs;
+        try {
+          cacheableOutputs = canonicalClone(result);
+        } catch (error) {
+          const message = `executor result is not valid JSON: ${error.message}`;
+          errors.push({ code: 'NODE_EXECUTION_FAILED', nodeId: node.id, nodeType: node.kind, message });
+          status = 'error';
+          this.log('error', 'node_error', {
+            nodeId: node.id,
+            nodeType: node.kind,
+            code: 'NODE_EXECUTION_FAILED',
+            message,
+          });
+          settle(node.id, false);
+          continue;
+        }
         outputs[node.id] = result;
         outputVersions[node.id] = {};
         const cachedVersions = {};
@@ -566,7 +631,8 @@ export class Engine {
             nodeId: node.id,
             nodeType: node.kind,
             typeVersion: manifest.version ?? 1,
-            outputs: canonicalClone(result),
+            executor: getExecutor(node.kind, manifest.version ?? 1),
+            outputs: cacheableOutputs,
             outputVersions: cachedVersions,
           });
         }

@@ -390,11 +390,28 @@ export function parseDatasetText(text, options = {}) {
 // Tables
 // ---------------------------------------------------------------------------
 
+const I64_MIN = -(2n ** 63n);
+const I64_MAX = 2n ** 63n - 1n;
+
+// An Int64 column holds signed 64-bit integers. bigint cells outside that
+// range (u64 seeds, for example) are not representable there and fall
+// through to Utf8, where the adapter writes their exact decimal text.
+function isInt64Value(value) {
+  if (typeof value === 'bigint') return value >= I64_MIN && value <= I64_MAX;
+  // i64 bounds as numbers: -2^63 is exact, 2^63 is the exclusive limit.
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= -9223372036854775808 &&
+    value < 9223372036854775808
+  );
+}
+
 /** Infer the columnar type of a list of JS values. */
 export function inferColumnType(values) {
   const present = values.filter((value) => value !== null && value !== undefined);
   if (present.length === 0) return 'Utf8';
-  if (present.every((value) => typeof value === 'number' && Number.isInteger(value))) return 'Int64';
+  if (present.every(isInt64Value)) return 'Int64';
   if (present.every((value) => typeof value === 'number' || value === 'NaN')) return 'Float64';
   if (present.every((value) => typeof value === 'boolean')) return 'Boolean';
   return 'Utf8';

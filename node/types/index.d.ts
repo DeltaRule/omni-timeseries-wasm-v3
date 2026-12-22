@@ -166,7 +166,7 @@ export interface SeriesPayload {
 export interface TableColumn {
   name: string;
   type?: 'Int64' | 'Float64' | 'Boolean' | 'Utf8';
-  values: Array<number | boolean | string | null>;
+  values: Array<number | boolean | string | bigint | null>;
 }
 
 export interface TablePayload {

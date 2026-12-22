@@ -6,9 +6,9 @@ with the `omni-timeseries-workflow` CLI. The deterministic foundation
 series keys) is the repository's shared Rust core in `src/workflow`,
 compiled to WebAssembly by `wasm-core/` and loaded by both runtimes.
 Node execution goes through a `worker_threads` adapter, while the
-browser uses the inline adapter (or its own Web Worker adapter). Only
-the transport differs, so identical workflow JSON and fixtures produce
-byte-identical outputs.
+browser uses the inline adapter (the `Engine` has no pluggable backend
+interface). Only the transport differs, so identical workflow JSON and
+fixtures produce byte-identical outputs.
 
 The package tests cover four parity layers:
 

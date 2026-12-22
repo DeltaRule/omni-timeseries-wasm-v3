@@ -7,6 +7,8 @@ import {
   canonicalJson,
   serializePayload,
   registerNode,
+  registerExecutor,
+  getExecutor,
   deriveSeed,
 } from '../src/index.js';
 import { baseWorkflow, multiSeriesWorkflow, MULTI_SERIES_CSV } from './helpers.js';
@@ -491,4 +493,134 @@ test('executor results are checked against the manifest ports', async () => {
   const missing = await runWorkflow(workflow('missing'), {}, { backend: 'inline' });
   assert.equal(missing.status, 'error');
   assert.match(missing.errors[0].message, /missing output ports: value/);
+});
+
+test('a non-JSON executor result is a node error, not a rejected run', async () => {
+  registerNode(
+    {
+      name: 'test.non_json_output',
+      version: 1,
+      category: 'Custom',
+      description: 'Emit undefined, which JSON cannot represent',
+      inputs: [],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'bad value' }],
+      params: [],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    () => ({ value: undefined }),
+  );
+  const result = await runWorkflow(
+    baseWorkflow({
+      id: 'wf_non_json',
+      nodes: [{ id: 'a', kind: 'test.non_json_output', params: {}, position: null }],
+    }),
+    {},
+    { backend: 'inline' },
+  );
+  assert.equal(result.status, 'error');
+  assert.equal(result.errors[0].code, 'NODE_EXECUTION_FAILED');
+  assert.match(result.errors[0].message, /not valid JSON/);
+});
+
+test('the session cache does not serve outputs from a replaced executor', async () => {
+  const manifest = {
+    name: 'test.replaced_executor',
+    version: 1,
+    category: 'Custom',
+    description: 'Emit a value that changes when re-registered',
+    inputs: [],
+    outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'value' }],
+    params: [],
+    work_budget: { kind: 'Unbounded' },
+    cancellation: { kind: 'Unsupported', reason: 'trivial' },
+    docs_link: 'test',
+  };
+  registerNode(manifest, () => ({ value: 1 }));
+  const engine = createEngine({ backend: 'inline' });
+  const workflow = baseWorkflow({
+    id: 'wf_replaced_executor',
+    nodes: [{ id: 'a', kind: 'test.replaced_executor', params: {}, position: null }],
+  });
+  const first = await engine.run(workflow);
+  assert.equal(first.status, 'ok', JSON.stringify(first.errors));
+  assert.equal(first.outputs.a.value, 1);
+  registerNode(manifest, () => ({ value: 2 }));
+  const second = await engine.run(workflow);
+  assert.equal(second.status, 'ok', JSON.stringify(second.errors));
+  // The cache key is unchanged, but the implementation is not: the stale
+  // entry must be dropped instead of replayed.
+  assert.equal(second.outputs.a.value, 2);
+});
+
+test('registerExecutor overrides run in-process even with the worker backend', async () => {
+  const original = getExecutor('meta.constant', 1);
+  try {
+    registerExecutor('meta.constant', 1, (context) => ({ value: `override:${context.params.value}` }));
+    const result = await runWorkflow(
+      baseWorkflow({
+        id: 'wf_executor_override',
+        nodes: [{ id: 'a', kind: 'meta.constant', params: { value: 7 }, position: null }],
+      }),
+      {},
+      { backend: 'worker_threads' },
+    );
+    assert.equal(result.status, 'ok', JSON.stringify(result.errors));
+    assert.equal(result.backend, 'worker_threads');
+    assert.equal(result.outputs.a.value, 'override:7');
+  } finally {
+    registerExecutor('meta.constant', 1, original);
+  }
+});
+
+test('the session cache never replays an older output version downstream', async () => {
+  registerNode(
+    {
+      name: 'test.versioned_source',
+      version: 1,
+      category: 'Custom',
+      description: 'Emit the tag parameter',
+      inputs: [],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'tag' }],
+      params: [{ name: 'tag', type: 'String', required: true, default: 'a', description: 'cache tag' }],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    (context) => ({ value: context.params.tag }),
+  );
+  registerNode(
+    {
+      name: 'test.versioned_sink',
+      version: 1,
+      category: 'Custom',
+      description: 'Copy the upstream value',
+      inputs: [{ name: 'value', type: 'JSON', optional: false, description: 'in' }],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'out' }],
+      params: [],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    (context) => ({ value: context.inputs.value }),
+  );
+  const workflow = (tag) =>
+    baseWorkflow({
+      id: 'wf_version_replay',
+      nodes: [
+        { id: 's0', kind: 'test.versioned_source', params: { tag }, position: null },
+        { id: 't0', kind: 'test.versioned_sink', params: {}, position: null },
+      ],
+      edges: [{ id: 'e0', from: { node: 's0', port: 'value' }, to: { node: 't0', port: 'value' } }],
+    });
+  const engine = createEngine({ backend: 'inline' });
+  const first = await engine.run(workflow('a'));
+  const second = await engine.run(workflow('b'));
+  const third = await engine.run(workflow('a'));
+  assert.equal(first.outputs.t0.value, 'a');
+  assert.equal(second.outputs.t0.value, 'b');
+  // `a` is cached, but its version is older than the current one: replaying
+  // it would tell the downstream node to reuse `b`.
+  assert.equal(third.outputs.t0.value, 'a');
 });

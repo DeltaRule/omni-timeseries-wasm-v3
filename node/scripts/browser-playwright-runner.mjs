@@ -89,22 +89,35 @@ const server = createServer((request, response) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const port = server.address().port;
 let browser;
+let exitCode = 0;
 try {
-  browser = await chromium.launch();
-  const page = await browser.newPage();
-  const pageErrors = [];
-  page.on('pageerror', (error) => pageErrors.push(error.message));
-  await page.goto(`http://127.0.0.1:${port}/`);
-  await page.waitForFunction(() => window.__result !== undefined || window.__error !== undefined, null, {
-    timeout: 60_000,
-  });
-  const outcome = await page.evaluate(() => window.__result ?? { error: window.__error });
-  if (outcome.error !== undefined || pageErrors.length > 0) {
-    console.error(outcome.error ?? pageErrors.join('\n'));
-    process.exit(1);
+  try {
+    browser = await chromium.launch();
+  } catch (error) {
+    // The binary exists but cannot start here (missing shared libraries,
+    // sandbox restrictions, ...): this is an unavailable environment, so
+    // the parity test skips instead of failing.
+    console.error(`could not launch Chromium: ${error.message}`);
+    exitCode = 3;
   }
-  process.stdout.write(JSON.stringify(outcome));
+  if (browser) {
+    const page = await browser.newPage();
+    const pageErrors = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await page.goto(`http://127.0.0.1:${port}/`);
+    await page.waitForFunction(() => window.__result !== undefined || window.__error !== undefined, null, {
+      timeout: 60_000,
+    });
+    const outcome = await page.evaluate(() => window.__result ?? { error: window.__error });
+    if (outcome.error !== undefined || pageErrors.length > 0) {
+      console.error(outcome.error ?? pageErrors.join('\n'));
+      exitCode = 1;
+    } else {
+      process.stdout.write(JSON.stringify(outcome));
+    }
+  }
 } finally {
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));
 }
+process.exit(exitCode);

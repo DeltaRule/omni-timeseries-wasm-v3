@@ -542,6 +542,24 @@ export function registerExecutor(name, version, executor) {
   executors.set(`${name}@${version}`, executor);
 }
 
+// Snapshot of the executors the shared core ships with, taken once the
+// curated nodes have registered themselves. A later registerExecutor()
+// replacement has a different identity, which the engine uses to keep
+// such overrides in-process (a worker has its own module instance).
+const curatedExecutors = new Map();
+
+/** Record the currently registered executors as the curated baseline. */
+export function sealCuratedExecutors() {
+  curatedExecutors.clear();
+  for (const [key, executor] of executors) curatedExecutors.set(key, executor);
+}
+
+/** Whether name@version still runs the shared core's own executor. */
+export function isCuratedExecutor(name, version) {
+  const key = `${name}@${version}`;
+  return curatedExecutors.has(key) && curatedExecutors.get(key) === executors.get(key);
+}
+
 /** Look up an executor. */
 export function getExecutor(name, version) {
   return executors.get(`${name}@${version}`);

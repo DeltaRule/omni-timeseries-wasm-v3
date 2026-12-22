@@ -3,11 +3,14 @@
 // a short debounce instead of signal timing.
 
 import { watch as fsWatch } from 'node:fs';
+import path from 'node:path';
 
 /**
- * Watch files and run `run(reason)` initially and after debounced
- * changes. Resolves when `signal` aborts (or immediately without one
- * when `maxRuns` is reached).
+ * Watch files and run `run(reason, signal)` initially and after
+ * debounced changes. Resolves when `signal` aborts (or immediately
+ * without one when `maxRuns` is reached). The per-run signal aborts when
+ * the outer signal does, so an in-flight run can be cancelled instead of
+ * finishing before watch exits.
  */
 export async function watchWorkflow(options) {
   const {
@@ -22,6 +25,7 @@ export async function watchWorkflow(options) {
   let pending = null;
   let timer = null;
   let closed = false;
+  let currentRun = null;
   const watchers = [];
   // A finite maxRuns is how tests stop without a signal; a long-running
   // CLI watch always supplies its signal instead.
@@ -34,6 +38,20 @@ export async function watchWorkflow(options) {
     }
   };
 
+  // Aborting the watch also aborts the run that is executing right now
+  // (executors receive the signal through the engine settings) and drops
+  // any debounced rerun that has not started yet.
+  const abortNow = () => {
+    clearTimeout(timer);
+    timer = null;
+    pending = null;
+    currentRun?.abort();
+  };
+  if (effectiveSignal) {
+    if (effectiveSignal.aborted) abortNow();
+    else effectiveSignal.addEventListener('abort', abortNow, { once: true });
+  }
+
   const execute = async (reason) => {
     if (closed || effectiveSignal?.aborted) return;
     if (running) {
@@ -41,17 +59,21 @@ export async function watchWorkflow(options) {
       return;
     }
     running = true;
+    const runController = new AbortController();
+    currentRun = runController;
+    if (effectiveSignal?.aborted) runController.abort();
     try {
-      await run(reason);
+      await run(reason, runController.signal);
       runs += 1;
     } finally {
       running = false;
+      currentRun = null;
     }
     if (runs >= maxRuns) {
       controller.abort();
       closed = true;
     }
-    if (pending !== null && !closed) {
+    if (pending !== null && !closed && !effectiveSignal?.aborted) {
       const next = pending;
       pending = null;
       await execute(next);
@@ -61,7 +83,7 @@ export async function watchWorkflow(options) {
   };
 
   const schedule = (reason) => {
-    if (closed) return;
+    if (closed || effectiveSignal?.aborted) return;
     clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
@@ -71,13 +93,38 @@ export async function watchWorkflow(options) {
     }, debounceMs);
   };
 
-  // Install watchers before the first run so a change made while it is
-  // running is queued instead of lost.
+  // Watch parent directories, not the files themselves: an atomic save
+  // (write a temporary file, then rename it over the target) replaces the
+  // inode, so a watcher attached to the old file goes silent. Directory
+  // events are filtered to the target basenames; when a platform omits
+  // the filename every event is treated as relevant.
+  const targets = new Map();
   for (const file of files) {
+    const resolved = path.resolve(file);
+    const directory = path.dirname(resolved);
+    if (!targets.has(directory)) targets.set(directory, new Set());
+    targets.get(directory).add(path.basename(resolved));
+  }
+  for (const [directory, names] of targets) {
     try {
-      watchers.push(fsWatch(file, () => schedule('change')));
+      const watcher = fsWatch(directory, (event, filename) => {
+        const name = filename === null ? null : String(filename);
+        if (name === null || names.has(name)) schedule('change');
+      });
+      watcher.on('error', () => {});
+      watchers.push(watcher);
     } catch {
-      // A missing optional input is reported by the initial run.
+      // The directory itself may be gone: fall back to the files, whose
+      // absence the initial run reports.
+      for (const name of names) {
+        try {
+          const watcher = fsWatch(path.join(directory, name), () => schedule('change'));
+          watcher.on('error', () => {});
+          watchers.push(watcher);
+        } catch {
+          // A missing optional input is reported by the initial run.
+        }
+      }
     }
   }
 

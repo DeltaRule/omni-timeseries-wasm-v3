@@ -1,8 +1,8 @@
 // omni-timeseries-workflow: deterministic time-series workflow engine.
 //
-// The same shared core runs in the browser (inline or a Web Worker) and
-// in Node.js (worker_threads), which is what makes the parity tests
-// meaningful: only the transport differs, never the node semantics.
+// The same shared core runs in the browser (inline) and in Node.js
+// (worker_threads), which is what makes the parity tests meaningful:
+// only the transport differs, never the node semantics.
 
 import './nodes/builtin.js';
 

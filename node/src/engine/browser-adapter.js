@@ -1,9 +1,8 @@
 // Browser adapter surface: the shared engine with the inline backend.
 //
-// A browser host can substitute its own Web Worker backend through the
-// same Engine interface; the inline adapter is the deterministic
-// reference used by parity tests and by browsers without worker
-// support.
+// Inline execution is the browser backend: the Engine has no pluggable
+// backend interface, and only Node adds the worker_threads adapter. The
+// inline path is the deterministic reference used by parity tests.
 
 import { Engine } from './engine.js';
 

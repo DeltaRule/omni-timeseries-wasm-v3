@@ -3,12 +3,16 @@
 // node:worker_threads.
 
 import { parentPort } from 'node:worker_threads';
-import { BUILTIN_EXECUTORS } from '../nodes/builtin.js';
+import '../nodes/builtin.js';
+import { getExecutor } from '../registry.js';
 
 parentPort.on('message', async (job) => {
   try {
-    const executor = BUILTIN_EXECUTORS[job.nodeType];
-    if (!executor) throw new Error(`no worker executor for ${job.nodeType}`);
+    // The registry is the source of truth (the builtin module registers
+    // the curated executors on import); reading it here keeps the worker
+    // entry point consistent with the inline adapter.
+    const executor = getExecutor(job.nodeType, job.version ?? 1);
+    if (!executor) throw new Error(`no worker executor for ${job.nodeType}@${job.version ?? 1}`);
     // The worker context is the same NodeExecutionContext the inline
     // adapter builds: the full workflow document and engine settings,
     // not a partial stub. Output sinks never run in a worker (the

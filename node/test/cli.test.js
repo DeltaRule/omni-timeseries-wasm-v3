@@ -534,3 +534,55 @@ test('watch watches --settings and uses its debounce', { timeout: 15000 }, async
   assert.equal(await pending, 0);
   assert.ok(existsSync(path.join(out, 'n1', 'series.csv')));
 });
+
+test('a malformed --input file reports INPUT_PARSE_ERROR with exit code 1', async () => {
+  const { dir, workflow } = setup();
+  const broken = writeFile(
+    path.join(dir, 'broken.csv'),
+    'timestamp,series_id,value\n0,alpha\n',
+  );
+  const result = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${broken}`,
+    '--json',
+  ]);
+  assert.equal(result.status, 1, result.stderr);
+  const logs = jsonLines(result.stdout);
+  assert.ok(
+    logs.some((entry) => entry.code === 'INPUT_PARSE_ERROR'),
+    result.stdout,
+  );
+});
+
+test('output sink values are written to <out>/<nodeId>/value.json', async () => {
+  const dir = tempDir();
+  const workflow = writeFile(
+    path.join(dir, 'sink.json'),
+    JSON.stringify({
+      schema_version: 1,
+      id: 'wf_sink',
+      name: 'sink',
+      seed: 0,
+      created_at_ms: 0,
+      nodes: [
+        { id: 'c0', kind: 'meta.constant', params: { value: { answer: 42 } }, position: null },
+        { id: 'o0', kind: 'output.download', params: { filename: 'out.json' }, position: null },
+      ],
+      edges: [{ id: 'e0', from: { node: 'c0', port: 'value' }, to: { node: 'o0', port: 'json' } }],
+      outputs: [],
+      raw_input: null,
+      metadata: {},
+    }),
+  );
+  const out = path.join(dir, 'out');
+  const result = await spawnCli(['run', '--workflow', workflow, '--out', out, '--json']);
+  assert.equal(result.status, 0, result.stderr);
+  const file = path.join(out, 'o0', 'value.json');
+  assert.ok(existsSync(file), 'sink file was not written');
+  assert.equal(readFileSync(file, 'utf8'), '{"answer":42}\n');
+  const logs = jsonLines(result.stdout);
+  assert.ok(logs.some((entry) => entry.event === 'run_result' && entry.outputs.some((item) => item.port === 'value')));
+});

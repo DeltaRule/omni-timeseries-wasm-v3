@@ -10,12 +10,26 @@
 import {
   datasetToTable,
   emptyDatasetMetadata,
+  inferColumnType,
   normalizeDatasetPayload,
   tableFromColumns,
   tableRows,
 } from './dataset.js';
 import { canonicalJson, canonicalJsonPretty, isPlainObject } from './json.js';
 import * as core from './wasm/core.js';
+
+// A table cell must be one of the foundation's scalar JSON values. Payloads
+// built from arbitrary executor output can still hold nested objects or
+// arrays (Metrics details, for example): render those as canonical JSON text
+// in Utf8 columns instead of failing the whole write. Numeric/bool cells in
+// a Utf8 column are stringified the same way the JSON writer would.
+function cellForType(value, type) {
+  if (value === undefined || value === null) return null;
+  if (type !== 'Utf8') return value;
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' && Number.isNaN(value)) return 'NaN';
+  return canonicalJson(value);
+}
 
 function tableJson(table) {
   const rowCount =
@@ -24,22 +38,16 @@ function tableJson(table) {
       : table.columns.reduce((max, column) => Math.max(max, column.values.length), 0);
   return {
     metadata: table.metadata === undefined ? null : table.metadata,
-    columns: table.columns.map((column) => ({
-      name: column.name,
-      type: column.type ?? inferTableColumnType(column.values),
-      values: column.values,
-    })),
+    columns: table.columns.map((column) => {
+      const type = column.type ?? inferColumnType(column.values);
+      return {
+        name: column.name,
+        type,
+        values: column.values.map((value) => cellForType(value, type)),
+      };
+    }),
     row_count: rowCount,
   };
-}
-
-function inferTableColumnType(values) {
-  const present = values.filter((value) => value !== null && value !== undefined);
-  if (present.length === 0) return 'Utf8';
-  if (present.every((value) => typeof value === 'number' && Number.isInteger(value))) return 'Int64';
-  if (present.every((value) => typeof value === 'number' || value === 'NaN')) return 'Float64';
-  if (present.every((value) => typeof value === 'boolean')) return 'Boolean';
-  return 'Utf8';
 }
 
 /** Serialise a table to CSV/TSV text through the shared adapter. */
@@ -118,7 +126,12 @@ export function forecastToTable(forecast) {
 /** Convert a Metrics payload to a table. */
 export function metricsToTable(metrics) {
   if (Array.isArray(metrics.series) && metrics.series.length > 0) {
-    const names = ['series_id', ...Object.keys(metrics.series[0]).filter((name) => name !== 'kind')];
+    // `key` is the series identity: it becomes the series_id column rather
+    // than an all-null duplicate column.
+    const names = [
+      'series_id',
+      ...Object.keys(metrics.series[0]).filter((name) => name !== 'kind' && name !== 'key'),
+    ];
     const rows = metrics.series.map((item, index) => ({
       series_id: item.key ?? `series_${index}`,
       ...Object.fromEntries(Object.entries(item).filter(([name]) => name !== 'kind' && name !== 'key')),

@@ -167,6 +167,7 @@ function cliCodeFor(code) {
   // Preserve the documented CLI codes: a usage error is not a workflow error.
   if (
     code === 'INPUT_NOT_FOUND' ||
+    code === 'INPUT_PARSE_ERROR' ||
     code === 'OUTPUT_WRITE_ERROR' ||
     code === 'CLI_USAGE_ERROR' ||
     code === 'CUSTOM_NODE_INVALID'
@@ -296,6 +297,9 @@ async function executeRun(flags, logger, options = {}) {
   const inputs = parseInputs(flags.input);
   const settings = { ...readSettings(flags.settings), onLog: options.onLog };
   if (options.backend) settings.backend = options.backend;
+  // watch passes its abort signal through so an in-flight run stops when
+  // the watch does instead of finishing first.
+  if (options.signal) settings.signal = options.signal;
   const engine = createEngine(settings);
   const result = await engine.run(workflow, inputs);
   if (result.status !== 'ok') {
@@ -450,11 +454,16 @@ async function commandWatch(flags, io) {
       files,
       debounceMs: explicitDebounce ?? configuredDebounce ?? 300,
       signal,
-      run: async (reason) => {
+      run: async (reason, runSignal) => {
         let outcome;
         try {
-          outcome = await executeRun(flags, logger, { onLog: (entry) => logger.log(entry) });
+          outcome = await executeRun(flags, logger, {
+            onLog: (entry) => logger.log(entry),
+            signal: runSignal,
+          });
         } catch (error) {
+          // A cancelled run is a normal watch shutdown, not a failure.
+          if (runSignal?.aborted) return;
           // A later change may be a half-written file: report it and keep
           // watching. The initial run has already been preflighted, so a
           // failure there is fatal.
@@ -463,7 +472,9 @@ async function commandWatch(flags, io) {
           logger.error({ code: cliCodeFor(wrapped.code ?? ERROR_CODES.WORKFLOW_INVALID), message: wrapped.message });
           return;
         }
-        if (reason === 'initial' && outcome.exitCode !== 0) throw watchFailure(outcome.exitCode);
+        if (reason === 'initial' && outcome.exitCode !== 0 && !runSignal?.aborted) {
+          throw watchFailure(outcome.exitCode);
+        }
       },
     });
     return 0;

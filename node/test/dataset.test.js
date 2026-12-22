@@ -291,3 +291,51 @@ test('i64 timestamps outside the safe range stay exact as bigint', () => {
   assert.equal(series.timestamps_ms[1], 9007199254740995n);
   assert.match(datasetText(dataset), /9007199254740993/);
 });
+
+function delimitedCells(text) {
+  const records = parseDelimitedRecords(
+    text
+      .split('\n')
+      .filter((line) => !line.startsWith('#'))
+      .join('\n'),
+  );
+  return records.map((record) => record.map((cell) => cell.value));
+}
+
+test('Metrics tables keep the series key and render nested cells as JSON text', () => {
+  const metrics = {
+    kind: 'Metrics',
+    series: [
+      {
+        kind: 'Metrics',
+        key: 'region=eu',
+        mae: 1.5,
+        nested: { x: 1 },
+        tags: ['t'],
+      },
+    ],
+  };
+  const cells = delimitedCells(serializePayload(metrics, 'csv'));
+  assert.deepEqual(cells[0], ['series_id', 'mae', 'nested', 'tags']);
+  // `key` is the series identity, not an all-null duplicate column, and
+  // nested values are canonical JSON in the Utf8 cells.
+  assert.deepEqual(cells[1], ['region=eu', '1.5', '{"x":1}', '["t"]']);
+});
+
+test('nested table cells become canonical JSON text instead of failing the write', () => {
+  const table = tableFromColumns([
+    { name: 'value', values: [{ a: 1 }, 2, null, ['x']] },
+  ]);
+  const cells = delimitedCells(tableToDelimited(table));
+  assert.deepEqual(cells, [['value'], ['{"a":1}'], ['2'], [''], ['["x"]']]);
+});
+
+test('bigint table cells stay exact: i64 as Int64, u64 as Utf8 text', () => {
+  const inRange = tableFromColumns([{ name: 'value', values: [9007199254740993n] }]);
+  assert.equal(inRange.columns[0].type, 'Int64');
+  assert.deepEqual(delimitedCells(tableToDelimited(inRange)), [['value'], ['9007199254740993']]);
+
+  const u64 = tableFromColumns([{ name: 'seed', values: [2n ** 64n - 1n] }]);
+  assert.equal(u64.columns[0].type, 'Utf8');
+  assert.deepEqual(delimitedCells(tableToDelimited(u64)), [['seed'], ['18446744073709551615']]);
+});

@@ -13,7 +13,7 @@ import {
 } from '../dataset.js';
 import { ERROR_CODES, WorkflowError } from '../errors.js';
 import { parseJsonText } from '../json.js';
-import { registerExecutor } from '../registry.js';
+import { registerExecutor, sealCuratedExecutors } from '../registry.js';
 
 function nodeFailed(context, message, details = {}) {
   return new WorkflowError(ERROR_CODES.NODE_FAILED, `${context.node.kind}: ${message}`, {
@@ -544,6 +544,7 @@ const EXECUTORS = {
 for (const [name, executor] of Object.entries(EXECUTORS)) {
   registerExecutor(name, 1, executor);
 }
+sealCuratedExecutors();
 
-/** The built-in executor map (used by the worker entry point). */
+/** The built-in executor map (informational; the registry is authoritative). */
 export const BUILTIN_EXECUTORS = EXECUTORS;
