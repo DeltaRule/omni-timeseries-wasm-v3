@@ -9,7 +9,7 @@ import {
   multiSeriesWorkflow,
   MULTI_SERIES_CSV,
 } from './helpers.js';
-import { main } from '../src/cli.js';
+import { main, readSettings } from '../src/cli.js';
 
 function memoryIo(signal) {
   const io = {
@@ -204,6 +204,9 @@ test('a runtime node failure exits 2', async () => {
   assert.equal(result.status, 2);
   const logs = jsonLines(result.stdout);
   assert.ok(logs.some((entry) => entry.code === 'NODE_EXECUTION_FAILED'));
+  // The engine's internal NODE_FAILED spelling never leaks into the
+  // documented JSON log contract.
+  assert.ok(logs.every((entry) => entry.code !== 'NODE_FAILED'), JSON.stringify(logs));
 });
 
 test('--workflow is required and reported as a usage error', async () => {
@@ -273,6 +276,29 @@ test('--settings is loaded and invalid or missing settings report their codes', 
   ]);
   assert.equal(missing.status, 3);
   assert.equal(jsonLines(missing.stdout).at(-1).code, 'INPUT_NOT_FOUND');
+});
+
+test('--settings keeps u64 seeds exact instead of rounding through JSON.parse', async () => {
+  const { dir, workflow, input } = setup();
+  const settings = writeFile(
+    path.join(dir, 'u64-settings.json'),
+    '{"seed":18446744073709551615,"backend":"inline"}',
+  );
+  assert.equal(readSettings(settings).seed, 2n ** 64n - 1n);
+  const result = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${input}`,
+    '--out',
+    path.join(dir, 'u64-out'),
+    '--settings',
+    settings,
+    '--port',
+    'n5:table',
+  ]);
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test('--format csv/tsv/json and a bare --port name select the documented files', async () => {
@@ -433,6 +459,29 @@ test('watch reruns after a debounced workflow change', { timeout: 15000 }, async
   );
   await waitUntil(() => runComplete() >= 1);
   appendFileSync(workflow, '\n');
+  await waitUntil(() => runComplete() >= 2);
+  controller.abort();
+  assert.equal(await pending, 0);
+  assert.ok(existsSync(path.join(out, 'n1', 'series.csv')));
+});
+
+test('watch watches --settings and uses its debounce', { timeout: 15000 }, async () => {
+  const { dir, workflow, input } = setup();
+  const out = path.join(dir, 'watch-settings-out');
+  const settings = writeFile(
+    path.join(dir, 'watch-settings.json'),
+    JSON.stringify({ backend: 'inline', debounce_ms: 50 }),
+  );
+  const controller = new AbortController();
+  const io = memoryIo(controller.signal);
+  const runComplete = () => (io.stdoutText.match(/"event":"run_complete"/g) ?? []).length;
+  // No --debounce: the 50 ms default comes from the settings file.
+  const pending = main(
+    ['watch', '--workflow', workflow, '--input', `raw0=${input}`, '--out', out, '--settings', settings, '--json'],
+    io,
+  );
+  await waitUntil(() => runComplete() >= 1);
+  appendFileSync(settings, '\n');
   await waitUntil(() => runComplete() >= 2);
   controller.abort();
   assert.equal(await pending, 0);

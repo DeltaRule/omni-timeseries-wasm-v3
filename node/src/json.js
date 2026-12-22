@@ -18,6 +18,44 @@ export const MAX_JSON_DEPTH = 128;
 const U64_MAX = 0xffffffffffffffffn;
 const I64_MIN = -(2n ** 63n);
 
+// The foundation's JSON model keeps integers and floats apart (Rust's
+// JsonNumber::{Integer, Unsigned, Float}). JavaScript has one number
+// type, so a parser cannot express `1.0` versus `1` in the value itself.
+// `parseJsonText` therefore records the spelling of float children on
+// their containing object/array under this symbol. The canonical writer
+// consults it; every other consumer (spread, JSON.stringify, structured
+// clone, deepEqual) ignores symbol keys.
+export const NUMBER_SPELLING = Symbol('omni.json.numberSpelling');
+
+// Boxed Number for a float that has no containing object/array to carry
+// its spelling. The parser uses it internally and unwraps top-level
+// scalars; canonicalJson still understands it when a caller constructs
+// one explicitly.
+export class JsonFloat extends Number {}
+
+function markNumberSpelling(container, key, kind) {
+  let kinds = container[NUMBER_SPELLING];
+  if (kinds === undefined) {
+    kinds = new Map();
+    Object.defineProperty(container, NUMBER_SPELLING, {
+      value: kinds,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  kinds.set(key, kind);
+}
+
+/** Copy recorded number spellings from one object/array to another. */
+export function copyNumberSpelling(source, target) {
+  const kinds = source?.[NUMBER_SPELLING];
+  if (kinds === undefined) return target;
+  for (const [key, kind] of kinds) {
+    if (source[key] === target[key]) markNumberSpelling(target, key, kind);
+  }
+  return target;
+}
+
 /** Compare two strings by Unicode scalar value (not UTF-16 code unit). */
 export function compareScalars(left, right) {
   const a = Array.from(left, (ch) => ch.codePointAt(0));
@@ -39,6 +77,7 @@ export function isPlainObject(value) {
 
 function rejectNonJson(value, path, seen) {
   if (value === null) return;
+  if (value instanceof JsonFloat) return;
   const type = typeof value;
   if (type === 'string' || type === 'boolean' || type === 'bigint') return;
   if (type === 'number') {
@@ -78,18 +117,160 @@ export function assertJsonValue(value, path = '$') {
   return value;
 }
 
-// Shortest round-trip spelling, with the two JS-only spellings the
-// foundation writer never emits normalised: `e+21` becomes `e21`, and
-// -0 stays visibly negative instead of collapsing to `0`.
-function numberText(value) {
-  if (Object.is(value, -0)) return '-0.0';
-  return JSON.stringify(value).replace(/e([+-])(\d+)$/i, (_, sign, digits) => {
-    const exponent = digits.replace(/^0+(?=\d)/, '');
-    return `e${sign === '-' ? '-' : ''}${exponent}`;
-  });
+// Exact decimal form of a finite positive f64: value = numerator / 10^scale.
+// Every binary float is an integer times a power of two, and 1/2^k is
+// 5^k / 10^k, so this is exact with BigInt arithmetic.
+const POW5 = new Map();
+const POW10 = new Map();
+
+function pow5(exponent) {
+  let value = POW5.get(exponent);
+  if (value === undefined) {
+    value = 5n ** BigInt(exponent);
+    POW5.set(exponent, value);
+  }
+  return value;
 }
 
-function writeCompact(value, out) {
+function pow10(exponent) {
+  let value = POW10.get(exponent);
+  if (value === undefined) {
+    value = 10n ** BigInt(exponent);
+    POW10.set(exponent, value);
+  }
+  return value;
+}
+
+function exactDecimalParts(value) {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, value, false);
+  const bits = view.getBigUint64(0, false);
+  const exponentBits = Number((bits >> 52n) & 0x7ffn);
+  const fraction = bits & 0xfffffffffffffn;
+  const mantissa = exponentBits === 0 ? fraction : (1n << 52n) | fraction;
+  const exponent = (exponentBits === 0 ? -1074 : exponentBits - 1023 - 52);
+  if (exponent >= 0) return { numerator: mantissa << BigInt(exponent), scale: 0 };
+  const scale = -exponent;
+  return { numerator: mantissa * pow5(scale), scale };
+}
+
+function decimalText(digits, exponent) {
+  if (exponent >= 0) {
+    if (digits.length <= exponent + 1) return digits + '0'.repeat(exponent + 1 - digits.length);
+    return `${digits.slice(0, exponent + 1)}.${digits.slice(exponent + 1)}`;
+  }
+  return `0.${'0'.repeat(-exponent - 1)}${digits}`;
+}
+
+// Rust's `{:?}` for f64: the shortest significant-digit string that
+// round-trips, with half-way cases rounded away from zero (Rust's
+// flt2dec convention), rendered in exponent form when the decimal
+// exponent is >= 16 or <= -5 and with a trailing `.0` on integral
+// values. This is the foundation's canonical float spelling.
+export function formatRustFloat(value) {
+  if (!Number.isFinite(value)) {
+    throw new WorkflowError(ERROR_CODES.JSON_TYPE, 'non-finite number in canonical JSON');
+  }
+  if (value === 0) return Object.is(value, -0) ? '-0.0' : '0.0';
+  const sign = value < 0 ? '-' : '';
+  const magnitude = Math.abs(value);
+  const { numerator, scale } = exactDecimalParts(magnitude);
+  const numeratorDigits = numerator.toString().length;
+  const baseExponent = numeratorDigits - 1 - scale;
+  // V8's toString is also shortest-round-trip, so it gives the length to
+  // try first; only the half-way tie digit can differ from Rust. Trying
+  // from that length keeps the common case at one BigInt division.
+  const shortestText = magnitude.toString();
+  const exponentAt = shortestText.search(/[eE]/);
+  const shortestMantissa = exponentAt < 0 ? shortestText : shortestText.slice(0, exponentAt);
+  const shortestDigits = shortestMantissa
+    .replace('.', '')
+    .replace(/^0+/, '')
+    .replace(/0+$/, '');
+  let digits;
+  let decimalExponent = baseExponent;
+  for (let length = Math.max(1, shortestDigits.length); length <= 17; length += 1) {
+    // value = numerator / 10^scale; keep `length` significant digits.
+    const shift = numeratorDigits - length;
+    let rounded;
+    if (shift <= 0) {
+      rounded = numerator * pow10(-shift);
+    } else {
+      const divisor = pow10(shift);
+      rounded = numerator / divisor;
+      // Half away from zero (the value is positive here).
+      if ((numerator % divisor) * 2n >= divisor) rounded += 1n;
+    }
+    let candidateDigits = rounded.toString();
+    let candidateExponent = baseExponent;
+    if (candidateDigits.length > length) {
+      candidateDigits = `1${'0'.repeat(length - 1)}`;
+      candidateExponent += 1;
+    }
+    if (Number(decimalText(candidateDigits, candidateExponent)) === magnitude) {
+      digits = candidateDigits;
+      decimalExponent = candidateExponent;
+      break;
+    }
+  }
+  if (digits === undefined) {
+    // Every finite f64 round-trips within 17 significant digits.
+    digits = numerator.toString().slice(0, 17);
+  }
+  if (decimalExponent >= 16 || decimalExponent <= -5) {
+    const rest = digits.length > 1 ? `.${digits.slice(1)}` : '';
+    return `${sign}${digits[0]}${rest}e${decimalExponent}`;
+  }
+  if (decimalExponent >= 0) {
+    if (digits.length <= decimalExponent + 1) {
+      return `${sign}${digits}${'0'.repeat(decimalExponent + 1 - digits.length)}.0`;
+    }
+    return `${sign}${digits.slice(0, decimalExponent + 1)}.${digits.slice(decimalExponent + 1)}`;
+  }
+  return `${sign}0.${'0'.repeat(-decimalExponent - 1)}${digits}`;
+}
+
+const I64_MIN_NUMBER = -9223372036854775808;
+const U64_MAX_EXCLUSIVE_NUMBER = 18446744073709551616;
+
+function integerText(value) {
+  if (typeof value === 'bigint') return value.toString();
+  // A bare -0 can only come from a float context: Rust's integer parser
+  // turns "-0" into Integer(0), so negative zero is always a float.
+  if (Object.is(value, -0)) return '-0.0';
+  if (!Number.isInteger(value)) return formatRustFloat(value);
+  // Outside i64/u64 no JSON integer can represent the value, so the
+  // foundation would only ever have parsed it as a float; use the float
+  // spelling (shortest round-trip, exponent thresholds) instead of JS's
+  // `1e+21`.
+  if (value < I64_MIN_NUMBER || value >= U64_MAX_EXCLUSIVE_NUMBER) {
+    return formatRustFloat(value);
+  }
+  return String(value);
+}
+
+function numberText(value, kind) {
+  if (value instanceof JsonFloat) return formatRustFloat(Number(value));
+  if (kind === 'float') return formatRustFloat(value);
+  return integerText(value);
+}
+
+// Typed payload fields carry their own number kind, independent of any
+// parser annotation: every value in a `Float64` table column (and in a
+// dataset series' `values`) is a float, while timestamps are integers.
+// This keeps canonical bytes stable across structured-clone boundaries
+// (worker_threads drops symbol annotations).
+function childNumberKind(container, key) {
+  const annotated = container[NUMBER_SPELLING]?.get(key);
+  if (annotated !== undefined) return annotated;
+  if (key === 'values' && !Array.isArray(container)) {
+    if (container.type === 'Float64') return 'float-all';
+    if (Array.isArray(container.timestamps_ms)) return 'float-all';
+  }
+  return undefined;
+}
+
+function writeCompact(value, out, kind) {
   if (value === null) {
     out.push('null');
     return;
@@ -106,15 +287,19 @@ function writeCompact(value, out) {
     out.push(value.toString());
     return;
   }
-  if (typeof value === 'number') {
-    out.push(numberText(value));
+  if (typeof value === 'number' || value instanceof JsonFloat) {
+    out.push(numberText(value, kind === 'float-all' ? 'float' : kind));
     return;
   }
   if (Array.isArray(value)) {
     out.push('[');
     for (let index = 0; index < value.length; index += 1) {
       if (index > 0) out.push(',');
-      writeCompact(value[index], out);
+      writeCompact(
+        value[index],
+        out,
+        kind === 'float-all' ? 'float' : value[NUMBER_SPELLING]?.get(index),
+      );
     }
     out.push(']');
     return;
@@ -124,16 +309,20 @@ function writeCompact(value, out) {
   keys.forEach((key, index) => {
     if (index > 0) out.push(',');
     out.push(JSON.stringify(key), ':');
-    writeCompact(value[key], out);
+    writeCompact(value[key], out, childNumberKind(value, key));
   });
   out.push('}');
 }
 
-function writePretty(value, out, indent) {
+function writePretty(value, out, indent, kind) {
   const pad = '  '.repeat(indent);
   const childPad = '  '.repeat(indent + 1);
-  if (value === null || typeof value !== 'object') {
-    writeCompact(value, out);
+  if (value === null || (typeof value !== 'object' && !(value instanceof JsonFloat))) {
+    writeCompact(value, out, kind);
+    return;
+  }
+  if (value instanceof JsonFloat) {
+    writeCompact(value, out, kind);
     return;
   }
   if (Array.isArray(value)) {
@@ -144,7 +333,12 @@ function writePretty(value, out, indent) {
     out.push('[\n');
     value.forEach((item, index) => {
       out.push(childPad);
-      writePretty(item, out, indent + 1);
+      writePretty(
+        item,
+        out,
+        indent + 1,
+        kind === 'float-all' ? 'float' : value[NUMBER_SPELLING]?.get(index),
+      );
       out.push(index + 1 < value.length ? ',\n' : '\n');
     });
     out.push(pad, ']');
@@ -158,7 +352,7 @@ function writePretty(value, out, indent) {
   out.push('{\n');
   keys.forEach((key, index) => {
     out.push(childPad, JSON.stringify(key), ': ');
-    writePretty(value[key], out, indent + 1);
+    writePretty(value[key], out, indent + 1, childNumberKind(value, key));
     out.push(index + 1 < keys.length ? ',\n' : '\n');
   });
   out.push(pad, '}');
@@ -183,8 +377,11 @@ export function canonicalJsonPretty(value) {
 /** Deep clone through canonical JSON, normalising key order. */
 export function canonicalClone(value) {
   // Round-trip through the strict parser so exact bigint integers
-  // survive instead of being rounded by JSON.parse.
-  return parseJsonText(canonicalJson(value));
+  // survive instead of being rounded by JSON.parse. A top-level float
+  // has no container to carry its spelling, so it comes back as the
+  // plain number the public API expects.
+  const parsed = parseJsonText(canonicalJson(value));
+  return parsed instanceof JsonFloat ? Number(parsed) : parsed;
 }
 
 /**
@@ -341,7 +538,7 @@ export function parseJsonText(text, path = '$') {
     }
     const value = Number(token);
     if (!Number.isFinite(value)) fail(`non-finite number ${token}`);
-    return value;
+    return new JsonFloat(value);
   };
   const parseValue = (depth) => {
     skipWhitespace();
@@ -366,7 +563,11 @@ export function parseJsonText(text, path = '$') {
         skipWhitespace();
         if (source[index] !== ':') fail("expected ':'");
         index += 1;
-        const value = parseValue(depth + 1);
+        let value = parseValue(depth + 1);
+        if (value instanceof JsonFloat) {
+          markNumberSpelling(object, key, 'float');
+          value = Number(value);
+        }
         // defineProperty keeps a user key such as `__proto__` an own
         // data property instead of mutating the object's prototype.
         Object.defineProperty(object, key, {
@@ -397,7 +598,12 @@ export function parseJsonText(text, path = '$') {
         return array;
       }
       for (;;) {
-        array.push(parseValue(depth + 1));
+        let value = parseValue(depth + 1);
+        if (value instanceof JsonFloat) {
+          markNumberSpelling(array, array.length, 'float');
+          value = Number(value);
+        }
+        array.push(value);
         skipWhitespace();
         if (source[index] === ',') {
           index += 1;
@@ -427,7 +633,10 @@ export function parseJsonText(text, path = '$') {
   const value = parseValue(0);
   skipWhitespace();
   if (index !== source.length) fail('trailing characters');
-  return value;
+  // A top-level float scalar has no container to carry its spelling;
+  // return the plain number the public API expects. Nested floats keep
+  // their spelling via NUMBER_SPELLING on the containing object/array.
+  return value instanceof JsonFloat ? Number(value) : value;
 }
 
 /** Parse JSON text or Buffer, accepting a JSON string input as-is. */

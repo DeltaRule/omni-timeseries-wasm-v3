@@ -3,8 +3,16 @@
 // platform API, so the same code runs in a browser worker and in a Node
 // worker_thread.
 
-import { canonicalSeriesKey, datasetToTable, normalizeDatasetPayload, tableToJsonRows } from '../dataset.js';
+import {
+  canonicalSeriesKey,
+  datasetToTable,
+  emptyDatasetMetadata,
+  normalizeDatasetPayload,
+  seriesKeyOf,
+  tableToJsonRows,
+} from '../dataset.js';
 import { ERROR_CODES, WorkflowError } from '../errors.js';
+import { parseJsonText } from '../json.js';
 import { registerExecutor } from '../registry.js';
 
 function nodeFailed(context, message, details = {}) {
@@ -20,18 +28,54 @@ function seriesOf(value) {
   return value.series;
 }
 
+function datasetOf(value) {
+  if (value?.kind === 'Dataset' && Array.isArray(value.series)) {
+    return { dataset: value.dataset ?? emptyDatasetMetadata(), series: value.series };
+  }
+  return { dataset: emptyDatasetMetadata(), series: seriesOf(value) };
+}
+
 function withSeries(value, series) {
-  if (value?.kind === 'Dataset') return { ...value, series };
+  if (value?.kind === 'Dataset') {
+    return { ...value, series };
+  }
   return { kind: 'TimeSeriesSet', series };
 }
 
 function numberParam(params, name, fallback) {
-  const value = params[name] ?? fallback;
+  let value = params[name] ?? fallback;
+  if (typeof value === 'bigint') value = Number(value);
   if (!Number.isInteger(value)) throw new Error(`parameter ${name} must be an integer`);
   return value;
 }
 
-function checkSeries(series, context) {
+/** Foundation sample as a number: null is absent, "NaN" is NaN. */
+function sampleNumber(value) {
+  if (value === null || value === undefined) return null;
+  if (value === 'NaN') return Number.NaN;
+  if (typeof value === 'bigint') return Number(value);
+  return value;
+}
+
+function sampleJson(value) {
+  if (value === null || value === undefined) return null;
+  if (Number.isNaN(value)) return 'NaN';
+  return value;
+}
+
+/** Numeric timestamp for arithmetic; the stored timestamp stays exact. */
+function timestampNumber(value) {
+  return typeof value === 'bigint' ? Number(value) : value;
+}
+
+function compareTimestamps(left, right) {
+  if (typeof left === 'bigint' && typeof right === 'bigint') return left < right ? -1 : left > right ? 1 : 0;
+  const a = Number(left);
+  const b = Number(right);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function checkSeries(series, context, { requireOrder = true } = {}) {
   for (const item of series) {
     if (!Array.isArray(item.timestamps_ms) || !Array.isArray(item.values)) {
       throw nodeFailed(context, 'series payload needs timestamps_ms and values arrays');
@@ -39,12 +83,30 @@ function checkSeries(series, context) {
     if (item.timestamps_ms.length !== item.values.length) {
       throw nodeFailed(context, 'timestamps and values must have equal length');
     }
-    for (let index = 1; index < item.timestamps_ms.length; index += 1) {
-      if (item.timestamps_ms[index] <= item.timestamps_ms[index - 1]) {
-        throw nodeFailed(context, `series ${item.key} is not strictly increasing in time`);
+    if (requireOrder) {
+      for (let index = 1; index < item.timestamps_ms.length; index += 1) {
+        if (compareTimestamps(item.timestamps_ms[index], item.timestamps_ms[index - 1]) <= 0) {
+          throw nodeFailed(
+            context,
+            `series ${seriesKeyOf(item)} is not strictly increasing in time`,
+          );
+        }
       }
     }
   }
+}
+
+/** Present finite samples as parallel timestamp/value arrays. */
+function finiteSamples(item) {
+  const timestamps = [];
+  const values = [];
+  item.timestamps_ms.forEach((time, index) => {
+    const value = sampleNumber(item.values[index]);
+    if (value === null || !Number.isFinite(value)) return;
+    timestamps.push(time);
+    values.push(value);
+  });
+  return { timestamps, values };
 }
 
 function resolveInput(context, reference) {
@@ -100,7 +162,7 @@ function inputRaw(context) {
   if (typeof source === 'string' || source instanceof Uint8Array) {
     const text = typeof source === 'string' ? source : new TextDecoder().decode(source);
     try {
-      return { raw: JSON.parse(text) };
+      return { raw: parseJsonText(text) };
     } catch (error) {
       throw nodeFailed(context, `raw input is not JSON: ${error.message}`);
     }
@@ -119,13 +181,20 @@ function difference(context) {
   const series = seriesOf(input);
   checkSeries(series, context);
   const output = series.map((item) => {
-    let timestamps = item.timestamps_ms.slice();
-    let values = item.values.slice();
+    const kept = item.timestamps_ms
+      .map((time, index) => ({ time, value: sampleNumber(item.values[index]) }))
+      .filter((point) => point.value !== null);
+    let points = kept;
     for (let step = 0; step < order; step += 1) {
-      timestamps = timestamps.slice(1);
-      values = values.slice(1).map((value, index) => value - values[index]);
+      points = points
+        .slice(1)
+        .map((point, index) => ({ time: point.time, value: point.value - points[index].value }));
     }
-    return { key: item.key, timestamps_ms: timestamps, values };
+    return {
+      metadata: item.metadata,
+      timestamps_ms: points.map((point) => point.time),
+      values: points.map((point) => sampleJson(point.value)),
+    };
   });
   return { series: withSeries(input, output) };
 }
@@ -143,20 +212,28 @@ function rollingMean(context) {
     const values = [];
     let start = 0;
     let sum = 0;
+    let count = 0;
     for (let end = 0; end < item.timestamps_ms.length; end += 1) {
-      const time = item.timestamps_ms[end];
-      sum += item.values[end];
-      while (item.timestamps_ms[start] <= time - windowMs) {
-        sum -= item.values[start];
+      const time = timestampNumber(item.timestamps_ms[end]);
+      const value = sampleNumber(item.values[end]);
+      if (value !== null && Number.isFinite(value)) {
+        sum += value;
+        count += 1;
+      }
+      while (start <= end && timestampNumber(item.timestamps_ms[start]) <= time - windowMs) {
+        const dropped = sampleNumber(item.values[start]);
+        if (dropped !== null && Number.isFinite(dropped)) {
+          sum -= dropped;
+          count -= 1;
+        }
         start += 1;
       }
-      const count = end - start + 1;
       if (count >= minPeriods) {
-        timestamps.push(time);
+        timestamps.push(item.timestamps_ms[end]);
         values.push(sum / count);
       }
     }
-    return { key: item.key, timestamps_ms: timestamps, values };
+    return { metadata: item.metadata, timestamps_ms: timestamps, values };
   });
   return { series: withSeries(input, output) };
 }
@@ -170,10 +247,10 @@ function sortSeries(context) {
   const series = seriesOf(input);
   const output = series.map((item) => {
     const pairs = item.timestamps_ms.map((time, index) => [time, item.values[index]]);
-    pairs.sort((left, right) => left[0] - right[0]);
+    pairs.sort((left, right) => compareTimestamps(left[0], right[0]));
     if (direction === 'descending') pairs.reverse();
     return {
-      key: item.key,
+      metadata: item.metadata,
       timestamps_ms: pairs.map((pair) => pair[0]),
       values: pairs.map((pair) => pair[1]),
     };
@@ -278,9 +355,9 @@ function modelAr(context) {
   const fitted = [];
   for (const item of series) {
     try {
-      const model = fitAr(item.values, order);
+      const model = fitAr(finiteSamples(item).values, order);
       fitted.push({
-        key: item.key,
+        key: seriesKeyOf(item),
         order,
         intercept: model.intercept,
         coefficients: model.coefficients,
@@ -291,7 +368,7 @@ function modelAr(context) {
         metrics: metricsOf(model.targets, model.fitted),
       });
     } catch (error) {
-      throw nodeFailed(context, `series ${item.key}: ${error.message}`);
+      throw nodeFailed(context, `series ${seriesKeyOf(item)}: ${error.message}`);
     }
   }
   return { model: { kind: 'Model', model: 'ar', series: fitted } };
@@ -306,12 +383,14 @@ function forecastAr(context) {
   const forecasts = [];
   const metrics = [];
   for (const item of series) {
-    let model = models.get(item.key);
+    const key = seriesKeyOf(item);
+    const samples = finiteSamples(item);
+    let model = models.get(key);
     if (!model) {
       try {
-        const fit = fitAr(item.values, 1);
+        const fit = fitAr(samples.values, 1);
         model = {
-          key: item.key,
+          key,
           order: fit.order,
           intercept: fit.intercept,
           coefficients: fit.coefficients,
@@ -325,14 +404,16 @@ function forecastAr(context) {
           metrics: metricsOf(fit.targets, fit.fitted),
         };
       } catch (error) {
-        throw nodeFailed(context, `series ${item.key}: ${error.message}`);
+        throw nodeFailed(context, `series ${key}: ${error.message}`);
       }
     }
-    const history = item.values.slice();
+    const history = samples.values.slice();
     const values = [];
-    const lastTime = item.timestamps_ms[item.timestamps_ms.length - 1];
+    const lastTime = samples.timestamps[samples.timestamps.length - 1];
     const step =
-      item.timestamps_ms.length > 1 ? item.timestamps_ms[1] - item.timestamps_ms[0] : 1;
+      samples.timestamps.length > 1
+        ? timestampNumber(samples.timestamps[1]) - timestampNumber(samples.timestamps[0])
+        : 1;
     for (let index = 0; index < horizon; index += 1) {
       let prediction = model.intercept;
       for (let lag = 0; lag < model.coefficients.length; lag += 1) {
@@ -352,21 +433,25 @@ function forecastAr(context) {
       const coefficients = model.coefficients ?? [];
       let squared = 0;
       let count = 0;
-      for (let index = coefficients.length; index < item.values.length; index += 1) {
+      for (let index = coefficients.length; index < samples.values.length; index += 1) {
         let prediction = model.intercept ?? 0;
         for (let lag = 0; lag < coefficients.length; lag += 1) {
-          prediction += coefficients[lag] * item.values[index - 1 - lag];
+          prediction += coefficients[lag] * samples.values[index - 1 - lag];
         }
-        const error = item.values[index] - prediction;
+        const error = samples.values[index] - prediction;
         squared += error * error;
         count += 1;
       }
       residualVariance = count === 0 ? 0 : squared / count;
     }
-    const width = 1.96 * Math.sqrt(residualVariance * (1 + 1 / Math.max(1, item.values.length)));
+    const width = 1.96 * Math.sqrt(residualVariance * (1 + 1 / Math.max(1, samples.values.length)));
     forecasts.push({
-      key: item.key,
-      timestamps_ms: values.map((_, index) => lastTime + step * (index + 1)),
+      key,
+      timestamps_ms: values.map((_, index) =>
+        typeof lastTime === 'bigint'
+          ? lastTime + BigInt(step) * BigInt(index + 1)
+          : lastTime + step * (index + 1),
+      ),
       values,
       lower: values.map((value) => value - width),
       upper: values.map((value) => value + width),
@@ -401,12 +486,17 @@ function metricsSummary(context) {
 // ---------------------------------------------------------------------------
 
 function datasetToTableNode(context) {
-  return { table: { kind: 'Table', ...datasetToTable(context.inputs.dataset) } };
+  return { table: { kind: 'Table', ...datasetToTable(datasetOf(context.inputs.dataset)) } };
 }
 
 function timeseriesToTable(context) {
   const series = seriesOf(context.inputs.series);
-  return { table: { kind: 'Table', ...datasetToTable({ metadata: {}, series }) } };
+  return {
+    table: {
+      kind: 'Table',
+      ...datasetToTable({ dataset: emptyDatasetMetadata(), series }),
+    },
+  };
 }
 
 function tableToJson(context) {

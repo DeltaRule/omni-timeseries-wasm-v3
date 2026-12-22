@@ -1,11 +1,13 @@
 // Transport parity for the shared core.
 //
 // The "browser" side here is createBrowserEngine(), i.e. the shared core
-// with the inline backend: this package has no browser runtime of its own,
-// and a real browser/WASM harness lives with the Rust web build (site/).
-// What these tests pin down is that only the transport differs -- inline
-// execution versus Node's worker_threads -- while every node's outputs are
-// byte-identical after canonical normalization.
+// with the inline backend. This is the supplementary realm check: the
+// actual shared Rust foundation is exercised by foundation-parity.test.js,
+// and the browser-globals realm run (no Node globals) is in
+// browser-host-runner.mjs. What these tests pin down is that only the
+// transport differs -- inline execution versus Node's worker_threads --
+// while every node's outputs are byte-identical after canonical
+// normalization.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

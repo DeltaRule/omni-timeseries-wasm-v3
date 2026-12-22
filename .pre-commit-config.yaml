@@ -182,6 +182,17 @@ repos:
         stages: [pre-commit]
         files: ^node/
 
+      # Fast Node package hook: the browser/Node shared foundation is the
+      # Rust src/workflow compiled to WASM (node/wasm-core/); the embedded
+      # artifact must be rebuilt whenever either side changes, never stale.
+      - id: node-wasm-core-check
+        name: shared WASM workflow core is up to date
+        entry: node node/scripts/build-wasm-core.mjs --check
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^(node/wasm-core/|node/src/wasm/core-bytes\.js$|src/workflow/)
+
       # Fast site hook: every #[wasm_bindgen] export in src/ffi.rs must be
       # showcased AND actually called from the GitHub Pages-ready site
       # (site/src/lib/showcase.ts). Node >= 20 standard library only (no

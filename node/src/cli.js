@@ -11,7 +11,7 @@ import { listNodes, NODE_CATEGORIES } from './registry.js';
 import { validateWorkflow } from './schema.js';
 import { isTabularPayload, serializePayload, formatExtension } from './adapters.js';
 import { isTabular } from './ports.js';
-import { canonicalJson } from './json.js';
+import { canonicalJson, parseJsonText } from './json.js';
 import { ERROR_CODES, WorkflowError, asWorkflowError } from './errors.js';
 import { watchWorkflow } from './watch.js';
 
@@ -106,6 +106,7 @@ function makeLogger(flags, io) {
         timestamp: new Date().toISOString(),
         level: 'error',
         event: 'error',
+        ...error,
         code: error.code ?? ERROR_CODES.NODE_EXECUTION_FAILED,
         message: error.message ?? String(error),
       };
@@ -147,7 +148,9 @@ function readSettings(file) {
   const text = readFileOrThrow(file, 'settings').toString('utf8');
   let value;
   try {
-    value = JSON.parse(text);
+    // The strict foundation parser keeps u64 seeds exact (bigint), the
+    // same way workflow files are parsed.
+    value = parseJsonText(text);
   } catch (error) {
     throw new WorkflowError(ERROR_CODES.CLI_USAGE_ERROR, `invalid settings JSON ${file}: ${error.message}`);
   }
@@ -389,14 +392,15 @@ function watchFailure(exitCode) {
 
 async function commandWatch(flags, io) {
   const logger = makeLogger(flags, io);
-  const debounce = flags.debounce === undefined ? undefined : Number(flags.debounce);
-  if (debounce !== undefined && (!Number.isInteger(debounce) || debounce < 0)) {
+  const explicitDebounce = flags.debounce === undefined ? undefined : Number(flags.debounce);
+  if (explicitDebounce !== undefined && (!Number.isInteger(explicitDebounce) || explicitDebounce < 0)) {
     logger.error(usageError('--debounce must be a non-negative integer'));
     return 1;
   }
   // Preflight the workflow before installing watchers: a missing or
   // invalid file must exit with its documented status, never leave the
   // command waiting forever for a run that cannot succeed.
+  let configuredDebounce;
   try {
     if (flags.workflow === '-') throw usageError('watch needs a workflow file, not stdin');
     const workflow = readFileOrThrow(flags.workflow, 'workflow');
@@ -407,6 +411,9 @@ async function commandWatch(flags, io) {
       }
       return 1;
     }
+    // --settings participates in watch: its file is watched and its
+    // debounce_ms is the default when --debounce is absent.
+    configuredDebounce = readSettings(flags.settings).debounce_ms;
   } catch (error) {
     const wrapped = asWorkflowError(error, ERROR_CODES.WORKFLOW_INVALID);
     logger.error({ code: cliCodeFor(wrapped.code), message: wrapped.message });
@@ -421,10 +428,17 @@ async function commandWatch(flags, io) {
     process.once('SIGTERM', stop);
   }
   try {
-    const files = [flags.workflow, ...flags.input.map((spec) => spec.slice(spec.indexOf('=') + 1))];
+    const inputFiles = flags.input
+      .map((spec) => spec.slice(spec.indexOf('=') + 1))
+      .filter((file) => file !== '-');
+    const files = [
+      flags.workflow,
+      ...(flags.settings && flags.settings !== '-' ? [flags.settings] : []),
+      ...inputFiles,
+    ];
     await watchWorkflow({
       files,
-      debounceMs: debounce ?? 300,
+      debounceMs: explicitDebounce ?? configuredDebounce ?? 300,
       signal,
       run: async (reason) => {
         let outcome;
@@ -503,4 +517,4 @@ export async function main(argv, io = {}) {
   return commandNodes(flags, io);
 }
 
-export { usage, parseArgv, NODE_CATEGORIES };
+export { usage, parseArgv, readSettings, NODE_CATEGORIES };

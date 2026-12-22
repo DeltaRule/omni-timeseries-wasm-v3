@@ -39,6 +39,7 @@ export {
   canonicalJsonPretty,
   canonicalClone,
   parseJsonText,
+  formatRustFloat,
 } from './json.js';
 export { stableId, deriveSeed, validateId, validatePortName } from './ids.js';
 export { PORT_TYPES, portTypeAccepts, isTabular } from './ports.js';
@@ -55,6 +56,14 @@ export {
   tableFromRows,
   tableRows,
   canonicalSeriesKey,
+  labelsOfSeriesKey,
+  seriesKeyOf,
+  datasetText,
+  canonicalDataset,
+  emptyDatasetMetadata,
+  emptySeriesMetadata,
+  datasetToJson,
+  payloadToCanonicalJson,
 } from './dataset.js';
 export {
   serializePayload,

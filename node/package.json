@@ -33,6 +33,8 @@
     "test": "node --test",
     "typecheck": "node scripts/typecheck.mjs",
     "lint": "node scripts/typecheck.mjs",
+    "build:wasm": "node scripts/build-wasm-core.mjs",
+    "check:wasm": "node scripts/build-wasm-core.mjs --check",
     "cli": "node bin/omni-timeseries-workflow.js"
   }
 }

@@ -11,24 +11,39 @@ import {
   canonicalSeriesKey,
   labelsOfSeriesKey,
   parseDelimitedRecords,
+  seriesKeyOf,
+  datasetText,
+  emptyDatasetMetadata,
 } from '../src/dataset.js';
 import { datasetToDelimited, tableToDelimited, serializePayload } from '../src/adapters.js';
 
-test('wide CSV becomes one series per value column', () => {
+function keys(dataset) {
+  return dataset.series.map((item) => seriesKeyOf(item));
+}
+
+function seriesByKey(dataset, key) {
+  return dataset.series.find((item) => seriesKeyOf(item) === key);
+}
+
+test('wide CSV becomes one series per value column in structural key order', () => {
   const dataset = parseDelimitedDataset('timestamp,a,b\n0,1,10\n1000,2,20\n');
-  assert.deepEqual(dataset.series.map((item) => item.key), ['a', 'b']);
-  assert.deepEqual(dataset.series[0].values, [1, 2]);
-  assert.deepEqual(dataset.series[1].timestamps_ms, [0, 1000]);
+  assert.deepEqual(keys(dataset), ['series=a', 'series=b']);
+  assert.deepEqual(seriesByKey(dataset, 'series=a').values, [1, 2]);
+  assert.deepEqual(seriesByKey(dataset, 'series=b').timestamps_ms, [0, 1000]);
   // Series are stored in ascending key order, not header order.
-  assert.deepEqual(
-    parseDelimitedDataset('timestamp,b,a\n0,10,1\n').series.map((item) => item.key),
-    ['a', 'b'],
-  );
+  assert.deepEqual(keys(parseDelimitedDataset('timestamp,b,a\n0,10,1\n')), ['series=a', 'series=b']);
+  // Dataset metadata is the foundation's closed object with every field.
+  assert.deepEqual(dataset.dataset, {
+    timezone: null,
+    frequency: null,
+    source: null,
+    labels: {},
+  });
 });
 
-test('long CSV groups by series_id and honours metadata', () => {
+test('long CSV groups by series_id and honours the metadata preamble', () => {
   const text = [
-    '# omni-metadata: {"source":"unit-test"}',
+    '# omni-metadata: {"dataset":{"source":"unit-test"}}',
     'timestamp,series_id,value',
     '0,alpha,1',
     '1000,alpha,2',
@@ -36,62 +51,67 @@ test('long CSV groups by series_id and honours metadata', () => {
     '1000,beta,20',
   ].join('\n');
   const dataset = parseDelimitedDataset(text);
-  assert.deepEqual(dataset.metadata, { source: 'unit-test' });
-  assert.deepEqual(dataset.series.map((item) => item.key), ['alpha', 'beta']);
-  assert.deepEqual(dataset.series[1].values, [10, 20]);
+  assert.equal(dataset.dataset.source, 'unit-test');
+  assert.deepEqual(keys(dataset), ['series=alpha', 'series=beta']);
+  assert.deepEqual(seriesByKey(dataset, 'series=beta').values, [10, 20]);
+  // The preamble is a closed table-metadata schema: an unknown field is
+  // rejected instead of silently dropped.
+  assert.throws(
+    () => parseDelimitedDataset('# omni-metadata: {"source":"unit-test"}\ntimestamp,value\n0,1\n'),
+    (error) => error.code === 'INVALID_TABLE',
+  );
 });
 
 test('CSV quoting, empty fields and CRLF are handled', () => {
   const text = 'timestamp,series_id,value\r\n0,"a,b",1\r\n1000,"say ""hi""",2\r\n';
   const dataset = parseDelimitedDataset(text);
-  assert.deepEqual(dataset.series.map((item) => item.key), ['a,b', 'say "hi"']);
+  assert.deepEqual(keys(dataset), ['series=a%2Cb', 'series=say%20%22hi%22']);
+  assert.deepEqual(labelsOfSeriesKey(keys(dataset)[0]), { series: 'a,b' });
 });
 
-test('JSON dataset payloads normalise and validate the time axis', () => {
+test('JSON datasets preserve unsorted rows and null/NaN samples', () => {
   const dataset = normalizeDatasetPayload({
-    metadata: { timezone: 'UTC' },
-    series: [{ labels: { host: 'a' }, timestamps_ms: [0, 1000], values: [1, 2] }],
+    dataset: { timezone: 'UTC' },
+    series: [
+      {
+        metadata: { key: [['host', 'a']] },
+        timestamps_ms: [1000, 0],
+        values: [1, null],
+      },
+    ],
   });
-  assert.equal(dataset.series[0].key, 'host=a');
+  assert.equal(dataset.dataset.timezone, 'UTC');
+  const series = seriesByKey(dataset, 'host=a');
+  // The foundation preserves input order; order-dependent operations
+  // gate on it later (that is what transform.sort is for).
+  assert.deepEqual(series.timestamps_ms, [1000, 0]);
+  assert.deepEqual(series.values, [1, null]);
+});
+
+test('metadata is a closed schema and series keys must be unique', () => {
   assert.throws(
-    () => normalizeDatasetPayload({ series: [{ timestamps_ms: [1000, 0], values: [1, 2] }] }),
-    (error) => error.code === 'INVALID_TABLE' && /strictly increasing/.test(error.message),
+    () => normalizeDatasetPayload({ dataset: { bogus: 1 }, series: [] }),
+    (error) => error.code === 'INVALID_SCHEMA' && /unknown metadata field/.test(error.message),
   );
+  const duplicate = {
+    dataset: emptyDatasetMetadata(),
+    series: [
+      { metadata: { key: [['a', '1']] }, timestamps_ms: [0], values: [1] },
+      { metadata: { key: [['a', '1']] }, timestamps_ms: [0], values: [2] },
+    ],
+  };
   assert.throws(
-    () => normalizeDatasetPayload({ series: [{ timestamps_ms: [0], values: [Number.NaN] }] }),
-    (error) => error.code === 'INVALID_TABLE',
+    () => normalizeDatasetPayload(duplicate),
+    (error) => error.code === 'DUPLICATE_SERIES_KEY',
   );
 });
 
-test('normalisation rejects unsorted or duplicate timestamps and empty or duplicate keys', () => {
-  const rejects = (value, pattern) =>
-    assert.throws(
-      () => normalizeDatasetPayload(value),
-      (error) => error.code === 'INVALID_TABLE' && pattern.test(error.message),
-    );
-  // Point arrays go through the same time-axis check as object series.
-  rejects([[1000, 1], [0, 2]], /strictly increasing/);
-  rejects({ series: [{ timestamps_ms: [0, 0], values: [1, 2] }] }, /strictly increasing/);
-  rejects({ series: [{ key: '', timestamps_ms: [0], values: [1] }] }, /non-empty/);
-  rejects(
-    {
-      series: [
-        { key: 'same', timestamps_ms: [0], values: [1] },
-        { key: 'same', timestamps_ms: [0], values: [2] },
-      ],
-    },
-    /duplicate series key/,
-  );
-  // Long CSV rows for one series must arrive in time order too.
-  rejects('timestamp,series_id,value\n1000,a,1\n0,a,2\n', /strictly increasing/);
-});
-
-test('all-null columns are Utf8 and an empty TimeSeriesSet is a header-only table', () => {
+test('all-null columns are Utf8 and an empty TimeSeriesSet is a header-only long table', () => {
   const table = tableFromColumns([{ name: 'empty', values: [null, null] }]);
   assert.equal(table.columns[0].type, 'Utf8');
   assert.equal(
     serializePayload({ kind: 'TimeSeriesSet', series: [] }, 'csv'),
-    'timestamp,series_id,value\n',
+    '# omni-metadata: {"dataset":{"frequency":null,"labels":{},"source":null,"timezone":null},"series":{}}\ntimestamp,series_id,value\n',
   );
 });
 
@@ -102,25 +122,31 @@ test('datasets round-trip through the long delimited adapter', () => {
     { timestamp: 0, series_id: 'b', value: 3 },
   ]);
   const text = datasetToDelimited(dataset, ',');
-  const parsed = parseDelimitedDataset(text);
-  assert.deepEqual(parsed.series, dataset.series);
+  assert.deepEqual(parseDelimitedDataset(text), dataset);
   const tsv = datasetToDelimited(dataset, '\t');
   assert.ok(tsv.includes('\t'));
+  assert.deepEqual(parseDelimitedDataset(tsv, '\t'), dataset);
 });
 
 test('table bridges preserve rows and long layout', () => {
   const dataset = normalizeDatasetPayload({
+    dataset: emptyDatasetMetadata(),
     series: [
-      { key: 'a', timestamps_ms: [0, 1000], values: [1.5, 2.5] },
-      { key: 'b', timestamps_ms: [0], values: [3] },
+      { metadata: { key: [['series', 'a']] }, timestamps_ms: [0, 1000], values: [1.5, 2.5] },
+      { metadata: { key: [['series', 'b']] }, timestamps_ms: [0], values: [3] },
     ],
   });
   const table = datasetToTable(dataset);
   assert.equal(table.row_count, 3);
+  assert.deepEqual(
+    table.columns.map((column) => column.name),
+    ['timestamp', 'series_id', 'value'],
+  );
   const back = tableToDataset(table);
-  assert.deepEqual(back.series, dataset.series);
+  assert.deepEqual(back, dataset);
   const csv = tableToDelimited(table, ',');
-  assert.match(csv, /^# omni-metadata: \{\}\ntimestamp,series_id,value\n/);
+  assert.match(csv, /^# omni-metadata: \{"dataset":/);
+  assert.match(csv, /^timestamp,series_id,value$/m);
 });
 
 test('canonical series keys sort labels, escape separators and accept bare ids', () => {
@@ -134,47 +160,65 @@ test('canonical series keys sort labels, escape separators and accept bare ids',
     a: 'x|y=100%',
     b: 'é',
   });
-  assert.deepEqual(labelsOfSeriesKey(canonicalSeriesKey({ emoji: '😀' })), { emoji: '😀' });
   assert.deepEqual(labelsOfSeriesKey(canonicalSeriesKey('alpha')), { series: 'alpha' });
+  // The foundation rejects empty keys and malformed percent escapes.
+  assert.throws(() => canonicalSeriesKey(''), (error) => error.code === 'INVALID_SERIES_KEY');
+  assert.throws(() => labelsOfSeriesKey('a=%ZZ'), (error) => error.code === 'INVALID_SERIES_KEY');
 });
 
 test('long CSV keeps numeric-looking series_id text and rejects empty keys', () => {
   const dataset = parseDelimitedDataset('timestamp,series_id,value\n0,123,1\n1000,001,2\n');
-  assert.deepEqual(dataset.series.map((item) => item.key), ['001', '123']);
-  assert.deepEqual(dataset.series[0].values, [2]);
+  assert.deepEqual(keys(dataset), ['series=001', 'series=123']);
+  assert.deepEqual(seriesByKey(dataset, 'series=001').values, [2]);
   assert.throws(
     () => parseDelimitedDataset('timestamp,series_id,value\n0,,1\n'),
     (error) => error.code === 'INVALID_TABLE' && /series_id/.test(error.message),
   );
 });
 
-test('quoted cells stay strings but dataset columns still coerce numbers', () => {
+test('quoted cells stay strings but typed dataset columns still coerce', () => {
   const dataset = parseDelimitedDataset('timestamp,series_id,value\n"0","a","1.5"\n');
-  assert.deepEqual(dataset.series, [{ key: 'a', timestamps_ms: [0], values: [1.5] }]);
+  assert.equal(seriesByKey(dataset, 'series=a').timestamps_ms[0], 0);
+  assert.deepEqual(seriesByKey(dataset, 'series=a').values, [1.5]);
 });
 
-test('delimited writer force-quotes strings that would re-infer differently', () => {
+test('the delimited writer renders typed Utf8 cells like the foundation', () => {
+  // escape_field only force-quotes an empty string: numeric-looking Utf8
+  // values stay unquoted (the column type, not the text, decides).
   const table = tableFromColumns([
     { name: 'timestamp', values: [0, 1, 2, 3, 4] },
     { name: 'text', values: ['123', 'true', 'NaN', '', 'plain'] },
   ]);
   const text = tableToDelimited(table, ',');
-  assert.match(text, /"123"/);
-  assert.match(text, /"true"/);
-  assert.match(text, /"NaN"/);
-  assert.match(text, /""/);
-  assert.match(text, /plain/);
+  assert.match(text, /^0,123$/m);
+  assert.match(text, /^1,true$/m);
+  assert.match(text, /^2,NaN$/m);
+  assert.match(text, /^3,""$/m);
+  assert.match(text, /^4,plain$/m);
   const records = parseDelimitedRecords(text);
-  assert.deepEqual(
-    records.slice(2).map((record) => record[1]),
-    [
-      { value: '123', quoted: true },
-      { value: 'true', quoted: true },
-      { value: 'NaN', quoted: true },
-      { value: '', quoted: true },
-      { value: 'plain', quoted: false },
-    ],
-  );
+  assert.deepEqual(records.slice(2).map((record) => record[1]), [
+    { value: '123', quoted: false },
+    { value: 'true', quoted: false },
+    { value: 'NaN', quoted: false },
+    { value: '', quoted: true },
+    { value: 'plain', quoted: false },
+  ]);
+});
+
+test('malformed delimited input is rejected', () => {
+  for (const [text, pattern] of [
+    ['a,b\n1\n', /header has 2/],
+    ['a\n"unterminated\n', /unterminated/],
+    ['a\n"b"x\n', /after closing quote/],
+  ]) {
+    assert.throws(
+      () => parseDelimitedDataset(text),
+      (error) => error.code === 'CSV_ERROR' && pattern.test(error.message),
+      text,
+    );
+  }
+  // The low-level record parser is strict too.
+  assert.throws(() => parseDelimitedRecords('a\n"b"x\n'), (error) => error.code === 'INVALID_TABLE');
 });
 
 test('datasets with numeric-looking series keys round-trip through the long adapter', () => {
@@ -183,30 +227,26 @@ test('datasets with numeric-looking series keys round-trip through the long adap
     { timestamp: 1000, series_id: '001', value: 2 },
   ]);
   const parsed = parseDelimitedDataset(datasetToDelimited(original));
-  assert.deepEqual(parsed.series, original.series);
+  assert.deepEqual(parsed, original);
 });
 
 test('JSON text is detected independently of the media type', () => {
-  const dataset = parseDatasetText('{"series":[{"timestamps_ms":[0],"values":[1]}]}');
-  assert.equal(dataset.series[0].values[0], 1);
+  const dataset = parseDatasetText(
+    '{"dataset":{"timezone":null,"frequency":null,"source":null,"labels":{}},"series":[{"metadata":{"key":[["series","x"]]},"timestamps_ms":[0],"values":[1.0]}]}',
+  );
+  assert.deepEqual(seriesByKey(dataset, 'series=x').values, [1]);
 });
 
 test('TSV input is read with a media type or by sniffing the header', () => {
   const tsv = 'timestamp\tseries_id\tvalue\n0\ta\t1\n1000\ta\t2\n0\tb\t3\n';
-  const expected = [
-    { key: 'a', timestamps_ms: [0, 1000], values: [1, 2] },
-    { key: 'b', timestamps_ms: [0], values: [3] },
-  ];
-  assert.deepEqual(parseDelimitedDataset(tsv, '\t').series, expected);
+  const expected = ['series=a', 'series=b'];
+  assert.deepEqual(keys(parseDelimitedDataset(tsv, '\t')), expected);
   // No media type (a plain --input path): the tab header is enough.
-  assert.deepEqual(parseDatasetText(tsv).series, expected);
-  assert.deepEqual(parseDatasetText(tsv, { mediaType: 'text/tab-separated-values' }).series, expected);
+  assert.deepEqual(keys(parseDatasetText(tsv)), expected);
+  assert.deepEqual(keys(parseDatasetText(tsv, { mediaType: 'text/tab-separated-values' })), expected);
   // A TSV written by the long adapter round-trips, metadata included.
-  const written = serializePayload(
-    { kind: 'Dataset', metadata: { source: 'tsv' }, ...parseDatasetText(tsv) },
-    'tsv',
-  );
-  assert.deepEqual(parseDatasetText(written).series, expected);
+  const written = serializePayload(parseDatasetText(tsv), 'tsv');
+  assert.deepEqual(parseDatasetText(written), parseDatasetText(tsv));
 });
 
 test('Table payloads without row_count keep every row', () => {
@@ -233,4 +273,21 @@ test('Forecast CSV output keeps the interval columns', () => {
   assert.match(csv, /^timestamp,series_id,value,lower,upper$/m);
   assert.match(csv, /^1000,a,3,2,4$/m);
   assert.match(csv, /^2000,a,4,3,5$/m);
+});
+
+test('i64 timestamps outside the safe range stay exact as bigint', () => {
+  const dataset = normalizeDatasetPayload({
+    dataset: emptyDatasetMetadata(),
+    series: [
+      {
+        metadata: { key: [['series', 'a']] },
+        timestamps_ms: [9007199254740993n, 9007199254740995n],
+        values: [1, 2],
+      },
+    ],
+  });
+  const series = seriesByKey(dataset, 'series=a');
+  assert.equal(series.timestamps_ms[0], 9007199254740993n);
+  assert.equal(series.timestamps_ms[1], 9007199254740995n);
+  assert.match(datasetText(dataset), /9007199254740993/);
 });

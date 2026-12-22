@@ -1,21 +1,29 @@
 # omni-timeseries-workflow
 
 Deterministic time-series workflow engine for the browser and Node.js,
-with the `omni-timeseries-workflow` CLI. The shared core is
-platform-neutral; Node execution goes through a `worker_threads`
-adapter, while the browser uses the inline adapter (or its own Web
-Worker adapter). Only the transport differs, so identical workflow JSON
-and fixtures produce byte-identical outputs after canonical
-normalisation.
+with the `omni-timeseries-workflow` CLI. The deterministic foundation
+(strict JSON, workflow schema, dataset contract, CSV/TSV adapters and
+series keys) is the repository's shared Rust core in `src/workflow`,
+compiled to WebAssembly by `wasm-core/` and loaded by both runtimes.
+Node execution goes through a `worker_threads` adapter, while the
+browser uses the inline adapter (or its own Web Worker adapter). Only
+the transport differs, so identical workflow JSON and fixtures produce
+byte-identical outputs.
 
-The package tests cover three parity layers:
+The package tests cover four parity layers:
 
-* **browser-host parity**: `test/browser-host-runner.mjs` executes the
-  browser entry point in an isolated JS realm that only has web-platform
-  globals (`TextEncoder`, `TextDecoder`, `structuredClone`, timers) and
-  no `process`, `Buffer`, `require` or filesystem access; it also asserts
-  that the Node-only `worker_threads` backend is rejected there. Its
-  canonical outputs are compared byte-for-byte with the Node
+* **foundation WASM parity** (`test/foundation-parity.test.js`): runs
+  the actual compiled `src/workflow` WASM and compares canonical JSON,
+  dataset JSON, series ordering, CSV/TSV/JSON bytes and malformed-input
+  rejection against the JavaScript facade. The embedded artifact's
+  SHA-256 is pinned in `src/wasm/core-bytes.js`.
+* **browser-host parity**: `scripts/browser-host-runner.mjs` executes
+  the browser entry point (including the same WASM foundation) in an
+  isolated JS realm that only has web-platform globals (`TextEncoder`,
+  `TextDecoder`, `WebAssembly`, `atob`, `structuredClone`, timers) and
+  no `process`, `Buffer`, `require` or filesystem access; it also
+  asserts that the Node-only `worker_threads` backend is rejected there.
+  Its canonical outputs are compared byte-for-byte with the Node
   `worker_threads` run.
 * **transport parity**: the same shared core with the inline backend
   versus the Node `worker_threads` adapter, including CSV/TSV/JSON
@@ -25,11 +33,11 @@ The package tests cover three parity layers:
   replayed against this package, plus pinned SHA-256 and cache-key
   vectors.
 
-A real browser binary is not part of this repository and `site/` does
-not expose the workflow engine, so the browser-host realm is the
-browser-side harness here; the foundation golden vectors cover the
-shared schema/JSON contract. This is recorded as an explicit deviation
-in "Known divergences" below.
+A browser binary is not part of this repository (and `site/` does not
+expose the workflow engine), so the browser-globals realm is the
+browser-side harness here; it runs the same WASM foundation a browser
+would. This is recorded as an explicit deviation in "Known divergences"
+below.
 
 ## Install
 
@@ -105,8 +113,11 @@ const result = await engine.run(workflow, { raw0: csvText });
   executors always run in-process because a closure cannot cross a
   worker boundary; built-in compute nodes use the worker adapter.
 
-Inputs are `string`, `Buffer`/`Uint8Array`, or a dataset payload such as
-`{ metadata, series: [{ key, timestamps_ms, values }] }`.
+Inputs are `string`, `Buffer`/`Uint8Array`, or the foundation dataset
+payload `{ dataset, series: [{ metadata: { key, ... }, timestamps_ms,
+values }] }` (the legacy `{ metadata, series: [{ key, timestamps_ms,
+values }] }` form is normalised too). `null` samples are absent, `"NaN"`
+is a present NaN, and i64 timestamps outside the safe range stay bigint.
 
 ## Workflow documents
 
@@ -139,25 +150,37 @@ Node outputs compare byte-for-byte.
 
 ## Known divergences
 
-These are deliberate scope limits of the JavaScript port, recorded so
-parity claims stay honest:
+Recorded so parity claims stay honest:
 
-* **Number spelling.** JavaScript numbers are binary64 and do not
-  remember whether a JSON literal was written as an integer or a float
-  (`1` versus `1.0`), and JS uses different exponent thresholds than the
-  Rust writer. The canonical writer normalises `e+21` to `e21` and keeps
-  `-0` as `-0.0`, but cache keys for parameters containing such floats
-  can differ from the Rust foundation. Browser and Node runs of this
-  package still agree byte-for-byte because they share the writer.
-* **Dataset payload.** The JS payload is the simplified
-  `{ metadata, series: [{ key, timestamps_ms, values }] }` shape:
-  metadata is an open object rather than the foundation's closed
-  `DatasetMetadata` schema, per-series metadata/validity buffers are not
-  modelled, null samples are represented as gaps (NaN is rejected), and
-  series must be strictly time-ordered at normalisation. The foundation
-  preserves unsorted input and gates order-dependent operations later;
-  this package validates at the boundary instead.
-* **Browser harness.** As described above, the browser side is the same
-  shared JS core in a browser-globals realm, not a browser binary or the
-  Rust/WASM workflow engine (the repository has no workflow engine on the
-  WASM surface). Foundation golden vectors supplement it.
+* **Number spelling for bare JavaScript numbers.** The shared core keeps
+  integers and floats apart (`1` versus `1.0`). `parseJsonText` records
+  the spelling of float children on their containing object/array (and
+  `canonicalJson` honours typed payload fields such as `Float64` table
+  columns), so documents parsed from JSON text canonicalise byte-for-byte
+  with the Rust writer. A bare JS number has no source spelling: a
+  caller writing `canonicalJson(1.0)` gets `1` because JavaScript cannot
+  distinguish it from `1`.
+* **Engine scheduling and node executors are JavaScript.** The shared
+  Rust core owns the deterministic foundation (JSON, schema, dataset,
+  adapters, keys); the reactive scheduler, worker transport and the
+  curated node executors live in this package. Browser and Node runs use
+  the same code for them.
+* **Browser harness.** A browser binary is not part of this repository.
+  The browser side is the same WASM foundation plus engine in a
+  browser-globals realm (no Node globals), not a real browser process;
+  `site/` does not expose the workflow engine.
+
+## Rebuilding the shared WASM core
+
+`src/wasm/core-bytes.js` is generated from `wasm-core/` and committed so
+the package works without a Rust toolchain. After changing
+`wasm-core/src/lib.rs` (or `src/workflow`), rebuild it with:
+
+```sh
+cd node
+node scripts/build-wasm-core.mjs          # rebuild + write
+node scripts/build-wasm-core.mjs --check  # fail if the committed bytes are stale
+```
+
+The crate includes `src/workflow` directly by path, so it is always the
+same foundation code the main crate tests.

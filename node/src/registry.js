@@ -2,7 +2,7 @@
 // type a workflow may use. Curated semantic nodes are declared here;
 // programmatic custom nodes are added through registerNode().
 
-import { assertJsonValue, canonicalClone } from './json.js';
+import { assertJsonValue, canonicalClone, copyNumberSpelling } from './json.js';
 import { validateId, validatePortName } from './ids.js';
 import { isPortType } from './ports.js';
 import { ERROR_CODES, WorkflowError } from './errors.js';
@@ -359,6 +359,9 @@ export function effectiveParams(manifest, provided = {}, nodeId = '?') {
     validateParamValue(manifest.name, spec, value);
     effective[name] = value;
   }
+  // Keep the source document's integer-vs-float spelling for canonical
+  // cache keys; the values themselves are unchanged.
+  copyNumberSpelling(provided, effective);
   for (const spec of manifest.params ?? []) {
     if (spec.required && !(spec.name in effective)) {
       throw new WorkflowError(ERROR_CODES.MISSING_PARAM, `node ${nodeId} is missing required parameter ${spec.name}`, {

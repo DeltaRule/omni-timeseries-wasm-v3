@@ -37,6 +37,47 @@ function publicSettings(settings) {
   return rest;
 }
 
+// The public run result only carries the ticket's documented codes:
+// executor failures are NODE_EXECUTION_FAILED and worker transport
+// failures (including cancellation) are WORKER_FAILED. Foundation
+// validation codes pass through so the CLI can report exit code 1.
+const VALIDATION_CODES = new Set([
+  'UNSUPPORTED_SCHEMA_VERSION',
+  'INVALID_SCHEMA',
+  'UNSUPPORTED_MIGRATION',
+  'DUPLICATE_NODE_ID',
+  'DUPLICATE_EDGE_ID',
+  'UNKNOWN_NODE_TYPE',
+  'UNKNOWN_PORT',
+  'DANGLING_EDGE',
+  'PORT_TYPE_MISMATCH',
+  'DUPLICATE_EDGE',
+  'CYCLE_DETECTED',
+  'UNKNOWN_PARAM',
+  'MISSING_PARAM',
+  'INVALID_PARAM',
+  'DUPLICATE_PARAM',
+  'INVALID_NODE_MANIFEST',
+]);
+
+const PASSTHROUGH_CODES = new Set([
+  ...VALIDATION_CODES,
+  'INPUT_NOT_FOUND',
+  'INPUT_PARSE_ERROR',
+  'OUTPUT_WRITE_ERROR',
+  'CLI_USAGE_ERROR',
+  'CUSTOM_NODE_INVALID',
+  'WORKFLOW_INVALID',
+  'NODE_EXECUTION_FAILED',
+  'WORKER_FAILED',
+]);
+
+function publicErrorCode(code) {
+  if (code === 'WORKER_CRASHED' || code === 'WORKER_CANCELLED') return 'WORKER_FAILED';
+  if (code !== undefined && PASSTHROUGH_CODES.has(code)) return code;
+  return 'NODE_EXECUTION_FAILED';
+}
+
 function versionFromText(text) {
   const match = /^v(\d+)$/.exec(String(text));
   return new OutputVersion(match ? BigInt(match[1]) : 0n);
@@ -141,7 +182,7 @@ export class Engine {
     try {
       for (const nodeId of order) {
         if (this.signal?.aborted) {
-          const error = { code: 'WORKER_CANCELLED', nodeId, message: 'run cancelled' };
+          const error = { code: publicErrorCode('WORKER_CANCELLED'), nodeId, message: 'run cancelled' };
           errors.push(error);
           status = 'error';
           this.log('warn', 'node_cancelled', { nodeId });
@@ -224,7 +265,7 @@ export class Engine {
             result = await executor(context);
           }
         } catch (error) {
-          const code = error?.code === 'WORKER_FAILED' ? 'WORKER_FAILED' : error?.code ?? 'NODE_FAILED';
+          const code = publicErrorCode(error?.code);
           const message = error?.message ?? String(error);
           errors.push({ code, nodeId: node.id, nodeType: node.kind, message, details: error?.details });
           this.log('error', 'node_error', { nodeId: node.id, nodeType: node.kind, code, message });
@@ -243,7 +284,7 @@ export class Engine {
         result = result ?? {};
         for (const port of Object.keys(result)) {
           if (!manifest.outputs.some((item) => item.name === port)) {
-            errors.push({ code: 'NODE_FAILED', nodeId: node.id, nodeType: node.kind, message: `executor produced unknown output port ${port}` });
+            errors.push({ code: 'NODE_EXECUTION_FAILED', nodeId: node.id, nodeType: node.kind, message: `executor produced unknown output port ${port}` });
             status = 'error';
             break;
           }
@@ -279,7 +320,7 @@ export class Engine {
         this.log('info', 'node_complete', { nodeId: node.id, nodeType: node.kind });
       }
     } catch (error) {
-      const code = error?.code ?? 'NODE_FAILED';
+      const code = publicErrorCode(error?.code);
       errors.push({ code, message: error?.message ?? String(error), details: error?.details });
       this.log('error', 'run_error', { code, message: error?.message ?? String(error) });
       status = 'error';

@@ -485,34 +485,39 @@ export function validateWorkflowGraph(workflow) {
   return workflow;
 }
 
-/** Deterministic topological order (nodes in document order on ties). */
+/**
+ * Deterministic topological order, matching the shared foundation's
+ * Kahn implementation: among ready nodes the smallest node id runs
+ * next (not document order). Node ids compare by Unicode scalar value,
+ * the same order as Rust's UTF-8 `String` ordering.
+ */
 export function topologicalOrder(workflow) {
-  const index = new Map(workflow.nodes.map((node, position) => [node.id, position]));
+  const known = new Set(workflow.nodes.map((node) => node.id));
   const indegree = new Map(workflow.nodes.map((node) => [node.id, 0]));
   const outgoing = new Map(workflow.nodes.map((node) => [node.id, []]));
   for (const edge of workflow.edges) {
-    if (!index.has(edge.from.node)) {
+    if (!known.has(edge.from.node)) {
       throw new WorkflowError(ERROR_CODES.DANGLING_EDGE, `dangling edge source ${edge.from.node}`);
     }
-    if (!index.has(edge.to.node)) {
+    if (!known.has(edge.to.node)) {
       throw new WorkflowError(ERROR_CODES.DANGLING_EDGE, `dangling edge target ${edge.to.node}`);
     }
     indegree.set(edge.to.node, indegree.get(edge.to.node) + 1);
     outgoing.get(edge.from.node).push(edge.to.node);
   }
-  // `ready` stays sorted by document position: a binary-search insert
-  // keeps the whole order O((nodes + edges) log nodes) instead of
-  // re-sorting on every newly-unblocked node.
+  // `ready` stays sorted by node id: a binary-search insert keeps the
+  // whole order O((nodes + edges) log nodes) instead of re-sorting on
+  // every newly-unblocked node.
   const ready = workflow.nodes
     .filter((node) => indegree.get(node.id) === 0)
-    .map((node) => node.id);
+    .map((node) => node.id)
+    .sort(compareScalars);
   const insertReady = (id) => {
-    const position = index.get(id);
     let low = 0;
     let high = ready.length;
     while (low < high) {
       const middle = (low + high) >> 1;
-      if (index.get(ready[middle]) < position) low = middle + 1;
+      if (compareScalars(ready[middle], id) < 0) low = middle + 1;
       else high = middle;
     }
     ready.splice(low, 0, id);

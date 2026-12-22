@@ -1,6 +1,8 @@
 // Type declarations for omni-timeseries-workflow.
 
-export type JsonPrimitive = string | number | boolean | null;
+// bigint is the package's exact-integer extension for u64 seeds and i64
+// timestamps outside the IEEE-754 safe range.
+export type JsonPrimitive = string | number | boolean | null | bigint;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 
 export type PortType =
@@ -117,18 +119,48 @@ export interface WorkflowV1 {
   metadata: Record<string, string>;
 }
 
+/** Dataset-level metadata (closed schema; every field present in output). */
+export interface DatasetMetadata {
+  timezone?: string | null;
+  frequency?: string | null;
+  source?: string | null;
+  labels?: Record<string, string>;
+}
+
+/** Per-series metadata (closed schema; every field present in output). */
+export interface SeriesMetadata {
+  key: Array<[string, string]>;
+  unit?: string | null;
+  timezone?: string | null;
+  frequency?: string | null;
+  source_column?: string | null;
+  labels?: Record<string, string>;
+}
+
+/**
+ * One foundation series. `null` is an absent sample, `"NaN"` a present
+ * NaN; timestamps are bigint when they exceed the safe integer range.
+ */
+export interface DatasetSeries {
+  metadata: SeriesMetadata;
+  timestamps_ms: Array<number | bigint>;
+  values: Array<number | null | 'NaN'>;
+}
+
+/** Canonical dataset payload from tickets 1/2. */
+export interface DatasetPayload {
+  dataset?: DatasetMetadata;
+  series: DatasetSeries[];
+}
+
+/** Legacy convenience input accepted by normalizeDatasetPayload. */
 export interface SeriesPayload {
   key?: string;
   labels?: Record<string, string>;
   timestamps_ms?: Array<number | bigint>;
   timestamps?: Array<number | bigint>;
-  values?: number[];
+  values?: Array<number | null | 'NaN'>;
   points?: Array<[number, number] | { timestamp: number; value: number }>;
-}
-
-export interface DatasetPayload {
-  metadata?: Record<string, unknown>;
-  series: SeriesPayload[];
 }
 
 export interface TableColumn {
@@ -289,6 +321,8 @@ export function workflowToJsonPretty(workflow: WorkflowV1): string;
 
 export function canonicalJson(value: unknown): string;
 export function canonicalJsonPretty(value: unknown): string;
+/** Rust's `{:?}` f64 spelling (the foundation's canonical float form). */
+export function formatRustFloat(value: number): string;
 export function canonicalClone<T>(value: T): T;
 export function parseJsonText(text: string, path?: string): unknown;
 
@@ -302,8 +336,13 @@ export function portTypeAccepts(input: PortType, output: PortType): boolean;
 export function isTabular(type: PortType): boolean;
 
 export function normalizeDatasetPayload(value: unknown, path?: string): DatasetPayload;
-export function normalizeSeriesSet(value: unknown, path?: string): { series: SeriesPayload[] };
-export function validateSeriesList(series: SeriesPayload[], path?: string): SeriesPayload[];
+export function normalizeSeriesSet(value: unknown, path?: string): { series: DatasetSeries[] };
+export function validateSeriesList(series: unknown[], path?: string): DatasetSeries[];
+export function seriesKeyOf(series: DatasetSeries): string;
+export function emptyDatasetMetadata(): DatasetMetadata;
+export function emptySeriesMetadata(keyPairs?: Array<[string, string]>): SeriesMetadata;
+export function datasetText(dataset: DatasetPayload): string;
+export function canonicalDataset(dataset: DatasetPayload): DatasetPayload;
 export function parseDatasetText(text: string, options?: { mediaType?: string; delimiter?: string }): DatasetPayload;
 export interface DelimitedCell {
   value: string;
@@ -317,6 +356,9 @@ export function tableFromColumns(columns: TableColumn[], metadata?: Record<strin
 export function tableFromRows(rows: Array<Record<string, unknown>>): TablePayload;
 export function tableRows(table: TablePayload): Array<Record<string, unknown>>;
 export function canonicalSeriesKey(labels: Record<string, string> | string): string;
+export function labelsOfSeriesKey(key: string): Record<string, string>;
+export function datasetToJson(dataset: DatasetPayload): string;
+export function payloadToCanonicalJson(payload: unknown): string;
 
 export function serializePayload(payload: unknown, format?: 'csv' | 'tsv' | 'json'): string;
 export function tableToDelimited(table: TablePayload, delimiter?: string): string;

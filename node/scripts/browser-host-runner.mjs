@@ -32,14 +32,24 @@ const context = vm.createContext({
   console,
   TextEncoder,
   TextDecoder,
+  WebAssembly,
+  atob,
   setTimeout,
   clearTimeout,
 });
 // structuredClone must create objects in *this* realm: callers check
 // plain-object prototypes, which a host-realm clone would fail.
-new vm.Script('globalThis.structuredClone = (value) => JSON.parse(JSON.stringify(value));').runInContext(
-  context,
-);
+// A browser-shaped structured clone: primitives (including bigint),
+// arrays, typed arrays and plain objects; symbol-keyed annotations are
+// dropped exactly as the real algorithm drops them.
+new vm.Script(`globalThis.structuredClone = (value) => {
+  if (value === null || typeof value !== 'object') return value;
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (Array.isArray(value)) return value.map(globalThis.structuredClone);
+  const output = {};
+  for (const [key, item] of Object.entries(value)) output[key] = globalThis.structuredClone(item);
+  return output;
+};`).runInContext(context);
 const probe = new vm.Script('({process: typeof process, Buffer: typeof Buffer, require: typeof require})').runInContext(
   context,
 );
