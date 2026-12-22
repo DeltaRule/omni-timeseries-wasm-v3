@@ -24,6 +24,26 @@ describe("docs registry", () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
+  it("has a unique title for every entry", () => {
+    // Two entries with the same title are indistinguishable in search
+    // results and in the details pane heading: opening one by id could show
+    // the other. Titles must be unique (aliases belong in `terms`).
+    const titles = DOC_ENTRIES.map((entry) => entry.title);
+    const duplicates = titles.filter(
+      (title, index) => titles.indexOf(title) !== index,
+    );
+    expect(duplicates).toEqual([]);
+  });
+
+  it("finds every entry when searching its exact title", () => {
+    // The docs browser opens an entry by searching its title; an entry that
+    // its own title cannot find would open nothing.
+    for (const entry of DOC_ENTRIES) {
+      const ids = searchDocs(entry.title).map((result) => result.entry.id);
+      expect(ids, entry.id).toContain(entry.id);
+    }
+  });
+
   it("documents every live WASM export from the showcase registry", () => {
     // Export coverage is derived from the same registry the
     // site-wasm-coverage gate enforces, so a new export cannot ship

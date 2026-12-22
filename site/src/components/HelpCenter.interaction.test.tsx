@@ -155,6 +155,33 @@ describe("DocsBrowser interactions", () => {
     );
   });
 
+  it("moves the keyboard cursor to a requested entry that is not the first result", () => {
+    // Searching "rolling_features_series" also matches the longer
+    // rolling_features_window_series, which sorts first. Opening the former
+    // must leave the cursor on it, not on the first result.
+    render(
+      <DocsBrowser
+        focusRequest={{ id: "export-rolling_features_series", nonce: 2 }}
+      />,
+    );
+    const input = screen.getByRole("searchbox", { name: "Search docs" });
+    const active = activeDescendant(input);
+    expect(active?.id).toBe("docs-result-export-rolling_features_series");
+    expect(active?.getAttribute("aria-selected")).toBe("true");
+    expect(document.getElementById("docs-entry-title")?.textContent).toBe(
+      "rolling_features_series",
+    );
+  });
+
+  it("opens the UI entry for the future-rows control, not its glossary namesake", () => {
+    render(<DocsBrowser focusRequest={{ id: "ui-future-rows", nonce: 3 }} />);
+    const input = screen.getByRole("searchbox", { name: "Search docs" });
+    expect(activeDescendant(input)?.id).toBe("docs-result-ui-future-rows");
+    expect(document.getElementById("docs-entry-title")?.textContent).toBe(
+      "Future rows CSV",
+    );
+  });
+
   it("renders bundled reference links as real anchors", () => {
     render(<DocsBrowser focusRequest={{ id: "export-rolling_mean_series", nonce: 2 }} />);
     const link = screen.getByRole("link", { name: /api-reference\.md/ });

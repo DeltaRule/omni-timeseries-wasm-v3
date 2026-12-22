@@ -472,13 +472,13 @@ const CONCEPT_ENTRIES: DocEntry[] = [
   },
   {
     id: "concept-future-rows",
-    title: "Future rows CSV",
+    title: "Future exogenous values",
     category: "concept",
     summary:
       "Timestamp plus the selected external columns, named exactly as in the upload, for the forecast horizon.",
     body:
       "Future rows supply the external values the exogenous models need beyond the end of the series. Paste them, append them or upload a CSV; the header template on the card names the exact columns. Typing never re-runs every model: rows are applied on click, so you can prepare a horizon and then use it.",
-    terms: ["future exogenous", "horizon", "forecast inputs"],
+    terms: ["future rows csv", "future exogenous", "horizon", "forecast inputs"],
   },
   {
     id: "concept-forecast-interval",

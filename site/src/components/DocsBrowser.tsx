@@ -177,7 +177,15 @@ export function DocsBrowser({
     setCategory("all");
     setQuery(entry.title);
     setSelectedId(entry.id);
-    setHighlighted(0);
+    // The keyboard cursor (aria-activedescendant) must point at the opened
+    // entry, not at the first result: another entry can outrank it for the
+    // same query (shorter title, earlier category). Compute the index from
+    // the same search the results list will show.
+    const nextResults = searchDocs(entry.title, { category: "all" });
+    const index = nextResults.findIndex(
+      (result) => result.entry.id === entry.id,
+    );
+    setHighlighted(index >= 0 ? index : 0);
     inputRef.current?.focus();
     // The nonce makes a repeated request for the same entry fire again.
   }, [focusRequest?.id, focusRequest?.nonce]);
