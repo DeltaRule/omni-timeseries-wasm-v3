@@ -45,6 +45,58 @@ function apiReferenceCells(line: string): string[] {
 }
 
 /**
+ * Column roles of one signature table, resolved from its header row.
+ * `output` is -1 when the table has no Output column, and `extras`
+ * keeps every remaining descriptive column so none is ever read as one.
+ */
+interface SignatureColumns {
+  inputs: number;
+  output: number;
+  extras: number[];
+}
+
+function signatureColumns(header: string): SignatureColumns | null {
+  const cells = apiReferenceCells(header);
+  // The export name is always the first column.
+  if (!/^export/i.test(cells[1] ?? "")) {
+    return null;
+  }
+  const inputs = cells.findIndex(
+    (cell, index) => index > 1 && /inputs?$/i.test(cell),
+  );
+  if (inputs < 0) {
+    return null;
+  }
+  const output = cells.findIndex(
+    (cell, index) => index > inputs && /^output/i.test(cell),
+  );
+  const extras = cells
+    .map((cell, index) => ({ cell, index }))
+    .filter(
+      ({ cell, index }) => index > inputs && index !== output && cell.length > 0,
+    )
+    .map(({ index }) => index);
+  return { inputs, output, extras };
+}
+
+/**
+ * A non-Output column that keeps its header label in the summary.
+ * §2.5's forecast table documents the model and the metrics window
+ * (Export | Extra inputs | Model (fixed choices) | Fitted window for
+ * metrics); neither column is the export's return value. Other extra
+ * columns (Notes, Semantics, Window / gap semantics, …) are plain notes.
+ */
+function apiReferenceExtraLabel(header: string): string | null {
+  if (/^model\b/i.test(header)) {
+    return "Model";
+  }
+  if (/^fitted window/i.test(header)) {
+    return "Fitted window for metrics";
+  }
+  return null;
+}
+
+/**
  * Parse the per-export rows of docs/api-reference.md (sections 2.x).
  * The markdown is bundled into the offline site, so every export's
  * argument, return-shape and error notes are readable with no network.
@@ -52,11 +104,15 @@ function apiReferenceCells(line: string): string[] {
  * flattened to plain text and the first row for an export wins (tables
  * are grouped by family; if a name ever repeats, the first row is kept).
  *
- * Only tables whose columns are Export/Inputs/Output describe a
- * signature. §2.6's complexity table also starts its rows with an
- * export name but its columns are cost and work budgets, and it
- * precedes several export definitions (§2.10 onwards), so accepting it
- * would document those exports with their budget row instead.
+ * Column roles come from each table's header, never from position alone.
+ * A table describes a signature when it has an Export first column and
+ * an Inputs column; its Output column (when present) is the return value
+ * and every other column is kept as notes. §2.5's forecast table has no
+ * Output column, so its model/layout text stays a labelled note instead
+ * of being mislabelled as what the export returns. §2.6's complexity
+ * table also starts its rows with an export name but has no Inputs
+ * column, and it precedes several export definitions (§2.10 onwards), so
+ * accepting it would document those exports with their budget row.
  */
 export function parseApiReferenceRows(
   markdown: string,
@@ -69,33 +125,49 @@ export function parseApiReferenceRows(
   const section =
     start >= 0 ? markdown.slice(start, end > start ? end : undefined) : markdown;
   const lines = section.split("\n");
-  let signatureTable = false;
+  let table: { columns: SignatureColumns; headers: string[] } | null = null;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
     if (!line.startsWith("|")) {
-      signatureTable = false;
+      table = null;
       continue;
     }
     // A header row is the line directly above the | --- | separator.
     const next = lines[index + 1] ?? "";
     if (next.startsWith("|") && /^[\s|:-]+$/.test(next) && next.includes("-")) {
-      signatureTable = /inputs?$/i.test(apiReferenceCells(line)[2] ?? "");
+      const columns = signatureColumns(line);
+      table = columns ? { columns, headers: apiReferenceCells(line) } : null;
       continue;
     }
     // Separator and data rows share the table's columns; only parse data
     // rows of a signature table.
-    if (!signatureTable || /^[\s|:-]+$/.test(line)) {
+    if (!table || /^[\s|:-]+$/.test(line)) {
       continue;
     }
+    const current = table;
     const cells = apiReferenceCells(line);
     const name = /^`([a-z_][a-z0-9_]*)(?:\([^`]*\))?`/.exec(cells[1] ?? "")?.[1];
     if (!name || rows.has(name)) {
       continue;
     }
+    const notes = current.columns.extras
+      .map((column) => {
+        const value = plainInlineMarkdown(cells[column] ?? "");
+        if (!value) {
+          return "";
+        }
+        const label = apiReferenceExtraLabel(current.headers[column] ?? "");
+        return label ? `${label}: ${value}` : value;
+      })
+      .filter(Boolean)
+      .join(" · ");
     rows.set(name, {
-      inputs: plainInlineMarkdown(cells[2] ?? ""),
-      output: plainInlineMarkdown(cells[3] ?? ""),
-      notes: plainInlineMarkdown(cells[4] ?? ""),
+      inputs: plainInlineMarkdown(cells[current.columns.inputs] ?? ""),
+      output:
+        current.columns.output >= 0
+          ? plainInlineMarkdown(cells[current.columns.output] ?? "")
+          : "",
+      notes,
     });
   }
   return rows;

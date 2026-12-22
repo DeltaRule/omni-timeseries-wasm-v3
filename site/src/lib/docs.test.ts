@@ -44,7 +44,31 @@ describe("docs registry", () => {
       // same document, so they are readable offline without opening it.
       expect(API_REFERENCE_ROWS.has(name), name).toBe(true);
       expect(entry?.body, name).toContain("Inputs:");
-      expect(entry?.body, name).toContain("Returns:");
+      // Tables with an Output column inline it as "Returns:"; the §2.5
+      // forecast table has no Output column and keeps its model/layout
+      // text as "Model:" instead (never mislabelled as the return value).
+      expect(entry?.body, name).toMatch(/Returns:|Model:/);
+    }
+  });
+
+  it("never reads the forecast table's model column as a return value", () => {
+    // docs/api-reference.md §2.5 is Export | Extra inputs | Model (fixed
+    // choices) | Fitted window for metrics. The model text describes the
+    // fitted model (and often its layout), not what the export returns.
+    for (const name of [
+      "seasonal_naive_forecast_series",
+      "holt_forecast_series",
+      "forecast_backtest_series",
+      "ets_forecast_series",
+    ]) {
+      const row = API_REFERENCE_ROWS.get(name);
+      expect(row, name).toBeDefined();
+      expect(row?.output, name).toBe("");
+      expect(row?.notes, name).toContain("Model:");
+      expect(row?.notes, name).toContain("Fitted window for metrics:");
+      const body = docEntryForExport(name)?.body ?? "";
+      expect(body, name).not.toContain("Returns:");
+      expect(body, name).toContain("Model:");
     }
   });
 
@@ -107,6 +131,10 @@ describe("docs registry", () => {
         "| Export | Inputs | Output | Notes |",
         "| --- | --- | --- | --- |",
         "| `later_export(ts, mode)` | series + `mode` | `number` | the real row |",
+        "### 2.4 Forecasts",
+        "| Export | Extra inputs | Model (fixed choices) | Fitted window for metrics |",
+        "| --- | --- | --- | --- |",
+        "| `forecast_export(ts, horizon)` | `horizon >= 1` | Holt linear trend | `t = 1..n-1` |",
         "## 3. Python reference",
         "| `demo_export` | `scipy` |",
       ].join("\n"),
@@ -121,6 +149,13 @@ describe("docs registry", () => {
       inputs: "series + mode",
       output: "number",
       notes: "the real row",
+    });
+    // The forecast table has no Output column: its model and window are
+    // labelled notes, never a fabricated return value.
+    expect(rows.get("forecast_export")).toEqual({
+      inputs: "horizon >= 1",
+      output: "",
+      notes: "Model: Holt linear trend · Fitted window for metrics: t = 1..n-1",
     });
     // The real bundled reference: these exports are defined after §2.6's
     // complexity table, which also names them, so each must show its
