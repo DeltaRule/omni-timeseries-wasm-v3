@@ -98,7 +98,9 @@ there is no separate Run action.
   their inputs are available.
 * **Heavy nodes** (`auto_run: Debounced`) wait `debounce_ms`. Repeated
   changes coalesce latest-wins: the pending key is replaced, the
-  deadline restarts, and only the latest invocation is dispatched.
+  deadline restarts, and only the latest invocation is dispatched. When
+  the debounce fires, the session cache is consulted again, so a heavy
+  node adopts an already-computed output instead of rerunning it.
 * The default policy follows the manifest work budget: `Unbounded`
   nodes are cheap, `CrateLimits`/`Explicit` nodes are debounced. Callers
   can override any node through `EngineOptions::policies`.
@@ -215,7 +217,10 @@ twice.
   `BUDGET_EXCEEDED`.
 * A worker `error` with code `WORKER_CRASHED`, a dead worker, or a
   protocol violation triggers terminate/respawn; an ordinary node error
-  releases the worker without respawning.
+  releases the worker without respawning. A post-terminal message from
+  a job the worker already finished (for example a trailing log line)
+  is late, not a violation: it is discarded instead of failing the
+  worker's next job.
 * Counters record spawns, terminations, respawns, recycles, dispatched/
   completed/failed/cancelled jobs, transferred bytes and peak running.
 
@@ -233,7 +238,10 @@ boundary rather than dropped.
 
 Per-node timings record queue time, start time, finish time, worker
 duration, queue delay, and bytes handed to the worker transfer list.
-Warnings from worker results are logged with their codes.
+They describe one run: dispatching a job resets them, and a failed run
+reports zero duration and transfer bytes rather than the previous
+success's numbers. Warnings from worker results are logged with their
+codes.
 
 ## 9. Error codes
 

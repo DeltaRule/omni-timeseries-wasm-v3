@@ -752,6 +752,74 @@ fn debounce_coalesces_latest_wins() {
 }
 
 #[test]
+fn debounced_node_adopts_a_cached_output_instead_of_rerunning() {
+    let mut workflow = Workflow::new("wf_debounce_cache", "debounce cache");
+    add_node(
+        &mut workflow,
+        "source",
+        "test.source",
+        &[("value", JsonValue::from(1_i64))],
+    );
+    // Two identical consumers share a cache key: the auto one fills the
+    // cache, the debounced one must adopt that entry when it fires.
+    for id in ["a_auto", "b_heavy"] {
+        add_node(
+            &mut workflow,
+            id,
+            "test.add",
+            &[("delta", JsonValue::from(1_i64))],
+        );
+        connect(&mut workflow, &format!("e_{id}"), "source", "out", id, "in");
+    }
+    let mut options = EngineOptions::default();
+    options
+        .policies
+        .insert("a_auto".to_owned(), NodePolicy::auto());
+    options
+        .policies
+        .insert("b_heavy".to_owned(), NodePolicy::debounced());
+    let mut engine = GraphEngine::new(
+        workflow,
+        test_registry(),
+        EngineSettings::default(),
+        &options,
+        ScriptedBackend::new(),
+        0,
+    )
+    .expect("valid graph");
+
+    let source_job = engine.jobs().keys().next().cloned().expect("source job");
+    engine.complete_job(
+        &source_job,
+        BTreeMap::from([("out".to_owned(), JsonValue::from(1_i64))]),
+        1,
+        5,
+    );
+    let auto_job = engine.jobs().keys().next().cloned().expect("auto job");
+    engine.complete_job(
+        &auto_job,
+        BTreeMap::from([("out".to_owned(), JsonValue::from(2_i64))]),
+        1,
+        6,
+    );
+    assert_eq!(
+        engine.node_state("b_heavy"),
+        Some(NodeExecutionState::Queued)
+    );
+
+    engine.tick(305);
+    let heavy = engine.node("b_heavy").expect("runtime");
+    assert_eq!(heavy.state, NodeExecutionState::Success);
+    assert_eq!(heavy.cache_hits, 1);
+    assert_eq!(
+        heavy.run_count, 0,
+        "the debounce must adopt the cached output instead of rerunning"
+    );
+    assert_eq!(heavy.outputs.get("out"), Some(&JsonValue::from(2_i64)));
+    assert!(engine.jobs().is_empty());
+}
+
+#[test]
 fn pause_prevents_new_jobs_and_resume_processes_them() {
     let mut workflow = Workflow::new("wf_pause", "pause");
     add_node(&mut workflow, "input", "input.timeseries", &[]);
@@ -1808,6 +1876,59 @@ fn engine_logs_lifecycle_with_levels_and_timings() {
     assert!(runtime.timings.queued_at_ms.is_some());
 }
 
+#[test]
+fn timings_are_reset_for_each_run_and_on_failure() {
+    let mut workflow = Workflow::new("wf_timings", "timings");
+    add_node(&mut workflow, "source", "test.source", &[]);
+    let mut engine = GraphEngine::new(
+        workflow,
+        test_registry(),
+        EngineSettings::default(),
+        &EngineOptions::default(),
+        ScriptedBackend::new(),
+        0,
+    )
+    .expect("valid graph");
+    let job = engine.jobs().keys().next().cloned().expect("job");
+    engine.complete_job(
+        &job,
+        BTreeMap::from([("out".to_owned(), JsonValue::from(1_i64))]),
+        111,
+        10,
+    );
+    assert_eq!(
+        engine.node("source").expect("runtime").timings.duration_ms,
+        111
+    );
+
+    // A second run starts from clean timings, not from the first run's.
+    engine.force_rerun("source", 20);
+    let timings = &engine.node("source").expect("runtime").timings;
+    assert_eq!(timings.queued_at_ms, Some(20));
+    assert_eq!(timings.duration_ms, 0);
+    assert_eq!(timings.finished_at_ms, None);
+    assert_eq!(timings.started_at_ms, None);
+    assert_eq!(timings.queue_delay_ms, 0);
+    assert_eq!(timings.worker_transfer_bytes, 0);
+
+    let job = engine.jobs().keys().next().cloned().expect("job");
+    engine.fail_job(
+        &job,
+        EngineError::new(EngineErrorCode::NodeFailed, "boom"),
+        30,
+    );
+    let timings = &engine.node("source").expect("runtime").timings;
+    assert_eq!(timings.finished_at_ms, Some(30));
+    assert_eq!(
+        timings.duration_ms, 0,
+        "a failed run must not report the previous success's duration"
+    );
+    assert_eq!(
+        timings.worker_transfer_bytes, 0,
+        "a failed run must not report the previous success's transfer bytes"
+    );
+}
+
 // ----------------------------------------------------------------------
 // Worker pool
 // ----------------------------------------------------------------------
@@ -2185,4 +2306,54 @@ fn worker_submit_reports_a_post_failure() {
     assert!(events
         .iter()
         .any(|event| matches!(event, PoolEvent::Failed { .. })));
+}
+
+#[test]
+fn worker_discards_a_late_message_from_a_finished_job() {
+    let mut pool = WorkerPool::new(ScriptedBackend::new(), pool_config(1)).expect("pool");
+    pool.submit(sample_job("job_1", "n1", None))
+        .expect("submit");
+    let handle = pool.backend().last_handle().expect("handle");
+    pool.backend_mut().push(
+        handle,
+        WorkerMessage::Result {
+            job_id: "job_1".to_owned(),
+            outputs: BTreeMap::new(),
+            duration_ms: 1,
+            warnings: Vec::new(),
+            output_version_id: String::new(),
+        },
+    );
+    pool.poll();
+    assert_eq!(pool.stats().completed, 1);
+
+    // A post-terminal log for the finished job arrives while the worker
+    // is idle and is still in its inbox when the next job is handed over.
+    pool.backend_mut().push(
+        handle,
+        WorkerMessage::Log {
+            job_id: "job_1".to_owned(),
+            level: LogLevel::Info,
+            message: "late".to_owned(),
+            timestamp: "2".to_owned(),
+        },
+    );
+    assert_eq!(
+        pool.submit(sample_job("job_2", "n2", None))
+            .expect("submit"),
+        JobStatus::Running
+    );
+    pool.poll();
+    assert_eq!(
+        pool.stats().failed,
+        0,
+        "a late message from a finished job must not fail the next job"
+    );
+    assert_eq!(
+        pool.backend().terminates(),
+        0,
+        "a healthy worker must not be terminated"
+    );
+    assert!(pool.active_job_for("n2").is_some());
+    assert_eq!(pool.running_count(), 1);
 }

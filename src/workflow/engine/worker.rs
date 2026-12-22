@@ -388,11 +388,20 @@ struct PoolJob {
     state: PoolJobState,
 }
 
+/// How many finished job ids a slot remembers. Messages from a finished
+/// job can arrive after the worker was handed the next one, and they are
+/// late, not protocol violations. The history is bounded because the
+/// default pool recycles a worker after eight jobs; it is cleared on
+/// respawn.
+const RETIRED_JOB_HISTORY: usize = 8;
+
 struct WorkerSlot<H> {
     handle: H,
     generation: u64,
     job: Option<JobId>,
     jobs_handled: u32,
+    /// Jobs this worker already finished, oldest first.
+    retired: VecDeque<JobId>,
 }
 
 /// Bounded worker pool with deterministic FIFO dispatch.
@@ -531,6 +540,7 @@ impl<B: WorkerBackend> WorkerPool<B> {
             generation: self.next_generation,
             job: None,
             jobs_handled: 0,
+            retired: VecDeque::new(),
         });
         self.stats.spawned = self.stats.spawned.saturating_add(1);
         self.slots.len() - 1
@@ -629,6 +639,7 @@ impl<B: WorkerBackend> WorkerPool<B> {
             generation: self.next_generation,
             job: None,
             jobs_handled: 0,
+            retired: VecDeque::new(),
         };
     }
 
@@ -744,8 +755,15 @@ impl<B: WorkerBackend> WorkerPool<B> {
     }
 
     fn release_slot(&mut self, slot_index: usize) {
-        self.slots[slot_index].job = None;
-        self.slots[slot_index].jobs_handled = self.slots[slot_index].jobs_handled.saturating_add(1);
+        if let Some(slot) = self.slots.get_mut(slot_index) {
+            if let Some(job_id) = slot.job.take() {
+                slot.retired.push_back(job_id);
+                while slot.retired.len() > RETIRED_JOB_HISTORY {
+                    slot.retired.pop_front();
+                }
+            }
+            slot.jobs_handled = slot.jobs_handled.saturating_add(1);
+        }
         if self.config.recycle_after_jobs > 0
             && self.slots[slot_index].jobs_handled >= self.config.recycle_after_jobs
         {
@@ -787,11 +805,22 @@ impl<B: WorkerBackend> WorkerPool<B> {
                 continue;
             }
             if message.job_id() != job_id {
+                let reported = message.job_id().to_owned();
+                if self
+                    .slots
+                    .get(index)
+                    .is_some_and(|slot| slot.retired.contains(&reported))
+                {
+                    // A post-terminal message from a job this worker
+                    // already finished (for example a trailing log or
+                    // progress line) is late, not a protocol violation:
+                    // discard it instead of failing the next job.
+                    continue;
+                }
                 // A worker may only report on the job it was given. A
                 // message for any other job is a protocol violation:
                 // terminate and respawn the worker, and fail the job it
                 // was really running so nothing waits forever.
-                let reported = message.job_id().to_owned();
                 self.crash_slot(index);
                 self.finish_failure(
                     &job_id,

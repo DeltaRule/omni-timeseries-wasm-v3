@@ -593,7 +593,13 @@ impl<B: WorkerBackend> GraphEngine<B> {
             };
             match self.compute_cache_key(&node_id, &input_ports) {
                 Ok(current) if current == key => {
-                    self.dispatch(&node_id, current, input_ports, self.now_ms);
+                    // The debounce fired: adopt a cached output if one
+                    // exists (expensive nodes are exactly the ones this
+                    // matters for), otherwise run immediately. Never
+                    // re-enter the debounce here.
+                    if !self.try_adopt_cache(&node_id, &current, &input_ports) {
+                        self.dispatch(&node_id, current, input_ports, self.now_ms);
+                    }
                 }
                 Ok(current) => self.schedule_debounce(&node_id, current, self.now_ms),
                 Err(error) => self.fail_node(&node_id, error, self.now_ms),
@@ -910,20 +916,8 @@ impl<B: WorkerBackend> GraphEngine<B> {
                 return;
             }
         };
-        let force = self.nodes.get(node_id).is_some_and(|node| node.force_rerun);
-        if !force {
-            match self.cache.lookup(&key) {
-                Ok(Some(entry)) => {
-                    let entry = entry.clone();
-                    self.adopt_cache(node_id, entry, input_ports);
-                    return;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    self.fail_node(node_id, error, self.now_ms);
-                    return;
-                }
-            }
+        if self.try_adopt_cache(node_id, &key, &input_ports) {
+            return;
         }
         let policy = self
             .nodes
@@ -932,6 +926,28 @@ impl<B: WorkerBackend> GraphEngine<B> {
         match policy.auto_run {
             AutoRun::Auto => self.dispatch(node_id, key, input_ports, self.now_ms),
             AutoRun::Debounced => self.schedule_debounce(node_id, key, self.now_ms),
+        }
+    }
+
+    /// Adopt a cached output for `key` when one exists, honouring the
+    /// one-shot force-rerun bypass. Returns whether the node was settled
+    /// (adopted or failed); `false` means the caller must run it.
+    fn try_adopt_cache(&mut self, node_id: &str, key: &str, input_ports: &[InputPortRef]) -> bool {
+        let force = self.nodes.get(node_id).is_some_and(|node| node.force_rerun);
+        if force {
+            return false;
+        }
+        match self.cache.lookup(key) {
+            Ok(Some(entry)) => {
+                let entry = entry.clone();
+                self.adopt_cache(node_id, entry, input_ports.to_vec());
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                self.fail_node(node_id, error, self.now_ms);
+                true
+            }
         }
     }
 
@@ -1030,7 +1046,13 @@ impl<B: WorkerBackend> GraphEngine<B> {
                     },
                 );
                 if let Some(node) = self.nodes.get_mut(node_id) {
-                    node.queued_at_ms(now_ms);
+                    // Timings describe one run: reset every per-run field
+                    // so a second run never reports the previous run's
+                    // duration, finish time, queue delay or transfer size.
+                    node.timings = NodeTimings {
+                        queued_at_ms: Some(now_ms),
+                        ..NodeTimings::default()
+                    };
                     match status {
                         JobStatus::Queued => node.queued_job = Some(job_id.clone()),
                         JobStatus::Running => node.running_job = Some(job_id.clone()),
@@ -1349,6 +1371,10 @@ impl<B: WorkerBackend> GraphEngine<B> {
             node.pending_deadline_ms = None;
             node.pending_key = None;
             node.timings.finished_at_ms = Some(now_ms);
+            // A failed run produced no duration or transfer measurement;
+            // never keep the previous success's numbers.
+            node.timings.duration_ms = 0;
+            node.timings.worker_transfer_bytes = 0;
         }
         if let Some(payload) = payload {
             let version = self.versions.next(node_id, "error");
@@ -1798,11 +1824,5 @@ fn map_workflow_error(error: WorkflowError) -> EngineError {
             format!("cannot connect {from_ref} ({from_type}) to {to_ref} ({to_type})"),
         ),
         other => EngineError::new(EngineErrorCode::NodeFailed, other.to_string()),
-    }
-}
-
-impl NodeRuntime {
-    const fn queued_at_ms(&mut self, now_ms: i64) {
-        self.timings.queued_at_ms = Some(now_ms);
     }
 }
