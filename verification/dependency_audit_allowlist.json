@@ -1,5 +1,10 @@
 {
-  "_comment": "Dependency-audit allowlist for verification/audit_dependencies.py (the cargo-audit/pip-audit pre-push hooks). One entry per advisory id that cannot yet be remediated by a pin bump: {\"id\": \"RUSTSEC-YYYY-NNNN\" or \"GHSA-...\"/\"PYSEC-...\", \"reason\": \"why this pinned vulnerable version stays, and what removes it\"}. Entries are passed to the tools (--ignore / --ignore-vuln) and printed with their reasons on every run; load_allowlist() in audit_dependencies.py rejects malformed entries. Remove an entry as soon as the pin is bumped past it. Empty today: after the 2026-12-15 serde_json bump (see README.md 'Dependency vulnerability audit') both pinned stacks audit clean, and the 2026-12-17 arch 9.0.0 pin for the Phillips-Perron reference adds no advisory (pip-audit clean over the updated requirements-verification.txt).",
+  "_comment": "Dependency-audit allowlist for verification/audit_dependencies.py (the cargo-audit/pip-audit pre-push hooks). One entry per advisory id that cannot yet be remediated by a pin bump: {\"id\": \"RUSTSEC-YYYY-NNNN\" or \"GHSA-...\"/\"PYSEC-...\", \"reason\": \"why this pinned vulnerable version stays, and what removes it\"}. Entries are passed to the tools (--ignore / --ignore-vuln) and printed with their reasons on every run; load_allowlist() in audit_dependencies.py rejects malformed entries. Remove an entry as soon as the pin is bumped past it. History: after the 2026-12-15 serde_json bump both pinned stacks audited clean, and the 2026-12-17 arch 9.0.0 pin for the Phillips-Perron reference added no advisory. On 2026-12-22 pip-audit reported CVE-2026-137940 against pillow 13.0.0 (the latest release, no fixed version published yet), recorded below.",
   "cargo": [],
-  "pip": []
+  "pip": [
+    {
+      "id": "CVE-2026-137940",
+      "reason": "pillow 13.0.0 is the newest release on PyPI (checked 2026-12-22) and no fixed version is published; it is a transitive matplotlib dependency used only to render verification plots, never by the WASM compute or the deployed site. Remove this entry when a fixed Pillow ships and the pin is bumped deliberately."
+    }
+  ]
 }

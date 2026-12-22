@@ -39,9 +39,11 @@ python3 -m http.server 8000 --directory site/dist   # serve the hostable directo
 `site/build.sh` runs, in order: `wasm-pack build --release --locked
 --target web` into `site/public/wasm/`, `node
 site/scripts/prepare-data.mjs` (clears stale generated files, then
-copies every existing `verification/fixtures/*.csv` into
-`site/public/data/` with a generated `datasets.json` manifest, plus
-the root `LICENSE`/`NOTICE`), `node site/scripts/generate-icons.mjs`
+copies every existing `verification/fixtures/*.csv` plus the site's
+multi-column weather example into `site/public/data/` with a generated
+`datasets.json` manifest, and copies the root `LICENSE`/`NOTICE` and
+`docs/api-reference.md`/`docs/parity-report.md` into `site/public/` so the
+offline docs can open them), `node site/scripts/generate-icons.mjs`
 (the PWA icon set, generated as build output), `node
 site/scripts/check-wasm-coverage.mjs`, `node
 site/scripts/check-manual-forecast-models.mjs`, the Node-stdlib script
@@ -220,7 +222,37 @@ datasets are gitignored build output; regenerate them with
   verified fixtures (AirPassengers, Mauna Loa CO₂, sunspots, the
   seeded synthetic series, the generated DST business-day series)
   copied from `verification/fixtures/` at build time — never
-  duplicated by hand. Their licences are in the root `NOTICE`.
+  duplicated by hand — plus the site's multi-column hourly weather
+  example (temperature, humidity, wind; Open-Meteo, CC BY 4.0) so the
+  exogenous/multivariate path can be tried end-to-end. Their sources
+  and licences are in the root `NOTICE`.
+- **In-app help, offline docs and guided tutorials.** The Help & docs
+  card is always available and needs no external documentation: a
+  searchable docs browser (`src/lib/docs.ts` + `src/components/DocsBrowser.tsx`)
+  covers every UI option, concept, formula, citation and every WASM export
+  (per-export entries are generated from the live showcase registry, so a new
+  export cannot ship undocumented; per-export inputs, output shape and notes
+  are inlined from the bundled `docs/api-reference.md`, which is also shipped
+  in `dist/` for the full detail); an example dataset gallery
+  (`src/lib/examples.ts`) describes the bundled examples by category with
+  one-click load; and four guided tutorials (`src/lib/tutorials.ts`:
+  Auto, Manual/exog, custom chain builder, configuration/sharing) walk through
+  the flows with doc links and one-click actions (including opening advanced
+  settings and loading a multi-column example). Every major control carries
+  an accessible `InfoTip` (a real button with `aria-describedby` and a
+  `role="tooltip"` popover) linking to its doc entry, advanced settings are
+  progressively disclosed, and the docs search supports arrow keys, Enter and
+  Escape with a live result count. Everything is bundled in the JS build, so
+  docs search and navigation work offline on GitHub Pages.
+- **"What ran" run trace.** Always visible (also when the worker failed or
+  was cancelled), it records the inputs you supplied, each of the five
+  pipeline steps with its status and output, every analysis export with
+  ok/error, the auto pipeline's stages, feature methods, forecast candidates
+  and multivariate models, the multiple-entries ranking, the worker job
+  status and every showcase function with its wall-clock duration
+  (`src/lib/run-trace.ts`, `src/components/RunTracePanel.tsx`). It is derived
+  from the same state the page renders, so it can never claim a step ran that
+  the stepper shows as skipped or not started.
 - **Graphs.** Recharts throughout: the series/rolling/forecast chart,
   ACF/PACF and feature-score bars, seasonal and resampling charts,
   and a chart on most showcase cards.

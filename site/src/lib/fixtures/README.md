@@ -8,4 +8,7 @@ Retrieved from the [Open-Meteo historical weather API](https://open-meteo.com/)
 (archive endpoint, ERA5-based reanalysis) at 52.52°N, 13.41°E on 2026-12-20.
 Open-Meteo data is licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); this file keeps
-the attribution and is used for testing only.
+the attribution. It is used by the seasonal-period regression tests and is
+also bundled into the site's example gallery (`weather_hourly`), so the
+shipped `NOTICE` repeats this source, citation, licence and the CSV
+SHA-256.

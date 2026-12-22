@@ -129,6 +129,45 @@ test("offline: a runtime-cached asset survives after being fetched once", async 
   assert.equal(await offline.text(), '{"later":true}');
 });
 
+test("navigate: a precached non-shell asset is served offline and never replaces the app shell", async () => {
+  const files = { ...BASE_FILES, "api-reference.md": "# API reference" };
+  const harness = createServiceWorkerHarness({ source: workerFor(files), files });
+  await harness.install();
+  await harness.activate();
+
+  // Online navigation to the bundled reference is served from the precache.
+  const online = await harness.fetch("api-reference.md", { mode: "navigate" });
+  assert.equal(await online.text(), "# API reference");
+
+  harness.setOffline(true);
+  // Offline the reference is still itself, not the app shell...
+  const offline = await harness.fetch("api-reference.md", { mode: "navigate" });
+  assert.equal(await offline.text(), "# API reference");
+  // ...and opening it did not overwrite the cached shell: a route
+  // navigation still renders the app.
+  const app = await harness.fetch("some/deep/route", { mode: "navigate" });
+  assert.equal(await app.text(), "<html>v1</html>");
+});
+
+test("navigate: an uncached page is stored under its own URL, not index.html", async () => {
+  const files = { ...BASE_FILES, "guide.html": "<html>guide</html>" };
+  // The worker precaches only BASE_FILES; guide.html is fetched at runtime.
+  const harness = createServiceWorkerHarness({ source: workerFor(BASE_FILES), files });
+  await harness.install();
+  await harness.activate();
+
+  const guide = await harness.fetch("guide.html", { mode: "navigate" });
+  assert.equal(await guide.text(), "<html>guide</html>");
+
+  harness.setOffline(true);
+  // The app shell is intact...
+  const app = await harness.fetch("some/deep/route", { mode: "navigate" });
+  assert.equal(await app.text(), "<html>v1</html>");
+  // ...and the visited page kept working under its own URL.
+  const guideOffline = await harness.fetch("guide.html", { mode: "navigate" });
+  assert.equal(await guideOffline.text(), "<html>guide</html>");
+});
+
 test("update: a new version installs beside the old cache and activate cleans it up", async () => {
   const caches = createCacheStorage(SCOPE);
   const v1Files = { ...BASE_FILES };

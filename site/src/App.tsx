@@ -13,8 +13,17 @@ import {
 } from "lucide-react";
 
 import { LabelledBarChart, SeriesLineChart } from "@/components/Charts";
+import { HelpCenter } from "@/components/HelpCenter";
+import { InfoTip } from "@/components/InfoTip";
 import { MultivariateAutoCard } from "@/components/MultivariateAutoCard";
+import { RunTracePanel } from "@/components/RunTracePanel";
 import { ShowcaseCard } from "@/components/ShowcaseCard";
+import {
+  HelpProvider,
+  type DocsFocusRequest,
+  type HelpController,
+  type HelpView,
+} from "@/components/help-context";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -122,7 +131,10 @@ import {
   hasFileDrag,
   type LatestRequestTracker,
 } from "@/lib/dropzone";
+import { planBundledSelection } from "@/lib/bundled-selection";
 import { createLoadOnce, loadWasm, type LoadedWasm, type TimeSeriesWasm } from "@/lib/wasm";
+import { buildRunTrace } from "@/lib/run-trace";
+import type { TutorialAction } from "@/lib/tutorials";
 
 interface DatasetMeta {
   id: string;
@@ -160,6 +172,7 @@ const SHOWCASE_PARAM_DEBOUNCE_MS = 250;
 const FALLBACK_DATASETS: DatasetMeta[] = [
   { id: "air_passengers", file: "air_passengers.csv", title: "AirPassengers (monthly, 1949–1960)", units: "thousand passengers per month" },
   { id: "mauna_loa_co2", file: "mauna_loa_co2.csv", title: "Mauna Loa CO2 (monthly, 1959–1997)", units: "ppm" },
+  { id: "weather_hourly", file: "weather_hourly.csv", title: "Hourly weather (multi-column)", units: "°C, relative humidity %, wind km/h" },
   { id: "sunspots", file: "sunspots.csv", title: "Sunspots (yearly, 1700–2008)", units: "sunspots per year" },
   { id: "synthetic_seeded", file: "synthetic_seeded.csv", title: "Seeded synthetic irregular series", units: "arbitrary units" },
   { id: "calendar_dst_business_day", file: "calendar_dst_business_day.csv", title: "Generated NY business days (Mar 2024, DST)", units: "index points (generated)" },
@@ -505,6 +518,7 @@ export function CalendarSineToggle({
         Calendar sine candidates (day/week/month/year):{" "}
         {includeCalendarSines ? "on" : "off"}
       </Button>
+      <InfoTip controlId="calendar-sines-toggle" />
       <p className="text-xs text-muted-foreground">
         Each sine is <code>sin(0)</code> at its local period start, peaks
         mid-period, and returns toward <code>0</code> at the period end —
@@ -772,11 +786,14 @@ export function ComputeProgressPanel({
             {label} in a Web Worker… {percent}%
             {state.progress ? ` · ${state.progress.detail}` : ""}
           </p>
-          {onCancel ? (
-            <Button type="button" variant="outline" size="sm" onClick={onCancel}>
-              <X className="h-4 w-4" aria-hidden /> Cancel
-            </Button>
-          ) : null}
+          <span className="flex items-center gap-2">
+            <InfoTip controlId="progress-cancel" />
+            {onCancel ? (
+              <Button type="button" variant="outline" size="sm" onClick={onCancel}>
+                <X className="h-4 w-4" aria-hidden /> Cancel
+              </Button>
+            ) : null}
+          </span>
         </div>
         <div
           className="h-2 w-full overflow-hidden rounded-full bg-muted"
@@ -886,10 +903,34 @@ export default function App() {
   // picking the consensus lag and best model itself. Manual mode
   // exposes the method/model selectors as before.
   const [mode, setMode] = useState<"auto" | "manual">("auto");
+  // Which results tab is open. Controlled so tutorials can open one for you
+  // (the tab is only mounted once results exist).
+  const [activeTab, setActiveTab] = useState<"analyse" | "showcase" | "hosting">(
+    "analyse",
+  );
+  // Help centre view and docs focus, shared with every InfoTip through
+  // help-context so a tooltip's "Open docs" lands on the exact entry.
+  const [helpView, setHelpView] = useState<HelpView>("tutorials");
+  const [docsFocus, setDocsFocus] = useState<DocsFocusRequest | null>(null);
+  const helpController = useMemo<HelpController>(
+    () => ({
+      openDoc: (id: string) => {
+        setHelpView("docs");
+        setDocsFocus((previous) => ({
+          id,
+          nonce: (previous?.nonce ?? 0) + 1,
+        }));
+      },
+    }),
+    [],
+  );
   const [method, setMethod] = useState<string>("pearson");
   // Value column to analyse for multi-column CSVs (null = first column).
   const [selectedColumnIndex, setSelectedColumnIndex] = useState<number | null>(null);
   const [model, setModel] = useState<ForecastModelKey>("holt-winters-additive");
+  // Progressive disclosure: the method/model selectors live in a
+  // controlled <details> so a tutorial can open it for you.
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   // Calendar-sine candidates (day/week/month/year) in the
   // multiple-entries feature selection below; on by default so a
   // single-column CSV can still be tested for date relevance.
@@ -931,6 +972,52 @@ export default function App() {
     datasetKey: string;
   } | null>(null);
   const bundledLoadTokenRef = useRef<number | null>(null);
+  // Re-runs the bundled loader when the already-selected dataset is chosen
+  // again: setDatasetKey would otherwise bail out and leave the begun
+  // request token unconsumed (see lib/bundled-selection.ts).
+  const [bundledReloadNonce, setBundledReloadNonce] = useState(0);
+
+  // Programmatic bundled-dataset selection for the example gallery and
+  // tutorials. The dataset <Select> keeps its own copy of this token dance
+  // inline (it is the user-request path the ordering tests pin); this helper
+  // is the same behaviour for one-click loads.
+  function chooseBundledDataset(value: string) {
+    const plan = planBundledSelection(fileRequestTracker, datasetKey, value);
+    pendingBundledSelectionRef.current = {
+      token: plan.token,
+      datasetKey: plan.datasetKey,
+    };
+    setParseError(null);
+    if (plan.reload) {
+      // Same dataset: force the loader effect to consume the new token so
+      // the load really restarts (retry after failure, reload, fresh view).
+      setBundledReloadNonce((nonce) => nonce + 1);
+      return;
+    }
+    setDatasetKey(value);
+  }
+
+  // Tutorial actions that change app state. "open-docs" is handled by the
+  // HelpCenter itself (it switches its own view and focuses the entry).
+  function handleTutorialAction(action: TutorialAction) {
+    switch (action.kind) {
+      case "set-mode":
+        setMode(action.mode);
+        break;
+      case "load-dataset":
+        chooseBundledDataset(action.datasetId);
+        break;
+      case "open-tab":
+        setActiveTab(action.tab);
+        break;
+      case "open-advanced":
+        setAdvancedOpen(action.open);
+        break;
+      case "open-docs":
+        helpController.openDoc(action.docId);
+        break;
+    }
+  }
 
   // Publish a loaded WASM module: mark it ready, clear any earlier
   // load error, and fill in the crate/artefact facts. Used both by
@@ -1207,7 +1294,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [datasetKey, datasets, wasm, fileRequestTracker]);
+  }, [datasetKey, datasets, wasm, fileRequestTracker, bundledReloadNonce]);
 
   // Future-rows CSV for the multivariate beyond-the-end segment. Parsed
   // with the same rules as the upload (ISO timestamps through WASM); an
@@ -1638,7 +1725,153 @@ export default function App() {
     manualMethod: method,
   });
 
-  return (
+  // Grouped "what ran" trace for the current run (inputs, steps, exports,
+  // errors). Pure derivation lives in lib/run-trace.ts and is unit-tested.
+  const runTraceGroups = buildRunTrace({
+    datasetLabel:
+      droppedLabel ??
+      datasets.find((d) => d.id === datasetKey)?.title ??
+      "custom CSV",
+    parsed,
+    clean: activeClean,
+    selectedColumn: columnOptions[effectiveColumnIndex] ?? null,
+    valueColumnCount: columnOptions.length,
+    mode,
+    method,
+    model,
+    includeCalendarSines,
+    futureRowsAppliedText: futureRows.applied,
+    futureRowsParseError: futureRowsOutcome.error,
+    steps: pipelineSteps,
+    analysisStatus: analysisState.status,
+    analysisError: analysisState.error,
+    bundle,
+    autoResult,
+    multiSelection,
+    showcaseStatus: showcaseState.status,
+    showcaseError: showcaseState.error,
+    showcaseResults,
+  });
+
+  // Hosting reference, shared by the Hosting tab and the pre-analysis view so
+  // a tutorial action can open it before the Tabs block exists.
+  const hostingContent = (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Globe className="h-5 w-5" aria-hidden /> Hosted on GitHub Pages
+          by the Pages workflow
+        </CardTitle>
+        <CardDescription>
+          <code>site/build.sh</code> builds everything into{" "}
+          <code>site/dist/</code>: the Vite bundle, the{" "}
+          <code>wasm-pack --target web</code> package under{" "}
+          <code>wasm/</code>, the existing fixture datasets under{" "}
+          <code>data/</code>, a <code>.nojekyll</code> marker and the
+          licence files. Vite is configured with a relative base (
+          <code>base: "./"</code>), so <code>dist/</code> works from a
+          repository sub-path and from a domain root. The sole GitHub
+          Actions workflow (<code>.github/workflows/pages.yml</code>)
+          builds <code>site/dist/</code> and deploys it to GitHub Pages
+          on every push to <code>main</code> (or manually via{" "}
+          <code>workflow_dispatch</code>). The deploy is gated by the
+          site tests <code>site/build.sh</code> runs (script tests,
+          real-WASM smoke, Vitest, type-check); the full Rust/Python
+          checks still run locally via pre-commit.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4 text-sm">
+        <div>
+          <p className="font-medium">Build and preview locally</p>
+          <pre className="mt-2 overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs">
+            {`./site/build.sh\npython3 -m http.server 8000 --directory site/dist\n# open http://localhost:8000/`}
+          </pre>
+        </div>
+        <Separator />
+        <div>
+          <p className="font-medium">How hosting works</p>
+          <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted-foreground">
+            <li>
+              One-time: in the repository&apos;s{" "}
+              <strong>Settings → Pages</strong>, set the source to{" "}
+              <strong>GitHub Actions</strong>.
+            </li>
+            <li>
+              Every push to <code>main</code> runs{" "}
+              <code>.github/workflows/pages.yml</code>: it installs the
+              pinned Rust toolchain + <code>wasm-pack</code> and Node,
+              runs <code>./site/build.sh</code> to produce{" "}
+              <code>site/dist/</code>, uploads it with{" "}
+              <code>upload-pages-artifact</code> and deploys it with{" "}
+              <code>deploy-pages</code>. You can also start it manually
+              from the Actions tab (<code>workflow_dispatch</code>).
+            </li>
+            <li>
+              Project-site Pages (<code>owner.github.io/repo/</code>)
+              needs no change: all asset paths are relative.
+            </li>
+          </ol>
+        </div>
+        <Separator />
+        <div>
+          <p className="font-medium">Installable offline PWA</p>
+          <p className="mt-2 text-muted-foreground">
+            The build ships <code>manifest.webmanifest</code> and a
+            service worker (<code>sw.js</code>) that precaches this exact
+            version: every hashed JS/CSS chunk, <code>index.html</code>,
+            the WASM glue and binary, the fixture datasets and the
+            icons. The cache name is a content hash, so an unchanged
+            build keeps its cache and a new deploy installs beside the
+            old one, then activates and deletes it. After the first
+            load the app is installable from the browser and every
+            analysis runs offline; all URLs are relative, so this works
+            unchanged on a GitHub Pages project sub-path.
+          </p>
+        </div>
+        <Separator />
+        <div>
+          <p className="font-medium">Artefact loaded by this page</p>
+          <KeyValueTable
+            rows={[
+              {
+                label: "crate_version",
+                value: crateVersion ?? "—",
+              },
+              {
+                label: "WASM module",
+                value: "wasm/time_series_wasm_v3_bg.wasm",
+              },
+              {
+                label: "WASM size (measured here)",
+                value: artefact
+                  ? `${formatInt(artefact.size)} bytes`
+                  : "loading…",
+              },
+              {
+                label: "WASM SHA-256 (measured here)",
+                value: artefact?.sha ?? "loading…",
+              },
+              {
+                label: "Hostable directory",
+                value: "site/dist/ (deployed to GitHub Pages by .github/workflows/pages.yml)",
+              },
+            ]}
+          />
+        </div>
+        <p className="text-muted-foreground">
+          Bundled datasets are the existing verification fixtures
+          (AirPassengers, Mauna Loa CO₂, sunspots, the seeded synthetic
+          series and the generated DST business-day series) plus the
+          multi-column hourly weather example (Open-Meteo, CC BY 4.0);
+          their sources and licences are in the repository{" "}
+          <code>NOTICE</code> file, copied into <code>dist/</code> by
+          the build.
+        </p>
+      </CardContent>
+    </Card>
+  );
+
+  const page = (
     <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
       <header className="space-y-3 pb-6">
         <div className="flex flex-wrap items-center gap-2">
@@ -1657,10 +1890,10 @@ export default function App() {
           <strong>feature selection</strong> → <strong>prediction</strong> (best
           model picked automatically), all locally by the Rust/WASM exports in
           this repository — no server round-trip. Bundled datasets are the
-          existing verified fixtures, every one of the crate&apos;s WASM
-          functions is showcased live below, and every graph is drawn with
-          Recharts. This directory (<code>site/</code>, built to{" "}
-          <code>site/dist/</code>) is hosted on GitHub Pages by the{" "}
+          existing verified fixtures plus a multi-column weather example, every
+          one of the crate&apos;s WASM functions is showcased live below, and
+          every graph is drawn with Recharts. This directory (<code>site/</code>,
+          built to <code>site/dist/</code>) is hosted on GitHub Pages by the{" "}
           <code>.github/workflows/pages.yml</code> workflow.
         </p>
         <p role="status" aria-live="polite" className="text-sm font-medium">
@@ -1785,7 +2018,10 @@ export default function App() {
           </div>
 
           <div className="space-y-2">
-            <Label id="analysis-mode-label">Analysis mode</Label>
+            <div className="flex items-center gap-1.5">
+              <Label id="analysis-mode-label">Analysis mode</Label>
+              <InfoTip controlId="analysis-mode" />
+            </div>
             <div className="flex flex-wrap items-center gap-2" role="group" aria-labelledby="analysis-mode-label">
               <Button
                 type="button"
@@ -1812,9 +2048,12 @@ export default function App() {
             </p>
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid gap-4 sm:grid-cols-2">
             <div className="min-w-0 space-y-2">
-              <Label htmlFor="dataset-select">Bundled dataset (existing fixtures)</Label>
+              <div className="flex items-center gap-1.5">
+                <Label htmlFor="dataset-select">Bundled dataset or example</Label>
+                <InfoTip controlId="dataset-select" />
+              </div>
               <Select
                 value={datasetKey}
                 onValueChange={(value) => {
@@ -1852,22 +2091,10 @@ export default function App() {
               </Select>
             </div>
             <div className="min-w-0 space-y-2">
-              <Label htmlFor="method-select">Feature-selection method</Label>
-              <Select value={method} onValueChange={setMethod} disabled={mode === "auto"}>
-                <SelectTrigger id="method-select">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {FEATURE_METHODS.map((m) => (
-                    <SelectItem key={m} value={m}>
-                      {m}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="min-w-0 space-y-2">
-              <Label htmlFor="value-column-select">Value column to analyse</Label>
+              <div className="flex items-center gap-1.5">
+                <Label htmlFor="value-column-select">Value column to analyse</Label>
+                <InfoTip controlId="value-column-select" />
+              </div>
               <Select
                 value={String(effectiveColumnIndex)}
                 onValueChange={(value) => setSelectedColumnIndex(Number(value))}
@@ -1895,25 +2122,72 @@ export default function App() {
                   : "Single value column."}
               </p>
             </div>
-            <div className="min-w-0 space-y-2">
-              <Label htmlFor="model-select">Forecast model</Label>
-              <Select
-                value={model}
-                onValueChange={(value) => setModel(value as ForecastModelKey)}
-                disabled={mode === "auto"}
-              >
-                <SelectTrigger id="model-select">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {FORECAST_MODEL_KEYS.map((key) => (
-                    <SelectItem key={key} value={key}>
-                      {FORECAST_MODEL_LABELS[key]}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-sm font-medium">
+                Advanced settings (manual overrides)
+              </span>
+              <InfoTip controlId="advanced-settings" />
             </div>
+            <details
+              id="advanced-settings"
+              open={advancedOpen}
+              onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
+              className="rounded-md border p-3"
+            >
+              <summary className="cursor-pointer select-none text-sm font-medium">
+                Show the feature-selection method and forecast-model selectors
+              </summary>
+              <p className="mt-2 text-xs text-muted-foreground">
+                These selectors only apply in Manual mode: Auto runs every
+                method and model and picks the winner itself. Opening this
+                section changes no default.
+              </p>
+              <div className="mt-3 grid gap-4 sm:grid-cols-2">
+                <div className="min-w-0 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <Label htmlFor="method-select">Feature-selection method</Label>
+                    <InfoTip controlId="method-select" />
+                  </div>
+                  <Select value={method} onValueChange={setMethod} disabled={mode === "auto"}>
+                    <SelectTrigger id="method-select">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {FEATURE_METHODS.map((m) => (
+                        <SelectItem key={m} value={m}>
+                          {m}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="min-w-0 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <Label htmlFor="model-select">Forecast model</Label>
+                    <InfoTip controlId="model-select" />
+                  </div>
+                  <Select
+                    value={model}
+                    onValueChange={(value) => setModel(value as ForecastModelKey)}
+                    disabled={mode === "auto"}
+                  >
+                    <SelectTrigger id="model-select">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {FORECAST_MODEL_KEYS.map((key) => (
+                        <SelectItem key={key} value={key}>
+                          {FORECAST_MODEL_LABELS[key]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            </details>
           </div>
 
           {parseError ? (
@@ -1941,6 +2215,7 @@ export default function App() {
           <CardTitle className="flex items-center gap-2 text-base">
             <Sparkles className="h-5 w-5" aria-hidden />
             Automatic pipeline — one CSV, complete analysis
+            <InfoTip controlId="pipeline-steps" />
           </CardTitle>
           <CardDescription>
             {mode === "auto"
@@ -1961,6 +2236,22 @@ export default function App() {
         </CardContent>
       </Card>
 
+      {/* Always visible, including when the worker failed or was
+          cancelled: the trace is the honest record of what did run and
+          which [CODE] error stopped it. buildRunTrace accepts null
+          parsed/clean/bundle inputs. */}
+      <RunTracePanel groups={runTraceGroups} className="mb-6 space-y-3" />
+
+      <HelpCenter
+        view={helpView}
+        onViewChange={setHelpView}
+        docsFocus={docsFocus}
+        availableDatasetIds={datasets.map((dataset) => dataset.id)}
+        selectedDatasetId={datasetKey}
+        onSelectDataset={chooseBundledDataset}
+        onTutorialAction={handleTutorialAction}
+      />
+
       {/* Loading skeleton only while actually loading/awaiting a
           dataset: after a failed WASM load the header alert and the
           results placeholder below explain the retry, so claiming
@@ -1973,7 +2264,12 @@ export default function App() {
       ) : null}
 
       {activeClean && bundle ? (
-        <Tabs defaultValue="analyse">
+        <Tabs
+          value={activeTab}
+          onValueChange={(value) =>
+            setActiveTab(value as "analyse" | "showcase" | "hosting")
+          }
+        >
           <TabsList className="h-auto flex-wrap justify-start">
             <TabsTrigger value="analyse">Analyse &amp; predict</TabsTrigger>
             <TabsTrigger value="showcase">
@@ -2906,7 +3202,10 @@ export default function App() {
                 where an export stops being called from this site.
               </p>
               <div className="w-56 space-y-2">
-                <Label htmlFor="family-filter">Filter by family</Label>
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="family-filter">Filter by family</Label>
+                  <InfoTip controlId="family-filter" />
+                </div>
                 <Select value={familyFilter} onValueChange={setFamilyFilter}>
                   <SelectTrigger id="family-filter">
                     <SelectValue />
@@ -2961,119 +3260,11 @@ export default function App() {
           </TabsContent>
 
           <TabsContent value="hosting" className="space-y-4 pt-4">
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2">
-                  <Globe className="h-5 w-5" aria-hidden /> Hosted on GitHub Pages
-                  by the Pages workflow
-                </CardTitle>
-                <CardDescription>
-                  <code>site/build.sh</code> builds everything into{" "}
-                  <code>site/dist/</code>: the Vite bundle, the{" "}
-                  <code>wasm-pack --target web</code> package under{" "}
-                  <code>wasm/</code>, the existing fixture datasets under{" "}
-                  <code>data/</code>, a <code>.nojekyll</code> marker and the
-                  licence files. Vite is configured with a relative base (
-                  <code>base: "./"</code>), so <code>dist/</code> works from a
-                  repository sub-path and from a domain root. The sole GitHub
-                  Actions workflow (<code>.github/workflows/pages.yml</code>)
-                  builds <code>site/dist/</code> and deploys it to GitHub Pages
-                  on every push to <code>main</code> (or manually via{" "}
-                  <code>workflow_dispatch</code>). The deploy is gated by the
-                  site tests <code>site/build.sh</code> runs (script tests,
-                  real-WASM smoke, Vitest, type-check); the full Rust/Python
-                  checks still run locally via pre-commit.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4 text-sm">
-                <div>
-                  <p className="font-medium">Build and preview locally</p>
-                  <pre className="mt-2 overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs">
-                    {`./site/build.sh\npython3 -m http.server 8000 --directory site/dist\n# open http://localhost:8000/`}
-                  </pre>
-                </div>
-                <Separator />
-                <div>
-                  <p className="font-medium">How hosting works</p>
-                  <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted-foreground">
-                    <li>
-                      One-time: in the repository&apos;s{" "}
-                      <strong>Settings → Pages</strong>, set the source to{" "}
-                      <strong>GitHub Actions</strong>.
-                    </li>
-                    <li>
-                      Every push to <code>main</code> runs{" "}
-                      <code>.github/workflows/pages.yml</code>: it installs the
-                      pinned Rust toolchain + <code>wasm-pack</code> and Node,
-                      runs <code>./site/build.sh</code> to produce{" "}
-                      <code>site/dist/</code>, uploads it with{" "}
-                      <code>upload-pages-artifact</code> and deploys it with{" "}
-                      <code>deploy-pages</code>. You can also start it manually
-                      from the Actions tab (<code>workflow_dispatch</code>).
-                    </li>
-                    <li>
-                      Project-site Pages (<code>owner.github.io/repo/</code>)
-                      needs no change: all asset paths are relative.
-                    </li>
-                  </ol>
-                </div>
-                <Separator />
-                <div>
-                  <p className="font-medium">Installable offline PWA</p>
-                  <p className="mt-2 text-muted-foreground">
-                    The build ships <code>manifest.webmanifest</code> and a
-                    service worker (<code>sw.js</code>) that precaches this exact
-                    version: every hashed JS/CSS chunk, <code>index.html</code>,
-                    the WASM glue and binary, the fixture datasets and the
-                    icons. The cache name is a content hash, so an unchanged
-                    build keeps its cache and a new deploy installs beside the
-                    old one, then activates and deletes it. After the first
-                    load the app is installable from the browser and every
-                    analysis runs offline; all URLs are relative, so this works
-                    unchanged on a GitHub Pages project sub-path.
-                  </p>
-                </div>
-                <Separator />
-                <div>
-                  <p className="font-medium">Artefact loaded by this page</p>
-                  <KeyValueTable
-                    rows={[
-                      {
-                        label: "crate_version",
-                        value: crateVersion ?? "—",
-                      },
-                      {
-                        label: "WASM module",
-                        value: "wasm/time_series_wasm_v3_bg.wasm",
-                      },
-                      {
-                        label: "WASM size (measured here)",
-                        value: artefact
-                          ? `${formatInt(artefact.size)} bytes`
-                          : "loading…",
-                      },
-                      {
-                        label: "WASM SHA-256 (measured here)",
-                        value: artefact?.sha ?? "loading…",
-                      },
-                      {
-                        label: "Hostable directory",
-                        value: "site/dist/ (deployed to GitHub Pages by .github/workflows/pages.yml)",
-                      },
-                    ]}
-                  />
-                </div>
-                <p className="text-muted-foreground">
-                  Bundled datasets are the existing verification fixtures
-                  (AirPassengers, Mauna Loa CO₂, sunspots, the seeded synthetic
-                  series and the generated DST business-day series); their
-                  sources and licences are in the repository <code>NOTICE</code>{" "}
-                  file, copied into <code>dist/</code> by the build.
-                </p>
-              </CardContent>
-            </Card>
+            {hostingContent}
           </TabsContent>
         </Tabs>
+      ) : activeTab === "hosting" ? (
+        hostingContent
       ) : (
         <Card>
           <CardContent className="pt-6 text-sm text-muted-foreground">
@@ -3101,4 +3292,5 @@ export default function App() {
       </footer>
     </div>
   );
+  return <HelpProvider value={helpController}>{page}</HelpProvider>;
 }

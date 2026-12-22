@@ -1,6 +1,7 @@
 import { AlertTriangle, CheckCircle2, Clock, RotateCcw } from "lucide-react";
 
 import { SeriesLineChart, seriesChartAriaLabel } from "@/components/Charts";
+import { InfoTip } from "@/components/InfoTip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -145,6 +146,7 @@ export function ShowcaseCard({
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle className="font-mono text-sm">{result.name}</CardTitle>
           <Badge variant="secondary">{result.family}</Badge>
+          <InfoTip controlId="showcase-inputs" />
           {ok ? (
             <Badge variant="outline" className="gap-1">
               <CheckCircle2 className="h-3 w-3" aria-hidden /> ran
