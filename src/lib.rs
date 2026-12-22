@@ -409,6 +409,7 @@ mod validation;
 mod var;
 mod varmax;
 mod vecm;
+mod workflow;
 
 pub use ffi::{
     align_series, align_series_onto_inferred_grid, ar_direct_forecast_series,

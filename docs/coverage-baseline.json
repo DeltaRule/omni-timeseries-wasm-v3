@@ -7877,7 +7877,7 @@
       ]
     },
     "src/lib.rs": {
-      "non_test_cutoff_line": 444,
+      "non_test_cutoff_line": 445,
       "non_test_lines": {
         "total": 0,
         "covered": 0,
