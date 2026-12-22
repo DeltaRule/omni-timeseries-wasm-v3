@@ -13,8 +13,17 @@ import {
 } from "lucide-react";
 
 import { LabelledBarChart, SeriesLineChart } from "@/components/Charts";
+import { HelpCenter } from "@/components/HelpCenter";
+import { InfoTip } from "@/components/InfoTip";
 import { MultivariateAutoCard } from "@/components/MultivariateAutoCard";
+import { RunTracePanel } from "@/components/RunTracePanel";
 import { ShowcaseCard } from "@/components/ShowcaseCard";
+import {
+  HelpProvider,
+  type DocsFocusRequest,
+  type HelpController,
+  type HelpView,
+} from "@/components/help-context";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -123,6 +132,8 @@ import {
   type LatestRequestTracker,
 } from "@/lib/dropzone";
 import { createLoadOnce, loadWasm, type LoadedWasm, type TimeSeriesWasm } from "@/lib/wasm";
+import { buildRunTrace } from "@/lib/run-trace";
+import type { TutorialAction } from "@/lib/tutorials";
 
 interface DatasetMeta {
   id: string;
@@ -505,6 +516,7 @@ export function CalendarSineToggle({
         Calendar sine candidates (day/week/month/year):{" "}
         {includeCalendarSines ? "on" : "off"}
       </Button>
+      <InfoTip controlId="calendar-sines-toggle" />
       <p className="text-xs text-muted-foreground">
         Each sine is <code>sin(0)</code> at its local period start, peaks
         mid-period, and returns toward <code>0</code> at the period end —
@@ -772,11 +784,14 @@ export function ComputeProgressPanel({
             {label} in a Web Worker… {percent}%
             {state.progress ? ` · ${state.progress.detail}` : ""}
           </p>
-          {onCancel ? (
-            <Button type="button" variant="outline" size="sm" onClick={onCancel}>
-              <X className="h-4 w-4" aria-hidden /> Cancel
-            </Button>
-          ) : null}
+          <span className="flex items-center gap-2">
+            <InfoTip controlId="progress-cancel" />
+            {onCancel ? (
+              <Button type="button" variant="outline" size="sm" onClick={onCancel}>
+                <X className="h-4 w-4" aria-hidden /> Cancel
+              </Button>
+            ) : null}
+          </span>
         </div>
         <div
           className="h-2 w-full overflow-hidden rounded-full bg-muted"
@@ -886,6 +901,27 @@ export default function App() {
   // picking the consensus lag and best model itself. Manual mode
   // exposes the method/model selectors as before.
   const [mode, setMode] = useState<"auto" | "manual">("auto");
+  // Which results tab is open. Controlled so tutorials can open one for you
+  // (the tab is only mounted once results exist).
+  const [activeTab, setActiveTab] = useState<"analyse" | "showcase" | "hosting">(
+    "analyse",
+  );
+  // Help centre view and docs focus, shared with every InfoTip through
+  // help-context so a tooltip's "Open docs" lands on the exact entry.
+  const [helpView, setHelpView] = useState<HelpView>("tutorials");
+  const [docsFocus, setDocsFocus] = useState<DocsFocusRequest | null>(null);
+  const helpController = useMemo<HelpController>(
+    () => ({
+      openDoc: (id: string) => {
+        setHelpView("docs");
+        setDocsFocus((previous) => ({
+          id,
+          nonce: (previous?.nonce ?? 0) + 1,
+        }));
+      },
+    }),
+    [],
+  );
   const [method, setMethod] = useState<string>("pearson");
   // Value column to analyse for multi-column CSVs (null = first column).
   const [selectedColumnIndex, setSelectedColumnIndex] = useState<number | null>(null);
@@ -931,6 +967,36 @@ export default function App() {
     datasetKey: string;
   } | null>(null);
   const bundledLoadTokenRef = useRef<number | null>(null);
+
+  // Programmatic bundled-dataset selection for the example gallery and
+  // tutorials. The dataset <Select> keeps its own copy of this token dance
+  // inline (it is the user-request path the ordering tests pin); this helper
+  // is the same behaviour for one-click loads.
+  function chooseBundledDataset(value: string) {
+    const token = fileRequestTracker.begin();
+    pendingBundledSelectionRef.current = { token, datasetKey: value };
+    setDatasetKey(value);
+    setParseError(null);
+  }
+
+  // Tutorial actions that change app state. "open-docs" is handled by the
+  // HelpCenter itself (it switches its own view and focuses the entry).
+  function handleTutorialAction(action: TutorialAction) {
+    switch (action.kind) {
+      case "set-mode":
+        setMode(action.mode);
+        break;
+      case "load-dataset":
+        chooseBundledDataset(action.datasetId);
+        break;
+      case "open-tab":
+        setActiveTab(action.tab);
+        break;
+      case "open-docs":
+        helpController.openDoc(action.docId);
+        break;
+    }
+  }
 
   // Publish a loaded WASM module: mark it ready, clear any earlier
   // load error, and fill in the crate/artefact facts. Used both by
@@ -1638,7 +1704,32 @@ export default function App() {
     manualMethod: method,
   });
 
-  return (
+  // Grouped "what ran" trace for the current run (inputs, steps, exports,
+  // errors). Pure derivation lives in lib/run-trace.ts and is unit-tested.
+  const runTraceGroups = buildRunTrace({
+    datasetLabel:
+      droppedLabel ??
+      datasets.find((d) => d.id === datasetKey)?.title ??
+      "custom CSV",
+    parsed,
+    clean: activeClean,
+    selectedColumn: columnOptions[effectiveColumnIndex] ?? null,
+    valueColumnCount: columnOptions.length,
+    mode,
+    method,
+    model,
+    includeCalendarSines,
+    futureRowsApplied: futureRowsApplied(futureRows),
+    steps: pipelineSteps,
+    analysisStatus: analysisState.status,
+    analysisError: analysisState.error,
+    bundle,
+    showcaseStatus: showcaseState.status,
+    showcaseError: showcaseState.error,
+    showcaseResults,
+  });
+
+  const page = (
     <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
       <header className="space-y-3 pb-6">
         <div className="flex flex-wrap items-center gap-2">
@@ -1785,7 +1876,10 @@ export default function App() {
           </div>
 
           <div className="space-y-2">
-            <Label id="analysis-mode-label">Analysis mode</Label>
+            <div className="flex items-center gap-1.5">
+              <Label id="analysis-mode-label">Analysis mode</Label>
+              <InfoTip controlId="analysis-mode" />
+            </div>
             <div className="flex flex-wrap items-center gap-2" role="group" aria-labelledby="analysis-mode-label">
               <Button
                 type="button"
@@ -1812,9 +1906,12 @@ export default function App() {
             </p>
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid gap-4 sm:grid-cols-2">
             <div className="min-w-0 space-y-2">
-              <Label htmlFor="dataset-select">Bundled dataset (existing fixtures)</Label>
+              <div className="flex items-center gap-1.5">
+                <Label htmlFor="dataset-select">Bundled dataset (existing fixtures)</Label>
+                <InfoTip controlId="dataset-select" />
+              </div>
               <Select
                 value={datasetKey}
                 onValueChange={(value) => {
@@ -1852,22 +1949,10 @@ export default function App() {
               </Select>
             </div>
             <div className="min-w-0 space-y-2">
-              <Label htmlFor="method-select">Feature-selection method</Label>
-              <Select value={method} onValueChange={setMethod} disabled={mode === "auto"}>
-                <SelectTrigger id="method-select">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {FEATURE_METHODS.map((m) => (
-                    <SelectItem key={m} value={m}>
-                      {m}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="min-w-0 space-y-2">
-              <Label htmlFor="value-column-select">Value column to analyse</Label>
+              <div className="flex items-center gap-1.5">
+                <Label htmlFor="value-column-select">Value column to analyse</Label>
+                <InfoTip controlId="value-column-select" />
+              </div>
               <Select
                 value={String(effectiveColumnIndex)}
                 onValueChange={(value) => setSelectedColumnIndex(Number(value))}
@@ -1895,25 +1980,67 @@ export default function App() {
                   : "Single value column."}
               </p>
             </div>
-            <div className="min-w-0 space-y-2">
-              <Label htmlFor="model-select">Forecast model</Label>
-              <Select
-                value={model}
-                onValueChange={(value) => setModel(value as ForecastModelKey)}
-                disabled={mode === "auto"}
-              >
-                <SelectTrigger id="model-select">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {FORECAST_MODEL_KEYS.map((key) => (
-                    <SelectItem key={key} value={key}>
-                      {FORECAST_MODEL_LABELS[key]}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-sm font-medium">
+                Advanced settings (manual overrides)
+              </span>
+              <InfoTip controlId="advanced-settings" />
             </div>
+            <details id="advanced-settings" className="rounded-md border p-3">
+              <summary className="cursor-pointer select-none text-sm font-medium">
+                Show the feature-selection method and forecast-model selectors
+              </summary>
+              <p className="mt-2 text-xs text-muted-foreground">
+                These selectors only apply in Manual mode: Auto runs every
+                method and model and picks the winner itself. Opening this
+                section changes no default.
+              </p>
+              <div className="mt-3 grid gap-4 sm:grid-cols-2">
+                <div className="min-w-0 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <Label htmlFor="method-select">Feature-selection method</Label>
+                    <InfoTip controlId="method-select" />
+                  </div>
+                  <Select value={method} onValueChange={setMethod} disabled={mode === "auto"}>
+                    <SelectTrigger id="method-select">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {FEATURE_METHODS.map((m) => (
+                        <SelectItem key={m} value={m}>
+                          {m}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="min-w-0 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <Label htmlFor="model-select">Forecast model</Label>
+                    <InfoTip controlId="model-select" />
+                  </div>
+                  <Select
+                    value={model}
+                    onValueChange={(value) => setModel(value as ForecastModelKey)}
+                    disabled={mode === "auto"}
+                  >
+                    <SelectTrigger id="model-select">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {FORECAST_MODEL_KEYS.map((key) => (
+                        <SelectItem key={key} value={key}>
+                          {FORECAST_MODEL_LABELS[key]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            </details>
           </div>
 
           {parseError ? (
@@ -1941,6 +2068,7 @@ export default function App() {
           <CardTitle className="flex items-center gap-2 text-base">
             <Sparkles className="h-5 w-5" aria-hidden />
             Automatic pipeline — one CSV, complete analysis
+            <InfoTip controlId="pipeline-steps" />
           </CardTitle>
           <CardDescription>
             {mode === "auto"
@@ -1961,6 +2089,16 @@ export default function App() {
         </CardContent>
       </Card>
 
+      <HelpCenter
+        view={helpView}
+        onViewChange={setHelpView}
+        docsFocus={docsFocus}
+        availableDatasetIds={datasets.map((dataset) => dataset.id)}
+        selectedDatasetId={datasetKey}
+        onSelectDataset={chooseBundledDataset}
+        onTutorialAction={handleTutorialAction}
+      />
+
       {/* Loading skeleton only while actually loading/awaiting a
           dataset: after a failed WASM load the header alert and the
           results placeholder below explain the retry, so claiming
@@ -1973,7 +2111,12 @@ export default function App() {
       ) : null}
 
       {activeClean && bundle ? (
-        <Tabs defaultValue="analyse">
+        <Tabs
+          value={activeTab}
+          onValueChange={(value) =>
+            setActiveTab(value as "analyse" | "showcase" | "hosting")
+          }
+        >
           <TabsList className="h-auto flex-wrap justify-start">
             <TabsTrigger value="analyse">Analyse &amp; predict</TabsTrigger>
             <TabsTrigger value="showcase">
@@ -2108,6 +2251,8 @@ export default function App() {
                 </CardContent>
               </Card>
             </div>
+
+            <RunTracePanel groups={runTraceGroups} />
 
             <Card>
               <CardHeader className="pb-3">
@@ -2906,7 +3051,10 @@ export default function App() {
                 where an export stops being called from this site.
               </p>
               <div className="w-56 space-y-2">
-                <Label htmlFor="family-filter">Filter by family</Label>
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="family-filter">Filter by family</Label>
+                  <InfoTip controlId="family-filter" />
+                </div>
                 <Select value={familyFilter} onValueChange={setFamilyFilter}>
                   <SelectTrigger id="family-filter">
                     <SelectValue />
@@ -3101,4 +3249,5 @@ export default function App() {
       </footer>
     </div>
   );
+  return <HelpProvider value={helpController}>{page}</HelpProvider>;
 }

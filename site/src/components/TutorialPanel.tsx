@@ -1,0 +1,162 @@
+// Guided tutorials rendered in-app: choose a walkthrough, follow ordered
+// steps, mark them done, read the linked offline doc entries and perform the
+// step's action with one click where the page supports it.
+import { useMemo, useState } from "react";
+
+import { InfoTip } from "@/components/InfoTip";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { docEntryById } from "@/lib/docs";
+import { exampleById } from "@/lib/examples";
+import {
+  TUTORIALS,
+  type TutorialAction,
+  type TutorialId,
+} from "@/lib/tutorials";
+
+/** Human label for a tutorial action button. */
+export function tutorialActionLabel(action: TutorialAction): string {
+  switch (action.kind) {
+    case "set-mode":
+      return action.mode === "auto" ? "Switch to Auto mode" : "Switch to Manual mode";
+    case "load-dataset": {
+      const example = exampleById(action.datasetId);
+      return `Load ${example?.title ?? action.datasetId}`;
+    }
+    case "open-tab":
+      return `Open the ${action.tab} tab`;
+    case "open-docs":
+      return `Read docs: ${docEntryById(action.docId)?.title ?? action.docId}`;
+  }
+}
+
+export function TutorialPanel({
+  onAction,
+  className,
+}: {
+  onAction: (action: TutorialAction) => void;
+  className?: string;
+}) {
+  const [tutorialId, setTutorialId] = useState<TutorialId>("auto");
+  const [completed, setCompleted] = useState<Set<string>>(new Set());
+
+  const tutorial = useMemo(
+    () => TUTORIALS.find((entry) => entry.id === tutorialId) ?? TUTORIALS[0],
+    [tutorialId],
+  );
+  if (!tutorial) {
+    return null;
+  }
+  const doneCount = tutorial.steps.filter((step) =>
+    completed.has(`${tutorial.id}:${step.id}`),
+  ).length;
+  const toggleStep = (stepId: string) => {
+    const key = `${tutorial.id}:${stepId}`;
+    setCompleted((previous) => {
+      const next = new Set(previous);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  };
+
+  return (
+    <section
+      id="tutorials"
+      aria-labelledby="tutorials-heading"
+      className={className ?? "space-y-3"}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 id="tutorials-heading" className="text-lg font-semibold">
+          Guided tutorials
+        </h2>
+        <InfoTip controlId="tutorials" />
+      </div>
+      <div
+        className="flex flex-wrap gap-2"
+        role="group"
+        aria-label="Choose a tutorial"
+      >
+        {TUTORIALS.map((entry) => (
+          <Button
+            key={entry.id}
+            type="button"
+            size="sm"
+            variant={entry.id === tutorial.id ? "default" : "outline"}
+            aria-pressed={entry.id === tutorial.id}
+            onClick={() => setTutorialId(entry.id)}
+          >
+            {entry.title}
+          </Button>
+        ))}
+      </div>
+      <div className="space-y-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="font-semibold">{tutorial.title}</h3>
+          <Badge variant="secondary">{tutorial.level}</Badge>
+          <Badge variant="outline">
+            {doneCount}/{tutorial.steps.length} steps done
+          </Badge>
+        </div>
+        <p className="text-sm text-muted-foreground">{tutorial.summary}</p>
+        <p className="text-sm">
+          <strong>Outcome:</strong> {tutorial.outcome}
+        </p>
+      </div>
+      <ol className="space-y-3">
+        {tutorial.steps.map((step, index) => {
+          const key = `${tutorial.id}:${step.id}`;
+          const done = completed.has(key);
+          return (
+            <li
+              key={step.id}
+              aria-current={done ? undefined : "step"}
+              className="space-y-2 rounded-md border p-3"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <p className="font-medium">
+                  {index + 1}. {step.title}
+                </p>
+                <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={done}
+                    onChange={() => toggleStep(step.id)}
+                  />
+                  Done
+                </label>
+              </div>
+              <p className="text-sm text-muted-foreground">{step.body}</p>
+              <div className="flex flex-wrap items-center gap-2">
+                {step.action ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => onAction(step.action as TutorialAction)}
+                  >
+                    {tutorialActionLabel(step.action)}
+                  </Button>
+                ) : null}
+                {step.docIds.map((docId) => (
+                  <Button
+                    key={docId}
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onAction({ kind: "open-docs", docId })}
+                  >
+                    Docs: {docEntryById(docId)?.title ?? docId}
+                  </Button>
+                ))}
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}

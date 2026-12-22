@@ -1788,3 +1788,54 @@ def test_latest_review_fixes_readme_mutual_info_threshold_adf_lag_and_mode_label
     assert 'aria-labelledby="analysis-mode-label"' in app
     assert "<Label>Analysis mode</Label>" not in app
     assert 'aria-label="Analysis mode"' not in app
+
+
+def test_help_center_documents_every_export_and_major_control_offline():
+    # The docs framework is part of the page, not just a library:
+    # HelpCenter renders the tutorials/docs/gallery, RunTracePanel shows
+    # what ran, and the advanced settings are progressive disclosure.
+    app = (SITE / "src" / "App.tsx").read_text()
+    for marker in [
+        "<HelpCenter",
+        "<RunTracePanel groups={runTraceGroups} />",
+        'id="advanced-settings"',
+        "buildRunTrace({",
+    ]:
+        assert marker in app, marker
+
+    docs_path = SITE / "src" / "lib" / "docs.ts"
+    docs = docs_path.read_text()
+    # Everything is bundled: no fetch in the docs module, so search and
+    # navigation work offline on GitHub Pages.
+    assert "fetch(" not in docs
+    # One generated entry per live export, from the same registry the
+    # coverage gate enforces.
+    assert "SHOWCASE.map(exportEntry)" in docs
+    # Every major control has a docs entry AND an InfoTip at its use site.
+    match = re.search(
+        r"export const MAJOR_CONTROL_IDS = \[(.*?)\] as const", docs, re.DOTALL
+    )
+    assert match, "MAJOR_CONTROL_IDS not found"
+    control_ids = re.findall(r'"([^"]+)"', match.group(1))
+    assert len(control_ids) >= 10
+    all_sources = "\n".join(site_source_texts().values())
+    for control_id in control_ids:
+        assert f'controlId: "{control_id}"' in docs, control_id
+        assert f'controlId="{control_id}"' in all_sources, control_id
+
+    # The gallery and tutorials are wired with one-click actions.
+    for marker in [
+        "EXAMPLE_DATASETS",
+        "onSelectDataset",
+        "TUTORIALS",
+        "onTutorialAction",
+    ]:
+        assert marker in all_sources, marker
+    tutorials = (SITE / "src" / "lib" / "tutorials.ts").read_text()
+    for tutorial_id in [
+        "auto",
+        "manual-exog",
+        "chain-builder",
+        "configuration-sharing",
+    ]:
+        assert f'id: "{tutorial_id}"' in tutorials, tutorial_id

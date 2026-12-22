@@ -7,6 +7,7 @@
 import { useRef, useState } from "react";
 
 import { SeriesLineChart } from "@/components/Charts";
+import { InfoTip } from "@/components/InfoTip";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -261,10 +262,13 @@ export function MultivariateAutoCard({
           ) : null}
           {template !== "" || futureRowsText !== "" || futureRowsApplied ? (
             <div className="space-y-2">
-              <Label htmlFor="future-rows">
-                Future rows CSV (paste, append or upload rows; header example:{" "}
-                <code>{template}</code>)
-              </Label>
+              <div className="flex items-center gap-1.5">
+                <Label htmlFor="future-rows">
+                  Future rows CSV (paste, append or upload rows; header example:{" "}
+                  <code>{template}</code>)
+                </Label>
+                <InfoTip controlId="future-rows" />
+              </div>
               <textarea
                 id="future-rows"
                 className="min-h-24 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"

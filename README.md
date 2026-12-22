@@ -171,7 +171,7 @@ what the page exercises.
 | [`docs/timing-report.md`](docs/timing-report.md) (+ `timing-baseline.json`) | **Generated** manual timing-baseline audit of the work-budgeted exports (median-of-5 native release + Node WASM shapes mirroring `scale_timing_report`, incl. the over-budget rejects): recorded baseline (schema 1), manual `--compare` command with generous factor-plus-floor thresholds, via `verification/timing_audit.py` + `examples/node_timing.cjs` |
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
-| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-84-function showcase, and the site pre-commit gates |
+| [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-91-function showcase, in-app offline docs/tutorials/example gallery and the site pre-commit gates |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |
@@ -1002,6 +1002,20 @@ arguments exposes them as editable inputs on its card: change a
 value and that function re-runs immediately with the merged values
 (defaults for everything untouched), with a per-card and a global
 reset.
+
+**In-app documentation and guided learning (offline).** The page carries
+its own help centre: a searchable docs browser covering every UI option,
+glossary concept, formula, citation and WASM export
+(`site/src/lib/docs.ts`; per-export entries are generated from the live
+showcase registry, so an export cannot ship undocumented), an example
+dataset gallery with one-click load (`site/src/lib/examples.ts`), four
+guided tutorials for Auto, Manual/exog, the custom chain builder and
+configuration/sharing (`site/src/lib/tutorials.ts`), accessible tooltips on
+every major control linking to their doc entries, and a "what ran" run trace
+recording inputs, pipeline steps, analysis exports, worker status and
+errors (`site/src/lib/run-trace.ts`). Everything is bundled in the JS
+build, so docs search and navigation work offline on GitHub Pages; advanced
+settings are progressively disclosed.
 
 **Pre-commit gates** (in `.pre-commit-config.yaml`, stage
 `pre-commit`, `files:`-filtered to site/WASM changes): the fast,

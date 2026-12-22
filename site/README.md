@@ -221,6 +221,28 @@ datasets are gitignored build output; regenerate them with
   seeded synthetic series, the generated DST business-day series)
   copied from `verification/fixtures/` at build time — never
   duplicated by hand. Their licences are in the root `NOTICE`.
+- **In-app help, offline docs and guided tutorials.** The Help & docs
+  card is always available and needs no external documentation: a
+  searchable docs browser (`src/lib/docs.ts` + `src/components/DocsBrowser.tsx`)
+  covers every UI option, concept, formula, citation and every WASM export
+  (per-export entries are generated from the live showcase registry, so a new
+  export cannot ship undocumented); an example dataset gallery
+  (`src/lib/examples.ts`) describes the verified fixtures by category with
+  one-click load; and four guided tutorials (`src/lib/tutorials.ts`:
+  Auto, Manual/exog, custom chain builder, configuration/sharing) walk through
+  the flows with doc links and one-click actions. Every major control carries
+  an accessible `InfoTip` (a real button with `aria-describedby` and a
+  `role="tooltip"` popover) linking to its doc entry, advanced settings are
+  progressively disclosed, and the docs search supports arrow keys, Enter and
+  Escape with a live result count. Everything is bundled in the JS build, so
+  docs search and navigation work offline on GitHub Pages.
+- **"What ran" run trace.** The Analyse tab records the inputs you
+  supplied, each of the five pipeline steps with its status and output, every
+  analysis export with ok/error, the worker job status and every showcase
+  function with its wall-clock duration (`src/lib/run-trace.ts`,
+  `src/components/RunTracePanel.tsx`). It is derived from the same state the
+  page renders, so it can never claim a step ran that the stepper shows as
+  skipped or not started.
 - **Graphs.** Recharts throughout: the series/rolling/forecast chart,
   ACF/PACF and feature-score bars, seasonal and resampling charts,
   and a chart on most showcase cards.
