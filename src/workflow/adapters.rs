@@ -93,8 +93,13 @@ fn escape_field(text: &str, delimiter: char, force_quote: bool) -> String {
     }
 }
 
-fn render_cell(column: &ColumnData, row: usize, delimiter: char) -> String {
-    match column {
+fn render_cell(
+    column: &ColumnData,
+    row: usize,
+    delimiter: char,
+    line: usize,
+) -> Result<String, WorkflowError> {
+    Ok(match column {
         ColumnData::I64(values) => values
             .get(row)
             .copied()
@@ -103,6 +108,15 @@ fn render_cell(column: &ColumnData, row: usize, delimiter: char) -> String {
         ColumnData::F64(values) => match values.get(row).copied().flatten() {
             None => String::new(),
             Some(value) if value.is_nan() => "NaN".to_owned(),
+            Some(value) if value.is_infinite() => {
+                return Err(WorkflowError::Csv {
+                    line,
+                    message: format!(
+                        "column is infinite ({value}); delimited transport carries only \
+                         finite values or NaN"
+                    ),
+                })
+            }
             Some(value) => value.to_string(),
         },
         ColumnData::Bool(values) => values
@@ -114,7 +128,7 @@ fn render_cell(column: &ColumnData, row: usize, delimiter: char) -> String {
             None => String::new(),
             Some(text) => escape_field(&text, delimiter, text.is_empty()),
         },
-    }
+    })
 }
 
 /// Serialize a columnar table to CSV/TSV with an optional metadata
@@ -132,7 +146,8 @@ pub(crate) fn table_to_delimited(
     }
     let separator = delimiter.char();
     let mut output = String::new();
-    if options.include_metadata && !is_empty_metadata(&table.metadata) {
+    let wrote_metadata = options.include_metadata && !is_empty_metadata(&table.metadata);
+    if wrote_metadata {
         output.push_str(METADATA_PREFIX);
         output.push_str(&to_json_string(&table.metadata)?);
         output.push('\n');
@@ -144,24 +159,28 @@ pub(crate) fn table_to_delimited(
         output.push_str(&escape_field(&column.name, separator, false));
     }
     output.push('\n');
+    let first_row_line = if wrote_metadata { 3 } else { 2 };
     for row in 0..table.row_count {
         for (index, column) in table.columns.iter().enumerate() {
             if index > 0 {
                 output.push(separator);
             }
-            output.push_str(&render_cell(&column.data, row, separator));
+            output.push_str(&render_cell(
+                &column.data,
+                row,
+                separator,
+                first_row_line + row,
+            )?);
         }
         output.push('\n');
     }
     Ok(output)
 }
 
-fn is_empty_metadata(metadata: &JsonValue) -> bool {
-    match metadata {
-        JsonValue::Null => true,
-        JsonValue::Object(map) => map.is_empty(),
-        _ => false,
-    }
+const fn is_empty_metadata(metadata: &JsonValue) -> bool {
+    // Only a literal `null` is omitted. An empty object is a real value
+    // and must round-trip as `{}`, not reappear as `null` on read.
+    matches!(metadata, JsonValue::Null)
 }
 
 /// One parsed delimited field; `quoted` distinguishes `""` (empty
@@ -191,6 +210,9 @@ struct DelimitedData {
     reason = "one RFC 4180 state machine handling quoting, metadata comments, line endings and strict errors in a single pass"
 )]
 fn parse_records(text: &str, delimiter: Delimiter) -> Result<DelimitedData, WorkflowError> {
+    // A UTF-8 BOM is common in files written by spreadsheets; it is not
+    // part of the first header name or of the metadata comment marker.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let separator = delimiter.char();
     let mut chars = text.chars().peekable();
     let mut metadata = JsonValue::Null;
@@ -902,5 +924,58 @@ mod tests {
             ),
             Err(WorkflowError::InvalidTable { .. })
         ));
+    }
+
+    #[test]
+    fn empty_object_metadata_round_trips_as_an_object() {
+        let table = ColumnarTable::new(
+            JsonValue::Object(BTreeMap::new()),
+            vec![Column::new("x", ColumnData::I64(vec![Some(1)])).expect("column")],
+        )
+        .expect("table");
+        let text = table_to_delimited(&table, Delimiter::Comma, DelimitedOptions::default())
+            .expect("serialize");
+        assert!(
+            text.starts_with(METADATA_PREFIX),
+            "empty-object metadata must be written, not omitted: {text:?}"
+        );
+        let back = table_from_delimited_typed(&text, Delimiter::Comma, &[ColumnType::Int64])
+            .expect("parse");
+        assert_eq!(back.metadata, JsonValue::Object(BTreeMap::new()));
+    }
+
+    #[test]
+    fn writer_refuses_infinite_floats_instead_of_emitting_unreadable_text() {
+        let table = ColumnarTable::new(
+            JsonValue::Null,
+            vec![
+                Column::new("f", ColumnData::F64(vec![Some(1.0), Some(f64::INFINITY)]))
+                    .expect("column"),
+            ],
+        )
+        .expect("table");
+        let error = table_to_delimited(&table, Delimiter::Comma, DelimitedOptions::default())
+            .expect_err("infinity cannot be represented");
+        assert!(matches!(error, WorkflowError::Csv { .. }));
+        assert!(error.to_string().contains("infinite"));
+    }
+
+    #[test]
+    fn a_leading_utf8_bom_is_ignored() {
+        let text = "\u{feff}# omni-metadata: {\"k\":\"v\"}\ntimestamp,value\n0,1.5\n";
+        let table = table_from_delimited_typed(
+            text,
+            Delimiter::Comma,
+            &[ColumnType::Int64, ColumnType::Float64],
+        )
+        .expect("parse");
+        assert_eq!(
+            table.column("timestamp").expect("column").data,
+            ColumnData::I64(vec![Some(0)])
+        );
+        assert_eq!(
+            table.metadata,
+            JsonValue::object([("k", JsonValue::from("v"))])
+        );
     }
 }

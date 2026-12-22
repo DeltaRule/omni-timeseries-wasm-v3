@@ -883,8 +883,22 @@ mod tests {
                 source.contains(&format!("pub fn {export}(")),
                 "generated node {export} has no matching export"
             );
+            assert!(
+                !manifest.description.trim().is_empty(),
+                "generated node {export} lost its doc description"
+            );
             assert_eq!(manifest.docs_link, "docs/api-reference.md");
         }
+        // A multi-line `#[allow(...)]` between the doc block and the
+        // export must not hide the description.
+        assert_eq!(
+            registry
+                .get("placeholder_mean")
+                .expect("raw export")
+                .description,
+            "Placeholder mean of an owned flat `Vec<f64>` (`Float64Array` / `number[]` in JS), \
+             demonstrating the owned-input shape at the boundary."
+        );
     }
 
     #[test]

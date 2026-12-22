@@ -936,114 +936,116 @@ impl Dataset {
     // ------------------------------------------------------------------
 
     /// Canonical columnar form: dataset/Series metadata in the table
-    /// metadata block and two columns per series
-    /// (`timestamp.<key>` / `value.<key>`).
+    /// metadata block plus three partition columns
+    /// (`timestamp` / `series_index` / `value`).
+    ///
+    /// Flattening by partition (rather than one timestamp/value column
+    /// pair per series) keeps every column the same length, which is
+    /// what the Arrow-like table and codec require, and it represents
+    /// partitioned datasets whose series have different lengths. Rows
+    /// stay grouped by series in series-key order and keep their order
+    /// inside a series; `series_index` indexes the sorted series list
+    /// recorded in the metadata block.
     pub(crate) fn to_columns(&self) -> Result<ColumnarTable, WorkflowError> {
-        let mut columns = Vec::with_capacity(self.series.len() * 2);
-        for series in &self.series {
-            let key = series.metadata.key.canonical();
-            columns.push(Column::new(
-                format!("timestamp.{key}"),
-                ColumnData::I64(
-                    series
-                        .timestamps_ms
-                        .iter()
-                        .map(|value| Some(*value))
-                        .collect(),
-                ),
-            )?);
-            columns.push(Column::new(
-                format!("value.{key}"),
-                ColumnData::F64((0..series.len()).map(|index| series.value(index)).collect()),
-            )?);
-        }
-        ColumnarTable::new(self.table_metadata(), columns)
-    }
-
-    /// Rebuild from [`Self::to_columns`], requiring exactly one
-    /// timestamp and one value column per metadata series.
-    pub(crate) fn from_columns(table: &ColumnarTable) -> Result<Self, WorkflowError> {
-        let (metadata, series_meta) = parse_table_metadata(&table.metadata, "columns")?;
-        let mut timestamps: BTreeMap<String, ColumnData> = BTreeMap::new();
-        let mut values: BTreeMap<String, ColumnData> = BTreeMap::new();
-        for column in &table.columns {
-            if let Some(key) = column.name.strip_prefix("timestamp.") {
-                if timestamps
-                    .insert(key.to_owned(), column.data.clone())
-                    .is_some()
-                {
-                    return Err(WorkflowError::DuplicateColumn {
-                        name: column.name.clone(),
-                    });
-                }
-            } else if let Some(key) = column.name.strip_prefix("value.") {
-                if values.insert(key.to_owned(), column.data.clone()).is_some() {
-                    return Err(WorkflowError::DuplicateColumn {
-                        name: column.name.clone(),
-                    });
-                }
-            } else {
-                return Err(WorkflowError::InvalidTable {
-                    format: "columns",
-                    message: format!("unexpected column {:?}", column.name),
-                });
+        let mut timestamps = Vec::with_capacity(usize::try_from(self.total_points()).unwrap_or(0));
+        let mut series_index = Vec::with_capacity(timestamps.capacity());
+        let mut values = Vec::with_capacity(timestamps.capacity());
+        for (index, series) in self.series.iter().enumerate() {
+            let index = i64::try_from(index).map_err(|_| WorkflowError::InvalidTable {
+                format: "columns",
+                message: "series index does not fit i64".to_owned(),
+            })?;
+            for (timestamp, value) in series.timestamps_ms.iter().zip(0..series.len()) {
+                timestamps.push(Some(*timestamp));
+                series_index.push(Some(index));
+                values.push(series.value(value));
             }
         }
-        let mut series = Vec::with_capacity(series_meta.len());
-        for (key_text, meta) in series_meta {
-            let ts = timestamps
-                .remove(&key_text)
-                .ok_or_else(|| WorkflowError::MissingColumn {
-                    name: format!("timestamp.{key_text}"),
-                })?;
-            let val = values
-                .remove(&key_text)
-                .ok_or_else(|| WorkflowError::MissingColumn {
-                    name: format!("value.{key_text}"),
-                })?;
-            let ColumnData::I64(ts_values) = ts else {
-                return Err(WorkflowError::ColumnTypeMismatch {
-                    column: format!("timestamp.{key_text}"),
-                    expected: "Int64",
-                    found: ts.type_name(),
-                });
-            };
-            let ColumnData::F64(val_values) = val else {
-                return Err(WorkflowError::ColumnTypeMismatch {
-                    column: format!("value.{key_text}"),
-                    expected: "Float64",
-                    found: val.type_name(),
-                });
-            };
-            let timestamps_ms = ts_values
-                .into_iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    value.ok_or_else(|| WorkflowError::InvalidTable {
+        ColumnarTable::new(
+            self.table_metadata(),
+            vec![
+                Column::new("timestamp", ColumnData::I64(timestamps))?,
+                Column::new("series_index", ColumnData::I64(series_index))?,
+                Column::new("value", ColumnData::F64(values))?,
+            ],
+        )
+    }
+
+    /// Rebuild from [`Self::to_columns`], requiring the three partition
+    /// columns and exactly one metadata entry per series index.
+    pub(crate) fn from_columns(table: &ColumnarTable) -> Result<Self, WorkflowError> {
+        let (metadata, series_meta) = parse_table_metadata(&table.metadata, "columns")?;
+        // The metadata block is a JSON object, so it iterates in canonical
+        // text order, which is not necessarily `SeriesKey`'s structural
+        // order (percent-encoding can reorder values). Sort explicitly so
+        // `series_index` means the same thing as in `to_columns`.
+        let mut ordered: Vec<(String, SeriesMetadata)> = series_meta.into_iter().collect();
+        ordered.sort_by(|left, right| left.1.key.cmp(&right.1.key));
+        let mut found: BTreeMap<&str, &ColumnData> = BTreeMap::new();
+        for column in &table.columns {
+            match column.name.as_str() {
+                "timestamp" | "series_index" | "value" => {
+                    found.insert(column.name.as_str(), &column.data);
+                }
+                other => {
+                    return Err(WorkflowError::InvalidTable {
                         format: "columns",
-                        message: format!("timestamp null at row {index} of {key_text}"),
+                        message: format!("unexpected column {other:?}"),
                     })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            series.push(Series::from_options(meta, timestamps_ms, val_values)?);
+                }
+            }
         }
-        if !timestamps.is_empty() {
-            return Err(WorkflowError::InvalidTable {
+        let require = |name: &str, expected: &'static str| -> Result<&ColumnData, WorkflowError> {
+            let data = found
+                .get(name)
+                .copied()
+                .ok_or_else(|| WorkflowError::MissingColumn {
+                    name: name.to_owned(),
+                })?;
+            if data.type_name() != expected {
+                return Err(WorkflowError::ColumnTypeMismatch {
+                    column: name.to_owned(),
+                    expected,
+                    found: data.type_name(),
+                });
+            }
+            Ok(data)
+        };
+        let ColumnData::I64(timestamps) = require("timestamp", "Int64")? else {
+            unreachable!("require checked the column type");
+        };
+        let ColumnData::I64(indices) = require("series_index", "Int64")? else {
+            unreachable!("require checked the column type");
+        };
+        let ColumnData::F64(values) = require("value", "Float64")? else {
+            unreachable!("require checked the column type");
+        };
+        let mut per_series: Vec<(Vec<i64>, Vec<Option<f64>>)> =
+            ordered.iter().map(|_| (Vec::new(), Vec::new())).collect();
+        for (row, ((timestamp, index), value)) in
+            timestamps.iter().zip(indices).zip(values).enumerate()
+        {
+            let timestamp = timestamp.ok_or_else(|| WorkflowError::InvalidTable {
                 format: "columns",
-                message: format!(
-                    "timestamp column without series metadata: {:?}",
-                    timestamps.keys().collect::<Vec<_>>()
-                ),
-            });
+                message: format!("timestamp null at row {row}"),
+            })?;
+            let index = index.ok_or_else(|| WorkflowError::InvalidTable {
+                format: "columns",
+                message: format!("series_index null at row {row}"),
+            })?;
+            let slot = usize::try_from(index)
+                .ok()
+                .and_then(|index| per_series.get_mut(index))
+                .ok_or_else(|| WorkflowError::InvalidTable {
+                    format: "columns",
+                    message: format!("series_index {index} at row {row} has no metadata entry"),
+                })?;
+            slot.0.push(timestamp);
+            slot.1.push(*value);
         }
-        if !values.is_empty() {
-            return Err(WorkflowError::InvalidTable {
-                format: "columns",
-                message: format!(
-                    "value column without series metadata: {:?}",
-                    values.keys().collect::<Vec<_>>()
-                ),
-            });
+        let mut series = Vec::with_capacity(ordered.len());
+        for ((_, meta), (timestamps, values)) in ordered.into_iter().zip(per_series) {
+            series.push(Series::from_options(meta, timestamps, values)?);
         }
         Self::new(metadata, series)
     }
@@ -2214,17 +2216,52 @@ mod tests {
         let table = dataset.to_columns().expect("columns");
         assert_eq!(Dataset::from_columns(&table).expect("back"), dataset);
 
+        // Partitioned datasets may have series of different lengths and
+        // empty series; the flat bridge represents all of them.
+        let partitioned = Dataset::new(
+            dataset_metadata(),
+            vec![
+                series(
+                    "series=a",
+                    &[0, 1, 2, 3],
+                    &[Some(1.0), None, Some(f64::NAN), Some(4.0)],
+                ),
+                series("series=b", &[5], &[Some(9.0)]),
+                series("series=c", &[], &[]),
+            ],
+        )
+        .expect("partitioned");
+        let table = partitioned.to_columns().expect("columns");
+        assert_eq!(Dataset::from_columns(&table).expect("back"), partitioned);
+
         let mut broken = table.clone();
         let column = broken
             .columns
             .iter_mut()
-            .find(|column| column.name == "value.series=a")
+            .find(|column| column.name == "value")
             .expect("value column");
         column.data = ColumnData::I64(vec![Some(0); column.data.len()]);
         assert!(matches!(
             Dataset::from_columns(&broken),
             Err(WorkflowError::ColumnTypeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn columnar_bridge_indexes_by_series_key_not_metadata_text_order() {
+        // Canonical text order ("x=!" < "x=%20") differs from the
+        // structural SeriesKey order (" " < "!"), so a naive index into
+        // the metadata object would swap the partitions.
+        let dataset = Dataset::new(
+            DatasetMetadata::default(),
+            vec![
+                series("x= ", &[0], &[Some(1.0)]),
+                series("x=!", &[1, 2], &[Some(2.0), None]),
+            ],
+        )
+        .expect("dataset");
+        let table = dataset.to_columns().expect("columns");
+        assert_eq!(Dataset::from_columns(&table).expect("back"), dataset);
     }
 
     #[test]

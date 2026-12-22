@@ -52,7 +52,7 @@
 //! single edit-time connection, and [`Workflow::topological_order`] is
 //! the deterministic run-time order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::error::WorkflowError;
 use super::id::{validate_id, validate_port_name, EdgeId, NodeId, Seed};
@@ -1033,7 +1033,22 @@ impl Workflow {
     }
 
     /// Deterministic run order (Kahn's algorithm, smallest id first).
+    ///
+    /// Dangling edges are an error here, not silently ignored: an edge
+    /// naming a missing node would otherwise make the returned order
+    /// look complete while the graph it describes is not.
     pub(crate) fn topological_order(&self) -> Result<Vec<NodeId>, WorkflowError> {
+        let known: BTreeSet<&NodeId> = self.nodes.iter().map(|node| &node.id).collect();
+        for edge in &self.edges {
+            for endpoint in [&edge.from.node, &edge.to.node] {
+                if !known.contains(endpoint) {
+                    return Err(WorkflowError::DanglingEdge {
+                        edge_id: edge.id.to_string(),
+                        endpoint: endpoint.to_string(),
+                    });
+                }
+            }
+        }
         let adjacency = self.adjacency();
         let mut indegree: BTreeMap<&NodeId, usize> =
             adjacency.keys().map(|node| (*node, 0_usize)).collect();
@@ -1154,44 +1169,76 @@ impl MigrationRegistry {
         }
     }
 
-    /// Register one step, rejecting duplicate source versions.
+    /// Register one step, rejecting an exact duplicate `(from, to)` edge.
+    /// Several steps may leave the same version (the router searches for a
+    /// path to the requested target).
     pub(crate) fn register(&mut self, migration: Migration) -> Result<(), WorkflowError> {
         if self
             .migrations
             .iter()
-            .any(|existing| existing.from == migration.from)
+            .any(|existing| existing.from == migration.from && existing.to == migration.to)
         {
             return Err(invalid(
                 "$.schema_version",
-                format!("duplicate migration from version {}", migration.from),
+                format!("duplicate migration {} -> {}", migration.from, migration.to),
             ));
         }
         self.migrations.push(migration);
-        self.migrations.sort_by_key(|migration| migration.from);
+        self.migrations
+            .sort_by_key(|migration| (migration.from, migration.to));
         Ok(())
     }
 
     /// Apply the shortest deterministic chain from `from` to `to`.
+    ///
+    /// The search is breadth-first, so a greedy first hop can never lead
+    /// into a dead end while a longer path exists. Ties are broken by
+    /// ascending destination version.
     pub(crate) fn migrate(
         &self,
-        mut value: JsonValue,
+        value: JsonValue,
         from: u32,
         to: u32,
     ) -> Result<JsonValue, WorkflowError> {
-        let mut version = from;
-        let mut visited = BTreeSet::new();
-        while version != to {
-            if !visited.insert(version) {
-                return Err(WorkflowError::UnsupportedMigration { from: version, to });
+        if from == to {
+            return Ok(value);
+        }
+        let mut visited: BTreeSet<u32> = BTreeSet::from([from]);
+        let mut queue: VecDeque<u32> = VecDeque::from([from]);
+        let mut predecessor: BTreeMap<u32, &Migration> = BTreeMap::new();
+        while let Some(version) = queue.pop_front() {
+            if version == to {
+                break;
             }
-            let next = self
+            let mut candidates: Vec<&Migration> = self
                 .migrations
                 .iter()
                 .filter(|migration| migration.from == version)
-                .min_by_key(|migration| migration.to)
-                .ok_or(WorkflowError::UnsupportedMigration { from: version, to })?;
-            value = (next.apply)(value)?;
-            version = next.to;
+                .collect();
+            candidates.sort_by_key(|migration| migration.to);
+            for migration in candidates {
+                if visited.insert(migration.to) {
+                    predecessor.insert(migration.to, migration);
+                    queue.push_back(migration.to);
+                }
+            }
+        }
+        if !visited.contains(&to) {
+            return Err(WorkflowError::UnsupportedMigration { from, to });
+        }
+        let mut chain: Vec<&Migration> = Vec::new();
+        let mut version = to;
+        while version != from {
+            let step = predecessor
+                .get(&version)
+                .ok_or(WorkflowError::UnsupportedMigration { from, to })?;
+            chain.push(step);
+            version = step.from;
+        }
+        chain.reverse();
+        let mut value = value;
+        for step in chain {
+            value = (step.apply)(value)?;
         }
         Ok(value)
     }
@@ -1208,7 +1255,6 @@ impl MigrationRegistry {
 /// dropping them.
 fn migrate_v0_to_v1(mut value: JsonValue) -> Result<JsonValue, WorkflowError> {
     let map = object_mut(&mut value, "$")?;
-    let _ = map.remove("version");
     map.insert(
         "schema_version".to_owned(),
         JsonValue::from(i64::from(SCHEMA_VERSION)),
@@ -1299,8 +1345,8 @@ fn migrate_v0_to_v1(mut value: JsonValue) -> Result<JsonValue, WorkflowError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        EdgeId, MigrationRegistry, NodeId, OutputPortConfig, PortRef, Position, RawInputRef, Seed,
-        Workflow, WorkflowEdge, WorkflowNode,
+        EdgeId, Migration, MigrationRegistry, NodeId, OutputPortConfig, PortRef, Position,
+        RawInputRef, Seed, Workflow, WorkflowEdge, WorkflowNode,
     };
     use crate::workflow::error::WorkflowError;
     use crate::workflow::json::{parse_json, JsonValue};
@@ -1515,6 +1561,82 @@ mod tests {
     }
 
     #[test]
+    fn v0_migration_keeps_fields_it_does_not_understand_for_v1_to_reject() {
+        // `version` is not part of the documented v0 shape. The migration
+        // must not silently delete it: v1 parsing rejects it, which is
+        // visible and actionable, unlike a silent drop.
+        let mut legacy = parse_json(
+            r#"{
+                "schema_version": 0,
+                "id": "wf_legacy",
+                "name": "legacy",
+                "version": 7,
+                "nodes": [],
+                "edges": []
+            }"#,
+        )
+        .expect("json");
+        assert!(matches!(
+            Workflow::from_json(&legacy),
+            Err(WorkflowError::InvalidSchema { .. })
+        ));
+        // Without the unknown field the same document migrates.
+        let JsonValue::Object(map) = &mut legacy else {
+            panic!("object");
+        };
+        map.remove("version");
+        Workflow::from_json(&legacy).expect("migrates");
+    }
+
+    fn identity_migration(value: JsonValue) -> Result<JsonValue, WorkflowError> {
+        Ok(value)
+    }
+
+    fn dead_end_migration(_value: JsonValue) -> Result<JsonValue, WorkflowError> {
+        Err(WorkflowError::InvalidSchema {
+            path: "$".to_owned(),
+            message: "dead end".to_owned(),
+        })
+    }
+
+    #[test]
+    fn migration_router_backtracks_instead_of_taking_the_first_hop() {
+        let mut migrations = MigrationRegistry::empty();
+        // A greedy router would take 0 -> 1 and fail; 0 -> 2 -> 3 exists.
+        migrations
+            .register(Migration {
+                from: 0,
+                to: 1,
+                apply: dead_end_migration,
+            })
+            .expect("register");
+        migrations
+            .register(Migration {
+                from: 0,
+                to: 2,
+                apply: identity_migration,
+            })
+            .expect("register");
+        migrations
+            .register(Migration {
+                from: 2,
+                to: 3,
+                apply: identity_migration,
+            })
+            .expect("register");
+        assert_eq!(
+            migrations
+                .migrate(JsonValue::Null, 0, 3)
+                .expect("path exists"),
+            JsonValue::Null
+        );
+        assert!(matches!(
+            migrations.migrate(JsonValue::Null, 0, 4),
+            Err(WorkflowError::UnsupportedMigration { from: 0, to: 4 })
+        ));
+    }
+
+    #[test]
     fn validation_accepts_the_fixture() {
         workflow().validate(&registry()).expect("valid workflow");
         workflow().topological_order().expect("acyclic");
@@ -1707,6 +1829,29 @@ mod tests {
         assert!(matches!(
             cycle.topological_order(),
             Err(WorkflowError::CycleDetected { .. })
+        ));
+    }
+
+    #[test]
+    fn topological_order_rejects_dangling_edges_instead_of_ignoring_them() {
+        // Missing source: the phantom node used to be skipped silently.
+        let mut dangling_source = workflow();
+        dangling_source
+            .edges
+            .push(edge("e9", ("n_missing", "series"), ("n_out", "table")));
+        assert!(matches!(
+            dangling_source.topological_order(),
+            Err(WorkflowError::DanglingEdge { .. })
+        ));
+
+        // Missing target: also an error rather than a complete-looking order.
+        let mut dangling_target = workflow();
+        dangling_target
+            .edges
+            .push(edge("e9", ("n_input", "series"), ("n_missing", "series")));
+        assert!(matches!(
+            dangling_target.topological_order(),
+            Err(WorkflowError::DanglingEdge { .. })
         ));
     }
 

@@ -28,6 +28,13 @@ use super::error::WorkflowError;
 /// Maximum array/object nesting accepted by [`parse_json`].
 pub(crate) const MAX_JSON_DEPTH: usize = 128;
 
+// Exact powers of two used for range checks on `f64 -> integer`
+// conversions. `i64::MAX as f64` is not usable as an inclusive bound
+// because it rounds up to 2^63, so the upper bounds are exclusive.
+const I64_MIN_AS_F64: f64 = -9_223_372_036_854_775_808.0; // -2^63
+const I64_MAX_EXCLUSIVE_AS_F64: f64 = 9_223_372_036_854_775_808.0; // 2^63
+const U64_MAX_EXCLUSIVE_AS_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64
+
 /// A JSON number that remembers whether it was written as an integer
 /// or a float, so a schema parameter round-trips without changing type.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,18 +65,21 @@ impl JsonNumber {
     /// integer, else `None`.
     #[allow(
         clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
         clippy::float_cmp,
-        reason = "exact integrality check: the candidate is compared with the original value after a range-checked cast"
+        reason = "exact integrality check: the value is range-checked against the i64 bounds before the cast, and an integral f64 in that range converts exactly"
     )]
     pub(crate) fn as_i64(self) -> Option<i64> {
         match self {
             Self::Integer(value) => Some(value),
             Self::Unsigned(value) => i64::try_from(value).ok(),
             Self::Float(value) => {
-                let candidate = value as i64;
-                if (candidate as f64) == value {
-                    Some(candidate)
+                // `value as i64` saturates, so an out-of-range float (for
+                // example 2^63, which casts to i64::MAX) would otherwise
+                // look exact. Check the half-open range first.
+                if value.fract() == 0.0
+                    && (I64_MIN_AS_F64..I64_MAX_EXCLUSIVE_AS_F64).contains(&value)
+                {
+                    Some(value as i64)
                 } else {
                     None
                 }
@@ -82,18 +92,17 @@ impl JsonNumber {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        clippy::float_cmp,
-        reason = "exact integrality check: the candidate is compared with the original value after a range-checked cast"
+        reason = "exact integrality check: the value is range-checked against the u64 bounds before the cast, and an integral f64 in that range converts exactly"
     )]
     pub(crate) fn as_u64(self) -> Option<u64> {
         match self {
             Self::Integer(value) => u64::try_from(value).ok(),
             Self::Unsigned(value) => Some(value),
             Self::Float(value) => {
-                let candidate = value as u64;
-                if (candidate as f64) == value {
-                    Some(candidate)
+                // Same saturation hazard as `as_i64`: 2^64 casts to
+                // u64::MAX, so require value < 2^64 explicitly.
+                if value.fract() == 0.0 && (0.0..U64_MAX_EXCLUSIVE_AS_F64).contains(&value) {
+                    Some(value as u64)
                 } else {
                     None
                 }
@@ -713,6 +722,11 @@ impl Parser<'_> {
             if let Ok(value) = token.parse::<u64>() {
                 return Ok(JsonValue::Number(JsonNumber::Unsigned(value)));
             }
+            // An integer literal that fits neither i64 nor u64 would be
+            // rounded silently by `parse::<f64>()`; refuse instead.
+            return Err(self.syntax(
+                "integer literal is out of range for i64/u64 (add a fractional part for a float)",
+            ));
         }
         let value = token
             .parse::<f64>()
@@ -886,5 +900,39 @@ mod tests {
         assert_eq!(parsed("\"x\"").as_str(), Some("x"));
         assert!(parsed("[]").as_array().is_some());
         assert!(parsed("{}").as_object().is_some());
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_rejected_not_rounded() {
+        // Integers that fit neither i64 nor u64 would silently lose
+        // precision if they fell through to f64.
+        for text in [
+            "18446744073709551616",
+            "-9223372036854775809",
+            "123456789012345678901234567890",
+        ] {
+            assert!(parse_json(text).is_err(), "accepted out-of-range {text}");
+        }
+        // Floats that overflow to infinity are still rejected.
+        assert!(parse_json("1e400").is_err());
+        // Exactly representable boundary values are fine.
+        assert_eq!(parsed("9223372036854775807").as_i64(), Some(i64::MAX));
+        assert_eq!(parsed("-9223372036854775808").as_i64(), Some(i64::MIN));
+        assert_eq!(parsed("18446744073709551615").as_u64(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn float_accessors_do_not_saturate_at_integer_bounds() {
+        // 2^63 and 2^64 round-trip through `as` (which saturates), so a
+        // naive check would return i64::MAX / u64::MAX for them.
+        assert_eq!(parsed("9223372036854775808.0").as_i64(), None);
+        assert_eq!(parsed("18446744073709551616.0").as_u64(), None);
+        assert_eq!(parsed("1e30").as_i64(), None);
+        assert_eq!(
+            parsed("9007199254740992.0").as_i64(),
+            Some(9_007_199_254_740_992)
+        );
+        assert_eq!(parsed("1e19").as_u64(), Some(10_000_000_000_000_000_000));
+        assert_eq!(parsed("1.5").as_u64(), None);
     }
 }

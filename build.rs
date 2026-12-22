@@ -104,24 +104,99 @@ fn parse_nodes(source: &str) -> Vec<RawNode> {
     nodes
 }
 
-/// Collect the contiguous `///` block immediately above the attribute,
-/// skipping intervening attribute lines, and return its first line.
+/// Collect the doc block immediately above the attribute, skipping
+/// intervening (possibly multi-line) attribute lines, and return its
+/// first paragraph joined into one line.
 fn doc_summary(source: &str, attr_start: usize) -> String {
-    let mut summary = String::new();
-    for line in source[..attr_start].lines().rev() {
+    let mut docs: Vec<&str> = Vec::new();
+    let mut lines = source[..attr_start].lines().rev();
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
-        if let Some(doc) = trimmed.strip_prefix("///") {
-            let doc = doc.trim();
-            if !doc.is_empty() {
-                summary = doc.to_owned();
-            }
-        } else if trimmed.starts_with("#[") || trimmed.is_empty() {
+        if trimmed.is_empty() {
             continue;
-        } else {
+        }
+        if let Some(doc) = trimmed.strip_prefix("///") {
+            docs.push(doc.trim());
+            continue;
+        }
+        if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+            // Skip the rest of a multi-line attribute.
+            let mut balance = bracket_balance(trimmed);
+            while balance > 0 {
+                let Some(next) = lines.next() else { break };
+                balance += bracket_balance(next.trim());
+            }
+            continue;
+        }
+        // A multi-line attribute's closing line (`)]`) does not start
+        // with `#[`. Collect until balanced; only treat the block as an
+        // attribute if the earliest line really opened one.
+        let mut balance = bracket_balance(trimmed);
+        if balance < 0 {
+            let mut block = vec![trimmed];
+            while balance < 0 {
+                let Some(next) = lines.next() else { break };
+                block.push(next.trim());
+                balance += bracket_balance(next.trim());
+            }
+            if block.last().is_some_and(|line| line.starts_with("#[")) {
+                continue;
+            }
+        }
+        break;
+    }
+    docs.reverse();
+    let mut summary = String::new();
+    for doc in docs {
+        if doc.is_empty() {
             break;
         }
+        if !summary.is_empty() {
+            summary.push(' ');
+        }
+        summary.push_str(doc);
     }
     summary
+}
+
+/// Net `[` minus `]` count of one line, ignoring string and char
+/// literals so punctuation inside an attribute argument cannot unbalance
+/// the scan.
+fn bracket_balance(line: &str) -> i32 {
+    let bytes = line.as_bytes();
+    let mut balance = 0_i32;
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'[' => balance += 1,
+            b']' => balance -= 1,
+            b'"' => {
+                index += 1;
+                while index < bytes.len() {
+                    match bytes[index] {
+                        b'\\' => index += 2,
+                        b'"' => break,
+                        _ => index += 1,
+                    }
+                }
+            }
+            b'\'' => {
+                // A char literal is `'x'`, `'\x'` or `'\u{...}'`; anything
+                // else (a lifetime such as `'static`) has no closing quote.
+                if bytes.get(index + 1) == Some(&b'\\') {
+                    index += 2;
+                    while index < bytes.len() && bytes[index] != b'\'' {
+                        index += 1;
+                    }
+                } else if bytes.get(index + 2) == Some(&b'\'') {
+                    index += 2;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    balance
 }
 
 /// Starting at `open_index` (the opening delimiter inside `text`), return

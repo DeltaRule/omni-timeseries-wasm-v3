@@ -44,6 +44,9 @@ layer is implemented here rather than pulling in `serde_json`.
   as lowercase `\u00xx`), integers kept integral, floats in shortest
   round-trip form, `\n` line endings. Pretty output is two-space
   indented and ends with one newline. NaN and infinity are rejected.
+  Integer literals outside `i64`/`u64` are an error rather than a
+  silently rounded `f64`, and float-to-integer accessors range-check
+  before casting instead of saturating.
 * **Metadata** is a closed schema: every defined field survives every
   conversion, and an unknown field is an error rather than a silent
   drop.
@@ -122,6 +125,11 @@ version bump, never a silent interpretation.
 * An older version with no registered migration fails with
   `UNSUPPORTED_MIGRATION`; there is never a partial or best-effort
   upgrade.
+* Migration chains are searched breadth-first over the registered
+  steps, so a step that leads to a dead end cannot hide a longer path to
+  the requested version; ties are broken by ascending destination
+  version. The same version may have several outgoing steps, but an
+  exact duplicate `(from, to)` step is rejected.
 
 Legacy v0 used `type` on nodes, flat
 `from_node`/`from_port`/`to_node`/`to_port` on edges, `input` instead of
@@ -153,7 +161,9 @@ Structural parsing checks JSON shape and identifier syntax.
 for one edit-time connection, and `Workflow::with_edge` applies it plus
 the duplicate check before returning the updated workflow.
 `Workflow::topological_order()` is the deterministic run order (Kahn's
-algorithm, smallest node id first).
+algorithm, smallest node id first). It also rejects an edge whose source
+or target node does not exist (`DANGLING_EDGE`) instead of silently
+ignoring it and returning a complete-looking order.
 
 ## 4. Port types and compatibility
 
@@ -219,10 +229,13 @@ Curated nodes have stable dotted names and are declared in
 
 Raw nodes are **generated**, never hand-maintained: `build.rs` scans the
 `#[wasm_bindgen]` exports in `src/ffi.rs`, maps each Rust parameter and
-return type to a port type, and writes `RAW_NODE_SPECS` into
+return type to a port type, takes the first paragraph of the export's doc
+comment (joined into one line, skipping any intervening attributes,
+including multi-line ones), and writes `RAW_NODE_SPECS` into
 `OUT_DIR/raw_nodes.rs`. `cargo:rerun-if-changed=src/ffi.rs` keeps it
 fresh, and a unit test asserts the generated node count equals the
-export count and that every generated node has a matching export.
+export count, that every generated node has a matching export, and that
+no description was lost.
 
 Type mapping:
 
@@ -359,6 +372,26 @@ optional `max_series` and `include_metadata`.
   `MAX_PREVIEW_SERIES` (10,000) or `MAX_PREVIEW_POINTS` (1,000,000)
   materialised points are errors, not truncations.
 
+### 6.6 Columnar bridge
+
+`Dataset::to_columns` / `Dataset::from_columns` is the representation the
+binary codec transports. The table metadata block holds the dataset and
+per-series metadata (the same closed schema as wide/long), and the rows
+are flattened by partition into three equally long columns:
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `timestamp` | `Int64` | UTC epoch milliseconds; never null. |
+| `series_index` | `Int64` | Index into the series list recorded in metadata (sorted by canonical key). |
+| `value` | `Float64` | `null` for a missing sample; a present `NaN` stays `NaN`. |
+
+Flattening by partition (rather than one timestamp/value pair per
+series) is what lets a valid dataset with series of *different lengths*
+and empty series cross the worker/WASM boundary: a `ColumnarTable` has
+one shared row count. Rows stay grouped by series and keep their order
+inside each series; reconstruction appends each row to its partition, so
+duplicates, gaps, and unsorted input survive exactly.
+
 ## 7. Columnar table and binary codec
 
 `ColumnarTable { metadata: JSON, columns: [Column], row_count }` holds
@@ -432,14 +465,19 @@ strings) and asserts exact encode/decode equality.
 from delimited text and JSON.
 
 * Delimiter is `,` (`CSV`) or tab (`TSV`).
+* A leading UTF-8 BOM is ignored, whether it precedes the metadata
+  preamble or the header.
 * An unquoted empty field is null; `""` is the empty string; `NaN` is a
-  present NaN; other floats must be finite.
+  present NaN; other floats must be finite. The writer refuses an
+  infinite float (`CSV_ERROR`) instead of emitting `inf`, which no
+  reader could parse back.
 * Quoting is RFC 4180: fields containing the delimiter, a quote, or a
   newline are wrapped in double quotes with embedded quotes doubled.
   A first field starting with `#` is quoted by the writer.
 * Metadata travels as `# omni-metadata: <canonical JSON>` and is
-  restored on read. Other `#` lines at record boundaries are ignored.
-  Records use `\n`; `\r\n` is accepted.
+  restored on read. Only literal `null` metadata is omitted, so an empty
+  object round-trips as `{}`. Other `#` lines at record boundaries are
+  ignored. Records use `\n`; `\r\n` is accepted.
 * A blank line after the header of a one-column table is a null row (the
   writer emits exactly that for a trailing null), so round-trips do not
   lose the last null.
@@ -470,30 +508,33 @@ Every `WorkflowError` variant has one stable code, never reused. Groups:
 
 ## 10. Verification
 
-The workflow foundation is covered by 78 native unit/contract tests:
+The workflow foundation is covered by 88 native unit/contract tests:
 
 * JSON: strict parsing, escape/surrogate handling, depth cap, canonical
-  key order, pretty golden, integer/float spelling, non-finite rejection.
+  key order, pretty golden, integer/float spelling, non-finite and
+  out-of-range number rejection, saturation-free accessors.
 * Ports: the complete 9x9 compatibility matrix, no implicit coercion,
   tabular classification.
 * Ids: deterministic and length-prefixed hashing, syntax/length limits,
   seed derivation.
 * Registry: curated + generated nodes, generated count equals WASM
-  exports, signature-derived ports/optionality, parameter defaults and
-  rejection, duplicate/malformed manifests.
+  exports, signature-derived ports/optionality, preserved descriptions,
+  parameter defaults and rejection, duplicate/malformed manifests.
 * Schema: canonical golden JSON round-trip, unknown-field rejection,
-  version diagnostics, v0 migration without dropping fields, graph
-  errors, edit-time connections, port compatibility, deterministic
-  topological order.
+  version diagnostics, v0 migration without dropping fields, non-greedy
+  migration routing, graph errors, edit-time connections, port
+  compatibility, deterministic topological order and dangling-edge
+  rejection.
 * Dataset: key canonicalisation, stable ordering, wide/long round-trips,
   duplicate policies, time-axis rules, null vs NaN, closed metadata
-  schema, metadata collisions, empty/single-point series, preview
-  sampling and caps.
+  schema, metadata collisions, empty/single-point/unequal series, the
+  partition columnar bridge, preview sampling and caps.
 * Codec: all column types, empty/zero-row tables, buffer split, golden
   payload, 64-case deterministic property round-trip, corruption and
   structural errors.
-* Adapters: CSV/TSV round-trips with quoting and metadata, inference,
-  wide/long dataset I/O, JSON text, CRLF and error paths.
+* Adapters: CSV/TSV round-trips with quoting and metadata, empty-object
+  metadata, BOM handling, infinity rejection, inference, wide/long
+  dataset I/O, JSON text, CRLF and error paths.
 
 Run the gates with:
 
