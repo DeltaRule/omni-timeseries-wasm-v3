@@ -108,7 +108,8 @@ there is no separate Run action.
   Resume dispatches them, including debounces whose deadline passed
   while paused.
 * **Cancel** (`cancel_node`) cancels a pending debounce or in-flight job,
-  terminates/respawns the worker, and suppresses automatic restarts.
+  terminates/respawns the worker, and suppresses automatic restarts
+  until the node is forced or its inputs change.
   **Force rerun** (`force_rerun`) cancels current work, bypasses the
   cache once, and queues a fresh run.
 * At most one in-flight job per node; the pool enforces it.
@@ -130,8 +131,10 @@ run counts.
 
 A failed node enters `error` and a BFS blocks its descendants on every
 outgoing edge *except* an edge from the `error` output port. The
-`Error` port type is exact-match only (no implicit conversion), and a
-node that declares an optional `error` output gets an `ErrorPayload`
+`Error` port type is exact-match only (no implicit conversion), and only
+an output port named `error` *and* typed `Error` is the failure channel:
+a same-named port of another type is an ordinary output. A node that
+declares an optional `error` output gets an `ErrorPayload`
 (`{code, message, details}`) there with its own output version. A handler
 branch connected to that port can therefore run while the normal branch
 is blocked.

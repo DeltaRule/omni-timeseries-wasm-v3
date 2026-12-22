@@ -25,8 +25,8 @@ use super::settings::EngineSettings;
 use super::state::{edge_visual_state, EdgeConditions, EdgeVisualState, NodeExecutionState};
 use super::worker::test_support::ScriptedBackend;
 use super::worker::{
-    encoded_transfer_buffers, JobStatus, NodeWarning, PoolEvent, WorkerJob, WorkerMessage,
-    WorkerPool, WorkerPoolConfig,
+    encoded_transfer_buffers, JobStatus, NodeWarning, PoolEvent, WorkerBackend, WorkerJob,
+    WorkerMessage, WorkerPool, WorkerPoolConfig,
 };
 
 // ----------------------------------------------------------------------
@@ -155,6 +155,18 @@ fn test_registry() -> NodeRegistry {
             "test.handler",
             vec![port_spec("in", PortType::Error, false)],
             vec![port_spec("out", PortType::Number, false)],
+            Vec::new(),
+            WorkBudget::Unbounded,
+        ),
+        // A port merely *named* `error`: it is an ordinary required
+        // Number output, never the failure channel.
+        test_manifest(
+            "test.fake_error",
+            Vec::new(),
+            vec![
+                port_spec("out", PortType::Number, false),
+                port_spec("error", PortType::Number, false),
+            ],
             Vec::new(),
             WorkBudget::Unbounded,
         ),
@@ -806,6 +818,93 @@ fn cancel_suspends_and_force_rerun_restarts() {
 }
 
 #[test]
+fn cancelling_an_already_finished_pool_job_does_not_strand_the_node() {
+    let mut workflow = Workflow::new("wf_stale_cancel", "stale cancel");
+    add_node(&mut workflow, "input", "input.timeseries", &[]);
+    let mut engine = GraphEngine::new(
+        workflow,
+        registry(),
+        EngineSettings::default(),
+        &EngineOptions::default(),
+        ScriptedBackend::new(),
+        0,
+    )
+    .expect("valid graph");
+    let job = engine.jobs().keys().next().cloned().expect("job");
+    // The pool finishes the job, but the engine has not applied its
+    // event yet: `pool.cancel` can no longer cancel it.
+    engine.pool_mut().force_complete(
+        &job,
+        BTreeMap::from([("series".to_owned(), JsonValue::from(1_i64))]),
+        1,
+    );
+    assert!(engine.cancel_node("input", 2));
+    let node = engine.node("input").expect("runtime");
+    assert!(
+        node.running_job.is_none() && node.queued_job.is_none(),
+        "job references must be cleared even when the pool no longer owns the job"
+    );
+
+    engine.pump(3);
+    assert!(engine.node("input").expect("runtime").running_job.is_none());
+    engine.force_rerun("input", 4);
+    assert_eq!(engine.jobs().len(), 1, "a fresh job can be dispatched");
+    assert!(engine.node("input").expect("runtime").running_job.is_some());
+}
+
+#[test]
+fn cancel_is_cleared_when_upstream_inputs_change() {
+    let mut workflow = Workflow::new("wf_cancel_upstream", "cancel upstream");
+    add_node(
+        &mut workflow,
+        "a",
+        "test.source",
+        &[("value", JsonValue::from(1_i64))],
+    );
+    add_node(
+        &mut workflow,
+        "b",
+        "test.add",
+        &[("delta", JsonValue::from(1_i64))],
+    );
+    connect(&mut workflow, "e0", "a", "out", "b", "in");
+    let settings = EngineSettings {
+        max_workers: 1,
+        ..EngineSettings::default()
+    };
+    let mut engine = GraphEngine::new(
+        workflow,
+        test_registry(),
+        settings,
+        &EngineOptions::default(),
+        ScriptedBackend::new(),
+        0,
+    )
+    .expect("valid graph");
+    let a_job = engine.jobs().keys().next().cloned().expect("a job");
+    engine.complete_job(
+        &a_job,
+        BTreeMap::from([("out".to_owned(), JsonValue::from(1_i64))]),
+        1,
+        1,
+    );
+    assert_eq!(engine.node_state("b"), Some(NodeExecutionState::Running));
+    assert!(engine.cancel_node("b", 2));
+    assert!(engine.node("b").expect("runtime").suspended);
+
+    engine
+        .set_param("a", "value", JsonValue::from(2_i64), 3)
+        .expect("valid param");
+    assert!(
+        !engine.node("b").expect("runtime").suspended,
+        "an upstream change lifts the user cancel"
+    );
+    drive(&mut engine);
+    assert_eq!(engine.node_state("b"), Some(NodeExecutionState::Success));
+    assert_eq!(run_counts(&engine)["b"], 1);
+}
+
+#[test]
 fn engine_enforces_work_budget_and_fails_the_node() {
     let mut workflow = Workflow::new("wf_budget", "budget");
     add_node(&mut workflow, "input", "input.timeseries", &[]);
@@ -1364,6 +1463,70 @@ fn error_isolation_blocks_only_the_failed_branch() {
 }
 
 #[test]
+fn blocked_descendants_stay_blocked_while_upstream_is_in_error() {
+    // A previously successful upstream keeps its outputs when a rerun
+    // fails. Those old outputs must not make the failure look healthy.
+    let mut workflow = Workflow::new("wf_error_retained", "retained error");
+    add_node(
+        &mut workflow,
+        "a",
+        "test.source",
+        &[("value", JsonValue::from(1_i64))],
+    );
+    add_node(
+        &mut workflow,
+        "b",
+        "test.add",
+        &[("delta", JsonValue::from(1_i64))],
+    );
+    add_node(
+        &mut workflow,
+        "c",
+        "test.add",
+        &[("delta", JsonValue::from(1_i64))],
+    );
+    connect(&mut workflow, "e0", "a", "out", "b", "in");
+    connect(&mut workflow, "e1", "b", "out", "c", "in");
+    let mut engine = GraphEngine::new(
+        workflow,
+        test_registry(),
+        EngineSettings::default(),
+        &EngineOptions::default(),
+        ScriptedBackend::new(),
+        0,
+    )
+    .expect("valid graph");
+    drive(&mut engine);
+    assert_eq!(engine.node_state("c"), Some(NodeExecutionState::Success));
+
+    engine.force_rerun("a", 100);
+    let job = engine.jobs().keys().next().cloned().expect("a job");
+    engine.fail_job(
+        &job,
+        EngineError::new(EngineErrorCode::NodeFailed, "boom"),
+        101,
+    );
+    assert_eq!(engine.node_state("a"), Some(NodeExecutionState::Error));
+    assert_eq!(engine.node_state("b"), Some(NodeExecutionState::Blocked));
+    assert_eq!(engine.node_state("c"), Some(NodeExecutionState::Blocked));
+
+    engine
+        .set_param("b", "delta", JsonValue::from(5_i64), 102)
+        .expect("valid param");
+    assert_eq!(engine.node_state("a"), Some(NodeExecutionState::Error));
+    assert_eq!(
+        engine.node_state("b"),
+        Some(NodeExecutionState::Blocked),
+        "b must stay blocked while a is in error, despite a's retained outputs"
+    );
+    assert_eq!(
+        engine.node_state("c"),
+        Some(NodeExecutionState::Blocked),
+        "c must not be revived through a blocked upstream"
+    );
+}
+
+#[test]
 fn error_output_port_routes_a_handler_branch() {
     let mut workflow = Workflow::new("wf_error_port", "error port");
     add_node(&mut workflow, "fallible", "test.fallible", &[]);
@@ -1416,6 +1579,69 @@ fn error_output_port_routes_a_handler_branch() {
     );
 }
 
+#[test]
+fn only_a_typed_error_port_is_the_failure_channel() {
+    let build = || {
+        let mut workflow = Workflow::new("wf_typed_error", "typed error");
+        add_node(&mut workflow, "node", "test.fake_error", &[]);
+        add_node(&mut workflow, "child", "test.add", &[]);
+        connect(&mut workflow, "e0", "node", "out", "child", "in");
+        workflow
+    };
+    // Failure: a Number port named `error` must not receive an
+    // ErrorPayload, and its normal descendants are blocked.
+    let mut engine = GraphEngine::new(
+        build(),
+        test_registry(),
+        EngineSettings::default(),
+        &EngineOptions::default(),
+        ScriptedBackend::new(),
+        0,
+    )
+    .expect("valid graph");
+    let job = engine.jobs().keys().next().cloned().expect("job");
+    engine.fail_job(
+        &job,
+        EngineError::new(EngineErrorCode::NodeFailed, "boom"),
+        1,
+    );
+    assert_eq!(engine.node_state("node"), Some(NodeExecutionState::Error));
+    assert!(
+        engine.output_value("node", "error").is_none(),
+        "a port named error with another type is an ordinary output"
+    );
+    assert_eq!(
+        engine.node_state("child"),
+        Some(NodeExecutionState::Blocked)
+    );
+
+    // Success: the same port is an ordinary required output, so a
+    // result without it is rejected.
+    let mut engine = GraphEngine::new(
+        build(),
+        test_registry(),
+        EngineSettings::default(),
+        &EngineOptions::default(),
+        ScriptedBackend::new(),
+        0,
+    )
+    .expect("valid graph");
+    let job = engine.jobs().keys().next().cloned().expect("job");
+    engine.complete_job(
+        &job,
+        BTreeMap::from([("out".to_owned(), JsonValue::from(1_i64))]),
+        1,
+        1,
+    );
+    assert_eq!(engine.node_state("node"), Some(NodeExecutionState::Error));
+    assert!(engine
+        .node("node")
+        .expect("runtime")
+        .error
+        .as_ref()
+        .is_some_and(|error| error.message.contains("missing output ports")));
+}
+
 // ----------------------------------------------------------------------
 // Cache, logs, and versions
 // ----------------------------------------------------------------------
@@ -1431,6 +1657,13 @@ fn cache_key_formula_is_pinned() {
         InputPortRef::new("a", "series", OutputVersion::new(1)),
     ];
     let key = cache_key("0.1.0", "transform.difference", 1, &params, &ports).expect("key");
+    // The exact shared contract, pinned to the literal digest of
+    // `0.1.0:transform.difference@1:{"order":2,"window":10}:a:series:v1,b:out:v3`.
+    // Any change to separators, ordering, or params encoding breaks this.
+    assert_eq!(
+        key,
+        "035147007ff1f1c128d6679567af96707307283594c7cd6ea804a1b2e8549ab8"
+    );
     assert_eq!(key.len(), 64);
     assert!(key
         .bytes()
@@ -1868,4 +2101,88 @@ fn worker_progress_and_logs_become_events() {
         event,
         PoolEvent::Log { level: LogLevel::Warn, message, .. } if message == "careful"
     )));
+}
+
+#[test]
+fn worker_rejects_messages_for_another_job() {
+    let mut pool = WorkerPool::new(ScriptedBackend::new(), pool_config(1)).expect("pool");
+    pool.submit(sample_job("job_1", "n1", None))
+        .expect("submit");
+    let handle = pool.backend().last_handle().expect("handle");
+    pool.backend_mut().push(
+        handle,
+        WorkerMessage::Result {
+            job_id: "job_other".to_owned(),
+            outputs: BTreeMap::new(),
+            duration_ms: 1,
+            warnings: Vec::new(),
+            output_version_id: String::new(),
+        },
+    );
+    pool.poll();
+    assert_eq!(
+        pool.stats().completed,
+        0,
+        "a foreign result must not complete job_1"
+    );
+    assert_eq!(pool.stats().failed, 1);
+    assert_eq!(pool.backend().terminates(), 1);
+    assert_eq!(pool.backend().spawns(), 2);
+    let events = pool.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        PoolEvent::Failed { job_id, error, .. }
+            if job_id == "job_1" && error.code == EngineErrorCode::WorkerCrashed
+    )));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, PoolEvent::Completed { .. })));
+}
+
+#[test]
+fn worker_respawns_a_dead_idle_slot_before_the_next_job() {
+    let mut pool = WorkerPool::new(ScriptedBackend::new(), pool_config(1)).expect("pool");
+    pool.submit(sample_job("job_1", "n1", None))
+        .expect("submit");
+    let handle = pool.backend().last_handle().expect("handle");
+    pool.backend_mut().push(
+        handle,
+        WorkerMessage::Result {
+            job_id: "job_1".to_owned(),
+            outputs: BTreeMap::new(),
+            duration_ms: 1,
+            warnings: Vec::new(),
+            output_version_id: String::new(),
+        },
+    );
+    pool.poll();
+    assert_eq!(pool.running_count(), 0);
+    // The worker dies while idle.
+    pool.backend_mut().terminate(&handle);
+    assert!(!pool.backend().is_alive_handle(handle));
+    assert_eq!(
+        pool.submit(sample_job("job_2", "n2", None))
+            .expect("submit"),
+        JobStatus::Running,
+        "the dead idle slot must be respawned, not reused"
+    );
+    assert_eq!(pool.running_count(), 1);
+    assert_eq!(pool.stats().failed, 0);
+}
+
+#[test]
+fn worker_submit_reports_a_post_failure() {
+    let mut pool = WorkerPool::new(ScriptedBackend::new(), pool_config(1)).expect("pool");
+    pool.backend_mut().fail_next_post();
+    let error = pool
+        .submit(sample_job("job_1", "n1", None))
+        .expect_err("a job that could not be posted is not queued");
+    assert_eq!(error.code, EngineErrorCode::WorkerCrashed);
+    assert_eq!(pool.running_count(), 0);
+    assert_eq!(pool.queued_count(), 0);
+    assert_eq!(pool.stats().failed, 1);
+    let events = pool.drain_events();
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, PoolEvent::Failed { .. })));
 }

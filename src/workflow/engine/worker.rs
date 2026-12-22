@@ -513,14 +513,14 @@ impl<B: WorkerBackend> WorkerPool<B> {
         self.active_by_node.insert(node_id, job_id.clone());
         self.queue.push_back(job_id.clone());
         self.try_start();
-        let state = self
-            .jobs
-            .get(&job_id)
-            .map_or(PoolJobState::Queued, |job| job.state);
-        Ok(match state {
-            PoolJobState::Running => JobStatus::Running,
-            PoolJobState::Queued | PoolJobState::Done => JobStatus::Queued,
-        })
+        // `try_start` may have consumed and failed the job (for example a
+        // worker that died between submission and posting). Report that
+        // honestly instead of claiming the job is merely queued.
+        match self.jobs.get(&job_id).map(|job| job.state) {
+            Some(PoolJobState::Running) => Ok(JobStatus::Running),
+            Some(PoolJobState::Queued | PoolJobState::Done) => Ok(JobStatus::Queued),
+            None => Err(worker_crash("worker failed to accept the job")),
+        }
     }
 
     fn spawn_slot(&mut self) -> usize {
@@ -538,6 +538,13 @@ impl<B: WorkerBackend> WorkerPool<B> {
 
     fn idle_slot(&mut self) -> Option<usize> {
         if let Some(index) = self.slots.iter().position(|slot| slot.job.is_none()) {
+            let handle = self.slots[index].handle.clone();
+            if !self.backend.is_alive(&handle) {
+                // A worker that died while idle must be replaced before
+                // it is handed the next job; otherwise the post fails and
+                // the job is lost even though `submit` looked successful.
+                self.respawn_slot(index);
+            }
             return Some(index);
         }
         if self.slots.len() < self.config.max_workers {
@@ -608,6 +615,11 @@ impl<B: WorkerBackend> WorkerPool<B> {
         let handle = self.slots[slot_index].handle.clone();
         self.backend.terminate(&handle);
         self.stats.terminated = self.stats.terminated.saturating_add(1);
+        self.respawn_slot(slot_index);
+    }
+
+    /// Replace one slot's worker with a fresh one, preserving capacity.
+    fn respawn_slot(&mut self, slot_index: usize) {
         let new_handle = self.backend.spawn();
         self.stats.spawned = self.stats.spawned.saturating_add(1);
         self.stats.respawned = self.stats.respawned.saturating_add(1);
@@ -754,9 +766,9 @@ impl<B: WorkerBackend> WorkerPool<B> {
             if !self.backend.is_alive(&handle) {
                 incoming.push((
                     index,
-                    job_id,
+                    job_id.clone(),
                     WorkerMessage::Error {
-                        job_id: String::new(),
+                        job_id,
                         code: EngineErrorCode::WorkerCrashed.name().to_owned(),
                         message: "worker died while a job was running".to_owned(),
                         details: None,
@@ -771,9 +783,26 @@ impl<B: WorkerBackend> WorkerPool<B> {
         for (index, job_id, message) in incoming {
             let slot_still_owns_job =
                 self.slots.get(index).and_then(|slot| slot.job.as_deref()) == Some(job_id.as_str());
-            if slot_still_owns_job {
-                self.handle_message(index, &job_id, message);
+            if !slot_still_owns_job {
+                continue;
             }
+            if message.job_id() != job_id {
+                // A worker may only report on the job it was given. A
+                // message for any other job is a protocol violation:
+                // terminate and respawn the worker, and fail the job it
+                // was really running so nothing waits forever.
+                let reported = message.job_id().to_owned();
+                self.crash_slot(index);
+                self.finish_failure(
+                    &job_id,
+                    EngineError::new(
+                        EngineErrorCode::WorkerCrashed,
+                        format!("worker sent a message for job {reported} while running {job_id}"),
+                    ),
+                );
+                continue;
+            }
+            self.handle_message(index, &job_id, message);
         }
         self.try_start();
     }
@@ -958,6 +987,7 @@ pub(crate) mod test_support {
         posts: Vec<Posted>,
         spawns: usize,
         terminates: usize,
+        post_failures: usize,
     }
 
     impl ScriptedBackend {
@@ -988,6 +1018,12 @@ pub(crate) mod test_support {
         pub(crate) fn is_alive_handle(&self, handle: usize) -> bool {
             self.alive.get(&handle).copied().unwrap_or(false)
         }
+
+        /// Make the next `post` fail, as if the worker died between the
+        /// liveness check and the message.
+        pub(crate) fn fail_next_post(&mut self) {
+            self.post_failures += 1;
+        }
     }
 
     impl WorkerBackend for ScriptedBackend {
@@ -1013,6 +1049,13 @@ pub(crate) mod test_support {
             message: WorkerMessage,
             transfer: Vec<Vec<u8>>,
         ) -> Result<(), EngineError> {
+            if self.post_failures > 0 {
+                self.post_failures -= 1;
+                return Err(EngineError::new(
+                    super::EngineErrorCode::WorkerCrashed,
+                    "simulated post failure",
+                ));
+            }
             if !self.alive.get(handle).copied().unwrap_or(false) {
                 return Err(EngineError::new(
                     super::EngineErrorCode::WorkerCrashed,

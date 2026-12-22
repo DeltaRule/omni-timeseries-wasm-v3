@@ -29,7 +29,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::workflow::error::WorkflowError;
 use crate::workflow::id::Seed;
 use crate::workflow::json::JsonValue;
-use crate::workflow::registry::{NodeManifest, NodeRegistry, WorkBudget};
+use crate::workflow::port::PortType;
+use crate::workflow::registry::{NodeManifest, NodeRegistry, PortSpec, WorkBudget};
 use crate::workflow::schema::{PortRef, Workflow};
 
 use super::cache::{
@@ -1250,7 +1251,7 @@ impl<B: WorkerBackend> GraphEngine<B> {
         let missing: Vec<String> = manifest
             .outputs
             .iter()
-            .filter(|port| !port.optional && port.name != "error")
+            .filter(|port| !port.optional && !is_error_output(port))
             .filter(|port| !outputs.contains_key(&port.name))
             .map(|port| port.name.clone())
             .collect();
@@ -1367,7 +1368,7 @@ impl<B: WorkerBackend> GraphEngine<B> {
         // payload is available there, so that branch keeps its own
         // chance to run. Every other outgoing edge blocks.
         for edge in &self.edges {
-            if edge.from.node.as_str() == start && edge.from.port != "error" {
+            if edge.from.node.as_str() == start && !self.edge_is_error_channel(edge) {
                 queue.push_back(edge.to.node.to_string());
             }
         }
@@ -1422,6 +1423,10 @@ impl<B: WorkerBackend> GraphEngine<B> {
             if let Some(node) = self.nodes.get_mut(&node_id) {
                 node.stale = true;
                 node.error = None;
+                // A user cancel suppresses automatic restarts only
+                // until the node's inputs change; an upstream change
+                // is exactly that, so the descendant may run again.
+                node.suspended = false;
                 node.state = match node.state {
                     NodeExecutionState::Success
                     | NodeExecutionState::Running
@@ -1470,14 +1475,27 @@ impl<B: WorkerBackend> GraphEngine<B> {
         let Some(job_id) = job_id else {
             return false;
         };
+        // The pool may already have finished the job while its event is
+        // still pending; `cancel` then reports false. The node's job
+        // references are cleared either way, otherwise the pending event
+        // could never settle the node and it would stay stuck in
+        // `running` with a job that no longer exists.
         self.jobs.remove(&job_id);
         let cancelled = self.pool.cancel(&job_id);
-        if !cancelled {
-            return false;
-        }
         if let Some(node) = self.nodes.get_mut(node_id) {
-            node.queued_job = None;
-            node.running_job = None;
+            if node.queued_job.as_deref() == Some(job_id.as_str()) {
+                node.queued_job = None;
+            }
+            if node.running_job.as_deref() == Some(job_id.as_str()) {
+                node.running_job = None;
+            }
+        }
+        if !cancelled {
+            self.log(
+                node_id,
+                LogLevel::Debug,
+                &format!("{job_id} already finished in the pool; dropped its reference"),
+            );
         }
         true
     }
@@ -1491,11 +1509,22 @@ impl<B: WorkerBackend> GraphEngine<B> {
         self.registry.get(kind)
     }
 
-    fn error_output_port(&self, node_id: &str) -> Option<&crate::workflow::registry::PortSpec> {
+    /// The node's optional `error` output port, if it declares one.
+    /// Matching is by name *and* type: a port merely named `error`
+    /// with another type is an ordinary output.
+    fn error_output_port(&self, node_id: &str) -> Option<&PortSpec> {
         self.manifest(node_id)?
             .outputs
             .iter()
-            .find(|port| port.name == "error")
+            .find(|port| is_error_output(port))
+    }
+
+    /// Whether this edge leaves a node through its `error` output port,
+    /// the explicit handler channel that carries the failure payload.
+    fn edge_is_error_channel(&self, edge: &EngineEdge) -> bool {
+        self.manifest(edge.from.node.as_str())
+            .and_then(|manifest| manifest.output(&edge.from.port))
+            .is_some_and(is_error_output)
     }
 
     fn required_inputs_missing(&self, node_id: &str) -> bool {
@@ -1514,10 +1543,16 @@ impl<B: WorkerBackend> GraphEngine<B> {
             .filter(|edge| edge.to.node.as_str() == node_id)
             .any(|edge| {
                 self.nodes.get(edge.from.node.as_str()).is_some_and(|node| {
+                    // An errored or blocked upstream is failed for
+                    // every ordinary port, even when it still holds
+                    // outputs from an earlier success. Only the
+                    // explicit `error` channel with a payload counts
+                    // as a usable upstream value.
                     matches!(
                         node.state,
                         NodeExecutionState::Error | NodeExecutionState::Blocked
-                    ) && !node.outputs.contains_key(&edge.from.port)
+                    ) && !(self.edge_is_error_channel(edge)
+                        && node.outputs.contains_key(&edge.from.port))
                 })
             })
     }
@@ -1529,7 +1564,8 @@ impl<B: WorkerBackend> GraphEngine<B> {
             .all(|edge| {
                 self.nodes.get(edge.from.node.as_str()).is_some_and(|node| {
                     node.outputs.contains_key(&edge.from.port)
-                        && (node.state == NodeExecutionState::Success || edge.from.port == "error")
+                        && (node.state == NodeExecutionState::Success
+                            || self.edge_is_error_channel(edge))
                 })
             })
     }
@@ -1543,7 +1579,8 @@ impl<B: WorkerBackend> GraphEngine<B> {
             .all(|edge| {
                 self.nodes.get(edge.from.node.as_str()).is_some_and(|node| {
                     node.state == NodeExecutionState::Success
-                        || (edge.from.port == "error" && node.outputs.contains_key("error"))
+                        || (self.edge_is_error_channel(edge)
+                            && node.outputs.contains_key(&edge.from.port))
                 })
             })
     }
@@ -1736,6 +1773,13 @@ fn has_incoming_edge(edges: &[EngineEdge], node_id: &str, port: &str) -> bool {
     edges
         .iter()
         .any(|edge| edge.to.node.as_str() == node_id && edge.to.port == port)
+}
+
+/// The optional failure channel is the output port named `error` *and*
+/// typed [`PortType::Error`]; a same-named port of another type is an
+/// ordinary output.
+fn is_error_output(port: &PortSpec) -> bool {
+    port.name == "error" && port.ty == PortType::Error
 }
 
 fn map_workflow_error(error: WorkflowError) -> EngineError {
