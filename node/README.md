@@ -10,7 +10,7 @@ browser uses the inline adapter (the `Engine` has no pluggable backend
 interface). Only the transport differs, so identical workflow JSON and
 fixtures produce byte-identical outputs.
 
-The package tests cover four parity layers:
+The package tests cover five parity layers:
 
 * **foundation WASM parity** (`test/foundation-parity.test.js`): runs
   the actual compiled `src/workflow` WASM and compares canonical JSON,
@@ -160,9 +160,14 @@ browser and Node outputs compare byte-for-byte.
 `max_workers` bounds concurrently executing nodes (and the
 `worker_threads` pool size); `work_budget` caps abstract work units per
 node (`1` per node plus one per 1000 input samples, plus anything a custom
-executor charges through `context.chargeWork`). An `AbortSignal` in the
+executor charges through `context.chargeWork`). `worker_timeout_ms`
+(default 60000) bounds one worker job: a job that runs longer fails as
+`WORKER_FAILED`; `0` disables the timeout. An `AbortSignal` in the
 engine settings cancels running nodes, terminating worker threads and
-rejecting the in-flight execution.
+rejecting the in-flight execution. `RunResult.outputs` and
+`outputVersions` are rebuilt in deterministic topological order (ports in
+manifest order, undeclared ports sorted), so the result does not depend on
+which concurrent node happened to finish first.
 
 ## Known divergences
 

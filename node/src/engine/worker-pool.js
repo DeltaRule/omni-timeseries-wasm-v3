@@ -88,9 +88,13 @@ export class NodeWorkerPool {
       const task = this.queue.shift();
       worker.idle = false;
       worker.current = task;
-      task.timer = setTimeout(() => {
-        this.onFailure(worker, new Error(`worker job timed out after ${this.timeoutMs} ms`));
-      }, this.timeoutMs);
+      // timeoutMs 0 disables the watchdog: a job is only bounded by the
+      // caller's cancellation signal.
+      if (this.timeoutMs > 0) {
+        task.timer = setTimeout(() => {
+          this.onFailure(worker, new Error(`worker job timed out after ${this.timeoutMs} ms`));
+        }, this.timeoutMs);
+      }
       worker.worker.postMessage({ id: task.id, ...task.job });
     }
   }

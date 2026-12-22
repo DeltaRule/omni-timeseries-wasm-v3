@@ -17,7 +17,7 @@
 //   per 1000 input samples, plus anything an executor charges).
 
 import '../nodes/builtin.js';
-import { canonicalClone, canonicalJson } from '../json.js';
+import { canonicalClone, canonicalJson, compareScalars } from '../json.js';
 import { loadWorkflow, topologicalOrder } from '../schema.js';
 import { effectiveParams, getExecutor, getNodeManifest, isCuratedExecutor } from '../registry.js';
 import { deriveSeed } from '../ids.js';
@@ -268,7 +268,10 @@ export class Engine {
       // Dynamic import keeps node:worker_threads out of the browser
       // bundle: the shared core itself has no Node dependency.
       const { NodeWorkerPool } = await import('./worker-pool.js');
-      pool = new NodeWorkerPool({ size: this.settings.max_workers });
+      pool = new NodeWorkerPool({
+        size: this.settings.max_workers,
+        timeoutMs: this.settings.worker_timeout_ms,
+      });
     }
     const nodeById = new Map(workflow.nodes.map((node) => [node.id, node]));
     const order = topologicalOrder(workflow);
@@ -440,7 +443,12 @@ export class Engine {
           const refs = [];
           let missing = false;
           for (const edge of incoming.get(nodeId)) {
-            const upstream = outputs[edge.from.node]?.[edge.from.port];
+            const upstreamOutputs = outputs[edge.from.node];
+            const upstream =
+              upstreamOutputs !== undefined &&
+              Object.prototype.hasOwnProperty.call(upstreamOutputs, edge.from.port)
+                ? upstreamOutputs[edge.from.port]
+                : undefined;
             if (upstream === undefined) {
               missing = true;
               errors.push({
@@ -497,7 +505,7 @@ export class Engine {
             });
             const missingCachedPort = manifest.outputs
               .filter((port) => !port.optional && !(port.name === 'error' && port.type === 'Error'))
-              .some((port) => !(port.name in cached.outputs));
+              .some((port) => !Object.prototype.hasOwnProperty.call(cached.outputs, port.name));
             const extraCachedPort = Object.keys(cached.outputs).some(
               (port) => !manifest.outputs.some((item) => item.name === port),
             );
@@ -513,7 +521,7 @@ export class Engine {
             // inputs must never mutate the session cache or another
             // node's outputs.
             outputs[node.id] = canonicalClone(cached.outputs);
-            outputVersions[node.id] = {};
+            outputVersions[node.id] = Object.create(null);
             for (const [port, text] of Object.entries(cached.outputVersions)) {
               const version = this.versions.observe(node.id, port, versionFromText(text));
               outputVersions[node.id][port] = version.toString();
@@ -581,7 +589,7 @@ export class Engine {
         }
         const missingOutputs = manifest.outputs
           .filter((port) => !port.optional && !(port.name === 'error' && port.type === 'Error'))
-          .filter((port) => !(port.name in result))
+          .filter((port) => !Object.prototype.hasOwnProperty.call(result, port.name))
           .map((port) => port.name);
         if (missingOutputs.length > 0) {
           const message = `executor is missing output ports: ${missingOutputs.join(', ')}`;
@@ -616,8 +624,8 @@ export class Engine {
           continue;
         }
         outputs[node.id] = result;
-        outputVersions[node.id] = {};
-        const cachedVersions = {};
+        outputVersions[node.id] = Object.create(null);
+        const cachedVersions = Object.create(null);
         for (const port of Object.keys(result)) {
           const version = this.outputVersionFor(manifest, node, port, result[port]);
           outputVersions[node.id][port] = version.toString();
@@ -642,6 +650,12 @@ export class Engine {
     } finally {
       if (pool) await pool.close();
     }
+    // Rebuild the result maps in deterministic topological order. Nodes
+    // finish concurrently, so the raw maps are in completion order; the
+    // public RunResult must not depend on scheduling. Ports keep their
+    // manifest order, with undeclared ports sorted by Unicode scalar.
+    const orderedOutputs = Object.create(null);
+    const orderedOutputVersions = Object.create(null);
     const ports = [];
     for (const nodeId of order) {
       const nodeOutputs = outputs[nodeId];
@@ -650,17 +664,26 @@ export class Engine {
       const declared = (manifest?.outputs ?? []).map((item) => item.name);
       const names = [
         ...declared.filter((port) => Object.prototype.hasOwnProperty.call(nodeOutputs, port)),
-        ...Object.keys(nodeOutputs).filter((port) => !declared.includes(port)),
+        ...Object.keys(nodeOutputs)
+          .filter((port) => !declared.includes(port))
+          .sort(compareScalars),
       ];
+      const orderedNodeOutputs = Object.create(null);
+      const orderedNodeVersions = Object.create(null);
       for (const port of names) {
+        orderedNodeOutputs[port] = nodeOutputs[port];
+        const version = outputVersions[nodeId]?.[port] ?? 'v1';
+        orderedNodeVersions[port] = version;
         ports.push({
           nodeId,
           port,
           value: nodeOutputs[port],
-          version: outputVersions[nodeId]?.[port] ?? 'v1',
+          version,
           type: portTypes[`${nodeId}:${port}`],
         });
       }
+      orderedOutputs[nodeId] = orderedNodeOutputs;
+      orderedOutputVersions[nodeId] = orderedNodeVersions;
     }
     sinks.sort((left, right) => (orderIndex.get(left.nodeId) ?? 0) - (orderIndex.get(right.nodeId) ?? 0));
     timings.sort((left, right) => (orderIndex.get(left.nodeId) ?? 0) - (orderIndex.get(right.nodeId) ?? 0));
@@ -676,8 +699,8 @@ export class Engine {
     return {
       status,
       workflow: { id: workflow.id, name: workflow.name, schema_version: workflow.schema_version },
-      outputs,
-      outputVersions,
+      outputs: orderedOutputs,
+      outputVersions: orderedOutputVersions,
       ports,
       sinks,
       // Includes run_complete, and only this run's entries.

@@ -445,7 +445,9 @@ export function validateManifest(manifest) {
 
 /** Merge defaults with provided parameters, validating each value. */
 export function effectiveParams(manifest, provided = {}, nodeId = '?') {
-  const effective = {};
+  // Parameter names come from user-registered manifests: a null
+  // prototype keeps a name such as `__proto__` an ordinary key.
+  const effective = Object.create(null);
   for (const spec of manifest.params ?? []) {
     if (spec.default !== undefined) effective[spec.name] = canonicalClone(spec.default);
   }
@@ -464,7 +466,7 @@ export function effectiveParams(manifest, provided = {}, nodeId = '?') {
   // cache keys; the values themselves are unchanged.
   copyNumberSpelling(provided, effective);
   for (const spec of manifest.params ?? []) {
-    if (spec.required && !(spec.name in effective)) {
+    if (spec.required && !Object.prototype.hasOwnProperty.call(effective, spec.name)) {
       throw new WorkflowError(ERROR_CODES.MISSING_PARAM, `node ${nodeId} is missing required parameter ${spec.name}`, {
         nodeId,
         param: spec.name,
@@ -490,7 +492,8 @@ for (const manifest of BUILTIN_MANIFESTS) {
 function stripUndefined(value) {
   if (Array.isArray(value)) return value.map(stripUndefined);
   if (value !== null && typeof value === 'object') {
-    const output = {};
+    // Manifest keys are user-controlled: keep `__proto__` an own key.
+    const output = Object.create(null);
     for (const [key, item] of Object.entries(value)) {
       if (item !== undefined) output[key] = stripUndefined(item);
     }

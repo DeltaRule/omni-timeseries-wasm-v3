@@ -137,3 +137,20 @@ test('invalid parameters are rejected at validation time', () => {
   });
   assert.equal(validateWorkflow(missing).errors[0].code, 'MISSING_PARAM');
 });
+
+test('metadata keys such as __proto__ survive parsing and canonical round-trip', () => {
+  const workflow = migrateWorkflow(
+    baseWorkflow({
+      // JSON.parse creates an own __proto__ data property.
+      metadata: JSON.parse('{"__proto__":"p","constructor":"c"}'),
+    }),
+  );
+  assert.equal(Object.getPrototypeOf(workflow.metadata), null);
+  assert.equal(workflow.metadata['__proto__'], 'p');
+  assert.equal(workflow.metadata.constructor, 'c');
+  const text = workflowToJsonText(workflow);
+  assert.match(text, /"__proto__":"p"/);
+  const again = migrateWorkflow(text);
+  assert.equal(again.metadata['__proto__'], 'p');
+  assert.equal(again.metadata.constructor, 'c');
+});

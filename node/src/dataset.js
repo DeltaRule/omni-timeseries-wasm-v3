@@ -460,7 +460,9 @@ export function tableFromRows(rows) {
   }
   const columns = names.map((name) => ({
     name,
-    values: rows.map((row) => (row[name] === undefined ? null : row[name])),
+    values: rows.map((row) =>
+      Object.prototype.hasOwnProperty.call(row, name) ? row[name] : null,
+    ),
   }));
   return tableFromColumns(columns);
 }
@@ -473,7 +475,9 @@ export function tableRows(table) {
       : table.columns.reduce((max, column) => Math.max(max, column.values.length), 0);
   const rows = [];
   for (let index = 0; index < rowCount; index += 1) {
-    const row = {};
+    // Column names are user-controlled: a null prototype keeps a column
+    // named `__proto__` an ordinary key of every row.
+    const row = Object.create(null);
     for (const column of table.columns) row[column.name] = column.values[index];
     rows.push(row);
   }

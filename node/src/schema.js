@@ -195,9 +195,11 @@ function parseRawInput(value, path) {
 }
 
 function parseMetadata(value, path) {
-  if (value === null || value === undefined) return {};
+  if (value === null || value === undefined) return Object.create(null);
   const map = requireObject(value, path);
-  const metadata = {};
+  // Metadata keys are user-controlled: a null prototype keeps `__proto__`
+  // and friends ordinary own properties.
+  const metadata = Object.create(null);
   for (const key of Object.keys(map).sort(compareScalars)) {
     if (key === '') throw invalid(path, 'metadata keys must not be empty');
     if (typeof map[key] !== 'string') throw invalid(`${path}.${key}`, 'expected string');
@@ -395,7 +397,9 @@ export function migrateWorkflow(input) {
 function stripUndefined(value) {
   if (Array.isArray(value)) return value.map(stripUndefined);
   if (isPlainObject(value)) {
-    const output = {};
+    // Keys come from the caller's document: null prototype so a key such
+    // as `__proto__` is copied instead of mutating the result's prototype.
+    const output = Object.create(null);
     for (const [key, item] of Object.entries(value)) {
       if (item !== undefined) output[key] = stripUndefined(item);
     }

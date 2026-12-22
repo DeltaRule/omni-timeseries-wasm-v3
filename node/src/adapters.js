@@ -137,7 +137,12 @@ export function metricsToTable(metrics) {
       ...Object.fromEntries(Object.entries(item).filter(([name]) => name !== 'kind' && name !== 'key')),
     }));
     return tableFromColumns(
-      names.map((name) => ({ name, values: rows.map((row) => (row[name] === undefined ? null : row[name])) })),
+      names.map((name) => ({
+        name,
+        values: rows.map((row) =>
+          Object.prototype.hasOwnProperty.call(row, name) ? row[name] : null,
+        ),
+      })),
     );
   }
   const entries = Object.entries(metrics).filter(([name]) => name !== 'kind' && name !== 'series');
@@ -165,7 +170,14 @@ export function payloadToTable(payload) {
   if (dataset) return datasetToTable(dataset);
   if (Array.isArray(payload) && payload.every((row) => isPlainObject(row))) {
     const names = [...new Set(payload.flatMap((row) => Object.keys(row)))];
-    return tableFromColumns(names.map((name) => ({ name, values: payload.map((row) => row[name] ?? null) })));
+    return tableFromColumns(
+      names.map((name) => ({
+        name,
+        values: payload.map((row) =>
+          Object.prototype.hasOwnProperty.call(row, name) ? (row[name] ?? null) : null,
+        ),
+      })),
+    );
   }
   if (isPlainObject(payload)) {
     return tableFromColumns([

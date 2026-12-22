@@ -624,3 +624,95 @@ test('the session cache never replays an older output version downstream', async
   // it would tell the downstream node to reuse `b`.
   assert.equal(third.outputs.t0.value, 'a');
 });
+
+test('RunResult outputs, versions and ports are in deterministic topological order', async () => {
+  registerNode(
+    {
+      name: 'test.ordering_probe',
+      version: 1,
+      category: 'Custom',
+      description: 'Finish after the configured delay',
+      inputs: [],
+      outputs: [{ name: 'value', type: 'JSON', optional: false, description: 'node id' }],
+      params: [{ name: 'delay', type: 'Number', required: true, default: 0, description: 'delay ms' }],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    async (context) => {
+      if (context.params.delay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, context.params.delay));
+      }
+      return { value: context.node.id };
+    },
+  );
+  const workflow = baseWorkflow({
+    id: 'wf_ordering',
+    nodes: [
+      { id: 'a', kind: 'test.ordering_probe', params: { delay: 40 }, position: null },
+      { id: 'b', kind: 'test.ordering_probe', params: { delay: 0 }, position: null },
+    ],
+  });
+  const result = await runWorkflow(workflow, {}, { backend: 'inline', max_workers: 2 });
+  assert.equal(result.status, 'ok', JSON.stringify(result.errors));
+  // `b` finishes first, but the public result follows the topological
+  // order (a, b), never completion order.
+  assert.deepEqual(Object.keys(result.outputs), ['a', 'b']);
+  assert.deepEqual(Object.keys(result.outputVersions), ['a', 'b']);
+  assert.deepEqual(result.ports.map((item) => item.nodeId), ['a', 'b']);
+});
+
+test('user-controlled parameter and port names such as __proto__ stay ordinary keys', async () => {
+  registerNode(
+    {
+      name: 'test.proto_keys',
+      version: 1,
+      category: 'Custom',
+      description: 'Echo a __proto__ parameter through a __proto__ port',
+      inputs: [],
+      outputs: [{ name: '__proto__', type: 'JSON', optional: false, description: 'proto port' }],
+      params: [{ name: '__proto__', type: 'JSON', required: true, default: null, description: 'proto param' }],
+      work_budget: { kind: 'Unbounded' },
+      cancellation: { kind: 'Unsupported', reason: 'trivial' },
+      docs_link: 'test',
+    },
+    (context) => ({ ['__proto__']: context.params['__proto__'] }),
+  );
+  const workflow = baseWorkflow({
+    id: 'wf_proto_keys',
+    // JSON.parse creates an own __proto__ data property, unlike an object
+    // literal, which would set the prototype.
+    nodes: [
+      { id: 'p0', kind: 'test.proto_keys', params: JSON.parse('{"__proto__": 5}'), position: null },
+    ],
+  });
+  const result = await runWorkflow(workflow, {}, { backend: 'inline' });
+  assert.equal(result.status, 'ok', JSON.stringify(result.errors));
+  assert.equal(Object.getPrototypeOf(result.outputs.p0), null);
+  assert.equal(Object.prototype.hasOwnProperty.call(result.outputs.p0, '__proto__'), true);
+  assert.equal(result.outputs.p0['__proto__'], 5);
+  assert.equal(result.ports[0].port, '__proto__');
+  assert.equal(result.ports[0].version, 'v1');
+  assert.equal(result.outputVersions.p0['__proto__'], 'v1');
+});
+
+test('worker_timeout_ms is configurable and 0 disables the worker watchdog', async () => {
+  const workflow = baseWorkflow({
+    id: 'wf_worker_timeout',
+    nodes: [{ id: 'c0', kind: 'meta.constant', params: { value: 1 }, position: null }],
+  });
+  // One millisecond is far below worker startup, so the first job times out.
+  const timedOut = await runWorkflow(workflow, {}, { backend: 'worker_threads', worker_timeout_ms: 1 });
+  assert.equal(timedOut.status, 'error');
+  assert.ok(timedOut.errors.some((entry) => entry.code === 'WORKER_FAILED'), JSON.stringify(timedOut.errors));
+  const noTimeout = await runWorkflow(workflow, {}, { backend: 'worker_threads', worker_timeout_ms: 0 });
+  assert.equal(noTimeout.status, 'ok', JSON.stringify(noTimeout.errors));
+  assert.throws(() => createEngine({ worker_timeout_ms: -1 }), /worker_timeout_ms/);
+});
+
+test('a settings key such as __proto__ is stored without changing the settings prototype', () => {
+  const engine = createEngine(JSON.parse('{"__proto__": {"polluted": true}}'));
+  assert.equal(Object.getPrototypeOf(engine.settings), null);
+  assert.deepEqual(engine.settings['__proto__'], { polluted: true });
+  assert.equal(engine.settings.timezone, 'UTC');
+});

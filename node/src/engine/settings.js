@@ -10,6 +10,9 @@ export const DEFAULT_ENGINE_SETTINGS = Object.freeze({
   debounce_ms: 300,
   preview_max_points: 2000,
   work_budget: null,
+  // A worker job that runs longer than this is failed as WORKER_FAILED.
+  // 0 disables the timeout (useful for very large jobs and tests).
+  worker_timeout_ms: 60_000,
   theme: 'system',
   reduce_motion: false,
   backend: 'auto',
@@ -20,15 +23,22 @@ const ALIASES = {
   debounceMs: 'debounce_ms',
   previewMaxPoints: 'preview_max_points',
   workBudget: 'work_budget',
+  workerTimeoutMs: 'worker_timeout_ms',
   reduceMotion: 'reduce_motion',
 };
 
 /** Merge partial settings with the defaults, accepting camelCase aliases. */
 export function normalizeSettings(settings = {}) {
-  const merged = { ...DEFAULT_ENGINE_SETTINGS };
+  // Settings come from user JSON: a null prototype keeps a key such as
+  // `__proto__` an ordinary own property instead of changing the result's
+  // prototype.
+  const merged = Object.assign(Object.create(null), DEFAULT_ENGINE_SETTINGS);
   for (const [key, value] of Object.entries(settings ?? {})) {
     if (value === undefined) continue;
-    merged[ALIASES[key] ?? key] = value;
+    // hasOwnProperty keeps a user key such as `__proto__` from resolving
+    // to an inherited property of ALIASES.
+    const name = Object.prototype.hasOwnProperty.call(ALIASES, key) ? ALIASES[key] : key;
+    merged[name] = value;
   }
   validateSettings(merged);
   return merged;
@@ -65,6 +75,9 @@ export function validateSettings(settings) {
     if (!Number.isInteger(settings.work_budget) || settings.work_budget <= 0) {
       fail('work_budget must be a positive integer when set');
     }
+  }
+  if (!Number.isInteger(settings.worker_timeout_ms) || settings.worker_timeout_ms < 0) {
+    fail('worker_timeout_ms must be a non-negative integer (0 disables the timeout)');
   }
   if (!['system', 'light', 'dark'].includes(settings.theme)) {
     fail(`unknown theme ${settings.theme}`);

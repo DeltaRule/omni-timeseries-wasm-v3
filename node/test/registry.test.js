@@ -80,7 +80,11 @@ test('JSON parameter values and defaults are validated', () => {
     docs_link: 'test',
   };
   const stored = registerNode(manifest, (context) => ({ value: context.params.value }));
-  assert.deepEqual(effectiveParams(stored, { value: { a: [1, true] } }, 'n1'), {
+  const params = effectiveParams(stored, { value: { a: [1, true] } }, 'n1');
+  // Parameter names are user-controlled, so the result is a null-prototype
+  // map: `__proto__` must stay an ordinary key.
+  assert.equal(Object.getPrototypeOf(params), null);
+  assert.deepEqual({ ...params }, {
     value: { a: [1, true] },
   });
   for (const value of [Infinity, undefined, () => {}]) {

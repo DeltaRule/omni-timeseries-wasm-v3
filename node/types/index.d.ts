@@ -183,6 +183,8 @@ export interface EngineSettings {
   debounce_ms: number;
   preview_max_points: number;
   work_budget: number | null;
+  /** Milliseconds before a worker job fails as WORKER_FAILED; 0 disables the timeout. */
+  worker_timeout_ms: number;
   theme: 'system' | 'light' | 'dark';
   reduce_motion: boolean;
   backend: 'auto' | 'inline' | 'worker_threads';

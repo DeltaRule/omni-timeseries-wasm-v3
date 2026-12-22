@@ -339,3 +339,14 @@ test('bigint table cells stay exact: i64 as Int64, u64 as Utf8 text', () => {
   assert.equal(u64.columns[0].type, 'Utf8');
   assert.deepEqual(delimitedCells(tableToDelimited(u64)), [['seed'], ['18446744073709551615']]);
 });
+
+test('table rows keep a __proto__ column as an ordinary key', () => {
+  const table = tableFromColumns([
+    { name: '__proto__', values: [1] },
+    { name: 'x', values: [2] },
+  ]);
+  const rows = tableRows(table);
+  assert.equal(Object.getPrototypeOf(rows[0]), null);
+  assert.equal(rows[0]['__proto__'], 1);
+  assert.equal(rows[0].x, 2);
+});
