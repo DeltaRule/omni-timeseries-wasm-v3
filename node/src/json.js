@@ -467,6 +467,14 @@ export function canonicalClone(value) {
  */
 export function parseJsonText(text, path = '$') {
   const source = String(text);
+  // TextEncoder replaces a lone surrogate with U+FFFD, so the shared core
+  // would silently accept a document the foundation rejects. Validate the
+  // source text itself before handing it to the core.
+  if (!isWellFormedString(source)) {
+    throw new WorkflowError(ERROR_CODES.JSON_SYNTAX, `invalid JSON at ${path}: lone surrogate`, {
+      path,
+    });
+  }
   if (typeof WebAssembly !== 'object') return parseJsonTextLocal(source, path);
   return parseJsonTextLocal(coreCanonicalJsonText(source), path);
 }

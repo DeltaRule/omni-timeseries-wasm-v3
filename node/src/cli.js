@@ -83,6 +83,19 @@ function parseArgv(argv) {
   if (['run', 'watch', 'validate'].includes(command) && flags.workflow === undefined && !flags.help) {
     throw usageError(`${command} requires --workflow <file>`);
   }
+  // stdin can only be consumed once: a workflow from '-' plus an input (or
+  // settings) from '-' would make the second reader see EOF and fail with a
+  // confusing parse error instead of a usage error.
+  const stdinConsumers = [];
+  if (flags.workflow === '-') stdinConsumers.push('--workflow');
+  if (flags.settings === '-') stdinConsumers.push('--settings');
+  for (const spec of flags.input) {
+    const index = spec.indexOf('=');
+    if (index > 0 && spec.slice(index + 1) === '-') stdinConsumers.push(`--input ${spec.slice(0, index)}`);
+  }
+  if (stdinConsumers.length > 1) {
+    throw usageError(`stdin can only be read once, but ${stdinConsumers.join(' and ')} all use it`);
+  }
   return { command, flags };
 }
 

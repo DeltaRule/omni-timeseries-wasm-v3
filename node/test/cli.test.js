@@ -98,6 +98,23 @@ test('--input name=- reads the dataset from stdin', async () => {
   assert.ok(existsSync(path.join(out, 'table.csv')));
 });
 
+test('stdin can only be consumed once', async () => {
+  const { dir, workflow } = setup();
+  const both = await spawnCli(
+    ['run', '--workflow', '-', '--input', 'raw0=-', '--out', path.join(dir, 'stdin-both'), '--json'],
+    { stdin: JSON.stringify(multiSeriesWorkflow()) },
+  );
+  assert.equal(both.status, 1);
+  assert.equal(jsonLines(both.stdout).at(-1).code, 'CLI_USAGE_ERROR');
+
+  const settingsAndInput = await spawnCli(
+    ['run', '--workflow', workflow, '--settings', '-', '--input', 'raw0=-', '--json'],
+    { stdin: '{}' },
+  );
+  assert.equal(settingsAndInput.status, 1);
+  assert.equal(jsonLines(settingsAndInput.stdout).at(-1).code, 'CLI_USAGE_ERROR');
+});
+
 test('--input reads TSV written by --format tsv', async () => {
   const { dir, workflow, input } = setup();
   const tsvOut = path.join(dir, 'tsv-out');
@@ -589,6 +606,43 @@ test('a malformed raw JSON input also exits 1 with INPUT_PARSE_ERROR', async () 
     jsonLines(result.stdout).some((entry) => entry.code === 'INPUT_PARSE_ERROR'),
     result.stdout,
   );
+});
+
+test('a malformed dataset JSON input exits 1 with INPUT_PARSE_ERROR, not WORKFLOW_INVALID', async () => {
+  const dir = tempDir();
+  const workflow = writeFile(
+    path.join(dir, 'dataset.json'),
+    JSON.stringify({
+      ...multiSeriesWorkflow(),
+      id: 'wf_dataset_bad',
+      nodes: [{ id: 'd0', kind: 'input.dataset', params: {}, position: null }],
+      edges: [],
+      outputs: [],
+    }),
+  );
+  // The shared core rejects the unknown metadata field with INVALID_SCHEMA;
+  // the input node must report it as an input problem.
+  const malformed = writeFile(
+    path.join(dir, 'malformed-dataset.json'),
+    JSON.stringify({
+      dataset: { timezone: null, frequency: null, source: null, labels: {}, bogus: 1 },
+      series: [],
+    }),
+  );
+  const result = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${malformed}`,
+    '--out',
+    path.join(dir, 'out'),
+    '--json',
+  ]);
+  assert.equal(result.status, 1, result.stderr);
+  const logs = jsonLines(result.stdout);
+  assert.ok(logs.some((entry) => entry.code === 'INPUT_PARSE_ERROR'), result.stdout);
+  assert.ok(logs.every((entry) => entry.code !== 'WORKFLOW_INVALID'), result.stdout);
 });
 
 test('--port prefers an exact node id containing a colon over the node:port split', async () => {

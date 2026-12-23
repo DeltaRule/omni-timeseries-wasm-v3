@@ -144,16 +144,32 @@ function datasetOptions(context) {
   return typeof mediaType === 'string' ? { mediaType } : {};
 }
 
-function inputTimeseries(context) {
+// Decode one input value as a dataset, reporting malformed input as an
+// input problem (exit 1) rather than a node execution failure (exit 2).
+// The shared core can raise foundation codes such as INVALID_SCHEMA for a
+// bad input document; those say nothing about the workflow, so they must
+// not surface as WORKFLOW_INVALID in the CLI.
+function normalizedInput(context) {
   const source = resolveInput(context);
-  const dataset = normalizeDatasetPayload(source, `inputs.${context.node.id}`, datasetOptions(context));
+  try {
+    return normalizeDatasetPayload(source, `inputs.${context.node.id}`, datasetOptions(context));
+  } catch (error) {
+    throw new WorkflowError(
+      ERROR_CODES.INPUT_PARSE_ERROR,
+      `input for ${context.node.id} is not a valid dataset: ${error.message}`,
+      { nodeId: context.node.id },
+    );
+  }
+}
+
+function inputTimeseries(context) {
+  const dataset = normalizedInput(context);
   if (dataset.series.length === 0) throw nodeFailed(context, 'input contains no series');
   return { series: { kind: 'TimeSeriesSet', series: dataset.series } };
 }
 
 function inputDataset(context) {
-  const source = resolveInput(context);
-  const dataset = normalizeDatasetPayload(source, `inputs.${context.node.id}`, datasetOptions(context));
+  const dataset = normalizedInput(context);
   return { dataset: { kind: 'Dataset', ...dataset } };
 }
 
@@ -251,10 +267,13 @@ function sortSeries(context) {
   }
   const input = context.inputs.series;
   const series = seriesOf(input);
+  // Compare with the direction built in: sorting ascending and reversing
+  // would also reverse equal timestamps, but the manifest promises a
+  // stable sort.
+  const order = direction === 'descending' ? -1 : 1;
   const output = series.map((item) => {
     const pairs = item.timestamps_ms.map((time, index) => [time, item.values[index]]);
-    pairs.sort((left, right) => compareTimestamps(left[0], right[0]));
-    if (direction === 'descending') pairs.reverse();
+    pairs.sort((left, right) => order * compareTimestamps(left[0], right[0]));
     return {
       metadata: item.metadata,
       timestamps_ms: pairs.map((pair) => pair[0]),

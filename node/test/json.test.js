@@ -70,6 +70,12 @@ test('invalid JSON text reports JSON_SYNTAX', () => {
     () => parseJsonText('{'),
     (error) => error instanceof WorkflowError && error.code === 'JSON_SYNTAX',
   );
+  // A literal lone surrogate has no UTF-8 encoding: it must be rejected
+  // before TextEncoder can replace it with U+FFFD and make it look valid.
+  assert.throws(
+    () => parseJsonText(`"${'\ud800'}"`),
+    (error) => error instanceof WorkflowError && error.code === 'JSON_SYNTAX',
+  );
 });
 
 test('strict parser matches the foundation accept/reject vectors', () => {
