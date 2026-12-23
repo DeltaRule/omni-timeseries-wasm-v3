@@ -150,6 +150,101 @@ describe("WorkflowRuntime", () => {
     runtime.dispose();
   });
 
+  it("does not run a stale node whose required parameter was removed", async () => {
+    let runs = 0;
+    const executor: NodeExecutor = async () => {
+      runs += 1;
+      return { series: runs };
+    };
+    const paramManifests = manifestMap([
+      {
+        ...manifest("source"),
+        params: [
+          {
+            name: "value",
+            type: "Number",
+            required: true,
+            default: undefined,
+            description: "",
+          },
+        ],
+      },
+    ]);
+    const runtime = new WorkflowRuntime({
+      executor,
+      manifests: paramManifests,
+    });
+    const configured: WorkflowGraph = {
+      nodes: [
+        {
+          id: "node-1",
+          kind: "source",
+          params: { value: 1 },
+          position: { x: 0, y: 0 },
+        },
+      ],
+      edges: [],
+    };
+    runtime.setGraph(configured);
+    runtime.setLive(true);
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "success",
+      "configured node ran",
+    );
+    expect(runs).toBe(1);
+
+    runtime.setGraph({
+      ...configured,
+      nodes: [{ ...configured.nodes[0], params: {} }],
+    });
+    expect(runtime.getNodeState("node-1").state).toBe("unconfigured");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(runs).toBe(1);
+    runtime.dispose();
+  });
+
+  it("does not run a cancelled queued node when its upstream finishes", async () => {
+    const gate = deferred<void>();
+    const started: string[] = [];
+    const executor: NodeExecutor = async (node) => {
+      started.push(node.id);
+      if (node.id === "node-1") {
+        await gate.promise;
+      }
+      return { series: { kind: "TimeSeriesSet", series: [] } };
+    };
+    const runtime = new WorkflowRuntime({
+      executor,
+      manifests: MANIFESTS,
+      maxConcurrent: 1,
+    });
+    runtime.setGraph(graph(["source", "sink"]));
+    runtime.setLive(true);
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "running",
+      "upstream running",
+    );
+    expect(runtime.getNodeState("node-2").state).toBe("queued");
+    runtime.cancelNode("node-2");
+    expect(runtime.getNodeState("node-2").state).toBe("ready");
+
+    gate.resolve();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "success",
+      "upstream finished",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(started).toEqual(["node-1"]);
+
+    runtime.rerunNode("node-2");
+    await eventually(
+      () => runtime.getNodeState("node-2").state === "success",
+      "forced node ran",
+    );
+    expect(started).toEqual(["node-1", "node-2"]);
+    runtime.dispose();
+  });
+
   it("force-reruns a finished node", async () => {
     let runs = 0;
     const executor: NodeExecutor = async () => {

@@ -144,6 +144,25 @@ describe("useWorkflowEditor", () => {
     expect(result.current.graph.edges).toHaveLength(3);
   });
 
+  it("moves each repeated paste so copies never stack", () => {
+    const { result } = setup();
+    act(() => {
+      result.current.addNode("source");
+      result.current.select(["node-1"]);
+      result.current.copySelection();
+    });
+    act(() => {
+      result.current.paste();
+    });
+    act(() => {
+      result.current.paste();
+    });
+    const positions = result.current.graph.nodes
+      .slice(1)
+      .map((node) => `${node.position.x}:${node.position.y}`);
+    expect(new Set(positions).size).toBe(positions.length);
+  });
+
   it("reports CLIPBOARD_INVALID when pasting an empty clipboard", () => {
     const { result } = setup();
     act(() => {

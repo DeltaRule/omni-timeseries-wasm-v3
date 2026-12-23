@@ -91,6 +91,20 @@ describe("workflow clipboard", () => {
     expect(edge?.to.node).toBe(result.nodeIds[1]);
   });
 
+  it("offsets repeated pastes instead of stacking them", () => {
+    const payload = copySelection(GRAPH, ["node-1"]);
+    const first = pasteClipboard(GRAPH, payload, MANIFESTS);
+    const second = pasteClipboard(first.graph, payload, MANIFESTS);
+    const firstNode = first.graph.nodes.find(
+      (node) => node.id === first.nodeIds[0],
+    );
+    const secondNode = second.graph.nodes.find(
+      (node) => node.id === second.nodeIds[0],
+    );
+    expect(firstNode?.position).toEqual({ x: 42, y: 52 });
+    expect(secondNode?.position).toEqual({ x: 74, y: 84 });
+  });
+
   it("duplicates a selection in one step", () => {
     const result = duplicateSelection(GRAPH, MANIFESTS, ["node-3"]);
     expect(result.nodeIds).toHaveLength(1);

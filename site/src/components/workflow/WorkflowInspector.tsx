@@ -1,7 +1,7 @@
 // Inspector: selected node/edge details, parameter editing, live state,
 // timings, errors and per-node force-rerun/cancel controls.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Play,
   Square,
@@ -107,6 +107,96 @@ function JsonParamField({
   );
 }
 
+function formatParamValue(value: unknown): string {
+  return value === undefined || value === null ? "" : String(value);
+}
+
+/**
+ * Text/number/integer parameter editor.
+ *
+ * The input keeps a local draft: intermediate text ("-", "1e", "") is never
+ * written back, so it cannot delete the stored parameter. Only a parseable
+ * value commits while typing; an empty field clears the parameter on blur.
+ * This also makes negative numbers typeable (a `type="number"` input drops
+ * the lone "-" before it reaches onChange).
+ */
+function ScalarParamField({
+  spec,
+  value,
+  onChange,
+}: {
+  spec: ParamSpec;
+  value: unknown;
+  onChange: (value: unknown) => void;
+}) {
+  const [draft, setDraft] = useState(() => formatParamValue(value));
+  const lastValueRef = useRef(value);
+
+  useEffect(() => {
+    if (!Object.is(value, lastValueRef.current)) {
+      lastValueRef.current = value;
+      setDraft(formatParamValue(value));
+    }
+  }, [value]);
+
+  /** Returns whether `text` is a value the parameter can hold. */
+  const commit = (text: string, final: boolean): boolean => {
+    if (text.trim() === "") {
+      if (final) {
+        lastValueRef.current = undefined;
+        onChange(undefined);
+      }
+      return final;
+    }
+    const parsed = parseParamValue(spec, text);
+    if (parsed === undefined) {
+      return false;
+    }
+    lastValueRef.current = parsed;
+    onChange(parsed);
+    return true;
+  };
+
+  const numeric = spec.type === "Number" || spec.type === "Integer";
+  const id = `param-${spec.name}`;
+  return (
+    <div>
+      <label
+        htmlFor={id}
+        className="mb-0.5 block text-[10px] font-semibold text-slate-700"
+      >
+        {spec.name}
+        <span className="ml-1 font-normal text-slate-400">{spec.type}</span>
+        {spec.required ? (
+          <span className="ml-1 text-red-600" aria-label="required">
+            *
+          </span>
+        ) : null}
+      </label>
+      <input
+        id={id}
+        type="text"
+        inputMode={numeric ? "decimal" : undefined}
+        value={draft}
+        onChange={(event) => {
+          const text = event.target.value;
+          setDraft(text);
+          commit(text, false);
+        }}
+        onBlur={(event) => {
+          if (!commit(event.target.value, true)) {
+            setDraft(formatParamValue(lastValueRef.current));
+          }
+        }}
+        className="h-7 w-full rounded border border-slate-300 bg-white px-1.5 text-[11px] focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-200"
+      />
+      {spec.description ? (
+        <p className="mt-0.5 text-[10px] text-slate-500">{spec.description}</p>
+      ) : null}
+    </div>
+  );
+}
+
 function ParamField({
   spec,
   value,
@@ -161,22 +251,7 @@ function ParamField({
           className="h-3.5 w-3.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
         />
       ) : (
-        <input
-          id={id}
-          type={spec.type === "Number" || spec.type === "Integer" ? "number" : "text"}
-          step={spec.type === "Integer" ? 1 : "any"}
-          value={
-            value === undefined || value === null
-              ? ""
-              : typeof value === "boolean"
-                ? String(value)
-                : String(value)
-          }
-          onChange={(event) =>
-            onChange(parseParamValue(spec, event.target.value))
-          }
-          className="h-7 w-full rounded border border-slate-300 bg-white px-1.5 text-[11px] focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-200"
-        />
+        <ScalarParamField spec={spec} value={value} onChange={onChange} />
       )}
       {spec.description ? (
         <p className="mt-0.5 text-[10px] text-slate-500">{spec.description}</p>

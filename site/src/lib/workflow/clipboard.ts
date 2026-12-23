@@ -219,6 +219,33 @@ function allocateIds(
 }
 
 /**
+ * Nudge the paste offset until no pasted node lands exactly on an existing
+ * one. Without this, pasting the same clipboard twice stacks the second copy
+ * on the first and the user cannot tell that anything was pasted.
+ */
+function resolvePasteOffset(
+  graph: WorkflowGraph,
+  payload: ClipboardPayload,
+  requested: number,
+): number {
+  const occupied = new Set(
+    graph.nodes.map((node) => `${node.position.x}:${node.position.y}`),
+  );
+  const step = requested > 0 ? requested : 32;
+  let offset = requested;
+  let guard = 0;
+  const collides = () =>
+    payload.nodes.some((node) =>
+      occupied.has(`${node.position.x + offset}:${node.position.y + offset}`),
+    );
+  while (collides() && guard < 1000) {
+    offset += step;
+    guard += 1;
+  }
+  return offset;
+}
+
+/**
  * Paste a validated payload into the graph with fresh ids and an offset.
  * `manifests` is used to reject node kinds this build no longer knows.
  */
@@ -228,6 +255,7 @@ export function pasteClipboard(
   manifests: ManifestLookup,
   offset = 32,
 ): PasteResult {
+  offset = resolvePasteOffset(graph, payload, offset);
   const usedNodes = new Set(graph.nodes.map((node) => node.id));
   const nodeIds = allocateIds("node", usedNodes, payload.nodes.length);
   const idMap = new Map<string, string>();

@@ -27,6 +27,23 @@ const CATALOG: NodeManifest[] = [
     ],
     source: { kind: "Curated" },
   },
+  {
+    name: "scaler",
+    category: "Transform",
+    description: "Scale a series",
+    inputs: [],
+    outputs: [],
+    params: [
+      {
+        name: "factor",
+        type: "Number",
+        required: false,
+        default: 1,
+        description: "Scale factor",
+      },
+    ],
+    source: { kind: "Curated" },
+  },
 ];
 
 function Harness() {
@@ -35,6 +52,9 @@ function Harness() {
     <>
       <button type="button" onClick={() => editor.addNode("sorter")}>
         add sorter
+      </button>
+      <button type="button" onClick={() => editor.addNode("scaler")}>
+        add scaler
       </button>
       <output aria-label="params">
         {JSON.stringify(editor.graph.nodes[0]?.params ?? null)}
@@ -54,6 +74,22 @@ describe("WorkflowInspector", () => {
     fireEvent.change(screen.getByLabelText(/order/), {
       target: { value: "" },
     });
+    expect(screen.getByLabelText("params").textContent).toBe("{}");
+  });
+
+  it("keeps a numeric parameter while typing intermediate text", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add scaler"));
+    const input = screen.getByLabelText(/factor/);
+    // A lone minus sign is not a number yet: the stored value must survive.
+    fireEvent.change(input, { target: { value: "-" } });
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":1}');
+    fireEvent.change(input, { target: { value: "-5" } });
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":-5}');
+    // Clearing while editing keeps the last valid value until blur.
+    fireEvent.change(input, { target: { value: "" } });
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":-5}');
+    fireEvent.blur(input);
     expect(screen.getByLabelText("params").textContent).toBe("{}");
   });
 });

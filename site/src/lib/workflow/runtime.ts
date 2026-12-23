@@ -135,6 +135,12 @@ export class WorkflowRuntime {
   private readonly lastRunFingerprint = new Map<string, string>();
   /** Nodes whose in-flight run must be discarded (dirty/invalidated). */
   private readonly invalidated = new Set<string>();
+  /**
+   * Nodes explicitly cancelled by the user. Automatic restarts are
+   * suppressed until a force rerun or a structural input change, mirroring
+   * `NodeRuntime::suspended` in the shared engine.
+   */
+  private readonly suspended = new Set<string>();
   private fingerprints = new Map<string, string>();
   private logs: WorkflowLogEntry[] = [];
   private logId = 0;
@@ -231,6 +237,7 @@ export class WorkflowRuntime {
         this.states.delete(id);
         this.outputs.delete(id);
         this.lastRunFingerprint.delete(id);
+        this.suspended.delete(id);
         this.controllers.get(id)?.abort();
         this.controllers.delete(id);
       }
@@ -353,6 +360,9 @@ export class WorkflowRuntime {
       }
       visited.add(id);
       this.lastRunFingerprint.delete(id);
+      // An upstream change is exactly the "inputs changed" event that
+      // lifts a user cancel in the shared engine.
+      this.suspended.delete(id);
       if (force) {
         this.forced.add(id);
       }
@@ -413,7 +423,16 @@ export class WorkflowRuntime {
   }
 
   private recompute(): void {
-    this.fingerprints = this.computeFingerprints();
+    const previousFingerprints = this.fingerprints;
+    const nextFingerprints = this.computeFingerprints();
+    for (const [id, fingerprint] of nextFingerprints) {
+      // A param or upstream change is an "inputs changed" event: it lifts a
+      // user cancel, exactly like `mark_descendants_dirty` in the engine.
+      if (previousFingerprints.get(id) !== fingerprint) {
+        this.suspended.delete(id);
+      }
+    }
+    this.fingerprints = nextFingerprints;
     let order: string[];
     try {
       order = topologicalOrder(this.graph);
@@ -441,7 +460,14 @@ export class WorkflowRuntime {
       } else if (current.state === "success" && lastRun === fingerprint) {
         state = "success";
       } else if (current.state === "success") {
-        state = "stale";
+        // A cached success is only stale while it can still run: a node
+        // whose params were removed (or whose upstream broke) must fall
+        // back to its base state instead of being scheduled as stale.
+        const base = this.baseState(node);
+        state = base === "ready" ? "stale" : base;
+        if (state === "blocked") {
+          error = "Blocked by an upstream error";
+        }
       } else if (current.state === "error" && lastRun === fingerprint) {
         state = "error";
         error = current.error;
@@ -458,6 +484,10 @@ export class WorkflowRuntime {
         if (state === "blocked") {
           error = "Blocked by an upstream error";
         }
+      }
+      if (this.suspended.has(id) && state === "queued") {
+        // A cancelled node waiting on upstream is not queued for work.
+        state = this.outputs.has(id) ? "stale" : "ready";
       }
       this.states.set(node.id, {
         ...current,
@@ -508,6 +538,7 @@ export class WorkflowRuntime {
     if (!this.states.has(nodeId)) {
       return;
     }
+    this.suspended.delete(nodeId);
     this.forced.add(nodeId);
     this.outputs.delete(nodeId);
     this.lastRunFingerprint.delete(nodeId);
@@ -561,16 +592,26 @@ export class WorkflowRuntime {
   /** Cancel one running/queued node without stopping the others. */
   cancelNode(nodeId: string): void {
     const controller = this.controllers.get(nodeId);
+    const current = this.states.get(nodeId);
     if (controller) {
+      // Suppress automatic restarts until a force rerun or an input change,
+      // matching `NodeRuntime::suspended` in the shared engine.
+      this.suspended.add(nodeId);
       controller.abort();
       this.log("warn", "node_cancel", `Cancellation requested for ${nodeId}`, {
         nodeId,
       });
       return;
     }
-    const current = this.states.get(nodeId);
     if (current && current.state === "queued") {
-      this.states.set(nodeId, { ...current, state: "ready" });
+      // A queued node has no job yet: remember the cancel so the scheduler
+      // does not start it as soon as its upstream finishes.
+      this.suspended.add(nodeId);
+      this.states.set(nodeId, {
+        ...current,
+        state: this.outputs.has(nodeId) ? "stale" : "ready",
+        error: null,
+      });
       this.log("warn", "node_cancel", `Dequeued ${nodeId}`, { nodeId });
       this.notify();
     }
@@ -650,16 +691,23 @@ export class WorkflowRuntime {
     } catch {
       order = this.graph.nodes.map((node) => node.id);
     }
+    const byId = new Map(this.graph.nodes.map((node) => [node.id, node]));
     let capacity = this.maxConcurrent - this.controllers.size;
     for (const id of order) {
       if (capacity <= 0) {
         break;
       }
+      const node = byId.get(id);
       const state = this.stateOf(id);
       if (
+        node !== undefined &&
         (state === "ready" || state === "stale") &&
         this.allowed(id) &&
+        !this.suspended.has(id) &&
         !this.controllers.has(id) &&
+        // Never execute a node whose required inputs or params are still
+        // missing, even if an old run left it looking schedulable.
+        this.baseState(node) === "ready" &&
         this.upstreamFresh(id)
       ) {
         capacity -= 1;
@@ -713,6 +761,18 @@ export class WorkflowRuntime {
     const node = this.graph.nodes.find((entry) => entry.id === nodeId);
     const manifest = node ? this.manifests.get(node.kind) : undefined;
     if (!node || !manifest) {
+      return;
+    }
+    const connected = new Set(
+      this.validIncoming(node.id).map((edge) => edge.to.port),
+    );
+    if (missingRequirements(manifest, node.params, connected).length > 0) {
+      this.states.set(nodeId, {
+        ...(this.states.get(nodeId) ?? IDLE_STATE),
+        state: "unconfigured",
+        error: null,
+      });
+      this.notify();
       return;
     }
     const { inputs, missing } = this.gatherInputs(node);
