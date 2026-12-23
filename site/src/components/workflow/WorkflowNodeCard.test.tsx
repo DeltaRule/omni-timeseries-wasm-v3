@@ -99,21 +99,19 @@ describe("WorkflowNodeCard", () => {
     expect(screen.getByText("Success")).toBeTruthy();
     expect(screen.getByLabelText("Status: success")).toBeTruthy();
     expect(screen.getAllByText("TimeSeriesSet")).toHaveLength(2);
-    expect(screen.getByLabelText(/series input port, type TimeSeriesSet/)).toBeTruthy();
-    expect(screen.getByLabelText(/series output port, type TimeSeriesSet/)).toBeTruthy();
+    expect(screen.getByTestId("handle-series-target")).toBeTruthy();
+    expect(screen.getByTestId("handle-series-source")).toBeTruthy();
     expect(screen.getByText("42 ms")).toBeTruthy();
     expect(screen.getAllByRole("tooltip").length).toBeGreaterThan(0);
     expect(screen.getAllByRole("tooltip")[0].textContent).toContain(
       "Input series",
     );
-    const inputPort = screen.getByLabelText(/series input port, type TimeSeriesSet/);
-    expect(inputPort.getAttribute("tabindex")).toBe("0");
-    expect(inputPort.getAttribute("role")).toBe("button");
-    const describedBy = inputPort.getAttribute("aria-describedby");
-    expect(describedBy).toBeTruthy();
-    expect(document.getElementById(describedBy as string)).toBe(
-      screen.getAllByRole("tooltip")[0],
-    );
+    // Handles stay out of the tab order: keyboard connect lives in the tree
+    // fallback, so the plain React Flow div must not pretend to be a button.
+    const inputPort = screen.getByTestId("handle-series-target");
+    expect(inputPort.getAttribute("tabindex")).toBeNull();
+    expect(inputPort.getAttribute("role")).toBeNull();
+    expect(inputPort.getAttribute("title")).toBe("series: TimeSeriesSet");
   });
 
   it("wires rerun and cancel to the node id", () => {

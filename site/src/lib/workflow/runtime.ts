@@ -495,6 +495,10 @@ export class WorkflowRuntime {
       if (this.cycleNodes.has(id)) {
         // A cycle can never be scheduled; topologicalOrder rejects it and
         // the canvas must say why instead of leaving amber/stale nodes.
+        // Forget any previous run stamp: keeping it would make the stored
+        // cycle error look like a settled run result and it would survive
+        // the cycle being removed.
+        this.lastRunFingerprint.delete(id);
         this.states.set(id, {
           ...current,
           state: "error",

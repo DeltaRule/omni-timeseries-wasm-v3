@@ -62,7 +62,13 @@ function Divider() {
   return <span className="mx-1 h-5 w-px bg-slate-200" aria-hidden />;
 }
 
-export function WorkflowToolbar({ editor }: { editor: WorkflowEditor }) {
+export function WorkflowToolbar({
+  editor,
+  reduceMotion = false,
+}: {
+  editor: WorkflowEditor;
+  reduceMotion?: boolean;
+}) {
   const { zoomIn, zoomOut, fitView } = useReactFlow();
   const { zoom } = useViewport();
   return (
@@ -144,7 +150,9 @@ export function WorkflowToolbar({ editor }: { editor: WorkflowEditor }) {
       </ToolButton>
       <ToolButton
         label="Fit view"
-        onClick={() => void fitView({ padding: 0.15, duration: 200 })}
+        onClick={() =>
+          void fitView({ padding: 0.15, duration: reduceMotion ? 0 : 200 })
+        }
       >
         <Maximize className="h-3.5 w-3.5" aria-hidden />
       </ToolButton>

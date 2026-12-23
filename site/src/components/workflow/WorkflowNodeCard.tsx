@@ -2,10 +2,10 @@
 // stable ids, duration and per-node rerun/cancel controls.
 //
 // Status is never colour-only: the badge always renders an icon and a text
-// label, and the port rows expose their concrete type on hover/focus (a
-// CSS tooltip) as well as through `title`/`aria-label`.
+// label. Port rows always show their concrete type badge (plus a hover
+// tooltip); keyboard connection is handled by the accessible tree fallback,
+// so the React Flow handles stay out of the tab order.
 
-import { useId } from "react";
 import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
 import {
   Play,
@@ -52,18 +52,13 @@ export function PortRow({
   description,
 }: PortRowProps) {
   const isInput = direction === "input";
-  const tooltipId = useId();
   const handle = (
     <Handle
       id={name}
       type={isInput ? "target" : "source"}
       position={isInput ? Position.Left : Position.Right}
       className="wf-handle"
-      tabIndex={0}
-      role="button"
-      aria-roledescription="connection port"
       aria-label={`${name} ${direction} port, type ${type}${optional ? ", optional" : ""}`}
-      aria-describedby={tooltipId}
       title={`${name}: ${type}`}
       style={{ position: "relative", transform: "none", top: "auto", left: "auto", right: "auto" }}
     />
@@ -88,7 +83,6 @@ export function PortRow({
       ) : null}
       {!isInput && handle}
       <span
-        id={tooltipId}
         role="tooltip"
         className="pointer-events-none absolute bottom-full left-0 z-30 hidden w-max max-w-[240px] rounded border border-slate-300 bg-slate-900 px-2 py-1 text-[10px] leading-snug text-white shadow-lg group-hover:block group-focus-within:block"
       >

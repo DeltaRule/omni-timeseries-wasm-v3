@@ -1,14 +1,32 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ReactFlowProvider } from "@xyflow/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { NodeManifest } from "@/lib/workflow/types";
 import { useWorkflowEditor } from "@/lib/workflow/use-workflow-editor";
 
 import { WorkflowToolbar } from "./WorkflowToolbar";
 
-afterEach(cleanup);
+const { fitView } = vi.hoisted(() => ({ fitView: vi.fn() }));
+
+vi.mock("@xyflow/react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@xyflow/react")>();
+  return {
+    ...actual,
+    useReactFlow: () => ({
+      fitView,
+      zoomIn: vi.fn(),
+      zoomOut: vi.fn(),
+    }),
+    useViewport: () => ({ zoom: 1 }),
+  };
+});
+
+afterEach(() => {
+  cleanup();
+  fitView.mockClear();
+});
 
 const CATALOG: NodeManifest[] = [
   {
@@ -24,7 +42,7 @@ const CATALOG: NodeManifest[] = [
   },
 ];
 
-function Harness() {
+function Harness({ reduceMotion = false }: { reduceMotion?: boolean }) {
   const editor = useWorkflowEditor({ catalog: CATALOG });
   return (
     <>
@@ -34,15 +52,15 @@ function Harness() {
       <output aria-label="node count">{editor.graph.nodes.length}</output>
       <output aria-label="selected count">{editor.selectedNodeIds.length}</output>
       <output aria-label="notice code">{editor.notice?.code ?? ""}</output>
-      <WorkflowToolbar editor={editor} />
+      <WorkflowToolbar editor={editor} reduceMotion={reduceMotion} />
     </>
   );
 }
 
-function renderToolbar() {
+function renderToolbar(reduceMotion = false) {
   return render(
     <ReactFlowProvider>
-      <Harness />
+      <Harness reduceMotion={reduceMotion} />
     </ReactFlowProvider>,
   );
 }
@@ -114,5 +132,19 @@ describe("WorkflowToolbar", () => {
   it("renders the zoom percentage", () => {
     renderToolbar();
     expect(screen.getByLabelText("Zoom 100 percent")).toBeTruthy();
+  });
+
+  it("respects reduced motion for the fit-view animation", () => {
+    const { unmount } = renderToolbar(false);
+    fireEvent.click(screen.getByRole("button", { name: "Fit view" }));
+    expect(fitView).toHaveBeenLastCalledWith(
+      expect.objectContaining({ duration: 200 }),
+    );
+    unmount();
+    renderToolbar(true);
+    fireEvent.click(screen.getByRole("button", { name: "Fit view" }));
+    expect(fitView).toHaveBeenLastCalledWith(
+      expect.objectContaining({ duration: 0 }),
+    );
   });
 });

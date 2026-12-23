@@ -60,6 +60,11 @@ export function wouldCreateCycle(
   }
   const outgoing = new Map<string, string[]>();
   for (const edge of graph.edges) {
+    // Invalid edges are preserved for undo only: they must not make a valid
+    // connection look cyclic.
+    if (edge.invalidReason) {
+      continue;
+    }
     const list = outgoing.get(edge.from.node) ?? [];
     list.push(edge.to.node);
     outgoing.set(edge.from.node, list);
@@ -214,6 +219,11 @@ export function topologicalOrder(graph: WorkflowGraph): string[] {
   const indegree = new Map(graph.nodes.map((node) => [node.id, 0]));
   const outgoing = new Map(graph.nodes.map((node) => [node.id, [] as string[]]));
   for (const edge of graph.edges) {
+    // Preserved invalid edges (removed ports, dangling endpoints) are kept
+    // for undo but are not part of execution or cycle detection.
+    if (edge.invalidReason) {
+      continue;
+    }
     if (!known.has(edge.from.node) || !known.has(edge.to.node)) {
       throw new WorkflowEditorError(
         WORKFLOW_ERROR.NODE_TYPE_UNKNOWN,
@@ -263,6 +273,10 @@ export function cyclicNodeIds(graph: WorkflowGraph): Set<string> {
     adjacency.set(node.id, []);
   }
   for (const edge of graph.edges) {
+    // An invalid preserved edge is not executed, so it cannot form a cycle.
+    if (edge.invalidReason) {
+      continue;
+    }
     adjacency.get(edge.from.node)?.push(edge.to.node);
   }
 

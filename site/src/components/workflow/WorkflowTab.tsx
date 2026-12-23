@@ -94,7 +94,7 @@ function WorkflowWorkspace({
   return (
     <div ref={shortcutScopeRef} className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
-        <WorkflowToolbar editor={editor} />
+        <WorkflowToolbar editor={editor} reduceMotion={reduceMotion} />
         <p className="text-[10px] text-slate-500" aria-live="polite">
           Data: <span className="font-medium text-slate-700">{dataLabel}</span>
           {" · "}

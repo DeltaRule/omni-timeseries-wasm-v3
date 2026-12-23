@@ -48,6 +48,32 @@ function parseParamValue(spec: ParamSpec, text: string): unknown {
   return text;
 }
 
+/**
+ * `JSON.parse` accepts overflowing numbers such as `1e999` and turns them
+ * into `Infinity`/`-Infinity`. Those are not `JsonValue`s (and serialise as
+ * `null`), so validate the parsed tree before storing it.
+ */
+function isJsonValue(value: unknown): value is JsonValue {
+  if (value === null) {
+    return true;
+  }
+  switch (typeof value) {
+    case "string":
+    case "boolean":
+      return true;
+    case "number":
+      return Number.isFinite(value);
+    case "object": {
+      if (Array.isArray(value)) {
+        return value.every(isJsonValue);
+      }
+      return Object.values(value as Record<string, unknown>).every(isJsonValue);
+    }
+    default:
+      return false;
+  }
+}
+
 function JsonParamField({
   spec,
   value,
@@ -92,6 +118,10 @@ function JsonParamField({
           }
           try {
             const parsed: unknown = JSON.parse(draft);
+            if (!isJsonValue(parsed)) {
+              setError("JSON numbers must be finite");
+              return;
+            }
             setError(null);
             onChange(parsed);
           } catch {

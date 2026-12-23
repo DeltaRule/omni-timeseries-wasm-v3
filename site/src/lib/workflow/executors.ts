@@ -31,6 +31,14 @@ interface SeriesEntry {
   values: (number | null)[];
 }
 
+/**
+ * Upper bounds for user-supplied integer parameters that drive loops.
+ * Without a cap a stored value like 1e308 never terminates (`step += 1`
+ * stops changing the number past 2^53) and freezes the tab.
+ */
+export const MAX_DIFFERENCE_ORDER = 100;
+export const MAX_FORECAST_HORIZON = 10_000;
+
 function compactType(rustType: string): string {
   return rustType.replace(/\s+/g, "");
 }
@@ -102,12 +110,16 @@ function finiteValues(entry: SeriesEntry): number[] {
 }
 
 function differenceSeries(entries: SeriesEntry[], order: number): SeriesEntry[] {
+  const boundedOrder = Math.min(
+    MAX_DIFFERENCE_ORDER,
+    Math.max(0, Math.trunc(order)),
+  );
   return entries.map((entry) => {
     let points = entry.timestamps_ms.map((time, index) => ({
       time,
       value: entry.values[index] === null ? null : Number(entry.values[index]),
     }));
-    for (let step = 0; step < order; step += 1) {
+    for (let step = 0; step < boundedOrder && points.length > 0; step += 1) {
       points = points.slice(1).map((point, index) => ({
         time: point.time,
         value:
@@ -325,8 +337,41 @@ function longTable(entries: SeriesEntry[]): unknown {
 }
 
 function tableRows(value: unknown): Record<string, unknown>[] {
-  if (value && typeof value === "object" && Array.isArray((value as { rows?: unknown }).rows)) {
-    return (value as { rows: Record<string, unknown>[] }).rows;
+  if (!value || typeof value !== "object") {
+    throw new Error("expected a Table payload");
+  }
+  const record = value as {
+    columns?: unknown;
+    rows?: unknown;
+    series?: unknown;
+  };
+  if (Array.isArray(record.rows)) {
+    return record.rows as Record<string, unknown>[];
+  }
+  if (Array.isArray(record.columns)) {
+    // Raw WASM Table outputs are column-oriented: `{ columns: [{ name, values }] }`.
+    // Transpose them into row objects instead of rejecting a valid Table.
+    const columns = record.columns as { name?: string; values?: unknown[] }[];
+    const length = columns.reduce(
+      (longest, column) => Math.max(longest, column.values?.length ?? 0),
+      0,
+    );
+    return Array.from({ length }, (_, index) => {
+      const row: Record<string, unknown> = {};
+      columns.forEach((column, columnIndex) => {
+        row[column.name ?? `column_${columnIndex}`] = column.values?.[index] ?? null;
+      });
+      return row;
+    });
+  }
+  if (Array.isArray(record.series)) {
+    return seriesEntries(value).flatMap((entry, seriesIndex) =>
+      entry.timestamps_ms.map((time, index) => ({
+        timestamp: Number(time),
+        series_id: entry.name ?? `series-${seriesIndex}`,
+        value: entry.values[index],
+      })),
+    );
   }
   throw new Error("expected a Table payload");
 }
@@ -646,7 +691,10 @@ function curatedExecutor(
       const values = finiteValues(entries[0] ?? { timestamps_ms: [], values: [] }).filter(
         Number.isFinite,
       );
-      const horizon = Math.max(1, Math.trunc(paramNumber(params, "horizon")));
+      const horizon = Math.min(
+        MAX_FORECAST_HORIZON,
+        Math.max(1, Math.trunc(paramNumber(params, "horizon"))),
+      );
       const model = asArModel(inputs.model, 1, values);
       const history = [...values];
       const mean: number[] = [];

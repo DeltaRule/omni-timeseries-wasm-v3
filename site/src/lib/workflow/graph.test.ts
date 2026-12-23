@@ -259,6 +259,27 @@ describe("ordering and reachability", () => {
     expect([...cyclicNodeIds(g)]).toEqual(["a"]);
   });
 
+  it("ignores preserved invalid edges in every graph walk", () => {
+    const g = graph(
+      [node("a", "relay"), node("b", "relay")],
+      [
+        {
+          id: "edge-1",
+          from: { node: "b", port: "series" },
+          to: { node: "a", port: "series" },
+          invalidReason: "PORT_INCOMPATIBLE: port no longer exists",
+        },
+      ],
+    );
+    // The red edge must not reject a valid connection as cyclic ...
+    expect(
+      wouldCreateCycle(g, { node: "a", port: "series" }, { node: "b", port: "series" }),
+    ).toBe(false);
+    // ... nor mark healthy nodes as cyclic or poison the topological order.
+    expect([...cyclicNodeIds(g)]).toEqual([]);
+    expect(topologicalOrder(g)).toEqual(["a", "b"]);
+  });
+
   it("collects downstream nodes once", () => {
     const g = graph(
       [node("a", "source"), node("b", "relay"), node("c", "sink")],

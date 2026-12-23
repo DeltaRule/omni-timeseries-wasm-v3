@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { getManifest } from "./catalog";
 import {
   createLocalExecutor,
+  MAX_FORECAST_HORIZON,
   rawArgument,
   rawOutput,
   type SampleSeries,
@@ -275,5 +276,57 @@ describe("local executor", () => {
       (forecast.forecast as { mean: number[] }).mean,
     ).toHaveLength(2);
     expect(forecast.metrics).toBeDefined();
+  });
+
+  it("feeds column-oriented raw Table outputs into convert.table_to_json", async () => {
+    const executor = createLocalExecutor({});
+    const result = await executor(
+      node("convert.table_to_json"),
+      {
+        table: {
+          kind: "Table",
+          columns: [
+            { name: "index", values: [1, 2] },
+            { name: "value", values: [10, 20] },
+          ],
+        },
+      },
+      context(getManifest("convert.table_to_json") as NodeManifest),
+    );
+    expect(result).toEqual({
+      json: [
+        { index: 1, value: 10 },
+        { index: 2, value: 20 },
+      ],
+    });
+  });
+
+  it("bounds loop-driving integer parameters", async () => {
+    const executor = createLocalExecutor({});
+    const difference = await executor(
+      node("transform.difference", { order: 1e308 }),
+      { series: SERIES },
+      context(getManifest("transform.difference") as NodeManifest),
+    );
+    // The order is capped, so a huge stored value terminates instead of
+    // freezing the tab. Three input points cannot support even one digit
+    // after 100 differences.
+    expect(
+      (difference.series as { series: { values: unknown[] }[] }).series[0].values,
+    ).toEqual([]);
+
+    const model = await executor(
+      node("model.ar", { order: 1 }),
+      { series: SERIES },
+      context(getManifest("model.ar") as NodeManifest),
+    );
+    const forecast = await executor(
+      node("forecast.ar", { horizon: 1e308 }),
+      { series: SERIES, model: model.model },
+      context(getManifest("forecast.ar") as NodeManifest),
+    );
+    expect((forecast.forecast as { mean: number[] }).mean).toHaveLength(
+      MAX_FORECAST_HORIZON,
+    );
   });
 });

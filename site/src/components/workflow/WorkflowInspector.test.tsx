@@ -76,6 +76,22 @@ const CATALOG: NodeManifest[] = [
     params: [],
     source: { kind: "RawWasm", export: "raw_counter" },
   },
+  {
+    name: "json_holder",
+    category: "Meta",
+    description: "Holds JSON",
+    inputs: [],
+    outputs: [],
+    params: [
+      {
+        name: "payload",
+        type: "JSON",
+        required: false,
+        description: "JSON payload",
+      },
+    ],
+    source: { kind: "Curated" },
+  },
 ];
 
 function Harness() {
@@ -96,6 +112,9 @@ function Harness() {
       </button>
       <button type="button" onClick={() => editor.addNode("raw_counter")}>
         add raw_counter
+      </button>
+      <button type="button" onClick={() => editor.addNode("json_holder")}>
+        add json_holder
       </button>
       <button type="button" onClick={() => editor.runOnce()}>
         run workflow
@@ -168,6 +187,21 @@ describe("WorkflowInspector", () => {
 
     expect(screen.getByLabelText("params").textContent).toBe(
       '{"start_ms":12,"strict":true,"label":"abc"}',
+    );
+  });
+
+  it("rejects non-finite numbers in JSON parameters", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add json_holder"));
+    const field = screen.getByLabelText(/payload/);
+    fireEvent.change(field, { target: { value: '{"value": 1e999}' } });
+    fireEvent.blur(field);
+    expect(screen.getByRole("alert").textContent).toContain("finite");
+    expect(screen.getByLabelText("params").textContent).toBe("{}");
+    fireEvent.change(field, { target: { value: '{"value": 2}' } });
+    fireEvent.blur(field);
+    expect(screen.getByLabelText("params").textContent).toBe(
+      '{"payload":{"value":2}}',
     );
   });
 

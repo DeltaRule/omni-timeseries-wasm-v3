@@ -747,6 +747,78 @@ describe("WorkflowRuntime", () => {
     runtime.dispose();
   });
 
+  it("clears cycle errors once the cycle is removed", async () => {
+    const runtime = new WorkflowRuntime({
+      executor: sourceExecutor,
+      manifests: MANIFESTS,
+    });
+    const acyclic = graph(["source", "relay"]);
+    runtime.setGraph(acyclic);
+    runtime.runOnce();
+    await eventually(
+      () =>
+        runtime.getNodeState("node-1").state === "success" &&
+        runtime.getNodeState("node-2").state === "success",
+      "initial run",
+    );
+    // A self-loop makes node-2 cyclic without changing its upstream data.
+    runtime.setGraph({
+      ...acyclic,
+      edges: [
+        ...acyclic.edges,
+        {
+          id: "edge-loop",
+          from: { node: "node-2", port: "series" },
+          to: { node: "node-2", port: "series" },
+        },
+      ],
+    });
+    expect(runtime.getNodeState("node-2").error).toContain("CYCLE_DETECTED");
+    // Removing it restores the exact previous fingerprint; the old cycle
+    // error must not be mistaken for a settled run result.
+    runtime.setGraph(acyclic);
+    expect(runtime.getNodeState("node-2").error).toBeNull();
+    expect(runtime.getNodeState("node-2").state).not.toBe("error");
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-2").state === "success",
+      "runs again after cycle removal",
+    );
+    runtime.dispose();
+  });
+
+  it("does not treat preserved invalid edges as cycles", () => {
+    const runtime = new WorkflowRuntime({
+      executor: sourceExecutor,
+      manifests: MANIFESTS,
+    });
+    runtime.setGraph({
+      nodes: [
+        { id: "node-1", kind: "source", params: {}, position: { x: 0, y: 0 } },
+        { id: "node-2", kind: "relay", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [
+        {
+          id: "edge-1",
+          from: { node: "node-1", port: "series" },
+          to: { node: "node-2", port: "series" },
+        },
+        {
+          id: "edge-2",
+          from: { node: "node-2", port: "series" },
+          to: { node: "node-1", port: "series" },
+          invalidReason: "PORT_INCOMPATIBLE: port no longer exists",
+        },
+      ],
+    });
+    expect(runtime.getNodeState("node-1").state).not.toBe("error");
+    expect(runtime.getNodeState("node-2").state).not.toBe("error");
+    expect(
+      runtime.getSnapshot().logs.some((entry) => entry.event === "cycle_detected"),
+    ).toBe(false);
+    runtime.dispose();
+  });
+
   it("resumes after dispose (StrictMode effect replay)", async () => {
     const runtime = new WorkflowRuntime({
       executor: sourceExecutor,
