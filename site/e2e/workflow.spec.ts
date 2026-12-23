@@ -34,10 +34,14 @@ test("starter graph runs and shows text status plus green edges", async ({ page 
   await page.getByRole("button", { name: "Add starter workflow example" }).click();
   await expect(page.getByText("Time series input")).toBeVisible();
   await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
-  await expect(page.getByLabel("Status: success").first()).toBeVisible();
+  // Wait for the whole chain: an edge only turns green once its source
+  // finished and its target is no longer queued/running.
+  await expect(
+    page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true }),
+  ).toHaveCount(3);
   // Straight horizontal edges have a zero-height SVG box, so assert the
   // coloured path is attached rather than "visible" to Playwright.
-  await expect(page.locator(".wf-edge-green").first()).toBeAttached();
+  await expect(page.locator(".wf-edge-green")).toHaveCount(2);
   // Status is never colour-only: the badge text is present too.
   await expect(page.getByText("Success").first()).toBeVisible();
 });
