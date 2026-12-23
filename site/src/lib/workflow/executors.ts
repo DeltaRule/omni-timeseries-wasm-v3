@@ -1,0 +1,730 @@
+// Real local executors for the Workflow tab.
+//
+// Curated semantic nodes run in plain TypeScript; Advanced raw WASM nodes
+// call the loaded time-series WASM export by name, converting between the
+// canvas' portable payloads and the concrete Rust parameter shapes recorded
+// by the ffi catalogue (BigInt64Array for `&[i64]`, Float64Array for
+// `&[f64]`, bigint for scalar `i64`, and so on).
+//
+// A node with no executor still reports a normal `error` state with a
+// readable message instead of crashing the canvas.
+
+import type { TimeSeriesWasm } from "../wasm";
+import type { NodeExecutor, ExecutorContext } from "./runtime";
+import type { GraphNode, JsonValue } from "./types";
+
+export interface SampleSeries {
+  label?: string;
+  timestamps: BigInt64Array | readonly bigint[];
+  values: Float64Array | readonly number[];
+}
+
+export interface LocalExecutorOptions {
+  wasm?: TimeSeriesWasm | null;
+  sampleSeries?: SampleSeries | null;
+  rawInput?: unknown;
+}
+
+interface SeriesEntry {
+  name?: string;
+  timestamps_ms: (bigint | number)[];
+  values: (number | null)[];
+}
+
+function compactType(rustType: string): string {
+  return rustType.replace(/\s+/g, "");
+}
+
+function numberValue(value: unknown): number {
+  if (typeof value === "bigint") {
+    return Number(value);
+  }
+  if (typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "boolean") {
+    return value ? 1 : 0;
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`expected a finite number, got ${String(value)}`);
+  }
+  return parsed;
+}
+
+function paramNumber(
+  params: Record<string, JsonValue>,
+  name: string,
+  fallback?: number,
+): number {
+  const value = params[name];
+  if (value === undefined || value === null) {
+    if (fallback !== undefined) {
+      return fallback;
+    }
+    throw new Error(`parameter ${name} is required`);
+  }
+  return numberValue(value);
+}
+
+function seriesEntries(value: unknown): SeriesEntry[] {
+  if (value === null || typeof value !== "object") {
+    throw new Error("expected a TimeSeriesSet or Dataset payload");
+  }
+  const record = value as { series?: unknown };
+  if (!Array.isArray(record.series)) {
+    throw new Error("expected a series array");
+  }
+  return record.series.map((raw) => {
+    const entry = raw as Partial<SeriesEntry>;
+    if (!Array.isArray(entry.timestamps_ms) || !Array.isArray(entry.values)) {
+      throw new Error("series needs timestamps_ms and values arrays");
+    }
+    return {
+      ...(entry.name !== undefined ? { name: entry.name } : {}),
+      timestamps_ms: entry.timestamps_ms,
+      values: entry.values,
+    };
+  });
+}
+
+function seriesSet(entries: SeriesEntry[]): unknown {
+  return { kind: "TimeSeriesSet", series: entries };
+}
+
+function finiteValues(entry: SeriesEntry): number[] {
+  return entry.values.map((value) => (value === null ? Number.NaN : value));
+}
+
+function differenceSeries(entries: SeriesEntry[], order: number): SeriesEntry[] {
+  return entries.map((entry) => {
+    let points = entry.timestamps_ms.map((time, index) => ({
+      time,
+      value: entry.values[index] === null ? null : Number(entry.values[index]),
+    }));
+    for (let step = 0; step < order; step += 1) {
+      points = points.slice(1).map((point, index) => ({
+        time: point.time,
+        value:
+          point.value === null || points[index].value === null
+            ? null
+            : point.value - (points[index].value as number),
+      }));
+    }
+    return {
+      ...(entry.name !== undefined ? { name: entry.name } : {}),
+      timestamps_ms: points.map((point) => point.time),
+      values: points.map((point) => point.value),
+    };
+  });
+}
+
+function rollingMeanSeries(
+  entries: SeriesEntry[],
+  windowMs: number,
+  minPeriods: number,
+): SeriesEntry[] {
+  return entries.map((entry) => {
+    const timestamps: (bigint | number)[] = [];
+    const values: number[] = [];
+    let start = 0;
+    let sum = 0;
+    let count = 0;
+    for (let end = 0; end < entry.timestamps_ms.length; end += 1) {
+      const time = Number(entry.timestamps_ms[end]);
+      const value = entry.values[end];
+      if (value !== null && Number.isFinite(value)) {
+        sum += value;
+        count += 1;
+      }
+      while (
+        start <= end &&
+        Number(entry.timestamps_ms[start]) <= time - windowMs
+      ) {
+        const dropped = entry.values[start];
+        if (dropped !== null && Number.isFinite(dropped)) {
+          sum -= dropped;
+          count -= 1;
+        }
+        start += 1;
+      }
+      if (count >= minPeriods) {
+        timestamps.push(entry.timestamps_ms[end]);
+        values.push(sum / count);
+      }
+    }
+    return {
+      ...(entry.name !== undefined ? { name: entry.name } : {}),
+      timestamps_ms: timestamps,
+      values,
+    };
+  });
+}
+
+function sortSeries(entries: SeriesEntry[], descending: boolean): SeriesEntry[] {
+  const order = descending ? -1 : 1;
+  return entries.map((entry) => {
+    const pairs = entry.timestamps_ms.map((time, index) => [
+      time,
+      entry.values[index],
+    ] as const);
+    const sorted = [...pairs].sort((left, right) => {
+      const a = Number(left[0]);
+      const b = Number(right[0]);
+      return order * (a < b ? -1 : a > b ? 1 : 0);
+    });
+    return {
+      ...(entry.name !== undefined ? { name: entry.name } : {}),
+      timestamps_ms: sorted.map((pair) => pair[0]),
+      values: sorted.map((pair) => pair[1]),
+    };
+  });
+}
+
+/** Small dense linear solve (partial pivoting) for the AR normal equations. */
+function solve(matrix: number[][], vector: number[]): number[] {
+  const size = vector.length;
+  const a = matrix.map((row) => [...row]);
+  const b = [...vector];
+  for (let column = 0; column < size; column += 1) {
+    let pivot = column;
+    for (let row = column + 1; row < size; row += 1) {
+      if (Math.abs(a[row][column]) > Math.abs(a[pivot][column])) {
+        pivot = row;
+      }
+    }
+    if (Math.abs(a[pivot][column]) < 1e-12) {
+      throw new Error("AR design matrix is singular");
+    }
+    [a[column], a[pivot]] = [a[pivot], a[column]];
+    [b[column], b[pivot]] = [b[pivot], b[column]];
+    for (let row = column + 1; row < size; row += 1) {
+      const factor = a[row][column] / a[column][column];
+      for (let k = column; k < size; k += 1) {
+        a[row][k] -= factor * a[column][k];
+      }
+      b[row] -= factor * b[column];
+    }
+  }
+  const solution = new Array<number>(size).fill(0);
+  for (let row = size - 1; row >= 0; row -= 1) {
+    let sum = b[row];
+    for (let column = row + 1; column < size; column += 1) {
+      sum -= a[row][column] * solution[column];
+    }
+    solution[row] = sum / a[row][row];
+  }
+  return solution;
+}
+
+interface ArModel {
+  kind: "ARModel";
+  order: number;
+  intercept: number;
+  coefficients: number[];
+  sigma2: number;
+  fitted: number[];
+  actual: number[];
+}
+
+function fitAr(values: number[], order: number): ArModel {
+  if (order < 1) {
+    throw new Error("AR order must be >= 1");
+  }
+  if (values.length <= order) {
+    throw new Error(
+      `need more than ${order} observations to fit an AR(${order}) model`,
+    );
+  }
+  const rows: number[][] = [];
+  const targets: number[] = [];
+  for (let index = order; index < values.length; index += 1) {
+    rows.push([1, ...values.slice(index - order, index)]);
+    targets.push(values[index]);
+  }
+  const width = order + 1;
+  const xtx = Array.from({ length: width }, () =>
+    new Array<number>(width).fill(0),
+  );
+  const xty = new Array<number>(width).fill(0);
+  rows.forEach((row, rowIndex) => {
+    for (let i = 0; i < width; i += 1) {
+      xty[i] += row[i] * targets[rowIndex];
+      for (let j = 0; j < width; j += 1) {
+        xtx[i][j] += row[i] * row[j];
+      }
+    }
+  });
+  const coefficients = solve(xtx, xty);
+  const intercept = coefficients[0];
+  const ar = coefficients.slice(1);
+  const fitted = rows.map(
+    (row) => row[0] * intercept + row.slice(1).reduce((sum, value, i) => sum + value * ar[i], 0),
+  );
+  const residuals = fitted.map((value, index) => targets[index] - value);
+  const sigma2 =
+    residuals.reduce((sum, value) => sum + value * value, 0) /
+    Math.max(1, residuals.length - width);
+  return {
+    kind: "ARModel",
+    order,
+    intercept,
+    coefficients: ar,
+    sigma2,
+    fitted,
+    actual: targets,
+  };
+}
+
+function asArModel(value: unknown, order: number, values: number[]): ArModel {
+  if (value && typeof value === "object" && (value as ArModel).kind === "ARModel") {
+    return value as ArModel;
+  }
+  return fitAr(values, order);
+}
+
+function errorMetrics(actual: number[], predicted: number[]) {
+  const pairs = actual
+    .map((value, index) => [value, predicted[index]] as const)
+    .filter(([a, p]) => Number.isFinite(a) && Number.isFinite(p));
+  if (pairs.length === 0) {
+    return { mae: 0, rmse: 0, mape: 0 };
+  }
+  const mae =
+    pairs.reduce((sum, [a, p]) => sum + Math.abs(a - p), 0) / pairs.length;
+  const rmse = Math.sqrt(
+    pairs.reduce((sum, [a, p]) => sum + (a - p) ** 2, 0) / pairs.length,
+  );
+  const mape =
+    (100 *
+      pairs.reduce(
+        (sum, [a, p]) => sum + (a === 0 ? 0 : Math.abs((a - p) / a)),
+        0,
+      )) /
+    pairs.length;
+  return { mae, rmse, mape };
+}
+
+function longTable(entries: SeriesEntry[]): unknown {
+  const rows: Record<string, unknown>[] = [];
+  entries.forEach((entry, seriesIndex) => {
+    entry.timestamps_ms.forEach((time, index) => {
+      rows.push({
+        timestamp: Number(time),
+        series_id: entry.name ?? `series-${seriesIndex}`,
+        value: entry.values[index],
+      });
+    });
+  });
+  return { kind: "Table", rows };
+}
+
+function tableRows(value: unknown): Record<string, unknown>[] {
+  if (value && typeof value === "object" && Array.isArray((value as { rows?: unknown }).rows)) {
+    return (value as { rows: Record<string, unknown>[] }).rows;
+  }
+  throw new Error("expected a Table payload");
+}
+
+function metricsValues(value: unknown): Record<string, number> {
+  if (value && typeof value === "object" && "values" in value) {
+    return (value as { values: Record<string, number> }).values;
+  }
+  if (value && typeof value === "object") {
+    return value as Record<string, number>;
+  }
+  return {};
+}
+
+function sampleEntry(sample: SampleSeries): SeriesEntry {
+  return {
+    ...(sample.label !== undefined ? { name: sample.label } : {}),
+    timestamps_ms: [...sample.timestamps],
+    values: [...sample.values],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Raw WASM argument conversion
+// ---------------------------------------------------------------------------
+
+function extractTimestamps(value: unknown): BigInt64Array {
+  if (value instanceof BigInt64Array) {
+    return value;
+  }
+  if (Array.isArray(value) && value.every((entry) => typeof entry === "bigint")) {
+    return BigInt64Array.from(value as bigint[]);
+  }
+  if (value && typeof value === "object" && Array.isArray((value as { series?: unknown }).series)) {
+    const entries = seriesEntries(value);
+    const timestamps = entries[0]?.timestamps_ms ?? [];
+    return BigInt64Array.from(timestamps.map((time) => BigInt(time)));
+  }
+  if (typeof value === "bigint") {
+    return BigInt64Array.from([value]);
+  }
+  if (typeof value === "number") {
+    return BigInt64Array.from([BigInt(Math.trunc(value))]);
+  }
+  throw new Error("expected a time-series timestamps payload");
+}
+
+function extractValues(value: unknown): Float64Array {
+  if (value instanceof Float64Array) {
+    return value;
+  }
+  if (Array.isArray(value) && value.every((entry) => typeof entry === "number")) {
+    return Float64Array.from(value as number[]);
+  }
+  if (value && typeof value === "object" && Array.isArray((value as { series?: unknown }).series)) {
+    const entries = seriesEntries(value);
+    return Float64Array.from(
+      finiteValues(entries[0] ?? { timestamps_ms: [], values: [] }),
+    );
+  }
+  if (typeof value === "number") {
+    return Float64Array.from([value]);
+  }
+  throw new Error("expected a time-series values payload");
+}
+
+function tableValues(value: { columns?: unknown; rows?: unknown }): unknown[] {
+  if (Array.isArray(value.columns)) {
+    return (value.columns as { values?: unknown[] }[]).flatMap(
+      (column) => column.values ?? [],
+    );
+  }
+  if (Array.isArray(value.rows)) {
+    return (value.rows as Record<string, unknown>[]).flatMap((row) =>
+      Object.values(row),
+    );
+  }
+  return [];
+}
+
+function extractU32(value: unknown): Uint32Array {
+  if (value instanceof Uint32Array) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return Uint32Array.from(value.map((entry) => Math.trunc(numberValue(entry))));
+  }
+  if (value && typeof value === "object") {
+    return Uint32Array.from(
+      tableValues(value as { columns?: unknown; rows?: unknown }).map((entry) =>
+        Math.trunc(numberValue(entry)),
+      ),
+    );
+  }
+  throw new Error("expected a Table payload of u32 values");
+}
+
+function extractBooleans(value: unknown): boolean[] {
+  if (Array.isArray(value)) {
+    return value.map((entry) => Boolean(entry));
+  }
+  if (value && typeof value === "object") {
+    return tableValues(value as { columns?: unknown; rows?: unknown }).map(
+      (entry) => Boolean(entry),
+    );
+  }
+  throw new Error("expected a Table payload of booleans");
+}
+
+function formatRawValue(value: unknown): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === "object" && !(value instanceof Uint8Array)) {
+    return JSON.stringify(value);
+  }
+  return value;
+}
+
+export function rawArgument(
+  rustType: string,
+  value: unknown,
+  portName: string,
+  optional: boolean,
+): unknown {
+  if (value === undefined || value === null) {
+    if (optional) {
+      return undefined;
+    }
+    throw new Error(`missing required input ${portName}`);
+  }
+  switch (compactType(rustType)) {
+    case "&[i64]":
+    case "Vec<i64>":
+      return extractTimestamps(value);
+    case "&[f64]":
+    case "Vec<f64>":
+      return extractValues(value);
+    case "&[u32]":
+    case "Vec<u32>":
+      return extractU32(value);
+    case "&[bool]":
+    case "Vec<bool>":
+      return extractBooleans(value);
+    case "&str":
+    case "String":
+      return String(formatRawValue(value));
+    case "bool":
+      return Boolean(value);
+    case "i32":
+    case "u32":
+    case "usize":
+      return Math.trunc(numberValue(value));
+    case "i64":
+    case "u64":
+      return typeof value === "bigint" ? value : BigInt(Math.trunc(numberValue(value)));
+    case "f64":
+      return numberValue(value);
+    case "JsValue":
+      return value;
+    default:
+      return value;
+  }
+}
+
+/** Wrap a raw WASM return value into the declared output port payload. */
+export function rawOutput(
+  portType: string,
+  returnType: string | null,
+  result: unknown,
+): Record<string, unknown> {
+  if (returnType === null) {
+    return {};
+  }
+  if (result instanceof Float64Array || result instanceof BigInt64Array) {
+    const numbers =
+      result instanceof Float64Array ? Array.from(result) : Array.from(result, Number);
+    if (portType === "TimeSeriesSet") {
+      const timestamps =
+        result instanceof BigInt64Array ? Array.from(result) : [];
+      return {
+        output: {
+          kind: "TimeSeriesSet",
+          series: [{ timestamps_ms: timestamps, values: numbers }],
+        },
+      };
+    }
+    if (portType === "Table") {
+      return {
+        output: {
+          kind: "Table",
+          columns: [
+            {
+              name: "value",
+              type: result instanceof BigInt64Array ? "integer" : "number",
+              values: numbers,
+            },
+          ],
+        },
+      };
+    }
+    return { output: numbers };
+  }
+  if (Array.isArray(result)) {
+    if (portType === "TimeSeriesSet") {
+      return {
+        output: { kind: "TimeSeriesSet", series: [{ timestamps_ms: [], values: result }] },
+      };
+    }
+    return { output: result };
+  }
+  return { output: result };
+}
+
+// ---------------------------------------------------------------------------
+// Executor
+// ---------------------------------------------------------------------------
+
+function curatedExecutor(
+  node: GraphNode,
+  inputs: Record<string, unknown>,
+  options: LocalExecutorOptions,
+): Record<string, unknown> {
+  const params = node.params;
+  switch (node.kind) {
+    case "input.timeseries": {
+      if (!options.sampleSeries) {
+        throw new Error(
+          "No dataset loaded: choose or drop a CSV in Analyse & Predict first",
+        );
+      }
+      return { series: seriesSet([sampleEntry(options.sampleSeries)]) };
+    }
+    case "input.dataset": {
+      if (!options.sampleSeries) {
+        throw new Error(
+          "No dataset loaded: choose or drop a CSV in Analyse & Predict first",
+        );
+      }
+      return {
+        dataset: {
+          kind: "Dataset",
+          series: [sampleEntry(options.sampleSeries)],
+          metadata: {},
+        },
+      };
+    }
+    case "input.raw":
+      return { raw: options.rawInput ?? {} };
+    case "transform.difference":
+      return {
+        series: seriesSet(
+          differenceSeries(
+            seriesEntries(inputs.series),
+            Math.max(1, Math.trunc(paramNumber(params, "order", 1))),
+          ),
+        ),
+      };
+    case "transform.rolling_mean":
+      return {
+        series: seriesSet(
+          rollingMeanSeries(
+            seriesEntries(inputs.series),
+            Math.max(1, paramNumber(params, "window_ms")),
+            Math.max(1, Math.trunc(paramNumber(params, "min_periods", 1))),
+          ),
+        ),
+      };
+    case "transform.sort":
+      return {
+        series: seriesSet(
+          sortSeries(
+            seriesEntries(inputs.series),
+            params.direction === "descending",
+          ),
+        ),
+      };
+    case "model.ar": {
+      const entries = seriesEntries(inputs.series);
+      const values = finiteValues(entries[0] ?? { timestamps_ms: [], values: [] }).filter(
+        Number.isFinite,
+      );
+      const model = fitAr(values, Math.max(1, Math.trunc(paramNumber(params, "order"))));
+      return { model };
+    }
+    case "forecast.ar": {
+      const entries = seriesEntries(inputs.series);
+      const values = finiteValues(entries[0] ?? { timestamps_ms: [], values: [] }).filter(
+        Number.isFinite,
+      );
+      const horizon = Math.max(1, Math.trunc(paramNumber(params, "horizon")));
+      const model = asArModel(inputs.model, 1, values);
+      const history = [...values];
+      const mean: number[] = [];
+      for (let step = 0; step < horizon; step += 1) {
+        const window = history.slice(-model.order);
+        const next =
+          model.intercept +
+          window.reduce((sum, value, index) => sum + value * model.coefficients[index], 0);
+        mean.push(next);
+        history.push(next);
+      }
+      const metrics = errorMetrics(model.actual, model.fitted);
+      const lastTime = Number(
+        entries[0]?.timestamps_ms[entries[0].timestamps_ms.length - 1] ?? 0,
+      );
+      const stepMs =
+        entries[0] && entries[0].timestamps_ms.length > 1
+          ? lastTime - Number(entries[0].timestamps_ms[entries[0].timestamps_ms.length - 2])
+          : 1;
+      return {
+        forecast: {
+          kind: "Forecast",
+          mean,
+          timestamps: mean.map((_, index) => lastTime + stepMs * (index + 1)),
+          fitted: model.fitted,
+          actual: model.actual,
+        },
+        metrics: { kind: "Metrics", values: metrics },
+      };
+    }
+    case "evaluate.mae": {
+      const forecast = inputs.forecast as
+        | { actual?: number[]; fitted?: number[]; mean?: number[] }
+        | undefined;
+      const actual = forecast?.actual ?? [];
+      const predicted = forecast?.fitted ?? forecast?.mean ?? [];
+      const metrics = errorMetrics(actual, predicted);
+      return { metrics: { kind: "Metrics", values: metrics } };
+    }
+    case "metrics.summary":
+      return { summary: metricsValues(inputs.metrics) };
+    case "convert.dataset_to_table":
+    case "convert.timeseries_to_table": {
+      const value = node.kind === "convert.dataset_to_table" ? inputs.dataset : inputs.series;
+      return { table: longTable(seriesEntries(value)) };
+    }
+    case "convert.table_to_json":
+      return { json: tableRows(inputs.table) };
+    case "output.table":
+    case "output.dataset":
+    case "output.download":
+      return { preview: Object.values(inputs)[0] };
+    case "meta.constant":
+      return { value: params.value ?? null };
+    case "meta.series_key": {
+      const labels = params.labels;
+      if (!labels || typeof labels !== "object" || Array.isArray(labels)) {
+        throw new Error("labels must be an object of label -> value strings");
+      }
+      const key = Object.entries(labels as Record<string, unknown>)
+        .map(([name, value]) => [name, String(value)] as const)
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+        .map(([name, value]) => `${name}=${value}`)
+        .join("|");
+      return { key };
+    }
+    default:
+      throw new Error(`No local executor for ${node.kind}`);
+  }
+}
+
+/** Build the executor used by the Workflow tab in the app. */
+export function createLocalExecutor(options: LocalExecutorOptions): NodeExecutor {
+  return async (
+    node: GraphNode,
+    inputs: Record<string, unknown>,
+    context: ExecutorContext,
+  ): Promise<Record<string, unknown>> => {
+    if (context.signal.aborted) {
+      throw new Error("Cancelled by user");
+    }
+    const manifest = context.manifest;
+    if (manifest.source.kind === "Curated") {
+      return curatedExecutor(node, inputs, options);
+    }
+    const raw = manifest.raw;
+    if (!raw) {
+      throw new Error(`Raw node ${manifest.name} has no signature metadata`);
+    }
+    const wasm = options.wasm;
+    if (!wasm) {
+      throw new Error(
+        "WASM module is not loaded yet: choose or drop a CSV in Analyse & Predict to retry",
+      );
+    }
+    const fn = (
+      wasm as unknown as Record<string, ((...args: unknown[]) => unknown) | undefined>
+    )[manifest.name];
+    if (typeof fn !== "function") {
+      throw new Error(`WASM export ${manifest.name} is not available in this build`);
+    }
+    context.log("debug", `calling wasm.${manifest.name}`);
+    const args = raw.params.map((spec) =>
+      rawArgument(
+        spec.rustType,
+        inputs[spec.name],
+        spec.name,
+        spec.optional,
+      ),
+    );
+    const result = fn.apply(wasm, args);
+    const outputType = manifest.outputs[0]?.type ?? "JSON";
+    return rawOutput(outputType, raw.returnType, result);
+  };
+}

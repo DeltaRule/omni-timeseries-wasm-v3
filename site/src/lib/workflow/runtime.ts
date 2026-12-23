@@ -1,0 +1,707 @@
+// Live workflow runtime: deterministic topological scheduling over the
+// documented node states, with per-node cancellation, force-rerun, logs and
+// timings. Execution is delegated to a `NodeExecutor`, so the UI can run the
+// real WASM-backed executor in the app and a fake one in tests.
+//
+// State rules (src/workflow/engine/state.rs):
+//   unconfigured | ready | queued | running | success | error | blocked | stale
+// A successful node keeps its state while its structural fingerprint is
+// unchanged; when an upstream parameter or edge changes, the node becomes
+// stale (its output is no longer fresh) and is rerun in live mode.
+
+import { missingRequirements } from "./catalog";
+import { edgeColor, type EdgeConditions } from "./state";
+import { topologicalOrder } from "./graph";
+import type { ManifestLookup } from "./graph";
+import type {
+  EdgeColor,
+  GraphEdge,
+  GraphNode,
+  NodeManifest,
+  NodeState,
+  WorkflowGraph,
+} from "./types";
+
+export interface NodeRuntimeState {
+  state: NodeState;
+  durationMs: number | null;
+  error: string | null;
+  startedAt: number | null;
+  finishedAt: number | null;
+  runId: number;
+}
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+
+export interface WorkflowLogEntry {
+  id: number;
+  timestamp: number;
+  level: LogLevel;
+  event: string;
+  message: string;
+  nodeId: string | null;
+  nodeType: string | null;
+  durationMs?: number;
+}
+
+export interface ExecutorContext {
+  manifest: NodeManifest;
+  signal: AbortSignal;
+  log: (level: LogLevel, message: string, fields?: Record<string, unknown>) => void;
+}
+
+export type NodeExecutor = (
+  node: GraphNode,
+  inputs: Record<string, unknown>,
+  context: ExecutorContext,
+) => Promise<Record<string, unknown>>;
+
+export interface WorkflowRuntimeSnapshot {
+  version: number;
+  nodeStates: Record<string, NodeRuntimeState>;
+  edgeColors: Record<string, EdgeColor>;
+  logs: WorkflowLogEntry[];
+  live: boolean;
+  running: boolean;
+}
+
+export interface WorkflowRuntimeOptions {
+  executor: NodeExecutor;
+  manifests: ManifestLookup;
+  maxConcurrent?: number;
+  now?: () => number;
+  maxLogs?: number;
+}
+
+const IDLE_STATE: NodeRuntimeState = {
+  state: "unconfigured",
+  durationMs: null,
+  error: null,
+  startedAt: null,
+  finishedAt: null,
+  runId: 0,
+};
+
+function sortKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sortKeys);
+  }
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      sorted[key] = sortKeys(record[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+/** FNV-1a 32-bit hash, used to keep fingerprints a fixed size. */
+function fnv1a(text: string, seed: number): string {
+  let hash = seed >>> 0;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+/**
+ * Stable structural fingerprint. The payload is hashed: embedding a whole
+ * upstream fingerprint verbatim would make the string double at every
+ * chain level and overflow V8's maximum string length on long graphs.
+ */
+export function structuralFingerprint(value: unknown): string {
+  const text = JSON.stringify(sortKeys(value));
+  return `${fnv1a(text, 0x811c9dc5)}${fnv1a(text, 0x9e3779b9)}`;
+}
+
+export class WorkflowRuntime {
+  private graph: WorkflowGraph = { nodes: [], edges: [] };
+  private manifests: ManifestLookup;
+  private readonly executor: NodeExecutor;
+  private readonly maxConcurrent: number;
+  private readonly now: () => number;
+  private readonly maxLogs: number;
+  /** Whether live scheduling is enabled (global Live switch). */
+  private live = false;
+  /** One-shot run requested while paused. */
+  private runRequested = false;
+  private readonly forced = new Set<string>();
+  private readonly states = new Map<string, NodeRuntimeState>();
+  private readonly outputs = new Map<string, Record<string, unknown>>();
+  private readonly controllers = new Map<string, AbortController>();
+  private readonly lastRunFingerprint = new Map<string, string>();
+  private fingerprints = new Map<string, string>();
+  private logs: WorkflowLogEntry[] = [];
+  private logId = 0;
+  private runId = 0;
+  private version = 0;
+  private snapshot: WorkflowRuntimeSnapshot | null = null;
+  private readonly listeners = new Set<() => void>();
+  private pumpScheduled = false;
+  private disposed = false;
+
+  constructor(options: WorkflowRuntimeOptions) {
+    this.executor = options.executor;
+    this.manifests = options.manifests;
+    this.maxConcurrent = Math.max(1, options.maxConcurrent ?? 2);
+    this.now = options.now ?? (() => Date.now());
+    this.maxLogs = options.maxLogs ?? 500;
+    this.log("info", "runtime_ready", "Workflow runtime ready");
+  }
+
+  // ---------------------------------------------------------------------
+  // Subscription
+  // ---------------------------------------------------------------------
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  getSnapshot = (): WorkflowRuntimeSnapshot => {
+    if (this.snapshot === null) {
+      const nodeStates: Record<string, NodeRuntimeState> = {};
+      for (const node of this.graph.nodes) {
+        nodeStates[node.id] = this.states.get(node.id) ?? { ...IDLE_STATE };
+      }
+      this.snapshot = {
+        version: this.version,
+        nodeStates,
+        edgeColors: this.deriveEdgeColors(),
+        logs: this.logs,
+        live: this.live,
+        running: this.controllers.size > 0,
+      };
+    }
+    return this.snapshot;
+  };
+
+  private notify(): void {
+    this.version += 1;
+    this.snapshot = null;
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Logs
+  // ---------------------------------------------------------------------
+
+  private log(
+    level: LogLevel,
+    event: string,
+    message: string,
+    fields: { nodeId?: string | null; nodeType?: string | null; durationMs?: number } = {},
+  ): void {
+    this.logId += 1;
+    const entry: WorkflowLogEntry = {
+      id: this.logId,
+      timestamp: this.now(),
+      level,
+      event,
+      message,
+      nodeId: fields.nodeId ?? null,
+      nodeType: fields.nodeType ?? null,
+      ...(fields.durationMs !== undefined ? { durationMs: fields.durationMs } : {}),
+    };
+    this.logs = [...this.logs.slice(-(this.maxLogs - 1)), entry];
+    this.notify();
+  }
+
+  // ---------------------------------------------------------------------
+  // Graph
+  // ---------------------------------------------------------------------
+
+  setManifests(manifests: ManifestLookup): void {
+    this.manifests = manifests;
+    this.recompute();
+  }
+
+  setGraph(graph: WorkflowGraph): void {
+    this.graph = graph;
+    const known = new Set(graph.nodes.map((node) => node.id));
+    for (const id of [...this.states.keys()]) {
+      if (!known.has(id)) {
+        this.states.delete(id);
+        this.outputs.delete(id);
+        this.lastRunFingerprint.delete(id);
+        this.controllers.get(id)?.abort();
+        this.controllers.delete(id);
+      }
+    }
+    for (const node of graph.nodes) {
+      if (!this.states.has(node.id)) {
+        this.states.set(node.id, { ...IDLE_STATE });
+      }
+    }
+    this.recompute();
+    if (this.live) {
+      this.pump();
+    }
+  }
+
+  getGraph(): WorkflowGraph {
+    return this.graph;
+  }
+
+  getNodeState(nodeId: string): NodeRuntimeState {
+    return this.states.get(nodeId) ?? { ...IDLE_STATE };
+  }
+
+  getOutput(nodeId: string): Record<string, unknown> | undefined {
+    return this.outputs.get(nodeId);
+  }
+
+  /** Structural fingerprints for the current graph (cache keys). */
+  private computeFingerprints(): Map<string, string> {
+    const memo = new Map<string, string>();
+    const visiting = new Set<string>();
+    const incoming = new Map<string, GraphEdge[]>();
+    for (const edge of this.graph.edges) {
+      const list = incoming.get(edge.to.node) ?? [];
+      list.push(edge);
+      incoming.set(edge.to.node, list);
+    }
+    const visit = (nodeId: string): string => {
+      const cached = memo.get(nodeId);
+      if (cached !== undefined) {
+        return cached;
+      }
+      if (visiting.has(nodeId)) {
+        return `cycle:${nodeId}`;
+      }
+      visiting.add(nodeId);
+      const node = this.graph.nodes.find((entry) => entry.id === nodeId);
+      const upstream = (incoming.get(nodeId) ?? [])
+        .map((edge) => `${edge.from.node}:${edge.from.port}:${visit(edge.from.node)}`)
+        .sort();
+      const fingerprint = structuralFingerprint({
+        kind: node?.kind ?? null,
+        params: node?.params ?? {},
+        upstream,
+      });
+      visiting.delete(nodeId);
+      memo.set(nodeId, fingerprint);
+      return fingerprint;
+    };
+    for (const node of this.graph.nodes) {
+      visit(node.id);
+    }
+    return memo;
+  }
+
+  private validIncoming(nodeId: string): GraphEdge[] {
+    return this.graph.edges.filter(
+      (edge) => edge.to.node === nodeId && !edge.invalidReason,
+    );
+  }
+
+  private upstreamNodeIds(nodeId: string): string[] {
+    return this.validIncoming(nodeId).map((edge) => edge.from.node);
+  }
+
+  private stateOf(nodeId: string): NodeState {
+    return this.states.get(nodeId)?.state ?? "unconfigured";
+  }
+
+  /** Base state from configuration and upstream, ignoring run history. */
+  private baseState(node: GraphNode): NodeState {
+    const manifest = this.manifests.get(node.kind);
+    if (!manifest) {
+      return "error";
+    }
+    const connected = new Set(
+      this.validIncoming(node.id).map((edge) => edge.to.port),
+    );
+    if (missingRequirements(manifest, node.params, connected).length > 0) {
+      return "unconfigured";
+    }
+    const upstream = this.upstreamNodeIds(node.id).map((id) => this.stateOf(id));
+    if (upstream.some((state) => state === "error" || state === "blocked")) {
+      return "blocked";
+    }
+    if (upstream.some((state) => state === "unconfigured")) {
+      return "unconfigured";
+    }
+    if (upstream.some((state) => state === "queued" || state === "running")) {
+      return "queued";
+    }
+    if (upstream.some((state) => state === "stale")) {
+      return "stale";
+    }
+    if (upstream.some((state) => state !== "success")) {
+      // Waiting for an upstream that has not produced fresh output yet.
+      return "queued";
+    }
+    return "ready";
+  }
+
+  private recompute(): void {
+    this.fingerprints = this.computeFingerprints();
+    let order: string[];
+    try {
+      order = topologicalOrder(this.graph);
+    } catch {
+      order = this.graph.nodes.map((node) => node.id);
+    }
+    const byId = new Map(this.graph.nodes.map((node) => [node.id, node]));
+    for (const id of order) {
+      const node = byId.get(id);
+      if (!node) {
+        continue;
+      }
+      const current = this.states.get(id) ?? { ...IDLE_STATE };
+      if (this.controllers.has(id)) {
+        continue; // running nodes keep their state until they settle
+      }
+      const manifest = this.manifests.get(node.kind);
+      const fingerprint = this.fingerprints.get(node.id) ?? "";
+      const lastRun = this.lastRunFingerprint.get(node.id);
+      let state: NodeState;
+      let error: string | null = null;
+      if (!manifest) {
+        state = "error";
+        error = `NODE_TYPE_UNKNOWN: node type ${node.kind} is not in the catalogue`;
+      } else if (current.state === "success" && lastRun === fingerprint) {
+        state = "success";
+      } else if (current.state === "success") {
+        state = "stale";
+      } else if (current.state === "error" && lastRun === fingerprint) {
+        state = "error";
+        error = current.error;
+      } else {
+        state = this.baseState(node);
+        if (state === "blocked") {
+          error = "Blocked by an upstream error";
+        }
+      }
+      this.states.set(node.id, {
+        ...current,
+        state,
+        error,
+      });
+    }
+    this.notify();
+  }
+
+  // ---------------------------------------------------------------------
+  // Live controls
+  // ---------------------------------------------------------------------
+
+  isLive(): boolean {
+    return this.live;
+  }
+
+  setLive(live: boolean): void {
+    if (this.live === live) {
+      return;
+    }
+    this.live = live;
+    this.log(
+      "info",
+      live ? "live_started" : "live_paused",
+      live ? "Live updates resumed" : "Live updates paused",
+    );
+    this.recompute();
+    if (live) {
+      this.pump();
+    }
+  }
+
+  /** Run the whole graph once even while paused. */
+  runOnce(): void {
+    this.runRequested = true;
+    this.log("info", "run_requested", "Run requested");
+    this.pump();
+  }
+
+  /** Force one node (and its stale downstream) to rerun. */
+  rerunNode(nodeId: string): void {
+    if (!this.states.has(nodeId)) {
+      return;
+    }
+    this.forced.add(nodeId);
+    this.outputs.delete(nodeId);
+    this.lastRunFingerprint.delete(nodeId);
+    const current = this.states.get(nodeId) ?? { ...IDLE_STATE };
+    if (current.state !== "running" && current.state !== "queued") {
+      this.states.set(nodeId, {
+        ...current,
+        state: "ready",
+        error: null,
+      });
+    }
+    this.log("info", "node_rerun", `Force rerun requested for ${nodeId}`, {
+      nodeId,
+    });
+    this.recompute();
+    this.pump();
+  }
+
+  /** Cancel one running/queued node without stopping the others. */
+  cancelNode(nodeId: string): void {
+    const controller = this.controllers.get(nodeId);
+    if (controller) {
+      controller.abort();
+      this.log("warn", "node_cancel", `Cancellation requested for ${nodeId}`, {
+        nodeId,
+      });
+      return;
+    }
+    const current = this.states.get(nodeId);
+    if (current && current.state === "queued") {
+      this.states.set(nodeId, { ...current, state: "ready" });
+      this.log("warn", "node_cancel", `Dequeued ${nodeId}`, { nodeId });
+      this.notify();
+    }
+  }
+
+  /** Cancel every running node (Pause keeps running work; Stop does not). */
+  cancelAll(): void {
+    for (const controller of this.controllers.values()) {
+      controller.abort();
+    }
+    this.runRequested = false;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.cancelAll();
+    this.listeners.clear();
+  }
+
+  // ---------------------------------------------------------------------
+  // Scheduling
+  // ---------------------------------------------------------------------
+
+  private pump(): void {
+    if (this.pumpScheduled || this.disposed) {
+      return;
+    }
+    this.pumpScheduled = true;
+    queueMicrotask(() => {
+      this.pumpScheduled = false;
+      this.pumpNow();
+    });
+  }
+
+  private allowed(nodeId: string): boolean {
+    return this.live || this.runRequested || this.forced.has(nodeId);
+  }
+
+  private pumpNow(): void {
+    if (this.disposed) {
+      return;
+    }
+    let order: string[];
+    try {
+      order = topologicalOrder(this.graph);
+    } catch {
+      order = this.graph.nodes.map((node) => node.id);
+    }
+    let capacity = this.maxConcurrent - this.controllers.size;
+    for (const id of order) {
+      if (capacity <= 0) {
+        break;
+      }
+      const state = this.stateOf(id);
+      if (
+        (state === "ready" || state === "stale") &&
+        this.allowed(id) &&
+        !this.controllers.has(id)
+      ) {
+        capacity -= 1;
+        this.states.set(id, {
+          ...(this.states.get(id) ?? IDLE_STATE),
+          state: "queued",
+        });
+        this.notify();
+        void this.startNode(id);
+      }
+    }
+    if (
+      this.controllers.size === 0 &&
+      !this.graph.nodes.some(
+        (node) =>
+          this.allowed(node.id) &&
+          (this.stateOf(node.id) === "ready" ||
+            this.stateOf(node.id) === "stale" ||
+            this.stateOf(node.id) === "queued"),
+      )
+    ) {
+      if (this.runRequested) {
+        this.runRequested = false;
+        this.log("info", "run_complete", "Run finished");
+      }
+      this.forced.clear();
+    }
+  }
+
+  private gatherInputs(node: GraphNode): {
+    inputs: Record<string, unknown>;
+    missing: string[];
+  } {
+    const inputs: Record<string, unknown> = {};
+    const missing: string[] = [];
+    for (const edge of this.validIncoming(node.id)) {
+      const sourceOutputs = this.outputs.get(edge.from.node);
+      if (!sourceOutputs || !(edge.from.port in sourceOutputs)) {
+        missing.push(`${edge.from.node}:${edge.from.port} has no output yet`);
+        continue;
+      }
+      inputs[edge.to.port] = sourceOutputs[edge.from.port];
+    }
+    return { inputs, missing };
+  }
+
+  private async startNode(nodeId: string): Promise<void> {
+    const node = this.graph.nodes.find((entry) => entry.id === nodeId);
+    const manifest = node ? this.manifests.get(node.kind) : undefined;
+    if (!node || !manifest) {
+      return;
+    }
+    const { inputs, missing } = this.gatherInputs(node);
+    if (missing.length > 0) {
+      this.states.set(nodeId, {
+        ...(this.states.get(nodeId) ?? IDLE_STATE),
+        state: "blocked",
+        error: `Blocked: ${missing.join("; ")}`,
+      });
+      this.notify();
+      return;
+    }
+    const controller = new AbortController();
+    this.controllers.set(nodeId, controller);
+    this.runId += 1;
+    const startedAt = this.now();
+    this.states.set(nodeId, {
+      state: "running",
+      durationMs: null,
+      error: null,
+      startedAt,
+      finishedAt: null,
+      runId: this.runId,
+    });
+    this.log("info", "node_start", `Running ${node.kind} (${nodeId})`, {
+      nodeId,
+      nodeType: node.kind,
+    });
+    this.notify();
+    try {
+      const result = await this.executor(node, inputs, {
+        manifest,
+        signal: controller.signal,
+        log: (level, message) => {
+          this.log(level, "node_log", message, {
+            nodeId,
+            nodeType: node.kind,
+          });
+        },
+      });
+      if (controller.signal.aborted) {
+        throw new Error("Cancelled by user");
+      }
+      if (this.disposed) {
+        return;
+      }
+      const finishedAt = this.now();
+      this.outputs.set(nodeId, result ?? {});
+      this.lastRunFingerprint.set(
+        nodeId,
+        this.fingerprints.get(nodeId) ?? "",
+      );
+      this.states.set(nodeId, {
+        state: "success",
+        durationMs: Math.max(0, finishedAt - startedAt),
+        error: null,
+        startedAt,
+        finishedAt,
+        runId: this.runId,
+      });
+      this.log(
+        "info",
+        "node_success",
+        `${node.kind} (${nodeId}) finished`,
+        {
+          nodeId,
+          nodeType: node.kind,
+          durationMs: Math.max(0, finishedAt - startedAt),
+        },
+      );
+    } catch (error) {
+      if (this.disposed) {
+        return;
+      }
+      const finishedAt = this.now();
+      const message = error instanceof Error ? error.message : String(error);
+      this.states.set(nodeId, {
+        state: "error",
+        durationMs: Math.max(0, finishedAt - startedAt),
+        error: controller.signal.aborted
+          ? "Cancelled by user"
+          : message,
+        startedAt,
+        finishedAt,
+        runId: this.runId,
+      });
+      // A failed attempt at this exact configuration stays failed until a
+      // rerun clears it; a later graph edit changes the fingerprint and the
+      // node falls back to its ready/blocked base state.
+      this.lastRunFingerprint.set(nodeId, this.fingerprints.get(nodeId) ?? "");
+      this.log(
+        controller.signal.aborted ? "warn" : "error",
+        controller.signal.aborted ? "node_cancelled" : "node_error",
+        `${node.kind} (${nodeId}): ${
+          controller.signal.aborted ? "cancelled" : message
+        }`,
+        {
+          nodeId,
+          nodeType: node.kind,
+          durationMs: Math.max(0, finishedAt - startedAt),
+        },
+      );
+    } finally {
+      this.controllers.delete(nodeId);
+      this.forced.delete(nodeId);
+      this.recompute();
+      this.pump();
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Edge colours
+  // ---------------------------------------------------------------------
+
+  private deriveEdgeColors(): Record<string, EdgeColor> {
+    const colors: Record<string, EdgeColor> = {};
+    for (const edge of this.graph.edges) {
+      const source = this.stateOf(edge.from.node);
+      const target = this.stateOf(edge.to.node);
+      const sourceManifest = this.manifests.get(
+        this.graph.nodes.find((node) => node.id === edge.from.node)?.kind ?? "",
+      );
+      const targetManifest = this.manifests.get(
+        this.graph.nodes.find((node) => node.id === edge.to.node)?.kind ?? "",
+      );
+      const endpointsConfigured = Boolean(sourceManifest && targetManifest);
+      const typeCompatible = !edge.invalidReason;
+      const sourceStale = source === "stale";
+      const conditions: EdgeConditions = {
+        connected: true,
+        endpointsConfigured,
+        typeCompatible,
+        cycle: Boolean(edge.invalidReason?.includes("CYCLE_DETECTED")),
+        source: sourceStale ? "success" : source,
+        target,
+        sourceOutputStale: sourceStale,
+        targetWaitingOnUpstream: target === "stale",
+      };
+      colors[edge.id] = edgeColor(conditions);
+    }
+    return colors;
+  }
+}

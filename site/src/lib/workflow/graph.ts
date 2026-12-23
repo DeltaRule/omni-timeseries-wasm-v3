@@ -1,0 +1,328 @@
+// Pure graph operations: strict connection validation, cycle detection,
+// topological ordering and invalid-edge reconciliation.
+//
+// Validation happens at drag time (React Flow's isValidConnection calls
+// validateConnection) and again when an edge is actually created, so an
+// invalid edge can never enter the graph. The one deliberate exception is
+// reconciliation: an edge whose endpoint port disappeared (a dynamic port
+// change) is *kept* and marked red, because undo must be able to restore
+// the previous port set together with the edge.
+
+import { incompatiblePortReason, portTypeAccepts } from "./ports";
+import {
+  WORKFLOW_ERROR,
+  WorkflowEditorError,
+  type GraphEdge,
+  type NodeManifest,
+  type PortRef,
+  type PortSpec,
+  type WorkflowGraph,
+} from "./types";
+
+export type ManifestLookup = ReadonlyMap<string, NodeManifest>;
+
+export function manifestMap(manifests: readonly NodeManifest[]): ManifestLookup {
+  return new Map(manifests.map((manifest) => [manifest.name, manifest]));
+}
+
+export function findNode(graph: WorkflowGraph, nodeId: string) {
+  return graph.nodes.find((node) => node.id === nodeId);
+}
+
+export function findPort(
+  manifest: NodeManifest,
+  direction: "input" | "output",
+  portName: string,
+): PortSpec | undefined {
+  const ports = direction === "input" ? manifest.inputs : manifest.outputs;
+  return ports.find((port) => port.name === portName);
+}
+
+export interface ConnectionCheck {
+  ok: boolean;
+  /** Exact ticket code when `ok` is false. */
+  code?: string;
+  reason?: string;
+  input?: PortSpec;
+  output?: PortSpec;
+  /** Existing edge occupying the target input, if any. */
+  occupiedEdgeId?: string;
+}
+
+/** Whether adding `from -> to` would close a cycle. */
+export function wouldCreateCycle(
+  graph: WorkflowGraph,
+  from: PortRef,
+  to: PortRef,
+): boolean {
+  if (from.node === to.node) {
+    return true;
+  }
+  const outgoing = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    const list = outgoing.get(edge.from.node) ?? [];
+    list.push(edge.to.node);
+    outgoing.set(edge.from.node, list);
+  }
+  // A cycle appears when the target already reaches the source.
+  const stack = [to.node];
+  const seen = new Set<string>();
+  while (stack.length > 0) {
+    const current = stack.pop() as string;
+    if (current === from.node) {
+      return true;
+    }
+    if (seen.has(current)) {
+      continue;
+    }
+    seen.add(current);
+    stack.push(...(outgoing.get(current) ?? []));
+  }
+  return false;
+}
+
+/**
+ * Full drag-time validation: node types, port existence, strict type
+ * compatibility, one edge per input and cycle freedom.
+ */
+export function validateConnection(
+  graph: WorkflowGraph,
+  manifests: ManifestLookup,
+  from: PortRef,
+  to: PortRef,
+): ConnectionCheck {
+  const fromNode = findNode(graph, from.node);
+  const toNode = findNode(graph, to.node);
+  if (!fromNode || !toNode) {
+    return {
+      ok: false,
+      code: WORKFLOW_ERROR.NODE_TYPE_UNKNOWN,
+      reason: `unknown node ${!fromNode ? from.node : to.node}`,
+    };
+  }
+  const fromManifest = manifests.get(fromNode.kind);
+  const toManifest = manifests.get(toNode.kind);
+  if (!fromManifest || !toManifest) {
+    return {
+      ok: false,
+      code: WORKFLOW_ERROR.NODE_TYPE_UNKNOWN,
+      reason: `unknown node type ${
+        !fromManifest ? fromNode.kind : toNode.kind
+      }`,
+    };
+  }
+  const output = findPort(fromManifest, "output", from.port);
+  if (!output) {
+    return {
+      ok: false,
+      code: WORKFLOW_ERROR.PORT_INCOMPATIBLE,
+      reason: `${fromManifest.name} has no output port "${from.port}"`,
+    };
+  }
+  const input = findPort(toManifest, "input", to.port);
+  if (!input) {
+    return {
+      ok: false,
+      code: WORKFLOW_ERROR.PORT_INCOMPATIBLE,
+      reason: `${toManifest.name} has no input port "${to.port}"`,
+    };
+  }
+  if (!portTypeAccepts(input.type, output.type)) {
+    return {
+      ok: false,
+      code: WORKFLOW_ERROR.PORT_INCOMPATIBLE,
+      reason: incompatiblePortReason(input.type, output.type),
+      input,
+      output,
+    };
+  }
+  const occupied = graph.edges.find(
+    (edge) => edge.to.node === to.node && edge.to.port === to.port,
+  );
+  if (occupied) {
+    return {
+      ok: false,
+      code: WORKFLOW_ERROR.PORT_INCOMPATIBLE,
+      reason: `input ${to.node}:${to.port} is already connected`,
+      input,
+      output,
+      occupiedEdgeId: occupied.id,
+    };
+  }
+  if (wouldCreateCycle(graph, from, to)) {
+    return {
+      ok: false,
+      code: WORKFLOW_ERROR.CYCLE_DETECTED,
+      reason: `connecting ${from.node} -> ${to.node} would create a cycle`,
+      input,
+      output,
+    };
+  }
+  return { ok: true, input, output };
+}
+
+/** Throw the coded error for a failed connection check. */
+export function assertConnection(
+  graph: WorkflowGraph,
+  manifests: ManifestLookup,
+  from: PortRef,
+  to: PortRef,
+): void {
+  const check = validateConnection(graph, manifests, from, to);
+  if (!check.ok) {
+    const code =
+      check.code === WORKFLOW_ERROR.CYCLE_DETECTED
+        ? WORKFLOW_ERROR.CYCLE_DETECTED
+        : check.code === WORKFLOW_ERROR.NODE_TYPE_UNKNOWN
+          ? WORKFLOW_ERROR.NODE_TYPE_UNKNOWN
+          : WORKFLOW_ERROR.PORT_INCOMPATIBLE;
+    throw new WorkflowEditorError(code, check.reason ?? "invalid connection");
+  }
+}
+
+function nextId(prefix: string, used: ReadonlySet<string>): string {
+  let index = 1;
+  while (used.has(`${prefix}-${index}`)) {
+    index += 1;
+  }
+  return `${prefix}-${index}`;
+}
+
+export function nextNodeId(graph: WorkflowGraph): string {
+  return nextId("node", new Set(graph.nodes.map((node) => node.id)));
+}
+
+export function nextEdgeId(graph: WorkflowGraph): string {
+  return nextId("edge", new Set(graph.edges.map((edge) => edge.id)));
+}
+
+/** Add a validated edge; throws a coded error instead of creating one. */
+export function addEdge(
+  graph: WorkflowGraph,
+  manifests: ManifestLookup,
+  from: PortRef,
+  to: PortRef,
+): WorkflowGraph {
+  assertConnection(graph, manifests, from, to);
+  const edge: GraphEdge = { id: nextEdgeId(graph), from, to };
+  return { ...graph, edges: [...graph.edges, edge] };
+}
+
+/** Deterministic topological order; throws CYCLE_DETECTED on a cycle. */
+export function topologicalOrder(graph: WorkflowGraph): string[] {
+  const known = new Set(graph.nodes.map((node) => node.id));
+  const indegree = new Map(graph.nodes.map((node) => [node.id, 0]));
+  const outgoing = new Map(graph.nodes.map((node) => [node.id, [] as string[]]));
+  for (const edge of graph.edges) {
+    if (!known.has(edge.from.node) || !known.has(edge.to.node)) {
+      throw new WorkflowEditorError(
+        WORKFLOW_ERROR.NODE_TYPE_UNKNOWN,
+        `dangling edge ${edge.id}`,
+      );
+    }
+    indegree.set(edge.to.node, (indegree.get(edge.to.node) ?? 0) + 1);
+    outgoing.get(edge.from.node)?.push(edge.to.node);
+  }
+  const ready = graph.nodes
+    .filter((node) => indegree.get(node.id) === 0)
+    .map((node) => node.id)
+    .sort();
+  const order: string[] = [];
+  while (ready.length > 0) {
+    const id = ready.shift() as string;
+    order.push(id);
+    for (const next of outgoing.get(id) ?? []) {
+      const remaining = (indegree.get(next) ?? 0) - 1;
+      indegree.set(next, remaining);
+      if (remaining === 0) {
+        ready.push(next);
+        ready.sort();
+      }
+    }
+  }
+  if (order.length !== graph.nodes.length) {
+    throw new WorkflowEditorError(
+      WORKFLOW_ERROR.CYCLE_DETECTED,
+      "workflow contains a cycle",
+    );
+  }
+  return order;
+}
+
+/**
+ * Mark edges whose endpoints no longer exist (or no longer type-check).
+ * Invalid edges stay in the graph so an undo of the port change restores
+ * them; the canvas paints them red and the inspector explains why.
+ */
+export function reconcileEdges(
+  graph: WorkflowGraph,
+  manifests: ManifestLookup,
+): WorkflowGraph {
+  let changed = false;
+  const edges = graph.edges.map((edge) => {
+    const source = findNode(graph, edge.from.node);
+    const target = findNode(graph, edge.to.node);
+    const sourceManifest = source ? manifests.get(source.kind) : undefined;
+    const targetManifest = target ? manifests.get(target.kind) : undefined;
+    let invalidReason: string | null = null;
+    if (!source || !target) {
+      invalidReason = `${WORKFLOW_ERROR.NODE_TYPE_UNKNOWN}: dangling edge endpoint`;
+    } else if (!sourceManifest || !targetManifest) {
+      invalidReason = `${WORKFLOW_ERROR.NODE_TYPE_UNKNOWN}: unknown node type`;
+    } else {
+      const output = findPort(sourceManifest, "output", edge.from.port);
+      const input = findPort(targetManifest, "input", edge.to.port);
+      if (!output || !input) {
+        invalidReason = `${WORKFLOW_ERROR.PORT_INCOMPATIBLE}: port no longer exists`;
+      } else if (!portTypeAccepts(input.type, output.type)) {
+        invalidReason = `${WORKFLOW_ERROR.PORT_INCOMPATIBLE}: ${incompatiblePortReason(
+          input.type,
+          output.type,
+        )}`;
+      }
+    }
+    if ((edge.invalidReason ?? null) !== invalidReason) {
+      changed = true;
+      return { ...edge, invalidReason };
+    }
+    return edge;
+  });
+  return changed ? { ...graph, edges } : graph;
+}
+
+/** Edges whose endpoint port spec is missing (used by the inspector). */
+export function invalidEdges(graph: WorkflowGraph): GraphEdge[] {
+  return graph.edges.filter((edge) => Boolean(edge.invalidReason));
+}
+
+/** Incoming/outgoing edges of one node. */
+export function edgesOfNode(
+  graph: WorkflowGraph,
+  nodeId: string,
+): { incoming: GraphEdge[]; outgoing: GraphEdge[] } {
+  return {
+    incoming: graph.edges.filter((edge) => edge.to.node === nodeId),
+    outgoing: graph.edges.filter((edge) => edge.from.node === nodeId),
+  };
+}
+
+/** All nodes reachable downstream of `nodeId` (inclusive of the roots). */
+export function downstreamOf(graph: WorkflowGraph, nodeIds: readonly string[]): Set<string> {
+  const outgoing = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    const list = outgoing.get(edge.from.node) ?? [];
+    list.push(edge.to.node);
+    outgoing.set(edge.from.node, list);
+  }
+  const result = new Set<string>();
+  const stack = [...nodeIds];
+  while (stack.length > 0) {
+    const id = stack.pop() as string;
+    if (result.has(id)) {
+      continue;
+    }
+    result.add(id);
+    stack.push(...(outgoing.get(id) ?? []));
+  }
+  return result;
+}

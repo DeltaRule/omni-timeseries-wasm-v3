@@ -1,0 +1,281 @@
+// Copy / paste / duplicate with strict clipboard validation.
+//
+// The clipboard is an in-memory JSON payload (it can also be round-tripped
+// through text). A pasted subgraph receives fresh node/edge ids, keeps
+// internal edges only, and is offset from the source so it is visible.
+// Malformed payloads raise the ticket's exact CLIPBOARD_INVALID code.
+
+import { nextNodeId } from "./graph";
+import type { ManifestLookup } from "./graph";
+import {
+  WORKFLOW_ERROR,
+  WorkflowEditorError,
+  type GraphEdge,
+  type GraphNode,
+  type JsonValue,
+  type WorkflowGraph,
+} from "./types";
+
+export const CLIPBOARD_VERSION = 1 as const;
+
+export interface ClipboardPayload {
+  version: typeof CLIPBOARD_VERSION;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+export interface PasteResult {
+  graph: WorkflowGraph;
+  nodeIds: string[];
+  edgeIds: string[];
+}
+
+function invalid(message: string): never {
+  throw new WorkflowEditorError(
+    WORKFLOW_ERROR.CLIPBOARD_INVALID,
+    `clipboard is invalid: ${message}`,
+  );
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isJsonValue(value: unknown): value is JsonValue {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean"
+  ) {
+    return true;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value);
+  }
+  if (Array.isArray(value)) {
+    return value.every(isJsonValue);
+  }
+  if (isPlainObject(value)) {
+    return Object.values(value).every(isJsonValue);
+  }
+  return false;
+}
+
+/** Copy the selected nodes plus edges fully inside the selection. */
+export function copySelection(
+  graph: WorkflowGraph,
+  nodeIds: readonly string[],
+  edgeIds: readonly string[] = [],
+): ClipboardPayload {
+  const selected = new Set(nodeIds);
+  const extraEdges = new Set(edgeIds);
+  // An explicitly selected edge brings its endpoints along: an edge
+  // without nodes would be unpasteable.
+  for (const edge of graph.edges) {
+    if (extraEdges.has(edge.id)) {
+      selected.add(edge.from.node);
+      selected.add(edge.to.node);
+    }
+  }
+  const nodes = graph.nodes.filter((node) => selected.has(node.id));
+  const edges = graph.edges.filter(
+    (edge) => selected.has(edge.from.node) && selected.has(edge.to.node),
+  );
+  if (nodes.length === 0 && edges.length === 0) {
+    invalid("nothing is selected");
+  }
+  return structuredCloneJson({ version: CLIPBOARD_VERSION, nodes, edges });
+}
+
+/** Deep JSON clone that rejects non-JSON content. */
+function structuredCloneJson<T>(value: T): T {
+  try {
+    return JSON.parse(JSON.stringify(value)) as T;
+  } catch {
+    invalid("payload is not JSON");
+  }
+}
+
+/** Validate an untrusted payload (parsed JSON or another tab's clipboard). */
+export function parseClipboard(value: unknown): ClipboardPayload {
+  if (!isPlainObject(value)) {
+    invalid("expected an object");
+  }
+  if (value.version !== CLIPBOARD_VERSION) {
+    invalid(`unsupported version ${String(value.version)}`);
+  }
+  if (!Array.isArray(value.nodes) || !Array.isArray(value.edges)) {
+    invalid("nodes and edges must be arrays");
+  }
+  const seen = new Set<string>();
+  const nodes: GraphNode[] = value.nodes.map((raw) => {
+    if (!isPlainObject(raw)) {
+      invalid("node must be an object");
+    }
+    const { id, kind, params, position } = raw;
+    if (typeof id !== "string" || id === "") {
+      invalid("node id must be a non-empty string");
+    }
+    if (seen.has(id)) {
+      invalid(`duplicate node id ${id}`);
+    }
+    seen.add(id);
+    if (typeof kind !== "string" || kind === "") {
+      invalid("node kind must be a non-empty string");
+    }
+    if (!isPlainObject(params) || !isJsonValue(params)) {
+      invalid("node params must be finite JSON");
+    }
+    if (!isPlainObject(position)) {
+      invalid("node position must be an object");
+    }
+    const x = position.x;
+    const y = position.y;
+    if (typeof x !== "number" || typeof y !== "number" || !Number.isFinite(x) || !Number.isFinite(y)) {
+      invalid("node position must be finite x/y");
+    }
+    return {
+      id,
+      kind,
+      params: params as Record<string, JsonValue>,
+      position: { x, y },
+    };
+  });
+  const edgeIds = new Set<string>();
+  const edges: GraphEdge[] = value.edges.map((raw) => {
+    if (!isPlainObject(raw)) {
+      invalid("edge must be an object");
+    }
+    const { id, from, to, invalidReason } = raw;
+    if (typeof id !== "string" || id === "") {
+      invalid("edge id must be a non-empty string");
+    }
+    if (edgeIds.has(id)) {
+      invalid(`duplicate edge id ${id}`);
+    }
+    edgeIds.add(id);
+    const refs: Record<"from" | "to", { node: string; port: string }> = {
+      from: { node: "", port: "" },
+      to: { node: "", port: "" },
+    };
+    for (const [side, ref] of [
+      ["from", from],
+      ["to", to],
+    ] as const) {
+      if (
+        !isPlainObject(ref) ||
+        typeof ref.node !== "string" ||
+        typeof ref.port !== "string" ||
+        ref.node === "" ||
+        ref.port === ""
+      ) {
+        invalid(`edge ${side} must be { node, port } strings`);
+      }
+      if (!seen.has(ref.node)) {
+        invalid(`edge ${side} references uncopied node ${ref.node}`);
+      }
+      refs[side] = { node: ref.node, port: ref.port };
+    }
+    return {
+      id,
+      from: refs.from,
+      to: refs.to,
+      ...(typeof invalidReason === "string" ? { invalidReason } : {}),
+    };
+  });
+  return { version: CLIPBOARD_VERSION, nodes, edges };
+}
+
+export function serializeClipboard(payload: ClipboardPayload): string {
+  return JSON.stringify(payload);
+}
+
+export function deserializeClipboard(text: string): ClipboardPayload {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    invalid("not JSON text");
+  }
+  return parseClipboard(parsed);
+}
+
+function allocateIds(
+  prefix: string,
+  used: Set<string>,
+  count: number,
+): string[] {
+  const ids: string[] = [];
+  let index = 1;
+  while (ids.length < count) {
+    const candidate = `${prefix}-${index}`;
+    index += 1;
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      ids.push(candidate);
+    }
+  }
+  return ids;
+}
+
+/**
+ * Paste a validated payload into the graph with fresh ids and an offset.
+ * `manifests` is used to reject node kinds this build no longer knows.
+ */
+export function pasteClipboard(
+  graph: WorkflowGraph,
+  payload: ClipboardPayload,
+  manifests: ManifestLookup,
+  offset = 32,
+): PasteResult {
+  const usedNodes = new Set(graph.nodes.map((node) => node.id));
+  const nodeIds = allocateIds("node", usedNodes, payload.nodes.length);
+  const idMap = new Map<string, string>();
+  payload.nodes.forEach((node, index) => idMap.set(node.id, nodeIds[index]));
+  for (const node of payload.nodes) {
+    if (!manifests.has(node.kind)) {
+      throw new WorkflowEditorError(
+        WORKFLOW_ERROR.NODE_TYPE_UNKNOWN,
+        `clipboard node type ${node.kind} is not in this catalogue`,
+      );
+    }
+  }
+  const pastedNodes: GraphNode[] = payload.nodes.map((node, index) => ({
+    ...node,
+    id: nodeIds[index],
+    position: { x: node.position.x + offset, y: node.position.y + offset },
+  }));
+  const usedEdges = new Set(graph.edges.map((edge) => edge.id));
+  const edgeIds = allocateIds("edge", usedEdges, payload.edges.length);
+  const pastedEdges: GraphEdge[] = payload.edges.map((edge, index) => ({
+    id: edgeIds[index],
+    from: { node: idMap.get(edge.from.node) as string, port: edge.from.port },
+    to: { node: idMap.get(edge.to.node) as string, port: edge.to.port },
+    ...(edge.invalidReason ? { invalidReason: edge.invalidReason } : {}),
+  }));
+  return {
+    graph: {
+      nodes: [...graph.nodes, ...pastedNodes],
+      edges: [...graph.edges, ...pastedEdges],
+    },
+    nodeIds,
+    edgeIds,
+  };
+}
+
+/** Copy + paste the current selection in one step. */
+export function duplicateSelection(
+  graph: WorkflowGraph,
+  manifests: ManifestLookup,
+  nodeIds: readonly string[],
+  edgeIds: readonly string[] = [],
+  offset = 32,
+): PasteResult {
+  const payload = copySelection(graph, nodeIds, edgeIds);
+  return pasteClipboard(graph, payload, manifests, offset);
+}
+
+/** Fresh id for a node being added (kept here for deterministic tests). */
+export function newNodeId(graph: WorkflowGraph): string {
+  return nextNodeId(graph);
+}
