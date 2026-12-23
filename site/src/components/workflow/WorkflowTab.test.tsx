@@ -3,6 +3,8 @@ import { StrictMode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
+import type { TimeSeriesWasm } from "@/lib/wasm";
+
 import { WorkflowTab } from "./WorkflowTab";
 
 beforeAll(() => {
@@ -120,6 +122,26 @@ describe("WorkflowTab", () => {
       <WorkflowTab
         wasm={null}
         sampleSeries={{ ...SAMPLE, label: "Different series" }}
+      />,
+    );
+    await waitFor(() =>
+      expect(within(canvas).queryAllByLabelText("Status: success")).toHaveLength(0),
+    );
+  });
+
+  it("invalidates cached successes when the WASM module changes", async () => {
+    const { rerender } = render(<WorkflowTab wasm={null} sampleSeries={SAMPLE} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add starter workflow example" }));
+    const toolbar = screen.getByRole("toolbar", { name: "Workflow toolbar" });
+    fireEvent.click(within(toolbar).getByRole("button", { name: "Run workflow once" }));
+    const canvas = screen.getByTestId("workflow-canvas");
+    await waitFor(() =>
+      expect(within(canvas).getAllByLabelText("Status: success")).toHaveLength(3),
+    );
+    rerender(
+      <WorkflowTab
+        wasm={{} as TimeSeriesWasm}
+        sampleSeries={SAMPLE}
       />,
     );
     await waitFor(() =>

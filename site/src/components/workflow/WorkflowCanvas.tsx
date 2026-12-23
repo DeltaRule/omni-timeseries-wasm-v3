@@ -31,6 +31,7 @@ import {
 import "@xyflow/react/dist/style.css";
 
 import type { ConnectionCheck } from "@/lib/workflow/graph";
+import { edgeColorLabel } from "@/lib/workflow/state";
 import type {
   NodeManifest,
   WorkflowGraph,
@@ -168,6 +169,11 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
           target: edge.to.node,
           targetHandle: edge.to.port,
           selected: editor.selectedEdgeIds.includes(edge.id),
+          // React Flow focuses the edge's <g> wrapper, so the accessible
+          // name must live on the edge object, not only the inner path.
+          ariaLabel: `Workflow edge from ${edge.from.node} ${edge.from.port} to ${edge.to.node} ${edge.to.port}: ${color}, ${edgeColorLabel(color)}${
+            edge.invalidReason ? `, ${edge.invalidReason}` : ""
+          }`,
           data: {
             color,
             invalidReason: edge.invalidReason ?? null,

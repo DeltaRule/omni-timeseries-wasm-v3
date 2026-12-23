@@ -3279,7 +3279,9 @@ export default function App() {
             </div>
           </TabsContent>
 
-          <TabsContent value="workflow" className="space-y-4 pt-4">
+          {/* Keep the workflow mounted while another tab is visible so its
+              graph, undo history and in-flight runs are not discarded. */}
+          <TabsContent value="workflow" forceMount className="space-y-4 pt-4">
             <WorkflowTab
               wasm={wasm}
               sampleSeries={workflowSample}

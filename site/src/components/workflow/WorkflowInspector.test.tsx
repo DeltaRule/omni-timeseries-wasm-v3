@@ -77,19 +77,42 @@ describe("WorkflowInspector", () => {
     expect(screen.getByLabelText("params").textContent).toBe("{}");
   });
 
-  it("keeps a numeric parameter while typing intermediate text", () => {
+  it("commits a numeric parameter on blur, not on every keystroke", () => {
     render(<Harness />);
     fireEvent.click(screen.getByText("add scaler"));
     const input = screen.getByLabelText(/factor/);
-    // A lone minus sign is not a number yet: the stored value must survive.
+    // Intermediate text never reaches the graph (and never starts a rerun).
     fireEvent.change(input, { target: { value: "-" } });
     expect(screen.getByLabelText("params").textContent).toBe('{"factor":1}');
     fireEvent.change(input, { target: { value: "-5" } });
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":1}');
+    fireEvent.blur(input);
     expect(screen.getByLabelText("params").textContent).toBe('{"factor":-5}');
     // Clearing while editing keeps the last valid value until blur.
     fireEvent.change(input, { target: { value: "" } });
     expect(screen.getByLabelText("params").textContent).toBe('{"factor":-5}');
     fireEvent.blur(input);
     expect(screen.getByLabelText("params").textContent).toBe("{}");
+  });
+
+  it("commits on Enter", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add scaler"));
+    const input = screen.getByLabelText(/factor/);
+    input.focus();
+    fireEvent.change(input, { target: { value: "7" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":7}');
+  });
+
+  it("moves focus to the inspector heading after deleting the selected node", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add sorter"));
+    const deleteButton = screen.getByRole("button", { name: "Delete node-1" });
+    deleteButton.focus();
+    fireEvent.click(deleteButton);
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { name: "Inspector" }),
+    );
   });
 });

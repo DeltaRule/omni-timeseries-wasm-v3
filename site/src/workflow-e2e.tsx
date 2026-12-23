@@ -6,6 +6,7 @@ import { StrictMode, useMemo } from "react";
 import { createRoot } from "react-dom/client";
 
 import { WorkflowTab } from "@/components/workflow/WorkflowTab";
+import type { NodeExecutor } from "@/lib/workflow/runtime";
 import type { WorkflowGraph } from "@/lib/workflow/types";
 import "@/index.css";
 
@@ -21,11 +22,28 @@ const values = timestamps.map(
 
 // `?nodes=120` opens the tab with a large graph so the performance E2E can
 // exercise real canvas rendering/interaction instead of timing 120 clicks.
-const requestedNodes = Number(
-  new URLSearchParams(window.location.search).get("nodes") ?? "0",
-);
+const search = new URLSearchParams(window.location.search);
+const requestedNodes = Number(search.get("nodes") ?? "0");
+const slowSource = search.get("slow") === "1";
 
 function Harness() {
+  // `?slow=1` keeps the source running long enough for the E2E suite to
+  // observe the blue queued/running edge state deterministically.
+  const executor = useMemo<NodeExecutor | undefined>(() => {
+    if (!slowSource) {
+      return undefined;
+    }
+    return async (node) => {
+      if (node.kind === "input.timeseries") {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+      return {
+        series: { kind: "TimeSeriesSet", series: [] },
+        table: { kind: "Table", rows: [] },
+        preview: null,
+      };
+    };
+  }, []);
   const initialGraph = useMemo<WorkflowGraph | undefined>(() => {
     if (!Number.isFinite(requestedNodes) || requestedNodes <= 0) {
       return undefined;
@@ -50,6 +68,7 @@ function Harness() {
         wasm={null}
         sampleSeries={{ label: "Synthetic harness series", timestamps, values }}
         initialGraph={initialGraph}
+        executor={executor}
       />
     </main>
   );

@@ -286,7 +286,12 @@ export class WorkflowRuntime {
       visiting.add(nodeId);
       const node = this.graph.nodes.find((entry) => entry.id === nodeId);
       const upstream = (incoming.get(nodeId) ?? [])
-        .map((edge) => `${edge.from.node}:${edge.from.port}:${visit(edge.from.node)}`)
+        .map(
+          (edge) =>
+            // The target port is part of the identity: rewiring one source
+            // port to a different input must invalidate downstream caches.
+            `${edge.from.node}:${edge.from.port}->${edge.to.port}:${visit(edge.from.node)}`,
+        )
         .sort();
       const fingerprint = structuralFingerprint({
         kind: node?.kind ?? null,
@@ -882,10 +887,14 @@ export class WorkflowRuntime {
       const finishedAt = this.now();
       const duration = Math.max(0, finishedAt - startedAt);
       const message = error instanceof Error ? error.message : String(error);
-      if (controller.signal.aborted && this.invalidated.delete(nodeId)) {
-        // Dirty propagation or an explicit rerun cancelled this attempt:
-        // keep its previous output as stale instead of surfacing a fake
-        // error.
+      const invalidated = this.invalidated.delete(nodeId);
+      const cancelledByUser =
+        controller.signal.aborted && this.suspended.has(nodeId);
+      if (controller.signal.aborted && (invalidated || cancelledByUser)) {
+        // Dirty propagation, an explicit rerun or the user's Cancel button
+        // ended this attempt: keep any previous output as stale instead of
+        // surfacing a fake error. A user cancel stays suspended until the
+        // node is forced or its inputs change.
         this.lastRunFingerprint.delete(nodeId);
         this.states.set(nodeId, {
           state: this.outputs.has(nodeId) ? "stale" : "ready",
@@ -895,10 +904,17 @@ export class WorkflowRuntime {
           finishedAt,
           runId: this.runId,
         });
-        this.log("debug", "node_discarded", `${node.kind} (${nodeId}) discarded`, {
-          nodeId,
-          nodeType: node.kind,
-        });
+        this.log(
+          cancelledByUser ? "warn" : "debug",
+          cancelledByUser ? "node_cancelled" : "node_discarded",
+          cancelledByUser
+            ? `${node.kind} (${nodeId}) cancelled`
+            : `${node.kind} (${nodeId}) discarded`,
+          {
+            nodeId,
+            nodeType: node.kind,
+          },
+        );
         return;
       }
       this.states.set(nodeId, {

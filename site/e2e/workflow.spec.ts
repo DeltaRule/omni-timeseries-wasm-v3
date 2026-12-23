@@ -44,6 +44,119 @@ test("starter graph runs and shows text status plus green edges", async ({ page 
   await expect(page.locator(".wf-edge-green")).toHaveCount(2);
   // Status is never colour-only: the badge text is present too.
   await expect(page.getByText("Success").first()).toBeVisible();
+  // The minimap renders one rect per node and reflects the same state colour.
+  const minimapNodes = page
+    .getByLabel("Workflow minimap")
+    .locator(".react-flow__minimap-node");
+  await expect(minimapNodes).toHaveCount(3);
+  for (let index = 0; index < 3; index += 1) {
+    await expect(minimapNodes.nth(index)).toHaveCSS("fill", "rgb(16, 185, 129)");
+  }
+  // Edges expose their colour/state in words to screen readers.
+  await expect(page.locator(".react-flow__edge").first()).toHaveAttribute(
+    "aria-label",
+    /green, fresh successful output/,
+  );
+});
+
+test("completes a valid port drag and runs both connected nodes", async ({ page }) => {
+  await page.getByLabel("Search nodes").fill("input.timeseries");
+  await page.getByRole("button", { name: "Add input.timeseries node" }).click();
+  await page.getByLabel("Search nodes").fill("transform.difference");
+  await page.getByRole("button", { name: "Add transform.difference node" }).click();
+
+  const source = page
+    .locator('[aria-label="series output port, type TimeSeriesSet"]')
+    .first();
+  const target = page
+    .locator('[aria-label="series input port, type TimeSeriesSet"]')
+    .first();
+  const sourceBox = await source.boundingBox();
+  const targetBox = await target.boundingBox();
+  expect(sourceBox && targetBox).toBeTruthy();
+  if (!sourceBox || !targetBox) {
+    return;
+  }
+  await page.mouse.move(
+    sourceBox.x + sourceBox.width / 2,
+    sourceBox.y + sourceBox.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    targetBox.x + targetBox.width / 2,
+    targetBox.y + targetBox.height / 2,
+    { steps: 12 },
+  );
+  await page.mouse.up();
+
+  await expect(page.locator(".react-flow__edge")).toHaveCount(1);
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  const canvas = page.getByTestId("workflow-canvas");
+  await expect(canvas.getByLabel("Status: success", { exact: true })).toHaveCount(2);
+  await expect(page.locator(".wf-edge-green")).toHaveCount(1);
+});
+
+test("shows a red edge when a connected node fails", async ({ page }) => {
+  // Red: a valid connection into a raw WASM node fails when no module is loaded.
+  await page.getByLabel("Search nodes").fill("input.timeseries");
+  await page.getByRole("button", { name: "Add input.timeseries node" }).click();
+  await page.getByLabel("Search nodes").fill("placeholder_mean");
+  await page.getByRole("button", { name: "Add placeholder_mean node" }).click();
+  const source = page
+    .locator('[aria-label="series output port, type TimeSeriesSet"]')
+    .first();
+  const target = page
+    .locator('[aria-label^="values input port"]')
+    .first();
+  const sourceBox = await source.boundingBox();
+  const targetBox = await target.boundingBox();
+  expect(sourceBox && targetBox).toBeTruthy();
+  if (!sourceBox || !targetBox) {
+    return;
+  }
+  await page.mouse.move(
+    sourceBox.x + sourceBox.width / 2,
+    sourceBox.y + sourceBox.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    targetBox.x + targetBox.width / 2,
+    targetBox.y + targetBox.height / 2,
+    { steps: 12 },
+  );
+  await page.mouse.up();
+  await expect(page.locator(".react-flow__edge")).toHaveCount(1);
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  await expect(
+    page.getByTestId("workflow-canvas").getByLabel("Status: error", { exact: true }),
+  ).toHaveCount(1);
+  await expect(page.locator(".wf-edge-red")).toHaveCount(1);
+});
+
+test("shows blue running edges with a slow source", async ({ page }) => {
+  await page.goto("/workflow-e2e.html?slow=1");
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  await expect(page.locator(".wf-edge-blue").first()).toBeAttached();
+  await expect(page.getByText("Running").first()).toBeVisible();
+  await expect(page.locator(".wf-edge-green")).toHaveCount(2, {
+    timeout: 15_000,
+  });
+});
+
+test("shows amber stale edges after editing a parameter", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  await expect(
+    page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true }),
+  ).toHaveCount(3);
+  await page.getByTestId("workflow-canvas").getByText("Difference").click();
+  const order = page.locator("#param-order");
+  await expect(order).toBeVisible();
+  await order.fill("2");
+  await order.press("Enter");
+  await expect(page.locator(".wf-edge-amber").first()).toBeAttached();
+  await expect(page.getByText("Stale").first()).toBeVisible();
 });
 
 test("renders an accessible minimap and grid", async ({ page }) => {
@@ -186,6 +299,26 @@ test("renders and keeps interacting with 120 nodes responsively", async ({ page 
   const renderMs = Date.now() - started;
   // Generous bound: catches accidental quadratic renders, not CI noise.
   expect(renderMs).toBeLessThan(20_000);
+
+  // Drag a node on the real 120-node canvas: this is the hot path where every
+  // pointer move rebuilds node data and recomputes the graph.
+  const target = nodes.nth(60);
+  const before = await target.boundingBox();
+  expect(before).toBeTruthy();
+  if (before) {
+    const dragStarted = Date.now();
+    await page.mouse.move(before.x + before.width / 2, before.y + before.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(
+      before.x + before.width / 2 + 60,
+      before.y + before.height / 2 + 40,
+      { steps: 8 },
+    );
+    await page.mouse.up();
+    expect(Date.now() - dragStarted).toBeLessThan(5_000);
+    const after = await target.boundingBox();
+    expect(after?.x).not.toBe(before.x);
+  }
 
   const interactionStarted = Date.now();
   // The first node can sit above the fitted viewport; use a central one.

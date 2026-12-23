@@ -4,9 +4,10 @@
 //   Ctrl/Cmd+Shift+Z, Ctrl+Y  redo
 //   Ctrl/Cmd+C / V / D       copy / paste / duplicate
 // Shortcuts never fire while typing in an input, textarea, select or a
-// contenteditable element.
+// contenteditable element, outside this workflow editor's scope, or while
+// text is selected (so the browser's native copy keeps working).
 
-import { useEffect } from "react";
+import { useEffect, type RefObject } from "react";
 
 import type { WorkflowEditor } from "@/lib/workflow/use-workflow-editor";
 
@@ -27,6 +28,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 export function useWorkflowShortcuts(
   editor: WorkflowEditor,
   enabled = true,
+  scopeRef?: RefObject<HTMLElement | null>,
 ): void {
   useEffect(() => {
     if (!enabled) {
@@ -36,8 +38,20 @@ export function useWorkflowShortcuts(
       if (isTypingTarget(event.target) || event.defaultPrevented) {
         return;
       }
+      const scope = scopeRef?.current;
+      if (scope && event.target instanceof Node && !scope.contains(event.target)) {
+        return;
+      }
+      // A non-collapsed selection means the user is copying/reading text in
+      // a log or error message; leave the native editing shortcuts alone.
+      const textSelection = window.getSelection?.()?.toString() ?? "";
+      if (textSelection.length > 0) {
+        return;
+      }
       const mod = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
+      const hasSelection =
+        editor.selectedNodeIds.length > 0 || editor.selectedEdgeIds.length > 0;
       if (mod && key === "z") {
         event.preventDefault();
         if (event.shiftKey) {
@@ -53,16 +67,25 @@ export function useWorkflowShortcuts(
         return;
       }
       if (mod && key === "c") {
+        if (!hasSelection) {
+          return;
+        }
         event.preventDefault();
         editor.copySelection();
         return;
       }
       if (mod && key === "v") {
+        if (!editor.canPaste) {
+          return;
+        }
         event.preventDefault();
         editor.paste();
         return;
       }
       if (mod && key === "d") {
+        if (!hasSelection) {
+          return;
+        }
         event.preventDefault();
         editor.duplicate();
         return;
@@ -70,7 +93,7 @@ export function useWorkflowShortcuts(
       if (
         !mod &&
         (key === "delete" || key === "backspace") &&
-        (editor.selectedNodeIds.length > 0 || editor.selectedEdgeIds.length > 0)
+        hasSelection
       ) {
         event.preventDefault();
         editor.deleteSelection();
@@ -78,5 +101,5 @@ export function useWorkflowShortcuts(
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [editor, enabled]);
+  }, [editor, enabled, scopeRef]);
 }

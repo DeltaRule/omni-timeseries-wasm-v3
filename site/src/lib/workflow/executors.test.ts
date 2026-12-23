@@ -47,6 +47,19 @@ describe("raw WASM argument mapping", () => {
     expect(rawArgument("&str", "text", "options", false)).toBe("text");
     expect(rawArgument("bool", true, "flag", false)).toBe(true);
     expect(rawArgument("JsValue", { a: 1 }, "options", false)).toEqual({ a: 1 });
+    // A TimeSeriesSet is representational-widening compatible with Table:
+    // flatten its series values instead of silently passing an empty array.
+    expect(rawArgument("&[u32]", SERIES, "counts", false)).toEqual(
+      Uint32Array.from([10, 20, 30]),
+    );
+    expect(rawArgument("&[bool]", SERIES, "flags", false)).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    expect(() =>
+      rawArgument("&[u32]", { kind: "Dataset" }, "counts", false),
+    ).toThrow(/Table, TimeSeriesSet or Dataset/);
     expect(rawArgument("&[f64]", undefined, "values", true)).toBeUndefined();
     expect(() => rawArgument("&[f64]", undefined, "values", false)).toThrow(
       /missing required input values/,

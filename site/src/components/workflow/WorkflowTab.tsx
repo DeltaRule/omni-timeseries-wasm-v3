@@ -2,11 +2,12 @@
 // accessible graph list, logs/timings and live states. Existing tabs are
 // untouched; this component owns all of its own state.
 
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, type RefObject } from "react";
 import { Info, X } from "lucide-react";
 import { ReactFlowProvider } from "@xyflow/react";
 
 import { createLocalExecutor, type SampleSeries } from "@/lib/workflow/executors";
+import type { NodeExecutor } from "@/lib/workflow/runtime";
 import { useReducedMotion } from "@/lib/workflow/use-reduced-motion";
 import type { WorkflowGraph } from "@/lib/workflow/types";
 import { useWorkflowEditor } from "@/lib/workflow/use-workflow-editor";
@@ -29,6 +30,8 @@ export interface WorkflowTabProps {
   active?: boolean;
   /** Optional graph to open with (persistence/tests); empty by default. */
   initialGraph?: WorkflowGraph;
+  /** Optional executor override (the E2E harness uses a controllable one). */
+  executor?: NodeExecutor;
 }
 
 function Notice({
@@ -73,13 +76,15 @@ function WorkflowWorkspace({
   editor,
   reduceMotion,
   dataLabel,
+  shortcutScopeRef,
 }: {
   editor: ReturnType<typeof useWorkflowEditor>;
   reduceMotion: boolean;
   dataLabel: string;
+  shortcutScopeRef: RefObject<HTMLDivElement | null>;
 }) {
   return (
-    <div className="flex flex-col gap-2">
+    <div ref={shortcutScopeRef} className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         <WorkflowToolbar editor={editor} />
         <p className="text-[10px] text-slate-500" aria-live="polite">
@@ -115,24 +120,28 @@ export function WorkflowTab({
   dataLabel,
   active = true,
   initialGraph,
+  executor: executorOverride,
 }: WorkflowTabProps) {
   const reduceMotion = useReducedMotion();
-  const executor = useMemo(
+  const shortcutScopeRef = useRef<HTMLDivElement>(null);
+  const localExecutor = useMemo(
     () => createLocalExecutor({ wasm, sampleSeries }),
     [wasm, sampleSeries],
   );
+  const executor = executorOverride ?? localExecutor;
   const editor = useWorkflowEditor({ executor, initialGraph });
-  useWorkflowShortcuts(editor, active);
-  // A new dataset invalidates every cached node output: a success from the
-  // previous series must not be reused as if it were fresh.
-  const datasetRef = useRef(sampleSeries);
+  useWorkflowShortcuts(editor, active, shortcutScopeRef);
+  // A new dataset or WASM module invalidates every cached node output: a
+  // success from the previous data source must not be reused as fresh.
+  const dataSourceRef = useRef({ wasm, sampleSeries });
   useEffect(() => {
-    if (datasetRef.current === sampleSeries) {
+    const previous = dataSourceRef.current;
+    if (previous.wasm === wasm && previous.sampleSeries === sampleSeries) {
       return;
     }
-    datasetRef.current = sampleSeries;
+    dataSourceRef.current = { wasm, sampleSeries };
     editor.invalidateAll();
-  }, [editor, sampleSeries]);
+  }, [editor, sampleSeries, wasm]);
   const label =
     dataLabel ??
     (sampleSeries
@@ -144,6 +153,7 @@ export function WorkflowTab({
         editor={editor}
         reduceMotion={reduceMotion}
         dataLabel={label}
+        shortcutScopeRef={shortcutScopeRef}
       />
     </ReactFlowProvider>
   );

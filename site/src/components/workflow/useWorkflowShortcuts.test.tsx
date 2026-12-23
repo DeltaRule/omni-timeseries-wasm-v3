@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { useRef } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -25,15 +26,21 @@ const CATALOG: NodeManifest[] = [
 
 function Harness({ enabled = true }: { enabled?: boolean }) {
   const editor = useWorkflowEditor({ catalog: CATALOG });
-  useWorkflowShortcuts(editor, enabled);
+  const scopeRef = useRef<HTMLDivElement>(null);
+  useWorkflowShortcuts(editor, enabled, scopeRef);
   return (
     <>
-      <button type="button" onClick={() => editor.addNode("source")}>
-        add source
+      <div ref={scopeRef}>
+        <button type="button" onClick={() => editor.addNode("source")}>
+          add source
+        </button>
+        <input aria-label="text field" />
+        <output aria-label="node count">{editor.graph.nodes.length}</output>
+        <output aria-label="notice code">{editor.notice?.code ?? ""}</output>
+      </div>
+      <button type="button" aria-label="outside shortcut scope">
+        outside
       </button>
-      <input aria-label="text field" />
-      <output aria-label="node count">{editor.graph.nodes.length}</output>
-      <output aria-label="notice code">{editor.notice?.code ?? ""}</output>
     </>
   );
 }
@@ -94,8 +101,8 @@ describe("useWorkflowShortcuts", () => {
     );
   });
 
-  it("ignores every shortcut while disabled", () => {
-    render(<Harness enabled={false} />);
+  it("detaches while disabled and reattaches when enabled changes", () => {
+    const { rerender } = render(<Harness enabled={false} />);
     fireEvent.click(screen.getByText("add source"));
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
     expect(nodeCount()).toBe("1");
@@ -104,5 +111,25 @@ describe("useWorkflowShortcuts", () => {
     expect(nodeCount()).toBe("1");
     fireEvent.keyDown(window, { key: "Delete" });
     expect(nodeCount()).toBe("1");
+
+    rerender(<Harness enabled />);
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(nodeCount()).toBe("0");
+  });
+
+  it("ignores shortcuts aimed outside the workflow scope", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add source"));
+    const outside = screen.getByRole("button", {
+      name: "outside shortcut scope",
+    });
+    fireEvent.keyDown(outside, { key: "c", ctrlKey: true });
+    fireEvent.keyDown(outside, { key: "v", ctrlKey: true });
+    expect(nodeCount()).toBe("1");
+
+    const inside = screen.getByText("add source");
+    fireEvent.keyDown(inside, { key: "c", ctrlKey: true });
+    fireEvent.keyDown(inside, { key: "v", ctrlKey: true });
+    expect(nodeCount()).toBe("2");
   });
 });

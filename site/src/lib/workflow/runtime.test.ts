@@ -127,7 +127,7 @@ describe("WorkflowRuntime", () => {
     runtime.dispose();
   });
 
-  it("cancels one running node and marks it as cancelled", async () => {
+  it("cancels one running node without turning it into a fake error", async () => {
     const executor: NodeExecutor = (_node, _inputs, context) =>
       new Promise((_resolve, reject) => {
         context.signal.addEventListener("abort", () =>
@@ -143,10 +143,13 @@ describe("WorkflowRuntime", () => {
     );
     runtime.cancelNode("node-1");
     await eventually(
-      () => runtime.getNodeState("node-1").state === "error",
+      () => runtime.getNodeState("node-1").state === "ready",
       "node cancelled",
     );
-    expect(runtime.getNodeState("node-1").error).toBe("Cancelled by user");
+    expect(runtime.getNodeState("node-1").error).toBeNull();
+    // Cancel suspends the node: a later pump must not restart it.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(runtime.getNodeState("node-1").state).toBe("ready");
     runtime.dispose();
   });
 
@@ -326,6 +329,103 @@ describe("WorkflowRuntime", () => {
     });
     expect(runtime.getNodeState("node-1").state).toBe("stale");
     expect(runtime.getNodeState("node-2").state).toBe("stale");
+    runtime.dispose();
+  });
+
+  it("invalidates a target when an upstream edge is rewired to another input port", async () => {
+    const rewireManifests = manifestMap([
+      manifest("source", [], [
+        { name: "series", type: "TimeSeriesSet", optional: false, description: "" },
+      ]),
+      manifest("rewire", [
+        { name: "a", type: "TimeSeriesSet", optional: true, description: "" },
+        { name: "b", type: "TimeSeriesSet", optional: true, description: "" },
+      ], [
+        { name: "series", type: "TimeSeriesSet", optional: false, description: "" },
+      ]),
+    ]);
+    const runtime = new WorkflowRuntime({
+      executor: async () => ({ series: { kind: "TimeSeriesSet", series: [] } }),
+      manifests: rewireManifests,
+    });
+    const initial: WorkflowGraph = {
+      nodes: [
+        { id: "node-1", kind: "source", params: {}, position: { x: 0, y: 0 } },
+        { id: "node-2", kind: "rewire", params: {}, position: { x: 200, y: 0 } },
+      ],
+      edges: [
+        {
+          id: "edge-1",
+          from: { node: "node-1", port: "series" },
+          to: { node: "node-2", port: "a" },
+        },
+      ],
+    };
+    runtime.setGraph(initial);
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-2").state === "success",
+      "target ran",
+    );
+    runtime.setGraph({
+      ...initial,
+      edges: initial.edges.map((edge) => ({
+        ...edge,
+        to: { ...edge.to, port: "b" },
+      })),
+    });
+    expect(runtime.getNodeState("node-2").state).toBe("stale");
+    runtime.dispose();
+  });
+
+  it("derives blue, amber and invalid-edge red states", async () => {
+    const gate = deferred<void>();
+    const executor: NodeExecutor = async (node) => {
+      if (node.kind === "source") {
+        await gate.promise;
+      }
+      return { series: { kind: "TimeSeriesSet", series: [] } };
+    };
+    const runtime = new WorkflowRuntime({
+      executor,
+      manifests: MANIFESTS,
+      maxConcurrent: 2,
+    });
+    const initial = graph(["source", "sink"]);
+    runtime.setGraph(initial);
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "running",
+      "source running",
+    );
+    expect(runtime.getSnapshot().edgeColors["edge-1"]).toBe("blue");
+    gate.resolve();
+    await eventually(
+      () =>
+        runtime.getNodeState("node-1").state === "success" &&
+        runtime.getNodeState("node-2").state === "success",
+      "chain complete",
+    );
+
+    // A changed source fingerprint makes source and descendant stale, so
+    // the edge is amber (source output stale / target waiting upstream).
+    runtime.setGraph({
+      ...initial,
+      nodes: initial.nodes.map((node) =>
+        node.id === "node-1" ? { ...node, params: { changed: true } } : node,
+      ),
+    });
+    expect(runtime.getNodeState("node-1").state).toBe("stale");
+    expect(runtime.getSnapshot().edgeColors["edge-1"]).toBe("amber");
+
+    runtime.setGraph({
+      ...initial,
+      edges: initial.edges.map((edge) => ({
+        ...edge,
+        invalidReason: "PORT_INCOMPATIBLE: port no longer exists",
+      })),
+    });
+    expect(runtime.getSnapshot().edgeColors["edge-1"]).toBe("red");
     runtime.dispose();
   });
 

@@ -2,7 +2,7 @@
 // button, so adding, connecting and deleting works with Tab/Enter only
 // (no pointer and no colour perception required).
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowRight, ListTree, Trash2 } from "lucide-react";
 
 import { edgeColorLabel, nodeStatusMeta } from "@/lib/workflow/state";
@@ -23,6 +23,25 @@ export function WorkflowTreeFallback({
   const [kind, setKind] = useState(catalog[0]?.name ?? "");
   const [pendingSource, setPendingSource] = useState<PortRef | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const summaryRef = useRef<HTMLElement>(null);
+  const nodeButtonRefs = useRef(new Map<string, HTMLButtonElement>());
+  const pendingFocusRef = useRef<string | "summary" | null>(null);
+
+  // Deleting the focused control removes it from the DOM. Move focus to the
+  // next node control (or the list heading) so keyboard users are not
+  // dropped onto <body>.
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) {
+      return;
+    }
+    pendingFocusRef.current = null;
+    if (pending === "summary") {
+      summaryRef.current?.focus();
+    } else {
+      nodeButtonRefs.current.get(pending)?.focus();
+    }
+  }, [editor.graph.edges, editor.graph.nodes]);
 
   const chooseSource = (source: PortRef) => {
     setPendingSource(source);
@@ -50,7 +69,10 @@ export function WorkflowTreeFallback({
       className="rounded-lg border border-slate-200 bg-white"
       data-testid="workflow-tree"
     >
-      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500">
+      <summary
+        ref={summaryRef}
+        className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+      >
         <ListTree className="h-3.5 w-3.5" aria-hidden />
         Accessible graph list
         <span className="ml-auto text-[10px] font-normal text-slate-500">
@@ -141,6 +163,13 @@ export function WorkflowTreeFallback({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
+                    ref={(element) => {
+                      if (element) {
+                        nodeButtonRefs.current.set(node.id, element);
+                      } else {
+                        nodeButtonRefs.current.delete(node.id);
+                      }
+                    }}
                     onClick={() => editor.select([node.id])}
                     aria-pressed={selected}
                     aria-label={`Select node ${node.id} (${node.kind})`}
@@ -176,7 +205,16 @@ export function WorkflowTreeFallback({
                   </button>
                   <button
                     type="button"
-                    onClick={() => editor.deleteItems([node.id])}
+                    onClick={() => {
+                      const index = editor.graph.nodes.findIndex(
+                        (entry) => entry.id === node.id,
+                      );
+                      const next =
+                        editor.graph.nodes[index + 1] ??
+                        editor.graph.nodes[index - 1];
+                      pendingFocusRef.current = next ? next.id : "summary";
+                      editor.deleteItems([node.id]);
+                    }}
                     className="rounded border border-red-300 bg-red-50 p-0.5 text-red-700 hover:bg-red-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
                     aria-label={`Delete node ${node.id}`}
                   >
@@ -291,7 +329,10 @@ export function WorkflowTreeFallback({
                   ) : null}
                   <button
                     type="button"
-                    onClick={() => editor.deleteItems([], [edge.id])}
+                    onClick={() => {
+                      pendingFocusRef.current = "summary";
+                      editor.deleteItems([], [edge.id]);
+                    }}
                     className="rounded border border-red-300 bg-red-50 p-0.5 text-red-700 hover:bg-red-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
                     aria-label={`Delete edge from ${edge.from.node} ${edge.from.port} to ${edge.to.node} ${edge.to.port}`}
                   >

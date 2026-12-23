@@ -13,11 +13,17 @@ vi.mock("@xyflow/react", async (importOriginal) => {
       id?: string;
       type?: string;
       title?: string;
+      role?: string;
+      tabIndex?: number;
       "aria-label"?: string;
+      "aria-describedby"?: string;
     }) => (
       <span
         data-testid={`handle-${props.id}-${props.type}`}
         aria-label={props["aria-label"]}
+        aria-describedby={props["aria-describedby"]}
+        role={props.role}
+        tabIndex={props.tabIndex}
         title={props.title}
       />
     ),
@@ -99,6 +105,14 @@ describe("WorkflowNodeCard", () => {
     expect(screen.getAllByRole("tooltip").length).toBeGreaterThan(0);
     expect(screen.getAllByRole("tooltip")[0].textContent).toContain(
       "Input series",
+    );
+    const inputPort = screen.getByLabelText(/series input port, type TimeSeriesSet/);
+    expect(inputPort.getAttribute("tabindex")).toBe("0");
+    expect(inputPort.getAttribute("role")).toBe("button");
+    const describedBy = inputPort.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy as string)).toBe(
+      screen.getAllByRole("tooltip")[0],
     );
   });
 

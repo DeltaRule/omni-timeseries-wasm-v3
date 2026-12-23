@@ -76,6 +76,7 @@ export interface WorkflowEditor {
   running: boolean;
   canUndo: boolean;
   canRedo: boolean;
+  canPaste: boolean;
   checkConnection: (from: PortRef, to: PortRef) => ConnectionCheck;
   addNode: (kind: string, position?: Point) => string | null;
   connect: (from: PortRef, to: PortRef) => boolean;
@@ -134,6 +135,7 @@ export function useWorkflowEditor(
   const [notice, setNotice] = useState<WorkflowNotice | null>(null);
   const noticeIdRef = useRef(0);
   const clipboardRef = useRef<ClipboardPayload | null>(null);
+  const [canPaste, setCanPaste] = useState(false);
   const dragSnapshotRef = useRef<WorkflowGraph | null>(null);
 
   const executorRef = useRef<NodeExecutor | null>(options.executor ?? null);
@@ -391,6 +393,7 @@ export function useWorkflowEditor(
         selectedNodeIds,
         selectedEdgeIds,
       );
+      setCanPaste(true);
       showNotice(
         "info",
         `Copied ${clipboardRef.current.nodes.length} node(s) and ${clipboardRef.current.edges.length} edge(s)`,
@@ -513,6 +516,7 @@ export function useWorkflowEditor(
     running: runtimeSnapshot.running,
     canUndo: historyRef.current.canUndo(),
     canRedo: historyRef.current.canRedo(),
+    canPaste,
     checkConnection,
     addNode,
     connect,

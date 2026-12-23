@@ -388,18 +388,37 @@ function extractValues(value: unknown): Float64Array {
   throw new Error("expected a time-series values payload");
 }
 
-function tableValues(value: { columns?: unknown; rows?: unknown }): unknown[] {
-  if (Array.isArray(value.columns)) {
-    return (value.columns as { values?: unknown[] }[]).flatMap(
+/**
+ * Flatten any payload that is representational-widening compatible with a
+ * Table input. TimeSeriesSet/Dataset payloads carry their rows as `series`,
+ * not `columns`/`rows`; treating them as an empty table would silently call
+ * the WASM export with no data.
+ */
+function tableValues(value: unknown): unknown[] {
+  if (!value || typeof value !== "object") {
+    throw new Error("expected a Table-compatible payload");
+  }
+  const record = value as {
+    columns?: unknown;
+    rows?: unknown;
+    series?: unknown;
+  };
+  if (Array.isArray(record.columns)) {
+    return (record.columns as { values?: unknown[] }[]).flatMap(
       (column) => column.values ?? [],
     );
   }
-  if (Array.isArray(value.rows)) {
-    return (value.rows as Record<string, unknown>[]).flatMap((row) =>
+  if (Array.isArray(record.rows)) {
+    return (record.rows as Record<string, unknown>[]).flatMap((row) =>
       Object.values(row),
     );
   }
-  return [];
+  if (Array.isArray(record.series)) {
+    return seriesEntries(value).flatMap((entry) => entry.values);
+  }
+  throw new Error(
+    "expected a Table, TimeSeriesSet or Dataset payload with columns, rows or series",
+  );
 }
 
 function extractU32(value: unknown): Uint32Array {
@@ -411,9 +430,7 @@ function extractU32(value: unknown): Uint32Array {
   }
   if (value && typeof value === "object") {
     return Uint32Array.from(
-      tableValues(value as { columns?: unknown; rows?: unknown }).map((entry) =>
-        Math.trunc(numberValue(entry)),
-      ),
+      tableValues(value).map((entry) => Math.trunc(numberValue(entry))),
     );
   }
   throw new Error("expected a Table payload of u32 values");
@@ -424,9 +441,7 @@ function extractBooleans(value: unknown): boolean[] {
     return value.map((entry) => Boolean(entry));
   }
   if (value && typeof value === "object") {
-    return tableValues(value as { columns?: unknown; rows?: unknown }).map(
-      (entry) => Boolean(entry),
-    );
+    return tableValues(value).map((entry) => Boolean(entry));
   }
   throw new Error("expected a Table payload of booleans");
 }

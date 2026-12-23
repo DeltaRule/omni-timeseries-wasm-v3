@@ -108,11 +108,24 @@ describe("WorkflowTreeFallback", () => {
     addNode("source");
     fireEvent.click(screen.getByRole("button", { name: "Delete node node-1" }));
     expect(screen.getByText(/The graph is empty/)).toBeTruthy();
+    expect(document.activeElement).toBe(
+      screen.getByTestId("workflow-tree").querySelector("summary"),
+    );
     const live = screen.getByRole("button", { name: "Toggle live updates" });
     expect(live.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(live);
     expect(live.getAttribute("aria-pressed")).toBe("true");
     expect(live.textContent).toContain("Pause live");
+  });
+
+  it("moves focus to the next node after deleting one", () => {
+    render(<Harness />);
+    addNode("source");
+    addNode("sink");
+    fireEvent.click(screen.getByRole("button", { name: "Delete node node-1" }));
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Select node node-2 (sink)" }),
+    );
   });
 
   it("requests a run", () => {

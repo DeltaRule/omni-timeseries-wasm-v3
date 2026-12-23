@@ -178,10 +178,12 @@ function ScalarParamField({
         type="text"
         inputMode={numeric ? "decimal" : undefined}
         value={draft}
-        onChange={(event) => {
-          const text = event.target.value;
-          setDraft(text);
-          commit(text, false);
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.currentTarget.blur();
+          }
         }}
         onBlur={(event) => {
           if (!commit(event.target.value, true)) {
@@ -269,6 +271,18 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
   const selectedEdges = graph.edges.filter((edge) =>
     selectedEdgeIds.includes(edge.id),
   );
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const restoreFocusRef = useRef(false);
+
+  // Deleting the selected node unmounts its delete button. Return focus to
+  // the inspector heading instead of letting it fall back to <body>.
+  useEffect(() => {
+    if (!restoreFocusRef.current) {
+      return;
+    }
+    restoreFocusRef.current = false;
+    headingRef.current?.focus();
+  }, [selectedEdgeIds, selectedNodeIds]);
 
   if (selectedNodes.length === 0 && selectedEdges.length === 0) {
     return (
@@ -276,7 +290,13 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
         className="flex min-h-0 flex-col rounded-lg border border-slate-200 bg-white p-3"
         aria-label="Node inspector"
       >
-        <h2 className="text-xs font-semibold text-slate-800">Inspector</h2>
+        <h2
+          ref={headingRef}
+          tabIndex={-1}
+          className="text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
+        >
+          Inspector
+        </h2>
         <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
           Select a node or edge to inspect its ports, parameters, status,
           duration and logs. Drag a node from the palette (or press Add) to
@@ -304,7 +324,11 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
         className="flex min-h-0 flex-col gap-2 rounded-lg border border-slate-200 bg-white p-3"
         aria-label="Node inspector"
       >
-        <h2 className="text-xs font-semibold text-slate-800">
+        <h2
+          ref={headingRef}
+          tabIndex={-1}
+          className="text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
+        >
           {count > 0 ? `${count} nodes selected` : `${selectedEdges.length} edge(s) selected`}
         </h2>
         <ul className="space-y-1 text-[11px] text-slate-600">
@@ -322,7 +346,10 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
         </ul>
         <button
           type="button"
-          onClick={editor.deleteSelection}
+          onClick={() => {
+            restoreFocusRef.current = true;
+            editor.deleteSelection();
+          }}
           className="inline-flex h-7 items-center justify-center gap-1 rounded border border-red-300 bg-red-50 text-[11px] font-medium text-red-800 hover:bg-red-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
           aria-label="Delete selection"
         >
@@ -350,7 +377,11 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <h2 className="truncate text-xs font-semibold text-slate-800">
+          <h2
+            ref={headingRef}
+            tabIndex={-1}
+            className="truncate text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
+          >
             {manifest ? nodeDisplayName(manifest.name) : node.kind}
           </h2>
           <p className="truncate font-mono text-[10px] text-slate-500">
@@ -414,7 +445,10 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
         </button>
         <button
           type="button"
-          onClick={() => editor.deleteItems([node.id])}
+          onClick={() => {
+            restoreFocusRef.current = true;
+            editor.deleteItems([node.id]);
+          }}
           className="inline-flex h-7 items-center justify-center rounded border border-red-300 bg-red-50 px-1.5 text-red-700 hover:bg-red-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
           aria-label={`Delete ${node.id}`}
         >
