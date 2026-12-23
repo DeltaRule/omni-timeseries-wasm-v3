@@ -13,6 +13,19 @@ FROM omni-worker:latest
 # wheels (as in the project Dockerfile).
 USER root
 RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev clang libclang-dev cmake binaryen ca-certificates curl git jq ripgrep unzip libgomp1 nodejs npm python3 python3-pip python3-venv && rm -rf /var/lib/apt/lists/*
+
+# Playwright Chromium for browser-based wasm/UI tests. Chromium needs OS
+# libraries that are not in the base image (libnss3, libgbm1, libatk-1.0-0,
+# libatk-bridge2.0-0, libcups2, libxkbcommon0, libxcomposite1, libxdamage1,
+# libxrandr2, libpango-1.0-0, libcairo2, libasound2, ...), so
+# `install --with-deps` installs them via apt as root. The browser is baked
+# into the image (not downloaded per worker pod) under
+# PLAYWRIGHT_BROWSERS_PATH, which the runtime/workspace also sees. The
+# version must stay in sync with site/package-lock.json.
+ARG PLAYWRIGHT_VERSION=1.66.1
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN npm install -g playwright@${PLAYWRIGHT_VERSION} && DEBIAN_FRONTEND=noninteractive playwright install --with-deps chromium && chmod -R a+rX /opt/ms-playwright && rm -rf /var/lib/apt/lists/* /root/.npm /root/.cache
+
 USER worker
 
 # /usr/bin is placed ahead of the base image's mise shims so `python3`/`pip`
