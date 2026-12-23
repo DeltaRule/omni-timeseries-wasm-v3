@@ -330,8 +330,11 @@ export class WorkflowRuntime {
    * Mark everything downstream of `start` dirty: cancel in-flight work,
    * forget the freshness stamp and leave stale outputs visible. Mirrors
    * `mark_descendants_dirty` in src/workflow/engine/scheduler.rs.
+   *
+   * When `force` is true, descendants are also scheduled to rerun once
+   * their upstreams are fresh (used by force-rerun).
    */
-  private markDescendantsDirty(start: string): void {
+  private markDescendantsDirty(start: string, force = false): void {
     const outgoing = new Map<string, string[]>();
     for (const edge of this.graph.edges) {
       if (edge.invalidReason) {
@@ -350,6 +353,9 @@ export class WorkflowRuntime {
       }
       visited.add(id);
       this.lastRunFingerprint.delete(id);
+      if (force) {
+        this.forced.add(id);
+      }
       if (this.controllers.has(id)) {
         this.invalidated.add(id);
         this.controllers.get(id)?.abort();
@@ -505,7 +511,9 @@ export class WorkflowRuntime {
     this.forced.add(nodeId);
     this.outputs.delete(nodeId);
     this.lastRunFingerprint.delete(nodeId);
-    this.markDescendantsDirty(nodeId);
+    // Descendants must rerun too: their cached outputs were derived from the
+    // old upstream value and must not be treated as fresh.
+    this.markDescendantsDirty(nodeId, true);
     const controller = this.controllers.get(nodeId);
     if (controller) {
       // Discard the in-flight result; the forced flag starts a fresh run.
@@ -579,7 +587,10 @@ export class WorkflowRuntime {
   dispose(): void {
     this.disposed = true;
     this.cancelAll();
-    this.listeners.clear();
+    // Intentionally keep listeners: React StrictMode replays effects
+    // (cleanup + setup) in development and the useSyncExternalStore
+    // subscription must survive that cycle. Real unmounts unsubscribe via
+    // the subscribe() return value, so this does not leak.
   }
 
   /**
@@ -592,8 +603,20 @@ export class WorkflowRuntime {
       return;
     }
     this.disposed = false;
+    // StrictMode cleanup aborted in-flight work; the promise handlers bailed
+    // out because `disposed` was set, which can leave nodes stuck as
+    // "running"/"queued" with no controller. Heal them so scheduling resumes.
+    for (const [id, state] of this.states) {
+      if (
+        (state.state === "running" || state.state === "queued") &&
+        !this.controllers.has(id)
+      ) {
+        this.states.set(id, { ...state, state: "ready", error: null });
+        this.lastRunFingerprint.delete(id);
+      }
+    }
     this.recompute();
-    if (this.live) {
+    if (this.live || this.runRequested || this.forced.size > 0) {
       this.pump();
     }
   }
@@ -684,6 +707,9 @@ export class WorkflowRuntime {
   }
 
   private async startNode(nodeId: string): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
     const node = this.graph.nodes.find((entry) => entry.id === nodeId);
     const manifest = node ? this.manifests.get(node.kind) : undefined;
     if (!node || !manifest) {
