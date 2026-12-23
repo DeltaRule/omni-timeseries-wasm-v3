@@ -9,6 +9,9 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 10_000 },
   fullyParallel: true,
+  // Cap workers: parallel Chromium instances exhaust the worker container's
+  // shared memory and hang the run. Two keeps the suite fast and reliable.
+  workers: 2,
   reporter: [["list"]],
   use: {
     baseURL: "http://127.0.0.1:5199",

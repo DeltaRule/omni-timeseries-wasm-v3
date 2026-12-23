@@ -14,6 +14,38 @@ function toolbar(page: Page) {
   return page.getByRole("toolbar", { name: "Workflow toolbar" });
 }
 
+/**
+ * Fit the graph and wait until the animated viewport settles with every node
+ * inside the canvas. React Flow animates fitView (200ms), and dragging a port
+ * while it is still moving targets stale coordinates, which made the port
+ * drag E2E tests flaky.
+ */
+async function fitView(page: Page) {
+  await toolbar(page).getByRole("button", { name: "Fit view" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const canvas = document
+          .querySelector('[data-testid="workflow-canvas"]')
+          ?.getBoundingClientRect();
+        const nodes = [...document.querySelectorAll(".react-flow__node")];
+        if (!canvas || nodes.length === 0) {
+          return false;
+        }
+        return nodes.every((node) => {
+          const box = node.getBoundingClientRect();
+          return (
+            box.left >= canvas.left - 2 &&
+            box.right <= canvas.right + 2 &&
+            box.top >= canvas.top - 2 &&
+            box.bottom <= canvas.bottom + 2
+          );
+        });
+      }),
+    )
+    .toBe(true);
+}
+
 test("palette search filters and adds a node", async ({ page }) => {
   const search = page.getByLabel("Search nodes");
   await search.fill("rolling mean");
@@ -66,7 +98,7 @@ test("completes a valid port drag and runs both connected nodes", async ({ page 
   await page.getByRole("button", { name: "Add transform.difference node" }).click();
   // New nodes are placed at fixed flow coordinates; fit them so both port
   // handles are inside the viewport before the pointer drag.
-  await toolbar(page).getByRole("button", { name: "Fit view" }).click();
+  await fitView(page);
 
   const source = page
     .locator('[aria-label="series output port, type TimeSeriesSet"]')
@@ -111,7 +143,7 @@ test("shows a red edge from a failed upstream node", async ({ page }) => {
   await page
     .getByRole("button", { name: "Add placeholder_count_in_window node" })
     .click();
-  await toolbar(page).getByRole("button", { name: "Fit view" }).click();
+  await fitView(page);
 
   async function connect(sourceLabel: string, targetLabel: string) {
     const source = page.locator(`[aria-label^="${sourceLabel}"]`).first();
