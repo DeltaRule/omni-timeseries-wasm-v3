@@ -457,10 +457,19 @@ function watchFailure(outcome) {
 
 async function commandWatch(flags, io) {
   const logger = makeLogger(flags, io);
-  const explicitDebounce = flags.debounce === undefined ? undefined : Number(flags.debounce);
-  if (explicitDebounce !== undefined && (!Number.isInteger(explicitDebounce) || explicitDebounce < 0)) {
-    logger.error(usageError('--debounce must be a non-negative integer'));
-    return 1;
+  // Validate the raw flag before coercing: Number('') is 0, which would
+  // silently accept an empty or whitespace value as a valid debounce.
+  let explicitDebounce;
+  if (flags.debounce !== undefined) {
+    if (!/^\d+$/.test(flags.debounce)) {
+      logger.error(usageError('--debounce must be a non-negative integer'));
+      return 1;
+    }
+    explicitDebounce = Number(flags.debounce);
+    if (!Number.isSafeInteger(explicitDebounce)) {
+      logger.error(usageError('--debounce must be a non-negative integer'));
+      return 1;
+    }
   }
   // Preflight the workflow before installing watchers: a missing or
   // invalid file must exit with its documented status, never leave the

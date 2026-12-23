@@ -203,14 +203,22 @@ function difference(context) {
   const series = seriesOf(input);
   checkSeries(series, context);
   const output = series.map((item) => {
-    const kept = item.timestamps_ms
-      .map((time, index) => ({ time, value: sampleNumber(item.values[index]) }))
-      .filter((point) => point.value !== null);
-    let points = kept;
+    // Absent samples stay as placeholders: dropping them would difference
+    // across a gap and pretend the two neighbours are adjacent. A null on
+    // either side of a difference makes that difference null too, so a gap
+    // widens by one sample per order instead of disappearing.
+    let points = item.timestamps_ms.map((time, index) => ({
+      time,
+      value: sampleNumber(item.values[index]),
+    }));
     for (let step = 0; step < order; step += 1) {
-      points = points
-        .slice(1)
-        .map((point, index) => ({ time: point.time, value: point.value - points[index].value }));
+      points = points.slice(1).map((point, index) => ({
+        time: point.time,
+        value:
+          point.value === null || points[index].value === null
+            ? null
+            : point.value - points[index].value,
+      }));
     }
     return {
       metadata: item.metadata,
@@ -444,11 +452,18 @@ function forecastAr(context) {
       );
     }
     const values = [];
-    const lastTime = samples.timestamps[samples.timestamps.length - 1];
-    const step =
-      samples.timestamps.length > 1
-        ? timestampNumber(samples.timestamps[1]) - timestampNumber(samples.timestamps[0])
-        : 1;
+    const lastIndex = samples.timestamps.length - 1;
+    const lastTime = samples.timestamps[lastIndex];
+    // Extrapolate with the most recent sampling interval, not the first:
+    // irregular series would otherwise drift away from their cadence.
+    let step = 1;
+    if (lastIndex > 0) {
+      const previousTime = samples.timestamps[lastIndex - 1];
+      step =
+        typeof lastTime === 'bigint'
+          ? lastTime - (typeof previousTime === 'bigint' ? previousTime : BigInt(previousTime))
+          : timestampNumber(lastTime) - timestampNumber(previousTime);
+    }
     for (let index = 0; index < horizon; index += 1) {
       let prediction = model.intercept;
       for (let lag = 0; lag < coefficients.length; lag += 1) {
@@ -483,8 +498,8 @@ function forecastAr(context) {
       key,
       timestamps_ms: values.map((_, index) =>
         typeof lastTime === 'bigint'
-          ? lastTime + BigInt(step) * BigInt(index + 1)
-          : lastTime + step * (index + 1),
+          ? lastTime + step * BigInt(index + 1)
+          : lastTime + Number(step) * (index + 1),
       ),
       values,
       lower: values.map((value) => value - width),

@@ -52,6 +52,57 @@ test('transform.sort orders by timestamp and stays stable in both directions', a
   );
 });
 
+test('transform.difference keeps gaps instead of bridging them', async () => {
+  const differenceWorkflow = (order) =>
+    workflow(
+      [
+        { id: 'i0', kind: 'input.timeseries', params: {}, position: null },
+        { id: 'd0', kind: 'transform.difference', params: { order }, position: null },
+      ],
+      [edge('e0', 'i0', 'series', 'd0', 'series')],
+    );
+  // The empty CSV cell is an absent sample: differencing must not skip it
+  // and subtract 1 from 3 across the gap.
+  const csv = 'timestamp,series_id,value\n0,a,1\n1000,a,\n2000,a,3\n3000,a,6';
+  const first = await run(differenceWorkflow(1), { raw0: csv });
+  const series = first.outputs.d0.series.series[0];
+  assert.deepEqual(series.timestamps_ms, [1000, 2000, 3000]);
+  assert.deepEqual(series.values, [null, null, 3]);
+
+  const second = await run(differenceWorkflow(2), { raw0: csv });
+  assert.deepEqual(second.outputs.d0.series.series[0].timestamps_ms, [2000, 3000]);
+  assert.deepEqual(second.outputs.d0.series.series[0].values, [null, null]);
+});
+
+test('forecast.ar extrapolates the most recent sampling interval', async () => {
+  const forecastWorkflow = () =>
+    workflow(
+      [
+        { id: 'i0', kind: 'input.timeseries', params: {}, position: null },
+        { id: 'f0', kind: 'forecast.ar', params: { horizon: 2 }, position: null },
+      ],
+      [edge('e0', 'i0', 'series', 'f0', 'series')],
+    );
+  // The cadence changes from 1000 ms to 2000 ms: the forecast continues at
+  // the latest cadence (3000 -> 5000 -> 7000), not the first one.
+  const csv = 'timestamp,series_id,value\n0,a,1\n1000,a,2\n3000,a,4';
+  const result = await run(forecastWorkflow(), { raw0: csv });
+  assert.deepEqual(result.outputs.f0.forecast.series[0].timestamps_ms, [5000, 7000]);
+
+  // Timestamps beyond 2^53 stay exact bigints and use the exact interval.
+  const exact = {
+    series: [
+      {
+        key: 'a',
+        timestamps_ms: ['9007199254740993', '9007199254740995', '9007199254740999'],
+        values: [1, 2, 4],
+      },
+    ],
+  };
+  const big = await run(forecastWorkflow(), { raw0: exact });
+  assert.deepEqual(big.outputs.f0.forecast.series[0].timestamps_ms, [9007199254741003n, 9007199254741007n]);
+});
+
 test('evaluate.mae averages the per-series forecast metrics', async () => {
   const result = await run(
     workflow(

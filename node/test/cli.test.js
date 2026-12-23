@@ -480,6 +480,27 @@ test('watch fails fast for missing or invalid workflows', async () => {
   assert.match(badDebounce.stdoutText, /CLI_USAGE_ERROR/);
 });
 
+test('watch rejects malformed --debounce values before numeric coercion', async () => {
+  const { workflow } = setup();
+  for (const value of ['', '  ', 'nope', '1e3', '10.5', '-1', '0x10']) {
+    const io = memoryIo();
+    assert.equal(
+      await main(['watch', '--workflow', workflow, '--debounce', value, '--json'], io),
+      1,
+      `--debounce ${JSON.stringify(value)}`,
+    );
+    assert.match(io.stdoutText, /CLI_USAGE_ERROR/);
+  }
+  // Zero is a valid non-negative integer; an already-aborted signal means
+  // the watch exits immediately without waiting for changes.
+  const controller = new AbortController();
+  controller.abort();
+  assert.equal(
+    await main(['watch', '--workflow', workflow, '--debounce', '0', '--json'], memoryIo(controller.signal)),
+    0,
+  );
+});
+
 test('watch rejects stdin inputs and settings because reruns would see EOF', async () => {
   const { workflow } = setup();
   const stdinInput = memoryIo();
