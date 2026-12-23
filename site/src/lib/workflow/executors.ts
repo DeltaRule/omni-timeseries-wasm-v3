@@ -38,6 +38,10 @@ interface SeriesEntry {
  */
 export const MAX_DIFFERENCE_ORDER = 100;
 export const MAX_FORECAST_HORIZON = 10_000;
+// The AR fit solves an `(order + 1)` normal-equation system (cubic in the
+// order) and accumulates an order-squared design matrix, so an unbounded
+// stored order can freeze or exhaust memory before it ever finishes.
+export const MAX_AR_ORDER = 100;
 
 function compactType(rustType: string): string {
   return rustType.replace(/\s+/g, "");
@@ -247,6 +251,9 @@ interface ArModel {
 function fitAr(values: number[], order: number): ArModel {
   if (order < 1) {
     throw new Error("AR order must be >= 1");
+  }
+  if (order > MAX_AR_ORDER) {
+    throw new Error(`AR order must be <= ${MAX_AR_ORDER}`);
   }
   if (values.length <= order) {
     throw new Error(
@@ -683,7 +690,11 @@ function curatedExecutor(
       const values = finiteValues(entries[0] ?? { timestamps_ms: [], values: [] }).filter(
         Number.isFinite,
       );
-      const model = fitAr(values, Math.max(1, Math.trunc(paramNumber(params, "order"))));
+      const order = Math.min(
+        MAX_AR_ORDER,
+        Math.max(1, Math.trunc(paramNumber(params, "order"))),
+      );
+      const model = fitAr(values, order);
       return { model };
     }
     case "forecast.ar": {

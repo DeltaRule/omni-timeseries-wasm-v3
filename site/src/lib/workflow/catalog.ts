@@ -142,7 +142,7 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
     "Fit an autoregressive model.",
     [port("series", "TimeSeriesSet", "Training series")],
     [port("model", "JSON", "Fitted model descriptor")],
-    [param("order", "Integer", true, undefined, "AR order (>= 1)")],
+    [param("order", "Integer", true, undefined, "AR order (1-100)")],
   ),
   curated(
     "forecast.ar",

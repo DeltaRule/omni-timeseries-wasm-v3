@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { getManifest } from "./catalog";
 import {
   createLocalExecutor,
+  MAX_AR_ORDER,
   MAX_FORECAST_HORIZON,
   rawArgument,
   rawOutput,
@@ -328,5 +329,31 @@ describe("local executor", () => {
     expect((forecast.forecast as { mean: number[] }).mean).toHaveLength(
       MAX_FORECAST_HORIZON,
     );
+  });
+
+  it("bounds the AR order so a huge stored value cannot freeze the fit", async () => {
+    const executor = createLocalExecutor({});
+    // Enough observations that the capped order still fits. The values are a
+    // deterministic pseudo-random sequence so the normal equations are not
+    // singular.
+    const values = Array.from({ length: 400 }, (_, index) => {
+      const noise = Math.sin(index * 12.9898) * 43758.5453;
+      return noise - Math.floor(noise);
+    });
+    const series = {
+      kind: "TimeSeriesSet",
+      series: [
+        {
+          timestamps_ms: values.map((_, index) => BigInt(index)),
+          values,
+        },
+      ],
+    };
+    const result = await executor(
+      node("model.ar", { order: 1e308 }),
+      { series },
+      context(getManifest("model.ar") as NodeManifest),
+    );
+    expect((result.model as { order: number }).order).toBe(MAX_AR_ORDER);
   });
 });
