@@ -141,3 +141,24 @@ export function formatDuration(durationMs: number | null | undefined): string {
   }
   return `${(durationMs / 1000).toFixed(2)} s`;
 }
+
+/** Compact, BigInt-safe preview of a node output value. */
+export function formatOutputValue(value: unknown): string {
+  if (value === undefined) {
+    return "not produced yet";
+  }
+  if (typeof value === "bigint") {
+    return `${value}n`;
+  }
+  try {
+    const text = JSON.stringify(value, (_key, entry) =>
+      typeof entry === "bigint" ? `${entry}n` : entry,
+    );
+    if (text === undefined) {
+      return String(value);
+    }
+    return text.length > 400 ? `${text.slice(0, 400)}…` : text;
+  } catch {
+    return String(value);
+  }
+}

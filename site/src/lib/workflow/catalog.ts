@@ -364,7 +364,14 @@ export function missingRequirements(
 ): string[] {
   const missing: string[] = [];
   for (const input of manifest.inputs) {
-    if (!input.optional && !connectedInputs.has(input.name)) {
+    // A literal value stored under the port name satisfies the input: raw
+    // WASM scalars (numbers, strings, booleans) have no ParamSpec of their
+    // own and are edited directly on the port.
+    if (
+      !input.optional &&
+      !connectedInputs.has(input.name) &&
+      params[input.name] === undefined
+    ) {
       missing.push(`input ${input.name}`);
     }
   }

@@ -60,6 +60,8 @@ export interface WorkflowRuntimeSnapshot {
   version: number;
   nodeStates: Record<string, NodeRuntimeState>;
   edgeColors: Record<string, EdgeColor>;
+  /** Last successful output per node, keyed by node id then port name. */
+  outputs: Record<string, Record<string, unknown>>;
   logs: WorkflowLogEntry[];
   live: boolean;
   running: boolean;
@@ -175,10 +177,15 @@ export class WorkflowRuntime {
       for (const node of this.graph.nodes) {
         nodeStates[node.id] = this.states.get(node.id) ?? { ...IDLE_STATE };
       }
+      const outputs: Record<string, Record<string, unknown>> = {};
+      for (const [id, output] of this.outputs) {
+        outputs[id] = output;
+      }
       this.snapshot = {
         version: this.version,
         nodeStates,
         edgeColors: this.deriveEdgeColors(),
+        outputs,
         logs: this.logs,
         live: this.live,
         running: this.controllers.size > 0,
@@ -748,13 +755,24 @@ export class WorkflowRuntime {
   } {
     const inputs: Record<string, unknown> = {};
     const missing: string[] = [];
+    const connected = new Set<string>();
     for (const edge of this.validIncoming(node.id)) {
+      connected.add(edge.to.port);
       const sourceOutputs = this.outputs.get(edge.from.node);
       if (!sourceOutputs || !(edge.from.port in sourceOutputs)) {
         missing.push(`${edge.from.node}:${edge.from.port} has no output yet`);
         continue;
       }
       inputs[edge.to.port] = sourceOutputs[edge.from.port];
+    }
+    // Literal values for unconnected inputs (raw WASM scalars/booleans have
+    // no ParamSpec: the inspector stores them on the port name). A connected
+    // edge always wins over a leftover literal.
+    const manifest = this.manifests.get(node.kind);
+    for (const port of manifest?.inputs ?? []) {
+      if (!connected.has(port.name) && node.params[port.name] !== undefined) {
+        inputs[port.name] = node.params[port.name];
+      }
     }
     return { inputs, missing };
   }

@@ -149,6 +149,16 @@ describe("WorkflowTab", () => {
     );
   });
 
+  it("renders an error code once in a notice", () => {
+    render(<WorkflowTab wasm={null} sampleSeries={SAMPLE} />);
+    // Undo with an empty history produces `[UNDO_STACK_EMPTY] nothing to undo`.
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    const alert = screen.getByRole("alert");
+    const occurrences = alert.textContent?.match(/UNDO_STACK_EMPTY/g) ?? [];
+    expect(occurrences).toHaveLength(1);
+    expect(alert.textContent).toContain("nothing to undo");
+  });
+
   it("adds a node from the palette", async () => {
     render(<WorkflowTab wasm={null} sampleSeries={SAMPLE} />);
     fireEvent.change(screen.getByLabelText("Search nodes"), {

@@ -105,6 +105,43 @@ describe("WorkflowRuntime", () => {
     runtime.dispose();
   });
 
+  it("passes literal values for unconnected scalar inputs and exposes outputs", async () => {
+    const literalManifests = manifestMap([
+      manifest(
+        "counter",
+        [{ name: "count", type: "Number", optional: false, description: "" }],
+        [{ name: "output", type: "Number", optional: false, description: "" }],
+      ),
+    ]);
+    const received: Record<string, unknown>[] = [];
+    const runtime = new WorkflowRuntime({
+      executor: async (_node, inputs) => {
+        received.push(inputs);
+        return { output: Number(inputs.count) * 2 };
+      },
+      manifests: literalManifests,
+    });
+    runtime.setGraph({
+      nodes: [
+        {
+          id: "node-1",
+          kind: "counter",
+          params: { count: 21 },
+          position: { x: 0, y: 0 },
+        },
+      ],
+      edges: [],
+    });
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "success",
+      "literal input ran",
+    );
+    expect(received).toEqual([{ count: 21 }]);
+    expect(runtime.getSnapshot().outputs["node-1"]).toEqual({ output: 42 });
+    runtime.dispose();
+  });
+
   it("reports an error, blocks downstream and paints the failing edge red", async () => {
     const executor: NodeExecutor = async (node) => {
       if (node.kind === "relay") {
@@ -579,8 +616,10 @@ describe("WorkflowRuntime", () => {
     runtime.setGraph(graph(["source"]));
     runtime.runOnce();
     await eventually(() => runtime.getNodeState("node-1").state === "success");
+    expect(runtime.getSnapshot().outputs["node-1"]).toBeDefined();
     runtime.invalidateAll();
     expect(runtime.getNodeState("node-1").state).not.toBe("success");
+    expect(runtime.getSnapshot().outputs["node-1"]).toBeUndefined();
     runtime.runOnce();
     await eventually(
       () => runtime.getNodeState("node-1").state === "success" && runs === 2,

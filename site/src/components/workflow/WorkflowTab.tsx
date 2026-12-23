@@ -42,6 +42,14 @@ function Notice({
   onDismiss: () => void;
 }) {
   const error = notice.kind === "error";
+  // Messages are allowed to embed their own `[CODE]` prefix (the editor
+  // stores the same text for notices with and without a typed code). Render
+  // the code exactly once: as the chip, with the prefix removed from text.
+  const code = notice.code ? `[${notice.code}]` : null;
+  const message =
+    code && notice.message.startsWith(code)
+      ? notice.message.slice(code.length).trimStart()
+      : notice.message;
   return (
     <div
       role={error ? "alert" : "status"}
@@ -53,12 +61,12 @@ function Notice({
     >
       <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
       <p className="min-w-0 flex-1">
-        {notice.code ? (
+        {code ? (
           <code className="mr-1 rounded bg-white/70 px-1 font-mono text-[10px] font-semibold">
-            [{notice.code}]
+            {code}
           </code>
         ) : null}
-        {notice.message}
+        {message}
       </p>
       <button
         type="button"

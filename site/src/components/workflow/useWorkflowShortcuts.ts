@@ -25,6 +25,25 @@ function isTypingTarget(target: EventTarget | null): boolean {
   );
 }
 
+/**
+ * Whether a key event belongs to the workflow editor.
+ *
+ * Focus falls back to `<body>` whenever the focused node/edge control is
+ * deleted, so the document itself must stay in scope or Ctrl+Z could never
+ * undo a keyboard delete. Elements outside the editor (another tab, the
+ * header) are still excluded.
+ */
+function isInScope(target: EventTarget | null, scope: HTMLElement): boolean {
+  if (!(target instanceof Node)) {
+    // Synthetic window/document key events have no element target.
+    return true;
+  }
+  if (target === document.body || target === document.documentElement) {
+    return true;
+  }
+  return scope.contains(target);
+}
+
 export function useWorkflowShortcuts(
   editor: WorkflowEditor,
   enabled = true,
@@ -39,7 +58,7 @@ export function useWorkflowShortcuts(
         return;
       }
       const scope = scopeRef?.current;
-      if (scope && event.target instanceof Node && !scope.contains(event.target)) {
+      if (scope && !isInScope(event.target, scope)) {
         return;
       }
       // A non-collapsed selection means the user is copying/reading text in

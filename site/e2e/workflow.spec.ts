@@ -64,6 +64,9 @@ test("completes a valid port drag and runs both connected nodes", async ({ page 
   await page.getByRole("button", { name: "Add input.timeseries node" }).click();
   await page.getByLabel("Search nodes").fill("transform.difference");
   await page.getByRole("button", { name: "Add transform.difference node" }).click();
+  // New nodes are placed at fixed flow coordinates; fit them so both port
+  // handles are inside the viewport before the pointer drag.
+  await toolbar(page).getByRole("button", { name: "Fit view" }).click();
 
   const source = page
     .locator('[aria-label="series output port, type TimeSeriesSet"]')
@@ -96,41 +99,55 @@ test("completes a valid port drag and runs both connected nodes", async ({ page 
   await expect(page.locator(".wf-edge-green")).toHaveCount(1);
 });
 
-test("shows a red edge when a connected node fails", async ({ page }) => {
-  // Red: a valid connection into a raw WASM node fails when no module is loaded.
+test("shows a red edge from a failed upstream node", async ({ page }) => {
+  // Red: the *source* of the edge failed. A failing target alone keeps the
+  // incoming edge green (the source did finish with fresh output), matching
+  // the documented truth table in src/workflow/engine/state.rs.
   await page.getByLabel("Search nodes").fill("input.timeseries");
   await page.getByRole("button", { name: "Add input.timeseries node" }).click();
   await page.getByLabel("Search nodes").fill("placeholder_mean");
   await page.getByRole("button", { name: "Add placeholder_mean node" }).click();
-  const source = page
-    .locator('[aria-label="series output port, type TimeSeriesSet"]')
-    .first();
-  const target = page
-    .locator('[aria-label^="values input port"]')
-    .first();
-  const sourceBox = await source.boundingBox();
-  const targetBox = await target.boundingBox();
-  expect(sourceBox && targetBox).toBeTruthy();
-  if (!sourceBox || !targetBox) {
-    return;
+  await page.getByLabel("Search nodes").fill("placeholder_count_in_window");
+  await page
+    .getByRole("button", { name: "Add placeholder_count_in_window node" })
+    .click();
+  await toolbar(page).getByRole("button", { name: "Fit view" }).click();
+
+  async function connect(sourceLabel: string, targetLabel: string) {
+    const source = page.locator(`[aria-label^="${sourceLabel}"]`).first();
+    const target = page.locator(`[aria-label^="${targetLabel}"]`).first();
+    const sourceBox = await source.boundingBox();
+    const targetBox = await target.boundingBox();
+    expect(sourceBox && targetBox).toBeTruthy();
+    if (!sourceBox || !targetBox) {
+      return;
+    }
+    await page.mouse.move(
+      sourceBox.x + sourceBox.width / 2,
+      sourceBox.y + sourceBox.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      targetBox.x + targetBox.width / 2,
+      targetBox.y + targetBox.height / 2,
+      { steps: 12 },
+    );
+    await page.mouse.up();
   }
-  await page.mouse.move(
-    sourceBox.x + sourceBox.width / 2,
-    sourceBox.y + sourceBox.height / 2,
-  );
-  await page.mouse.down();
-  await page.mouse.move(
-    targetBox.x + targetBox.width / 2,
-    targetBox.y + targetBox.height / 2,
-    { steps: 12 },
-  );
-  await page.mouse.up();
-  await expect(page.locator(".react-flow__edge")).toHaveCount(1);
+
+  // input.timeseries -> placeholder_mean.values runs and fails without wasm.
+  await connect("series output port", "values input port");
+  // placeholder_mean.output -> placeholder_count_in_window.start_ms makes
+  // the failed node the source of a second edge.
+  await connect("output output port", "start_ms input port");
+  await expect(page.locator(".react-flow__edge")).toHaveCount(2);
+
   await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
   await expect(
     page.getByTestId("workflow-canvas").getByLabel("Status: error", { exact: true }),
   ).toHaveCount(1);
   await expect(page.locator(".wf-edge-red")).toHaveCount(1);
+  await expect(page.locator(".wf-edge-green")).toHaveCount(1);
 });
 
 test("shows blue running edges with a slow source", async ({ page }) => {
@@ -144,13 +161,46 @@ test("shows blue running edges with a slow source", async ({ page }) => {
   });
 });
 
+test("sets a scalar Advanced input directly and becomes ready", async ({ page }) => {
+  await page.getByLabel("Search nodes").fill("iso_timestamp_to_epoch_ms");
+  await page
+    .getByRole("button", { name: "Add iso_timestamp_to_epoch_ms node" })
+    .click();
+  const canvas = page.getByTestId("workflow-canvas");
+  await expect(
+    canvas.getByLabel("Status: unconfigured", { exact: true }),
+  ).toHaveCount(1);
+  // Raw WASM scalar ports have no ParamSpec; the inspector edits them inline.
+  const text = page.locator("#param-text");
+  await text.fill("2024-01-01T00:00:00Z");
+  await text.press("Enter");
+  await expect(canvas.getByLabel("Status: ready", { exact: true })).toHaveCount(1);
+});
+
+test("shows node outputs in the inspector after a run", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  const canvas = page.getByTestId("workflow-canvas");
+  await expect(canvas.getByLabel("Status: success", { exact: true })).toHaveCount(3);
+  await page
+    .getByTestId("rf__node-node-2")
+    .getByRole("heading", { name: "Difference" })
+    .click();
+  const output = page.getByLabel("Output series", { exact: true });
+  await expect(output).toBeVisible();
+  await expect(output).not.toHaveText("not produced yet");
+});
+
 test("shows amber stale edges after editing a parameter", async ({ page }) => {
   await page.getByRole("button", { name: "Add starter workflow example" }).click();
   await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
   await expect(
     page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true }),
   ).toHaveCount(3);
-  await page.getByTestId("workflow-canvas").getByText("Difference").click();
+  await page
+    .getByTestId("rf__node-node-2")
+    .getByRole("heading", { name: "Difference" })
+    .click();
   const order = page.locator("#param-order");
   await expect(order).toBeVisible();
   await order.fill("2");

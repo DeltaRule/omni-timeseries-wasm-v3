@@ -9,7 +9,7 @@ import { edgeColorLabel, nodeStatusMeta } from "@/lib/workflow/state";
 import type { NodeManifest, PortRef } from "@/lib/workflow/types";
 import type { WorkflowEditor } from "@/lib/workflow/use-workflow-editor";
 
-import { STATUS_CLASSES, STATUS_ICONS, formatDuration } from "./workflow-meta";
+import { STATUS_CLASSES, STATUS_ICONS, formatDuration, formatOutputValue } from "./workflow-meta";
 
 interface WorkflowTreeFallbackProps {
   editor: WorkflowEditor;
@@ -154,6 +154,7 @@ export function WorkflowTreeFallback({
             const status = nodeStatusMeta(state);
             const StatusIcon = STATUS_ICONS[state];
             const selected = editor.selectedNodeIds.includes(node.id);
+            const nodeOutput = editor.outputs[node.id];
             return (
               <li
                 key={node.id}
@@ -292,6 +293,26 @@ export function WorkflowTreeFallback({
                         </ul>
                       )}
                     </div>
+                  </div>
+                ) : null}
+                {nodeOutput && Object.keys(nodeOutput).length > 0 ? (
+                  <div className="mt-1">
+                    <p className="text-[9px] font-semibold uppercase text-slate-500">
+                      Output values
+                    </p>
+                    <ul className="space-y-0.5">
+                      {Object.entries(nodeOutput).map(([name, value]) => (
+                        <li
+                          key={`value:${name}`}
+                          className="font-mono text-[10px] text-slate-600"
+                        >
+                          {name}:{" "}
+                          <span className="break-all">
+                            {formatOutputValue(value)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
                   </div>
                 ) : null}
               </li>

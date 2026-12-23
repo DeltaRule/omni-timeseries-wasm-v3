@@ -72,6 +72,18 @@ describe("node catalog", () => {
     ]);
   });
 
+  it("treats a literal value on an input as satisfying it", () => {
+    const difference = getManifest("transform.difference")!;
+    expect(
+      missingRequirements(difference, { series: { kind: "TimeSeriesSet", series: [] } }, new Set()),
+    ).toEqual([]);
+    // A connected edge still satisfies the input without a literal.
+    expect(missingRequirements(difference, {}, new Set(["series"]))).toEqual([]);
+    expect(missingRequirements(difference, {}, new Set())).toEqual([
+      "input series",
+    ]);
+  });
+
   it("parses Enum parameter options", () => {
     const sort = getManifest("transform.sort");
     const spec = sort?.params.find((param) => param.name === "direction");

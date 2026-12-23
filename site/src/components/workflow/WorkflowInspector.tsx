@@ -10,7 +10,7 @@ import {
 
 import { enumOptions } from "@/lib/workflow/catalog";
 import { edgeColorLabel, nodeStatusMeta } from "@/lib/workflow/state";
-import type { JsonValue, ParamSpec } from "@/lib/workflow/types";
+import type { JsonValue, ParamSpec, ParamType } from "@/lib/workflow/types";
 import type { WorkflowEditor } from "@/lib/workflow/use-workflow-editor";
 
 import {
@@ -19,8 +19,16 @@ import {
   STATUS_CLASSES,
   STATUS_ICONS,
   formatDuration,
+  formatOutputValue,
   nodeDisplayName,
 } from "./workflow-meta";
+
+/** Input port types that can be typed in directly instead of connected. */
+const SCALAR_INPUT_TYPES: ReadonlySet<string> = new Set([
+  "Number",
+  "String",
+  "Boolean",
+]);
 
 function parseParamValue(spec: ParamSpec, text: string): unknown {
   if (text === "") {
@@ -263,8 +271,15 @@ function ParamField({
 }
 
 export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
-  const { graph, manifests, nodeStates, edgeColors, selectedNodeIds, selectedEdgeIds } =
-    editor;
+  const {
+    graph,
+    manifests,
+    nodeStates,
+    edgeColors,
+    outputs,
+    selectedNodeIds,
+    selectedEdgeIds,
+  } = editor;
   const selectedNodes = graph.nodes.filter((node) =>
     selectedNodeIds.includes(node.id),
   );
@@ -369,6 +384,38 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
   const incoming = graph.edges.filter((edge) => edge.to.node === node.id);
   const outgoing = graph.edges.filter((edge) => edge.from.node === node.id);
   const active = state === "running" || state === "queued";
+  const connectedInputs = new Set(
+    incoming
+      .filter((edge) => !edge.invalidReason)
+      .map((edge) => edge.to.port),
+  );
+  // Raw WASM scalars are ordinary input ports (no ParamSpec), so they need
+  // an inline editor whenever no edge supplies them.
+  const literalInputs = (manifest?.inputs ?? []).filter(
+    (port) =>
+      SCALAR_INPUT_TYPES.has(port.type) &&
+      !connectedInputs.has(port.name) &&
+      !manifest?.params.some((spec) => spec.name === port.name),
+  );
+  const nodeOutput = outputs[node.id];
+  const outputEntries: { name: string; type: string | null }[] = [
+    ...(manifest?.outputs ?? []).map((port) => ({
+      name: port.name,
+      type: port.type as string,
+    })),
+    ...Object.keys(nodeOutput ?? {})
+      .filter((name) => !manifest?.outputs.some((port) => port.name === name))
+      .map((name) => ({ name, type: null })),
+  ];
+  const setNodeParam = (name: string, value: unknown) => {
+    const next = { ...node.params };
+    if (value === undefined) {
+      delete next[name];
+    } else {
+      next[name] = value as JsonValue;
+    }
+    editor.updateParams(node.id, next);
+  };
 
   return (
     <aside
@@ -466,15 +513,33 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
               key={spec.name}
               spec={spec}
               value={node.params[spec.name]}
-              onChange={(value) => {
-                const next = { ...node.params };
-                if (value === undefined) {
-                  delete next[spec.name];
-                } else {
-                  next[spec.name] = value as JsonValue;
-                }
-                editor.updateParams(node.id, next);
+              onChange={(value) => setNodeParam(spec.name, value)}
+            />
+          ))}
+        </section>
+      ) : null}
+
+      {literalInputs.length > 0 ? (
+        <section aria-label="Literal input values" className="space-y-2">
+          <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+            Input values
+          </h3>
+          <p className="text-[10px] text-slate-500">
+            Unconnected scalar inputs can be set directly here.
+          </p>
+          {literalInputs.map((port) => (
+            <ParamField
+              key={`literal:${port.name}`}
+              spec={{
+                name: port.name,
+                // SCALAR_INPUT_TYPES guarantees this is Number/String/Boolean.
+                type: port.type as ParamType,
+                required: !port.optional,
+                default: undefined,
+                description: port.description,
               }}
+              value={node.params[port.name]}
+              onChange={(value) => setNodeParam(port.name, value)}
             />
           ))}
         </section>
@@ -507,6 +572,39 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
           )}
         </section>
       ) : null}
+
+      <section aria-label="Node outputs" className="space-y-1">
+        <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+          Outputs
+        </h3>
+        {outputEntries.length === 0 ? (
+          <p className="text-[10px] text-slate-400">No outputs produced yet.</p>
+        ) : (
+          outputEntries.map((entry) => (
+            <div key={`value:${entry.name}`} className="text-[10px]">
+              <div className="flex items-center justify-between gap-1">
+                <span className="truncate text-slate-700">{entry.name}</span>
+                {entry.type ? (
+                  <span
+                    className={`shrink-0 rounded border px-1 text-[9px] font-semibold ${
+                      PORT_CLASSES[entry.type as keyof typeof PORT_CLASSES] ??
+                      PORT_CLASSES.JSON
+                    }`}
+                  >
+                    {entry.type}
+                  </span>
+                ) : null}
+              </div>
+              <pre
+                className="mt-0.5 max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 px-1 py-0.5 font-mono text-[9px] leading-snug text-slate-700"
+                aria-label={`Output ${entry.name}`}
+              >
+                {formatOutputValue(nodeOutput?.[entry.name])}
+              </pre>
+            </div>
+          ))
+        )}
+      </section>
 
       <section aria-label="Connections" className="space-y-1">
         <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">

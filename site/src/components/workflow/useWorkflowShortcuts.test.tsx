@@ -117,6 +117,19 @@ describe("useWorkflowShortcuts", () => {
     expect(nodeCount()).toBe("0");
   });
 
+  it("keeps undo working after a keyboard delete drops focus to <body>", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add source"));
+    expect(nodeCount()).toBe("1");
+    // Deleting the focused node removes it from the DOM; focus falls back
+    // to <body>, which must still count as inside the editor for undo.
+    fireEvent.keyDown(document.body, { key: "Delete" });
+    expect(nodeCount()).toBe("0");
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.keyDown(document.body, { key: "z", ctrlKey: true });
+    expect(nodeCount()).toBe("1");
+  });
+
   it("ignores shortcuts aimed outside the workflow scope", () => {
     render(<Harness />);
     fireEvent.click(screen.getByText("add source"));

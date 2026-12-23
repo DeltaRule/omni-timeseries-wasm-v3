@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { NodeManifest } from "@/lib/workflow/types";
@@ -44,10 +44,45 @@ const CATALOG: NodeManifest[] = [
     ],
     source: { kind: "Curated" },
   },
+  {
+    name: "producer",
+    category: "Advanced",
+    description: "Produces a number",
+    inputs: [],
+    outputs: [
+      { name: "output", type: "Number", optional: false, description: "" },
+    ],
+    params: [],
+    source: { kind: "Curated" },
+  },
+  {
+    name: "raw_counter",
+    category: "Advanced",
+    description: "Raw counter",
+    inputs: [
+      {
+        name: "timestamps",
+        type: "TimeSeriesSet",
+        optional: false,
+        description: "",
+      },
+      { name: "start_ms", type: "Number", optional: false, description: "Start" },
+      { name: "strict", type: "Boolean", optional: true, description: "Strict" },
+      { name: "label", type: "String", optional: true, description: "Label" },
+    ],
+    outputs: [
+      { name: "output", type: "Number", optional: false, description: "" },
+    ],
+    params: [],
+    source: { kind: "RawWasm", export: "raw_counter" },
+  },
 ];
 
 function Harness() {
-  const editor = useWorkflowEditor({ catalog: CATALOG });
+  const editor = useWorkflowEditor({
+    catalog: CATALOG,
+    executor: async () => ({ output: 42 }),
+  });
   return (
     <>
       <button type="button" onClick={() => editor.addNode("sorter")}>
@@ -55,6 +90,15 @@ function Harness() {
       </button>
       <button type="button" onClick={() => editor.addNode("scaler")}>
         add scaler
+      </button>
+      <button type="button" onClick={() => editor.addNode("producer")}>
+        add producer
+      </button>
+      <button type="button" onClick={() => editor.addNode("raw_counter")}>
+        add raw_counter
+      </button>
+      <button type="button" onClick={() => editor.runOnce()}>
+        run workflow
       </button>
       <output aria-label="params">
         {JSON.stringify(editor.graph.nodes[0]?.params ?? null)}
@@ -103,6 +147,37 @@ describe("WorkflowInspector", () => {
     fireEvent.change(input, { target: { value: "7" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.getByLabelText("params").textContent).toBe('{"factor":7}');
+  });
+
+  it("edits scalar and boolean Advanced inputs directly", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add raw_counter"));
+    // Connect-only ports get no inline editor; scalar/boolean ones do.
+    expect(document.querySelector("#param-timestamps")).toBeNull();
+    expect(document.querySelector("#param-start_ms")).toBeTruthy();
+    expect(document.querySelector("#param-strict")).toBeTruthy();
+    expect(document.querySelector("#param-label")).toBeTruthy();
+
+    const start = screen.getByRole("textbox", { name: /start_ms/ });
+    fireEvent.change(start, { target: { value: "12" } });
+    fireEvent.blur(start);
+    fireEvent.click(screen.getByRole("checkbox", { name: /strict/ }));
+    const label = screen.getByRole("textbox", { name: /label/ });
+    fireEvent.change(label, { target: { value: "abc" } });
+    fireEvent.blur(label);
+
+    expect(screen.getByLabelText("params").textContent).toBe(
+      '{"start_ms":12,"strict":true,"label":"abc"}',
+    );
+  });
+
+  it("surfaces node outputs after a successful run", async () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add producer"));
+    fireEvent.click(screen.getByText("run workflow"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Output output").textContent).toBe("42"),
+    );
   });
 
   it("moves focus to the inspector heading after deleting the selected node", () => {

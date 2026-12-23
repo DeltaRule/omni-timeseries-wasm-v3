@@ -72,6 +72,7 @@ export interface WorkflowEditor {
   notice: WorkflowNotice | null;
   nodeStates: Record<string, NodeRuntimeState>;
   edgeColors: Record<string, EdgeColor>;
+  outputs: WorkflowRuntimeSnapshot["outputs"];
   logs: WorkflowRuntimeSnapshot["logs"];
   running: boolean;
   canUndo: boolean;
@@ -512,6 +513,7 @@ export function useWorkflowEditor(
     notice,
     nodeStates: runtimeSnapshot.nodeStates,
     edgeColors: runtimeSnapshot.edgeColors,
+    outputs: runtimeSnapshot.outputs,
     logs: runtimeSnapshot.logs,
     running: runtimeSnapshot.running,
     canUndo: historyRef.current.canUndo(),
