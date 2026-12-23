@@ -111,11 +111,23 @@ function sameGraph(left: WorkflowGraph, right: WorkflowGraph): boolean {
 }
 
 function defaultPosition(graph: WorkflowGraph): Point {
-  const index = graph.nodes.length;
-  return {
-    x: 80 + (index % 4) * 280,
-    y: 80 + Math.floor(index / 4) * 200,
-  };
+  // Nodes may have been deleted, so `nodes.length` is not a free slot: scan
+  // from that index for the first unoccupied grid cell instead of landing on
+  // top of an existing node.
+  const occupied = new Set(
+    graph.nodes.map((node) => `${node.position.x}:${node.position.y}`),
+  );
+  let index = graph.nodes.length;
+  for (let guard = 0; guard < 10_000; guard += 1, index += 1) {
+    const candidate = {
+      x: 80 + (index % 4) * 280,
+      y: 80 + Math.floor(index / 4) * 200,
+    };
+    if (!occupied.has(`${candidate.x}:${candidate.y}`)) {
+      return candidate;
+    }
+  }
+  return { x: 80, y: 80 };
 }
 
 export function useWorkflowEditor(

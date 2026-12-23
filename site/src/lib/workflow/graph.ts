@@ -250,6 +250,84 @@ export function topologicalOrder(graph: WorkflowGraph): string[] {
 }
 
 /**
+ * Node ids that lie on a dependency cycle (a strongly connected component
+ * with more than one node, or a node with a self-loop). Nodes that merely
+ * depend on a cycle are not included: they are blocked, not cyclic.
+ *
+ * `topologicalOrder` rejects a cyclic graph as a whole; this helper lets the
+ * runtime and the canvas point at the actual offending nodes instead.
+ */
+export function cyclicNodeIds(graph: WorkflowGraph): Set<string> {
+  const adjacency = new Map<string, string[]>();
+  for (const node of graph.nodes) {
+    adjacency.set(node.id, []);
+  }
+  for (const edge of graph.edges) {
+    adjacency.get(edge.from.node)?.push(edge.to.node);
+  }
+
+  let index = 0;
+  const indices = new Map<string, number>();
+  const lowLinks = new Map<string, number>();
+  const stack: string[] = [];
+  const onStack = new Set<string>();
+  const cyclic = new Set<string>();
+
+  // Tarjan's strongly connected components (recursive; graphs here are
+  // canvas-sized, and the depth is bounded by the node count).
+  const visit = (id: string): void => {
+    indices.set(id, index);
+    lowLinks.set(id, index);
+    index += 1;
+    stack.push(id);
+    onStack.add(id);
+    for (const next of adjacency.get(id) ?? []) {
+      if (!indices.has(next)) {
+        visit(next);
+        lowLinks.set(
+          id,
+          Math.min(lowLinks.get(id) as number, lowLinks.get(next) as number),
+        );
+      } else if (onStack.has(next)) {
+        lowLinks.set(
+          id,
+          Math.min(lowLinks.get(id) as number, indices.get(next) as number),
+        );
+      }
+    }
+    if (lowLinks.get(id) !== indices.get(id)) {
+      return;
+    }
+    const component: string[] = [];
+    for (;;) {
+      const member = stack.pop() as string;
+      onStack.delete(member);
+      component.push(member);
+      if (member === id) {
+        break;
+      }
+    }
+    if (component.length > 1) {
+      for (const member of component) {
+        cyclic.add(member);
+      }
+    } else {
+      const only = component[0];
+      if ((adjacency.get(only) ?? []).includes(only)) {
+        cyclic.add(only);
+      }
+    }
+  };
+
+  for (const id of adjacency.keys()) {
+    if (!indices.has(id)) {
+      visit(id);
+    }
+  }
+  return cyclic;
+}
+
+/**
  * Mark edges whose endpoints no longer exist (or no longer type-check).
  * Invalid edges stay in the graph so an undo of the port change restores
  * them; the canvas paints them red and the inspector explains why.

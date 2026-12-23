@@ -62,6 +62,25 @@ describe("useWorkflowEditor", () => {
     expect(result.current.graph.edges[0].id).toBe("edge-1");
   });
 
+  it("places a new node in a free grid slot after a deletion", () => {
+    const { result } = setup();
+    act(() => {
+      result.current.addNode("source");
+      result.current.addNode("source");
+      result.current.addNode("source");
+    });
+    act(() => {
+      result.current.deleteItems(["node-1"]);
+    });
+    act(() => {
+      result.current.addNode("source");
+    });
+    const positions = result.current.graph.nodes.map(
+      (node) => `${node.position.x}:${node.position.y}`,
+    );
+    expect(new Set(positions).size).toBe(positions.length);
+  });
+
   it("rejects invalid connections with the exact code and no edge", () => {
     const { result } = setup();
     act(() => {

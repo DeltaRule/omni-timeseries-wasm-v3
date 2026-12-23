@@ -11,7 +11,7 @@
 
 import { missingRequirements } from "./catalog";
 import { edgeColor, type EdgeConditions } from "./state";
-import { topologicalOrder } from "./graph";
+import { cyclicNodeIds, topologicalOrder } from "./graph";
 import type { ManifestLookup } from "./graph";
 import type {
   EdgeColor,
@@ -143,6 +143,10 @@ export class WorkflowRuntime {
    * `NodeRuntime::suspended` in the shared engine.
    */
   private readonly suspended = new Set<string>();
+  /** Nodes on a dependency cycle in the current graph. */
+  private cycleNodes = new Set<string>();
+  /** Last reported cycle membership, so the error is logged once per change. */
+  private lastCycleSignature = "";
   private fingerprints = new Map<string, string>();
   private logs: WorkflowLogEntry[] = [];
   private logId = 0;
@@ -227,6 +231,27 @@ export class WorkflowRuntime {
     this.notify();
   }
 
+  /**
+   * Report a cycle once per distinct membership. Called from recompute and
+   * from the scheduler's topological-order failure path, so the coded error
+   * is surfaced instead of being swallowed by the fallback ordering.
+   */
+  private noteCycle(cycleNodes: ReadonlySet<string>): void {
+    const signature = [...cycleNodes].sort().join(",");
+    if (signature === this.lastCycleSignature) {
+      return;
+    }
+    this.lastCycleSignature = signature;
+    if (signature === "") {
+      return;
+    }
+    this.log(
+      "error",
+      "cycle_detected",
+      `CYCLE_DETECTED: workflow contains a cycle involving ${signature}`,
+    );
+  }
+
   // ---------------------------------------------------------------------
   // Graph
   // ---------------------------------------------------------------------
@@ -245,6 +270,10 @@ export class WorkflowRuntime {
         this.outputs.delete(id);
         this.lastRunFingerprint.delete(id);
         this.suspended.delete(id);
+        // Ids are reused by nextNodeId: a one-shot force or a pending
+        // invalidation must not leak onto the next node that takes this id.
+        this.forced.delete(id);
+        this.invalidated.delete(id);
         this.controllers.get(id)?.abort();
         this.controllers.delete(id);
       }
@@ -435,6 +464,8 @@ export class WorkflowRuntime {
   }
 
   private recompute(): void {
+    this.cycleNodes = cyclicNodeIds(this.graph);
+    this.noteCycle(this.cycleNodes);
     const previousFingerprints = this.fingerprints;
     const nextFingerprints = this.computeFingerprints();
     for (const [id, fingerprint] of nextFingerprints) {
@@ -460,6 +491,16 @@ export class WorkflowRuntime {
       const current = this.states.get(id) ?? { ...IDLE_STATE };
       if (this.controllers.has(id)) {
         continue; // running nodes keep their state until they settle
+      }
+      if (this.cycleNodes.has(id)) {
+        // A cycle can never be scheduled; topologicalOrder rejects it and
+        // the canvas must say why instead of leaving amber/stale nodes.
+        this.states.set(id, {
+          ...current,
+          state: "error",
+          error: `CYCLE_DETECTED: node ${id} is on a dependency cycle`,
+        });
+        continue;
       }
       const manifest = this.manifests.get(node.kind);
       const fingerprint = this.fingerprints.get(node.id) ?? "";
@@ -585,6 +626,10 @@ export class WorkflowRuntime {
     for (const [id, state] of this.states) {
       this.lastRunFingerprint.delete(id);
       this.outputs.delete(id);
+      // A dataset change is an input change: it lifts a user cancel, just
+      // like a structural edit. Without this a cancelled node stays
+      // suspended forever and never reruns on the new data.
+      this.suspended.delete(id);
       if (this.controllers.has(id)) {
         this.invalidated.add(id);
         this.controllers.get(id)?.abort();
@@ -700,8 +745,21 @@ export class WorkflowRuntime {
     let order: string[];
     try {
       order = topologicalOrder(this.graph);
-    } catch {
+    } catch (error) {
+      // Never silently schedule a cyclic graph in node order: report the
+      // coded error, drop the one-shot request, and let recompute() paint
+      // the cycle nodes/edges. Live mode may still run independent parts.
       order = this.graph.nodes.map((node) => node.id);
+      this.noteCycle(this.cycleNodes);
+      if (this.cycleNodes.size === 0) {
+        this.log(
+          "error",
+          "topology_error",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      this.runRequested = false;
+      this.forced.clear();
     }
     const byId = new Map(this.graph.nodes.map((node) => [node.id, node]));
     let capacity = this.maxConcurrent - this.controllers.size;
@@ -810,19 +868,25 @@ export class WorkflowRuntime {
     }
     const controller = new AbortController();
     this.controllers.set(nodeId, controller);
+    // A new run supersedes any invalidation aimed at an older attempt.
+    this.invalidated.delete(nodeId);
     this.forced.delete(nodeId); // the one-shot force is consumed by this run
     this.runId += 1;
+    const runId = this.runId;
     const startedAt = this.now();
     // The cache key this run actually executes against. A graph edit while
     // it is in flight must not be credited with this result.
     const runFingerprint = this.fingerprints.get(nodeId) ?? "";
+    // Late settlement of a superseded attempt must never write this run's
+    // state or remove its AbortController.
+    const isCurrentRun = () => this.controllers.get(nodeId) === controller;
     this.states.set(nodeId, {
       state: "running",
       durationMs: null,
       error: null,
       startedAt,
       finishedAt: null,
-      runId: this.runId,
+      runId,
     });
     this.log("info", "node_start", `Running ${node.kind} (${nodeId})`, {
       nodeId,
@@ -843,7 +907,7 @@ export class WorkflowRuntime {
       if (controller.signal.aborted) {
         throw new Error("Cancelled by user");
       }
-      if (this.disposed) {
+      if (this.disposed || !isCurrentRun()) {
         return;
       }
       // The node may have been removed while its job was in flight.
@@ -866,7 +930,7 @@ export class WorkflowRuntime {
           error: null,
           startedAt,
           finishedAt,
-          runId: this.runId,
+          runId,
         });
         this.log("warn", "node_stale", `${node.kind} (${nodeId}) discarded`, {
           nodeId,
@@ -883,7 +947,7 @@ export class WorkflowRuntime {
         error: null,
         startedAt,
         finishedAt,
-        runId: this.runId,
+        runId,
       });
       this.log(
         "info",
@@ -896,7 +960,7 @@ export class WorkflowRuntime {
         },
       );
     } catch (error) {
-      if (this.disposed) {
+      if (this.disposed || !isCurrentRun()) {
         return;
       }
       if (!this.graph.nodes.some((entry) => entry.id === nodeId)) {
@@ -920,7 +984,7 @@ export class WorkflowRuntime {
           error: null,
           startedAt,
           finishedAt,
-          runId: this.runId,
+          runId,
         });
         this.log(
           cancelledByUser ? "warn" : "debug",
@@ -941,7 +1005,7 @@ export class WorkflowRuntime {
         error: controller.signal.aborted ? "Cancelled by user" : message,
         startedAt,
         finishedAt,
-        runId: this.runId,
+        runId,
       });
       // A failed attempt at a configuration stays failed until a rerun
       // clears it; a later graph edit changes the fingerprint and the node
@@ -961,9 +1025,13 @@ export class WorkflowRuntime {
         },
       );
     } finally {
-      this.controllers.delete(nodeId);
-      this.recompute();
-      this.pump();
+      // A superseded attempt must not delete the controller of the run that
+      // replaced it, nor recompute on its behalf.
+      if (this.controllers.get(nodeId) === controller) {
+        this.controllers.delete(nodeId);
+        this.recompute();
+        this.pump();
+      }
     }
   }
 
@@ -985,11 +1053,15 @@ export class WorkflowRuntime {
       const endpointsConfigured = Boolean(sourceManifest && targetManifest);
       const typeCompatible = !edge.invalidReason;
       const sourceStale = source === "stale";
+      const cycleIncident =
+        this.cycleNodes.has(edge.from.node) || this.cycleNodes.has(edge.to.node);
       const conditions: EdgeConditions = {
         connected: true,
         endpointsConfigured,
         typeCompatible,
-        cycle: Boolean(edge.invalidReason?.includes("CYCLE_DETECTED")),
+        cycle:
+          cycleIncident ||
+          Boolean(edge.invalidReason?.includes("CYCLE_DETECTED")),
         source: sourceStale ? "success" : source,
         target,
         sourceOutputStale: sourceStale,

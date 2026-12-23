@@ -80,6 +80,11 @@ function seriesEntries(value: unknown): SeriesEntry[] {
     if (!Array.isArray(entry.timestamps_ms) || !Array.isArray(entry.values)) {
       throw new Error("series needs timestamps_ms and values arrays");
     }
+    if (entry.timestamps_ms.length !== entry.values.length) {
+      throw new Error(
+        `series${entry.name ? ` "${entry.name}"` : ""} has ${entry.timestamps_ms.length} timestamps but ${entry.values.length} values; timestamps and values must have equal length`,
+      );
+    }
     return {
       ...(entry.name !== undefined ? { name: entry.name } : {}),
       timestamps_ms: entry.timestamps_ms,
@@ -515,8 +520,14 @@ export function rawOutput(
     const numbers =
       result instanceof Float64Array ? Array.from(result) : Array.from(result, Number);
     if (portType === "TimeSeriesSet") {
+      // A TimeSeriesSet needs one timestamp per value. A Vec<i64> return is
+      // the timestamp vector; a value-only Vec<f64> return has no times of
+      // its own, so synthesize an index per sample instead of emitting a
+      // mismatched (empty timestamps, N values) series.
       const timestamps =
-        result instanceof BigInt64Array ? Array.from(result) : [];
+        result instanceof BigInt64Array
+          ? Array.from(result)
+          : Array.from(result, (_value, index) => index);
       return {
         output: {
           kind: "TimeSeriesSet",
@@ -543,7 +554,15 @@ export function rawOutput(
   if (Array.isArray(result)) {
     if (portType === "TimeSeriesSet") {
       return {
-        output: { kind: "TimeSeriesSet", series: [{ timestamps_ms: [], values: result }] },
+        output: {
+          kind: "TimeSeriesSet",
+          series: [
+            {
+              timestamps_ms: result.map((_value, index) => index),
+              values: result,
+            },
+          ],
+        },
       };
     }
     return { output: result };

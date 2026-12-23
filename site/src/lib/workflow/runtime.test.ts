@@ -628,6 +628,125 @@ describe("WorkflowRuntime", () => {
     runtime.dispose();
   });
 
+  it("ignores a superseded run that settles after a restarted run", async () => {
+    const gates = [
+      deferred<Record<string, unknown>>(),
+      deferred<Record<string, unknown>>(),
+    ];
+    let runs = 0;
+    const executor: NodeExecutor = async () => {
+      const gate = gates[runs] ?? gates[gates.length - 1];
+      runs += 1;
+      return gate.promise;
+    };
+    const runtime = new WorkflowRuntime({ executor, manifests: MANIFESTS });
+    const initial = graph(["source"]);
+    runtime.setGraph(initial);
+    runtime.runOnce();
+    await eventually(
+      () => runs === 1 && runtime.getNodeState("node-1").state === "running",
+      "first run started",
+    );
+    // Removing the node aborts the run and drops its controller; restoring
+    // it and running again starts a second attempt for the same node id.
+    runtime.setGraph({ nodes: [], edges: [] });
+    runtime.setGraph(initial);
+    runtime.runOnce();
+    await eventually(() => runs === 2, "second run started");
+
+    gates[0].resolve({ series: "old" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // The late first attempt must not overwrite the second run's state or
+    // delete its controller: it stays running and Cancel still reaches it.
+    expect(runtime.getNodeState("node-1").state).toBe("running");
+    expect(runs).toBe(2);
+    runtime.cancelNode("node-1");
+    gates[1].resolve({ series: "new" });
+    await eventually(
+      () => runtime.getNodeState("node-1").state !== "running",
+      "second run settled",
+    );
+    expect(runtime.getNodeState("node-1").error).toBeNull();
+    runtime.dispose();
+  });
+
+  it("reruns a user-cancelled node after the dataset changes", async () => {
+    const gate = deferred<void>();
+    let runs = 0;
+    const executor: NodeExecutor = async () => {
+      runs += 1;
+      if (runs === 1) {
+        await gate.promise;
+      }
+      return { series: { kind: "TimeSeriesSet", series: [] } };
+    };
+    const runtime = new WorkflowRuntime({ executor, manifests: MANIFESTS });
+    runtime.setGraph(graph(["source"]));
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "running",
+      "node running",
+    );
+    runtime.cancelNode("node-1");
+    gate.resolve();
+    await eventually(
+      () =>
+        runs === 1 && runtime.getNodeState("node-1").state === "ready",
+      "cancel settled",
+    );
+    // A dataset change is an input change: it must lift the cancel so the
+    // node can run again on the new data.
+    runtime.invalidateAll();
+    runtime.runOnce();
+    await eventually(
+      () =>
+        runs === 2 && runtime.getNodeState("node-1").state === "success",
+      "reran after invalidation",
+    );
+    runtime.dispose();
+  });
+
+  it("surfaces a cycle as coded errors and red edges without scheduling", async () => {
+    const started: string[] = [];
+    const executor: NodeExecutor = async (node) => {
+      started.push(node.id);
+      return { series: { kind: "TimeSeriesSet", series: [] } };
+    };
+    const runtime = new WorkflowRuntime({ executor, manifests: MANIFESTS });
+    runtime.setGraph({
+      nodes: [
+        { id: "node-1", kind: "relay", params: {}, position: { x: 0, y: 0 } },
+        { id: "node-2", kind: "relay", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [
+        {
+          id: "edge-1",
+          from: { node: "node-1", port: "series" },
+          to: { node: "node-2", port: "series" },
+        },
+        {
+          id: "edge-2",
+          from: { node: "node-2", port: "series" },
+          to: { node: "node-1", port: "series" },
+        },
+      ],
+    });
+    runtime.runOnce();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(started).toEqual([]);
+    expect(runtime.getNodeState("node-1").state).toBe("error");
+    expect(runtime.getNodeState("node-2").state).toBe("error");
+    expect(runtime.getNodeState("node-1").error).toContain("CYCLE_DETECTED");
+    expect(runtime.getSnapshot().edgeColors).toEqual({
+      "edge-1": "red",
+      "edge-2": "red",
+    });
+    expect(
+      runtime.getSnapshot().logs.some((entry) => entry.event === "cycle_detected"),
+    ).toBe(true);
+    runtime.dispose();
+  });
+
   it("resumes after dispose (StrictMode effect replay)", async () => {
     const runtime = new WorkflowRuntime({
       executor: sourceExecutor,

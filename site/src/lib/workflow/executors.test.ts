@@ -75,7 +75,7 @@ describe("raw WASM argument mapping", () => {
     expect(wrapped).toEqual({
       output: {
         kind: "TimeSeriesSet",
-        series: [{ timestamps_ms: [], values: [1, 2] }],
+        series: [{ timestamps_ms: [0, 1], values: [1, 2] }],
       },
     });
     expect(
@@ -86,6 +86,27 @@ describe("raw WASM argument mapping", () => {
         series: [{ timestamps_ms: [7n, 8n], values: [7, 8] }],
       },
     });
+    expect(
+      rawOutput("TimeSeriesSet", "Result<Vec<f64>, JsValue>", [4, 5]),
+    ).toEqual({
+      output: {
+        kind: "TimeSeriesSet",
+        series: [{ timestamps_ms: [0, 1], values: [4, 5] }],
+      },
+    });
+    // A TimeSeriesSet with unequal timestamp/value lengths is rejected
+    // instead of being silently truncated or emptied downstream.
+    expect(() =>
+      rawArgument(
+        "&[f64]",
+        {
+          kind: "TimeSeriesSet",
+          series: [{ timestamps_ms: [1n], values: [1, 2] }],
+        },
+        "values",
+        false,
+      ),
+    ).toThrow(/equal length/);
     expect(rawOutput("Number", "Result<f64, JsValue>", 3)).toEqual({ output: 3 });
     expect(rawOutput("String", "()", undefined)).toEqual({});
   });
@@ -140,7 +161,7 @@ describe("local executor", () => {
     expect(result).toEqual({
       output: {
         kind: "TimeSeriesSet",
-        series: [{ timestamps_ms: [], values: [1, 2, 3] }],
+        series: [{ timestamps_ms: [0, 1, 2], values: [1, 2, 3] }],
       },
     });
   });

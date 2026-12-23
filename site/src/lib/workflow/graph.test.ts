@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   addEdge,
+  cyclicNodeIds,
   downstreamOf,
   manifestMap,
   reconcileEdges,
@@ -212,6 +213,50 @@ describe("ordering and reachability", () => {
       ],
     );
     expect(() => topologicalOrder(g)).toThrowError(/CYCLE_DETECTED/);
+  });
+
+  it("reports exactly the nodes on a cycle, not their descendants", () => {
+    const g = graph(
+      [node("a", "relay"), node("b", "relay"), node("c", "relay"), node("d", "sink")],
+      [
+        {
+          id: "edge-1",
+          from: { node: "a", port: "series" },
+          to: { node: "b", port: "series" },
+        },
+        {
+          id: "edge-2",
+          from: { node: "b", port: "series" },
+          to: { node: "a", port: "series" },
+        },
+        {
+          id: "edge-3",
+          from: { node: "b", port: "series" },
+          to: { node: "c", port: "series" },
+        },
+        {
+          id: "edge-4",
+          from: { node: "c", port: "series" },
+          to: { node: "d", port: "series" },
+        },
+      ],
+    );
+    expect([...cyclicNodeIds(g)].sort()).toEqual(["a", "b"]);
+    expect([...cyclicNodeIds(graph([node("a", "source")], []))]).toEqual([]);
+  });
+
+  it("detects a self-loop as a cycle", () => {
+    const g = graph(
+      [node("a", "relay")],
+      [
+        {
+          id: "edge-1",
+          from: { node: "a", port: "series" },
+          to: { node: "a", port: "series" },
+        },
+      ],
+    );
+    expect([...cyclicNodeIds(g)]).toEqual(["a"]);
   });
 
   it("collects downstream nodes once", () => {
