@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { act, renderHook } from "@testing-library/react";
+import { StrictMode } from "react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { WORKFLOW_ERROR, type NodeManifest } from "./types";
@@ -202,6 +203,28 @@ describe("useWorkflowEditor", () => {
       result.current.undo();
     });
     expect(result.current.graph.nodes[0].position).not.toEqual({ x: 100, y: 120 });
+  });
+
+  it("keeps running after StrictMode replays the effects", async () => {
+    // StrictMode mounts, cleans up (disposing the runtime) and mounts again.
+    // Without resume() the second cycle would leave Run/Live dead.
+    const { result } = renderHook(
+      () =>
+        useWorkflowEditor({
+          catalog: CATALOG,
+          executor: async () => ({ series: 1, count: 1 }),
+        }),
+      { wrapper: StrictMode },
+    );
+    act(() => {
+      result.current.addNode("source");
+    });
+    act(() => {
+      result.current.runOnce();
+    });
+    await waitFor(() =>
+      expect(result.current.nodeStates["node-1"]?.state).toBe("success"),
+    );
   });
 
   it("toggles live mode through the runtime", () => {
