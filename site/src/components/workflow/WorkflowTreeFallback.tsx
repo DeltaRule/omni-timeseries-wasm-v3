@@ -46,7 +46,10 @@ export function WorkflowTreeFallback({
   };
 
   return (
-    <details className="rounded-lg border border-slate-200 bg-white">
+    <details
+      className="rounded-lg border border-slate-200 bg-white"
+      data-testid="workflow-tree"
+    >
       <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500">
         <ListTree className="h-3.5 w-3.5" aria-hidden />
         Accessible graph list

@@ -2,10 +2,11 @@
 // only index.html is an input). Runs the real component against a
 // synthetic series so Playwright can exercise the canvas without wasm.
 
-import { StrictMode } from "react";
+import { StrictMode, useMemo } from "react";
 import { createRoot } from "react-dom/client";
 
 import { WorkflowTab } from "@/components/workflow/WorkflowTab";
+import type { WorkflowGraph } from "@/lib/workflow/types";
 import "@/index.css";
 
 const COUNT = 48;
@@ -18,6 +19,42 @@ const values = timestamps.map(
   (_, index) => Math.round(Math.sin(index / 3) * 1000) / 100 + 50,
 );
 
+// `?nodes=120` opens the tab with a large graph so the performance E2E can
+// exercise real canvas rendering/interaction instead of timing 120 clicks.
+const requestedNodes = Number(
+  new URLSearchParams(window.location.search).get("nodes") ?? "0",
+);
+
+function Harness() {
+  const initialGraph = useMemo<WorkflowGraph | undefined>(() => {
+    if (!Number.isFinite(requestedNodes) || requestedNodes <= 0) {
+      return undefined;
+    }
+    return {
+      nodes: Array.from({ length: Math.floor(requestedNodes) }, (_, index) => ({
+        id: `node-${index + 1}`,
+        kind: "placeholder_mean",
+        params: {},
+        position: {
+          x: 80 + (index % 5) * 260,
+          y: 80 + Math.floor(index / 5) * 180,
+        },
+      })),
+      edges: [],
+    };
+  }, []);
+  return (
+    <main className="mx-auto max-w-[1600px] p-4">
+      <h1 className="mb-3 text-lg font-semibold">Workflow E2E harness</h1>
+      <WorkflowTab
+        wasm={null}
+        sampleSeries={{ label: "Synthetic harness series", timestamps, values }}
+        initialGraph={initialGraph}
+      />
+    </main>
+  );
+}
+
 const root = document.getElementById("root");
 if (!root) {
   throw new Error("missing #root");
@@ -25,12 +62,6 @@ if (!root) {
 
 createRoot(root).render(
   <StrictMode>
-    <main className="mx-auto max-w-[1600px] p-4">
-      <h1 className="mb-3 text-lg font-semibold">Workflow E2E harness</h1>
-      <WorkflowTab
-        wasm={null}
-        sampleSeries={{ label: "Synthetic harness series", timestamps, values }}
-      />
-    </main>
+    <Harness />
   </StrictMode>,
 );

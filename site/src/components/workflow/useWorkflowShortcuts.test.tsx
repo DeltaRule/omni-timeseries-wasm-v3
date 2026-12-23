@@ -23,9 +23,9 @@ const CATALOG: NodeManifest[] = [
   },
 ];
 
-function Harness() {
+function Harness({ enabled = true }: { enabled?: boolean }) {
   const editor = useWorkflowEditor({ catalog: CATALOG });
-  useWorkflowShortcuts(editor);
+  useWorkflowShortcuts(editor, enabled);
   return (
     <>
       <button type="button" onClick={() => editor.addNode("source")}>
@@ -92,5 +92,17 @@ describe("useWorkflowShortcuts", () => {
     expect(screen.getByLabelText("notice code").textContent).toBe(
       "UNDO_STACK_EMPTY",
     );
+  });
+
+  it("ignores every shortcut while disabled", () => {
+    render(<Harness enabled={false} />);
+    fireEvent.click(screen.getByText("add source"));
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(nodeCount()).toBe("1");
+    fireEvent.keyDown(window, { key: "c", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "v", ctrlKey: true });
+    expect(nodeCount()).toBe("1");
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(nodeCount()).toBe("1");
   });
 });

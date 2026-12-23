@@ -19,6 +19,7 @@ import {
   useReactFlow,
   type Connection,
   type Edge,
+  type EdgeChangeset,
   type EdgeTypes,
   type FinalConnectionState,
   type NodeChangeset,
@@ -191,13 +192,49 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
   const onNodesChange = useCallback(
     (changes: NodeChangeset<WorkflowFlowNode>) => {
       const positions: Record<string, { x: number; y: number }> = {};
+      let selection: string[] | null = null;
       for (const change of changes) {
         if (change.type === "position" && change.position) {
           positions[change.id] = change.position;
         }
+        if (change.type === "select") {
+          selection ??= [...editor.selectedNodeIds];
+          if (change.selected) {
+            if (!selection.includes(change.id)) {
+              selection.push(change.id);
+            }
+          } else {
+            selection = selection.filter((id) => id !== change.id);
+          }
+        }
       }
       if (Object.keys(positions).length > 0) {
         editor.moveNodes(positions);
+      }
+      if (selection !== null) {
+        editor.select(selection, editor.selectedEdgeIds);
+      }
+    },
+    [editor],
+  );
+
+  const onEdgesChange = useCallback(
+    (changes: EdgeChangeset<WorkflowFlowEdge>) => {
+      let selection: string[] | null = null;
+      for (const change of changes) {
+        if (change.type === "select") {
+          selection ??= [...editor.selectedEdgeIds];
+          if (change.selected) {
+            if (!selection.includes(change.id)) {
+              selection.push(change.id);
+            }
+          } else {
+            selection = selection.filter((id) => id !== change.id);
+          }
+        }
+      }
+      if (selection !== null) {
+        editor.select(editor.selectedNodeIds, selection);
       }
     },
     [editor],
@@ -311,6 +348,7 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         onNodesChange={onNodesChange}
+        onEdgesChange={onEdgesChange}
         onConnect={onConnect}
         isValidConnection={isValidConnection}
         onConnectEnd={onConnectEnd}
@@ -359,7 +397,7 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
         />
         <Controls showInteractive={false} />
         {editor.graph.nodes.length === 0 ? (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
             <div className="pointer-events-auto max-w-sm rounded-lg border border-dashed border-slate-300 bg-white/90 p-4 text-center shadow-sm">
               <p className="text-sm font-semibold text-slate-800">
                 Build a workflow

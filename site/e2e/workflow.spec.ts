@@ -1,13 +1,18 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 // E2E for the Workflow tab against workflow-e2e.html (synthetic series,
 // no wasm). Covers palette search, connections, status colours, minimap,
-// shortcuts and keyboard/accessibility basics.
+// shortcuts, pan/zoom, keyboard/accessibility basics and 100+ node
+// responsiveness.
 
 test.beforeEach(async ({ page }) => {
   await page.goto("/workflow-e2e.html");
   await expect(page.getByRole("heading", { name: "Workflow E2E harness" })).toBeVisible();
 });
+
+function toolbar(page: Page) {
+  return page.getByRole("toolbar", { name: "Workflow toolbar" });
+}
 
 test("palette search filters and adds a node", async ({ page }) => {
   const search = page.getByLabel("Search nodes");
@@ -28,9 +33,11 @@ test("palette search filters and adds a node", async ({ page }) => {
 test("starter graph runs and shows text status plus green edges", async ({ page }) => {
   await page.getByRole("button", { name: "Add starter workflow example" }).click();
   await expect(page.getByText("Time series input")).toBeVisible();
-  await page.getByRole("button", { name: "Run workflow once" }).click();
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
   await expect(page.getByLabel("Status: success").first()).toBeVisible();
-  await expect(page.locator(".wf-edge-green").first()).toBeVisible();
+  // Straight horizontal edges have a zero-height SVG box, so assert the
+  // coloured path is attached rather than "visible" to Playwright.
+  await expect(page.locator(".wf-edge-green").first()).toBeAttached();
   // Status is never colour-only: the badge text is present too.
   await expect(page.getByText("Success").first()).toBeVisible();
 });
@@ -38,6 +45,44 @@ test("starter graph runs and shows text status plus green edges", async ({ page 
 test("renders an accessible minimap and grid", async ({ page }) => {
   await expect(page.getByLabel("Workflow minimap")).toBeVisible();
   await expect(page.locator(".react-flow__background")).toBeVisible();
+});
+
+test("Space+drag pans the canvas", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  const pane = page.locator(".react-flow__pane");
+  const viewport = page.locator(".react-flow__viewport");
+  const box = await pane.boundingBox();
+  expect(box).toBeTruthy();
+  if (!box) {
+    return;
+  }
+  // Move focus off the buttons so Space is a pan modifier, not a click.
+  await page.mouse.click(box.x + 10, box.y + 10);
+  const before = await viewport.getAttribute("style");
+  await page.keyboard.down("Space");
+  await page.mouse.move(box.x + 40, box.y + 40);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 240, box.y + 180, { steps: 10 });
+  await page.mouse.up();
+  await page.keyboard.up("Space");
+  await expect.poll(async () => viewport.getAttribute("style")).not.toBe(before);
+});
+
+test("Ctrl+wheel zooms the canvas", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  const pane = page.locator(".react-flow__pane");
+  const box = await pane.boundingBox();
+  expect(box).toBeTruthy();
+  if (!box) {
+    return;
+  }
+  const zoom = toolbar(page).getByLabel(/^Zoom \d+ percent$/);
+  const before = await zoom.getAttribute("aria-label");
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -400);
+  await page.keyboard.up("Control");
+  await expect.poll(async () => zoom.getAttribute("aria-label")).not.toBe(before);
 });
 
 test("keyboard shortcuts undo/redo, copy and paste", async ({ page }) => {
@@ -64,31 +109,36 @@ test("keyboard shortcuts undo/redo, copy and paste", async ({ page }) => {
 test("accessible tree adds, connects and deletes with keyboard-operable buttons", async ({
   page,
 }) => {
-  const addSelect = page.getByLabel("Add node");
+  const tree = page.getByTestId("workflow-tree");
+  // Controls live inside a <details>: open it before driving them.
+  await tree.locator("summary").click();
+  const addSelect = tree.getByLabel("Add node");
   await addSelect.selectOption("input.timeseries");
-  const addInput = page.getByRole("button", { name: "Add input.timeseries node" });
+  const addInput = tree.getByRole("button", { name: "Add input.timeseries node" });
   await addInput.focus();
   await page.keyboard.press("Enter");
   await addSelect.selectOption("transform.difference");
-  await page.getByRole("button", { name: "Add transform.difference node" }).click();
-  await page
+  await tree.getByRole("button", { name: "Add transform.difference node" }).click();
+  await tree
     .getByRole("button", {
       name: "Connect from output series of node node-1, type TimeSeriesSet",
     })
     .click();
-  await page
+  await tree
     .getByRole("button", {
       name: "Connect to input series of node node-2, type TimeSeriesSet",
     })
     .click();
-  await expect(page.getByText("Connected node-1:series to node-2:series.")).toBeVisible();
-  const deleteEdge = page.getByRole("button", {
+  await expect(tree.getByRole("status")).toContainText(
+    "Connected node-1:series to node-2:series.",
+  );
+  const deleteEdge = tree.getByRole("button", {
     name: "Delete edge from node-1 series to node-2 series",
   });
   await deleteEdge.focus();
   await page.keyboard.press("Enter");
-  await expect(page.getByText("No edges yet.")).toBeVisible();
-  const live = page.getByRole("button", { name: "Toggle live updates" });
+  await expect(tree.getByText("No edges yet.")).toBeVisible();
+  const live = tree.getByRole("button", { name: "Toggle live updates" });
   await expect(live).toHaveAttribute("aria-pressed", "false");
   await live.click();
   await expect(live).toHaveAttribute("aria-pressed", "true");
@@ -119,20 +169,27 @@ test("dragging an incompatible port shows the inline reason and creates no edge"
   });
   await page.mouse.up();
   await expect(page.getByText(/\[PORT_INCOMPATIBLE\]/)).toBeVisible();
-  await page.getByText("Accessible graph list").click();
-  await expect(page.getByText("No edges yet.")).toBeVisible();
+  const tree = page.getByTestId("workflow-tree");
+  await tree.locator("summary").click();
+  await expect(tree.getByText("No edges yet.")).toBeVisible();
 });
 
-test("supports 100+ nodes without freezing the canvas", async ({ page }) => {
-  await page.getByRole("button", { name: "Add starter workflow example" }).click();
-  // The starter graph is small; add many more through the palette.
-  await page.getByLabel("Search nodes").fill("placeholder_mean");
-  const add = page.getByRole("button", { name: "Add placeholder_mean node" });
-  for (let index = 0; index < 110; index += 1) {
-    await add.click();
-  }
-  await expect(
-    page.getByTestId("workflow-canvas").getByText("placeholder_mean").first(),
-  ).toBeVisible();
-  await expect(page.getByRole("toolbar", { name: "Workflow toolbar" })).toBeVisible();
+test("renders and keeps interacting with 120 nodes responsively", async ({ page }) => {
+  const started = Date.now();
+  await page.goto("/workflow-e2e.html?nodes=120");
+  const nodes = page.getByTestId("workflow-canvas").locator(".react-flow__node");
+  await expect(nodes).toHaveCount(120);
+  const renderMs = Date.now() - started;
+  // Generous bound: catches accidental quadratic renders, not CI noise.
+  expect(renderMs).toBeLessThan(20_000);
+
+  const interactionStarted = Date.now();
+  // The first node can sit above the fitted viewport; use a central one.
+  await nodes.nth(60).click();
+  await page.keyboard.press("Delete");
+  await expect(nodes).toHaveCount(119);
+  await page.keyboard.press("Control+z");
+  await expect(nodes).toHaveCount(120);
+  expect(Date.now() - interactionStarted).toBeLessThan(10_000);
+  await expect(toolbar(page)).toBeVisible();
 });

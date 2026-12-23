@@ -16,7 +16,8 @@
 # from an older package-lock.json can never silently satisfy a later
 # build), lint the plain-JS build assets, run the real-WASM smoke test
 # (pipeline + showcase against the just built package over every bundled
-# fixture), run the site unit tests, type-check, build with Vite into
+# fixture), run the site unit tests and the browser E2E suite (Playwright,
+# Workflow tab), type-check, build with Vite into
 # site/dist/, and finally verify the built directory offline as a PWA
 # (site/scripts/check-dist-pwa.mjs: every asset precached and served with
 # the network down).
@@ -63,6 +64,19 @@ npm --prefix site run lint
 (cd site && ./node_modules/.bin/vitest run src/lib/real-wasm.test.ts)
 
 npm --prefix site test
+
+# Browser E2E for the Workflow tab (palette, connections, shortcuts,
+# pan/zoom, accessibility fallback and 100+ node responsiveness). The
+# Chromium build is pinned through Playwright; CI additionally installs the
+# OS libraries (the runner has sudo), while a local machine may need
+# `npx playwright install-deps chromium` once.
+if [ "${CI:-}" = "true" ]; then
+  (cd site && ./node_modules/.bin/playwright install --with-deps chromium)
+else
+  (cd site && ./node_modules/.bin/playwright install chromium)
+fi
+npm --prefix site run test:e2e
+
 npm --prefix site run build
 
 # E2E/offline check of the built directory: the generated service worker

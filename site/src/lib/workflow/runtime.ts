@@ -133,6 +133,8 @@ export class WorkflowRuntime {
   private readonly outputs = new Map<string, Record<string, unknown>>();
   private readonly controllers = new Map<string, AbortController>();
   private readonly lastRunFingerprint = new Map<string, string>();
+  /** Nodes whose in-flight run must be discarded (dirty/invalidated). */
+  private readonly invalidated = new Set<string>();
   private fingerprints = new Map<string, string>();
   private logs: WorkflowLogEntry[] = [];
   private logId = 0;
@@ -304,6 +306,70 @@ export class WorkflowRuntime {
     return this.validIncoming(nodeId).map((edge) => edge.from.node);
   }
 
+  /**
+   * Whether every upstream dependency has finished successfully for its
+   * *current* configuration. A stale descendant must wait for this instead of
+   * running on the previous upstream outputs.
+   */
+  private upstreamFresh(nodeId: string): boolean {
+    for (const edge of this.validIncoming(nodeId)) {
+      const upstream = edge.from.node;
+      if (this.stateOf(upstream) !== "success") {
+        return false;
+      }
+      if (
+        this.lastRunFingerprint.get(upstream) !== this.fingerprints.get(upstream)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Mark everything downstream of `start` dirty: cancel in-flight work,
+   * forget the freshness stamp and leave stale outputs visible. Mirrors
+   * `mark_descendants_dirty` in src/workflow/engine/scheduler.rs.
+   */
+  private markDescendantsDirty(start: string): void {
+    const outgoing = new Map<string, string[]>();
+    for (const edge of this.graph.edges) {
+      if (edge.invalidReason) {
+        continue;
+      }
+      const list = outgoing.get(edge.from.node) ?? [];
+      list.push(edge.to.node);
+      outgoing.set(edge.from.node, list);
+    }
+    const queue = [...(outgoing.get(start) ?? [])];
+    const visited = new Set<string>();
+    while (queue.length > 0) {
+      const id = queue.shift() as string;
+      if (visited.has(id)) {
+        continue;
+      }
+      visited.add(id);
+      this.lastRunFingerprint.delete(id);
+      if (this.controllers.has(id)) {
+        this.invalidated.add(id);
+        this.controllers.get(id)?.abort();
+      }
+      const current = this.states.get(id) ?? { ...IDLE_STATE };
+      const hasOutput = this.outputs.has(id);
+      this.states.set(id, {
+        ...current,
+        state:
+          current.state === "error" || current.state === "blocked"
+            ? "ready"
+            : hasOutput
+              ? "stale"
+              : "ready",
+        error: null,
+      });
+      queue.push(...(outgoing.get(id) ?? []));
+    }
+  }
+
   private stateOf(nodeId: string): NodeState {
     return this.states.get(nodeId)?.state ?? "unconfigured";
   }
@@ -373,6 +439,14 @@ export class WorkflowRuntime {
       } else if (current.state === "error" && lastRun === fingerprint) {
         state = "error";
         error = current.error;
+      } else if (current.state === "stale") {
+        // Keep the stale marker until the node actually reruns, but let
+        // structural problems (missing params, blocked upstream) win.
+        const base = this.baseState(node);
+        state = base === "ready" ? "stale" : base;
+        if (state === "blocked") {
+          error = "Blocked by an upstream error";
+        }
       } else {
         state = this.baseState(node);
         if (state === "blocked") {
@@ -419,7 +493,11 @@ export class WorkflowRuntime {
     this.pump();
   }
 
-  /** Force one node (and its stale downstream) to rerun. */
+  /**
+   * Force one node to rerun. Its descendants are invalidated too: they may
+   * hold outputs derived from the old inputs, so they must not be treated as
+   * fresh (the shared engine's dirty-propagation rule).
+   */
   rerunNode(nodeId: string): void {
     if (!this.states.has(nodeId)) {
       return;
@@ -427,8 +505,14 @@ export class WorkflowRuntime {
     this.forced.add(nodeId);
     this.outputs.delete(nodeId);
     this.lastRunFingerprint.delete(nodeId);
-    const current = this.states.get(nodeId) ?? { ...IDLE_STATE };
-    if (current.state !== "running" && current.state !== "queued") {
+    this.markDescendantsDirty(nodeId);
+    const controller = this.controllers.get(nodeId);
+    if (controller) {
+      // Discard the in-flight result; the forced flag starts a fresh run.
+      this.invalidated.add(nodeId);
+      controller.abort();
+    } else {
+      const current = this.states.get(nodeId) ?? { ...IDLE_STATE };
       this.states.set(nodeId, {
         ...current,
         state: "ready",
@@ -438,6 +522,30 @@ export class WorkflowRuntime {
     this.log("info", "node_rerun", `Force rerun requested for ${nodeId}`, {
       nodeId,
     });
+    this.recompute();
+    this.pump();
+  }
+
+  /**
+   * Discard every cached result, e.g. when the dataset feeding the graph
+   * changes. Nodes become stale/ready and rerun in live mode.
+   */
+  invalidateAll(): void {
+    for (const [id, state] of this.states) {
+      this.lastRunFingerprint.delete(id);
+      this.outputs.delete(id);
+      if (this.controllers.has(id)) {
+        this.invalidated.add(id);
+        this.controllers.get(id)?.abort();
+      } else if (state.state === "success" || state.state === "error") {
+        this.states.set(id, { ...state, error: null });
+      }
+    }
+    this.log(
+      "info",
+      "dataset_changed",
+      "Dataset changed; cached node outputs invalidated",
+    );
     this.recompute();
     this.pump();
   }
@@ -472,6 +580,22 @@ export class WorkflowRuntime {
     this.disposed = true;
     this.cancelAll();
     this.listeners.clear();
+  }
+
+  /**
+   * Re-arm after a dispose. React StrictMode mounts, cleans up and mounts
+   * effects again in development; without this the second cycle would keep a
+   * permanently disposed runtime and Run/Live would silently do nothing.
+   */
+  resume(): void {
+    if (!this.disposed) {
+      return;
+    }
+    this.disposed = false;
+    this.recompute();
+    if (this.live) {
+      this.pump();
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -512,7 +636,8 @@ export class WorkflowRuntime {
       if (
         (state === "ready" || state === "stale") &&
         this.allowed(id) &&
-        !this.controllers.has(id)
+        !this.controllers.has(id) &&
+        this.upstreamFresh(id)
       ) {
         capacity -= 1;
         this.states.set(id, {
@@ -576,8 +701,12 @@ export class WorkflowRuntime {
     }
     const controller = new AbortController();
     this.controllers.set(nodeId, controller);
+    this.forced.delete(nodeId); // the one-shot force is consumed by this run
     this.runId += 1;
     const startedAt = this.now();
+    // The cache key this run actually executes against. A graph edit while
+    // it is in flight must not be credited with this result.
+    const runFingerprint = this.fingerprints.get(nodeId) ?? "";
     this.states.set(nodeId, {
       state: "running",
       durationMs: null,
@@ -608,15 +737,40 @@ export class WorkflowRuntime {
       if (this.disposed) {
         return;
       }
+      // The node may have been removed while its job was in flight.
+      if (!this.graph.nodes.some((entry) => entry.id === nodeId)) {
+        return;
+      }
       const finishedAt = this.now();
+      const duration = Math.max(0, finishedAt - startedAt);
+      const discarded = this.invalidated.delete(nodeId);
+      const configChanged =
+        (this.fingerprints.get(nodeId) ?? "") !== runFingerprint;
+      if (discarded || configChanged) {
+        // Do not publish an output (or a freshness stamp) for a run that no
+        // longer matches the graph. `stale` keeps the reason visible; the
+        // scheduler reruns it once its upstream is fresh again.
+        this.lastRunFingerprint.delete(nodeId);
+        this.states.set(nodeId, {
+          state: "stale",
+          durationMs: duration,
+          error: null,
+          startedAt,
+          finishedAt,
+          runId: this.runId,
+        });
+        this.log("warn", "node_stale", `${node.kind} (${nodeId}) discarded`, {
+          nodeId,
+          nodeType: node.kind,
+          durationMs: duration,
+        });
+        return;
+      }
       this.outputs.set(nodeId, result ?? {});
-      this.lastRunFingerprint.set(
-        nodeId,
-        this.fingerprints.get(nodeId) ?? "",
-      );
+      this.lastRunFingerprint.set(nodeId, runFingerprint);
       this.states.set(nodeId, {
         state: "success",
-        durationMs: Math.max(0, finishedAt - startedAt),
+        durationMs: duration,
         error: null,
         startedAt,
         finishedAt,
@@ -629,29 +783,51 @@ export class WorkflowRuntime {
         {
           nodeId,
           nodeType: node.kind,
-          durationMs: Math.max(0, finishedAt - startedAt),
+          durationMs: duration,
         },
       );
     } catch (error) {
       if (this.disposed) {
         return;
       }
+      if (!this.graph.nodes.some((entry) => entry.id === nodeId)) {
+        return;
+      }
       const finishedAt = this.now();
+      const duration = Math.max(0, finishedAt - startedAt);
       const message = error instanceof Error ? error.message : String(error);
+      if (controller.signal.aborted && this.invalidated.delete(nodeId)) {
+        // Dirty propagation or an explicit rerun cancelled this attempt:
+        // keep its previous output as stale instead of surfacing a fake
+        // error.
+        this.lastRunFingerprint.delete(nodeId);
+        this.states.set(nodeId, {
+          state: this.outputs.has(nodeId) ? "stale" : "ready",
+          durationMs: duration,
+          error: null,
+          startedAt,
+          finishedAt,
+          runId: this.runId,
+        });
+        this.log("debug", "node_discarded", `${node.kind} (${nodeId}) discarded`, {
+          nodeId,
+          nodeType: node.kind,
+        });
+        return;
+      }
       this.states.set(nodeId, {
         state: "error",
-        durationMs: Math.max(0, finishedAt - startedAt),
-        error: controller.signal.aborted
-          ? "Cancelled by user"
-          : message,
+        durationMs: duration,
+        error: controller.signal.aborted ? "Cancelled by user" : message,
         startedAt,
         finishedAt,
         runId: this.runId,
       });
-      // A failed attempt at this exact configuration stays failed until a
-      // rerun clears it; a later graph edit changes the fingerprint and the
-      // node falls back to its ready/blocked base state.
-      this.lastRunFingerprint.set(nodeId, this.fingerprints.get(nodeId) ?? "");
+      // A failed attempt at a configuration stays failed until a rerun
+      // clears it; a later graph edit changes the fingerprint and the node
+      // falls back to its ready/blocked base state. Record the fingerprint
+      // the attempt actually ran against, never the edited one.
+      this.lastRunFingerprint.set(nodeId, runFingerprint);
       this.log(
         controller.signal.aborted ? "warn" : "error",
         controller.signal.aborted ? "node_cancelled" : "node_error",
@@ -661,12 +837,11 @@ export class WorkflowRuntime {
         {
           nodeId,
           nodeType: node.kind,
-          durationMs: Math.max(0, finishedAt - startedAt),
+          durationMs: duration,
         },
       );
     } finally {
       this.controllers.delete(nodeId);
-      this.forced.delete(nodeId);
       this.recompute();
       this.pump();
     }

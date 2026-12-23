@@ -21,7 +21,6 @@ import {
 } from "./clipboard";
 import {
   addEdge,
-  downstreamOf,
   manifestMap,
   nextNodeId,
   reconcileEdges,
@@ -97,6 +96,7 @@ export interface WorkflowEditor {
   runOnce: () => void;
   rerunNode: (nodeId: string) => void;
   cancelNode: (nodeId: string) => void;
+  invalidateAll: () => void;
   dismissNotice: () => void;
   replaceGraph: (graph: WorkflowGraph) => void;
 }
@@ -162,6 +162,14 @@ export function useWorkflowEditor(
     runtime.getSnapshot,
   );
 
+  // StrictMode replays effects (setup -> cleanup -> setup) in development;
+  // resume() re-arms the runtime so the second setup is not permanently
+  // disposed and Run/Live keep working.
+  useEffect(() => {
+    runtime.resume();
+    return () => runtime.dispose();
+  }, [runtime]);
+
   useEffect(() => {
     runtime.setManifests(manifests);
   }, [runtime, manifests]);
@@ -169,8 +177,6 @@ export function useWorkflowEditor(
   useEffect(() => {
     runtime.setGraph(graph);
   }, [runtime, graph]);
-
-  useEffect(() => () => runtime.dispose(), [runtime]);
 
   const showNotice = useCallback(
     (kind: WorkflowNotice["kind"], message: string, code: string | null = null) => {
@@ -334,11 +340,16 @@ export function useWorkflowEditor(
   const updateParams = useCallback(
     (nodeId: string, params: Record<string, unknown>) => {
       const current = graphRef.current;
+      // `undefined` means "use the manifest default": drop the key instead
+      // of storing an empty string or an undefined value.
+      const cleaned = Object.fromEntries(
+        Object.entries(params).filter(([, value]) => value !== undefined),
+      );
       const next: WorkflowGraph = {
         ...current,
         nodes: current.nodes.map((node) =>
           node.id === nodeId
-            ? { ...node, params: params as GraphNode["params"] }
+            ? { ...node, params: cleaned as GraphNode["params"] }
             : node,
         ),
       };
@@ -442,16 +453,16 @@ export function useWorkflowEditor(
 
   const rerunNode = useCallback(
     (nodeId: string) => {
-      const affected = downstreamOf(graphRef.current, [nodeId]);
-      for (const id of affected) {
-        if (id !== nodeId) {
-          runtime.cancelNode(id);
-        }
-      }
+      // The runtime invalidates and cancels descendants itself, in one
+      // consistent step (see WorkflowRuntime.rerunNode).
       runtime.rerunNode(nodeId);
     },
     [runtime],
   );
+
+  const invalidateAll = useCallback(() => {
+    runtime.invalidateAll();
+  }, [runtime]);
 
   const cancelNode = useCallback(
     (nodeId: string) => {
@@ -522,6 +533,7 @@ export function useWorkflowEditor(
     runOnce,
     rerunNode,
     cancelNode,
+    invalidateAll,
     dismissNotice,
     replaceGraph,
   };

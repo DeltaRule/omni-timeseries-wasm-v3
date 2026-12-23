@@ -233,4 +233,180 @@ describe("WorkflowRuntime", () => {
     expect(runtime.getNodeState("node-2").state).toBe("stale");
     runtime.dispose();
   });
+
+  it("waits for a stale upstream before scheduling its descendants", async () => {
+    const gate = deferred<void>();
+    let sourceRuns = 0;
+    let relayRuns = 0;
+    const relayInputs: unknown[] = [];
+    const executor: NodeExecutor = async (node, inputs) => {
+      if (node.kind === "source") {
+        sourceRuns += 1;
+        if (sourceRuns === 2) {
+          await gate.promise;
+        }
+        return { series: sourceRuns };
+      }
+      if (node.kind === "relay") {
+        relayRuns += 1;
+        relayInputs.push(inputs.series);
+        return { series: inputs.series };
+      }
+      return { done: true };
+    };
+    const runtime = new WorkflowRuntime({
+      executor,
+      manifests: MANIFESTS,
+      maxConcurrent: 2,
+    });
+    const initial = graph(["source", "relay", "sink"]);
+    runtime.setGraph(initial);
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-3").state === "success",
+      "initial chain",
+    );
+    expect(relayRuns).toBe(1);
+
+    runtime.setGraph({
+      ...initial,
+      nodes: initial.nodes.map((node) =>
+        node.id === "node-1" ? { ...node, params: { changed: true } } : node,
+      ),
+    });
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "running",
+      "upstream rerun started",
+    );
+    // The descendant must not start while the upstream is still running: it
+    // would consume the previous output. Scheduling is synchronous inside a
+    // pump pass, so no wait is needed to observe a wrongly started job.
+    expect(relayRuns).toBe(1);
+
+    gate.resolve();
+    await eventually(
+      () => runtime.getNodeState("node-3").state === "success",
+      "chain reran",
+    );
+    expect(relayRuns).toBe(2);
+    expect(relayInputs[1]).toBe(2);
+    runtime.dispose();
+  });
+
+  it("force-rerun invalidates descendants so they rerun with fresh inputs", async () => {
+    let sourceRuns = 0;
+    let relayRuns = 0;
+    const relayInputs: unknown[] = [];
+    const executor: NodeExecutor = async (node, inputs) => {
+      if (node.kind === "source") {
+        sourceRuns += 1;
+        return { series: sourceRuns };
+      }
+      relayRuns += 1;
+      relayInputs.push(inputs.series);
+      return { series: inputs.series };
+    };
+    const runtime = new WorkflowRuntime({
+      executor,
+      manifests: MANIFESTS,
+      maxConcurrent: 2,
+    });
+    runtime.setGraph(graph(["source", "relay"]));
+    runtime.setLive(true);
+    await eventually(
+      () =>
+        runtime.getNodeState("node-1").state === "success" &&
+        runtime.getNodeState("node-2").state === "success",
+      "initial chain",
+    );
+    expect(relayInputs).toEqual([1]);
+
+    runtime.rerunNode("node-1");
+    await eventually(
+      () => sourceRuns === 2 && relayRuns === 2,
+      "descendant reran",
+    );
+    expect(relayInputs).toEqual([1, 2]);
+    runtime.dispose();
+  });
+
+  it("does not record a run that finishes after a graph edit as fresh", async () => {
+    const firstGate = deferred<void>();
+    const secondGate = deferred<void>();
+    let runs = 0;
+    const executor: NodeExecutor = async () => {
+      runs += 1;
+      if (runs === 1) {
+        await firstGate.promise;
+      }
+      if (runs === 2) {
+        await secondGate.promise;
+      }
+      return { series: runs };
+    };
+    const runtime = new WorkflowRuntime({ executor, manifests: MANIFESTS });
+    const initial = graph(["source"]);
+    runtime.setGraph(initial);
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "running",
+      "running",
+    );
+    runtime.setGraph({
+      ...initial,
+      nodes: initial.nodes.map((node) =>
+        node.id === "node-1" ? { ...node, params: { changed: true } } : node,
+      ),
+    });
+    firstGate.resolve();
+    // The discarded attempt must not count as a success: the still-pending
+    // run request starts a second, fresh run instead.
+    await eventually(() => runs === 2, "fresh run started");
+    expect(runtime.getNodeState("node-1").state).toBe("running");
+    expect(runtime.getOutput("node-1")).toBeUndefined();
+    secondGate.resolve();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "success",
+      "fresh rerun finished",
+    );
+    expect(runs).toBe(2);
+    runtime.dispose();
+  });
+
+  it("invalidates cached successes when the dataset changes", async () => {
+    let runs = 0;
+    const executor: NodeExecutor = async () => {
+      runs += 1;
+      return { series: { kind: "TimeSeriesSet", series: [] } };
+    };
+    const runtime = new WorkflowRuntime({ executor, manifests: MANIFESTS });
+    runtime.setGraph(graph(["source"]));
+    runtime.runOnce();
+    await eventually(() => runtime.getNodeState("node-1").state === "success");
+    runtime.invalidateAll();
+    expect(runtime.getNodeState("node-1").state).not.toBe("success");
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "success" && runs === 2,
+      "reran after invalidation",
+    );
+    runtime.dispose();
+  });
+
+  it("resumes after dispose (StrictMode effect replay)", async () => {
+    const runtime = new WorkflowRuntime({
+      executor: sourceExecutor,
+      manifests: MANIFESTS,
+    });
+    runtime.setGraph(graph(["source"]));
+    runtime.dispose();
+    runtime.resume();
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "success",
+      "run after resume",
+    );
+    runtime.dispose();
+  });
 });

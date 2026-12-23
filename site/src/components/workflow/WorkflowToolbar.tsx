@@ -7,7 +7,6 @@ import {
   CopyPlus,
   ClipboardPaste,
   Maximize,
-  Pause,
   Play,
   Power,
   Redo2,
@@ -25,6 +24,7 @@ function ToolButton({
   onClick,
   disabled = false,
   pressed,
+  busy,
   children,
   tone = "neutral",
 }: {
@@ -32,6 +32,7 @@ function ToolButton({
   onClick: () => void;
   disabled?: boolean;
   pressed?: boolean;
+  busy?: boolean;
   children: ReactNode;
   tone?: "neutral" | "danger" | "live";
 }) {
@@ -48,6 +49,7 @@ function ToolButton({
       disabled={disabled}
       aria-label={label}
       aria-pressed={pressed}
+      aria-busy={busy === undefined ? undefined : busy}
       title={label}
       className={`inline-flex h-7 items-center gap-1 rounded border border-transparent px-1.5 text-[11px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 disabled:cursor-not-allowed disabled:opacity-40 ${toneClass}`}
     >
@@ -78,12 +80,12 @@ export function WorkflowToolbar({ editor }: { editor: WorkflowEditor }) {
         <Power className="h-3.5 w-3.5" aria-hidden />
         {editor.live ? "Live" : "Paused"}
       </ToolButton>
-      <ToolButton label="Run workflow once" onClick={editor.runOnce}>
-        {editor.running ? (
-          <Pause className="h-3.5 w-3.5" aria-hidden />
-        ) : (
-          <Play className="h-3.5 w-3.5" aria-hidden />
-        )}
+      <ToolButton
+        label="Run workflow once"
+        onClick={editor.runOnce}
+        busy={editor.running}
+      >
+        <Play className="h-3.5 w-3.5" aria-hidden />
         Run
       </ToolButton>
       <Divider />

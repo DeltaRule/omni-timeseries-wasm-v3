@@ -2,12 +2,13 @@
 // accessible graph list, logs/timings and live states. Existing tabs are
 // untouched; this component owns all of its own state.
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { Info, X } from "lucide-react";
 import { ReactFlowProvider } from "@xyflow/react";
 
 import { createLocalExecutor, type SampleSeries } from "@/lib/workflow/executors";
 import { useReducedMotion } from "@/lib/workflow/use-reduced-motion";
+import type { WorkflowGraph } from "@/lib/workflow/types";
 import { useWorkflowEditor } from "@/lib/workflow/use-workflow-editor";
 import type { TimeSeriesWasm } from "@/lib/wasm";
 
@@ -26,6 +27,8 @@ export interface WorkflowTabProps {
   dataLabel?: string;
   /** When false, global keyboard shortcuts are disabled (e.g. tab hidden). */
   active?: boolean;
+  /** Optional graph to open with (persistence/tests); empty by default. */
+  initialGraph?: WorkflowGraph;
 }
 
 function Notice({
@@ -106,14 +109,30 @@ function WorkflowWorkspace({
   );
 }
 
-export function WorkflowTab({ wasm, sampleSeries, dataLabel, active = true }: WorkflowTabProps) {
+export function WorkflowTab({
+  wasm,
+  sampleSeries,
+  dataLabel,
+  active = true,
+  initialGraph,
+}: WorkflowTabProps) {
   const reduceMotion = useReducedMotion();
   const executor = useMemo(
     () => createLocalExecutor({ wasm, sampleSeries }),
     [wasm, sampleSeries],
   );
-  const editor = useWorkflowEditor({ executor });
+  const editor = useWorkflowEditor({ executor, initialGraph });
   useWorkflowShortcuts(editor, active);
+  // A new dataset invalidates every cached node output: a success from the
+  // previous series must not be reused as if it were fresh.
+  const datasetRef = useRef(sampleSeries);
+  useEffect(() => {
+    if (datasetRef.current === sampleSeries) {
+      return;
+    }
+    datasetRef.current = sampleSeries;
+    editor.invalidateAll();
+  }, [editor, sampleSeries]);
   const label =
     dataLabel ??
     (sampleSeries
