@@ -15,7 +15,13 @@ USER root
 RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev clang libclang-dev cmake binaryen ca-certificates curl git jq ripgrep unzip libgomp1 nodejs npm python3 python3-pip python3-venv && rm -rf /var/lib/apt/lists/*
 USER worker
 
-ENV HOME="/home/worker" PATH="/home/worker/.cargo/bin:/home/worker/.local/bin:$PATH" CARGO_HOME="/home/worker/.cargo" RUSTUP_HOME="/home/worker/.rustup" PYTHONPATH="/home/worker/.local/lib/python3.13/site-packages"
+# /usr/bin is placed ahead of the base image's mise shims so `python3`/`pip`
+# resolve to Debian trixie's CPython 3.13.5 + pip 25.1.1 -- exactly the
+# interpreter and pip the project Dockerfile pins for the verification
+# stack (the mise-managed Python is 3.12 and carries none of the pinned
+# packages). The --user install below then lands in the 3.13 user site,
+# which PYTHONPATH also names explicitly.
+ENV HOME="/home/worker" PATH="/home/worker/.cargo/bin:/home/worker/.local/bin:/usr/bin:$PATH" CARGO_HOME="/home/worker/.cargo" RUSTUP_HOME="/home/worker/.rustup" PYTHONPATH="/home/worker/.local/lib/python3.13/site-packages"
 
 # Python verification stack (SciPy / statsmodels / scikit-learn and friends),
 # pinned exactly as in requirements-verification.txt (direct and transitive
@@ -32,7 +38,7 @@ ENV HOME="/home/worker" PATH="/home/worker/.cargo/bin:/home/worker/.local/bin:$P
 # mypy==1.18.2, for `python3 -m mypy verification/`; likewise the dev-only
 # host type checker, deliberately not in requirements-verification.txt or
 # the project verify image).
-RUN pip install --no-cache-dir --break-system-packages --user arch==9.0.0 certifi==2026.11.20 charset-normalizer==3.5.3 cloudpickle==3.1.3 contourpy==1.4.0 cycler==0.12.1 fonttools==4.69.1 formulaic==1.2.2 idna==3.22 iniconfig==2.3.1 interface_meta==2.0.1 joblib==1.6.0 kiwisolver==1.5.1 matplotlib==3.11.2 narwhals==2.31.0 numpy==2.5.5 packaging==26.4 pandas==3.1.2 patsy==1.0.3 pillow==13.0.0 pluggy==1.7.0 Pygments==2.21.0 pyparsing==3.3.3 pytest==9.2.0 python-dateutil==4.0.0 requests==2.34.2 scikit-learn==1.10.0 scipy==1.18.1 statsmodels==0.15.0 threadpoolctl==3.8.0 typing_extensions==4.16.0 tzdata==2026.6 urllib3==2.8.0 wrapt==2.5.2 ruff==0.17.7 pre-commit==4.0.0 pip-audit==2.10.1 coverage==7.18.0 mypy==1.18.2
+RUN python3 -m pip install --no-cache-dir --break-system-packages --user arch==9.0.0 certifi==2026.11.20 charset-normalizer==3.5.3 cloudpickle==3.1.3 contourpy==1.4.0 cycler==0.12.1 fonttools==4.69.1 formulaic==1.2.2 idna==3.22 iniconfig==2.3.1 interface_meta==2.0.1 joblib==1.6.0 kiwisolver==1.5.1 matplotlib==3.11.2 narwhals==2.31.0 numpy==2.5.5 packaging==26.4 pandas==3.1.2 patsy==1.0.3 pillow==13.0.0 pluggy==1.7.0 Pygments==2.21.0 pyparsing==3.3.3 pytest==9.2.0 python-dateutil==4.0.0 requests==2.34.2 scikit-learn==1.10.0 scipy==1.18.1 statsmodels==0.15.0 threadpoolctl==3.8.0 typing_extensions==4.16.0 tzdata==2026.6 urllib3==2.8.0 wrapt==2.5.2 ruff==0.17.7 pre-commit==4.0.0 pip-audit==2.10.1 coverage==7.18.0 mypy==1.18.2 && python3 -c "import numpy, scipy, pandas, sklearn, statsmodels; print('verification stack OK')"
 
 # Rust toolchain with the WebAssembly target, plus formatting/lint
 # components and llvm-tools-preview (llvm-profdata/llvm-cov for the manual
