@@ -18,6 +18,10 @@ venv/
 # the hostable directory is site/dist/, never committed)
 site/node_modules/
 site/dist/
+
+# Node workflow package dependencies and default CLI output
+node/node_modules/
+node/omni-out/
 site/public/wasm/
 site/public/data/*.csv
 site/public/data/datasets.json

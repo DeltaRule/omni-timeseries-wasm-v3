@@ -1,0 +1,16 @@
+[package]
+name = "omni-workflow-core-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "WASM facade over the shared Rust workflow foundation for the omni-timeseries-workflow Node package"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

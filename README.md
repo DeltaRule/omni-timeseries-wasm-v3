@@ -151,6 +151,10 @@ python3 -m http.server 8000 --directory pkg
 # GitHub Pages site (Vite + React + shadcn/ui + Recharts; builds site/dist/, deployed by .github/workflows/pages.yml)
 ./site/build.sh                                     # wasm-pack web + fixture datasets + coverage check + site tests + Vite build -> site/dist/
 python3 -m http.server 8000 --directory site/dist   # serve the hostable directory, open http://localhost:8000/
+
+# Node workflow package + CLI (dependency-free; Node >= 22; browser/Node parity tests)
+(cd node && npm test)                               # node --test
+(cd node && node bin/omni-timeseries-workflow.js nodes list --json)
 ```
 
 Export the artefact from the runtime image with `docker cp` (see
@@ -173,6 +177,7 @@ what the page exercises.
 | [`docs/verification-harness.md`](docs/verification-harness.md) | Golden-fixture harness: layout, pinned environment, measured prediction results, commands |
 | [`docs/project-skills.md`](docs/project-skills.md) | Agent skills recorded for this project |
 | [`site/README.md`](site/README.md) | GitHub Pages `site/` (Vite + React + shadcn/ui + Recharts): build into the hostable `site/dist/` directory (deployed by `.github/workflows/pages.yml`), drop-in CSV analysis with auto mode (NaN removal → feature selection → best-model prediction), all-91-function showcase, in-app offline docs/tutorials/example gallery and the site pre-commit gates |
+| [`node/README.md`](node/README.md) | `omni-timeseries-workflow` npm package and CLI: shared browser/Node workflow core, `worker_threads` adapter, `run`/`watch`/`validate`/`nodes list`, programmatic API and custom node registration, exit codes and JSON logs |
 | [`DOCKER.md`](DOCKER.md) | Docker stages, pins, image/artefact sizes |
 | [`LICENSE`](LICENSE) | Crate licence (MIT) for the Rust/WASM code and generated package |
 | [`NOTICE`](NOTICE) | Attribution for each bundled dataset (source, citation, and licence copied exactly from its fixture manifest), plus which licence covers what when redistributing `pkg/`/the Docker image |

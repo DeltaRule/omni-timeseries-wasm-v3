@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "id": "wf_multi_series",
+  "name": "multi-series parity",
+  "seed": 0,
+  "created_at_ms": 0,
+  "nodes": [
+    {
+      "id": "n0",
+      "kind": "input.timeseries",
+      "params": {},
+      "position": null
+    },
+    {
+      "id": "n1",
+      "kind": "transform.rolling_mean",
+      "params": {
+        "window_ms": 2000,
+        "min_periods": 1
+      },
+      "position": null
+    },
+    {
+      "id": "n2",
+      "kind": "transform.difference",
+      "params": {
+        "order": 1
+      },
+      "position": null
+    },
+    {
+      "id": "n3",
+      "kind": "model.ar",
+      "params": {
+        "order": 1
+      },
+      "position": null
+    },
+    {
+      "id": "n4",
+      "kind": "forecast.ar",
+      "params": {
+        "horizon": 2
+      },
+      "position": null
+    },
+    {
+      "id": "n5",
+      "kind": "convert.timeseries_to_table",
+      "params": {},
+      "position": null
+    },
+    {
+      "id": "n6",
+      "kind": "convert.timeseries_to_table",
+      "params": {},
+      "position": null
+    },
+    {
+      "id": "n7",
+      "kind": "metrics.summary",
+      "params": {},
+      "position": null
+    }
+  ],
+  "edges": [
+    {
+      "id": "e0",
+      "from": {
+        "node": "n0",
+        "port": "series"
+      },
+      "to": {
+        "node": "n1",
+        "port": "series"
+      }
+    },
+    {
+      "id": "e1",
+      "from": {
+        "node": "n0",
+        "port": "series"
+      },
+      "to": {
+        "node": "n2",
+        "port": "series"
+      }
+    },
+    {
+      "id": "e2",
+      "from": {
+        "node": "n1",
+        "port": "series"
+      },
+      "to": {
+        "node": "n3",
+        "port": "series"
+      }
+    },
+    {
+      "id": "e3",
+      "from": {
+        "node": "n3",
+        "port": "model"
+      },
+      "to": {
+        "node": "n4",
+        "port": "model"
+      }
+    },
+    {
+      "id": "e4",
+      "from": {
+        "node": "n0",
+        "port": "series"
+      },
+      "to": {
+        "node": "n4",
+        "port": "series"
+      }
+    },
+    {
+      "id": "e5",
+      "from": {
+        "node": "n1",
+        "port": "series"
+      },
+      "to": {
+        "node": "n5",
+        "port": "series"
+      }
+    },
+    {
+      "id": "e6",
+      "from": {
+        "node": "n2",
+        "port": "series"
+      },
+      "to": {
+        "node": "n6",
+        "port": "series"
+      }
+    },
+    {
+      "id": "e7",
+      "from": {
+        "node": "n4",
+        "port": "metrics"
+      },
+      "to": {
+        "node": "n7",
+        "port": "metrics"
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "name": "rolling",
+      "node": "n1",
+      "port": "series"
+    }
+  ],
+  "raw_input": {
+    "id": "raw0",
+    "name": "multi-series.csv",
+    "media_type": "text/csv",
+    "path": null,
+    "sha256": null
+  },
+  "metadata": {}
+}
